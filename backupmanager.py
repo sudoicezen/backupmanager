@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.42"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.43"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -15735,7 +15735,7 @@ class BackupManagerApp(App):
         ajt.cursor_type = "row"
 
         rst = self.query_one("#restic-table", DataTable)
-        rst.add_columns("Job Slug", "Source", "Repository", "Schedule", "Retention (D/W/M)", "Timer Status")
+        rst.add_columns("Job Slug", "Source", "Repository", "Schedule", "Retention (D/W/M)", "Status / Progress")
         rst.cursor_type = "row"
 
         zpt = self.query_one("#zfs-pools-table", DataTable)
@@ -15757,6 +15757,7 @@ class BackupManagerApp(App):
         self._setup_extra_tables()
         self.call_after_refresh(self._compact_toolbars)
         self.set_interval(3.0, self._home_running_tick)
+        self.set_interval(2.0, self._restic_live_tick)
         self.call_after_refresh(self._home_running_tick)
         self._setup_ssh_tables()
 
@@ -16937,9 +16938,10 @@ class BackupManagerApp(App):
             self.set_status(f"❌ Error launching sync: {e}")
 
     async def _run_backup_with_progress(self, title: str, cmd: list[str], env: dict, log_dir: Path, slug: str,
-                                        restic: bool) -> tuple[int, str]:
+                                        restic: bool, job_key: str = "") -> tuple[int, str]:
         """Run a backup script with a live progress window. (exit code, full output)."""
-        run = {"title": title, "cancelled": False, "proc": None, "pct": None, "status": "Starting…", "tail": []}
+        run = {"title": title, "cancelled": False, "proc": None, "pct": None, "status": "Starting…", "tail": [],
+               "job_key": job_key}
 
         def cancel() -> None:
             run["cancelled"] = True
@@ -17075,7 +17077,7 @@ class BackupManagerApp(App):
             if mode == "backup":
                 rc, output = await self._run_backup_with_progress(
                     f"💾 Restic backup — {slug}", cmd, {**os.environ, "REPO_INDEX": str(repo_index)},
-                    RESTIC_LOGS_DIR, slug, restic=True)
+                    RESTIC_LOGS_DIR, slug, restic=True, job_key=f"restic:{slug}")
                 self.refresh_all()
                 self.set_status(f"✅ Restic backup completed for '{slug}'." if rc in (0, 3) else
                                 f"❌ Restic backup failed for '{slug}' (exit {rc}) — see the progress window / Live Logs.")
@@ -19130,20 +19132,58 @@ class BackupManagerApp(App):
                 yield Button("🔄 Refresh", id="btn-br-refresh")
             yield DataTable(id="br-table")
 
-    def _render_restic_table(self) -> None:
-        rst = self.query_one("#restic-table", DataTable)
-        rst.clear()
+    @staticmethod
+    def _live_text(pct: float | None, detail: str) -> str:
+        if pct is None:
+            return "⚡ backing up…"
+        bar = "█" * int(pct / 10) + "░" * (10 - int(pct / 10))
+        eta = re.search(r"ETA\s+([\d:]+)", detail or "")
+        return f"⚡ {bar} {pct:.0f}%" + (f" · ETA {eta.group(1)}" if eta else "")
+
+    def _restic_status_rows(self, units: list[dict] | None = None) -> list[str]:
+        """Status column for every restic-table row: live progress while a backup runs (started here or by its
+        timer), otherwise the timer state. Safe to call from a worker thread."""
+        live: dict[str, str] = {}
+        for r in list(getattr(self, "_running_jobs", [])):
+            if r.get("job_key") and r.get("proc") is not None and r["proc"].returncode is None:
+                live[r["job_key"]] = self._live_text(r.get("pct"), progress_detail(r.get("tail") or []))
+        for u in units or []:
+            key = (f"restic:{u['slug']}" if u["kind"] == "restic" else
+                   next((f"br:{j['name']}" for j in self.state.get("backrest_jobs", []) if br_unit_base(j) == u["unit"][:-8]),
+                        "") if u["kind"] == "restic (root)" else "")
+            if key and key not in live:
+                tail, _p = latest_log_tail(u["log_dir"], u["slug"], u["since"])
+                live[key] = self._live_text(progress_percent(tail), progress_detail(tail))
+        out = []
         for rj in self.state.get("restic_jobs", []):
+            if f"restic:{rj['name']}" in live:
+                out.append(live[f"restic:{rj['name']}"])
+                continue
             tstat = get_restic_timer_status(rj["name"])
             if tstat["svc_active"] == "activating":
-                status_str = "⚡ backing up..."
+                out.append("⚡ backing up…")
             elif rj.get("schedule", "manual").lower() == "manual" or not tstat["installed"]:
-                status_str = "○ Manual only"
+                out.append("○ Manual only")
             elif tstat["timer_active"] == "active":
-                status_str = f"● {tstat['timer_active']} ({tstat['timer_enabled']})"
+                out.append(f"● {tstat['timer_active']} ({tstat['timer_enabled']})")
             else:
-                status_str = f"○ {tstat['timer_active']}"
+                out.append(f"○ {tstat['timer_active']}")
+        for j in self.state.get("backrest_jobs", []):
+            if f"br:{j['name']}" in live:
+                out.append(live[f"br:{j['name']}"])
+            elif not j.get("schedule"):
+                out.append("○ Manual only (root)")
+            else:
+                out.append("● active (root)" if run_systemctl_system_active(f"{br_unit_base(j)}.timer") else "○ off (root)")
+        return out
 
+    def _render_restic_table(self) -> None:
+        rst = self.query_one("#restic-table", DataTable)
+        cur = rst.cursor_row
+        rst.clear()
+        status = self._restic_status_rows()
+        i = 0
+        for rj in self.state.get("restic_jobs", []):
             ret_str = f"{rj.get('keep_daily', 7)}d / {rj.get('keep_weekly', 4)}w / {rj.get('keep_monthly', 6)}m"
             n_repos = len(restic_repos(rj))
             rst.add_row(
@@ -19152,18 +19192,52 @@ class BackupManagerApp(App):
                 rj["repo"] + (f"  (+{n_repos - 1} more)" if n_repos > 1 else ""),
                 rj.get("schedule", "manual"),
                 ret_str,
-                status_str,
+                status[i],
             )
+            i += 1
         # Backrest plans migrated to plain restic (root jobs) are listed after your own restic jobs.
         for j in self.state.get("backrest_jobs", []):
             ret = " ".join(f"{k.replace('keep-', '')[0]}{v}" for k, v in j.get("retention", {}).items()) or "keep all"
-            if not j.get("schedule"):
-                st = "○ Manual only (root)"
-            else:
-                st = "● active (root)" if run_systemctl_system_active(f"{br_unit_base(j)}.timer") else "○ off (root)"
             src = ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j["paths"])
             rst.add_row(f"{j['name']} ⟵ Backrest", src[:60] + ("…" if len(src) > 60 else ""), j["uri"],
-                        j.get("schedule") or "manual", ret, st)
+                        j.get("schedule") or "manual", ret, status[i])
+            i += 1
+        if cur is not None and rst.row_count:
+            try:
+                rst.move_cursor(row=min(cur, rst.row_count - 1))
+            except Exception:
+                pass
+
+    def _restic_live_tick(self) -> None:
+        """Every few seconds on the restic page: refresh just the status column (keeps your selection)."""
+        if getattr(self, "current_view", "") != "view-restic" or getattr(self, "_restic_tick_busy", False):
+            return
+        self._restic_tick_busy = True
+
+        def work_() -> None:
+            try:
+                rows = self._restic_status_rows(running_backup_units(self.state))
+            except Exception:
+                rows = None
+            self.call_from_thread(self._restic_live_apply, rows)
+
+        self.run_worker(work_, thread=True, group="restic-live", exclusive=True)
+
+    def _restic_live_apply(self, rows: list[str] | None) -> None:
+        self._restic_tick_busy = False
+        if rows is None:
+            return
+        try:
+            t = self.query_one("#restic-table", DataTable)
+        except Exception:
+            return
+        if t.row_count != len(rows):
+            return
+        for i, txt in enumerate(rows):
+            try:
+                t.update_cell_at(Coordinate(i, 5), txt)
+            except Exception:
+                pass
 
     def _br_jobs(self) -> list[dict]:
         return self.state.setdefault("backrest_jobs", [])
@@ -19955,7 +20029,7 @@ class BackupManagerApp(App):
         self.set_status(f"{title}…")
         rc, _out = await self._run_backup_with_progress(
             title, ["sudo", "-n", "env", "RESTIC_PROGRESS_FPS=0.5", script, *args], dict(os.environ), BR_LOG_DIR,
-            br_unit_base(job), True)
+            br_unit_base(job), True, job_key=f"br:{job['name']}" if not args else "")
         self.refresh_backrest_page()
         self.set_status(f"✅ {title} — done." if rc in (0, 3) else f"❌ {title} — failed (exit {rc}); see the window / log.")
 
@@ -26061,13 +26135,14 @@ class BackupManagerApp(App):
                     generate_restic_backup_files(job, self.state)
                 title = f"{prefix}💾 Restic backup — {job['name']}"
                 rc, _o = await self._run_backup_with_progress(title, [str(script)], {**os.environ, "REPO_INDEX": "1"},
-                                                              RESTIC_LOGS_DIR, job["name"], restic=True)
+                                                              RESTIC_LOGS_DIR, job["name"], restic=True,
+                                                              job_key=f"restic:{job['name']}")
             else:
                 script = str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")
                 title = f"{prefix}💾 Backing up {job['plan_id']} (from Backrest)"
                 rc, _o = await self._run_backup_with_progress(
                     title, ["sudo", "-n", "env", "RESTIC_PROGRESS_FPS=0.5", script], dict(os.environ), BR_LOG_DIR,
-                    br_unit_base(job), True)
+                    br_unit_base(job), True, job_key=f"br:{job['name']}")
             runs = getattr(self, "_running_jobs", [])
             cancelled = bool(runs and runs[-1].get("title") == title and runs[-1].get("cancelled"))
             name = job.get("plan_id") or job["name"]

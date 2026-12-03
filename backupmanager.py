@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.6"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.27"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -89,7 +89,8 @@ def _bootstrap_textual() -> None:
     if "--bootstrapped" in sys.argv:
         print(
             "ERROR: Could not load 'textual' after automatic setup.\n"
-            "Try running: sudo apt install -y python3-venv && rm -rf ~/.config/backupmanager/venv",
+            "Install Python's venv + pip (Debian/Ubuntu: python3-venv, Fedora/RHEL: python3-pip, "
+            "Arch: python-pip), then: rm -rf ~/.config/backupmanager/venv",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -110,9 +111,10 @@ def _bootstrap_textual() -> None:
             ["sudo", "apt-get", "install", "-y", py_ver, "python3-venv"],
         ]
     elif shutil.which("dnf"):
-        venv_install = [["sudo", "dnf", "install", "-y", "python3-virtualenv"]]
+        # Fedora/RHEL ship venv in python3 itself; ensurepip needs the pip wheel package.
+        venv_install = [["sudo", "dnf", "install", "-y", "python3-pip"]]
     elif shutil.which("pacman"):
-        venv_install = [["sudo", "pacman", "-S", "--noconfirm", "python-virtualenv"]]
+        venv_install = [["sudo", "pacman", "-S", "--needed", "--noconfirm", "python-pip"]]
     elif shutil.which("zypper"):
         venv_install = [["sudo", "zypper", "install", "-y", "python3-virtualenv"]]
     elif shutil.which("apk"):
@@ -169,7 +171,7 @@ from datetime import datetime
 from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Horizontal, Vertical
+from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.coordinate import Coordinate
 from textual.screen import ModalScreen
 
@@ -231,11 +233,16 @@ DEFAULT_STATE = {
     "restic_jobs": [],
     "backup_jobs": [],          # borg / kopia / tar jobs ({"engine": ..., ...})
     "snapshot_jobs": [],        # automatic ZFS / Btrfs snapshot schedules (root timers)
+    "cfgbak_jobs": [],          # scheduled config backups (user timers)
+    "wg_tunnels": [],           # WireGuard tunnels managed here (configs live in /etc/wireguard)
+    "health": {"hosts": [], "interval": 10, "auto": True},  # remote health monitor (opt-in per host)
     "clonezilla_locations": [],
     "ssh_hosts": [],            # hosts set up on the SSH page (user, host, port, key_file, verified)
     "discovered_sync_units": [],
     "update_check": True,       # look on GitHub for a newer version at start-up (at most once a day)
     "last_update_check": 0,
+    "tool_update_check": True,
+    "last_tool_check": 0,
     "update_skip": "",          # a version the user chose to skip
     "theme": "textual-dark",
 }
@@ -243,10 +250,11 @@ DEFAULT_STATE = {
 # --- CATEGORY & UTILITY DEFINITIONS ---
 MENU_CATEGORIES: list[tuple[str, str]] = [
     ("Home", "cat-home"),
-    ("Rclone", "cat-cloud"),
-    ("SSH", "cat-ssh"),
-    ("Encrypted Backups", "cat-backup"),
+    ("Rclone / Rsync", "cat-cloud"),
+    ("SSH / Security", "cat-ssh"),
+    ("Backups", "cat-backup"),
     ("Filesystems & Volumes", "cat-fs"),
+    ("Network Shares", "cat-shares"),
     ("Logs & System", "cat-system"),
 ]
 
@@ -256,13 +264,15 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     ],
     "cat-cloud": [
         ("Rclone: Remotes & Discovery", "view-remotes"),
-        ("Rclone: Systemd Mounts", "view-mounts"),
         ("Rclone: Real-Time Sync & Jobs", "view-syncs"),
+        ("Rsync: Sync & Copy Jobs", "view-rsync"),
         ("Rclone: Global Sync Settings", "view-settings"),
     ],
     "cat-ssh": [
         ("SSH: Keys, Hosts & Network Scan", "view-ssh"),
         ("SSH: Open a Session", "view-ssh-connect"),
+        ("SSH: Remote Health Monitor", "view-health"),
+        ("WireGuard: VPN Tunnels", "view-wg"),
     ],
     "cat-backup": [
         ("Restic: Backups & Schedules", "view-restic"),
@@ -271,25 +281,36 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("Tar: Archive Backups", "view-tar"),
         ("Clonezilla: Disk Images", "view-clonezilla"),
         ("Find Existing Backups (Remotes & Paths)", "view-discover"),
+        ("Config Backup & Restore (reinstall / new PC)", "view-cfgbak"),
     ],
     "cat-fs": [
         ("ZFS: Pools, Datasets & Volumes", "view-zfs"),
         ("ZFS: Snapshots & Schedules", "view-zfs-snap"),
         ("Btrfs: Subvolumes & Mounts", "view-btrfs"),
         ("Btrfs: Snapshots & Schedules", "view-btrfs-snap"),
+        ("Disks & Partitions (zvols, USB, new drives)", "view-disks"),
+        ("fstab: Mounts & Network Drives", "view-fstab"),
+        ("Ownership & Permissions", "view-perms"),
+        ("Rclone: Systemd Mounts", "view-mounts"),
+    ],
+    "cat-shares": [
+        ("SMB: Share a Folder (Samba)", "view-smbshares"),
+        ("NFS: Share a Folder (exports)", "view-nfsexports"),
     ],
     "cat-system": [
         ("Live Service & Sync Logs", "view-logs"),
         ("Config Backup & Restore (reinstall / new PC)", "view-cfgbak"),
         ("Check for Updates", "view-updates"),
+        ("Tool Updates (rclone, restic, ZFS…)", "view-toolupdates"),
+        ("System Check: Packages & Warnings", "view-syscheck"),
+        ("OS Error Alerts (Discord)", "view-osalerts"),
     ],
 }
 
-VIEW_TO_CATEGORY: dict[str, str] = {
-    view_id: cat_id
-    for cat_id, items in CATEGORY_UTILITIES.items()
-    for _, view_id in items
-}
+VIEW_TO_CATEGORY: dict[str, str] = {}
+for _cat_id, _items in CATEGORY_UTILITIES.items():
+    for _label, _view_id in _items:
+        VIEW_TO_CATEGORY.setdefault(_view_id, _cat_id)
 
 # Checked once at startup: without these the TUI itself can't do its job
 # (manage user units, read journald, tail logs, take locks, run generated bash scripts).
@@ -319,6 +340,19 @@ VIEW_TO_DEPS: dict[str, list[str]] = {
     # sudo (system files) are added per action / per chosen location.
     "view-cfgbak": ["systemd"],
     "view-updates": [],  # pure Python (urllib); nothing to install
+    "view-toolupdates": [],  # read-only package queries; updates go through the package manager
+    "view-syscheck": [],     # it's the page that installs everything else
+    "view-rsync": ["rsync", "flock", "coreutils", "systemd"],
+    "view-osalerts": ["curl", "systemd", "coreutils"],
+    # cifs / nfs-client are checked when you connect a share of that kind.
+    "view-fstab": ["mount", "sudo", "systemd"],
+    # mkfs tools are checked per filesystem when you format.
+    "view-disks": ["parted", "mount", "sudo"],
+    "view-wg": ["wireguard", "iproute2", "sudo", "systemd"],
+    "view-health": ["ssh"],
+    "view-perms": ["sudo", "coreutils"],
+    "view-smbshares": ["samba", "sudo", "systemd"],
+    "view-nfsexports": ["nfs-server", "sudo", "systemd"],
 }
 
 # --- PER-UTILITY DEPENDENCY DEFINITIONS ---
@@ -531,12 +565,6 @@ DEPENDENCIES.extend([
         "packages": {"apt": "xz-utils", "dnf": "xz", "pacman": "xz", "zypper": "xz", "apk": "xz"},
     },
     {
-        "id": "gpg",
-        "bins": ["gpg"],
-        "purpose": "Encrypting tar archives",
-        "packages": {"apt": "gnupg", "dnf": "gnupg2", "pacman": "gnupg", "zypper": "gpg2", "apk": "gnupg"},
-    },
-    {
         "id": "clonezilla",
         "bins": ["clonezilla", "ocs-sr"],
         "require": "all",
@@ -562,21 +590,95 @@ DEPENDENCIES.append({
     "bins": ["crontab"],
     "purpose": "Scheduled sync jobs (user or root crontab)",
     "packages": {"apt": "cron", "dnf": "cronie", "pacman": "cronie", "zypper": "cronie", "apk": "cronie"},
-    "pm_note": {"*": "After installing, start the cron daemon: sudo systemctl enable --now cronie "
-                     "(or crond on Fedora).",
-                "apt": "After installing, make sure it runs: sudo systemctl enable --now cron"},
+    "pm_note": {"*": "The cron daemon is started for you after installing (cron on Debian/Ubuntu, "
+                     "crond on Fedora/RHEL, cronie on Arch)."},
 })
 DEPENDENCIES.append({
     "id": "gpg",
     "bins": ["gpg", "gpg2"],
-    "purpose": "Encrypting / decrypting config backups with a passphrase",
+    "purpose": "Encrypting tar archives and config backups with a passphrase",
     "packages": {"apt": "gnupg", "dnf": "gnupg2", "pacman": "gnupg", "zypper": "gpg2", "apk": "gnupg"},
     "min_version": (2, 2, 7),  # --no-symkey-cache / loopback pinentry
     "version_cmd": ["gpg", "--version"],
     "upgrade_hint": "install GnuPG 2.2.7 or newer from your distro",
 })
 
+DEPENDENCIES.extend([
+    {"id": "rsync", "bins": ["rsync"], "purpose": "rsync sync & copy jobs (local disks and SSH hosts)",
+     "packages": {"apt": "rsync", "dnf": "rsync", "pacman": "rsync", "zypper": "rsync", "apk": "rsync"}},
+    {"id": "wireguard", "bins": ["wg", "wg-quick"], "require": "all", "purpose": "WireGuard VPN tunnels",
+     "packages": {"apt": "wireguard-tools", "dnf": "wireguard-tools", "pacman": "wireguard-tools",
+                  "zypper": "wireguard-tools", "apk": "wireguard-tools"}},
+    {"id": "qrencode", "bins": ["qrencode"], "purpose": "QR codes for setting up WireGuard on phones (optional)",
+     "packages": {"apt": "qrencode", "dnf": "qrencode", "pacman": "qrencode", "zypper": "qrencode",
+                  "apk": "libqrencode-tools"}},
+    {"id": "iproute2", "bins": ["ip"], "purpose": "Routing rules for WireGuard (which traffic uses the tunnel)",
+     "packages": {"apt": "iproute2", "dnf": "iproute", "pacman": "iproute2", "zypper": "iproute2",
+                  "apk": "iproute2"}},
+    {"id": "parted", "bins": ["parted"], "purpose": "Creating partition tables and partitions (Disks & Partitions)",
+     "packages": {"apt": "parted", "dnf": "parted", "pacman": "parted", "zypper": "parted", "apk": "parted"}},
+    {"id": "xfsprogs", "bins": ["mkfs.xfs"], "purpose": "Formatting partitions as XFS",
+     "packages": {"apt": "xfsprogs", "dnf": "xfsprogs", "pacman": "xfsprogs", "zypper": "xfsprogs", "apk": "xfsprogs"}},
+    {"id": "dosfstools", "bins": ["mkfs.vfat"], "purpose": "Formatting partitions as FAT32 (EFI, old devices)",
+     "packages": {"apt": "dosfstools", "dnf": "dosfstools", "pacman": "dosfstools", "zypper": "dosfstools",
+                  "apk": "dosfstools"}},
+    {"id": "exfatprogs", "bins": ["mkfs.exfat"], "purpose": "Formatting USB drives as exFAT",
+     "packages": {"apt": "exfatprogs", "dnf": "exfatprogs", "pacman": "exfatprogs", "zypper": "exfatprogs",
+                  "apk": "exfatprogs"}},
+    {"id": "ntfs", "bins": ["mkfs.ntfs"], "purpose": "Formatting partitions as NTFS",
+     "packages": {"apt": "ntfs-3g", "dnf": "ntfs-3g ntfsprogs", "pacman": "ntfs-3g", "zypper": "ntfs-3g",
+                  "apk": "ntfs-3g-progs"}},
+    {"id": "cifs", "bins": ["mount.cifs"], "purpose": "Mounting SMB / Windows shares",
+     "packages": {"apt": "cifs-utils", "dnf": "cifs-utils", "pacman": "cifs-utils", "zypper": "cifs-utils",
+                  "apk": "cifs-utils"}},
+    {"id": "nfs-client", "bins": ["mount.nfs"], "purpose": "Mounting NFS shares",
+     "packages": {"apt": "nfs-common", "dnf": "nfs-utils", "pacman": "nfs-utils", "zypper": "nfs-client",
+                  "apk": "nfs-utils"}},
+    {"id": "smbclient", "bins": ["smbclient"], "purpose": "Listing the shares on an SMB server",
+     "packages": {"apt": "smbclient", "dnf": "samba-client", "pacman": "smbclient", "zypper": "samba-client",
+                  "apk": "samba-client"}},
+    {"id": "samba", "bins": ["smbd", "testparm", "smbpasswd"], "require": "all",
+     "purpose": "Sharing folders over SMB (Windows / macOS / Linux file sharing)",
+     "packages": {"apt": "samba", "dnf": "samba samba-common-tools", "pacman": "samba", "zypper": "samba",
+                  "apk": "samba"}},
+    {"id": "nfs-server", "bins": ["exportfs"], "purpose": "Sharing folders over NFS",
+     "packages": {"apt": "nfs-kernel-server", "dnf": "nfs-utils", "pacman": "nfs-utils",
+                  "zypper": "nfs-kernel-server", "apk": "nfs-utils"}},
+])
 DEPENDENCY_BY_ID: dict[str, dict] = {d["id"]: d for d in DEPENDENCIES}
+
+# RHEL / Rocky / AlmaLinux / CentOS Stream / Oracle: these come from EPEL (Fedora has them itself).
+EPEL_DEPS = {"rclone", "restic", "borg", "inotifywait", "clipboard"}
+# Arch family: not in the official repos; the AUR package names.
+AUR_DEPS = {"kopia": "kopia-bin", "zfs": "zfs-dkms zfs-utils"}
+# Per-distro "can't be installed automatically" notes; shown instead of installing a package.
+MANUAL_DEPS: dict[str, dict[str, str]] = {
+    "kopia": {
+        "debian": "Kopia isn't in Debian/Ubuntu's repos: add Kopia's apt repository first "
+                  "(kopia.io/docs/installation), then install kopia.",
+        "fedora": "Kopia isn't in Fedora's repos: add Kopia's rpm repository first "
+                  "(kopia.io/docs/installation), then install kopia.",
+        "rhel": "Kopia isn't in RHEL/EPEL: add Kopia's rpm repository first "
+                "(kopia.io/docs/installation), then install kopia.",
+        "suse": "Kopia isn't in openSUSE's main repos: use Kopia's rpm repository (kopia.io/docs/installation).",
+    },
+    "zfs": {
+        "fedora": "ZFS isn't in Fedora's repos: add the OpenZFS repository (openzfs.github.io → "
+                  "Getting Started → Fedora), then install zfs.",
+        "rhel": "ZFS isn't in RHEL/EPEL: add the OpenZFS repository for EL (openzfs.github.io → "
+                "Getting Started → RHEL-based distro), then install zfs.",
+        "suse": "openSUSE needs the filesystems OBS repository for ZFS (openzfs.github.io → Getting Started).",
+    },
+    "clonezilla": {
+        "fedora": "Clonezilla isn't packaged for Fedora: boot the Clonezilla Live ISO (clonezilla.org). "
+                  "This page can still find and organise your images.",
+        "rhel": "Clonezilla isn't packaged for RHEL-based distros: boot the Clonezilla Live ISO "
+                "(clonezilla.org). This page can still find and organise your images.",
+        "suse": "Clonezilla isn't packaged for openSUSE: boot the Clonezilla Live ISO (clonezilla.org).",
+        "alpine": "Clonezilla isn't packaged for Alpine: boot the Clonezilla Live ISO (clonezilla.org).",
+    },
+}
+CRON_SERVICE = {"debian": "cron", "fedora": "crond", "rhel": "crond", "arch": "cronie", "suse": "cron"}
 
 
 def human_size(n: int | float) -> str:
@@ -604,13 +706,137 @@ def _installed_version(dep: dict) -> tuple[int, ...] | None:
         return None
 
 
+# --- LINUX DISTRIBUTIONS: Debian/Ubuntu, Fedora, RHEL/Rocky/Alma, Arch (+ openSUSE, Alpine) ---
+def os_release() -> dict:
+    data: dict = {}
+    for path in ("/etc/os-release", "/usr/lib/os-release"):
+        try:
+            for line in Path(path).read_text().splitlines():
+                k, _, v = line.partition("=")
+                if k.strip() and not k.startswith("#"):
+                    data[k.strip()] = v.strip().strip('"').strip("'")
+            break
+        except OSError:
+            continue
+    return data
+
+
+def distro_family(info: dict | None = None) -> str:
+    """'debian', 'fedora', 'rhel', 'arch', 'suse', 'alpine' or 'other'."""
+    info = os_release() if info is None else info
+    ids = {info.get("ID", "").lower()} | set(info.get("ID_LIKE", "").lower().split())
+    if ids & {"arch", "archlinux", "manjaro", "endeavouros", "garuda", "cachyos", "artix"}:
+        return "arch"
+    if ids & {"rhel", "centos", "rocky", "almalinux", "ol", "scientific", "eurolinux", "circle"}:
+        return "rhel"
+    if "fedora" in ids:
+        return "fedora"
+    if ids & {"debian", "ubuntu", "linuxmint", "pop", "raspbian", "kali", "elementary", "zorin"}:
+        return "debian"
+    if any(i.startswith(("suse", "opensuse", "sles")) for i in ids):
+        return "suse"
+    if "alpine" in ids:
+        return "alpine"
+    return "other"
+
+
+DISTRO_FAMILY_LABELS = {
+    "debian": "Debian / Ubuntu family", "fedora": "Fedora", "rhel": "Red Hat family (RHEL / Rocky / Alma)",
+    "arch": "Arch family", "suse": "openSUSE / SLES", "alpine": "Alpine", "other": "unrecognised distro",
+}
+
+
+def distro_name() -> str:
+    info = os_release()
+    return info.get("PRETTY_NAME") or info.get("NAME") or os.uname().sysname
+
+
+def aur_helper() -> str | None:
+    for h in ("paru", "yay", "pikaur", "trizen"):
+        if shutil.which(h):
+            return h
+    return None
+
+
+def _epel_enabled() -> bool:
+    try:
+        if subprocess.run(["rpm", "-q", "epel-release"], capture_output=True).returncode == 0:
+            return True
+    except OSError:
+        pass
+    return any(Path("/etc/yum.repos.d").glob("epel*.repo"))
+
+
+def install_plan(missing: list[dict], family: str | None = None) -> tuple[list[list[str]], list[str]]:
+    """Commands to run in order to install `missing` on this distro, plus notes for anything that
+    can't be installed automatically (AUR without a helper, third-party repos, live ISOs)."""
+    family = family or distro_family()
+    pm_name, prefix = detect_package_manager()
+    if not pm_name:
+        return [], ["No supported package manager found (apt, dnf, pacman, zypper, apk): install the "
+                    "packages listed above by hand."]
+    steps: list[list[str]] = []
+    notes: list[str] = []
+    repo_pkgs: list[str] = []
+    aur_pkgs: list[str] = []
+    need_epel = False
+    for m in missing:
+        dep_id = m["id"]
+        manual = MANUAL_DEPS.get(dep_id, {}).get(family)
+        if manual:
+            notes.append(manual)
+            continue
+        if family == "arch" and dep_id in AUR_DEPS:
+            aur_pkgs += AUR_DEPS[dep_id].split()
+            continue
+        if family == "rhel" and dep_id in EPEL_DEPS:
+            need_epel = True
+        repo_pkgs += m["package"].split()
+    repo_pkgs = list(dict.fromkeys(repo_pkgs))
+
+    if need_epel and not _epel_enabled():
+        info = os_release()
+        major = (info.get("VERSION_ID", "9").split(".") or ["9"])[0]
+        if info.get("ID", "").lower() == "rhel":
+            # Red Hat's own repos don't carry epel-release; Rocky/Alma/CentOS/Oracle do.
+            steps.append(["sudo", "dnf", "install", "-y",
+                          f"https://dl.fedoraproject.org/pub/epel/epel-release-latest-{major}.noarch.rpm"])
+        else:
+            steps.append(["sudo", "dnf", "install", "-y", "epel-release"])
+        notes.insert(0, "rclone, restic, borg, inotify-tools and the clipboard tools come from EPEL "
+                     "(Extra Packages for Enterprise Linux), so it's enabled first.")
+    if repo_pkgs:
+        if pm_name == "apt":
+            steps.append(["sudo", "apt-get", "update"])
+        if pm_name == "pacman":
+            steps.append(["sudo", "pacman", "-S", "--needed", "--noconfirm", *repo_pkgs])
+        else:
+            steps.append([*prefix, *repo_pkgs])
+        if any(m["id"] == "cron" for m in missing) and shutil.which("systemctl"):
+            steps.append(["sudo", "systemctl", "enable", "--now", CRON_SERVICE.get(family, "cron")])
+    if aur_pkgs:
+        helper = aur_helper()
+        if helper:
+            # AUR helpers refuse to run as root; they call sudo themselves when installing.
+            steps.append([helper, "-S", "--needed", *aur_pkgs])
+            notes.append(f"{', '.join(aur_pkgs)} come from the AUR and are built with {helper}.")
+        else:
+            notes.append(f"{', '.join(aur_pkgs)} are in the AUR, not Arch's official repos. Install an "
+                         "AUR helper such as paru or yay (or build them with makepkg), then try again.")
+    return steps, notes
+
+
+def describe_install_plan(steps: list[list[str]]) -> str:
+    return "\n".join(shlex.join(c) for c in steps)
+
+
 def detect_package_manager() -> tuple[str | None, list[str]]:
     if shutil.which("apt-get"):
         return "apt", ["sudo", "apt-get", "install", "-y"]
     if shutil.which("dnf"):
         return "dnf", ["sudo", "dnf", "install", "-y"]
     if shutil.which("pacman"):
-        return "pacman", ["sudo", "pacman", "-S", "--noconfirm"]
+        return "pacman", ["sudo", "pacman", "-S", "--needed", "--noconfirm"]
     if shutil.which("zypper"):
         return "zypper", ["sudo", "zypper", "install", "-y"]
     if shutil.which("apk"):
@@ -648,6 +874,14 @@ def scan_dependencies(dep_ids: list[str] | None = None) -> list[dict]:
             req_parts.append("< " + ".".join(str(x) for x in dep["max_version"]))
         notes = dep.get("pm_note", {})
         pm_note = notes.get(pm_name or "", notes.get("*", ""))
+        family = distro_family()
+        if MANUAL_DEPS.get(dep["id"], {}).get(family):
+            pm_note = MANUAL_DEPS[dep["id"]][family]
+        elif family == "arch" and dep["id"] in AUR_DEPS:
+            pkg = AUR_DEPS[dep["id"]]
+            pm_note = f"From the AUR ({pkg})" + ("" if aur_helper() else ": needs an AUR helper such as paru or yay.")
+        elif family == "rhel" and dep["id"] in EPEL_DEPS:
+            pm_note = "From EPEL, which is enabled automatically if needed."
 
         results.append({
             "id": dep["id"],
@@ -663,6 +897,2218 @@ def scan_dependencies(dep_ids: list[str] | None = None) -> list[dict]:
             "pm_note": pm_note,
         })
     return results
+
+
+# =============================================================================================
+# --- TOOL UPDATES: installed vs distro repo vs upstream, with upgrade warnings ---
+# =============================================================================================
+TOOL_UPDATE_IDS = ["rclone", "restic", "borg", "kopia", "zfs", "btrfs", "fuse", "inotifywait", "gpg", "ssh",
+                   "zstd", "cron", "clonezilla"]
+TOOL_LABELS = {"btrfs": "btrfs-progs", "fuse": "FUSE", "inotifywait": "inotify-tools", "gpg": "GnuPG",
+               "ssh": "OpenSSH client", "zfs": "ZFS"}
+TOOL_VERSION_CMD = {"rclone": ["rclone", "version"], "restic": ["restic", "version"], "kopia": ["kopia", "--version"],
+                    "borg": ["borg", "--version"], "zfs": ["zfs", "version"], "btrfs": ["btrfs", "--version"],
+                    "gpg": ["gpg", "--version"], "zstd": ["zstd", "--version"], "inotifywait": ["inotifywait", "--help"],
+                    "fuse": ["fusermount3", "--version"]}
+# Newest release upstream (GitHub "latest release", which skips betas).
+UPSTREAM_REPOS = {"rclone": "rclone/rclone", "restic": "restic/restic", "kopia": "kopia/kopia",
+                  "borg": "borgbackup/borg", "zfs": "openzfs/zfs"}
+TOOL_CHECK_INTERVAL = 24 * 3600
+
+
+def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None) -> tuple[int, str]:
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                             env={**os.environ, "LC_ALL": "C", **(env or {})})
+        return res.returncode, res.stdout + ("\n" + res.stderr if res.returncode else "")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, str(e)
+
+
+def _vt(text: str | None) -> tuple[int, ...] | None:
+    """Version tuple from '1:2.2.2-0ubuntu9', 'v1.68.2', 'rclone v1.60.1-DEV', 'zfs-2.2.6-pve1'…"""
+    if not text:
+        return None
+    t = re.sub(r"^\d+:", "", text.strip())  # dpkg epoch
+    return _parse_version(t)
+
+
+def _vs(t: tuple[int, ...] | None) -> str:
+    return ".".join(map(str, t)) if t else ""
+
+
+def _segments_cmp(a: str, b: str) -> int:
+    """Fallback package-version compare (epoch, then digit/letter runs), roughly rpm/dpkg order."""
+    def split(v: str):
+        ep, _, rest = v.partition(":") if re.match(r"^\d+:", v) else ("0", "", v)
+        return [int(ep)] + [int(x) if x.isdigit() else x for x in re.findall(r"\d+|[a-zA-Z]+", rest)]
+    x, y = split(a), split(b)
+    for i, j in zip(x, y):
+        if i == j:
+            continue
+        if isinstance(i, int) != isinstance(j, int):
+            return 1 if isinstance(i, int) else -1  # a number sorts after letters
+        return 1 if i > j else -1
+    return (len(x) > len(y)) - (len(x) < len(y))
+
+
+def pkg_version_newer(candidate: str, installed: str, pm: str | None) -> bool:
+    """True when the package manager would see `candidate` as newer than `installed` (full versions,
+    so a Debian rebuild 1.0-1+b5 → 1.0-1+b6 or a security fix -0ubuntu0.1 counts)."""
+    if not candidate or not installed or candidate == installed:
+        return False
+    try:
+        if pm == "apt" and shutil.which("dpkg"):
+            return subprocess.run(["dpkg", "--compare-versions", candidate, "gt", installed],
+                                  capture_output=True, timeout=10).returncode == 0
+        if pm == "pacman" and shutil.which("vercmp"):
+            out = subprocess.run(["vercmp", candidate, installed], capture_output=True, text=True, timeout=10).stdout
+            return int(out.strip() or 0) > 0
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return _segments_cmp(candidate, installed) > 0
+
+
+def tool_running_version(tool: str) -> str:
+    cmd = TOOL_VERSION_CMD.get(tool)
+    if not cmd or not shutil.which(cmd[0]):
+        return ""
+    rc, out = _run_quiet(cmd, timeout=10)
+    for line in out.splitlines():
+        if _parse_version(line):
+            return _vs(_parse_version(line))
+    return ""
+
+
+def zfs_versions() -> tuple[str, str]:
+    """(userland tools, loaded kernel module) from `zfs version`; '' when unknown."""
+    if not shutil.which("zfs"):
+        return "", ""
+    rc, out = _run_quiet(["zfs", "version"], timeout=10)
+    tools = kmod = ""
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("zfs-kmod-"):
+            kmod = _vs(_vt(line[len("zfs-kmod-"):]))
+        elif line.startswith("zfs-"):
+            tools = _vs(_vt(line[len("zfs-"):]))
+    return tools, kmod
+
+
+def zfs_boot_pools() -> list[str]:
+    """Pools GRUB may boot from (bootfs set, or Ubuntu's bpool): never `zpool upgrade` those blindly."""
+    if not shutil.which("zpool"):
+        return []
+    rc, out = _run_quiet(["zpool", "get", "-H", "-o", "name,value", "bootfs"], timeout=15)
+    pools = []
+    for line in out.splitlines() if rc == 0 else []:
+        f = line.split("\t")
+        if len(f) == 2 and (f[1] not in ("-", "") or f[0] == "bpool"):
+            pools.append(f[0])
+    return pools
+
+
+def _binary_path(tool: str) -> str:
+    dep = DEPENDENCY_BY_ID.get(tool, {})
+    for b in dep.get("bins", [tool]):
+        w = shutil.which(b)
+        if w:
+            return w
+    return ""
+
+
+def package_owner(path: str, pm: str | None) -> str:
+    """Package that installed this file, or '' for a manually installed binary."""
+    if not path or not pm:
+        return ""
+    cands = list(dict.fromkeys([path, os.path.realpath(path)]))
+    base = os.path.basename(path)
+    cands += [f"{d}/{base}" for d in ("/usr/bin", "/bin", "/usr/sbin", "/sbin") if f"{d}/{base}" not in cands]
+    for c in cands:
+        if pm == "apt":
+            rc, out = _run_quiet(["dpkg", "-S", c], timeout=15)
+            if rc == 0 and ":" in out:
+                return out.split(":", 1)[0].split(",")[0].strip()
+        elif pm in ("dnf", "zypper"):
+            rc, out = _run_quiet(["rpm", "-qf", "--qf", "%{NAME}\n", c], timeout=15)
+            if rc == 0 and out.strip() and "not owned" not in out:
+                return out.split()[0]
+        elif pm == "pacman":
+            rc, out = _run_quiet(["pacman", "-Qqo", c], timeout=15)
+            if rc == 0 and out.strip():
+                return out.split()[0]
+        elif pm == "apk":
+            rc, out = _run_quiet(["apk", "info", "--who-owns", c], timeout=15)
+            m = re.search(r"is owned by (\S+?)-\d", out)
+            if rc == 0 and m:
+                return m.group(1)
+    return ""
+
+
+def package_lists_age() -> float | None:
+    """Seconds since the package lists were refreshed (apt / dnf cache), None if unknown."""
+    paths = {"apt": ["/var/lib/apt/lists"], "dnf": ["/var/cache/dnf", "/var/cache/libdnf5"]}
+    pm, _ = detect_package_manager()
+    newest = 0.0
+    for d in paths.get(pm or "", []):
+        try:
+            for e in os.scandir(d):
+                newest = max(newest, e.stat().st_mtime)
+        except OSError:
+            continue
+    return time.time() - newest if newest else None
+
+
+def query_installed_and_candidates(pkgs: list[str], pm: str | None) -> dict[str, dict]:
+    """{pkg: {'installed': ver, 'candidate': ver, 'foreign': bool}} — read-only, no root needed."""
+    out: dict[str, dict] = {p: {"installed": "", "candidate": "", "foreign": False} for p in pkgs}
+    if not pkgs or not pm:
+        return out
+    if pm == "apt":
+        rc, txt = _run_quiet(["apt-cache", "policy", *pkgs], timeout=60)
+        cur = None
+        for line in txt.splitlines():
+            if line and not line.startswith(" ") and line.endswith(":"):
+                cur = line[:-1].split(":")[0]
+            elif cur in out:
+                m = re.match(r"\s+(Installed|Candidate):\s+(\S+)", line)
+                if m and m.group(2) != "(none)":
+                    out[cur]["installed" if m.group(1) == "Installed" else "candidate"] = m.group(2)
+    elif pm in ("dnf", "zypper"):
+        for pkg in pkgs:
+            rc, v = _run_quiet(["rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}", pkg], timeout=15)
+            if rc == 0:
+                out[pkg]["installed"] = v.strip()
+        if pm == "dnf":
+            rc, txt = _run_quiet(["dnf", "-q", "repoquery", "--latest-limit=1",
+                                  "--qf", "%{name} %{version}-%{release}\n", *pkgs], timeout=180)
+            for line in txt.splitlines():
+                f = line.split()
+                if len(f) == 2 and f[0] in out and (_vt(f[1]) or ()) >= (_vt(out[f[0]]["candidate"]) or ()):
+                    out[f[0]]["candidate"] = f[1]
+        else:
+            for pkg in pkgs:
+                rc, txt = _run_quiet(["zypper", "-nq", "info", pkg], timeout=120)
+                m = re.search(r"^Version\s*:\s*(\S+)", txt, re.M)
+                if m:
+                    out[pkg]["candidate"] = m.group(1)
+    elif pm == "pacman":
+        for pkg in pkgs:
+            rc, v = _run_quiet(["pacman", "-Q", pkg], timeout=15)
+            if rc == 0 and len(v.split()) >= 2:
+                out[pkg]["installed"] = v.split()[1]
+            rc, info = _run_quiet(["pacman", "-Si", pkg], timeout=15)
+            m = re.search(r"^Version\s*:\s*(\S+)", info, re.M)
+            if rc == 0 and m:
+                out[pkg]["candidate"] = m.group(1)
+            elif out[pkg]["installed"]:
+                out[pkg]["foreign"] = True  # AUR or locally built
+        # checkupdates (pacman-contrib) syncs a private copy of the databases: fresh and safe.
+        if shutil.which("checkupdates"):
+            rc, txt = _run_quiet(["checkupdates"], timeout=180)
+            for line in txt.splitlines():
+                m = re.match(r"(\S+) \S+ -> (\S+)", line)
+                if m and m.group(1) in out:
+                    out[m.group(1)]["candidate"] = m.group(2)
+        helper = aur_helper()
+        foreign = [p for p in pkgs if out[p]["foreign"]]
+        if helper and foreign:
+            rc, txt = _run_quiet([helper, "-Qua"], timeout=180)
+            for line in txt.splitlines():
+                m = re.match(r"(\S+) \S+ -> (\S+)", line)
+                if m and m.group(1) in out:
+                    out[m.group(1)]["candidate"] = m.group(2)
+    elif pm == "apk":
+        for pkg in pkgs:
+            rc, txt = _run_quiet(["apk", "policy", pkg], timeout=30)
+            vers = re.findall(r"^\s+(\S+):\s*$", txt, re.M)
+            if vers:
+                out[pkg]["candidate"] = max(vers, key=lambda v: _vt(v) or ())
+            rc, txt = _run_quiet(["apk", "info", "-v", pkg], timeout=15)
+            m = re.search(rf"^{re.escape(pkg)}-(\d\S*)", txt, re.M)
+            if m:
+                out[pkg]["installed"] = m.group(1)
+    return out
+
+
+def upstream_latest(tool: str, cache: dict | None = None) -> str:
+    """Newest upstream release (cached for a day in `cache`); '' when offline."""
+    repo = UPSTREAM_REPOS.get(tool)
+    if not repo:
+        return ""
+    if cache is not None:
+        hit = cache.get(tool)
+        if hit and time.time() - hit[1] < TOOL_CHECK_INTERVAL:
+            return hit[0]
+    try:
+        data = json.loads(_http_get(f"https://api.github.com/repos/{repo}/releases/latest", timeout=10))
+        ver = _vs(_vt(data.get("tag_name", "")))
+    except Exception:
+        return (cache or {}).get(tool, ["", 0])[0]
+    if cache is not None and ver:
+        cache[tool] = [ver, int(time.time())]
+    return ver
+
+
+def tool_notes(tool: str, row: dict, family: str, ctx: dict) -> list[tuple[str, str]]:
+    """Curated upgrade warnings: ('block'|'warn'|'info', text). Only facts that apply to this row."""
+    inst, cand, up = _vt(row["installed"]), _vt(row["repo"]), _vt(row["upstream"])
+    target = max([t for t in (cand, up) if t] or [inst or ()])
+    notes: list[tuple[str, str]] = []
+    if tool == "rclone":
+        if inst and inst < (1, 66):
+            notes.append(("warn", "backupmanager's two-way sync uses bisync options added in rclone 1.66 "
+                                  "(--resync-mode, --conflict-resolve, --recover); older versions fail those jobs. "
+                                  "Bisync was overhauled in 1.66, so if a two-way job's log asks for --resync after "
+                                  "the update, use Rebuild Two-Way Baseline once."))
+        if inst and inst < (1, 76):
+            msg = ("rclone before 1.76: Microsoft is retiring the download links older versions use, so OneDrive for "
+                   "Business / SharePoint downloads, chunked uploads and server-side copies stop working after "
+                   "1 April 2027. 1.76 also fixes security issues, including credential leaks on redirects in the "
+                   "swift, netstorage, seafile and ulozto backends.")
+            hit = sorted({r["type"] for r in ctx.get("remotes", []) if r.get("type") in ("onedrive", "seafile")})
+            if hit:
+                msg += f" You have {' and '.join(hit)} remote(s) configured."
+            notes.append(("warn" if hit else "info", msg))
+        notes.append(("info", "Running mounts and real-time sync jobs keep using the old rclone until they're "
+                              "restarted — backupmanager offers to restart them after updating."))
+    elif tool == "restic":
+        notes.append(("info", "Updating restic is safe for existing repositories: newer versions never convert a "
+                              "repository on their own. Don't run `restic migrate upgrade_repo_v2` unless every "
+                              "machine using that repository has restic 0.14 or newer — older versions can't read "
+                              "version 2 repositories."))
+    elif tool == "borg":
+        if target and target >= (2, 0):
+            notes.append(("block", "Borg 2 is a breaking release: it can't use Borg 1.x repositories (they must be "
+                                   "copied over with `borg transfer`) and its commands changed. backupmanager's "
+                                   "scripts are written for Borg 1.2–1.4, so stay on 1.x: " + {
+                                       "arch": "add `IgnorePkg = borg` to /etc/pacman.conf until you migrate.",
+                                       "debian": "Debian/Ubuntu ship Borg 2 separately (borgbackup2 / `borg2`), "
+                                                 "so `borgbackup` stays 1.x — don't install borgbackup-is-borgbackup2.",
+                                       "fedora": "use `sudo dnf versionlock add borgbackup` (dnf versionlock plugin).",
+                                       "rhel": "use `sudo dnf versionlock add borgbackup` (dnf versionlock plugin).",
+                                   }.get(family, "hold the package at 1.x.")))
+        else:
+            notes.append(("info", "Borg 1.x updates are drop-in. Borg 2 (not final yet) will be a breaking release "
+                                  "that can't use 1.x repositories — backupmanager will warn before that."))
+    elif tool == "kopia":
+        notes.append(("info", "Kopia updates are normally seamless and Kopia never upgrades a repository's format by "
+                              "itself. If you later run `kopia repository set-parameters --upgrade`, first update every "
+                              "client that uses that repository and disconnect the others."))
+    elif tool == "zfs":
+        tools_v, kmod_v = ctx.get("zfs_tools", ""), ctx.get("zfs_kmod", "")
+        if tools_v and kmod_v and _vt(tools_v)[:3] != _vt(kmod_v)[:3]:
+            notes.append(("warn", f"The ZFS tools ({tools_v}) and the loaded kernel module ({kmod_v}) don't match. "
+                                  "After a ZFS update the new module only loads after a reboot; if they still differ "
+                                  "after rebooting, the module wasn't rebuilt for your kernel."))
+        notes.append(("warn", {
+            "arch": "Arch: the ZFS module must be built for your kernel. Update the kernel and zfs-dkms (or zfs-linux) "
+                    "together and make sure the DKMS build succeeded before rebooting, or the pools won't import.",
+            "debian": "Ubuntu ships the ZFS kernel module inside the kernel package and only the tools in zfsutils-linux, "
+                      "so the two can briefly differ until the next kernel update and reboot.",
+            "fedora": "Fedora: new kernels often arrive before OpenZFS supports them. Check the DKMS/kmod build after "
+                      "updating, before rebooting.",
+            "rhel": "RHEL family: the OpenZFS kmod packages follow the EL kernel; update kernel and zfs together "
+                    "and reboot.",
+        }.get(family, "Reboot after updating so the kernel module matches the tools.")))
+        boot = ctx.get("zfs_boot_pools", [])
+        notes.append(("warn", "Never run `zpool upgrade` just because `zpool status` suggests it: new pool features "
+                              "can stop older systems importing the pool, and on a pool GRUB boots from they can make the "
+                              "machine unbootable. Set `compatibility=grub2` on boot pools."
+                              + (f" Boot pool(s) here: {', '.join(boot)}." if boot else "")))
+    elif tool == "btrfs":
+        notes.append(("info", "btrfs-progs updates are safe for existing filesystems (the kernel does the filesystem "
+                              "work). A newer mkfs.btrfs may turn on newer features by default for NEW filesystems, which "
+                              "older kernels can't mount."))
+    elif tool == "fuse":
+        notes.append(("info", "Restart rclone mounts after a FUSE update."))
+    if row["kind"] == "manual" and tool not in ("rclone", "restic"):
+        notes.append(("info", f"{row['label']} isn't from a package, so your package manager won't update it; "
+                              "download the new release from the project's site."))
+    if row["kind"] == "pkg" and up and cand and up > cand and family in ("debian", "rhel"):
+        notes.append(("info", f"Your distro's version ({row['repo']}) is older than upstream ({row['upstream']}). "
+                              "Debian/Ubuntu and RHEL keep versions fixed for a release and back-port security fixes, "
+                              "so this is normal and staying on the distro package is the default."))
+    return notes
+
+
+def tool_update_report(state: dict, remotes: list[dict] | None = None,
+                       progress=None) -> dict:
+    """Everything the Tool Updates page shows. Read-only: no sudo, no installs."""
+    family = distro_family()
+    pm, _ = detect_package_manager()
+    cache = state.setdefault("upstream_versions", {})
+    rows: list[dict] = []
+    tools = [t for t in TOOL_UPDATE_IDS if _binary_path(t)]
+    owners = {}
+    for i, t in enumerate(tools):
+        if progress:
+            progress(f"Checking how {TOOL_LABELS.get(t, t)} was installed ({i + 1}/{len(tools)})…")
+        owners[t] = package_owner(_binary_path(t), pm)
+    if progress:
+        progress("Asking your package manager for available versions…")
+    pkg_info = query_installed_and_candidates(sorted({o for o in owners.values() if o}), pm)
+    zt, zk = zfs_versions() if "zfs" in tools else ("", "")
+    ctx = {"remotes": remotes or [], "zfs_tools": zt, "zfs_kmod": zk,
+           "zfs_boot_pools": zfs_boot_pools() if "zfs" in tools else []}
+    for t in tools:
+        if progress:
+            progress(f"Checking {TOOL_LABELS.get(t, t)} upstream…")
+        dep = DEPENDENCY_BY_ID.get(t, {})
+        path, pkg = _binary_path(t), owners[t]
+        info = pkg_info.get(pkg, {}) if pkg else {}
+        running = tool_running_version(t)
+        installed = info.get("installed") or running
+        foreign = bool(info.get("foreign"))
+        kind = "aur" if foreign else ("pkg" if pkg else "manual")
+        row = {
+            "id": t, "label": TOOL_LABELS.get(t, t), "path": path, "pkg": pkg, "kind": kind,
+            "installed": installed, "running": running,
+            "repo": info.get("candidate", "") if pkg else "",
+            "upstream": upstream_latest(t, cache),
+            "source": {"pkg": f"{pm} package {pkg}", "aur": f"AUR package {pkg}",
+                       "manual": f"manual binary {path}"}[kind],
+        }
+        inst_t, repo_t, up_t = _vt(installed), _vt(row["repo"]), _vt(row["upstream"])
+        update = None
+        if kind in ("pkg", "aur") and pkg_version_newer(row["repo"], installed, pm):
+            update = kind
+        elif kind == "manual" and t in ("rclone", "restic") and up_t and inst_t and up_t > inst_t:
+            update = "self"
+        row["update"] = update
+        row["notes"] = tool_notes(t, row, family, ctx)
+        blocked = any(sev == "block" for sev, _ in row["notes"]) and update is not None
+        row["blocked"] = blocked
+        mn, mx = dep.get("min_version"), dep.get("max_version")
+        if not inst_t:
+            row["status"] = "❔ couldn't read its version"
+            row["severity"] = 0
+        elif inst_t and mn and inst_t < mn:
+            fix = (f"distro update to {row['repo']} fixes it" if repo_t and repo_t >= mn else
+                   "your distro has nothing new enough — install it from upstream")
+            row["status"] = f"⚠️ too old (needs ≥ {_vs(mn)}; {fix})"
+            row["severity"] = 2
+        elif inst_t and mx and inst_t >= mx:
+            row["status"] = f"⛔ unsupported (needs < {_vs(mx)})"
+            row["severity"] = 2
+        elif blocked:
+            row["status"] = f"⛔ update to {row['repo']} would break jobs — hold it"
+            row["severity"] = 2
+        elif t == "zfs" and zt and zk and _vt(zt)[:3] != _vt(zk)[:3]:
+            row["status"] = f"⚠️ tools {zt} ≠ module {zk} (reboot?)"
+            row["severity"] = 2
+        elif update in ("pkg", "aur"):
+            row["status"] = f"⬆️ update available: {row['repo']}"
+            row["severity"] = 1
+        elif update == "self":
+            row["status"] = f"⬆️ {row['upstream']} available (self-update)"
+            row["severity"] = 1
+        elif up_t and inst_t and up_t > inst_t:
+            row["status"] = f"ℹ️ up to date for your distro (upstream {row['upstream']})"
+            row["severity"] = 0
+        else:
+            row["status"] = "✅ up to date"
+            row["severity"] = 0
+        rows.append(row)
+    age = package_lists_age()
+    return {"rows": rows, "family": family, "pm": pm, "distro": distro_name(), "checked": int(time.time()),
+            "lists_age": age}
+
+
+def rclone_upstream_package_steps(family: str) -> list[list[str]]:
+    """Install rclone.org's own .deb/.rpm (stays managed by the package manager)."""
+    arch = {"x86_64": "amd64", "aarch64": "arm64", "armv7l": "arm-v7", "i686": "386"}.get(os.uname().machine, "amd64")
+    if family == "debian":
+        url, inst = f"https://downloads.rclone.org/rclone-current-linux-{arch}.deb", "sudo apt-get install -y"
+    elif family in ("fedora", "rhel", "suse"):
+        url, inst = (f"https://downloads.rclone.org/rclone-current-linux-{arch}.rpm",
+                     "sudo zypper -n install" if family == "suse" else "sudo dnf install -y")
+    else:
+        return []
+    ext = url.rsplit(".", 1)[1]
+    return [["bash", "-c", f'set -e; T=$(mktemp -d); curl -fL -o "$T/rclone.{ext}" {url}; '
+                           f'{inst} "$T/rclone.{ext}"; rm -rf "$T"']]
+
+
+def tool_update_plan(rows: list[dict], family: str, pm: str | None,
+                     upstream_rclone: bool = False) -> tuple[list[list[str]], list[str]]:
+    """Commands (in order) and plain-language notes for updating these rows."""
+    steps: list[list[str]] = []
+    notes: list[str] = []
+    pkgs = [r["pkg"] for r in rows if r.get("update") == "pkg" and not r.get("blocked")]
+    held_pkgs = [r["pkg"] for r in rows if r.get("blocked") and r.get("pkg")]
+    aur = [r["pkg"] for r in rows if r.get("update") == "aur" and not r.get("blocked")]
+    held = [r["label"] for r in rows if r.get("blocked")]
+    if held:
+        notes.append(f"Not updated because the new version would break your jobs: {', '.join(held)}.")
+    if pkgs:
+        if pm == "apt":
+            steps += [["sudo", "apt-get", "update"], ["sudo", "apt-get", "install", "--only-upgrade", "-y", *pkgs]]
+        elif pm == "dnf":
+            steps.append(["sudo", "dnf", "upgrade", "-y", *pkgs])
+        elif pm == "pacman":
+            # Arch doesn't support partial upgrades (-Sy pkg): updating anything means the whole system.
+            steps.append(["sudo", "pacman", "-Syu", *(["--ignore", ",".join(held_pkgs)] if held_pkgs else [])])
+            notes.append("Arch doesn't support updating single packages (partial upgrades can break the system), "
+                         "so this runs a full `pacman -Syu` — it shows the whole list and asks before installing."
+                         + (f" {', '.join(held_pkgs)} is skipped with --ignore; to keep it skipped on your own "
+                            f"updates too, add `IgnorePkg = {' '.join(held_pkgs)}` to /etc/pacman.conf."
+                            if held_pkgs else ""))
+        elif pm == "zypper":
+            steps.append(["sudo", "zypper", "-n", "update", *pkgs])
+        elif pm == "apk":
+            steps.append(["sudo", "apk", "upgrade", *pkgs])
+    if aur:
+        helper = aur_helper()
+        if helper:
+            steps.append([helper, "-S", "--needed", *aur])
+        else:
+            notes.append(f"{', '.join(aur)} are AUR packages: update them with your AUR helper.")
+    for r in rows:
+        if r.get("update") != "self":
+            continue
+        cmd = [r["path"], "selfupdate" if r["id"] == "rclone" else "self-update"]
+        steps.append(cmd if os.access(r["path"], os.W_OK) else ["sudo", *cmd])
+    if upstream_rclone:
+        up = rclone_upstream_package_steps(family)
+        if up:
+            steps += up
+            notes.append("Installs rclone's own package from rclone.org, replacing your distro's rclone. Your package "
+                         "manager still tracks it; re-run this to update it later (the distro won't).")
+    return steps, notes
+
+
+# =============================================================================================
+# --- NETWORK SHARES: fstab editing, SMB/NFS client mounts, Samba shares, NFS exports ---
+# =============================================================================================
+FSTAB_PATH = Path("/etc/fstab")
+FSTAB_OFF = "#bm-off# "            # prefix for entries disabled from backupmanager
+FSTAB_TAG = "# backupmanager: "    # comment line placed above entries we add
+CRED_DIR = Path("/etc/backupmanager/credentials")
+SMB_CONF = Path("/etc/samba/smb.conf")
+SMB_SHARES_CONF = Path("/etc/samba/backupmanager-shares.conf")
+SMB_INCLUDE_LINE = f"include = {SMB_SHARES_CONF}"
+NFS_EXPORTS_FILE = Path("/etc/exports.d/backupmanager.exports")  # exports.d only reads *.exports
+SYSTEM_MOUNTPOINTS = {"/", "/boot", "/boot/efi", "/efi", "/usr", "/var", "/home", "none", "swap"}
+NETWORK_FS = {"cifs", "smb3", "nfs", "nfs4", "sshfs", "fuse.sshfs", "davfs", "glusterfs", "ceph"}
+
+
+def fstab_escape(s: str) -> str:
+    return s.replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011")
+
+
+def fstab_unescape(s: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+
+def parse_fstab(text: str) -> list[dict]:
+    """Entries with their line index; disabled ones (our #bm-off# prefix) included."""
+    out = []
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        disabled = line.startswith(FSTAB_OFF)
+        body = line[len(FSTAB_OFF):] if disabled else line
+        s = body.strip()
+        if not s or s.startswith("#"):
+            continue
+        f = s.split()
+        if len(f) < 3:
+            continue
+        label = ""
+        if i > 0 and lines[i - 1].startswith(FSTAB_TAG):
+            label = lines[i - 1][len(FSTAB_TAG):].strip()
+        out.append({
+            "line": i, "disabled": disabled, "label": label,
+            "spec": fstab_unescape(f[0]), "file": fstab_unescape(f[1]), "type": f[2],
+            "options": f[3] if len(f) > 3 else "defaults",
+            "dump": f[4] if len(f) > 4 else "0", "pass": f[5] if len(f) > 5 else "0",
+        })
+    return out
+
+
+def fstab_line(e: dict) -> str:
+    return "\t".join([fstab_escape(e["spec"]), fstab_escape(e["file"]), e["type"], e.get("options") or "defaults",
+                      str(e.get("dump", "0")), str(e.get("pass", "0"))])
+
+
+def fstab_with(text: str, entry: dict | None, replace_line: int | None = None, remove: bool = False,
+               disabled: bool | None = None) -> str:
+    """New fstab text: add `entry` (replace_line None), replace or remove the entry at replace_line,
+    or toggle it. Our label comment above an entry moves/disappears with it."""
+    lines = text.splitlines()
+    if replace_line is None:
+        if lines and lines[-1].strip():
+            lines.append("")
+        if entry.get("label"):
+            lines.append(FSTAB_TAG + entry["label"])
+        lines.append(fstab_line(entry))
+    else:
+        has_tag = replace_line > 0 and lines[replace_line - 1].startswith(FSTAB_TAG)
+        if remove:
+            del lines[replace_line]
+            if has_tag:
+                del lines[replace_line - 1]
+        else:
+            cur = parse_fstab(text)
+            old = next((e for e in cur if e["line"] == replace_line), None)
+            new = dict(entry or old)
+            off = old["disabled"] if disabled is None else disabled
+            lines[replace_line] = (FSTAB_OFF if off else "") + fstab_line(new)
+            if entry is not None and entry.get("label") is not None:
+                if has_tag and not entry["label"]:
+                    del lines[replace_line - 1]
+                elif has_tag:
+                    lines[replace_line - 1] = FSTAB_TAG + entry["label"]
+                elif entry["label"]:
+                    lines.insert(replace_line, FSTAB_TAG + entry["label"])
+    return "\n".join(lines) + "\n"
+
+
+def mounted_targets() -> dict[str, str]:
+    """mount point → filesystem type, from /proc/self/mounts."""
+    out = {}
+    try:
+        for line in Path("/proc/self/mounts").read_text().splitlines():
+            f = line.split()
+            if len(f) >= 3:
+                out[fstab_unescape(f[1])] = f[2]
+    except OSError:
+        pass
+    return out
+
+
+def _findmnt_verify(text: str) -> tuple[set[str], str]:
+    """(errors keyed by mount point, full report) for an fstab text."""
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".fstab") as tmp:
+        tmp.write(text)
+        path = tmp.name
+    try:
+        rc, out = _run_quiet(["findmnt", "--verify", "--verbose", "--tab-file", path], timeout=30)
+    finally:
+        os.unlink(path)
+    errors, target = set(), ""
+    for ln in out.splitlines():
+        if ln and not ln[0].isspace() and "[" not in ln:
+            target = ln.strip()
+        elif "[E]" in ln:
+            errors.add(f"{target}: {ln.strip()}")
+        elif "parse error" in ln.lower() and not ln.strip().startswith("0 parse"):
+            errors.add(ln.strip())
+    return errors, out.replace(path, "/etc/fstab (new)").strip()
+
+
+def fstab_verify(text: str, baseline: str | None = None) -> tuple[bool, str]:
+    """findmnt --verify on the proposed text. Only errors the change introduces block it: an entry
+    that's already broken (say a USB disk that isn't plugged in) mustn't stop every other edit.
+    A missing mount point isn't counted — it's created before mounting."""
+    if not shutil.which("findmnt"):
+        return True, "findmnt not available — skipped the check."
+    errors, report = _findmnt_verify(text)
+    errors = {e for e in errors if "No such file" not in e and "target does not exist" not in e}
+    if baseline is not None:
+        old, _ = _findmnt_verify(baseline)
+        errors -= old
+    if errors:
+        return False, "New problems:\n  " + "\n  ".join(sorted(errors)) + "\n\nFull report:\n" + report
+    return True, report
+
+
+def fstab_source_problem(e: dict) -> str | None:
+    """A local disk entry that would hang the next boot: its device isn't there and it has no nofail."""
+    opts = e["options"].split(",")
+    if e["type"] in NETWORK_FS or e["type"] in ("swap", "tmpfs", "proc", "sysfs", "devpts", "none") \
+            or "nofail" in opts or "noauto" in opts or "bind" in opts:
+        return None
+    spec = e["spec"]
+    if re.match(r"^(UUID|LABEL|PARTUUID|PARTLABEL)=", spec):
+        found = shutil.which("findfs") and _run_quiet(["findfs", spec], timeout=10)[0] == 0
+        if not found and Path("/dev/disk").is_dir():
+            key, _, val = spec.partition("=")
+            found = Path(f"/dev/disk/by-{key.lower()}/{val}").exists()
+    elif spec.startswith("/dev/"):
+        found = Path(spec).exists()
+    else:
+        return None
+    if found:
+        return None
+    return (f"{spec} isn't connected right now. Without 'nofail' in the options the computer would stop at "
+            "boot (emergency mode) whenever it's missing — add nofail (or noauto), or connect the disk first.")
+
+
+def fstab_backups() -> list[Path]:
+    return sorted(FSTAB_PATH.parent.glob("fstab.bak-backupmanager-*"), reverse=True)
+
+
+def apply_fstab(new_text: str) -> tuple[bool, str]:
+    """Verify, back up, install, prune old backups, daemon-reload. Needs cached sudo."""
+    try:
+        current = FSTAB_PATH.read_text()
+    except OSError:
+        current = None
+    ok, report = fstab_verify(new_text, current)
+    if not ok:
+        return False, "findmnt found errors, nothing was changed:\n" + report
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    ok, err = _sudo_install_bytes(new_text.encode(), FSTAB_PATH, 0o644, keep_bak=f".bak-backupmanager-{stamp}")
+    if not ok:
+        return False, f"Couldn't write /etc/fstab: {err}"
+    for old in fstab_backups()[10:]:
+        subprocess.run(["sudo", "-n", "rm", "-f", str(old)], capture_output=True)
+    subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+    return True, f"Saved /etc/fstab (previous version kept as fstab.bak-backupmanager-{stamp})."
+
+
+def automount_unit(target: str) -> str:
+    rc, out = _run_quiet(["systemd-escape", "-p", "--suffix=automount", target], timeout=10)
+    return out.strip() if rc == 0 else ""
+
+
+def mount_hint(fstype: str, output: str) -> str:
+    o = output.lower()
+    if fstype in ("cifs", "smb3"):
+        for code, hint in (("error(13)", "wrong username or password (or the user may not access this share)"),
+                           ("error(2)", "the share name doesn't exist on that server"),
+                           ("error(112)", "server unreachable, or it doesn't speak the SMB version chosen — try "
+                                          "another 'SMB version'"),
+                           ("error(95)", "the server doesn't support the SMB version or options chosen — try "
+                                         "another 'SMB version'"),
+                           ("error(115)", "the server didn't answer — check its address and that port 445 is open"),
+                           ("error(5)", "I/O error — often an old NAS needing a lower SMB version"),
+                           ("wrong fs type", "the CIFS tools aren't installed (cifs-utils)")):
+            if code in o:
+                return hint
+    else:
+        for code, hint in (("access denied", "the server doesn't export this path to this computer (check the "
+                                              "server's /etc/exports client list)"),
+                           ("no such file", "that export path doesn't exist on the server"),
+                           ("timed out", "the server didn't answer — check its address and firewall (port 2049)"),
+                           ("connection refused", "no NFS server is running there"),
+                           ("wrong fs type", "the NFS client tools aren't installed")):
+            if code in o:
+                return hint
+    return ""
+
+
+def test_mount(source: str, fstype: str, options: str, timeout: int = 40) -> tuple[bool, str]:
+    """Mount once in a scratch folder and unmount again. Needs cached sudo."""
+    opts = ",".join(o for o in options.split(",")
+                    if o and not o.startswith("x-systemd") and o not in ("_netdev", "nofail", "noauto", "auto",
+                                                                          "user", "users"))
+    tmp = f"/run/backupmanager-test-{secrets.token_hex(4)}"
+    subprocess.run(["sudo", "-n", "mkdir", "-p", tmp], capture_output=True)
+    try:
+        rc, out = _run_quiet(["sudo", "-n", "mount", "-t", fstype, "-o", opts or "defaults", source, tmp],
+                             timeout=timeout)
+        if rc == 0:
+            subprocess.run(["sudo", "-n", "umount", tmp], capture_output=True, timeout=30)
+            return True, "Connected and mounted successfully (test mount removed again)."
+        hint = mount_hint(fstype, out)
+        return False, (out.strip() or f"mount failed (exit {rc})") + (f"\n\nLikely cause: {hint}." if hint else "")
+    finally:
+        subprocess.run(["sudo", "-n", "rmdir", tmp], capture_output=True)
+
+
+def mount_entry_now(e: dict) -> tuple[bool, str]:
+    target = e["file"]
+    subprocess.run(["sudo", "-n", "mkdir", "-p", target], capture_output=True)
+    if "x-systemd.automount" in e["options"].split(","):
+        unit = automount_unit(target)
+        rc, out = _run_quiet(["sudo", "-n", "systemctl", "start", unit], timeout=30)
+        if rc != 0:
+            return False, out.strip()
+        try:  # touching the folder triggers the automount
+            subprocess.run(["ls", target], capture_output=True, timeout=45)
+        except subprocess.TimeoutExpired:
+            pass
+    else:
+        rc, out = _run_quiet(["sudo", "-n", "mount", target], timeout=60)
+        if rc != 0:
+            hint = mount_hint(e["type"], out)
+            return False, out.strip() + (f" — likely: {hint}" if hint else "")
+    if os.path.ismount(target):
+        return True, f"Mounted {e['spec']} at {target}."
+    return False, f"{target} isn't mounted (check Live Logs / `journalctl -b` for the mount unit)."
+
+
+def unmount_entry_now(e: dict) -> tuple[bool, str]:
+    rc, out = _run_quiet(["sudo", "-n", "umount", e["file"]], timeout=60)
+    if rc != 0 and "target is busy" in out:
+        return False, f"{e['file']} is in use (a program has files open there). Close them and try again."
+    return rc == 0, (f"Unmounted {e['file']}." if rc == 0 else out.strip())
+
+
+# =========================================================================================
+# --- DISKS & DEVICES: stable device paths, boot/home protection, partitioning ---
+# =========================================================================================
+CRITICAL_MOUNTS: dict[str, str] = {
+    "/": "the running system (/)", "/boot": "/boot (the boot loader and kernels)",
+    "/boot/efi": "the EFI boot partition", "/efi": "the EFI boot partition", "/usr": "/usr (system programs)",
+    "/var": "/var (system data)", "/home": "/home (users' files)",
+}
+# Folders that recursive chown/chmod, mirror syncs or mounts must not touch without an explicit override.
+PROTECTED_DIRS = ("/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/boot", "/proc", "/sys",
+                  "/dev", "/run", "/root")
+PROTECTED_EXACT = ("/", "/var", "/var/lib", "/var/log", "/opt", "/srv", "/mnt", "/media", "/home", "/tmp")
+MKFS_TYPES: list[tuple[str, str, str]] = [
+    # (label, fstype, command)
+    ("ext4 — Linux default, safe choice", "ext4", "mkfs.ext4"),
+    ("xfs — large files, Red Hat default", "xfs", "mkfs.xfs"),
+    ("btrfs — snapshots, compression", "btrfs", "mkfs.btrfs"),
+    ("exFAT — USB sticks shared with Windows / macOS", "exfat", "mkfs.exfat"),
+    ("FAT32 (vfat) — EFI partitions, old devices", "vfat", "mkfs.vfat"),
+    ("NTFS — Windows disks", "ntfs", "mkfs.ntfs"),
+]
+
+
+def human_size(n: int | float | None) -> str:
+    if not n:
+        return "0 B"
+    n = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB", "PiB"):
+        if n < 1024 or unit == "PiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} PiB"
+
+
+def _device_links() -> dict[str, list[str]]:
+    """real device path → its /dev/zvol/… and /dev/disk/by-id/… names."""
+    out: dict[str, list[str]] = {}
+    roots = [Path("/dev/zvol"), Path("/dev/disk/by-id")]
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for dirpath, _dirs, files in os.walk(root):
+            for f in files + _dirs:
+                link = Path(dirpath) / f
+                if not link.is_symlink():
+                    continue
+                try:
+                    real = str(link.resolve())
+                except OSError:
+                    continue
+                out.setdefault(real, []).append(str(link))
+    return out
+
+
+def _link_rank(link: str) -> tuple:
+    """Lower = nicer: zvol names, then LVM names, then model+serial ids, then WWN/EUI ids."""
+    name = link.rsplit("/", 1)[-1]
+    if link.startswith("/dev/zvol/"):
+        return (0, len(link))
+    if name.startswith("dm-name-"):
+        return (1, len(name))
+    if name.startswith(("dm-uuid-", "lvm-pv-uuid-", "md-uuid-")):
+        return (5, len(name))
+    if name.startswith(("wwn-", "nvme-eui.", "nvme-nvme.")) or "eui." in name:
+        return (4, len(name))
+    return (2, len(name))
+
+
+def stable_device_path(kpath: str, links: dict[str, list[str]] | None = None) -> tuple[str, str]:
+    """The name to use in fstab and commands: /dev/zvol/<pool>/<vol> for zvols, /dev/disk/by-id/… for
+    everything else. These don't change when disks are added or reordered (sda / vdb can). Returns
+    (path, kind) with kind 'zvol', 'by-id' or 'kernel' (no stable name exists — e.g. a VM disk without a
+    serial number)."""
+    links = links if links is not None else _device_links()
+    cands = sorted(links.get(kpath, []), key=_link_rank)
+    if cands:
+        return cands[0], ("zvol" if cands[0].startswith("/dev/zvol/") else "by-id")
+    return kpath, "kernel"
+
+
+def list_block_devices() -> tuple[list[dict], str]:
+    """Every disk, partition, LVM volume, RAID and zvol, flattened with depth (children follow their parent)."""
+    if not shutil.which("lsblk"):
+        return [], "lsblk is not installed (util-linux)."
+    rc, out = _run_quiet(["lsblk", "-J", "-b", "-p", "-o",
+                          "NAME,KNAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT,MODEL,SERIAL,PKNAME,RM,RO,TRAN"],
+                         timeout=30)
+    if rc != 0:
+        return [], out.strip() or "lsblk failed"
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return [], "Couldn't read lsblk's output."
+    links = _device_links()
+    mounts: dict[str, list[str]] = {}
+    try:
+        for line in Path("/proc/self/mounts").read_text().splitlines():
+            f = line.split()
+            if len(f) >= 2 and f[0].startswith("/dev/"):
+                try:
+                    real = str(Path(f[0]).resolve())
+                except OSError:
+                    real = f[0]
+                mounts.setdefault(real, []).append(fstab_unescape(f[1]))
+    except OSError:
+        pass
+    swaps = set()
+    try:
+        for line in Path("/proc/swaps").read_text().splitlines()[1:]:
+            if line.split():
+                swaps.add(str(Path(line.split()[0]).resolve()))
+    except OSError:
+        pass
+    flat: list[dict] = []
+    seen: set[str] = set()
+
+    def walk(nodes: list[dict], depth: int, parent: str) -> None:
+        for n in nodes or []:
+            kname = n.get("kname") or n.get("name") or ""
+            key = f"{kname}|{parent}"
+            if key in seen:
+                continue
+            seen.add(key)
+            mps = list(dict.fromkeys(([n["mountpoint"]] if n.get("mountpoint") else []) + mounts.get(kname, [])))
+            if kname in swaps and "[SWAP]" not in mps:
+                mps.append("[SWAP]")
+            dtype = n.get("type") or ""
+            stable, kind = stable_device_path(kname, links)
+            if kname.startswith("/dev/zd"):
+                dtype = "zvol" if dtype == "disk" else dtype
+            flat.append({
+                "path": kname, "name": n.get("name") or kname, "size": int(n.get("size") or 0), "type": dtype,
+                "fstype": n.get("fstype") or "", "label": n.get("label") or "", "uuid": n.get("uuid") or "",
+                "mounts": mps, "model": (n.get("model") or "").strip(), "serial": (n.get("serial") or "").strip(),
+                "parent": parent, "removable": bool(n.get("rm")), "ro": bool(n.get("ro")),
+                "tran": n.get("tran") or "", "depth": depth, "stable": stable, "stable_kind": kind,
+                "children": [c.get("kname") or c.get("name") for c in n.get("children") or []],
+            })
+            walk(n.get("children") or [], depth + 1, kname)
+
+    walk(data.get("blockdevices") or [], 0, "")
+    # zram / loop / rom devices are never what you want to partition or mount here
+    flat = [d for d in flat if not d["path"].startswith(("/dev/zram", "/dev/loop", "/dev/sr", "/dev/ram"))]
+    return flat, ""
+
+
+def _ancestors(kpath: str) -> list[str]:
+    """kpath and every device under it (partition → disk, LV → PV → disk, md → members), via lsblk -s."""
+    rc, out = _run_quiet(["lsblk", "-s", "-l", "-n", "-p", "-o", "KNAME", kpath], timeout=15)
+    if rc != 0:
+        return [kpath]
+    return list(dict.fromkeys([kpath] + [l.strip() for l in out.splitlines() if l.strip()]))
+
+
+def protected_devices() -> dict[str, str]:
+    """Devices holding the system, boot files, /home, your home folder or swap → why. Includes the disks
+    under them (partitioning a disk destroys every partition on it)."""
+    out: dict[str, str] = {}
+    targets = dict(CRITICAL_MOUNTS)
+    targets[str(HOME)] = f"your home folder ({HOME})"
+    srcs: list[tuple[str, str, str]] = []
+    for mp, why in targets.items():
+        args = ["findmnt", "-n", "-o", "SOURCE,FSTYPE"]
+        args += ["-T", mp] if mp == str(HOME) else ["--mountpoint", mp]
+        rc, o = _run_quiet(args, timeout=10)
+        if rc == 0 and o.strip():
+            f = o.split()
+            srcs.append((re.sub(r"\[.*\]$", "", f[0]), f[1] if len(f) > 1 else "", why))
+    try:
+        for line in Path("/proc/swaps").read_text().splitlines()[1:]:
+            if line.split() and line.split()[0].startswith("/dev/"):
+                srcs.append((line.split()[0], "swap", "swap space in use"))
+    except OSError:
+        pass
+    for src, fstype, why in srcs:
+        devs: list[str] = []
+        if fstype == "zfs" and shutil.which("zpool"):
+            pool = src.split("/")[0]
+            rc, o = _run_quiet(["zpool", "status", "-P", pool], timeout=15)
+            for tok in o.split():
+                if tok.startswith("/dev/"):
+                    devs.append(tok)
+        elif src.startswith("/dev/"):
+            devs.append(src)
+        for d in devs:
+            try:
+                real = str(Path(d).resolve())
+            except OSError:
+                real = d
+            for a in _ancestors(real):
+                out.setdefault(a, why)
+    return out
+
+
+def device_guard(dev: dict, devices: list[dict], protected: dict[str, str]) -> tuple[str | None, str | None]:
+    """(hard block, overridable warning) for a destructive action on dev: a mounted device (or one with a
+    mounted partition) can't be changed at all; one holding the system or a home folder needs an override."""
+    by_path = {d["path"]: d for d in devices}
+    family = [dev["path"]]
+    i = 0
+    while i < len(family):
+        for c in (by_path.get(family[i]) or {}).get("children", []):
+            if c not in family:
+                family.append(c)
+        i += 1
+    for k in family:
+        why = protected.get(k)
+        if why:
+            return None, (f"{dev['stable']} holds {why}" if k == dev["path"] else
+                          f"{dev['stable']} contains {k}, which holds {why}")
+    for k in family:
+        mps = [m for m in (by_path.get(k) or {}).get("mounts", []) if m]
+        if mps:
+            return f"{k} is in use ({', '.join(mps)}). Unmount it first (fstab page → ⏏ Unmount).", None
+    return None, None
+
+
+def path_guard(path: str) -> str | None:
+    """Why a folder is dangerous to chown/chmod recursively, mirror into or mount over (None = fine)."""
+    try:
+        p = os.path.realpath(os.path.expanduser(path))
+    except OSError:
+        p = path
+    home = os.path.realpath(str(HOME))
+    if p == "/":
+        return "it's the whole system (/)"
+    if p == home:
+        return f"it's your home folder ({home})"
+    if home.startswith(p.rstrip("/") + "/"):
+        return f"it contains your home folder ({home})"
+    if p in PROTECTED_EXACT:
+        return f"{p} is a system folder"
+    for d in PROTECTED_DIRS:
+        if p == d or p.startswith(d + "/"):
+            return f"{p} is part of the operating system ({d})"
+    for sub in (".ssh", ".gnupg", ".config", ".local"):
+        if p == os.path.join(home, sub):
+            return f"{p} holds your keys / settings"
+    return None
+
+
+def partition_path(disk: str, n: int) -> str:
+    """Kernel name of partition n: sda→sda1, nvme0n1→nvme0n1p1, zd0→zd0p1, /dev/zvol/x/y→/dev/zvol/x/y-part1."""
+    if disk.startswith("/dev/zvol/") or disk.startswith("/dev/disk/"):
+        return f"{disk}-part{n}"
+    return f"{disk}p{n}" if disk[-1].isdigit() else f"{disk}{n}"
+
+
+def parted_free_space(disk: str) -> tuple[str, list[tuple[float, float]], list[dict], str]:
+    """(table type, free regions [(start MiB, end MiB)], partitions, error) from parted."""
+    rc, out = _run_quiet(["sudo", "-n", "parted", "-m", "-s", disk, "unit", "MiB", "print", "free"], timeout=30)
+    if rc != 0 and "unrecognised disk label" not in out.lower() and "unrecognized disk label" not in out.lower():
+        return "", [], [], out.strip()
+    table, free, parts = "", [], []
+    for line in out.splitlines():
+        f = line.rstrip(";").split(":")
+        if len(f) >= 6 and f[0].startswith("/dev/"):
+            table = f[5]
+        elif len(f) >= 5 and f[0].isdigit():
+            start, end = float(f[1].rstrip("MiB")), float(f[2].rstrip("MiB"))
+            if f[4] == "free":
+                if end - start >= 2:
+                    free.append((start, end))
+            else:
+                parts.append({"number": int(f[0]), "start": start, "end": end, "fs": f[4],
+                              "name": f[5] if len(f) > 5 else ""})
+    if table in ("unknown", "loop"):
+        table = ""
+    return table, free, parts, ""
+
+
+def parse_size_mib(text: str) -> float | None:
+    """'20G', '500M', '1.5T', '100%' (= None meaning all) → MiB."""
+    t = (text or "").strip().upper().replace("IB", "").replace("B", "")
+    if t in ("", "100%", "ALL", "MAX"):
+        return None
+    m = re.match(r"^([0-9]*\.?[0-9]+)\s*([KMGT]?)$", t)
+    if not m:
+        return -1
+    mult = {"K": 1 / 1024, "": 1, "M": 1, "G": 1024, "T": 1024 * 1024}[m.group(2)]
+    return float(m.group(1)) * mult
+
+
+def mkfs_command(fstype: str, dev: str, label: str = "") -> list[str]:
+    tool = next((c for _, t, c in MKFS_TYPES if t == fstype), f"mkfs.{fstype}")
+    cmd = [tool]
+    if fstype in ("ext4", "ext3", "ext2"):
+        cmd += ["-F"] + (["-L", label[:16]] if label else [])
+    elif fstype in ("xfs", "btrfs"):
+        cmd += ["-f"] + (["-L", label[:12 if fstype == "xfs" else 255]] if label else [])
+    elif fstype == "vfat":
+        cmd += ["-F", "32"] + (["-n", label[:11].upper()] if label else [])
+    elif fstype == "exfat":
+        cmd += (["-L", label[:15]] if label else [])
+    elif fstype == "ntfs":
+        cmd += ["-f"] + (["-L", label[:32]] if label else [])
+    return cmd + [dev]
+
+
+def default_mount_options(fstype: str) -> str:
+    base = "defaults,nofail"
+    if fstype == "btrfs":
+        return base + ",compress=zstd:1"
+    if fstype in ("vfat", "exfat", "ntfs", "ntfs3"):
+        return f"{base},uid={os.getuid()},gid={os.getgid()},umask=022"
+    return base
+
+
+def wait_for_device(path: str, timeout: float = 15) -> bool:
+    if shutil.which("udevadm"):
+        _run_quiet(["sudo", "-n", "udevadm", "settle", "-t", str(int(timeout))], timeout=timeout + 5)
+    end = time.time() + timeout
+    while time.time() < end:
+        if Path(path).exists():
+            return True
+        time.sleep(0.5)
+    return Path(path).exists()
+
+
+FS_DEP = {"ext4": "e2fsprogs", "xfs": "xfsprogs", "btrfs": "btrfs", "exfat": "exfatprogs", "vfat": "dosfstools",
+          "ntfs": "ntfs"}
+NOT_MOUNTABLE_FS = {"swap", "LVM2_member", "linux_raid_member", "crypto_LUKS", "zfs_member", "isw_raid_member",
+                    "ddf_raid_member", "bcache"}
+
+# (id, label, owner, group, dir mode, file mode). owner/group: "me", "keep", "web", "nobody", "nogroup", "ask".
+PERM_PRESETS: list[tuple[str, str, str, str, str, str]] = [
+    ("private", "🔒 Private — only me (folders 700, files 600)", "me", "me", "700", "600"),
+    ("personal", "👀 Mine, everyone can read (755 / 644)", "me", "me", "755", "644"),
+    ("group-rw", "👥 Team folder — the group can edit (2775 / 664, new files keep the group)", "me", "ask", "2775", "664"),
+    ("group-ro", "👥 Group can read, only the owner edits (2750 / 640)", "me", "ask", "2750", "640"),
+    ("web", "🌐 Website files — web server can read (group = web server, 2755 / 644)", "me", "web", "2755", "644"),
+    ("web-rw", "🌐 Web uploads / cache — web server can write (2775 / 664)", "me", "web", "2775", "664"),
+    ("guest", "🗂 Anonymous Samba / NFS share — anyone can read & write (nobody, 2777 / 666)", "nobody", "nogroup",
+     "2777", "666"),
+    ("dropbox", "📥 Drop folder — everyone can add files, only owners delete (1777, this folder only)", "keep", "keep",
+     "1777", ""),
+    ("readonly", "📚 Read-only archive — nobody can change it (555 / 444)", "keep", "keep", "555", "444"),
+    ("scripts", "⚙️ Scripts folder — files executable (755 / 755)", "me", "me", "755", "755"),
+    ("container", "🐳 Container / service data owned by another user (750 / 640)", "ask", "ask", "750", "640"),
+    ("ssh", "🔑 Repair an SSH folder (~/.ssh 700, keys 600, *.pub 644)", "me", "me", "700", "600"),
+    ("custom", "✏️ Custom owner, group and modes", "keep", "keep", "", ""),
+]
+
+
+def web_server_group() -> str:
+    import grp
+    for g in ("www-data", "apache", "http", "nginx", "wwwrun"):
+        try:
+            grp.getgrnam(g)
+            return g
+        except KeyError:
+            continue
+    return "www-data"
+
+
+def nobody_group() -> str:
+    import grp
+    for g in ("nogroup", "nobody"):
+        try:
+            grp.getgrnam(g)
+            return g
+        except KeyError:
+            continue
+    return "nobody"
+
+
+def perm_owner_problem(user: str, group: str) -> str | None:
+    import grp
+    import pwd
+    if user and not user.isdigit():
+        try:
+            pwd.getpwnam(user)
+        except KeyError:
+            return f"There's no user called '{user}' on this computer (a number like 1000 also works)."
+    if group and not group.isdigit():
+        try:
+            grp.getgrnam(group)
+        except KeyError:
+            return f"There's no group called '{group}' (create it first, or use a number)."
+    return None
+
+
+def perm_commands(path: str, user: str, group: str, dmode: str, fmode: str, recursive: bool,
+                  ssh_fix: bool = False) -> list[list[str]]:
+    """chown/chmod commands. Recursive work goes through find -xdev, so other filesystems mounted inside
+    the folder are left alone, and symlinks are never followed."""
+    cmds: list[list[str]] = []
+    owner = f"{user}:{group}" if user and group else (user or (f":{group}" if group else ""))
+    is_dir = os.path.isdir(path) and not os.path.islink(path)
+    if ssh_fix:
+        return [["chown", "-R", "-h", owner or f"{os.getuid()}:{os.getgid()}", path],
+                ["chmod", "700", path],
+                ["find", path, "-xdev", "-type", "d", "-exec", "chmod", "700", "{}", "+"],
+                ["find", path, "-xdev", "-type", "f", "-exec", "chmod", "600", "{}", "+"],
+                ["find", path, "-xdev", "-type", "f", "-name", "*.pub", "-exec", "chmod", "644", "{}", "+"]]
+    if recursive and is_dir:
+        if owner:
+            cmds.append(["find", path, "-xdev", "-exec", "chown", "-h", owner, "{}", "+"])
+        if dmode:
+            cmds.append(["find", path, "-xdev", "-type", "d", "-exec", "chmod", dmode, "{}", "+"])
+        if fmode:
+            cmds.append(["find", path, "-xdev", "-type", "f", "-exec", "chmod", fmode, "{}", "+"])
+    else:
+        if owner:
+            cmds.append(["chown", "-h", owner, path])
+        mode = dmode if is_dir else fmode
+        if mode:
+            cmds.append(["chmod", mode, path])
+    return cmds
+
+
+def perm_survey(path: str, limit: int = 300000) -> dict:
+    """How many files/folders a recursive change touches, and how many belong to someone else."""
+    me = os.getuid()
+    info = {"files": 0, "dirs": 0, "others": 0, "mounts": [], "truncated": False}
+    try:
+        top_dev = os.lstat(path).st_dev
+    except OSError:
+        return info
+    for root, dirs, files in os.walk(path):
+        keep = []
+        for d in dirs:
+            full = os.path.join(root, d)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if st.st_dev != top_dev:
+                info["mounts"].append(full)
+                continue
+            info["dirs"] += 1
+            info["others"] += st.st_uid != me
+            keep.append(d)
+        dirs[:] = keep
+        for f in files:
+            try:
+                st = os.lstat(os.path.join(root, f))
+            except OSError:
+                continue
+            info["files"] += 1
+            info["others"] += st.st_uid != me
+        if info["files"] + info["dirs"] > limit:
+            info["truncated"] = True
+            break
+    return info
+
+
+def describe_permissions(path: str, max_entries: int = 40) -> str:
+    import grp
+    import pwd
+    import stat as _stat
+
+    def who(st) -> str:
+        try:
+            u = pwd.getpwuid(st.st_uid).pw_name
+        except KeyError:
+            u = str(st.st_uid)
+        try:
+            g = grp.getgrgid(st.st_gid).gr_name
+        except KeyError:
+            g = str(st.st_gid)
+        return f"{u}:{g}"
+
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        return f"{path}: {e.strerror or e}"
+    lines = [f"{path}", f"  owner {who(st)}   mode {_stat.filemode(st.st_mode)} ({oct(st.st_mode & 0o7777)[2:]})"]
+    guard = path_guard(path)
+    if guard:
+        lines.append(f"  🛡 Protected: {guard} — changes need an override.")
+    if shutil.which("getfacl"):
+        rc, out = _run_quiet(["getfacl", "-p", "-s", path], timeout=10)
+        if rc == 0 and out.strip():
+            lines.append("  ⚠️ This folder has ACLs (extra per-user rules), which can grant more than the mode shows:")
+            lines += ["    " + l for l in out.strip().splitlines() if l and not l.startswith("#")]
+    if _stat.S_ISDIR(st.st_mode):
+        lines.append("")
+        try:
+            entries = sorted(os.scandir(path), key=lambda e: e.name)
+        except OSError as e:
+            lines.append(f"  (can't list: {e.strerror or e})")
+            entries = []
+        for e in entries[:max_entries]:
+            try:
+                est = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            lines.append(f"  {_stat.filemode(est.st_mode)}  {who(est):<22} {e.name}{'/' if e.is_dir() else ''}")
+        if len(entries) > max_entries:
+            lines.append(f"  … and {len(entries) - max_entries} more")
+    return "\n".join(lines)
+
+
+def sync_target_guard(loc: str) -> str | None:
+    """Why mirroring into loc is dangerous (system folder, home folder or above), for local and SSH places."""
+    if is_rclone_remote(loc):
+        return None
+    if is_ssh_location(loc):
+        path = loc.split(":", 1)[1].rstrip("/") or "/"
+        if path in ("/", "~", "", "/home", "/root", "/etc", "/usr", "/var", "/boot") or \
+                re.match(r"^/home/[^/]+$", path):
+            return "that's the system or a whole home folder on that host"
+        return None
+    return path_guard(loc)
+
+
+# =========================================================================================
+# --- WIREGUARD: tunnels, peers, per-user / per-network routing, deploy to hosts ---
+# =========================================================================================
+WG_DIR = Path("/etc/wireguard")
+WG_CLIENT_DIR = CONFIG_DIR / "wireguard"
+WG_TABLE_BASE = 51820
+
+
+def wg_iface_problem(name: str) -> str | None:
+    if not re.fullmatch(r"[A-Za-z0-9_=+.-]{1,15}", name or ""):
+        return "Interface names are 1–15 letters, digits or _=+.- (e.g. wg0)."
+    return None
+
+
+def wg_genkey() -> tuple[str, str]:
+    """(private, public) key pair from `wg`."""
+    priv = subprocess.run(["wg", "genkey"], capture_output=True, text=True, check=True).stdout.strip()
+    pub = subprocess.run(["wg", "pubkey"], input=priv + "\n", capture_output=True, text=True,
+                         check=True).stdout.strip()
+    return priv, pub
+
+
+def wg_pubkey(priv: str) -> str:
+    return subprocess.run(["wg", "pubkey"], input=priv.strip() + "\n", capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+def wg_key_ok(key: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=", (key or "").strip()))
+
+
+def wg_network(address: str) -> str:
+    """'10.8.0.1/24' → '10.8.0.0/24' (the tunnel's network)."""
+    first = address.split(",")[0].strip()
+    return str(ipaddress.ip_interface(first).network)
+
+
+def wg_next_address(t: dict) -> str:
+    net = ipaddress.ip_interface(t["address"].split(",")[0].strip()).network
+    used = {str(ipaddress.ip_interface(t["address"].split(",")[0].strip()).ip)}
+    for pr in t.get("peers", []):
+        for a in pr.get("allowed_ips", "").split(","):
+            a = a.strip()
+            if a:
+                try:
+                    used.add(str(ipaddress.ip_interface(a).ip))
+                except ValueError:
+                    pass
+    for host in net.hosts():
+        if str(host) not in used:
+            return f"{host}/32"
+    return ""
+
+
+def resolve_targets(text: str) -> tuple[list[str], str]:
+    """'192.168.1.0/24, 10.0.0.5, example.com' → networks (hostnames resolved now, to /32 or /128)."""
+    out: list[str] = []
+    for tok in re.split(r"[,\s]+", (text or "").strip()):
+        if not tok:
+            continue
+        try:
+            out.append(str(ipaddress.ip_network(tok, strict=False)))
+            continue
+        except ValueError:
+            pass
+        if not re.fullmatch(r"[A-Za-z0-9.-]+", tok):
+            return [], f"'{tok}' isn't an IP, network or host name."
+        try:
+            infos = socket.getaddrinfo(tok, None)
+        except OSError:
+            return [], f"Couldn't resolve '{tok}'."
+        for fam, *_rest, sa in infos:
+            ip = sa[0]
+            out.append(f"{ip}/32" if fam == socket.AF_INET else f"{ip}/128")
+    return list(dict.fromkeys(out)), ""
+
+
+def local_lan_networks() -> list[str]:
+    """Directly attached IPv4 networks (not tunnels, containers or VM bridges)."""
+    rc, out = _run_quiet(["ip", "-4", "-j", "route", "show", "scope", "link"], timeout=10)
+    nets = []
+    try:
+        for r in json.loads(out) if rc == 0 else []:
+            dev = r.get("dev", "")
+            dst = r.get("dst", "")
+            if "/" in dst and not dev.startswith(("wg", "docker", "br-", "virbr", "veth", "lxc", "tun", "tap", "zt")):
+                nets.append(str(ipaddress.ip_network(dst, strict=False)))
+    except (ValueError, TypeError):
+        pass
+    return list(dict.fromkeys(nets))
+
+
+def default_route_iface() -> str:
+    rc, out = _run_quiet(["ip", "-4", "-j", "route", "show", "default"], timeout=10)
+    try:
+        routes = json.loads(out) if rc == 0 else []
+        return routes[0].get("dev", "") if routes else ""
+    except (ValueError, IndexError, AttributeError):
+        return ""
+
+
+def exclude_networks(base: str, holes: list[str]) -> list[str]:
+    """base minus the holes, as a minimal list of networks (for 'everything except my LAN')."""
+    nets = [ipaddress.ip_network(base)]
+    for h in holes:
+        hn = ipaddress.ip_network(h, strict=False)
+        nxt = []
+        for n in nets:
+            if n.version == hn.version and hn.subnet_of(n):
+                nxt.extend(n.address_exclude(hn))
+            elif n.version == hn.version and n.subnet_of(hn):
+                continue
+            else:
+                nxt.append(n)
+        nets = nxt
+    return [str(n) for n in sorted(nets, key=lambda n: (n.version, n.network_address))]
+
+
+def wg_allowed_ips(routing: dict, tunnel_net: str) -> str:
+    """AllowedIPs for the client side: what goes through the tunnel."""
+    mode = routing.get("mode", "tunnel")
+    if mode == "full":
+        v4 = exclude_networks("0.0.0.0/0", routing.get("exclude", [])) if routing.get("exclude") else ["0.0.0.0/0"]
+        return ", ".join(v4 + ["::/0"])
+    nets = [tunnel_net] + list(routing.get("nets", []))
+    return ", ".join(dict.fromkeys(nets))
+
+
+def wg_user_rules(t: dict) -> tuple[list[str], list[str]]:
+    """PostUp / PostDown lines that send only some Linux users' traffic through the tunnel (policy routing by
+    UID). Table = off stops wg-quick adding routes for everyone."""
+    import pwd
+    r = t.get("routing") or {}
+    users = r.get("users") or []
+    if not users:
+        return [], []
+    table = WG_TABLE_BASE + 100 + (t.get("table_offset") or 0)
+    dests = ["default"] if r.get("mode") == "full" else ([wg_network(t["address"])] + list(r.get("nets", [])))
+    up, down = [], []
+    for d in dests:
+        six = ":" in d
+        ip = "ip -6" if six else "ip -4"
+        up.append(f"{ip} route replace {d} dev %i table {table}")
+    if r.get("mode") == "full":
+        up.append(f"ip -6 route replace default dev %i table {table}")
+    if r.get("killswitch"):
+        up.append(f"ip -4 route replace unreachable default metric 4096 table {table}")
+        up.append(f"ip -6 route replace unreachable default metric 4096 table {table}")
+    for i, u in enumerate(users):
+        try:
+            uid = pwd.getpwnam(u).pw_uid
+        except KeyError:
+            continue
+        prio = 10000 + (t.get("table_offset") or 0) * 50 + i
+        for fam in ("-4", "-6"):
+            up.append(f"ip {fam} rule del priority {prio} 2>/dev/null; ip {fam} rule add uidrange {uid}-{uid} "
+                      f"lookup {table} priority {prio}")
+            if not r.get("killswitch"):
+                down.append(f"ip {fam} rule del priority {prio} 2>/dev/null || true")
+    for fam in ("-4", "-6"):
+        if not r.get("killswitch"):
+            down.append(f"ip {fam} route flush table {table} 2>/dev/null || true")
+    # IPv6 may be disabled: its rules must not stop the tunnel from coming up
+    up = [x + " 2>/dev/null || true" if x.startswith("ip -6") else x for x in up]
+    return up, down
+
+
+def wg_nat_rules(t: dict) -> tuple[list[str], list[str]]:
+    if t.get("role") != "server" or not t.get("nat") or not t.get("wan"):
+        return [], []
+    net, wan = wg_network(t["address"]), t["wan"]
+    rules = [f"-t nat -A POSTROUTING -s {net} -o {wan} -j MASQUERADE", "-A FORWARD -i %i -j ACCEPT",
+             "-A FORWARD -o %i -j ACCEPT"]
+    up = ["sysctl -q -w net.ipv4.ip_forward=1"] + [f"iptables {x}" for x in rules]
+    down = [f"iptables {x.replace(' -A ', ' -D ', 1) if x.startswith('-t') else x.replace('-A ', '-D ', 1)}"
+            for x in rules]
+    return up, down
+
+
+def wg_render_conf(t: dict) -> str:
+    """The local /etc/wireguard/<name>.conf. The private key lives in <name>.key next to it (root only) and is
+    loaded by PostUp, so the config can be regenerated without ever reading the key back."""
+    name = t["name"]
+    lines = [f"# backupmanager WireGuard tunnel '{name}' ({t.get('role', 'client')}) — regenerated by backupmanager;",
+             "# edit it there (manual edits here are overwritten).", "[Interface]", f"Address = {t['address']}"]
+    if t.get("listen_port"):
+        lines.append(f"ListenPort = {t['listen_port']}")
+    if t.get("dns") and t.get("role") != "server":
+        lines.append(f"DNS = {t['dns']}")
+    if t.get("mtu"):
+        lines.append(f"MTU = {t['mtu']}")
+    uup, udown = wg_user_rules(t)
+    nup, ndown = wg_nat_rules(t)
+    if uup:
+        lines.append("Table = off")
+    lines.append(f"PostUp = wg set %i private-key {WG_DIR / (name + '.key')}")
+    lines += [f"PostUp = {x}" for x in uup + nup]
+    lines += [f"PostDown = {x}" for x in udown + ndown]
+    for pr in t.get("peers", []):
+        lines += ["", f"# {pr.get('name', 'peer')}", "[Peer]", f"PublicKey = {pr['public_key']}"]
+        if pr.get("allowed_ips"):
+            lines.append(f"AllowedIPs = {pr['allowed_ips']}")
+        if pr.get("endpoint"):
+            lines.append(f"Endpoint = {pr['endpoint']}")
+        if pr.get("keepalive"):
+            lines.append(f"PersistentKeepalive = {pr['keepalive']}")
+    return "\n".join(lines) + "\n"
+
+
+def wg_client_conf(t: dict, peer: dict, peer_priv: str, endpoint: str, routing: dict) -> str:
+    """Config for a device that connects to server tunnel t."""
+    lines = ["[Interface]", f"# {peer.get('name', 'peer')} → {t['name']} (made by backupmanager)",
+             f"PrivateKey = {peer_priv}",
+             f"Address = {peer['allowed_ips'].split(',')[0].split('/')[0].strip()}/"
+             f"{ipaddress.ip_interface(t['address'].split(',')[0].strip()).network.prefixlen}"]
+    if routing.get("dns"):
+        lines.append(f"DNS = {routing['dns']}")
+    lines += ["", "[Peer]", f"# {t['name']} server", f"PublicKey = {t['public_key']}",
+              f"AllowedIPs = {wg_allowed_ips(routing, wg_network(t['address']))}",
+              f"Endpoint = {endpoint}", "PersistentKeepalive = 25"]
+    return "\n".join(lines) + "\n"
+
+
+def parse_wg_conf(text: str) -> tuple[dict, str]:
+    """A wg-quick config (e.g. from a VPN provider) → interface dict + peers, plus the private key."""
+    iface: dict = {"peers": []}
+    cur = None
+    priv = ""
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.lower() == "[interface]":
+            cur = iface
+            continue
+        if line.lower() == "[peer]":
+            cur = {}
+            iface["peers"].append(cur)
+            continue
+        if "=" not in line or cur is None:
+            continue
+        k, v = (x.strip() for x in line.split("=", 1))
+        k = k.lower()
+        if cur is iface:
+            if k == "privatekey":
+                priv = v
+            elif k in ("address", "dns", "listenport", "mtu", "table"):
+                iface[{"listenport": "listen_port"}.get(k, k)] = v
+        else:
+            if k == "publickey":
+                cur["public_key"] = v
+            elif k == "allowedips":
+                cur["allowed_ips"] = v
+            elif k == "endpoint":
+                cur["endpoint"] = v
+            elif k == "persistentkeepalive":
+                cur["keepalive"] = v
+            elif k == "presharedkey":
+                return {}, "This config uses a PresharedKey, which the guided setup doesn't support yet — " \
+                           "copy it to /etc/wireguard yourself."
+    if not priv or not iface.get("address") or not iface["peers"]:
+        return {}, "That doesn't look like a WireGuard client config (needs [Interface] with PrivateKey and " \
+                   "Address, and at least one [Peer])."
+    return iface, priv
+
+
+def wg_iface_up(name: str) -> bool:
+    return Path(f"/sys/class/net/{name}").exists()
+
+
+def apply_wg_tunnel(t: dict, priv: str = "") -> tuple[bool, str]:
+    """Write /etc/wireguard/<name>.conf (+ .key when a new private key is given) and reload it if it's up.
+    Needs cached sudo."""
+    subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", "-o", "root", "-g", "root", str(WG_DIR)],
+                   capture_output=True)
+    if priv:
+        ok, err = _sudo_install_bytes((priv.strip() + "\n").encode(), WG_DIR / f"{t['name']}.key", 0o600)
+        if not ok:
+            return False, f"Couldn't write the key: {err}"
+    conf = WG_DIR / f"{t['name']}.conf"
+    subprocess.run(["sudo", "-n", "sh", "-c", f"[ -f {shlex.quote(str(conf))} ] && cp -p {shlex.quote(str(conf))} "
+                                              f"{shlex.quote(str(conf))}.bak-backupmanager || true"],
+                   capture_output=True)
+    ok, err = _sudo_install_bytes(wg_render_conf(t).encode(), conf, 0o600)
+    if not ok:
+        return False, f"Couldn't write {conf}: {err}"
+    if wg_iface_up(t["name"]):
+        unit = f"wg-quick@{t['name']}"
+        if run_systemctl_system_active(unit):
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "restart", unit], timeout=60)
+        else:
+            rc, out = _run_quiet(["sudo", "-n", "sh", "-c", f"wg-quick down {shlex.quote(t['name'])}; "
+                                                            f"wg-quick up {shlex.quote(t['name'])}"], timeout=60)
+        if rc != 0:
+            return False, f"Saved, but restarting the tunnel failed: {out.strip()[-300:]}"
+        return True, f"Saved and restarted {t['name']}."
+    return True, f"Saved {conf}."
+
+
+WG_REMOTE_INSTALL = r"""
+S=; [ "$(id -u)" = 0 ] || S=sudo
+IF="$1"; START="$2"; INSTALL="$3"
+if ! command -v wg-quick >/dev/null 2>&1; then
+  if [ "$INSTALL" = 1 ]; then
+    echo ">>> Installing wireguard-tools…"
+    if command -v apt-get >/dev/null 2>&1; then $S apt-get install -y wireguard-tools
+    elif command -v dnf >/dev/null 2>&1; then $S dnf install -y wireguard-tools
+    elif command -v pacman >/dev/null 2>&1; then $S pacman -S --needed --noconfirm wireguard-tools
+    elif command -v zypper >/dev/null 2>&1; then $S zypper install -y wireguard-tools
+    elif command -v apk >/dev/null 2>&1; then $S apk add wireguard-tools
+    else echo "!!! Unknown package manager — install wireguard-tools there yourself."; exit 3; fi
+  else
+    echo "!!! wireguard-tools isn't installed there (tick 'Install WireGuard if missing')."; exit 3
+  fi
+fi
+$S install -d -m 700 /etc/wireguard || exit 4
+[ -f "/etc/wireguard/$IF.conf" ] && $S cp -p "/etc/wireguard/$IF.conf" "/etc/wireguard/$IF.conf.bak-backupmanager"
+$S install -m 600 "$HOME/.bm-wg-$IF.conf" "/etc/wireguard/$IF.conf" || exit 5
+rm -f "$HOME/.bm-wg-$IF.conf"
+echo "    Installed /etc/wireguard/$IF.conf"
+if [ "$START" = 1 ]; then
+  $S systemctl enable "wg-quick@$IF" >/dev/null 2>&1
+  $S systemctl restart "wg-quick@$IF" || exit 6
+  echo "    Started wg-quick@$IF (and enabled at boot)"
+  $S wg show "$IF" 2>/dev/null | head -n 12
+fi
+echo BM_WG_OK
+"""
+
+
+# =========================================================================================
+# --- REMOTE HEALTH MONITOR (CPU, memory, disks, network, GPU over SSH) ---
+# =========================================================================================
+HEALTH_PROBE = r"""
+cpu() { awk '/^cpu /{t=0; for(i=2;i<=NF;i++) t+=$i; print t, $5+$6}' /proc/stat; }
+net() { awk 'NR>2{gsub(":", " "); print $1, $2, $10}' /proc/net/dev; }
+C1=$(cpu); N1=$(net); sleep 1; C2=$(cpu); N2=$(net)
+echo "HOST=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname)"
+echo "UPTIME=$(cut -d. -f1 /proc/uptime)"
+echo "LOAD=$(cut -d' ' -f1-3 /proc/loadavg)"
+echo "CPUS=$(grep -c ^processor /proc/cpuinfo)"
+echo "CPU=$C1 $C2"
+awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/{sub(":", "", $1); print "MEM_" $1 "=" $2}' /proc/meminfo
+T=""; command -v timeout >/dev/null 2>&1 && T="timeout 8"
+$T df -P -k -l -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk 'NR>1{print "DISK=" $6 "|" $2 "|" $3}' \
+  || $T df -P -k 2>/dev/null | awk 'NR>1 && $1 ~ /^\//{print "DISK=" $6 "|" $2 "|" $3}'
+echo "$N1" | sed 's/^/NET1=/'
+echo "$N2" | sed 's/^/NET2=/'
+if command -v nvidia-smi >/dev/null 2>&1; then
+  nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>/dev/null | sed 's/^/NVGPU=/'
+fi
+for d in /sys/class/drm/card[0-9]*/device; do
+  [ -r "$d/gpu_busy_percent" ] || continue
+  echo "AMDGPU=$(cat $d/gpu_busy_percent 2>/dev/null)|$(cat $d/mem_info_vram_used 2>/dev/null)|$(cat $d/mem_info_vram_total 2>/dev/null)|$(cat $d/product_name 2>/dev/null)"
+done
+for d in /sys/class/drm/card[0-9]*/device; do
+  [ "$(cat $d/vendor 2>/dev/null)" = "0x8086" ] && { echo "INTELGPU=1"; break; }
+done
+M=0; for z in /sys/class/thermal/thermal_zone*/temp; do [ -r "$z" ] && v=$(cat "$z") && [ "$v" -gt "$M" ] 2>/dev/null && M=$v; done
+echo "TEMP=$M"
+"""
+
+
+def parse_health(out: str) -> dict:
+    h: dict = {"disks": [], "gpus": [], "net": {}, "mem": {}}
+    n1: dict = {}
+    n2: dict = {}
+    for line in out.splitlines():
+        k, _, v = line.partition("=")
+        v = v.strip()
+        try:
+            if k == "HOST":
+                h["host"] = v
+            elif k == "UPTIME":
+                h["uptime"] = int(v or 0)
+            elif k == "LOAD":
+                h["load"] = v
+            elif k == "CPUS":
+                h["cpus"] = int(v or 1)
+            elif k == "CPU":
+                t1, i1, t2, i2 = (float(x) for x in v.split())
+                h["cpu"] = max(0.0, min(100.0, 100.0 * (1 - (i2 - i1) / (t2 - t1)))) if t2 > t1 else 0.0
+            elif k.startswith("MEM_"):
+                h["mem"][k[4:]] = int(v.split()[0]) * 1024 if v.split() else 0
+            elif k == "DISK":
+                mp, tot, used = v.split("|")
+                if int(tot) > 0:
+                    h["disks"].append({"mount": mp, "total": int(tot) * 1024, "used": int(used) * 1024})
+            elif k in ("NET1", "NET2"):
+                f = v.split()
+                if len(f) >= 3:
+                    (n1 if k == "NET1" else n2)[f[0]] = (int(f[1]), int(f[2]))
+            elif k == "NVGPU":
+                f = [x.strip() for x in v.split(",")]
+                h["gpus"].append({"name": f[0], "util": float(f[1]), "mem_used": float(f[2]) * 1048576,
+                                  "mem_total": float(f[3]) * 1048576, "temp": f[4] if len(f) > 4 else ""})
+            elif k == "AMDGPU":
+                f = v.split("|")
+                h["gpus"].append({"name": f[3] or "AMD GPU", "util": float(f[0] or 0),
+                                  "mem_used": float(f[1] or 0), "mem_total": float(f[2] or 0), "temp": ""})
+            elif k == "INTELGPU" and not h["gpus"]:
+                h["gpus"].append({"name": "Intel GPU (no usage counter without intel_gpu_top)", "util": None,
+                                  "mem_used": 0, "mem_total": 0, "temp": ""})
+            elif k == "TEMP":
+                h["temp"] = int(v or 0) / 1000 if v and v != "0" else None
+        except (ValueError, IndexError):
+            continue
+    for iface, (rx2, tx2) in n2.items():
+        if iface == "lo" or iface not in n1:
+            continue
+        rx1, tx1 = n1[iface]
+        h["net"][iface] = (max(0, rx2 - rx1), max(0, tx2 - tx1))
+    return h
+
+
+def fetch_health(h: dict | None) -> dict:
+    """One sample from a host (h None = this computer). Takes ~1 s (CPU and network are measured over 1 s)."""
+    try:
+        if h is None:
+            res = subprocess.run(["sh", "-c", HEALTH_PROBE], capture_output=True, text=True, timeout=25)
+        else:
+            res = subprocess.run(remote_ssh(h, HEALTH_PROBE, batch=True), capture_output=True, text=True,
+                                 timeout=25)
+    except subprocess.TimeoutExpired:
+        return {"error": "timed out"}
+    except OSError as e:
+        return {"error": str(e)}
+    if h is not None and res.returncode == 255:
+        err = res.stderr.lower()
+        return {"error": "needs a key login (password hosts can't be polled)"
+                if ("permission denied" in err or "password" in err or "publickey" in err) else "unreachable"}
+    data = parse_health(res.stdout)
+    if "cpu" not in data:
+        return {"error": (res.stderr.strip().splitlines() or ["no data"])[-1][:120]}
+    data["time"] = time.time()
+    return data
+
+
+def fmt_rate(bps: float) -> str:
+    return human_size(bps).replace(" B", " B") + "/s"
+
+
+# =========================================================================================
+# --- RCLONE CONFIG SCREENS (built from `rclone config providers`) ---
+# =========================================================================================
+_RCLONE_PROVIDERS: list[dict] | None = None
+RCLONE_COMMON_BACKENDS = ["drive", "onedrive", "dropbox", "s3", "b2", "sftp", "smb", "webdav", "ftp", "pcloud",
+                          "box", "mega", "protondrive", "crypt", "alias", "union", "local"]
+
+
+def rclone_providers() -> list[dict]:
+    global _RCLONE_PROVIDERS
+    if _RCLONE_PROVIDERS is None:
+        rc, out = _run_quiet(["rclone", "config", "providers"], timeout=30)
+        try:
+            _RCLONE_PROVIDERS = json.loads(out) if rc == 0 else []
+        except ValueError:
+            _RCLONE_PROVIDERS = []
+    return _RCLONE_PROVIDERS
+
+
+def rclone_config_dump() -> dict:
+    rc, out = _run_quiet(["rclone", "config", "dump"], timeout=30)
+    try:
+        return json.loads(out) if rc == 0 else {}
+    except ValueError:
+        return {}
+
+
+def rclone_option_applies(opt: dict, provider: str) -> bool:
+    p = (opt.get("Provider") or "").strip()
+    if not p or not provider:
+        return True
+    neg = p.startswith("!")
+    items = [x.strip() for x in p.lstrip("!").split(",")]
+    return (provider not in items) if neg else (provider in items)
+
+
+def rclone_option_fields(backend: dict, provider: str, advanced: bool, current: dict | None = None) -> list[dict]:
+    """FormModal fields for a backend's options (main or advanced ones), prefilled with current values."""
+    fields: list[dict] = []
+    current = current or {}
+    for o in backend.get("Options", []):
+        name = o.get("Name", "")
+        if not name or name == "provider" or o.get("Hide", 0) or bool(o.get("Advanced")) != advanced:
+            continue
+        if name in ("token", "config_is_local") or not rclone_option_applies(o, provider):
+            continue
+        help1 = (o.get("Help") or "").strip().splitlines()[0][:110] if o.get("Help") else ""
+        label = f"{name}{' (required)' if o.get('Required') else ''}: {help1}"
+        default = o.get("DefaultStr")
+        if default is None:
+            default = "" if o.get("Default") in (None, "") else str(o.get("Default"))
+        cur = current.get(name)
+        exs = [e for e in (o.get("Examples") or []) if rclone_option_applies(e, provider)]
+        fid = f"o-{name}"
+        if o.get("Type") == "bool":
+            val = (str(cur).lower() == "true") if cur is not None else (str(default).lower() == "true")
+            fields.append({"kind": "checkbox", "id": fid, "label": f"{name} — {help1}" if help1 else name, "value": val,
+                           "_opt": o, "_default": default})
+        elif exs and o.get("Exclusive"):
+            opts = [(f"{e.get('Value', '')}" + (f" — {(e.get('Help') or '').splitlines()[0][:70]}" if e.get("Help") else ""),
+                     str(e.get("Value", ""))) for e in exs]
+            vals = [v for _, v in opts]
+            val = str(cur) if cur is not None and str(cur) in vals else (default if default in vals else vals[0])
+            fields.append({"kind": "select", "id": fid, "label": label, "options": opts, "value": val, "_opt": o,
+                           "_default": default})
+        else:
+            hint = ", ".join(str(e.get("Value", "")) for e in exs[:5] if e.get("Value") not in (None, ""))
+            ph = (f"e.g. {hint}" if hint else "") + (f"  (default: {default})" if default not in ("", None) else "")
+            if o.get("IsPassword"):
+                ph = "leave blank to keep the current one" if cur is not None else ph
+            fields.append({"kind": "input", "id": fid, "label": label, "password": bool(o.get("IsPassword")),
+                           "value": "" if o.get("IsPassword") else ("" if cur is None else str(cur)),
+                           "placeholder": ph.strip(), "_opt": o, "_default": default})
+    return fields
+
+
+def rclone_collect(fields: list[dict], values: dict, current: dict | None = None) -> list[str]:
+    """key=value arguments for `rclone config create/update` — only what differs from the default / current."""
+    args: list[str] = []
+    current = current or {}
+    for f in fields:
+        if "_opt" not in f:
+            continue
+        name = f["_opt"]["Name"]
+        v = values.get(f["id"])
+        if f["kind"] == "checkbox":
+            sv = "true" if v else "false"
+            if (name in current and str(current[name]).lower() != sv) or \
+                    (name not in current and sv != str(f["_default"]).lower()):
+                args.append(f"{name}={sv}")
+        else:
+            sv = (v or "").strip() if isinstance(v, str) else str(v or "")
+            if f["kind"] == "input" and not sv:
+                continue
+            if name in current and str(current[name]) == sv:
+                continue
+            if name not in current and sv == str(f["_default"]) and f["kind"] == "select":
+                continue
+            args.append(f"{name}={sv}")
+    return args
+
+
+def zpool_protection(pool: str) -> tuple[str | None, str | None]:
+    """(hard block, overridable warning) for exporting a pool: the pool holding / can't be removed; one holding
+    /boot, /home or your home folder needs an override."""
+    targets = dict(CRITICAL_MOUNTS)
+    targets[str(HOME)] = f"your home folder ({HOME})"
+    for mp, why in targets.items():
+        args = ["findmnt", "-n", "-o", "SOURCE,FSTYPE"] + (["-T", mp] if mp == str(HOME) else ["--mountpoint", mp])
+        rc, out = _run_quiet(args, timeout=10)
+        f = out.split()
+        if rc == 0 and len(f) >= 2 and f[1] == "zfs" and f[0].split("/")[0] == pool:
+            if mp == "/":
+                return f"{pool} holds the running system (/) — it can't be removed while the computer runs from it.", None
+            return None, f"{pool} holds {why}"
+    return None, None
+
+
+def zpool_status_text(pool: str) -> str:
+    rc, out = _run_quiet(["zpool", "status", "-v", pool], timeout=20)
+    if rc != 0 and shutil.which("sudo"):
+        rc, out = _run_quiet(["sudo", "-n", "zpool", "status", "-v", pool], timeout=20)
+    return out.strip() or f"zpool status {pool} gave no output."
+
+
+def zpool_users(state: dict, pool: str) -> dict:
+    """What on this computer refers to the pool: fstab lines (its zvols / mount points), snapshot schedules."""
+    out = {"fstab": [], "snapshots": []}
+    try:
+        for e in parse_fstab(FSTAB_PATH.read_text()):
+            if e["disabled"]:
+                continue
+            if e["spec"].startswith(f"/dev/zvol/{pool}/") or (e["type"] == "zfs" and e["spec"].split("/")[0] == pool):
+                out["fstab"].append(e)
+    except OSError:
+        pass
+    for j in state.get("snapshot_jobs", []):
+        if j.get("fs") == "zfs" and (j.get("target") == pool or str(j.get("target", "")).startswith(pool + "/")):
+            out["snapshots"].append(j)
+    return out
+
+
+def zpool_importable() -> tuple[list[dict], str]:
+    """Pools that could be imported (exported or from another system), from `zpool import`."""
+    rc, out = _run_quiet(["sudo", "-n", "zpool", "import"], timeout=120)
+    pools, cur = [], None
+    for line in out.splitlines():
+        t = line.strip()
+        if t.startswith("pool:"):
+            cur = {"name": t.split(":", 1)[1].strip(), "id": "", "state": "", "detail": []}
+            pools.append(cur)
+        elif cur is not None:
+            if t.startswith("id:"):
+                cur["id"] = t.split(":", 1)[1].strip()
+            elif t.startswith("state:"):
+                cur["state"] = t.split(":", 1)[1].strip()
+            cur["detail"].append(line)
+    if not pools and rc != 0 and "no pools available" not in out.lower():
+        return [], out.strip()
+    return pools, ""
+
+
+def local_users() -> list[tuple[str, int, int]]:
+    """(name, uid, gid) of regular login users."""
+    users = []
+    try:
+        for line in Path("/etc/passwd").read_text().splitlines():
+            f = line.split(":")
+            if len(f) >= 7 and f[2].isdigit() and 1000 <= int(f[2]) < 60000 and not f[6].endswith(("nologin", "false")):
+                users.append((f[0], int(f[2]), int(f[3])))
+    except OSError:
+        pass
+    me = os.environ.get("USER") or ""
+    users.sort(key=lambda u: (u[0] != me, u[0]))
+    return users
+
+
+def default_subnet() -> str:
+    """The LAN this machine is on (e.g. 192.168.1.0/24), from the routing table."""
+    rc, out = _run_quiet(["ip", "-4", "route", "show"], timeout=10)
+    dev = ""
+    for line in out.splitlines():
+        if line.startswith("default ") and " dev " in line:
+            dev = line.split(" dev ")[1].split()[0]
+            break
+    for line in out.splitlines():
+        f = line.split()
+        if f and "/" in f[0] and " proto kernel " in f" {line} " and (not dev or f" dev {dev} " in f" {line} "):
+            return f[0]
+    return ""
+
+
+def cifs_options(v: dict, cred_file: str) -> str:
+    uid, gid = v.get("uid", os.getuid()), v.get("gid", os.getgid())
+    opts = [f"credentials={cred_file}" if not v.get("guest") else "guest",
+            f"uid={uid}", f"gid={gid}", "file_mode=0664", "dir_mode=0775", "iocharset=utf8"]
+    if v.get("vers") and v["vers"] != "auto":
+        opts.append(f"vers={v['vers']}")
+    opts.append("ro" if v.get("readonly") else "rw")
+    opts += mount_when_options(v.get("when", "automount"))
+    return ",".join(opts)
+
+
+def nfs_options(v: dict) -> str:
+    opts = []
+    if v.get("vers") and v["vers"] != "auto":
+        opts.append(f"vers={v['vers']}")
+    opts.append("ro" if v.get("readonly") else "rw")
+    if v.get("soft"):
+        opts += ["soft", "timeo=150", "retrans=3"]
+    opts += mount_when_options(v.get("when", "automount"))
+    return ",".join(opts)
+
+
+def mount_when_options(when: str) -> list[str]:
+    # _netdev waits for the network; nofail + a timeout mean an offline server never blocks booting.
+    base = ["_netdev", "nofail", "x-systemd.mount-timeout=30"]
+    if when == "automount":
+        return base + ["x-systemd.automount"]
+    if when == "manual":
+        return base + ["noauto"]
+    return base
+
+
+def cifs_credentials_text(user: str, password: str, domain: str = "") -> str:
+    return f"username={user}\npassword={password}\n" + (f"domain={domain}\n" if domain else "")
+
+
+def cred_file_for(server: str, share: str) -> Path:
+    return CRED_DIR / (re.sub(r"[^A-Za-z0-9._-]+", "_", f"{server}-{share}").strip("_") + ".cred")
+
+
+def list_smb_shares(server: str, user: str = "", password: str = "", domain: str = "",
+                    guest: bool = False) -> tuple[list[str], str]:
+    if not shutil.which("smbclient"):
+        return [], "smbclient isn't installed, so shares can't be listed — type the share name."
+    env = {}
+    cmd = ["smbclient", "-g", "-L", f"//{server}"]
+    if guest or not user:
+        cmd.append("-N")
+    else:
+        cmd += ["-U", f"{domain + '/' if domain else ''}{user}"]
+        env["PASSWD"] = password
+    rc, out = _run_quiet(cmd, timeout=20, env=env)
+    shares = [ln.split("|")[1] for ln in out.splitlines() if ln.startswith("Disk|") and not ln.split("|")[1].endswith("$")]
+    if not shares:
+        return [], (mount_hint("cifs", out) or out.strip().splitlines()[-1:][0] if out.strip() else "no shares found")
+    return shares, ""
+
+
+def list_nfs_exports(server: str) -> tuple[list[str], str]:
+    if not shutil.which("showmount"):
+        return [], "showmount isn't installed — type the export path."
+    rc, out = _run_quiet(["showmount", "--no-headers", "-e", server], timeout=15)
+    if rc != 0:
+        return [], ("the server didn't list its exports (NFSv4-only servers often don't) — type the path. "
+                    + (out.strip().splitlines()[-1:] or [""])[0])
+    return [ln.split()[0] for ln in out.splitlines() if ln.strip()], ""
+
+
+# ---- server side ----
+def smb_service() -> str:
+    return "smbd" if distro_family() == "debian" else "smb"
+
+
+def nfs_server_service() -> str:
+    return "nfs-kernel-server" if distro_family() == "debian" else "nfs-server"
+
+
+def firewall_kind() -> str:
+    for svc, kind in (("firewalld", "firewalld"), ("ufw", "ufw")):
+        if shutil.which("systemctl") and run_systemctl_system_active(svc):
+            return kind
+    return ""
+
+
+def run_systemctl_system_active(unit: str) -> bool:
+    try:
+        return subprocess.run(["systemctl", "is-active", "--quiet", unit], timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def selinux_enforcing() -> bool:
+    if not shutil.which("getenforce"):
+        return False
+    rc, out = _run_quiet(["getenforce"], timeout=5)
+    return out.strip() == "Enforcing"
+
+
+def _ini_safe(s: str) -> str:
+    return re.sub(r"[\[\]\n\r]", "", s).strip()
+
+
+def smb_share_section(sh: dict) -> str:
+    lines = [f"[{_ini_safe(sh['name'])}]",
+             f"   # managed by backupmanager — edit it there",
+             f"   path = {sh['path']}"]
+    if sh.get("comment"):
+        lines.append(f"   comment = {_ini_safe(sh['comment'])}")
+    anon_ro = bool(sh.get("anon_ro")) and not sh.get("guest")
+    # Anonymous read-only: the share is read-only for everyone, and the named users get write
+    # access back through "write list" (unless the whole share is read-only).
+    lines.append(f"   read only = {'yes' if sh.get('readonly') or anon_ro else 'no'}")
+    lines.append(f"   browseable = {'yes' if sh.get('browseable', True) else 'no'}")
+    if sh.get("guest"):
+        # Anonymous read & write. No "valid users" (it would turn anonymous visitors away); named users
+        # can still log in. Everyone acts as the folder's owner so files stay usable.
+        lines.append("   guest ok = yes")
+        if sh.get("force_user"):
+            lines.append(f"   force user = {sh['force_user']}")
+    elif anon_ro:
+        # No "valid users" here: it would turn the anonymous visitors away.
+        lines.append("   guest ok = yes")
+        if sh.get("users") and not sh.get("readonly"):
+            lines.append(f"   write list = {' '.join(sh['users'])}")
+    else:
+        lines.append("   guest ok = no")
+        if sh.get("users"):
+            lines.append(f"   valid users = {' '.join(sh['users'])}")
+    if sh.get("hosts_allow"):
+        lines.append(f"   hosts allow = {sh['hosts_allow']} 127.0.0.1")
+    lines += ["   create mask = 0664", "   directory mask = 0775"]
+    return "\n".join(lines) + "\n"
+
+
+def smb_shares_conf(shares: list[dict]) -> str:
+    head = ("# Generated by backupmanager — changes here are overwritten. Use backupmanager's\n"
+            "# Network Shares → SMB Shares page instead. Included from /etc/samba/smb.conf.\n\n")
+    return head + "\n".join(smb_share_section(s) for s in shares)
+
+
+SMB_MINIMAL_CONF = """# Created by backupmanager (your distro's samba package doesn't ship one).
+[global]
+   workgroup = WORKGROUP
+   server string = %h
+   server role = standalone server
+   map to guest = bad user
+   logging = systemd
+
+"""
+
+
+def smb_map_to_guest(text: str | None) -> str:
+    """Current 'map to guest' value in [global] ('' if unset)."""
+    section = ""
+    for line in (text or "").splitlines():
+        s_ = line.strip()
+        m = re.match(r"^\[(.+)\]$", s_)
+        if m:
+            section = m.group(1).strip().lower()
+        elif section == "global" and re.match(r"^map\s+to\s+guest\s*=", s_, re.I):
+            return s_.split("=", 1)[1].strip().lower()
+    return ""
+
+
+def smb_conf_with_include(text: str | None, need_guest: bool = False) -> str:
+    """Add our include line at the end; for guest/anonymous shares also make sure [global] maps unknown
+    users to the guest account ('map to guest = bad user'), unless the admin set it explicitly."""
+    base = text if text and text.strip() else SMB_MINIMAL_CONF
+    if need_guest and not smb_map_to_guest(base):
+        lines = base.splitlines()
+        for i, line in enumerate(lines):
+            if line.strip().lower() == "[global]":
+                # Samba has no end-of-line comments, so the note goes on its own line.
+                lines[i + 1:i + 1] = ["   # added by backupmanager for guest/anonymous shares:",
+                                      "   map to guest = bad user"]
+                base = "\n".join(lines) + "\n"
+                break
+    if any(ln.strip() == SMB_INCLUDE_LINE for ln in base.splitlines()):
+        return base if base.endswith("\n") else base + "\n"
+    # At the very end: the included file starts new [share] sections, so nothing may follow it.
+    return base.rstrip("\n") + f"\n\n# Shares managed by backupmanager:\n{SMB_INCLUDE_LINE}\n"
+
+
+def nfs_export_line(ex: dict) -> str:
+    opts = ["ro" if ex.get("readonly") else "rw", "sync" if not ex.get("async") else "async", "no_subtree_check"]
+    if ex.get("squash") == "none":
+        opts.append("no_root_squash")
+    elif ex.get("squash") == "all":
+        opts += ["all_squash", f"anonuid={ex.get('anonuid', 65534)}", f"anongid={ex.get('anongid', 65534)}"]
+    elif ex.get("squash") == "anon_ro":
+        opts[0] = "ro"  # anonymous read-only is read-only whatever the checkbox says
+        opts += ["all_squash", "anonuid=65534", "anongid=65534"]
+    path = ex["path"] if " " not in ex["path"] else f'"{ex["path"]}"'
+    clients = ex.get("clients") or "*"
+    return f"{path}\t" + " ".join(f"{c}({','.join(opts)})" for c in clients.split())
+
+
+def nfs_exports_text(exports: list[dict]) -> str:
+    return ("# Generated by backupmanager — changes here are overwritten. Use backupmanager's\n"
+            "# Network Shares → NFS Exports page instead.\n"
+            + "".join(nfs_export_line(e) + "\n" for e in exports))
+
+
+def write_temp(text: str, suffix: str = "") -> str:
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=suffix, prefix="backupmanager-") as tmp:
+        tmp.write(text)
+        os.chmod(tmp.name, 0o644)
+        return tmp.name
+
+
+def smb_validate(conf_text: str, shares_text: str) -> tuple[bool, str]:
+    """testparm on the proposed config (include pointed at a temp copy of the shares file)."""
+    if not shutil.which("testparm"):
+        return True, "testparm not available — skipped the check."
+    shares_tmp = write_temp(shares_text, ".conf")
+    conf_tmp = write_temp(conf_text.replace(SMB_INCLUDE_LINE, f"include = {shares_tmp}"), ".conf")
+    try:
+        rc, out = _run_quiet(["testparm", "-s", "--suppress-prompt", conf_tmp], timeout=30)
+    finally:
+        os.unlink(shares_tmp)
+        os.unlink(conf_tmp)
+    bad = [ln for ln in out.splitlines() if re.search(r"Unknown parameter|ERROR|Error loading", ln, re.I)]
+    return rc == 0 and not bad, "\n".join(bad) or out.strip()[-600:]
+
+
+def smb_existing_shares() -> list[dict]:
+    """Shares Samba knows about (all files), for showing ones not managed here."""
+    if not shutil.which("testparm"):
+        return []
+    rc, out = _run_quiet(["testparm", "-s", "--suppress-prompt"], timeout=30)
+    shares, cur = [], None
+    for line in out.splitlines():
+        m = re.match(r"^\[(.+)\]$", line.strip())
+        if m:
+            cur = None if m.group(1).lower() in ("global",) else {"name": m.group(1), "path": ""}
+            if cur:
+                shares.append(cur)
+        elif cur is not None and "=" in line:
+            k, _, v = line.strip().partition("=")
+            if k.strip() == "path":
+                cur["path"] = v.strip()
+    return shares
+
+
+def smb_users_with_password() -> set[str] | None:
+    rc, out = _run_quiet(["sudo", "-n", "pdbedit", "-L"], timeout=15)
+    if rc != 0:
+        return None
+    return {ln.split(":")[0] for ln in out.splitlines() if ":" in ln}
+
+
+def firewall_steps(kind: str, service: str, ports: list[str], subnet: str = "") -> list[list[str]]:
+    if kind == "firewalld":
+        if subnet:
+            return [["sudo", "firewall-cmd", "--permanent",
+                     f'--add-rich-rule=rule family="ipv4" source address="{subnet}" service name="{service}" accept'],
+                    ["sudo", "firewall-cmd", "--reload"]]
+        return [["sudo", "firewall-cmd", "--permanent", f"--add-service={service}"],
+                ["sudo", "firewall-cmd", "--reload"]]
+    if kind == "ufw":
+        out = []
+        for p in ports:
+            num, _, proto = p.partition("/")
+            out.append(["sudo", "ufw", "allow", "from", subnet, "to", "any", "port", num, "proto", proto or "tcp"]
+                       if subnet else ["sudo", "ufw", "allow", p])
+        return out
+    return []
+
+
+def guest_access_problems(path: str) -> list[str]:
+    """Why anonymous visitors (Samba's guest account, 'nobody') couldn't read this folder."""
+    probs = []
+    p = Path(path)
+    try:
+        mode = p.stat().st_mode
+        if mode & 0o005 != 0o005:
+            probs.append(f"{path} isn't readable by 'others' (permissions {oct(mode & 0o777)[2:]})")
+    except OSError:
+        return []
+    for parent in p.parents:
+        try:
+            if parent.stat().st_mode & 0o001 == 0:
+                probs.append(f"{parent} doesn't let 'others' pass through it (no o+x) — common for home folders; "
+                             "a folder outside your home (e.g. under /srv) avoids this")
+                break
+        except OSError:
+            break
+    return probs
+
+
+ANON_WARNING = (
+    "⚠️ SECURITY — anonymous access: anyone who can reach this computer{where} can open this share WITHOUT a "
+    "password and read (and copy) every file in it and in its subfolders. There's no record of who did. "
+    "Only use it for files you'd be happy for anyone on that network to have — never for documents, photos, "
+    "backups, keys or anything personal — and limit it to your own network with 'Only allow this network'.\n"
+    "Note: Windows 11 Pro / Enterprise refuse password-less (guest) connections by default, so Windows PCs will "
+    "still need to log in as one of the named users; anonymous access mainly helps Linux, macOS, phones and TVs.")
+
+
+def firewall_fields(fw: str, what: str, ports: str) -> list[dict]:
+    """Opt-in firewall change for the share wizards: off by default, with a warning that says exactly
+    what would change."""
+    if not fw:
+        return []
+    return [
+        {"kind": "note", "value": f"[bold yellow]⚠️ Firewall:[/bold yellow] {fw} is running on this computer and may "
+                                  f"block {what} ({ports}). backupmanager leaves your firewall alone unless you tick "
+                                  "the box below. If you do, a permanent rule is added for the network you allowed (or "
+                                  "for everyone if you left that empty), and it is [bold]not removed[/bold] when you "
+                                  "stop sharing — remove it yourself if you no longer need it."},
+        {"kind": "checkbox", "id": "fw", "label": f"Add a firewall rule for {what} ({fw}) — optional",
+         "value": False},
+    ]
+
+
+def firewall_review_text(fw: str, open_fw: bool, steps: list[list[str]], what: str, ports: str) -> str:
+    if not fw:
+        return ""
+    if open_fw:
+        rules = [shlex.join(c) for c in steps if c[:2] in (["sudo", "firewall-cmd"], ["sudo", "ufw"])]
+        return ("\n\n⚠️ FIREWALL WILL BE CHANGED (you opted in): " + "; ".join(rules)
+                + ". This rule stays after you stop sharing; remove it yourself if you no longer need it.")
+    return (f"\n\nFirewall: not changed. If other computers can't connect, {fw} may be blocking {what} — "
+            f"allow {ports} from your network yourself, or run this wizard again and opt in.")
+
+
+def selinux_label_steps(path: str, setype: str) -> list[list[str]]:
+    if shutil.which("semanage"):
+        return [["sudo", "semanage", "fcontext", "-a", "-t", setype, f"{path}(/.*)?"],
+                ["sudo", "restorecon", "-R", path]]
+    return [["sudo", "chcon", "-R", "-t", setype, path]]
 
 
 def check_runtime_environment(view_id: str | None = None) -> list[str]:
@@ -765,6 +3211,15 @@ def run_systemctl_user(*args: str) -> tuple[bool, str]:
         return res.returncode == 0, (res.stdout + res.stderr).strip()
     except Exception as e:
         return False, str(e)
+
+
+def run_systemctl_user_enabled_system(unit: str) -> str:
+    """'yes' / 'no' for a system unit's start-at-boot state."""
+    try:
+        res = subprocess.run(["systemctl", "is-enabled", unit], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return "?"
+    return "yes" if res.stdout.strip() in ("enabled", "enabled-runtime") else "no"
 
 
 def run_systemctl_system_status(unit: str) -> str:
@@ -2233,10 +4688,18 @@ def audit_sync_setup(state: dict) -> list[dict]:
             findings.append({"severity": "HIGH", "issue": f"{name}: its entry in your crontab is missing.",
                              "fix": "Apply fixes to add it back."})
         for side, loc in [("Path 1", j["source"])] + [("Path 2", d) for d in sync_dests(j)]:
-            if not is_rclone_remote(loc) and not Path(os.path.expanduser(loc), ".sync").is_file():
+            if is_rclone_remote(loc):
+                continue
+            mst = marker_status(loc)
+            if mst["state"] == "missing":
                 findings.append({"severity": "HIGH",
                                  "issue": f"{name}: no .sync marker in {side} ({loc}), so the job is skipped.",
                                  "fix": "Create the missing .sync markers (remote sides are checked in the table)."})
+            elif mst["state"] in ("lost", "replaced"):
+                findings.append({"severity": "HIGH",
+                                 "issue": f"{name}: {side} ({loc}): {marker_problem_text(mst)}, so the job is skipped.",
+                                 "fix": "Check the drive/mount is connected, then use 🛟 Lost .sync Markers… "
+                                        "(Create Missing Markers won't touch it)."})
         problem = sync_loop_problem(j["source"], sync_dests(j), state.get("mounts", []))
         if problem:
             findings.append({"severity": "HIGH", "issue": f"{name}: {problem}",
@@ -2499,11 +4962,13 @@ SYNC_SCRIPT_TEMPLATE = r'''#!/usr/bin/env bash
 #   this-script --resync   two-way jobs: rebuild the bisync baseline
 #   this-script --watch    real-time: watch Path 1 with inotifywait (used by the systemd service)
 #   this-script --check    show whether the .sync safety marker exists on every side
+# backupmanager-script-format: 2 (.sync marker ids)
 
 JOB_ID="@@JOB_ID@@"
 SOURCE="@@SOURCE@@"
 DESTS=(@@DESTS@@)
 SYNC_MODE="@@MODE@@"
+SYNC_TOOL="@@TOOL@@"   # rclone or rsync
 WATCH_SIDES="@@WATCH@@"   # real-time: path1, path2 or both
 BISYNC_EXTRA=(@@BISYNC_EXTRA@@)   # e.g. checksum comparison for remotes without modification times
 DISCORD_WEBHOOK="@@WEBHOOK@@"
@@ -2517,6 +4982,7 @@ MAX_CONCURRENT_JOBS=@@JOBS@@
 STATUS_FILE="@@STATUS_DIR@@/$JOB_ID.last"   # read by backupmanager's "Last Run" column
 OWNER="@@OWNER@@"   # files this script creates while running as root are handed back to this user
 export RCLONE_CONFIG="@@RCLONE_CONFIG@@"
+MARKER_CAN_PIN=1   # record markers seen for the first time (pins live in backupmanager's config)
 export PATH="@@PATH@@:/usr/local/bin:/usr/bin:/bin:$PATH"
 
 umask 022
@@ -2594,7 +5060,7 @@ send_discord_error() {
 {
   "username": "Rclone Sync Bot",
   "embeds": [{
-    "title": "⚠️ Rclone Sync Failed ($MODE, job $JOB_ID) on $HOST",
+    "title": "⚠️ Sync Failed ($MODE, job $JOB_ID) on $HOST",
     "color": 15158332,
     "fields": [
       { "name": "Path 1", "value": "\`$SRC\`", "inline": false },
@@ -2611,7 +5077,8 @@ EOF
 }
 
 send_discord_missing_marker() {
-    local WHERE="$1" SIDE="$2"
+    local WHERE="$1" SIDE="$2" WHY
+    WHY=$(json_escape "${3:-no .sync marker}")
     # At most one alert per location per hour, even across restarts.
     local STAMP="$BISYNC_STATE_DIR/alerted_$(printf '%s' "$WHERE" | md5sum | awk '{print $1}')"
     if [[ -f "$STAMP" ]] && (( $(date +%s) - $(stat -c %Y "$STAMP") < 3600 )); then
@@ -2625,11 +5092,11 @@ send_discord_missing_marker() {
 {
   "username": "Rclone Sync Bot",
   "embeds": [{
-    "title": "🛑 Sync Skipped: Missing .sync File on $HOST",
+    "title": "🛑 Sync Skipped: .sync marker problem on $HOST",
     "color": 15105570,
-    "description": "The \`.sync\` safety marker wasn't found in $SIDE, so job $JOB_ID didn't run (protects against syncing an unmounted drive or wrong folder).",
+    "description": "Job $JOB_ID didn't run because of the \`.sync\` safety marker in $SIDE: $WHY (protects against syncing an unmounted drive or wrong folder).",
     "fields": [
-      { "name": "Missing in", "value": "\`$WHERE\`", "inline": false }
+      { "name": "Location", "value": "\`$WHERE\`", "inline": false }
     ],
     "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   }]
@@ -2655,7 +5122,7 @@ send_discord_success() {
 {
   "username": "Rclone Sync Bot",
   "embeds": [{
-    "title": "✅ Rclone Sync Completed ($MODE, job $JOB_ID) on $HOST",
+    "title": "✅ Sync Completed ($MODE, job $JOB_ID) on $HOST",
     "color": 3066993,
     "fields": [
       { "name": "Path 1", "value": "\`$SRC\`", "inline": false },
@@ -2672,18 +5139,9 @@ EOF
 
 is_remote() { [[ "$1" =~ ^[^/:]+: ]]; }
 
-# The .sync marker must exist on BOTH sides before anything runs.
-has_marker() {
-    local P="${1%/}"
-    if is_remote "$P"; then
-        local OUT
-        OUT=$(rclone lsf --files-only --max-depth 1 --include "/.sync" "$P" 2>/dev/null)
-        give_back "$RCLONE_CONFIG"
-        grep -qx '.sync' <<< "$OUT"
-    else
-        [[ -f "$P/.sync" ]]
-    fi
-}
+@@MARKER_FUNCS@@
+# The recorded .sync marker must be on BOTH sides before anything runs.
+marker_word() { case "$1" in 1) echo "no .sync marker" ;; 2) echo ".sync marker LOST" ;; 3) echo ".sync marker REPLACED" ;; *) echo "ok" ;; esac; }
 
 # A global limit on rclone processes shared by every sync job (MAX_CONCURRENT_JOBS slots).
 acquire_slot() {
@@ -2740,7 +5198,30 @@ sync_worker() {
         )
         local RUN_LOG EXIT_CODE=0
         RUN_LOG=$(mktemp)
-        if [[ "$SYNC_MODE" == "bisync" ]]; then
+        if [[ "$SYNC_TOOL" == "rsync" ]]; then
+            # rsync: -a keeps permissions, times, links; "one-way" mirrors (--delete), "copy" never deletes.
+            # The trailing slashes copy the folder's contents rather than the folder itself.
+            local ROPTS=(-a --partial --human-readable --itemize-changes --stats
+                         --exclude ".sync" --exclude "*.tmp" --exclude "*.part" --exclude "*~")
+            [[ "$SYNC_MODE" == "oneway" ]] && ROPTS+=(--delete)
+            log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
+            rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
+            EXIT_CODE=$?
+            if [[ -n "$COUNT_FILE" ]]; then
+                echo "$(grep -cE '^([<>]f|cd|\*deleting)' "$RUN_LOG") 0 0" >> "$COUNT_FILE"
+            fi
+            append_log_file "$RUN_LOG"
+            if [ $EXIT_CODE -ne 0 ]; then
+                log_msg "ERROR rsync $SOURCE -> $DEST (exit code $EXIT_CODE)"
+                grep -iE "error|failed|denied" "$RUN_LOG" | tail -n 3 >&2
+                send_discord_error "$SOURCE" "$DEST" "rsync $SYNC_MODE" "$EXIT_CODE" "$RUN_LOG"
+            else
+                log_msg "Finished rsync $SOURCE -> $DEST"
+                send_discord_success "$SOURCE" "$DEST" "rsync $SYNC_MODE" "$RUN_LOG"
+            fi
+            rm -f "$RUN_LOG"
+            exit $EXIT_CODE
+        elif [[ "$SYNC_MODE" == "bisync" ]]; then
             # --max-lock: rclone renews its lock while running, so a lock left by a run that was
             # killed part-way expires after 2 minutes instead of blocking this pair forever.
             local BOPTS=(--conflict-resolve newer --conflict-loser num --resilient --recover --max-lock 2m "${BISYNC_EXTRA[@]}")
@@ -2816,21 +5297,25 @@ run_job() {
     local FORCE="${1:-0}" RC=0 D P N
     find "$LOG_DIR" -name "sync-*.log" -type f -mtime +60 -delete 2>/dev/null
     set_status running 0 ""
-    if ! has_marker "$SOURCE"; then
-        log_msg "SKIPPED - no .sync marker in Path 1: $SOURCE (unmounted drive or wrong folder?)"
-        echo "Missing .sync marker in Path 1: $SOURCE" >&2
-        send_discord_missing_marker "$SOURCE" "Path 1"
-        set_status skipped 0 "no .sync marker in Path 1"
+    local MRC SKIP_WHY=""
+    check_marker "$SOURCE"; MRC=$?
+    if [[ $MRC -ne 0 ]]; then
+        log_msg "SKIPPED - Path 1 $SOURCE: $MARKER_INFO (unmounted drive or wrong folder?)"
+        echo "Path 1 ($SOURCE): $MARKER_INFO" >&2
+        send_discord_missing_marker "$SOURCE" "Path 1" "$MARKER_INFO"
+        set_status skipped 0 "$(marker_word $MRC) in Path 1"
         return 3
     fi
     local READY=() PIDS=()
     for D in "${DESTS[@]}"; do
-        if has_marker "$D"; then
+        check_marker "$D"; MRC=$?
+        if [[ $MRC -eq 0 ]]; then
             READY+=("$D")
         else
-            log_msg "SKIPPED $SOURCE -> $D - no .sync marker in Path 2: $D"
-            echo "Missing .sync marker in Path 2: $D" >&2
-            send_discord_missing_marker "$D" "Path 2"
+            log_msg "SKIPPED $SOURCE -> $D - Path 2: $MARKER_INFO"
+            echo "Path 2 ($D): $MARKER_INFO" >&2
+            send_discord_missing_marker "$D" "Path 2" "$MARKER_INFO"
+            SKIP_WHY="$(marker_word $MRC) in Path 2"
             RC=3
         fi
     done
@@ -2849,7 +5334,7 @@ run_job() {
     COUNT_FILE=""
     case "$RC" in
         0) set_status ok "${N:-0}" "$([[ "$SYNC_MODE" == "bisync" ]] && echo "sides=$SIDES")" ;;
-        3) set_status skipped "${N:-0}" "no .sync marker in Path 2" ;;
+        3) set_status skipped "${N:-0}" "${SKIP_WHY:-no .sync marker in Path 2}" ;;
         4) set_status busy 0 "an earlier run was still going" ;;
         *) set_status error "${N:-0}" "exit code $RC" ;;
     esac
@@ -2871,7 +5356,13 @@ case "$1" in
     --check)
         RC=0
         for P in "$SOURCE" "${DESTS[@]}"; do
-            if has_marker "$P"; then echo "OK       $P"; else echo "MISSING  $P"; RC=3; fi
+            check_marker "$P"; MRC=$?
+            case $MRC in
+                0) echo "OK        $P" ;;
+                1) echo "MISSING   $P"; RC=3 ;;
+                2) echo "LOST      $P  ($MARKER_INFO)"; RC=3 ;;
+                *) echo "REPLACED  $P  ($MARKER_INFO)"; RC=3 ;;
+            esac
         done
         exit $RC
         ;;
@@ -3105,9 +5596,10 @@ def render_sync_script(state: dict, job: dict) -> str:
         "SOURCE": job["source"],
         "DESTS": " ".join(f'"{_bash_dq(d)}"' for d in sync_dests(job)),
         "MODE": job.get("mode", "oneway"),
+        "TOOL": "rsync" if job.get("tool") == "rsync" else "rclone",
         "WATCH": sync_watch_sides(job),
         "BISYNC_EXTRA": '"--compare" "size,checksum" "--download-hash"' if job.get("download_hash") else "",
-        "WEBHOOK": state.get("discord_webhook", ""),
+        "WEBHOOK": job_webhook(state, job),
         "LOG_DIR": str(SYNC_LOGS_DIR),
         "LOCK_DIR": str(SYNC_LOCK_DIR),
         "STATUS_DIR": str(SYNC_STATUS_DIR),
@@ -3120,7 +5612,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "RCLONE_CONFIG": str(rclone_config_path()),
         "PATH": extra_path or "/usr/bin",
     }
-    out = SYNC_SCRIPT_TEMPLATE
+    out = SYNC_SCRIPT_TEMPLATE.replace("@@MARKER_FUNCS@@", marker_check_bash())
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
         safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA") else _bash_dq(val)
@@ -3357,6 +5849,23 @@ def migrate_legacy_sync_setup(state: dict) -> list[str]:
         bak = SYNC_SCRIPT_PATH.with_name("rclone-sync.sh.legacy-bak")
         os.replace(SYNC_SCRIPT_PATH, bak)
         notes.append(f"old combined script kept as {bak.name}")
+    stale_root = []
+    for job in state.get("syncs", []):
+        # Scripts from before .sync marker ids accept any .sync; bring them up to date.
+        sp = Path(job.get("script_path") or "")
+        try:
+            outdated = sp.is_file() and "backupmanager-script-format: 2" not in sp.read_text(errors="replace")
+        except OSError:
+            outdated = False
+        if outdated:
+            if job.get("trigger") == "cron-root":
+                stale_root.append(job.get("label") or job["id"])
+                continue
+            ok, msg = apply_sync_job(state, job, dict(job))
+            notes.append(f"updated {job['id']}'s script (.sync marker ids)" if ok else f"{job['id']}: {msg}")
+    if stale_root:
+        notes.append("root-scheduled job(s) " + ", ".join(stale_root) + " still use the old .sync check: "
+                     "Edit → Save them once")
     if had_service or notes or changed:
         for job in state.get("syncs", []):
             if job.get("trigger") == "cron-root":
@@ -3369,41 +5878,537 @@ def migrate_legacy_sync_setup(state: dict) -> list[str]:
     return notes
 
 
-# --- MARKERS & SYNC-LOOP GUARD ---
-def ensure_sync_marker(location: str) -> tuple[bool, str]:
-    """Create the .sync safety marker in a local folder or remote path (and the folder itself)."""
+# --- .sync MARKER IDENTITY ---
+# Every .sync marker carries a random id, and backupmanager records ("pins") that id per location
+# in CONFIG_DIR/sync-markers/. Syncs and backups only run when the marker that's there is the one
+# that was recorded. When a drive or rclone mount drops off, the folder left behind has no marker
+# (LOST); a fresh `touch .sync` or a copied marker has the wrong id (REPLACED). Neither is
+# recreated automatically: the Lost .sync Markers dialog shows what changed and asks first.
+MARKER_PIN_DIR = CONFIG_DIR / "sync-markers"
+MARKER_HEADER = ("# backupmanager .sync safety marker: syncs and backups only run while this file is here.\n"
+                 "# Don't copy it into other folders. If it's lost, use 'Lost .sync Markers…' in backupmanager.\n")
+MARKER_ICONS = {"ok": "✅", "missing": "❌", "lost": "🚫", "replaced": "⛔", "unknown": "⚠️"}
+MARKER_WORDS = {"ok": "OK", "missing": "no marker yet", "lost": "LOST", "replaced": "REPLACED",
+                "unknown": "couldn't check"}
+
+
+def _marker_loc(location: str) -> str:
+    # Same as bash "${P%/}": one trailing slash removed, so both sides hash the same string.
+    return location[:-1] if location.endswith("/") else location
+
+
+def marker_key(location: str) -> str:
+    return hashlib.sha256(_marker_loc(location).encode()).hexdigest()[:16]
+
+
+def marker_pin_path(location: str) -> Path:
+    return MARKER_PIN_DIR / marker_key(location)
+
+
+def parse_marker_text(text: str) -> dict:
+    out: dict = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, _, v = line.partition("=")
+            out.setdefault(k.strip(), v.strip())
+    return out
+
+
+def read_pin(location: str) -> dict | None:
+    try:
+        pin = parse_marker_text(marker_pin_path(location).read_text(errors="replace"))
+    except OSError:
+        return None
+    return pin if pin.get("id") else None
+
+
+def write_pin(location: str, info: dict) -> None:
+    MARKER_PIN_DIR.mkdir(parents=True, exist_ok=True)
+    keys = ("id", "created", "generation", "host", "mount", "filesystem", "replaces")
+    body = "".join(f"{k}={info[k]}\n" for k in keys if info.get(k))
+    body += f"location={_marker_loc(location) or '/'}\npinned={datetime.now().astimezone().isoformat(timespec='seconds')}\n"
+    marker_pin_path(location).write_text(body)
+
+
+def forget_pin(location: str) -> None:
+    marker_pin_path(location).unlink(missing_ok=True)
+
+
+def _marker_file(location: str) -> str:
+    return join_location(location, ".sync") if is_rclone_remote(location) else \
+        str(Path(os.path.expanduser(location)) / ".sync")
+
+
+def read_marker(location: str) -> tuple[str, dict]:
+    """('present', fields) / ('absent', {}) / ('unknown', {'error': …}) — never creates anything."""
+    if is_ssh_location(location):
+        _, path = ssh_location_parts(location)
+        rc, out, err = ssh_loc_run(location, f"cat -- {shlex.quote(path.rstrip('/') + '/.sync')}")
+        if rc == 0:
+            return "present", parse_marker_text(out[:4096])
+        if rc in (255, 124, 127):
+            return "unknown", {"error": (err.strip().splitlines() or ["ssh failed"])[-1]}
+        return "absent", {}
+    if is_rclone_remote(location):
+        if not shutil.which("rclone"):
+            return "unknown", {"error": "rclone is not installed"}
+        try:
+            res = subprocess.run(["rclone", "cat", _marker_file(location)], capture_output=True, text=True,
+                                 timeout=60)
+        except subprocess.TimeoutExpired:
+            return "unknown", {"error": "the remote didn't answer within 60 s"}
+        if res.returncode == 0:
+            return "present", parse_marker_text(res.stdout[:4096])
+        err = res.stderr.strip()
+        if re.search(r"not found|doesn't exist|does not exist|no such file", err, re.I):
+            return "absent", {}
+        return "unknown", {"error": (err.splitlines() or ["rclone cat failed"])[-1]}
+    f = Path(_marker_file(location))
+    try:
+        if f.is_file():
+            with open(f, errors="replace") as fh:
+                return "present", parse_marker_text(fh.read(4096))
+    except OSError as e:
+        return "unknown", {"error": e.strerror or str(e)}
+    return "absent", {}
+
+
+def local_mount_info(location: str) -> tuple[str, str]:
+    """(mount point, 'device (fstype)') of the filesystem holding the folder, or the nearest parent
+    that exists. A folder on an unplugged drive shows up here as being on / (or /home)."""
+    p = Path(os.path.expanduser(location))
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    try:
+        p = p.resolve()
+    except OSError:
+        pass
+    mp = p
+    while not os.path.ismount(mp) and mp != mp.parent:
+        mp = mp.parent
+    src = ""
+    try:
+        for line in Path("/proc/self/mountinfo").read_text().splitlines():
+            parts = line.split()
+            if len(parts) > 6 and parts[4].replace("\\040", " ") == str(mp) and "-" in parts:
+                i = parts.index("-")
+                src = f"{parts[i + 2]} ({parts[i + 1]})"
+    except (OSError, IndexError):
+        pass
+    return str(mp), src
+
+
+def fstab_mount_points() -> list[str]:
+    out = []
+    try:
+        for line in Path("/etc/fstab").read_text().splitlines():
+            f = line.split()
+            if len(f) >= 3 and not f[0].startswith("#") and f[1].startswith("/") and f[2] != "swap":
+                out.append(f[1].replace("\\040", " ").rstrip("/") or "/")
+    except OSError:
+        pass
+    return out
+
+
+def _is_under(path: str, root: str) -> bool:
+    root = root.rstrip("/") or "/"
+    return root != "/" and (path == root or path.startswith(root + "/"))
+
+
+def unmounted_drive_problem(location: str, mounts: list[dict] | None = None,
+                            pin: dict | None = None) -> str | None:
+    """Why this local folder looks like it's sitting where a drive or mount should be, or None."""
+    if is_remote_location(location):
+        return None
+    path = os.path.abspath(os.path.expanduser(location))
+    for m in mounts or []:
+        mp = (m.get("mount_point") or "").rstrip("/")
+        if mp and _is_under(path, mp) and not os.path.ismount(mp):
+            return (f"{path} is inside the rclone mount {mp} ({m.get('remote', 'remote')}), which isn't "
+                    "mounted right now.")
+    for mp in fstab_mount_points():
+        if _is_under(path, mp) and not os.path.ismount(mp):
+            return f"{path} is on {mp} (from /etc/fstab), which isn't mounted right now."
+    parts = Path(path).parts
+    drive = None
+    if len(parts) >= 3 and parts[1] == "media":
+        drive = Path(*parts[:3]) if os.path.ismount(Path(*parts[:3])) or len(parts) < 4 else Path(*parts[:4])
+    elif len(parts) >= 5 and parts[1] == "run" and parts[2] == "media":
+        drive = Path(*parts[:5])
+    elif len(parts) >= 3 and parts[1] == "mnt":
+        drive = Path(*parts[:3])
+    if drive and not os.path.ismount(drive):
+        try:
+            empty = not drive.is_dir() or not any(drive.iterdir())
+        except OSError:
+            empty = True
+        if empty:
+            return f"Nothing is mounted at {drive} (it's {'empty' if drive.is_dir() else 'missing'})."
+    if pin and pin.get("mount"):
+        mp, src = local_mount_info(path)
+        if mp != pin["mount"]:
+            was = pin.get("filesystem") or "a filesystem"
+            return (f"When its marker was made, {path} was on {was} mounted at {pin['mount']}; now it's on "
+                    f"{src or 'the filesystem'} at {mp}. The drive or mount that holds it is probably offline.")
+    return None
+
+
+def new_marker_info(location: str, generation: int = 1) -> dict:
+    info = {"id": secrets.token_hex(8), "created": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "generation": str(generation), "host": socket.gethostname(),
+            "location": _marker_loc(location) or "/"}
+    if not is_remote_location(location):
+        info["mount"], info["filesystem"] = local_mount_info(location)
+    return info
+
+
+def write_marker(location: str, info: dict) -> tuple[bool, str]:
+    text = MARKER_HEADER + "".join(f"{k}={info[k]}\n" for k in ("id", "created", "generation", "host", "location")
+                                   if info.get(k))
+    if is_ssh_location(location):
+        _, path = ssh_location_parts(location)
+        rc, out, err = ssh_loc_run(location, f"cat > {shlex.quote(path.rstrip('/') + '/.sync')}", input_text=text)
+        return rc == 0, (err.strip().splitlines() or [""])[-1]
     if is_rclone_remote(location):
         if not shutil.which("rclone"):
             return False, "rclone is not installed"
-        target = join_location(location, ".sync")
-        subprocess.run(["rclone", "mkdir", location], capture_output=True, text=True, timeout=120)
-        res = subprocess.run(["rclone", "touch", target], capture_output=True, text=True, timeout=120)
+        try:
+            res = subprocess.run(["rclone", "rcat", _marker_file(location)], input=text, capture_output=True,
+                                 text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            return False, "the remote didn't answer"
         if res.returncode != 0:
-            return False, (res.stderr or res.stdout).strip().splitlines()[-1:][0] if (res.stderr or res.stdout).strip() else "rclone touch failed"
+            return False, ((res.stderr or res.stdout).strip().splitlines() or ["rclone rcat failed"])[-1]
         return True, ""
     try:
-        p = Path(os.path.expanduser(location))
-        p.mkdir(parents=True, exist_ok=True)
-        (p / ".sync").touch(exist_ok=True)
+        Path(_marker_file(location)).write_text(text)  # never creates the folder itself
         return True, ""
     except OSError as e:
         return False, e.strerror or str(e)
 
 
-def sync_marker_present(location: str) -> bool | None:
-    """True/False, or None when it couldn't be checked (rclone missing / remote unreachable)."""
-    if is_rclone_remote(location):
-        if not shutil.which("rclone"):
-            return None
+def marker_status(location: str, upgrade: bool = False) -> dict:
+    """state: ok / missing (never set up) / lost (recorded marker gone) / replaced (different marker)
+    / unknown. With upgrade=True a marker that's present but not recorded yet is recorded, and an
+    empty .sync from an older version gets an id first — its being there shows the folder is real."""
+    pin = read_pin(location)
+    present, marker = read_marker(location)
+    res = {"location": location, "pin": pin, "marker": marker, "upgraded": False}
+    if present == "unknown":
+        res["state"] = "unknown"
+    elif present == "absent":
+        res["state"] = "lost" if pin else "missing"
+    elif pin:
+        res["state"] = "ok" if marker.get("id") == pin["id"] else "replaced"
+    else:
+        res["state"] = "ok"
+        if upgrade:
+            if marker.get("id"):
+                write_pin(location, marker)
+            else:
+                info = new_marker_info(location)
+                ok, _ = write_marker(location, info)
+                if ok:
+                    write_pin(location, info)
+                    res["upgraded"] = True
+    return res
+
+
+def check_markers(locations: list[str], upgrade: bool = False, timeout: float = 25.0,
+                  progress=None) -> dict[str, dict]:
+    """marker_status for many locations at once. A location that doesn't answer in time (a hung
+    rclone mount, a slow remote) is reported as 'unknown' instead of holding up the rest. Daemon
+    threads, so a check stuck on a frozen mount can't stop the app from quitting."""
+    import queue
+    locs = list(dict.fromkeys(locations))
+    out: dict[str, dict] = {}
+    results: "queue.Queue[tuple[str, dict]]" = queue.Queue()
+
+    def one(loc: str) -> None:
         try:
-            res = subprocess.run(["rclone", "lsf", "--files-only", "--max-depth", "1", "--include", "/.sync",
-                                  location.rstrip("/")], capture_output=True, text=True, timeout=60)
+            results.put((loc, marker_status(loc, upgrade)))
+        except Exception as e:  # noqa: BLE001 — one bad location mustn't hide the others
+            results.put((loc, {"location": loc, "state": "unknown", "pin": read_pin(loc),
+                               "marker": {"error": str(e)}, "upgraded": False}))
+
+    for loc in locs:
+        threading.Thread(target=one, args=(loc,), daemon=True, name="marker-check").start()
+    deadline = time.monotonic() + timeout
+    while len(out) < len(locs):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        try:
+            loc, st = results.get(timeout=left)
+        except queue.Empty:
+            break
+        out[loc] = st
+        if progress:
+            progress(len(out), len(locs), loc)
+    for loc in locs:
+        if loc not in out:
+            out[loc] = {"location": loc, "state": "unknown", "pin": read_pin(loc), "upgraded": False,
+                        "marker": {"error": f"no answer within {int(timeout)} s (hung mount or slow remote?)"}}
+    return out
+
+
+def marker_problem_text(st: dict) -> str:
+    pin = st.get("pin") or {}
+    if st["state"] == "lost":
+        return (f"the .sync marker recorded here (made {pin.get('created', '?')}) is gone: the drive or "
+                "mount may be offline, or the folder was replaced")
+    if st["state"] == "replaced":
+        found = st["marker"].get("id") or "a plain .sync with no id"
+        return f"the .sync here ({found}) isn't the one recorded ({pin.get('id', '?')})"
+    if st["state"] == "unknown":
+        return "couldn't check: " + st["marker"].get("error", "unreachable")
+    return "no .sync marker"
+
+
+def ensure_sync_marker(location: str, mounts: list[dict] | None = None,
+                       create_folder: bool = True) -> tuple[bool, str]:
+    """Put a new .sync marker in a folder that has never had one. Refuses when a recorded marker
+    went missing or was replaced, or when the folder looks like an unmounted drive's mount point."""
+    st = marker_status(location, upgrade=True)
+    if st["state"] == "ok":
+        return True, ""
+    if st["state"] in ("lost", "replaced", "unknown"):
+        extra = "" if st["state"] == "unknown" else \
+            " Not recreating it: check the drive/mount, then use 🛟 Lost .sync Markers… on the Sync page."
+        return False, marker_problem_text(st) + "." + extra
+    problem = unmounted_drive_problem(location, mounts)
+    if problem:
+        return False, problem + " Mount it first."
+    if is_ssh_location(location):
+        _, path = ssh_location_parts(location)
+        cmd = f"mkdir -p {shlex.quote(path)}" if create_folder else f"test -d {shlex.quote(path)}"
+        if ssh_loc_run(location, cmd)[0] != 0:
+            return False, "the folder doesn't exist on that host (or it can't be reached with your SSH key)"
+    elif is_rclone_remote(location):
+        if create_folder:
+            subprocess.run(["rclone", "mkdir", location], capture_output=True, text=True, timeout=120)
+        elif subprocess.run(["rclone", "lsf", "--max-depth", "1", location], capture_output=True,
+                            timeout=120).returncode != 0:
+            return False, "the folder doesn't exist on the remote"
+    else:
+        p = Path(os.path.expanduser(location))
+        if not p.is_dir():
+            if not create_folder:
+                return False, "the folder doesn't exist"
+            try:
+                p.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                return False, e.strerror or str(e)
+    info = new_marker_info(location)
+    ok, err = write_marker(location, info)
+    if ok:
+        write_pin(location, info)
+    return ok, err
+
+
+def reestablish_marker(location: str, mounts: list[dict] | None = None,
+                       allow_moved: bool = False) -> tuple[bool, str]:
+    """Replace a LOST/REPLACED marker with a new one (next generation). Never creates the folder."""
+    pin = read_pin(location) or {}
+    if not allow_moved:
+        problem = unmounted_drive_problem(location, mounts, pin)
+        if problem:
+            return False, problem
+    if is_ssh_location(location):
+        if ssh_loc_run(location, f"test -d {shlex.quote(ssh_location_parts(location)[1])}")[0] != 0:
+            return False, "the folder doesn't exist on that host (or it's unreachable)"
+    elif is_rclone_remote(location):
+        if subprocess.run(["rclone", "lsf", "--max-depth", "1", location], capture_output=True,
+                          timeout=120).returncode != 0:
+            return False, "the folder doesn't exist on the remote (or it's unreachable)"
+    elif not Path(os.path.expanduser(location)).is_dir():
+        return False, "the folder doesn't exist"
+    try:
+        gen = int(pin.get("generation", "1")) + 1 if pin else 1
+    except ValueError:
+        gen = 2
+    info = new_marker_info(location, gen)
+    if pin.get("id"):
+        info["replaces"] = pin["id"]
+    ok, err = write_marker(location, info)
+    if ok:
+        write_pin(location, info)
+    return ok, err
+
+
+def marker_diagnostics(location: str, mounts: list[dict] | None = None, st: dict | None = None) -> list[str]:
+    st = st or marker_status(location)
+    pin = st.get("pin") or {}
+    lines = []
+    if pin:
+        where = f" on {pin['filesystem']} at {pin['mount']}" if pin.get("mount") else ""
+        lines.append(f"Recorded marker: made {pin.get('created', '?')} by host '{pin.get('host', '?')}'{where} "
+                     f"(generation {pin.get('generation', '1')}).")
+    if st["state"] == "lost":
+        lines.append("Now: there's no .sync file here.")
+    elif st["state"] == "replaced":
+        m = st["marker"]
+        lines.append(f"Now: a different .sync — " + (f"made {m.get('created', '?')} on {m.get('host', '?')}"
+                                                     if m.get("id") else "an empty one (someone ran touch .sync?)"))
+    if is_ssh_location(location):
+        rc, out, _ = ssh_loc_run(location, f"ls -A {shlex.quote(ssh_location_parts(location)[1])}")
+        n = len([x for x in out.splitlines() if x.strip() and x.strip() != ".sync"])
+        lines.append(f"Folder on host: {n} item(s) at the top level." if rc == 0 else "Folder on host: not found or unreachable.")
+    elif is_rclone_remote(location):
+        try:
+            res = subprocess.run(["rclone", "lsf", "--max-depth", "1", location], capture_output=True, text=True,
+                                 timeout=60)
+            n = len([x for x in res.stdout.splitlines() if x.strip() and x.strip() != ".sync"])
+            lines.append(f"Remote folder: {n} item(s) at the top level." if res.returncode == 0
+                         else "Remote folder: not found or unreachable.")
         except subprocess.TimeoutExpired:
-            return None
-        if res.returncode != 0:
-            return False if "not found" in res.stderr.lower() else None
-        return ".sync" in res.stdout.split()
-    return Path(os.path.expanduser(location), ".sync").is_file()
+            lines.append("Remote folder: didn't answer.")
+    else:
+        p = Path(os.path.expanduser(location))
+        try:
+            if p.is_dir():
+                n = len([x for x in p.iterdir() if x.name != ".sync"])
+                lines.append(f"Folder: {n} item(s) at the top level." + (" ⚠️ It's EMPTY." if n == 0 else ""))
+            else:
+                lines.append("Folder: doesn't exist.")
+        except OSError as e:
+            lines.append(f"Folder: can't be read ({e.strerror or e}).")
+        mp, src = local_mount_info(location)
+        lines.append(f"Filesystem now: {src or '?'} mounted at {mp}.")
+    return lines
+
+
+def marker_locations(state: dict) -> dict[str, list[str]]:
+    """Every location that needs a .sync marker → what uses it."""
+    uses: dict[str, list[str]] = {}
+    for j in state.get("syncs", []):
+        name = j.get("label") or j["id"]
+        uses.setdefault(j["source"], []).append(f"sync '{name}' (Path 1)")
+        for d in sync_dests(j):
+            uses.setdefault(d, []).append(f"sync '{name}' (Path 2)")
+    for j in state.get("restic_jobs", []):
+        for src in job_sources(j):
+            uses.setdefault(src, []).append(f"Restic backup '{j.get('name')}'")
+    for j in state.get("backup_jobs", []):
+        label = BACKUP_ENGINES.get(j.get("engine"), {}).get("label", j.get("engine", "backup"))
+        for src in job_sources(j):
+            uses.setdefault(src, []).append(f"{label} backup '{j.get('name')}'")
+    return uses
+
+
+def oneway_jobs_from(state: dict, location: str) -> list[str]:
+    """One-way sync jobs that would mirror this location over their Path 2."""
+    return [j.get("label") or j["id"] for j in state.get("syncs", [])
+            if j.get("mode", "oneway") == "oneway" and j["source"] == location]
+
+
+def reset_bisync_baselines(state: dict, location: str) -> int:
+    """Two-way jobs touching a re-established location rebuild their baseline (--resync never deletes)
+    instead of treating every file missing from it as deleted."""
+    n = 0
+    for j in state.get("syncs", []):
+        if j.get("mode") != "bisync":
+            continue
+        for d in sync_dests(j):
+            if location in (j["source"], d):
+                h = hashlib.md5(f"{j['source']}|{d}".encode()).hexdigest()
+                for suffix in (".init", ".root.init"):
+                    f = BISYNC_STATE_DIR / f"bisync_{h}{suffix}"
+                    if f.exists():
+                        f.unlink(missing_ok=True)
+                        n += 1
+    return n
+
+
+MARKER_CHECK_BASH = r"""# --- .sync safety markers (generated by backupmanager) ---
+# check_marker PATH: 0 = the marker recorded for this folder is there; 1 = no marker; 2 = LOST (a
+# recorded marker is gone: unplugged drive, dropped rclone mount, wrong folder); 3 = REPLACED (a
+# different .sync than the one recorded, e.g. a fresh `touch .sync`). MARKER_INFO explains 2 and 3.
+MARKER_PIN_DIR="@@PIN_DIR@@"
+MARKER_INFO=""
+marker_field() { sed -n "s/^$1=//p" | head -n 1 | tr -d '\r[:space:]'; }
+marker_pin_file() { printf '%s/%s' "$MARKER_PIN_DIR" "$(printf '%s' "$1" | sha256sum | cut -c1-16)"; }
+check_marker() {
+    local P="${1%/}" PINF PIN="" TEXT="" MID MF PRESENT=0
+    PINF=$(marker_pin_file "$P")
+    [[ -f "$PINF" ]] && PIN=$(marker_field id < "$PINF")
+    MARKER_INFO=""
+    if [[ "$P" =~ ^[^/:@]+@[^/:]+:/ ]]; then
+        # rsync over SSH: user@host:/path
+        MF="$P/.sync"
+        if TEXT=$(ssh -o BatchMode=yes -o ConnectTimeout=15 "${P%%:*}" "cat -- $(printf '%q' "${P#*:}/.sync")" 2>/dev/null); then PRESENT=1; fi
+    elif [[ "$P" =~ ^[^/:]+: ]]; then
+        if [[ "$P" == *: ]]; then MF="$P.sync"; else MF="$P/.sync"; fi
+        if TEXT=$(rclone cat "$MF" 2>/dev/null); then PRESENT=1; fi
+        declare -F give_back >/dev/null && give_back "$RCLONE_CONFIG"
+    else
+        MF="$P/.sync"
+        if [[ -f "$MF" ]]; then PRESENT=1; TEXT=$(head -c 4096 "$MF" 2>/dev/null); fi
+    fi
+    MID=$(marker_field id <<< "$TEXT")
+    if [[ $PRESENT -eq 0 ]]; then
+        if [[ -n "$PIN" ]]; then
+            MARKER_INFO="the .sync marker recorded for it ($(marker_field created < "$PINF")) is gone - drive unplugged, mount dropped or folder replaced?"
+            return 2
+        fi
+        MARKER_INFO="no .sync marker"
+        return 1
+    fi
+    if [[ -n "$PIN" ]]; then
+        [[ "$MID" == "$PIN" ]] && return 0
+        MARKER_INFO="its .sync (${MID:-plain, no id}) isn't the one recorded for it ($PIN) - a new or different folder?"
+        return 3
+    fi
+    [[ "${MARKER_CAN_PIN:-0}" == 1 ]] && pin_marker "$P" "$MF" "$MID" "$TEXT"
+    return 0
+}
+# First sighting of a marker that isn't recorded yet: record it (an empty .sync from an older version
+# gets an id first, so a later `touch .sync` in an empty folder can be told apart from it).
+pin_marker() {
+    local P="$1" MF="$2" MID="$3" TEXT="$4" PINF NOW CREATED
+    PINF=$(marker_pin_file "$P")
+    NOW=$(date -Iseconds)
+    CREATED=$(marker_field created <<< "$TEXT")
+    if [[ -z "$MID" ]]; then
+        MID=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+        CREATED="$NOW"
+        TEXT="# backupmanager .sync safety marker: syncs and backups only run while this file is here.
+# Don't copy it into other folders. If it's lost, use 'Lost .sync Markers…' in backupmanager.
+id=$MID
+created=$NOW
+generation=1
+host=$(hostname)
+location=$P"
+        if [[ "$P" =~ ^[^/:@]+@[^/:]+:/ ]]; then
+            printf '%s\n' "$TEXT" | ssh -o BatchMode=yes -o ConnectTimeout=15 "${P%%:*}" \
+                "cat > $(printf '%q' "${P#*:}/.sync")" 2>/dev/null || return 0
+        elif [[ "$P" =~ ^[^/:]+: ]]; then
+            printf '%s\n' "$TEXT" | rclone rcat "$MF" 2>/dev/null || return 0
+            declare -F give_back >/dev/null && give_back "$RCLONE_CONFIG"
+        else
+            { printf '%s\n' "$TEXT" > "$MF"; } 2>/dev/null || return 0
+            declare -F give_back >/dev/null && give_back "$MF"
+        fi
+    fi
+    mkdir -p "$MARKER_PIN_DIR" 2>/dev/null || return 0
+    { printf 'id=%s\ncreated=%s\ngeneration=1\nhost=%s\nlocation=%s\npinned=%s\n' \
+        "$MID" "${CREATED:-$NOW}" "$(hostname)" "$P" "$NOW" > "$PINF"; } 2>/dev/null
+    declare -F give_back >/dev/null && give_back "$MARKER_PIN_DIR" "$PINF"
+    return 0
+}
+"""
+
+
+def marker_check_bash() -> str:
+    return MARKER_CHECK_BASH.replace("@@PIN_DIR@@", _bash_dq(str(MARKER_PIN_DIR)))
+
+
+# --- MARKERS & SYNC-LOOP GUARD ---
+def sync_marker_present(location: str) -> bool | None:
+    """True when the recorded marker is there, False when missing/lost/replaced, None if unreachable."""
+    st = marker_status(location)["state"]
+    return None if st == "unknown" else st == "ok"
 
 
 def _norm_rel(p: str) -> str:
@@ -3511,7 +6516,7 @@ def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     keep_weekly = int(job.get("keep_weekly", 4))
     keep_monthly = int(job.get("keep_monthly", 6))
     schedule = job.get("schedule", "daily").strip()
-    discord_webhook = state.get("discord_webhook", "")
+    discord_webhook = job_webhook(state, job)
 
     # Each line carries its own continuation so an empty list leaves no blank line
     # (a blank line would end the `restic backup` command early).
@@ -3664,16 +6669,17 @@ if [[ "$1" == "--prune-only" ]]; then
     exit $RC_ALL
 fi
 
-# Every source folder must exist and carry its .sync marker, or nothing is backed up.
+{marker_check_bash()}
+# Every source folder must exist and carry its recorded .sync marker, or nothing is backed up.
 for S in "${{SOURCE_DIRS[@]}}"; do
     if [[ ! -d "$S" ]]; then
         log_line "ERROR: Source directory $S does not exist."
         notify_discord "⚠️ Restic Backup Failed" 15158332 "Source directory $S does not exist."
         exit 1
     fi
-    if [[ ! -f "${{S%/}}/.sync" ]]; then
-        log_line "ABORTED: Missing .sync safety marker in $S"
-        notify_discord "🛑 Restic Backup Aborted (Missing .sync)" 15105570 "Missing .sync safety marker in $S"
+    if ! check_marker "$S"; then
+        log_line "ABORTED: $S: $MARKER_INFO"
+        notify_discord "🛑 Restic Backup Aborted (.sync marker)" 15105570 "$S: $MARKER_INFO"
         exit 1
     fi
 done
@@ -3798,11 +6804,41 @@ def sanitize_slug(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "-", (name or "").strip()).strip("-.")
 
 
+def is_ssh_location(spec: str) -> bool:
+    """'user@host:/path' — an rsync-over-SSH location (needs the user@ part and an absolute path)."""
+    return bool(spec) and re.match(r"^[^/:@\s]+@[^/:\s]+:/", spec) is not None
+
+
+def ssh_location_parts(spec: str) -> tuple[str, str]:
+    host, _, path = spec.partition(":")
+    return host, path
+
+
 def is_rclone_remote(spec: str) -> bool:
-    """True for 'remote:' / 'remote:path' (not local paths, not ssh:// or rclone:remote: specs)."""
+    """True for 'remote:' / 'remote:path' (not local paths, not ssh:// or rclone:remote: specs, not
+    user@host:/path rsync locations)."""
     if not spec or spec.startswith(("/", "~", ".")) or "://" in spec or spec.startswith("rclone:"):
         return False
+    if is_ssh_location(spec):
+        return False
     return re.match(r"^[^/:]+:", spec) is not None
+
+
+def is_remote_location(spec: str) -> bool:
+    return is_rclone_remote(spec) or is_ssh_location(spec)
+
+
+def ssh_loc_run(spec: str, command: str, input_text: str | None = None, timeout: int = 30) -> tuple[int, str, str]:
+    """Run a command on an rsync/SSH location's host (key-based, never prompts)."""
+    host, _ = ssh_location_parts(spec)
+    try:
+        res = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, command],
+                             input=input_text, capture_output=True, text=True, timeout=timeout)
+        return res.returncode, res.stdout, res.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "no answer"
+    except OSError as e:
+        return 127, "", str(e)
 
 
 def join_location(base: str, rel: str) -> str:
@@ -4073,8 +7109,9 @@ fi
 
 find "$LOG_DIR" -name "{slug}-*.log" -type f -mtime +60 -delete
 
+{marker_check_bash()}
 require_source() {{
-    # Every source folder must exist and carry its .sync marker, or nothing is backed up.
+    # Every source folder must exist and carry its recorded .sync marker, or nothing is backed up.
     local S
     for S in "${{SOURCE_DIRS[@]}}"; do
         if [[ ! -d "$S" ]]; then
@@ -4082,9 +7119,9 @@ require_source() {{
             notify_discord "⚠️ {engine_label} Backup Failed" 15158332 "Source directory $S does not exist."
             exit 1
         fi
-        if [[ ! -f "${{S%/}}/.sync" ]]; then
-            log_line "ABORTED: Missing .sync safety marker in $S"
-            notify_discord "🛑 {engine_label} Backup Aborted (Missing .sync)" 15105570 "Missing .sync safety marker in $S"
+        if ! check_marker "$S"; then
+            log_line "ABORTED: $S: $MARKER_INFO"
+            notify_discord "🛑 {engine_label} Backup Aborted (.sync marker)" 15105570 "$S: $MARKER_INFO"
             exit 1
         fi
     done
@@ -4483,7 +7520,7 @@ def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     label = BACKUP_ENGINES[engine]["label"]
     script = _backup_script_preamble(
         label, slug, unit_base, job_sources(job), ", ".join(r["repo"] for r in restic_repos(job)),
-        state.get("discord_webhook", ""), log_dir
+        job_webhook(state, job), log_dir
     ) + body
     script_path = backup_script_path(engine, slug)
     script_path.write_text(script)
@@ -4908,6 +7945,8 @@ apply)
         echo "echo 'backupmanager: SSH hardening was rolled back'"
     } > "$RESTORE"
     install -m 0644 "$NEW" "$DROPIN" || { sh "$RESTORE" >/dev/null 2>&1; die "could not write $DROPIN"; }
+    # Fedora/RHEL: sshd only reads files carrying the etc_t label.
+    command -v restorecon >/dev/null 2>&1 && restorecon -F "$DROPIN" "$MAIN" 2>/dev/null
     if ! ERR=$("$SSHD" -t 2>&1); then
         sh "$RESTORE" >/dev/null 2>&1
         die "sshd rejected the new settings, so nothing was changed: $ERR"
@@ -5000,6 +8039,178 @@ def ssh_session_command(h: dict, command: str = "") -> list[str]:
     if command:
         args = args[:1] + ["-t"] + args[1:] + [command]
     return args
+
+
+# --- MANAGING REMOTE SYSTEMS: run this same backupmanager on another machine over SSH ---
+REMOTE_SCRIPT = "~/.local/bin/backupmanager.py"   # where the copy lives on the remote (expanded there)
+REMOTE_MIN_PY = (3, 10)
+REMOTE_PROBE = r"""
+echo "BM_PY=$(command -v python3 || true)"
+python3 -c 'import sys; print("BM_PYVER=%d.%d" % sys.version_info[:2])' 2>/dev/null
+f="$HOME/.local/bin/backupmanager.py"
+if [ -f "$f" ]; then sed -n 's/^APP_VERSION = "\([^"]*\)".*/BM_RVER=\1/p' "$f" | head -n 1; fi
+if [ -r /etc/os-release ]; then . /etc/os-release; echo "BM_OS=$PRETTY_NAME"; echo "BM_OSID=$ID $ID_LIKE"; fi
+echo "BM_HOME=$HOME"
+for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
+  [ -f "$rc" ] && sed -n 's/^# BM_LOGIN_MODE=\(.*\)$/BM_LOGIN=\1/p' "$rc" | head -n 1
+done
+[ -e "$HOME/.local/bin/backupmanager" ] && echo "BM_CMD=yes"
+echo "BM_SHELL=$(basename "${SHELL:-sh}")"
+"""
+
+
+LOGIN_MODES = [("Don't start it when I log in (just install)", "off"),
+               ("Ask each time I log in over SSH (no after 10 s)", "ask"),
+               ("Start it every time I log in over SSH (Enter within 3 s = plain shell)", "always")]
+
+# Sent to the remote's python3 on stdin: edits ~/.bashrc (and ~/.zshrc if used) idempotently.
+REMOTE_LOGIN_SETUP = r"""
+import os, re, sys, pathlib
+mode, add_cmd = sys.argv[1], sys.argv[2] == "1"
+home = pathlib.Path.home()
+BEGIN = "# >>> backupmanager (managed by backupmanager; change it from backupmanager's SSH page) >>>"
+END = "# <<< backupmanager <<<"
+script = home / ".local/bin/backupmanager.py"
+link = home / ".local/bin/backupmanager"
+lines = [BEGIN, f"# BM_LOGIN_MODE={mode}",
+         'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH"; export PATH ;; esac']
+if mode in ("ask", "always"):
+    # Only for an interactive SSH login with a terminal: never for scp/rsync/sftp, commands run over
+    # ssh (backupmanager's own checks and copies), tmux/screen panes, or a shell opened inside it.
+    lines += ['if [ -n "$SSH_TTY" ] && [ -t 0 ] && [ -z "$BACKUPMANAGER_RUNNING" ] && [ -z "$TMUX$STY" ] \\',
+              '   && [ -f "$HOME/.local/bin/backupmanager.py" ] && command -v python3 >/dev/null 2>&1; then',
+              '  case $- in *i*)']
+    if mode == "ask":
+        lines += ["    printf '\\nStart backupmanager? [y/N] (10 s) '",
+                  "    if read -t 10 bm_ans; then case \"$bm_ans\" in y|Y|yes|YES)",
+                  '      BACKUPMANAGER_RUNNING=1 python3 "$HOME/.local/bin/backupmanager.py" ;; esac; else echo; fi',
+                  "    unset bm_ans ;;"]
+    else:
+        lines += ["    printf '\\nStarting backupmanager - press Enter within 3 s for a plain shell... '",
+                  '    if ! read -t 3 bm_ans; then echo; BACKUPMANAGER_RUNNING=1 python3 "$HOME/.local/bin/backupmanager.py"; fi',
+                  "    unset bm_ans ;;"]
+    lines += ["  esac", "fi"]
+lines.append(END)
+block = "\n".join(lines) + "\n"
+pat = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END) + r"\n?", re.S)
+shell = os.path.basename(os.environ.get("SHELL", ""))
+targets = [home / ".bashrc"]
+if (home / ".zshrc").exists() or shell == "zsh":
+    targets.append(home / ".zshrc")
+for f in targets:
+    old = f.read_text() if f.exists() else ""
+    new = pat.sub("", old).rstrip("\n")
+    if mode != "remove":
+        new = (new + "\n\n" if new else "") + block
+    elif new:
+        new += "\n"
+    if new != old:
+        bak = f.with_name(f.name + ".bak-backupmanager")
+        if f.exists() and not bak.exists():
+            bak.write_text(old)
+        f.write_text(new)
+        print(f"BM_EDITED={f}")
+if mode != "remove" and add_cmd and script.exists():
+    if link.is_symlink() or not link.exists():
+        if link.is_symlink():
+            link.unlink()
+        link.symlink_to("backupmanager.py")
+        print("BM_CMD=yes")
+elif link.is_symlink():
+    link.unlink()
+    print("BM_CMD=removed")
+if mode == "remove" and sys.argv[3:] == ["purge"] and script.exists():
+    script.unlink()
+    bak = script.with_name("backupmanager.py.bak")
+    if bak.exists():
+        bak.unlink()
+    print("BM_SCRIPT=removed")
+if shell and shell not in ("bash", "zsh", "sh", "dash"):
+    print(f"BM_WARN=your login shell is {shell}; only bash and zsh start it automatically")
+print("BM_DONE=1")
+"""
+
+
+def ssh_mux_options() -> list[str]:
+    """Share one connection between the probe, the copy and the session: one password prompt."""
+    return ["-o", "ControlMaster=auto", "-o", f"ControlPath=/tmp/backupmanager-ssh-{os.getuid()}-%C",
+            "-o", "ControlPersist=120"]
+
+
+def remote_ssh(h: dict, command: str = "", tty: bool = False, batch: bool = False, raw: bool = False) -> list[str]:
+    """ssh argv for `h`. Commands run under `sh -c` so the remote user's login shell (bash, zsh,
+    fish…) doesn't matter; raw=True passes the command as is."""
+    base = ssh_session_command(h)
+    opts = ssh_mux_options() + (["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"] if batch else [])
+    args = base[:1] + opts + (["-t"] if tty else []) + base[1:]
+    if command:
+        args.append(command if raw else "sh -c " + shlex.quote(command))
+    return args
+
+
+def remote_ssh_close(h: dict) -> list[str]:
+    base = ssh_session_command(h)
+    return base[:1] + ssh_mux_options() + ["-O", "exit"] + base[1:]
+
+
+def parse_remote_probe(out: str) -> dict:
+    info = {"python": "", "pyver": "", "version": "", "os": "", "osid": "", "home": "", "login": "",
+            "command": "", "shell": ""}
+    keys = {"BM_PY": "python", "BM_PYVER": "pyver", "BM_RVER": "version", "BM_OS": "os", "BM_OSID": "osid",
+            "BM_HOME": "home", "BM_LOGIN": "login", "BM_CMD": "command", "BM_SHELL": "shell"}
+    for line in out.splitlines():
+        k, _, v = line.strip().partition("=")
+        if k in keys:
+            info[keys[k]] = v.strip()
+    return info
+
+
+def remote_python_hint(osid: str) -> str:
+    ids = set(osid.lower().split())
+    if ids & {"debian", "ubuntu"}:
+        return "sudo apt install python3 python3-venv"
+    if ids & {"fedora", "rhel", "centos", "rocky", "almalinux"}:
+        return "sudo dnf install python3   (RHEL 8: sudo dnf install python3.11)"
+    if ids & {"arch", "manjaro", "endeavouros"}:
+        return "sudo pacman -S python"
+    return "install Python 3.10 or newer with the system's package manager"
+
+
+def remote_status_text(info: dict | None) -> str:
+    if not info:
+        return "?"
+    if info.get("error"):
+        return info["error"]
+    if not info.get("python"):
+        return "no Python 3"
+    if info.get("pyver") and version_tuple(info["pyver"]) < REMOTE_MIN_PY:
+        return f"Python {info['pyver']} (needs 3.10+)"
+    v = info.get("version")
+    if not v:
+        return "not installed"
+    if version_tuple(v) < version_tuple(APP_VERSION):
+        return f"{v} (older)"
+    login = {"ask": " · asks at login", "always": " · starts at login"}.get(info.get("login", ""), "")
+    if version_tuple(v) > version_tuple(APP_VERSION):
+        return f"{v} (newer){login}"
+    return f"{v} ✅{login}"
+
+
+def probe_remote_batch(h: dict) -> dict:
+    """Key-based (non-interactive) probe for the hosts table; never prompts."""
+    try:
+        res = subprocess.run(remote_ssh(h, REMOTE_PROBE, batch=True), capture_output=True, text=True,
+                             timeout=25, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return {"error": "no answer"}
+    except OSError:
+        return {"error": "ssh missing"}
+    if res.returncode == 255:
+        err = res.stderr.lower()
+        if "permission denied" in err or "password" in err or "publickey" in err:
+            return {"error": "needs password/key"}
+        return {"error": "unreachable"}
+    return parse_remote_probe(res.stdout)
 
 
 def ssh_base_args(h: dict, batch: bool = True) -> list[str]:
@@ -5271,15 +8482,6 @@ def rclone_remote_info() -> dict[str, dict]:
         return {}
 
 
-def rclone_config_path() -> str:
-    try:
-        res = subprocess.run(["rclone", "config", "file"], capture_output=True, text=True, timeout=10)
-        for line in reversed(res.stdout.splitlines()):
-            if line.strip().endswith(".conf"):
-                return line.strip()
-    except Exception:
-        pass
-    return str(HOME / ".config" / "rclone" / "rclone.conf")
 
 
 def _rclone_head(path: str, nbytes: int = 400) -> str:
@@ -5703,6 +8905,16 @@ def _snapshot_lib_dir(base: str) -> Path:
     return _LEGACY_ROOT_LIB_DIR if base.startswith("rclone-tui-") else ROOT_LIB_DIR
 
 
+def selinux_relabel(path: Path | str, sudo: bool = True) -> None:
+    """Fedora/RHEL: a file written via a temp file can keep the wrong SELinux label (e.g. a unit in
+    /etc/systemd/system that systemd then refuses to read). restorecon resets the policy default;
+    a no-op where SELinux isn't in use (Debian/Ubuntu/Arch)."""
+    if not shutil.which("restorecon") or not Path("/sys/fs/selinux/enforce").exists():
+        return
+    cmd = ["restorecon", "-F", str(path)]
+    subprocess.run((["sudo", "-n"] if sudo and os.geteuid() != 0 else []) + cmd, capture_output=True)
+
+
 def _sudo_install_file(content: str, dest: Path, mode: str) -> tuple[bool, str]:
     with tempfile.NamedTemporaryFile("w", delete=False) as tmp:
         tmp.write(content)
@@ -5714,12 +8926,17 @@ def _sudo_install_file(content: str, dest: Path, mode: str) -> tuple[bool, str]:
         )
     finally:
         os.unlink(tmp_path)
+    if res.returncode == 0:
+        selinux_relabel(dest)
     return res.returncode == 0, (res.stderr or res.stdout).strip()
 
 
 def _snapshot_script(job: dict) -> str:
     slug = job["name"]
     keep = max(1, int(job.get("keep", 24)))
+    days = max(0, int(job.get("max_days", 0) or 0))
+    # Rotation: keep the newest KEEP automatic snapshots, and also drop any older than MAX_DAYS (0 = no age
+    # limit). The newest one always survives. "--prune-only" rotates without taking a new snapshot.
     if job["fs"] == "zfs":
         rflag = "-r" if job.get("recursive") else ""
         return f"""#!/bin/bash
@@ -5728,16 +8945,27 @@ set -o pipefail
 DS="{_bash_dq(job['target'])}"
 PREFIX="auto-{slug}-"
 KEEP={keep}
-SNAP="$DS@${{PREFIX}}$(date +%Y-%m-%d_%H%M%S)"
-zfs snapshot {rflag} "$SNAP" || {{ echo "Snapshot of $DS failed"; exit 1; }}
-echo "Created $SNAP"
-mapfile -t SNAPS < <(zfs list -H -t snapshot -o name -s creation -d 1 "$DS" | grep -F "$DS@$PREFIX")
-N=${{#SNAPS[@]}}
-if (( N > KEEP )); then
-    for S in "${{SNAPS[@]:0:N-KEEP}}"; do
-        zfs destroy {rflag} "$S" && echo "Destroyed $S"
-    done
+MAX_DAYS={days}
+if [[ "$1" != "--prune-only" ]]; then
+    SNAP="$DS@${{PREFIX}}$(date +%Y-%m-%d_%H%M%S)"
+    zfs snapshot {rflag} "$SNAP" || {{ echo "Snapshot of $DS failed"; exit 1; }}
+    echo "Created $SNAP"
 fi
+NOW=$(date +%s)
+# oldest first: name <tab> creation (epoch)
+SNAPS=()
+# only this job's snapshots: "auto-<job>-" followed by exactly a timestamp (so job "web" never touches "web-2")
+while IFS= read -r L; do
+    [[ "${{L%%$'\t'*}}" =~ ^"$DS@$PREFIX"[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}_[0-9]{{6}}$ ]] && SNAPS+=("$L")
+done < <(zfs list -Hp -t snapshot -o name,creation -s creation -d 1 "$DS")
+N=${{#SNAPS[@]}}
+for (( i=0; i<N-1; i++ )); do
+    S="${{SNAPS[$i]%%$'\t'*}}"
+    C="${{SNAPS[$i]##*$'\t'}}"
+    if (( N - i > KEEP )) || (( MAX_DAYS > 0 && NOW - C > MAX_DAYS * 86400 )); then
+        zfs destroy {rflag} "$S" && echo "Destroyed $S"
+    fi
+done
 """
     return f"""#!/bin/bash
 # backupmanager automatic Btrfs snapshot job: {slug}
@@ -5746,16 +8974,27 @@ SRC="{_bash_dq(job['target'])}"
 DEST="{_bash_dq(job['dest_dir'])}"
 PREFIX="auto-{slug}-"
 KEEP={keep}
+MAX_DAYS={days}
 mkdir -p "$DEST" || exit 1
-NAME="${{PREFIX}}$(date +%Y-%m-%d_%H%M%S)"
-btrfs subvolume snapshot -r "$SRC" "$DEST/$NAME" || {{ echo "Snapshot of $SRC failed"; exit 1; }}
-mapfile -t SNAPS < <(find "$DEST" -mindepth 1 -maxdepth 1 -name "${{PREFIX}}*" -printf '%f\\n' | sort)
-N=${{#SNAPS[@]}}
-if (( N > KEEP )); then
-    for S in "${{SNAPS[@]:0:N-KEEP}}"; do
-        btrfs subvolume delete "$DEST/$S"
-    done
+if [[ "$1" != "--prune-only" ]]; then
+    NAME="${{PREFIX}}$(date +%Y-%m-%d_%H%M%S)"
+    btrfs subvolume snapshot -r "$SRC" "$DEST/$NAME" || {{ echo "Snapshot of $SRC failed"; exit 1; }}
 fi
+NOW=$(date +%s)
+# names carry the timestamp, so sorting by name = oldest first
+SNAPS=()
+while IFS= read -r L; do
+    [[ "$L" =~ ^"$PREFIX"[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}_[0-9]{{6}}$ ]] && SNAPS+=("$L")
+done < <(find "$DEST" -mindepth 1 -maxdepth 1 -name "${{PREFIX}}*" -printf '%f\\n' | sort)
+N=${{#SNAPS[@]}}
+for (( i=0; i<N-1; i++ )); do
+    S="${{SNAPS[$i]}}"
+    TS="${{S#"$PREFIX"}}"
+    C=$(date -d "${{TS%_*}} ${{TS:11:2}}:${{TS:13:2}}:${{TS:15:2}}" +%s 2>/dev/null || echo "$NOW")
+    if (( N - i > KEEP )) || (( MAX_DAYS > 0 && NOW - C > MAX_DAYS * 86400 )); then
+        btrfs subvolume delete "$DEST/$S"
+    fi
+done
 """
 
 
@@ -6010,90 +9249,111 @@ def _gpg_run(args: list[str], passphrase: str) -> tuple[bool, str]:
     return True, ""
 
 
-def create_config_backup(entries: list[dict], cats: set[str], dest_dir: str, source: str,
-                         passphrase: str = "", progress=None) -> tuple[bool, str, str]:
-    """Write a .tar.gz (or .tar.gz.gpg) of the chosen categories. Returns (ok, message, final location)."""
+def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, passphrase: str = "",
+                         progress=None, tag: str = "") -> tuple[bool, str, Path | None, str]:
+    """Write the .tar.gz (or .tar.gz.gpg) into workdir. Returns (ok, summary or error, path, archive name).
+    A tag (scheduled job name) is added after the timestamp so rotation only touches that job's archives."""
     chosen = [e for e in entries if e["cat"] in cats]
     if not chosen:
-        return False, "Nothing selected to back up.", ""
+        return False, "Nothing selected to back up.", None, ""
     host = re.sub(r"[^A-Za-z0-9.-]", "-", socket.gethostname() or "host")
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    name = f"{CFGBAK_PREFIX}{host}-{stamp}.tar.gz" + (".gpg" if passphrase else "")
+    name = f"{CFGBAK_PREFIX}{host}-{stamp}" + (f"-{tag}" if tag else "") + ".tar.gz" + (".gpg" if passphrase else "")
     manifest = {
         "format": CFGBAK_FORMAT, "app_version": APP_VERSION, "created": time.strftime("%Y-%m-%d %H:%M:%S %z"),
         "hostname": socket.gethostname(), "user": os.environ.get("USER", ""), "home": str(HOME),
-        "files": [], "skipped": [],
+        "files": [], "skipped": [], "job": tag,
     }
-    with tempfile.TemporaryDirectory(prefix="bm-cfgbak-") as td:
-        os.chmod(td, 0o700)
-        tar_path = Path(td) / "backup.tar.gz"
-        with tarfile.open(tar_path, "w:gz") as tar:
-            for i, e in enumerate(chosen):
-                if progress:
-                    progress(f"Reading {i + 1}/{len(chosen)}: {e['path']}")
-                try:
-                    data = _read_file_bytes(e["path"], e["root"])
-                except Exception as ex:
-                    manifest["skipped"].append({"path": e["path"], "error": str(ex)})
-                    continue
-                portable = _portable_path(Path(e["path"]))
-                member = _member_name(portable)
-                ti = tarfile.TarInfo(member)
-                ti.size = len(data)
-                ti.mode = 0o600
-                ti.mtime = int(time.time())
-                tar.addfile(ti, io.BytesIO(data))
-                manifest["files"].append({
-                    "cat": e["cat"], "path": portable, "member": member, "mode": e["mode"],
-                    "sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "root": e["root"],
-                    "unit": e.get("unit"), "enabled": e.get("enabled"),
-                })
-            mbytes = json.dumps(manifest, indent=2).encode()
-            ti = tarfile.TarInfo("manifest.json")
-            ti.size = len(mbytes)
+    tar_path = Path(workdir) / "backup.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tar:
+        for i, e in enumerate(chosen):
+            if progress:
+                progress(f"Reading {i + 1}/{len(chosen)}: {e['path']}")
+            try:
+                data = _read_file_bytes(e["path"], e["root"])
+            except Exception as ex:
+                manifest["skipped"].append({"path": e["path"], "error": str(ex)})
+                continue
+            portable = _portable_path(Path(e["path"]))
+            member = _member_name(portable)
+            ti = tarfile.TarInfo(member)
+            ti.size = len(data)
             ti.mode = 0o600
             ti.mtime = int(time.time())
-            tar.addfile(ti, io.BytesIO(mbytes))
-            readme = (
-                "backupmanager configuration backup\n\n"
-                "Restore with backupmanager: Logs & System -> Config Backup & Restore.\n"
-                "manifest.json maps every file under files/ to its original location\n"
-                "(files/home/... = your home folder, files/root/... = absolute system paths).\n"
-            ).encode()
-            ti = tarfile.TarInfo("README.txt")
-            ti.size = len(readme)
-            ti.mode = 0o644
-            tar.addfile(ti, io.BytesIO(readme))
+            tar.addfile(ti, io.BytesIO(data))
+            manifest["files"].append({
+                "cat": e["cat"], "path": portable, "member": member, "mode": e["mode"],
+                "sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "root": e["root"],
+                "unit": e.get("unit"), "enabled": e.get("enabled"),
+            })
+        mbytes = json.dumps(manifest, indent=2).encode()
+        ti = tarfile.TarInfo("manifest.json")
+        ti.size = len(mbytes)
+        ti.mode = 0o600
+        ti.mtime = int(time.time())
+        tar.addfile(ti, io.BytesIO(mbytes))
+        readme = (
+            "backupmanager configuration backup\n\n"
+            "Restore with backupmanager: Logs & System -> Config Backup & Restore.\n"
+            "manifest.json maps every file under files/ to its original location\n"
+            "(files/home/... = your home folder, files/root/... = absolute system paths).\n"
+        ).encode()
+        ti = tarfile.TarInfo("README.txt")
+        ti.size = len(readme)
+        ti.mode = 0o644
+        tar.addfile(ti, io.BytesIO(readme))
 
-        final = tar_path
-        if passphrase:
-            if progress:
-                progress("Encrypting with gpg (AES-256)…")
-            enc = Path(td) / (name)
-            ok, err = _gpg_run(["--symmetric", "--cipher-algo", "AES256", "-o", str(enc), str(tar_path)], passphrase)
-            if not ok:
-                return False, f"Encryption failed: {err}", ""
-            final = enc
-
-        n_ok, n_skip = len(manifest["files"]), len(manifest["skipped"])
-        summary = f"{n_ok} file(s)" + (f", {n_skip} unreadable and skipped" if n_skip else "")
-        if source == LOCAL_SOURCE:
-            out_dir = Path(os.path.expanduser(dest_dir or str(CFGBAK_DEFAULT_DIR)))
-            try:
-                out_dir.mkdir(parents=True, exist_ok=True)
-                dest = out_dir / name
-                shutil.copyfile(final, dest)
-                os.chmod(dest, 0o600)
-            except OSError as ex:
-                return False, f"Couldn't write to {out_dir}: {ex.strerror or ex}", ""
-            return True, summary, str(dest)
-        dest_loc = join_location(source_location(source, dest_dir), name)
+    final = tar_path
+    if passphrase:
         if progress:
-            progress(f"Uploading to {dest_loc}…")
-        res = subprocess.run(["rclone", "copyto", str(final), dest_loc], capture_output=True, text=True)
-        if res.returncode != 0:
-            return False, f"Upload failed: {(res.stderr or res.stdout).strip()[-300:]}", ""
-        return True, summary, dest_loc
+            progress("Encrypting with gpg (AES-256)…")
+        enc = Path(workdir) / name
+        ok, err = _gpg_run(["--symmetric", "--cipher-algo", "AES256", "-o", str(enc), str(tar_path)], passphrase)
+        if not ok:
+            return False, f"Encryption failed: {err}", None, ""
+        final = enc
+    n_ok, n_skip = len(manifest["files"]), len(manifest["skipped"])
+    summary = f"{n_ok} file(s)" + (f", {n_skip} unreadable and skipped" if n_skip else "")
+    return True, summary, final, name
+
+
+def deliver_config_archive(path: Path, name: str, source: str, dest_dir: str, progress=None,
+                           create_dir: bool = True) -> tuple[bool, str, str]:
+    """Copy a built archive to a local folder or a remote. Returns (ok, error, final location)."""
+    if source == LOCAL_SOURCE:
+        out_dir = Path(os.path.expanduser(dest_dir or str(CFGBAK_DEFAULT_DIR)))
+        try:
+            if create_dir:
+                out_dir.mkdir(parents=True, exist_ok=True)
+            elif not out_dir.is_dir():
+                return False, f"{out_dir} doesn't exist (drive not plugged in?)", ""
+            dest = out_dir / name
+            shutil.copyfile(path, dest)
+            os.chmod(dest, 0o600)
+        except OSError as ex:
+            return False, f"Couldn't write to {out_dir}: {ex.strerror or ex}", ""
+        return True, "", str(dest)
+    if not shutil.which("rclone"):
+        return False, "rclone is not installed", ""
+    dest_loc = join_location(source_location(source, dest_dir), name)
+    if progress:
+        progress(f"Uploading to {dest_loc}…")
+    res = subprocess.run(["rclone", "copyto", str(path), dest_loc], capture_output=True, text=True)
+    if res.returncode != 0:
+        return False, f"Upload failed: {(res.stderr or res.stdout).strip()[-300:]}", ""
+    return True, "", dest_loc
+
+
+def create_config_backup(entries: list[dict], cats: set[str], dest_dir: str, source: str,
+                         passphrase: str = "", progress=None) -> tuple[bool, str, str]:
+    """Write a .tar.gz (or .tar.gz.gpg) of the chosen categories. Returns (ok, message, final location)."""
+    with tempfile.TemporaryDirectory(prefix="bm-cfgbak-") as td:
+        os.chmod(td, 0o700)
+        ok, summary, path, name = build_config_archive(entries, cats, Path(td), passphrase, progress)
+        if not ok or path is None:
+            return False, summary, ""
+        ok, err, where = deliver_config_archive(path, name, source, dest_dir, progress)
+        return (True, summary, where) if ok else (False, err, "")
 
 
 def list_config_backups(source: str, folder: str) -> tuple[list[dict], str]:
@@ -6145,8 +9405,18 @@ def fetch_config_backup(location: str, workdir: Path, passphrase: str = "") -> t
             return None, f"Download failed: {(res.stderr or res.stdout).strip()[-300:]}"
     if not local.is_file():
         return None, f"{location} not found"
-    if name.endswith(".gpg"):
-        plain = workdir / name[:-4]
+    encrypted = name.endswith(".gpg")
+    if not encrypted:
+        # A renamed archive: anything that isn't gzip is treated as gpg-encrypted.
+        try:
+            with open(local, "rb") as fh:
+                encrypted = fh.read(2) != b"\x1f\x8b"
+        except OSError as e:
+            return None, f"Couldn't read {local}: {e.strerror or e}"
+        if encrypted and not passphrase:
+            return None, CFGBAK_NEEDS_PASSPHRASE
+    if encrypted:
+        plain = workdir / (name[:-4] if name.endswith(".gpg") else name + ".plain")
         ok, err = _gpg_run(["--decrypt", "-o", str(plain), str(local)], passphrase)
         if not ok:
             if "bad session key" in err.lower() or "decryption failed" in err.lower():
@@ -6154,6 +9424,280 @@ def fetch_config_backup(location: str, workdir: Path, passphrase: str = "") -> t
             return None, f"Decryption failed: {err}"
         return plain, ""
     return local, ""
+
+
+CFGBAK_NEEDS_PASSPHRASE = "__needs_passphrase__"
+CFGBAK_JOB_BIN = CONFIG_DIR / "bin" / "backupmanager.py"        # stable copy the timers run
+CFGBAK_PASS_DIR = CONFIG_DIR / "cfgbak-passwords"
+CFGBAK_STATUS_DIR = CONFIG_DIR / "cfgbak-status"
+CFGBAK_REMOTE_FOLDER = "backupmanager-config-backups"
+
+
+def cfgbak_unit_base(job: dict) -> str:
+    return f"backupmanager-cfgbak-{job['name']}"
+
+
+def cfgbak_pass_file(job: dict) -> Path:
+    return CFGBAK_PASS_DIR / f"{job['name']}.pass"
+
+
+def cfgbak_archive_info(name: str, host: str | None = None) -> dict | None:
+    """Parse backupmanager-config-<host>-<YYYYmmdd-HHMMSS>[-<job>].tar.gz[.gpg]."""
+    m = re.match(r"^" + re.escape(CFGBAK_PREFIX) + r"(.+?)-(\d{8}-\d{6})(?:-([A-Za-z0-9_.-]+?))?\.tar\.gz(\.gpg)?$",
+                 name)
+    if not m:
+        return None
+    if host is not None and m.group(1) != host:
+        return None
+    try:
+        ts = time.mktime(time.strptime(m.group(2), "%Y%m%d-%H%M%S"))
+    except ValueError:
+        return None
+    return {"host": m.group(1), "time": ts, "tag": m.group(3) or "", "encrypted": bool(m.group(4))}
+
+
+def cfgbak_host() -> str:
+    return re.sub(r"[^A-Za-z0-9.-]", "-", socket.gethostname() or "host")
+
+
+def plan_config_prune(archives: list[dict], keep: int, max_days: int, tag: str | None = None,
+                      host: str | None = None, now: float | None = None) -> tuple[list[dict], list[dict]]:
+    """Which archives to delete. keep = newest N to keep (0 = no count limit); max_days = delete anything older
+    (0 = no age limit). The newest matching archive is never deleted. tag None = every archive of the host,
+    "" = manual ones only, a name = that scheduled job's only. Returns (delete, keep)."""
+    now = now or time.time()
+    host = host if host is not None else cfgbak_host()
+    matching = []
+    for a in archives:
+        info = cfgbak_archive_info(a["name"], host)
+        if not info or (tag is not None and info["tag"] != tag):
+            continue
+        matching.append({**a, **info})
+    matching.sort(key=lambda a: a["time"], reverse=True)
+    delete, kept = [], []
+    for i, a in enumerate(matching):
+        too_many = keep > 0 and i >= keep
+        too_old = max_days > 0 and (now - a["time"]) > max_days * 86400
+        (delete if i > 0 and (too_many or too_old) else kept).append(a)
+    return delete, kept
+
+
+def delete_config_archive(location: str) -> tuple[bool, str]:
+    if is_rclone_remote(location):
+        res = subprocess.run(["rclone", "deletefile", location], capture_output=True, text=True, timeout=300)
+        return res.returncode == 0, (res.stderr or res.stdout).strip()[-200:]
+    try:
+        Path(location).unlink()
+        return True, ""
+    except OSError as e:
+        return False, str(e.strerror or e)
+
+
+def prune_config_backups(source: str, folder: str, keep: int, max_days: int, tag: str | None = None,
+                         dry_run: bool = False) -> tuple[list[str], list[str], list[str]]:
+    """Returns (deleted or would-delete names, kept names, errors)."""
+    archives, err = list_config_backups(source, folder)
+    if err:
+        return [], [], [err]
+    delete, kept = plan_config_prune(archives, keep, max_days, tag)
+    done, errors = [], []
+    for a in delete:
+        if dry_run:
+            done.append(a["name"])
+            continue
+        ok, msg = delete_config_archive(a["location"])
+        (done.append(a["name"]) if ok else errors.append(f"{a['name']}: {msg}"))
+    return done, [a["name"] for a in kept], errors
+
+
+def mountpoint_of(path: str) -> str:
+    """The mount point holding path (the nearest existing ancestor)."""
+    p = Path(os.path.abspath(os.path.expanduser(path)))
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    p = p.resolve()
+    while not os.path.ismount(p) and p != p.parent:
+        p = p.parent
+    return str(p)
+
+
+def cfgbak_dest_mount(folder: str) -> str:
+    """The separate drive a local destination lives on ('' if it's on / or the home filesystem). A scheduled run
+    skips the destination while that drive isn't mounted, rather than filling the empty mount-point folder."""
+    mp = mountpoint_of(folder)
+    return "" if mp in ("/", mountpoint_of(str(HOME))) else mp
+
+
+def cfgbak_dest_label(d: dict) -> str:
+    return d["folder"] if d["source"] == LOCAL_SOURCE else source_location(d["source"], d["folder"])
+
+
+def install_job_script_copy() -> tuple[bool, str]:
+    """Keep a copy of this script where the scheduled jobs expect it (the downloaded copy may move)."""
+    try:
+        src = running_script_path()
+        data = src.read_bytes()
+        CFGBAK_JOB_BIN.parent.mkdir(parents=True, exist_ok=True)
+        if CFGBAK_JOB_BIN.exists() and CFGBAK_JOB_BIN.read_bytes() == data:
+            return True, ""
+        tmp = CFGBAK_JOB_BIN.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        tmp.chmod(0o700)
+        os.replace(tmp, CFGBAK_JOB_BIN)
+        return True, ""
+    except OSError as e:
+        return False, f"Couldn't copy the script to {CFGBAK_JOB_BIN}: {e.strerror or e}"
+
+
+def linger_enabled() -> bool:
+    user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+    rc, out = _run_quiet(["loginctl", "show-user", user, "-p", "Linger"], timeout=10)
+    return rc == 0 and "Linger=yes" in out
+
+
+def write_cfgbak_job_units(job: dict) -> tuple[bool, str]:
+    ok, err = install_job_script_copy()
+    if not ok:
+        return False, err
+    base = cfgbak_unit_base(job)
+    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    (SYSTEMD_USER_DIR / f"{base}.service").write_text(f"""[Unit]
+Description=backupmanager: scheduled config backup '{job['name']}'
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart={py} {CFGBAK_JOB_BIN} --run-config-backup {job['name']}
+""")
+    (SYSTEMD_USER_DIR / f"{base}.timer").write_text(f"""[Unit]
+Description=Schedule for backupmanager config backup '{job['name']}'
+
+[Timer]
+OnCalendar={job['schedule']}
+Persistent=true
+RandomizedDelaySec=2m
+
+[Install]
+WantedBy=timers.target
+""")
+    run_systemctl_user("daemon-reload")
+    ok, out = run_systemctl_user("enable", "--now", f"{base}.timer")
+    return (True, f"Enabled {base}.timer ({job['schedule']}).") if ok else (False, f"Timer didn't start: {out}")
+
+
+def remove_cfgbak_job_units(job: dict) -> None:
+    base = cfgbak_unit_base(job)
+    run_systemctl_user("disable", "--now", f"{base}.timer")
+    for suffix in (".timer", ".service"):
+        (SYSTEMD_USER_DIR / f"{base}{suffix}").unlink(missing_ok=True)
+    run_systemctl_user("daemon-reload")
+    cfgbak_pass_file(job).unlink(missing_ok=True)
+    (CFGBAK_STATUS_DIR / f"{job['name']}.json").unlink(missing_ok=True)
+
+
+def save_cfgbak_passphrase(job: dict, passphrase: str) -> None:
+    CFGBAK_PASS_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(CFGBAK_PASS_DIR, 0o700)
+    f = cfgbak_pass_file(job)
+    fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(passphrase)
+
+
+def read_cfgbak_status(job: dict) -> dict:
+    try:
+        return json.loads((CFGBAK_STATUS_DIR / f"{job['name']}.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _post_discord(webhook: str, title: str, text: str, ok: bool) -> None:
+    if not webhook:
+        return
+    import urllib.request
+    body = json.dumps({"embeds": [{"title": title, "description": text[:1800],
+                                   "color": 3066993 if ok else 15158332}]}).encode()
+    try:
+        req = urllib.request.Request(webhook, data=body, headers={"Content-Type": "application/json",
+                                                                  "User-Agent": "backupmanager"})
+        urllib.request.urlopen(req, timeout=20).read()
+    except Exception:
+        pass
+
+
+def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list[str]]:
+    """One scheduled config backup: build once, copy to every destination, then rotate each destination."""
+    lines: list[str] = []
+
+    def say(msg: str) -> None:
+        lines.append(msg)
+        log(msg)
+
+    say(f"Config backup '{job['name']}' started {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    pw = ""
+    if job.get("encrypt"):
+        try:
+            pw = cfgbak_pass_file(job).read_text().rstrip("\n")
+        except OSError:
+            say(f"❌ Passphrase file {cfgbak_pass_file(job)} is missing — edit the job and set the passphrase again.")
+            pw = None
+        if pw is not None and not gpg_binary():
+            say("❌ gpg is not installed, so the backup can't be encrypted.")
+            pw = None
+    ok_all = pw is not None
+    if ok_all:
+        entries = collect_config_files(state)
+        cats = set(job.get("cats") or [])
+        with tempfile.TemporaryDirectory(prefix="bm-cfgbak-") as td:
+            os.chmod(td, 0o700)
+            ok, summary, path, name = build_config_archive(entries, cats, Path(td), pw or "", None, job["name"])
+            if not ok or path is None:
+                say(f"❌ {summary}")
+                ok_all = False
+            else:
+                say(f"Built {name}: {summary}")
+                for d in job.get("dests", []):
+                    label = cfgbak_dest_label(d)
+                    if d["source"] == LOCAL_SOURCE and d.get("mount") and not os.path.ismount(d["mount"]):
+                        say(f"⚠️ {label}: skipped — {d['mount']} isn't mounted (drive unplugged?).")
+                        ok_all = False
+                        continue
+                    ok, err, where = deliver_config_archive(path, name, d["source"], d["folder"],
+                                                            create_dir=d["source"] != LOCAL_SOURCE)
+                    if not ok:
+                        say(f"❌ {label}: {err}")
+                        ok_all = False
+                        continue
+                    say(f"✅ {where}")
+                    keep, days = int(job.get("keep", 0) or 0), int(job.get("max_days", 0) or 0)
+                    if keep or days:
+                        gone, kept, errs = prune_config_backups(d["source"], d["folder"], keep, days, job["name"])
+                        say(f"   rotation: {len(kept)} kept, {len(gone)} removed"
+                            + (f" ({', '.join(gone)})" if gone else ""))
+                        for e in errs:
+                            say(f"   ⚠️ {e}")
+    status = {"time": time.strftime("%Y-%m-%d %H:%M"), "ok": ok_all, "log": lines[-40:]}
+    try:
+        CFGBAK_STATUS_DIR.mkdir(parents=True, exist_ok=True)
+        (CFGBAK_STATUS_DIR / f"{job['name']}.json").write_text(json.dumps(status, indent=1))
+    except OSError:
+        pass
+    if not ok_all:
+        _post_discord(job_webhook(state, job), f"⚠️ Config backup '{job['name']}' on {socket.gethostname()} had problems",
+                      "\n".join(lines), False)
+    return ok_all, lines
+
+
+def run_scheduled_config_backup(name: str) -> int:
+    state = load_state()
+    job = next((j for j in state.get("cfgbak_jobs", []) if j.get("name") == name), None)
+    if not job:
+        print(f"No scheduled config backup named '{name}'.", file=sys.stderr)
+        return 2
+    ok, _ = run_config_backup_job(job, state)
+    return 0 if ok else 1
 
 
 def read_config_backup(tar_path: Path) -> tuple[dict | None, dict[str, bytes], str]:
@@ -6263,6 +9807,8 @@ def _sudo_install_bytes(data: bytes, dest: Path, mode: int, keep_bak: str = "") 
         )
     finally:
         os.unlink(tmp_path)
+    if res.returncode == 0:
+        selinux_relabel(dest)
     return res.returncode == 0, (res.stderr or res.stdout).strip()
 
 
@@ -7094,7 +10640,203 @@ class ResticDestinationsModal(ModalScreen[dict | None]):
 
 
 # --- PER-PAGE HELP (❓ Help button / F1) ---
+RCLONE_VS_RSYNC = """
+## rclone or rsync?
+
+Both copy and sync folders; they're good at different things.
+
+| | **rclone** | **rsync** |
+|---|---|---|
+| Where it copies | 70+ cloud services and protocols (Google Drive, OneDrive, S3, Seafile, SFTP, WebDAV…) plus local folders | Local folders, other disks, and other machines over **SSH** (`user@host:/path`) |
+| Two-way sync | ✅ `bisync` (Real-Time Sync & Jobs, mode Two-Way) | ❌ one direction only (mirror or copy) |
+| Changed files | Re-copies whole files | Sends only the **changed parts** of a file (delta transfer) — much faster for big files that change a little |
+| Linux details | Times and (with options) permissions; no hard links, owners or ACLs on most clouds | Keeps permissions, owners, times, symlinks, hard links (`-a`) — a true copy of a Linux folder |
+| Encryption / mounting | Can encrypt (crypt remotes) and mount remotes as folders | No; relies on SSH for encryption in transit |
+| Setup | An rclone remote per service | Nothing but SSH access (keys) to the other machine |
+
+**Use rclone** for cloud storage, two-way sync, or encrypted remotes. **Use rsync** for local disks, a NAS or
+server you reach over SSH, and big files that change a little (VM images, databases, mailboxes).
+In backupmanager both are sync jobs with the same triggers, `.sync` safety markers and logs; the **Tool**
+column on Real-Time Sync & Jobs says which one a job uses.
+"""
+
 VIEW_HELP: dict[str, str] = {
+    "view-osalerts": """
+**OS Error Alerts** send a Discord message when the operating system reports a problem.
+
+- **System log errors:** new journal entries with priority *err* or worse since the last check (the first
+  check starts from "now", so old history isn't sent). Add words to *Ignore* for noisy, harmless messages.
+- **Failed services:** system and user systemd services that newly enter the *failed* state.
+- **Disks almost full:** any filesystem at or above the threshold (reported once a day per disk).
+- **ZFS:** `zpool status -x` reports a problem (reported again only if it changes).
+- Everything found in one check goes into **one** message. A systemd user timer runs the check.
+- Reading the whole system log needs your user in the `systemd-journal` group (Debian/Ubuntu also accept
+  `adm`): `sudo usermod -aG systemd-journal $USER`, then log out and in. The page tells you if that's needed.
+- **Check Now (preview)** shows what would be sent without sending it; **Send Test Message** checks the webhook.
+""",
+    "view-rsync": """
+**rsync jobs** copy folders between this computer, other disks and SSH hosts.
+
+- **➕ New rsync Job…** opens the sync job editor with the tool set to rsync. Each side is a local folder or an
+  SSH host written as `user@host:/full/path` (set up an SSH key for it first — jobs run unattended).
+- **One-Way (mirror)** makes Path 2 match Path 1 and **deletes** files at Path 2 that aren't in Path 1
+  (`--delete`); **Copy** only adds and updates, never deletes. rsync has no two-way mode — use rclone for that.
+- **🧪 Preview (dry run)** shows exactly what would be copied and deleted without changing anything — worth
+  doing before the first mirror run.
+- Triggers, `.sync` safety markers (checked over SSH for remote sides), locks, logs and Discord alerts work
+  exactly like rclone jobs, and rsync jobs also show on Real-Time Sync & Jobs.
+- Real-time rsync watches Path 1, so Path 1 must be on this computer.
+""" + RCLONE_VS_RSYNC,
+    "view-syscheck": """
+**System Check** lists every tool backupmanager can use, so you can see at a glance what's missing.
+
+- **Status:** ✅ installed, ❌ missing, ⚠️ installed but a version backupmanager can't use.
+- **Package on this distro** is what your package manager installs (it differs between Debian/Ubuntu,
+  Fedora/RHEL and Arch); "see note" means it needs an extra repository or the AUR.
+- **Used for / Needed by** say what each tool does and which pages need it. Nothing is required for pages you
+  don't use.
+- **Install All Missing…** / **Install Selected…** show the exact commands first and run them in the terminal.
+- System warnings (no systemd user session, no desktop clipboard, …) are listed at the top.
+- The ⚠️ button in the top bar opens this page.
+""",
+    "view-fstab": """
+**fstab** lists what your computer mounts at boot (`/etc/fstab`) and lets you add network drives safely.
+
+- **➕ Add Mount…** asks what to mount: an **SMB / Windows share**, an **NFS share**, or a **local drive /
+  partition / ZFS volume**. Network shares walk you through the server, which share (listed for you when the
+  server allows it), where it appears on this computer, who owns the files, and when to mount; the
+  connection is **tested before anything is saved**.
+- Local drives are listed with their size, filesystem, label and kernel name (sda, vdb, zd0…) so you can tell
+  them apart, but fstab gets a **stable name**: `/dev/zvol/<pool>/<volume>` for ZFS volumes and
+  `/dev/disk/by-id/…` for everything else. Names like `sda` / `vdb` can swap when a disk is added or removed,
+  and the wrong disk would be mounted. (UUID=… is offered too.) New entries get `nofail`, so a missing USB
+  drive can't stop the boot.
+- SMB passwords go in a root-only file (`/etc/backupmanager/credentials/`), never in fstab, which every user
+  can read.
+- Network entries get `_netdev,nofail` and a 30 s timeout, so a NAS that's off can't stop your PC booting.
+  "On first access" (automount, the default) mounts the share the moment something opens the folder.
+- Every change is checked with `findmnt --verify` first, and the previous fstab is kept
+  (`/etc/fstab.bak-backupmanager-…`, last 10) — **Backups / Restore…** puts one back.
+- **Disable** comments an entry out without deleting it. Entries for `/`, `/boot`, `/home`, swap etc. ask for
+  extra confirmation: a mistake there can stop the system from booting.
+""",
+    "view-disks": """
+# Disks & Partitions
+
+Every disk, partition, LVM volume, RAID and ZFS volume (zvol), with its **stable name** (`/dev/disk/by-id/…`,
+`/dev/zvol/…`), kernel name, size, filesystem, label and where it's mounted.
+
+- **🧩 New Partition Table…** — start a new disk or zvol: GPT (or MBR), optionally one partition filling it,
+  formatted (ext4, xfs, btrfs, exFAT, FAT32, NTFS) and added to fstab.
+- **➕ Add Partition…** — a new partition in free space (size like `20G`, or `100%`).
+- **🧹 Format…**, **🗑 Delete Partition…**, **📂 Mount (fstab)…**.
+- **🧨 Wipe…** — erase filesystem signatures (fast), zero the first 10 MiB, or zero the whole device with
+  `dd`. `dd` doesn't create partitions — partitions are made with `parted`; `dd` only erases (or images).
+- **🖥 Partition Editor** opens `cfdisk` (or `parted`) in the terminal for anything else.
+- **Creating a ZFS volume** (ZFS page → Create Dataset / Zvol) offers to partition and format it right away.
+  Btrfs has no block volumes — its subvolumes are folders, so there's nothing to partition; format a partition
+  as btrfs here and manage subvolumes on the Btrfs page.
+
+**Protection:** 🛡 marks devices holding the running system, /boot, the EFI partition, /home, your home folder
+or swap — including the whole disk they're on. Changing those needs an override box *and* typing the device
+name. Mounted devices can't be changed at all until they're unmounted.
+""",
+    "view-perms": """
+# Ownership & Permissions
+
+Pick a file or folder, see who owns it and its permissions (and any ACLs), then apply a preset:
+private, readable by everyone, team folder (setgid group), website files, anonymous share, drop folder (sticky),
+read-only archive, scripts, container data, SSH folder repair — or your own owner / group / modes.
+
+- Recursive changes use `find -xdev`: drives mounted inside the folder and symlinks are left alone.
+- You see the exact commands and how many files they touch (and how many belong to someone else) before
+  anything changes; `sudo` is used only when needed.
+- 🛡 `/`, system folders, your home folder (and folders containing it) and `~/.ssh`, `~/.config`… are
+  protected: they need an override box and typing the folder name.
+""",
+    "view-wg": """
+# WireGuard: VPN Tunnels
+
+- **➕ New Tunnel…** — a **server** (other devices connect to this computer) or a **client** (this computer
+  connects to a WireGuard server). Keys are generated for you; the private key is stored root-only in
+  `/etc/wireguard/<name>.key` and never shown.
+- **📥 Import Config…** — a `.conf` file from a VPN provider or another WireGuard server.
+- **➕ Add Device…** (server tunnels) — creates the device's keys and config, shows it (and a QR code for
+  phones if `qrencode` is installed) and saves it in `~/.config/backupmanager/wireguard/`.
+- **📦 Deploy to Hosts…** — for a server tunnel: creates a peer for each ticked SSH host, copies its config to
+  `/etc/wireguard/` there (installing wireguard-tools if you allow it) and starts it.
+- **🧭 Routing…** (client tunnels) — choose what uses the tunnel: **everything** (optionally keeping your local
+  network direct), **only certain networks / hosts**, or **only the tunnel's own network**; and optionally
+  **only certain Linux users** (policy routing by user — run a program as that user, e.g.
+  `sudo -u torrent qbittorrent`, to send just that program through the tunnel), with a **kill switch** that
+  blocks those users' traffic while the tunnel is down.
+- Opening the firewall port and letting devices reach your network/internet through a server (IP forwarding +
+  NAT) are **opt-in**, with a warning; nothing is changed otherwise.
+""",
+    "view-health": """
+# SSH: Remote Health Monitor
+
+CPU, load, memory, disk usage, network throughput, GPU (NVIDIA via `nvidia-smi`, AMD via sysfs) and
+temperature of the hosts you choose — refreshed automatically while this page is open.
+
+- **Choose Hosts…** — monitoring is **opt-in** per host (and for this computer). Untick a host to stop.
+- Hosts need a **key login** (set it up on SSH: Keys, Hosts & Network Scan); password-only hosts can't be
+  polled in the background. Nothing is installed on the hosts — a small read-only shell snippet runs over
+  SSH (one connection is reused between refreshes).
+- Select a row for every disk, network interface and GPU of that host.
+""",
+    "view-smbshares": """
+**SMB shares** make a folder on this computer available to Windows, macOS and Linux machines (Samba).
+
+- **Share a Folder…** asks for the folder, a share name, who may connect (named users with a Samba password,
+  or anyone without a password) and optionally which network may connect.
+- backupmanager keeps its shares in `/etc/samba/backupmanager-shares.conf`, included from `smb.conf`, so your
+  own settings are left alone. Every change is checked with `testparm` before Samba reloads.
+- Distro differences are handled for you: Arch has no `smb.conf` (a minimal one is created), the service is
+  `smbd` on Debian/Ubuntu and `smb` elsewhere, and on Fedora/RHEL the folder is labelled `samba_share_t` so
+  SELinux lets Samba read it.
+- **Your firewall is never changed unless you opt in.** If firewalld or ufw is running, the wizard warns that it
+  may block Samba and offers an optional (unticked) rule; the review step shows the exact command. Rules you
+  add this way aren't removed when you stop sharing.
+- **Anonymous read-only** (optional): named users log in to change files, and anyone else can read without a
+  password. You get a security warning to confirm first; limit it to your own network. Windows 11 Pro blocks
+  password-less connections by default, so it mainly helps Linux, macOS, phones and TVs. If the folder isn't
+  readable by "others", an optional `chmod -R o+rX` is offered (unticked).
+- Samba users need a **Samba password** (separate from the login password) — you're asked for it in the
+  terminal the first time, or use **Samba Password…**.
+- **How to Connect** shows the addresses to use from other computers.
+""",
+    "view-nfsexports": """
+**NFS exports** share a folder with other Linux/Unix machines over NFS.
+
+- **Share a Folder…** asks for the folder, which machines may connect (your local network is suggested),
+  read-only or read-write, and how remote users map to local ones.
+- "Map everyone to the folder's owner" is simplest on a home network; "trust remote root" (no_root_squash)
+  lets root on the client act as root here — only for machines you fully trust.
+- Exports live in `/etc/exports.d/backupmanager.exports` (your `/etc/exports` is left alone). Changes are
+  applied with `exportfs -ra`; if that fails the previous file is put back.
+- The NFS service is `nfs-kernel-server` on Debian/Ubuntu and `nfs-server` elsewhere.
+- **Your firewall is never changed unless you opt in** (an unticked option with a warning, shown when firewalld
+  or ufw is running).
+- On the other machine, use **fstab → Add Mount → NFS** to mount it.
+""",
+    "view-toolupdates": """
+**Tool Updates** compares each tool backupmanager uses (rclone, restic, Borg, Kopia, ZFS, btrfs-progs, …) with
+what your distro offers and with the newest upstream release.
+
+- **Installed** is what you have; **Distro has** is the newest version in your distro's repositories (that's
+  the normal, supported choice); **Upstream** is the project's newest release.
+- Debian/Ubuntu and RHEL keep versions fixed for a whole release and back-port security fixes, so being
+  behind upstream there is normal (ℹ️). Fedora and Arch follow upstream closely.
+- ⚠️ means a version is too old for backupmanager (or ZFS tools and kernel module differ); ⛔ means an
+  available update would break your jobs (for example Borg 2), so it's held back.
+- **Details & Warnings** shows what to watch out for before updating — like never running `zpool upgrade`
+  on a pool GRUB boots from.
+- **Update Selected / Update All** run your package manager in the terminal so you see everything it does.
+  On Arch that's a full `pacman -Syu`, because Arch doesn't support updating single packages.
+  Afterwards backupmanager offers to restart rclone mounts and real-time sync jobs.
+- **Refresh Package Lists** runs `apt-get update` / `dnf makecache` so "Distro has" is current.
+""",
     "view-home": """
 # Welcome to Backup Manager
 
@@ -7163,8 +10905,12 @@ Each mount needs its own service name and its own empty mount point.
 - **When it runs:** manually (▶ Sync Selected Now), automatically when files change (watch Path 1,
   Path 2 or both, with your own delay), or on a schedule from your or root's crontab.
 - **Safety:** a job only runs when the `.sync` marker exists on **both** sides — the editor can
-  create them, and *🧷 Create Missing .sync Markers* fixes any gaps. Syncs that would loop through a
-  mount of the same remote are refused.
+  create them, and *🧷 Create Missing .sync Markers* fixes gaps in folders that never had one.
+  Each marker has an id that backupmanager records, so a marker that disappears (🚫 LOST — e.g. an
+  unplugged drive or dropped rclone mount) or is swapped for another (⛔ REPLACED) blocks the job
+  and is **not** recreated automatically. Reconnect the drive and *Re-check Markers*; if the folder
+  really changed, *🛟 Lost .sync Markers…* shows what was recorded and what's there now and lets you
+  re-establish it. Syncs that would loop through a mount of the same remote are refused.
 - **Last Run** shows what each job did last; **Status** shows its service/cron state.
 - **Rebuild Two-Way Baseline** is a repair tool — it restores files missing on either side, so
   recent deletions come back. Use it only when the log asks for `--resync`.
@@ -7212,6 +10958,29 @@ Opens a normal interactive SSH session in this terminal.
 - **Run a command instead of a shell** — e.g. `htop` or `sudo apt update`.
 - **Connect to Another Host…** — any `user@host[:port]`.
 - **📋 Copy ssh Command** — the exact command line for use elsewhere.
+
+## Managing another machine
+
+**🛰️ Manage Remote System** runs backupmanager *on the selected host*, so everything in this app —
+SMB/NFS shares, fstab, rclone remotes and mounts, sync jobs, restic/Borg/Kopia, Tool Updates — works on
+that machine, with its own distro detected there.
+
+- It checks the host's Python (3.10+ needed) and backupmanager version, then installs or updates this
+  version at `~/.local/bin/backupmanager.py` there (the copy is checksum-verified; the previous one is kept
+  as `backupmanager.py.bak`). A newer version already on the host is kept.
+- One SSH connection is shared by the check, the copy and the session, so a password is asked for once.
+- Quit the remote backupmanager (q) to come back here. sudo prompts there are for that machine.
+- Each machine keeps its own jobs and settings; use Config Backup on each one.
+- **📦 Deploy to Hosts…** installs or updates backupmanager on one or more hosts without opening it, can add a
+  `backupmanager` command there, and can make it start when you log in over SSH: *ask each time* (no after
+  10 s) or *every time* (press Enter within 3 s for a plain shell). That's a marked block at the end of
+  `~/.bashrc` (and `~/.zshrc`), with a backup of the original, and it never runs for scp/rsync/sftp, commands
+  run over ssh, or tmux/screen. Run Deploy again to change it.
+- **🧹 Remove from Host…** takes the login block and command out again (and optionally the script; its jobs
+  and settings on that machine stay).
+- **🔍 Check Remote Versions** fills the *backupmanager* column for hosts you reach with an SSH key (it also
+  shows whether a host asks or starts at login).
+- On the remote, copy buttons can't reach this computer's clipboard — use *Show in Terminal* there.
 """,
     "view-restic": """
 # Restic: Backups & Schedules
@@ -7297,6 +11066,12 @@ Shows your pools and datasets/zvols with their key properties.
 - **+ Create Dataset / Zvol** — with optional tuning presets.
 - **Edit Properties / Mountpoint / Tune** — compression, recordsize, atime, mountpoint, …
 - **SQL OLTP Tune Preset** — settings suited to databases.
+- **🩺 Pool Status** — `zpool status` for the selected pool (which disk is missing or failing).
+- **🧹 Remove Missing / Unwanted Pool…** — makes the system forget a pool whose disk is gone (e.g. a virtual
+  disk removed from a VM), or detaches a healthy one (`zpool export`; the data stays on the disks). It can also
+  disable fstab entries for the pool's volumes and remove its snapshot schedules. The pool running the system
+  can't be removed; one holding /boot or a home folder needs an override.
+- **📥 Import a Pool…** — brings back an exported pool, or one from another computer.
 
 Changes run with `sudo`; you'll be asked for your password in the terminal.
 """,
@@ -7306,7 +11081,11 @@ Changes run with `sudo`; you'll be asked for your password in the terminal.
 - **+ Take Snapshot**, **Rollback to Selected** (lists the newer snapshots it will destroy first),
   **Clone to Dataset**, **Send to File / Remote**, **- Delete Selected**.
 - **+ Add Schedule** creates a root systemd timer (`backupmanager-snap-*`) that snapshots a dataset
-  automatically and keeps the newest N; **Run Now** runs it immediately.
+  automatically; **Run Now** runs it immediately.
+- **Rotation:** each schedule keeps the newest N automatic snapshots and can also delete ones older
+  than N days. The newest one always survives; snapshots you take by hand are never touched.
+  **✏️ Edit** changes the schedule or limits, **🧹 Prune Now** applies the limits without taking a
+  new snapshot.
 """,
     "view-btrfs": """
 # Btrfs: Subvolumes & Mounts
@@ -7324,8 +11103,12 @@ Changes run with `sudo`; you'll be asked for your password in the terminal.
 
 - **+ Take Snapshot** (read-only by default — required for Send), **Restore as Writable Copy**,
   **Send to File / Remote**, **- Delete Selected**.
-- **+ Add Schedule** creates a root systemd timer that snapshots a subvolume automatically and keeps
-  the newest N; **Run Now** runs it immediately.
+- **+ Add Schedule** creates a root systemd timer that snapshots a subvolume automatically;
+  **Run Now** runs it immediately.
+- **Rotation:** each schedule keeps the newest N automatic snapshots and can also delete ones older
+  than N days. The newest one always survives; snapshots you take by hand are never touched.
+  **✏️ Edit** changes the schedule or limits, **🧹 Prune Now** applies the limits without taking a
+  new snapshot.
 """,
     "view-logs": """
 # Live Service & Sync Logs
@@ -7350,6 +11133,19 @@ it back after reinstalling your OS or moving to a new computer.
   which files are new or would replace something (replaced files are kept as `.bak-<date>`);
   services and timers are turned back on and missing tools are offered for install.
 - After a reinstall, copy the archive over (or reconnect its remote once with `rclone config`).
+- **Password protection:** an encrypted archive asks for its passphrase when you restore it — even if
+  the file was renamed and lost its `.gpg` ending.
+- **Scheduled config backups:** **+ Add Schedule** backs up on a timer to any number of remotes and
+  local folders (USB drive, second disk). A folder on a separate drive is skipped while that drive
+  isn't mounted. The passphrase is stored readable only by you in
+  `~/.config/backupmanager/cfgbak-passwords/`, because a timer can't ask for it. Failures go to the
+  job's Discord webhook (or the global one).
+- **Rotation:** each schedule keeps the newest N archives per destination and/or deletes ones older
+  than N days; only that schedule's own archives are touched, and the newest always survives.
+  **🧹 Prune Old Backups…** does the same by hand for the folder above (backups of other computers
+  in the folder are left alone), and shows the list before deleting anything.
+- User timers run only while you're logged in, unless lingering is on
+  (`sudo loginctl enable-linger $USER`).
 """,
     "view-updates": """
 # Check for Updates
@@ -7362,6 +11158,11 @@ Looks for a newer `backupmanager.py` on GitHub (sudoicezen/backupmanager).
 - Automatic checks happen at start-up at most once a day; untick the box to turn them off.
 """,
 }
+
+
+for _vid in ("view-syncs", "view-remotes"):
+    if _vid in VIEW_HELP:
+        VIEW_HELP[_vid] += RCLONE_VS_RSYNC
 
 
 def help_for(view_id: str) -> str:
@@ -7409,6 +11210,7 @@ def about_markdown() -> str:
         "",
         f"- **Version:** {APP_VERSION}",
         f"- **Project:** https://github.com/{UPDATE_REPO}",
+        f"- **Session:** {session_summary(session_info())}",
         f"- **Running from:** `{running_script_path()}`",
         f"- **Python:** {py}  ·  **Textual:** {_textual_version()}",
         f"- **Settings & jobs:** `{CONFIG_DIR}`",
@@ -7467,7 +11269,7 @@ class AboutModal(ModalScreen[str | None]):
             self.dismiss("updates")
         elif bid == "about-copy":
             info = (f"backupmanager {APP_VERSION} · Python {'.'.join(map(str, sys.version_info[:3]))} · "
-                    f"Textual {_textual_version()} · {platform_summary()}")
+                    f"Textual {_textual_version()} · {platform_summary()} · {session_summary(session_info())}")
             self.app.copy_to_clipboard(info)
             backend, verified = write_system_clipboard(info)
             self.app.notify(clipboard_result_message("the version info", backend, verified)[0], timeout=6)
@@ -7475,15 +11277,70 @@ class AboutModal(ModalScreen[str | None]):
             self.dismiss(None)
 
 
-def platform_summary() -> str:
+# --- LOCAL OR REMOTE SESSION (shown in the top bar) ---
+SSH_SERVER_PROCS = {"sshd", "sshd-session", "sshd-auth", "mosh-server", "dropbear"}
+
+
+def _ssh_ancestor() -> str:
+    """Name of an SSH/mosh server among our parent processes ('' if none). Catches sessions where the
+    SSH_* variables are gone: under sudo (env_reset) or in a tmux started over SSH."""
+    pid = os.getppid()
+    for _ in range(40):
+        if pid <= 1:
+            break
+        try:
+            comm = Path(f"/proc/{pid}/comm").read_text().strip()
+            if comm in SSH_SERVER_PROCS:
+                return comm
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            pid = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return ""
+
+
+def primary_ip() -> str:
+    """This machine's main IPv4 address (the one used for its default route)."""
     try:
-        txt = Path("/etc/os-release").read_text()
-        m = re.search(r'^PRETTY_NAME="?([^"\n]+)', txt, re.MULTILINE)
-        if m:
-            return m.group(1)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+            sk.connect(("192.0.2.1", 9))  # TEST-NET address: picks the route, sends nothing
+            return sk.getsockname()[0]
     except OSError:
         pass
-    return sys.platform
+    rc, out = _run_quiet(["hostname", "-I"], timeout=5)
+    return (out.split() or [""])[0]
+
+
+def session_info() -> dict:
+    """{'remote', 'host', 'ip' (address you connected to), 'client' (where you connected from), 'via'}."""
+    host = socket.gethostname()
+    conn = os.environ.get("SSH_CONNECTION", "").split()
+    if len(conn) >= 3:
+        return {"remote": True, "host": host, "ip": conn[2], "client": conn[0], "via": "ssh"}
+    via = _ssh_ancestor()
+    if via or os.environ.get("SSH_CLIENT") or os.environ.get("SSH_TTY"):
+        client = (os.environ.get("SSH_CLIENT", "").split() or [""])[0]
+        return {"remote": True, "host": host, "ip": primary_ip(), "client": client,
+                "via": "mosh" if via == "mosh-server" else "ssh"}
+    return {"remote": False, "host": host, "ip": primary_ip(), "client": "", "via": ""}
+
+
+def session_badge_text(info: dict) -> str:
+    if info["remote"]:
+        return f"🛰️ REMOTE · {info['host']}" + (f" · {info['ip']}" if info["ip"] else "")
+    return f"🖥️ LOCAL · {info['host']}"
+
+
+def session_summary(info: dict) -> str:
+    if info["remote"]:
+        return (f"Remote session ({info['via']}) on {info['host']}" + (f" ({info['ip']})" if info["ip"] else "")
+                + (f", connected from {info['client']}" if info["client"] else ""))
+    return f"Local session on {info['host']}" + (f" ({info['ip']})" if info["ip"] else "")
+
+
+def platform_summary() -> str:
+    pm_name, _ = detect_package_manager()
+    return f"{distro_name()} ({DISTRO_FAMILY_LABELS[distro_family()]}, {pm_name or 'no known package manager'})"
 
 
 def short_tool_label(cat_label: str, label: str) -> str:
@@ -7494,9 +11351,305 @@ def short_tool_label(cat_label: str, label: str) -> str:
 NAV_MENU_BUTTON = "☰ Menu  (m)"
 
 
-def nav_location(view_id: str) -> str:
-    """'Rclone › Systemd Mounts' — shown next to the Menu button."""
-    cat = VIEW_TO_CATEGORY.get(view_id, "")
+# Restic's own progress line: "[0:05] 12.34%  45 files 1.2 GiB, total 1000 files 2.3 GiB, 0 errors ETA 0:35"
+RESTIC_PROGRESS_RE = re.compile(r"^\[(\d+:)?\d+:\d+\]\s+(\d{1,3}(?:\.\d+)?)%")
+ANY_PERCENT_RE = re.compile(r"\((\d{1,3}(?:\.\d+)?)%\)|\b(\d{1,3}(?:\.\d+)?)%")
+
+
+def progress_percent(lines: list[str]) -> float | None:
+    """The latest percentage in a backup's output, if it reports one."""
+    for line in reversed(lines[-40:]):
+        m = RESTIC_PROGRESS_RE.match(line.strip())
+        if m:
+            return float(m.group(2))
+        m = ANY_PERCENT_RE.search(line)
+        if m and ("ETA" in line or "estimated" in line or "%)" in line):
+            return float(m.group(1) or m.group(2))
+    return None
+
+
+def newest_log_since(log_dir: Path, slug: str, since: float) -> Path | None:
+    try:
+        logs = [p for p in log_dir.glob(f"{slug}-*.log") if p.stat().st_mtime >= since - 2]
+    except OSError:
+        return None
+    return max(logs, key=lambda p: p.stat().st_mtime) if logs else None
+
+
+def strip_progress_lines(path: Path) -> None:
+    """Keep run logs readable: drop restic's periodic progress lines (keep the last one)."""
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return
+    prog = [i for i, ln in enumerate(lines) if RESTIC_PROGRESS_RE.match(ln.strip())]
+    if len(prog) < 2:
+        return
+    keep = set(prog[-1:])
+    try:
+        path.write_text("\n".join(ln for i, ln in enumerate(lines) if i not in prog or i in keep) + "\n")
+    except OSError:
+        pass
+
+
+def remote_size_text(loc: str) -> str:
+    """'1,234 files, 5.6 GiB' for an rclone remote path or an SSH location (best effort)."""
+    try:
+        if is_ssh_location(loc):
+            path = ssh_location_parts(loc)[1]
+            rc, out, _ = ssh_loc_run(loc, f"find {shlex.quote(path)} -type f | wc -l; du -sh {shlex.quote(path)} | cut -f1",
+                                     timeout=120)
+            f = out.split()
+            return f"{f[0]} files, {f[1]}" if rc == 0 and len(f) >= 2 else "size unknown"
+        res = subprocess.run(["rclone", "size", "--json", loc], capture_output=True, text=True, timeout=180)
+        d = json.loads(res.stdout or "{}")
+        return f"{d.get('count', 0):,} files, {fmt_bytes(d.get('bytes', 0))}" if res.returncode == 0 else "size unknown"
+    except Exception:
+        return "size unknown"
+
+
+def fmt_bytes(n: float) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024
+    return f"{n:.1f} TiB"
+
+
+def wipe_target_problem(loc: str) -> str | None:
+    """Refuse wipes that are far more than one job's folder."""
+    if is_ssh_location(loc):
+        path = ssh_location_parts(loc)[1].rstrip("/") or "/"
+        if path in ("/", "/home", "/root", "/etc", "/usr", "/var", "/boot", "/srv", "/mnt", "/media", "/opt") \
+                or re.match(r"^/home/[^/]+$", path):
+            return "that's a whole system or home folder — refusing to wipe it"
+        return None
+    if not is_rclone_remote(loc):
+        return "it's on this computer — this tool never wipes local folders"
+    remote, _, path = loc.partition(":")
+    if not path.strip("/"):
+        return f"that's the entire '{remote}' remote, not a folder — refusing (use rclone yourself if you really mean it)"
+    return None
+
+
+def other_users_of_location(state: dict, loc: str, job: dict) -> list[str]:
+    """Other jobs / mounts / backups that read or write the same place (or inside / above it)."""
+    def overlaps(a: str, b: str) -> bool:
+        a, b = a.rstrip("/"), b.rstrip("/")
+        return bool(a and b) and (a == b or a.startswith(b + "/") or b.startswith(a + "/"))
+    out = []
+    for j in state.get("syncs", []):
+        if j is job:
+            continue
+        if any(overlaps(loc, x) for x in [j["source"]] + sync_dests(j)):
+            out.append(f"sync '{j.get('label') or j['id']}'")
+    for m in state.get("mounts", []):
+        if overlaps(loc, m.get("remote", "")):
+            out.append(f"mount {m.get('mount_point', '')}")
+    for b in state.get("restic_jobs", []) + state.get("backup_jobs", []):
+        for r in restic_repos(b):
+            repo = r.get("repo", "")
+            repo = repo[len("rclone:"):] if repo.startswith("rclone:") else repo
+            if overlaps(loc, repo):
+                out.append(f"backup '{b.get('name')}'")
+    return out
+
+
+def wipe_command(loc: str) -> list[str]:
+    if is_ssh_location(loc):
+        host, path = ssh_location_parts(loc)
+        return ["ssh", "-o", "ConnectTimeout=15", host, f"rm -rf -- {shlex.quote(path)}"]
+    return ["rclone", "purge", "-v", loc]
+
+
+# --- OS ERROR ALERTS → DISCORD ---
+OS_ALERTS_UNIT = "backupmanager-os-alerts"
+OS_ALERTS_SCRIPT = SCRIPTS_DIR / "os-alerts.sh"
+OS_ALERTS_STATE = CONFIG_DIR / "os-alerts"
+OS_ALERTS_DEFAULTS = {"enabled": False, "interval": 15, "journal": True, "failed_units": True, "disk_pct": 90,
+                      "zfs": True, "ignore": "", "webhook": ""}
+
+OS_ALERTS_TEMPLATE = r"""#!/usr/bin/env bash
+# backupmanager: OS error alerts to Discord (generated — change it on Logs & System → OS Error Alerts)
+WEBHOOK="@@WEBHOOK@@"
+STATE_DIR="@@STATE_DIR@@"
+CHECK_JOURNAL=@@JOURNAL@@
+CHECK_UNITS=@@UNITS@@
+DISK_PCT=@@DISK@@
+CHECK_ZFS=@@ZFS@@
+IGNORE_RE="@@IGNORE@@"
+HOST=$(hostname)
+mkdir -p "$STATE_DIR"
+MSG=()
+
+add() { MSG+=("$1"); }
+
+if [[ "$CHECK_JOURNAL" == 1 ]]; then
+    CUR="$STATE_DIR/journal.cursor"
+    if [[ ! -s "$CUR" ]]; then
+        # First run: start from now, don't replay old history.
+        journalctl --system -n 1 -q --cursor-file="$CUR" >/dev/null 2>&1
+    else
+        OUT=$(journalctl --system -p err..emerg -q -o short-iso --no-pager --cursor-file="$CUR" 2>/dev/null)
+        [[ -n "$IGNORE_RE" ]] && OUT=$(grep -viE "$IGNORE_RE" <<< "$OUT")
+        OUT=$(grep -v '^$' <<< "$OUT")
+        if [[ -n "$OUT" ]]; then
+            N=$(wc -l <<< "$OUT")
+            add "**$N new error(s) in the system log:**"
+            add "$(tail -n 12 <<< "$OUT" | cut -c1-180)"
+        fi
+    fi
+fi
+
+if [[ "$CHECK_UNITS" == 1 ]]; then
+    NOW=$( { systemctl --failed --no-legend --plain 2>/dev/null | awk '{print "system: " $1}';
+             systemctl --user --failed --no-legend --plain 2>/dev/null | awk '{print "user: " $1}'; } | sort)
+    OLD=$(cat "$STATE_DIR/failed-units" 2>/dev/null)
+    NEW=$(comm -13 <(echo "$OLD") <(echo "$NOW") | grep -v '^$')
+    echo "$NOW" > "$STATE_DIR/failed-units"
+    if [[ -n "$NEW" ]]; then
+        add "**Service(s) failed:**"
+        add "$NEW"
+    fi
+fi
+
+if [[ "$DISK_PCT" -gt 0 ]]; then
+    FULL=$(df -P -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk -v t="$DISK_PCT" \
+        'NR>1 { gsub("%","",$5); if ($5+0 >= t) print $6 " is " $5 "% full" }')
+    TODAY=$(date +%F)
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        KEY=$(echo "$line" | md5sum | cut -c1-12)
+        if [[ "$(cat "$STATE_DIR/disk-$KEY" 2>/dev/null)" != "$TODAY" ]]; then   # once a day per disk
+            add "**Disk almost full:** $line"
+            echo "$TODAY" > "$STATE_DIR/disk-$KEY"
+        fi
+    done <<< "$FULL"
+fi
+
+if [[ "$CHECK_ZFS" == 1 ]] && command -v zpool >/dev/null 2>&1; then
+    Z=$(zpool status -x 2>/dev/null)
+    if [[ -n "$Z" && "$Z" != "all pools are healthy" && "$Z" != "no pools available" ]]; then
+        SIG=$(echo "$Z" | md5sum | cut -c1-12)
+        if [[ "$(cat "$STATE_DIR/zfs.sig" 2>/dev/null)" != "$SIG" ]]; then
+            add "**ZFS pool problem:**"
+            add "$(head -n 12 <<< "$Z")"
+            echo "$SIG" > "$STATE_DIR/zfs.sig"
+        fi
+    else
+        rm -f "$STATE_DIR/zfs.sig"
+    fi
+fi
+
+if [[ "$1" == "--test" ]]; then
+    MSG=("This is a test message from backupmanager's OS error alerts on $HOST.")
+fi
+if [[ "$1" == "--dry-run" ]]; then
+    printf '%s\n' "${MSG[@]:-Nothing to report.}"
+    exit 0
+fi
+[[ ${#MSG[@]} -eq 0 || -z "$WEBHOOK" ]] && exit 0
+TEXT=$(printf '%s\n' "${MSG[@]}" | head -c 1800)
+PAYLOAD=$(python3 -c 'import json,sys; t=sys.stdin.read(); print(json.dumps({"embeds":[{"title":"🚨 OS alert on '"$HOST"'","description":t,"color":15158332}]}))' <<< "$TEXT")
+curl -fsS -m 20 -H "Content-Type: application/json" -d "$PAYLOAD" "$WEBHOOK" >/dev/null
+"""
+
+
+def os_alerts_settings(state: dict) -> dict:
+    return {**OS_ALERTS_DEFAULTS, **(state.get("os_alerts") or {})}
+
+
+def journal_readable() -> bool:
+    """Can this user read the system journal (not just their own)?"""
+    rc, out = _run_quiet(["journalctl", "--system", "-n", "1", "-q", "--no-pager"], timeout=10)
+    return rc == 0 and "insufficient permissions" not in out.lower() and "not seeing messages" not in out.lower()
+
+
+def write_os_alerts_script(state: dict) -> Path:
+    cfg = os_alerts_settings(state)
+    webhook = (cfg["webhook"] or state.get("discord_webhook", "")).strip()
+    ignore = "|".join(p.strip() for p in cfg["ignore"].split(",") if p.strip())
+    script = (OS_ALERTS_TEMPLATE.replace("@@WEBHOOK@@", _bash_dq(webhook))
+              .replace("@@STATE_DIR@@", _bash_dq(str(OS_ALERTS_STATE)))
+              .replace("@@JOURNAL@@", "1" if cfg["journal"] else "0")
+              .replace("@@UNITS@@", "1" if cfg["failed_units"] else "0")
+              .replace("@@DISK@@", str(int(cfg["disk_pct"] or 0)))
+              .replace("@@ZFS@@", "1" if cfg["zfs"] else "0")
+              .replace("@@IGNORE@@", _bash_dq(ignore)))
+    SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    OS_ALERTS_SCRIPT.write_text(script)
+    OS_ALERTS_SCRIPT.chmod(0o755)
+    return OS_ALERTS_SCRIPT
+
+
+def apply_os_alerts(state: dict) -> tuple[bool, str]:
+    cfg = os_alerts_settings(state)
+    timer = SYSTEMD_USER_DIR / f"{OS_ALERTS_UNIT}.timer"
+    service = SYSTEMD_USER_DIR / f"{OS_ALERTS_UNIT}.service"
+    if not cfg["enabled"]:
+        run_systemctl_user("disable", "--now", timer.name)
+        for f in (timer, service):
+            f.unlink(missing_ok=True)
+        run_systemctl_user("daemon-reload")
+        return True, "OS error alerts are off."
+    if not (cfg["webhook"] or state.get("discord_webhook", "")).strip():
+        return False, "Set a Discord webhook first (here, or the global one in Global Sync Settings)."
+    write_os_alerts_script(state)
+    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    service.write_text(f"""[Unit]
+Description=backupmanager: OS error alerts to Discord
+
+[Service]
+Type=oneshot
+ExecStart={OS_ALERTS_SCRIPT}
+""")
+    timer.write_text(f"""[Unit]
+Description=backupmanager: check for OS errors every {cfg['interval']} min
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec={int(cfg['interval'])}min
+
+[Install]
+WantedBy=timers.target
+""")
+    run_systemctl_user("daemon-reload")
+    ok, out = run_systemctl_user("enable", "--now", timer.name)
+    return ok, (f"OS error alerts on: checking every {cfg['interval']} min." if ok else f"Timer didn't start: {out}")
+
+
+def job_webhook(state: dict, job: dict) -> str:
+    """A job's own Discord webhook if it has one; 'off' silences that job; otherwise the global one."""
+    own = (job.get("webhook") or "").strip()
+    if own.lower() == "off":
+        return ""
+    return own or state.get("discord_webhook", "")
+
+
+WEBHOOK_FIELD_HINT = ("Discord webhook for this job only (optional): empty = the global webhook from Global Sync "
+                      "Settings, 'off' = no Discord messages for this job.")
+
+
+def webhook_problem(value: str) -> str | None:
+    v = (value or "").strip()
+    if not v or v.lower() == "off":
+        return None
+    if not re.match(r"^https://(discord(app)?\.com|ptb\.discord\.com|canary\.discord\.com)/api/webhooks/\d+/\S+$", v):
+        return "That doesn't look like a Discord webhook URL (https://discord.com/api/webhooks/…), or type 'off'."
+    return None
+
+
+def sync_tool_label(job: dict) -> str:
+    """Which program does the copying: rclone sync / bisync / copy, or rsync."""
+    if job.get("tool") == "rsync":
+        return "rsync" + (" --delete" if job.get("mode", "oneway") == "oneway" else "")
+    return {"bisync": "rclone bisync", "copy": "rclone copy"}.get(job.get("mode"), "rclone sync")
+
+
+def nav_location(view_id: str, via_cat: str | None = None) -> str:
+    """'Rclone / Rsync › Remotes & Discovery' — shown next to the Menu button."""
+    in_via = via_cat and any(v == view_id for _, v in CATEGORY_UTILITIES.get(via_cat, []))
+    cat = via_cat if in_via else VIEW_TO_CATEGORY.get(view_id, "")
     cat_label = dict((c, l) for l, c in MENU_CATEGORIES).get(cat, "")
     tool_label = dict((v, l) for l, v in CATEGORY_UTILITIES.get(cat, [])).get(view_id, view_id)
     return f"{cat_label} › {short_tool_label(cat_label, tool_label)}"
@@ -7618,81 +11771,105 @@ class ThemePickerModal(ModalScreen[str | None]):
 
 
 class NavCategoryItem(Button):
-    """A category in the main menu: hovering, focusing or clicking it shows its utilities."""
+    """A category in the main menu: choosing it opens the list of its utilities."""
 
-    def __init__(self, label: str, cat_id: str):
-        super().__init__(f"{label}  ›", id=f"navcat-{cat_id}", classes="nav-cat")
+    def __init__(self, label: str, cat_id: str, current: bool):
+        n = len(CATEGORY_UTILITIES.get(cat_id, []))
+        text = f"{label}" if n == 1 else f"{label}  ›"
+        super().__init__(("● " if current else "  ") + text, id=f"navcat-{cat_id}", classes="nav-cat")
         self.cat_id = cat_id
-
-    def on_enter(self, event: events.Enter) -> None:
-        self.screen.show_category(self.cat_id)
-
-    def on_focus(self, event: events.Focus) -> None:
-        self.screen.show_category(self.cat_id)
 
 
 class NavToolItem(Button):
-    """A utility in the main menu; choosing it opens that page."""
+    """A utility in a category's list; choosing it opens that page."""
 
-    def __init__(self, label: str, view_id: str, current: bool):
+    def __init__(self, label: str, view_id: str, cat_id: str, current: bool):
         super().__init__(("● " if current else "  ") + label, classes="nav-tool")
         self.view_id = view_id
+        self.cat_id = cat_id
+
+
+class NavBackItem(Button):
+    """'‹ Back' at the top of a category's list: returns to the main menu."""
+
+    def __init__(self, cat_id: str):
+        super().__init__("‹ Back to Main Menu", classes="nav-back")
+        self.cat_id = cat_id
 
 
 class NavMenuModal(ModalScreen[str | None]):
-    """One menu instead of two dropdowns: categories on the left, the hovered one's utilities on the right."""
+    """The main menu in two levels: the categories, and — after choosing one — that category's utilities
+    with a Back button. Returns "category-id|view-id" (a page can sit in more than one category)."""
 
     BINDINGS = [
-        Binding("escape", "close", "Close"),
+        Binding("escape", "back", "Back / Close"),
         Binding("down", "app.focus_next", "Next", show=False),
         Binding("up", "app.focus_previous", "Previous", show=False),
-        Binding("right", "into_tools", "Utilities", show=False),
-        Binding("left", "back_to_categories", "Categories", show=False),
+        Binding("right", "enter_cat", "Open", show=False),
+        Binding("left", "back", "Back", show=False),
+        Binding("backspace", "back", "Back", show=False),
     ]
 
-    def __init__(self, current_view: str):
+    def __init__(self, current_view: str, current_cat: str | None = None):
         super().__init__()
         self.current_view = current_view
-        self.current_cat = VIEW_TO_CATEGORY.get(current_view, MENU_CATEGORIES[0][1])
-        self.shown_cat = ""
+        cat = current_cat if current_cat and any(v == current_view for _, v in CATEGORY_UTILITIES.get(current_cat, [])) \
+            else VIEW_TO_CATEGORY.get(current_view, MENU_CATEGORIES[0][1])
+        self.current_cat = cat
+        self.open_cat: str | None = None
 
     def compose(self) -> ComposeResult:
-        with Horizontal(id="nav-menu-box"):
-            with Vertical(id="nav-menu-cats"):
-                for label, cat_id in MENU_CATEGORIES:
-                    yield NavCategoryItem(label, cat_id)
-            with Vertical(id="nav-menu-tools"):
+        # Wide enough for the longest entry, so nothing gets cut off.
+        longest = max([len(lbl) + 6 for lbl, _ in MENU_CATEGORIES] + [22] +
+                      [len(short_tool_label(cl, lbl)) + 4 for cl, c in MENU_CATEGORIES
+                       for lbl, _ in CATEGORY_UTILITIES[c]])
+        with VerticalScroll(id="nav-menu-box") as box:
+            box.styles.width = longest + 4
+            with Vertical(id="nav-main", classes="nav-level"):
+                yield Label("Main Menu", classes="nav-title")
                 for cat_label, cat_id in MENU_CATEGORIES:
-                    with Vertical(id=f"navtools-{cat_id}", classes="nav-tools-group hidden"):
-                        for label, view_id in CATEGORY_UTILITIES[cat_id]:
-                            yield NavToolItem(short_tool_label(cat_label, label), view_id,
-                                              view_id == self.current_view)
+                    yield NavCategoryItem(cat_label, cat_id, cat_id == self.current_cat)
+            for cat_label, cat_id in MENU_CATEGORIES:
+                with Vertical(id=f"navtools-{cat_id}", classes="nav-level hidden"):
+                    yield NavBackItem(cat_id)
+                    yield Label(cat_label, classes="nav-title")
+                    for label, view_id in CATEGORY_UTILITIES[cat_id]:
+                        yield NavToolItem(short_tool_label(cat_label, label), view_id, cat_id,
+                                          view_id == self.current_view and cat_id == self.current_cat)
 
     def on_mount(self) -> None:
-        self.show_category(self.current_cat)
-        cur = next((b for b in self.query(NavToolItem) if b.view_id == self.current_view), None)
-        if cur:
-            cur.focus()
+        self.show_main(self.current_cat)
 
-    def show_category(self, cat_id: str) -> None:
-        if cat_id == self.shown_cat:
+    def show_main(self, focus_cat: str | None = None) -> None:
+        self.open_cat = None
+        for lvl in self.query(".nav-level"):
+            lvl.set_class(lvl.id != "nav-main", "hidden")
+        target = self.query_one(f"#navcat-{focus_cat}", NavCategoryItem) if focus_cat else None
+        (target or self.query(NavCategoryItem).first()).focus()
+
+    def show_cat(self, cat_id: str) -> None:
+        tools = CATEGORY_UTILITIES.get(cat_id, [])
+        if len(tools) == 1:  # nothing to choose between: open it straight away
+            self.dismiss(f"{cat_id}|{tools[0][1]}")
             return
-        self.shown_cat = cat_id
-        for g in self.query(".nav-tools-group"):
-            g.set_class(g.id != f"navtools-{cat_id}", "hidden")
-        for c in self.query(NavCategoryItem):
-            c.set_class(c.cat_id == cat_id, "nav-active")
+        self.open_cat = cat_id
+        for lvl in self.query(".nav-level"):
+            lvl.set_class(lvl.id != f"navtools-{cat_id}", "hidden")
+        group = self.query_one(f"#navtools-{cat_id}")
+        items = list(group.query(NavToolItem))
+        cur = next((b for b in items if b.view_id == self.current_view and cat_id == self.current_cat), None)
+        (cur or (items[0] if items else group.query(NavBackItem).first())).focus()
+        self.query_one("#nav-menu-box", VerticalScroll).scroll_home(animate=False)
 
-    def _tools_of_shown(self) -> list:
-        return list(self.query_one(f"#navtools-{self.shown_cat}").query(NavToolItem))
+    def action_enter_cat(self) -> None:
+        if isinstance(self.focused, NavCategoryItem):
+            self.show_cat(self.focused.cat_id)
 
-    def action_into_tools(self) -> None:
-        tools = self._tools_of_shown()
-        if tools:
-            tools[0].focus()
-
-    def action_back_to_categories(self) -> None:
-        self.query_one(f"#navcat-{self.shown_cat}", NavCategoryItem).focus()
+    def action_back(self) -> None:
+        if self.open_cat:
+            self.show_main(self.open_cat)
+        else:
+            self.dismiss(None)
 
     def action_close(self) -> None:
         self.dismiss(None)
@@ -7701,10 +11878,11 @@ class NavMenuModal(ModalScreen[str | None]):
         event.stop()
         b = event.button
         if isinstance(b, NavToolItem):
-            self.dismiss(b.view_id)
+            self.dismiss(f"{b.cat_id}|{b.view_id}")
         elif isinstance(b, NavCategoryItem):
-            self.show_category(b.cat_id)
-            self.action_into_tools()
+            self.show_cat(b.cat_id)
+        elif isinstance(b, NavBackItem):
+            self.show_main(b.cat_id)
 
     def on_click(self, event: events.Click) -> None:
         # A click on the dimmed background (outside the menu) closes it.
@@ -7714,6 +11892,54 @@ class NavMenuModal(ModalScreen[str | None]):
             return
         if widget is self:
             self.dismiss(None)
+
+
+class BackupProgressModal(ModalScreen[None]):
+    """Live progress of a backup started from the app. Hiding it doesn't stop the backup."""
+
+    BINDINGS = [Binding("escape", "hide", "Hide")]
+
+    def __init__(self, title: str):
+        super().__init__()
+        self.title_text = title
+        self.done = False
+
+    def compose(self) -> ComposeResult:
+        with Container(id="modal-box-wide"):
+            yield Label(self.title_text, classes="modal-title")
+            yield ProgressBar(total=None, show_eta=True, id="bp-bar")
+            yield Label("Starting…", id="bp-status")
+            yield TextArea("", read_only=True, show_line_numbers=False, soft_wrap=True, id="bp-tail")
+            with Horizontal(classes="modal-buttons"):
+                yield Button("Hide (keeps running)", id="bp-hide")
+
+    def set_progress(self, percent: float | None, status: str, tail: list[str]) -> None:
+        bar = self.query_one("#bp-bar", ProgressBar)
+        if percent is not None:
+            bar.update(total=100, progress=max(0.0, min(100.0, percent)))
+        self.query_one("#bp-status", Label).update(status)
+        ta = self.query_one("#bp-tail", TextArea)
+        text = "\n".join(tail[-14:])
+        if ta.text != text:
+            ta.load_text(text)
+            ta.scroll_end(animate=False)
+
+    def finish(self, ok: bool, message: str) -> None:
+        self.done = True
+        bar = self.query_one("#bp-bar", ProgressBar)
+        if ok:
+            bar.update(total=100, progress=100)
+        self.query_one("#bp-status", Label).update(message)
+        btn = self.query_one("#bp-hide", Button)
+        btn.label = "Close"
+        btn.variant = "success" if ok else "error"
+
+    def action_hide(self) -> None:
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.dismiss(None)
 
 
 class ResticSnapshotsModal(ModalScreen[None]):
@@ -7827,7 +12053,7 @@ class StaleMountsModal(ModalScreen[str | None]):
             self.dismiss(None)
 
 
-class DependencyModal(ModalScreen[list[str] | None]):
+class DependencyModal(ModalScreen[list[list[str]] | None]):
     def __init__(
         self,
         missing: list[dict],
@@ -7845,6 +12071,7 @@ class DependencyModal(ModalScreen[list[str] | None]):
         self.outdated = outdated or []
         self.env_problems = env_problems or []
         self.packages = list(dict.fromkeys(m["package"] for m in missing))
+        self.steps, self.plan_notes = install_plan(missing) if (missing and pm_name) else ([], [])
 
     def compose(self) -> ComposeResult:
         title = (
@@ -7883,11 +12110,15 @@ class DependencyModal(ModalScreen[list[str] | None]):
                     yield Label(f"  • {prob}")
 
             if self.missing and self.pm_name:
-                yield Label(f"\nDetected package manager: [bold green]{self.pm_name}[/bold green]")
-                yield Label("Command that 'Install Missing Packages' will run:")
-                # A wrapping, selectable box: long commands were clipped when shown in a Label.
-                yield TextArea(self._command_text(), read_only=True, soft_wrap=True,
-                               show_line_numbers=False, id="dep-cmd")
+                yield Label(f"\nDetected: [bold green]{distro_name()}[/bold green] "
+                            f"({DISTRO_FAMILY_LABELS[distro_family()]}, {self.pm_name})")
+                for note in self.plan_notes:
+                    yield Label(f"  [yellow]•[/yellow] {note}", classes="check-hint")
+                if self.steps:
+                    yield Label("Commands that 'Install Missing Packages' will run, in order:")
+                    # A wrapping, selectable box: long commands were clipped when shown in a Label.
+                    yield TextArea(self._command_text(), read_only=True, soft_wrap=True,
+                                   show_line_numbers=False, id="dep-cmd")
             elif self.missing:
                 yield Label(
                     "\n[bold red]No supported package manager detected (apt/dnf/pacman/zypper/apk).[/bold red]\n"
@@ -7895,7 +12126,7 @@ class DependencyModal(ModalScreen[list[str] | None]):
                 )
 
             with Horizontal(classes="modal-buttons"):
-                if self.missing and self.pm_name:
+                if self.missing and self.pm_name and self.steps:
                     yield Button("Install Missing Packages", variant="success", id="install")
                 if self._copyable_text():
                     yield Button("📋 Copy Command(s)", id="copy-cmd")
@@ -7903,12 +12134,11 @@ class DependencyModal(ModalScreen[list[str] | None]):
                 yield Button("Skip for Now" if self.missing else "OK", id="skip")
 
     def _command_text(self) -> str:
-        cmd = " ".join([*self.install_prefix, *self.packages])
-        return f"sudo apt-get update && {cmd}" if self.pm_name == "apt" else cmd
+        return describe_install_plan(self.steps)
 
     def _copyable_text(self) -> str:
         lines = []
-        if self.missing and self.pm_name:
+        if self.missing and self.pm_name and self.steps:
             lines.append(self._command_text())
         lines += [o["upgrade_hint"] for o in self.outdated if o.get("upgrade_hint")]
         return "\n".join(lines)
@@ -7933,9 +12163,88 @@ class DependencyModal(ModalScreen[list[str] | None]):
                 except EOFError:
                     pass
         elif event.button.id == "install":
-            self.dismiss([*self.install_prefix, *self.packages])
+            self.dismiss(self.steps)
         else:
             self.dismiss(None)
+
+
+class LostMarkersModal(ModalScreen[list[tuple[str, bool]] | None]):
+    """Lost / replaced .sync markers: what was recorded, what's there now, and an explicit choice."""
+
+    def __init__(self, items: list[dict], overview: list[dict] | None = None):
+        super().__init__()
+        self.items = items
+        self.overview = overview or []
+
+    def compose(self) -> ComposeResult:
+        if not self.items:
+            with Container(id="modal-box-wide"):
+                yield Label("🛟 .sync Markers: nothing lost", classes="modal-title")
+                yield Label("Every recorded marker is where it was. Status of each location:", classes="check-hint")
+                with VerticalScroll(id="lost-markers-list"):
+                    for o in self.overview:
+                        word = MARKER_WORDS.get(o["state"], o["state"])
+                        yield Label(f"{MARKER_ICONS.get(o['state'], '?')} {word:<14} [cyan]{o['location']}[/cyan]")
+                        yield Label(f"      {', '.join(o['uses'])}" + (f" — {o['note']}" if o["note"] else ""),
+                                    classes="check-hint")
+                yield Label("❌ = never set up (use 🧷 Create Missing .sync Markers). ⚠️ = couldn't be reached, "
+                            "so its jobs are skipped until it can.", classes="check-hint")
+                with Horizontal(classes="modal-buttons"):
+                    yield Button("Close", variant="primary", id="lm-cancel")
+            return
+        with Container(id="modal-box-wide"):
+            yield Label("🛟 Lost or Replaced .sync Markers", classes="modal-title")
+            yield Label("These folders had a .sync marker that's now gone (🚫 LOST) or swapped for a different "
+                        "one (⛔ REPLACED), so every job using them is blocked. The usual cause is an unplugged "
+                        "drive or a dropped rclone mount — reconnect it and press Re-check Markers instead.",
+                        classes="check-hint")
+            yield Label("Only re-establish a marker when you've checked the folder below is the real one with "
+                        "its files.", classes="check-hint")
+            with VerticalScroll(id="lost-markers-list"):
+                for i, it in enumerate(self.items):
+                    badge = "🚫 LOST" if it["state"] == "lost" else "⛔ REPLACED"
+                    yield Label(f"\n[bold]{badge}[/bold]  [cyan]{it['location']}[/cyan]")
+                    yield Label(f"  Used by: {', '.join(it['uses'])}", classes="check-hint")
+                    yield Label(f"  {it['why']}.", classes="check-hint")
+                    for line in it["diag"]:
+                        yield Label(f"  • {line}", classes="check-hint")
+                    if it["problem"]:
+                        yield Label(f"  [bold red]Blocked:[/bold red] {it['problem']}", classes="check-hint")
+                        yield Checkbox("I moved this folder to another drive or mount on purpose",
+                                       value=False, id=f"lm-moved-{i}")
+                    if it["oneway"]:
+                        yield Label(f"  [bold yellow]Careful:[/bold yellow] one-way job(s) {', '.join(it['oneway'])} "
+                                    "mirror this folder: whatever isn't in it will be DELETED from their Path 2 "
+                                    "on the next run.", classes="check-hint")
+                    yield Checkbox("Re-establish: I've checked this is the real folder", value=False,
+                                   id=f"lm-ok-{i}")
+            yield Label("Two-way jobs using a re-established folder rebuild their baseline on the next run, which "
+                        "copies in both directions and deletes nothing.", classes="check-hint")
+            with Horizontal(classes="modal-buttons"):
+                yield Button("Re-establish Ticked Markers", variant="error", id="lm-apply")
+                yield Button("Cancel", id="lm-cancel")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id != "lm-apply":
+            self.dismiss(None)
+            return
+        chosen = []
+        for i, it in enumerate(self.items):
+            if not self.query_one(f"#lm-ok-{i}", Checkbox).value:
+                continue
+            moved = False
+            if it["problem"]:
+                moved = self.query_one(f"#lm-moved-{i}", Checkbox).value
+                if not moved:
+                    self.app.notify(f"{it['location']}: its drive or mount looks offline. Reconnect it, or tick "
+                                    "'I moved this folder…' if that's intended.", severity="error", timeout=12)
+                    return
+            chosen.append((it["location"], moved))
+        if not chosen:
+            self.app.notify("Tick 'Re-establish' for at least one folder (or Cancel).", severity="warning")
+            return
+        self.dismiss(chosen)
 
 
 class MountEditorModal(ModalScreen[dict | None]):
@@ -8256,6 +12565,11 @@ class SyncAuditModal(ModalScreen[str | None]):
             self.dismiss(None)
 
 
+SSH_KIND = "__ssh__"
+SYNC_TOOLS = [("rclone — cloud remotes, two-way sync", "rclone"),
+              ("rsync — local disks & SSH hosts (user@host:/path)", "rsync")]
+
+
 class SyncJobModal(ModalScreen[dict | None]):
     """Add / edit a sync job: pick local or an rclone remote for each side, then type the path in it."""
 
@@ -8278,7 +12592,7 @@ class SyncJobModal(ModalScreen[dict | None]):
         self.validate = validate
 
     def _kind_options(self, current: str) -> list[tuple[str, str]]:
-        opts = [("💻 Local folder", LOCAL_SOURCE)] + [
+        opts = [("💻 Local folder", LOCAL_SOURCE), ("🖧 SSH host — user@host:/path (rsync)", SSH_KIND)] + [
             (f"☁️ {r['name']}  ({r['type']})", r["name"]) for r in self.remotes]
         if current and current not in [v for _, v in opts]:
             opts.append((f"⚠️ {current}  (not in your rclone config)", current))
@@ -8288,6 +12602,8 @@ class SyncJobModal(ModalScreen[dict | None]):
     def _split(loc: str) -> tuple[str, str]:
         if not loc:
             return LOCAL_SOURCE, ""
+        if is_ssh_location(loc):
+            return SSH_KIND, loc
         if is_rclone_remote(loc):
             return split_remote_spec(loc)
         return LOCAL_SOURCE, loc
@@ -8319,6 +12635,10 @@ class SyncJobModal(ModalScreen[dict | None]):
                 with Vertical(classes="form-col"):
                     yield Label("Mode:")
                     yield Select(SYNC_MODES, value=mode, allow_blank=False, id="s-mode")
+                with Vertical(classes="form-col"):
+                    yield Label("Tool:")
+                    yield Select(SYNC_TOOLS, value="rsync" if s.get("tool") == "rsync" else "rclone",
+                                 allow_blank=False, id="s-tool")
             yield from self._side("src", "Path 1 — from (source)", s.get("source", ""))
             yield from self._side("dst", "Path 2 — to (destination)", dests[0] if dests else "")
             yield Label("Also send Path 1 to (optional, one-way/copy only — full locations, comma-separated):")
@@ -8353,6 +12673,10 @@ class SyncJobModal(ModalScreen[dict | None]):
             yield Label("Downloads remote files to hash them, so it uses data on every run. Only needed for "
                         "remotes like Seafile that can't report modification times, where an edit that keeps "
                         "the file size would otherwise never be noticed.", classes="check-hint")
+            yield Label("Discord webhook for this job (optional):")
+            yield Input(value=s.get("webhook", ""), placeholder="empty = global webhook · 'off' = none · or paste a URL",
+                        id="s-webhook")
+            yield Label(WEBHOOK_FIELD_HINT, classes="check-hint")
             yield Checkbox("Create the .sync safety markers now", value=True, id="s-marker")
             yield Label("Puts a .sync file in Path 1 and Path 2. A job only runs when BOTH sides have one — "
                         "this protects against syncing an unmounted drive or the wrong folder.", classes="check-hint")
@@ -8376,6 +12700,10 @@ class SyncJobModal(ModalScreen[dict | None]):
         if kind == LOCAL_SOURCE:
             inp.placeholder = "Full path, e.g. /home/you/Photos"
             hint.update("Type the full folder path on this computer (or Browse).")
+        elif kind == SSH_KIND:
+            inp.placeholder = "user@host:/full/path, e.g. me@nas.local:/srv/backup/photos"
+            hint.update("rsync over SSH — needs an SSH key for that host (SSH / Security → Keys), since jobs run "
+                        "unattended. Root-scheduled jobs use root's keys.")
         else:
             inp.placeholder = f"Path inside {kind}, e.g. Backups/Photos (blank = the whole remote)"
             hint.update(f"Type the folder inside [bold]{kind}[/bold] → {self._location(key) or kind}")
@@ -8383,8 +12711,10 @@ class SyncJobModal(ModalScreen[dict | None]):
     def _location(self, key: str) -> str:
         kind = self._kind(key)
         raw = self.query_one(f"#s-{key}-path", Input).value.strip()
+        if kind == SSH_KIND:
+            return raw
         if kind == LOCAL_SOURCE:
-            if is_rclone_remote(raw):
+            if is_remote_location(raw):
                 return raw
             return os.path.expanduser(raw) if raw else ""
         if is_rclone_remote(raw):  # a full remote:path was pasted in
@@ -8473,6 +12803,17 @@ class SyncJobModal(ModalScreen[dict | None]):
                 sel.set_options(opts)
                 sel.value = cur if cur in [v for _, v in opts] else opts[0][1]
             self._update_trigger_ui()
+        elif sid == "s-tool":
+            if str(event.value) == "rsync":
+                mode_sel = self.query_one("#s-mode", Select)
+                if mode_sel.value == "bisync":
+                    mode_sel.value = "oneway"  # rsync has no two-way mode
+                    self.app.notify("rsync can't do two-way sync — Mode switched to One-Way (mirror).", timeout=6)
+                for key in ("src", "dst"):
+                    if self._kind(key) not in (LOCAL_SOURCE, SSH_KIND):
+                        self.query_one(f"#s-{key}-kind", Select).value = LOCAL_SOURCE
+            for key in ("src", "dst"):
+                self._update_side_hint(key)
         elif sid in ("s-trigger", "s-sched", "s-watch"):
             if sid == "s-sched" and event.value not in (Select.BLANK, CUSTOM_CHOICE):
                 self.query_one("#s-cron", Input).value = str(event.value)
@@ -8494,6 +12835,9 @@ class SyncJobModal(ModalScreen[dict | None]):
         if bid in ("s-src-browse", "s-dst-browse"):
             key = bid.split("-")[1]
             kind = self._kind(key)
+            if kind == SSH_KIND:
+                self.app.notify("Type the path on the SSH host as user@host:/path.", severity="warning")
+                return
             inp = self.query_one(f"#s-{key}-path", Input)
             start = inp.value.strip()
             if kind == LOCAL_SOURCE and not start:
@@ -8511,18 +12855,38 @@ class SyncJobModal(ModalScreen[dict | None]):
             return
 
         src, dst = self._location("src"), self._location("dst")
-        if not src or (not is_rclone_remote(src) and not os.path.isabs(src)):
-            self.app.notify("Path 1: type a full local path (starting with /) or pick a remote.", severity="error")
-            return
-        if not dst or (not is_rclone_remote(dst) and not os.path.isabs(dst)):
-            self.app.notify("Path 2: type a full local path (starting with /) or pick a remote.", severity="error")
-            return
+        tool = str(self.query_one("#s-tool", Select).value)
+        for name, loc, key in (("Path 1", src, "src"), ("Path 2", dst, "dst")):
+            if self._kind(key) == SSH_KIND and not is_ssh_location(loc):
+                self.app.notify(f"{name}: write the SSH location as user@host:/full/path.", severity="error")
+                return
+            if not loc or (not is_remote_location(loc) and not os.path.isabs(loc)):
+                self.app.notify(f"{name}: type a full local path (starting with /) or pick a remote.", severity="error")
+                return
         extra = [x.strip() for x in self.query_one("#s-extra", Input).value.split(",") if x.strip()]
-        extra = [x if is_rclone_remote(x) else os.path.expanduser(x) for x in extra]
-        if any(not is_rclone_remote(x) and not os.path.isabs(x) for x in extra):
-            self.app.notify("Extra destinations must be full paths (/…) or remote:path.", severity="error")
+        extra = [x if is_remote_location(x) else os.path.expanduser(x) for x in extra]
+        if any(not is_remote_location(x) and not os.path.isabs(x) for x in extra):
+            self.app.notify("Extra destinations must be full paths (/…), remote:path or user@host:/path.", severity="error")
             return
         mode = str(self.query_one("#s-mode", Select).value)
+        locs = [src, dst] + extra
+        if tool == "rsync":
+            if mode == "bisync":
+                self.app.notify("rsync can't do two-way sync — choose One-Way (mirror) or Copy, or use rclone.",
+                                severity="error", timeout=10)
+                return
+            if any(is_rclone_remote(x) for x in locs):
+                self.app.notify("rsync works with local folders and SSH hosts (user@host:/path), not rclone remotes "
+                                "— switch the Tool to rclone for those.", severity="error", timeout=10)
+                return
+            if is_ssh_location(src) and any(is_ssh_location(x) for x in [dst] + extra):
+                self.app.notify("rsync can't copy from one SSH host straight to another — one side must be this "
+                                "computer.", severity="error", timeout=10)
+                return
+        elif any(is_ssh_location(x) for x in locs):
+            self.app.notify("user@host:/path locations need the rsync tool (or set up an SFTP remote in rclone).",
+                            severity="error", timeout=10)
+            return
         if mode == "bisync" and extra:
             self.app.notify("Two-way sync works between exactly two places — remove the extra destinations "
                             "or use one-way / copy.", severity="error")
@@ -8555,6 +12919,9 @@ class SyncJobModal(ModalScreen[dict | None]):
                 return
             problem = realtime_watch_problem({"source": src, "dest": ",".join([dst] + extra), "mode": mode,
                                               "watch": watch}, self._timing_value("bisync_poll_seconds"))
+            if not problem and tool == "rsync" and is_ssh_location(src):
+                problem = ("Real-time rsync watches Path 1 for changes, so Path 1 must be on this computer — "
+                           "use a schedule for pulling from an SSH host.")
             if problem:
                 self.app.notify(problem, severity="error", timeout=12)
                 return
@@ -8564,11 +12931,18 @@ class SyncJobModal(ModalScreen[dict | None]):
             self.app.notify(f"'{schedule}' isn't a valid cron schedule (5 fields: min hour day month weekday, "
                             "or @hourly / @daily / @weekly).", severity="error")
             return
+        webhook = self.query_one("#s-webhook", Input).value.strip()
+        bad_hook = webhook_problem(webhook)
+        if bad_hook:
+            self.app.notify(bad_hook, severity="error", timeout=10)
+            return
         res = {
             "label": self.query_one("#s-label", Input).value.strip(),
+            "webhook": webhook,
             "source": src.rstrip("/") if src != "/" else src,
             "dest": ",".join([dst] + extra),
             "mode": mode,
+            "tool": tool,
             "trigger": trigger,
             "schedule": schedule,
             "create_marker": self.query_one("#s-marker", Checkbox).value,
@@ -8581,6 +12955,31 @@ class SyncJobModal(ModalScreen[dict | None]):
             if err:
                 self.app.notify(err, severity="error", timeout=15)
                 return
+        risky = []
+        if mode in ("oneway", "bisync"):
+            for loc in ([src] if mode == "bisync" else []) + [dst] + extra:
+                why = sync_target_guard(loc)
+                if why:
+                    risky.append(f"• {loc}: {why}")
+        if risky and not (self.existing or {}).get("protect_override"):
+            fields = [{"kind": "note", "value": "[bold red]🛡 This job can DELETE files in a protected place.[/bold red] "
+                                                "A mirror / two-way sync removes anything there that isn't on the "
+                                                "other side:\n" + "\n".join(risky)},
+                      {"kind": "note", "value": "Use Copy mode (never deletes), or a subfolder, unless you're sure."},
+                      {"kind": "checkbox", "id": "ok", "value": False,
+                       "label": "Override the protection — I want this place mirrored"}]
+
+            def decided(v: dict | None) -> None:
+                if v is not None:
+                    res["protect_override"] = True
+                    self.dismiss(res)
+
+            self.app.push_screen(FormModal("🛡 Protected location", fields, "Save Anyway", "error",
+                                           lambda v: None if v.get("ok") else "Tick the override box, or go back "
+                                                                              "and change the job."), decided)
+            return
+        if (self.existing or {}).get("protect_override") and risky:
+            res["protect_override"] = True
         self.dismiss(res)
 
 
@@ -9243,36 +13642,70 @@ class BackupManagerApp(App):
     ModalScreen {
         align: center middle;
     }
+    Button {
+        border: round $primary 45%;
+        padding: 0 0;
+    }
+    Button:hover {
+        border: round $accent;
+    }
+    Button:focus {
+        border: round $accent;
+        text-style: bold;
+    }
+    Button.-primary, Button.-success, Button.-warning, Button.-error {
+        border: round $panel-lighten-3;
+    }
+    Button.-primary:focus, Button.-success:focus, Button.-warning:focus, Button.-error:focus,
+    Button.-primary:hover, Button.-success:hover, Button.-warning:hover, Button.-error:hover {
+        border: round $accent;
+    }
     NavMenuModal {
         align: left top;
         background: $background 40%;
     }
     #nav-menu-box {
         margin: 3 0 0 1;
-        width: auto;
         height: auto;
+        max-height: 90%;
         border: round $accent;
         background: $panel;
     }
-    #nav-menu-cats {
-        width: auto;
-        height: auto;
-        border-right: solid $primary;
-    }
-    #nav-menu-tools {
-        width: auto;
+    .nav-level {
+        width: 100%;
         height: auto;
     }
-    .nav-tools-group {
-        width: auto;
-        height: auto;
-    }
-    .nav-tools-group.hidden {
+    .nav-level.hidden {
         display: none;
+    }
+    .nav-title {
+        width: 100%;
+        padding: 0 1;
+        margin-bottom: 1;
+        text-style: bold underline;
+        color: $accent;
+    }
+    .nav-back {
+        width: 100%;
+        min-width: 10;
+        height: 1;
+        border: none;
+        background: $panel;
+        content-align: left middle;
+        text-style: italic;
+        padding: 0 1;
+        margin-bottom: 1;
+    }
+    .nav-back:hover, .nav-back:focus {
+        background: $accent;
+        color: auto 90%;
+        text-style: bold;
+        tint: transparent;
+        border: none;
     }
     .nav-cat, .nav-tool {
         width: 100%;
-        min-width: 28;
+        min-width: 10;
         height: 1;
         border: none;
         background: $panel;
@@ -9280,16 +13713,18 @@ class BackupManagerApp(App):
         text-style: none;
         padding: 0 1;
     }
-    .nav-tool {
-        min-width: 44;
-    }
-    .nav-cat.nav-active {
-        background: $primary 60%;
+    .nav-cat {
         text-style: bold;
     }
+    /* The highlighted entry: a solid bar with text in a contrasting colour (picked automatically for the
+       theme). Button's own hover/focus effects (reverse video, tint) are switched off here, because they
+       turned the label into an unreadable coloured block in some themes. */
     .nav-cat:hover, .nav-tool:hover, .nav-cat:focus, .nav-tool:focus {
         background: $accent;
+        color: auto 90%;
         text-style: bold;
+        tint: transparent;
+        border: none;
     }
     #modal-box {
         width: 90;
@@ -9300,6 +13735,20 @@ class BackupManagerApp(App):
         border: thick $accent;
         background: $surface;
         padding: 1 2;
+    }
+    #remote-usage {
+        height: 14;
+    }
+    #bp-bar {
+        margin: 1 0;
+        width: 100%;
+    }
+    #bp-tail {
+        height: 16;
+    }
+    #lost-markers-list {
+        height: auto;
+        max-height: 26;
     }
     #modal-box-wide {
         width: 120;
@@ -9363,6 +13812,25 @@ class BackupManagerApp(App):
         min-width: 14;
         margin-right: 1;
         text-style: bold;
+    }
+    /* Local / remote session badge: green locally, orange-red over SSH so you never mistake a server for
+       your own machine. */
+    #session-badge {
+        width: auto;
+        height: 3;
+        padding: 0 1;
+        margin-left: 1;
+        content-align: center middle;
+        text-style: bold;
+        color: #ffffff;
+    }
+    #session-badge.-local {
+        background: #1f6f3a;
+        border: round #4fbf73;
+    }
+    #session-badge.-remote {
+        background: #b4380e;
+        border: round #ff9a5c;
     }
     #nav-location-wrap {
         width: 1fr;
@@ -9614,6 +14082,12 @@ class BackupManagerApp(App):
         color: #ffffff;
         padding: 0 1;
     }
+    App.-win95 #session-badge.-local {
+        border: solid #ffffff;
+    }
+    App.-win95 #session-badge.-remote {
+        border: solid #ffffff;
+    }
     App.-win95 #nav-location {
         background: #000080;
         color: #ffffff;
@@ -9626,13 +14100,13 @@ class BackupManagerApp(App):
         border-bottom: solid #404040;
         border-right: solid #404040;
     }
-    App.-win95 .nav-cat, App.-win95 .nav-tool {
+    App.-win95 .nav-cat, App.-win95 .nav-tool, App.-win95 .nav-back {
         background: #c0c0c0;
         color: #000000;
         border: none;
     }
     App.-win95 .nav-cat:hover, App.-win95 .nav-tool:hover, App.-win95 .nav-cat:focus,
-    App.-win95 .nav-tool:focus, App.-win95 .nav-cat.nav-active {
+    App.-win95 .nav-tool:focus, App.-win95 .nav-back:hover, App.-win95 .nav-back:focus {
         background: #000080;
         color: #ffffff;
     }
@@ -9659,6 +14133,14 @@ class BackupManagerApp(App):
     #btn-theme {
         min-width: 10;
         margin-left: 1;
+    }
+    #tu-table {
+        height: 1fr;
+        min-height: 8;
+    }
+    #tu-notes {
+        height: 12;
+        border: solid $primary;
     }
     #upd-changelog {
         height: 1fr;
@@ -9790,7 +14272,23 @@ class BackupManagerApp(App):
     #zsnap-table, #bsnap-table, #cz-images-table {
         height: 1fr;
     }
-    #zsched-table, #bsched-table, #cz-locs-table {
+    #perm-info {
+        height: 1fr;
+    }
+    #wg-peers-table {
+        height: 10;
+        border: solid $primary;
+    }
+    #health-table {
+        height: 1fr;
+    }
+    #health-detail {
+        height: 14;
+    }
+    #perm-path {
+        width: 1fr;
+    }
+    #zsched-table, #bsched-table, #cz-locs-table, #cfgbak-sched-table {
         height: 8;
         border: solid $primary;
     }
@@ -9930,6 +14428,8 @@ class BackupManagerApp(App):
         yield Header(show_clock=True)
         with Horizontal(id="top-nav-bar"):
             yield Button(NAV_MENU_BUTTON, variant="primary", id="nav-menu")
+            sess = session_info()
+            yield Label(session_badge_text(sess), id="session-badge", classes="-remote" if sess["remote"] else "-local")
             with Horizontal(id="nav-location-wrap"):
                 yield Label(nav_location("view-home"), id="nav-location")
             yield Button("Checking dependencies…", id="btn-check-current-deps")
@@ -9949,10 +14449,11 @@ class BackupManagerApp(App):
                     yield Button("🛡️ Restic Backups", id="btn-home-go-view-restic")
                     yield Button("🔑 SSH", id="btn-home-go-view-ssh")
                     yield Button("💾 Config Backup", id="btn-home-go-view-cfgbak")
+                    yield Button("🗂️ Network Shares", id="btn-home-go-view-fstab")
                     yield Button("🎨 Change Theme", id="btn-home-theme")
             with Vertical(id="view-remotes", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
-                    yield Button("Launch 'rclone config' Wizard", variant="primary", id="btn-rclone-config")
+                    yield Button("⚙️ Remote Setup (rclone config)…", variant="primary", id="btn-rclone-config")
                     yield Button("🗂️ Mount Selected Remote…", variant="success", id="btn-remote-mount")
                     yield Button("🔁 Sync Selected Remote…", variant="success", id="btn-remote-sync")
                     yield Button("🔎 Find Backups on Selected Remote…", variant="primary", id="btn-remote-find-backups")
@@ -9961,6 +14462,9 @@ class BackupManagerApp(App):
                     yield Button("Scan All Dependencies", variant="warning", id="btn-scan-deps")
                     yield Button("Refresh", id="btn-refresh-remotes")
                 yield DataTable(id="remotes-table")
+                yield Label("What uses the highlighted remote:", classes="section-header")
+                yield TextArea("Highlight a remote to see its mounts, sync jobs and backups.", read_only=True,
+                               show_line_numbers=False, soft_wrap=True, id="remote-usage")
 
             with Vertical(id="view-mounts", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
@@ -9978,6 +14482,7 @@ class BackupManagerApp(App):
                     yield Button("+ Add Sync Job", variant="success", id="btn-add-sync")
                     yield Button("Edit Job", variant="primary", id="btn-edit-sync")
                     yield Button("- Remove Job", variant="error", id="btn-del-sync")
+                    yield Button("🧨 Remove & Wipe Remote…", variant="error", id="btn-sync-wipe")
                     yield Button("▶ Sync Selected Now", variant="primary", id="btn-sync-now")
                     yield Button("Rebuild Two-Way Baseline…", variant="warning", id="btn-bisync-resync")
                     yield Button("🧷 Create Missing .sync Markers", variant="warning", id="btn-sync-markers")
@@ -9987,6 +14492,7 @@ class BackupManagerApp(App):
                     yield Button("🔄 Restart Selected Real-time Job", variant="primary", id="btn-restart-sync")
                     yield Button("📜 View Script", id="btn-sync-viewscript")
                     yield Button("🔍 Re-check Markers", id="btn-sync-checkmarkers")
+                    yield Button("🛟 Lost .sync Markers…", variant="warning", id="btn-sync-lost")
                 with Horizontal(classes="toolbar"):
                     yield Button("📋 Copy Files…", variant="success", id="btn-copy-files")
                     yield Label("[dim]One-off rclone copy between any local folder or remote — browse or type "
@@ -10030,6 +14536,7 @@ class BackupManagerApp(App):
                     yield Button("+ Add Restic Backup Job", variant="success", id="btn-add-restic")
                     yield Button("Edit Selected Job", variant="primary", id="btn-edit-restic")
                     yield Button("Backup Now", variant="success", id="btn-run-restic")
+                    yield Button("🔍 Find Existing Repos…", id="btn-restic-find")
                     yield Button("View Snapshots", variant="primary", id="btn-snap-restic")
                     yield Button("Prune Now", variant="warning", id="btn-prune-restic")
                     yield Button("Restore…", variant="warning", id="btn-restic-restore")
@@ -10044,7 +14551,11 @@ class BackupManagerApp(App):
                     yield Button("Edit Properties / Mountpoint / Tune", variant="primary", id="btn-zfs-edit")
                     yield Button("SQL OLTP Tune Preset", variant="warning", id="btn-zfs-tune-sql")
                     yield Button("Refresh ZFS", id="btn-zfs-refresh")
-                yield Label("ZFS Pools:", classes="section-header")
+                with Horizontal(classes="toolbar"):
+                    yield Button("🩺 Pool Status", id="btn-zfs-pstatus")
+                    yield Button("🧹 Remove Missing / Unwanted Pool…", variant="error", id="btn-zfs-pexport")
+                    yield Button("📥 Import a Pool…", variant="primary", id="btn-zfs-pimport")
+                yield Label("ZFS Pools (select one for Status / Remove):", classes="section-header")
                 yield DataTable(id="zfs-pools-table")
                 yield Label("ZFS Filesystems & Volumes:", classes="section-header")
                 yield DataTable(id="zfs-datasets-table")
@@ -10065,6 +14576,13 @@ class BackupManagerApp(App):
             yield from self._compose_extra_panes()
             yield from self._compose_cfgbak_pane()
             yield from self._compose_updates_pane()
+            yield from self._compose_toolupdates_pane()
+            yield from self._compose_shares_panes()
+            yield from self._compose_syscheck_pane()
+            yield from self._compose_rsync_pane()
+            yield from self._compose_osalerts_pane()
+            yield from self._compose_disks_panes()
+            yield from self._compose_wg_health_panes()
 
             with Vertical(id="view-logs", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
@@ -10088,6 +14606,11 @@ class BackupManagerApp(App):
         yield Footer()
 
     def on_mount(self) -> None:
+        self.bm_session = session_info()
+        if self.bm_session["remote"]:
+            # The terminal window / tab title says it too.
+            self.title = f"Backup Manager — REMOTE: {self.bm_session['host']}"
+            self.sub_title = session_summary(self.bm_session)
         rt = self.query_one("#remotes-table", DataTable)
         rt.add_columns("Remote Name", "Type", "Used In")
         rt.cursor_type = "row"
@@ -10097,7 +14620,8 @@ class BackupManagerApp(App):
         mt.cursor_type = "row"
 
         st = self.query_one("#syncs-table", DataTable)
-        st.add_columns("Job", "Mode", "Path 1", "Path 2", "Runs", "Status", "Last Run", ".sync Markers (1 · 2)")
+        st.add_columns("Job", "Tool", "Mode", "Path 1", "Path 2", "Runs", "Status", "Last Run",
+                       ".sync Markers (1 · 2)")
         st.cursor_type = "row"
 
         ajt = self.query_one("#active-jobs-table", DataTable)
@@ -10164,6 +14688,9 @@ class BackupManagerApp(App):
         self._startup_sync_and_mount_fixes()
         self._setup_themes()
         self._maybe_auto_check_updates()
+        self._watch_script_file()
+        self.set_interval(30, self._watch_script_file)
+        self._maybe_auto_check_tools()
 
     def _tick_active_jobs(self) -> None:
         # The /proc walk + per-job RC HTTP calls block the UI; only do it when visible.
@@ -10189,7 +14716,7 @@ class BackupManagerApp(App):
         self.current_view = view_id
         self.query_one("#content-switcher", ContentSwitcher).current = view_id
 
-        self.query_one("#nav-location", Label).update(nav_location(view_id))
+        self.query_one("#nav-location", Label).update(nav_location(view_id, getattr(self, "nav_cat", None)))
 
         if view_id == "view-zfs":
             self.refresh_zfs_tables()
@@ -10262,7 +14789,9 @@ class BackupManagerApp(App):
             deps.append("rclone")
         if view_id == "view-logs" and graphical_session():
             deps.append("clipboard")  # the copy buttons; over SSH no clipboard tool could help
-        if view_id in ("view-syncs", "view-settings"):
+        if view_id in ("view-syncs", "view-settings", "view-rsync"):
+            if any(j.get("tool") == "rsync" for j in self.state.get("syncs", [])) or view_id == "view-rsync":
+                deps += ["rsync", "ssh"]
             trig = {j.get("trigger") for j in self.state.get("syncs", [])}
             if "realtime" in trig:
                 deps.append("inotifywait")
@@ -10415,23 +14944,34 @@ class BackupManagerApp(App):
                                outdated: list[dict], env_problems: list[str]) -> None:
         pm_name, install_prefix = detect_package_manager()
 
-        def handle_install_choice(cmd: list[str] | None) -> None:
-            if not cmd:
+        def handle_install_choice(steps: list[list[str]] | None) -> None:
+            if not steps:
                 if missing:
                     self.set_status(f"⚠️ Not installed: {', '.join(m['id'] for m in missing)} "
                                     "(the flashing button in the top bar shows this again).")
                 return
+            ok = True
             with self.suspend():
-                print(f"\n>>> Running: {' '.join(cmd)}\n")
-                if pm_name == "apt":
-                    subprocess.run(["sudo", "apt-get", "update"])
-                res = subprocess.run(cmd)
-                input("\nPress Enter to return to Backup Manager...")
+                for cmd in steps:
+                    print(f"\n>>> Running: {shlex.join(cmd)}\n", flush=True)
+                    try:
+                        rc = subprocess.run(cmd).returncode
+                    except OSError as e:
+                        print(f"!!! {e}")
+                        rc = 127
+                    if rc != 0:
+                        print(f"\n!!! That command failed (exit {rc}); stopping here.")
+                        ok = False
+                        break
+                try:
+                    input("\nPress Enter to return to Backup Manager...")
+                except EOFError:
+                    pass
             post_scan = scan_dependencies(dep_ids=dep_ids)
             still_missing = [m["id"] for m in post_scan if not m["installed"]]
             self.refresh_all()
             self.update_dependency_indicator()
-            if not still_missing and res.returncode == 0:
+            if not still_missing and ok:
                 self.set_status(f"✅ Installed all missing dependencies for {context_label}!")
             else:
                 self.set_status(f"⚠️ Still missing for {context_label}: {', '.join(still_missing)}")
@@ -10477,7 +15017,9 @@ class BackupManagerApp(App):
         self.zfs_datasets = data["datasets"]
 
         for p in self.zfs_pools:
-            zpt.add_row(p["name"], p["size"], p["alloc"], p["free"], p["health"])
+            h = p["health"]
+            zpt.add_row(p["name"], p["size"], p["alloc"], p["free"],
+                        h if h == "ONLINE" else f"⚠️ {h} — disk missing or failing (🩺 Status / 🧹 Remove)")
 
         for d in self.zfs_datasets:
             sz_col = d["volblocksize"] if d["type"] == "volume" else d["recordsize"]
@@ -10761,11 +15303,11 @@ class BackupManagerApp(App):
         cache = getattr(self, "sync_marker_cache", {})
         parts = []
         for loc in [job["source"]] + sync_dests(job):
-            if is_rclone_remote(loc):
-                v = cache.get(loc, "?")
-            else:
-                v = Path(os.path.expanduser(loc), ".sync").is_file()
-            parts.append({True: "✅", False: "❌", None: "⚠️"}.get(v, "…"))
+            v = cache.get(loc)
+            if v is None and not is_rclone_remote(loc):
+                v = marker_status(loc)["state"]
+            icon = MARKER_ICONS.get(v, "…")
+            parts.append(icon + (" LOST" if v == "lost" else " REPLACED" if v == "replaced" else ""))
         return f"{parts[0]} · {' '.join(parts[1:])}"
 
     def _render_syncs_table(self) -> None:
@@ -10780,7 +15322,7 @@ class BackupManagerApp(App):
                          f"{fmt_duration(sync_timing(self.state, j, 'settle_seconds'))} delay)")
             if j.get("trigger", "").startswith("cron-"):
                 runs += f" {j.get('schedule', '')}"
-            st.add_row(j.get("label") or j["id"], mode_label, j["source"], j["dest"], runs,
+            st.add_row(j.get("label") or j["id"], sync_tool_label(j), mode_label, j["source"], j["dest"], runs,
                        sync_job_status(j), sync_last_run(j), self._marker_cell(j))
         if prev is not None and 0 <= prev < len(self.state.get("syncs", [])):
             st.move_cursor(row=prev)
@@ -10792,28 +15334,53 @@ class BackupManagerApp(App):
             f"{len(jobs)} job(s): {n['realtime']} real-time, {n['cron-user'] + n['cron-root']} scheduled, "
             f"{n['manual']} manual · scripts in {sync_scripts_dir(self.state)}")
 
-    def _check_sync_markers(self) -> None:
-        remote_locs = sorted({loc for j in self.state.get("syncs", []) for loc in [j["source"]] + sync_dests(j)
-                              if is_rclone_remote(loc)})
-        if not remote_locs:
+    def _check_sync_markers(self, announce: bool = False) -> None:
+        locs = sorted({loc for j in self.state.get("syncs", []) for loc in [j["source"]] + sync_dests(j)
+                       if shutil.which("rclone") or not is_rclone_remote(loc)})
+        if not locs:
             self._render_syncs_table()
+            if announce:
+                self.notify("No sync jobs use a .sync marker yet.", title=".sync markers")
             return
-        if not shutil.which("rclone"):
-            return
-        self.set_status(f"🔍 Checking .sync markers on {len(remote_locs)} remote location(s)…")
-        self._sync_marker_worker(remote_locs)
+        self.set_status(f"🔍 Checking .sync markers in {len(locs)} location(s)…")
+        if announce:
+            self.notify(f"Checking {len(locs)} location(s)…", title=".sync markers", timeout=3)
+        self._sync_marker_worker(locs, announce)
 
     @work(thread=True, exclusive=True, group="sync-markers")
-    def _sync_marker_worker(self, locs: list[str]) -> None:
-        results = {loc: sync_marker_present(loc) for loc in locs}
-        self.call_from_thread(self._sync_markers_checked, results)
+    def _sync_marker_worker(self, locs: list[str], announce: bool = False) -> None:
+        # upgrade=True: markers that are present but not recorded yet get recorded now.
+        def progress(done: int, total: int, loc: str) -> None:
+            self.call_from_thread(self.set_status, f"🔍 Checking .sync markers… {done}/{total} ({loc})")
 
-    def _sync_markers_checked(self, results: dict) -> None:
+        res = check_markers(locs, upgrade=True, progress=progress)
+        results = {loc: st["state"] for loc, st in res.items()}
+        errors = {loc: st["marker"].get("error", "") for loc, st in res.items() if st["state"] == "unknown"}
+        self.call_from_thread(self._sync_markers_checked, results, announce, errors)
+
+    def _sync_markers_checked(self, results: dict, announce: bool = False, errors: dict | None = None) -> None:
         self.sync_marker_cache = {**getattr(self, "sync_marker_cache", {}), **results}
-        self._render_syncs_table()
-        missing = [loc for loc, v in results.items() if v is False]
-        self.set_status(f"⚠️ No .sync marker in: {', '.join(missing)}" if missing
-                        else "✅ Remote .sync markers checked.")
+        if self.current_view == "view-syncs":
+            self._render_syncs_table()
+        bad = [loc for loc, v in results.items() if v in ("lost", "replaced")]
+        missing = [loc for loc, v in results.items() if v == "missing"]
+        unknown = [loc for loc, v in results.items() if v == "unknown"]
+        ok = sum(1 for v in results.values() if v == "ok")
+        if bad:
+            msg = (f"🚫 .sync marker LOST or REPLACED in: {', '.join(bad)} — those jobs are blocked. If a drive or "
+                   "mount dropped off, reconnect it and Re-check; otherwise see 🛟 Lost .sync Markers….")
+        elif missing:
+            msg = f"⚠️ No .sync marker in: {', '.join(missing)}"
+        else:
+            msg = f"✅ All {ok} .sync marker(s) checked and OK."
+        if unknown:
+            msg += " ⚠️ Couldn't check: " + "; ".join(f"{loc} ({(errors or {}).get(loc, '?')})" for loc in unknown)
+        self.set_status(msg)
+        if announce:
+            summary = (f"{ok} OK · {len(missing)} missing · {len(bad)} lost/replaced · {len(unknown)} couldn't check")
+            self.notify(msg if (bad or missing or unknown) else summary, title=".sync markers",
+                        severity="error" if bad else "warning" if (missing or unknown) else "information",
+                        timeout=12 if (bad or unknown) else 6)
 
     def _validate_sync_job(self, res: dict, editing: dict | None) -> str | None:
         problem = sync_loop_problem(res["source"], sync_dests(res), self.state.get("mounts", []))
@@ -10830,6 +15397,8 @@ class BackupManagerApp(App):
         def handle(res: dict | None) -> None:
             if res:
                 self._save_sync_job(res, existing)
+                if self.current_view == "view-rsync":
+                    self.refresh_rsync_page()
 
         self.push_screen(SyncJobModal(existing=existing, remotes=self.remotes_list, prefill=prefill,
                                       validate=lambda r: self._validate_sync_job(r, existing)), handle)
@@ -10841,6 +15410,8 @@ class BackupManagerApp(App):
         locs = [res["source"]] + sync_dests(res)
         if any(is_rclone_remote(x) for x in locs):
             need.append("rclone")
+        if res.get("tool") == "rsync":
+            need += ["rsync"] + (["ssh"] if any(is_ssh_location(x) for x in locs) else [])
         note = ""
         if need and not self.require_dep_ids(need, f"Sync job ({SYNC_TRIGGER_SHORT[trigger]})"):
             res["trigger"] = "manual"
@@ -10867,7 +15438,7 @@ class BackupManagerApp(App):
         marker_errs = []
         if create_marker:
             for loc in [job["source"]] + sync_dests(job):
-                ok, err = ensure_sync_marker(loc)
+                ok, err = ensure_sync_marker(loc, self.state.get("mounts", []), create_folder=True)
                 if not ok:
                     marker_errs.append(f"{loc}: {err}")
         ok, msg = apply_sync_job(self.state, job, old)
@@ -10898,6 +15469,81 @@ class BackupManagerApp(App):
         if ok and job.get("trigger") == "realtime":
             self._verify_unit_started(sync_unit_name(job))
 
+    # --- LOST / REPLACED .sync MARKERS ---
+    def _open_lost_markers(self) -> None:
+        n = len(marker_locations(self.state))
+        if not n:
+            self.notify("No sync or backup job uses a .sync marker yet.", title="Lost .sync markers")
+            return
+        self.set_status(f"🔍 Checking {n} .sync marker location(s) used by sync and backup jobs…")
+        self.notify(f"Checking {n} location(s)… the list opens when done.", title="Lost .sync markers", timeout=4)
+        self._lost_markers_worker()
+
+    @work(thread=True, exclusive=True, group="sync-markers")
+    def _lost_markers_worker(self) -> None:
+        uses = marker_locations(self.state)
+        mounts = self.state.get("mounts", [])
+        locs = [loc for loc in uses if shutil.which("rclone") or not is_rclone_remote(loc)]
+
+        def progress(done: int, total: int, loc: str) -> None:
+            self.call_from_thread(self.set_status, f"🔍 Checking .sync markers… {done}/{total} ({loc})")
+
+        checked = check_markers(locs, upgrade=True, progress=progress)
+        items, states, overview = [], {}, []
+        for loc in locs:
+            st = checked[loc]
+            used_by = uses[loc]
+            states[loc] = st["state"]
+            overview.append({"location": loc, "state": st["state"], "uses": used_by,
+                             "note": "" if st["state"] in ("ok", "lost", "replaced", "missing")
+                             else st["marker"].get("error", "")})
+            if st["state"] not in ("lost", "replaced"):
+                continue
+            items.append({
+                "location": loc, "state": st["state"], "uses": used_by,
+                "why": marker_problem_text(st),
+                "diag": marker_diagnostics(loc, mounts, st),
+                "problem": unmounted_drive_problem(loc, mounts, st.get("pin")),
+                "oneway": oneway_jobs_from(self.state, loc),
+            })
+        self.call_from_thread(self._lost_markers_found, items, states, overview)
+
+    def _lost_markers_found(self, items: list[dict], states: dict, overview: list[dict]) -> None:
+        self.sync_marker_cache = {**getattr(self, "sync_marker_cache", {}), **states}
+        if self.current_view == "view-syncs":
+            self._render_syncs_table()
+        self.set_status(f"🚫 {len(items)} location(s) with a lost or replaced .sync marker." if items
+                        else "✅ No lost or replaced .sync markers — every recorded marker is where it was.")
+
+        def handle(chosen: list[tuple[str, bool]] | None) -> None:
+            if chosen:
+                self.set_status(f"⏳ Re-establishing {len(chosen)} .sync marker(s)…")
+                self._reestablish_worker(chosen)
+
+        self.push_screen(LostMarkersModal(items, overview), handle)
+
+    @work(thread=True, group="sync-save")
+    def _reestablish_worker(self, chosen: list[tuple[str, bool]]) -> None:
+        done, errs, baselines = [], [], 0
+        for loc, allow_moved in chosen:
+            ok, err = reestablish_marker(loc, self.state.get("mounts", []), allow_moved=allow_moved)
+            if ok:
+                done.append(loc)
+                baselines += reset_bisync_baselines(self.state, loc)
+            else:
+                errs.append(f"{loc}: {err}")
+        self.call_from_thread(self._reestablished, done, errs, baselines)
+
+    def _reestablished(self, done: list[str], errs: list[str], baselines: int) -> None:
+        self.refresh_all()
+        self._check_sync_markers()
+        msg = f"✅ New .sync marker in: {', '.join(done)}" if done else "Nothing re-established"
+        if baselines:
+            msg += f"; {baselines} two-way job(s) will rebuild their baseline on the next run (nothing deleted)"
+        if errs:
+            msg += ". ⚠️ " + "; ".join(errs)
+        self.set_status(msg + ".")
+
     def _create_sync_markers(self, jobs: list[dict], reapply: bool) -> None:
         if not jobs:
             self.set_status("No sync jobs yet.")
@@ -10910,12 +15556,15 @@ class BackupManagerApp(App):
     @work(thread=True, group="sync-save")
     def _sync_markers_create_worker(self, jobs: list[dict], reapply: bool) -> None:
         made, errs = [], []
-        for j in jobs:
-            for loc in [j["source"]] + sync_dests(j):
-                if sync_marker_present(loc):
-                    continue
-                ok, err = ensure_sync_marker(loc)
-                (made if ok else errs).append(loc if ok else f"{loc}: {err}")
+        mounts = self.state.get("mounts", [])
+        for loc in dict.fromkeys(loc for j in jobs for loc in [j["source"]] + sync_dests(j)):
+            st = marker_status(loc, upgrade=True)["state"]
+            if st == "ok":
+                continue
+            # Only folders that never had a marker, and only folders that already exist: this button
+            # must not paper over a drive that dropped off.
+            ok, err = ensure_sync_marker(loc, mounts, create_folder=False)
+            (made if ok else errs).append(loc if ok else f"{loc}: {err}")
         if reapply:
             migrate_legacy_sync_setup(self.state)
             for j in jobs:
@@ -11072,6 +15721,7 @@ class BackupManagerApp(App):
                 usage_parts.append(f"{len(deps['backups'])} kopia/tar")
             usage_str = ", ".join(usage_parts) if usage_parts else "Unused"
             rt.add_row(r["name"], r["type"], usage_str)
+        self._show_remote_usage()
 
         mt = self.query_one("#mounts-table", DataTable)
         mt.clear()
@@ -11193,6 +15843,67 @@ class BackupManagerApp(App):
             self.set_status(f"❌ Error launching sync: {e}")
 
     @work
+    async def _run_backup_with_progress(self, title: str, cmd: list[str], env: dict, log_dir: Path, slug: str,
+                                        restic: bool) -> tuple[int, str]:
+        """Run a backup script with a live progress window. (exit code, full output)."""
+        modal = BackupProgressModal(title)
+        self.push_screen(modal)
+        start = time.time()
+        if restic:
+            env = {**env, "RESTIC_PROGRESS_FPS": "0.5"}  # restic prints progress lines even without a terminal
+        out_lines: list[str] = []
+        try:
+            proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
+                                                        stderr=asyncio.subprocess.STDOUT, env=env)
+        except Exception as e:
+            modal.finish(False, f"❌ Couldn't start: {e}")
+            return 127, str(e)
+
+        async def reader() -> None:
+            assert proc.stdout is not None
+            buf = b""
+            while True:
+                chunk = await proc.stdout.read(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                parts = re.split(rb"[\r\n]", buf)
+                buf = parts.pop()
+                out_lines.extend(p.decode("utf-8", "replace") for p in parts if p.strip())
+            if buf.strip():
+                out_lines.append(buf.decode("utf-8", "replace"))
+
+        task = asyncio.create_task(reader())
+        log_path = None
+        while not task.done():
+            await asyncio.sleep(1.0)
+            log_path = log_path or newest_log_since(log_dir, slug, start)
+            tail = list(out_lines)
+            if log_path:
+                try:
+                    with open(log_path, "rb") as fh:
+                        fh.seek(max(0, log_path.stat().st_size - 16384))
+                        tail = [ln for ln in fh.read().decode("utf-8", "replace").splitlines() if ln.strip()]
+                except OSError:
+                    pass
+            pct = progress_percent(tail)
+            elapsed = fmt_duration(int(time.time() - start))
+            status = (f"{pct:.1f}% · running for {elapsed}" if pct is not None else
+                      f"Running for {elapsed} — this tool doesn't report a total, so the bar just shows it's busy.")
+            if modal.is_attached:
+                modal.set_progress(pct, status, tail)
+        await task
+        rc = await proc.wait()
+        if restic and log_path:
+            strip_progress_lines(log_path)
+        if modal.is_attached:
+            elapsed = fmt_duration(int(time.time() - start))
+            modal.finish(rc == 0 or (restic and rc == 3),
+                         f"✅ Finished in {elapsed}." if rc == 0 else
+                         (f"⚠️ Finished in {elapsed}, but some files couldn't be read (see the log)." if restic and rc == 3
+                          else f"❌ Failed after {elapsed} (exit code {rc}) — the last lines are above."))
+        return rc, "\n".join(out_lines)
+
     async def run_restic_action_worker(self, job: dict, mode: str = "backup", repo_index: int = 1) -> None:
         if not shutil.which("restic"):
             self.check_utility_dependencies("view-restic", silent_if_ok=False)
@@ -11214,6 +15925,14 @@ class BackupManagerApp(App):
             self.set_status(f"⏳ Running Restic backup '{slug}' ({job['source']} → {job['repo']})...")
 
         try:
+            if mode == "backup":
+                rc, output = await self._run_backup_with_progress(
+                    f"💾 Restic backup — {slug}", cmd, {**os.environ, "REPO_INDEX": str(repo_index)},
+                    RESTIC_LOGS_DIR, slug, restic=True)
+                self.refresh_all()
+                self.set_status(f"✅ Restic backup completed for '{slug}'." if rc in (0, 3) else
+                                f"❌ Restic backup failed for '{slug}' (exit {rc}) — see the progress window / Live Logs.")
+                return
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
@@ -11390,6 +16109,8 @@ class BackupManagerApp(App):
             return
         if event.select.id == "disc-remote":
             self._on_discovery_source_changed(str(event.value))
+        elif event.select.id == "disc-filter":
+            self._render_discovery_rows()
         elif event.select.id == "cfgbak-source":
             inp = self.query_one("#cfgbak-folder", Input)
             inp.value = str(CFGBAK_DEFAULT_DIR) if str(event.value) == LOCAL_SOURCE else "backupmanager-config"
@@ -11402,6 +16123,14 @@ class BackupManagerApp(App):
                     self.restart_log_stream()
 
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
+        if event.checkbox.id == "sc-only-missing":
+            self.refresh_syscheck_page()
+            return
+        if event.checkbox.id == "tu-auto":
+            self.state["tool_update_check"] = bool(event.value)
+            save_state(self.state)
+            self.set_status("Daily tool version checks " + ("on." if event.value else "off."))
+            return
         if event.checkbox.id == "upd-auto":
             self.state["update_check"] = bool(event.value)
             save_state(self.state)
@@ -11492,18 +16221,31 @@ class BackupManagerApp(App):
         extra = f" ({'; '.join(notes)})" if notes else ""
         self.set_status(f"✅ Saved & applied {unit_path.name}{extra}")
 
+    def _prepare_backup_sources(self, sources: list[str], marker: bool) -> None:
+        mounts = self.state.get("mounts", [])
+        for src in sources:
+            if marker:
+                ok, err = ensure_sync_marker(src, mounts, create_folder=True)
+                if not ok:
+                    self.notify(f".sync marker for {src}: {err}", severity="warning", timeout=15)
+                continue
+            if Path(src).is_dir():
+                continue
+            problem = unmounted_drive_problem(src, mounts)
+            if problem:
+                self.notify(f"Didn't create {src}: {problem}", severity="warning", timeout=15)
+                continue
+            try:
+                Path(src).mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                self.notify(f"Couldn't prepare {src}: {e.strerror or e}", severity="warning")
+
     def _commit_restic_entry(self, res: dict) -> None:
         if not shutil.which("restic"):
             self.check_utility_dependencies("view-restic", silent_if_ok=False)
 
         sources = res.get("sources") or [res["source"]]
-        for src in sources:
-            try:
-                Path(src).mkdir(parents=True, exist_ok=True)
-                if res.get("create_marker", True):
-                    (Path(src) / ".sync").touch(exist_ok=True)
-            except OSError as e:
-                self.notify(f"Couldn't prepare {src}: {e.strerror or e}", severity="warning")
+        self._prepare_backup_sources(sources, res.get("create_marker", True))
 
         pass_path = ensure_restic_password_file(
             res["name"],
@@ -11547,6 +16289,9 @@ class BackupManagerApp(App):
     EXTRA_BUTTON_VIEWS: list[tuple[str, str]] = [
         ("btn-borg-", "view-borg"), ("btn-kopia-", "view-kopia"), ("btn-tar-", "view-tar"),
         ("btn-cz-", "view-clonezilla"), ("btn-disc-", "view-discover"),
+        ("btn-fs-", "view-fstab"), ("btn-disk-", "view-disks"), ("btn-perm-", "view-perms"), ("btn-wg-", "view-wg"),
+        ("btn-health-", "view-health"), ("btn-smb-", "view-smbshares"), ("btn-nfs-", "view-nfsexports"),
+        ("btn-rs-", "view-rsync"),
         ("btn-remote-find-backups", "view-discover"),
         ("btn-zsnap-", "view-zfs-snap"), ("btn-zsched-", "view-zfs-snap"),
         ("btn-bsnap-", "view-btrfs-snap"), ("btn-bsched-", "view-btrfs-snap"),
@@ -11597,6 +16342,7 @@ class BackupManagerApp(App):
                     yield Button(f"+ Add {eng['label']} Job", variant="success", id=f"btn-{eng_id}-add")
                     yield Button("Edit", variant="primary", id=f"btn-{eng_id}-edit")
                     yield Button("Backup Now", variant="success", id=f"btn-{eng_id}-run")
+                    yield Button("🔍 Find Existing Repos…", id=f"btn-{eng_id}-find")
                     yield Button(eng["list_label"], variant="primary", id=f"btn-{eng_id}-list")
                     yield Button("Restore…", variant="warning", id=f"btn-{eng_id}-restore")
                     yield Button("Prune Now", variant="warning", id=f"btn-{eng_id}-prune")
@@ -11637,6 +16383,10 @@ class BackupManagerApp(App):
                 yield Input(value="5", id="disc-depth")
                 yield Button("🔎 Scan", variant="primary", id="btn-disc-scan")
                 yield Button("Import Selected", variant="success", id="btn-disc-import")
+                yield Label("Show:", classes="inline-chk")
+                yield Select([("All kinds", "all"), ("Restic", "restic"), ("Borg", "borg"), ("Kopia", "kopia"),
+                              ("Tar", "tar"), ("Clonezilla", "clonezilla")], value="all", allow_blank=False,
+                             id="disc-filter")
                 yield Label("", id="disc-target", classes="inline-chk")
             with Horizontal(id="disc-progress-row", classes="hidden"):
                 yield ProgressBar(total=None, show_eta=False, show_percentage=False, id="disc-progress")
@@ -11661,11 +16411,15 @@ class BackupManagerApp(App):
                 yield Label(f"Automatic {label} Snapshot Schedules (root systemd timers):", classes="section-header")
                 with Horizontal(classes="toolbar"):
                     yield Button("+ Add Schedule", variant="success", id=f"btn-{fs}sched-add")
+                    yield Button("✏️ Edit", variant="primary", id=f"btn-{fs}sched-edit")
                     yield Button("Run Now", variant="primary", id=f"btn-{fs}sched-run")
+                    yield Button("🧹 Prune Now", id=f"btn-{fs}sched-prune")
                     yield Button("- Remove Schedule", variant="error", id=f"btn-{fs}sched-del")
                 yield DataTable(id=f"{fs}sched-table")
 
     def _setup_extra_tables(self) -> None:
+        if self.state.get("cfgbak_jobs"):
+            install_job_script_copy()   # the timers run this copy; keep it current with the running version
         self.discovery_results: list[dict] = []
         self._disc_progress: dict = {}
         self._disc_cancel: threading.Event | None = None
@@ -11678,8 +16432,21 @@ class BackupManagerApp(App):
         self.sync_marker_cache: dict = {}
         self.cfgbak_archives: list[dict] = []
         cols = {
+            "tu-table": ("Tool", "Installed", "From", "Distro has", "Upstream", "Status"),
+            "sc-table": ("Status", "Tool", "Package on this distro", "Used for", "Needed by"),
+            "rs-table": ("Job", "Mode", "From", "To", "Runs", "Status", "Last Run", ".sync Markers (1 · 2)"),
+            "fs-table": ("Status", "What", "Mount point", "Type", "Options"),
+            "wg-table": ("Tunnel", "Role", "Address", "Port / Endpoint", "Peers", "Routing", "State", "At Boot"),
+            "wg-peers-table": ("Tunnel", "Peer / Device", "Allowed IPs", "Endpoint", "Public Key", "Deployed To"),
+            "health-table": ("Host", "Status", "CPU", "Load", "Memory", "Fullest Disk", "Net ↓ / ↑", "GPU",
+                             "Temp", "Updated"),
+            "disks-table": ("Device (stable name)", "Kernel", "Size", "Type", "Filesystem", "Label", "Mounted at",
+                            "Model / Notes"),
+            "smb-table": ("Share", "Folder", "Who", "Mode", "Managed by"),
+            "nfs-table": ("Folder", "Allowed machines", "Mode", "Users", "Managed by"),
             "cfgbak-files-table": ("What", "File", "Size", "Notes"),
             "cfgbak-archives-table": ("Backup", "Date", "Size", "Encrypted"),
+            "cfgbak-sched-table": ("Job", "Destinations", "Schedule", "Rotation", "Encrypted", "Last Run", "Timer"),
             **{f"{e}-table": ("Job", "Source", "Repository / Destination", "Schedule", "Retention", "Timer")
                for e in BACKUP_ENGINES},
             "cz-locs-table": ("Location", "Type", "Images"),
@@ -11687,8 +16454,8 @@ class BackupManagerApp(App):
             "disc-table": ("Tool", "Location", "Details", "Importable"),
             "zsnap-table": ("Snapshot", "Used", "Refer", "Created"),
             "bsnap-table": ("ID", "Created", "Path on Disk", "Device"),
-            "zsched-table": ("Job", "Dataset", "Recursive", "Schedule", "Keep", "Timer"),
-            "bsched-table": ("Job", "Subvolume", "Snapshot Folder", "Schedule", "Keep", "Timer"),
+            "zsched-table": ("Job", "Dataset", "Recursive", "Schedule", "Rotation", "Timer"),
+            "bsched-table": ("Job", "Subvolume", "Snapshot Folder", "Schedule", "Rotation", "Timer"),
         }
         for tid, columns in cols.items():
             t = self.query_one(f"#{tid}", DataTable)
@@ -11698,6 +16465,30 @@ class BackupManagerApp(App):
     def _on_extra_view_opened(self, view_id: str) -> None:
         if view_id == "view-updates":
             self.refresh_updates_page()
+        elif view_id == "view-wg":
+            self.refresh_wg_page()
+        elif view_id == "view-health":
+            self._health_opened()
+        elif view_id == "view-disks":
+            self.refresh_disks_page()
+        elif view_id == "view-perms":
+            self._perm_show()
+        elif view_id == "view-fstab":
+            self.refresh_fstab_page()
+        elif view_id == "view-syscheck":
+            self.refresh_syscheck_page()
+        elif view_id == "view-rsync":
+            self.refresh_rsync_page()
+        elif view_id == "view-osalerts":
+            self.refresh_osalerts_page()
+        elif view_id == "view-smbshares":
+            self.refresh_smbshares_page()
+        elif view_id == "view-nfsexports":
+            self.refresh_nfsexports_page()
+        elif view_id == "view-toolupdates":
+            self.refresh_toolupdates_page()
+            if not getattr(self, "tool_report", None) and not getattr(self, "tool_checking", False):
+                self._start_tool_check(False)
         elif view_id == "view-syncs":
             self._check_sync_markers()
         elif view_id == "view-ssh-connect":
@@ -11739,6 +16530,7 @@ class BackupManagerApp(App):
                 yield Button("💾 Back Up Config Now…", variant="success", id="btn-cfgbak-create")
                 yield Button("♻️ Restore Selected Backup…", variant="warning", id="btn-cfgbak-restore")
                 yield Button("🔍 List Backups in Folder", variant="primary", id="btn-cfgbak-list")
+                yield Button("🧹 Prune Old Backups…", id="btn-cfgbak-prune")
                 yield Button("🔄 Rescan Files", id="btn-cfgbak-rescan")
             with Horizontal(classes="toolbar"):
                 yield Label("Location:", classes="inline-chk")
@@ -11752,6 +16544,16 @@ class BackupManagerApp(App):
             yield DataTable(id="cfgbak-files-table")
             yield Label("Backups in the folder above — select one, then ♻️ Restore:", classes="section-header")
             yield DataTable(id="cfgbak-archives-table")
+            yield Label("Scheduled config backups (user timers — optional passphrase, several destinations, "
+                        "automatic rotation):", classes="section-header")
+            with Horizontal(classes="toolbar"):
+                yield Button("+ Add Schedule…", variant="success", id="btn-cfgbak-sched-add")
+                yield Button("✏️ Edit…", variant="primary", id="btn-cfgbak-sched-edit")
+                yield Button("▶ Run Now", variant="primary", id="btn-cfgbak-sched-run")
+                yield Button("📜 Last Run", id="btn-cfgbak-sched-log")
+                yield Button("🧹 Prune Now…", id="btn-cfgbak-sched-prune")
+                yield Button("- Remove", variant="error", id="btn-cfgbak-sched-del")
+            yield DataTable(id="cfgbak-sched-table")
 
     def _cfgbak_source(self) -> str:
         try:
@@ -11778,6 +16580,7 @@ class BackupManagerApp(App):
         self.query_one("#cfgbak-summary", Label).update("⏳ Looking for configuration files…")
         self._cfgbak_scan_worker()
         self._cfgbak_list_archives()
+        self._refresh_cfgbak_schedules()
 
     @work(thread=True, exclusive=True, group="cfgbak-scan")
     def _cfgbak_scan_worker(self) -> None:
@@ -11953,21 +16756,26 @@ class BackupManagerApp(App):
         if remote and not self.require_dep_ids(["rclone"], "Download config backup"):
             return
         if arch["name"].endswith(".gpg"):
-            if not self.require_dep_ids(["gpg"], "Decrypt config backup"):
-                return
-
-            def got_pw(v: dict | None) -> None:
-                if v is not None:
-                    self.set_status("🔓 Decrypting backup…")
-                    self._cfgbak_load_worker(arch, v["pw"])
-
-            self.push_screen(FormModal(f"🔒 {arch['name']}",
-                                       [{"kind": "input", "id": "pw", "label": "Passphrase for this backup:",
-                                         "password": True}], "Open Backup", "primary",
-                                       lambda v: None if v["pw"] else "Enter the passphrase."), got_pw)
+            self._cfgbak_ask_passphrase(arch)
         else:
             self.set_status("📦 Opening backup…")
             self._cfgbak_load_worker(arch, "")
+
+    def _cfgbak_ask_passphrase(self, arch: dict, note: str = "") -> None:
+        if not self.require_dep_ids(["gpg"], "Decrypt config backup"):
+            return
+
+        def got_pw(v: dict | None) -> None:
+            if v is not None:
+                self.set_status("🔓 Decrypting backup…")
+                self._cfgbak_load_worker(arch, v["pw"])
+
+        fields: list[dict] = []
+        if note:
+            fields.append({"kind": "note", "value": note})
+        fields.append({"kind": "input", "id": "pw", "label": "Passphrase for this backup:", "password": True})
+        self.push_screen(FormModal(f"🔒 {arch['name']} is password-protected", fields, "Open Backup", "primary",
+                                   lambda v: None if v["pw"] else "Enter the passphrase."), got_pw)
 
     @work(thread=True, exclusive=True, group="cfgbak-run")
     def _cfgbak_load_worker(self, arch: dict, pw: str) -> None:
@@ -11982,6 +16790,13 @@ class BackupManagerApp(App):
         self.call_from_thread(self._cfgbak_show_plan, arch, manifest, plan, err)
 
     def _cfgbak_show_plan(self, arch: dict, manifest: dict | None, plan: list[dict], err: str) -> None:
+        if err == CFGBAK_NEEDS_PASSPHRASE:
+            self._cfgbak_ask_passphrase(arch, "This archive is encrypted even though its name doesn't end in .gpg.")
+            return
+        if err.startswith("Wrong passphrase"):
+            self.set_status(f"⚠️ {err}")
+            self._cfgbak_ask_passphrase(arch, f"[red]{err}[/red] Try again.")
+            return
         if not manifest:
             self.set_status(f"⚠️ {err}")
             self.push_screen(ResticSnapshotsModal("Can't Open Config Backup", err))
@@ -12139,6 +16954,311 @@ class BackupManagerApp(App):
                     ids.append(d)
         return [d["id"] for d in scan_dependencies(dep_ids=ids) if not d["installed"]] if ids else []
 
+    # --- scheduled config backups ---
+    def _cfgbak_jobs(self) -> list[dict]:
+        return self.state.setdefault("cfgbak_jobs", [])
+
+    def _refresh_cfgbak_schedules(self) -> None:
+        try:
+            t = self.query_one("#cfgbak-sched-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        for j in self._cfgbak_jobs():
+            st = read_cfgbak_status(j)
+            last = f"{'✅' if st.get('ok') else '⚠️'} {st['time']}" if st.get("time") else "never"
+            rot = []
+            if j.get("keep"):
+                rot.append(f"newest {j['keep']}")
+            if j.get("max_days"):
+                rot.append(f"≤{j['max_days']} days")
+            dests = ", ".join(cfgbak_dest_label(d) for d in j.get("dests", []))
+            timer = run_systemctl_user("is-active", f"{cfgbak_unit_base(j)}.timer")[1] or "inactive"
+            t.add_row(j["name"], dests[:60] + ("…" if len(dests) > 60 else ""), j["schedule"],
+                      " / ".join(rot) or "keep all", "🔒 yes" if j.get("encrypt") else "no", last,
+                      f"● {timer}" if timer == "active" else f"○ {timer}")
+
+    def _cfgbak_sched_selected(self) -> dict | None:
+        j = self._table_row("cfgbak-sched-table", self._cfgbak_jobs())
+        if not j:
+            self.set_status("Select a scheduled config backup first.")
+        return j
+
+    def _cfgbak_sched_form(self, cur: dict | None) -> None:
+        entries = getattr(self, "cfgbak_entries", None) or []
+        counts: dict[str, int] = {}
+        for e in entries:
+            counts[e["cat"]] = counts.get(e["cat"], 0) + 1
+        cur_cats = set(cur.get("cats", [])) if cur else None
+        remotes = [r["name"] for r in self.remotes_list]
+        cur_remote = {d["source"]: d["folder"] for d in (cur or {}).get("dests", []) if d["source"] != LOCAL_SOURCE}
+        cur_local = [d["folder"] for d in (cur or {}).get("dests", []) if d["source"] == LOCAL_SOURCE]
+        fields: list[dict] = [
+            {"kind": "note", "value": "Backs up the chosen settings on a schedule, copies the archive to every "
+                                      "destination you tick, then deletes that job's older archives there so "
+                                      "versions don't pile up. Backups you make by hand are never rotated."},
+        ]
+        if not cur:
+            fields.append({"kind": "input", "id": "name", "label": "Schedule name (slug):", "value": "nightly"})
+        fields.append({"kind": "note", "value": "[bold]Include:[/bold]"})
+        for cat, label in CFGBAK_CATEGORIES:
+            n = counts.get(cat, 0)
+            if n or (cur_cats and cat in cur_cats):
+                fields.append({"kind": "checkbox", "id": f"cat-{cat}", "label": f"{label} — {n} file(s) now",
+                               "value": (cat in cur_cats) if cur_cats is not None else cat != "reference"})
+        fields.append({"kind": "note", "value": "[bold]Destinations[/bold] — tick any number:"})
+        for i, r in enumerate(remotes):
+            fields.append({"kind": "checkbox", "id": f"rem-{i}", "label": f"☁️ {r}", "value": r in cur_remote})
+        fields += [
+            {"kind": "input", "id": "rfolder", "label": "Folder on the ticked remote(s):",
+             "value": next(iter(cur_remote.values()), CFGBAK_REMOTE_FOLDER)},
+            {"kind": "paths", "id": "local", "label": "Local folders — USB drive, second disk… (optional):",
+             "value": cur_local},
+            {"kind": "note", "value": "[dim]A local folder on a separate drive is skipped (and reported) while that "
+                                      "drive isn't mounted, instead of filling the empty mount-point folder.[/dim]"},
+            {"kind": "select", "id": "encrypt", "label": "Password protection:",
+             "value": "gpg" if (cur is None or cur.get("encrypt")) else "none",
+             "options": [("🔒 Encrypt with a passphrase (AES-256 via gpg) — recommended", "gpg"),
+                         ("No password (anyone with the file can read your passwords & keys)", "none")]},
+            {"kind": "input", "id": "pw1", "password": True,
+             "label": "Passphrase" + (" (leave blank to keep the current one):" if cur and cur.get("encrypt")
+                                       else " — you'll be asked for it when restoring:")},
+            {"kind": "input", "id": "pw2", "label": "Passphrase again:", "password": True},
+            {"kind": "note", "value": "[dim]A timer can't ask you for the passphrase, so it's stored readable only "
+                                      f"by you in {CFGBAK_PASS_DIR}. Keep your own copy too: you need it to "
+                                      "restore after a reinstall.[/dim]"},
+            {"kind": "select", "id": "sched-preset", "label": "Schedule Preset:",
+             "options": [o for o in SCHEDULE_PRESETS if o[1] != "manual"],
+             "value": "CUSTOM" if cur else "*-*-* 02:00:00"},
+            {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar Expression:",
+             "value": cur["schedule"] if cur else "*-*-* 02:00:00"},
+            {"kind": "input", "id": "keep", "label": "Rotation: keep the newest N per destination (0 = no limit):",
+             "value": str(cur.get("keep", 14)) if cur else "14"},
+            {"kind": "input", "id": "max_days", "label": "Rotation: delete archives older than N days (0 = never):",
+             "value": str(cur.get("max_days", 90)) if cur else "90"},
+            {"kind": "note", "value": "[dim]The newest archive is never deleted, whatever the rotation says.[/dim]"},
+            {"kind": "input", "id": "webhook", "label": WEBHOOK_FIELD_HINT + " Only failures are reported.",
+             "value": (cur or {}).get("webhook", "")},
+        ]
+        if not linger_enabled():
+            fields.append({"kind": "note", "value": "[yellow]User timers only run while you're logged in. On a "
+                                                    "server, run 'sudo loginctl enable-linger $USER' so this runs "
+                                                    "when nobody is logged in.[/yellow]"})
+        existing = {j["name"] for j in self._cfgbak_jobs() if j is not cur}
+
+        def collect(v: dict) -> list[dict]:
+            dests = [{"source": r, "folder": v.get("rfolder", "").strip().strip("/") or CFGBAK_REMOTE_FOLDER}
+                     for i, r in enumerate(remotes) if v.get(f"rem-{i}")]
+            for f in v.get("local") or []:
+                f = os.path.expanduser(f.strip())
+                if f:
+                    dests.append({"source": LOCAL_SOURCE, "folder": f, "mount": cfgbak_dest_mount(f)})
+            return dests
+
+        def validate(v: dict) -> str | None:
+            if not cur:
+                name = sanitize_slug(v.get("name", ""))
+                if not name:
+                    return "Give the schedule a name."
+                if name in existing:
+                    return f"A scheduled config backup named '{name}' already exists."
+            if not any(v.get(f"cat-{c}") for c, _ in CFGBAK_CATEGORIES):
+                return "Pick at least one thing to back up."
+            dests = collect(v)
+            if not dests:
+                return "Tick at least one remote or add a local folder."
+            for d in dests:
+                if d["source"] == LOCAL_SOURCE:
+                    if not os.path.isabs(d["folder"]):
+                        return f"{d['folder']}: use a full path (starting with /)."
+                    if not os.path.isdir(d["folder"]):
+                        return f"{d['folder']} doesn't exist — create it (or plug the drive in) first."
+                    if not os.access(d["folder"], os.W_OK):
+                        return f"You can't write to {d['folder']}."
+            if v["encrypt"] == "gpg":
+                keeping = cur and cur.get("encrypt") and not v["pw1"] and not v["pw2"]
+                if not keeping:
+                    if len(v["pw1"]) < 8:
+                        return "Use a passphrase of at least 8 characters."
+                    if v["pw1"] != v["pw2"]:
+                        return "The two passphrases don't match."
+            if not v.get("sched-custom") or v["sched-custom"].lower() == "manual":
+                return "Enter an OnCalendar schedule."
+            try:
+                keep, days = int(v.get("keep") or 0), int(v.get("max_days") or 0)
+            except ValueError:
+                return "Rotation values must be whole numbers."
+            if keep < 0 or days < 0:
+                return "Rotation values can't be negative."
+            if not keep and not days:
+                return "Set at least one rotation limit, or archives will pile up forever."
+            return webhook_problem(v.get("webhook", ""))
+
+        def save(v: dict | None) -> None:
+            if v is None:
+                return
+            if v["encrypt"] == "gpg" and not self.require_dep_ids(["gpg"], "Encrypt scheduled config backups"):
+                return
+            if any(d["source"] != LOCAL_SOURCE for d in collect(v)) and \
+                    not self.require_dep_ids(["rclone"], "Upload config backups"):
+                return
+            job = cur if cur is not None else {"name": sanitize_slug(v["name"])}
+            job.update({
+                "cats": [c for c, _ in CFGBAK_CATEGORIES if v.get(f"cat-{c}")],
+                "dests": collect(v), "encrypt": v["encrypt"] == "gpg", "schedule": v["sched-custom"].strip(),
+                "keep": int(v.get("keep") or 0), "max_days": int(v.get("max_days") or 0),
+                "webhook": v.get("webhook", "").strip(),
+            })
+            if job["encrypt"] and v["pw1"]:
+                save_cfgbak_passphrase(job, v["pw1"])
+            elif not job["encrypt"]:
+                cfgbak_pass_file(job).unlink(missing_ok=True)
+            if cur is None:
+                self._cfgbak_jobs().append(job)
+            save_state(self.state)
+            ok, msg = write_cfgbak_job_units(job)
+            self._refresh_cfgbak_schedules()
+            self.set_status(f"✅ {msg}" if ok else f"❌ {msg}")
+
+        title = f"✏️ Edit Scheduled Config Backup '{cur['name']}'" if cur else "⏱️ New Scheduled Config Backup"
+        self.push_screen(FormModal(title, fields, "Save Schedule", "success", validate), save)
+
+    def _cfgbak_sched_run(self) -> None:
+        j = self._cfgbak_sched_selected()
+        if not j:
+            return
+        self.set_status(f"💾 Running scheduled config backup '{j['name']}'…")
+        self._cfgbak_sched_run_worker(j)
+
+    @work(thread=True, exclusive=True, group="cfgbak-run")
+    def _cfgbak_sched_run_worker(self, job: dict) -> None:
+        ok, lines = run_config_backup_job(job, self.state,
+                                          log=lambda m: self.call_from_thread(self.set_status, f"💾 {m}"))
+        self.call_from_thread(self._cfgbak_sched_ran, job, ok, lines)
+
+    def _cfgbak_sched_ran(self, job: dict, ok: bool, lines: list[str]) -> None:
+        self._refresh_cfgbak_schedules()
+        self._cfgbak_list_archives()
+        self.set_status(f"✅ Config backup '{job['name']}' done." if ok
+                        else f"⚠️ Config backup '{job['name']}' had problems — see the report.")
+        self._show_text(f"Config backup '{job['name']}'", "\n".join(lines))
+
+    def _cfgbak_sched_log(self) -> None:
+        j = self._cfgbak_sched_selected()
+        if not j:
+            return
+        st = read_cfgbak_status(j)
+        self._show_text(f"Last run of '{j['name']}'",
+                        "\n".join(st.get("log", [])) if st else "This schedule hasn't run yet.")
+
+    def _cfgbak_sched_remove(self) -> None:
+        j = self._cfgbak_sched_selected()
+        if not j:
+            return
+
+        def go() -> None:
+            remove_cfgbak_job_units(j)
+            self.state["cfgbak_jobs"] = [x for x in self._cfgbak_jobs() if x is not j]
+            save_state(self.state)
+            self._refresh_cfgbak_schedules()
+            self.set_status(f"✅ Removed scheduled config backup '{j['name']}'.")
+
+        self._confirm(f"Remove scheduled config backup '{j['name']}'?",
+                      "The timer and its stored passphrase are removed. Archives it already made are kept.",
+                      "Remove", go)
+
+    def _cfgbak_sched_prune(self) -> None:
+        j = self._cfgbak_sched_selected()
+        if not j:
+            return
+        if not (j.get("keep") or j.get("max_days")):
+            self.set_status("This schedule has no rotation limits — edit it to set some.")
+            return
+        self.set_status(f"🧹 Checking what rotation would delete for '{j['name']}'…")
+        self._cfgbak_prune_preview_worker([(d["source"], d["folder"]) for d in j.get("dests", [])],
+                                          int(j.get("keep") or 0), int(j.get("max_days") or 0), j["name"],
+                                          f"'{j['name']}' archives")
+
+    def _cfgbak_prune_folder(self) -> None:
+        src, folder = self._cfgbak_source(), self._cfgbak_folder()
+        if src != LOCAL_SOURCE and not self.require_dep_ids(["rclone"], "Prune config backups"):
+            return
+        fields = [
+            {"kind": "note", "value": f"Delete old config backups of [bold]{cfgbak_host()}[/bold] in "
+                                      f"[bold]{source_location(src, folder)}[/bold]. Backups of other computers "
+                                      "in the same folder are left alone. You'll see the list before anything "
+                                      "is deleted."},
+            {"kind": "select", "id": "scope", "label": "Which backups:", "value": "manual",
+             "options": [("Ones made by hand (💾 Back Up Config Now)", "manual"),
+                         ("All of this computer's backups, including scheduled ones", "all")]},
+            {"kind": "input", "id": "keep", "label": "Keep the newest N (0 = no limit):", "value": "10"},
+            {"kind": "input", "id": "max_days", "label": "Delete ones older than N days (0 = never):", "value": "0"},
+            {"kind": "note", "value": "[dim]The newest backup is always kept.[/dim]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            try:
+                keep, days = int(v["keep"] or 0), int(v["max_days"] or 0)
+            except ValueError:
+                return "Use whole numbers."
+            if keep < 0 or days < 0 or not (keep or days):
+                return "Set at least one limit above 0."
+            return None
+
+        def go(v: dict | None) -> None:
+            if v is None:
+                return
+            self.set_status("🧹 Checking which backups would be deleted…")
+            self._cfgbak_prune_preview_worker([(src, folder)], int(v["keep"] or 0), int(v["max_days"] or 0),
+                                              "" if v["scope"] == "manual" else None, "old config backups")
+
+        self.push_screen(FormModal("🧹 Prune Old Config Backups", fields, "Show What Would Go", "warning",
+                                   validate), go)
+
+    @work(thread=True, exclusive=True, group="cfgbak-run")
+    def _cfgbak_prune_preview_worker(self, places: list[tuple[str, str]], keep: int, days: int,
+                                     tag: str | None, what: str) -> None:
+        report = []
+        for src, folder in places:
+            gone, kept, errs = prune_config_backups(src, folder, keep, days, tag, dry_run=True)
+            report.append((src, folder, gone, kept, errs))
+        self.call_from_thread(self._cfgbak_prune_confirm, report, keep, days, tag, what)
+
+    def _cfgbak_prune_confirm(self, report: list, keep: int, days: int, tag: str | None, what: str) -> None:
+        lines, total = [], 0
+        for src, folder, gone, kept, errs in report:
+            lines.append(f"[bold]{source_location(src, folder)}[/bold] — keep {len(kept)}, delete {len(gone)}")
+            lines += [f"   🗑 {n}" for n in gone[:15]] + ([f"   … and {len(gone) - 15} more"] if len(gone) > 15 else [])
+            lines += [f"   [yellow]⚠️ {e}[/yellow]" for e in errs]
+            total += len(gone)
+        if not total:
+            self.set_status("🧹 Nothing to prune.")
+            self._show_text("Nothing to Prune", "\n".join(
+                l.replace("[bold]", "").replace("[/bold]", "") for l in lines) or "No matching backups found.")
+            return
+
+        def go() -> None:
+            self.set_status(f"🧹 Deleting {total} old config backup(s)…")
+            self._cfgbak_prune_apply_worker([(s_, f_) for s_, f_, *_ in report], keep, days, tag)
+
+        self._confirm(f"Delete {total} {what}?", "\n".join(lines), f"Delete {total}", go)
+
+    @work(thread=True, exclusive=True, group="cfgbak-run")
+    def _cfgbak_prune_apply_worker(self, places: list[tuple[str, str]], keep: int, days: int,
+                                   tag: str | None) -> None:
+        n, errors = 0, []
+        for src, folder in places:
+            gone, _, errs = prune_config_backups(src, folder, keep, days, tag)
+            n += len(gone)
+            errors += errs
+        self.call_from_thread(self._cfgbak_pruned, n, errors)
+
+    def _cfgbak_pruned(self, n: int, errors: list[str]) -> None:
+        self._cfgbak_list_archives()
+        self.set_status(f"✅ Deleted {n} old config backup(s)." + (f" {len(errors)} problem(s)." if errors else ""))
+        if errors:
+            self._show_text("Some Backups Weren't Deleted", "\n".join(errors))
+
     def _handle_cfgbak_button(self, bid: str) -> bool:
         handlers = {
             "btn-cfgbak-create": self._cfgbak_create,
@@ -12146,6 +17266,13 @@ class BackupManagerApp(App):
             "btn-cfgbak-list": self._cfgbak_list_archives,
             "btn-cfgbak-rescan": self.refresh_cfgbak_page,
             "btn-cfgbak-browse": self._cfgbak_browse,
+            "btn-cfgbak-prune": self._cfgbak_prune_folder,
+            "btn-cfgbak-sched-add": lambda: self._cfgbak_sched_form(None),
+            "btn-cfgbak-sched-edit": lambda: self._cfgbak_sched_form(self._cfgbak_sched_selected()),
+            "btn-cfgbak-sched-run": self._cfgbak_sched_run,
+            "btn-cfgbak-sched-log": self._cfgbak_sched_log,
+            "btn-cfgbak-sched-prune": self._cfgbak_sched_prune,
+            "btn-cfgbak-sched-del": self._cfgbak_sched_remove,
         }
         h = handlers.get(bid)
         if h:
@@ -12288,6 +17415,3583 @@ class BackupManagerApp(App):
                                    "success", validate), handle)
 
     # =========================================================================================
+    # --- RSYNC: sync & copy jobs (same job system as rclone syncs: triggers, markers, logs) ---
+    # =========================================================================================
+    def _compose_rsync_pane(self) -> ComposeResult:
+        with Vertical(id="view-rsync", classes="view-pane"):
+            yield Label("rsync copies between folders on this computer, other disks and SSH hosts (user@host:/path). "
+                        "Jobs run manually, on a schedule or in real time, with the same .sync safety markers and "
+                        "logs as rclone jobs — they also appear on Real-Time Sync & Jobs. Press F1 for rclone vs rsync.",
+                        classes="hint")
+            with Horizontal(classes="toolbar"):
+                yield Button("➕ New rsync Job…", variant="success", id="btn-rs-add")
+                yield Button("✏️ Edit…", variant="primary", id="btn-rs-edit")
+                yield Button("🧪 Preview (dry run)", id="btn-rs-preview")
+                yield Button("▶ Run Now", variant="primary", id="btn-rs-run")
+                yield Button("🗑 Remove", variant="error", id="btn-rs-del")
+                yield Button("🔄 Refresh", id="btn-rs-refresh")
+            yield DataTable(id="rs-table")
+
+    def _rsync_jobs(self) -> list[dict]:
+        return [j for j in self.state.get("syncs", []) if j.get("tool") == "rsync"]
+
+    def refresh_rsync_page(self) -> None:
+        t = self.query_one("#rs-table", DataTable)
+        prev = t.cursor_row
+        t.clear()
+        jobs = self._rsync_jobs()
+        for j in jobs:
+            runs = SYNC_TRIGGER_SHORT.get(j.get("trigger", "manual"), "▶️ Manual")
+            if j.get("trigger", "").startswith("cron-"):
+                runs += f" {j.get('schedule', '')}"
+            t.add_row(j.get("label") or j["id"], "→ mirror (--delete)" if j.get("mode", "oneway") == "oneway"
+                      else "⇢ copy (never deletes)", j["source"], j["dest"], runs, sync_job_status(j),
+                      sync_last_run(j), self._marker_cell(j))
+        if not jobs:
+            t.add_row("No rsync jobs yet", "", "", "", "Press ➕ New rsync Job…", "", "", "")
+        if prev is not None and 0 <= prev < len(jobs):
+            t.move_cursor(row=prev)
+
+    def _rs_selected(self) -> dict | None:
+        t = self.query_one("#rs-table", DataTable)
+        jobs = self._rsync_jobs()
+        if jobs and t.cursor_row is not None and 0 <= t.cursor_row < len(jobs):
+            return jobs[t.cursor_row]
+        self.set_status("Select an rsync job first.")
+        return None
+
+    @work(thread=True, group="wipe")
+    def _wipe_measure_worker(self, job: dict, sides: list[str]) -> None:
+        info = {}
+        for loc in sides:
+            info[loc] = {"size": remote_size_text(loc), "problem": wipe_target_problem(loc),
+                         "others": other_users_of_location(self.state, loc, job)}
+        self.call_from_thread(self._wipe_dialog, job, info)
+
+    def _wipe_dialog(self, job: dict, info: dict) -> None:
+        name = job.get("label") or job["id"]
+        fields = [{"kind": "note", "value":
+                   "[bold red]⚠️ PERMANENT: this deletes the files at the remote side(s) you tick below — the copy on "
+                   "the cloud service / SSH host. It can't be undone (some cloud services keep deleted files in "
+                   "their own trash for a while; most don't). Local folders are never touched.[/bold red]"},
+                  {"kind": "note", "value": f"Job: [bold]{name}[/bold]  ({job['source']} → {job['dest']}). It's stopped "
+                                            "and removed first so nothing syncs back while the wipe runs."}]
+        wipeable = []
+        for i, (loc, d) in enumerate(info.items()):
+            if d["problem"]:
+                fields.append({"kind": "note", "value": f"⛔ {loc} — {d['problem']}"})
+                continue
+            fields.append({"kind": "checkbox", "id": f"w{i}", "label": f"Wipe {loc}  ({d['size']})", "value": False})
+            if d["others"]:
+                fields.append({"kind": "note", "value": "[yellow]   Also used by: " + "; ".join(d["others"])
+                                                        + " — they'll lose their data too.[/yellow]"})
+            wipeable.append((i, loc))
+        if not wipeable:
+            self._show_text("Nothing safe to wipe", "\n".join(f"{loc}: {d['problem']}" for loc, d in info.items()))
+            return
+        fields.append({"kind": "input", "id": "confirm", "label": f"Type the job name to confirm — {name}:"})
+
+        def validate(v):
+            if not any(v.get(f"w{i}") for i, _ in wipeable):
+                return "Tick at least one location to wipe (or use '- Remove Job', which deletes nothing)."
+            if v["confirm"].strip() != name:
+                return f"Type the job name exactly: {name}"
+            return None
+
+        def go(v):
+            if not v:
+                self.set_status("Nothing was removed or wiped.")
+                return
+            targets = [loc for i, loc in wipeable if v.get(f"w{i}")]
+            if job.get("trigger") == "cron-root" and not self._prime_sudo():
+                self.set_status("Removing a root-scheduled job needs sudo; nothing was changed.")
+                return
+            notes = remove_sync_job(job)
+            self.state["syncs"] = [j for j in self.state["syncs"] if j is not job]
+            save_state(self.state)
+            steps = [wipe_command(loc) for loc in targets]
+            ok = self._run_terminal_steps(steps, f"🧨 Wiping {len(targets)} remote location(s) of job '{name}' "
+                                                 "(the job is already removed)…")
+            for loc in targets:
+                forget_pin(loc)
+            self.refresh_all()
+            self.set_status((f"🧨 Removed job '{name}' and wiped: {', '.join(targets)}." if ok else
+                             f"⚠️ Job '{name}' removed, but wiping stopped early — see the terminal output.")
+                            + (f" ({'; '.join(notes)})" if notes else ""))
+
+        self.push_screen(FormModal("🧨 Remove job & wipe remote", fields, "Remove & Wipe", "error", validate), go)
+
+    def _confirm_remove_sync_job(self, job: dict) -> None:
+        def go() -> None:
+            if job.get("trigger") == "cron-root" and not self._prime_sudo():
+                self.set_status("Removing a root-scheduled job needs sudo.")
+                return
+            notes = remove_sync_job(job)
+            self.state["syncs"] = [j for j in self.state["syncs"] if j is not job]
+            save_state(self.state)
+            self.refresh_all()
+            if self.current_view == "view-rsync":
+                self.refresh_rsync_page()
+            if self.log_streaming:
+                self.restart_log_stream()
+            self.set_status(f"Removed sync job {job['id']}" + (f" ({'; '.join(notes)})" if notes else "")
+                            + ". The .sync markers and your files were left alone.")
+
+        self._confirm("Remove sync job?", f"Remove [bold]{job.get('label') or job['id']}[/bold]\n"
+                      f"{job['source']} → {job['dest']}\n\nIts script, service and cron entry are "
+                      "removed. No files are deleted on either side.", "Remove", go)
+
+    def _rsync_preview(self, job: dict) -> None:
+        opts = ["-a", "--dry-run", "--itemize-changes", "--human-readable", "--stats",
+                "--exclude", ".sync", "--exclude", "*.tmp", "--exclude", "*.part", "--exclude", "*~"]
+        if job.get("mode", "oneway") == "oneway":
+            opts.append("--delete")
+        with self.suspend():
+            print(f"\n🧪 Dry run of '{job.get('label') or job['id']}' — nothing is changed.\n"
+                  "   >f = file would be sent   cd = folder created   *deleting = would be DELETED at the destination\n")
+            for d in sync_dests(job):
+                cmd = ["rsync", *opts, "-e", "ssh -o ConnectTimeout=15", job["source"].rstrip("/") + "/",
+                       d.rstrip("/") + "/"]
+                print(f">>> {shlex.join(cmd)}\n", flush=True)
+                try:
+                    subprocess.run(cmd)
+                except OSError as e:
+                    print(f"!!! {e}")
+            try:
+                input("\nPress Enter to return to backupmanager… ")
+            except EOFError:
+                pass
+
+    def _handle_rsync_button(self, bid: str) -> bool:
+        if not bid.startswith("btn-rs-"):
+            return False
+        if bid == "btn-rs-refresh":
+            self.refresh_rsync_page()
+        elif bid == "btn-rs-add":
+            self._open_sync_editor(prefill={"tool": "rsync", "mode": "oneway"})
+        else:
+            job = self._rs_selected()
+            if not job:
+                return True
+            if bid == "btn-rs-edit":
+                self._open_sync_editor(existing=job)
+            elif bid == "btn-rs-preview":
+                self._rsync_preview(job)
+            elif bid == "btn-rs-run":
+                if job.get("trigger") == "cron-root" and not self._prime_sudo():
+                    return True
+                self.trigger_manual_sync(job, force_resync=False)
+            elif bid == "btn-rs-del":
+                self._confirm_remove_sync_job(job)
+        return True
+
+    # =========================================================================================
+    # --- OS ERROR ALERTS (Discord) ---
+    # =========================================================================================
+    def _compose_osalerts_pane(self) -> ComposeResult:
+        cfg = os_alerts_settings(self.state)
+        with Vertical(id="view-osalerts", classes="view-pane"):
+            yield Label("Sends a Discord message when the operating system reports problems: new errors in the system "
+                        "log, services that fail, disks filling up, unhealthy ZFS pools. Checked by a small timer; "
+                        "each problem is reported once.", classes="hint")
+            yield Label("", id="osa-status")
+            yield Checkbox("Turn on OS error alerts", value=cfg["enabled"], id="osa-enabled")
+            with Horizontal(classes="form-row"):
+                with Vertical(classes="form-col"):
+                    yield Label("Check every:")
+                    yield Select([("5 minutes", "5"), ("15 minutes", "15"), ("30 minutes", "30"), ("1 hour", "60")],
+                                 value=str(cfg["interval"]), allow_blank=False, id="osa-interval")
+                with Vertical(classes="form-col"):
+                    yield Label("Warn when a disk is this full (%, 0 = off):")
+                    yield Input(value=str(cfg["disk_pct"]), id="osa-disk")
+            yield Checkbox("New errors in the system log (journal, priority 'err' and worse)", value=cfg["journal"],
+                           id="osa-journal")
+            yield Checkbox("Services that fail (system and your user services)", value=cfg["failed_units"],
+                           id="osa-units")
+            yield Checkbox("ZFS pools that aren't healthy", value=cfg["zfs"], id="osa-zfs")
+            yield Label("Ignore log lines containing (comma separated, e.g. bluetooth, ACPI Error):")
+            yield Input(value=cfg["ignore"], id="osa-ignore")
+            yield Label("Discord webhook for these alerts (optional — empty = the global one):")
+            yield Input(value=cfg["webhook"], placeholder="https://discord.com/api/webhooks/…", id="osa-webhook")
+            with Horizontal(classes="toolbar"):
+                yield Button("💾 Save & Apply", variant="success", id="btn-osa-save")
+                yield Button("🔍 Check Now (preview)", id="btn-osa-preview")
+                yield Button("📨 Send Test Message", id="btn-osa-test")
+
+    def refresh_osalerts_page(self) -> None:
+        cfg = os_alerts_settings(self.state)
+        active = run_systemctl_user("is-active", f"{OS_ALERTS_UNIT}.timer")[1].strip() == "active"
+        parts = [f"Timer: {'[green]running[/green]' if active else '[yellow]off[/yellow]'}"]
+        if not (cfg["webhook"] or self.state.get("discord_webhook")):
+            parts.append("[yellow]no Discord webhook set yet[/yellow]")
+        if cfg["journal"] and not journal_readable():
+            parts.append("[yellow]your user can't read the system log — run "
+                         "`sudo usermod -aG systemd-journal $USER`, then log out and back in[/yellow]")
+        self.query_one("#osa-status", Label).update(" · ".join(parts))
+
+    def _osa_collect(self) -> dict | None:
+        disk = self.query_one("#osa-disk", Input).value.strip() or "0"
+        if not disk.isdigit() or not 0 <= int(disk) <= 100:
+            self.set_status("Disk threshold must be a number from 0 to 100.")
+            return None
+        hook = self.query_one("#osa-webhook", Input).value.strip()
+        bad = webhook_problem(hook) if hook.lower() != "off" else "Use the global webhook by leaving this empty."
+        if hook and bad:
+            self.set_status(f"⚠️ {bad}")
+            return None
+        return {"enabled": self.query_one("#osa-enabled", Checkbox).value,
+                "interval": int(str(self.query_one("#osa-interval", Select).value)),
+                "journal": self.query_one("#osa-journal", Checkbox).value,
+                "failed_units": self.query_one("#osa-units", Checkbox).value,
+                "disk_pct": int(disk), "zfs": self.query_one("#osa-zfs", Checkbox).value,
+                "ignore": self.query_one("#osa-ignore", Input).value.strip(), "webhook": hook}
+
+    def _handle_osalerts_button(self, bid: str) -> bool:
+        if not bid.startswith("btn-osa-"):
+            return False
+        cfg = self._osa_collect()
+        if cfg is None:
+            return True
+        if bid == "btn-osa-save":
+            self.state["os_alerts"] = cfg
+            save_state(self.state)
+            ok, msg = apply_os_alerts(self.state)
+            self.set_status(("✅ " if ok else "⚠️ ") + msg)
+            self.refresh_osalerts_page()
+        elif bid in ("btn-osa-preview", "btn-osa-test"):
+            if bid == "btn-osa-test" and not (cfg["webhook"] or self.state.get("discord_webhook")):
+                self.set_status("Set a Discord webhook first (here, or the global one in Global Sync Settings).")
+                return True
+            self.state["os_alerts"] = cfg
+            save_state(self.state)
+            write_os_alerts_script(self.state)
+            arg = "--dry-run" if bid == "btn-osa-preview" else "--test"
+            rc, out = _run_quiet([str(OS_ALERTS_SCRIPT), arg], timeout=60)
+            if bid == "btn-osa-preview":
+                self._show_text("What would be reported right now", out.strip() or "Nothing to report.")
+            else:
+                self.set_status("📨 Test message sent — check Discord." if rc == 0 else
+                                f"⚠️ Sending failed (exit {rc}): {out.strip()[-200:]}")
+        return True
+
+    # =========================================================================================
+    # --- SYSTEM CHECK: every package backupmanager uses, what it's for, what's missing ---
+    # =========================================================================================
+    def _compose_syscheck_pane(self) -> ComposeResult:
+        with Vertical(id="view-syscheck", classes="view-pane"):
+            yield Label("Everything backupmanager can use on this computer: what's installed, what's missing, which "
+                        "package provides it on your distro and which pages need it.", classes="hint")
+            yield Label("", id="sc-env")
+            with Horizontal(classes="toolbar"):
+                yield Button("⬇ Install All Missing…", variant="success", id="btn-sc-install-all")
+                yield Button("⬇ Install Selected…", variant="primary", id="btn-sc-install-one")
+                yield Button("🔄 Re-check", id="btn-sc-refresh")
+                yield Checkbox("Only show missing / problems", value=True, id="sc-only-missing")
+            yield DataTable(id="sc-table")
+
+    def _dep_users(self) -> dict[str, list[str]]:
+        users: dict[str, list[str]] = {}
+        for view_id, ids in VIEW_TO_DEPS.items():
+            for d in ids:
+                users.setdefault(d, []).append(self._view_label(view_id))
+        # Tools needed by one action rather than a whole page.
+        for d, what in {"cifs": "fstab: SMB mounts", "nfs-client": "fstab: NFS mounts",
+                        "smbclient": "fstab: listing a server's SMB shares", "cron": "scheduled sync jobs",
+                        "inotifywait": "real-time sync jobs", "clipboard": "Copy buttons",
+                        "gpg": "encrypted tar archives & config backups", "zstd": "tar archives (zstd)",
+                        "xz": "tar archives (xz)", "gzip": "tar archives (gzip)"}.items():
+            users.setdefault(d, []).append(what)
+        return users
+
+    def refresh_syscheck_page(self) -> None:
+        self._core_env_problems = None
+        env = list(dict.fromkeys((self._core_env_problems or []) + check_runtime_environment(None)))
+        self.query_one("#sc-env", Label).update(
+            ("[bold yellow]System warnings:[/bold yellow]\n" + "\n".join(f"  ⚠️ {e}" for e in env)) if env else
+            "[green]No system warnings.[/green]")
+        scan = scan_dependencies([d["id"] for d in DEPENDENCIES])
+        only_bad = self.query_one("#sc-only-missing", Checkbox).value
+        users = self._dep_users()
+        self.sc_rows = []
+        t = self.query_one("#sc-table", DataTable)
+        t.clear()
+        family = DISTRO_FAMILY_LABELS.get(distro_family(), "")
+        for d in sorted(scan, key=lambda x: (x["installed"] and not x["outdated"], x["id"])):
+            bad = not d["installed"] or d["outdated"]
+            if only_bad and not bad:
+                continue
+            status = "❌ missing" if not d["installed"] else ("⚠️ unsupported version" if d["outdated"] else "✅ installed")
+            dep = DEPENDENCY_BY_ID.get(d["id"], {})
+            pkg = d.get("package") or "—"
+            if d.get("pm_note"):
+                pkg += "  (see note)"
+            t.add_row(status, d["id"], pkg, dep.get("purpose", ""), ", ".join(users.get(d["id"], [])) or "optional")
+            self.sc_rows.append(d)
+        if not self.sc_rows:
+            t.add_row("✅", "Nothing missing", "", f"Everything backupmanager can use is installed ({family}).", "")
+        missing = [d for d in scan if not d["installed"]]
+        self.set_status(f"System Check: {len(missing)} missing, "
+                        f"{sum(1 for d in scan if d['outdated'])} unsupported version(s), {len(env)} warning(s).")
+
+    def _handle_syscheck_button(self, bid: str) -> bool:
+        if not bid.startswith("btn-sc-"):
+            return False
+        if bid == "btn-sc-refresh":
+            self.refresh_syscheck_page()
+        elif bid in ("btn-sc-install-all", "btn-sc-install-one"):
+            scan = scan_dependencies([d["id"] for d in DEPENDENCIES])
+            if bid == "btn-sc-install-one":
+                t = self.query_one("#sc-table", DataTable)
+                rows = getattr(self, "sc_rows", [])
+                if not rows or t.cursor_row is None or not (0 <= t.cursor_row < len(rows)):
+                    self.set_status("Select a missing package first.")
+                    return True
+                pick = rows[t.cursor_row]["id"]
+                scan = [d for d in scan if d["id"] == pick]
+            missing = [d for d in scan if not d["installed"]]
+            outdated = [d for d in scan if d["installed"] and d["outdated"]]
+            if not missing and not outdated:
+                self.set_status("Nothing to install there.")
+                return True
+            self._open_dependency_modal([d["id"] for d in scan], "System Check", missing, outdated,
+                                        check_runtime_environment(None))
+        return True
+
+    # =========================================================================================
+    # --- NETWORK SHARES: fstab, SMB / NFS client mounts, Samba shares, NFS exports ---
+    # =========================================================================================
+    def _compose_shares_panes(self) -> ComposeResult:
+        with Vertical(id="view-fstab", classes="view-pane"):
+            yield Label("Everything mounted at boot from /etc/fstab. Add network drives with the guided buttons; "
+                        "every change is verified first and the previous fstab is kept.", classes="hint")
+            with Horizontal(classes="toolbar"):
+                yield Button("➕ Add Mount…", variant="success", id="btn-fs-add-mount")
+                yield Button("➕ Other Entry…", id="btn-fs-add-raw")
+                yield Button("🔄 Refresh", id="btn-fs-refresh")
+            with Horizontal(classes="toolbar"):
+                yield Button("✏️ Edit…", variant="primary", id="btn-fs-edit")
+                yield Button("▶ Mount", id="btn-fs-mount")
+                yield Button("⏏ Unmount", id="btn-fs-umount")
+                yield Button("⏯ Enable / Disable", variant="warning", id="btn-fs-toggle")
+                yield Button("🗑 Remove", variant="error", id="btn-fs-del")
+                yield Button("🔍 Verify fstab", id="btn-fs-verify")
+                yield Button("🕘 Backups / Restore…", id="btn-fs-restore")
+            yield DataTable(id="fs-table")
+        with Vertical(id="view-smbshares", classes="view-pane"):
+            yield Label("Share folders from this computer with Windows, macOS and Linux (Samba).", classes="hint")
+            yield Label("", id="smb-status")
+            with Horizontal(classes="toolbar"):
+                yield Button("➕ Share a Folder…", variant="success", id="btn-smb-add")
+                yield Button("✏️ Edit…", variant="primary", id="btn-smb-edit")
+                yield Button("🗑 Stop Sharing", variant="error", id="btn-smb-del")
+                yield Button("👤 Samba Password…", id="btn-smb-pass")
+                yield Button("🔗 How to Connect", id="btn-smb-info")
+                yield Button("🔄 Refresh", id="btn-smb-refresh")
+            yield DataTable(id="smb-table")
+        with Vertical(id="view-nfsexports", classes="view-pane"):
+            yield Label("Share folders from this computer with other Linux machines over NFS.", classes="hint")
+            yield Label("", id="nfs-status")
+            with Horizontal(classes="toolbar"):
+                yield Button("➕ Share a Folder…", variant="success", id="btn-nfs-add")
+                yield Button("✏️ Edit…", variant="primary", id="btn-nfs-edit")
+                yield Button("🗑 Stop Sharing", variant="error", id="btn-nfs-del")
+                yield Button("🔗 How to Connect", id="btn-nfs-info")
+                yield Button("🔄 Refresh", id="btn-nfs-refresh")
+            yield DataTable(id="nfs-table")
+
+    def _run_terminal_steps(self, steps: list[list[str]], intro: str = "") -> bool:
+        """Run root commands in the real terminal (the user sees output and can answer prompts)."""
+        ok = True
+        with self.suspend():
+            if intro:
+                print(f"\n{intro}\n", flush=True)
+            for cmd in steps:
+                print(f"\n>>> {shlex.join(cmd)}\n", flush=True)
+                try:
+                    rc = subprocess.run(cmd).returncode
+                except OSError as e:
+                    print(f"!!! {e}")
+                    rc = 127
+                if rc != 0:
+                    print(f"\n!!! That command failed (exit {rc}); stopping here.")
+                    ok = False
+                    break
+            try:
+                input("\nPress Enter to return to backupmanager… ")
+            except EOFError:
+                pass
+        return ok
+
+    def _show_text(self, title: str, text: str) -> None:
+        self.push_screen(ResticSnapshotsModal(title, text))
+
+    # ----- ZFS pools: remove stale / unwanted, import -----
+    def _zpool_remove(self, pool: dict) -> None:
+        name, health = pool["name"], pool["health"]
+        block, warn = zpool_protection(name)
+        if block:
+            self._show_text("Can't remove this pool", block)
+            return
+        users = zpool_users(self.state, name)
+        healthy = health == "ONLINE"
+        fields: list[dict] = [
+            {"kind": "note", "value": f"[bold]{name}[/bold] — health [bold]{health}[/bold]"},
+            {"kind": "note", "value": (
+                "Its disks are missing or failing. Removing it makes the system forget the pool (zpool export -f) "
+                "— nothing can be written to the missing disks anyway. If the disk comes back you can bring the "
+                "pool back with 📥 Import a Pool…." if not healthy else
+                "The pool is healthy. Removing it [bold]unmounts all its datasets[/bold] and detaches it (zpool "
+                "export) — the data stays on the disks and 📥 Import a Pool… brings it back. Programs using it "
+                "must be closed first.")},
+        ]
+        if users["fstab"]:
+            fields += [{"kind": "note", "value": "fstab entries using this pool:\n" + "\n".join(
+                           f"  {e['spec']} → {e['file']}" for e in users["fstab"])},
+                       {"kind": "checkbox", "id": "fstab", "value": True,
+                        "label": "Disable those fstab entries (so boot doesn't wait for missing volumes)"}]
+        if users["snapshots"]:
+            fields += [{"kind": "note", "value": "Automatic snapshot schedules for this pool: "
+                                                 + ", ".join(j["name"] for j in users["snapshots"])},
+                       {"kind": "checkbox", "id": "snaps", "value": True,
+                        "label": "Remove those snapshot schedules too"}]
+        if warn:
+            fields += [{"kind": "note", "value": f"[bold red]🛡 PROTECTED: {warn}.[/bold red]"},
+                       {"kind": "checkbox", "id": "override", "value": False,
+                        "label": "Override — I know what's on this pool and have closed everything using it"}]
+        fields.append({"kind": "input", "id": "confirm", "label": f"Type {name} to confirm:", "value": ""})
+
+        def validate(v: dict) -> str | None:
+            if warn and not v.get("override"):
+                return "This pool is protected — tick the override box if you really mean it."
+            return None if v["confirm"].strip() == name else f"Type {name} exactly to confirm."
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            q = shlex.quote(name)
+            if health == "SUSPENDED":
+                # ZFS has frozen all I/O to this pool: every zpool command that touches it (export, clear,
+                # set) blocks in the kernel until the disk comes back and can't be killed — so don't run any.
+                self._show_text(f"{name} is SUSPENDED", "\n".join([
+                    f"ZFS has frozen all I/O to '{name}' because its disk disappeared. While it's in this state",
+                    "the kernel won't let any command remove it — they just hang (that's what you saw).",
+                    "",
+                    "Two ways out:",
+                    "  1. Re-attach the disk (e.g. add the virtual disk back to the VM), then run",
+                    f"       sudo zpool clear {name} && sudo zpool export {name}",
+                    "     — or press 🧹 Remove again once the pool is no longer SUSPENDED.",
+                    "  2. Reboot. A pool whose disk is gone isn't imported again at boot, so it simply disappears",
+                    "     (you may see one failed import message in the boot log).",
+                    "",
+                    "The fstab / snapshot-schedule cleanup you ticked has been done now, so the reboot is clean.",
+                ]))
+                ok = False
+            else:
+                # Run the export in the background and give up waiting after 90 s: a command stuck in the
+                # kernel can't be killed, but at least backupmanager doesn't hang with it.
+                ok = self._run_terminal_steps([
+                    ["sudo", "sh", "-c",
+                     f"zpool export -f {q} & P=$!; "
+                     f"for i in $(seq 90); do kill -0 $P 2>/dev/null || {{ wait $P && echo 'Pool {name} removed.'; "
+                     f"exit $?; }}; sleep 1; done; "
+                     f"echo; echo 'zpool export is stuck (the pool is waiting for its missing disk).'; "
+                     f"echo 'It will finish by itself if the disk comes back; otherwise the pool is gone after "
+                     f"the next reboot.'; exit 2"]],
+                    f"Removing ZFS pool {name} ({health}).")
+            notes = []
+            if v.get("fstab") and users["fstab"]:
+                text = FSTAB_PATH.read_text()
+                for e in sorted(users["fstab"], key=lambda e: e["line"], reverse=True):
+                    text = fstab_with(text, None, e["line"], disabled=True)
+                good, msg = apply_fstab(text)
+                notes.append(f"Disabled {len(users['fstab'])} fstab entr{'y' if len(users['fstab']) == 1 else 'ies'}."
+                             if good else f"⚠️ fstab not changed: {msg[:200]}")
+            if v.get("snaps") and users["snapshots"]:
+                for j in users["snapshots"]:
+                    remove_snapshot_job(j)
+                self.state["snapshot_jobs"] = [j for j in self.state.get("snapshot_jobs", [])
+                                               if j not in users["snapshots"]]
+                save_state(self.state)
+                notes.append(f"Removed {len(users['snapshots'])} snapshot schedule(s).")
+            self.refresh_zfs_tables()
+            still = any(p["name"] == name for p in self.zfs_pools)
+            self.set_status(("⚠️ " if still else "✅ ") + (
+                f"{name} is still listed — it will be gone after a reboot." if still else f"Removed pool {name}.")
+                + (" " + " ".join(notes) if notes else ""))
+
+        self.push_screen(FormModal(f"🧹 Remove ZFS pool '{name}'", fields, "Remove Pool", "error", validate), go)
+
+    def _zpool_import(self) -> None:
+        if not self._prime_sudo():
+            return
+        self.set_status("🔍 Looking for pools that can be imported…")
+
+        def work_() -> None:
+            pools, err = zpool_importable()
+            self.call_from_thread(self._zpool_import_form, pools, err)
+
+        self.run_worker(work_, thread=True, group="zfs-import")
+
+    def _zpool_import_form(self, pools: list[dict], err: str) -> None:
+        if err or not pools:
+            self._show_text("No pools to import", err or "No exported or foreign pools were found on the connected "
+                                                         "disks.")
+            return
+        fields = [{"kind": "select", "id": "pool", "label": "Pool:", "value": pools[0]["id"] or pools[0]["name"],
+                   "options": [(f"{p['name']}  ({p['state']}, id {p['id']})", p["id"] or p["name"]) for p in pools]},
+                  {"kind": "text", "value": "\n".join(l for p in pools for l in p["detail"][:25])},
+                  {"kind": "checkbox", "id": "force", "value": False,
+                   "label": "Force (-f) — needed if the pool was last used by another computer"}]
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            ok = self._run_terminal_steps([["sudo", "zpool", "import", *(["-f"] if v["force"] else []), v["pool"]]],
+                                          "Importing ZFS pool.")
+            self.refresh_zfs_tables()
+            self.set_status("✅ Pool imported." if ok else "⚠️ Import failed — see the terminal output (try Force).")
+
+        self.push_screen(FormModal("📥 Import a ZFS pool", fields, "Import", "success"), go)
+
+    # =========================================================================================
+    # --- WIREGUARD & REMOTE HEALTH MONITOR (pages) ---
+    # =========================================================================================
+    def _compose_wg_health_panes(self) -> ComposeResult:
+        with Vertical(id="view-wg", classes="view-pane"):
+            yield Label("WireGuard VPN tunnels: run a server, connect to one, add devices, deploy configs to your "
+                        "SSH hosts and choose which traffic uses the tunnel.", classes="hint")
+            with Horizontal(classes="toolbar"):
+                yield Button("➕ New Tunnel…", variant="success", id="btn-wg-new")
+                yield Button("📥 Import Config…", variant="primary", id="btn-wg-import")
+                yield Button("➕ Add Device…", variant="success", id="btn-wg-peer")
+                yield Button("📦 Deploy to Hosts…", variant="success", id="btn-wg-deploy")
+                yield Button("🧭 Routing…", variant="primary", id="btn-wg-routing")
+            with Horizontal(classes="toolbar"):
+                yield Button("▶ Up", id="btn-wg-up")
+                yield Button("⏹ Down", id="btn-wg-down")
+                yield Button("⏯ Start at Boot", id="btn-wg-boot")
+                yield Button("📊 Status", id="btn-wg-status")
+                yield Button("📄 Show Config", id="btn-wg-show")
+                yield Button("🗑 Remove Device…", variant="error", id="btn-wg-delpeer")
+                yield Button("🗑 Remove Tunnel…", variant="error", id="btn-wg-del")
+                yield Button("🔄 Refresh", id="btn-wg-refresh")
+            yield DataTable(id="wg-table")
+            yield Label("Peers / devices (select one for Remove Device):", classes="section-header")
+            yield DataTable(id="wg-peers-table")
+        with Vertical(id="view-health", classes="view-pane"):
+            yield Label("Live CPU, memory, disk, network and GPU use of the hosts you opt in. Refreshes while this "
+                        "page is open; nothing is installed on the hosts.", classes="hint")
+            with Horizontal(classes="toolbar"):
+                yield Button("✅ Choose Hosts to Monitor…", variant="success", id="btn-health-hosts")
+                yield Button("🔄 Refresh Now", variant="primary", id="btn-health-refresh")
+                yield Checkbox("Auto-refresh", value=True, id="health-auto")
+                yield Label("every", classes="inline-chk")
+                yield Select([("5 s", 5), ("10 s", 10), ("30 s", 30), ("60 s", 60)], value=10, allow_blank=False,
+                             id="health-interval")
+            yield DataTable(id="health-table")
+            yield TextArea("", id="health-detail", read_only=True)
+
+    # ----- WireGuard -----
+    def _wg_tunnels(self) -> list[dict]:
+        return self.state.setdefault("wg_tunnels", [])
+
+    def refresh_wg_page(self) -> None:
+        try:
+            t = self.query_one("#wg-table", DataTable)
+            pt = self.query_one("#wg-peers-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        pt.clear()
+        self.wg_peer_rows = []
+        for tun in self._wg_tunnels():
+            r = tun.get("routing") or {}
+            if tun.get("role") == "server":
+                route = "NAT to " + tun["wan"] if tun.get("nat") else "tunnel only"
+                where = f"listens :{tun.get('listen_port')}"
+            else:
+                route = {"full": "everything", "split": "only some networks", "tunnel": "tunnel network",
+                         "imported": "as imported"}.get(r.get("mode", ""), r.get("mode", "?"))
+                if r.get("full_except_lan"):
+                    route += " except LAN"
+                if r.get("users"):
+                    route += f" · users: {', '.join(r['users'])}" + (" · kill switch" if r.get("killswitch") else "")
+                where = ", ".join(p.get("endpoint", "") for p in tun.get("peers", []))[:40]
+            boot = run_systemctl_user_enabled_system(f"wg-quick@{tun['name']}")
+            t.add_row(tun["name"], tun.get("role", "client"), tun["address"], where, str(len(tun.get("peers", []))),
+                      route, "● up" if wg_iface_up(tun["name"]) else "○ down", boot)
+            for p in tun.get("peers", []):
+                self.wg_peer_rows.append((tun, p))
+                pt.add_row(tun["name"], p.get("name", ""), p.get("allowed_ips", ""), p.get("endpoint", ""),
+                           p.get("public_key", "")[:12] + "…", p.get("deployed", ""))
+        if not self._wg_tunnels():
+            t.add_row("No tunnels yet", "", "", "Press ➕ New Tunnel… or 📥 Import Config…", "", "", "", "")
+
+    def _wg_selected(self, role: str | None = None) -> dict | None:
+        tun = self._table_row("wg-table", self._wg_tunnels())
+        if not tun:
+            self.set_status("Select a tunnel first.")
+            return None
+        if role and tun.get("role", "client") != role:
+            self.set_status(f"That needs a {role} tunnel — '{tun['name']}' is a {tun.get('role', 'client')}.")
+            return None
+        return tun
+
+    def _wg_free_name(self) -> str:
+        used = {t["name"] for t in self._wg_tunnels()}
+        i = 0
+        while f"wg{i}" in used or Path(f"/sys/class/net/wg{i}").exists():
+            i += 1
+        return f"wg{i}"
+
+    def _wg_finish_new(self, t: dict, priv: str, start: bool, boot: bool, fw_steps: list[list[str]],
+                       extra_msg: str = "") -> None:
+        if not self._prime_sudo():
+            return
+        t["table_offset"] = max([x.get("table_offset", 0) for x in self._wg_tunnels()] + [0]) + 1
+        ok, msg = apply_wg_tunnel(t, priv)
+        if not ok:
+            self._show_text("WireGuard tunnel not saved", msg)
+            return
+        self._wg_tunnels().append(t)
+        save_state(self.state)
+        notes = [msg]
+        if fw_steps:
+            self._run_terminal_steps(fw_steps, "Opening the WireGuard port in the firewall (you opted in).")
+        if boot:
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "enable", f"wg-quick@{t['name']}"], timeout=30)
+            notes.append("Starts at boot." if rc == 0 else f"⚠️ Couldn't enable at boot: {out.strip()[-150:]}")
+        if start:
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "restart", f"wg-quick@{t['name']}"], timeout=60)
+            notes.append("Tunnel is up." if rc == 0 else f"⚠️ Starting failed: {out.strip()[-300:]}")
+        self.refresh_wg_page()
+        self._show_text(f"WireGuard '{t['name']}'", "\n".join(notes + ([extra_msg] if extra_msg else [])))
+
+    def _wg_fw_steps(self, fw: str, port: int) -> list[list[str]]:
+        if fw == "firewalld":
+            return [["sudo", "firewall-cmd", "--permanent", f"--add-port={port}/udp"],
+                    ["sudo", "firewall-cmd", "--reload"]]
+        if fw == "ufw":
+            return [["sudo", "ufw", "allow", f"{port}/udp"]]
+        return []
+
+    def _wg_new(self) -> None:
+        if not self.require_dep_ids(["wireguard", "iproute2", "sudo"], "WireGuard"):
+            return
+        fields = [{"kind": "select", "id": "role", "label": "What should this tunnel do?", "value": "client",
+                   "options": [("🔌 Client — connect this computer to a WireGuard server / VPN", "client"),
+                               ("🏠 Server — let my other devices connect to this computer", "server")]},
+                  {"kind": "note", "value": "[dim]Have a .conf file from a VPN provider? Use 📥 Import Config… "
+                                            "instead.[/dim]"}]
+        self.push_screen(FormModal("➕ New WireGuard tunnel", fields, "Next ›", "primary"),
+                         lambda v: (self._wg_new_server() if v["role"] == "server" else self._wg_new_client())
+                         if v else None)
+
+    def _wg_new_server(self) -> None:
+        fw = firewall_kind()
+        wan = default_route_iface()
+        fields = [
+            {"kind": "input", "id": "name", "label": "Interface name:", "value": self._wg_free_name()},
+            {"kind": "input", "id": "address", "label": "This server's tunnel address and network:",
+             "value": "10.8.0.1/24"},
+            {"kind": "input", "id": "port", "label": "UDP port to listen on:", "value": "51820"},
+            {"kind": "input", "id": "endpoint", "label": "How devices reach this computer — public IP or DNS name "
+                                                         "(used in their configs; forward the UDP port on your router):",
+             "value": socket.getfqdn() if "." in socket.getfqdn() else ""},
+            {"kind": "checkbox", "id": "nat", "value": False,
+             "label": "Let devices reach my network and the internet through this computer — turns on IP "
+                      "forwarding and adds NAT (iptables) rules while the tunnel is up"},
+            {"kind": "input", "id": "wan", "label": "Network interface towards your LAN / internet (for NAT):",
+             "value": wan},
+            {"kind": "note", "value": "[yellow]⚠️ NAT / forwarding makes this computer a router for the tunnel: "
+                                      "devices can reach everything it can. IP forwarding stays on until reboot "
+                                      "after the tunnel stops.[/yellow]"},
+            *([{"kind": "note", "value": f"[bold yellow]⚠️ Firewall:[/bold yellow] {fw} is running and may block "
+                                         "the WireGuard port. It's left alone unless you tick the box; the rule "
+                                         "isn't removed when you delete the tunnel."},
+               {"kind": "checkbox", "id": "fw", "value": False, "label": f"Open the UDP port in {fw} — optional"}]
+              if fw else []),
+            {"kind": "checkbox", "id": "start", "value": True, "label": "Start it now"},
+            {"kind": "checkbox", "id": "boot", "value": True, "label": "Start at boot"},
+        ]
+        names = {t["name"] for t in self._wg_tunnels()}
+
+        def validate(v: dict) -> str | None:
+            bad = wg_iface_problem(v["name"].strip())
+            if bad:
+                return bad
+            if v["name"].strip() in names:
+                return "A tunnel with that name exists."
+            try:
+                ipaddress.ip_interface(v["address"].strip())
+            except ValueError:
+                return "Address must look like 10.8.0.1/24."
+            if not v["port"].strip().isdigit() or not 1 <= int(v["port"]) <= 65535:
+                return "Port must be 1–65535."
+            if v["nat"] and not v["wan"].strip():
+                return "Enter the network interface for NAT (e.g. eth0)."
+            if v["nat"] and not shutil.which("iptables"):
+                return "NAT needs iptables (iptables-nft), which isn't installed — untick NAT or install it."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            try:
+                priv, pub = wg_genkey()
+            except (OSError, subprocess.CalledProcessError) as e:
+                self._show_text("Couldn't create keys", str(e))
+                return
+            port = int(v["port"])
+            t = {"name": v["name"].strip(), "role": "server", "address": v["address"].strip(), "listen_port": port,
+                 "public_key": pub, "endpoint_host": v["endpoint"].strip(), "nat": bool(v["nat"]),
+                 "wan": v["wan"].strip(), "peers": []}
+            self._wg_finish_new(t, priv, v["start"], v["boot"], self._wg_fw_steps(fw, port) if v.get("fw") else [],
+                                f"Server public key: {pub}\nNext: ➕ Add Device… or 📦 Deploy to Hosts…")
+
+        self.push_screen(FormModal("🏠 New WireGuard server", fields, "Create", "success", validate), go)
+
+    def _wg_new_client(self) -> None:
+        fields = [
+            {"kind": "input", "id": "name", "label": "Interface name:", "value": self._wg_free_name()},
+            {"kind": "input", "id": "address", "label": "This computer's tunnel address (given by the server admin):",
+             "value": "10.8.0.2/24"},
+            {"kind": "input", "id": "endpoint", "label": "Server address and port:", "value": "",
+             "placeholder": "vpn.example.com:51820"},
+            {"kind": "input", "id": "server_key", "label": "Server's public key:", "value": ""},
+            {"kind": "input", "id": "dns", "label": "DNS server through the tunnel (optional):", "value": ""},
+            {"kind": "note", "value": "Starts with only the tunnel's own network going through it — choose more with "
+                                      "🧭 Routing… afterwards (everything, certain networks, certain users)."},
+            {"kind": "checkbox", "id": "start", "value": True, "label": "Start it now"},
+            {"kind": "checkbox", "id": "boot", "value": False, "label": "Start at boot"},
+        ]
+        names = {t["name"] for t in self._wg_tunnels()}
+
+        def validate(v: dict) -> str | None:
+            bad = wg_iface_problem(v["name"].strip())
+            if bad or v["name"].strip() in names:
+                return bad or "A tunnel with that name exists."
+            try:
+                ipaddress.ip_interface(v["address"].strip())
+            except ValueError:
+                return "Address must look like 10.8.0.2/24."
+            if not re.fullmatch(r"\[?[A-Za-z0-9.:-]+\]?:\d{1,5}", v["endpoint"].strip()):
+                return "Server address must be host:port (e.g. vpn.example.com:51820)."
+            if not wg_key_ok(v["server_key"]):
+                return "That isn't a WireGuard public key (44 characters ending in =)."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            try:
+                priv, pub = wg_genkey()
+            except (OSError, subprocess.CalledProcessError) as e:
+                self._show_text("Couldn't create keys", str(e))
+                return
+            t = {"name": v["name"].strip(), "role": "client", "address": v["address"].strip(),
+                 "dns": v["dns"].strip(), "public_key": pub, "routing": {"mode": "tunnel"},
+                 "peers": [{"name": "server", "public_key": v["server_key"].strip(), "endpoint": v["endpoint"].strip(),
+                            "allowed_ips": wg_network(v["address"].strip()), "keepalive": "25"}]}
+            self._wg_finish_new(t, priv, v["start"], v["boot"], [],
+                                f"This computer's public key: {pub}\nAdd it on the server as a peer with "
+                                f"AllowedIPs = {str(ipaddress.ip_interface(t['address']).ip)}/32.")
+
+        self.push_screen(FormModal("🔌 New WireGuard client", fields, "Create", "success", validate), go)
+
+    def _wg_import(self) -> None:
+        if not self.require_dep_ids(["wireguard", "iproute2", "sudo"], "WireGuard"):
+            return
+        fields = [
+            {"kind": "input", "id": "file", "label": "WireGuard .conf file:", "value": str(HOME / "Downloads") + "/",
+             "placeholder": "~/Downloads/my-vpn.conf"},
+            {"kind": "input", "id": "name", "label": "Interface name (blank = from the file name):", "value": ""},
+            {"kind": "checkbox", "id": "start", "value": False, "label": "Start it now"},
+            {"kind": "checkbox", "id": "boot", "value": False, "label": "Start at boot"},
+            {"kind": "note", "value": "[dim]The private key goes into /etc/wireguard/<name>.key (root only). Delete "
+                                      "the downloaded file afterwards.[/dim]"},
+        ]
+        names = {t["name"] for t in self._wg_tunnels()}
+
+        def validate(v: dict) -> str | None:
+            f = Path(os.path.expanduser(v["file"].strip()))
+            if not f.is_file():
+                return f"{f} isn't a file."
+            name = v["name"].strip() or re.sub(r"[^A-Za-z0-9_=+.-]", "", f.stem)[:15]
+            bad = wg_iface_problem(name)
+            if bad or name in names:
+                return bad or f"A tunnel named {name} exists — type another interface name."
+            conf, err = parse_wg_conf(f.read_text(errors="replace"))
+            return err or None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            f = Path(os.path.expanduser(v["file"].strip()))
+            name = v["name"].strip() or re.sub(r"[^A-Za-z0-9_=+.-]", "", f.stem)[:15]
+            conf, priv = parse_wg_conf(f.read_text(errors="replace"))
+            try:
+                pub = wg_pubkey(priv)
+            except (OSError, subprocess.CalledProcessError):
+                self._show_text("Bad key", "The PrivateKey in that file isn't valid.")
+                return
+            full = any("0.0.0.0/0" in p.get("allowed_ips", "") for p in conf["peers"])
+            t = {"name": name, "role": "client", "address": conf["address"], "dns": conf.get("dns", ""),
+                 "mtu": conf.get("mtu", ""), "public_key": pub, "peers": conf["peers"],
+                 "routing": {"mode": "full" if full else "imported"}}
+            for i, p in enumerate(t["peers"]):
+                p.setdefault("name", "server" if i == 0 else f"peer{i + 1}")
+            self._wg_finish_new(t, priv, v["start"], v["boot"], [], f"Imported from {f}. You can delete that file now.")
+
+        self.push_screen(FormModal("📥 Import a WireGuard config", fields, "Import", "success", validate), go)
+
+    def _wg_routing(self) -> None:
+        t = self._wg_selected()
+        if not t:
+            return
+        if t.get("role") == "server":
+            self._show_text("Routing for server tunnels", "What a device sends through the tunnel is set in that "
+                            "device's own config — choose it when you ➕ Add Device… or 📦 Deploy to Hosts…. "
+                            "To let devices reach your network / the internet, the server needs NAT (set when the "
+                            "tunnel was created; remove and re-create to change it).")
+            return
+        r = t.get("routing") or {}
+        lan = local_lan_networks()
+        fields = [
+            {"kind": "select", "id": "mode", "label": "What goes through the tunnel?", "value": r.get("mode", "tunnel")
+             if r.get("mode") in ("full", "split", "tunnel") else "full",
+             "options": [("🌍 Everything (all internet traffic)", "full"),
+                         ("🎯 Only the networks / hosts listed below", "split"),
+                         ("🔒 Only the tunnel's own network", "tunnel")]},
+            {"kind": "checkbox", "id": "lan", "value": bool(r.get("full_except_lan", True)),
+             "label": f"With 'Everything': keep my local network direct — {', '.join(lan) or 'none found'} "
+                      "(printers, NAS, router stay reachable)"},
+            {"kind": "input", "id": "nets", "label": "Networks / hosts for 'only these' (comma separated):",
+             "value": ", ".join(r.get("nets", [])), "placeholder": "192.168.50.0/24, 10.0.0.5, nas.example.com"},
+            {"kind": "input", "id": "users", "label": "Only these Linux users' traffic (blank = everyone on this computer):",
+             "value": ", ".join(r.get("users", [])), "placeholder": "e.g. torrent, backup"},
+            {"kind": "note", "value": "[dim]Per-user routing sends just those users' programs through the tunnel — "
+                                      "run a program as that user (sudo -u torrent …) or give a service its own "
+                                      "user. Everyone else stays on the normal connection.[/dim]"},
+            {"kind": "checkbox", "id": "kill", "value": bool(r.get("killswitch")),
+             "label": "Kill switch for those users — block their traffic while the tunnel is down (until reboot or "
+                      "until you turn it off here)"},
+            {"kind": "input", "id": "dns", "label": "DNS server through the tunnel (optional):", "value": t.get("dns", "")},
+        ]
+
+        def validate(v: dict) -> str | None:
+            nets, err = resolve_targets(v["nets"])
+            if err:
+                return err
+            if v["mode"] == "split" and not nets:
+                return "List at least one network or host for 'only these'."
+            users, err = parse_user_list(v["users"])
+            if err:
+                return err
+            import pwd
+            for u in users:
+                try:
+                    pwd.getpwnam(u)
+                except KeyError:
+                    return f"There's no user called {u}."
+            if "root" in users:
+                return "root can't be routed per user (WireGuard's own packets count as root's) — use another user."
+            if v["kill"] and not users:
+                return "The kill switch works per user — list the users, or untick it."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            nets, _ = resolve_targets(v["nets"])
+            users, _ = parse_user_list(v["users"])
+            routing = {"mode": v["mode"], "nets": nets, "users": users, "killswitch": bool(v["kill"]) and bool(users),
+                       "full_except_lan": bool(v["lan"]), "exclude": lan if (v["mode"] == "full" and v["lan"]) else []}
+            # a host route to the server itself must never go into the tunnel
+            if t["peers"] and routing["exclude"] and v["mode"] == "full":
+                # with an exclusion list wg-quick can't use its fwmark trick, so the server itself must stay
+                # outside the tunnel or the encrypted packets would loop back into it
+                host = t["peers"][0].get("endpoint", "").rsplit(":", 1)[0].strip("[]")
+                ips, _err = resolve_targets(host)
+                routing["exclude"] = routing["exclude"] + [x for x in ips if ":" not in x]
+            old = t.get("routing") or {}
+            if old.get("users"):
+                # clear the previous per-user rules (a kill switch leaves them in place on purpose)
+                base = 10000 + (t.get("table_offset") or 0) * 50
+                table = WG_TABLE_BASE + 100 + (t.get("table_offset") or 0)
+                cmds = [f"ip {f} rule del priority {base + i} 2>/dev/null" for i in range(len(old["users"]))
+                        for f in ("-4", "-6")] + [f"ip {f} route flush table {table} 2>/dev/null" for f in ("-4", "-6")]
+                _run_quiet(["sudo", "-n", "sh", "-c", "; ".join(cmds) + "; true"], timeout=20)
+            t["routing"] = routing
+            t["dns"] = v["dns"].strip()
+            if t["peers"]:
+                t["peers"][0]["allowed_ips"] = wg_allowed_ips(routing, wg_network(t["address"]))
+            ok, msg = apply_wg_tunnel(t)
+            save_state(self.state)
+            self.refresh_wg_page()
+            self.set_status(f"✅ Routing updated. {msg}" if ok else f"❌ {msg}")
+
+        self.push_screen(FormModal(f"🧭 Routing for {t['name']}", fields, "Apply", "success", validate), go)
+
+    def _wg_peer_fields(self, t: dict, name: str = "") -> list[dict]:
+        lan = local_lan_networks()
+        return [
+            {"kind": "select", "id": "route", "label": "What should the device send through the tunnel?",
+             "value": "tunnel",
+             "options": [("🔒 Only the tunnel network (reach this server and other devices)", "tunnel"),
+                         (f"🏠 Tunnel + this server's LAN ({', '.join(lan) or 'none found'})", "lan"),
+                         ("🌍 Everything (all its internet traffic — needs NAT on this server)", "full")]},
+            {"kind": "input", "id": "endpoint", "label": "Server address devices connect to (host:port):",
+             "value": f"{t.get('endpoint_host') or ''}:{t.get('listen_port', 51820)}"},
+            {"kind": "input", "id": "dns", "label": "DNS for the device (optional):", "value": ""},
+        ]
+
+    def _wg_make_peer(self, t: dict, name: str, v: dict, behind: str = "", host_key: str = "") -> tuple[dict, str]:
+        """Create a peer on server tunnel t; returns (peer, client config text)."""
+        priv, pub = wg_genkey()
+        addr = wg_next_address(t)
+        lan = local_lan_networks()
+        nets = lan if v["route"] == "lan" else []
+        routing = {"mode": "full" if v["route"] == "full" else "split", "nets": nets, "dns": v.get("dns", "").strip()}
+        peer = {"name": name, "public_key": pub, "allowed_ips": ", ".join([addr] + ([behind] if behind else [])),
+                "host_key": host_key}
+        conf = wg_client_conf(t, peer, priv, v["endpoint"].strip(), routing)
+        t.setdefault("peers", []).append(peer)
+        WG_CLIENT_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(WG_CLIENT_DIR, 0o700)
+        f = WG_CLIENT_DIR / f"{t['name']}-{sanitize_slug(name)}.conf"
+        fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(conf)
+        peer["conf_file"] = str(f)
+        return peer, conf
+
+    def _wg_endpoint_problem(self, ep: str) -> str | None:
+        if not re.fullmatch(r"\[?[A-Za-z0-9.:-]+\]?:\d{1,5}", ep.strip()) or ep.strip().startswith(":"):
+            return "Enter the server address devices use, as host:port (your public IP or DNS name)."
+        return None
+
+    def _wg_add_peer(self) -> None:
+        t = self._wg_selected("server")
+        if not t:
+            return
+        fields = [{"kind": "input", "id": "name", "label": "Device name (e.g. phone, laptop):", "value": ""},
+                  *self._wg_peer_fields(t),
+                  {"kind": "input", "id": "behind", "label": "Network behind this device, for site-to-site "
+                                                             "(optional, e.g. 192.168.20.0/24):", "value": ""}]
+
+        def validate(v: dict) -> str | None:
+            if not sanitize_slug(v["name"]):
+                return "Give the device a name."
+            if any(p.get("name") == v["name"].strip() for p in t.get("peers", [])):
+                return "A device with that name exists."
+            if v["behind"].strip():
+                try:
+                    ipaddress.ip_network(v["behind"].strip(), strict=False)
+                except ValueError:
+                    return "The network behind the device must look like 192.168.20.0/24."
+            if not wg_next_address(t):
+                return "The tunnel network is full."
+            return self._wg_endpoint_problem(v["endpoint"])
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            peer, conf = self._wg_make_peer(t, v["name"].strip(), v, v["behind"].strip())
+            ok, msg = apply_wg_tunnel(t)
+            save_state(self.state)
+            self.refresh_wg_page()
+            text = (f"{msg}\n\nConfig for {peer['name']} (saved as {peer['conf_file']} — copy it to the device, "
+                    "then delete it; it contains the device's private key):\n\n" + conf)
+            if shutil.which("qrencode"):
+                self._confirm(f"Device '{peer['name']}' added", text.replace("[", "\\["), "Show QR Code (for phones)",
+                              lambda: self._run_terminal_steps([["sh", "-c", f"qrencode -t ansiutf8 < {shlex.quote(peer['conf_file'])}"]],
+                                                               f"Scan this with the WireGuard app on {peer['name']}:"),
+                              "primary")
+            else:
+                self._show_text(f"Device '{peer['name']}' added", text + "\n(Install qrencode for a QR code for phones.)")
+
+        self.push_screen(FormModal(f"➕ Add a device to {t['name']}", fields, "Create", "success", validate), go)
+
+    def _wg_deploy(self) -> None:
+        t = self._wg_selected("server")
+        if not t:
+            return
+        if not getattr(self, "sshc_hosts", None):
+            try:
+                self.refresh_ssh_connect()
+            except Exception:
+                pass
+        hosts = [h for h in getattr(self, "sshc_hosts", []) if h.get("host")]
+        if not hosts:
+            self._show_text("No SSH hosts", "Add hosts on 'SSH: Keys, Hosts & Network Scan' first.")
+            return
+        fields: list[dict] = [{"kind": "note", "value": f"Each ticked host gets its own key and address in "
+                                                        f"[bold]{t['name']}[/bold], its config is copied to "
+                                                        "/etc/wireguard there and (optionally) started. sudo on the "
+                                                        "host may ask for its password in the terminal."}]
+        for i, h in enumerate(hosts):
+            name = h.get("alias") or (f"{h['user']}@{h['host']}" if h.get("user") else h["host"])
+            had = next((p for p in t.get("peers", []) if p.get("host_key") == self._remote_key(h)), None)
+            fields.append({"kind": "checkbox", "id": f"h{i}", "value": False,
+                           "label": name + (f"  (already a peer: {had['allowed_ips']})" if had else "")})
+        fields += self._wg_peer_fields(t)
+        fields += [
+            {"kind": "input", "id": "iface", "label": "Interface name on the hosts:", "value": t["name"]},
+            {"kind": "checkbox", "id": "install", "value": True, "label": "Install wireguard-tools there if missing"},
+            {"kind": "checkbox", "id": "start", "value": True, "label": "Start it there and enable it at boot"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if not any(v.get(f"h{i}") for i in range(len(hosts))):
+                return "Tick at least one host."
+            return wg_iface_problem(v["iface"].strip()) or self._wg_endpoint_problem(v["endpoint"])
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            chosen = [h for i, h in enumerate(hosts) if v.get(f"h{i}")]
+            iface = v["iface"].strip()
+            jobs = []
+            for h in chosen:
+                key = self._remote_key(h)
+                old = next((p for p in t.get("peers", []) if p.get("host_key") == key), None)
+                if old:  # re-deploy: new key, same name
+                    t["peers"].remove(old)
+                name = h.get("alias") or h["host"]
+                peer, conf = self._wg_make_peer(t, name, v, "", key)
+                jobs.append((h, peer, conf))
+            ok, msg = apply_wg_tunnel(t)
+            results = []
+            with self.suspend():
+                print("\033[2J\033[H", end="")
+                print(f"📦 Deploying WireGuard '{t['name']}' to {len(jobs)} host(s)  ({msg})\n")
+                for h, peer, conf in jobs:
+                    who = h.get("alias") or (f"{h['user']}@{h['host']}" if h.get("user") else h["host"])
+                    print(f"━━━ {who} → {peer['allowed_ips']} ━━━", flush=True)
+                    try:
+                        cp = subprocess.run(remote_ssh(h, f'umask 077; cat > "$HOME/.bm-wg-{iface}.conf"'),
+                                            input=conf.encode(), timeout=120)
+                        rc = cp.returncode
+                        if rc == 0:
+                            rc = subprocess.run(remote_ssh(h, "sh -c " + shlex.quote(WG_REMOTE_INSTALL) +
+                                                           f" bm {shlex.quote(iface)} {int(v['start'])} {int(v['install'])}",
+                                                           tty=True, raw=True), timeout=900).returncode
+                    except (OSError, subprocess.TimeoutExpired) as e:
+                        print(f"!!! {e}")
+                        rc = -1
+                    self._remote_close(h)
+                    if rc == 0:
+                        peer["deployed"] = who
+                        print("    ✅ Done")
+                    else:
+                        print(f"    ❌ Failed (exit {rc}) — the config is kept in {peer['conf_file']}")
+                    results.append((who, rc == 0))
+                    print()
+                try:
+                    input("Press Enter to return to backupmanager… ")
+                except EOFError:
+                    pass
+            save_state(self.state)
+            self.refresh_wg_page()
+            good = sum(1 for _, okk in results if okk)
+            self.set_status(f"📦 WireGuard deployed to {good} of {len(results)} host(s)."
+                            + ("" if ok else f" ⚠️ Local tunnel: {msg}"))
+
+        self.push_screen(FormModal(f"📦 Deploy '{t['name']}' to hosts", fields, "Deploy", "success", validate), go)
+
+    def _handle_wg_button(self, bid: str) -> bool:
+        if not bid.startswith("btn-wg-"):
+            return False
+        simple = {"btn-wg-new": self._wg_new, "btn-wg-import": self._wg_import, "btn-wg-peer": self._wg_add_peer,
+                  "btn-wg-deploy": self._wg_deploy, "btn-wg-routing": self._wg_routing,
+                  "btn-wg-refresh": self.refresh_wg_page}
+        if bid in simple:
+            simple[bid]()
+            return True
+        if bid == "btn-wg-delpeer":
+            row = self._table_row("wg-peers-table", getattr(self, "wg_peer_rows", []))
+            if not row:
+                self.set_status("Select a device in the lower table first.")
+                return True
+            t, p = row
+
+            def go_del() -> None:
+                if not self._prime_sudo():
+                    return
+                t["peers"] = [x for x in t["peers"] if x is not p]
+                if p.get("conf_file"):
+                    Path(p["conf_file"]).unlink(missing_ok=True)
+                ok, msg = apply_wg_tunnel(t)
+                save_state(self.state)
+                self.refresh_wg_page()
+                self.set_status(f"✅ Removed {p.get('name')}. {msg}" if ok else f"❌ {msg}")
+
+            self._confirm(f"Remove '{p.get('name')}' from {t['name']}?",
+                          "It can no longer connect. (Its config on the device itself isn't removed.)", "Remove", go_del)
+            return True
+        t = self._wg_selected()
+        if not t:
+            return True
+        unit = f"wg-quick@{t['name']}"
+        if bid in ("btn-wg-up", "btn-wg-down", "btn-wg-boot", "btn-wg-status"):
+            if not self._prime_sudo():
+                return True
+        if bid == "btn-wg-up":
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "restart", unit], timeout=60)
+            self.set_status(f"✅ {t['name']} is up." if rc == 0 else f"❌ {out.strip()[-200:]}")
+            if rc != 0:
+                _rc, log = _run_quiet(["sudo", "-n", "journalctl", "-u", unit, "-n", "20", "--no-pager"], timeout=15)
+                self._show_text(f"{t['name']} didn't start", log)
+        elif bid == "btn-wg-down":
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "stop", unit], timeout=60)
+            if rc == 0 and wg_iface_up(t["name"]):
+                rc, out = _run_quiet(["sudo", "-n", "wg-quick", "down", t["name"]], timeout=60)
+            note = " Kill switch still blocks its users until reboot or until you change Routing." \
+                if (t.get("routing") or {}).get("killswitch") else ""
+            self.set_status((f"✅ {t['name']} is down." + note) if rc == 0 else f"❌ {out.strip()[-200:]}")
+        elif bid == "btn-wg-boot":
+            on = run_systemctl_user_enabled_system(unit) == "yes"
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "disable" if on else "enable", unit], timeout=30)
+            self.set_status((f"✅ {t['name']} {'no longer starts' if on else 'starts'} at boot.") if rc == 0
+                            else f"❌ {out.strip()[-200:]}")
+        elif bid == "btn-wg-status":
+            _rc, out = _run_quiet(["sudo", "-n", "wg", "show", t["name"]], timeout=15)
+            extra = ""
+            if (t.get("routing") or {}).get("users"):
+                _r, rules = _run_quiet(["ip", "rule", "show"], timeout=10)
+                extra = "\n\nRouting rules (per-user):\n" + rules
+            self._show_text(f"📊 {t['name']}", (out.strip() or "The tunnel is down.") + extra)
+        elif bid == "btn-wg-show":
+            files = [p.get("conf_file") for p in t.get("peers", []) if p.get("conf_file")]
+            self._show_text(f"📄 /etc/wireguard/{t['name']}.conf", wg_render_conf(t) + "\n# The private key is in "
+                            f"/etc/wireguard/{t['name']}.key (root only).\n" + ("\nDevice configs:\n  " + "\n  ".join(files)
+                                                                                 if files else ""))
+        elif bid == "btn-wg-del":
+            def go() -> None:
+                if not self._prime_sudo():
+                    return
+                _run_quiet(["sudo", "-n", "systemctl", "disable", "--now", unit], timeout=60)
+                if wg_iface_up(t["name"]):
+                    _run_quiet(["sudo", "-n", "wg-quick", "down", t["name"]], timeout=60)
+                _run_quiet(["sudo", "-n", "rm", "-f", str(WG_DIR / f"{t['name']}.conf"),
+                            str(WG_DIR / f"{t['name']}.key")], timeout=15)
+                self.state["wg_tunnels"] = [x for x in self._wg_tunnels() if x is not t]
+                save_state(self.state)
+                self.refresh_wg_page()
+                self.set_status(f"✅ Removed tunnel {t['name']}.")
+
+            self._confirm(f"Remove tunnel '{t['name']}'?", "Stops it, removes it from boot and deletes "
+                          f"/etc/wireguard/{t['name']}.conf and its key. Device configs saved in "
+                          f"{WG_CLIENT_DIR} are kept. Firewall rules you added aren't removed.", "Remove", go)
+        return True
+
+    # ----- Remote health monitor -----
+    def _health_cfg(self) -> dict:
+        cfg = self.state.setdefault("health", {})
+        cfg.setdefault("hosts", [])
+        cfg.setdefault("interval", 10)
+        cfg.setdefault("auto", True)
+        return cfg
+
+    def _health_all_hosts(self) -> list[tuple[str, str, dict | None]]:
+        """(key, label, host or None for this computer)."""
+        if not getattr(self, "sshc_hosts", None):
+            try:
+                self.refresh_ssh_connect()
+            except Exception:
+                pass
+        out: list[tuple[str, str, dict | None]] = [("__local__", f"💻 This computer ({socket.gethostname()})", None)]
+        for h in getattr(self, "sshc_hosts", []):
+            if h.get("host"):
+                out.append((self._remote_key(h), h.get("alias") or
+                            (f"{h['user']}@{h['host']}" if h.get("user") else h["host"]), h))
+        return out
+
+    def _health_opened(self) -> None:
+        cfg = self._health_cfg()
+        try:
+            with self.prevent(Checkbox.Changed, Select.Changed):
+                self.query_one("#health-auto", Checkbox).value = bool(cfg["auto"])
+                self.query_one("#health-interval", Select).value = int(cfg["interval"])
+        except Exception:
+            pass
+        if not getattr(self, "_health_timer", None):
+            self._health_last = 0.0
+            self._health_busy = False
+            self._health_timer = self.set_interval(1.0, self._health_tick)
+        self._health_render()
+        self._health_poll()
+
+    def _health_tick(self) -> None:
+        if getattr(self, "current_view", "") != "view-health" or self._health_busy:
+            return
+        cfg = self._health_cfg()
+        try:
+            cfg["auto"] = self.query_one("#health-auto", Checkbox).value
+            iv = self.query_one("#health-interval", Select).value
+            cfg["interval"] = int(iv) if iv != Select.BLANK else 10
+        except Exception:
+            pass
+        if cfg["auto"] and time.time() - self._health_last >= cfg["interval"]:
+            self._health_poll()
+
+    def _health_poll(self) -> None:
+        targets = [x for x in self._health_all_hosts() if x[0] in self._health_cfg()["hosts"]]
+        if not targets or getattr(self, "_health_busy", False):
+            return
+        self._health_busy = True
+        self._health_last = time.time()
+
+        def work_() -> None:
+            res: dict = {}
+            lock = threading.Lock()
+
+            def one(key: str, h: dict | None) -> None:
+                d = fetch_health(h)
+                with lock:
+                    res[key] = d
+
+            ths = [threading.Thread(target=one, args=(k, h), daemon=True) for k, _l, h in targets]
+            for th in ths:
+                th.start()
+            for th in ths:
+                th.join(timeout=30)
+            self.call_from_thread(self._health_done, res)
+
+        self.run_worker(work_, thread=True, group="health")
+
+    def _health_done(self, res: dict) -> None:
+        self._health_busy = False
+        data = getattr(self, "health_data", {})
+        data.update(res)
+        self.health_data = data
+        self._health_render()
+
+    def _health_render(self) -> None:
+        try:
+            t = self.query_one("#health-table", DataTable)
+        except Exception:
+            return
+        cfg = self._health_cfg()
+        rows = [x for x in self._health_all_hosts() if x[0] in cfg["hosts"]]
+        self.health_rows = rows
+        cur = t.cursor_row
+        t.clear()
+        data = getattr(self, "health_data", {})
+        for key, label, _h in rows:
+            d = data.get(key)
+            if not d:
+                t.add_row(label, "⏳ waiting", "", "", "", "", "", "", "", "")
+                continue
+            if d.get("error"):
+                t.add_row(label, f"⚠️ {d['error']}", "", "", "", "", "", "", "", "")
+                continue
+            mem = d.get("mem", {})
+            mt, ma = mem.get("MemTotal", 0), mem.get("MemAvailable", 0)
+            mem_s = f"{100 * (mt - ma) / mt:.0f}% of {human_size(mt)}" if mt else "?"
+            disks = sorted(d.get("disks", []), key=lambda x: x["used"] / x["total"], reverse=True)
+            disk_s = (f"{100 * disks[0]['used'] / disks[0]['total']:.0f}% {disks[0]['mount']}" if disks else "—")
+            rx = sum(v[0] for v in d.get("net", {}).values())
+            tx = sum(v[1] for v in d.get("net", {}).values())
+            gpus = d.get("gpus", [])
+            gpu_s = ", ".join(f"{g['util']:.0f}%" if g.get("util") is not None else "n/a" for g in gpus) or "—"
+            warn = (d["cpu"] > 90) or (mt and (mt - ma) / mt > 0.92) or (disks and disks[0]["used"] / disks[0]["total"] > 0.9)
+            t.add_row(label, "⚠️ busy" if warn else "✅ ok", f"{d['cpu']:.0f}%",
+                      f"{d.get('load', '').split(' ')[0]} / {d.get('cpus', '?')} CPU", mem_s, disk_s,
+                      f"{fmt_rate(rx)} / {fmt_rate(tx)}", gpu_s,
+                      f"{d['temp']:.0f}°C" if d.get("temp") else "—", time.strftime("%H:%M:%S", time.localtime(d["time"])))
+        if not rows:
+            t.add_row("Nothing monitored yet", "Press ✅ Choose Hosts to Monitor…", "", "", "", "", "", "", "", "")
+        if cur is not None and rows:
+            try:
+                t.move_cursor(row=min(cur, len(rows) - 1))
+            except Exception:
+                pass
+        self._health_detail()
+
+    def _health_detail(self) -> None:
+        try:
+            t = self.query_one("#health-table", DataTable)
+            box = self.query_one("#health-detail", TextArea)
+        except Exception:
+            return
+        rows = getattr(self, "health_rows", [])
+        if t.cursor_row is None or not (0 <= t.cursor_row < len(rows)):
+            box.text = ""
+            return
+        key, label, _h = rows[t.cursor_row]
+        d = getattr(self, "health_data", {}).get(key) or {}
+        if not d or d.get("error"):
+            box.text = f"{label}: {d.get('error', 'no data yet')}"
+            return
+        up = d.get("uptime", 0)
+        lines = [f"{label} — {d.get('host', '')} · up {up // 86400}d {up % 86400 // 3600}h · load {d.get('load', '')} · "
+                 f"{d.get('cpus', '?')} CPUs · CPU {d['cpu']:.0f}%"]
+        mem = d.get("mem", {})
+        if mem.get("MemTotal"):
+            lines.append(f"Memory: {human_size(mem['MemTotal'] - mem.get('MemAvailable', 0))} used of "
+                         f"{human_size(mem['MemTotal'])}" + (f" · swap {human_size(mem.get('SwapTotal', 0) - mem.get('SwapFree', 0))}"
+                                                            f" of {human_size(mem['SwapTotal'])}" if mem.get("SwapTotal") else ""))
+        lines.append("Disks:")
+        for x in sorted(d.get("disks", []), key=lambda x: x["mount"]):
+            pct = 100 * x["used"] / x["total"]
+            bar = "█" * int(pct / 5) + "░" * (20 - int(pct / 5))
+            lines.append(f"  {bar} {pct:5.1f}%  {human_size(x['used']):>10} / {human_size(x['total']):<10} {x['mount']}")
+        lines.append("Network (per second):")
+        for iface, (rx, tx) in sorted(d.get("net", {}).items()):
+            lines.append(f"  {iface:<16} ↓ {fmt_rate(rx):>12}   ↑ {fmt_rate(tx):>12}")
+        if d.get("gpus"):
+            lines.append("GPUs:")
+            for g in d["gpus"]:
+                u = f"{g['util']:.0f}%" if g.get("util") is not None else "n/a"
+                m = f" · VRAM {human_size(g['mem_used'])} / {human_size(g['mem_total'])}" if g.get("mem_total") else ""
+                tmp = f" · {g['temp']}°C" if g.get("temp") else ""
+                lines.append(f"  {g['name']}: {u}{m}{tmp}")
+        box.text = "\n".join(lines)
+
+    def _handle_health_button(self, bid: str) -> bool:
+        if not bid.startswith("btn-health-"):
+            return False
+        if bid == "btn-health-refresh":
+            self._health_poll()
+            self.set_status("🔄 Refreshing…")
+        elif bid == "btn-health-hosts":
+            cfg = self._health_cfg()
+            allh = self._health_all_hosts()
+            fields = [{"kind": "note", "value": "Tick the hosts to monitor (opt-in). Unticked hosts are never "
+                                                "contacted. Hosts need a key login; nothing is installed on them."}]
+            for i, (key, label, _h) in enumerate(allh):
+                fields.append({"kind": "checkbox", "id": f"h{i}", "label": label, "value": key in cfg["hosts"]})
+
+            def go(v: dict | None) -> None:
+                if v is None:
+                    return
+                cfg["hosts"] = [key for i, (key, _l, _h) in enumerate(allh) if v.get(f"h{i}")]
+                save_state(self.state)
+                self._health_render()
+                self._health_poll()
+                self.set_status(f"Monitoring {len(cfg['hosts'])} host(s)." if cfg["hosts"]
+                                else "Monitoring is off — no hosts are contacted.")
+
+            self.push_screen(FormModal("✅ Choose Hosts to Monitor", fields, "Save", "success"), go)
+        return True
+
+    # =========================================================================================
+    # --- DISKS & PARTITIONS, local mounts, OWNERSHIP & PERMISSIONS ---
+    # =========================================================================================
+    def _compose_disks_panes(self) -> ComposeResult:
+        with Vertical(id="view-disks", classes="view-pane"):
+            yield Label("Disks, partitions and ZFS volumes. 🛡 = holds the system, boot files or a home folder "
+                        "(protected). Select a row, then an action — you'll see exactly what runs first.",
+                        classes="hint")
+            with Horizontal(classes="toolbar"):
+                yield Button("🔄 Refresh", id="btn-disk-refresh")
+                yield Button("📂 Mount (fstab)…", variant="success", id="btn-disk-mount")
+                yield Button("🧩 New Partition Table…", variant="warning", id="btn-disk-table")
+                yield Button("➕ Add Partition…", variant="primary", id="btn-disk-addpart")
+                yield Button("🧹 Format…", variant="warning", id="btn-disk-format")
+            with Horizontal(classes="toolbar"):
+                yield Button("🗑 Delete Partition…", variant="error", id="btn-disk-delpart")
+                yield Button("🧨 Wipe…", variant="error", id="btn-disk-wipe")
+                yield Button("🖥 Partition Editor (terminal)", id="btn-disk-editor")
+                yield Button("ℹ️ Details", id="btn-disk-info")
+            yield Label("", id="disks-summary")
+            yield DataTable(id="disks-table")
+        with Vertical(id="view-perms", classes="view-pane"):
+            yield Label("Change who owns a file or folder and who may read or change it, with presets for common "
+                        "uses. You'll see the commands and how many files they touch before anything changes.",
+                        classes="hint")
+            with Horizontal(classes="toolbar"):
+                yield Label("Path:", classes="inline-chk")
+                yield Input(value=str(HOME), placeholder="/path/to/folder or file", id="perm-path")
+                yield Button("📂 Browse…", variant="primary", id="btn-perm-browse")
+                yield Button("🔍 Show", id="btn-perm-show")
+            with Horizontal(classes="toolbar"):
+                yield Button("🔐 Apply a Preset…", variant="success", id="btn-perm-apply")
+                yield Button("🙋 Make It Mine", variant="primary", id="btn-perm-mine")
+            yield TextArea("", id="perm-info", read_only=True)
+
+    # ----- disks page -----
+    def refresh_disks_page(self) -> None:
+        try:
+            self.query_one("#disks-summary", Label).update("⏳ Reading disks…")
+        except Exception:
+            return
+        self._disks_worker(None)
+
+    @work(thread=True, exclusive=True, group="disks")
+    def _disks_worker(self, then) -> None:
+        devices, err = list_block_devices()
+        protected = protected_devices() if devices else {}
+        self.call_from_thread(self._disks_loaded, devices, protected, err, then)
+
+    def _disks_loaded(self, devices: list[dict], protected: dict, err: str, then) -> None:
+        self.disk_rows, self.disk_protected = devices, protected
+        try:
+            t = self.query_one("#disks-table", DataTable)
+            t.clear()
+            for d in devices:
+                notes = []
+                if d["path"] in protected:
+                    notes.append(f"🛡 {protected[d['path']]}")
+                if d["stable_kind"] == "kernel" and d["type"] not in ("part",):
+                    notes.append("no stable id")
+                if d["removable"]:
+                    notes.append("removable")
+                if d["model"]:
+                    notes.insert(0, d["model"])
+                indent = ("  " * (d["depth"] - 1) + "└ ") if d["depth"] else ""
+                t.add_row(indent + d["stable"], d["path"].rsplit("/", 1)[-1], human_size(d["size"]), d["type"],
+                          d["fstype"] or "—", d["label"], ", ".join(d["mounts"]), " · ".join(notes))
+            msg = err or (f"{len(devices)} device(s); {len({k for k in protected})} protected. Stable names "
+                          "(/dev/disk/by-id, /dev/zvol) don't change when disks are added or reordered.")
+            self.query_one("#disks-summary", Label).update(msg)
+        except Exception:
+            pass
+        if then:
+            then(devices, protected)
+
+    def _disk_selected(self) -> dict | None:
+        d = self._table_row("disks-table", getattr(self, "disk_rows", []))
+        if not d:
+            self.set_status("Select a device first.")
+        return d
+
+    @staticmethod
+    def _disk_summary(d: dict) -> str:
+        bits = [human_size(d["size"]), d["type"], d["fstype"] or "no filesystem"]
+        if d["label"]:
+            bits.append(f"label '{d['label']}'")
+        if d["model"]:
+            bits.append(d["model"])
+        return f"[bold]{d['stable']}[/bold]\n  = {d['path']} · " + " · ".join(bits)
+
+    def _disk_guarded(self, d: dict, title: str, what: str, extra: list[dict], button: str, go,
+                      typed: bool = True, validate_extra=None) -> None:
+        block, warn = device_guard(d, getattr(self, "disk_rows", []), getattr(self, "disk_protected", {}))
+        if block:
+            self._show_text("Can't change a device that's in use", block)
+            return
+        short = d["path"].rsplit("/", 1)[-1]
+        fields: list[dict] = [{"kind": "note", "value": self._disk_summary(d)},
+                              {"kind": "note", "value": what}] + extra
+        if warn:
+            fields += [
+                {"kind": "note", "value": f"[bold red]🛡 PROTECTED: {warn}.[/bold red] Going ahead can make this "
+                                          "computer unbootable or destroy your files."},
+                {"kind": "checkbox", "id": "override", "value": False,
+                 "label": "Override the protection — I have a backup and accept the risk"},
+            ]
+        if typed:
+            fields.append({"kind": "input", "id": "confirm", "label": f"Type {short} to confirm:", "value": ""})
+
+        def validate(v: dict) -> str | None:
+            if warn and not v.get("override"):
+                return "This device is protected — tick the override box if you really mean it."
+            if typed and v.get("confirm", "").strip() != short:
+                return f"Type {short} exactly to confirm."
+            return validate_extra(v) if validate_extra else None
+
+        self.push_screen(FormModal(title, fields, button, "error", validate), lambda v: go(v) if v else None)
+
+    def _fs_options(self) -> list[tuple[str, str]]:
+        return [(lbl, t) for lbl, t, _ in MKFS_TYPES]
+
+    def _disk_mkfs_steps(self, fstype: str, dev: str, label: str) -> list[list[str]] | None:
+        if fstype == "none":
+            return []
+        if not self.require_dep_ids([FS_DEP.get(fstype, "e2fsprogs")], f"Format as {fstype}"):
+            return None
+        return [["sudo", "wipefs", "-a", dev], ["sudo", *mkfs_command(fstype, dev, label)]]
+
+    @staticmethod
+    def _settle_step(dev: str) -> list[str]:
+        q = shlex.quote(dev)
+        return ["sudo", "sh", "-c", f"partprobe 2>/dev/null; udevadm settle 2>/dev/null; for i in $(seq 40); do "
+                                    f"[ -b {q} ] && exit 0; sleep 0.25; done; echo 'The new partition {dev} did not "
+                                    "appear.'; exit 1"]
+
+    def _disk_after(self, disk_path: str, want_mount: bool, part_hint: str = "") -> None:
+        """Refresh, then offer to mount the new partition (or the formatted device)."""
+        def then(devices: list[dict], protected: dict) -> None:
+            if not want_mount:
+                return
+            target = part_hint
+            if not target:
+                kids = [d for d in devices if d["parent"] == disk_path and d["fstype"]]
+                target = kids[-1]["path"] if kids else disk_path
+            self._fs_local_form(devices, protected, target)
+
+        self._disks_worker(then)
+
+    def _disk_new_table(self, d: dict) -> None:
+        if d["type"] not in ("disk", "zvol"):
+            self._show_text("Pick a whole disk", "A partition table goes on a whole disk or ZFS volume, not on "
+                                                 f"{d['path']} ({d['type']}).")
+            return
+        if not self.require_dep_ids(["parted", "sudo"], "Create a partition table"):
+            return
+        extra = [
+            {"kind": "select", "id": "table", "label": "Partition table:", "value": "gpt",
+             "options": [("GPT — modern, any size (recommended)", "gpt"),
+                         ("MBR / msdos — old BIOS systems, disks under 2 TiB", "msdos")]},
+            {"kind": "checkbox", "id": "one", "value": True,
+             "label": "Create one partition using the whole disk"},
+            {"kind": "select", "id": "fs", "label": "Format that partition as:", "value": "ext4",
+             "options": self._fs_options() + [("Don't format", "none")]},
+            {"kind": "input", "id": "label", "label": "Filesystem label (optional):", "value": ""},
+            {"kind": "checkbox", "id": "mount", "value": True, "label": "Then add it to fstab and mount it"},
+        ]
+
+        def go(v: dict) -> None:
+            if not self._prime_sudo():
+                return
+            dev = d["path"]
+            steps = [["sudo", "wipefs", "-a", dev], ["sudo", "parted", "-s", dev, "mklabel", v["table"]]]
+            part = ""
+            if v["one"]:
+                part = partition_path(dev, 1)
+                steps += [["sudo", "parted", "-s", "-a", "optimal", dev, "mkpart",
+                           "primary" if v["table"] == "msdos" else "data", "1MiB", "100%"],
+                          self._settle_step(part)]
+                mk = self._disk_mkfs_steps(v["fs"], part, v["label"].strip())
+                if mk is None:
+                    return
+                steps += mk
+            ok = self._run_terminal_steps(steps, f"New {v['table'].upper()} partition table on {d['stable']} "
+                                                 f"({dev}). Everything on it is erased.")
+            self.set_status(f"✅ Partitioned {d['stable']}." if ok else "⚠️ Partitioning stopped — see the terminal output.")
+            self._disk_after(dev, ok and v["one"] and v["fs"] != "none" and v["mount"], part)
+
+        self._disk_guarded(d, "🧩 New Partition Table", "[bold red]Erases everything on this device[/bold red] and "
+                           "starts a new, empty partition table.", extra, "Erase & Partition", go)
+
+    def _disk_add_partition(self, d: dict) -> None:
+        if d["type"] not in ("disk", "zvol"):
+            self._show_text("Pick a whole disk", "Select the disk (or ZFS volume) to add a partition to.")
+            return
+        if not self.require_dep_ids(["parted", "sudo"], "Add a partition") or not self._prime_sudo():
+            return
+        table, free, parts, err = parted_free_space(d["path"])
+        if err:
+            self._show_text("Couldn't read the partition table", err)
+            return
+        if not table:
+            self._show_text("No partition table", f"{d['stable']} has no partition table yet — use 🧩 New "
+                                                  "Partition Table… first.")
+            return
+        if not free:
+            self._show_text("No free space", f"There's no unpartitioned space left on {d['stable']}.")
+            return
+        free.sort(key=lambda r: r[1] - r[0], reverse=True)
+        opts = [(f"{human_size((b - a) * 1048576)} free, starting at {human_size(a * 1048576)}", str(i))
+                for i, (a, b) in enumerate(free)]
+        extra = [
+            {"kind": "note", "value": f"Partition table: {table.upper()} · {len(parts)} partition(s) now."},
+            {"kind": "select", "id": "region", "label": "Free space to use:", "options": opts, "value": "0"},
+            {"kind": "input", "id": "size", "label": "Size (e.g. 20G, 512M, or 100% for all of that space):",
+             "value": "100%"},
+            {"kind": "select", "id": "fs", "label": "Format it as:", "value": "ext4",
+             "options": self._fs_options() + [("Don't format", "none")]},
+            {"kind": "input", "id": "label", "label": "Filesystem label (optional):", "value": ""},
+            {"kind": "checkbox", "id": "mount", "value": True, "label": "Then add it to fstab and mount it"},
+        ]
+
+        def check(v: dict) -> str | None:
+            size = parse_size_mib(v["size"])
+            if size == -1:
+                return "Size: use a number with G, M or T (20G, 512M) or 100%."
+            a, b = free[int(v["region"])]
+            if size is not None and size > (b - a) + 1:
+                return f"That's more than the {human_size((b - a) * 1048576)} available there."
+            return None
+
+        def go(v: dict) -> None:
+            a, b = free[int(v["region"])]
+            start = max(1.0, float(int(a + 0.999)))
+            size = parse_size_mib(v["size"])
+            end = f"{int(start + size)}MiB" if size else f"{b}MiB" if b < float(d["size"]) / 1048576 - 1 else "100%"
+            dev = d["path"]
+            before = {x["number"] for x in parts}
+            ok = self._run_terminal_steps(
+                [["sudo", "parted", "-s", "-a", "optimal", dev, "mkpart",
+                  "primary" if table == "msdos" else "data", f"{int(start)}MiB", end],
+                 ["sudo", "sh", "-c", "partprobe 2>/dev/null; udevadm settle 2>/dev/null; true"]],
+                f"Adding a partition to {d['stable']} ({dev}).")
+            if not ok:
+                self.set_status("⚠️ Adding the partition failed — see the terminal output.")
+                return
+            _t, _f, now, _e = parted_free_space(dev)
+            new = sorted({x["number"] for x in now} - before)
+            part = partition_path(dev, new[0]) if new else ""
+            if part and v["fs"] != "none":
+                mk = self._disk_mkfs_steps(v["fs"], part, v["label"].strip())
+                if mk is None:
+                    return
+                ok = self._run_terminal_steps([self._settle_step(part)] + mk, f"Formatting {part} as {v['fs']}.")
+            self.set_status(f"✅ Added {part or 'the partition'}." if ok else "⚠️ Formatting failed.")
+            self._disk_after(dev, ok and bool(part) and v["fs"] != "none" and v["mount"], part)
+
+        self._disk_guarded(d, "➕ Add a Partition", "Creates a new partition in unpartitioned space. Existing "
+                           "partitions aren't touched.", extra, "Add Partition", go, typed=False,
+                           validate_extra=check)
+
+    def _disk_format(self, d: dict) -> None:
+        if d["type"] in ("disk", "zvol") and d["children"]:
+            self._show_text("This disk has partitions", f"{d['stable']} is partitioned — select the partition to "
+                            "format, or use 🧩 New Partition Table… to start over.")
+            return
+        extra = [
+            {"kind": "select", "id": "fs", "label": "Filesystem:", "value": "ext4", "options": self._fs_options()},
+            {"kind": "input", "id": "label", "label": "Label (optional):", "value": d["label"]},
+            {"kind": "checkbox", "id": "mount", "value": True, "label": "Then add it to fstab and mount it"},
+        ]
+
+        def go(v: dict) -> None:
+            if not self._prime_sudo():
+                return
+            mk = self._disk_mkfs_steps(v["fs"], d["path"], v["label"].strip())
+            if not mk:
+                return
+            ok = self._run_terminal_steps(mk, f"Formatting {d['stable']} ({d['path']}) as {v['fs']}.")
+            self.set_status(f"✅ Formatted {d['stable']}." if ok else "⚠️ Formatting failed — see the terminal output.")
+            self._disk_after(d["parent"] or d["path"], ok and v["mount"], d["path"])
+
+        self._disk_guarded(d, "🧹 Format", "[bold red]Erases everything on it[/bold red] and creates a new, empty "
+                           "filesystem.", extra, "Erase & Format", go)
+
+    def _disk_delete_partition(self, d: dict) -> None:
+        m = re.search(r"(\d+)$", d["path"])
+        if d["type"] != "part" or not d["parent"] or not m:
+            self._show_text("Pick a partition", "Select a partition (an indented row) to delete.")
+            return
+        if not self.require_dep_ids(["parted", "sudo"], "Delete a partition"):
+            return
+
+        def go(v: dict) -> None:
+            if not self._prime_sudo():
+                return
+            ok = self._run_terminal_steps([["sudo", "parted", "-s", d["parent"], "rm", m.group(1)],
+                                           ["sudo", "sh", "-c", "partprobe 2>/dev/null; udevadm settle 2>/dev/null; true"]],
+                                          f"Deleting partition {m.group(1)} of {d['parent']}.")
+            self.set_status(f"✅ Deleted {d['path']}." if ok else "⚠️ Deleting failed — see the terminal output.")
+            self.refresh_disks_page()
+
+        self._disk_guarded(d, "🗑 Delete Partition", "[bold red]Deletes this partition and everything on it.[/bold red]",
+                           [], "Delete Partition", go)
+
+    def _disk_wipe(self, d: dict) -> None:
+        mib = d["size"] // 1048576
+        extra = [{"kind": "select", "id": "how", "label": "How:", "value": "sig",
+                  "options": [("Erase filesystem / partition-table signatures (wipefs — seconds)", "sig"),
+                              ("Signatures + zero the first 10 MiB (dd — seconds)", "head"),
+                              (f"Zero the whole device with dd ({human_size(d['size'])} — can take hours)", "all")]},
+                 {"kind": "note", "value": "[dim]Zeroing makes the old data unrecoverable by normal tools; it is not "
+                                           "a certified secure erase for SSDs.[/dim]"}]
+
+        def go(v: dict) -> None:
+            if not self._prime_sudo():
+                return
+            dev = d["path"]
+            steps = [["sudo", "wipefs", "-a", dev]]
+            if v["how"] == "head":
+                steps.append(["sudo", "dd", "if=/dev/zero", f"of={dev}", "bs=1M", f"count={min(10, max(1, mib))}",
+                              "conv=fsync", "status=progress"])
+            elif v["how"] == "all":
+                steps.append(["sudo", "dd", "if=/dev/zero", f"of={dev}", "bs=4M", f"count={d['size']}",
+                              "iflag=count_bytes", "conv=fsync", "status=progress"])
+            ok = self._run_terminal_steps(steps, f"Wiping {d['stable']} ({dev}).")
+            self.set_status(f"✅ Wiped {d['stable']}." if ok else "⚠️ Wiping stopped — see the terminal output.")
+            self.refresh_disks_page()
+
+        self._disk_guarded(d, "🧨 Wipe", "[bold red]Destroys everything on this device.[/bold red]", extra,
+                           "Wipe", go)
+
+    def _disk_editor(self, d: dict) -> None:
+        if not self._prime_sudo():
+            return
+        disk = d["path"] if d["type"] in ("disk", "zvol") else (d["parent"] or d["path"])
+        tool = ["sudo", "cfdisk", disk] if shutil.which("cfdisk") else ["sudo", "parted", disk]
+        target = next((x for x in getattr(self, "disk_rows", []) if x["path"] == disk), d)
+
+        def go(v: dict) -> None:
+            self._run_terminal_steps([tool], f"Opening {tool[1]} on {disk}. Changes are only written when you "
+                                             "choose Write (cfdisk) / as you type them (parted).")
+            self.refresh_disks_page()
+
+        self._disk_guarded(target, "🖥 Partition Editor", f"Opens [bold]{tool[1]}[/bold] in the terminal for "
+                           "anything the buttons don't cover.", [], "Open Editor", go, typed=False)
+
+    def _handle_disks_button(self, bid: str) -> bool:
+        if not bid.startswith("btn-disk-"):
+            return False
+        if bid == "btn-disk-refresh":
+            self.refresh_disks_page()
+            return True
+        d = self._disk_selected()
+        if not d:
+            return True
+        if bid == "btn-disk-mount":
+            self._fs_local_form(self.disk_rows, self.disk_protected, d["path"])
+        elif bid == "btn-disk-table":
+            self._disk_new_table(d)
+        elif bid == "btn-disk-addpart":
+            self._disk_add_partition(d)
+        elif bid == "btn-disk-format":
+            self._disk_format(d)
+        elif bid == "btn-disk-delpart":
+            self._disk_delete_partition(d)
+        elif bid == "btn-disk-wipe":
+            self._disk_wipe(d)
+        elif bid == "btn-disk-editor":
+            self._disk_editor(d)
+        elif bid == "btn-disk-info":
+            p = self.disk_protected.get(d["path"])
+            self._show_text(d["stable"], "\n".join(filter(None, [
+                f"Stable name:  {d['stable']}" + ("  (no by-id name exists — the kernel name can change!)"
+                                                  if d["stable_kind"] == "kernel" else ""),
+                f"Kernel name:  {d['path']}", f"Size:         {human_size(d['size'])} ({d['size']} bytes)",
+                f"Type:         {d['type']}", f"Filesystem:   {d['fstype'] or '—'}", f"Label:        {d['label']}",
+                f"UUID:         {d['uuid']}", f"Model:        {d['model']}", f"Serial:       {d['serial']}",
+                f"Connection:   {d['tran']}" if d["tran"] else "", f"Mounted at:   {', '.join(d['mounts']) or '—'}",
+                f"🛡 Protected:  {p}" if p else "",
+            ])))
+        return True
+
+    def _disk_prepare_new(self, path: str) -> None:
+        """After a zvol is created: find it and offer the new-partition-table flow."""
+        self.set_status(f"⏳ Waiting for {path}…")
+
+        def wait() -> None:
+            wait_for_device(path, 20)
+            try:
+                real = str(Path(path).resolve())
+            except OSError:
+                real = path
+            devices, _err = list_block_devices()
+            protected = protected_devices() if devices else {}
+            self.call_from_thread(self._disk_prepare_found, path, real, devices, protected)
+
+        self.run_worker(wait, thread=True, group="disks")
+
+    def _disk_prepare_found(self, path: str, real: str, devices: list[dict], protected: dict) -> None:
+        self.disk_rows, self.disk_protected = devices, protected
+        d = next((x for x in devices if x["path"] == real or x["stable"] == path), None)
+        if not d:
+            self._show_text("Volume not found", f"{path} didn't appear as a block device. Open Disks & Partitions "
+                                                "in a moment and partition it from there.")
+            return
+        self._disk_new_table(d)
+
+    # ----- Add Mount (SMB / NFS / local) -----
+    def _fs_add_mount(self) -> None:
+        fields = [
+            {"kind": "select", "id": "kind", "label": "What do you want to mount?", "value": "local",
+             "options": [("💽 A drive, partition or ZFS volume in this computer (or USB)", "local"),
+                         ("🗂 An SMB / Windows share (NAS, Windows PC, Samba)", "smb"),
+                         ("🐧 An NFS share (Linux server, NAS)", "nfs")]},
+        ]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            if v["kind"] == "smb":
+                self._fs_wizard_smb()
+            elif v["kind"] == "nfs":
+                self._fs_wizard_nfs()
+            else:
+                self._fs_wizard_local()
+
+        self.push_screen(FormModal("➕ Add Mount", fields, "Next ›", "primary"), go)
+
+    def _fs_wizard_local(self, preselect: str = "") -> None:
+        self.set_status("🔍 Looking for drives…")
+        self._disks_worker(lambda devs, prot: self._fs_local_form(devs, prot, preselect))
+
+    def _fs_local_form(self, devices: list[dict], protected: dict, preselect: str = "") -> None:
+        cands = [d for d in devices if d["fstype"] and d["fstype"] not in NOT_MOUNTABLE_FS]
+        if not cands:
+            self._show_text("Nothing to mount", "No drive with a filesystem was found. Format one first on "
+                                                "Filesystems & Volumes → Disks & Partitions.")
+            return
+        pre = next((d for d in cands if d["path"] == preselect or d["stable"] == preselect), None)
+        if preselect and not pre:
+            raw = next((d for d in devices if d["path"] == preselect), None)
+            if raw and not raw["fstype"]:
+                self._show_text("No filesystem", f"{raw['stable']} has no filesystem yet — format it first.")
+                return
+        pre = pre or cands[0]
+        in_fstab = {}
+        try:
+            for e in parse_fstab(FSTAB_PATH.read_text()):
+                in_fstab[e["file"]] = e
+                in_fstab[e["spec"]] = e
+        except OSError:
+            pass
+
+        def opt_label(d: dict) -> str:
+            bits = [d["path"].rsplit("/", 1)[-1], human_size(d["size"]), d["fstype"]]
+            if d["label"]:
+                bits.append(f"'{d['label']}'")
+            if d["mounts"]:
+                bits.append("mounted at " + ", ".join(d["mounts"]))
+            if d["path"] in protected:
+                bits.append("🛡 system")
+            return f"{d['stable']}  ({', '.join(bits)})"
+
+        base = re.sub(r"[^A-Za-z0-9._-]+", "-", pre["label"] or pre["path"].rsplit("/", 1)[-1]).strip("-") or "disk"
+        fields = [
+            {"kind": "note", "value": "fstab gets a [bold]stable name[/bold] — /dev/zvol/… for ZFS volumes, "
+                                      "/dev/disk/by-id/… for other drives — because names like sda or vdb can "
+                                      "change when a disk is added or removed. The kernel name and size are shown "
+                                      "to help you pick the right one."},
+            {"kind": "select", "id": "dev", "label": "Drive / partition:", "value": pre["path"],
+             "options": [(opt_label(d), d["path"]) for d in cands]},
+            {"kind": "select", "id": "refer", "label": "Refer to it in fstab by:", "value": "stable",
+             "options": [("Stable device name (/dev/disk/by-id or /dev/zvol) — recommended", "stable"),
+                         ("Filesystem UUID (UUID=…) — survives moving the data to another disk", "uuid"),
+                         ("Kernel name (/dev/sdX) — not recommended, can change", "kernel")]},
+            {"kind": "input", "id": "mp", "label": "Mount point (folder):", "value": f"/mnt/{base}"},
+            {"kind": "input", "id": "type", "label": "Filesystem type (blank = detected):", "value": ""},
+            {"kind": "input", "id": "options", "label": "Options (blank = sensible defaults incl. nofail):",
+             "value": ""},
+            {"kind": "checkbox", "id": "now", "value": True, "label": "Mount it now"},
+            {"kind": "checkbox", "id": "override", "value": False,
+             "label": "Override protection — mount over a system folder or my home folder"},
+        ]
+        by_path = {d["path"]: d for d in cands}
+
+        def validate(v: dict) -> str | None:
+            d = by_path.get(v["dev"])
+            if not d:
+                return "Pick a drive."
+            mp = os.path.expanduser(v["mp"].strip()).rstrip("/") or "/"
+            if not os.path.isabs(mp):
+                return "The mount point must be a full path (starting with /)."
+            if mp in in_fstab:
+                return f"{mp} is already in fstab — edit that entry instead."
+            spec_opts = {d["stable"], d["path"], f"UUID={d['uuid']}"}
+            if spec_opts & set(in_fstab):
+                return "That drive is already in fstab."
+            guard = path_guard(mp)
+            if guard and not v.get("override"):
+                return f"Mounting there would hide what's in it: {guard}. Tick Override if you really mean it."
+            if v["refer"] == "uuid" and not d["uuid"]:
+                return "This filesystem has no UUID — use the stable device name."
+            return None
+
+        def confirm(v: dict | None) -> None:
+            if not v:
+                return
+            d = by_path[v["dev"]]
+            mp = os.path.expanduser(v["mp"].strip()).rstrip("/")
+            fstype = v["type"].strip() or d["fstype"]
+            spec = {"stable": d["stable"], "uuid": f"UUID={d['uuid']}", "kernel": d["path"]}[v["refer"]]
+            entry = {"spec": spec, "file": mp, "type": fstype,
+                     "options": v["options"].strip() or default_mount_options(fstype), "dump": "0",
+                     "pass": "2" if fstype in ("ext4", "ext3", "ext2") else "0",
+                     "label": f"{d['label'] or d['path'].rsplit('/', 1)[-1]} ({human_size(d['size'])}) — added by backupmanager"}
+            notes = [f"{fstab_line(entry)}", "",
+                     f"{d['stable']} = {d['path']}, {human_size(d['size'])}, {d['fstype']}"]
+            if v["refer"] == "stable" and d["stable_kind"] == "kernel":
+                notes.append("⚠️ This device has no /dev/disk/by-id name (common for VM disks without a serial "
+                             "number), so the kernel name is used — consider UUID instead.")
+            try:
+                if os.path.isdir(mp) and not os.path.ismount(mp) and any(os.scandir(mp)):
+                    notes.append(f"⚠️ {mp} isn't empty — its current contents will be hidden while the drive is "
+                                 "mounted (not deleted).")
+            except OSError:
+                pass
+            if d["mounts"]:
+                notes.append(f"ℹ️ It's already mounted at {', '.join(d['mounts'])}; it will be mounted here too.")
+            if path_guard(mp):
+                notes.append(f"🛡 Override in use: {path_guard(mp)}.")
+
+            def save(ok: dict | None) -> None:
+                if ok is None:
+                    return
+                text = fstab_with(getattr(self, "fstab_text", None) or FSTAB_PATH.read_text(), entry)
+                self._fs_save(text, f"Added {d['stable']} at {mp}.", mount_after=entry if v["now"] else None)
+
+            self.push_screen(FormModal("💽 Check and save", [{"kind": "text", "value": "\n".join(notes)}],
+                                       "Save to fstab" + (" & Mount" if v["now"] else ""), "success"), save)
+
+        self.push_screen(FormModal("💽 Mount a drive, partition or ZFS volume", fields, "Next ›", "primary",
+                                   validate), confirm)
+
+    # ----- ownership & permissions -----
+    def _perm_path(self) -> str:
+        return os.path.expanduser(self.query_one("#perm-path", Input).value.strip() or str(HOME))
+
+    def _perm_show(self) -> None:
+        try:
+            self.query_one("#perm-info", TextArea).text = describe_permissions(self._perm_path())
+        except Exception:
+            pass
+
+    def _handle_perms_button(self, bid: str) -> bool:
+        if not bid.startswith("btn-perm-"):
+            return False
+        if bid == "btn-perm-show":
+            self._perm_show()
+        elif bid == "btn-perm-browse":
+            inp = self.query_one("#perm-path", Input)
+
+            def chosen(path: str | None) -> None:
+                if path:
+                    inp.value = path
+                    self._perm_show()
+
+            self.push_screen(FolderBrowserModal(LOCAL_SOURCE, "Local disk", inp.value.strip(),
+                                                title="📂 Choose a folder"), chosen)
+        elif bid == "btn-perm-apply":
+            self._perm_form("")
+        elif bid == "btn-perm-mine":
+            self._perm_form("mine")
+        return True
+
+    def _perm_form(self, quick: str) -> None:
+        path = self._perm_path()
+        if not os.path.lexists(path):
+            self.set_status(f"{path} doesn't exist.")
+            return
+        import grp
+        import pwd
+        me = pwd.getpwuid(os.getuid()).pw_name
+        try:
+            my_group = grp.getgrgid(os.getgid()).gr_name
+        except KeyError:
+            my_group = str(os.getgid())
+        is_dir = os.path.isdir(path) and not os.path.islink(path)
+        presets = {p[0]: p for p in PERM_PRESETS}
+        if quick == "mine":
+            self._perm_preview(path, me, my_group, "", "", is_dir, False, "Make it mine")
+            return
+        fields = [
+            {"kind": "note", "value": f"[bold]{path}[/bold] ({'folder' if is_dir else 'file'})"},
+            {"kind": "select", "id": "preset", "label": "Preset:", "value": "personal",
+             "options": [(p[1], p[0]) for p in PERM_PRESETS]},
+            {"kind": "note", "value": "[dim]The fields below are filled from the preset when left blank. Owner/group "
+                                      "blank = don't change; modes are octal (755, 2775…), blank = don't change.[/dim]"},
+            {"kind": "input", "id": "user", "label": "Owner (user) — blank = preset / keep:", "value": ""},
+            {"kind": "input", "id": "group", "label": "Group — blank = preset / keep:", "value": ""},
+            {"kind": "input", "id": "dmode", "label": "Folder mode — blank = preset:", "value": ""},
+            {"kind": "input", "id": "fmode", "label": "File mode — blank = preset:", "value": ""},
+            {"kind": "checkbox", "id": "recursive", "value": is_dir,
+             "label": "Apply to everything inside (recursive)"},
+        ]
+
+        def resolve(v: dict) -> tuple[str, str, str, str]:
+            _id, _l, o, g, dm, fm = presets[v["preset"]]
+            amap = {"me": me, "keep": "", "nobody": "nobody", "ask": "", "web": me}
+            gmap = {"me": my_group, "keep": "", "web": web_server_group(), "nogroup": nobody_group(), "ask": ""}
+            user = v["user"].strip() or amap.get(o, "")
+            group = v["group"].strip() or gmap.get(g, "")
+            return user, group, v["dmode"].strip() or dm, v["fmode"].strip() or fm
+
+        def validate(v: dict) -> str | None:
+            _id, _l, o, g, _dm, _fm = presets[v["preset"]]
+            user, group, dm, fm = resolve(v)
+            if o == "ask" and not v["user"].strip():
+                return "This preset needs an owner — type the user (or UID) in Owner."
+            if g == "ask" and not v["group"].strip():
+                return "This preset needs a group — type it in Group (create the group first if needed)."
+            for m in (dm, fm):
+                if m and not re.match(r"^[0-7]{3,4}$", m):
+                    return f"'{m}' isn't an octal mode (like 755 or 2775)."
+            if v["preset"] == "custom" and not (user or group or dm or fm):
+                return "Fill in at least one of owner, group or modes."
+            return perm_owner_problem(user, group)
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            user, group, dm, fm = resolve(v)
+            rec = bool(v["recursive"]) and is_dir and v["preset"] != "dropbox"
+            self._perm_preview(path, user, group, dm, fm, rec, v["preset"] == "ssh", presets[v["preset"]][1])
+
+        self.push_screen(FormModal("🔐 Ownership & Permissions", fields, "Preview ›", "primary", validate), go)
+
+    def _perm_preview(self, path: str, user: str, group: str, dm: str, fm: str, rec: bool, ssh_fix: bool,
+                      what: str) -> None:
+        self.set_status("🔍 Counting files…")
+
+        def survey() -> None:
+            info = perm_survey(path) if (rec or ssh_fix) else {"files": 0, "dirs": 0, "others": 0, "mounts": [],
+                                                                "truncated": False}
+            self.call_from_thread(self._perm_confirm, path, user, group, dm, fm, rec, ssh_fix, what, info)
+
+        self.run_worker(survey, thread=True, group="perms")
+
+    def _perm_confirm(self, path: str, user: str, group: str, dm: str, fm: str, rec: bool, ssh_fix: bool,
+                      what: str, info: dict) -> None:
+        import pwd
+        cmds = perm_commands(path, user, group, dm, fm, rec, ssh_fix)
+        if not cmds:
+            self.set_status("Nothing to change.")
+            return
+        me = pwd.getpwuid(os.getuid()).pw_name
+        try:
+            owner_is_me = os.lstat(path).st_uid == os.getuid()
+        except OSError:
+            owner_is_me = False
+        need_sudo = bool(info["others"]) or not owner_is_me or (user and user not in (me, str(os.getuid()))) or \
+            bool(group)
+        guard = None if (ssh_fix and path.rstrip("/").endswith("/.ssh")) else path_guard(path)
+        lines = [f"[bold]{what}[/bold] on {path}", ""]
+        if rec or ssh_fix:
+            lines.append(f"Touches {info['dirs'] + 1} folder(s) and {info['files']} file(s)"
+                         + (" (stopped counting — it's huge)" if info["truncated"] else "")
+                         + (f"; {info['others']} belong to someone else" if info["others"] else "") + ".")
+            if info["mounts"]:
+                lines.append(f"Skipped (other drives mounted inside): {', '.join(info['mounts'][:5])}")
+        lines += ["", "Commands" + (" (with sudo)" if need_sudo else "") + ":"]
+        lines += ["  " + shlex.join(c) for c in cmds]
+        fields: list[dict] = [{"kind": "text", "value": "\n".join(lines).replace("[bold]", "").replace("[/bold]", "")}]
+        short = os.path.basename(path.rstrip("/")) or "/"
+        if guard:
+            fields += [{"kind": "note", "value": f"[bold red]🛡 PROTECTED: {guard}.[/bold red] A wrong owner or mode "
+                                                 "here can lock you out or stop the system from working."},
+                       {"kind": "checkbox", "id": "override", "value": False,
+                        "label": "Override the protection — I know what this changes"},
+                       {"kind": "input", "id": "confirm", "label": f"Type {short} to confirm:", "value": ""}]
+
+        def validate(v: dict) -> str | None:
+            if guard and (not v.get("override") or v.get("confirm", "").strip() != short):
+                return f"Tick the override box and type {short} to change a protected folder."
+            return None
+
+        def go(v: dict | None) -> None:
+            if v is None:
+                return
+            steps = [(["sudo"] + c if need_sudo else c) for c in cmds]
+            if need_sudo and not self._prime_sudo():
+                return
+            ok = self._run_terminal_steps(steps, f"{what}: {path}")
+            self._perm_show()
+            self.set_status(f"✅ Updated {path}." if ok else "⚠️ Some changes failed — see the terminal output.")
+
+        self.push_screen(FormModal("🔐 Check and apply", fields, "Apply", "warning" if not guard else "error",
+                                   validate), go)
+
+    # ---------------- fstab page ----------------
+    def refresh_fstab_page(self) -> None:
+        try:
+            self.fstab_text = FSTAB_PATH.read_text()
+        except OSError as e:
+            self.fstab_text = ""
+            self.set_status(f"⚠️ Can't read /etc/fstab: {e.strerror or e}")
+        self.fstab_entries = parse_fstab(self.fstab_text)
+        mounted = mounted_targets()
+        t = self.query_one("#fs-table", DataTable)
+        prev = t.cursor_row
+        t.clear()
+        for e in self.fstab_entries:
+            fs = mounted.get(e["file"])
+            if e["disabled"]:
+                st = "⏸ disabled"
+            elif fs and fs != "autofs":
+                st = "✅ mounted"
+            elif fs == "autofs":
+                st = "💤 on access"
+            elif e["type"] == "swap":
+                st = "↔ swap"
+            else:
+                st = "○ not mounted"
+            what = e["spec"] + (f"  ({e['label']})" if e["label"] else "")
+            opts = e["options"] if len(e["options"]) <= 60 else e["options"][:57] + "…"
+            t.add_row(st, what, e["file"], e["type"], opts)
+        if prev is not None and 0 <= prev < t.row_count:
+            t.move_cursor(row=prev)
+
+    def _fs_selected(self) -> dict | None:
+        t = self.query_one("#fs-table", DataTable)
+        ents = getattr(self, "fstab_entries", [])
+        if ents and t.cursor_row is not None and 0 <= t.cursor_row < len(ents):
+            return ents[t.cursor_row]
+        self.set_status("Select an fstab entry first.")
+        return None
+
+    @staticmethod
+    def _fs_is_system(e: dict) -> bool:
+        return e["file"] in SYSTEM_MOUNTPOINTS or e["type"] == "swap"
+
+    def _fs_save(self, new_text: str, done_msg: str, mount_after: dict | None = None) -> None:
+        if not self._prime_sudo():
+            self.set_status("Changing /etc/fstab needs sudo; nothing was changed.")
+            return
+        self.set_status("⏳ Checking and saving /etc/fstab…")
+        self._fs_save_worker(new_text, done_msg, mount_after)
+
+    @work(thread=True, group="fstab")
+    def _fs_save_worker(self, new_text: str, done_msg: str, mount_after: dict | None) -> None:
+        ok, msg = apply_fstab(new_text)
+        mmsg = ""
+        if ok and mount_after:
+            mok, mmsg = mount_entry_now(mount_after)
+            mmsg = ("✅ " if mok else "⚠️ Saved, but mounting failed: ") + mmsg
+        self.call_from_thread(self._fs_saved, ok, msg, done_msg, mmsg)
+
+    def _fs_saved(self, ok: bool, msg: str, done_msg: str, mmsg: str) -> None:
+        self.refresh_fstab_page()
+        if ok:
+            self.set_status(f"✅ {done_msg} {mmsg}".strip())
+            if mmsg.startswith("⚠️"):
+                self._show_text("Mount failed", mmsg)
+        else:
+            self.set_status("❌ /etc/fstab was not changed.")
+            self._show_text("fstab not changed", msg)
+
+    def _fs_raw_editor(self, e: dict | None) -> None:
+        cur = e or {"spec": "", "file": "", "type": "", "options": "defaults", "dump": "0", "pass": "0", "label": ""}
+        system = bool(e) and self._fs_is_system(e)
+        fields = []
+        if system:
+            fields.append({"kind": "note", "value": "[bold red]This is a system entry.[/bold red] A mistake here can "
+                                                   "stop the computer from booting. The previous fstab is kept."})
+        fields += [
+            {"kind": "input", "id": "label", "label": "Description (optional, shown above the entry):",
+             "value": cur.get("label", "")},
+            {"kind": "input", "id": "spec", "label": "What to mount (device, UUID=…, //server/share, server:/path):",
+             "value": cur["spec"]},
+            {"kind": "input", "id": "file", "label": "Mount point (folder):", "value": cur["file"]},
+            {"kind": "input", "id": "type", "label": "Filesystem type (ext4, btrfs, xfs, cifs, nfs, …):",
+             "value": cur["type"]},
+            {"kind": "input", "id": "options", "label": "Options (comma separated):", "value": cur["options"]},
+            {"kind": "input", "id": "dump", "label": "Dump (usually 0):", "value": str(cur["dump"])},
+            {"kind": "input", "id": "pass", "label": "fsck order (0 = never, 1 = root, 2 = others):",
+             "value": str(cur["pass"])},
+        ]
+        if system:
+            fields.append({"kind": "checkbox", "id": "sure", "label": "I understand this is a system entry", "value": False})
+
+        def validate(v: dict) -> str | None:
+            if not v["spec"] or not v["file"] or not v["type"]:
+                return "What to mount, mount point and type are all required."
+            if not (v["file"].startswith("/") or v["file"] in ("none", "swap")):
+                return "The mount point must be an absolute path (or 'none' for swap)."
+            if not v["dump"].isdigit() or not v["pass"].isdigit():
+                return "Dump and fsck order are numbers."
+            if system and not v.get("sure"):
+                return "Tick the confirmation box to change a system entry."
+            for o in getattr(self, "fstab_entries", []):
+                if o["file"] == v["file"] and (not e or o["line"] != e["line"]) and v["file"] not in ("none", "swap"):
+                    return f"{v['file']} is already used by another entry."
+            changed = not e or (v["spec"], v["options"]) != (e["spec"], e["options"])
+            return fstab_source_problem(v) if changed else None
+
+        def handle(v: dict | None) -> None:
+            if not v:
+                return
+            entry = {k: v[k] for k in ("spec", "file", "type", "options", "dump", "pass", "label")}
+            text = fstab_with(self.fstab_text, entry, e["line"] if e else None)
+            self._fs_save(text, f"{'Updated' if e else 'Added'} {entry['file']}.")
+
+        self.push_screen(FormModal("✏️ Edit fstab entry" if e else "➕ New fstab entry", fields,
+                                   "Save", "primary", validate), handle)
+
+    # ----- guided SMB mount -----
+    def _fs_wizard_smb(self) -> None:
+        if not self.require_dep_ids(["cifs", "sudo"], "Connect an SMB share"):
+            return
+        fields = [
+            {"kind": "note", "value": "Step 1 of 3 — the server. Use its name (nas.local) or IP address."},
+            {"kind": "input", "id": "server", "label": "Server:", "placeholder": "nas.local or 192.168.1.20"},
+            {"kind": "checkbox", "id": "guest", "label": "No password (guest access)", "value": False},
+            {"kind": "input", "id": "user", "label": "Username on the server:", "value": ""},
+            {"kind": "input", "id": "password", "label": "Password:", "password": True},
+            {"kind": "input", "id": "domain", "label": "Domain / workgroup (usually leave empty):"},
+        ]
+
+        def validate(v):
+            if not re.match(r"^[A-Za-z0-9._:-]+$", v["server"] or ""):
+                return "Enter the server's name or IP address (no slashes)."
+            if not v["guest"] and not v["user"]:
+                return "Enter a username, or tick 'No password'."
+            return None
+
+        def step1(v):
+            if v:
+                self.set_status(f"🔍 Asking {v['server']} for its shares…")
+                self._smb_list_worker(v)
+
+        self.push_screen(FormModal("🗂 Connect an SMB / Windows share", fields, "Next ›", "primary", validate), step1)
+
+    @work(thread=True, group="share-list")
+    def _smb_list_worker(self, v: dict) -> None:
+        shares, err = list_smb_shares(v["server"], v["user"], v["password"], v["domain"], v["guest"])
+        self.call_from_thread(self._fs_wizard_smb2, v, shares, err)
+
+    def _fs_wizard_smb2(self, v: dict, shares: list[str], err: str) -> None:
+        self.set_status(f"Found {len(shares)} share(s) on {v['server']}." if shares else f"ℹ️ {err}")
+        users = local_users() or [(os.environ.get("USER", "root"), os.getuid(), os.getgid())]
+        fields = [{"kind": "note", "value": f"Step 2 of 3 — which share on [bold]{v['server']}[/bold], and where it "
+                                            "appears on this computer."}]
+        if shares:
+            fields.append({"kind": "select", "id": "share", "label": "Share:", "options": [(x, x) for x in shares]})
+        else:
+            fields.append({"kind": "note", "value": f"[yellow]Couldn't list shares: {err}[/yellow]"})
+            fields.append({"kind": "input", "id": "share", "label": "Share name:", "placeholder": "media"})
+        fields += [
+            {"kind": "input", "id": "target", "label": "Mount point (empty = /mnt/<server>/<share>):"},
+            {"kind": "select", "id": "owner", "label": "Files appear owned by (local user):",
+             "options": [(f"{n} (uid {u})", f"{u}:{g}") for n, u, g in users]},
+            {"kind": "select", "id": "when", "label": "Mount it:", "options": [
+                ("On first access (recommended: never slows booting)", "automount"),
+                ("At boot", "boot"), ("Only when I press Mount", "manual")]},
+            {"kind": "select", "id": "vers", "label": "SMB version:", "options": [
+                ("Automatic (recommended)", "auto"), ("3.1.1", "3.1.1"), ("3.0", "3.0"), ("2.1", "2.1"),
+                ("1.0 — very old NAS only (insecure)", "1.0")]},
+            {"kind": "checkbox", "id": "readonly", "label": "Read-only", "value": False},
+            {"kind": "checkbox", "id": "test", "label": "Test the connection before saving", "value": True},
+        ]
+        used = {e["file"] for e in getattr(self, "fstab_entries", [])}
+
+        def validate(x):
+            if not re.match(r"^[^/\\]+$", x["share"] or ""):
+                return "Enter the share name (just the name, no slashes)."
+            tgt = x["target"] or f"/mnt/{v['server']}/{x['share']}"
+            if not tgt.startswith("/") or tgt.rstrip("/") in SYSTEM_MOUNTPOINTS:
+                return "Pick an absolute folder that isn't a system folder (e.g. /mnt/nas/media)."
+            if tgt in used:
+                return f"{tgt} is already used in fstab."
+            return None
+
+        def step2(x):
+            if not x:
+                return
+            uid, gid = (int(n) for n in x["owner"].split(":"))
+            spec = {**v, **x, "uid": uid, "gid": gid,
+                    "target": (x["target"] or f"/mnt/{v['server']}/{x['share']}").rstrip("/")}
+            self._fs_wizard_smb3(spec)
+
+        self.push_screen(FormModal("🗂 Connect an SMB / Windows share", fields, "Next ›", "primary", validate), step2)
+
+    def _fs_wizard_smb3(self, x: dict) -> None:
+        cred = cred_file_for(x["server"], x["share"])
+        opts = cifs_options(x, str(cred))
+        entry = {"spec": f"//{x['server']}/{x['share']}", "file": x["target"], "type": "cifs", "options": opts,
+                 "dump": "0", "pass": "0", "label": f"SMB share {x['share']} on {x['server']}"}
+        summary = (f"This line is added to /etc/fstab:\n\n{fstab_line(entry)}\n\n"
+                   + ("Guest access: no credentials file.\n" if x["guest"] else
+                      f"Your username and password go in {cred}\n(readable by root only — fstab itself is "
+                      "readable by every user, so passwords never go there).\n")
+                   + f"\nThe folder {x['target']} is created if needed."
+                   + ("\nThe connection is tested first; nothing is saved if it fails." if x["test"] else ""))
+        fields = [{"kind": "note", "value": "Step 3 of 3 — check and save."}, {"kind": "text", "value": summary}]
+
+        def go(v):
+            if v is None:
+                return
+            if not self._prime_sudo():
+                self.set_status("Saving needs sudo; nothing was changed.")
+                return
+            self.set_status("⏳ Connecting…" if x["test"] else "⏳ Saving…")
+            self._fs_netmount_worker(entry, x, None if x["guest"] else cred)
+
+        self.push_screen(FormModal("🗂 Connect an SMB / Windows share", fields, "Save & Mount", "success"), go)
+
+    @work(thread=True, group="fstab")
+    def _fs_netmount_worker(self, entry: dict, x: dict, cred: Path | None) -> None:
+        if cred is not None:
+            ok, err = _sudo_install_bytes(cifs_credentials_text(x["user"], x["password"], x.get("domain", "")).encode(),
+                                          cred, 0o600)
+            if not ok:
+                self.call_from_thread(self._fs_saved, False, f"Couldn't write {cred}: {err}", "", "")
+                return
+        if x.get("test"):
+            ok, msg = test_mount(entry["spec"], entry["type"], entry["options"])
+            if not ok:
+                self.call_from_thread(self._fs_saved, False,
+                                      f"The test connection failed, so fstab wasn't changed:\n\n{msg}", "", "")
+                return
+        text = fstab_with(FSTAB_PATH.read_text(), entry)
+        ok, msg = apply_fstab(text)
+        mmsg = ""
+        if ok and x.get("when") != "manual":
+            mok, mmsg = mount_entry_now({**entry})
+            mmsg = ("✅ " if mok else "⚠️ Saved, but mounting failed: ") + mmsg
+        self.call_from_thread(self._fs_saved, ok, msg, f"Added {entry['spec']} → {entry['file']}.", mmsg)
+
+    # ----- guided NFS mount -----
+    def _fs_wizard_nfs(self) -> None:
+        if not self.require_dep_ids(["nfs-client", "sudo"], "Connect an NFS share"):
+            return
+        fields = [
+            {"kind": "note", "value": "Step 1 of 3 — the NFS server's name or IP address."},
+            {"kind": "input", "id": "server", "label": "Server:", "placeholder": "nas.local or 192.168.1.20"},
+        ]
+
+        def validate(v):
+            return None if re.match(r"^[A-Za-z0-9._:-]+$", v["server"] or "") else \
+                "Enter the server's name or IP address."
+
+        def step1(v):
+            if v:
+                self.set_status(f"🔍 Asking {v['server']} for its exports…")
+                self._nfs_list_worker(v)
+
+        self.push_screen(FormModal("🗂 Connect an NFS share", fields, "Next ›", "primary", validate), step1)
+
+    @work(thread=True, group="share-list")
+    def _nfs_list_worker(self, v: dict) -> None:
+        exports, err = list_nfs_exports(v["server"])
+        self.call_from_thread(self._fs_wizard_nfs2, v, exports, err)
+
+    def _fs_wizard_nfs2(self, v: dict, exports: list[str], err: str) -> None:
+        self.set_status(f"Found {len(exports)} export(s) on {v['server']}." if exports else f"ℹ️ {err}")
+        fields = [{"kind": "note", "value": f"Step 2 of 3 — which export on [bold]{v['server']}[/bold], and where it "
+                                            "appears on this computer."}]
+        if exports:
+            fields.append({"kind": "select", "id": "export", "label": "Export:", "options": [(x, x) for x in exports]})
+        else:
+            fields.append({"kind": "note", "value": f"[yellow]{err}[/yellow]"})
+            fields.append({"kind": "input", "id": "export", "label": "Export path on the server:",
+                           "placeholder": "/srv/share"})
+        fields += [
+            {"kind": "input", "id": "target", "label": "Mount point (empty = /mnt/<server>-<folder>):"},
+            {"kind": "select", "id": "when", "label": "Mount it:", "options": [
+                ("On first access (recommended: never slows booting)", "automount"),
+                ("At boot", "boot"), ("Only when I press Mount", "manual")]},
+            {"kind": "select", "id": "vers", "label": "NFS version:", "options": [
+                ("Automatic (recommended)", "auto"), ("4.2", "4.2"), ("4.1", "4.1"), ("4", "4"), ("3", "3")]},
+            {"kind": "checkbox", "id": "readonly", "label": "Read-only", "value": False},
+            {"kind": "checkbox", "id": "soft",
+             "label": "Don't freeze programs if the server disappears (soft) — but writes in progress can fail",
+             "value": False},
+            {"kind": "checkbox", "id": "test", "label": "Test the connection before saving", "value": True},
+        ]
+        used = {e["file"] for e in getattr(self, "fstab_entries", [])}
+
+        def validate(x):
+            if not (x["export"] or "").startswith("/"):
+                return "The export path starts with / (e.g. /srv/share)."
+            base = os.path.basename(x["export"].rstrip("/")) or "root"
+            tgt = x["target"] or f"/mnt/{v['server']}-{base}"
+            if not tgt.startswith("/") or tgt.rstrip("/") in SYSTEM_MOUNTPOINTS:
+                return "Pick an absolute folder that isn't a system folder."
+            if tgt in used:
+                return f"{tgt} is already used in fstab."
+            return None
+
+        def step2(x):
+            if not x:
+                return
+            base = os.path.basename(x["export"].rstrip("/")) or "root"
+            spec = {**v, **x, "target": (x["target"] or f"/mnt/{v['server']}-{base}").rstrip("/")}
+            entry = {"spec": f"{v['server']}:{x['export']}", "file": spec["target"], "type": "nfs",
+                     "options": nfs_options(spec), "dump": "0", "pass": "0",
+                     "label": f"NFS export {x['export']} on {v['server']}"}
+            summary = (f"This line is added to /etc/fstab:\n\n{fstab_line(entry)}\n\nThe folder {entry['file']} is "
+                       "created if needed." + ("\nThe connection is tested first; nothing is saved if it fails."
+                                               if x["test"] else ""))
+
+            def go(ok):
+                if ok is None:
+                    return
+                if not self._prime_sudo():
+                    self.set_status("Saving needs sudo; nothing was changed.")
+                    return
+                self.set_status("⏳ Connecting…" if x["test"] else "⏳ Saving…")
+                self._fs_netmount_worker(entry, spec, None)
+
+            self.push_screen(FormModal("🗂 Connect an NFS share",
+                                       [{"kind": "note", "value": "Step 3 of 3 — check and save."},
+                                        {"kind": "text", "value": summary}], "Save & Mount", "success"), go)
+
+        self.push_screen(FormModal("🗂 Connect an NFS share", fields, "Next ›", "primary", validate), step2)
+
+    def _handle_fstab_button(self, bid: str) -> bool:
+        if not bid.startswith("btn-fs-"):
+            return False
+        if bid == "btn-fs-refresh":
+            self.refresh_fstab_page()
+            self.set_status("fstab reloaded.")
+        elif bid == "btn-fs-add-mount":
+            self._fs_add_mount()
+        elif bid == "btn-fs-add-smb":
+            self._fs_wizard_smb()
+        elif bid == "btn-fs-add-nfs":
+            self._fs_wizard_nfs()
+        elif bid == "btn-fs-add-raw":
+            self._fs_raw_editor(None)
+        elif bid == "btn-fs-verify":
+            ok, report = fstab_verify(getattr(self, "fstab_text", "") or FSTAB_PATH.read_text())
+            self._show_text("✅ fstab looks valid" if ok else "❌ fstab has errors", report or "No problems found.")
+        elif bid == "btn-fs-restore":
+            self._fs_restore()
+        else:
+            e = self._fs_selected()
+            if not e:
+                return True
+            if bid == "btn-fs-edit":
+                self._fs_raw_editor(e)
+            elif bid in ("btn-fs-mount", "btn-fs-umount"):
+                if not self._prime_sudo():
+                    return True
+                self._fs_mount_worker(e, bid == "btn-fs-mount")
+            elif bid == "btn-fs-toggle":
+                off = not e["disabled"]
+                text = fstab_with(self.fstab_text, None, e["line"], disabled=off)
+
+                def go_toggle() -> None:
+                    self._fs_save(text, f"{'Disabled' if off else 'Enabled'} {e['file']}.")
+
+                if off and self._fs_is_system(e):
+                    self._confirm("Disable a system entry?", f"[bold red]{e['file']}[/bold red] is a system mount; "
+                                  "disabling it can stop the computer from booting.", "Disable", go_toggle)
+                else:
+                    go_toggle()
+            elif bid == "btn-fs-del":
+                text = fstab_with(self.fstab_text, None, e["line"], remove=True)
+                body = (f"Removes [bold]{e['spec']}[/bold] → {e['file']} from /etc/fstab (it stays mounted until "
+                        "you unmount or reboot; the previous fstab is kept as a backup).")
+                if self._fs_is_system(e):
+                    body = "[bold red]This is a system entry — removing it can stop the computer from booting.[/bold red]\n\n" + body
+                if e["type"] in ("cifs", "smb3") and "credentials=" in e["options"]:
+                    body += "\n\nThe credentials file it uses is left in place."
+                self._confirm("Remove fstab entry?", body, "Remove",
+                              lambda: self._fs_save(text, f"Removed {e['file']}."))
+        return True
+
+    @work(thread=True, group="fstab")
+    def _fs_mount_worker(self, e: dict, mount: bool) -> None:
+        ok, msg = mount_entry_now(e) if mount else unmount_entry_now(e)
+        self.call_from_thread(self._fs_mounted, ok, msg)
+
+    def _fs_mounted(self, ok: bool, msg: str) -> None:
+        self.refresh_fstab_page()
+        self.set_status(("✅ " if ok else "⚠️ ") + msg)
+
+    def _fs_restore(self) -> None:
+        baks = fstab_backups()
+        if not baks:
+            self.set_status("No fstab backups from backupmanager yet (one is made before every change).")
+            return
+        fields = [{"kind": "note", "value": "Puts an earlier /etc/fstab back (the current one is backed up too)."},
+                  {"kind": "select", "id": "bak", "label": "Backup:",
+                   "options": [(f"{b.name[len('fstab.bak-backupmanager-'):]}", str(b)) for b in baks]}]
+
+        def go(v):
+            if not v:
+                return
+            try:
+                text = Path(v["bak"]).read_text()
+            except OSError as ex:
+                self.set_status(f"⚠️ Can't read {v['bak']}: {ex.strerror or ex}")
+                return
+            self._fs_save(text, f"Restored {Path(v['bak']).name}.")
+
+        self.push_screen(FormModal("🕘 Restore an fstab backup", fields, "Restore", "warning"), go)
+
+    # ---------------- SMB shares (server) ----------------
+    def refresh_smbshares_page(self) -> None:
+        mine = self.state.setdefault("smb_shares", [])
+        svc = smb_service()
+        active = run_systemctl_system_active(svc)
+        fw = firewall_kind()
+        line = (f"Samba service ({svc}): {'[green]running[/green]' if active else '[yellow]not running[/yellow]'}"
+                f" · firewall: {fw or 'none detected'}"
+                + (" · SELinux: enforcing" if selinux_enforcing() else ""))
+        if not shutil.which("smbd"):
+            line = "[yellow]Samba isn't installed — Share a Folder… offers to install it.[/yellow]"
+        self.query_one("#smb-status", Label).update(line)
+        t = self.query_one("#smb-table", DataTable)
+        t.clear()
+        names = {s["name"].lower() for s in mine}
+        self.smb_rows = []
+        for sh in mine:
+            names = ", ".join(sh.get("users", []))
+            if sh.get("guest"):
+                access = "⚠️ anonymous read & write" + (f" + {names}" if names else "")
+            elif sh.get("anon_ro"):
+                access = (names + " + " if names else "") + "⚠️ anonymous read-only"
+            else:
+                access = names or "?"
+            t.add_row(sh["name"], sh["path"], access, "read-only" if sh.get("readonly") else "read-write",
+                      "✅ backupmanager")
+            self.smb_rows.append(sh)
+        for sh in smb_existing_shares() if shutil.which("testparm") else []:
+            if sh["name"].lower() not in names and sh["name"].lower() not in ("homes", "printers", "print$"):
+                t.add_row(sh["name"], sh["path"], "—", "—", "other (smb.conf)")
+                self.smb_rows.append({**sh, "external": True})
+
+    def _smb_selected(self) -> dict | None:
+        t = self.query_one("#smb-table", DataTable)
+        rows = getattr(self, "smb_rows", [])
+        if rows and t.cursor_row is not None and 0 <= t.cursor_row < len(rows):
+            r = rows[t.cursor_row]
+            if r.get("external"):
+                self.set_status(f"'{r['name']}' is defined in your own smb.conf — edit it there.")
+                return None
+            return r
+        self.set_status("Select a share first.")
+        return None
+
+    def _smb_wizard(self, existing: dict | None = None) -> None:
+        if not self.require_dep_ids(["samba", "sudo"], "Share a folder over SMB"):
+            return
+        cur = existing or {}
+        others = {s["name"].lower() for s in self.state.get("smb_shares", []) if s is not existing}
+        fields = [
+            {"kind": "note", "value": "Step 1 of 3 — the folder and the name other computers see."},
+            {"kind": "paths", "id": "path", "label": "Folder to share (one):", "value": [cur["path"]] if cur else []},
+            {"kind": "input", "id": "name", "label": "Share name (what others see):", "value": cur.get("name", "")},
+            {"kind": "input", "id": "comment", "label": "Description (optional):", "value": cur.get("comment", "")},
+            {"kind": "checkbox", "id": "readonly", "label": "Read-only (others can't change files)",
+             "value": cur.get("readonly", False)},
+            {"kind": "select", "id": "anon", "label": "Anonymous access (no password needed):",
+             "value": "rw" if cur.get("guest") else ("ro" if cur.get("anon_ro") else "off"),
+             "options": [("Off — only named users with a Samba password (recommended)", "off"),
+                         ("Read-only — anyone can read; named users log in to change files", "ro"),
+                         ("Read and write — anyone can read, change and delete files", "rw")]},
+            {"kind": "note", "value": "[dim]Both anonymous choices show a security warning you must confirm before "
+                                      "anything is applied.[/dim]"},
+            {"kind": "checkbox", "id": "browseable", "label": "Visible when browsing the network",
+             "value": cur.get("browseable", True)},
+        ]
+
+        def validate(v):
+            if len(v["path"]) != 1:
+                return "Choose exactly one folder."
+            if v["path"][0] in ("/", "/etc", "/root", "/boot", "/usr", "/var"):
+                return "Don't share a system folder."
+            name = v["name"] or os.path.basename(v["path"][0])
+            if not re.match(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$", name):
+                return "Share names use letters, digits, spaces, _ . - (max 80)."
+            if name.lower() in others | {"global", "homes", "printers", "print$", "ipc$"}:
+                return f"A share called '{name}' already exists."
+            return None
+
+        def step1(v):
+            if not v:
+                return
+            self._smb_wizard2({**v, "path": v["path"][0], "name": v["name"] or os.path.basename(v["path"][0])},
+                              existing)
+
+        self.push_screen(FormModal("📤 Share a folder (SMB)", fields, "Next ›", "primary", validate), step1)
+
+    def _smb_wizard2(self, v: dict, existing: dict | None) -> None:
+        cur = existing or {}
+        me = os.environ.get("USER", "")
+        fw, se = firewall_kind(), selinux_enforcing()
+        subnet = default_subnet()
+        fields = [
+            {"kind": "note", "value": "Step 2 of 3 — who may connect."},
+            {"kind": "note", "value": {
+                "off": "[dim]Anonymous access: off — only the named users below can connect.[/dim]",
+                "ro": "[bold yellow]Anonymous access: READ-ONLY[/bold yellow] (chosen on the previous screen) — named "
+                      "users below log in to change files (optional).",
+                "rw": "[bold red]Anonymous access: READ AND WRITE[/bold red] (chosen on the previous screen) — anyone "
+                      "can change files; named users below are optional.",
+            }[v.get("anon", "off")]},
+            {"kind": "input", "id": "users",
+             "label": "Named users (space separated, must exist on this computer)"
+                      + (":" if v.get("anon", "off") == "off" else " — optional:"),
+             "value": " ".join(cur.get("users", [me] if me else []))},
+            {"kind": "input", "id": "hosts", "label": f"Only allow this network (optional, e.g. {subnet or '192.168.1.0/24'}):",
+             "value": cur.get("hosts_allow", "")},
+        ]
+        perm_probs = guest_access_problems(v["path"])
+        if perm_probs:
+            fields.append({"kind": "note", "value": "[yellow]If you choose a password-less option:[/yellow] anonymous "
+                                                    "visitors read files as the 'nobody' user, and right now "
+                                                    + "; ".join(perm_probs) + "."})
+            fields.append({"kind": "checkbox", "id": "chmod",
+                           "label": f"Let everyone read files in {v['path']} (chmod -R o+rX) — optional, changes permissions",
+                           "value": False})
+        fields += firewall_fields(fw, "Samba", "TCP 445 and 139")
+        if se:
+            fields.append({"kind": "checkbox", "id": "se",
+                           "label": "Label the folder for Samba (SELinux samba_share_t — required on Fedora/RHEL)",
+                           "value": True})
+        known = {u[0] for u in local_users()} | {"root"}
+
+        def validate(x):
+            us = x["users"].split()
+            if v.get("anon", "off") == "off" and not us:
+                return "Name at least one user, or go back and allow anonymous access."
+            bad = [u for u in us if u not in known]
+            if bad:
+                return f"No such local user: {', '.join(bad)}."
+            if x["hosts"] and not re.match(r"^[0-9A-Fa-f.:/ ]+$", x["hosts"]):
+                return "Networks look like 192.168.1.0/24 (space separated)."
+            return None
+
+        def step2(x):
+            if not x:
+                return
+            try:
+                owner = Path(v["path"]).owner() if Path(v["path"]).exists() else me
+            except (KeyError, OSError):
+                owner = me
+            anon = v.get("anon", "off")
+            share = {"name": v["name"], "path": v["path"], "comment": v["comment"], "readonly": v["readonly"],
+                     "browseable": v["browseable"],
+                     # "guest" = anonymous read & write; "anon_ro" = anonymous read-only (named users may write).
+                     "guest": anon == "rw", "anon_ro": anon == "ro",
+                     "users": x["users"].split(),
+                     # Anonymous writers act as the folder's owner, so their files are usable afterwards.
+                     "force_user": owner if anon == "rw" else "", "hosts_allow": x["hosts"].strip()}
+            self._smb_review(share, existing, bool(x.get("fw")), bool(x.get("se")), fw, bool(x.get("chmod")))
+
+        self.push_screen(FormModal("📤 Share a folder (SMB)", fields, "Next ›", "primary", validate), step2)
+
+    def _smb_apply_plan(self, shares: list[dict], new_share: dict | None, open_fw: bool, label_se: bool,
+                        fw: str, chmod: bool = False) -> tuple[list[list[str]], list[str], str]:
+        """(steps, temp files to delete afterwards, error). Validates with testparm first."""
+        try:
+            cur_conf = SMB_CONF.read_text() if SMB_CONF.exists() else None
+        except OSError:
+            cur_conf = None
+        need_guest = any(sh.get("guest") or sh.get("anon_ro") for sh in shares)
+        new_conf = smb_conf_with_include(cur_conf, need_guest)
+        shares_text = smb_shares_conf(shares)
+        ok, report = smb_validate(new_conf, shares_text)
+        if not ok:
+            return [], [], f"testparm rejected the new configuration, so nothing was changed:\n\n{report}"
+        tmps = []
+        steps: list[list[str]] = []
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        if new_share and not Path(new_share["path"]).exists():
+            steps.append(["sudo", "mkdir", "-p", new_share["path"]])
+        if new_conf != (cur_conf or ""):
+            tmp = write_temp(new_conf)
+            tmps.append(tmp)
+            if cur_conf is not None:
+                steps.append(["sudo", "cp", "-p", str(SMB_CONF), f"{SMB_CONF}.bak-backupmanager-{stamp}"])
+            steps.append(["sudo", "install", "-D", "-m", "644", tmp, str(SMB_CONF)])
+        tmp = write_temp(shares_text)
+        tmps.append(tmp)
+        steps.append(["sudo", "install", "-D", "-m", "644", tmp, str(SMB_SHARES_CONF)])
+        if shutil.which("restorecon"):
+            steps.append(["sudo", "restorecon", str(SMB_CONF), str(SMB_SHARES_CONF)])
+        if new_share and label_se:
+            steps += selinux_label_steps(new_share["path"], "samba_share_t")
+        if new_share and chmod and (new_share.get("guest") or new_share.get("anon_ro")):
+            steps.append(["sudo", "chmod", "-R", "o+rX", new_share["path"]])
+        if new_share and open_fw:
+            steps += firewall_steps(fw, "samba", ["445/tcp", "139/tcp"], new_share.get("hosts_allow", "").split(" ")[0])
+        svc = smb_service()
+        steps += [["sudo", "systemctl", "enable", "--now", svc], ["sudo", "systemctl", "reload-or-restart", svc]]
+        if new_share and new_share.get("users"):
+            # Samba keeps its own passwords: ask only for users who don't have one yet.
+            loop = "; ".join(f"sudo pdbedit -L -u {shlex.quote(u)} >/dev/null 2>&1 || "
+                             f"{{ echo; echo \"Set a Samba password for {u}:\"; sudo smbpasswd -a {shlex.quote(u)}; }}"
+                             for u in new_share["users"])
+            steps.append(["bash", "-c", loop])
+        return steps, tmps, ""
+
+    def _smb_review(self, share: dict, existing: dict | None, open_fw: bool, label_se: bool, fw: str,
+                    chmod: bool = False) -> None:
+        shares = [s for s in self.state.get("smb_shares", []) if s is not existing] + [share]
+        steps, tmps, err = self._smb_apply_plan(shares, share, open_fw, label_se, fw, chmod)
+        if err:
+            self._show_text("SMB share not created", err)
+            return
+        text = ("Share definition (in /etc/samba/backupmanager-shares.conf):\n\n" + smb_share_section(share)
+                + "\nThese commands run in the terminal (you'll be asked for passwords there):\n\n"
+                + "\n".join(shlex.join(c) for c in steps))
+        if share.get("guest") and not share.get("readonly"):
+            text += ("\n\n⚠️ Anyone on your network can change and delete files in this folder. Files they create "
+                     f"belong to {share.get('force_user') or 'the folder owner'}.")
+        text += firewall_review_text(fw, open_fw, steps, "Samba", "TCP 445 and 139")
+        anonymous = share.get("guest") or share.get("anon_ro")
+        fields = []
+        if anonymous:
+            where = f" from {share['hosts_allow']}" if share.get("hosts_allow") else " on your network (or beyond, if this port is reachable from the internet)"
+            warn = ANON_WARNING.format(where=where)
+            if share.get("guest") and not share.get("readonly"):
+                warn += ("\nREAD AND WRITE: they can also CHANGE, OVERWRITE and DELETE every file — including by "
+                         "accident, a virus or ransomware on any machine on your network. Keep backups of this folder "
+                         "and use it only for scratch / drop-box files.")
+            if not share.get("hosts_allow"):
+                warn += "\nYou left 'Only allow this network' empty — consider going back and setting it."
+            try:
+                cur_conf = SMB_CONF.read_text() if SMB_CONF.exists() else ""
+            except OSError:
+                cur_conf = ""
+            mtg = smb_map_to_guest(cur_conf)
+            if mtg and mtg not in ("bad user", "bad password"):
+                warn += (f"\nYour smb.conf sets 'map to guest = {mtg}', which backupmanager leaves alone; with it, "
+                         "visitors without an account may be refused.")
+            elif not mtg:
+                text += "\n\n[global] gets 'map to guest = bad user' so visitors without an account become the guest user."
+            probs = guest_access_problems(share["path"])
+            if probs and not chmod:
+                warn += "\nAnonymous visitors probably can't read it yet: " + "; ".join(probs) + "."
+            fields.append({"kind": "note", "value": f"[bold red]{warn}[/bold red]"})
+            fields.append({"kind": "checkbox", "id": "ack",
+                           "label": ("I understand anyone can read, change and delete files in this share without a "
+                                     "password" if share.get("guest") and not share.get("readonly") else
+                                     "I understand anyone can read this share without a password"), "value": False})
+        fields.append({"kind": "text", "value": text})
+
+        def validate(v):
+            return None if not anonymous or v.get("ack") else \
+                "Tick the box to confirm you understand the security warning (or Cancel)."
+
+        def go(v):
+            for_cleanup = list(tmps)
+            if v is None:
+                for t in for_cleanup:
+                    os.unlink(t)
+                return
+            ok = self._run_terminal_steps(steps, f"Setting up the SMB share '{share['name']}'…")
+            for t in for_cleanup:
+                os.unlink(t)
+            if ok:
+                self.state["smb_shares"] = shares
+                save_state(self.state)
+                self.set_status(f"✅ Sharing {share['path']} as '{share['name']}'. Use 🔗 How to Connect for the address.")
+            else:
+                self.set_status("⚠️ Setup stopped early — see the terminal output; the share list wasn't changed.")
+            self.refresh_smbshares_page()
+
+        self.push_screen(FormModal("📤 Share a folder (SMB) — Step 3 of 3", fields,
+                                   "Apply", "warning" if anonymous else "success", validate), go)
+
+    def _smb_remove(self, share: dict) -> None:
+        shares = [s for s in self.state.get("smb_shares", []) if s is not share]
+        steps, tmps, err = self._smb_apply_plan(shares, None, False, False, "")
+        if err:
+            self._show_text("Not changed", err)
+            return
+
+        def go() -> None:
+            ok = self._run_terminal_steps(steps, f"Removing the SMB share '{share['name']}'…")
+            for t in tmps:
+                os.unlink(t)
+            if ok:
+                self.state["smb_shares"] = shares
+                save_state(self.state)
+            self.set_status(f"✅ Stopped sharing '{share['name']}' (the folder and its files are untouched)."
+                            if ok else "⚠️ Didn't finish — see the terminal output.")
+            self.refresh_smbshares_page()
+
+        self._confirm("Stop sharing?", f"Removes the share [bold]{share['name']}[/bold] ({share['path']}). The folder "
+                      "and its files stay. Firewall rules and Samba passwords are left as they are.", "Stop Sharing", go)
+
+    def _connect_info(self, kind: str) -> None:
+        rc, out = _run_quiet(["hostname", "-I"], timeout=5)
+        ips = [ip for ip in out.split() if "." in ip] or ["<this-computer's-IP>"]
+        host = socket.gethostname()
+        if kind == "smb":
+            items = self.state.get("smb_shares", [])
+            if not items:
+                self.set_status("No shares yet.")
+                return
+            lines = []
+            for sh in items:
+                lines.append(f"[{sh['name']}]  ({sh['path']})")
+                for addr in [host] + ips:
+                    lines.append(f"   Windows Explorer:  \\\\{addr}\\{sh['name']}")
+                    lines.append(f"   macOS Finder (⌘K) / Linux file manager:  smb://{addr}/{sh['name']}")
+                lines.append("   Another Linux PC with backupmanager: fstab → Add Mount → SMB")
+                lines.append("   Log in with: " + ("no password (guest)" if sh.get("guest") else
+                                                   f"{' or '.join(sh.get('users', []))} + their Samba password"))
+                if sh.get("anon_ro"):
+                    lines.append("   Or read-only without a password: connect as guest / anonymous "
+                                 "(Linux: mount -o guest; Windows 11 Pro blocks this by default)")
+                lines.append("")
+            self._show_text("How to connect (SMB)", "\n".join(lines))
+        else:
+            items = self.state.get("nfs_exports", [])
+            if not items:
+                self.set_status("No exports yet.")
+                return
+            lines = []
+            for ex in items:
+                lines.append(f"{ex['path']}  (allowed: {ex['clients']})")
+                for addr in ips:
+                    lines.append(f"   sudo mount -t nfs {addr}:{ex['path']} /mnt/somewhere")
+                lines.append("   Another Linux PC with backupmanager: fstab → Add Mount → NFS "
+                             f"(server {ips[0]}, export {ex['path']})")
+                lines.append("")
+            self._show_text("How to connect (NFS)", "\n".join(lines))
+
+    def _handle_smb_button(self, bid: str) -> bool:
+        if not bid.startswith("btn-smb-"):
+            return False
+        if bid == "btn-smb-refresh":
+            self.refresh_smbshares_page()
+        elif bid == "btn-smb-add":
+            self._smb_wizard()
+        elif bid == "btn-smb-info":
+            self._connect_info("smb")
+        elif bid == "btn-smb-pass":
+            users = [u[0] for u in local_users()]
+            if not users:
+                self.set_status("No regular users found.")
+                return True
+
+            def go(v):
+                if v:
+                    self._run_terminal_steps([["sudo", "smbpasswd", "-a", v["user"]]],
+                                             f"Set the Samba password for {v['user']} (separate from the login password):")
+                    self.set_status(f"Samba password for {v['user']} updated (if it was accepted in the terminal).")
+
+            self.push_screen(FormModal("👤 Samba password", [
+                {"kind": "note", "value": "Samba keeps its own passwords. Pick a user; you type the password in the "
+                                          "terminal."},
+                {"kind": "select", "id": "user", "label": "User:", "options": [(u, u) for u in users]}],
+                "Set Password…", "primary"), go)
+        elif bid in ("btn-smb-edit", "btn-smb-del"):
+            sh = self._smb_selected()
+            if sh:
+                if bid == "btn-smb-edit":
+                    self._smb_wizard(sh)
+                else:
+                    self._smb_remove(sh)
+        return True
+
+    # ---------------- NFS exports (server) ----------------
+    def refresh_nfsexports_page(self) -> None:
+        mine = self.state.setdefault("nfs_exports", [])
+        svc = nfs_server_service()
+        active = run_systemctl_system_active(svc)
+        fw = firewall_kind()
+        line = (f"NFS server ({svc}): {'[green]running[/green]' if active else '[yellow]not running[/yellow]'}"
+                f" · firewall: {fw or 'none detected'}")
+        if not shutil.which("exportfs"):
+            line = "[yellow]The NFS server isn't installed — Share a Folder… offers to install it.[/yellow]"
+        self.query_one("#nfs-status", Label).update(line)
+        t = self.query_one("#nfs-table", DataTable)
+        t.clear()
+        self.nfs_rows = []
+        squash = {"root": "remote root → nobody", "all": "⚠️ anonymous read & write (as owner)",
+                  "anon_ro": "anonymous read-only (as nobody)", "none": "remote root trusted"}
+        for ex in mine:
+            t.add_row(ex["path"], ex["clients"], "read-only" if ex.get("readonly") else "read-write",
+                      squash.get(ex.get("squash", "root"), "?"), "✅ backupmanager")
+            self.nfs_rows.append(ex)
+        files = [Path("/etc/exports")] + sorted(Path("/etc/exports.d").glob("*.exports"))
+        for f in files:
+            if f == NFS_EXPORTS_FILE:
+                continue
+            try:
+                for line_ in f.read_text().splitlines():
+                    s_ = line_.strip()
+                    if s_ and not s_.startswith("#"):
+                        parts = s_.split(None, 1)
+                        t.add_row(parts[0], parts[1] if len(parts) > 1 else "", "—", "—", f"other ({f.name})")
+                        self.nfs_rows.append({"path": parts[0], "external": True, "file": str(f)})
+            except OSError:
+                continue
+
+    def _nfs_selected(self) -> dict | None:
+        t = self.query_one("#nfs-table", DataTable)
+        rows = getattr(self, "nfs_rows", [])
+        if rows and t.cursor_row is not None and 0 <= t.cursor_row < len(rows):
+            r = rows[t.cursor_row]
+            if r.get("external"):
+                self.set_status(f"That export is in {r['file']} — edit it there.")
+                return None
+            return r
+        self.set_status("Select an export first.")
+        return None
+
+    def _nfs_wizard(self, existing: dict | None = None) -> None:
+        if not self.require_dep_ids(["nfs-server", "sudo"], "Share a folder over NFS"):
+            return
+        cur = existing or {}
+        subnet = default_subnet()
+        fw = firewall_kind()
+        fields = [
+            {"kind": "note", "value": "Step 1 of 2 — the folder and who may connect."},
+            {"kind": "paths", "id": "path", "label": "Folder to share (one):", "value": [cur["path"]] if cur else []},
+            {"kind": "input", "id": "clients",
+             "label": "Allowed machines (network like 192.168.1.0/24, IPs or names; space separated; * = anyone):",
+             "value": cur.get("clients", subnet or "")},
+            {"kind": "checkbox", "id": "readonly", "label": "Read-only", "value": cur.get("readonly", False)},
+            {"kind": "select", "id": "squash", "label": "How remote users map to users here:",
+             "value": cur.get("squash", "root"), "options": [
+                 ("Remote root becomes 'nobody' (default, safest)", "root"),
+                 ("Anonymous READ-ONLY: everyone acts as 'nobody' and can only read", "anon_ro"),
+                 ("Anonymous READ & WRITE: everyone acts as this folder's owner (simplest on a home network)", "all"),
+                 ("Trust remote root (no_root_squash) — only for machines you fully trust", "none")]},
+        ]
+        fields += firewall_fields(fw, "NFS", "TCP 2049")
+        others = {e["path"] for e in self.state.get("nfs_exports", []) if e is not existing}
+
+        def validate(v):
+            if len(v["path"]) != 1:
+                return "Choose exactly one folder."
+            if v["path"][0] in ("/", "/etc", "/root", "/boot", "/usr", "/var"):
+                return "Don't export a system folder."
+            if v["path"][0] in others:
+                return "That folder is already exported."
+            if not v["clients"].strip():
+                return "Say which machines may connect (* for anyone)."
+            if not re.match(r"^[A-Za-z0-9.:/*_ -]+$", v["clients"]):
+                return "Machines look like 192.168.1.0/24, 192.168.1.20 or pc.local."
+            return None
+
+        def step1(v):
+            if not v:
+                return
+            path = v["path"][0]
+            try:
+                st_ = os.stat(path)
+                uid, gid = st_.st_uid, st_.st_gid
+            except OSError:
+                uid, gid = os.getuid(), os.getgid()
+            ex = {"path": path, "clients": " ".join(v["clients"].split()),
+                  "readonly": v["readonly"] or v["squash"] == "anon_ro",
+                  "squash": v["squash"], "anonuid": uid, "anongid": gid}
+            self._nfs_review(ex, existing, bool(v.get("fw")), fw)
+
+        self.push_screen(FormModal("📤 Share a folder (NFS)", fields, "Next ›", "primary", validate), step1)
+
+    def _nfs_apply_plan(self, exports: list[dict], new_ex: dict | None, open_fw: bool,
+                        fw: str) -> tuple[list[list[str]], list[str]]:
+        tmp = write_temp(nfs_exports_text(exports), ".exports")
+        steps: list[list[str]] = []
+        if new_ex and not Path(new_ex["path"]).exists():
+            steps.append(["sudo", "mkdir", "-p", new_ex["path"]])
+        svc = nfs_server_service()
+        f = str(NFS_EXPORTS_FILE)
+        # Install, apply; if exportfs rejects it, put the previous file back and re-apply.
+        steps.append(["bash", "-c",
+                      f"set -e; sudo mkdir -p /etc/exports.d; "
+                      f"[ -f {f} ] && sudo cp -p {f} {f}.prev || sudo rm -f {f}.prev; "
+                      f"sudo install -m 644 {shlex.quote(tmp)} {f}; "
+                      f"command -v restorecon >/dev/null && sudo restorecon {f} || true; "
+                      f"sudo systemctl enable --now {svc}; "
+                      f"if ! sudo exportfs -ra; then echo 'exportfs rejected it — restoring the previous exports'; "
+                      f"if [ -f {f}.prev ]; then sudo mv -f {f}.prev {f}; else sudo rm -f {f}; fi; "
+                      f"sudo exportfs -ra; exit 1; fi; sudo rm -f {f}.prev; echo; sudo exportfs -v"])
+        if new_ex and open_fw:
+            sub = new_ex["clients"].split()[0] if "/" in new_ex["clients"].split()[0] else ""
+            steps += firewall_steps(fw, "nfs", ["2049/tcp"], sub)
+        return steps, [tmp]
+
+    def _nfs_review(self, ex: dict, existing: dict | None, open_fw: bool, fw: str) -> None:
+        exports = [e for e in self.state.get("nfs_exports", []) if e is not existing] + [ex]
+        steps, tmps = self._nfs_apply_plan(exports, ex, open_fw, fw)
+        text = (f"Export line (in {NFS_EXPORTS_FILE}):\n\n{nfs_export_line(ex)}\n\n"
+                "These commands run in the terminal:\n\n" + "\n".join(shlex.join(c) for c in steps))
+        if ex["squash"] == "none":
+            text += "\n\n⚠️ no_root_squash: root on an allowed machine can read and change everything in this folder."
+        if ex["clients"] == "*":
+            text += "\n\n⚠️ '*' lets any machine that can reach this computer mount the folder."
+        text += firewall_review_text(fw, open_fw, steps, "NFS", "TCP 2049")
+        fields = []
+        anon_rw = ex["squash"] == "all" and not ex.get("readonly")
+        if anon_rw or ex["squash"] == "anon_ro":
+            where = "any machine" if ex["clients"] == "*" else f"any machine in {ex['clients']}"
+            warn = (f"⚠️ SECURITY — anonymous access: NFS has no passwords, so {where} can mount this folder and "
+                    + ("READ, CHANGE, OVERWRITE and DELETE every file in it (all as this folder's owner) — including "
+                       "by accident, a virus or ransomware. Keep backups and use it only for files you can lose."
+                       if anon_rw else "read every file in it. Only share files you'd be happy for those machines to have."))
+            fields += [{"kind": "note", "value": f"[bold red]{warn}[/bold red]"},
+                       {"kind": "checkbox", "id": "ack", "value": False,
+                        "label": "I understand these machines get anonymous " + ("read & write" if anon_rw else "read") +
+                                 " access"}]
+        fields.append({"kind": "text", "value": text})
+
+        needs_ack = len(fields) > 1
+
+        def validate(v):
+            if needs_ack and not v.get("ack"):
+                return "Tick the box to confirm you understand the security warning (or Cancel)."
+            return None
+
+        def go(v):
+            if v is None:
+                for t in tmps:
+                    os.unlink(t)
+                return
+            ok = self._run_terminal_steps(steps, f"Exporting {ex['path']} over NFS…")
+            for t in tmps:
+                os.unlink(t)
+            if ok:
+                self.state["nfs_exports"] = exports
+                save_state(self.state)
+                self.set_status(f"✅ {ex['path']} is shared over NFS. 🔗 How to Connect shows the mount command.")
+            else:
+                self.set_status("⚠️ Didn't finish — see the terminal output; the export list wasn't changed.")
+            self.refresh_nfsexports_page()
+
+        self.push_screen(FormModal("📤 Share a folder (NFS) — Step 2 of 2", fields,
+                                   "Apply", "warning" if len(fields) > 1 else "success", validate), go)
+
+    def _handle_nfs_button(self, bid: str) -> bool:
+        if not bid.startswith("btn-nfs-"):
+            return False
+        if bid == "btn-nfs-refresh":
+            self.refresh_nfsexports_page()
+        elif bid == "btn-nfs-add":
+            self._nfs_wizard()
+        elif bid == "btn-nfs-info":
+            self._connect_info("nfs")
+        elif bid in ("btn-nfs-edit", "btn-nfs-del"):
+            ex = self._nfs_selected()
+            if not ex:
+                return True
+            if bid == "btn-nfs-edit":
+                self._nfs_wizard(ex)
+            else:
+                exports = [e for e in self.state.get("nfs_exports", []) if e is not ex]
+                steps, tmps = self._nfs_apply_plan(exports, None, False, "")
+
+                def go() -> None:
+                    ok = self._run_terminal_steps(steps, f"Removing the NFS export {ex['path']}…")
+                    for t in tmps:
+                        os.unlink(t)
+                    if ok:
+                        self.state["nfs_exports"] = exports
+                        save_state(self.state)
+                    self.set_status(f"✅ Stopped exporting {ex['path']} (files untouched)." if ok
+                                    else "⚠️ Didn't finish — see the terminal output.")
+                    self.refresh_nfsexports_page()
+
+                self._confirm("Stop sharing?", f"Stops exporting [bold]{ex['path']}[/bold]. Machines that have it "
+                              "mounted lose access; the folder and files stay.", "Stop Sharing", go)
+        return True
+
+    # =========================================================================================
+    # --- TOOL UPDATES (rclone, restic, ZFS, …) ---
+    # =========================================================================================
+    def _compose_toolupdates_pane(self) -> ComposeResult:
+        with Vertical(id="view-toolupdates", classes="view-pane"):
+            yield Label("Checks the tools backupmanager relies on against your distro's repositories and the newest "
+                        "upstream releases, and warns about updates that need care. Nothing is installed without "
+                        "asking.", classes="hint")
+            yield Label("Not checked yet — press Check Now.", id="tu-status")
+            with Horizontal(classes="toolbar"):
+                yield Button("🔄 Check Now", variant="primary", id="btn-tu-check")
+                yield Button("📋 Details & Warnings", id="btn-tu-details")
+                yield Button("⬆ Update Selected…", variant="success", id="btn-tu-update")
+                yield Button("⬆ Update All…", variant="warning", id="btn-tu-update-all")
+                yield Button("🗂 Refresh Package Lists", id="btn-tu-refresh")
+            yield Checkbox("Check tool versions when backupmanager starts (at most once a day)",
+                           value=bool(self.state.get("tool_update_check", True)), id="tu-auto")
+            yield DataTable(id="tu-table")
+            yield Label("Notes for the highlighted tool:", classes="section-header")
+            yield TextArea("", read_only=True, soft_wrap=True, show_line_numbers=False, id="tu-notes")
+
+    def _tu_rows(self) -> list[dict]:
+        return (getattr(self, "tool_report", None) or {}).get("rows", [])
+
+    def _tu_selected(self) -> dict | None:
+        rows = self._tu_rows()
+        t = self.query_one("#tu-table", DataTable)
+        if rows and t.cursor_row is not None and 0 <= t.cursor_row < len(rows):
+            return rows[t.cursor_row]
+        return None
+
+    def refresh_toolupdates_page(self) -> None:
+        rep = getattr(self, "tool_report", None)
+        t = self.query_one("#tu-table", DataTable)
+        prev = t.cursor_row
+        t.clear()
+        if getattr(self, "tool_checking", False):
+            self.query_one("#tu-status", Label).update(f"⏳ {getattr(self, 'tool_progress', 'Checking…')}")
+        elif not rep:
+            self.query_one("#tu-status", Label).update("Not checked yet — press 🔄 Check Now.")
+        else:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(rep["checked"]))
+            n_up = sum(1 for r in rep["rows"] if r.get("update") and not r.get("blocked"))
+            n_warn = sum(1 for r in rep["rows"] if r["severity"] >= 2)
+            line = (f"{rep['distro']} · {DISTRO_FAMILY_LABELS.get(rep['family'], rep['family'])} · "
+                    f"{rep['pm'] or 'no package manager'} · checked {when} · "
+                    f"[bold]{n_up}[/bold] update(s), [bold]{n_warn}[/bold] warning(s)")
+            age = rep.get("lists_age")
+            if age is not None and age > 3 * 86400 and rep["pm"] in ("apt", "dnf"):
+                line += (f"\n[yellow]Package lists are {int(age // 86400)} days old — press 🗂 Refresh Package Lists "
+                         "for current 'Distro has' versions.[/yellow]")
+            if rep["pm"] == "pacman" and not shutil.which("checkupdates"):
+                line += ("\n[dim]Tip: install pacman-contrib — its `checkupdates` gives current versions without "
+                         "touching your system's package databases.[/dim]")
+            self.query_one("#tu-status", Label).update(line)
+        for r in self._tu_rows():
+            t.add_row(r["label"], r["installed"] or "?", r["source"], r["repo"] or "—", r["upstream"] or "—",
+                      r["status"])
+        if prev is not None and 0 <= prev < t.row_count:
+            t.move_cursor(row=prev)
+        self._tu_show_notes()
+        busy = getattr(self, "tool_checking", False)
+        self.query_one("#btn-tu-check", Button).disabled = busy
+        self.query_one("#btn-tu-check", Button).label = "⏳ Checking…" if busy else "🔄 Check Now"
+
+    def _tu_notes_text(self, r: dict) -> str:
+        icon = {"block": "⛔", "warn": "⚠️", "info": "ℹ️"}
+        lines = [f"{r['label']} — installed {r['installed'] or '?'} ({r['source']})"]
+        if r.get("running") and r["running"] != _vs(_vt(r["installed"])):
+            lines.append(f"The binary on your PATH reports {r['running']}.")
+        lines.append(f"Distro has: {r['repo'] or '—'}   ·   Upstream: {r['upstream'] or '—'}   ·   {r['status']}")
+        lines.append("")
+        lines += [f"{icon[sev]} {text}" for sev, text in r["notes"]] or ["No known upgrade issues."]
+        return "\n".join(lines)
+
+    def _tu_show_notes(self) -> None:
+        r = self._tu_selected()
+        self.query_one("#tu-notes", TextArea).load_text(self._tu_notes_text(r) if r else "")
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if event.data_table.id == "tu-table":
+            self._tu_show_notes()
+        elif event.data_table.id == "remotes-table":
+            self._show_remote_usage()
+        elif event.data_table.id == "health-table":
+            self._health_detail()
+
+    def _rclone_after_change(self, before: set[str]) -> None:
+        """After remotes changed: refresh, and offer to look for backups on new ones."""
+        self.refresh_all()
+        old = {b.rstrip(":") for b in before}
+        new_remotes = [r["name"] for r in self.remotes_list if r["name"].rstrip(":") not in old]
+        if new_remotes:
+            self.set_status(f"Added remote(s): {', '.join(new_remotes)}")
+            self._confirm(
+                "🔎 Look for existing backups?",
+                f"New remote(s): [bold]{', '.join(new_remotes)}[/bold]\n\n"
+                "Scan them for existing Restic, Borg, Kopia, Clonezilla and tar backups so you can import them "
+                "as jobs? (Large remotes can take a few minutes.)",
+                "Scan Now", lambda: self._start_discovery(new_remotes), variant="success",
+            )
+        else:
+            self.set_status("Remotes updated.")
+
+    def _rclone_classic(self) -> None:
+        before = {r["name"] for r in get_rclone_remotes_detailed()}
+        with self.suspend():
+            subprocess.run(["rclone", "config"])
+        self._rclone_after_change(before)
+
+    def _rclone_selected_name(self) -> str:
+        try:
+            rt = self.query_one("#remotes-table", DataTable)
+            if rt.cursor_row is not None and 0 <= rt.cursor_row < len(self.remotes_list):
+                return self.remotes_list[rt.cursor_row]["name"].rstrip(":")
+        except Exception:
+            pass
+        return ""
+
+    def _rclone_menu(self) -> None:
+        sel = self._rclone_selected_name()
+        names = [r["name"].rstrip(":") for r in self.remotes_list]
+        opts = [("➕ Add a new remote (guided)", "new")]
+        if names:
+            opts += [("✏️ Edit a remote's settings", "edit"), ("🧪 Test a remote (list its top folders)", "test"),
+                     ("🔄 Reconnect / refresh login (OAuth remotes)", "reconnect"),
+                     ("🏷 Rename a remote", "rename"), ("📑 Copy a remote", "copy")]
+        opts += [("🖥 Open the classic 'rclone config' in the terminal", "classic")]
+        fields = [{"kind": "select", "id": "action", "label": "What do you want to do?", "options": opts,
+                   "value": "edit" if sel else "new"}]
+        if names:
+            fields.append({"kind": "select", "id": "remote", "label": "Remote (for edit / test / rename…):",
+                           "options": [(n, n) for n in names], "value": sel if sel in names else names[0]})
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            a, name = v["action"], v.get("remote", "")
+            if a == "new":
+                self._rclone_new()
+            elif a == "classic":
+                self._rclone_classic()
+            elif a == "edit":
+                self._rclone_edit(name)
+            elif a == "test":
+                self.set_status(f"🧪 Testing {name}:…")
+                self._rclone_test_worker(name)
+            elif a == "reconnect":
+                before = set(names)
+                with self.suspend():
+                    print(f"\n>>> rclone config reconnect {name}:\n", flush=True)
+                    subprocess.run(["rclone", "config", "reconnect", f"{name}:"])
+                    try:
+                        input("\nPress Enter to return to backupmanager… ")
+                    except EOFError:
+                        pass
+                self._rclone_after_change(before)
+            elif a in ("rename", "copy"):
+                self._rclone_rename_copy(name, a)
+
+        self.push_screen(FormModal("⚙️ rclone Remote Setup", fields, "Next ›", "primary"), go)
+
+    @work(thread=True, group="rclone-test")
+    def _rclone_test_worker(self, name: str) -> None:
+        rc, out = _run_quiet(["rclone", "lsf", "--dirs-only", "--max-depth", "1", f"{name}:"], timeout=90)
+        self.call_from_thread(self._show_text, f"{'✅' if rc == 0 else '❌'} {name}:",
+                              (f"Works. Top-level folders:\n{out.strip() or '(none)'}" if rc == 0
+                               else f"rclone couldn't list {name}:\n\n{out.strip()[-1500:]}"))
+
+    def _rclone_rename_copy(self, name: str, how: str) -> None:
+        names = {r["name"].rstrip(":") for r in self.remotes_list}
+        deps = find_remote_dependents(self.state, f"{name}:")
+        n_deps = sum(len(v) for v in deps.values() if isinstance(v, list))
+        fields = [{"kind": "input", "id": "new", "label": f"New name for {'the copy of ' if how == 'copy' else ''}{name}:",
+                   "value": f"{name}-copy" if how == "copy" else ""}]
+        if how == "rename" and n_deps:
+            fields.append({"kind": "note", "value": f"[yellow]⚠️ {n_deps} mount(s) / job(s) here use {name}: — they "
+                                                    "keep the old name and stop working until you edit them.[/yellow]"})
+
+        def validate(v: dict) -> str | None:
+            n = v["new"].strip()
+            if not re.fullmatch(r"[\w.@-][\w .@-]*", n) or n.endswith(" "):
+                return "Use letters, digits, _ - . @ (and spaces inside)."
+            return f"A remote named '{n}' already exists." if n in names else None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            rc, out = _run_quiet(["rclone", "config", how, name, v["new"].strip()], timeout=60)
+            self._rclone_after_change(names)
+            self.set_status(f"✅ {'Renamed' if how == 'rename' else 'Copied'} {name} → {v['new'].strip()}."
+                            if rc == 0 else f"❌ {out.strip()[-200:]}")
+
+        self.push_screen(FormModal(f"{'🏷 Rename' if how == 'rename' else '📑 Copy'} {name}", fields,
+                                   "Rename" if how == "rename" else "Copy", "primary", validate), go)
+
+    def _rclone_new(self) -> None:
+        provs = rclone_providers()
+        if not provs:
+            self._show_text("Can't read rclone's backend list", "`rclone config providers` gave nothing back — use "
+                                                                 "the classic rclone config instead.")
+            return
+        by_name = {p["Name"]: p for p in provs}
+        common = [n for n in RCLONE_COMMON_BACKENDS if n in by_name]
+        rest = sorted(n for n in by_name if n not in common)
+        opts = [(f"{n} — {(by_name[n].get('Description') or '')[:60]}", n) for n in common + rest]
+        names = {r["name"].rstrip(":") for r in self.remotes_list}
+        fields = [
+            {"kind": "input", "id": "name", "label": "Name for the new remote (e.g. gdrive, nas, b2-backups):",
+             "value": ""},
+            {"kind": "select", "id": "type", "label": "Storage type:", "options": opts, "value": common[0] if common else rest[0]},
+        ]
+
+        def validate(v: dict) -> str | None:
+            n = v["name"].strip()
+            if not re.fullmatch(r"[\w.@-][\w .@-]*", n or "") or n.endswith(" "):
+                return "Use letters, digits, _ - . @ for the name."
+            return f"A remote named '{n}' already exists." if n in names else None
+
+        def step2(v: dict | None) -> None:
+            if not v:
+                return
+            b = by_name[v["type"]]
+            prov_opt = next((o for o in b.get("Options", []) if o.get("Name") == "provider" and o.get("Examples")), None)
+            if prov_opt:
+                popts = [(f"{e['Value']} — {(e.get('Help') or '').splitlines()[0][:60]}", e["Value"])
+                         for e in prov_opt["Examples"]]
+                self.push_screen(FormModal(f"☁️ {v['type']} provider", [
+                    {"kind": "select", "id": "provider", "label": "Provider:", "options": popts,
+                     "value": popts[0][1]}], "Next ›", "primary"),
+                    lambda pv: self._rclone_options_form(v["name"].strip(), b, pv["provider"], None) if pv else None)
+            else:
+                self._rclone_options_form(v["name"].strip(), b, "", None)
+
+        self.push_screen(FormModal("➕ New rclone remote", fields, "Next ›", "primary", validate), step2)
+
+    def _rclone_options_form(self, name: str, backend: dict, provider: str, current: dict | None,
+                             advanced_args: list[str] | None = None) -> None:
+        editing = current is not None
+        oauth = any(o.get("Name") == "token" for o in backend.get("Options", []))
+        fields = rclone_option_fields(backend, provider, False, current)
+        head: list[dict] = [{"kind": "note", "value": f"[bold]{name}[/bold] — {backend['Name']}"
+                                                      + (f" ({provider})" if provider else "")
+                                                      + ". Leave fields blank for rclone's defaults."}]
+        tail: list[dict] = [{"kind": "checkbox", "id": "_adv", "value": False,
+                             "label": "Show advanced options next"}]
+        if oauth and not editing:
+            remote_session = bool(os.environ.get("SSH_CONNECTION")) and not os.environ.get("DISPLAY")
+            tail.append({"kind": "checkbox", "id": "_local", "value": not remote_session,
+                         "label": "This computer has a web browser for the login — untick on a server / SSH session "
+                                  "(rclone then tells you how to log in from another computer)"})
+            head.append({"kind": "note", "value": "[dim]This storage logs in through your browser: after you press "
+                                                  "Create, rclone opens the login page (in the terminal you'll see "
+                                                  "what to do).[/dim]"})
+        all_fields = head + fields + tail
+
+        def go(v: dict | None) -> None:
+            if v is None:
+                return
+            args = (advanced_args or []) + rclone_collect(fields, v, current)
+            if provider and not editing:
+                args = [f"provider={provider}"] + args
+            if v.get("_adv"):
+                adv = rclone_option_fields(backend, provider, True, current)
+                if adv:
+                    def adv_done(av: dict | None) -> None:
+                        if av is None:
+                            return
+                        self._rclone_save(name, backend, args + rclone_collect(adv, av, current), editing,
+                                          oauth and not editing, v.get("_local", True))
+                    self.push_screen(FormModal(f"⚙️ Advanced options — {name}", adv, "Save", "success"), adv_done)
+                    return
+            self._rclone_save(name, backend, args, editing, oauth and not editing, v.get("_local", True))
+
+        self.push_screen(FormModal(("✏️ Edit " if editing else "➕ New remote: ") + name, all_fields,
+                                   "Save" if editing else "Create", "success"), go)
+
+    def _rclone_save(self, name: str, backend: dict, args: list[str], editing: bool, oauth: bool,
+                     has_browser: bool) -> None:
+        before = {r["name"].rstrip(":") for r in self.remotes_list}
+        if editing:
+            if not args:
+                self.set_status("Nothing changed.")
+                return
+            rc, out = _run_quiet(["rclone", "config", "update", name, *args, "--non-interactive"], timeout=120)
+            if rc != 0 and "unknown flag" in out:
+                rc, out = _run_quiet(["rclone", "config", "update", name, *args], timeout=120)
+            self._rclone_after_change(before)
+            self.set_status(f"✅ Updated {name}." if rc == 0 else f"❌ {out.strip()[-200:]}")
+            return
+        cmd = ["rclone", "config", "create", name, backend["Name"], *args]
+        if oauth and not has_browser:
+            cmd.append("config_is_local=false")
+        shown = [a if not any(a.startswith(o["Name"] + "=") and o.get("IsPassword") for o in backend.get("Options", []))
+                 else a.split("=", 1)[0] + "=******" for a in cmd]
+        with self.suspend():
+            print(f"\n>>> {shlex.join(shown)}\n", flush=True)
+            rc = subprocess.run(cmd).returncode
+            if rc == 0:
+                print(f"\n✅ Remote '{name}' created.")
+            else:
+                print(f"\n!!! rclone config create failed (exit {rc}).")
+            try:
+                input("\nPress Enter to return to backupmanager… ")
+            except EOFError:
+                pass
+        self._rclone_after_change(before)
+
+    def _rclone_edit(self, name: str) -> None:
+        dump = rclone_config_dump()
+        cur = dump.get(name)
+        if not cur:
+            self._show_text("Remote not found", f"rclone doesn't know a remote called {name}.")
+            return
+        backend = next((p for p in rclone_providers() if p["Name"] == cur.get("type")), None)
+        if not backend:
+            self._show_text("Unknown type", f"{name} is of type {cur.get('type')}, which this rclone doesn't list — "
+                                           "use the classic rclone config.")
+            return
+        self._rclone_options_form(name, backend, cur.get("provider", ""), cur)
+
+    def _show_remote_usage(self) -> None:
+        """The expanded view of the 'Used In' column: what is mounted where, what syncs where and how."""
+        try:
+            t = self.query_one("#remotes-table", DataTable)
+            box = self.query_one("#remote-usage", TextArea)
+        except Exception:
+            return
+        rems = getattr(self, "remotes_list", [])
+        if t.cursor_row is None or not (0 <= t.cursor_row < len(rems)):
+            return
+        r = rems[t.cursor_row]
+        deps = find_remote_dependents(self.state, r["name"])
+        lines = [f"{r['name']}  ({r['type']})", ""]
+        lines.append(f"📁 Mounts ({len(deps['mounts'])})")
+        for m in deps["mounts"]:
+            unit = m.get("unit_name") or f"rclone-mount-{m['name']}.service"
+            active = run_systemctl_user("is-active", unit)[1].strip() == "active"
+            lines.append(f"   {'🟢 mounted' if active else '⚪ not mounted'}  {m.get('remote', '')}  →  "
+                         f"{m.get('mount_point', '?')}   ({unit})")
+        if not deps["mounts"]:
+            lines.append("   none")
+        lines.append("")
+        lines.append(f"🔁 Sync jobs ({len(deps['syncs'])})")
+        for _, j in deps["syncs"]:
+            prefix = deps["remote"]
+            here_is_src = _spec_uses_remote(j.get("source", ""), prefix)
+            arrow = {"bisync": "⇄", "copy": "⇢"}.get(j.get("mode"), "→")
+            runs = SYNC_TRIGGER_SHORT.get(j.get("trigger", "manual"), "manual")
+            lines.append(f"   {j.get('label') or j['id']}:  {j['source']}  {arrow}  {j['dest']}")
+            lines.append(f"      {sync_tool_label(j)} · this remote is {'Path 1 (source)' if here_is_src else 'Path 2'} "
+                         f"· runs: {runs} · {sync_job_status(j)} · last: {sync_last_run(j)}")
+        if not deps["syncs"]:
+            lines.append("   none")
+        lines.append("")
+        backups = [(f"Restic '{b.get('name')}'", b.get("repo", "")) for b in deps["restic"]] + \
+                  [(f"{BACKUP_ENGINES.get(b.get('engine'), {}).get('label', 'Backup')} '{b.get('name')}'", b.get("repo", ""))
+                   for b in deps["backups"]]
+        lines.append(f"💾 Backups stored here ({len(backups)})")
+        lines += [f"   {name}  →  {repo}" for name, repo in backups] or ["   none"]
+        box.load_text("\n".join(lines))
+
+    def _maybe_auto_check_tools(self) -> None:
+        if not self.state.get("tool_update_check", True):
+            return
+        if time.time() - float(self.state.get("last_tool_check") or 0) < TOOL_CHECK_INTERVAL:
+            return
+        self._tool_check_worker(False)
+
+    def _start_tool_check(self, manual: bool) -> None:
+        self.tool_checking = True
+        self.tool_progress = "Checking…"
+        if self.current_view == "view-toolupdates":
+            self.refresh_toolupdates_page()
+        if manual:
+            self.notify("Checking tool versions… this can take a minute (package manager + GitHub).",
+                        title="Tool Updates", timeout=5)
+        self._tool_check_worker(manual)
+
+    @work(thread=True, exclusive=True, group="tool-check")
+    def _tool_check_worker(self, manual: bool) -> None:
+        def progress(msg: str) -> None:
+            self.tool_progress = msg
+            if self.current_view == "view-toolupdates":
+                self.call_from_thread(self.refresh_toolupdates_page)
+
+        try:
+            report = tool_update_report(self.state, getattr(self, "remotes_list", []), progress)
+        except Exception as e:  # noqa: BLE001 — a broken package manager must not kill the app
+            report = {"rows": [], "family": distro_family(), "pm": None, "distro": distro_name(),
+                      "checked": int(time.time()), "lists_age": None, "error": str(e)}
+        self.call_from_thread(self._tool_checked, report, manual)
+
+    def _tool_checked(self, report: dict, manual: bool) -> None:
+        self.tool_checking = False
+        self.tool_report = report
+        self.state["last_tool_check"] = report["checked"]
+        save_state(self.state)
+        if self.current_view == "view-toolupdates":
+            self.refresh_toolupdates_page()
+        if report.get("error"):
+            self.set_status(f"⚠️ Tool check failed: {report['error']}")
+            return
+        ups = [r["label"] for r in report["rows"] if r.get("update") and not r.get("blocked")]
+        warns = [r["label"] for r in report["rows"] if r["severity"] >= 2]
+        msg = (f"Tool Updates: {len(ups)} update(s)" + (f" ({', '.join(ups)})" if ups else "")
+               + (f", ⚠️ needs attention: {', '.join(warns)}" if warns else ""))
+        self.set_status(("⬆️ " if ups or warns else "✅ ") + msg + ("" if ups or warns else " — all current."))
+        if manual or ups or warns:
+            self.notify(msg + ("" if manual else " — Logs & System → Tool Updates."), title="Tool Updates",
+                        severity="warning" if warns else "information", timeout=8 if manual else 12)
+
+    def _handle_toolupdates_button(self, bid: str) -> bool:
+        if not bid.startswith("btn-tu-"):
+            return False
+        if bid == "btn-tu-check":
+            self._start_tool_check(True)
+        elif bid == "btn-tu-details":
+            r = self._tu_selected()
+            if not r:
+                self.set_status("Press 🔄 Check Now first, then pick a tool.")
+            else:
+                self.push_screen(ResticSnapshotsModal(f"{r['label']}: details & warnings", self._tu_notes_text(r)))
+        elif bid == "btn-tu-refresh":
+            self._tu_refresh_lists()
+        elif bid in ("btn-tu-update", "btn-tu-update-all"):
+            rep = getattr(self, "tool_report", None)
+            if not rep:
+                self.set_status("Press 🔄 Check Now first.")
+                return True
+            if bid == "btn-tu-update":
+                r = self._tu_selected()
+                rows = [r] if r else []
+            else:
+                rows = [r for r in rep["rows"] if r.get("update")]
+            self._tu_confirm_update(rows, rep)
+        return True
+
+    def _tu_refresh_lists(self) -> None:
+        pm, _ = detect_package_manager()
+        cmd = {"apt": ["sudo", "apt-get", "update"], "dnf": ["sudo", "dnf", "makecache"],
+               "zypper": ["sudo", "zypper", "refresh"], "apk": ["sudo", "apk", "update"]}.get(pm or "")
+        if pm == "pacman":
+            self.notify("On Arch, refreshing the databases on their own (pacman -Sy) leads to partial upgrades. "
+                        "Install pacman-contrib: its `checkupdates` gives current versions safely.",
+                        title="Tool Updates", severity="warning", timeout=12)
+            return
+        if not cmd:
+            self.set_status("No supported package manager found.")
+            return
+        with self.suspend():
+            print(f"\n>>> Running: {shlex.join(cmd)}\n", flush=True)
+            subprocess.run(cmd)
+            try:
+                input("\nPress Enter to return to backupmanager… ")
+            except EOFError:
+                pass
+        self._start_tool_check(True)
+
+    def _tu_confirm_update(self, rows: list[dict], rep: dict) -> None:
+        upstream_rclone = False
+        actionable = [r for r in rows if r.get("update")]
+        rc_row = next((r for r in rows if r["id"] == "rclone"), None)
+        if rc_row and rc_row["kind"] == "pkg" and rc_row["severity"] >= 2 and "upstream" in rc_row["status"]:
+            upstream_rclone = bool(rclone_upstream_package_steps(rep["family"]))
+        if not actionable and not upstream_rclone:
+            r = rows[0] if len(rows) == 1 else None
+            self.set_status(f"Nothing to update for {r['label']}: {r['status']}" if r
+                            else "Nothing to update — everything is current for your distro.")
+            return
+        plan_rows = actionable + ([r for r in rep["rows"] if r.get("blocked") and r not in actionable]
+                                  if rep["pm"] == "pacman" else [])
+        steps, notes = tool_update_plan(plan_rows, rep["family"], rep["pm"], upstream_rclone)
+        if not steps:
+            self.notify(" ".join(notes) or "Nothing can be updated automatically here.", title="Tool Updates",
+                        severity="warning", timeout=12)
+            return
+        warn_lines = []
+        # pacman -Syu updates everything (kernel and ZFS included), so every tool's warnings apply.
+        for r in (rep["rows"] if rep["pm"] == "pacman" and any(c[:3] == ["sudo", "pacman", "-Syu"] for c in steps)
+                  else rows):
+            for sev, text in r["notes"]:
+                if sev in ("block", "warn"):
+                    warn_lines.append(f"{'⛔' if sev == 'block' else '⚠️'} [bold]{r['label']}:[/bold] {text}")
+        body = ("These commands run in the terminal, in this order:\n\n[cyan]"
+                + "\n".join(shlex.join(c) for c in steps) + "[/cyan]")
+        if notes:
+            body += "\n\n" + "\n".join(f"• {n}" for n in notes)
+        if warn_lines:
+            body += "\n\n[bold]Before you go ahead:[/bold]\n" + "\n".join(warn_lines)
+        names = ", ".join(r["label"] for r in actionable if not r.get("blocked")) or "rclone"
+
+        def go() -> None:
+            ok = True
+            with self.suspend():
+                for cmd in steps:
+                    print(f"\n>>> Running: {shlex.join(cmd)}\n", flush=True)
+                    try:
+                        rc = subprocess.run(cmd).returncode
+                    except OSError as e:
+                        print(f"!!! {e}")
+                        rc = 127
+                    if rc != 0:
+                        print(f"\n!!! That command failed (exit {rc}); stopping here.")
+                        ok = False
+                        break
+                try:
+                    input("\nPress Enter to return to backupmanager… ")
+                except EOFError:
+                    pass
+            self.set_status(("✅ Update finished" if ok else "⚠️ Update stopped early") + " — re-checking versions…")
+            touched = {r["id"] for r in actionable} | ({"rclone"} if upstream_rclone else set())
+            self._start_tool_check(False)
+            if ok and touched & {"rclone", "fuse"}:
+                self._tu_offer_restarts()
+            if ok and "zfs" in touched:
+                self.notify("ZFS was updated: reboot so the kernel module matches the tools. Don't run "
+                            "`zpool upgrade` on boot pools.", title="Tool Updates", severity="warning", timeout=20)
+
+        self._confirm(f"⬆ Update {names}?", body, "Run Update", go, variant="warning")
+
+    def _tu_offer_restarts(self) -> None:
+        mounts = [m["unit_name"] for m in self.state.get("mounts", []) if m.get("unit_name")]
+        rt = [sync_unit_name(j) for j in self.state.get("syncs", []) if j.get("trigger") == "realtime"]
+        active = [u for u in mounts + rt if run_systemctl_user("is-active", u)[1].strip() == "active"]
+        if not active:
+            return
+
+        def go() -> None:
+            failed = [u for u in active if not run_systemctl_user("restart", u)[0]]
+            self.refresh_all()
+            self.set_status(f"🔄 Restarted {len(active) - len(failed)} service(s) on the new rclone"
+                            + (f"; ⚠️ failed: {', '.join(failed)}" if failed else "."))
+
+        self._confirm("Restart rclone mounts & real-time syncs?",
+                      "They're still running the old rclone. Restarting picks up the new version:\n\n"
+                      + "\n".join(f"• {u}" for u in active)
+                      + "\n\n[yellow]Programs with files open on a mount may see errors while it restarts.[/yellow]",
+                      "Restart Now", go, variant="warning")
+
+    # =========================================================================================
     # --- UPDATES (APP SIDE) ---
     # =========================================================================================
     def _compose_updates_pane(self) -> ComposeResult:
@@ -12381,8 +21085,47 @@ class BackupManagerApp(App):
             else:
                 self.set_status(f"✅ You're up to date ({APP_VERSION}).")
 
+    def _watch_script_file(self) -> None:
+        """Every 30 s: has backupmanager.py been replaced by a newer version while this one runs? A running
+        copy keeps its old code until restarted, which made new features look missing."""
+        path = running_script_path()
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return
+        if getattr(self, "_script_mtime", None) is None:
+            self._script_mtime = mtime
+            return
+        if mtime == self._script_mtime:
+            return
+        self._script_mtime = mtime
+        try:
+            with open(path, errors="replace") as fh:
+                ver = _version_in(fh.read(16384))
+        except OSError:
+            return
+        if not ver or version_tuple(ver) <= version_tuple(APP_VERSION) or ver == getattr(self, "newer_on_disk", ""):
+            return
+        self.newer_on_disk = ver
+        btn = self.query_one("#btn-update-available", Button)
+        btn.label = f"⟳ Restart for {ver}"
+        btn.remove_class("hidden")
+        self.notify(f"backupmanager {ver} was saved to {path.name}, but this window is still running {APP_VERSION}. "
+                    "Click ⟳ Restart in the top bar (or quit and start it again) to use the new version.",
+                    title="Newer version saved", severity="warning", timeout=30)
+
     def _handle_update_button(self, bid: str) -> bool:
-        if bid == "btn-update-available":
+        if bid == "btn-update-available" and getattr(self, "newer_on_disk", ""):
+            ver = self.newer_on_disk
+
+            def go() -> None:
+                self.restart_after_exit = True
+                self.exit()
+
+            self._confirm(f"Restart into {ver}?", f"Closes this window ({APP_VERSION}) and starts the version saved in "
+                          f"[bold]{running_script_path()}[/bold]. Your jobs, mounts and settings are not affected.",
+                          "Restart Now", go, variant="primary")
+        elif bid == "btn-update-available":
             self._switch_to_view("view-updates")
         elif bid == "btn-upd-check":
             self.update_checking = True
@@ -12433,13 +21176,15 @@ class BackupManagerApp(App):
         if isinstance(self.screen, NavMenuModal) or len(self.screen_stack) > 1:
             return  # not over another dialog
 
-        def chosen(view_id: str | None) -> None:
-            if view_id:
+        def chosen(choice: str | None) -> None:
+            if choice:
+                cat, _, view_id = choice.partition("|")
+                self.nav_cat = cat
                 self._switch_to_view(view_id)
             else:
                 self.call_after_refresh(self._focus_view_table, self.current_view)
 
-        self.push_screen(NavMenuModal(self.current_view), chosen)
+        self.push_screen(NavMenuModal(self.current_view, getattr(self, "nav_cat", None)), chosen)
 
     def _setup_themes(self) -> None:
         for t in make_custom_themes():
@@ -12518,7 +21263,17 @@ class BackupManagerApp(App):
             return True
         if self._handle_update_button(bid):
             return True
+        if self._handle_toolupdates_button(bid):
+            return True
+        if self._handle_fstab_button(bid) or self._handle_smb_button(bid) or self._handle_nfs_button(bid):
+            return True
+        if self._handle_syscheck_button(bid) or self._handle_rsync_button(bid) or self._handle_osalerts_button(bid):
+            return True
         if self._handle_cfgbak_button(bid):
+            return True
+        if self._handle_disks_button(bid) or self._handle_perms_button(bid):
+            return True
+        if self._handle_wg_button(bid) or self._handle_health_button(bid):
             return True
         if self._handle_sshc_button(bid):
             return True
@@ -12552,9 +21307,13 @@ class BackupManagerApp(App):
             "btn-bsnap-refresh": lambda: (self._prime_sudo(), self.refresh_btrfs_snapshots()),
             "btn-zsched-add": lambda: self._sched_add("zfs"),
             "btn-zsched-run": lambda: self._sched_run("zfs"),
+            "btn-zsched-edit": lambda: self._sched_edit("zfs"),
+            "btn-zsched-prune": lambda: self._sched_prune("zfs"),
             "btn-zsched-del": lambda: self._sched_remove("zfs"),
             "btn-bsched-add": lambda: self._sched_add("btrfs"),
             "btn-bsched-run": lambda: self._sched_run("btrfs"),
+            "btn-bsched-edit": lambda: self._sched_edit("btrfs"),
+            "btn-bsched-prune": lambda: self._sched_prune("btrfs"),
             "btn-bsched-del": lambda: self._sched_remove("btrfs"),
         }
         fn = handlers.get(bid)
@@ -12694,13 +21453,7 @@ class BackupManagerApp(App):
         if not is_rclone_remote(repo) and not repo.startswith(("rclone:", "ssh://")):
             repo = os.path.expanduser(repo)
 
-        for src in sources:
-            try:
-                Path(src).mkdir(parents=True, exist_ok=True)
-                if v.get("marker"):
-                    (Path(src) / ".sync").touch(exist_ok=True)
-            except OSError as e:
-                self.notify(f"Could not prepare source folder {src}: {e.strerror or e}", severity="warning")
+        self._prepare_backup_sources(sources, bool(v.get("marker")))
 
         needs_pass = eng["password"] or (engine == "tar" and v.get("encrypt"))
         pass_file = ""
@@ -12749,12 +21502,15 @@ class BackupManagerApp(App):
         self.update_dependency_indicator()
 
     def _handle_engine_button(self, bid: str) -> bool:
-        m = re.match(r"^btn-(borg|kopia|tar)-(add|edit|run|list|restore|prune|timer|del|dests)$", bid)
+        m = re.match(r"^btn-(borg|kopia|tar)-(add|edit|run|list|restore|prune|timer|del|dests|find)$", bid)
         if not m:
             return False
         engine, action = m.groups()
         if action == "add":
             self._open_backup_job_modal(engine)
+            return True
+        if action == "find":
+            self._open_repo_finder(engine)
             return True
         job = self._table_row(f"{engine}-table", self._engine_jobs(engine))
         if not job:
@@ -12808,6 +21564,14 @@ class BackupManagerApp(App):
         args = {"run": [], "list": ["--list"], "prune": ["--prune-only"]}[action]
         label = {"run": "backup", "list": "listing", "prune": "prune"}[action]
         self.set_status(f"⏳ Running {engine} {label} for '{job['name']}'...")
+        if action == "run":
+            rc, _ = await self._run_backup_with_progress(
+                f"💾 {BACKUP_ENGINES[engine]['label']} backup — {job['name']}", [str(script)],
+                {**os.environ, "REPO_INDEX": str(repo_index)}, backup_logs_dir(engine), job["name"], restic=False)
+            self.refresh_engine_tables()
+            self.set_status(f"✅ {engine} backup completed for '{job['name']}'." if rc == 0 else
+                            f"❌ {engine} backup failed for '{job['name']}' (exit {rc}) — see the progress window.")
+            return
         try:
             proc = await asyncio.create_subprocess_exec(
                 str(script), *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
@@ -13110,6 +21874,24 @@ class BackupManagerApp(App):
         if cancel is not None and cancel.is_set():
             errors = [e for e in errors if not e.endswith("cancelled")]
             self.set_status(f"✖ Scan cancelled after {elapsed} — showing anything found so far.")
+        self.discovery_all = results
+        self._render_discovery_rows(errors, cancel)
+        if cancel is not None and cancel.is_set():
+            return
+        msg = f"🔎 Found {len(results)} backup location(s) in {elapsed}."
+        if errors:
+            msg += f" Errors: {'; '.join(errors)[:120]}"
+        self.set_status(msg + (" Select one and click 'Import Selected'." if results else ""))
+
+    def _render_discovery_rows(self, errors: list[str] | None = None, cancel=None) -> None:
+        """Results filtered by the Show: choice (the Restic / Borg / … pages open it pre-filtered)."""
+        errors = errors or []
+        try:
+            kind = str(self.query_one("#disc-filter", Select).value)
+        except Exception:
+            kind = "all"
+        results = [r for r in getattr(self, "discovery_all", [])
+                   if kind == "all" or str(r.get("tool", "")).lower().startswith(kind)]
         self.discovery_results = results
         t = self.query_one("#disc-table", DataTable)
         t.clear()
@@ -13117,14 +21899,23 @@ class BackupManagerApp(App):
             t.add_row(r["tool"], r["location"], r["detail"], "✅ Yes" if r.get("import") else "—")
         if not results:
             was_cancelled = cancel is not None and cancel.is_set()
-            t.add_row("-", "Scan cancelled — nothing found yet" if was_cancelled else "No existing backups found",
+            hidden = len(getattr(self, "discovery_all", [])) - len(results)
+            t.add_row("-", "Scan cancelled — nothing found yet" if was_cancelled else
+                      (f"Nothing of this kind ({hidden} other result(s) hidden by Show:)" if hidden else
+                       "No existing backups found"),
                       "; ".join(errors) or ("" if was_cancelled else "Try a deeper scan or a sub-path"), "")
-        if cancel is not None and cancel.is_set():
-            return
-        msg = f"🔎 Found {len(results)} backup location(s) in {elapsed}."
-        if errors:
-            msg += f" Errors: {'; '.join(errors)[:120]}"
-        self.set_status(msg + (" Select one and click 'Import Selected'." if results else ""))
+
+    def _open_repo_finder(self, kind: str) -> None:
+        """Restic / Borg / Kopia / Tar pages: open the backup finder showing only that kind."""
+        self.nav_cat = "cat-backup"
+        self._switch_to_view("view-discover")
+        try:
+            self.query_one("#disc-filter", Select).value = kind
+        except Exception:
+            pass
+        self._render_discovery_rows()
+        self.set_status(f"Pick a local disk or remote (and folder), then 🔎 Scan — only {kind} backups are shown; "
+                        "Import Selected adds one as a job.")
 
     def _discovery_import_selected(self) -> None:
         r = self._table_row("disc-table", self.discovery_results)
@@ -13549,7 +22340,8 @@ class BackupManagerApp(App):
         for j in self._snapshot_jobs(fs):
             state = run_systemctl_system_status(f"{snapshot_unit_base(j)}.timer")
             third = ("yes" if j.get("recursive") else "no") if fs == "zfs" else j.get("dest_dir", "")
-            t.add_row(j["name"], j["target"], third, j["schedule"], str(j.get("keep")),
+            rot = f"newest {j.get('keep')}" + (f" / ≤{j['max_days']}d" if j.get("max_days") else "")
+            t.add_row(j["name"], j["target"], third, j["schedule"], rot,
                       f"● {state}" if state == "active" else f"○ {state}")
 
     def _sched_add(self, fs: str) -> None:
@@ -13576,7 +22368,11 @@ class BackupManagerApp(App):
             {"kind": "select", "id": "sched-preset", "label": "Schedule Preset:",
              "options": [o for o in SCHEDULE_PRESETS if o[1] != "manual"], "value": "hourly"},
             {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar Expression:", "value": "hourly"},
-            {"kind": "input", "id": "keep", "label": "Keep newest N automatic snapshots:", "value": "24"},
+            {"kind": "input", "id": "keep", "label": "Rotation: keep the newest N automatic snapshots:", "value": "24"},
+            {"kind": "input", "id": "max_days", "label": "Rotation: also delete automatic snapshots older than N days "
+                                                        "(0 = no age limit):", "value": "0"},
+            {"kind": "note", "value": "[dim]Each run takes a snapshot, then rotates: the newest automatic snapshot "
+                                      "always survives, manual ones are never touched.[/dim]"},
         ]
         if fs == "zfs":
             fields.append({"kind": "checkbox", "id": "recursive", "label": "Recursive (-r): include child datasets",
@@ -13594,8 +22390,10 @@ class BackupManagerApp(App):
             try:
                 if int(v.get("keep", "0")) < 1:
                     return "Keep must be at least 1."
+                if int(v.get("max_days") or 0) < 0:
+                    return "Days can't be negative."
             except ValueError:
-                return "Keep must be a whole number."
+                return "Keep and days must be whole numbers."
             return None
 
         def handle(v: dict | None) -> None:
@@ -13604,6 +22402,7 @@ class BackupManagerApp(App):
             job = {
                 "name": sanitize_slug(v["name"]), "fs": fs, "target": v["target"],
                 "schedule": v["sched-custom"], "keep": int(v["keep"]), "recursive": bool(v.get("recursive")),
+                "max_days": int(v.get("max_days") or 0),
             }
             if fs == "btrfs":
                 job["dest_dir"] = os.path.expanduser(v.get("dest") or str(Path(v["target"]) / ".snapshots"))
@@ -13629,6 +22428,75 @@ class BackupManagerApp(App):
         (self.refresh_zfs_snapshots if fs == "zfs" else self.refresh_btrfs_snapshots)()
         self.set_status(f"✅ Ran snapshot schedule '{j['name']}'." if res.returncode == 0
                         else f"❌ {(res.stderr or res.stdout).strip()}")
+
+    def _sched_edit(self, fs: str) -> None:
+        j = self._sched_selected(fs)
+        if not j:
+            return
+        fields = [
+            {"kind": "note", "value": f"[bold]{j['name']}[/bold] — {j['target']}"},
+            {"kind": "select", "id": "sched-preset", "label": "Schedule Preset:",
+             "options": [o for o in SCHEDULE_PRESETS if o[1] != "manual"], "value": "CUSTOM"},
+            {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar Expression:", "value": j["schedule"]},
+            {"kind": "input", "id": "keep", "label": "Rotation: keep the newest N automatic snapshots:",
+             "value": str(j.get("keep", 24))},
+            {"kind": "input", "id": "max_days", "label": "Rotation: also delete automatic snapshots older than N days "
+                                                        "(0 = no age limit):", "value": str(j.get("max_days", 0))},
+            {"kind": "note", "value": "[dim]Lowering the limits deletes the extra snapshots on the next run — "
+                                      "or now, with 🧹 Prune Now.[/dim]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if not v.get("sched-custom") or v["sched-custom"].lower() == "manual":
+                return "Enter an OnCalendar schedule."
+            try:
+                if int(v["keep"]) < 1 or int(v.get("max_days") or 0) < 0:
+                    return "Keep must be at least 1 and days 0 or more."
+            except ValueError:
+                return "Keep and days must be whole numbers."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            j.update({"schedule": v["sched-custom"].strip(), "keep": int(v["keep"]),
+                      "max_days": int(v.get("max_days") or 0)})
+            ok, msg = generate_snapshot_job(j)
+            save_state(self.state)
+            self._refresh_snapshot_schedules(fs)
+            self.set_status(f"✅ {msg}" if ok else f"❌ {msg}")
+
+        self.push_screen(FormModal(f"✏️ Edit Snapshot Schedule '{j['name']}'", fields, "Save", "success", validate),
+                         go)
+
+    def _sched_prune(self, fs: str) -> None:
+        j = self._sched_selected(fs)
+        if not j:
+            return
+        rule = f"keep the newest {j.get('keep')}" + (f", and none older than {j['max_days']} days"
+                                                      if j.get("max_days") else "")
+
+        def go() -> None:
+            if not self._prime_sudo():
+                return
+            ok, msg = generate_snapshot_job(j)   # older scripts don't know --prune-only yet
+            if not ok:
+                self.set_status(f"❌ {msg}")
+                return
+            script = _snapshot_lib_dir(snapshot_unit_base(j)) / f"{snapshot_unit_base(j)}.sh"
+            res = subprocess.run(["sudo", "-n", str(script), "--prune-only"], capture_output=True, text=True,
+                                 timeout=600)
+            out = (res.stdout + res.stderr).strip()
+            (self.refresh_zfs_snapshots if fs == "zfs" else self.refresh_btrfs_snapshots)()
+            n = sum(1 for l in out.splitlines() if l.startswith(("Destroyed", "Delete subvolume")))
+            self.set_status(f"✅ Pruned '{j['name']}': {n} snapshot(s) removed." if res.returncode == 0
+                            else f"❌ Prune failed: {out[-200:]}")
+            if out:
+                self._show_text(f"Prune '{j['name']}'", out)
+
+        self._confirm(f"Prune automatic snapshots of '{j['name']}' now?",
+                      f"Applies the rotation without taking a new snapshot: {rule}. "
+                      "Snapshots you took by hand aren't touched.", "Prune", go, "warning")
 
     def _sched_remove(self, fs: str) -> None:
         j = self._sched_selected(fs)
@@ -13843,6 +22711,12 @@ class BackupManagerApp(App):
                 yield Button("📋 Copy ssh Command", id="btn-sshc-copy")
                 yield Button("Refresh", id="btn-sshc-refresh")
             with Horizontal(classes="toolbar"):
+                yield Button("🛰️ Manage Remote System", variant="warning", id="btn-sshc-manage")
+                yield Button("📦 Deploy to Hosts…", variant="success", id="btn-sshc-deploy")
+                yield Button("🧹 Remove from Host…", id="btn-sshc-undeploy")
+                yield Button("🔍 Check Remote Versions", id="btn-sshc-versions")
+
+            with Horizontal(classes="toolbar"):
                 yield Label("Run a command instead of a shell (optional):", classes="inline-chk")
                 yield Input(placeholder="e.g. htop, or sudo apt update && sudo apt upgrade", id="sshc-cmd")
             yield DataTable(id="sshc-table")
@@ -13864,12 +22738,13 @@ class BackupManagerApp(App):
         self.sshc_hosts = rows
         t = self.query_one("#sshc-table", DataTable)
         t.clear()
+        known = self.state.get("remote_versions", {})
         for h in rows:
             name = h.get("alias") or h["host"]
             t.add_row(name, h.get("host") or "-", h.get("user") or "(default)", str(h.get("port") or 22),
-                      h.get("key_file") or "(default)", h["from"])
+                      h.get("key_file") or "(default)", h["from"], remote_status_text(known.get(self._remote_key(h))))
         if not rows:
-            t.add_row("No hosts yet", "-", "-", "-", "-", "Add some on 'SSH: Keys, Hosts & Network Scan'")
+            t.add_row("No hosts yet", "-", "-", "-", "-", "Add some on 'SSH: Keys, Hosts & Network Scan'", "")
 
     def _ssh_open_session(self, h: dict, command: str = "") -> None:
         args = ssh_session_command(h, command)
@@ -13893,6 +22768,281 @@ class BackupManagerApp(App):
                     pass
         self.set_status(f"Closed SSH session with {who}" + (f" (exit code {rc})" if rc not in (0, 130) else "") + ".")
 
+    # --- Manage a remote system: run this backupmanager there ---
+    @staticmethod
+    def _remote_key(h: dict) -> str:
+        return h.get("alias") or f"{h.get('user', '')}@{h['host']}:{h.get('port') or 22}"
+
+    @work(thread=True, exclusive=True, group="remote-versions")
+    def _remote_versions_worker(self, hosts: list[dict]) -> None:
+        results: dict[str, dict] = {}
+        lock = threading.Lock()
+
+        def one(h: dict) -> None:
+            info = probe_remote_batch(h)
+            with lock:
+                results[self._remote_key(h)] = info
+
+        threads = [threading.Thread(target=one, args=(h,), daemon=True) for h in hosts]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=30)
+        self.call_from_thread(self._remote_versions_done, results)
+
+    def _remote_versions_done(self, results: dict) -> None:
+        self.state.setdefault("remote_versions", {}).update(results)
+        save_state(self.state)
+        self.refresh_ssh_connect()
+        older = [k for k, v in results.items() if "older" in remote_status_text(v) or v.get("version") == ""
+                 and not v.get("error")]
+        self.set_status(f"✅ Checked {len(results)} host(s)." + (f" Not installed or older on: {', '.join(older)} — "
+                        "🛰️ Manage Remote System installs/updates it." if older else "")
+                        + " Hosts that need a password show 'needs password/key' (Manage still works).")
+
+    def _remote_install(self, h: dict, data: bytes, digest: str) -> tuple[dict | None, str]:
+        """Inside a suspended terminal: probe the host and install/update this script. (info, problem)."""
+        who = h.get("alias") or (f"{h['user']}@{h['host']}" if h.get("user") else h["host"])
+        print(f">>> Checking {who} (Python, OS, installed backupmanager)…", flush=True)
+        try:
+            res = subprocess.run(remote_ssh(h, REMOTE_PROBE), text=True, stdout=subprocess.PIPE, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"!!! Couldn't run ssh: {e}")
+            res = None
+        if res is None or res.returncode == 255:
+            note = f"Couldn't connect to {who}."
+            print(f"\n!!! {note} Check the host, your key or password, and that sshd runs there.")
+            return None, note
+        info = parse_remote_probe(res.stdout)
+        print(f"    OS: {info['os'] or 'unknown'} · Python: {info['pyver'] or 'none'} · "
+              f"backupmanager: {info['version'] or 'not installed'}")
+        if not info["python"] or (info["pyver"] and version_tuple(info["pyver"]) < REMOTE_MIN_PY):
+            note = f"{who} needs Python 3.10 or newer."
+            print(f"\n!!! {note} On that machine run:\n      {remote_python_hint(info['osid'])}\n    then try again.")
+            return info, note
+        rv = info["version"]
+        if rv and version_tuple(rv) > version_tuple(APP_VERSION):
+            print(f"    {who} already has a newer backupmanager ({rv}); keeping it.")
+            return info, ""
+        if rv == APP_VERSION:
+            print("    Already up to date.")
+            return info, ""
+        print(f">>> {'Updating' if rv else 'Installing'} backupmanager {APP_VERSION} at {REMOTE_SCRIPT} on {who}…",
+              flush=True)
+        copy = ('set -e; d="$HOME/.local/bin"; mkdir -p "$d"; cat > "$d/.backupmanager.py.tmp"; '
+                'sum=$(sha256sum "$d/.backupmanager.py.tmp" | cut -d" " -f1); '
+                f'if [ "$sum" != "{digest}" ]; then rm -f "$d/.backupmanager.py.tmp"; '
+                'echo "CHECKSUM MISMATCH"; exit 3; fi; '
+                'chmod 755 "$d/.backupmanager.py.tmp"; '
+                '[ -f "$d/backupmanager.py" ] && cp -p "$d/backupmanager.py" "$d/backupmanager.py.bak" || true; '
+                'mv -f "$d/.backupmanager.py.tmp" "$d/backupmanager.py"; echo COPIED')
+        try:
+            cp = subprocess.run(remote_ssh(h, copy), input=data, stdout=subprocess.PIPE, timeout=300)
+            copied = cp.returncode == 0 and b"COPIED" in cp.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            copied = False
+        if not copied:
+            note = f"Copying to {who} failed."
+            print(f"\n!!! {note} Nothing was changed there.")
+            return info, note
+        print("    Copied and checksum verified.")
+        info["version"] = APP_VERSION
+        return info, ""
+
+    def _remote_login_setup(self, h: dict, mode: str, add_cmd: bool, purge: bool = False) -> tuple[dict, str]:
+        """Inside a suspended terminal: set (or remove) the SSH-login hook and the `backupmanager` command."""
+        args = [mode, "1" if add_cmd else "0"] + (["purge"] if purge else [])
+        try:
+            res = subprocess.run(remote_ssh(h, "python3 - " + " ".join(args)), input=REMOTE_LOGIN_SETUP, text=True,
+                                 stdout=subprocess.PIPE, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return {}, f"couldn't change the login files: {e}"
+        out = parse_remote_probe("")
+        warn = ""
+        for line in res.stdout.splitlines():
+            k, _, v = line.partition("=")
+            if k == "BM_EDITED":
+                print(f"    Updated {v} (a backup of the original is kept as {os.path.basename(v)}.bak-backupmanager)")
+            elif k == "BM_CMD":
+                out["command"] = "yes" if v == "yes" else ""
+                print("    Added the `backupmanager` command." if v == "yes" else "    Removed the `backupmanager` command.")
+            elif k == "BM_SCRIPT":
+                print("    Removed ~/.local/bin/backupmanager.py.")
+            elif k == "BM_WARN":
+                warn = v
+                print(f"    ⚠️ Note: {v}.")
+        if res.returncode != 0 or "BM_DONE=1" not in res.stdout:
+            return out, "couldn't change the login files there"
+        out["login"] = "" if mode in ("off", "remove") else mode
+        return out, ""
+
+    def _remote_close(self, h: dict) -> None:
+        try:
+            subprocess.run(remote_ssh_close(h), capture_output=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def _local_script_bytes(self) -> tuple[bytes, str] | None:
+        try:
+            data = running_script_path().read_bytes()
+        except OSError as e:
+            self.set_status(f"⚠️ Can't read this script ({running_script_path()}): {e.strerror or e}")
+            return None
+        return data, hashlib.sha256(data).hexdigest()
+
+    def _remember_remote(self, h: dict, info: dict | None, extra: dict | None = None) -> None:
+        if info:
+            self.state.setdefault("remote_versions", {})[self._remote_key(h)] = {**info, **(extra or {})}
+
+    def _manage_remote(self, h: dict) -> None:
+        who = h.get("alias") or (f"{h['user']}@{h['host']}" if h.get("user") else h["host"])
+        got = self._local_script_bytes()
+        if not got:
+            return
+        data, digest = got
+        note = ""
+        with self.suspend():
+            print("\033[2J\033[H", end="")
+            print(f"🛰️  Managing {who} with backupmanager {APP_VERSION}\n")
+            info, note = self._remote_install(h, data, digest)
+            if info is not None and not note:
+                print(f"\n>>> Starting backupmanager on {who}. Quit it (q) to come back here.\n"
+                      "    The first start there sets up its interface library, as it did here.\n", flush=True)
+                time.sleep(1.5)
+                try:
+                    rc = subprocess.run(remote_ssh(h, "BACKUPMANAGER_RUNNING=1 python3 ~/.local/bin/backupmanager.py",
+                                                   tty=True)).returncode
+                except (OSError, KeyboardInterrupt):
+                    rc = 130
+                if rc not in (0, 130):
+                    note = f"backupmanager on {who} exited with code {rc}."
+            self._remote_close(h)
+            if note:
+                try:
+                    input("\nPress Enter to return to backupmanager… ")
+                except EOFError:
+                    pass
+        self._remember_remote(h, info)
+        save_state(self.state)
+        self.refresh_ssh_connect()
+        self.set_status(("⚠️ " + note) if note else f"Back from {who}.")
+
+    # --- Deploy to one or more hosts (no session), with an optional start-at-SSH-login ---
+    def _deploy_dialog(self) -> None:
+        hosts = [h for h in getattr(self, "sshc_hosts", []) if h.get("host")]
+        if not hosts:
+            self.set_status("No hosts yet — add some on 'SSH: Keys, Hosts & Network Scan' first.")
+            return
+        sel = self._query_selected_sshc_index()
+        fields = [{"kind": "note", "value": f"Installs or updates backupmanager {APP_VERSION} at {REMOTE_SCRIPT} on each "
+                                            "ticked host (checksum-verified, never downgrades). Hosts that use a "
+                                            "password ask for it once in the terminal."}]
+        for i, h in enumerate(hosts):
+            name = h.get("alias") or (f"{h['user']}@{h['host']}" if h.get("user") else h["host"])
+            known = remote_status_text(self.state.get("remote_versions", {}).get(self._remote_key(h)))
+            fields.append({"kind": "checkbox", "id": f"h{i}", "label": f"{name}  [{known}]", "value": i == sel})
+        fields += [
+            {"kind": "checkbox", "id": "cmd", "label": "Add a `backupmanager` command there (in ~/.local/bin)",
+             "value": True},
+            {"kind": "select", "id": "mode", "label": "When you log in to these hosts over SSH:", "options": LOGIN_MODES},
+            {"kind": "note", "value": "[dim]Starting at login only happens for an interactive `ssh host` with a "
+                                      "terminal — never for scp, rsync, sftp, commands run over ssh, or tmux/screen. "
+                                      "It's a small block at the end of ~/.bashrc (and ~/.zshrc if used), clearly "
+                                      "marked, with a backup of the original; change or remove it here any time.[/dim]"},
+        ]
+
+        def validate(v):
+            return None if any(v.get(f"h{i}") for i in range(len(hosts))) else "Tick at least one host."
+
+        def go(v):
+            if not v:
+                return
+            chosen = [h for i, h in enumerate(hosts) if v.get(f"h{i}")]
+            self._deploy_run(chosen, v["mode"], v["cmd"])
+
+        self.push_screen(FormModal("📦 Deploy backupmanager to hosts", fields, "Deploy", "success", validate), go)
+
+    def _query_selected_sshc_index(self) -> int:
+        try:
+            r = self.query_one("#sshc-table", DataTable).cursor_row
+            return r if r is not None else 0
+        except Exception:
+            return 0
+
+    def _deploy_run(self, hosts: list[dict], mode: str, add_cmd: bool) -> None:
+        got = self._local_script_bytes()
+        if not got:
+            return
+        data, digest = got
+        results = []
+        with self.suspend():
+            print("\033[2J\033[H", end="")
+            print(f"📦 Deploying backupmanager {APP_VERSION} to {len(hosts)} host(s)\n")
+            for h in hosts:
+                who = h.get("alias") or (f"{h['user']}@{h['host']}" if h.get("user") else h["host"])
+                print(f"━━━ {who} ━━━")
+                info, note = self._remote_install(h, data, digest)
+                extra = {}
+                if info is not None and not note:
+                    extra, note = self._remote_login_setup(h, mode, add_cmd)
+                    if not note:
+                        how = {"off": "doesn't start at login", "ask": "asks at SSH login",
+                               "always": "starts at SSH login"}[mode]
+                        print(f"    ✅ Ready — {how}" + (". Run `backupmanager` there any time." if add_cmd else "."))
+                self._remote_close(h)
+                self._remember_remote(h, info, {k: v for k, v in extra.items() if k in ("login", "command")})
+                results.append((who, note))
+                print()
+            ok = [w for w, n in results if not n]
+            bad = [f"{w}: {n}" for w, n in results if n]
+            print(f"Done: {len(ok)} of {len(results)} host(s) deployed." + ("\nProblems:\n  " + "\n  ".join(bad) if bad else ""))
+            try:
+                input("\nPress Enter to return to backupmanager… ")
+            except EOFError:
+                pass
+        save_state(self.state)
+        self.refresh_ssh_connect()
+        bad = [w for w, n in results if n]
+        self.set_status(f"📦 Deployed to {len(results) - len(bad)} of {len(results)} host(s)."
+                        + (f" ⚠️ Problems: {', '.join(bad)}." if bad else ""))
+
+    def _undeploy_dialog(self, h: dict) -> None:
+        who = h.get("alias") or (f"{h['user']}@{h['host']}" if h.get("user") else h["host"])
+        fields = [
+            {"kind": "note", "value": f"Removes backupmanager's login block from ~/.bashrc / ~/.zshrc on [bold]{who}[/bold] "
+                                      "and the `backupmanager` command."},
+            {"kind": "checkbox", "id": "purge", "label": "Also delete ~/.local/bin/backupmanager.py there", "value": False},
+            {"kind": "note", "value": "[dim]Its settings, jobs, mounts and timers on that machine "
+                                      "(~/.config/backupmanager, systemd units) are not touched — remove those from "
+                                      "backupmanager on that host first if you want them gone.[/dim]"},
+        ]
+
+        def go(v):
+            if v is None:
+                return
+            note = ""
+            with self.suspend():
+                print("\033[2J\033[H", end="")
+                print(f"🧹 Removing backupmanager's login setup from {who}\n")
+                extra, note = self._remote_login_setup(h, "remove", False, purge=v["purge"])
+                self._remote_close(h)
+                print("\n" + (f"!!! {note}" if note else "✅ Done."))
+                try:
+                    input("\nPress Enter to return to backupmanager… ")
+                except EOFError:
+                    pass
+            known = self.state.setdefault("remote_versions", {}).get(self._remote_key(h))
+            if known and not note:
+                known["login"] = ""
+                known["command"] = ""
+                if v["purge"]:
+                    known["version"] = ""
+            save_state(self.state)
+            self.refresh_ssh_connect()
+            self.set_status(f"⚠️ {who}: {note}" if note else f"🧹 Removed backupmanager's login setup from {who}.")
+
+        self.push_screen(FormModal(f"🧹 Remove from {who}", fields, "Remove", "warning"), go)
+
     def _sshc_selected(self) -> dict | None:
         return self._table_row("sshc-table", getattr(self, "sshc_hosts", []))
 
@@ -13913,6 +23063,23 @@ class BackupManagerApp(App):
             if h:
                 self._copy_text_with_feedback(" ".join(shlex.quote(a) for a in ssh_session_command(h, cmd)),
                                               "ssh command")
+        elif bid == "btn-sshc-manage":
+            h = self._sshc_selected()
+            if h and h.get("host") and h["host"] != "-":
+                self._manage_remote(h)
+        elif bid == "btn-sshc-deploy":
+            self._deploy_dialog()
+        elif bid == "btn-sshc-undeploy":
+            h = self._sshc_selected()
+            if h and h.get("host"):
+                self._undeploy_dialog(h)
+        elif bid == "btn-sshc-versions":
+            hosts = [h for h in getattr(self, "sshc_hosts", []) if h.get("host")]
+            if not hosts:
+                self.set_status("No hosts to check yet.")
+            else:
+                self.set_status(f"🔍 Checking backupmanager on {len(hosts)} host(s) (key-based logins only)…")
+                self._remote_versions_worker(hosts)
         elif bid == "btn-sshc-refresh":
             self.refresh_ssh_page()
             self.refresh_ssh_connect()
@@ -13945,7 +23112,7 @@ class BackupManagerApp(App):
         for tid, cols in (
             ("ssh-keys-table", ("Key", "Type", "Comment", "Public Key File")),
             ("ssh-hosts-table", ("Host", "User", "Port", "Key File", "rclone Remote", "Last Verified", "Hardening")),
-            ("sshc-table", ("Name", "Host", "User", "Port", "Key File", "From")),
+            ("sshc-table", ("Name", "Host", "User", "Port", "Key File", "From", "backupmanager")),
         ):
             t = self.query_one(f"#{tid}", DataTable)
             t.add_columns(*cols)
@@ -14430,6 +23597,10 @@ class BackupManagerApp(App):
                          ("Never allow root to log in", "no")],
              "value": prev.get("root", "keep")},
             {"kind": "note", "value": "[bold]IP addresses[/bold]"},
+            {"kind": "note", "value": "[bold yellow]⚠️ Before blocking by address:[/bold yellow] the computer you SSH "
+                                      "from needs a [bold]static IP[/bold] (or a DHCP reservation on your router). If "
+                                      "its address changes, it's no longer on the allowed list and you're locked "
+                                      "out of this host."},
             {"kind": "select", "id": "ip_mode", "label": "Block by address:", "options": IP_BLOCK_MODES,
              "value": prev.get("ip_mode", "none")},
             {"kind": "input", "id": "allow_nets",
@@ -14526,6 +23697,14 @@ class BackupManagerApp(App):
                 {"kind": "text", "value": conf}]
         for n in notes:
             body.append({"kind": "note", "value": f"[yellow]• {n}[/yellow]"})
+        ip_limited = opts.get("ip_mode", "none") != "none" or opts.get("password") == "except"
+        if ip_limited:
+            body.append({"kind": "note", "value": "[bold red]⚠️ These settings let you in only from certain IP addresses. "
+                                                  "Make sure every computer you SSH from has a static IP or a DHCP "
+                                                  "reservation — if its address changes you'll be locked out (the "
+                                                  "automatic rollback only covers the next few minutes).[/bold red]"})
+            body.append({"kind": "checkbox", "id": "ack_ip",
+                         "label": "The computers I SSH from have static / reserved IP addresses", "value": False})
         body.append({"kind": "note", "value": "Then: sshd checks the file → a rollback is armed → sshd reloads "
                                               "(open sessions stay connected) → a brand-new key login is tested. Only "
                                               "if that works is the rollback cancelled."})
@@ -14537,7 +23716,12 @@ class BackupManagerApp(App):
                 return
             self._apply_harden(h, opts, conf, token, helper)
 
-        self.push_screen(FormModal("🛡️ Apply SSH hardening?", body, "Apply to Host", "warning"), handle)
+        def validate(v: dict) -> str | None:
+            if ip_limited and not v.get("ack_ip"):
+                return "Confirm the static-IP point (or go back and loosen the address rules)."
+            return None
+
+        self.push_screen(FormModal("🛡️ Apply SSH hardening?", body, "Apply to Host", "warning", validate), handle)
 
     def _apply_harden(self, h: dict, opts: dict, conf: str, token: str, helper: str) -> None:
         target = f"{h['user']}@{h['host']}"
@@ -14664,18 +23848,23 @@ class BackupManagerApp(App):
         "btn-restart-sync": "view-syncs",
         "btn-sync-markers": "view-syncs",
         "btn-sync-checkmarkers": "view-syncs",
+        "btn-sync-lost": "view-syncs",
         "btn-remote-mount": "view-mounts",
         "btn-remote-sync": "view-syncs",
         "btn-save-settings": "view-settings",
         "btn-add-restic": "view-restic",
         "btn-edit-restic": "view-restic",
         "btn-run-restic": "view-restic",
+        "btn-sync-wipe": "view-syncs",
         "btn-snap-restic": "view-restic",
         "btn-prune-restic": "view-restic",
         "btn-toggle-restic-timer": "view-restic",
         "btn-zfs-create": "view-zfs",
         "btn-zfs-edit": "view-zfs",
         "btn-zfs-tune-sql": "view-zfs",
+        "btn-zfs-pstatus": "view-zfs",
+        "btn-zfs-pexport": "view-zfs",
+        "btn-zfs-pimport": "view-zfs",
         "btn-btrfs-create": "view-btrfs",
         "btn-btrfs-edit": "view-btrfs",
         "btn-btrfs-tune-sql": "view-btrfs",
@@ -14694,7 +23883,9 @@ class BackupManagerApp(App):
             return
 
         if bid == "btn-check-current-deps":
-            self.show_dependency_report()
+            # Straight to the full summary: what's missing, which package provides it, what it's for.
+            self.nav_cat = "cat-system"
+            self._switch_to_view("view-syscheck")
 
         # --- LOGS TAB ---
         elif bid == "btn-copy-selected":
@@ -14744,22 +23935,8 @@ class BackupManagerApp(App):
             if not shutil.which("rclone"):
                 self.check_utility_dependencies("view-remotes", silent_if_ok=False)
                 return
-            before = {r["name"] for r in get_rclone_remotes_detailed()}
-            with self.suspend():
-                subprocess.run(["rclone", "config"])
-            self.refresh_all()
-            new_remotes = [r["name"] for r in self.remotes_list if r["name"] not in before]
-            if new_remotes:
-                self.set_status(f"Added remote(s): {', '.join(new_remotes)}")
-                self._confirm(
-                    "🔎 Look for existing backups?",
-                    f"New remote(s): [bold]{', '.join(new_remotes)}[/bold]\n\n"
-                    "Scan them for existing Restic, Borg, Kopia, Clonezilla and tar backups so you can import them "
-                    "as jobs? (Large remotes can take a few minutes.)",
-                    "Scan Now", lambda: self._start_discovery(new_remotes), variant="success",
-                )
-            else:
-                self.set_status("Returned from rclone config.")
+            self._rclone_menu()
+
 
         elif bid in ("btn-remote-mount", "btn-remote-sync"):
             rt = self.query_one("#remotes-table", DataTable)
@@ -14928,22 +24105,18 @@ class BackupManagerApp(App):
         elif bid == "btn-del-sync":
             job = self._selected_sync_job()
             if job:
-                def go() -> None:
-                    if job.get("trigger") == "cron-root" and not self._prime_sudo():
-                        self.set_status("Removing a root-scheduled job needs sudo.")
-                        return
-                    notes = remove_sync_job(job)
-                    self.state["syncs"] = [j for j in self.state["syncs"] if j is not job]
-                    save_state(self.state)
-                    self.refresh_all()
-                    if self.log_streaming:
-                        self.restart_log_stream()
-                    self.set_status(f"Removed sync job {job['id']}" + (f" ({'; '.join(notes)})" if notes else "")
-                                    + ". The .sync markers and your files were left alone.")
+                self._confirm_remove_sync_job(job)
 
-                self._confirm("Remove sync job?", f"Remove [bold]{job.get('label') or job['id']}[/bold]\n"
-                              f"{job['source']} → {job['dest']}\n\nIts script, service and cron entry are "
-                              "removed. No files are deleted on either side.", "Remove", go)
+        elif bid == "btn-sync-wipe":
+            job = self._selected_sync_job()
+            if job:
+                sides = [loc for loc in [job["source"]] + sync_dests(job) if is_remote_location(loc)]
+                if not sides:
+                    self.set_status("Both sides of this job are on this computer — there's no remote copy to wipe. "
+                                    "Use '- Remove Job' (it never deletes files).")
+                else:
+                    self.set_status("⏳ Measuring what's stored on the remote side(s)…")
+                    self._wipe_measure_worker(job, sides)
 
         elif bid == "btn-sync-now":
             job = self._selected_sync_job()
@@ -14985,7 +24158,10 @@ class BackupManagerApp(App):
             self._create_sync_markers([job] if job else list(self.state["syncs"]), reapply=False)
 
         elif bid == "btn-sync-checkmarkers":
-            self._check_sync_markers()
+            self._check_sync_markers(announce=True)
+
+        elif bid == "btn-sync-lost":
+            self._open_lost_markers()
 
         elif bid == "btn-sync-viewscript":
             job = self._selected_sync_job()
@@ -15028,6 +24204,9 @@ class BackupManagerApp(App):
                 self.push_screen(ResticJobModal(existing=target_job), handle_edit_restic)
             else:
                 self.set_status("Select a Restic backup job row first.")
+
+        elif bid == "btn-restic-find":
+            self._open_repo_finder("restic")
 
         elif bid == "btn-run-restic":
             rst = self.query_one("#restic-table", DataTable)
@@ -15094,6 +24273,22 @@ class BackupManagerApp(App):
                 self.set_status("Select a Restic backup job row first.")
 
         # --- ZFS MANAGER ---
+        elif bid in ("btn-zfs-pstatus", "btn-zfs-pexport", "btn-zfs-pimport"):
+            if not shutil.which("zpool"):
+                self.check_utility_dependencies("view-zfs", silent_if_ok=False)
+                return
+            if bid == "btn-zfs-pimport":
+                self._zpool_import()
+                return
+            pool = self._table_row("zfs-pools-table", getattr(self, "zfs_pools", []))
+            if not pool:
+                self.set_status("Select a pool in the ZFS Pools table first.")
+                return
+            if bid == "btn-zfs-pstatus":
+                self._show_text(f"🩺 zpool status {pool['name']}", zpool_status_text(pool["name"]))
+            else:
+                self._zpool_remove(pool)
+
         elif bid == "btn-zfs-refresh":
             self.check_utility_dependencies("view-zfs", silent_if_ok=True)
             self.refresh_zfs_tables()
@@ -15120,6 +24315,13 @@ class BackupManagerApp(App):
                 )
                 self.refresh_zfs_tables()
                 self.set_status(f"✅ {msg}" if ok else f"❌ {msg}")
+                if ok and res["kind"] == "volume":
+                    zpath = f"/dev/zvol/{res['name']}"
+                    self._confirm(f"Partition and format {res['name']} now?",
+                                  f"The new volume appears as [bold]{zpath}[/bold]. Give it a partition table, a "
+                                  "partition and a filesystem, and add it to fstab — or leave it raw (for a VM disk, "
+                                  "iSCSI, swap…).", "Partition & Format…",
+                                  lambda: self._disk_prepare_new(zpath), "primary")
 
             self.push_screen(ZfsCreateModal(pool_names), handle_zfs_create)
 
@@ -15297,6 +24499,9 @@ class BackupManagerApp(App):
 
 
 if __name__ == "__main__":
+    if "--run-config-backup" in sys.argv[1:]:
+        _i = sys.argv.index("--run-config-backup")
+        sys.exit(run_scheduled_config_backup(sys.argv[_i + 1] if len(sys.argv) > _i + 1 else ""))
     app = BackupManagerApp()
     app.run()
     if getattr(app, "restart_after_exit", False):

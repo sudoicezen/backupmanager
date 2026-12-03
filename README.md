@@ -38,8 +38,9 @@ access, all from one place on Linux.
   - **on a schedule** from your **user crontab** or **root's crontab** (root jobs keep their script in
     `/usr/local/lib/backupmanager` and hand any files they create in your log/lock folders back to you).
 
-  A job only runs when the `.sync` safety marker exists on **both** sides (local folders and
-  remotes); the editor can create both for you, and the table shows each side's status. A global
+  A job only runs when the recorded `.sync` safety marker exists on **both** sides (local folders
+  and remotes); the editor can create both for you, and the table shows each side's status
+  (✅ OK, ❌ none yet, 🚫 LOST, ⛔ REPLACED). A global
   limit on parallel rclone processes is shared by all jobs, plus Discord notifications and live
   progress/speed/ETA for running jobs. Syncs that would loop through a mount — e.g. syncing
   `~/mounts/nas` (a mount of `nas:media`) with `nas:media` — are blocked, and so is creating a mount
@@ -80,9 +81,21 @@ access, all from one place on Linux.
 
 **Filesystems**
 - **ZFS:** pools, datasets and zvols; properties and tuning presets; snapshots (take, rollback,
-  clone, send to a file or remote) and automatic snapshot schedules.
+  clone, send to a file or remote) and automatic snapshot schedules with rotation (keep newest N
+  and/or delete after N days, edit, prune now).
 - **Btrfs:** subvolumes, mounts and properties; snapshots (take, restore as a writable copy, send)
-  and automatic snapshot schedules.
+  and automatic snapshot schedules with the same rotation options.
+
+**WireGuard & monitoring** (SSH / Security)
+- WireGuard tunnels (server or client), devices with QR codes, deploy to SSH hosts, and routing by network or
+  by Linux user with a kill switch.
+- Remote Health Monitor for opted-in hosts: CPU, memory, disks, network, GPU, temperature.
+
+**Disks, mounts & permissions** (Filesystems & Volumes)
+- Disks & Partitions: partition tables, partitions, formatting, wiping and mounting for disks, USB drives and
+  ZFS volumes, using stable device names; the system/boot/home disks are protected.
+- fstab → Add Mount: SMB, NFS or a local drive / partition / zvol.
+- Ownership & Permissions: presets for common uses, with a preview of every command.
 
 **Config Backup & Restore** (Logs & System)
 - Saves everything backupmanager set up or relies on into one archive: settings and job list,
@@ -96,18 +109,76 @@ access, all from one place on Linux.
   timers that were enabled, and get prompted to install the tools your restored jobs need. If
   your username/home folder changed, paths inside the restored files are updated to match.
 - After a fresh install, copy the archive to the new system (or reconnect its remote once with
-  `rclone config`), then restore — that brings back all your other remotes.
+  `rclone config`), then restore — that brings back all your other remotes. Encrypted archives ask for
+  their passphrase.
+- Scheduled config backups to several remotes and local folders at once (a USB drive is skipped while
+  it isn't plugged in), with optional encryption, rotation (keep newest N / delete after N days) and
+  Discord alerts on failure; **Prune Old Backups…** cleans up a folder by hand.
 
 **Copy buttons** use `wl-copy` (Wayland) or `xclip`/`xsel` (X11) and read the clipboard back to
 confirm the copy worked; if they can't (e.g. over SSH), they say so instead of pretending, and the
 dependency dialog's **🖥️ Show in Terminal** prints the command so you can select it with the mouse.
+
+**Local or remote?** A badge at the top left always shows where backupmanager is running: green
+**🖥️ LOCAL · hostname**, or orange-red **🛰️ REMOTE · hostname · IP** when you're on a machine over SSH or mosh
+(the window title says so too). It's detected from the SSH session — including under sudo or inside tmux —
+and About shows where you connected from.
+
+**Manage other machines:** SSH → Open a Session → **🛰️ Manage Remote System** runs backupmanager on the
+selected host, so every feature (shares, fstab, rclone, mounts, syncs, backups, Tool Updates) works there with
+that machine's own distro detected. It checks the host's Python (3.10+) and installs or updates this version at
+`~/.local/bin/backupmanager.py` (checksum-verified, previous copy kept as `.bak`, never downgrades), sharing one
+SSH connection so you type a password at most once. **📦 Deploy to Hosts…** installs or updates it on several hosts at once
+without opening it, can add a `backupmanager` command there, and can make it start when you log in over SSH —
+*ask each time* (no after 10 s) or *every time* (Enter within 3 s gives a plain shell). That's a marked block
+at the end of `~/.bashrc` / `~/.zshrc` (original backed up) that only runs for an interactive `ssh host` — never
+for scp, rsync, sftp, commands run over ssh, or tmux/screen. **🧹 Remove from Host…** undoes it (optionally
+deleting the script too). **🔍 Check Remote Versions** shows each key-based host's version and login setting.
+
+**Network Shares:**
+- **fstab: Mounts & Network Drives** — lists `/etc/fstab` with each entry's state (mounted, on access,
+  disabled). Guided **Connect SMB / Windows Share…** and **Connect NFS Share…** ask for the server, list its
+  shares/exports when it allows it, and choose where it appears, who owns the files, the SMB/NFS version and
+  when to mount (on first access by default). The connection is test-mounted before anything is saved. SMB
+  passwords go in a root-only file under `/etc/backupmanager/credentials/`, never in fstab. Network entries get
+  `_netdev,nofail` and a 30 s timeout so an offline NAS can't hang booting. Edit, enable/disable (comment
+  out), remove, mount and unmount any entry; system entries (`/`, `/boot`, swap…) need extra confirmation, and
+  an entry for a disk that isn't connected is refused without `nofail`. Every change is checked with
+  `findmnt --verify` (only new problems block it), the previous fstab is kept (last 10) and can be restored.
+- **SMB: Share a Folder** — guided Samba share: folder, name, and who may connect — named users (Samba
+  passwords asked for in the terminal), named users **plus anonymous read-only access**, or full guest access —
+  and an optional allowed network. The password-less choices show a security warning you must confirm, add
+  `map to guest = bad user` to `[global]` if it isn't set, and offer (unticked) to make the folder readable by
+  "others" when it isn't. Shares live in `/etc/samba/backupmanager-shares.conf`
+  (included from `smb.conf`, which is created on Arch where the package has none), are checked with `testparm`,
+  and the right service (`smbd` / `smb`) and SELinux label (`samba_share_t`) are handled. Your firewall is
+  only changed if you opt in: the wizard warns when firewalld/ufw may block Samba and offers an unticked option. **How to Connect** shows the Windows/macOS/Linux addresses.
+- **NFS: Share a Folder** — guided export: folder, allowed machines (your LAN suggested), read-only, and how
+  remote users map (root squash, everyone as the folder owner, or trusted root). Written to
+  `/etc/exports.d/backupmanager.exports`, applied with `exportfs -ra` and rolled back if rejected; service
+  `nfs-kernel-server` / `nfs-server` is handled, and the firewall only with your opt-in.
+- All root changes run in the terminal so you see every command; your own `/etc/exports` and `smb.conf`
+  shares are shown but left alone.
+
+**Tool Updates:** Logs & System → Tool Updates lists each tool backupmanager uses (rclone, restic, Borg,
+Kopia, ZFS, btrfs-progs, FUSE, …) with the installed version, what your distro's repositories offer and the
+newest upstream release. It knows how each one was installed (distro package, AUR, or a manual binary such as
+rclone's own installer), flags versions too old for backupmanager, ZFS tools that don't match the loaded
+kernel module, and updates that would break things (Borg 2 is held back). Each tool has notes on what to
+watch for before updating (e.g. never `zpool upgrade` a pool GRUB boots from; rclone before 1.76 loses
+OneDrive for Business downloads after April 2027). Updating runs your package manager in the terminal —
+`apt-get install --only-upgrade`, `dnf upgrade`, or a full `pacman -Syu` on Arch (with held packages
+`--ignore`d) — or `rclone selfupdate` / `restic self-update` for manual binaries, then offers to restart
+rclone mounts and real-time syncs. On Debian/Ubuntu/RHEL, where the distro's rclone is too old, it can
+install rclone.org's own .deb/.rpm. A daily background check (can be turned off) tells you when something
+needs attention.
 
 **Updates:** backupmanager checks GitHub for a newer version (at most once a day; Logs & System →
 Check for Updates to check now, install, skip a version or turn the check off). Updating keeps the
 previous file as `backupmanager.py.bak-<version>`.
 
 **Throughout:** each page checks the tools it needs. A flashing indicator in the top bar shows
-anything missing and can install it with your package manager (apt, dnf, pacman, zypper or apk).
+anything missing and installs it the right way for your distro (see Supported distributions).
 
 ## Requirements
 
@@ -115,6 +186,22 @@ anything missing and can install it with your package manager (apt, dnf, pacman,
 - **Python 3.10+**
 - Everything else (rclone, restic, borg, kopia, zfs, btrfs-progs, inotify-tools, …) is optional
   and only needed for the pages that use it. The app tells you what's missing.
+
+### Supported distributions
+
+| Family | Tested names | How missing tools are installed |
+|---|---|---|
+| Debian | Debian, Ubuntu, Mint, Pop!_OS | `apt-get`. Kopia needs Kopia's own apt repo first. |
+| Red Hat | RHEL, Rocky, AlmaLinux, CentOS Stream, Oracle | `dnf`, with **EPEL** enabled automatically for rclone, restic, borg, inotify-tools and the clipboard tools. Kopia and ZFS need their own repos; Clonezilla is used from its Live ISO. |
+| Fedora | Fedora | `dnf` from Fedora's own repos. Kopia and ZFS need their own repos. |
+| Arch | Arch, Manjaro, EndeavourOS, CachyOS | `pacman -S --needed`. Kopia (`kopia-bin`) and ZFS (`zfs-dkms`, `zfs-utils`) come from the AUR through paru/yay if you have one. |
+
+openSUSE (zypper) and Alpine (apk) get best-effort package names. The detected distro is shown in
+the dependency dialog and in About. On SELinux systems (Fedora/RHEL) files written to `/etc` are
+relabelled with `restorecon`.
+
+First run on Fedora/RHEL/Arch: if the Python virtual environment can't be built, the app offers to
+install `python3-pip` (Fedora/RHEL) or `python-pip` (Arch); on Debian/Ubuntu it's `python3-venv`.
 
 ## Quick start
 
@@ -152,6 +239,9 @@ installs Textual there. It asks before running anything with `sudo`.
 | your / root's crontab | Scheduled sync jobs (lines tagged `# backupmanager-sync:<job>`) |
 | `/etc/systemd/system/backupmanager-snap-*` | Automatic snapshot timers (root) |
 | `~/backupmanager-config-backups/` | Default folder for config backups (copy them elsewhere too) |
+| `~/.config/backupmanager/cfgbak-passwords/` | Passphrases of scheduled, encrypted config backups (mode 600) |
+| `~/.config/backupmanager/bin/backupmanager.py` | Copy of the script that the scheduled config backups run (kept up to date) |
+| `~/.config/systemd/user/backupmanager-cfgbak-*` | Scheduled config backup timers |
 | `~/.config/backupmanager/freeze-reports.log` | Diagnostics if the UI ever becomes unresponsive |
 
 ## Safety notes
@@ -159,6 +249,15 @@ installs Textual there. It asks before running anything with `sudo`.
 - Sync jobs only run when both sides contain a `.sync` marker file, and backups only for marked
   sources. This stops an unmounted drive's empty folder (or a wrong remote path) from wiping the
   other copy. The marker itself is never synced.
+- Each marker has a random id, and backupmanager records it (in `~/.config/backupmanager/sync-markers/`,
+  with when it was made and which disk/mount the folder was on). A marker that disappears is
+  **LOST**; a different one in its place (a fresh `touch .sync`, a copied marker) is **REPLACED**.
+  Either blocks every job using that folder, and backupmanager never recreates it on its own —
+  *Create Missing .sync Markers* only fills folders that never had one, and refuses folders whose
+  drive, fstab mount or rclone mount isn't mounted. When a drive comes back, its marker matches
+  again and jobs carry on. If the folder really did change, **🛟 Lost .sync Markers…** (Sync page)
+  shows what was recorded next to what's there now (item count, which disk it's on) and only
+  re-establishes the ones you tick; two-way jobs then rebuild their baseline, which deletes nothing.
 - ZFS rollback and Btrfs/ZFS delete actions always ask for confirmation, and rollback lists the
   newer snapshots it will destroy.
 - Only scan networks you own or manage.
@@ -180,9 +279,142 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.03.6
+### 2026.12.02.10 – 2026.12.03.27
 
 **New**
+- **ZFS pools** (2026.12.03.26): **🧹 Remove Missing / Unwanted Pool…** forgets a pool whose disk is gone (or
+  detaches a healthy one), optionally disabling its fstab entries and snapshot schedules; **🩺 Pool Status** and
+  **📥 Import a Pool…**. Pools that aren't ONLINE are flagged in the table.
+- **WireGuard: VPN Tunnels** (2026.12.03.23, SSH / Security): create a server or client tunnel, import a provider's
+  `.conf`, add devices (config file + QR code for phones), and **deploy** a server's peers to your SSH hosts
+  (installs wireguard-tools there if you allow it, copies the config to `/etc/wireguard`, starts it). **Routing**
+  decides what uses the tunnel: everything (optionally keeping your LAN direct), only certain networks / hosts,
+  only the tunnel network — and optionally only certain Linux users' traffic, with a kill switch. Private keys
+  stay root-only in `/etc/wireguard/<name>.key`. Firewall port and NAT / IP forwarding are opt-in with warnings.
+- **SSH: Remote Health Monitor**: CPU, load, memory, disks, network throughput, GPU (NVIDIA / AMD) and
+  temperature for the hosts you opt in (and this computer), refreshed every 5–60 s while the page is open.
+  Nothing is installed on the hosts.
+- **Remote Setup (rclone config)…** on the Remotes page: add a remote with forms built from rclone's own list of
+  storage types and options (providers, required fields, passwords, advanced options; browser logins handled,
+  including on headless servers), edit a remote's settings, test, reconnect, rename or copy — or open the
+  classic `rclone config` in the terminal.
+- **Disks & Partitions** (2026.12.03.22, Filesystems & Volumes): every disk, partition, LVM volume and ZFS volume
+  with its stable name (`/dev/disk/by-id/…`, `/dev/zvol/…`), kernel name, size, filesystem, label and mounts.
+  New partition table (GPT/MBR), add / delete partitions, format (ext4, xfs, btrfs, exFAT, FAT32, NTFS), wipe
+  (signatures, first 10 MiB or the whole device with `dd`), a terminal partition editor, and mount via fstab.
+  Partitions are made with `parted`; `dd` is only used to erase.
+- **New ZFS volumes** can be partitioned, formatted and added to fstab straight after creating them.
+- **➕ Add Mount…** on the fstab page replaces the separate SMB / NFS buttons and adds **local drives,
+  partitions and ZFS volumes**: they're listed with size, filesystem, label and kernel name, and fstab gets
+  the stable `/dev/zvol/…` or `/dev/disk/by-id/…` name (or UUID), with `nofail`.
+- **Ownership & Permissions** (Filesystems & Volumes): see the owner, mode and ACLs of a file or folder and
+  apply a preset — private, readable by all, team folder (setgid), website files, anonymous share, drop folder,
+  read-only archive, scripts, container data, SSH folder repair, or custom. Shows the commands and how many
+  files they touch first; recursive changes never cross into other drives or follow symlinks.
+- **Boot disk & home protection:** partitioning, formatting, wiping, deleting partitions, recursive
+  ownership/permission changes, mounting over a folder and mirror / two-way sync jobs refuse devices and
+  folders that hold the system, /boot, EFI, /home, your home folder or swap (and system folders) unless you
+  tick an override — device and folder changes also need the name typed. Mounted devices can't be changed.
+- **Scheduled config backups** (2026.12.03.21, *Config Backup & Restore*): back up backupmanager's settings on a
+  timer to any number of rclone remotes and local folders (USB drive, second disk), optionally encrypted with a
+  passphrase (AES-256 via gpg). A folder on a separate drive is skipped and reported while the drive isn't
+  mounted. **Run Now**, **Last Run** log, and Discord alerts on failure (the job's own webhook or the global one).
+- **Rotation for config backups:** each schedule keeps the newest N archives per destination and/or deletes ones
+  older than N days — only its own archives, never the newest. **🧹 Prune Old Backups…** does the same by hand
+  for the folder you're viewing (only this computer's backups), with a list to confirm first.
+- **Restore asks for the passphrase** whenever an archive is encrypted — also when it was renamed without
+  `.gpg` — and asks again after a wrong one.
+- **ZFS / Btrfs snapshot rotation:** schedules can also delete automatic snapshots older than N days (besides
+  keeping the newest N), and have **✏️ Edit** (schedule and limits) and **🧹 Prune Now** (rotate without taking
+  a snapshot). Rotation only touches that schedule's own snapshots.
+- **rsync** (2026.12.03.20): a new *Rclone / Rsync → Rsync: Sync & Copy Jobs* page, and a **Tool** choice
+  (rclone / rsync) in the sync job editor. rsync jobs copy between local folders, other disks and SSH hosts
+  (`user@host:/path`), as a mirror (`--delete`) or a copy that never deletes, with the same triggers
+  (manual, real-time, scheduled), `.sync` safety markers (checked over SSH too), locks, logs and Discord
+  alerts as rclone jobs. **🧪 Preview (dry run)** shows what would be copied or deleted first. The help
+  for Remotes, Sync Jobs and rsync explains when to use rclone and when rsync.
+- **Per-job Discord webhooks:** each sync job can use its own webhook, the global one, or `off`.
+- **OS Error Alerts** (Logs & System): Discord messages for new system-log errors, failed services, disks
+  over a threshold and unhealthy ZFS pools, checked by a user timer, each problem reported once, with ignore
+  patterns, a preview and a test message.
+- **Find Existing Repos…** buttons on the Restic, Borg, Kopia and Tar pages open the backup finder filtered to
+  that kind (new *Show:* filter on Find Existing Backups).
+- **Remotes & Discovery:** a panel under the table shows, for the highlighted remote, what's mounted where
+  (and whether it's mounted), every sync job using it (direction, tool, mode, schedule, last run) and the
+  backups stored on it.
+- **🧨 Remove & Wipe Remote…** (Real-Time Sync & Jobs): removes a job and deletes its remote copy — only
+  rclone remotes / SSH hosts, never local folders or a whole remote; shows the size first, lists other jobs,
+  mounts and backups using that place, and needs the job name typed to confirm.
+- **Backup progress:** *Backup Now* opens a live progress window — a real percentage and ETA for Restic, and
+  an activity bar with elapsed time and live output for Borg, Kopia and Tar. *Hide* keeps it running.
+- **Menu reorganised** (2026.12.03.19): categories are now *Rclone / Rsync*, *SSH / Security*, *Backups*
+  (Config Backup is also listed here, as well as under Logs & System), *Filesystems & Volumes* (now with
+  fstab and rclone systemd mounts) and *Network Shares*. Choose a category in the menu to see its
+  utilities, with **‹ Back to Main Menu** at the top (2026.12.03.25; Esc / ← also go back).
+- **System Check page** (Logs & System): every tool backupmanager can use, whether it's installed, the
+  package name on your distro, what it's for and which pages need it, with Install All Missing / Install
+  Selected. The ⚠️ button in the top bar now opens it.
+- **Sync jobs show their tool** (rclone sync / bisync / copy, or rsync) in a new *Tool* column.
+- **Anonymous read & write shares:** SMB shares now offer *Anonymous access: Off / Read-only / Read and write*
+  on the first screen; NFS exports offer *Anonymous read-only* and *Anonymous read & write*. Both show a
+  stronger warning for read & write that must be confirmed.
+- **SSH hardening:** blocking by IP address now warns that the computers you SSH from need static / reserved
+  IPs, and asks you to confirm it.
+
+**Fixed**
+- Removing a SUSPENDED ZFS pool (its disk vanished) hung the terminal: ZFS blocks every command on such a pool,
+  so backupmanager now explains the way out (re-attach the disk, or reboot) instead, and never waits more than
+  90 s for an export (2026.12.03.27).
+- The menu's highlighted entry was an unreadable coloured block in some themes; it's now a solid bar with
+  automatically contrasting text (2026.12.03.24).
+- Snapshot rotation for a schedule named e.g. `web` could delete snapshots of a schedule named `web-2`
+  (2026.12.03.21).
+- Buttons no longer show a "notch": their frame is now drawn with rounded box lines (like the text boxes)
+  instead of half-height block characters that many terminal fonts draw offset.
+- SMB share wizard (2026.12.03.18): **"Allow anonymous READ-ONLY access"** is now on the first screen of Share a
+  Folder / Edit, right under Read-only.
+- If backupmanager.py is replaced by a newer version while the app is open, it says so and offers
+  **⟳ Restart** (a running window keeps its old code until restarted).
+- SMB share wizard (2026.12.03.17): anonymous read-only access is now a visible checkbox ("Also allow
+  ANONYMOUS READ-ONLY access") instead of an entry hidden in the Access dropdown.
+- **Local / remote badge** (2026.12.03.16): the top bar shows whether you're on this machine or a remote one,
+  with the remote's name and IP.
+- **Deploy to Hosts / start at SSH login** (2026.12.03.15): install or update backupmanager on several hosts at
+  once, add a `backupmanager` command, and optionally ask or start it whenever you `ssh` in (safe for scp,
+  rsync, sftp and tmux); **Remove from Host** undoes it.
+- **Manage Remote System** (2026.12.03.14, SSH → Open a Session): installs/updates backupmanager on a host over
+  SSH and runs it there, so every page works on that machine; plus a per-host version column.
+- **Anonymous read-only SMB shares** (2026.12.03.13): named users keep write access, anyone else can read
+  without a password — with a security warning to confirm, a permissions check, and a note that Windows 11
+  Pro blocks guest connections by default.
+- **Network Shares** category (2026.12.03.11): an fstab editor with guided SMB and NFS mounts (tested before
+  saving, root-only credentials, boot-safe options, verified changes with automatic backups and restore), and
+  guided SMB (Samba) and NFS sharing of local folders with distro-aware services and SELinux setup. Firewall
+  rules are opt-in only (2026.12.03.12): off by default, with a warning and the exact rule shown first.
+  New dependencies, checked like the others: cifs-utils, NFS client, smbclient (share listing), Samba, NFS server.
+- **Tool Updates page** (2026.12.03.10, Logs & System): installed vs distro vs upstream versions for
+  rclone, restic, Borg, Kopia, ZFS, btrfs-progs and the other tools, with distro-aware update commands,
+  breaking-change warnings (Borg 2 held back, ZFS module/tools mismatch and `zpool upgrade` on boot
+  pools, rclone < 1.66 / < 1.76), a once-a-day background check, and restarting mounts and real-time
+  syncs after an rclone update.
+- **.sync markers with identity** (2026.12.03.8): markers now carry an id that's recorded per
+  folder, so a lost marker (unplugged drive, dropped rclone mount) or a replaced one blocks syncs and
+  backups instead of being silently recreated. New **🛟 Lost .sync Markers…** dialog to review and
+  re-establish them; **Create Missing .sync Markers** no longer creates folders and refuses spots
+  where a drive or mount should be. Existing plain markers are upgraded automatically the first time
+  they're seen, and existing sync scripts are regenerated on start (root-scheduled ones: Edit → Save
+  once). Discord alerts and Last Run say whether a marker is missing, LOST or REPLACED.
+- **Re-check Markers / Lost .sync Markers…** (2026.12.03.9) now show a pop-up when they start and
+  finish, check every location at the same time with a 25-second limit each (a hung mount or slow
+  remote is reported as "couldn't check" instead of stalling everything), and Lost .sync Markers
+  always opens a list of every location's status, even when nothing is lost.
+- **Arch, Red Hat and Debian support** (2026.12.03.7): the dependency installer knows which
+  distro it's on. RHEL-family systems get EPEL enabled first; Arch uses `pacman --needed` and an
+  AUR helper (paru/yay) for Kopia and ZFS; tools that need a third-party repo or a live ISO say so
+  instead of failing. Cron's service is started under the right name (cron / crond / cronie).
+  Files written to `/etc` (snapshot timers, restored config, SSH hardening) are relabelled on
+  SELinux systems. First-run setup installs the right pip/venv package per distro. About shows the
+  detected distro.
 - **Config Backup & Restore** (Logs & System): one archive, optionally gpg-encrypted, with the
   app's settings, repository passwords, `rclone.conf`, generated units and scripts, SSH config and
   keys, and snapshot timers — saved locally or to a remote, restored with a preview, `.bak` copies,
@@ -234,11 +466,12 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
   fonts that draw Textual's block-character borders unevenly.
 - Restic retention is grouped per job (host + tags), so changing a job's folders doesn't leave an
   old snapshot history behind.
-- New dependencies, checked like all others: `gpg` (config backup encryption), `cron` (scheduled
-  syncs), a clipboard tool on desktop sessions.
+- New dependencies, checked like all others: `gpg` (tar and config backup encryption — it was
+  listed twice before), `cron` (scheduled syncs), a clipboard tool on desktop sessions.
 
 **After upgrading:** open each sync job with **Edit** → **Save** once so its script picks up the
-latest fixes.
+latest fixes (user-level sync scripts are refreshed automatically on start). Do the same for each
+backup job so its script checks marker ids too.
 
 ## License
 

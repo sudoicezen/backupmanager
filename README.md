@@ -20,6 +20,12 @@ access, all from one place on Linux.
 **SSH**
 - Generate keys, scan your network for SSH servers, set up passwordless login on one or many
   hosts at once, and create rclone SFTP remotes for them automatically.
+- **Harden SSH on a host** (SSH → Harden Remote Hosts): every option is optional: key-only login, root login rules, allowed
+  and blocked users, blanket blocking of all private/LAN, all public/internet or all addresses with
+  allowed-IP exceptions, specific blocked IPs/networks, and stricter login limits. Loopback is never
+  blocked. Settings go in their own file
+  (`/etc/ssh/sshd_config.d/01-backupmanager-hardening.conf`), are checked with `sshd -t` first, and
+  are rolled back automatically if a fresh login fails afterwards. One click undoes it.
 
 **Encrypted Backups**
 - **Restic, Borg, Kopia and Tar** jobs with systemd timers, retention, list/prune/restore, and
@@ -83,6 +89,8 @@ installs Textual there. It asks before running anything with `sudo`.
 - ZFS rollback and Btrfs/ZFS delete actions always ask for confirmation, and rollback lists the
   newer snapshots it will destroy.
 - Only scan networks you own or manage.
+- SSH hardening keeps your own user and current IP allowed, refuses to disable passwords unless
+  your key login works, and arms a 2-minute automatic rollback before reloading sshd.
 - Clonezilla restores overwrite the target disk completely.
 
 ### Upgrading from rclone-tui / rclone-manager

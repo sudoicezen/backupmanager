@@ -241,6 +241,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     ],
     "cat-ssh": [
         ("SSH: Keys, Hosts & Network Scan", "view-ssh"),
+        ("SSH: Harden Remote Hosts", "view-ssh-harden"),
     ],
     "cat-backup": [
         ("Restic: Backups & Schedules", "view-restic"),
@@ -274,6 +275,7 @@ STARTUP_DEPS: list[str] = ["bash", "systemd", "coreutils", "flock"]
 VIEW_TO_DEPS: dict[str, list[str]] = {
     "view-remotes": ["rclone"],
     "view-ssh": ["ssh"],
+    "view-ssh-harden": ["ssh"],
     "view-mounts": ["rclone", "fuse", "systemd"],
     "view-syncs": ["rclone", "inotifywait", "flock", "curl", "coreutils", "systemd"],
     "view-settings": ["rclone", "inotifywait", "flock", "curl", "coreutils", "systemd"],
@@ -3843,6 +3845,355 @@ def parse_dry_run_items(log_text: str) -> list[str]:
         if m:
             items.append(m.group(1).strip())
     return items
+
+
+# --- REMOTE SSH HARDENING ---
+# This helper is uploaded to the host and run there with sudo. It writes one drop-in file and
+# never edits sshd_config itself (except adding the standard Include line if it's missing).
+# Before reloading sshd it arms a rollback that restores the old settings unless the app
+# proves, with a brand-new connection, that it can still log in.
+SSHD_HELPER_SCRIPT = r'''#!/bin/sh
+# backupmanager remote sshd hardening helper. Run as root:
+#   sh helper status [CLIENT_IP] | apply NEW_DROPIN TOKEN [WAIT_SECONDS] | remove | reload
+set -u
+SSH_ETC=${BACKUPMANAGER_SSH_ETC:-/etc/ssh}
+STATE_DIR=${BACKUPMANAGER_STATE_DIR:-/var/lib/backupmanager}
+DROPIN_DIR="$SSH_ETC/sshd_config.d"
+DROPIN="$DROPIN_DIR/01-backupmanager-hardening.conf"
+MAIN="$SSH_ETC/sshd_config"
+STAMP=$(date +%Y%m%d-%H%M%S)
+SSHD=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
+INCLUDE_RE='^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf'
+
+die() { echo "ERROR: $*"; exit 1; }
+
+[ "$(id -u)" = 0 ] || die "this helper must run as root (via sudo)"
+[ -x "$SSHD" ] || die "sshd was not found on this host"
+# sshd -t / -T refuse to run without this directory (missing while a socket-activated sshd is idle).
+[ -d /run/sshd ] || mkdir -p -m 0755 /run/sshd 2>/dev/null
+
+VER=$(ssh -V 2>&1 | sed -n 's/^OpenSSH_\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1.\2/p')
+if [ -n "$VER" ]; then MAJ=${VER%%.*}; MIN=${VER#*.}; else MAJ=0; MIN=0; fi
+
+reload_sshd() {
+    if command -v systemctl >/dev/null 2>&1; then
+        for u in ssh sshd; do
+            if systemctl is-active --quiet "$u.service" 2>/dev/null; then
+                systemctl reload "$u.service" && return 0
+            fi
+        done
+        for u in ssh sshd; do
+            # Socket-activated and idle: the next connection starts sshd with the new settings.
+            systemctl is-active --quiet "$u.socket" 2>/dev/null && return 0
+        done
+    fi
+    for f in /run/sshd.pid /var/run/sshd.pid; do
+        [ -f "$f" ] && kill -HUP "$(cat "$f")" 2>/dev/null && return 0
+    done
+    service ssh reload 2>/dev/null || service sshd reload 2>/dev/null || rc-service sshd reload 2>/dev/null
+}
+
+show_effective() {
+    "$SSHD" -T 2>/dev/null | grep -Ei '^(port|passwordauthentication|kbdinteractiveauthentication|permitrootlogin|pubkeyauthentication|allowusers|denyusers|allowgroups|denygroups|maxauthtries|logingracetime|x11forwarding) ' | sed 's/^/EFFECTIVE /'
+}
+
+case "${1:-}" in
+status)
+    echo "OPENSSH=$VER"
+    echo "CLIENT_IP=${2:-}"
+    if [ -f "$DROPIN" ]; then echo "DROPIN=present"; sed 's/^/DROPIN_LINE /' "$DROPIN"; else echo "DROPIN=absent"; fi
+    if grep -Eq "$INCLUDE_RE" "$MAIN" 2>/dev/null; then echo "INCLUDE=yes"; else echo "INCLUDE=no"; fi
+    show_effective
+    ;;
+apply)
+    NEW=${2:?new config file}; TOKEN=${3:?token}; WAIT=${4:-120}
+    if [ "$MAJ" -lt 8 ] || { [ "$MAJ" -eq 8 ] && [ "$MIN" -lt 2 ]; }; then
+        die "OpenSSH ${VER:-unknown} is too old: settings files in sshd_config.d need OpenSSH 8.2 or newer"
+    fi
+    mkdir -p "$DROPIN_DIR" "$STATE_DIR" || die "cannot create $DROPIN_DIR"
+    cp "$0" "$STATE_DIR/sshd-helper.sh"
+    RESTORE="$STATE_DIR/restore-$TOKEN.sh"
+    ADDED=0
+    {
+        echo '#!/bin/sh'
+        if [ -f "$DROPIN" ]; then
+            cp -p "$DROPIN" "$DROPIN.bak-$STAMP"
+            echo "mv -f '$DROPIN.bak-$STAMP' '$DROPIN'"
+        else
+            echo "rm -f '$DROPIN'"
+        fi
+        if ! grep -Eq "$INCLUDE_RE" "$MAIN"; then
+            cp -p "$MAIN" "$MAIN.bak-backupmanager-$STAMP"
+            { echo "Include /etc/ssh/sshd_config.d/*.conf"; cat "$MAIN.bak-backupmanager-$STAMP"; } > "$MAIN"
+            echo "cp -p '$MAIN.bak-backupmanager-$STAMP' '$MAIN'"
+            ADDED=1
+        fi
+        echo "sh '$STATE_DIR/sshd-helper.sh' reload"
+        echo "echo 'backupmanager: SSH hardening was rolled back'"
+    } > "$RESTORE"
+    install -m 0644 "$NEW" "$DROPIN" || { sh "$RESTORE" >/dev/null 2>&1; die "could not write $DROPIN"; }
+    if ! ERR=$("$SSHD" -t 2>&1); then
+        sh "$RESTORE" >/dev/null 2>&1
+        die "sshd rejected the new settings, so nothing was changed: $ERR"
+    fi
+    CONFIRM="/tmp/backupmanager-ssh-confirm-$TOKEN"
+    TMPFILES="/tmp/backupmanager-sshd-helper-$TOKEN.sh /tmp/backupmanager-sshd-new-$TOKEN.conf /tmp/backupmanager-sshd-out-$TOKEN.txt"
+    WATCH="sleep $WAIT; if [ -f '$CONFIRM' ]; then rm -f '$CONFIRM' '$RESTORE'; else sh '$RESTORE'; fi; rm -f $TMPFILES"
+    if command -v systemd-run >/dev/null 2>&1 && \
+       systemd-run --quiet --unit="backupmanager-ssh-rollback-$TOKEN" /bin/sh -c "$WATCH" 2>/dev/null; then
+        echo "ROLLBACK=armed (systemd, ${WAIT}s)"
+    else
+        setsid /bin/sh -c "$WATCH" >/dev/null 2>&1 </dev/null &
+        echo "ROLLBACK=armed (background, ${WAIT}s)"
+    fi
+    if ! reload_sshd; then
+        sh "$RESTORE" >/dev/null 2>&1
+        die "could not reload sshd; the old settings were restored"
+    fi
+    [ "$ADDED" = 1 ] && echo "NOTE=added 'Include /etc/ssh/sshd_config.d/*.conf' to the top of $MAIN (backup kept)"
+    echo "APPLIED=yes"
+    show_effective
+    ;;
+remove)
+    if [ -f "$DROPIN" ]; then
+        mv -f "$DROPIN" "$DROPIN.removed-$STAMP"
+        if ! ERR=$("$SSHD" -t 2>&1); then
+            mv -f "$DROPIN.removed-$STAMP" "$DROPIN"
+            die "sshd config test failed, nothing was changed: $ERR"
+        fi
+        reload_sshd
+        echo "REMOVED=yes (old file kept as $DROPIN.removed-$STAMP)"
+    else
+        echo "REMOVED=nothing to remove"
+    fi
+    show_effective
+    ;;
+reload)
+    reload_sshd
+    ;;
+*)
+    die "usage: $0 status|apply|remove|reload"
+    ;;
+esac
+'''
+
+HARDEN_ROLLBACK_SECONDS = 120
+
+
+def ssh_base_args(h: dict, batch: bool = True) -> list[str]:
+    args = ["ssh", "-p", str(h.get("port") or 22), "-o", "ConnectTimeout=10"]
+    if batch:
+        args += ["-o", "BatchMode=yes"]
+    if h.get("key_file"):
+        args += ["-i", os.path.expanduser(h["key_file"])]
+    return args
+
+
+def parse_networks(text: str) -> tuple[list[str], str]:
+    """'192.168.1.0/24, 10.0.0.5' -> normalised networks, or an error message."""
+    nets: list[str] = []
+    for tok in re.split(r"[,\s]+", (text or "").strip()):
+        if not tok:
+            continue
+        try:
+            nets.append(str(ipaddress.ip_network(tok, strict=False)))
+        except ValueError:
+            return [], f"'{tok}' isn't an IP address or network (use forms like 10.0.0.5 or 192.168.1.0/24)."
+    return list(dict.fromkeys(nets)), ""
+
+
+def parse_user_list(text: str) -> tuple[list[str], str]:
+    users = [u for u in re.split(r"[,\s]+", (text or "").strip()) if u]
+    for u in users:
+        if not re.fullmatch(r"[a-z_][a-z0-9_.-]*\$?", u, re.IGNORECASE):
+            return [], f"'{u}' isn't a valid user name."
+    return list(dict.fromkeys(users)), ""
+
+
+def _ip_in_any(ip: str, nets: list[str]) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(addr in ipaddress.ip_network(n, strict=False) for n in nets)
+
+
+# "Private" = addresses that can only come from a local/internal network. Loopback is never
+# blocked (local tunnels and port forwards must keep working).
+PRIVATE_NETS = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16",
+                "fc00::/7", "fe80::/10"]
+LOOPBACK_NETS = ["127.0.0.0/8", "::1/128"]
+IP_BLOCK_MODES = [
+    ("Don't block by category", "none"),
+    ("Block all private / LAN addresses (except the allowed IPs below)", "private"),
+    ("Block all public / internet addresses (except the allowed IPs below)", "public"),
+    ("Block ALL addresses (except the allowed IPs below) — strict whitelist", "all"),
+]
+
+
+def ip_category_blocks(ip: str, mode: str) -> bool:
+    """Would `ip` be caught by the blanket block `mode` (before exceptions)?"""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if _ip_in_any(ip, LOOPBACK_NETS):
+        return False
+    is_private = _ip_in_any(ip, PRIVATE_NETS)
+    return {"all": True, "private": is_private, "public": not is_private}.get(mode, False)
+
+
+def _migrate_hardening_opts(prev: dict) -> dict:
+    """Saved settings from earlier versions used different keys."""
+    if prev and "password" in prev and "ip_mode" not in prev:
+        # Second version: an allow list meant "block every other address".
+        return {**prev, "ip_mode": "all" if prev.get("allow_nets") else "none"}
+    if not prev or "allow_users" in prev or "password" in prev:
+        return prev or {}
+    extras = bool(prev.get("extras"))
+    return {
+        "password": "no" if prev.get("disable_password") else "keep",
+        "root": prev.get("root", "keep"),
+        "allow_users": prev.get("users", []), "deny_users": [],
+        "allow_nets": prev.get("nets", []), "deny_nets": prev.get("blocked", []),
+        "ip_mode": "all" if prev.get("nets") else "none",
+        "max_tries": extras, "grace": extras, "no_x11": extras,
+        "include_me_user": True, "include_me_ip": True,
+    }
+
+
+def build_sshd_dropin(opts: dict, me_user: str, me_ip: str) -> tuple[str, list[str]]:
+    """Make the drop-in text. Only options the user chose are written.
+
+    Allow lists: sshd lets nobody else in once AllowUsers is set, so an IP whitelist also blocks
+    every other address. Deny lists win over allow lists (block one PC inside an allowed network).
+    """
+    notes: list[str] = []
+    mode = opts.get("ip_mode", "none")
+    allow_users = list(opts.get("allow_users", []))
+    allow_nets = list(opts.get("allow_nets", []))
+    if allow_users and opts.get("include_me_user", True) and me_user and me_user not in allow_users:
+        allow_users.append(me_user)
+        notes.append(f"Your login user '{me_user}' is included in the allowed users.")
+    if (mode != "none" and opts.get("include_me_ip", True) and me_ip and ip_category_blocks(me_ip, mode)
+            and not _ip_in_any(me_ip, allow_nets)):
+        allow_nets.append(str(ipaddress.ip_network(me_ip)))
+        notes.append(f"Your current address {me_ip} is added to the allowed exceptions.")
+    if mode == "all":
+        notes.append("Every address that isn't an allowed exception is blocked (strict whitelist).")
+    elif mode == "private":
+        notes.append("Private / LAN addresses are blocked unless they're an allowed exception. "
+                     "Loopback (127.0.0.1, ::1) is never blocked.")
+    elif mode == "public":
+        notes.append("Public / internet addresses are blocked unless they're an allowed exception. "
+                     "Loopback (127.0.0.1, ::1) is never blocked.")
+
+    lines = [
+        "# Managed by backupmanager. Delete this file (or use 'Undo Hardening') to undo.",
+        f"# Written {datetime.now():%Y-%m-%d %H:%M}",
+    ]
+    if opts.get("password") == "no":
+        lines += ["PubkeyAuthentication yes", "PasswordAuthentication no", "KbdInteractiveAuthentication no"]
+    if opts.get("root") in ("prohibit-password", "no"):
+        lines.append(f"PermitRootLogin {opts['root']}")
+    # "Block ALL except" is an allow list (sshd lets nobody else in once AllowUsers is set).
+    if mode == "all" and allow_users:
+        allow = [f"{u}@{n}" for u in allow_users for n in allow_nets + LOOPBACK_NETS]
+    elif mode == "all":
+        allow = [f"*@{n}" for n in allow_nets + LOOPBACK_NETS]
+    else:
+        allow = allow_users
+    if allow:
+        lines.append("AllowUsers " + " ".join(allow))
+    # Private/public blankets are deny rules with the exceptions negated inside the same
+    # pattern list (a separate allow rule couldn't override them: deny always wins in sshd).
+    exceptions = [f"!{n}" for n in allow_nets]
+    category = []
+    if mode == "private":
+        category = ["*@" + ",".join(PRIVATE_NETS + exceptions)]
+    elif mode == "public":
+        category = ["*@" + ",".join(["*"] + [f"!{n}" for n in PRIVATE_NETS + LOOPBACK_NETS] + exceptions)]
+    deny = list(opts.get("deny_users", [])) + category + [f"*@{n}" for n in opts.get("deny_nets", [])]
+    if deny:
+        lines.append("DenyUsers " + " ".join(deny))
+    if opts.get("max_tries"):
+        lines.append("MaxAuthTries 3")
+    if opts.get("grace"):
+        lines.append("LoginGraceTime 30")
+    if opts.get("no_x11"):
+        lines.append("X11Forwarding no")
+    return "\n".join(lines) + "\n", notes
+
+
+def hardening_lockout_problem(opts: dict, me_user: str, me_ip: str) -> str | None:
+    """Return why these settings would lock out the current login, or None."""
+    allow_users, allow_nets = opts.get("allow_users", []), opts.get("allow_nets", [])
+    if me_user in opts.get("deny_users", []):
+        return f"'{me_user}' is the user you're logged in as — blocking it would lock you out."
+    if me_ip and _ip_in_any(me_ip, opts.get("deny_nets", [])):
+        return f"Your own address {me_ip} is in the blocked list — that would lock you out."
+    if allow_users and not opts.get("include_me_user", True) and me_user not in allow_users:
+        return (f"The allowed users don't include '{me_user}', the user you're logged in as. Tick "
+                "'Include my login user' or add it.")
+    mode = opts.get("ip_mode", "none")
+    if (mode != "none" and me_ip and ip_category_blocks(me_ip, mode) and not opts.get("include_me_ip", True)
+            and not _ip_in_any(me_ip, allow_nets)):
+        return (f"That block option would block your current address {me_ip}. Tick "
+                "'Include my current address' or add it to the allowed exceptions.")
+    if mode == "all" and not allow_nets and not (opts.get("include_me_ip", True) and me_ip):
+        return "'Block ALL addresses' needs at least one allowed exception."
+    if me_user == "root" and opts.get("root") == "no":
+        return "You're logging in as root, so 'Never allow root' would lock you out. Set up a normal user first."
+    return None
+
+
+def hardening_is_empty(opts: dict) -> bool:
+    return not (opts.get("password") == "no" or opts.get("root") in ("prohibit-password", "no")
+                or opts.get("ip_mode", "none") != "none"
+                or opts.get("allow_users") or opts.get("deny_users")
+                or opts.get("deny_nets") or opts.get("max_tries") or opts.get("grace") or opts.get("no_x11"))
+
+
+def parse_harden_status(text: str) -> dict:
+    st: dict = {"openssh": "", "client_ip": "", "dropin": False, "include": None, "effective": {},
+                "dropin_lines": [], "errors": [], "notes": [], "applied": False, "rollback": "", "removed": ""}
+    for raw in text.splitlines():
+        line = raw.rstrip("\r")
+        if line.startswith("OPENSSH="):
+            st["openssh"] = line.split("=", 1)[1]
+        elif line.startswith("CLIENT_IP="):
+            st["client_ip"] = line.split("=", 1)[1].strip()
+        elif line.startswith("DROPIN="):
+            st["dropin"] = line.endswith("present")
+        elif line.startswith("INCLUDE="):
+            st["include"] = line.endswith("yes")
+        elif line.startswith("DROPIN_LINE "):
+            st["dropin_lines"].append(line[len("DROPIN_LINE "):])
+        elif line.startswith("EFFECTIVE "):
+            parts = line[len("EFFECTIVE "):].split(None, 1)
+            if parts:
+                st["effective"].setdefault(parts[0].lower(), []).append(parts[1] if len(parts) > 1 else "")
+        elif line.startswith("ERROR:") or line.startswith("sudo:"):
+            st["errors"].append(line)
+        elif line.startswith("NOTE="):
+            st["notes"].append(line.split("=", 1)[1])
+        elif line.startswith("APPLIED=yes"):
+            st["applied"] = True
+        elif line.startswith("ROLLBACK="):
+            st["rollback"] = line.split("=", 1)[1]
+        elif line.startswith("REMOVED="):
+            st["removed"] = line.split("=", 1)[1]
+    return st
+
+
+def summarize_effective(st: dict) -> str:
+    eff = st.get("effective", {})
+    def one(k: str, default: str = "?") -> str:
+        return (eff.get(k) or [default])[0]
+    allow = " ".join(eff.get("allowusers", [])) or "anyone"
+    deny = " ".join(eff.get("denyusers", [])) or "none"
+    return (f"Password login: [bold]{one('passwordauthentication')}[/bold] · Root login: [bold]{one('permitrootlogin')}"
+            f"[/bold] · Max tries: {one('maxauthtries')}\nAllowed: {allow}\nBlocked: {deny}")
 
 
 # --- DISCOVERY OF EXISTING BACKUPS ON REMOTES / PATHS ---
@@ -7859,7 +8210,7 @@ class BackupManagerApp(App):
             t.cursor_type = "row"
 
     def _on_extra_view_opened(self, view_id: str) -> None:
-        if view_id == "view-ssh":
+        if view_id in ("view-ssh", "view-ssh-harden"):
             self.refresh_ssh_page()
         elif view_id in (e["view"] for e in BACKUP_ENGINES.values()):
             self.refresh_engine_tables()
@@ -9062,7 +9413,9 @@ class BackupManagerApp(App):
         with Vertical(id="view-ssh", classes="view-pane"):
             yield Label(
                 "Set up passwordless SSH logins (used by rclone SFTP remotes, Borg over ssh:// and restic sftp:). "
-                "After a key is set up on a host you'll be offered an rclone remote for it.", classes="hint",
+                "After a key is set up on a host you'll be offered an rclone remote for it. To lock a host down, "
+                "use SSH → Harden Remote Hosts.",
+                classes="hint",
             )
             with Horizontal(classes="toolbar"):
                 yield Button("🔍 Scan Network for SSH Hosts…", variant="primary", id="btn-ssh-netscan")
@@ -9080,12 +9433,30 @@ class BackupManagerApp(App):
                 yield Button("- Forget Host", variant="error", id="btn-ssh-forget-del")
             yield DataTable(id="ssh-hosts-table")
 
+        with Vertical(id="view-ssh-harden", classes="view-pane"):
+            yield Label(
+                "Lock down the SSH server on a host you've set up a key for. Every option is optional: key-only "
+                "login, root login rules, allowed/blocked users, blocking all private, public or all addresses "
+                "with exceptions, specific blocked IPs, and login limits. Your own user and address are always "
+                "kept allowed, and if a change would lock you out the host rolls it back by itself within 2 minutes.",
+                classes="hint",
+            )
+            with Horizontal(classes="toolbar"):
+                yield Button("🛡️ Harden Selected Host…", variant="warning", id="btn-ssh-harden")
+                yield Button("🔓 Undo Hardening", id="btn-ssh-unharden")
+                yield Button("🧪 Test Connection", variant="primary", id="btn-ssh-h-test")
+                yield Button("Refresh", id="btn-ssh-h-refresh")
+            yield Label("Hosts (set up keys for more hosts under SSH → Keys, Hosts & Network Scan):",
+                        classes="section-header")
+            yield DataTable(id="ssh-harden-table")
+
     def _setup_ssh_tables(self) -> None:
         self.ssh_keys: list[dict] = []
         self.ssh_hosts_view: list[dict] = []
         for tid, cols in (
             ("ssh-keys-table", ("Key", "Type", "Comment", "Public Key File")),
-            ("ssh-hosts-table", ("Host", "User", "Port", "Key File", "rclone Remote", "Last Verified")),
+            ("ssh-hosts-table", ("Host", "User", "Port", "Key File", "rclone Remote", "Last Verified", "Hardening")),
+            ("ssh-harden-table", ("Host", "User", "Port", "Hardening", "Applied")),
         ):
             t = self.query_one(f"#{tid}", DataTable)
             t.add_columns(*cols)
@@ -9116,15 +9487,43 @@ class BackupManagerApp(App):
         ht.clear()
         for h in self.ssh_hosts_view:
             ht.add_row(h["host"], h["user"], str(h["port"]), h.get("key_file") or "-",
-                       h.get("remote") or "—", h.get("verified") or "-")
+                       h.get("remote") or "—", h.get("verified") or "-", self._hardening_summary(h.get("hardening")))
         if not self.ssh_hosts_view:
-            ht.add_row("No hosts yet", "-", "-", "-", "-", "-")
+            ht.add_row("No hosts yet", "-", "-", "-", "-", "-", "-")
+        hh = self.query_one("#ssh-harden-table", DataTable)
+        hh.clear()
+        for h in self.ssh_hosts_view:
+            hd = h.get("hardening") or {}
+            hh.add_row(h["host"], h["user"], str(h["port"]), self._hardening_summary(hd), hd.get("applied", "-"))
+        if not self.ssh_hosts_view:
+            hh.add_row("No hosts yet — set up a key first under SSH → Keys, Hosts & Network Scan", "-", "-", "-", "-")
+
+    @staticmethod
+    def _hardening_summary(hd: dict | None) -> str:
+        if not hd:
+            return "—"
+        hd = _migrate_hardening_opts(hd)
+        parts = []
+        if hd.get("password") == "no":
+            parts.append("keys only")
+        if hd.get("root") in ("prohibit-password", "no"):
+            parts.append("root " + ("key-only" if hd["root"] == "prohibit-password" else "off"))
+        mode_label = {"private": "private IPs blocked", "public": "public IPs blocked", "all": "all IPs blocked"}
+        if hd.get("ip_mode", "none") in mode_label:
+            parts.append(mode_label[hd["ip_mode"]] + (f" except {len(hd.get('allow_nets', []))}"
+                                                     if hd.get("allow_nets") else ""))
+        for key, label in (("allow_users", "user(s) allowed"), ("deny_users", "user(s) blocked"),
+                           ("deny_nets", "IP(s) blocked")):
+            if hd.get(key):
+                parts.append(f"{len(hd[key])} {label}")
+        return "🛡️ " + (", ".join(parts) or "limits only")
 
     def _ssh_selected_host(self) -> dict | None:
         if not self.ssh_hosts_view:
-            self.set_status("No hosts yet — use 'Set Up Key on a Host…' first.")
+            self.set_status("No hosts yet — set up a key under SSH → Keys, Hosts & Network Scan first.")
             return None
-        return self._table_row("ssh-hosts-table", self.ssh_hosts_view)
+        table = "ssh-harden-table" if self.current_view == "view-ssh-harden" else "ssh-hosts-table"
+        return self._table_row(table, self.ssh_hosts_view)
 
     def _record_ssh_host(self, user: str, host: str, port: str, key_file: str) -> None:
         hosts = self.state.setdefault("ssh_hosts", [])
@@ -9164,6 +9563,17 @@ class BackupManagerApp(App):
             h = self._ssh_selected_host()
             if h:
                 self._open_ssh_setup(f"{h['user']}@{h['host']}", str(h["port"]))
+        elif bid == "btn-ssh-h-test":
+            h = self._ssh_selected_host()
+            if h:
+                self.ssh_test_worker(h)
+        elif bid == "btn-ssh-h-refresh":
+            self.refresh_ssh_page()
+            self.set_status("Refreshed hosts.")
+        elif bid == "btn-ssh-harden":
+            self._ssh_harden_selected()
+        elif bid == "btn-ssh-unharden":
+            self._ssh_unharden_selected()
         elif bid == "btn-ssh-forget-del":
             h = self._ssh_selected_host()
             if h:
@@ -9418,6 +9828,298 @@ class BackupManagerApp(App):
         else:
             err = (stderr.decode(errors="replace").strip().splitlines() or [f"{errors} error(s)"])[-1]
             self.set_status(f"❌ Copy finished with errors ({copied} copied, exit {proc.returncode}): {err} — log: {log_file}")
+
+    # --- Remote SSH hardening ---
+    def _remote_put(self, h: dict, path: str, content: str) -> tuple[bool, str]:
+        """Upload a small file over a key-only (BatchMode) connection."""
+        try:
+            res = subprocess.run(
+                [*ssh_base_args(h), f"{h['user']}@{h['host']}", f"umask 077; cat > {shlex.quote(path)}"],
+                input=content, capture_output=True, text=True, timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            return False, "timed out"
+        return res.returncode == 0, (res.stderr.strip().splitlines() or [""])[-1]
+
+    def _remote_run_batch(self, h: dict, command: str) -> tuple[int, str]:
+        try:
+            res = subprocess.run([*ssh_base_args(h), f"{h['user']}@{h['host']}", command],
+                                 capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            return -1, "timed out"
+        return res.returncode, res.stdout + res.stderr
+
+    def _remote_sudo(self, h: dict, helper_args: str, out_path: str) -> int:
+        """Run the helper as root in an interactive session (so sudo can ask for its password).
+
+        Output goes to a file owned by the login user; sudo's prompt still reaches the terminal.
+        Must be called inside self.suspend().
+        """
+        script = (
+            'IP=${SSH_CLIENT%% *}; '
+            'if [ "$(id -u)" = 0 ]; then S=""; else S=sudo; fi; '
+            f'$S sh {helper_args} > {shlex.quote(out_path)} 2>&1; '
+            f'echo "EXIT=$?" >> {shlex.quote(out_path)}'
+        )
+        return subprocess.run([*ssh_base_args(h, batch=False), "-t", f"{h['user']}@{h['host']}",
+                               "sh -c " + shlex.quote(script)]).returncode
+
+    def _ssh_harden_selected(self) -> None:
+        h = self._ssh_selected_host()
+        if not h:
+            return
+        target = f"{h['user']}@{h['host']}"
+        token = secrets.token_hex(8)
+        helper = f"/tmp/backupmanager-sshd-helper-{token}.sh"
+        out = f"/tmp/backupmanager-sshd-out-{token}.txt"
+        ok, err = self._remote_put(h, helper, SSHD_HELPER_SCRIPT)
+        if not ok:
+            self.set_status(f"❌ Couldn't log in to {target} with your SSH key ({err or 'no detail'}). Hardening needs a "
+                            "working key login first — use '🔑 Re-run Key Setup for Host'.")
+            return
+        with self.suspend():
+            print(f"\n>>> Reading the current SSH settings on {target}")
+            print(f"    (enter {h['user']}'s sudo password on {h['host']} if asked)\n")
+            self._remote_sudo(h, f"{helper} status \"$IP\"", out)
+        rc, text = self._remote_run_batch(h, f"cat {shlex.quote(out)}; rm -f {shlex.quote(out)}")
+        st = parse_harden_status(text)
+        if st["errors"] or not st["openssh"]:
+            self._remote_run_batch(h, f"rm -f {shlex.quote(helper)}")
+            self.push_screen(ResticSnapshotsModal(f"SSH settings on {target} — couldn't read them",
+                                                  text.strip() or "No output (was the sudo password accepted?)"))
+            self.set_status(f"❌ Couldn't read the SSH settings on {target}.")
+            return
+        self._open_harden_form(h, st, token, helper)
+
+    def _open_harden_form(self, h: dict, st: dict, token: str, helper: str) -> None:
+        target = f"{h['user']}@{h['host']}"
+        prev = h.get("hardening") or next(
+            (x.get("hardening") for x in self.state.get("ssh_hosts", [])
+             if (x["user"], x["host"], str(x["port"])) == (h["user"], h["host"], str(h["port"]))), None) or {}
+        prev = _migrate_hardening_opts(prev)
+        me_ip = st["client_ip"]
+        me_user = h["user"]
+        fields = [
+            {"kind": "note", "value": f"Host [bold]{target}[/bold] · OpenSSH {st['openssh'] or '?'} · "
+                                      f"it sees you connecting from [bold]{me_ip or 'unknown'}[/bold]\n"
+                                      f"[dim]Current:[/dim] {summarize_effective(st)}\n"
+                                      "[dim]Everything below is optional — anything left blank or on "
+                                      "'leave as it is' is not changed.[/dim]"},
+            {"kind": "note", "value": "[bold]Login methods[/bold]"},
+            {"kind": "select", "id": "password", "label": "Password logins:",
+             "options": [("Leave as it is", "keep"),
+                         ("Disable — SSH keys only (your key login was just verified)", "no")],
+             "value": prev.get("password", "keep")},
+            {"kind": "select", "id": "root", "label": "Root login:",
+             "options": [("Leave as it is", "keep"),
+                         ("Key only (prohibit-password)", "prohibit-password"),
+                         ("Never allow root to log in", "no")],
+             "value": prev.get("root", "keep")},
+            {"kind": "note", "value": "[bold]IP addresses[/bold]"},
+            {"kind": "select", "id": "ip_mode", "label": "Block by address:", "options": IP_BLOCK_MODES,
+             "value": prev.get("ip_mode", "none")},
+            {"kind": "input", "id": "allow_nets",
+             "label": "Allowed IPs / networks — exceptions that the block option above never blocks:",
+             "value": ", ".join(prev.get("allow_nets", [])), "placeholder": "e.g. 192.168.1.10, 203.0.113.5, 10.8.0.0/24"},
+            {"kind": "checkbox", "id": "include_me_ip",
+             "label": f"Include my current address ({me_ip or 'unknown'}) in the allowed exceptions",
+             "value": prev.get("include_me_ip", True)},
+            {"kind": "input", "id": "deny_nets",
+             "label": "Blocked IPs / networks — blacklist (always refused, even inside an allowed network):",
+             "value": ", ".join(prev.get("deny_nets", [])), "placeholder": "e.g. 203.0.113.0/24, 192.168.1.50"},
+            {"kind": "note", "value": "[bold]Users[/bold]"},
+            {"kind": "input", "id": "allow_users",
+             "label": "Allowed users — whitelist. If you fill this in, only these users can log in:",
+             "value": ", ".join(prev.get("allow_users", [])), "placeholder": f"e.g. {me_user}, backup"},
+            {"kind": "checkbox", "id": "include_me_user",
+             "label": f"Include my login user ({me_user}) in the whitelist",
+             "value": prev.get("include_me_user", True)},
+            {"kind": "input", "id": "deny_users", "label": "Blocked users — blacklist (never allowed to log in):",
+             "value": ", ".join(prev.get("deny_users", [])), "placeholder": "e.g. guest, test, ubuntu"},
+            {"kind": "note", "value": "[bold]Extra limits[/bold]"},
+            {"kind": "checkbox", "id": "max_tries", "label": "Allow at most 3 login attempts per connection",
+             "value": prev.get("max_tries", False)},
+            {"kind": "checkbox", "id": "grace", "label": "Give 30 seconds to finish logging in (default is 2 minutes)",
+             "value": prev.get("grace", False)},
+            {"kind": "checkbox", "id": "no_x11", "label": "Turn off X11 forwarding", "value": prev.get("no_x11", False)},
+            {"kind": "note", "value": "[dim]If a change locks you out anyway, the host restores its old settings by "
+                                      f"itself within {HARDEN_ROLLBACK_SECONDS // 60} minutes.[/dim]"},
+        ]
+
+        def collect(v: dict) -> tuple[dict | None, str | None]:
+            allow_users, err = parse_user_list(v.get("allow_users", ""))
+            if err:
+                return None, err
+            deny_users, err = parse_user_list(v.get("deny_users", ""))
+            if err:
+                return None, err
+            allow_nets, err = parse_networks(v.get("allow_nets", ""))
+            if err:
+                return None, err
+            deny_nets, err = parse_networks(v.get("deny_nets", ""))
+            if err:
+                return None, err
+            both = set(allow_users) & set(deny_users)
+            if both:
+                return None, f"{', '.join(sorted(both))} is in both the allowed and blocked users."
+            if allow_nets and v.get("ip_mode", "none") == "none":
+                return None, ("Allowed IPs are exceptions to a 'Block by address' option — pick one "
+                              "(e.g. 'Block ALL addresses' for a strict whitelist), or clear the allowed IPs.")
+            opts = {
+                "ip_mode": v.get("ip_mode", "none"),
+                "password": v.get("password", "keep"), "root": v.get("root", "keep"),
+                "allow_users": allow_users, "deny_users": deny_users,
+                "allow_nets": allow_nets, "deny_nets": deny_nets,
+                "include_me_user": bool(v.get("include_me_user")), "include_me_ip": bool(v.get("include_me_ip")),
+                "max_tries": bool(v.get("max_tries")), "grace": bool(v.get("grace")), "no_x11": bool(v.get("no_x11")),
+            }
+            if hardening_is_empty(opts):
+                return None, "Nothing selected — choose at least one option (or Cancel)."
+            conf_preview, _ = build_sshd_dropin(opts, me_user, me_ip)
+            for line in conf_preview.splitlines():
+                if line.startswith(("AllowUsers ", "DenyUsers ")) and len(line.split()) - 1 > 256:
+                    return None, ("Too many combinations of users × addresses (sshd allows at most 256). "
+                                  "Use wider networks (e.g. a /24) or fewer users.")
+            problem = hardening_lockout_problem(opts, me_user, me_ip)
+            if problem:
+                return None, problem
+            return opts, None
+
+        def validate(v: dict) -> str | None:
+            return collect(v)[1]
+
+        def handle(v: dict | None) -> None:
+            if v is None:
+                self._remote_run_batch(h, f"rm -f {shlex.quote(helper)}")
+                self.set_status("SSH hardening cancelled — nothing was changed.")
+                return
+            opts, _ = collect(v)
+            conf, notes = build_sshd_dropin(opts, me_user, me_ip)
+            self._confirm_harden(h, opts, conf, notes, token, helper)
+
+        self.push_screen(FormModal(f"🛡️ Harden SSH on {target}", fields, "Preview Changes →", "primary", validate),
+                         handle)
+
+    def _confirm_harden(self, h: dict, opts: dict, conf: str, notes: list[str], token: str, helper: str) -> None:
+        target = f"{h['user']}@{h['host']}"
+        body = [{"kind": "note", "value": f"This file will be written on [bold]{target}[/bold] as "
+                                          "/etc/ssh/sshd_config.d/01-backupmanager-hardening.conf:"},
+                {"kind": "text", "value": conf}]
+        for n in notes:
+            body.append({"kind": "note", "value": f"[yellow]• {n}[/yellow]"})
+        body.append({"kind": "note", "value": "Then: sshd checks the file → a rollback is armed → sshd reloads "
+                                              "(open sessions stay connected) → a brand-new key login is tested. Only "
+                                              "if that works is the rollback cancelled."})
+
+        def handle(v: dict | None) -> None:
+            if v is None:
+                self._remote_run_batch(h, f"rm -f {shlex.quote(helper)}")
+                self.set_status("SSH hardening cancelled — nothing was changed.")
+                return
+            self._apply_harden(h, opts, conf, token, helper)
+
+        self.push_screen(FormModal("🛡️ Apply SSH hardening?", body, "Apply to Host", "warning"), handle)
+
+    def _apply_harden(self, h: dict, opts: dict, conf: str, token: str, helper: str) -> None:
+        target = f"{h['user']}@{h['host']}"
+        new_conf = f"/tmp/backupmanager-sshd-new-{token}.conf"
+        out = f"/tmp/backupmanager-sshd-out-{token}.txt"
+        confirm = f"/tmp/backupmanager-ssh-confirm-{token}"
+        ok, err = self._remote_put(h, new_conf, conf)
+        if not ok:
+            self.set_status(f"❌ Couldn't upload the settings to {target}: {err}")
+            return
+        result = ""
+        confirmed = False
+        relogin_failed = False
+        with self.suspend():
+            print(f"\n>>> Applying SSH hardening on {target}")
+            print(f"    (enter {h['user']}'s sudo password on {h['host']} if asked)\n")
+            self._remote_sudo(h, f"{helper} apply {new_conf} {token} {HARDEN_ROLLBACK_SECONDS}", out)
+            print(">>> Testing a brand-new key login…")
+            q = shlex.quote
+            rc, result = self._remote_run_batch(
+                h, f"if grep -q '^APPLIED=yes' {q(out)}; then touch {q(confirm)}; fi; "
+                   f"cat {q(out)}; rm -f {q(out)} {q(helper)} {q(new_conf)}")
+            st = parse_harden_status(result)
+            confirmed = rc == 0 and st["applied"]
+            relogin_failed = rc != 0
+            if confirmed:
+                print("✅ New login works — the changes are kept and the rollback is cancelled.")
+            elif relogin_failed or st["applied"]:
+                print("❌ Couldn't log in again with the new settings.")
+                print(f"   The host will restore its previous SSH settings by itself within "
+                      f"{HARDEN_ROLLBACK_SECONDS // 60} minutes. Nothing else to do.")
+            else:
+                print("Nothing was changed on the host:")
+                for e in st["errors"] or [result.strip()[-300:] or "no output"]:
+                    print("   " + e)
+            input("\nPress Enter to return to Backup Manager...")
+
+        st = parse_harden_status(result)
+        if not confirmed and relogin_failed:
+            self.set_status(f"⚠️ Couldn't log in to {target} again after applying. If the settings were applied, the "
+                            f"host rolls them back by itself within {HARDEN_ROLLBACK_SECONDS // 60} minutes — "
+                            "then check with 🧪 Test Connection.")
+            return
+        if confirmed:
+            key = (h["user"], h["host"], str(h["port"]))
+            if not any((x["user"], x["host"], str(x["port"])) == key for x in self.state.get("ssh_hosts", [])):
+                self._record_ssh_host(h["user"], h["host"], str(h["port"]), h.get("key_file", ""))
+            for x in self.state.get("ssh_hosts", []):
+                if (x["user"], x["host"], str(x["port"])) == key:
+                    x["hardening"] = {**opts, "applied": datetime.now().strftime("%Y-%m-%d %H:%M")}
+            save_state(self.state)
+            self.refresh_ssh_page()
+            extra = "".join(f"\n• {n}" for n in st["notes"])
+            self.push_screen(ResticSnapshotsModal(
+                f"SSH hardening applied on {target}",
+                "Effective settings now:\n\n" + "\n".join(
+                    f"{k} {' '.join(v)}" for k, v in sorted(st["effective"].items())) + extra))
+            self.set_status(f"🛡️ SSH hardened on {target}. Undo any time with '🔓 Undo Hardening' (SSH → Harden Remote Hosts).")
+        elif st["applied"]:
+            self.set_status(f"⚠️ Couldn't reconnect to {target}; it will roll back automatically within "
+                            f"{HARDEN_ROLLBACK_SECONDS // 60} minutes.")
+        else:
+            self.set_status(f"❌ Nothing changed on {target}: {(st['errors'] or ['see details'])[0]}")
+
+    def _ssh_unharden_selected(self) -> None:
+        h = self._ssh_selected_host()
+        if not h:
+            return
+        target = f"{h['user']}@{h['host']}"
+
+        def go() -> None:
+            token = secrets.token_hex(8)
+            helper = f"/tmp/backupmanager-sshd-helper-{token}.sh"
+            out = f"/tmp/backupmanager-sshd-out-{token}.txt"
+            ok, err = self._remote_put(h, helper, SSHD_HELPER_SCRIPT)
+            if not ok:
+                self.set_status(f"❌ Couldn't log in to {target} with your SSH key: {err}")
+                return
+            with self.suspend():
+                print(f"\n>>> Removing backupmanager's SSH hardening on {target}")
+                print(f"    (enter {h['user']}'s sudo password on {h['host']} if asked)\n")
+                self._remote_sudo(h, f"{helper} remove", out)
+            q = shlex.quote
+            _, text = self._remote_run_batch(h, f"cat {q(out)}; rm -f {q(out)} {q(helper)}")
+            st = parse_harden_status(text)
+            if st["removed"].startswith("yes"):
+                for x in self.state.get("ssh_hosts", []):
+                    if (x["user"], x["host"], str(x["port"])) == (h["user"], h["host"], str(h["port"])):
+                        x.pop("hardening", None)
+                save_state(self.state)
+                self.refresh_ssh_page()
+                self.set_status(f"🔓 Removed SSH hardening on {target} (its old settings file is kept as a backup).")
+            elif st["removed"]:
+                self.set_status(f"Nothing to undo on {target}: {st['removed']}")
+            else:
+                self.set_status(f"❌ Couldn't undo on {target}: {(st['errors'] or [text.strip()[-120:]])[0]}")
+
+        self._confirm("🔓 Undo SSH hardening?",
+                      f"Removes the backupmanager settings file on [bold]{target}[/bold] and reloads sshd, going back "
+                      "to the host's own SSH settings (password login may be allowed again).",
+                      "Undo Hardening", go, variant="warning")
 
     # Buttons that run external tools re-scan their utility's dependencies first, so a
     # "Skip for now" earlier can't lead to a crash or a half-applied change later.

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.38"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.40"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3052,6 +3052,7 @@ set -o pipefail
 export RESTIC_REPOSITORY={q(job['uri'])}
 export RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')}
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
+export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log for the app
 if [ -f {q(str(secret) + '.env')} ]; then set -a; . {q(str(secret) + '.env')}; set +a; fi
 {('export RCLONE_CONFIG=' + q(job['rclone_conf'])) if job.get('rclone_conf') else ':'}
 WEBHOOK={webhook}
@@ -7059,6 +7060,7 @@ SOURCE_DIRS=({_bash_array(sources)})
 SOURCE_DIR="${{SOURCE_DIRS[*]}}"   # for messages
 LOG_DIR="{RESTIC_LOGS_DIR}"
 LOCK_FILE="/tmp/restic-backup-{slug}.lock"
+export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log (every 10 s) for the app
 DISCORD_WEBHOOK="{_bash_dq(discord_webhook)}"
 KEEP_DAILY={keep_daily}
 KEEP_WEEKLY={keep_weekly}
@@ -11973,6 +11975,72 @@ def progress_detail(lines: list[str]) -> str:
     return ""
 
 
+def _unit_start_epoch(unit: str, system: bool) -> float | None:
+    """When a running service started (from systemd's monotonic start time)."""
+    cmd = ["systemctl"] + ([] if system else ["--user"]) + ["show", unit, "-p", "ExecMainStartTimestampMonotonic",
+                                                            "--value"]
+    rc, out = _run_quiet(cmd, timeout=10)
+    try:
+        mono = int(out.strip()) / 1e6
+        with open("/proc/uptime") as fh:
+            up = float(fh.read().split()[0])
+        return time.time() - (up - mono) if mono else None
+    except (ValueError, OSError):
+        return None
+
+
+def running_backup_units(state: dict) -> list[dict]:
+    """Backups that systemd is running right now (started by their timer or by hand outside this window)."""
+    found: list[dict] = []
+    for system in (False, True):
+        cmd = ["systemctl"] + ([] if system else ["--user"]) + ["list-units", "--type=service", "--no-legend",
+                                                                "--plain", "--state=activating"]
+        rc, out = _run_quiet(cmd, timeout=15)
+        if rc != 0:
+            continue
+        for line in out.splitlines():
+            unit = line.split()[0] if line.split() else ""
+            name = unit[:-8] if unit.endswith(".service") else unit
+            item = None
+            if not system:
+                m = re.match(r"^(restic|borg|kopia|tar)-backup-(.+)$", name)
+                if m:
+                    eng, slug = m.groups()
+                    item = {"kind": eng, "label": f"{eng} job '{slug}'", "slug": slug,
+                            "log_dir": RESTIC_LOGS_DIR if eng == "restic" else backup_logs_dir(eng),
+                            "restic": eng == "restic"}
+                elif name.startswith("backupmanager-cfgbak-"):
+                    item = {"kind": "config", "label": f"config backup '{name[21:]}'", "slug": "", "log_dir": None,
+                            "restic": False}
+            else:
+                if name.startswith("backupmanager-backrest-"):
+                    job = next((j for j in state.get("backrest_jobs", []) if br_unit_base(j) == name), None)
+                    item = {"kind": "restic (root)", "label": f"restic plan '{job['plan_id'] if job else name[23:]}' "
+                                                              f"⟵ Backrest", "slug": name, "log_dir": BR_LOG_DIR,
+                            "restic": True}
+                elif name.startswith("backupmanager-snap-"):
+                    item = {"kind": "snapshot", "label": f"snapshot schedule '{name[19:]}'", "slug": "",
+                            "log_dir": None, "restic": False}
+            if item:
+                item.update(unit=unit, system=system, since=_unit_start_epoch(unit, system), source="timer")
+                found.append(item)
+    return found
+
+
+def latest_log_tail(log_dir: Path | None, slug: str, since: float | None, n: int = 40) -> tuple[list[str], Path | None]:
+    if not log_dir or not slug:
+        return [], None
+    path = newest_log_since(log_dir, slug, since or 0)
+    if not path:
+        return [], None
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, path.stat().st_size - 16384))
+            return [ln for ln in fh.read().decode("utf-8", "replace").splitlines() if ln.strip()][-n:], path
+    except OSError:
+        return [], path
+
+
 def strip_progress_lines(path: Path) -> None:
     """Keep run logs readable: drop restic's periodic progress lines (keep the last one)."""
     try:
@@ -14833,6 +14901,10 @@ class BackupManagerApp(App):
         height: 1fr;
         overflow-y: auto;
     }
+    #home-running {
+        height: auto;
+        max-height: 9;
+    }
     #home-md {
         height: auto;
         margin: 0 1;
@@ -15419,6 +15491,11 @@ class BackupManagerApp(App):
             with Vertical(id="view-home", classes="view-pane"):
                 with Vertical(id="help-scroll"):
                     yield Markdown(help_for("view-home"), id="home-md")
+                yield Label("⚡ Running now: nothing", id="home-running-label", classes="section-header")
+                yield DataTable(id="home-running")
+                with Horizontal(classes="toolbar", id="home-running-bar"):
+                    yield Button("📈 Show Progress", variant="primary", id="btn-home-progress")
+                    yield Button("⏹ Stop Selected…", variant="error", id="btn-home-stop")
                 with Horizontal(classes="toolbar"):
                     yield Button("☰ Open the Menu", variant="primary", id="btn-home-menu")
                     yield Button("☁️ Rclone Remotes", id="btn-home-go-view-remotes")
@@ -15630,6 +15707,8 @@ class BackupManagerApp(App):
 
         self._setup_extra_tables()
         self.call_after_refresh(self._compact_toolbars)
+        self.set_interval(3.0, self._home_running_tick)
+        self.call_after_refresh(self._home_running_tick)
         self._setup_ssh_tables()
 
         summary = scan_existing_services(self.state)
@@ -15760,9 +15839,16 @@ class BackupManagerApp(App):
         try:
             row_vals = event.data_table.get_row(event.row_key)
             row_text = " | ".join(str(v) for v in row_vals)
-            self._copy_text_with_feedback(row_text, "selected table row")
         except Exception:
-            pass
+            row_vals, row_text = [], ""
+        pane = next((a for a in event.data_table.ancestors if "view-pane" in getattr(a, "classes", ())), None)
+        if pane is not None and pane.id in getattr(self, "action_menus", {}):
+            first = re.sub(r"\s+", " ", str(row_vals[0])).strip() if row_vals else "this row"
+            self._open_actions_menu(pane.id, title=f"☰ {first[:60]}", extra=[("📋 Copy this row", "__copyrow__")],
+                                    row_text=row_text)
+            return
+        if row_text:
+            self._copy_text_with_feedback(row_text, "selected table row")
 
     def _deps_for_view(self, view_id: str) -> list[str]:
         deps = list(VIEW_TO_DEPS.get(view_id, []))
@@ -16829,6 +16915,7 @@ class BackupManagerApp(App):
             modal.finish(False, f"❌ Couldn't start: {e}")
             return 127, str(e)
         run["proc"] = proc
+        run["start"] = start
 
         async def reader() -> None:
             assert proc.stdout is not None
@@ -16892,6 +16979,12 @@ class BackupManagerApp(App):
         if run["cancelled"] and rc == 0:
             rc = 130
         return rc, "\n".join(out_lines)
+
+    def action_show_progress_for(self, run: dict) -> None:
+        modal = BackupProgressModal(run["title"], run["cancel"])
+        run["modal"] = modal
+        self.push_screen(modal)
+        self.call_after_refresh(lambda: modal.set_progress(run["pct"], run["status"], run["tail"]))
 
     def action_show_progress(self) -> None:
         """Reopen the progress window of a backup that's running in the background."""
@@ -17441,6 +17534,7 @@ class BackupManagerApp(App):
             "sc-table": ("Status", "Tool", "Package on this distro", "Used for", "Needed by"),
             "rs-table": ("Job", "Mode", "From", "To", "Runs", "Status", "Last Run", ".sync Markers (1 · 2)"),
             "fs-table": ("Status", "What", "Mount point", "Type", "Options"),
+            "home-running": ("Job", "Started by", "Running for", "Progress", "Latest"),
             "br-table": ("Plan", "Repository", "Folders (snapshot ← this computer)", "Schedule", "Retention",
                          "Host / Tags", "Timer", "Last Run"),
             "wg-table": ("Tunnel", "Role", "Address", "Port / Endpoint", "Peers", "Routing", "State", "At Boot"),
@@ -17472,6 +17566,8 @@ class BackupManagerApp(App):
     def _on_extra_view_opened(self, view_id: str) -> None:
         if view_id == "view-updates":
             self.refresh_updates_page()
+        elif view_id == "view-home":
+            self._home_running_tick()
         elif view_id == "view-backrest":
             self.refresh_backrest_page()
         elif view_id == "view-wg":
@@ -19355,6 +19451,140 @@ class BackupManagerApp(App):
 
         self.push_screen(FormModal("✅ Ready to migrate", [{"kind": "text", "value": "\n".join(lines)}],
                                    f"Create {len(ok_plans)} Job(s)", "success"), go)
+
+    # ----- home page: what's running now -----
+    def _home_running_tick(self) -> None:
+        if getattr(self, "current_view", "") != "view-home" or getattr(self, "_home_busy", False):
+            return
+        self._home_busy = True
+
+        def work_() -> None:
+            try:
+                units = running_backup_units(self.state)
+                for u in units:
+                    tail, _p = latest_log_tail(u["log_dir"], u["slug"], u["since"])
+                    u["pct"] = progress_percent(tail) if u["restic"] else None
+                    u["latest"] = (progress_detail(tail) or (tail[-1] if tail else ""))[:70]
+            except Exception:
+                units = []
+            self.call_from_thread(self._home_running_render, units)
+
+        self.run_worker(work_, thread=True, group="home-running", exclusive=True)
+
+    def _home_running_render(self, units: list[dict]) -> None:
+        self._home_busy = False
+        rows: list[dict] = []
+        for r in getattr(self, "_running_jobs", []):
+            if r.get("proc") is not None and r["proc"].returncode is None:
+                rows.append({"label": r["title"], "source": "this window", "since": r.get("start"), "pct": r.get("pct"),
+                             "latest": str(r.get("status", ""))[:70], "run": r})
+        for u in units:
+            rows.append({"label": u["label"], "source": "timer / systemd", "since": u["since"], "pct": u.get("pct"),
+                         "latest": u.get("latest", ""), "unit": u})
+        self.home_running = rows
+        try:
+            t = self.query_one("#home-running", DataTable)
+            lbl = self.query_one("#home-running-label", Label)
+        except Exception:
+            return
+        cur = t.cursor_row
+        t.clear()
+        for r in rows:
+            el = fmt_duration(int(time.time() - r["since"])) if r.get("since") else "?"
+            pct = r.get("pct")
+            bar = ("█" * int(pct / 10) + "░" * (10 - int(pct / 10)) + f" {pct:.0f}%") if pct is not None else "running…"
+            t.add_row(r["label"], r["source"], el, bar, r["latest"])
+        lbl.update(f"⚡ Running now: {len(rows)} job(s) — select one, then 📈 Show Progress" if rows else
+                   "⚡ Running now: nothing")
+        t.display = bool(rows)
+        try:
+            self.query_one("#home-running-bar").display = bool(rows)
+        except Exception:
+            pass
+        if rows and cur is not None:
+            try:
+                t.move_cursor(row=min(cur, len(rows) - 1))
+            except Exception:
+                pass
+
+    def _home_selected_running(self) -> dict | None:
+        rows = getattr(self, "home_running", [])
+        try:
+            i = self.query_one("#home-running", DataTable).cursor_row
+        except Exception:
+            return None
+        if i is not None and 0 <= i < len(rows):
+            return rows[i]
+        self.set_status("Nothing selected — no job is running.")
+        return None
+
+    def _stop_unit(self, u: dict) -> None:
+        if u["system"]:
+            if not self._prime_sudo():
+                return
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "stop", u["unit"]], timeout=120)
+        else:
+            rc, out = _run_quiet(["systemctl", "--user", "stop", u["unit"]], timeout=120)
+        self.set_status(f"⏹ Stopped {u['label']}." if rc == 0 else f"❌ Couldn't stop it: {out.strip()[-200:]}")
+        self._home_running_tick()
+
+    @work(group="watch-unit")
+    async def _watch_unit(self, u: dict) -> None:
+        """Progress window for a backup systemd is running: follows its log until it finishes."""
+        title = f"📈 {u['label']}"
+        modal = BackupProgressModal(title, lambda: self._confirm(
+            f"Stop {u['label']}?", "The backup stops cleanly; the next run carries on.", "Stop", lambda: self._stop_unit(u)))
+        self.push_screen(modal)
+        if not u["log_dir"]:
+            modal.set_progress(None, "Running — this kind of job has no live log to follow.", [])
+        while True:
+            state = "inactive"
+            cmd = ["systemctl"] + ([] if u["system"] else ["--user"]) + ["is-active", u["unit"]]
+            try:
+                proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
+                                                            stderr=asyncio.subprocess.DEVNULL)
+                state = (await proc.communicate())[0].decode().strip()
+            except Exception:
+                pass
+            tail, _p = latest_log_tail(u["log_dir"], u["slug"], u["since"])
+            pct = progress_percent(tail) if u["restic"] else None
+            el = fmt_duration(int(time.time() - u["since"])) if u.get("since") else "?"
+            detail = progress_detail(tail)
+            if modal.is_attached:
+                modal.set_progress(pct, (f"{pct:.1f}% · " if pct is not None else "") +
+                                   (f"{detail} · " if detail else "") + f"running for {el}", tail)
+            if state not in ("activating", "active", "deactivating"):
+                break
+            if not modal.is_attached:
+                return
+            await asyncio.sleep(2)
+        if modal.is_attached:
+            rc, out = _run_quiet(["systemctl"] + ([] if u["system"] else ["--user"]) +
+                                 ["show", u["unit"], "-p", "Result", "--value"], timeout=10)
+            ok = out.strip() in ("success", "")
+            modal.finish(ok, "✅ Finished." if ok else f"❌ Finished with result '{out.strip()}' — see the log.")
+        self._home_running_tick()
+
+    def _handle_home_running_button(self, bid: str) -> bool:
+        if bid not in ("btn-home-progress", "btn-home-stop"):
+            return False
+        r = self._home_selected_running()
+        if not r:
+            return True
+        if bid == "btn-home-progress":
+            if "run" in r:
+                if not r["run"]["modal"].is_attached:
+                    self.action_show_progress_for(r["run"])
+            else:
+                self._watch_unit(r["unit"])
+        else:
+            if "run" in r:
+                self._confirm(f"Stop {r['label']}?", "The backup stops cleanly; the next run carries on.", "Stop",
+                              r["run"]["cancel"])
+            else:
+                self._confirm(f"Stop {r['label']}?", "The backup stops cleanly; the next run carries on.", "Stop",
+                              lambda: self._stop_unit(r["unit"]))
+        return True
 
     # ----- snapshot browser (restic) -----
     def _restic_ctx_for_job(self, job: dict, idx: int = 1) -> dict:
@@ -23087,6 +23317,8 @@ class BackupManagerApp(App):
             return True
         if self._handle_backrest_button(bid):
             return True
+        if self._handle_home_running_button(bid):
+            return True
         if self._handle_sshc_button(bid):
             return True
         if self._handle_ssh_button(bid):
@@ -25692,11 +25924,9 @@ class BackupManagerApp(App):
     # Pages whose buttons stay as they are (controls you use constantly, or very few buttons).
     COMPACT_SKIP = {"view-home", "view-logs", "view-settings", "view-health", "view-perms", "view-osalerts",
                     "view-syscheck", "view-updates"}
-    COMPACT_MIN = 6      # pages with at least this many toolbar buttons get an Actions menu
-    COMPACT_PIN = 2      # buttons kept on the page next to ☰ Actions (the first "add" and "run" ones)
-    COMPACT_PINNED = {   # pages that keep specific buttons instead
-        "view-restic": ["btn-run-restic", "btn-del-restic"],
-    }
+    COMPACT_MIN = 3      # pages with at least this many toolbar buttons get an Actions menu
+    COMPACT_PIN = 0      # buttons kept on the page next to ☰ Actions — none: pages are for monitoring
+    COMPACT_PINNED: dict[str, list[str]] = {}
 
     def _compact_toolbars(self) -> None:
         """Keep each busy page tidy: a ☰ Actions… button opens a grouped menu with the less-used buttons."""
@@ -25733,6 +25963,9 @@ class BackupManagerApp(App):
                 first_row.mount(act, before=first_btn)
             else:
                 first_row.mount(act)
+            if pane.query(DataTable):
+                first_row.mount(Label("[dim]or select a row and press Enter for its actions[/dim]",
+                                      classes="inline-chk"), after=act)
             for r in rows:
                 if r is not first_row and r.children and \
                         all(isinstance(c, Button) and not c.display for c in r.children):
@@ -25762,7 +25995,8 @@ class BackupManagerApp(App):
 
         self.push_screen(ActionMenuModal(items, None, "✏️ Which job do you want to edit?"), chosen)
 
-    def _open_actions_menu(self, pid: str) -> None:
+    def _open_actions_menu(self, pid: str, title: str = "", extra: list[tuple[str, str]] | None = None,
+                           row_text: str = "") -> None:
         ids = getattr(self, "action_menus", {}).get(pid, [])
         items = []
         base = self.screen_stack[0]
@@ -25781,15 +26015,19 @@ class BackupManagerApp(App):
             self.set_status("No more actions on this page.")
             return
         anchor = None
-        try:
-            ab = base.query_one(f"#btn-actions-{pid}", Button)
-            r = ab.region
-            anchor = (max(0, r.x), r.y + r.height)
-        except Exception:
-            pass
+        if not title:  # from the ☰ Actions button: drop down under it; from a row: a centred window
+            try:
+                ab = base.query_one(f"#btn-actions-{pid}", Button)
+                r = ab.region
+                anchor = (max(0, r.x), r.y + r.height)
+            except Exception:
+                pass
 
         def chosen(bid: str | None) -> None:
             if not bid:
+                return
+            if bid == "__copyrow__":
+                self._copy_text_with_feedback(row_text, "selected table row")
                 return
             try:
                 b = base.query_one(f"#{bid}", Button)
@@ -25797,7 +26035,7 @@ class BackupManagerApp(App):
                 return
             b.post_message(Button.Pressed(b))
 
-        self.push_screen(ActionMenuModal([(lbl, bid) for _g, lbl, bid in items], anchor), chosen)
+        self.push_screen(ActionMenuModal([(lbl, bid) for _g, lbl, bid in items] + (extra or []), anchor, title), chosen)
 
     RESTIC_TO_BACKREST = {
         "btn-run-restic": "btn-br-run", "btn-snap-restic": "btn-br-snaps", "btn-restic-restore": "btn-br-restore",

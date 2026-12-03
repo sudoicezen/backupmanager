@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.27"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.29"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -235,6 +235,7 @@ DEFAULT_STATE = {
     "snapshot_jobs": [],        # automatic ZFS / Btrfs snapshot schedules (root timers)
     "cfgbak_jobs": [],          # scheduled config backups (user timers)
     "wg_tunnels": [],           # WireGuard tunnels managed here (configs live in /etc/wireguard)
+    "backrest_jobs": [],        # Backrest plans migrated to plain restic (root timers)
     "health": {"hosts": [], "interval": 10, "auto": True},  # remote health monitor (opt-in per host)
     "clonezilla_locations": [],
     "ssh_hosts": [],            # hosts set up on the SSH page (user, host, port, key_file, verified)
@@ -281,6 +282,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("Tar: Archive Backups", "view-tar"),
         ("Clonezilla: Disk Images", "view-clonezilla"),
         ("Find Existing Backups (Remotes & Paths)", "view-discover"),
+        ("Migrate from Backrest → restic", "view-backrest"),
         ("Config Backup & Restore (reinstall / new PC)", "view-cfgbak"),
     ],
     "cat-fs": [
@@ -349,6 +351,7 @@ VIEW_TO_DEPS: dict[str, list[str]] = {
     # mkfs tools are checked per filesystem when you format.
     "view-disks": ["parted", "mount", "sudo"],
     "view-wg": ["wireguard", "iproute2", "sudo", "systemd"],
+    "view-backrest": ["restic", "sudo", "systemd", "mount"],
     "view-health": ["ssh"],
     "view-perms": ["sudo", "coreutils"],
     "view-smbshares": ["samba", "sudo", "systemd"],
@@ -2746,6 +2749,458 @@ def zpool_importable() -> tuple[list[dict], str]:
     if not pools and rc != 0 and "no pools available" not in out.lower():
         return [], out.strip()
     return pools, ""
+
+
+# =========================================================================================
+# --- BACKREST → RESTIC MIGRATION ---
+# Backrest repositories are ordinary restic repositories, so migrating is mostly about running restic
+# the way Backrest did: same repository, same password, same host name and tags and — when Backrest ran
+# in Docker — the same *paths*. The container paths (/sonarr, /immich/core…) are recreated for the backup
+# only, inside a private mount namespace, so restic finds Backrest's last snapshot as the parent and
+# carries on incrementally: nothing is uploaded twice and the history stays in one line.
+# =========================================================================================
+BR_SECRET_DIR = Path("/etc/backupmanager/backrest")
+BR_CACHE_DIR = "/var/cache/backupmanager/restic"
+BR_LOG_DIR = Path("/var/log/backupmanager")
+
+
+def br_unit_base(job: dict) -> str:
+    return f"backupmanager-backrest-{job['name']}"
+
+
+def _container_cli() -> list[str]:
+    """['docker'] / ['sudo', '-n', 'docker'] / podman equivalents — whichever can list containers."""
+    for tool in ("docker", "podman"):
+        if not shutil.which(tool):
+            continue
+        for pre in ([], ["sudo", "-n"]):
+            rc, _ = _run_quiet(pre + [tool, "ps", "-q"], timeout=20)
+            if rc == 0:
+                return pre + [tool]
+    return []
+
+
+def find_backrest_containers() -> tuple[list[dict], str]:
+    """Containers whose image or name says backrest, with their mounts and environment."""
+    cli = _container_cli()
+    if not cli:
+        return [], "Docker / Podman isn't installed or can't be used (are you in the docker group? sudo is tried too)."
+    rc, out = _run_quiet(cli + ["ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}"], timeout=30)
+    if rc != 0:
+        return [], out.strip()
+    found = []
+    for line in out.splitlines():
+        f = line.split("\t")
+        if len(f) >= 3 and ("backrest" in f[2].lower() or "backrest" in f[1].lower()):
+            rc2, js = _run_quiet(cli + ["inspect", f[0]], timeout=30)
+            try:
+                info = json.loads(js)[0]
+            except (ValueError, IndexError):
+                continue
+            mounts = [{"host": m.get("Source", ""), "container": m.get("Destination", ""), "rw": bool(m.get("RW", True))}
+                      for m in info.get("Mounts", []) if m.get("Source") and m.get("Destination")]
+            env = dict(e.split("=", 1) for e in (info.get("Config") or {}).get("Env") or [] if "=" in e)
+            found.append({"id": f[0], "name": f[1], "image": f[2], "status": f[3] if len(f) > 3 else "",
+                          "mounts": mounts, "env": env, "cli": cli})
+    return found, ""
+
+
+def parse_mappings(text: str) -> tuple[list[dict], str]:
+    """'host:container' lines (as in docker-compose) → mounts."""
+    out = []
+    for raw in (text or "").splitlines():
+        line = raw.strip().strip("-").strip().strip('"').strip("'")
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(":")
+        if len(parts) < 2 or not parts[0].startswith("/") or not parts[1].startswith("/"):
+            return [], f"'{raw.strip()}' should look like /host/folder:/container/folder"
+        out.append({"host": parts[0].rstrip("/") or "/", "container": parts[1].rstrip("/") or "/",
+                    "rw": not (len(parts) > 2 and "ro" in parts[2].split(","))})
+    return out, ""
+
+
+def map_to_host(path: str, mounts: list[dict]) -> str | None:
+    """Container path → host path through the longest matching mount (None = not on any mount)."""
+    p = path.rstrip("/") or "/"
+    best = None
+    for m in mounts:
+        c = m["container"].rstrip("/") or "/"
+        if p == c or p.startswith(c + "/") or c == "/":
+            if best is None or len(c) > len(best["container"].rstrip("/")):
+                best = m
+    if not best:
+        return None
+    c = best["container"].rstrip("/")
+    return best["host"].rstrip("/") + p[len(c):] if c else best["host"].rstrip("/") + p
+
+
+def read_root_file(path: str) -> tuple[str, str]:
+    try:
+        return Path(path).read_text(), ""
+    except PermissionError:
+        rc, out = _run_quiet(["sudo", "-n", "cat", path], timeout=20)
+        return (out, "") if rc == 0 else ("", out.strip() or f"Can't read {path}")
+    except OSError as e:
+        return "", f"{path}: {e.strerror or e}"
+
+
+def backrest_retention(plan: dict) -> dict:
+    """Backrest retention (new 'policyTimeBucketed' / 'policyKeepLastN' / 'policyKeepAll' or old flat keys)
+    → restic forget flags as a dict."""
+    r = plan.get("retention") or {}
+    out: dict = {}
+    tb = r.get("policyTimeBucketed")
+    if tb is not None:
+        for k in ("hourly", "daily", "weekly", "monthly", "yearly"):
+            if int(tb.get(k) or 0):
+                out[f"keep-{k}"] = int(tb[k])
+        if int(tb.get("keepLastN") or 0):
+            out["keep-last"] = int(tb["keepLastN"])
+    elif r.get("policyKeepLastN") is not None:
+        out["keep-last"] = int(r["policyKeepLastN"])
+    elif r.get("policyKeepAll"):
+        out = {}
+    else:
+        for old, new in (("keepLastN", "keep-last"), ("keepHourly", "keep-hourly"), ("keepDaily", "keep-daily"),
+                         ("keepWeekly", "keep-weekly"), ("keepMonthly", "keep-monthly"), ("keepYearly", "keep-yearly")):
+            if int(r.get(old) or 0):
+                out[new] = int(r[old])
+    return out
+
+
+def cron_to_oncalendar(cron: str) -> str | None:
+    """Standard 5-field cron → systemd OnCalendar (numbers, *, lists, ranges, */n). None if unsupported."""
+    f = (cron or "").split()
+    if len(f) != 5:
+        return None
+    mi, hr, dom, mon, dow = f
+
+    def conv(x: str, width: int = 2) -> str | None:
+        if x == "*":
+            return "*"
+        if re.fullmatch(r"\*/\d+", x):
+            return f"0/{x[2:]}" if width else x
+        if re.fullmatch(r"[\d,\-]+", x):
+            parts = []
+            for p in x.split(","):
+                if "-" in p:
+                    a, b = p.split("-")
+                    parts.append(f"{int(a):02d}..{int(b):02d}")
+                else:
+                    parts.append(f"{int(p):02d}")
+            return ",".join(parts)
+        return None
+
+    days = {"0": "Sun", "1": "Mon", "2": "Tue", "3": "Wed", "4": "Thu", "5": "Fri", "6": "Sat", "7": "Sun"}
+    if dow == "*":
+        dpart = ""
+    elif re.fullmatch(r"[0-7,\-]+", dow):
+        names = []
+        for p in dow.split(","):
+            if "-" in p:
+                a, b = p.split("-")
+                names.append(f"{days[a]}..{days[b]}")
+            else:
+                names.append(days[p])
+        dpart = ",".join(names) + " "
+    else:
+        return None
+    m, h = conv(mi), conv(hr)
+    d = "*" if dom == "*" else conv(dom)
+    mo = "*" if mon == "*" else conv(mon)
+    if None in (m, h, d, mo):
+        return None
+    if m.startswith("0/"):
+        m = f"00/{m[2:]}"
+    return f"{dpart}*-{mo}-{d} {h}:{m}:00"
+
+
+def backrest_schedule(plan: dict) -> tuple[str, str]:
+    """(OnCalendar or '' for manual, note)."""
+    sch = plan.get("schedule") or {}
+    if sch.get("disabled"):
+        return "", "disabled in Backrest — manual only"
+    if sch.get("cron"):
+        cal = cron_to_oncalendar(sch["cron"])
+        return (cal, f"cron '{sch['cron']}'") if cal else ("daily", f"cron '{sch['cron']}' couldn't be converted — daily")
+    if sch.get("maxFrequencyDays"):
+        n = int(sch["maxFrequencyDays"])
+        return ("daily" if n == 1 else f"*-*-01/{n} 02:00:00"), f"every {n} day(s)"
+    if sch.get("maxFrequencyHours"):
+        n = int(sch["maxFrequencyHours"])
+        return f"*-*-* 00/{n}:00:00", f"every {n} hour(s)"
+    return "daily", "no schedule found — daily"
+
+
+def load_backrest_config(text: str) -> tuple[dict, str]:
+    try:
+        cfg = json.loads(text)
+    except ValueError as e:
+        return {}, f"Not valid JSON: {e}"
+    if not isinstance(cfg, dict) or "repos" not in cfg:
+        return {}, "That isn't a Backrest config.json (no 'repos')."
+    return cfg, ""
+
+
+def backrest_plan_view(cfg: dict, plan: dict, mounts: list[dict], container_env: dict) -> dict:
+    """Everything needed to migrate one plan, with problems listed."""
+    repo = next((r for r in cfg.get("repos", []) if r.get("id") == plan.get("repo")), {}) or {}
+    problems: list[str] = []
+    env = dict(e.split("=", 1) for e in repo.get("env", []) if "=" in e)
+    password = repo.get("password", "") or env.pop("RESTIC_PASSWORD", "")
+    pass_file_host = ""
+    if not password and env.get("RESTIC_PASSWORD_FILE"):
+        pass_file_host = (map_to_host(env.pop("RESTIC_PASSWORD_FILE"), mounts) if mounts else
+                          env.pop("RESTIC_PASSWORD_FILE")) or ""
+        if not pass_file_host:
+            problems.append("The repository password file isn't on a mapped folder.")
+    if not password and not pass_file_host:
+        if env.get("RESTIC_PASSWORD_COMMAND"):
+            problems.append("The password comes from RESTIC_PASSWORD_COMMAND — enter it by hand.")
+        else:
+            problems.append("No repository password found in the config — enter it by hand.")
+    for k in ("RESTIC_PASSWORD_COMMAND", "RESTIC_REPOSITORY", "RESTIC_REPOSITORY_FILE"):
+        env.pop(k, None)
+    uri = repo.get("uri", "")
+    # local repositories inside the container → host path
+    if uri.startswith("/") and mounts:
+        hp = map_to_host(uri, mounts)
+        if hp:
+            uri = hp
+        else:
+            problems.append(f"The repository {uri} is inside the container, not on a mapped folder.")
+    elif uri.startswith("local:/") and mounts:
+        hp = map_to_host(uri[6:], mounts)
+        uri = hp or uri
+    rclone_conf = ""
+    if uri.startswith("rclone:"):
+        rc_path = env.pop("RCLONE_CONFIG", "") or container_env.get("RCLONE_CONFIG", "")
+        candidates = ([rc_path] if rc_path else []) + ["/root/.config/rclone/rclone.conf", "/config/rclone/rclone.conf",
+                                                       "/config/rclone.conf"]
+        for c in candidates:
+            hp = map_to_host(c, mounts) if mounts else c
+            if hp and (os.path.exists(hp) or _run_quiet(["sudo", "-n", "test", "-f", hp], timeout=10)[0] == 0):
+                rclone_conf = hp
+                break
+        if not rclone_conf:
+            user_conf = str(rclone_config_path())
+            rclone_conf = user_conf
+            problems.append(f"Backrest's rclone.conf wasn't found on a mapped folder — using yours ({user_conf}); "
+                            f"it needs the remote '{uri.split(':')[1]}:'.")
+    # Backrest accepts relative paths ("dockhand/"); its container runs from /, and restic stores them
+    # as absolute paths (/dockhand), so that's what the snapshots contain.
+    paths = [("/" + x.lstrip("./")).rstrip("/") or "/" if not x.startswith("/") else (x.rstrip("/") or "/")
+             for x in plan.get("paths", [])]
+    webhook = ""
+    other_hooks = 0
+    for hk in plan.get("hooks") or []:
+        d = hk.get("actionDiscord") or {}
+        if d.get("webhookUrl") and not webhook:
+            webhook = d["webhookUrl"]
+        elif not d:
+            other_hooks += 1
+    if other_hooks:
+        problems.append(f"{other_hooks} non-Discord hook(s) (commands, Slack, …) aren't migrated.")
+    maps: list[dict] = []
+    if mounts:
+        for c in paths:
+            covering = [m for m in mounts if (m["container"].rstrip("/") or "/") == c or
+                        (m["container"].rstrip("/")).startswith(c + "/") or c.startswith(m["container"].rstrip("/") + "/")]
+            if not covering:
+                problems.append(f"{c} isn't on any folder mapped into the container.")
+            for m in covering:
+                mc = m["container"].rstrip("/")
+                if mc.startswith(c + "/") or mc == c:
+                    maps.append({"host": m["host"], "snap": mc})
+                else:  # the plan path is inside a mount
+                    maps.append({"host": map_to_host(c, [m]), "snap": c})
+    maps = list({m["snap"]: m for m in maps}.values())
+    for m in maps:
+        guard = path_guard(m["snap"])
+        if guard and "contains your home" not in guard and m["snap"] not in ("/mnt", "/srv", "/media", "/opt"):
+            problems.append(f"{m['snap']} would be mounted over a system folder ({guard}) — refused.")
+    cal, note = backrest_schedule(plan)
+    prune = repo.get("prunePolicy") or {}
+    flags = list(plan.get("backup_flags") or plan.get("backupFlags") or [])
+    return {
+        "plan_id": plan.get("id", ""), "repo_id": repo.get("id", ""), "uri": uri, "env": env,
+        "password": password, "pass_file_host": pass_file_host, "rclone_conf": rclone_conf, "paths": paths,
+        "maps": maps, "excludes": list(plan.get("excludes") or []), "iexcludes": list(plan.get("iexcludes") or []),
+        "flags": flags, "repo_flags": list(repo.get("flags") or []), "schedule": cal, "schedule_note": note,
+        "retention": backrest_retention(plan), "instance": cfg.get("instance", ""),
+        "max_unused": prune.get("maxUnusedPercent", 10) or 10, "problems": problems, "webhook": webhook,
+    }
+
+
+def br_script(job: dict) -> str:
+    """The root backup script for a migrated plan. It re-runs itself inside a private mount namespace
+    (--inner) where the real folders appear at Backrest's container paths."""
+    q = shlex.quote
+    base = br_unit_base(job)
+    secret = BR_SECRET_DIR / job["name"]
+    mounts = "\n".join(f"        mount -o bind,ro {q(m['host'])} {q(m['snap'])} || exit 21" for m in job["maps"])
+    mkdirs = " ".join(q(m["snap"]) for m in job["maps"])
+    tags = " ".join(f"--tag {q(t)}" for t in job["tags"])
+    excl = " ".join([f"--exclude {q(e)}" for e in job["excludes"]] + [f"--iexclude {q(e)}" for e in job["iexcludes"]])
+    keep = " ".join(f"--{k} {int(v)}" for k, v in job["retention"].items())
+    flags = " ".join(q(f) for f in job["repo_flags"])
+    bflags = " ".join(q(f) for f in job["flags"])
+    paths = " ".join(q(x) for x in job["paths"])
+    host = q(job["host"])
+    first_tag = q(job["tags"][0]) if job["tags"] else ""
+    webhook = q(job.get("webhook") or "")
+    retention = (f'echo "--- retention: {keep} ---"\n'
+                 f"restic {flags} forget --host {host} --tag {first_tag} --group-by '' {keep} "
+                 f'|| notify "⚠️ Retention failed" 15105570') if keep and first_tag else \
+        'echo "Retention: keep everything (as in Backrest)."'
+    return f"""#!/usr/bin/env bash
+# backupmanager: migrated Backrest plan '{job['plan_id']}' -> plain restic (runs as root).
+# Same repository, password, host name and tags as Backrest, and the same snapshot paths: the real
+# folders are shown at Backrest's container paths in a private mount namespace that exists only for
+# the backup, so restic continues Backrest's history incrementally (nothing is uploaded twice).
+# Usage: {base}.sh [--dry-run | --snapshots | --prune | --restore SNAPSHOT TARGET [INCLUDE]]
+set -o pipefail
+export RESTIC_REPOSITORY={q(job['uri'])}
+export RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')}
+export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
+if [ -f {q(str(secret) + '.env')} ]; then set -a; . {q(str(secret) + '.env')}; set +a; fi
+{('export RCLONE_CONFIG=' + q(job['rclone_conf'])) if job.get('rclone_conf') else ':'}
+WEBHOOK={webhook}
+
+notify() {{
+    [ -z "$WEBHOOK" ] && return 0
+    command -v curl >/dev/null 2>&1 || return 0
+    curl -s -m 20 -H 'Content-Type: application/json' -X POST "$WEBHOOK" \\
+      -d "{{\\"embeds\\":[{{\\"title\\":\\"$1 - restic plan {job['name']} on $(hostname)\\",\\"color\\":$2}}]}}" >/dev/null 2>&1
+}}
+
+if [ "$1" = "--inner" ]; then
+    # Inside the private namespace: nothing here is visible to the rest of the system.
+{mounts}
+    exec restic {flags} backup $2 --host {host} {tags} {excl} {bflags} {paths}
+fi
+
+case "$1" in
+  --snapshots) exec restic {flags} snapshots --host {host} {('--tag ' + first_tag) if first_tag else ''} ;;
+  --prune) exec restic {flags} prune --max-unused {int(job.get('max_unused', 10))}% ;;
+  --restore) exec restic {flags} restore "$2" --target "$3" ${{4:+--include "$4"}} ;;
+esac
+
+mkdir -p {q(str(BR_LOG_DIR))} {q(BR_CACHE_DIR)}
+LOG={q(str(BR_LOG_DIR))}/{base}-$(date +%Y-%m-%d_%H-%M-%S).log
+exec > >(tee -a "$LOG") 2>&1
+DRY=""; [ "$1" = "--dry-run" ] && DRY="--dry-run"
+echo "=== $(date) - backing up {', '.join(job['paths'])} (Backrest plan {job['plan_id']}) ==="
+{('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
+unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY"
+RC=$?
+if [ $RC -eq 3 ]; then
+    echo "Some files couldn't be read - the snapshot was still saved."
+elif [ $RC -ne 0 ]; then
+    echo "!!! backup failed (exit $RC)"
+    notify "Backup failed" 15158332
+    exit $RC
+fi
+[ -n "$DRY" ] && exit 0
+{retention}
+if [ "{1 if job.get('prune_weekly', True) else 0}" = 1 ] && [ "$(date +%u)" = 7 ]; then
+    echo "--- weekly prune ---"
+    restic {flags} prune --max-unused {int(job.get('max_unused', 10))}% || notify "Prune failed" 15105570
+fi
+echo "=== done $(date) ==="
+"""
+
+
+def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
+    """Root files: secrets (0600), script, service, timer. Needs cached sudo."""
+    base = br_unit_base(job)
+    secret = BR_SECRET_DIR / job["name"]
+    subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(BR_SECRET_DIR)], capture_output=True)
+    if password is not None:
+        ok, err = _sudo_install_bytes(password.encode(), Path(str(secret) + ".pass"), 0o600)
+        if not ok:
+            return False, f"Couldn't store the password: {err}"
+    env_text = "".join(f"{k}={shlex.quote(v)}\n" for k, v in job.get("env", {}).items())
+    ok, err = _sudo_install_bytes(env_text.encode(), Path(str(secret) + ".env"), 0o600)
+    if not ok:
+        return False, f"Couldn't store the environment: {err}"
+    script_dest = ROOT_LIB_DIR / f"{base}.sh"
+    timer = job.get("schedule", "")
+    steps = [(br_script(job), script_dest, "0700"),
+             (f"""[Unit]
+Description=backupmanager: restic backup of Backrest plan '{job['plan_id']}'
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart={script_dest}
+""", Path(f"/etc/systemd/system/{base}.service"), "0644")]
+    if timer:
+        steps.append((f"""[Unit]
+Description=Schedule for backupmanager Backrest plan '{job['plan_id']}'
+
+[Timer]
+OnCalendar={timer}
+Persistent=true
+RandomizedDelaySec=2m
+
+[Install]
+WantedBy=timers.target
+""", Path(f"/etc/systemd/system/{base}.timer"), "0644"))
+    for content, dest, mode in steps:
+        ok, err = _sudo_install_file(content, dest, mode)
+        if not ok:
+            return False, f"Could not install {dest}: {err}"
+    subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+    if timer and job.get("timer_enabled", True):
+        res = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", f"{base}.timer"], capture_output=True,
+                             text=True)
+        if res.returncode != 0:
+            return False, f"Installed, but the timer didn't start: {(res.stderr or res.stdout).strip()}"
+        return True, f"Installed {base} (schedule {timer})."
+    if not timer:
+        subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer"], capture_output=True)
+    return True, f"Installed {base}" + (" (manual runs only)." if not timer else " (timer off).")
+
+
+def remove_br_job(job: dict) -> None:
+    base = br_unit_base(job)
+    subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+    secret = BR_SECRET_DIR / job["name"]
+    subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer", f"/etc/systemd/system/{base}.service",
+                    str(ROOT_LIB_DIR / f"{base}.sh"), str(secret) + ".pass", str(secret) + ".env"], capture_output=True)
+    subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+
+
+def br_probe(view: dict, password: str) -> dict:
+    """Find Backrest's latest snapshot of this plan (as root, the way the job will run)."""
+    with tempfile.TemporaryDirectory(prefix="bm-br-") as td:
+        pf = Path(td) / "pw"
+        fd = os.open(pf, os.O_WRONLY | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(password)
+        env = [f"RESTIC_PASSWORD_FILE={pf}", f"RESTIC_REPOSITORY={view['uri']}", f"RESTIC_CACHE_DIR={BR_CACHE_DIR}"]
+        if view.get("rclone_conf"):
+            env.append(f"RCLONE_CONFIG={view['rclone_conf']}")
+        env += [f"{k}={v}" for k, v in view.get("env", {}).items()]
+        cmd = ["sudo", "-n", "env", *env, "restic", *view.get("repo_flags", []), "snapshots", "--json"]
+        rc, out = _run_quiet(cmd + ["--tag", f"plan:{view['plan_id']}"], timeout=300)
+        if rc != 0:
+            msg = out.strip().splitlines()[-1] if out.strip() else f"restic exited {rc}"
+            return {"error": "wrong password" if "wrong password" in out.lower() else msg[:300]}
+        try:
+            snaps = json.loads(out[out.index("["):]) if "[" in out else []
+        except ValueError:
+            snaps = []
+        if not snaps:
+            return {"snap": None, "count": 0}
+        snaps.sort(key=lambda x: x.get("time", ""))
+        last = snaps[-1]
+        return {"snap": last, "count": len(snaps)}
 
 
 def local_users() -> list[tuple[str, int, int]]:
@@ -10754,6 +11209,36 @@ read-only archive, scripts, container data, SSH folder repair — or your own ow
 - 🛡 `/`, system folders, your home folder (and folders containing it) and `~/.ssh`, `~/.config`… are
   protected: they need an override box and typing the folder name.
 """,
+    "view-backrest": """
+# Migrate from Backrest → restic
+
+Backrest stores its backups in ordinary restic repositories, so you can switch to plain restic **without
+uploading anything again** and without losing history.
+
+1. **📥 Import Backrest config.json…** — point it at Backrest's `config.json`. If a Backrest container (Docker or
+   Podman) uses that file, its folder mappings are read automatically; otherwise you fill in the
+   `host:container` lines (pre-filled with every path your plans use). **🔍 Find Backrest Container…** starts
+   from the container instead. A Backrest that ran directly on this computer needs no mappings.
+   Relative plan paths (`dockhand/`) are handled, and each plan's Discord webhook comes along (failures only).
+2. Pick the plans. For each one you see its repository, folders, schedule and retention, and any problem
+   (e.g. a password that isn't in the config).
+3. backupmanager checks each repository **as root** and finds Backrest's latest snapshot of the plan — its
+   host name, tags and paths.
+4. It creates a root backup job per plan (`backupmanager-backrest-<plan>` service + timer) that runs restic
+   with the **same repository, password, host name, tags and paths** as Backrest.
+
+**Why the same paths matter:** Backrest ran inside a container, so its snapshots contain paths like
+`/sonarr`. The job shows your real folders at exactly those paths (read-only bind mounts in a private
+mount namespace that only the backup sees and that disappears when it ends). restic then finds Backrest's
+last snapshot as the parent and only reads and uploads what changed; retention keeps treating old and new
+snapshots as one series. The empty mount-point folders (e.g. `/sonarr`) stay behind on your system.
+
+- Secrets are stored root-only in `/etc/backupmanager/backrest/`; logs in `/var/log/backupmanager/`.
+- Retention runs after each backup (`forget` for the plan's tag), and `prune` once a week (Sunday).
+- **Turn the plans off in Backrest** (or stop its container) once you've migrated, or both will back up.
+- **♻️ Restore…** restores a snapshot into a folder you choose (paths inside keep Backrest's names, e.g.
+  `<folder>/sonarr/…`).
+""",
     "view-wg": """
 # WireGuard: VPN Tunnels
 
@@ -13550,6 +14035,9 @@ class FormModal(ModalScreen[dict | None]):
                     values = [v for _, v in opts]
                     val = f.get("value") if f.get("value") in values else values[0]
                     yield Select(opts, value=val, allow_blank=False, id=f"f-{f['id']}")
+                elif kind == "textarea":
+                    yield Label(f["label"])
+                    yield TextArea(f.get("value") or "", id=f"f-{f['id']}", classes="form-paths")
                 elif kind == "paths":
                     yield Label(f["label"])
                     yield TextArea("\n".join(f.get("value") or []), id=f"f-{f['id']}", classes="form-paths")
@@ -13588,7 +14076,7 @@ class FormModal(ModalScreen[dict | None]):
             return
         values: dict = {}
         for f in self.fields:
-            if f["kind"] not in ("input", "select", "checkbox", "paths"):
+            if f["kind"] not in ("input", "select", "checkbox", "paths", "textarea"):
                 continue
             try:
                 w = self.query_one(f"#f-{f['id']}")
@@ -13601,7 +14089,7 @@ class FormModal(ModalScreen[dict | None]):
             elif isinstance(w, Checkbox):
                 values[f["id"]] = bool(w.value)
             elif isinstance(w, TextArea):
-                values[f["id"]] = parse_source_lines(w.text)
+                values[f["id"]] = w.text if f["kind"] == "textarea" else parse_source_lines(w.text)
         if self.validate:
             err = self.validate(values)
             if err:
@@ -14583,6 +15071,7 @@ class BackupManagerApp(App):
             yield from self._compose_osalerts_pane()
             yield from self._compose_disks_panes()
             yield from self._compose_wg_health_panes()
+            yield from self._compose_backrest_pane()
 
             with Vertical(id="view-logs", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
@@ -16289,7 +16778,7 @@ class BackupManagerApp(App):
     EXTRA_BUTTON_VIEWS: list[tuple[str, str]] = [
         ("btn-borg-", "view-borg"), ("btn-kopia-", "view-kopia"), ("btn-tar-", "view-tar"),
         ("btn-cz-", "view-clonezilla"), ("btn-disc-", "view-discover"),
-        ("btn-fs-", "view-fstab"), ("btn-disk-", "view-disks"), ("btn-perm-", "view-perms"), ("btn-wg-", "view-wg"),
+        ("btn-fs-", "view-fstab"), ("btn-disk-", "view-disks"), ("btn-perm-", "view-perms"), ("btn-wg-", "view-wg"), ("btn-br-", "view-backrest"),
         ("btn-health-", "view-health"), ("btn-smb-", "view-smbshares"), ("btn-nfs-", "view-nfsexports"),
         ("btn-rs-", "view-rsync"),
         ("btn-remote-find-backups", "view-discover"),
@@ -16436,6 +16925,8 @@ class BackupManagerApp(App):
             "sc-table": ("Status", "Tool", "Package on this distro", "Used for", "Needed by"),
             "rs-table": ("Job", "Mode", "From", "To", "Runs", "Status", "Last Run", ".sync Markers (1 · 2)"),
             "fs-table": ("Status", "What", "Mount point", "Type", "Options"),
+            "br-table": ("Plan", "Repository", "Folders (snapshot ← this computer)", "Schedule", "Retention",
+                         "Host / Tags", "Timer", "Last Run"),
             "wg-table": ("Tunnel", "Role", "Address", "Port / Endpoint", "Peers", "Routing", "State", "At Boot"),
             "wg-peers-table": ("Tunnel", "Peer / Device", "Allowed IPs", "Endpoint", "Public Key", "Deployed To"),
             "health-table": ("Host", "Status", "CPU", "Load", "Memory", "Fullest Disk", "Net ↓ / ↑", "GPU",
@@ -16465,6 +16956,8 @@ class BackupManagerApp(App):
     def _on_extra_view_opened(self, view_id: str) -> None:
         if view_id == "view-updates":
             self.refresh_updates_page()
+        elif view_id == "view-backrest":
+            self.refresh_backrest_page()
         elif view_id == "view-wg":
             self.refresh_wg_page()
         elif view_id == "view-health":
@@ -17952,6 +18445,512 @@ class BackupManagerApp(App):
             self.set_status("✅ Pool imported." if ok else "⚠️ Import failed — see the terminal output (try Force).")
 
         self.push_screen(FormModal("📥 Import a ZFS pool", fields, "Import", "success"), go)
+
+    # =========================================================================================
+    # --- BACKREST → RESTIC MIGRATION (page) ---
+    # =========================================================================================
+    def _compose_backrest_pane(self) -> ComposeResult:
+        with Vertical(id="view-backrest", classes="view-pane"):
+            yield Label("Move your Backrest plans to plain restic, continuing the same repositories and snapshot "
+                        "history — nothing is uploaded again.", classes="hint")
+            with Horizontal(classes="toolbar"):
+                yield Button("📥 Import Backrest config.json…", variant="success", id="btn-br-file")
+                yield Button("🔍 Find Backrest Container…", variant="primary", id="btn-br-import")
+                yield Button("▶ Run Now", variant="primary", id="btn-br-run")
+                yield Button("🧪 Dry Run", id="btn-br-dry")
+                yield Button("📜 Snapshots", id="btn-br-snaps")
+                yield Button("♻️ Restore…", variant="warning", id="btn-br-restore")
+            with Horizontal(classes="toolbar"):
+                yield Button("✏️ Edit…", variant="primary", id="btn-br-edit")
+                yield Button("⏯ Timer On / Off", id="btn-br-timer")
+                yield Button("📄 Last Log", id="btn-br-log")
+                yield Button("🗑 Remove…", variant="error", id="btn-br-del")
+                yield Button("🔄 Refresh", id="btn-br-refresh")
+            yield DataTable(id="br-table")
+
+    def _br_jobs(self) -> list[dict]:
+        return self.state.setdefault("backrest_jobs", [])
+
+    def _br_last_log(self, job: dict) -> Path | None:
+        try:
+            logs = sorted(BR_LOG_DIR.glob(f"{br_unit_base(job)}-*.log"))
+        except OSError:
+            return None
+        return logs[-1] if logs else None
+
+    def refresh_backrest_page(self) -> None:
+        try:
+            t = self.query_one("#br-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        for j in self._br_jobs():
+            maps = ", ".join(f"{m['snap']} ← {m['host']}" for m in j.get("maps", [])) or ", ".join(j["paths"])
+            ret = " ".join(f"{k.replace('keep-', '')} {v}" for k, v in j.get("retention", {}).items()) or "keep all"
+            timer = "manual" if not j.get("schedule") else (
+                "● on" if run_systemctl_system_active(f"{br_unit_base(j)}.timer") else "○ off")
+            log = self._br_last_log(j)
+            last = time.strftime("%m-%d %H:%M", time.localtime(log.stat().st_mtime)) if log else "never"
+            t.add_row(j["plan_id"], j["uri"], maps[:80] + ("…" if len(maps) > 80 else ""),
+                      j.get("schedule") or "manual", ret, f"{j['host']} · {', '.join(j['tags'])}"[:50], timer, last)
+        if not self._br_jobs():
+            t.add_row("No migrated plans yet", "Press 🔍 Find Backrest & Import…", "", "", "", "", "", "")
+
+    def _br_selected(self) -> dict | None:
+        return self._table_row("br-table", self._br_jobs())
+
+    # ----- import wizard -----
+    def _br_import(self) -> None:
+        if not self.require_dep_ids(["restic", "sudo"], "Backrest migration") or not self._prime_sudo():
+            return
+        self.set_status("🔍 Looking for a Backrest container…")
+
+        def work_() -> None:
+            found, err = find_backrest_containers()
+            self.call_from_thread(self._br_pick_source, found, err)
+
+        self.run_worker(work_, thread=True, group="backrest")
+
+    def _br_pick_source(self, found: list[dict], err: str) -> None:
+        opts = [(f"🐳 {c['name']} ({c['image']}, {c['status']})", str(i)) for i, c in enumerate(found)]
+        opts.append(("✍️ Enter the config.json path and folder mappings myself", "manual"))
+        fields = [{"kind": "note", "value": (f"Found {len(found)} Backrest container(s)." if found else
+                                             f"No Backrest container found{': ' + err if err else ''}.")},
+                  {"kind": "select", "id": "src", "label": "Import from:", "options": opts, "value": opts[0][1]}]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            if v["src"] == "manual":
+                self._br_manual()
+                return
+            c = found[int(v["src"])]
+            cpath = c["env"].get("BACKREST_CONFIG", "/config/config.json")
+            host_cfg = map_to_host(cpath, c["mounts"])
+            if not host_cfg:
+                self._show_text("Config not on a mapped folder", f"Backrest's config ({cpath}) isn't on a folder mapped "
+                                "into the container, so it can't be read from here. Use the manual option with a "
+                                "copy of config.json (docker cp).")
+                return
+            self._br_load(host_cfg, c["mounts"], c["env"], f"container {c['name']}", c)
+
+        self.push_screen(FormModal("🔍 Backrest → restic", fields, "Next ›", "primary"), go)
+
+    def _br_import_file(self) -> None:
+        if not self.require_dep_ids(["restic", "sudo"], "Backrest migration") or not self._prime_sudo():
+            return
+        fields = [
+            {"kind": "input", "id": "cfg", "label": "Where is Backrest's config.json? (in Docker it's in the folder "
+                                                    "you mapped to /config)",
+             "value": str(HOME) + "/", "placeholder": "/path/to/backrest/config/config.json"},
+            {"kind": "note", "value": "[dim]If Backrest runs in Docker / Podman, its folder mappings are read from the "
+                                      "container automatically; otherwise you'll be asked for them.[/dim]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            f = os.path.expanduser(v["cfg"].strip())
+            if os.path.isdir(f):
+                f = os.path.join(f, "config.json")
+            text, err = read_root_file(f)
+            if err:
+                return err
+            _c, err = load_backrest_config(text)
+            return err or None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            f = os.path.expanduser(v["cfg"].strip())
+            if os.path.isdir(f):
+                f = os.path.join(f, "config.json")
+            self.set_status("🔍 Looking for the matching Backrest container…")
+
+            def work_() -> None:
+                found, _err = find_backrest_containers()
+                real = os.path.realpath(f)
+                match = None
+                for c in found:
+                    for m in c["mounts"]:
+                        h = os.path.realpath(m["host"])
+                        if real == h or real.startswith(h.rstrip("/") + "/"):
+                            match = c
+                            break
+                    if match:
+                        break
+                self.call_from_thread(self._br_file_mappings, f, match)
+
+            self.run_worker(work_, thread=True, group="backrest")
+
+        self.push_screen(FormModal("📥 Import from Backrest", fields, "Next ›", "primary", validate), go)
+
+    def _br_file_mappings(self, cfg_path: str, container: dict | None) -> None:
+        if container:
+            self.set_status(f"Using the folder mappings of container {container['name']}.")
+            self._br_load(cfg_path, container["mounts"], container["env"], f"container {container['name']}", container)
+            return
+        text, _e = read_root_file(cfg_path)
+        cfg, _e = load_backrest_config(text)
+        needed: list[str] = []
+        for pl in cfg.get("plans", []):
+            for x in pl.get("paths", []):
+                x = ("/" + x.lstrip("./")) if not x.startswith("/") else x
+                x = x.rstrip("/") or "/"
+                if x not in needed:
+                    needed.append(x)
+        lines = "\n".join(f"/folder/on/this/computer:{x}" for x in needed)
+        fields = [
+            {"kind": "note", "value": "No running Backrest container matches that config, so tell me which folder on "
+                                      "this computer each Backrest path came from — the same lines as the volumes in "
+                                      "your docker-compose / docker run (host:container). Replace the left side of "
+                                      "each line; one container path can be split into several lines (e.g. "
+                                      "/immich/core and /immich/upload)."},
+            {"kind": "checkbox", "id": "native", "value": False,
+             "label": "Backrest ran directly on this computer (not in a container) — no mappings needed"},
+            {"kind": "textarea", "id": "maps", "label": "Mappings (host:container):", "value": lines},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if v.get("native"):
+                return None
+            maps, err = parse_mappings(v["maps"])
+            if err:
+                return err
+            for m in maps:
+                if m["host"].startswith("/folder/on/this/computer"):
+                    return f"Replace /folder/on/this/computer with the real folder for {m['container']}."
+                if not os.path.isdir(m["host"]) and _run_quiet(["sudo", "-n", "test", "-d", m["host"]], timeout=10)[0] != 0:
+                    return f"{m['host']} doesn't exist on this computer."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            maps, _ = parse_mappings("" if v.get("native") else v["maps"])
+            self._br_load(cfg_path, maps, {}, "config file", None)
+
+        self.push_screen(FormModal("🗺 Where did Backrest's folders come from?", fields, "Next ›", "primary", validate),
+                         go)
+
+    def _br_manual(self) -> None:
+        fields = [
+            {"kind": "input", "id": "cfg", "label": "Path to Backrest's config.json:",
+             "value": str(HOME / ".config/backrest/config.json")},
+            {"kind": "textarea", "id": "maps", "value": "",
+             "label": "Folder mappings, one per line as host:container (from docker-compose / docker run -v). "
+                      "Leave empty if Backrest ran directly on this computer:"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            _m, err = parse_mappings(v["maps"])
+            return err or None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            mounts, _ = parse_mappings(v["maps"])
+            self._br_load(os.path.expanduser(v["cfg"].strip()), mounts, {}, "manual", None)
+
+        self.push_screen(FormModal("✍️ Backrest config & mappings", fields, "Next ›", "primary", validate), go)
+
+    def _br_load(self, cfg_path: str, mounts: list[dict], cenv: dict, label: str, container: dict | None) -> None:
+        text, err = read_root_file(cfg_path)
+        if err:
+            self._show_text("Can't read Backrest's config", err)
+            return
+        cfg, err = load_backrest_config(text)
+        if err:
+            self._show_text("Can't read Backrest's config", err)
+            return
+        plans = cfg.get("plans", [])
+        if not plans:
+            self._show_text("No plans", "Backrest's config has no backup plans.")
+            return
+        views = [backrest_plan_view(cfg, pl, mounts, cenv) for pl in plans]
+        done = {j["plan_id"] for j in self._br_jobs()}
+        fields: list[dict] = [{"kind": "note", "value": f"From {label}: {cfg_path}"
+                                                        + (f" · {len(mounts)} folder mapping(s)" if mounts else
+                                                           " · no mappings (Backrest ran on this computer)")}]
+        need_pw: dict[str, str] = {}
+        for i, v in enumerate(views):
+            ret = ", ".join(f"{k.replace('keep-', '')} {n}" for k, n in v["retention"].items()) or "keep all"
+            maps = "; ".join(f"{m['snap']} ← {m['host']}" for m in v["maps"]) if v["maps"] else ", ".join(v["paths"])
+            fields.append({"kind": "checkbox", "id": f"p{i}", "value": v["plan_id"] not in done and not any(
+                "refused" in x for x in v["problems"]),
+                "label": f"Plan '{v['plan_id']}'" + (" (already migrated)" if v["plan_id"] in done else "")
+                         + f" — {v['uri']} · {maps} · {v['schedule_note']} · keep {ret}"})
+            for pr in v["problems"]:
+                fields.append({"kind": "note", "value": f"   [yellow]⚠️ {pr}[/yellow]"})
+            if not v["password"] and not v["pass_file_host"] and v["repo_id"] not in need_pw:
+                need_pw[v["repo_id"]] = v["uri"]
+        for rid, uri in need_pw.items():
+            fields.append({"kind": "input", "id": f"pw-{rid}", "password": True,
+                           "label": f"Password for repository '{rid}' ({uri}):", "value": ""})
+        fields += [
+            {"kind": "input", "id": "webhook", "value": "",
+             "label": "Discord webhook for failures (optional — blank = each plan's own webhook from Backrest, "
+                      "if it had one):"},
+            {"kind": "checkbox", "id": "prune", "value": True,
+             "label": "Prune once a week (Sunday) — frees space after retention, like Backrest's prune schedule"},
+            {"kind": "checkbox", "id": "timers", "value": True, "label": "Turn the schedules on now"},
+        ]
+        if container:
+            fields.append({"kind": "checkbox", "id": "stop", "value": False,
+                           "label": f"Stop the Backrest container '{container['name']}' afterwards — otherwise "
+                                    "turn these plans off in Backrest so they don't run twice"})
+
+        def validate(v: dict) -> str | None:
+            chosen = [views[i] for i in range(len(views)) if v.get(f"p{i}")]
+            if not chosen:
+                return "Tick at least one plan."
+            for c in chosen:
+                if any("refused" in x for x in c["problems"]):
+                    return f"Plan '{c['plan_id']}' can't be migrated as is (see the warning)."
+                if not c["password"] and not c["pass_file_host"] and not v.get(f"pw-{c['repo_id']}"):
+                    return f"Enter the password for repository '{c['repo_id']}'."
+            return webhook_problem(v.get("webhook", ""))
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            chosen = [views[i] for i in range(len(views)) if v.get(f"p{i}")]
+            for c in chosen:
+                if not c["password"] and c["pass_file_host"]:
+                    t, e = read_root_file(c["pass_file_host"])
+                    c["password"] = t.strip()
+                if not c["password"]:
+                    c["password"] = v.get(f"pw-{c['repo_id']}", "")
+            opts = {"webhook": v.get("webhook", "").strip(), "prune": v.get("prune", True),
+                    "timers": v.get("timers", True), "stop": v.get("stop", False)}
+            self.set_status(f"🔐 Checking {len(chosen)} repositor{'y' if len(chosen) == 1 else 'ies'} as root…")
+
+            def probe() -> None:
+                results = [(c, br_probe(c, c["password"])) for c in chosen]
+                self.call_from_thread(self._br_confirm, results, opts, container)
+
+            self.run_worker(probe, thread=True, group="backrest")
+
+        self.push_screen(FormModal("📋 Backrest plans to migrate", fields, "Check Repositories ›", "primary", validate),
+                         go)
+
+    def _br_confirm(self, results: list, opts: dict, container: dict | None) -> None:
+        lines, ok_plans = [], []
+        for view, res in results:
+            if res.get("error"):
+                lines.append(f"❌ {view['plan_id']}: {res['error']}")
+                continue
+            snap = res.get("snap")
+            if snap:
+                host, tags, paths = snap.get("hostname", ""), snap.get("tags") or [], snap.get("paths") or []
+                same = sorted(p.rstrip("/") for p in paths) == sorted(view["paths"])
+                lines.append(f"✅ {view['plan_id']}: {res['count']} Backrest snapshot(s); continues from "
+                             f"{snap.get('short_id', '')} ({snap.get('time', '')[:16].replace('T', ' ')}), host "
+                             f"'{host}', tags {', '.join(tags)}")
+                if not same:
+                    lines.append(f"   ⚠️ Its paths ({', '.join(paths)}) differ from the plan's "
+                                 f"({', '.join(view['paths'])}) — the first run reads everything once (still no "
+                                 "re-upload).")
+            else:
+                host = view["instance"] or socket.gethostname()
+                tags = [f"plan:{view['plan_id']}"] + ([f"created-by:{view['instance']}"] if view["instance"] else [])
+                lines.append(f"🆕 {view['plan_id']}: the repository works but has no snapshots of this plan yet — "
+                             f"the first backup is a full one (host '{host}').")
+            ok_plans.append((view, host, tags))
+        if not ok_plans:
+            self._show_text("Nothing can be migrated", "\n".join(lines))
+            return
+        lines += ["", "Each plan becomes a root backup job (systemd service + timer). Empty mount-point folders are "
+                      "created for the container paths."]
+
+        def go(v: dict | None) -> None:
+            if v is None or not self._prime_sudo():
+                return
+            notes = []
+            names = {j["name"] for j in self._br_jobs()}
+            for view, host, tags in ok_plans:
+                name = sanitize_slug(view["plan_id"]) or "plan"
+                old = next((j for j in self._br_jobs() if j["plan_id"] == view["plan_id"] and j["uri"] == view["uri"]),
+                           None)
+                if old:
+                    name = old["name"]
+                    self.state["backrest_jobs"] = [j for j in self._br_jobs() if j is not old]
+                else:
+                    base, i = name, 2
+                    while name in names:
+                        name, i = f"{base}-{i}", i + 1
+                names.add(name)
+                job = {k: view[k] for k in ("plan_id", "repo_id", "uri", "env", "rclone_conf", "paths", "maps",
+                                            "excludes", "iexcludes", "flags", "repo_flags", "schedule", "retention",
+                                            "max_unused")}
+                job.update({"name": name, "host": host, "tags": tags, "webhook": opts["webhook"] or view.get("webhook", ""),
+                            "prune_weekly": opts["prune"], "timer_enabled": opts["timers"]})
+                ok, msg = install_br_job(job, view["password"])
+                if ok:
+                    self._br_jobs().append(job)
+                notes.append(("✅ " if ok else "❌ ") + f"{view['plan_id']}: {msg}")
+            save_state(self.state)
+            if opts.get("stop") and container:
+                rc, out = _run_quiet(container["cli"] + ["stop", container["id"]], timeout=120)
+                notes.append(f"Stopped container {container['name']}." if rc == 0 else f"⚠️ Couldn't stop it: {out[-200:]}")
+            else:
+                notes.append("Remember to turn these plans off in Backrest (or stop its container).")
+            notes.append("Tip: 🧪 Dry Run shows what the first backup would read.")
+            self.refresh_backrest_page()
+            self._show_text("Backrest → restic", "\n".join(notes))
+
+        self.push_screen(FormModal("✅ Ready to migrate", [{"kind": "text", "value": "\n".join(lines)}],
+                                   f"Create {len(ok_plans)} Job(s)", "success"), go)
+
+    # ----- page actions -----
+    def _br_edit(self, job: dict) -> None:
+        r = job.get("retention", {})
+        fields = [
+            {"kind": "note", "value": f"[bold]{job['plan_id']}[/bold] → {job['uri']}"},
+            {"kind": "select", "id": "sched-preset", "label": "Schedule Preset:", "value": "CUSTOM",
+             "options": SCHEDULE_PRESETS},
+            {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar (manual = no timer):",
+             "value": job.get("schedule") or "manual"},
+            *[{"kind": "input", "id": k, "label": f"{k.replace('-', ' ').capitalize()} (0 = not used):",
+               "value": str(r.get(k, 0))} for k in ("keep-last", "keep-hourly", "keep-daily", "keep-weekly",
+                                                     "keep-monthly", "keep-yearly")],
+            {"kind": "note", "value": "[dim]All zero = keep everything.[/dim]"},
+            {"kind": "textarea", "id": "maps", "label": "Folder mappings (host:snapshot path), one per line:",
+             "value": "\n".join(f"{m['host']}:{m['snap']}" for m in job.get("maps", []))},
+            {"kind": "input", "id": "excludes", "label": "Excludes (comma separated):",
+             "value": ", ".join(job.get("excludes", []))},
+            {"kind": "input", "id": "webhook", "label": "Discord webhook for failures (optional):",
+             "value": job.get("webhook", "")},
+            {"kind": "checkbox", "id": "prune", "value": job.get("prune_weekly", True), "label": "Prune weekly (Sunday)"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            for k in ("keep-last", "keep-hourly", "keep-daily", "keep-weekly", "keep-monthly", "keep-yearly"):
+                if not (v.get(k) or "0").isdigit():
+                    return "Retention values must be whole numbers."
+            maps, err = parse_mappings(v["maps"])
+            if err:
+                return err
+            for m in maps:
+                g = path_guard(m["container"])
+                if g and m["container"] not in ("/mnt", "/srv", "/media", "/opt"):
+                    return f"{m['container']}: {g}."
+            return webhook_problem(v.get("webhook", ""))
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            sched = v["sched-custom"].strip()
+            job["schedule"] = "" if sched.lower() in ("", "manual") else sched
+            job["retention"] = {k: int(v[k]) for k in ("keep-last", "keep-hourly", "keep-daily", "keep-weekly",
+                                                       "keep-monthly", "keep-yearly") if int(v.get(k) or 0)}
+            maps, _ = parse_mappings(v["maps"])
+            job["maps"] = [{"host": m["host"], "snap": m["container"]} for m in maps]
+            job["excludes"] = [e.strip() for e in v["excludes"].split(",") if e.strip()]
+            job["webhook"] = v.get("webhook", "").strip()
+            job["prune_weekly"] = bool(v["prune"])
+            ok, msg = install_br_job(job, None)
+            save_state(self.state)
+            self.refresh_backrest_page()
+            self.set_status(("✅ " if ok else "❌ ") + msg)
+
+        self.push_screen(FormModal(f"✏️ Edit '{job['plan_id']}'", fields, "Save", "success", validate), go)
+
+    def _br_restore(self, job: dict) -> None:
+        fields = [
+            {"kind": "input", "id": "snap", "label": "Snapshot ID (see 📜 Snapshots) or 'latest':", "value": "latest"},
+            {"kind": "input", "id": "target", "label": "Restore into this folder:",
+             "value": str(HOME / f"restore-{job['name']}")},
+            {"kind": "input", "id": "include", "label": "Only this path inside the snapshot (optional, e.g. /sonarr):",
+             "value": ""},
+            {"kind": "note", "value": "[dim]Files come back under their snapshot paths, e.g. <folder>/sonarr/…, "
+                                      "owned as they were backed up. Copy what you need into place afterwards.[/dim]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            t = os.path.expanduser(v["target"].strip())
+            if not os.path.isabs(t):
+                return "Use a full path."
+            g = path_guard(t)
+            return f"Not into {t}: {g}." if g else None
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            script = ROOT_LIB_DIR / f"{br_unit_base(job)}.sh"
+            t = os.path.expanduser(v["target"].strip())
+            cmd = ["sudo", str(script), "--restore", v["snap"].strip() or "latest", t]
+            if v["include"].strip():
+                cmd.append(v["include"].strip())
+            ok = self._run_terminal_steps([cmd], f"Restoring {job['plan_id']} into {t}.")
+            self.set_status(f"✅ Restored into {t}." if ok else "⚠️ Restore failed — see the terminal output.")
+
+        self.push_screen(FormModal(f"♻️ Restore '{job['plan_id']}'", fields, "Restore", "warning", validate), go)
+
+    def _handle_backrest_button(self, bid: str) -> bool:
+        if not bid.startswith("btn-br-"):
+            return False
+        if bid == "btn-br-import":
+            self._br_import()
+            return True
+        if bid == "btn-br-file":
+            self._br_import_file()
+            return True
+        if bid == "btn-br-refresh":
+            self.refresh_backrest_page()
+            return True
+        job = self._br_selected()
+        if not job:
+            return True
+        base = br_unit_base(job)
+        script = str(ROOT_LIB_DIR / f"{base}.sh")
+        if bid in ("btn-br-run", "btn-br-dry", "btn-br-snaps"):
+            if not self._prime_sudo():
+                return True
+            arg = {"btn-br-run": [], "btn-br-dry": ["--dry-run"], "btn-br-snaps": ["--snapshots"]}[bid]
+            ok = self._run_terminal_steps([["sudo", script, *arg]],
+                                          {"btn-br-run": f"Backing up {job['plan_id']} now.",
+                                           "btn-br-dry": f"Dry run of {job['plan_id']} (nothing is saved).",
+                                           "btn-br-snaps": f"Snapshots of {job['plan_id']}."}[bid])
+            self.refresh_backrest_page()
+            if bid == "btn-br-run":
+                self.set_status(f"✅ {job['plan_id']} backed up." if ok else "⚠️ The backup had problems — see the log.")
+        elif bid == "btn-br-restore":
+            self._br_restore(job)
+        elif bid == "btn-br-edit":
+            self._br_edit(job)
+        elif bid == "btn-br-timer":
+            if not job.get("schedule"):
+                self.set_status("This plan has no schedule — ✏️ Edit to set one.")
+                return True
+            if not self._prime_sudo():
+                return True
+            on = run_systemctl_system_active(f"{base}.timer")
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "disable" if on else "enable", "--now", f"{base}.timer"],
+                                 timeout=30)
+            job["timer_enabled"] = not on
+            save_state(self.state)
+            self.refresh_backrest_page()
+            self.set_status((f"⏸ Timer off for {job['plan_id']}." if on else f"▶ Timer on for {job['plan_id']}.")
+                            if rc == 0 else f"❌ {out.strip()[-200:]}")
+        elif bid == "btn-br-log":
+            log = self._br_last_log(job)
+            if not log:
+                self.set_status("No runs yet.")
+            else:
+                text, err = read_root_file(str(log))
+                self._show_text(f"📄 {log.name}", (text or err)[-20000:])
+        elif bid == "btn-br-del":
+            def go() -> None:
+                if not self._prime_sudo():
+                    return
+                remove_br_job(job)
+                self.state["backrest_jobs"] = [j for j in self._br_jobs() if j is not job]
+                save_state(self.state)
+                self.refresh_backrest_page()
+                self.set_status(f"✅ Removed the job for {job['plan_id']}. Its snapshots stay in the repository.")
+
+            self._confirm(f"Remove the job for '{job['plan_id']}'?", "Removes the timer, script and stored password. "
+                          "The repository and all snapshots are kept.", "Remove", go)
+        return True
 
     # =========================================================================================
     # --- WIREGUARD & REMOTE HEALTH MONITOR (pages) ---
@@ -21274,6 +22273,8 @@ class BackupManagerApp(App):
         if self._handle_disks_button(bid) or self._handle_perms_button(bid):
             return True
         if self._handle_wg_button(bid) or self._handle_health_button(bid):
+            return True
+        if self._handle_backrest_button(bid):
             return True
         if self._handle_sshc_button(bid):
             return True

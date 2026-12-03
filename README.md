@@ -97,6 +97,10 @@ access, all from one place on Linux.
 - fstab → Add Mount: SMB, NFS or a local drive / partition / zvol.
 - Ownership & Permissions: presets for common uses, with a preview of every command.
 
+**Backrest → restic migration** (Backups)
+- Turns Backrest plans into plain restic jobs that continue the same repositories and snapshot history,
+  including Backrest's container paths, without re-uploading.
+
 **Config Backup & Restore** (Logs & System)
 - Saves everything backupmanager set up or relies on into one archive: settings and job list,
   repository password files, Kopia connection files, `rclone.conf`, the generated mount/sync/backup
@@ -239,6 +243,8 @@ installs Textual there. It asks before running anything with `sudo`.
 | your / root's crontab | Scheduled sync jobs (lines tagged `# backupmanager-sync:<job>`) |
 | `/etc/systemd/system/backupmanager-snap-*` | Automatic snapshot timers (root) |
 | `~/backupmanager-config-backups/` | Default folder for config backups (copy them elsewhere too) |
+| `/etc/backupmanager/backrest/` | Passwords and settings of migrated Backrest plans (root only) |
+| `/var/log/backupmanager/` | Logs of migrated Backrest plans |
 | `~/.config/backupmanager/cfgbak-passwords/` | Passphrases of scheduled, encrypted config backups (mode 600) |
 | `~/.config/backupmanager/bin/backupmanager.py` | Copy of the script that the scheduled config backups run (kept up to date) |
 | `~/.config/systemd/user/backupmanager-cfgbak-*` | Scheduled config backup timers |
@@ -279,9 +285,18 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.03.27
+### 2026.12.02.10 – 2026.12.03.29
 
 **New**
+- **Migrate from Backrest → restic** (2026.12.03.28, Backups): finds the Backrest container (Docker / Podman) or
+  takes a config path and `host:container` mappings, reads its plans (repository, password, folders, excludes,
+  schedule, retention), checks each repository as root and finds Backrest's last snapshot, then creates a root
+  restic job per plan that uses the same repository, password, host name, tags **and paths** — the container
+  paths are recreated for the backup only, in a private mount namespace — so the snapshot history continues
+  and nothing is uploaded again. Run, dry run, snapshots, restore, edit, timer on/off and logs.
+  **📥 Import Backrest config.json…** (2026.12.03.29) starts from the config file: the container's mappings are
+  used when a running container uses that file, otherwise you fill in pre-filled `host:container` lines.
+  Relative plan paths and each plan's Discord webhook are carried over.
 - **ZFS pools** (2026.12.03.26): **🧹 Remove Missing / Unwanted Pool…** forgets a pool whose disk is gone (or
   detaches a healthy one), optionally disabling its fstab entries and snapshot schedules; **🩺 Pool Status** and
   **📥 Import a Pool…**. Pools that aren't ONLINE are flagged in the table.

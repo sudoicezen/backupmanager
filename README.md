@@ -393,6 +393,8 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
   IPs, and asks you to confirm it.
 
 **Fixed**
+- Backup Now / Prune Now for restic jobs did nothing, and Backup Now for plans imported from Backrest crashed
+  ("object Worker can't be used in 'await' expression") (2026.12.03.38).
 - Backup Now, Prune and Restore for plans imported from Backrest left the app for the terminal; they now run in
   the in-app progress window (live progress and log), and View Snapshots opens in a window (2026.12.03.32).
 - Removing a SUSPENDED ZFS pool (its disk vanished) hung the terminal: ZFS blocks every command on such a pool,

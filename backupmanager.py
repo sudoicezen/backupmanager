@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.40"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.42"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -12865,6 +12865,51 @@ class SnapshotBrowserModal(ModalScreen[None]):
             self.app._snapshot_restore(self.ctx, self.snap, e["path"], e.get("type") == "dir")
 
 
+class JobChecklistModal(ModalScreen[list[str] | None]):
+    """Tick the jobs to run (or run them all). Returns the chosen keys."""
+
+    BINDINGS = [Binding("escape", "close", "Close")]
+
+    def __init__(self, title: str, items: list[tuple[str, str]], preselected: set[str] | None = None):
+        super().__init__()
+        self.title_text = title
+        self.items = items
+        self.pre = preselected or set()
+
+    def compose(self) -> ComposeResult:
+        with Container(id="modal-box-wide"):
+            yield Label(self.title_text, classes="modal-title")
+            yield Label("[dim]Tick the jobs to run — they run one after another, each in the progress window.[/dim]")
+            with VerticalScroll(id="jobcheck-list"):
+                for i, (lbl, key) in enumerate(self.items):
+                    yield Checkbox(lbl, value=key in self.pre, id=f"jc-{i}")
+            with Horizontal(classes="modal-buttons"):
+                yield Button("▶ Run Selected", variant="success", id="jc-run")
+                yield Button("▶▶ Run All", variant="primary", id="jc-all")
+                yield Button("Cancel", id="jc-cancel")
+
+    def on_mount(self) -> None:
+        boxes = list(self.query(Checkbox))
+        if boxes:
+            boxes[0].focus()
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id == "jc-cancel":
+            self.dismiss(None)
+        elif event.button.id == "jc-all":
+            self.dismiss([k for _l, k in self.items])
+        else:
+            chosen = [self.items[i][1] for i, cb in enumerate(self.query(Checkbox)) if cb.value]
+            if not chosen:
+                self.app.notify("Tick at least one job (or press Run All).", severity="warning")
+                return
+            self.dismiss(chosen)
+
+
 class BackupProgressModal(ModalScreen[None]):
     """Live progress of a backup started from the app. Hiding it doesn't stop the backup."""
 
@@ -14767,6 +14812,10 @@ class BackupManagerApp(App):
     #lost-markers-list {
         height: auto;
         max-height: 26;
+    }
+    #jobcheck-list {
+        height: auto;
+        max-height: 20;
     }
     #snap-box {
         width: 96%;
@@ -25971,6 +26020,72 @@ class BackupManagerApp(App):
                         all(isinstance(c, Button) and not c.display for c in r.children):
                     r.display = False   # nothing left in this row
 
+    def _pick_restic_jobs_to_run(self) -> None:
+        """Backup Now: tick one or more restic jobs (yours and plans imported from Backrest) or run them all."""
+        rj = self.state.get("restic_jobs", [])
+        bj = self.state.get("backrest_jobs", [])
+        items = [(f"{j['name']}  —  {sources_display(j)} → {j['repo']}"[:110], f"r:{i}") for i, j in enumerate(rj)]
+        items += [(f"{j['name']} ⟵ Backrest  —  {', '.join(j.get('paths', []))} → {j['uri']}"[:110], f"b:{i}")
+                  for i, j in enumerate(bj)]
+        if not items:
+            self.set_status("There are no restic jobs yet — add one from ☰ Actions.")
+            return
+        pre: set[str] = set()
+        try:
+            row = self.query_one("#restic-table", DataTable).cursor_row
+            if row is not None and 0 <= row < len(items):
+                pre.add(items[row][1])
+        except Exception:
+            pass
+
+        def chosen(keys: list[str] | None) -> None:
+            if not keys:
+                return
+            if not shutil.which("restic"):
+                self.check_utility_dependencies("view-restic", silent_if_ok=False)
+                return
+            if any(k.startswith("b:") for k in keys) and not self._prime_sudo():
+                return
+            self._run_restic_queue([(rj[int(k[2:])] if k[0] == "r" else bj[int(k[2:])], k[0]) for k in keys])
+
+        self.push_screen(JobChecklistModal("💾 Back up now — which jobs?", items, pre), chosen)
+
+    @work(group="restic-queue", exclusive=True)
+    async def _run_restic_queue(self, queue: list[tuple[dict, str]]) -> None:
+        results: list[str] = []
+        for n, (job, kind) in enumerate(queue, 1):
+            prefix = f"[{n}/{len(queue)}] " if len(queue) > 1 else ""
+            if kind == "r":
+                script = SCRIPTS_DIR / f"restic-backup-{job['name']}.sh"
+                if not script.exists():
+                    generate_restic_backup_files(job, self.state)
+                title = f"{prefix}💾 Restic backup — {job['name']}"
+                rc, _o = await self._run_backup_with_progress(title, [str(script)], {**os.environ, "REPO_INDEX": "1"},
+                                                              RESTIC_LOGS_DIR, job["name"], restic=True)
+            else:
+                script = str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")
+                title = f"{prefix}💾 Backing up {job['plan_id']} (from Backrest)"
+                rc, _o = await self._run_backup_with_progress(
+                    title, ["sudo", "-n", "env", "RESTIC_PROGRESS_FPS=0.5", script], dict(os.environ), BR_LOG_DIR,
+                    br_unit_base(job), True)
+            runs = getattr(self, "_running_jobs", [])
+            cancelled = bool(runs and runs[-1].get("title") == title and runs[-1].get("cancelled"))
+            name = job.get("plan_id") or job["name"]
+            results.append(("⏹ " if cancelled else "✅ " if rc in (0, 3) else "❌ ") + name +
+                           ("" if rc in (0, 3) or cancelled else f" (exit {rc})"))
+            if cancelled:
+                results += [f"⏭ {(j.get('plan_id') or j['name'])} — skipped" for j, _k in queue[n:]]
+                break
+            # close a finished window before the next job's opens (failed ones stay so you can read them)
+            if n < len(queue) and runs and runs[-1].get("title") == title and rc in (0, 3):
+                m = runs[-1].get("modal")
+                if m is not None and m.is_attached:
+                    m.dismiss(None)
+        self.refresh_all()
+        if len(queue) > 1:
+            self.set_status(f"💾 Done: {sum(1 for r in results if r.startswith('✅'))} of {len(queue)} job(s) backed up.")
+            self._show_text("💾 Backup results", "\n".join(results))
+
     def _pick_restic_job_to_edit(self) -> None:
         """✏️ Edit Jobs…: choose the job from a list, then open its editor."""
         rj = self.state.get("restic_jobs", [])
@@ -25994,6 +26109,51 @@ class BackupManagerApp(App):
             b.post_message(Button.Pressed(b))
 
         self.push_screen(ActionMenuModal(items, None, "✏️ Which job do you want to edit?"), chosen)
+
+    # Actions that work on "the selected row" ask which row first when chosen from ☰ Actions (from a row's own
+    # Enter pop-out the row is already chosen). Only on pages with a single table, so the right list is used.
+    ROW_PICK_SKIP = {"btn-edit-restic", "btn-run-restic"}   # these open their own job lists
+    ROW_PICK_RE = re.compile(r"selected|\bjob\b|remove|delete|edit|toggle|timer|snapshots|restore|prune|run now|"
+                             r"backup now|start|stop|details|status|last log|last run|destinations|password|\bkey\b|"
+                             r"\bmount\b|unmount|rename|test|enable|disable|show config|routing|wipe|forget|"
+                             r"connect|deploy|harden|manage|view script", re.I)
+    ROW_PICK_NOT_RE = re.compile(r"\ball\b|refresh|scan|find|install|\badd\b|\bnew\b|create|import|check now|"
+                                 r"missing|update|setup|set up|browse", re.I)
+
+    def _needs_row_pick(self, pid: str, b: Button) -> bool:
+        if b.id in self.ROW_PICK_SKIP:
+            return False
+        try:
+            tables = list(self.screen_stack[0].query_one(f"#{pid}").query(DataTable))
+        except Exception:
+            return False
+        if len(tables) != 1 or tables[0].row_count < 2:
+            return False
+        label = re.sub(r"\s+", " ", str(b.label))
+        return bool(self.ROW_PICK_RE.search(label)) and not self.ROW_PICK_NOT_RE.search(label)
+
+    def _pick_row_then_press(self, pid: str, b: Button) -> None:
+        t = self.screen_stack[0].query_one(f"#{pid}").query_one(DataTable)
+        items = []
+        for i in range(t.row_count):
+            try:
+                cells = [re.sub(r"\s+", " ", str(c)).strip() for c in t.get_row_at(i)]
+            except Exception:
+                continue
+            text = "  —  ".join(c for c in cells[:3] if c)
+            items.append((text[:110] or f"Row {i + 1}", str(i)))
+        label = re.sub(r"\s+", " ", str(b.label)).strip().rstrip("…")
+
+        def picked(v: str | None) -> None:
+            if v is None:
+                return
+            try:
+                t.move_cursor(row=int(v))
+            except Exception:
+                return
+            b.post_message(Button.Pressed(b))
+
+        self.push_screen(ActionMenuModal(items, None, f"{label} — which one?"), picked)
 
     def _open_actions_menu(self, pid: str, title: str = "", extra: list[tuple[str, str]] | None = None,
                            row_text: str = "") -> None:
@@ -26023,6 +26183,8 @@ class BackupManagerApp(App):
             except Exception:
                 pass
 
+        from_row = bool(title)
+
         def chosen(bid: str | None) -> None:
             if not bid:
                 return
@@ -26032,6 +26194,9 @@ class BackupManagerApp(App):
             try:
                 b = base.query_one(f"#{bid}", Button)
             except Exception:
+                return
+            if not from_row and self._needs_row_pick(pid, b):
+                self._pick_row_then_press(pid, b)
                 return
             b.post_message(Button.Pressed(b))
 
@@ -26060,6 +26225,9 @@ class BackupManagerApp(App):
 
         if bid and bid.startswith("btn-actions-"):
             self._open_actions_menu(bid[len("btn-actions-"):])
+            return
+        if bid == "btn-run-restic":
+            self._pick_restic_jobs_to_run()
             return
         if bid == "btn-edit-restic" and not getattr(self, "_edit_picked", False):
             self._pick_restic_job_to_edit()

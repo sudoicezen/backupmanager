@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.1"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.6"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -166,12 +166,17 @@ from collections import deque
 from contextlib import contextmanager
 from datetime import datetime
 
-from textual import work
+from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical
 from textual.coordinate import Coordinate
 from textual.screen import ModalScreen
+
+try:  # Themes arrived in Textual 0.86; older installs still run, just without the picker.
+    from textual.theme import Theme
+except Exception:  # pragma: no cover
+    Theme = None
 from textual.widgets import (
     Button,
     Checkbox,
@@ -181,6 +186,7 @@ from textual.widgets import (
     Header,
     Input,
     Label,
+    Markdown,
     RichLog,
     Select,
     ProgressBar,
@@ -231,10 +237,12 @@ DEFAULT_STATE = {
     "update_check": True,       # look on GitHub for a newer version at start-up (at most once a day)
     "last_update_check": 0,
     "update_skip": "",          # a version the user chose to skip
+    "theme": "textual-dark",
 }
 
 # --- CATEGORY & UTILITY DEFINITIONS ---
 MENU_CATEGORIES: list[tuple[str, str]] = [
+    ("Home", "cat-home"),
     ("Rclone", "cat-cloud"),
     ("SSH", "cat-ssh"),
     ("Encrypted Backups", "cat-backup"),
@@ -243,6 +251,9 @@ MENU_CATEGORIES: list[tuple[str, str]] = [
 ]
 
 CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
+    "cat-home": [
+        ("Welcome & Overview", "view-home"),
+    ],
     "cat-cloud": [
         ("Rclone: Remotes & Discovery", "view-remotes"),
         ("Rclone: Systemd Mounts", "view-mounts"),
@@ -285,6 +296,7 @@ VIEW_TO_CATEGORY: dict[str, str] = {
 STARTUP_DEPS: list[str] = ["bash", "systemd", "coreutils", "flock"]
 
 VIEW_TO_DEPS: dict[str, list[str]] = {
+    "view-home": [],
     "view-remotes": ["rclone"],
     "view-ssh": ["ssh"],
     "view-ssh-connect": ["ssh"],
@@ -7080,6 +7092,630 @@ class ResticDestinationsModal(ModalScreen[dict | None]):
             self.dismiss(None)
 
 
+
+# --- PER-PAGE HELP (❓ Help button / F1) ---
+VIEW_HELP: dict[str, str] = {
+    "view-home": """
+# Welcome to Backup Manager
+
+Backup Manager sets up and runs **rclone** (cloud storage, mounts, syncs), **encrypted backups**
+(Restic, Borg, Kopia, Tar, Clonezilla), **filesystem snapshots** (ZFS, Btrfs) and **SSH** access —
+all from one place, without writing scripts or systemd units by hand.
+
+## Getting around
+- **☰ Menu** (or `m`): pick a category, then a utility. The coloured box in the top bar shows
+  where you are.
+- **❓ Help** (or `F1`): explains the page you're on.
+- **Dependency button** (top bar): green when every tool this page needs is installed; it flashes
+  red/yellow when something is missing — click it to see what and install it.
+- `r` refreshes, `q` quits, `Esc` leaves a text box.
+
+## A typical first run
+1. **Rclone → Remotes & Discovery**: press *Launch 'rclone config' Wizard* to add your cloud
+   accounts (or set up an SFTP host under **SSH** first).
+2. **Rclone → Systemd Mounts** or **Real-Time Sync & Jobs** to use those remotes.
+3. **Encrypted Backups** to back folders up on a schedule.
+4. **Logs & System → Config Backup & Restore** to save all of this somewhere safe.
+
+## Safety
+Syncs and backups only run when a `.sync` marker file exists in the folders involved, so an
+unmounted drive can't wipe your copies. Destructive actions always ask first.
+""",
+    "view-remotes": """
+# Rclone: Remotes & Discovery
+
+Your rclone **remotes** (cloud accounts, SFTP servers, …) and what uses each of them.
+
+- **Launch 'rclone config' Wizard** — rclone's own interactive setup to add/edit remotes. When it
+  finishes you're offered a scan for existing backups on any new remote.
+- **🗂️ Mount Selected Remote…** / **🔁 Sync Selected Remote…** — start a mount or a sync job for
+  the highlighted remote; you type the path inside it.
+- **🔎 Find Backups on Selected Remote…** — opens *Find Existing Backups* for this remote.
+- **Remove Selected Remote** — deletes it from rclone's config, optionally with every mount, sync
+  and backup job that uses it.
+- **Scan Existing Mount & Sync Services** — imports rclone mounts and syncs you created by hand.
+- The **Used In** column shows how many mounts/syncs/backups depend on each remote.
+""",
+    "view-mounts": """
+# Rclone: Systemd Mounts
+
+Makes a remote appear as a normal folder, kept running by a systemd **user** service
+(`rclone-mount-<name>.service`) that starts at login and restarts if it crashes.
+
+1. **+ Add Mount** — pick the remote, type the folder inside it (or Browse), choose the local
+   mount point, and pick a **performance preset** for what's stored there (large media, music &
+   photos, documents, many small files). Every value stays editable.
+2. Save — the service is created, enabled and started. If it fails, its journal is shown.
+
+Other buttons: **Edit & Optimize** (with an audit of recommended settings), **Start / Restart**,
+**Stop**, **Remove**, **Scan & Fix Stale Mounts** (cleans up "transport endpoint is not connected"),
+and **Inspect Crash Reasons**.
+
+Each mount needs its own service name and its own empty mount point.
+""",
+    "view-syncs": """
+# Rclone: Real-Time Sync & Jobs
+
+**Sync jobs** keep two locations in step. Each side can be a local folder or any rclone remote.
+
+- **Modes:** One-Way (Path 2 becomes a copy of Path 1), Two-Way (changes either side go to the
+  other), Copy (adds/updates, never deletes).
+- **When it runs:** manually (▶ Sync Selected Now), automatically when files change (watch Path 1,
+  Path 2 or both, with your own delay), or on a schedule from your or root's crontab.
+- **Safety:** a job only runs when the `.sync` marker exists on **both** sides — the editor can
+  create them, and *🧷 Create Missing .sync Markers* fixes any gaps. Syncs that would loop through a
+  mount of the same remote are refused.
+- **Last Run** shows what each job did last; **Status** shows its service/cron state.
+- **Rebuild Two-Way Baseline** is a repair tool — it restores files missing on either side, so
+  recent deletions come back. Use it only when the log asks for `--resync`.
+- **Copy Files…** does a one-off copy between any two places.
+
+The table at the bottom shows rclone transfers running right now (speed, ETA), which you can stop.
+""",
+    "view-settings": """
+# Rclone: Global Sync Settings
+
+Defaults for every sync job (each job can override the timing ones in its editor):
+
+- **Discord webhook** — failure, missing-marker and completion notifications.
+- **Wait after the last local change** — how long a folder must be quiet before syncing.
+- **Sync anyway after** — upper limit while files keep changing.
+- **Remote check interval** — how often watched remote sides are checked.
+- **Max concurrent rclone jobs** — shared by all jobs.
+- **Folder for generated sync scripts** — where `rclone-sync-<job>.sh` files go.
+
+**Save & Regenerate** rewrites every job's script and restarts real-time jobs.
+""",
+    "view-ssh": """
+# SSH: Keys, Hosts & Network Scan
+
+Sets up passwordless SSH logins (used by rclone SFTP remotes, Borg over `ssh://` and Restic `sftp:`).
+
+1. **🔍 Scan Network for SSH Hosts…** — finds SSH servers on your network; tick one or several.
+   Or **🔑 Set Up Key on a Host…** to type one in.
+2. You log in once with the host's password; your public key is installed and a key login is
+   tested. You're then offered an rclone SFTP remote for the host.
+
+Also here: generate or copy keys, **Test Connection**, **Open SSH Session**, **Forget Host**, and
+**🛡️ Harden SSH on Selected Host** — key-only login (optionally with password exceptions for given
+addresses), root-login rules, allowed/blocked users and IP ranges. Changes are checked with
+`sshd -t`, rolled back automatically if a fresh login fails, and can be undone with one click.
+""",
+    "view-ssh-connect": """
+# SSH: Open a Session
+
+Opens a normal interactive SSH session in this terminal.
+
+- The list combines hosts set up in Backup Manager, rclone SFTP remotes and named hosts from
+  `~/.ssh/config` (those connect with that file's settings).
+- **Connect** (or Enter on a row). Type `exit` or press Ctrl+D to come back.
+- **Run a command instead of a shell** — e.g. `htop` or `sudo apt update`.
+- **Connect to Another Host…** — any `user@host[:port]`.
+- **📋 Copy ssh Command** — the exact command line for use elsewhere.
+""",
+    "view-restic": """
+# Restic: Backups & Schedules
+
+Encrypted, deduplicated snapshots of one or more folders, on a systemd timer.
+
+1. **+ Add Restic Backup Job** — folders to back up (one per line, or 📂 Add Folder), the
+   repository (`rclone:remote:path`, `sftp:user@host:/path` or a local path), schedule, retention
+   and excludes. For an **existing** repository tick *Existing repository* and give its password —
+   it's checked before saving and never re-initialised.
+2. **🗂️ Destinations…** — back the same folders up to more repositories too (each with its own
+   password). One failing doesn't stop the others.
+
+**Backup Now**, **View Snapshots**, **Restore…** (into a new, empty folder), **Prune Now** and
+**Enable / Toggle Timer** act on the selected job. Each source folder needs a `.sync` marker.
+""",
+    "view-borg": """
+# Borg: Backups & Schedules
+
+Encrypted, deduplicated, compressed archives (Borg 1.2–1.4), on a systemd timer.
+
+- **+ Add Borg Job** — folders, repository (local path or `ssh://user@host/path`), schedule,
+  daily/weekly/monthly retention, excludes. Existing repositories are checked and imported, never
+  re-initialised.
+- **🗂️ Destinations…** — more repositories for the same folders.
+- **Backup Now**, **List Archives**, **Restore…**, **Prune Now**, **Toggle Timer**.
+
+Borg can't write to rclone remotes directly — mount the remote first (Rclone → Systemd Mounts)
+and use the mount path, or use SSH.
+""",
+    "view-kopia": """
+# Kopia: Backups & Schedules
+
+Encrypted, deduplicated snapshots with per-folder policies, on a systemd timer.
+
+- **+ Add Kopia Job** — folders, repository (local path or `rclone:remote:path`), schedule,
+  retention, excludes. Existing repositories are checked and connected, never re-created.
+- **🗂️ Destinations…** — more repositories for the same folders (each keeps its own connection).
+- **Backup Now**, **List Snapshots**, **Restore…**, **Prune Now** (expire + maintenance),
+  **Toggle Timer**.
+""",
+    "view-tar": """
+# Tar: Archive Backups
+
+Plain `.tar` archives (zstd/gzip/xz/bzip2, optionally gpg-encrypted) — readable anywhere without
+special tools.
+
+- **+ Add Tar Job** — folders, destination folder or rclone remote, compression, encryption,
+  how many archives to keep, schedule.
+- **🗂️ Destinations…** — write a fresh archive to more folders/remotes on each run.
+- **Backup Now**, **List Archives**, **Restore…**, **Prune Now**, **Toggle Timer**.
+
+Every run makes a complete new archive, so tar uses more space than Restic/Borg/Kopia.
+""",
+    "view-clonezilla": """
+# Clonezilla: Disk Images
+
+Finds Clonezilla disk images and launches Clonezilla to make or restore them.
+
+- **+ Add Image Location** — a local folder or rclone remote that holds (or will hold) images.
+- **Rescan Images** lists what's there.
+- **💽 Launch Clonezilla on Selected Location** mounts the location at `/home/partimag` and starts Clonezilla.
+
+Clonezilla can't image the disk you're running from — use Clonezilla Live for that. Restoring
+overwrites the target disk completely.
+""",
+    "view-discover": """
+# Find Existing Backups
+
+Scans a remote or local folder for backups you already have — Restic, Borg and Kopia
+repositories, Clonezilla images and tar archives — so you can use them here.
+
+1. Pick the **source** (local disk or a remote) and a **folder** (type or 📂 Browse).
+2. **Depth** = how many folder levels to search. Press **🔎 Scan** (it shows progress; Cancel any time).
+3. Select a result and **Import Selected** — as a new job, or as an extra destination of an
+   existing job.
+""",
+    "view-zfs": """
+# ZFS: Pools, Datasets & Volumes
+
+Shows your pools and datasets/zvols with their key properties.
+
+- **+ Create Dataset / Zvol** — with optional tuning presets.
+- **Edit Properties / Mountpoint / Tune** — compression, recordsize, atime, mountpoint, …
+- **SQL OLTP Tune Preset** — settings suited to databases.
+
+Changes run with `sudo`; you'll be asked for your password in the terminal.
+""",
+    "view-zfs-snap": """
+# ZFS: Snapshots & Schedules
+
+- **+ Take Snapshot**, **Rollback to Selected** (lists the newer snapshots it will destroy first),
+  **Clone to Dataset**, **Send to File / Remote**, **- Delete Selected**.
+- **+ Add Schedule** creates a root systemd timer (`backupmanager-snap-*`) that snapshots a dataset
+  automatically and keeps the newest N; **Run Now** runs it immediately.
+""",
+    "view-btrfs": """
+# Btrfs: Subvolumes & Mounts
+
+Lists Btrfs filesystems and subvolumes.
+
+- **+ Create Subvolume**, **Edit Properties / Mountpoint / Tune** (compression, nodatacow, …),
+  **SQL OLTP Tune Preset**.
+- Mount a subvolume somewhere, optionally adding it to `/etc/fstab` (a backup copy is kept).
+
+Changes run with `sudo`; you'll be asked for your password in the terminal.
+""",
+    "view-btrfs-snap": """
+# Btrfs: Snapshots & Schedules
+
+- **+ Take Snapshot** (read-only by default — required for Send), **Restore as Writable Copy**,
+  **Send to File / Remote**, **- Delete Selected**.
+- **+ Add Schedule** creates a root systemd timer that snapshots a subvolume automatically and keeps
+  the newest N; **Run Now** runs it immediately.
+""",
+    "view-logs": """
+# Live Service & Sync Logs
+
+Live output from the mount, sync and backup services (journald) plus the sync log files.
+
+- Pick **All** or a single service in the dropdown.
+- **Select & Copy Mode** switches to a selectable text view; **Copy Errors** / **Copy Last 50**
+  copy straight to the clipboard.
+- **Pause Stream** freezes the view; **Clear** empties it.
+""",
+    "view-cfgbak": """
+# Config Backup & Restore
+
+Saves everything Backup Manager set up — settings and jobs, repository passwords, `rclone.conf`,
+generated services and scripts, SSH config and keys, snapshot timers — into one archive, and puts
+it back after reinstalling your OS or moving to a new computer.
+
+- **Back up:** choose a local folder/USB drive or a remote, tick what to include, and set a
+  passphrase (strongly recommended — the archive holds passwords and private keys).
+- **Restore:** pick the folder, **List Backups in Folder**, select one, **Restore**. You'll see
+  which files are new or would replace something (replaced files are kept as `.bak-<date>`);
+  services and timers are turned back on and missing tools are offered for install.
+- After a reinstall, copy the archive over (or reconnect its remote once with `rclone config`).
+""",
+    "view-updates": """
+# Check for Updates
+
+Looks for a newer `backupmanager.py` on GitHub (sudoicezen/backupmanager).
+
+- **Check Now**; when there's a newer version you'll see what's new, then **Download & Install**.
+  The current file is kept as `backupmanager.py.bak-<version>` and the app restarts.
+- **Skip This Version** hides that version's reminder.
+- Automatic checks happen at start-up at most once a day; untick the box to turn them off.
+""",
+}
+
+
+def help_for(view_id: str) -> str:
+    return VIEW_HELP.get(view_id, "# Help\n\nNo help has been written for this page yet.").strip()
+
+
+class HelpModal(ModalScreen[None]):
+    BINDINGS = [Binding("escape", "close", "Close"), Binding("f1", "close", "Close", show=False)]
+
+    def __init__(self, view_id: str):
+        super().__init__()
+        self.view_id = view_id
+
+    def compose(self) -> ComposeResult:
+        with Container(id="modal-box-wide", classes="help-box"):
+            yield Label(f"❓ Help — {nav_location(self.view_id)}", classes="modal-title")
+            with Vertical(id="help-scroll"):
+                yield Markdown(help_for(self.view_id))
+            with Horizontal(classes="modal-buttons"):
+                yield Button("Close", variant="primary", id="help-close")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.dismiss(None)
+
+
+def _textual_version() -> str:
+    try:
+        from importlib.metadata import version
+        return version("textual")
+    except Exception:
+        return "unknown"
+
+
+def about_markdown() -> str:
+    py = ".".join(str(x) for x in sys.version_info[:3])
+    lines = [
+        "# Backup Manager",
+        "",
+        "A terminal app for rclone remotes, mounts and syncs, encrypted backups (Restic, Borg, Kopia, Tar, "
+        "Clonezilla), ZFS/Btrfs snapshots and SSH access.",
+        "",
+        f"- **Version:** {APP_VERSION}",
+        f"- **Project:** https://github.com/{UPDATE_REPO}",
+        f"- **Running from:** `{running_script_path()}`",
+        f"- **Python:** {py}  ·  **Textual:** {_textual_version()}",
+        f"- **Settings & jobs:** `{CONFIG_DIR}`",
+        f"- **Generated scripts:** `{SCRIPTS_DIR}`  ·  **Logs:** `{SCRIPTS_DIR / 'logs'}`",
+        f"- **systemd user units:** `{SYSTEMD_USER_DIR}`",
+        "",
+        "## License",
+        "",
+        "MIT License — Copyright (c) 2026 sudoicezen.",
+        "",
+        "Permission is hereby granted, free of charge, to any person obtaining a copy of this software and "
+        "associated documentation files (the \"Software\"), to deal in the Software without restriction, "
+        "including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, "
+        "and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, "
+        "subject to the following conditions:",
+        "",
+        "The above copyright notice and this permission notice shall be included in all copies or substantial "
+        "portions of the Software.",
+        "",
+        "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT "
+        "LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO "
+        "EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER "
+        "IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR "
+        "THE USE OR OTHER DEALINGS IN THE SOFTWARE.",
+        "",
+        "## Built with",
+        "",
+        "[Textual](https://textual.textualize.io/) (MIT) for the interface. It drives tools you install "
+        "separately, each under its own license: rclone (MIT), restic (BSD-2-Clause), Borg (BSD-3-Clause), "
+        "Kopia (Apache-2.0), Clonezilla (GPL-2.0), OpenZFS (CDDL), btrfs-progs (GPL-2.0), OpenSSH (BSD), "
+        "GnuPG (GPL-3.0), inotify-tools (GPL-2.0).",
+    ]
+    return "\n".join(lines)
+
+
+class AboutModal(ModalScreen[str | None]):
+    BINDINGS = [Binding("escape", "close", "Close")]
+
+    def compose(self) -> ComposeResult:
+        with Container(id="modal-box-wide", classes="help-box"):
+            yield Label("ℹ️ About Backup Manager", classes="modal-title")
+            with Vertical(id="help-scroll"):
+                yield Markdown(about_markdown())
+            with Horizontal(classes="modal-buttons"):
+                yield Button("⬆ Check for Updates", variant="success", id="about-updates")
+                yield Button("📋 Copy Version Info", id="about-copy")
+                yield Button("Close", variant="primary", id="about-close")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        bid = event.button.id
+        if bid == "about-updates":
+            self.dismiss("updates")
+        elif bid == "about-copy":
+            info = (f"backupmanager {APP_VERSION} · Python {'.'.join(map(str, sys.version_info[:3]))} · "
+                    f"Textual {_textual_version()} · {platform_summary()}")
+            self.app.copy_to_clipboard(info)
+            backend, verified = write_system_clipboard(info)
+            self.app.notify(clipboard_result_message("the version info", backend, verified)[0], timeout=6)
+        else:
+            self.dismiss(None)
+
+
+def platform_summary() -> str:
+    try:
+        txt = Path("/etc/os-release").read_text()
+        m = re.search(r'^PRETTY_NAME="?([^"\n]+)', txt, re.MULTILINE)
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    return sys.platform
+
+
+def short_tool_label(cat_label: str, label: str) -> str:
+    """'Rclone: Systemd Mounts' under the Rclone category reads better as 'Systemd Mounts'."""
+    return label[len(cat_label) + 2:] if label.startswith(f"{cat_label}: ") else label
+
+
+NAV_MENU_BUTTON = "☰ Menu  (m)"
+
+
+def nav_location(view_id: str) -> str:
+    """'Rclone › Systemd Mounts' — shown next to the Menu button."""
+    cat = VIEW_TO_CATEGORY.get(view_id, "")
+    cat_label = dict((c, l) for l, c in MENU_CATEGORIES).get(cat, "")
+    tool_label = dict((v, l) for l, v in CATEGORY_UTILITIES.get(cat, [])).get(view_id, view_id)
+    return f"{cat_label} › {short_tool_label(cat_label, tool_label)}"
+
+
+
+# --- THEMES ---
+# Colour themes registered with Textual. The Windows 95/98 one also switches on extra styling
+# (bevelled buttons, sunken fields, navy title bars) via the App class "-win95".
+CUSTOM_THEMES: list[dict] = [
+    {"name": "win95", "label": "Windows 95 / 98", "dark": False,
+     "primary": "#000080", "secondary": "#808080", "accent": "#000080", "foreground": "#000000",
+     "background": "#008080", "surface": "#c0c0c0", "panel": "#c0c0c0", "boost": "#dfdfdf",
+     "success": "#008000", "warning": "#808000", "error": "#800000",
+     "variables": {"footer-background": "#c0c0c0", "footer-foreground": "#000000",
+                   "footer-key-foreground": "#000080", "footer-description-foreground": "#000000",
+                   "block-cursor-background": "#000080", "block-cursor-foreground": "#ffffff",
+                   "input-selection-background": "#000080 60%", "scrollbar": "#808080",
+                   "scrollbar-background": "#dfdfdf"}},
+    {"name": "dos-blue", "label": "DOS / Norton Commander", "dark": True,
+     "primary": "#00aaaa", "secondary": "#aaaaaa", "accent": "#ffff55", "foreground": "#ffffff",
+     "background": "#0000aa", "surface": "#0000aa", "panel": "#000080", "boost": "#0000cc",
+     "success": "#55ff55", "warning": "#ffff55", "error": "#ff5555",
+     "variables": {"block-cursor-background": "#00aaaa", "block-cursor-foreground": "#000000",
+                   "footer-background": "#00aaaa", "footer-foreground": "#000000",
+                   "footer-key-foreground": "#ffffff"}},
+    {"name": "amber", "label": "Amber Terminal", "dark": True,
+     "primary": "#ffb000", "secondary": "#cc8c00", "accent": "#ffcc33", "foreground": "#ffb000",
+     "background": "#000000", "surface": "#0d0900", "panel": "#1a1200", "boost": "#261a00",
+     "success": "#ffb000", "warning": "#ffcc33", "error": "#ff6600"},
+    {"name": "phosphor", "label": "Green Phosphor", "dark": True,
+     "primary": "#33ff33", "secondary": "#22aa22", "accent": "#66ff66", "foreground": "#33ff33",
+     "background": "#000000", "surface": "#001a00", "panel": "#002600", "boost": "#003300",
+     "success": "#33ff33", "warning": "#ccff33", "error": "#ff5533"},
+]
+CUSTOM_THEME_NAMES = {t["name"] for t in CUSTOM_THEMES}
+# Textual's own themes worth offering (only those present in the installed Textual are shown).
+BUILTIN_THEME_LABELS: list[tuple[str, str]] = [
+    ("textual-dark", "Default (dark)"),
+    ("textual-light", "Default (light)"),
+    ("nord", "Nord"),
+    ("dracula", "Dracula"),
+    ("gruvbox", "Gruvbox"),
+    ("tokyo-night", "Tokyo Night"),
+    ("catppuccin-mocha", "Catppuccin Mocha"),
+    ("monokai", "Monokai"),
+    ("solarized-light", "Solarized Light"),
+]
+
+
+def make_custom_themes() -> list:
+    if Theme is None:
+        return []
+    out = []
+    for t in CUSTOM_THEMES:
+        kwargs = {k: v for k, v in t.items() if k not in ("label",)}
+        try:
+            out.append(Theme(**kwargs))
+        except TypeError:
+            kwargs.pop("variables", None)
+            kwargs.pop("boost", None)
+            out.append(Theme(**kwargs))
+    return out
+
+
+class ThemeItem(Button):
+    """A theme in the picker; hovering or moving onto it previews the theme."""
+
+    def __init__(self, label: str, name: str, current: bool):
+        super().__init__(("● " if current else "  ") + label, classes="nav-tool theme-item")
+        self.theme_name = name
+
+    def on_enter(self, event: events.Enter) -> None:
+        self.screen.preview(self.theme_name)
+
+    def on_focus(self, event: events.Focus) -> None:
+        self.screen.preview(self.theme_name)
+
+
+class ThemePickerModal(ModalScreen[str | None]):
+    """Pick a theme with live preview; Esc puts the old one back."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel"),
+        Binding("down", "app.focus_next", "Next", show=False),
+        Binding("up", "app.focus_previous", "Previous", show=False),
+    ]
+
+    def __init__(self, choices: list[tuple[str, str]], current: str):
+        super().__init__()
+        self.choices = choices
+        self.original = current
+
+    def compose(self) -> ComposeResult:
+        with Container(id="modal-box"):
+            yield Label("🎨 Choose a Theme", classes="modal-title")
+            yield Label("Move over a theme to preview it · Enter or click to keep it · Esc to cancel.",
+                        classes="hint")
+            with Vertical(id="theme-list"):
+                for name, label in self.choices:
+                    yield ThemeItem(label, name, name == self.original)
+
+    def on_mount(self) -> None:
+        cur = next((b for b in self.query(ThemeItem) if b.theme_name == self.original), None)
+        if cur:
+            cur.focus()
+
+    def preview(self, name: str) -> None:
+        self.app.bm_apply_theme(name, save=False)
+
+    def action_cancel(self) -> None:
+        self.app.bm_apply_theme(self.original, save=False)
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if isinstance(event.button, ThemeItem):
+            self.dismiss(event.button.theme_name)
+
+
+class NavCategoryItem(Button):
+    """A category in the main menu: hovering, focusing or clicking it shows its utilities."""
+
+    def __init__(self, label: str, cat_id: str):
+        super().__init__(f"{label}  ›", id=f"navcat-{cat_id}", classes="nav-cat")
+        self.cat_id = cat_id
+
+    def on_enter(self, event: events.Enter) -> None:
+        self.screen.show_category(self.cat_id)
+
+    def on_focus(self, event: events.Focus) -> None:
+        self.screen.show_category(self.cat_id)
+
+
+class NavToolItem(Button):
+    """A utility in the main menu; choosing it opens that page."""
+
+    def __init__(self, label: str, view_id: str, current: bool):
+        super().__init__(("● " if current else "  ") + label, classes="nav-tool")
+        self.view_id = view_id
+
+
+class NavMenuModal(ModalScreen[str | None]):
+    """One menu instead of two dropdowns: categories on the left, the hovered one's utilities on the right."""
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("down", "app.focus_next", "Next", show=False),
+        Binding("up", "app.focus_previous", "Previous", show=False),
+        Binding("right", "into_tools", "Utilities", show=False),
+        Binding("left", "back_to_categories", "Categories", show=False),
+    ]
+
+    def __init__(self, current_view: str):
+        super().__init__()
+        self.current_view = current_view
+        self.current_cat = VIEW_TO_CATEGORY.get(current_view, MENU_CATEGORIES[0][1])
+        self.shown_cat = ""
+
+    def compose(self) -> ComposeResult:
+        with Horizontal(id="nav-menu-box"):
+            with Vertical(id="nav-menu-cats"):
+                for label, cat_id in MENU_CATEGORIES:
+                    yield NavCategoryItem(label, cat_id)
+            with Vertical(id="nav-menu-tools"):
+                for cat_label, cat_id in MENU_CATEGORIES:
+                    with Vertical(id=f"navtools-{cat_id}", classes="nav-tools-group hidden"):
+                        for label, view_id in CATEGORY_UTILITIES[cat_id]:
+                            yield NavToolItem(short_tool_label(cat_label, label), view_id,
+                                              view_id == self.current_view)
+
+    def on_mount(self) -> None:
+        self.show_category(self.current_cat)
+        cur = next((b for b in self.query(NavToolItem) if b.view_id == self.current_view), None)
+        if cur:
+            cur.focus()
+
+    def show_category(self, cat_id: str) -> None:
+        if cat_id == self.shown_cat:
+            return
+        self.shown_cat = cat_id
+        for g in self.query(".nav-tools-group"):
+            g.set_class(g.id != f"navtools-{cat_id}", "hidden")
+        for c in self.query(NavCategoryItem):
+            c.set_class(c.cat_id == cat_id, "nav-active")
+
+    def _tools_of_shown(self) -> list:
+        return list(self.query_one(f"#navtools-{self.shown_cat}").query(NavToolItem))
+
+    def action_into_tools(self) -> None:
+        tools = self._tools_of_shown()
+        if tools:
+            tools[0].focus()
+
+    def action_back_to_categories(self) -> None:
+        self.query_one(f"#navcat-{self.shown_cat}", NavCategoryItem).focus()
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        b = event.button
+        if isinstance(b, NavToolItem):
+            self.dismiss(b.view_id)
+        elif isinstance(b, NavCategoryItem):
+            self.show_category(b.cat_id)
+            self.action_into_tools()
+
+    def on_click(self, event: events.Click) -> None:
+        # A click on the dimmed background (outside the menu) closes it.
+        try:
+            widget, _ = self.get_widget_at(event.screen_x, event.screen_y)
+        except Exception:
+            return
+        if widget is self:
+            self.dismiss(None)
+
+
 class ResticSnapshotsModal(ModalScreen[None]):
     def __init__(self, job_name: str, output_text: str):
         super().__init__()
@@ -8580,8 +9216,80 @@ class BackupManagerApp(App):
     TITLE = "Backup Manager"
     SUB_TITLE = f"v{APP_VERSION} · rclone · restic · borg · kopia · snapshots"
     CSS = """
+    /* Textual's default "tall" borders are drawn with partial-block characters that many terminal
+       fonts render a little too wide/narrow, so boxes looked notched (sticking out on the left,
+       cut in on the right). Plain rounded line borders render evenly everywhere. */
+    Input, TextArea {
+        border: round $primary 60%;
+    }
+    Input:focus, TextArea:focus {
+        border: round $accent;
+    }
+    Input.-invalid {
+        border: round $error 60%;
+    }
+    Input.-invalid:focus {
+        border: round $error;
+    }
+    SelectCurrent {
+        border: round $primary 60%;
+    }
+    Select:focus > SelectCurrent {
+        border: round $accent;
+    }
+    SelectOverlay {
+        border: round $accent;
+    }
     ModalScreen {
         align: center middle;
+    }
+    NavMenuModal {
+        align: left top;
+        background: $background 40%;
+    }
+    #nav-menu-box {
+        margin: 3 0 0 1;
+        width: auto;
+        height: auto;
+        border: round $accent;
+        background: $panel;
+    }
+    #nav-menu-cats {
+        width: auto;
+        height: auto;
+        border-right: solid $primary;
+    }
+    #nav-menu-tools {
+        width: auto;
+        height: auto;
+    }
+    .nav-tools-group {
+        width: auto;
+        height: auto;
+    }
+    .nav-tools-group.hidden {
+        display: none;
+    }
+    .nav-cat, .nav-tool {
+        width: 100%;
+        min-width: 28;
+        height: 1;
+        border: none;
+        background: $panel;
+        content-align: left middle;
+        text-style: none;
+        padding: 0 1;
+    }
+    .nav-tool {
+        min-width: 44;
+    }
+    .nav-cat.nav-active {
+        background: $primary 60%;
+        text-style: bold;
+    }
+    .nav-cat:hover, .nav-tool:hover, .nav-cat:focus, .nav-tool:focus {
+        background: $accent;
+        text-style: bold;
     }
     #modal-box {
         width: 90;
@@ -8651,13 +9359,39 @@ class BackupManagerApp(App):
         padding: 0 1;
         align: left middle;
     }
-    #nav-cat-select {
-        width: 28;
+    #nav-menu {
+        min-width: 14;
         margin-right: 1;
+        text-style: bold;
     }
-    #nav-tool-select {
-        width: 38;
-        margin-right: 1;
+    #nav-location-wrap {
+        width: 1fr;
+        height: auto;
+        align: center middle;
+    }
+    /* The page you're on, centred in a coloured box. */
+    #nav-location {
+        width: auto;
+        padding: 0 2;
+        background: #7e3fb4;
+        color: #ffffff;
+        text-style: bold;
+        border: round #b783e6;
+    }
+    #btn-help, #btn-about {
+        min-width: 10;
+        margin-left: 1;
+    }
+    .help-box {
+        height: 90%;
+    }
+    #help-scroll {
+        height: 1fr;
+        overflow-y: auto;
+    }
+    #home-md {
+        height: auto;
+        margin: 0 1;
     }
     #btn-check-current-deps {
         text-style: bold;
@@ -8783,6 +9517,148 @@ class BackupManagerApp(App):
     }
     .sync-browse {
         width: auto;
+    }
+
+    /* ---------- Windows 95 / 98 theme extras ---------- */
+    App.-win95 Screen {
+        background: #008080;
+    }
+    App.-win95 Header {
+        background: #000080;
+        color: #ffffff;
+        text-style: bold;
+    }
+    App.-win95 #top-nav-bar {
+        background: #c0c0c0;
+        border-bottom: solid #808080;
+    }
+    App.-win95 .view-pane {
+        background: #c0c0c0;
+        color: #000000;
+        margin: 1 1 0 1;
+        border-top: solid #ffffff;
+        border-left: solid #ffffff;
+        border-bottom: solid #404040;
+        border-right: solid #404040;
+    }
+    App.-win95 Button {
+        background: #c0c0c0;
+        color: #000000;
+        text-style: none;
+        border-top: solid #ffffff;
+        border-left: solid #ffffff;
+        border-bottom: solid #404040;
+        border-right: solid #404040;
+    }
+    App.-win95 Button:hover {
+        background: #d4d0c8;
+    }
+    App.-win95 Button:focus {
+        text-style: bold underline;
+    }
+    App.-win95 Button.-active {
+        border-top: solid #404040;
+        border-left: solid #404040;
+        border-bottom: solid #ffffff;
+        border-right: solid #ffffff;
+    }
+    App.-win95 Button:disabled {
+        color: #808080;
+    }
+    App.-win95 Input, App.-win95 TextArea, App.-win95 SelectCurrent {
+        background: #ffffff;
+        color: #000000;
+        border-top: solid #808080;
+        border-left: solid #808080;
+        border-bottom: solid #ffffff;
+        border-right: solid #ffffff;
+    }
+    App.-win95 Input:focus, App.-win95 TextArea:focus, App.-win95 Select:focus > SelectCurrent {
+        border-top: solid #000000;
+        border-left: solid #000000;
+    }
+    App.-win95 SelectOverlay {
+        background: #ffffff;
+        color: #000000;
+        border: solid #000000;
+    }
+    App.-win95 DataTable {
+        background: #ffffff;
+        color: #000000;
+    }
+    App.-win95 DataTable > .datatable--header {
+        background: #c0c0c0;
+        color: #000000;
+        text-style: bold;
+    }
+    App.-win95 DataTable > .datatable--cursor {
+        background: #000080;
+        color: #ffffff;
+    }
+    App.-win95 Checkbox {
+        background: #c0c0c0;
+        color: #000000;
+    }
+    App.-win95 #modal-box, App.-win95 #modal-box-wide {
+        background: #c0c0c0;
+        color: #000000;
+        border-top: thick #ffffff;
+        border-left: thick #ffffff;
+        border-bottom: thick #404040;
+        border-right: thick #404040;
+    }
+    /* Dialog titles look like a Windows title bar. */
+    App.-win95 .modal-title {
+        width: 100%;
+        background: #000080;
+        color: #ffffff;
+        padding: 0 1;
+    }
+    App.-win95 #nav-location {
+        background: #000080;
+        color: #ffffff;
+        border: solid #ffffff;
+    }
+    App.-win95 #nav-menu-box {
+        background: #c0c0c0;
+        border-top: solid #ffffff;
+        border-left: solid #ffffff;
+        border-bottom: solid #404040;
+        border-right: solid #404040;
+    }
+    App.-win95 .nav-cat, App.-win95 .nav-tool {
+        background: #c0c0c0;
+        color: #000000;
+        border: none;
+    }
+    App.-win95 .nav-cat:hover, App.-win95 .nav-tool:hover, App.-win95 .nav-cat:focus,
+    App.-win95 .nav-tool:focus, App.-win95 .nav-cat.nav-active {
+        background: #000080;
+        color: #ffffff;
+    }
+    App.-win95 .hint, App.-win95 .check-hint {
+        color: #404040;
+    }
+    App.-win95 .section-header {
+        color: #000080;
+    }
+    App.-win95 #status-bar {
+        background: #c0c0c0;
+        color: #000000;
+        border-top: solid #808080;
+    }
+    App.-win95 RichLog {
+        background: #ffffff;
+        color: #000000;
+    }
+    #theme-list {
+        height: auto;
+        max-height: 24;
+        overflow-y: auto;
+    }
+    #btn-theme {
+        min-width: 10;
+        margin-left: 1;
     }
     #upd-changelog {
         height: 1fr;
@@ -8922,6 +9798,8 @@ class BackupManagerApp(App):
 
     BINDINGS = [
         Binding("q", "quit", "Quit"),
+        Binding("m", "open_menu", "Menu"),
+        Binding("f1", "show_help", "Help"),
         Binding("r", "refresh_all", "Refresh"),
         # Work everywhere, even while typing in a text box or with a dialog open.
         Binding("ctrl+q", "quit", "Quit", show=False, priority=True),
@@ -9031,7 +9909,7 @@ class BackupManagerApp(App):
         self.btrfs_filesystems: list[dict] = []
         self.btrfs_subvolumes: list[dict] = []
         self.btrfs_mounts: list[dict] = []
-        self.current_view: str = "view-remotes"
+        self.current_view: str = "view-home"
         self._dep_report: dict = {}
         self._dep_flashing = False
         self._core_env_problems: list[str] | None = None
@@ -9051,24 +9929,27 @@ class BackupManagerApp(App):
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         with Horizontal(id="top-nav-bar"):
-            yield Label("Category:", classes="inline-chk")
-            yield Select(
-                MENU_CATEGORIES,
-                value="cat-cloud",
-                allow_blank=False,
-                id="nav-cat-select",
-            )
-            yield Label("Utility:", classes="inline-chk")
-            yield Select(
-                CATEGORY_UTILITIES["cat-cloud"],
-                value="view-remotes",
-                allow_blank=False,
-                id="nav-tool-select",
-            )
+            yield Button(NAV_MENU_BUTTON, variant="primary", id="nav-menu")
+            with Horizontal(id="nav-location-wrap"):
+                yield Label(nav_location("view-home"), id="nav-location")
             yield Button("Checking dependencies…", id="btn-check-current-deps")
             yield Button("⬆ Update", variant="success", id="btn-update-available", classes="hidden")
+            yield Button("🎨 Theme", id="btn-theme")
+            yield Button("❓ Help", id="btn-help")
+            yield Button("ℹ️ About", id="btn-about")
 
-        with ContentSwitcher(initial="view-remotes", id="content-switcher"):
+        with ContentSwitcher(initial="view-home", id="content-switcher"):
+            with Vertical(id="view-home", classes="view-pane"):
+                with Vertical(id="help-scroll"):
+                    yield Markdown(help_for("view-home"), id="home-md")
+                with Horizontal(classes="toolbar"):
+                    yield Button("☰ Open the Menu", variant="primary", id="btn-home-menu")
+                    yield Button("☁️ Rclone Remotes", id="btn-home-go-view-remotes")
+                    yield Button("🔁 Sync Jobs", id="btn-home-go-view-syncs")
+                    yield Button("🛡️ Restic Backups", id="btn-home-go-view-restic")
+                    yield Button("🔑 SSH", id="btn-home-go-view-ssh")
+                    yield Button("💾 Config Backup", id="btn-home-go-view-cfgbak")
+                    yield Button("🎨 Change Theme", id="btn-home-theme")
             with Vertical(id="view-remotes", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Button("Launch 'rclone config' Wizard", variant="primary", id="btn-rclone-config")
@@ -9274,13 +10155,14 @@ class BackupManagerApp(App):
         self.set_interval(2.0, self._tick_active_jobs)
         # 1) One startup scan: can this machine run the TUI and its generated scripts at all?
         # 2) Then the per-utility scan for the view we open on (repeated on every view switch).
-        self._focus_view_table("view-remotes")
+        self._focus_view_table("view-home")
         # Startup + per-page dependency scans feed the top-bar indicator (no pop-ups).
-        self.update_dependency_indicator("view-remotes")
+        self.update_dependency_indicator("view-home")
         self.set_interval(0.6, self._flash_dependency_indicator)
         self.set_interval(0.25, self._flush_log_entries)
         self._start_freeze_watchdog()
         self._startup_sync_and_mount_fixes()
+        self._setup_themes()
         self._maybe_auto_check_updates()
 
     def _tick_active_jobs(self) -> None:
@@ -9307,18 +10189,7 @@ class BackupManagerApp(App):
         self.current_view = view_id
         self.query_one("#content-switcher", ContentSwitcher).current = view_id
 
-        cat_id = VIEW_TO_CATEGORY[view_id]
-        cat_sel = self.query_one("#nav-cat-select", Select)
-        tool_sel = self.query_one("#nav-tool-select", Select)
-        # Programmatic changes must not re-trigger on_select_changed: set_options() on a
-        # non-blank Select resets its value to the first option, which posted a Changed
-        # event that could bounce the user back to the category's first utility.
-        with self.prevent(Select.Changed):
-            if cat_sel.value != cat_id:
-                cat_sel.value = cat_id
-            tool_sel.set_options(CATEGORY_UTILITIES[cat_id])
-            if tool_sel.value != view_id:
-                tool_sel.value = view_id
+        self.query_one("#nav-location", Label).update(nav_location(view_id))
 
         if view_id == "view-zfs":
             self.refresh_zfs_tables()
@@ -10517,14 +11388,7 @@ class BackupManagerApp(App):
     def on_select_changed(self, event: Select.Changed) -> None:
         if event.value == Select.BLANK:
             return
-        if event.select.id == "nav-cat-select":
-            cat_id = str(event.value)
-            opts = CATEGORY_UTILITIES.get(cat_id, [])
-            if opts:
-                self._switch_to_view(opts[0][1])
-        elif event.select.id == "nav-tool-select":
-            self._switch_to_view(str(event.value))
-        elif event.select.id == "disc-remote":
+        if event.select.id == "disc-remote":
             self._on_discovery_source_changed(str(event.value))
         elif event.select.id == "cfgbak-source":
             inp = self.query_one("#cfgbak-folder", Input)
@@ -11565,7 +12429,93 @@ class BackupManagerApp(App):
         self._confirm("Update installed", f"{msg}\nThe previous version was saved as {backup}.\n\n"
                       "Restart backupmanager now to use it?", "Restart Now", restart, variant="success")
 
+    def action_open_menu(self) -> None:
+        if isinstance(self.screen, NavMenuModal) or len(self.screen_stack) > 1:
+            return  # not over another dialog
+
+        def chosen(view_id: str | None) -> None:
+            if view_id:
+                self._switch_to_view(view_id)
+            else:
+                self.call_after_refresh(self._focus_view_table, self.current_view)
+
+        self.push_screen(NavMenuModal(self.current_view), chosen)
+
+    def _setup_themes(self) -> None:
+        for t in make_custom_themes():
+            try:
+                self.register_theme(t)
+            except Exception:
+                pass
+        self.bm_apply_theme(self.state.get("theme") or "textual-dark", save=False)
+
+    def bm_theme_choices(self) -> list[tuple[str, str]]:
+        available = set(getattr(self, "available_themes", {}) or {})
+        out = [(n, l) for n, l in BUILTIN_THEME_LABELS[:2] if n in available]
+        out += [(t["name"], t["label"]) for t in CUSTOM_THEMES if t["name"] in available]
+        out += [(n, l) for n, l in BUILTIN_THEME_LABELS[2:] if n in available]
+        return out
+
+    def bm_apply_theme(self, name: str, save: bool = True) -> None:
+        if Theme is None:
+            return
+        try:
+            self.theme = name
+        except Exception:
+            self.theme = "textual-dark"
+            name = "textual-dark"
+        self.set_class(name == "win95", "-win95")
+        if save and self.state.get("theme") != name:
+            self.state["theme"] = name
+            save_state(self.state)
+
+    def action_pick_theme(self) -> None:
+        if Theme is None:
+            self.notify("Themes need a newer Textual (0.86+). Delete ~/.config/backupmanager/venv and restart "
+                        "to get the latest.", severity="warning", timeout=10)
+            return
+        if len(self.screen_stack) > 1:
+            return
+
+        def chosen(name: str | None) -> None:
+            if name:
+                self.bm_apply_theme(name, save=True)
+                label = dict(self.bm_theme_choices()).get(name, name)
+                self.set_status(f"🎨 Theme: {label}")
+
+        self.push_screen(ThemePickerModal(self.bm_theme_choices(), self.theme), chosen)
+
+    def action_show_help(self) -> None:
+        if len(self.screen_stack) > 1:
+            return
+        self.push_screen(HelpModal(self.current_view))
+
+    def action_show_about(self) -> None:
+        if len(self.screen_stack) > 1:
+            return
+
+        def done(v: str | None) -> None:
+            if v == "updates":
+                self._switch_to_view("view-updates")
+
+        self.push_screen(AboutModal(), done)
+
     def _handle_extra_button(self, bid: str) -> bool:
+        if bid in ("nav-menu", "btn-home-menu"):
+            self.action_open_menu()
+            return True
+        if bid == "btn-help":
+            self.action_show_help()
+            return True
+        if bid in ("btn-theme", "btn-home-theme"):
+            self.action_pick_theme()
+            return True
+        if bid == "btn-about":
+            self.action_show_about()
+            return True
+        if bid.startswith("btn-home-go-"):
+            self._switch_to_view(bid[len("btn-home-go-"):])
+            return True
         if self._handle_update_button(bid):
             return True
         if self._handle_cfgbak_button(bid):

@@ -133,6 +133,8 @@ installs Textual there. It asks before running anything with `sudo`.
 
 | Key | Action |
 |---|---|
+| `m` | Open the menu (categories → utilities) |
+| `F1` | Help for the current page |
 | `q` / `Ctrl+Q` | Quit |
 | `r` / `Ctrl+R` | Refresh |
 | `Esc` | Leave a text box so `q`/`r` work again |
@@ -178,7 +180,7 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.03.1
+### 2026.12.02.10 – 2026.12.03.6
 
 **New**
 - **Config Backup & Restore** (Logs & System): one archive, optionally gpg-encrypted, with the
@@ -207,6 +209,15 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
   `backupmanager.py.bak-<version>`, then restarts.
 
 **Fixed / changed**
+- One menu instead of the Category and Utility dropdowns: click **☰ Menu** in the top bar (or
+  press `m`), hover or arrow over a category to see its utilities, click or Enter to open one.
+  The page you're on is shown in a purple box in the middle of the top bar.
+- **Themes:** 🎨 Theme in the top bar (live preview, remembered): **Windows 95 / 98** (silver
+  windows on a teal desktop, bevelled buttons, sunken fields, navy title bars), **DOS / Norton
+  Commander**, **Amber Terminal**, **Green Phosphor**, plus Textual's own (default dark/light, Nord,
+  Dracula, Gruvbox, Tokyo Night, Catppuccin, Monokai, Solarized Light).
+- **Home page** on start-up with a short introduction and shortcuts; **❓ Help** (or `F1`) explains
+  every page; **ℹ️ About** shows the version, paths, license and the tools it builds on.
 - Mount unit names are always safe and unique (no more `rclone-mount-thor:.service`); old ones
   are renamed on start-up.
 - Two-way sync recovers by itself from a run that was stopped part-way (stale lock, damaged
@@ -219,6 +230,8 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
   "Show in Terminal".
 - Crash opening the sync job editor fixed; long checkbox labels and page headers no longer get
   cut off.
+- Text boxes and dropdowns use plain rounded borders, so they no longer look notched in terminal
+  fonts that draw Textual's block-character borders unevenly.
 - Restic retention is grouped per job (host + tags), so changing a job's folders doesn't leave an
   old snapshot history behind.
 - New dependencies, checked like all others: `gpg` (config backup encryption), `cron` (scheduled

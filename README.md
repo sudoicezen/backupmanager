@@ -285,9 +285,14 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.03.33
+### 2026.12.02.10 – 2026.12.03.35
 
 **New**
+- **Snapshot browser** (2026.12.03.34, restic jobs and plans imported from Backrest — View Snapshots / Restore…):
+  all snapshots (date, host, paths, tags, size); open one and browse its folders and files inside the app; restore
+  the **whole snapshot, a folder or a single file** to a separate folder or back to its original location (for
+  Backrest plans: the real folders behind /sonarr etc.), choosing what happens to files that already exist. Restores
+  run in the progress window (with Cancel).
 - **☰ Actions menu on busy pages** (2026.12.03.33): pages with many buttons keep just the most used ones (the
   first "add" and "run" button) plus **☰ Actions…**, which opens a menu like the main one — groups (Add & Import,
   Run, View & Check, Change & Settings, Maintenance, Remove & Stop), then the actions, with Back.

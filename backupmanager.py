@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.29"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.30"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3201,6 +3201,78 @@ def br_probe(view: dict, password: str) -> dict:
         snaps.sort(key=lambda x: x.get("time", ""))
         last = snaps[-1]
         return {"snap": last, "count": len(snaps)}
+
+
+def restic_key_op(repo: str, pass_file: str, action: str, new_password: str = "", sudo: bool = False,
+                  env: dict | None = None) -> tuple[bool, list[str], list[dict]]:
+    """Change a restic repository's password or replace its key.
+    action: 'list' | 'passwd' (same key, new password) | 'rotate' (add a new key with the new password, check it,
+    then remove the key that was used). The new password is verified before anything old is removed.
+    Returns (ok, log lines, keys)."""
+    log: list[str] = []
+    base = (["sudo", "-n", "env"] if sudo else ["env"]) + [f"RESTIC_REPOSITORY={repo}"] + \
+        [f"{k}={v}" for k, v in (env or {}).items()]
+
+    def run(pw_file: str, *args: str, timeout: int = 300) -> tuple[int, str]:
+        return _run_quiet(base + [f"RESTIC_PASSWORD_FILE={pw_file}", "restic", *args], timeout=timeout)
+
+    rc, out = run(pass_file, "key", "list", "--json")
+    keys: list[dict] = []
+    try:
+        keys = json.loads(out[out.index("["):]) if "[" in out else []
+    except ValueError:
+        keys = []
+    if rc != 0:
+        return False, [("The current password doesn't open this repository." if "wrong password" in out.lower()
+                        else out.strip()[-300:] or f"restic exited {rc}")], []
+    current = next((k for k in keys if k.get("current")), None)
+    if action == "list":
+        return True, [], keys
+    with tempfile.TemporaryDirectory(prefix="bm-key-") as td:
+        nf = Path(td) / "new"
+        fd = os.open(nf, os.O_WRONLY | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(new_password)
+        if sudo:
+            os.chmod(td, 0o711)   # root reads it; nobody else can list the folder
+        if action == "passwd":
+            rc, out = run(pass_file, "key", "passwd", "--new-password-file", str(nf))
+            if rc != 0:
+                return False, [f"restic key passwd failed: {out.strip()[-300:]}"], keys
+            log.append("Password changed (restic key passwd).")
+        else:
+            rc, out = run(pass_file, "key", "add", "--new-password-file", str(nf))
+            if rc != 0:
+                return False, [f"Adding the new key failed: {out.strip()[-300:]}"], keys
+            log.append("Added a new key with the new password.")
+        rc, out = run(str(nf), "cat", "config")
+        if rc != 0:
+            return False, log + ["!!! The new password doesn't open the repository — the old one still works; "
+                                 "nothing was removed."], keys
+        log.append("Checked: the new password opens the repository.")
+        if action == "rotate" and current:
+            rc, out = run(str(nf), "key", "remove", current["id"])
+            if rc != 0:
+                log.append(f"⚠️ Couldn't remove the old key {current['id'][:8]} ({out.strip()[-200:]}) — the old "
+                           "password still works too.")
+            else:
+                log.append(f"Removed the old key {current['id'][:8]} — the old password no longer works.")
+    return True, log, keys
+
+
+def write_secret_file(path: str, secret: str, sudo: bool = False) -> tuple[bool, str]:
+    if sudo:
+        return _sudo_install_bytes(secret.encode(), Path(path), 0o600)
+    try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(path + ".new")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(secret)
+        os.replace(tmp, path)
+        return True, ""
+    except OSError as e:
+        return False, str(e.strerror or e)
 
 
 def local_users() -> list[tuple[str, int, int]]:
@@ -15029,6 +15101,7 @@ class BackupManagerApp(App):
                     yield Button("Prune Now", variant="warning", id="btn-prune-restic")
                     yield Button("Restore…", variant="warning", id="btn-restic-restore")
                     yield Button("🗂️ Destinations…", variant="primary", id="btn-restic-dests")
+                    yield Button("🔑 Password / Key…", id="btn-restic-key")
                     yield Button("Enable / Toggle Timer", variant="primary", id="btn-toggle-restic-timer")
                     yield Button("- Remove Job", variant="error", id="btn-del-restic")
                 yield DataTable(id="restic-table")
@@ -18464,6 +18537,7 @@ class BackupManagerApp(App):
                 yield Button("✏️ Edit…", variant="primary", id="btn-br-edit")
                 yield Button("⏯ Timer On / Off", id="btn-br-timer")
                 yield Button("📄 Last Log", id="btn-br-log")
+                yield Button("🔑 Password / Key…", id="btn-br-key")
                 yield Button("🗑 Remove…", variant="error", id="btn-br-del")
                 yield Button("🔄 Refresh", id="btn-br-refresh")
             yield DataTable(id="br-table")
@@ -18800,6 +18874,103 @@ class BackupManagerApp(App):
         self.push_screen(FormModal("✅ Ready to migrate", [{"kind": "text", "value": "\n".join(lines)}],
                                    f"Create {len(ok_plans)} Job(s)", "success"), go)
 
+    # ----- restic repository password / key -----
+    def _restic_key_sharers(self, repo: str) -> list[tuple[str, str, bool]]:
+        """Every stored password file for this repository: (description, path, root-owned)."""
+        out = []
+        for j in self.state.get("restic_jobs", []):
+            for r in restic_repos(j):
+                if r["repo"] == repo and r.get("password_file"):
+                    out.append((f"restic job '{j['name']}'", r["password_file"], False))
+        for j in self.state.get("backrest_jobs", []):
+            if j["uri"] == repo:
+                out.append((f"migrated plan '{j['plan_id']}'", str(BR_SECRET_DIR / j["name"]) + ".pass", True))
+        seen, uniq = set(), []
+        for d in out:
+            if d[1] not in seen:
+                seen.add(d[1])
+                uniq.append(d)
+        return uniq
+
+    def _restic_key_dialog(self, what: str, places: list[dict]) -> None:
+        if not places:
+            self.set_status("This job has no stored repository password.")
+            return
+        if any(p["sudo"] for p in places) and not self._prime_sudo():
+            return
+        fields = [
+            {"kind": "select", "id": "place", "label": "Repository:", "value": "0",
+             "options": [(p["label"], str(i)) for i, p in enumerate(places)]},
+            {"kind": "select", "id": "action", "label": "What do you want to do?", "value": "passwd",
+             "options": [("🔑 Change the password (same key, new password — restic key passwd)", "passwd"),
+                         ("♻️ Replace the key: add a new key with a new password, then remove the old key", "rotate"),
+                         ("📋 Just list the repository's keys", "list")]},
+            {"kind": "select", "id": "how", "label": "New password:", "value": "generate",
+             "options": [("Generate a strong random one (shown once so you can save it)", "generate"),
+                         ("I'll type it", "type")]},
+            {"kind": "input", "id": "pw1", "label": "New password (if typing):", "password": True, "value": ""},
+            {"kind": "input", "id": "pw2", "label": "New password again:", "password": True, "value": ""},
+            {"kind": "note", "value": "[yellow]⚠️ restic can't recover a lost password: without a working password "
+                                      "the backups are unreadable. Save the new one somewhere safe. Anything else that "
+                                      "opens this repository (another computer, Backrest) needs the new password "
+                                      "too.[/yellow]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if v["action"] != "list" and v["how"] == "type":
+                if len(v["pw1"]) < 8:
+                    return "Use at least 8 characters."
+                if v["pw1"] != v["pw2"]:
+                    return "The two passwords don't match."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            pl = places[int(v["place"])]
+            action = v["action"]
+            new_pw = ""
+            if action != "list":
+                new_pw = secrets.token_urlsafe(24) if v["how"] == "generate" else v["pw1"]
+            self.set_status("🔑 Working on the repository keys…")
+
+            def work_() -> None:
+                ok, log, keys = restic_key_op(pl["repo"], pl["pass_file"], action, new_pw, pl["sudo"], pl["env"])
+                self.call_from_thread(self._restic_key_done, what, pl, action, new_pw, ok, log, keys)
+
+            self.run_worker(work_, thread=True, group="restic-key")
+
+        self.push_screen(FormModal(f"🔑 Repository password / key — {what}", fields, "Continue", "warning", validate),
+                         go)
+
+    def _restic_key_done(self, what: str, pl: dict, action: str, new_pw: str, ok: bool, log: list[str],
+                         keys: list[dict]) -> None:
+        if action == "list" or not ok:
+            lines = log[:]
+            if keys:
+                lines += ["", "Keys in this repository:"] + [
+                    f"  {'→' if k.get('current') else ' '} {k.get('id', '')[:8]}  {k.get('userName', '')}@"
+                    f"{k.get('hostName', '')}  created {str(k.get('created', ''))[:16].replace('T', ' ')}"
+                    for k in keys] + ["  (→ = the key backupmanager's stored password opens)"]
+            self._show_text("🔑 Repository keys" if ok else "❌ Nothing was changed", "\n".join(lines))
+            self.set_status("" if ok else "❌ The password / key change failed.")
+            return
+        # the repository now uses the new password: update every stored copy
+        updated, failed = [], []
+        for desc, path, root in self._restic_key_sharers(pl["repo"]):
+            if root and not self._prime_sudo():
+                failed.append(desc)
+                continue
+            good, err = write_secret_file(path, new_pw, root)
+            (updated if good else failed).append(desc if good else f"{desc}: {err}")
+        lines = log + ["", "Updated the stored password of: " + (", ".join(updated) or "—")]
+        if failed:
+            lines.append("⚠️ Couldn't update: " + "; ".join(failed) + " — put the new password there yourself.")
+        lines += ["", "New password (save it now — it isn't shown again):", "", f"    {new_pw}", "",
+                  "If another computer or Backrest still uses this repository, give it the new password."]
+        self.set_status("✅ Repository password changed." if action == "passwd" else "✅ Repository key replaced.")
+        self._show_text("🔑 Done", "\n".join(lines))
+
     # ----- page actions -----
     def _br_edit(self, job: dict) -> None:
         r = job.get("retention", {})
@@ -18915,6 +19086,14 @@ class BackupManagerApp(App):
                 self.set_status(f"✅ {job['plan_id']} backed up." if ok else "⚠️ The backup had problems — see the log.")
         elif bid == "btn-br-restore":
             self._br_restore(job)
+        elif bid == "btn-br-key":
+            env = dict(job.get("env", {}))
+            if job.get("rclone_conf"):
+                env["RCLONE_CONFIG"] = job["rclone_conf"]
+            env["RESTIC_CACHE_DIR"] = BR_CACHE_DIR
+            self._restic_key_dialog(f"migrated plan '{job['plan_id']}'", [{
+                "label": job["uri"], "repo": job["uri"], "pass_file": str(BR_SECRET_DIR / job["name"]) + ".pass",
+                "sudo": True, "env": env}])
         elif bid == "btn-br-edit":
             self._br_edit(job)
         elif bid == "btn-br-timer":
@@ -24859,6 +25038,7 @@ class BackupManagerApp(App):
         "btn-sync-wipe": "view-syncs",
         "btn-snap-restic": "view-restic",
         "btn-prune-restic": "view-restic",
+        "btn-restic-key": "view-restic",
         "btn-toggle-restic-timer": "view-restic",
         "btn-zfs-create": "view-zfs",
         "btn-zfs-edit": "view-zfs",
@@ -25227,6 +25407,12 @@ class BackupManagerApp(App):
             else:
                 self.set_status("Select a Restic backup job row first.")
 
+        elif bid == "btn-restic-key":
+            job = self._table_row("restic-table", self.state.get("restic_jobs", []))
+            if job:
+                places = [{"label": f"{r['repo']}", "repo": r["repo"], "pass_file": r["password_file"], "sudo": False,
+                           "env": {}} for r in restic_repos(job) if r.get("password_file")]
+                self._restic_key_dialog(f"restic job '{job['name']}'", places)
         elif bid == "btn-prune-restic":
             rst = self.query_one("#restic-table", DataTable)
             jobs = self.state.get("restic_jobs", [])

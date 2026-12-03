@@ -225,7 +225,8 @@ DEFAULT_STATE = {
 
 # --- CATEGORY & UTILITY DEFINITIONS ---
 MENU_CATEGORIES: list[tuple[str, str]] = [
-    ("Cloud Sync & Mounts", "cat-cloud"),
+    ("Rclone", "cat-cloud"),
+    ("SSH", "cat-ssh"),
     ("Encrypted Backups", "cat-backup"),
     ("Filesystems & Volumes", "cat-fs"),
     ("Logs & System", "cat-system"),
@@ -234,10 +235,12 @@ MENU_CATEGORIES: list[tuple[str, str]] = [
 CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     "cat-cloud": [
         ("Rclone: Remotes & Discovery", "view-remotes"),
-        ("SSH: Keys & Remote Hosts", "view-ssh"),
         ("Rclone: Systemd Mounts", "view-mounts"),
         ("Rclone: Real-Time Sync & Jobs", "view-syncs"),
         ("Rclone: Global Sync Settings", "view-settings"),
+    ],
+    "cat-ssh": [
+        ("SSH: Keys, Hosts & Network Scan", "view-ssh"),
     ],
     "cat-backup": [
         ("Restic: Backups & Schedules", "view-restic"),
@@ -9244,7 +9247,7 @@ class BackupManagerApp(App):
 
         def handle(v: dict | None) -> None:
             if v is None:
-                self.set_status(f"No rclone remote created for {host}. You can do it later from SSH: Keys & Remote Hosts.")
+                self.set_status(f"No rclone remote created for {host}. You can do it later from SSH → Keys, Hosts & Network Scan.")
                 return
             if not self.require_dep_ids(["rclone"], "rclone remote"):
                 return

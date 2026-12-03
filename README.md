@@ -285,9 +285,13 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.03.29
+### 2026.12.02.10 – 2026.12.03.30
 
 **New**
+- **🔑 Password / Key…** for restic repositories (2026.12.03.30, Restic page and Backrest migration page): change a
+  repository's password, or replace its key (add a new key, check it, remove the old one), or list its keys.
+  A strong random password can be generated; it's checked before anything old is removed, every stored copy
+  (all jobs using that repository) is updated, and it's shown once so you can save it.
 - **Migrate from Backrest → restic** (2026.12.03.28, Backups): finds the Backrest container (Docker / Podman) or
   takes a config path and `host:container` mappings, reads its plans (repository, password, folders, excludes,
   schedule, retention), checks each repository as root and finds Backrest's last snapshot, then creates a root

@@ -5,6 +5,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+APP_VERSION = "2026.12.02.28"  # shown in the title bar and by --version; bump on every release
+if "--version" in sys.argv[1:]:
+    print(f"backupmanager {APP_VERSION}")
+    sys.exit(0)
+
 # --- STARTUP BOOTSTRAPPER (ONLY ENSURES PYTHON/TEXTUAL CAN RUN THE TUI) ---
 # The rest of this file uses PEP 604 annotations (`str | None`) that are evaluated at
 # definition time, so anything older than 3.10 crashes with a TypeError after bootstrap.
@@ -144,6 +149,7 @@ import copy
 import errno
 import faulthandler
 import hashlib
+import io
 import ipaddress
 import json
 import re
@@ -151,6 +157,7 @@ import secrets
 import shlex
 import signal
 import socket
+import tarfile
 import threading
 import tempfile
 import time
@@ -221,6 +228,9 @@ DEFAULT_STATE = {
     "clonezilla_locations": [],
     "ssh_hosts": [],            # hosts set up on the SSH page (user, host, port, key_file, verified)
     "discovered_sync_units": [],
+    "update_check": True,       # look on GitHub for a newer version at start-up (at most once a day)
+    "last_update_check": 0,
+    "update_skip": "",          # a version the user chose to skip
 }
 
 # --- CATEGORY & UTILITY DEFINITIONS ---
@@ -241,7 +251,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     ],
     "cat-ssh": [
         ("SSH: Keys, Hosts & Network Scan", "view-ssh"),
-        ("SSH: Harden Remote Hosts", "view-ssh-harden"),
+        ("SSH: Open a Session", "view-ssh-connect"),
     ],
     "cat-backup": [
         ("Restic: Backups & Schedules", "view-restic"),
@@ -259,6 +269,8 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     ],
     "cat-system": [
         ("Live Service & Sync Logs", "view-logs"),
+        ("Config Backup & Restore (reinstall / new PC)", "view-cfgbak"),
+        ("Check for Updates", "view-updates"),
     ],
 }
 
@@ -275,10 +287,11 @@ STARTUP_DEPS: list[str] = ["bash", "systemd", "coreutils", "flock"]
 VIEW_TO_DEPS: dict[str, list[str]] = {
     "view-remotes": ["rclone"],
     "view-ssh": ["ssh"],
-    "view-ssh-harden": ["ssh"],
+    "view-ssh-connect": ["ssh"],
     "view-mounts": ["rclone", "fuse", "systemd"],
-    "view-syncs": ["rclone", "inotifywait", "flock", "curl", "coreutils", "systemd"],
-    "view-settings": ["rclone", "inotifywait", "flock", "curl", "coreutils", "systemd"],
+    # inotifywait / cron / sudo are added per job (real-time / scheduled / root) in _deps_for_view.
+    "view-syncs": ["rclone", "flock", "curl", "coreutils", "systemd"],
+    "view-settings": ["rclone", "flock", "curl", "coreutils", "systemd"],
     "view-restic": ["restic", "curl", "flock", "systemd"],
     "view-zfs": ["zfs", "sudo"],
     "view-btrfs": ["btrfs", "e2fsprogs", "mount", "sudo"],
@@ -290,6 +303,10 @@ VIEW_TO_DEPS: dict[str, list[str]] = {
     "view-discover": ["rclone"],
     "view-zfs-snap": ["zfs", "sudo", "systemd"],
     "view-btrfs-snap": ["btrfs", "sudo", "systemd", "mount"],
+    # Archives are built with Python's tarfile; gpg (encryption), rclone (remote folders) and
+    # sudo (system files) are added per action / per chosen location.
+    "view-cfgbak": ["systemd"],
+    "view-updates": [],  # pure Python (urllib); nothing to install
 }
 
 # --- PER-UTILITY DEPENDENCY DEFINITIONS ---
@@ -418,7 +435,7 @@ DEPENDENCIES = [
     {
         "id": "bash",
         "bins": ["bash"],
-        "purpose": "Runs the generated rclone-sync.sh and restic-backup-*.sh scripts",
+        "purpose": "Runs the generated rclone-sync-*.sh and backup scripts",
         "packages": {"apt": "bash", "dnf": "bash", "pacman": "bash", "zypper": "bash", "apk": "bash"},
     },
     {
@@ -519,7 +536,44 @@ DEPENDENCIES.extend([
     },
 ])
 
+DEPENDENCIES.append({
+    "id": "clipboard",
+    "bins": ["wl-copy", "xclip", "xsel"],
+    "purpose": "Copy buttons (commands, logs) into your desktop clipboard",
+    "packages": ({"apt": "wl-clipboard", "dnf": "wl-clipboard", "pacman": "wl-clipboard",
+                  "zypper": "wl-clipboard", "apk": "wl-clipboard"}
+                 if os.environ.get("WAYLAND_DISPLAY") else
+                 {"apt": "xclip", "dnf": "xclip", "pacman": "xclip", "zypper": "xclip", "apk": "xclip"}),
+})
+DEPENDENCIES.append({
+    "id": "cron",
+    "bins": ["crontab"],
+    "purpose": "Scheduled sync jobs (user or root crontab)",
+    "packages": {"apt": "cron", "dnf": "cronie", "pacman": "cronie", "zypper": "cronie", "apk": "cronie"},
+    "pm_note": {"*": "After installing, start the cron daemon: sudo systemctl enable --now cronie "
+                     "(or crond on Fedora).",
+                "apt": "After installing, make sure it runs: sudo systemctl enable --now cron"},
+})
+DEPENDENCIES.append({
+    "id": "gpg",
+    "bins": ["gpg", "gpg2"],
+    "purpose": "Encrypting / decrypting config backups with a passphrase",
+    "packages": {"apt": "gnupg", "dnf": "gnupg2", "pacman": "gnupg", "zypper": "gpg2", "apk": "gnupg"},
+    "min_version": (2, 2, 7),  # --no-symkey-cache / loopback pinentry
+    "version_cmd": ["gpg", "--version"],
+    "upgrade_hint": "install GnuPG 2.2.7 or newer from your distro",
+})
+
 DEPENDENCY_BY_ID: dict[str, dict] = {d["id"]: d for d in DEPENDENCIES}
+
+
+def human_size(n: int | float) -> str:
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
 
 
 def _parse_version(text: str) -> tuple[int, ...] | None:
@@ -603,7 +657,8 @@ def check_runtime_environment(view_id: str | None = None) -> list[str]:
     """Non-package problems a binary check can't see (kernel features, session bus)."""
     problems: list[str] = []
     startup = view_id is None
-    if (startup or view_id in ("view-mounts", "view-syncs", "view-settings", "view-restic", "view-logs")) \
+    if (startup or view_id in ("view-mounts", "view-syncs", "view-settings", "view-restic", "view-logs",
+                               "view-cfgbak")) \
             and shutil.which("systemctl"):
         try:
             res = subprocess.run(
@@ -645,6 +700,7 @@ def load_state() -> dict:
             for s in data.get("syncs", []):
                 if "mode" not in s:
                     s["mode"] = "oneway"
+            normalize_sync_jobs(data)
             return data
         except json.JSONDecodeError:
             # Keep the broken file instead of silently overwriting it on the next save
@@ -709,17 +765,6 @@ def run_systemctl_system_status(unit: str) -> str:
         return "unknown"
 
 
-def get_sync_service_status() -> dict:
-    installed = SYNC_SERVICE_PATH.exists()
-    _, active_out = run_systemctl_user("is-active", "rclone-sync.service")
-    _, enabled_out = run_systemctl_user("is-enabled", "rclone-sync.service")
-    return {
-        "installed": installed,
-        "active": active_out or "inactive",
-        "enabled": enabled_out or "disabled",
-    }
-
-
 def get_restic_timer_status(slug: str) -> dict:
     timer_name = f"restic-backup-{slug}.timer"
     service_name = f"restic-backup-{slug}.service"
@@ -738,20 +783,71 @@ def get_restic_timer_status(slug: str) -> dict:
     }
 
 
-def write_system_clipboard(text: str) -> str:
-    for cmd in (
-        ["wl-copy"],
-        ["xclip", "-selection", "clipboard"],
-        ["xsel", "--clipboard", "--input"],
-        ["pbcopy"],
-    ):
-        if shutil.which(cmd[0]):
-            try:
-                subprocess.run(cmd, input=text.encode("utf-8"), check=True, timeout=1.5)
-                return cmd[0]
-            except Exception:
-                continue
-    return "OSC-52"
+def graphical_session() -> str:
+    """'wayland', 'x11' or '' (SSH / console: no clipboard tool can reach your desktop)."""
+    if os.environ.get("WAYLAND_DISPLAY"):
+        return "wayland"
+    if os.environ.get("DISPLAY"):
+        return "x11"
+    return ""
+
+
+def _clipboard_backends() -> list[tuple[str, list[str], list[str], list[str]]]:
+    """(name, copy cmd, read-back cmd, primary-selection cmd) usable in this session, best first."""
+    out = []
+    session = graphical_session()
+    if session == "wayland" and shutil.which("wl-copy"):
+        out.append(("wl-copy", ["wl-copy"], ["wl-paste", "--no-newline"], ["wl-copy", "--primary"]))
+    if os.environ.get("DISPLAY"):  # also XWayland: X tools work there, but come second
+        if shutil.which("xclip"):
+            out.append(("xclip", ["xclip", "-selection", "clipboard"], ["xclip", "-selection", "clipboard", "-o"],
+                        ["xclip", "-selection", "primary"]))
+        if shutil.which("xsel"):
+            out.append(("xsel", ["xsel", "--clipboard", "--input"], ["xsel", "--clipboard", "--output"],
+                        ["xsel", "--primary", "--input"]))
+    if sys.platform == "darwin" and shutil.which("pbcopy"):
+        out.append(("pbcopy", ["pbcopy"], ["pbpaste"], []))
+    return out
+
+
+def write_system_clipboard(text: str) -> tuple[str, bool]:
+    """Copy text and read it back. Returns (backend, verified).
+
+    The clipboard tools fork a helper that keeps serving the text; its output must go to
+    /dev/null (an inherited pipe made the call hang, the terminal got stray output) and it gets
+    its own session so quitting the TUI doesn't take the clipboard contents with it.
+    """
+    data = text.encode("utf-8")
+    quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "start_new_session": True}
+    for name, copy_cmd, read_cmd, primary_cmd in _clipboard_backends():
+        try:
+            subprocess.run(copy_cmd, input=data, check=True, timeout=3, **quiet)
+            got = subprocess.run(read_cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=3).stdout
+        except Exception:
+            continue
+        if got.rstrip(b"\n") == data.rstrip(b"\n"):
+            if primary_cmd:  # middle-click paste too; best effort
+                try:
+                    subprocess.run(primary_cmd, input=data, timeout=3, **quiet)
+                except Exception:
+                    pass
+            return name, True
+    return "OSC-52", False
+
+
+def clipboard_result_message(what: str, backend: str, verified: bool) -> tuple[str, str]:
+    """(message, severity) telling the user honestly whether the copy really happened."""
+    if verified:
+        return f"📋 Copied {what} to the clipboard ({backend}, checked).", "information"
+    session = graphical_session()
+    if session:
+        tool = "wl-clipboard" if session == "wayland" else "xclip"
+        return (f"⚠️ Couldn't confirm {what} was copied: no working clipboard tool for your {session} session. "
+                f"Install '{tool}' (or use 🖥️ Show in Terminal and copy it with the mouse).", "warning")
+    return (f"⚠️ {what.capitalize()} was sent with OSC 52, which only some terminals accept (kitty, WezTerm, foot, "
+            "iTerm2, Windows Terminal, tmux with set-clipboard on; not GNOME Terminal/Konsole by default). Over "
+            "SSH no desktop clipboard is reachable — if paste is empty, use 🖥️ Show in Terminal and copy it "
+            "with the mouse.", "warning")
 
 
 # --- ZFS SCANNING & MANAGEMENT HELPERS ---
@@ -1797,6 +1893,7 @@ def parse_mount_unit_file(unit_path: Path, scope: str = "user") -> dict | None:
         "--checkers", "--multi-thread-streams", "--config", "--log-file",
         "--log-level", "--umask", "--uid", "--gid", "--attr-timeout",
         "--vfs-write-back", "--tpslimit", "--bwlimit",
+        "--vfs-read-chunk-size", "--vfs-read-chunk-size-limit",
     }
     for tok in tokens[mount_idx + 1:]:
         if skip_next:
@@ -1824,6 +1921,9 @@ def parse_mount_unit_file(unit_path: Path, scope: str = "user") -> dict | None:
     buffer_size = _extract_flag_value(tokens, "--buffer-size") or "64M"
     read_ahead = _extract_flag_value(tokens, "--vfs-read-ahead") or "128M"
     transfers = _extract_flag_value(tokens, "--transfers") or "8"
+    read_chunk = _extract_flag_value(tokens, "--vfs-read-chunk-size") or ""
+    read_chunk_limit = _extract_flag_value(tokens, "--vfs-read-chunk-size-limit") or ""
+    attr_timeout = _extract_flag_value(tokens, "--attr-timeout") or ""
     has_fast_list = "--fast-list" in tokens
     unit_type = (directives.get("Type") or ["simple"])[-1]
     exec_stops = directives.get("ExecStop", [])
@@ -1848,6 +1948,9 @@ def parse_mount_unit_file(unit_path: Path, scope: str = "user") -> dict | None:
         "buffer_size": buffer_size,
         "read_ahead": read_ahead,
         "transfers": transfers,
+        "read_chunk_size": read_chunk,
+        "read_chunk_limit": read_chunk_limit,
+        "attr_timeout": attr_timeout,
         "fast_list": has_fast_list,
         "unit_type": unit_type,
         "has_lazy_unmount": has_lazy_unmount,
@@ -1909,7 +2012,8 @@ def audit_mount_config(mount: dict) -> list[dict]:
             "fix": "Remove --fast-list from rclone mount service.",
         })
 
-    if not mount.get("buffer_size") or mount.get("buffer_size") in ("16M", "0"):
+    if (not mount.get("buffer_size") or mount.get("buffer_size") in ("16M", "0")) \
+            and mount.get("preset") != "small":  # the small-files preset uses 16M on purpose
         findings.append({
             "severity": "LOW",
             "issue": f"Default/small --buffer-size ({mount.get('buffer_size', '16M')}) limits streaming throughput.",
@@ -2066,6 +2170,7 @@ def scan_existing_services(state: dict) -> dict:
                 existing_pairs.add(key)
                 new_syncs_added += 1
 
+    normalize_sync_jobs(state)
     save_state(state)
     return {
         "total_mounts": len(state["mounts"]),
@@ -2078,60 +2183,56 @@ def scan_existing_services(state: dict) -> dict:
 
 def audit_sync_setup(state: dict) -> list[dict]:
     findings: list[dict] = []
-    sync_units = state.get("discovered_sync_units", [])
+    jobs = state.get("syncs", [])
+    ours = {sync_unit_name(j) for j in jobs}
 
-    if not sync_units and not SYNC_SERVICE_PATH.exists():
-        findings.append({
-            "severity": "HIGH",
-            "issue": "No rclone-sync.service systemd unit found.",
-            "fix": "Generate and enable ~/.config/systemd/user/rclone-sync.service.",
-        })
-
-    for su in sync_units:
+    for su in state.get("discovered_sync_units", []):
+        if su["unit_name"] in ours:
+            continue
+        if su["unit_name"] == "rclone-sync.service":
+            findings.append({
+                "severity": "MED",
+                "issue": "The old combined rclone-sync.service is still installed.",
+                "fix": "Apply fixes: it's replaced by one script (and service, if real-time) per sync job.",
+            })
+            continue
         if su.get("kill_mode") != "control-group":
             findings.append({
-                "severity": "HIGH",
-                "issue": f"{su['unit_name']}: KillMode is '{su.get('kill_mode')}' (child rclone workers can survive service stop/restart).",
-                "fix": "Set KillMode=control-group and TimeoutStopSec=30.",
-            })
-        if not su.get("has_lock_cleanup"):
-            findings.append({
                 "severity": "MED",
-                "issue": f"{su['unit_name']}: Missing ExecStartPre lock cleanup (/tmp/rclone-sync-locks).",
-                "fix": "Add ExecStartPre=/bin/rm -rf /tmp/rclone-sync-locks to prevent stale flock deadlocks.",
-            })
-        if su.get("restart") != "always":
-            findings.append({
-                "severity": "MED",
-                "issue": f"{su['unit_name']}: Restart policy is '{su.get('restart')}' (daemon won't auto-recover on crash).",
-                "fix": "Set Restart=always and RestartSec=10.",
+                "issue": f"{su['unit_name']} (not managed here): KillMode is '{su.get('kill_mode')}' "
+                         "(rclone child processes can survive a stop/restart).",
+                "fix": "Set KillMode=control-group and TimeoutStopSec=30 in that unit.",
             })
 
-    if SYNC_SCRIPT_PATH.exists():
-        txt = SYNC_SCRIPT_PATH.read_text(errors="replace")
-        if "--exclude \".sync\"" not in txt:
-            findings.append({
-                "severity": "HIGH",
-                "issue": "rclone-sync.sh does not exclude '.sync' marker file from uploads.",
-                "fix": "Add --exclude \".sync\" to BASE_RCLONE_OPTS.",
-            })
-        if "--rc-addr" not in txt:
-            findings.append({
-                "severity": "MED",
-                "issue": "rclone-sync.sh lacks --rc telemetry (live speed, ETA, and % progress unavailable).",
-                "fix": "Regenerate rclone-sync.sh to enable localhost --rc stats per sync worker.",
-            })
-
-    missing_markers = [
-        s["source"] for s in state.get("syncs", [])
-        if not Path(s["source"], ".sync").exists()
-    ]
-    if missing_markers:
-        findings.append({
-            "severity": "HIGH",
-            "issue": f"{len(missing_markers)} sync source(s) are missing their .sync safety marker and will be skipped: {', '.join(missing_markers)}",
-            "fix": "Create .sync marker files in valid source directories.",
-        })
+    for j in jobs:
+        name = j.get("label") or j["id"]
+        script = Path(j.get("script_path") or sync_script_path(state, j))
+        if j.get("trigger") != "cron-root" and not script.exists():
+            findings.append({"severity": "HIGH", "issue": f"{name}: its script {script} is missing.",
+                             "fix": "Apply fixes to regenerate it."})
+        trig = j.get("trigger")
+        if trig == "realtime":
+            _, active = run_systemctl_user("is-active", sync_unit_name(j))
+            if active != "active":
+                findings.append({"severity": "HIGH",
+                                 "issue": f"{name}: real-time service {sync_unit_name(j)} is {active or 'not installed'}.",
+                                 "fix": "Apply fixes to reinstall and start it (check Live Logs if it keeps failing)."})
+        elif trig == "cron-user" and cron_entry_present(j["id"]) is False:
+            findings.append({"severity": "HIGH", "issue": f"{name}: its entry in your crontab is missing.",
+                             "fix": "Apply fixes to add it back."})
+        for side, loc in [("Path 1", j["source"])] + [("Path 2", d) for d in sync_dests(j)]:
+            if not is_rclone_remote(loc) and not Path(os.path.expanduser(loc), ".sync").is_file():
+                findings.append({"severity": "HIGH",
+                                 "issue": f"{name}: no .sync marker in {side} ({loc}), so the job is skipped.",
+                                 "fix": "Create the missing .sync markers (remote sides are checked in the table)."})
+        problem = sync_loop_problem(j["source"], sync_dests(j), state.get("mounts", []))
+        if problem:
+            findings.append({"severity": "HIGH", "issue": f"{name}: {problem}",
+                             "fix": "Edit the job so neither side is inside a mount of the other side."})
+    if any(j.get("trigger") in ("cron-user", "cron-root") for j in jobs) and shutil.which("crontab") \
+            and not cron_daemon_running():
+        findings.append({"severity": "HIGH", "issue": "Scheduled sync jobs exist, but no cron daemon is running.",
+                         "fix": "Start it: sudo systemctl enable --now cron (Debian/Ubuntu) or crond (Fedora/Arch)."})
 
     if not state.get("discord_webhook"):
         findings.append({
@@ -2150,9 +2251,145 @@ def audit_sync_setup(state: dict) -> list[dict]:
     return findings
 
 
+# --- RCLONE MOUNT PERFORMANCE PRESETS ---
+# Read chunk size = how much rclone asks the remote for per request (it doubles up to the limit
+# while a file is read sequentially). Big chunks suit streaming big files; small chunks stop rclone
+# downloading far more than a small file needs. Read-ahead / buffer = how far ahead it reads.
+MOUNT_TUNABLES: list[str] = [
+    "vfs_cache_mode", "cache_size", "cache_age", "dir_cache_time", "poll_interval", "buffer_size",
+    "read_ahead", "read_chunk_size", "read_chunk_limit", "transfers", "attr_timeout",
+]
+MOUNT_PRESETS: dict[str, dict] = {
+    "media": {
+        "label": "🎬 Large media library — movies & TV (multi-GB files, streaming)",
+        "desc": "Big read-ahead and chunks for smooth playback and seeking, a large week-long cache so "
+                "re-watched files come from disk, and a 12h folder cache (libraries change rarely; "
+                "remotes that support change polling still show new files within a minute).",
+        "cache_gb": 100,
+        "values": {"vfs_cache_mode": "full", "cache_age": "168h", "dir_cache_time": "12h", "poll_interval": "1m",
+                   "buffer_size": "64M", "read_ahead": "512M", "read_chunk_size": "64M",
+                   "read_chunk_limit": "2G", "transfers": "4", "attr_timeout": "10s"},
+    },
+    "music": {
+        "label": "🎵 Music & photo library (1–50 MB files)",
+        "desc": "Medium chunks and read-ahead: a whole song or photo arrives in one or two requests "
+                "without over-fetching. 3-day cache, 1h folder cache.",
+        "cache_gb": 30,
+        "values": {"vfs_cache_mode": "full", "cache_age": "72h", "dir_cache_time": "1h", "poll_interval": "1m",
+                   "buffer_size": "32M", "read_ahead": "128M", "read_chunk_size": "32M",
+                   "read_chunk_limit": "512M", "transfers": "8", "attr_timeout": "5s"},
+    },
+    "general": {
+        "label": "📄 Documents & general use (mixed sizes, read & write)",
+        "desc": "Balanced defaults for everyday files that you also edit: changes made elsewhere show "
+                "up within minutes, uploads go 8 at a time.",
+        "cache_gb": 10,
+        "values": {"vfs_cache_mode": "full", "cache_age": "48h", "dir_cache_time": "5m", "poll_interval": "30s",
+                   "buffer_size": "32M", "read_ahead": "64M", "read_chunk_size": "16M",
+                   "read_chunk_limit": "256M", "transfers": "8", "attr_timeout": "1s"},
+    },
+    "small": {
+        "label": "🗂️ Many small files (code, notes, configs, thumbnails)",
+        "desc": "Small chunks and little read-ahead so opening a tiny file doesn't download megabytes, "
+                "16 parallel uploads for lots of small writes, and short folder caching so "
+                "changes from other devices appear quickly.",
+        "cache_gb": 5,
+        "values": {"vfs_cache_mode": "full", "cache_age": "24h", "dir_cache_time": "1m", "poll_interval": "15s",
+                   "buffer_size": "16M", "read_ahead": "16M", "read_chunk_size": "4M",
+                   "read_chunk_limit": "64M", "transfers": "16", "attr_timeout": "1s"},
+    },
+}
+MOUNT_CUSTOM = "custom"
+RCLONE_MOUNT_FLAG_DEFAULTS = {"read_chunk_size": "128M", "read_chunk_limit": "off", "attr_timeout": "1s"}
+VFS_CACHE_MODES = [
+    ("full — reads & writes cached; works with every app (recommended)", "full"),
+    ("writes — only writes cached; reads stream straight from the remote", "writes"),
+    ("minimal — only files opened read/write are cached", "minimal"),
+    ("off — no cache; many apps can't write files", "off"),
+]
+
+
+def rclone_cache_dir() -> Path:
+    return Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "rclone"
+
+
+def suggest_cache_size(preset_gb: int) -> str:
+    """The preset's cache size, capped at a quarter of the free space where rclone keeps its cache."""
+    probe = rclone_cache_dir()
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        free_gb = shutil.disk_usage(probe).free / 1024 ** 3
+    except OSError:
+        return f"{preset_gb}G"
+    return f"{max(1, min(preset_gb, int(free_gb * 0.25)))}G"
+
+
+def detect_mount_preset(m: dict) -> str:
+    for pid, p in MOUNT_PRESETS.items():
+        if all(str(m.get(k, "")) == v for k, v in p["values"].items()):
+            return pid
+    return MOUNT_CUSTOM
+
+
+def split_remote_spec(spec: str) -> tuple[str, str]:
+    """'gdrive:Movies/4K' -> ('gdrive:', 'Movies/4K')."""
+    if ":" not in spec:
+        return "", spec
+    name, _, sub = spec.partition(":")
+    return name + ":", sub.strip("/")
+
+
+def safe_unit_slug(text: str, fallback: str = "mount") -> str:
+    """Letters, digits, - and _ only: a ':' from a remote name ("thor:") must never reach a unit name."""
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", text or "").strip("-_") or fallback
+
+
+def default_mount_name(remote_spec: str) -> str:
+    name, sub = split_remote_spec(remote_spec)
+    return safe_unit_slug("-".join(x for x in (name.rstrip(":"), sub.replace("/", "-")) if x), "mount")
+
+
+def fix_mount_unit_names(state: dict) -> list[str]:
+    """Rename mounts saved with unsafe names (rclone-mount-thor:.service) to safe, unique ones."""
+    notes: list[str] = []
+    mounts = state.get("mounts", [])
+    taken = {m["name"] for m in mounts}
+    for m in mounts:
+        if m.get("scope", "user") != "user":
+            continue
+        unit = m.get("unit_name") or f"rclone-mount-{m['name']}.service"
+        if not unit.startswith("rclone-mount-"):
+            continue  # a unit someone else named; leave it
+        if re.fullmatch(r"[A-Za-z0-9_-]+", m["name"]) and unit == f"rclone-mount-{m['name']}.service":
+            continue
+        taken.discard(m["name"])
+        new = unique_slug(safe_unit_slug(m["name"]) if m["name"].strip(":") else default_mount_name(m["remote"]),
+                          taken)
+        _, enabled = run_systemctl_user("is-enabled", unit)
+        _, active = run_systemctl_user("is-active", unit)
+        run_systemctl_user("disable", "--now", unit)
+        old_path = Path(m.get("unit_path") or SYSTEMD_USER_DIR / unit)
+        if old_path.exists() and old_path.parent == SYSTEMD_USER_DIR:
+            old_path.unlink()
+        m["name"] = new
+        taken.add(new)
+        p = generate_mount_service(m)
+        m["unit_name"], m["unit_path"] = p.name, str(p)
+        run_systemctl_user("daemon-reload")
+        if enabled.strip() == "enabled" or active.strip() == "active":
+            run_systemctl_user("enable", "--now", p.name)
+        run_systemctl_user("reset-failed", unit)
+        notes.append(f"{unit} → {p.name}")
+    if notes:
+        save_state(state)
+    return notes
+
+
 # --- FILE GENERATORS (MOUNT, SYNC & RESTIC BACKUP) ---
 def generate_mount_service(mount: dict) -> Path:
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    mount["name"] = safe_unit_slug(mount["name"])  # e.g. "thor:" made "rclone-mount-thor:.service"
     service_name = f"rclone-mount-{mount['name']}.service"
     service_path = SYSTEMD_USER_DIR / service_name
 
@@ -2167,6 +2404,14 @@ def generate_mount_service(mount: dict) -> Path:
     buffer_size = mount.get("buffer_size", "64M")
     read_ahead = mount.get("read_ahead", "128M")
     transfers = mount.get("transfers", "8")
+    # Older entries don't have these; leave the flag out so rclone keeps its own default.
+    extra_flags = "".join(
+        f" \\\n  {flag} {mount[key]}"
+        for key, flag in (("read_chunk_size", "--vfs-read-chunk-size"),
+                          ("read_chunk_limit", "--vfs-read-chunk-size-limit"),
+                          ("attr_timeout", "--attr-timeout"))
+        if str(mount.get(key) or "").strip()
+    )
 
     content = f"""[Unit]
 Description=Rclone Mount ({mount['name']})
@@ -2175,6 +2420,7 @@ Wants=network-online.target
 
 [Service]
 Type=notify
+Environment=RCLONE_CONFIG={rclone_config_path()}
 ExecStartPre=-{fusermount_bin} -uz "{mount['mount_point']}"
 ExecStartPre=/bin/mkdir -p "{mount['mount_point']}"
 ExecStart={rclone_bin} mount "{mount['remote']}" "{mount['mount_point']}" \\
@@ -2187,7 +2433,7 @@ ExecStart={rclone_bin} mount "{mount['remote']}" "{mount['mount_point']}" \\
   --vfs-cache-poll-interval 5m \\
   --buffer-size {buffer_size} \\
   --multi-thread-streams 8 \\
-  --transfers {transfers}
+  --transfers {transfers}{extra_flags}
 ExecStop={fusermount_bin} -uz "{mount['mount_point']}"
 Restart=on-failure
 RestartSec=5
@@ -2206,194 +2452,264 @@ def _bash_dq(value: str) -> str:
     )
 
 
-def write_sync_script_only(state: dict) -> Path:
-    SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
-    BISYNC_STATE_DIR.mkdir(parents=True, exist_ok=True)
+# =========================================================================================
+# --- SYNC JOBS: one script per job, run manually, in real time (systemd) or from cron ---
+# =========================================================================================
+SYNC_LOCK_DIR = HOME / ".cache" / "backupmanager" / "sync-locks"
+SYNC_STATUS_DIR = HOME / ".cache" / "backupmanager" / "sync-status"
+SYNC_TRIGGERS: list[tuple[str, str]] = [
+    ("manual", "▶️ Manual — only when you press Sync Now"),
+    ("realtime", "⚡ Automatic — watch for changes (choose Path 1, Path 2 or both below; systemd user service)"),
+    ("cron-user", "🕒 Automatic, scheduled — your user crontab"),
+    ("cron-root", "🕒 Automatic, scheduled — root's crontab (runs as root)"),
+]
+SYNC_TRIGGER_SHORT = {"manual": "▶️ Manual", "realtime": "⚡ Real-time", "cron-user": "🕒 Cron (user)",
+                      "cron-root": "🕒 Cron (root)"}
+SYNC_SCHEDULES: list[tuple[str, str]] = [
+    ("Every 15 minutes", "*/15 * * * *"),
+    ("Every 30 minutes", "*/30 * * * *"),
+    ("Every hour", "0 * * * *"),
+    ("Every 6 hours", "0 */6 * * *"),
+    ("Every day at 02:00", "0 2 * * *"),
+    ("Every Sunday at 03:00", "0 3 * * 0"),
+]
+SYNC_MODES: list[tuple[str, str]] = [
+    ("→ One-Way Sync (rclone sync: Path 2 becomes an exact copy of Path 1)", "oneway"),
+    ("↔ Two-Way Sync (rclone bisync: changes on either side go to the other)", "bisync"),
+    ("⇢ Copy (rclone copy: Path 1 → Path 2, never deletes at Path 2)", "copy"),
+]
+CRON_MARK = "# backupmanager-sync:"
+SYNC_SCRIPT_TEMPLATE = r'''#!/usr/bin/env bash
+# Auto-generated by backupmanager: sync job "@@JOB_ID@@". Change the job in backupmanager, not here
+# (your edits would be overwritten the next time the job is saved).
+#
+#   this-script            run once (manual run / cron)
+#   this-script --resync   two-way jobs: rebuild the bisync baseline
+#   this-script --watch    real-time: watch Path 1 with inotifywait (used by the systemd service)
+#   this-script --check    show whether the .sync safety marker exists on every side
 
-    mappings_lines = []
-    for s in state["syncs"]:
-        if s.get("label"):
-            mappings_lines.append(f'    # {s["label"].replace(")", "]").replace("(", "[")}')
-        mode = s.get("mode", "oneway")
-        if mode not in ("oneway", "bisync", "copy"):
-            mode = "oneway"
-        if "," in s["dest"] and mode == "bisync":
-            mode = "oneway"  # bisync works between exactly two paths
-        mappings_lines.append(f'    "{_bash_dq(s["source"])}|{_bash_dq(s["dest"])}|{mode}"')
-    mappings_block = "\n".join(mappings_lines)
+JOB_ID="@@JOB_ID@@"
+SOURCE="@@SOURCE@@"
+DESTS=(@@DESTS@@)
+SYNC_MODE="@@MODE@@"
+WATCH_SIDES="@@WATCH@@"   # real-time: path1, path2 or both
+BISYNC_EXTRA=(@@BISYNC_EXTRA@@)   # e.g. checksum comparison for remotes without modification times
+DISCORD_WEBHOOK="@@WEBHOOK@@"
+LOG_DIR="@@LOG_DIR@@"
+LOCK_DIR="@@LOCK_DIR@@"
+BISYNC_STATE_DIR="@@BISYNC_DIR@@"
+SETTLE_SECONDS=@@SETTLE@@
+MAX_WAIT_SECONDS=@@MAXWAIT@@
+BISYNC_POLL_SECONDS=@@POLL@@
+MAX_CONCURRENT_JOBS=@@JOBS@@
+STATUS_FILE="@@STATUS_DIR@@/$JOB_ID.last"   # read by backupmanager's "Last Run" column
+OWNER="@@OWNER@@"   # files this script creates while running as root are handed back to this user
+export RCLONE_CONFIG="@@RCLONE_CONFIG@@"
+export PATH="@@PATH@@:/usr/local/bin:/usr/bin:/bin:$PATH"
 
-    bisync_poll = int(state.get("bisync_poll_seconds", 900))
-
-    script_content = f"""#!/usr/bin/env bash
-
-# --- CONFIGURATION (Auto-generated by backupmanager) ---
-DISCORD_WEBHOOK="{_bash_dq(state['discord_webhook'])}"
-
-# Format: "Local_Source|Remote_Dest|Mode (oneway|bisync|copy)"
-SYNC_MAPPINGS=(
-{mappings_block}
-)
-
-LOG_DIR="{SYNC_LOGS_DIR}"
-LOCK_DIR="{LOCK_DIR}"
-BISYNC_STATE_DIR="{BISYNC_STATE_DIR}"
-SETTLE_SECONDS={state['settle_seconds']}
-MAX_WAIT_SECONDS={state['max_wait_seconds']}
-MAX_CONCURRENT_JOBS={state['max_concurrent_jobs']}
-BISYNC_POLL_SECONDS={bisync_poll}
-
+umask 022
 mkdir -p "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
 
-log_msg() {{
-    local MAIN_LOG_FILE="$LOG_DIR/sync-$(date +%Y-%m-%d).log"
+give_back() {
+    [[ $EUID -eq 0 ]] && chown "$OWNER" "$@" 2>/dev/null
+    return 0
+}
+give_back "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
+
+# One line "epoch|state|files changed|detail" (state: running, ok, error, skipped, busy).
+set_status() {
+    mkdir -p "${STATUS_FILE%/*}"
+    give_back "${STATUS_FILE%/*}"
+    echo "$(date +%s)|$1|$2|$3" > "$STATUS_FILE.tmp.$$" && mv -f "$STATUS_FILE.tmp.$$" "$STATUS_FILE"
+    give_back "$STATUS_FILE"
+}
+
+# Lock files are shared by user and root runs of the same job, so make them openable by both.
+lock_file() {
+    [[ -e "$1" ]] || { : >> "$1"; chmod 666 "$1" 2>/dev/null; }
+}
+
+say() { [[ -t 1 ]] && echo "$1"; return 0; }
+
+log_msg() {
+    local F="$LOG_DIR/sync-$(date +%Y-%m-%d).log"
+    lock_file "$LOCK_DIR/main_log.lock"
     (
         flock -x 201
-        echo "$(date): $1" >> "$MAIN_LOG_FILE"
-    ) 201>"$LOCK_DIR/main_log.lock"
-}}
+        echo "$(date): [$JOB_ID] $1" >> "$F"
+    ) 201>>"$LOCK_DIR/main_log.lock"
+    give_back "$F"
+    say "$1"
+}
 
-append_log_file() {{
-    local SRC_LOG="$1"
-    local MAIN_LOG_FILE="$LOG_DIR/sync-$(date +%Y-%m-%d).log"
+append_log_file() {
+    local F="$LOG_DIR/sync-$(date +%Y-%m-%d).log"
+    lock_file "$LOCK_DIR/main_log.lock"
     (
         flock -x 201
-        cat "$SRC_LOG" >> "$MAIN_LOG_FILE"
-    ) 201>"$LOCK_DIR/main_log.lock"
-}}
+        cat "$1" >> "$F"
+    ) 201>>"$LOCK_DIR/main_log.lock"
+    give_back "$F"
+}
 
-json_escape() {{
+json_escape() {
     if command -v python3 >/dev/null 2>&1; then
         printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read())[1:-1])'
     else
-        printf '%s' "$1" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' | awk '{{printf "%s\\\\n", $0}}' | sed 's/\\\\n$//'
+        printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{printf "%s\\n", $0}' | sed 's/\\n$//'
     fi
-}}
+}
 
-post_to_discord() {{
-    local PAYLOAD="$1"
+post_to_discord() {
     [[ -z "$DISCORD_WEBHOOK" ]] && return
-
-    local RESP_FILE
+    local RESP_FILE HTTP_STATUS
     RESP_FILE=$(mktemp)
-    local HTTP_STATUS
-    HTTP_STATUS=$(curl -s -o "$RESP_FILE" -w "%{{http_code}}" -H "Content-Type: application/json" -X POST -d "$PAYLOAD" "$DISCORD_WEBHOOK")
-
+    HTTP_STATUS=$(curl -s -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$1" "$DISCORD_WEBHOOK")
     if [[ "$HTTP_STATUS" != "204" && "$HTTP_STATUS" != "200" ]]; then
         log_msg "Discord webhook failed (HTTP $HTTP_STATUS): $(cat "$RESP_FILE")"
     fi
     rm -f "$RESP_FILE"
-}}
+}
 
-send_discord_error() {{
+send_discord_error() {
     local SRC="$1" DST="$2" MODE="$3" CODE="$4" RUN_LOG="$5"
-    local LAST_ERR
+    local LAST_ERR HOST PAYLOAD
     LAST_ERR=$(grep -E "ERROR|Failed" "$RUN_LOG" | tail -n 1)
     [[ -z "$LAST_ERR" ]] && LAST_ERR="Check log file for details."
     LAST_ERR=$(json_escape "$LAST_ERR")
-    local HOST=$(hostname)
-
-    local PAYLOAD
+    HOST=$(hostname)
     PAYLOAD=$(cat <<EOF
-{{
+{
   "username": "Rclone Sync Bot",
-  "embeds": [{{
-    "title": "⚠️ Rclone Sync Failed ($MODE) on $HOST",
+  "embeds": [{
+    "title": "⚠️ Rclone Sync Failed ($MODE, job $JOB_ID) on $HOST",
     "color": 15158332,
     "fields": [
-      {{ "name": "Source / Path 1", "value": "\\`$SRC\\`", "inline": false }},
-      {{ "name": "Destination / Path 2", "value": "\\`$DST\\`", "inline": false }},
-      {{ "name": "Exit Code", "value": "\\`$CODE\\`", "inline": true }},
-      {{ "name": "Last Error", "value": "\\`\\`\\`$LAST_ERR\\`\\`\\`", "inline": false }}
+      { "name": "Path 1", "value": "\`$SRC\`", "inline": false },
+      { "name": "Path 2", "value": "\`$DST\`", "inline": false },
+      { "name": "Exit Code", "value": "\`$CODE\`", "inline": true },
+      { "name": "Last Error", "value": "\`\`\`$LAST_ERR\`\`\`", "inline": false }
     ],
     "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  }}]
-}}
+  }]
+}
 EOF
 )
     post_to_discord "$PAYLOAD"
-}}
+}
 
-send_discord_missing_marker() {{
-    local SRC="$1"
-    # At most one alert per source per hour, even across service restarts.
-    local STAMP="$BISYNC_STATE_DIR/alerted_$(printf '%s' "$SRC" | md5sum | awk '{{print $1}}')"
+send_discord_missing_marker() {
+    local WHERE="$1" SIDE="$2"
+    # At most one alert per location per hour, even across restarts.
+    local STAMP="$BISYNC_STATE_DIR/alerted_$(printf '%s' "$WHERE" | md5sum | awk '{print $1}')"
     if [[ -f "$STAMP" ]] && (( $(date +%s) - $(stat -c %Y "$STAMP") < 3600 )); then
         return
     fi
     touch "$STAMP"
-    local HOST=$(hostname)
-    local PAYLOAD
+    give_back "$STAMP"
+    local HOST PAYLOAD
+    HOST=$(hostname)
     PAYLOAD=$(cat <<EOF
-{{
+{
   "username": "Rclone Sync Bot",
-  "embeds": [{{
-    "title": "🛑 Sync Aborted: Missing .sync File on $HOST",
+  "embeds": [{
+    "title": "🛑 Sync Skipped: Missing .sync File on $HOST",
     "color": 15105570,
-    "description": "The required \\`.sync\\` marker file was not found. Syncing is paused for this directory to prevent accidental data loss or unmounted drive syncs.",
+    "description": "The \`.sync\` safety marker wasn't found in $SIDE, so job $JOB_ID didn't run (protects against syncing an unmounted drive or wrong folder).",
     "fields": [
-      {{ "name": "Skipped Source", "value": "\\`$SRC\\`", "inline": false }}
+      { "name": "Missing in", "value": "\`$WHERE\`", "inline": false }
     ],
     "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  }}]
-}}
+  }]
+}
 EOF
 )
     post_to_discord "$PAYLOAD"
-}}
+}
 
-send_discord_success() {{
+send_discord_success() {
     local SRC="$1" DST="$2" MODE="$3" RUN_LOG="$4"
-    local TRANSFERRED_ITEMS
-    TRANSFERRED_ITEMS=$(grep -E "INFO[[:space:]]+: .*: (Copied|Deleted|Moved|Updated)" "$RUN_LOG" | sed -E 's/^.*INFO[[:space:]]+: (.*): (Copied|Deleted|Moved|Updated).*$/• [\\2] \\1/')
-    [[ -z "$TRANSFERRED_ITEMS" ]] && return
-
-    local TOTAL_COUNT=$(printf '%s\\n' "$TRANSFERRED_ITEMS" | wc -l | tr -d ' ')
-    local DISPLAY_LIST=$(printf '%s\\n' "$TRANSFERRED_ITEMS" | head -n 15)
-
-    if [ "$TOTAL_COUNT" -gt 15 ]; then
-        local REMAINING=$((TOTAL_COUNT - 15))
-        DISPLAY_LIST="${{DISPLAY_LIST}}"$'\\n'"...and $REMAINING more file(s)."
+    local ITEMS TOTAL LIST SAFE HOST PAYLOAD
+    ITEMS=$(grep -E "INFO[[:space:]]+: .*: (Copied|Deleted|Moved|Updated)" "$RUN_LOG" | sed -E 's/^.*INFO[[:space:]]+: (.*): (Copied|Deleted|Moved|Updated).*$/• [\2] \1/')
+    [[ -z "$ITEMS" || -z "$DISCORD_WEBHOOK" ]] && return
+    TOTAL=$(printf '%s\n' "$ITEMS" | wc -l | tr -d ' ')
+    LIST=$(printf '%s\n' "$ITEMS" | head -n 15)
+    if [ "$TOTAL" -gt 15 ]; then
+        LIST="${LIST}"$'\n'"...and $((TOTAL - 15)) more file(s)."
     fi
-
-    local SAFE_LIST=$(json_escape "$DISPLAY_LIST")
-    local HOST=$(hostname)
-
-    local PAYLOAD
+    SAFE=$(json_escape "$LIST")
+    HOST=$(hostname)
     PAYLOAD=$(cat <<EOF
-{{
+{
   "username": "Rclone Sync Bot",
-  "embeds": [{{
-    "title": "✅ Rclone Sync Completed ($MODE) on $HOST",
+  "embeds": [{
+    "title": "✅ Rclone Sync Completed ($MODE, job $JOB_ID) on $HOST",
     "color": 3066993,
     "fields": [
-      {{ "name": "Source / Path 1", "value": "\\`$SRC\\`", "inline": false }},
-      {{ "name": "Destination / Path 2", "value": "\\`$DST\\`", "inline": false }},
-      {{ "name": "Transferred Files ($TOTAL_COUNT)", "value": "\\`\\`\\`$SAFE_LIST\\`\\`\\`", "inline": false }}
+      { "name": "Path 1", "value": "\`$SRC\`", "inline": false },
+      { "name": "Path 2", "value": "\`$DST\`", "inline": false },
+      { "name": "Transferred Files ($TOTAL)", "value": "\`\`\`$SAFE\`\`\`", "inline": false }
     ],
     "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  }}]
-}}
+  }]
+}
 EOF
 )
     post_to_discord "$PAYLOAD"
-}}
+}
 
-sync_worker() {{
-    local LOCAL_PATH="$1"
-    local REMOTE_PATH="$2"
-    local SYNC_MODE="${{3:-oneway}}"
-    local FORCE_RESYNC="${{4:-0}}"
-    local PAIR_HASH=$(printf '%s|%s' "$LOCAL_PATH" "$REMOTE_PATH" | md5sum | awk '{{print $1}}')
-    local PAIR_LOCK="$LOCK_DIR/sync_${{PAIR_HASH}}.lock"
-    local BISYNC_MARKER="$BISYNC_STATE_DIR/bisync_${{PAIR_HASH}}.init"
-    local RC_PORT=$((40000 + (16#${{PAIR_HASH:0:6}} % 20000)))
+is_remote() { [[ "$1" =~ ^[^/:]+: ]]; }
 
+# The .sync marker must exist on BOTH sides before anything runs.
+has_marker() {
+    local P="${1%/}"
+    if is_remote "$P"; then
+        local OUT
+        OUT=$(rclone lsf --files-only --max-depth 1 --include "/.sync" "$P" 2>/dev/null)
+        give_back "$RCLONE_CONFIG"
+        grep -qx '.sync' <<< "$OUT"
+    else
+        [[ -f "$P/.sync" ]]
+    fi
+}
+
+# A global limit on rclone processes shared by every sync job (MAX_CONCURRENT_JOBS slots).
+acquire_slot() {
+    local i
+    while true; do
+        for (( i = 1; i <= MAX_CONCURRENT_JOBS; i++ )); do
+            lock_file "$LOCK_DIR/slot.$i"
+            exec {SLOT_FD}>>"$LOCK_DIR/slot.$i"
+            if flock -n "$SLOT_FD"; then
+                return 0
+            fi
+            exec {SLOT_FD}>&-
+        done
+        sleep 2
+    done
+}
+
+sync_worker() {
+    local DEST="$1" FORCE_RESYNC="${2:-0}"
+    local PAIR_HASH PAIR_LOCK BISYNC_MARKER RC_PORT
+    PAIR_HASH=$(printf '%s|%s' "$SOURCE" "$DEST" | md5sum | awk '{print $1}')
+    PAIR_LOCK="$LOCK_DIR/pair_${PAIR_HASH}.lock"
+    # Root keeps its own bisync listings (in /root/.cache), so it needs its own "initialised" flag.
+    if [[ $EUID -eq 0 ]]; then
+        BISYNC_MARKER="$BISYNC_STATE_DIR/bisync_${PAIR_HASH}.root.init"
+    else
+        BISYNC_MARKER="$BISYNC_STATE_DIR/bisync_${PAIR_HASH}.init"
+    fi
+    RC_PORT=$((40000 + (16#${PAIR_HASH:0:6} % 20000)))
+    lock_file "$PAIR_LOCK"
     (
-        flock -n 200 || {{
-            log_msg "SKIPPED $LOCAL_PATH <-> $REMOTE_PATH (Sync already in progress)"
-            exit 0
-        }}
-        local BASE_RCLONE_OPTS=(
+        flock -n 200 || {
+            log_msg "SKIPPED $SOURCE -> $DEST (an earlier run of this sync is still going)"
+            echo "Already running: an earlier run of $SOURCE -> $DEST is still going (see Active Running Sync Jobs)" >&2
+            exit 4
+        }
+        acquire_slot
+        local OPTS=(
             --transfers=4
             --checkers=16
             --timeout=1m
@@ -2405,247 +2721,728 @@ sync_worker() {{
             --exclude "*~"
             --exclude ".sync"
             --rc
-            --rc-addr="127.0.0.1:${{RC_PORT}}"
+            --rc-addr="127.0.0.1:${RC_PORT}"
             --stats=1m
             --stats-one-line
             --log-level=INFO
         )
-
-        local TEMP_RUN_LOG=$(mktemp)
-        local EXIT_CODE=0
-
+        local RUN_LOG EXIT_CODE=0
+        RUN_LOG=$(mktemp)
         if [[ "$SYNC_MODE" == "bisync" ]]; then
-            local BISYNC_OPTS=(
-                --conflict-resolve newer
-                --conflict-loser num
-                --resilient
-                --recover
-            )
+            # --max-lock: rclone renews its lock while running, so a lock left by a run that was
+            # killed part-way expires after 2 minutes instead of blocking this pair forever.
+            local BOPTS=(--conflict-resolve newer --conflict-loser num --resilient --recover --max-lock 2m "${BISYNC_EXTRA[@]}")
+            # A baseline (--resync) never deletes anything; "newer" keeps the newest copy of files
+            # that differ instead of letting Path 1 always win.
+            local RESYNC_OPTS=(--resync --resync-mode newer)
             if [[ "$FORCE_RESYNC" == "1" || ! -f "$BISYNC_MARKER" ]]; then
-                log_msg "Two-way bisync (--resync baseline) $LOCAL_PATH <-> $REMOTE_PATH (RC: 127.0.0.1:${{RC_PORT}})"
-                BISYNC_OPTS+=(--resync)
+                log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT})"
+                rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                EXIT_CODE=$?
             else
-                log_msg "Two-way bisync $LOCAL_PATH <-> $REMOTE_PATH (RC: 127.0.0.1:${{RC_PORT}})"
+                log_msg "Two-way bisync $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT})"
+                rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --log-file="$RUN_LOG"
+                EXIT_CODE=$?
+                if [ $EXIT_CODE -ne 0 ] && grep -qi "prior lock file found" "$RUN_LOG"; then
+                    # We hold this pair's flock, so no run of this job can be using that lock; if no
+                    # other rclone bisync of these paths is running either, it's left over from a run
+                    # that was stopped part-way. Remove it and try again.
+                    local LCK
+                    LCK=$(grep -oiE "prior lock file found: [^ ]+\.lck" "$RUN_LOG" | tail -n 1 | sed -E 's/^prior lock file found: //I')
+                    if [[ -n "$LCK" && -f "$LCK" ]] && ! pgrep -f "rclone bisync $SOURCE " >/dev/null 2>&1; then
+                        log_msg "Removing stale bisync lock left by an interrupted run: $LCK"
+                        rm -f "$LCK"
+                        rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --log-file="$RUN_LOG"
+                        EXIT_CODE=$?
+                    else
+                        log_msg "Bisync lock is held by another running rclone bisync of these paths - try again when it finishes"
+                    fi
+                fi
+                if [ $EXIT_CODE -ne 0 ] && grep -qiE "must run --resync|cannot find prior|listing.*(missing|corrupt)" "$RUN_LOG"; then
+                    log_msg "Bisync's saved state is unusable (interrupted run?) - rebuilding the baseline with --resync (nothing is deleted)"
+                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                    EXIT_CODE=$?
+                fi
             fi
-            rclone bisync "$LOCAL_PATH" "$REMOTE_PATH" "${{BASE_RCLONE_OPTS[@]}}" "${{BISYNC_OPTS[@]}}" --log-file="$TEMP_RUN_LOG"
-            EXIT_CODE=$?
             if [ $EXIT_CODE -eq 0 ]; then
                 touch "$BISYNC_MARKER"
+                give_back "$BISYNC_MARKER"
             fi
         elif [[ "$SYNC_MODE" == "copy" ]]; then
-            log_msg "One-way copying (never deletes) $LOCAL_PATH -> $REMOTE_PATH (RC: 127.0.0.1:${{RC_PORT}})"
-            rclone copy "$LOCAL_PATH" "$REMOTE_PATH" "${{BASE_RCLONE_OPTS[@]}}" --log-file="$TEMP_RUN_LOG"
+            log_msg "One-way copying (never deletes) $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
+            rclone copy "$SOURCE" "$DEST" "${OPTS[@]}" --log-file="$RUN_LOG"
             EXIT_CODE=$?
         else
-            log_msg "One-way syncing $LOCAL_PATH -> $REMOTE_PATH (RC: 127.0.0.1:${{RC_PORT}})"
-            rclone sync "$LOCAL_PATH" "$REMOTE_PATH" "${{BASE_RCLONE_OPTS[@]}}" --log-file="$TEMP_RUN_LOG"
+            log_msg "One-way syncing $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
+            rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" --log-file="$RUN_LOG"
             EXIT_CODE=$?
         fi
-
-        append_log_file "$TEMP_RUN_LOG"
-
+        give_back "$RCLONE_CONFIG"   # rclone may rewrite it (token refresh) while running as root
+        if [[ -n "$COUNT_FILE" ]]; then
+            # "files changed" plus, for two-way syncs, how many changes rclone found on each side
+            local C1 C2
+            C1=$(grep -oE "Path1: +[0-9]+ changes" "$RUN_LOG" | grep -oE "[0-9]+" | tail -n 1)
+            C2=$(grep -oE "Path2: +[0-9]+ changes" "$RUN_LOG" | grep -oE "[0-9]+" | tail -n 1)
+            echo "$(grep -cE "INFO +: .*: (Multi-thread )?(Copied|Deleted|Moved|Updated)" "$RUN_LOG") ${C1:-0} ${C2:-0}" >> "$COUNT_FILE"
+        fi
+        append_log_file "$RUN_LOG"
         if [ $EXIT_CODE -ne 0 ]; then
-            log_msg "ERROR syncing ($SYNC_MODE) $LOCAL_PATH <-> $REMOTE_PATH (Exit code: $EXIT_CODE)"
-            send_discord_error "$LOCAL_PATH" "$REMOTE_PATH" "$SYNC_MODE" "$EXIT_CODE" "$TEMP_RUN_LOG"
+            log_msg "ERROR syncing ($SYNC_MODE) $SOURCE <-> $DEST (exit code $EXIT_CODE)"
+            grep -E "ERROR|Failed" "$RUN_LOG" | tail -n 3 >&2
+            send_discord_error "$SOURCE" "$DEST" "$SYNC_MODE" "$EXIT_CODE" "$RUN_LOG"
         else
-            log_msg "Finished syncing ($SYNC_MODE) $LOCAL_PATH <-> $REMOTE_PATH"
-            send_discord_success "$LOCAL_PATH" "$REMOTE_PATH" "$SYNC_MODE" "$TEMP_RUN_LOG"
+            log_msg "Finished syncing ($SYNC_MODE) $SOURCE <-> $DEST"
+            send_discord_success "$SOURCE" "$DEST" "$SYNC_MODE" "$RUN_LOG"
         fi
-        rm -f "$TEMP_RUN_LOG"
-    ) 200>"$PAIR_LOCK"
-}}
+        rm -f "$RUN_LOG"
+        exit $EXIT_CODE
+    ) 200>>"$PAIR_LOCK"
+}
 
-if [[ "$1" == "--once" && -n "$2" && -n "$3" ]]; then
-    CLEAN_LOCAL="${{2%/}}"
-    MODE_ARG="${{4:-oneway}}"
-    RESYNC_ARG="${{5:-0}}"
-    if [[ ! -f "$CLEAN_LOCAL/.sync" ]]; then
-        log_msg "SKIPPED manual sync for $CLEAN_LOCAL - Missing .sync marker file!"
-        send_discord_missing_marker "$CLEAN_LOCAL"
-        exit 1
+COUNT_FILE=""
+run_job() {
+    local FORCE="${1:-0}" RC=0 D P N
+    find "$LOG_DIR" -name "sync-*.log" -type f -mtime +60 -delete 2>/dev/null
+    set_status running 0 ""
+    if ! has_marker "$SOURCE"; then
+        log_msg "SKIPPED - no .sync marker in Path 1: $SOURCE (unmounted drive or wrong folder?)"
+        echo "Missing .sync marker in Path 1: $SOURCE" >&2
+        send_discord_missing_marker "$SOURCE" "Path 1"
+        set_status skipped 0 "no .sync marker in Path 1"
+        return 3
     fi
-    log_msg "Manual sync triggered via TUI ($MODE_ARG): $2 <-> $3"
-    IFS=',' read -ra ONCE_DESTS <<< "$3"
-    if (( ${{#ONCE_DESTS[@]}} > 1 )) && [[ "$MODE_ARG" == "bisync" ]]; then
-        MODE_ARG="oneway"
-    fi
-    for ONCE_DEST in "${{ONCE_DESTS[@]}}"; do
-        sync_worker "$2" "$ONCE_DEST" "$MODE_ARG" "$RESYNC_ARG"
+    local READY=() PIDS=()
+    for D in "${DESTS[@]}"; do
+        if has_marker "$D"; then
+            READY+=("$D")
+        else
+            log_msg "SKIPPED $SOURCE -> $D - no .sync marker in Path 2: $D"
+            echo "Missing .sync marker in Path 2: $D" >&2
+            send_discord_missing_marker "$D" "Path 2"
+            RC=3
+        fi
     done
-    exit 0
-fi
-
-if (( ${{#SYNC_MAPPINGS[@]}} == 0 )); then
-    log_msg "No sync mappings configured. Exiting."
-    exit 0
-fi
-
-mapfile -t ALL_LOCAL_DIRS < <(
-    for mapping in "${{SYNC_MAPPINGS[@]}}"; do
-        echo "${{mapping%%|*}}"
-    done | sort -u
-)
-LOCAL_DIRS=()
-for D in "${{ALL_LOCAL_DIRS[@]}}"; do
-    if [[ -d "$D" ]]; then
-        LOCAL_DIRS+=("$D")
-    else
-        log_msg "WARNING: source $D does not exist (drive unmounted?) - not watching it."
-    fi
-done
-if (( ${{#LOCAL_DIRS[@]}} == 0 )); then
-    # Exiting here would make systemd restart us every 10s and re-send alerts each time.
-    log_msg "No sync source directories exist. Re-checking in 5 minutes."
-    sleep 300
-    exit 1
-fi
-
-dispatch_syncs() {{
-    local MODE_FILTER="$1"
-    shift
-    local CHANGED_PATHS=("$@")
-    find "$LOG_DIR" -name "sync-*.log" -type f -mtime +60 -delete
-    declare -A ALERTED_MISSING
-
-    for mapping in "${{SYNC_MAPPINGS[@]}}"; do
-        IFS='|' read -r LOCAL_PATH DEST_LIST SYNC_MODE <<< "$mapping"
-        [[ -z "$SYNC_MODE" ]] && SYNC_MODE="oneway"
-        if [[ "$MODE_FILTER" != "ALL" && "$SYNC_MODE" != "$MODE_FILTER" ]]; then
-            continue
-        fi
-        CLEAN_LOCAL="${{LOCAL_PATH%/}}"
-
-        if (( ${{#CHANGED_PATHS[@]}} > 0 )); then
-            local MATCH_FOUND=0
-            for C_PATH in "${{CHANGED_PATHS[@]}}"; do
-                if [[ "$C_PATH" == "$CLEAN_LOCAL" || "$C_PATH" == "$CLEAN_LOCAL/"* ]]; then
-                    MATCH_FOUND=1
-                    break
-                fi
-            done
-            (( MATCH_FOUND == 0 )) && continue
-        fi
-
-        if [[ ! -f "$CLEAN_LOCAL/.sync" ]]; then
-            log_msg "SKIPPED $CLEAN_LOCAL - Missing .sync marker file!"
-            if [[ -z "${{ALERTED_MISSING[$CLEAN_LOCAL]}}" ]]; then
-                send_discord_missing_marker "$CLEAN_LOCAL"
-                ALERTED_MISSING["$CLEAN_LOCAL"]=1
-            fi
-            continue
-        fi
-
-        IFS=',' read -ra DESTS <<< "$DEST_LIST"
-        for REMOTE_PATH in "${{DESTS[@]}}"; do
-            while (( $(jobs -rp | wc -l) >= MAX_CONCURRENT_JOBS )); do
-                wait -n 2>/dev/null || sleep 1
-            done
-            sync_worker "$LOCAL_PATH" "$REMOTE_PATH" "$SYNC_MODE" "0" &
-        done
+    COUNT_FILE=$(mktemp)
+    for D in "${READY[@]}"; do
+        sync_worker "$D" "$FORCE" &
+        PIDS+=($!)
     done
-}}
-
-dispatch_syncs "ALL"
+    for P in "${PIDS[@]}"; do
+        wait "$P" || RC=$?
+    done
+    N=$(awk '{s += $1} END {print s + 0}' "$COUNT_FILE" 2>/dev/null)
+    local SIDES
+    SIDES=$(awk '{a += $2; b += $3} END {print a + 0 "," b + 0}' "$COUNT_FILE" 2>/dev/null)
+    rm -f "$COUNT_FILE"
+    COUNT_FILE=""
+    case "$RC" in
+        0) set_status ok "${N:-0}" "$([[ "$SYNC_MODE" == "bisync" ]] && echo "sides=$SIDES")" ;;
+        3) set_status skipped "${N:-0}" "no .sync marker in Path 2" ;;
+        4) set_status busy 0 "an earlier run was still going" ;;
+        *) set_status error "${N:-0}" "exit code $RC" ;;
+    esac
+    return $RC
+}
 
 POLL_PID=""
-HAS_BISYNC=0
-for mapping in "${{SYNC_MAPPINGS[@]}}"; do
-    [[ "$mapping" == *"|bisync" ]] && HAS_BISYNC=1
-done
+on_exit() {
+    [[ -n "$POLL_PID" ]] && kill "$POLL_PID" 2>/dev/null
+    local KIDS
+    KIDS=$(jobs -rp)
+    [[ -n "$KIDS" ]] && kill $KIDS 2>/dev/null
+    give_back "$RCLONE_CONFIG"
+}
+trap on_exit EXIT
+trap 'exit 130' INT TERM
 
-if (( HAS_BISYNC == 1 && BISYNC_POLL_SECONDS > 0 )); then
+case "$1" in
+    --check)
+        RC=0
+        for P in "$SOURCE" "${DESTS[@]}"; do
+            if has_marker "$P"; then echo "OK       $P"; else echo "MISSING  $P"; RC=3; fi
+        done
+        exit $RC
+        ;;
+    --resync)
+        log_msg "Bisync --resync requested"
+        run_job 1
+        exit $?
+        ;;
+    --watch)
+        ;;
+    *)
+        log_msg "Run started (${1:-manual})"
+        run_job 0
+        exit $?
+        ;;
+esac
+
+# --- real-time mode ---
+# Local sides are watched with inotifywait (instant); remote sides can't be watched, so they are
+# checked every BISYNC_POLL_SECONDS. Which sides is chosen per job (Path 1, Path 2 or both).
+WATCH_LOCAL=()
+WATCH_REMOTE=()
+add_watch() {
+    if is_remote "$1"; then WATCH_REMOTE+=("$1"); else WATCH_LOCAL+=("$1"); fi
+}
+[[ "$WATCH_SIDES" != "path2" ]] && add_watch "$SOURCE"
+if [[ "$WATCH_SIDES" != "path1" ]]; then
+    for D in "${DESTS[@]}"; do add_watch "$D"; done
+fi
+for W in "${WATCH_LOCAL[@]}"; do
+    if [[ ! -d "$W" ]]; then
+        # Exiting at once would make systemd restart us every 10s and re-send alerts each time.
+        log_msg "WARNING: $W does not exist (drive unmounted?) - re-checking in 5 minutes."
+        sleep 300
+        exit 1
+    fi
+done
+if (( ${#WATCH_LOCAL[@]} == 0 && (${#WATCH_REMOTE[@]} == 0 || BISYNC_POLL_SECONDS <= 0) )); then
+    log_msg "ERROR: nothing to watch (remote sides need a remote check interval above 0 in Global Sync Settings)."
+    exit 1
+fi
+WATCH_DESC=""
+(( ${#WATCH_LOCAL[@]} > 0 )) && WATCH_DESC="watching ${WATCH_LOCAL[*]}"
+(( ${#WATCH_REMOTE[@]} > 0 )) && WATCH_DESC="${WATCH_DESC:+$WATCH_DESC; }checking ${WATCH_REMOTE[*]} every ${BISYNC_POLL_SECONDS}s"
+log_msg "Real-time: $WATCH_DESC"
+
+run_job 0
+if (( ${#WATCH_REMOTE[@]} > 0 && BISYNC_POLL_SECONDS > 0 )); then
     (
         while true; do
+            echo "$(( $(date +%s) + BISYNC_POLL_SECONDS ))" > "$STATUS_FILE.next"
+            give_back "$STATUS_FILE.next"
             sleep "$BISYNC_POLL_SECONDS"
-            log_msg "Periodic bisync remote poll triggered (every ${{BISYNC_POLL_SECONDS}}s)..."
-            dispatch_syncs "bisync"
-            wait
+            log_msg "Checking ${WATCH_REMOTE[*]} for changes (every ${BISYNC_POLL_SECONDS}s)"
+            run_job 0
         done
     ) &
     POLL_PID=$!
 fi
+if (( ${#WATCH_LOCAL[@]} == 0 )); then
+    wait "$POLL_PID"
+    exit $?
+fi
 
-cleanup_children() {{
-    [[ -n "$POLL_PID" ]] && kill "$POLL_PID" 2>/dev/null
-    kill $(jobs -rp) 2>/dev/null
-}}
-trap cleanup_children EXIT INT TERM
-
-inotifywait -m -r -e modify,create,delete,move --format '%w%f' "${{LOCAL_DIRS[@]}}" | while read -r FIRST_CHANGED_FILE
-do
-    log_msg "Change detected ($FIRST_CHANGED_FILE). Waiting to settle..."
-    declare -A AFFECTED_DIRS
-    AFFECTED_DIRS["${{FIRST_CHANGED_FILE%/*}}"]=1
-
-    START_TIME=$SECONDS
-    while read -r -t "$SETTLE_SECONDS" NEXT_CHANGED_FILE; do
-        AFFECTED_DIRS["${{NEXT_CHANGED_FILE%/*}}"]=1
-        if (( SECONDS - START_TIME >= MAX_WAIT_SECONDS )); then
-            log_msg "Max wait cap (${{MAX_WAIT_SECONDS}}s) reached. Forcing sync..."
+inotifywait -m -r -q -e modify,create,delete,move --exclude '/\.sync$' --format '%w%f' "${WATCH_LOCAL[@]}" |
+while read -r FIRST_CHANGED; do
+    log_msg "Change detected ($FIRST_CHANGED). Waiting ${SETTLE_SECONDS}s for it to settle..."
+    START=$SECONDS
+    while read -r -t "$SETTLE_SECONDS" _; do
+        if (( SECONDS - START >= MAX_WAIT_SECONDS )); then
+            log_msg "Max wait (${MAX_WAIT_SECONDS}s) reached - syncing now."
             break
         fi
     done
-
-    dispatch_syncs "ALL" "${{!AFFECTED_DIRS[@]}}"
-    unset AFFECTED_DIRS
+    run_job 0
 done
-"""
-    # Write a new file and swap it in: rewriting the file in place can corrupt a bash process
-    # that is still reading it (the running sync daemon).
-    tmp_path = SYNC_SCRIPT_PATH.with_name(SYNC_SCRIPT_PATH.name + ".tmp")
-    tmp_path.write_text(script_content)
-    tmp_path.chmod(0o755)
-    os.replace(tmp_path, SYNC_SCRIPT_PATH)
-    return SYNC_SCRIPT_PATH
+'''
 
 
-def install_sync_user_service(state: dict, enable_now: bool = True) -> tuple[bool, str]:
-    write_sync_script_only(state)
-    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
-    service_content = f"""[Unit]
-Description=Real-time Parallel Rclone Sync Service
+def sync_dests(job: dict) -> list[str]:
+    return [d.strip() for d in str(job.get("dest", "")).split(",") if d.strip()]
+
+
+def sync_scripts_dir(state: dict) -> Path:
+    return Path(os.path.expanduser(state.get("sync_scripts_dir") or str(SCRIPTS_DIR)))
+
+
+def sync_script_path(state: dict, job: dict) -> Path:
+    base = ROOT_LIB_DIR if job.get("trigger") == "cron-root" else sync_scripts_dir(state)
+    return base / f"rclone-sync-{job['id']}.sh"
+
+
+def sync_unit_name(job: dict) -> str:
+    return f"rclone-sync-{job['id']}.service"
+
+
+def slugify(text: str, fallback: str = "job") -> str:
+    s = re.sub(r"[^A-Za-z0-9_-]+", "-", text or "").strip("-_").lower()
+    return s[:48].strip("-_") or fallback
+
+
+def unique_slug(base: str, taken: set[str]) -> str:
+    slug, n = base, 2
+    while slug in taken:
+        slug = f"{base}-{n}"
+        n += 1
+    return slug
+
+
+def make_sync_id(job: dict, taken: set[str]) -> str:
+    if job.get("label"):
+        base = slugify(job["label"])
+    else:
+        def short(p: str) -> str:
+            if is_rclone_remote(p):
+                name, sub = split_remote_spec(p)
+                return name.rstrip(":") + ("-" + sub.rsplit("/", 1)[-1] if sub else "")
+            return Path(p.rstrip("/")).name or "root"
+        dests = sync_dests(job)
+        base = slugify(f"{short(job.get('source', ''))}-to-{short(dests[0]) if dests else 'dest'}")
+    return unique_slug(base, taken)
+
+
+def normalize_sync_jobs(state: dict) -> bool:
+    """Give every sync job an id and a trigger (older versions had one shared script)."""
+    changed = False
+    taken = {s["id"] for s in state.get("syncs", []) if s.get("id")}
+    legacy_service = SYNC_SERVICE_PATH.exists()
+    for s in state.get("syncs", []):
+        if not s.get("id"):
+            s["id"] = make_sync_id(s, taken)
+            taken.add(s["id"])
+            changed = True
+        if s.get("trigger") not in dict(SYNC_TRIGGERS):
+            local_src = not is_rclone_remote(s.get("source", ""))
+            s["trigger"] = "realtime" if legacy_service and local_src else "manual"
+            changed = True
+        if s.get("mode") not in ("oneway", "bisync", "copy"):
+            s["mode"] = "oneway"
+            changed = True
+        if s.get("mode") == "bisync" and len(sync_dests(s)) > 1:
+            s["mode"] = "oneway"
+            changed = True
+        s.setdefault("schedule", "0 * * * *")
+    return changed
+
+
+SYNC_WATCH_CHOICES = {
+    "both": "Both paths",
+    "path1": "Path 1 only",
+    "path2": "Path 2 only",
+}
+
+
+SYNC_TIMING_DEFAULTS = {"settle_seconds": 30, "max_wait_seconds": 300, "bisync_poll_seconds": 900}
+
+
+def sync_timing(state: dict, job: dict, key: str) -> int:
+    """A job's own timing if it has one, else the global setting (Global Sync Settings)."""
+    val = job.get(key)
+    if val not in (None, ""):
+        try:
+            return max(0, int(val))
+        except (TypeError, ValueError):
+            pass
+    return int(state.get(key, SYNC_TIMING_DEFAULTS[key]))
+
+
+def parse_duration(text: str) -> int | None:
+    """'45', '45s', '2m', '1h30m' -> seconds; None if it can't be read."""
+    t = (text or "").strip().lower().replace(" ", "")
+    if not t:
+        return None
+    if t.isdigit():
+        return int(t)
+    m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", t)
+    if not m or not any(m.groups()):
+        return None
+    h, mi, se = (int(x or 0) for x in m.groups())
+    return h * 3600 + mi * 60 + se
+
+
+def fmt_duration(sec: int) -> str:
+    if sec <= 0:
+        return "0s"
+    h, rem = divmod(int(sec), 3600)
+    m, s_ = divmod(rem, 60)
+    return "".join(f"{v}{u}" for v, u in ((h, "h"), (m, "m"), (s_, "s")) if v)
+
+
+def sync_watch_sides(job: dict) -> str:
+    """Which side(s) a real-time job watches. Only two-way jobs may watch Path 2."""
+    w = job.get("watch")
+    if job.get("mode") != "bisync":
+        return "path1"
+    return w if w in SYNC_WATCH_CHOICES else "both"
+
+
+def realtime_watch_problem(job: dict, poll_seconds: int) -> str | None:
+    """Why this job can't run in real time, or None."""
+    sides = sync_watch_sides(job)
+    locs = ([job["source"]] if sides != "path2" else []) + (sync_dests(job) if sides != "path1" else [])
+    if any(not is_rclone_remote(x) for x in locs):
+        return None
+    if poll_seconds > 0:
+        return None
+    return ("The side(s) it watches are all remotes, which can only be checked periodically — set the remote "
+            "check interval in Global Sync Settings above 0, or watch a local side.")
+
+
+def remote_compare_limits(location: str) -> dict:
+    """What rclone can use to notice changed files on a remote: {'modtime': bool, 'hash': bool}."""
+    if not is_rclone_remote(location) or not shutil.which("rclone"):
+        return {"modtime": True, "hash": True}
+    name, _ = split_remote_spec(location)
+    try:
+        res = subprocess.run(["rclone", "backend", "features", name], capture_output=True, text=True, timeout=30)
+        feats = json.loads(res.stdout)
+    except Exception:
+        return {"modtime": True, "hash": True}
+    precision = int(feats.get("Precision") or 0)
+    return {"modtime": 0 < precision < 365 * 24 * 3600 * 10 ** 9, "hash": bool(feats.get("Hashes"))}
+
+
+def render_sync_script(state: dict, job: dict) -> str:
+    rclone_bin = shutil.which("rclone")
+    extra_path = ":".join(dict.fromkeys(
+        str(Path(b).parent) for b in (rclone_bin, shutil.which("inotifywait"), shutil.which("flock")) if b))
+    vals = {
+        "JOB_ID": job["id"],
+        "SOURCE": job["source"],
+        "DESTS": " ".join(f'"{_bash_dq(d)}"' for d in sync_dests(job)),
+        "MODE": job.get("mode", "oneway"),
+        "WATCH": sync_watch_sides(job),
+        "BISYNC_EXTRA": '"--compare" "size,checksum" "--download-hash"' if job.get("download_hash") else "",
+        "WEBHOOK": state.get("discord_webhook", ""),
+        "LOG_DIR": str(SYNC_LOGS_DIR),
+        "LOCK_DIR": str(SYNC_LOCK_DIR),
+        "STATUS_DIR": str(SYNC_STATUS_DIR),
+        "BISYNC_DIR": str(BISYNC_STATE_DIR),
+        "SETTLE": str(sync_timing(state, job, "settle_seconds")),
+        "MAXWAIT": str(sync_timing(state, job, "max_wait_seconds")),
+        "POLL": str(sync_timing(state, job, "bisync_poll_seconds")),
+        "JOBS": str(max(1, int(state.get("max_concurrent_jobs", 4)))),
+        "OWNER": f"{os.getuid()}:{os.getgid()}",
+        "RCLONE_CONFIG": str(rclone_config_path()),
+        "PATH": extra_path or "/usr/bin",
+    }
+    out = SYNC_SCRIPT_TEMPLATE
+    for key, val in vals.items():
+        # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
+        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA") else _bash_dq(val)
+        out = out.replace(f"@@{key}@@", safe)
+    return out
+
+
+def _write_user_script(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Write a new file and swap it in: rewriting in place can corrupt a bash process that is
+    # still reading the old one (a running real-time job).
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(content)
+    tmp.chmod(0o755)
+    os.replace(tmp, path)
+
+
+CRON_RE = re.compile(r"^(@(reboot|yearly|annually|monthly|weekly|daily|midnight|hourly)|(\S+\s+){4}\S+)$")
+
+
+def valid_cron_expr(expr: str) -> bool:
+    expr = (expr or "").strip()
+    if not CRON_RE.match(expr):
+        return False
+    if expr.startswith("@"):
+        return True
+    return all(re.fullmatch(r"[\d*/,\-A-Za-z]+", f) for f in expr.split())
+
+
+def _crontab_cmd(root: bool, *args: str) -> list[str]:
+    return (["sudo", "-n", "crontab", "-u", "root"] if root else ["crontab"]) + list(args)
+
+
+def crontab_read(root: bool = False) -> tuple[bool, str]:
+    if not shutil.which("crontab"):
+        return False, "crontab is not installed"
+    res = subprocess.run(_crontab_cmd(root, "-l"), capture_output=True, text=True)
+    if res.returncode != 0:
+        if "no crontab" in (res.stderr + res.stdout).lower():
+            return True, ""
+        return False, (res.stderr or res.stdout).strip() or "crontab -l failed"
+    return True, res.stdout
+
+
+def crontab_set_entry(job_id: str, line: str | None, root: bool = False) -> tuple[bool, str]:
+    """Add/replace (line) or remove (None) this job's line; other cron lines are left untouched."""
+    ok, current = crontab_read(root)
+    if not ok:
+        return False, current
+    tag = f"{CRON_MARK}{job_id}"
+    kept = [ln for ln in current.splitlines() if not ln.rstrip().endswith(tag)]
+    if line is None and len(kept) == len(current.splitlines()):
+        return True, "no cron entry"
+    if line:
+        kept.append(f"{line} {tag}")
+    text = "\n".join(kept).strip("\n")
+    text = text + "\n" if text else ""
+    res = subprocess.run(_crontab_cmd(root, "-"), input=text, capture_output=True, text=True)
+    if res.returncode != 0:
+        return False, (res.stderr or res.stdout).strip() or "crontab write failed"
+    return True, "updated"
+
+
+def cron_entry_present(job_id: str, root: bool = False) -> bool | None:
+    ok, text = crontab_read(root)
+    if not ok:
+        return None
+    return any(ln.rstrip().endswith(f"{CRON_MARK}{job_id}") for ln in text.splitlines())
+
+
+def cron_daemon_running() -> bool:
+    for unit in ("cron", "crond", "cronie"):
+        try:
+            if subprocess.run(["systemctl", "is-active", "--quiet", unit], timeout=5).returncode == 0:
+                return True
+        except Exception:
+            pass
+    return subprocess.run(["pgrep", "-x", "cron|crond"], capture_output=True).returncode == 0 \
+        if shutil.which("pgrep") else True
+
+
+def teardown_sync_job(job: dict, keep_trigger: str | None = None, keep_script: Path | None = None) -> list[str]:
+    """Remove what a job's previous setup installed (service, cron lines, old script)."""
+    notes: list[str] = []
+    unit = sync_unit_name(job)
+    if keep_trigger != "realtime" and (SYSTEMD_USER_DIR / unit).exists():
+        run_systemctl_user("disable", "--now", unit)
+        (SYSTEMD_USER_DIR / unit).unlink(missing_ok=True)
+        run_systemctl_user("daemon-reload")
+        run_systemctl_user("reset-failed", unit)
+        notes.append(f"removed {unit}")
+    if keep_trigger != "cron-user" and shutil.which("crontab") and cron_entry_present(job["id"]):
+        ok, msg = crontab_set_entry(job["id"], None)
+        notes.append("removed user cron entry" if ok else f"couldn't edit your crontab: {msg}")
+    if keep_trigger != "cron-root" and job.get("trigger") == "cron-root" and shutil.which("crontab"):
+        ok, msg = crontab_set_entry(job["id"], None, root=True)
+        notes.append("removed root cron entry" if ok else f"couldn't edit root's crontab: {msg}")
+    old = job.get("script_path")
+    if old and (keep_script is None or Path(old) != keep_script) and Path(old).exists():
+        if Path(old).parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR):
+            subprocess.run(["sudo", "-n", "rm", "-f", old], capture_output=True)
+        else:
+            Path(old).unlink(missing_ok=True)
+        notes.append(f"removed old script {old}")
+    return notes
+
+
+def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[bool, str]:
+    """(Re)write the job's script and install its trigger; cleans up whatever the old setup used."""
+    trigger = job.get("trigger", "manual")
+    script = sync_script_path(state, job)
+    notes = teardown_sync_job(old or job, keep_trigger=trigger, keep_script=script)
+    content = render_sync_script(state, job)
+    if trigger == "cron-root":
+        ok, err = _sudo_install_bytes(content.encode(), script, 0o755)
+        if not ok:
+            return False, f"Couldn't install {script} as root: {err}"
+    else:
+        try:
+            _write_user_script(script, content)
+        except OSError as e:
+            return False, f"Couldn't write {script}: {e.strerror or e}"
+    job["script_path"] = str(script)
+
+    if trigger == "realtime":
+        problem = realtime_watch_problem(job, sync_timing(state, job, "bisync_poll_seconds"))
+        if problem:
+            return False, problem
+        SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+        unit = sync_unit_name(job)
+        (SYSTEMD_USER_DIR / unit).write_text(f"""[Unit]
+Description=backupmanager real-time sync job {job['id']}
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStartPre=/bin/rm -rf {LOCK_DIR}
-ExecStopPost=/bin/rm -rf {LOCK_DIR}
-ExecStart={SYNC_SCRIPT_PATH}
+ExecStart="{script}" --watch
 Restart=always
 RestartSec=10
 KillMode=control-group
 TimeoutStopSec=30
-StandardOutput=journal
-StandardError=journal
 
 [Install]
 WantedBy=default.target
-"""
-    SYNC_SERVICE_PATH.write_text(service_content)
-    run_systemctl_user("daemon-reload")
-    if enable_now:
-        ok, out = run_systemctl_user("enable", "--now", "rclone-sync.service")
-        ok2, out2 = run_systemctl_user("restart", "rclone-sync.service")
-        if ok and ok2:
-            return True, "Installed, enabled, and started rclone-sync.service"
-        return False, out2 or out
-    return True, "Generated ~/.config/systemd/user/rclone-sync.service"
+""")
+        run_systemctl_user("daemon-reload")
+        run_systemctl_user("enable", unit)
+        ok, out = run_systemctl_user("restart", unit)
+        if not ok:
+            return False, f"Saved, but {unit} didn't start: {out}"
+        notes.insert(0, f"{unit} running")
+    elif trigger in ("cron-user", "cron-root"):
+        expr = job.get("schedule", "0 * * * *")
+        if not valid_cron_expr(expr):
+            return False, f"'{expr}' isn't a valid cron schedule."
+        line = f"{expr} {shlex.quote(str(script))} --cron >/dev/null 2>&1"
+        ok, msg = crontab_set_entry(job["id"], line, root=(trigger == "cron-root"))
+        if not ok:
+            return False, f"Saved the script, but couldn't update the crontab: {msg}"
+        notes.insert(0, f"{'root' if trigger == 'cron-root' else 'user'} cron: {expr}")
+    else:
+        notes.insert(0, "manual (Sync Now)")
+    return True, f"{script.name} — " + "; ".join(notes)
 
 
-def remove_sync_user_service() -> tuple[bool, str]:
-    run_systemctl_user("disable", "--now", "rclone-sync.service")
-    if SYNC_SERVICE_PATH.exists():
-        SYNC_SERVICE_PATH.unlink()
-    run_systemctl_user("daemon-reload")
-    run_systemctl_user("reset-failed", "rclone-sync.service")
-    return True, "Disabled and removed user rclone-sync.service (rclone-sync.sh kept on disk)."
+def remove_sync_job(job: dict) -> list[str]:
+    return teardown_sync_job(job)
 
 
-def regenerate_sync_files(state: dict, ensure_service: bool = False) -> None:
-    write_sync_script_only(state)
-    if ensure_service or SYNC_SERVICE_PATH.exists():
-        install_sync_user_service(state, enable_now=True)
+def sync_last_run(job: dict) -> str:
+    """Human summary of the job's last run, from the status line its script writes."""
+    try:
+        raw = (SYNC_STATUS_DIR / f"{job['id']}.last").read_text().strip()
+        ts, state, count, detail = (raw.split("|", 3) + ["", "", "", ""])[:4]
+        when_ts = int(ts)
+    except (OSError, ValueError):
+        return "— never run"
+    age = time.time() - when_ts
+    when = time.strftime("%H:%M:%S" if age < 86400 else "%b %d %H:%M", time.localtime(when_ts))
+    n = int(count) if count.isdigit() else 0
+    files = "no changes" if n == 0 else f"{n} file{'s' if n != 1 else ''} changed"
+    m = re.fullmatch(r"sides=(\d+),(\d+)", detail or "")
+    if m and state == "ok" and n:
+        c1, c2 = int(m.group(1)), int(m.group(2))
+        bits = []
+        if c1:
+            bits.append(f"{c1} from Path 1 → Path 2")
+        if c2:
+            bits.append(f"{c2} from Path 2 → Path 1")
+        if bits:
+            files = ", ".join(bits)
+    nxt = ""
+    if job.get("trigger") == "realtime":
+        try:
+            due = int((SYNC_STATUS_DIR / f"{job['id']}.last.next").read_text().strip())
+            if due > time.time():
+                nxt = f" · next remote check {time.strftime('%H:%M:%S', time.localtime(due))}"
+        except (OSError, ValueError):
+            pass
+    return {
+        "running": f"⏳ running since {when}",
+        "ok": f"✅ {when} · {files}{nxt}",
+        "skipped": f"🛑 {when} · skipped: {detail}{nxt}",
+        "busy": f"⏳ {when} · skipped: {detail}",
+        "error": f"❌ {when} · {detail or 'failed'} (see Live Logs)",
+    }.get(state, f"? {when} {state}")
+
+
+def sync_job_status(job: dict) -> str:
+    trig = job.get("trigger", "manual")
+    if trig == "realtime":
+        _, active = run_systemctl_user("is-active", sync_unit_name(job))
+        return f"● {active}" if active == "active" else f"○ {active or 'not installed'}"
+    if trig == "cron-user":
+        present = cron_entry_present(job["id"])
+        return "● scheduled" if present else ("○ cron entry missing" if present is False else "? crontab unreadable")
+    if trig == "cron-root":
+        return "● scheduled (root)" if job.get("script_path") else "○ not installed"
+    return "○ manual"
+
+
+def migrate_legacy_sync_setup(state: dict) -> list[str]:
+    """Split the old single rclone-sync.sh / rclone-sync.service into one script (+ trigger) per job."""
+    notes: list[str] = []
+    changed = normalize_sync_jobs(state)
+    had_service = SYNC_SERVICE_PATH.exists()
+    if had_service:
+        run_systemctl_user("disable", "--now", "rclone-sync.service")
+        SYNC_SERVICE_PATH.unlink(missing_ok=True)
+        run_systemctl_user("daemon-reload")
+        notes.append("replaced rclone-sync.service with one service per real-time job")
+    if SYNC_SCRIPT_PATH.exists():
+        bak = SYNC_SCRIPT_PATH.with_name("rclone-sync.sh.legacy-bak")
+        os.replace(SYNC_SCRIPT_PATH, bak)
+        notes.append(f"old combined script kept as {bak.name}")
+    if had_service or notes or changed:
+        for job in state.get("syncs", []):
+            if job.get("trigger") == "cron-root":
+                continue  # needs sudo; installed when the job is next saved
+            if not job.get("script_path") or not Path(job["script_path"]).exists() or had_service:
+                ok, msg = apply_sync_job(state, job)
+                if not ok:
+                    notes.append(f"{job['id']}: {msg}")
+        save_state(state)
+    return notes
+
+
+# --- MARKERS & SYNC-LOOP GUARD ---
+def ensure_sync_marker(location: str) -> tuple[bool, str]:
+    """Create the .sync safety marker in a local folder or remote path (and the folder itself)."""
+    if is_rclone_remote(location):
+        if not shutil.which("rclone"):
+            return False, "rclone is not installed"
+        target = join_location(location, ".sync")
+        subprocess.run(["rclone", "mkdir", location], capture_output=True, text=True, timeout=120)
+        res = subprocess.run(["rclone", "touch", target], capture_output=True, text=True, timeout=120)
+        if res.returncode != 0:
+            return False, (res.stderr or res.stdout).strip().splitlines()[-1:][0] if (res.stderr or res.stdout).strip() else "rclone touch failed"
+        return True, ""
+    try:
+        p = Path(os.path.expanduser(location))
+        p.mkdir(parents=True, exist_ok=True)
+        (p / ".sync").touch(exist_ok=True)
+        return True, ""
+    except OSError as e:
+        return False, e.strerror or str(e)
+
+
+def sync_marker_present(location: str) -> bool | None:
+    """True/False, or None when it couldn't be checked (rclone missing / remote unreachable)."""
+    if is_rclone_remote(location):
+        if not shutil.which("rclone"):
+            return None
+        try:
+            res = subprocess.run(["rclone", "lsf", "--files-only", "--max-depth", "1", "--include", "/.sync",
+                                  location.rstrip("/")], capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            return None
+        if res.returncode != 0:
+            return False if "not found" in res.stderr.lower() else None
+        return ".sync" in res.stdout.split()
+    return Path(os.path.expanduser(location), ".sync").is_file()
+
+
+def _norm_rel(p: str) -> str:
+    return "/".join(x for x in p.strip().split("/") if x and x != ".")
+
+
+def resolve_sync_endpoint(location: str, mounts: list[dict]) -> tuple[str, str, dict | None]:
+    """(namespace, path, mount): a local folder inside an rclone mount *is* that remote path."""
+    if is_rclone_remote(location):
+        name, sub = split_remote_spec(location)
+        return name, _norm_rel(sub), None
+    p = os.path.normpath(os.path.abspath(os.path.expanduser(location)))
+    best = None
+    for m in mounts:
+        mp = os.path.normpath(os.path.abspath(os.path.expanduser(m.get("mount_point", ""))))
+        if mp and (p == mp or p.startswith(mp.rstrip("/") + "/")):
+            if best is None or len(mp) > len(best[0]):
+                best = (mp, m)
+    if best:
+        mp, m = best
+        name, sub = split_remote_spec(m.get("remote", ""))
+        rel = p[len(mp):].strip("/")
+        return name, _norm_rel("/".join(x for x in (sub, rel) if x)), m
+    return "local", p, None
+
+
+def _paths_overlap(a: str, b: str) -> bool:
+    if a == b or not a or not b:
+        return True
+    a2, b2 = a.rstrip("/") + "/", b.rstrip("/") + "/"
+    return a2.startswith(b2) or b2.startswith(a2)
+
+
+def sync_loop_problem(source: str, dests: list[str], mounts: list[dict]) -> str | None:
+    """Block syncs whose two sides are really the same place (e.g. a mount of the very remote path)."""
+    src = resolve_sync_endpoint(source, mounts)
+    for d in dests:
+        dst = resolve_sync_endpoint(d, mounts)
+        if src[0] != dst[0] or not _paths_overlap(src[1], dst[1]):
+            continue
+        via = [(loc, r) for loc, r in ((source, src), (d, dst)) if r[2]]
+        if not via:
+            return (f"Path 1 ({source}) and Path 2 ({d}) are the same folder or one is inside the other. "
+                    "Syncing them would copy the folder into itself.")
+        loc, r = via[0]
+        unit = r[2].get("unit_name") or f"rclone-mount-{r[2].get('name')}.service"
+        other = d if loc == source else source
+        return (f"Sync loop blocked: {loc} is inside the rclone mount {unit}, so it really is "
+                f"{r[0]}{r[1]}, which overlaps {other}. rclone would be syncing the remote onto itself "
+                "through the mount. Pick a folder outside the mount, or sync remote-to-remote instead.")
+    return None
 
 
 # --- RESTIC BACKUP SCRIPT & SYSTEMD TIMER GENERATORS ---
@@ -2677,6 +3474,13 @@ def ensure_restic_password_file(
     return pass_path
 
 
+def restic_repos(job: dict) -> list[dict]:
+    """The job's repositories: the main one first, then any extra destinations."""
+    main = {"repo": job["repo"], "password_file": job.get("password_file", ""),
+            "import_existing": bool(job.get("import_existing"))}
+    return [main] + [r for r in job.get("extra_repos", []) if r.get("repo")]
+
+
 def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
     RESTIC_LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -2688,7 +3492,7 @@ def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     timer_path = SYSTEMD_USER_DIR / f"restic-backup-{slug}.timer"
 
     pass_file = job["password_file"]
-    source = job["source"]
+    sources = job_sources(job)
     repo = job["repo"]
     excludes = [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
     keep_daily = int(job.get("keep_daily", 7))
@@ -2699,18 +3503,28 @@ def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
 
     # Each line carries its own continuation so an empty list leaves no blank line
     # (a blank line would end the `restic backup` command early).
-    exclude_flags = "".join(f'    --exclude "{_bash_dq(ex)}" \\\n' for ex in excludes)
+    exclude_flags = "".join(f'        --exclude "{_bash_dq(ex)}" \\\n' for ex in excludes)
     timer_wanted = bool(job.get("timer_enabled", True))
     allow_init = "0" if job.get("import_existing") else "1"
+
+    repos = restic_repos(job)
+    repo_list = _bash_array([r["repo"] for r in repos])
+    pass_list = _bash_array([r["password_file"] for r in repos])
+    init_list = " ".join("0" if r.get("import_existing") else "1" for r in repos)
 
     script_content = f"""#!/usr/bin/env bash
 set -o pipefail
 
 # --- RESTIC BACKUP JOB: {slug} (Auto-generated by backupmanager) ---
-export RESTIC_REPOSITORY="{_bash_dq(repo)}"
-export RESTIC_PASSWORD_FILE="{_bash_dq(pass_file)}"
+# Backs the same folders up to every repository below, one after another. A repository that
+# fails doesn't stop the others. --snapshots / --restore use repository 1 unless REPO_INDEX=N
+# (1-based) is set; --prune-only prunes all of them.
+REPOS=({repo_list})
+PASS_FILES=({pass_list})
+ALLOW_INITS=({init_list})   # 0 = imported existing repository: never initialise it
 
-SOURCE_DIR="{_bash_dq(source)}"
+SOURCE_DIRS=({_bash_array(sources)})
+SOURCE_DIR="${{SOURCE_DIRS[*]}}"   # for messages
 LOG_DIR="{RESTIC_LOGS_DIR}"
 LOCK_FILE="/tmp/restic-backup-{slug}.lock"
 DISCORD_WEBHOOK="{_bash_dq(discord_webhook)}"
@@ -2737,6 +3551,8 @@ notify_discord() {{
     local TITLE="$1" COLOR="$2" DETAIL="$3"
     [[ -z "$DISCORD_WEBHOOK" ]] && return
     local SAFE_DETAIL=$(json_escape "$DETAIL")
+    local SAFE_SRC=$(json_escape "$SOURCE_DIR")
+    local SAFE_REPO=$(json_escape "${{RESTIC_REPOSITORY:-${{REPOS[*]}}}}")
     local HOST=$(hostname)
     local PAYLOAD
     PAYLOAD=$(cat <<EOF
@@ -2747,8 +3563,8 @@ notify_discord() {{
     "color": $COLOR,
     "fields": [
       {{ "name": "Job", "value": "\\`{slug}\\`", "inline": true }},
-      {{ "name": "Source", "value": "\\`$SOURCE_DIR\\`", "inline": false }},
-      {{ "name": "Repository", "value": "\\`$RESTIC_REPOSITORY\\`", "inline": false }},
+      {{ "name": "Source", "value": "\\`$SAFE_SRC\\`", "inline": false }},
+      {{ "name": "Repository", "value": "\\`$SAFE_REPO\\`", "inline": false }},
       {{ "name": "Details", "value": "\\`\\`\\`$SAFE_DETAIL\\`\\`\\`", "inline": false }}
     ],
     "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -2759,6 +3575,38 @@ EOF
     curl -s -H "Content-Type: application/json" -X POST -d "$PAYLOAD" "$DISCORD_WEBHOOK" >/dev/null 2>&1
 }}
 
+use_repo() {{
+    export RESTIC_REPOSITORY="${{REPOS[$1]}}"
+    export RESTIC_PASSWORD_FILE="${{PASS_FILES[$1]}}"
+    ALLOW_INIT="${{ALLOW_INITS[$1]}}"
+}}
+
+# Only initialise when restic says the repository doesn't exist (exit 10 on restic >= 0.17,
+# or the "does not exist" message on older versions). Any other failure (wrong password,
+# network down) must surface as an error instead of attempting 'restic init'.
+ensure_repo() {{
+    local MODE="$1" CHECK RC
+    CHECK=$(restic cat config 2>&1 >/dev/null)
+    RC=$?
+    (( RC == 0 )) && return 0
+    if [[ $RC -eq 10 ]] || grep -qiE "does not exist|Is there a repository at the following location" <<< "$CHECK"; then
+        if [[ -n "$MODE" || "$ALLOW_INIT" != "1" ]]; then
+            log_line "Repository $RESTIC_REPOSITORY has not been initialised yet (run a backup first)."
+            return 1
+        fi
+        log_line "Initializing new Restic repository at $RESTIC_REPOSITORY..."
+        if ! restic init >>"$RUN_LOG" 2>&1; then
+            log_line "ERROR: restic init failed for $RESTIC_REPOSITORY."
+            notify_discord "⚠️ Restic Init Failed" 15158332 "$(tail -n 5 "$RUN_LOG")"
+            return 1
+        fi
+        return 0
+    fi
+    log_line "ERROR: cannot open repository $RESTIC_REPOSITORY (exit $RC): $CHECK"
+    notify_discord "⚠️ Restic Repository Unreachable" 15158332 "$CHECK"
+    return 1
+}}
+
 exec 200>"$LOCK_FILE"
 if ! flock -n 200; then
     log_line "SKIPPED: Another backup for '{slug}' is already running."
@@ -2767,32 +3615,15 @@ fi
 
 find "$LOG_DIR" -name "{slug}-*.log" -type f -mtime +60 -delete
 
-# Only initialise when restic says the repository doesn't exist (exit 10 on restic >= 0.17,
-# or the "does not exist" message on older versions). Any other failure (wrong password,
-# network down) must surface as an error instead of attempting 'restic init'.
-REPO_CHECK=$(restic cat config 2>&1 >/dev/null)
-REPO_RC=$?
-if [[ $REPO_RC -ne 0 ]]; then
-    if [[ $REPO_RC -eq 10 ]] || grep -qiE "does not exist|Is there a repository at the following location" <<< "$REPO_CHECK"; then
-        if [[ -n "$1" || "{allow_init}" != "1" ]]; then
-            echo "Repository $RESTIC_REPOSITORY has not been initialised yet (run a backup first)."
-            exit 1
-        fi
-        log_line "Initializing new Restic repository at $RESTIC_REPOSITORY..."
-        if ! restic init >>"$RUN_LOG" 2>&1; then
-            LAST_ERR=$(tail -n 5 "$RUN_LOG")
-            log_line "ERROR: restic init failed."
-            notify_discord "⚠️ Restic Init Failed" 15158332 "$LAST_ERR"
-            exit 1
-        fi
-    else
-        log_line "ERROR: cannot open repository (exit $REPO_RC): $REPO_CHECK"
-        notify_discord "⚠️ Restic Repository Unreachable" 15158332 "$REPO_CHECK"
-        exit 1
-    fi
+IDX=$(( ${{REPO_INDEX:-1}} - 1 ))
+if (( IDX < 0 || IDX >= ${{#REPOS[@]}} )); then
+    echo "REPO_INDEX must be between 1 and ${{#REPOS[@]}}"
+    exit 2
 fi
 
 if [[ "$1" == "--snapshots" ]]; then
+    use_repo "$IDX"
+    ensure_repo list || exit 1
     # All snapshots, not just this job's tag, so imported repositories show their history.
     restic snapshots
     exit $?
@@ -2800,56 +3631,82 @@ fi
 
 if [[ "$1" == "--restore" ]]; then
     if [[ -z "$2" || -z "$3" ]]; then
-        echo "usage: $0 --restore SNAPSHOT_ID TARGET_DIR"
+        echo "usage: [REPO_INDEX=N] $0 --restore SNAPSHOT_ID TARGET_DIR"
         exit 2
     fi
+    use_repo "$IDX"
+    ensure_repo restore || exit 1
     mkdir -p "$3" || exit 1
     restic restore "$2" --target "$3"
     exit $?
 fi
 
 if [[ "$1" == "--prune-only" ]]; then
-    log_line "Running manual forget & prune for '{slug}'..."
-    restic forget --prune --tag "{slug}" --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY" >>"$RUN_LOG" 2>&1
-    exit $?
+    RC_ALL=0
+    for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
+        use_repo "$i"
+        ensure_repo prune || {{ RC_ALL=1; continue; }}
+        log_line "Running manual forget & prune for '{slug}' on $RESTIC_REPOSITORY..."
+        restic forget --prune --tag "{slug}" --group-by host,tags --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY" >>"$RUN_LOG" 2>&1 || RC_ALL=1
+    done
+    exit $RC_ALL
 fi
 
-if [[ ! -d "$SOURCE_DIR" ]]; then
-    log_line "ERROR: Source directory $SOURCE_DIR does not exist."
-    notify_discord "⚠️ Restic Backup Failed" 15158332 "Source directory $SOURCE_DIR does not exist."
+# Every source folder must exist and carry its .sync marker, or nothing is backed up.
+for S in "${{SOURCE_DIRS[@]}}"; do
+    if [[ ! -d "$S" ]]; then
+        log_line "ERROR: Source directory $S does not exist."
+        notify_discord "⚠️ Restic Backup Failed" 15158332 "Source directory $S does not exist."
+        exit 1
+    fi
+    if [[ ! -f "${{S%/}}/.sync" ]]; then
+        log_line "ABORTED: Missing .sync safety marker in $S"
+        notify_discord "🛑 Restic Backup Aborted (Missing .sync)" 15105570 "Missing .sync safety marker in $S"
+        exit 1
+    fi
+done
+
+OK_REPOS=()
+FAILED_REPOS=()
+for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
+    use_repo "$i"
+    if ! ensure_repo; then
+        FAILED_REPOS+=("$RESTIC_REPOSITORY (can't open)")
+        continue
+    fi
+    log_line "Starting Restic backup ($((i + 1))/${{#REPOS[@]}}): $SOURCE_DIR -> $RESTIC_REPOSITORY"
+    restic backup "${{SOURCE_DIRS[@]}}" \\
+        --exclude ".sync" \\
+{exclude_flags}        --tag "backupmanager" \\
+        --tag "{slug}" >>"$RUN_LOG" 2>&1
+    BACKUP_RC=$?
+    # 3 = some files couldn't be read; the snapshot was still made.
+    if [[ $BACKUP_RC -ne 0 && $BACKUP_RC -ne 3 ]]; then
+        log_line "ERROR: Restic backup to $RESTIC_REPOSITORY failed (exit code $BACKUP_RC)."
+        notify_discord "⚠️ Restic Backup Failed" 15158332 "$(tail -n 8 "$RUN_LOG")"
+        FAILED_REPOS+=("$RESTIC_REPOSITORY (backup exit $BACKUP_RC)")
+        continue
+    fi
+    log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KEEP_DAILY, weekly=$KEEP_WEEKLY, monthly=$KEEP_MONTHLY)..."
+    restic forget --prune \\
+        --tag "{slug}" --group-by host,tags \\
+        --keep-daily "$KEEP_DAILY" \\
+        --keep-weekly "$KEEP_WEEKLY" \\
+        --keep-monthly "$KEEP_MONTHLY" >>"$RUN_LOG" 2>&1
+    PRUNE_RC=$?
+    (( PRUNE_RC != 0 )) && log_line "WARNING: forget/prune on $RESTIC_REPOSITORY exited $PRUNE_RC (the backup itself succeeded)."
+    OK_REPOS+=("$RESTIC_REPOSITORY")
+done
+unset RESTIC_REPOSITORY
+
+SUMMARY="Backed up to ${{#OK_REPOS[@]}} of ${{#REPOS[@]}} repositories."
+for R in "${{OK_REPOS[@]}}"; do SUMMARY+=$'\\n'"✓ $R"; done
+for R in "${{FAILED_REPOS[@]}}"; do SUMMARY+=$'\\n'"✗ $R"; done
+if (( ${{#FAILED_REPOS[@]}} > 0 )); then
+    log_line "Restic backup '{slug}' finished with errors: $SUMMARY"
+    notify_discord "⚠️ Restic Backup Partly Failed" 15158332 "$SUMMARY"
     exit 1
 fi
-
-if [[ ! -f "${{SOURCE_DIR%/}}/.sync" ]]; then
-    log_line "ABORTED: Missing .sync safety marker in $SOURCE_DIR"
-    notify_discord "🛑 Restic Backup Aborted (Missing .sync)" 15105570 "Missing .sync safety marker in $SOURCE_DIR"
-    exit 1
-fi
-
-log_line "Starting Restic backup: $SOURCE_DIR -> $RESTIC_REPOSITORY"
-restic backup "$SOURCE_DIR" \\
-    --exclude ".sync" \\
-{exclude_flags}    --tag "backupmanager" \\
-    --tag "{slug}" >>"$RUN_LOG" 2>&1
-BACKUP_RC=$?
-
-if [[ $BACKUP_RC -ne 0 && $BACKUP_RC -ne 3 ]]; then
-    LAST_ERR=$(tail -n 8 "$RUN_LOG")
-    log_line "ERROR: Restic backup failed (exit code $BACKUP_RC)."
-    notify_discord "⚠️ Restic Backup Failed" 15158332 "$LAST_ERR"
-    exit $BACKUP_RC
-fi
-
-log_line "Applying retention policy (daily=$KEEP_DAILY, weekly=$KEEP_WEEKLY, monthly=$KEEP_MONTHLY)..."
-restic forget --prune \\
-    --tag "{slug}" \\
-    --keep-daily "$KEEP_DAILY" \\
-    --keep-weekly "$KEEP_WEEKLY" \\
-    --keep-monthly "$KEEP_MONTHLY" >>"$RUN_LOG" 2>&1
-PRUNE_RC=$?
-
-SUMMARY=$(grep -E "Files:|Added to the repository:|processed" "$RUN_LOG" | tail -n 3)
-[[ -z "$SUMMARY" ]] && SUMMARY="Snapshot completed (exit code $BACKUP_RC, prune code $PRUNE_RC)."
 log_line "Completed Restic backup '{slug}': $SUMMARY"
 notify_discord "✅ Restic Backup Completed" 3066993 "$SUMMARY"
 exit 0
@@ -3095,14 +3952,59 @@ def remove_backup_job_files(engine: str, slug: str) -> None:
     run_systemctl_user("daemon-reload")
 
 
-def _backup_script_preamble(engine_label: str, slug: str, unit_base: str, source: str,
+def job_sources(job: dict) -> list[str]:
+    """All folders a backup job saves (older jobs only have 'source')."""
+    srcs = [x for x in (job.get("sources") or []) if x]
+    return srcs or ([job["source"]] if job.get("source") else [])
+
+
+def sources_display(job: dict) -> str:
+    srcs = job_sources(job)
+    return srcs[0] + (f"  (+{len(srcs) - 1} more)" if len(srcs) > 1 else "") if srcs else "-"
+
+
+def parse_source_lines(text: str) -> list[str]:
+    """One folder per line → clean absolute paths, duplicates dropped (order kept)."""
+    out: list[str] = []
+    for line in (text or "").splitlines():
+        p = line.strip().strip('"').strip("'")
+        if not p:
+            continue
+        p = os.path.expanduser(p)
+        p = p.rstrip("/") or "/"
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def sources_problem(paths: list[str]) -> str | None:
+    if not paths:
+        return "Add at least one folder to back up."
+    for p in paths:
+        if not os.path.isabs(p):
+            return f"'{p}' isn't a full path — use one starting with / (or ~)."
+        if is_rclone_remote(p):
+            return f"'{p}' is a remote; back-up sources must be local folders (mount the remote first)."
+    for a in paths:
+        for b in paths:
+            if a != b and (b.rstrip("/") + "/").startswith(a.rstrip("/") + "/"):
+                return f"{b} is inside {a}, so it would be saved twice — remove one of them."
+    return None
+
+
+def _bash_array(paths: list[str]) -> str:
+    return " ".join(f'"{_bash_dq(p)}"' for p in paths)
+
+
+def _backup_script_preamble(engine_label: str, slug: str, unit_base: str, sources: list[str],
                             target_display: str, discord_webhook: str, log_dir: Path) -> str:
     return f"""#!/usr/bin/env bash
 set -o pipefail
 
 # --- {engine_label.upper()} BACKUP JOB: {slug} (Auto-generated by backupmanager) ---
 # Modes: (none)=backup+prune | --list | --restore ID TARGET_DIR | --prune-only
-SOURCE_DIR="{_bash_dq(source)}"
+SOURCE_DIRS=({_bash_array(sources)})
+SOURCE_DIR="${{SOURCE_DIRS[*]}}"   # for messages
 TARGET_DISPLAY="{_bash_dq(target_display)}"
 LOG_DIR="{log_dir}"
 LOCK_FILE="${{XDG_RUNTIME_DIR:-/tmp}}/{unit_base}.lock"
@@ -3160,16 +4062,20 @@ fi
 find "$LOG_DIR" -name "{slug}-*.log" -type f -mtime +60 -delete
 
 require_source() {{
-    if [[ ! -d "$SOURCE_DIR" ]]; then
-        log_line "ERROR: Source directory $SOURCE_DIR does not exist."
-        notify_discord "⚠️ {engine_label} Backup Failed" 15158332 "Source directory $SOURCE_DIR does not exist."
-        exit 1
-    fi
-    if [[ ! -f "${{SOURCE_DIR%/}}/.sync" ]]; then
-        log_line "ABORTED: Missing .sync safety marker in $SOURCE_DIR"
-        notify_discord "🛑 {engine_label} Backup Aborted (Missing .sync)" 15105570 "Missing .sync safety marker in $SOURCE_DIR"
-        exit 1
-    fi
+    # Every source folder must exist and carry its .sync marker, or nothing is backed up.
+    local S
+    for S in "${{SOURCE_DIRS[@]}}"; do
+        if [[ ! -d "$S" ]]; then
+            log_line "ERROR: Source directory $S does not exist."
+            notify_discord "⚠️ {engine_label} Backup Failed" 15158332 "Source directory $S does not exist."
+            exit 1
+        fi
+        if [[ ! -f "${{S%/}}/.sync" ]]; then
+            log_line "ABORTED: Missing .sync safety marker in $S"
+            notify_discord "🛑 {engine_label} Backup Aborted (Missing .sync)" 15105570 "Missing .sync safety marker in $S"
+            exit 1
+        fi
+    done
 }}
 
 restore_args_or_die() {{
@@ -3182,22 +4088,110 @@ restore_args_or_die() {{
 """
 
 
+def _engine_driver(label: str, kind_word: str) -> str:
+    """Shared run logic for Borg / Kopia / Tar: every destination in turn, like Restic.
+
+    Each engine body defines use_repo N, repo_ready [create], backup_current, prune_current,
+    list_current and restore_current ID DIR, and sets TARGET_NAME in use_repo.
+    """
+    return f"""
+IDX=$(( ${{REPO_INDEX:-1}} - 1 ))
+if (( IDX < 0 || IDX >= N_REPOS )); then
+    echo "REPO_INDEX must be between 1 and $N_REPOS"
+    exit 2
+fi
+
+case "$1" in
+    --list)
+        use_repo "$IDX"
+        repo_ready || exit 1
+        list_current
+        exit $?
+        ;;
+    --restore)
+        restore_args_or_die "$2" "$3"
+        use_repo "$IDX"
+        repo_ready || exit 1
+        restore_current "$2" "$3"
+        exit $?
+        ;;
+    --prune-only)
+        RC_ALL=0
+        for (( i = 0; i < N_REPOS; i++ )); do
+            use_repo "$i"
+            repo_ready || {{ RC_ALL=1; continue; }}
+            log_line "Running manual prune for '$JOB_SLUG' on $TARGET_NAME..."
+            prune_current || RC_ALL=1
+        done
+        exit $RC_ALL
+        ;;
+esac
+
+require_source
+
+OK_REPOS=()
+FAILED_REPOS=()
+NOTES=""
+for (( i = 0; i < N_REPOS; i++ )); do
+    use_repo "$i"
+    if ! repo_ready create; then
+        FAILED_REPOS+=("$TARGET_NAME (can't open)")
+        continue
+    fi
+    log_line "Starting {label} backup ($((i + 1))/$N_REPOS): $SOURCE_DIR -> $TARGET_NAME"
+    BACKUP_NOTE=""
+    backup_current
+    RC=$?
+    if (( RC != 0 )); then
+        log_line "ERROR: {label} backup to $TARGET_NAME failed (exit code $RC)."
+        notify_discord "⚠️ {label} Backup Failed" 15158332 "$(tail -n 8 "$RUN_LOG")"
+        FAILED_REPOS+=("$TARGET_NAME (exit $RC)")
+        continue
+    fi
+    [[ -n "$BACKUP_NOTE" ]] && NOTES+=$'\\n'"$TARGET_NAME: $BACKUP_NOTE"
+    prune_current || log_line "WARNING: pruning old {kind_word} on $TARGET_NAME failed (the backup itself succeeded)."
+    OK_REPOS+=("$TARGET_NAME")
+done
+
+SUMMARY="Backed up to ${{#OK_REPOS[@]}} of $N_REPOS destination(s)."
+for R in "${{OK_REPOS[@]}}"; do SUMMARY+=$'\\n'"✓ $R"; done
+for R in "${{FAILED_REPOS[@]}}"; do SUMMARY+=$'\\n'"✗ $R"; done
+SUMMARY+="$NOTES"
+if (( ${{#FAILED_REPOS[@]}} > 0 )); then
+    log_line "{label} backup '$JOB_SLUG' finished with errors: $SUMMARY"
+    notify_discord "⚠️ {label} Backup Partly Failed" 15158332 "$SUMMARY"
+    exit 1
+fi
+log_line "Completed {label} backup '$JOB_SLUG': $SUMMARY"
+notify_discord "✅ {label} Backup Completed" 3066993 "$SUMMARY"
+exit 0
+"""
+
+
 def _borg_script_body(job: dict) -> str:
     slug = job["name"]
     excludes = [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
-    exclude_flags = "".join(f'    --exclude "{_bash_dq(ex)}" \\\n' for ex in excludes)
-    allow_init = "0" if job.get("import_existing") else "1"
+    exclude_flags = "".join(f'        --exclude "{_bash_dq(ex)}" \\\n' for ex in excludes)
+    repos = restic_repos(job)
     return f"""
-export BORG_REPO="{_bash_dq(job['repo'])}"
-PASS_FILE="{_bash_dq(job['password_file'])}"
-export BORG_PASSPHRASE="$(cat "$PASS_FILE" 2>/dev/null)"
+JOB_SLUG="{slug}"
+REPOS=({_bash_array([r['repo'] for r in repos])})
+PASS_FILES=({_bash_array([r['password_file'] for r in repos])})
+ALLOW_INITS=({" ".join("0" if r.get("import_existing") else "1" for r in repos)})   # 0 = existing: never init
+N_REPOS=${{#REPOS[@]}}
 # Never block on interactive questions inside a timer.
 export BORG_RSH="ssh -o BatchMode=yes"
 export BORG_RELOCATED_REPO_ACCESS_IS_OK=yes
 KEEP_DAILY={int(job.get('keep_daily', 7))}
 KEEP_WEEKLY={int(job.get('keep_weekly', 4))}
 KEEP_MONTHLY={int(job.get('keep_monthly', 6))}
-ALLOW_INIT={allow_init}
+
+use_repo() {{
+    export BORG_REPO="${{REPOS[$1]}}"
+    export BORG_PASSPHRASE="$(cat "${{PASS_FILES[$1]}}" 2>/dev/null)"
+    ALLOW_INIT="${{ALLOW_INITS[$1]}}"
+    TARGET_NAME="$BORG_REPO"
+}}
 
 repo_ready() {{
     local OUT RC
@@ -3205,7 +4199,7 @@ repo_ready() {{
     RC=$?
     [[ $RC -eq 0 ]] && return 0
     if grep -qi "does not exist" <<< "$OUT"; then
-        if [[ "$1" == "init" && "$ALLOW_INIT" == "1" ]]; then
+        if [[ "$1" == "create" && "$ALLOW_INIT" == "1" ]]; then
             log_line "Initializing new Borg repository at $BORG_REPO (repokey-blake2)..."
             if borg init --encryption=repokey-blake2 "$BORG_REPO" >>"$RUN_LOG" 2>&1; then
                 return 0
@@ -3213,16 +4207,28 @@ repo_ready() {{
             notify_discord "⚠️ Borg Init Failed" 15158332 "$(tail -n 5 "$RUN_LOG")"
             return 1
         fi
-        echo "Borg repository $BORG_REPO does not exist (yet)."
+        log_line "Borg repository $BORG_REPO does not exist (yet)."
         return 1
     fi
-    log_line "ERROR: cannot open Borg repository (exit $RC): $OUT"
+    log_line "ERROR: cannot open Borg repository $BORG_REPO (exit $RC): $OUT"
     notify_discord "⚠️ Borg Repository Unreachable" 15158332 "$OUT"
     return 1
 }}
 
-prune_archives() {{
+backup_current() {{
+    borg create --stats --compression zstd,6 --exclude-caches \\
+        --exclude "*/.sync" \\
+{exclude_flags}        "$BORG_REPO::{slug}-{{now:%Y-%m-%dT%H:%M:%S}}" "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
+    local RC=$?
+    # borg: 0 = ok, 1 = warning (e.g. a file changed while reading), >=2 = error
+    (( RC == 1 )) && BACKUP_NOTE="finished with warnings — see log"
+    (( RC >= 2 )) && return $RC
+    return 0
+}}
+
+prune_current() {{
     # Only this job's archives (prefix match) are pruned; others in a shared repo are untouched.
+    log_line "Applying retention on $BORG_REPO (daily=$KEEP_DAILY, weekly=$KEEP_WEEKLY, monthly=$KEEP_MONTHLY)..."
     borg prune --list --glob-archives "{slug}-*" \\
         --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY" >>"$RUN_LOG" 2>&1
     local RC=$?
@@ -3230,76 +4236,45 @@ prune_archives() {{
     return $RC
 }}
 
-case "$1" in
-    --list)
-        repo_ready || exit 1
-        borg list "$BORG_REPO"
-        exit $?
-        ;;
-    --restore)
-        repo_ready || exit 1
-        restore_args_or_die "$2" "$3"
-        cd "$3" && borg extract --list "$BORG_REPO::$2"
-        exit $?
-        ;;
-    --prune-only)
-        repo_ready || exit 1
-        log_line "Running manual prune & compact for '{slug}'..."
-        prune_archives
-        exit $?
-        ;;
-esac
+list_current() {{ borg list "$BORG_REPO"; }}
+restore_current() {{ cd "$2" && borg extract --list "$BORG_REPO::$1"; }}
+""" + _engine_driver("Borg", "archives")
 
-require_source
-repo_ready init || exit 1
 
-log_line "Starting Borg backup: $SOURCE_DIR -> $BORG_REPO"
-borg create --stats --compression zstd,6 --exclude-caches \\
-    --exclude "*/.sync" \\
-{exclude_flags}    "$BORG_REPO::{slug}-{{now:%Y-%m-%dT%H:%M:%S}}" "$SOURCE_DIR" >>"$RUN_LOG" 2>&1
-RC=$?
-
-# borg: 0 = ok, 1 = warning (e.g. a file changed while reading), >=2 = error
-if (( RC >= 2 )); then
-    LAST_ERR=$(tail -n 8 "$RUN_LOG")
-    log_line "ERROR: Borg backup failed (exit code $RC)."
-    notify_discord "⚠️ Borg Backup Failed" 15158332 "$LAST_ERR"
-    exit $RC
-fi
-
-log_line "Applying retention (daily=$KEEP_DAILY, weekly=$KEEP_WEEKLY, monthly=$KEEP_MONTHLY)..."
-prune_archives
-PRUNE_RC=$?
-
-SUMMARY=$(grep -E "Archive name:|This archive:|Number of files:" "$RUN_LOG" | tail -n 3)
-[[ -z "$SUMMARY" ]] && SUMMARY="Archive created (exit $RC, prune $PRUNE_RC)."
-(( RC == 1 )) && SUMMARY="$SUMMARY (with warnings — see log)"
-log_line "Completed Borg backup '{slug}': $SUMMARY"
-notify_discord "✅ Borg Backup Completed" 3066993 "$SUMMARY"
-exit 0
-"""
+def kopia_config_path(job: dict, repo: str) -> Path:
+    """Kopia keeps one connection file per repository; the main one keeps its original name."""
+    if repo == job.get("repo"):
+        return CONFIG_DIR / "kopia" / f"{job['name']}.config"
+    return CONFIG_DIR / "kopia" / f"{job['name']}--{slugify(repo, 'repo')}.config"
 
 
 def _kopia_script_body(job: dict) -> str:
     slug = job["name"]
     excludes = [".sync"] + [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
     ignore_flags = " ".join(f'--add-ignore "{_bash_dq(ex)}"' for ex in excludes)
-    allow_create = "0" if job.get("import_existing") else "1"
-    config_path = CONFIG_DIR / "kopia" / f"{slug}.config"
+    repos = restic_repos(job)
     return f"""
-export KOPIA_CONFIG_PATH="{_bash_dq(str(config_path))}"
+JOB_SLUG="{slug}"
+REPOS=({_bash_array([r['repo'] for r in repos])})
+PASS_FILES=({_bash_array([r['password_file'] for r in repos])})
+CONFIGS=({_bash_array([str(kopia_config_path(job, r['repo'])) for r in repos])})
+ALLOW_CREATES=({" ".join("0" if r.get("import_existing") else "1" for r in repos)})   # 0 = existing: never create
+N_REPOS=${{#REPOS[@]}}
 export KOPIA_CHECK_FOR_UPDATES=false
-PASS_FILE="{_bash_dq(job['password_file'])}"
-export KOPIA_PASSWORD="$(cat "$PASS_FILE" 2>/dev/null)"
-REPO_SPEC="{_bash_dq(job['repo'])}"
-ALLOW_CREATE={allow_create}
-mkdir -p "$(dirname "$KOPIA_CONFIG_PATH")"
 
-if [[ "$REPO_SPEC" == rclone:* ]]; then
-    REPO_ARGS=(rclone --remote-path="${{REPO_SPEC#rclone:}}")
-else
-    REPO_ARGS=(filesystem --path="$REPO_SPEC")
-fi
+use_repo() {{
+    export KOPIA_CONFIG_PATH="${{CONFIGS[$1]}}"
+    export KOPIA_PASSWORD="$(cat "${{PASS_FILES[$1]}}" 2>/dev/null)"
+    REPO_SPEC="${{REPOS[$1]}}"
+    ALLOW_CREATE="${{ALLOW_CREATES[$1]}}"
+    TARGET_NAME="$REPO_SPEC"
+    mkdir -p "$(dirname "$KOPIA_CONFIG_PATH")"
+    if [[ "$REPO_SPEC" == rclone:* ]]; then
+        REPO_ARGS=(rclone --remote-path="${{REPO_SPEC#rclone:}}")
+    else
+        REPO_ARGS=(filesystem --path="$REPO_SPEC")
+    fi
+}}
 
 repo_ready() {{
     kopia repository status >/dev/null 2>&1 && return 0
@@ -3315,60 +4290,37 @@ repo_ready() {{
             notify_discord "⚠️ Kopia Repository Create Failed" 15158332 "$(tail -n 5 "$RUN_LOG")"
             return 1
         fi
-        echo "Kopia repository at $REPO_SPEC is not initialised."
+        log_line "Kopia repository at $REPO_SPEC is not initialised."
         return 1
     fi
-    log_line "ERROR: cannot connect to Kopia repository: $OUT"
+    log_line "ERROR: cannot connect to Kopia repository $REPO_SPEC: $OUT"
     notify_discord "⚠️ Kopia Repository Unreachable" 15158332 "$OUT"
     return 1
 }}
 
-case "$1" in
-    --list)
-        repo_ready || exit 1
-        kopia snapshot list --all --json
-        exit $?
-        ;;
-    --restore)
-        repo_ready || exit 1
-        restore_args_or_die "$2" "$3"
-        kopia snapshot restore "$2" "$3"
-        exit $?
-        ;;
-    --prune-only)
-        repo_ready || exit 1
-        log_line "Expiring snapshots per policy & running maintenance for '{slug}'..."
-        kopia snapshot expire "$SOURCE_DIR" --delete >>"$RUN_LOG" 2>&1
-        RC=$?
-        kopia maintenance run >>"$RUN_LOG" 2>&1
-        exit $RC
-        ;;
-esac
+backup_current() {{
+    local S
+    for S in "${{SOURCE_DIRS[@]}}"; do   # Kopia keeps a policy and snapshot history per folder
+        kopia policy set "$S" --keep-latest 1 --keep-hourly 0 \\
+            --keep-daily {int(job.get('keep_daily', 7))} --keep-weekly {int(job.get('keep_weekly', 4))} \\
+            --keep-monthly {int(job.get('keep_monthly', 6))} --keep-annual 0 --clear-ignore >>"$RUN_LOG" 2>&1
+        kopia policy set "$S" {ignore_flags} >>"$RUN_LOG" 2>&1
+    done
+    kopia snapshot create "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
+}}
 
-require_source
-repo_ready create || exit 1
+prune_current() {{
+    local S RC=0
+    for S in "${{SOURCE_DIRS[@]}}"; do
+        kopia snapshot expire "$S" --delete >>"$RUN_LOG" 2>&1 || RC=$?
+    done
+    kopia maintenance run >>"$RUN_LOG" 2>&1
+    return $RC
+}}
 
-kopia policy set "$SOURCE_DIR" --keep-latest 1 --keep-hourly 0 \\
-    --keep-daily {int(job.get('keep_daily', 7))} --keep-weekly {int(job.get('keep_weekly', 4))} \\
-    --keep-monthly {int(job.get('keep_monthly', 6))} --keep-annual 0 --clear-ignore >>"$RUN_LOG" 2>&1
-kopia policy set "$SOURCE_DIR" {ignore_flags} >>"$RUN_LOG" 2>&1
-
-log_line "Starting Kopia snapshot: $SOURCE_DIR -> $REPO_SPEC"
-kopia snapshot create "$SOURCE_DIR" >>"$RUN_LOG" 2>&1
-RC=$?
-if [[ $RC -ne 0 ]]; then
-    LAST_ERR=$(tail -n 8 "$RUN_LOG")
-    log_line "ERROR: Kopia snapshot failed (exit code $RC)."
-    notify_discord "⚠️ Kopia Backup Failed" 15158332 "$LAST_ERR"
-    exit $RC
-fi
-
-SUMMARY=$(grep -iE "Created snapshot|files|uploaded" "$RUN_LOG" | tail -n 3)
-[[ -z "$SUMMARY" ]] && SUMMARY="Snapshot created."
-log_line "Completed Kopia backup '{slug}': $SUMMARY"
-notify_discord "✅ Kopia Backup Completed" 3066993 "$SUMMARY"
-exit 0
-"""
+list_current() {{ kopia snapshot list --all --json; }}
+restore_current() {{ kopia snapshot restore "$1" "$2"; }}
+""" + _engine_driver("Kopia", "snapshots")
 
 
 def _tar_script_body(job: dict) -> str:
@@ -3380,8 +4332,11 @@ def _tar_script_body(job: dict) -> str:
     excludes = [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
     exclude_flags = " ".join(f'--exclude="{_bash_dq(ex)}"' for ex in excludes)
     slug_re = slug.replace(".", "[.]")
+    dests = [r["repo"] for r in restic_repos(job)]
     return f"""
-DEST="{_bash_dq(job['repo'])}"
+JOB_SLUG="{slug}"
+DESTS=({_bash_array(dests)})
+N_REPOS=${{#DESTS[@]}}
 KEEP_LAST={max(1, int(job.get('keep_last', 5)))}
 EXT="{full_ext}"
 COMPRESS_CMD="{comp_cmd}"
@@ -3389,9 +4344,29 @@ ENCRYPT={1 if encrypt else 0}
 PASS_FILE="{_bash_dq(job.get('password_file', ''))}"
 NAME_PATTERN='^{slug_re}-[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}_[0-9]{{2}}-[0-9]{{2}}-[0-9]{{2}}[.](tar|tgz)'
 
+use_repo() {{
+    DEST="${{DESTS[$1]}}"
+    TARGET_NAME="$DEST"
+}}
 is_remote() {{ [[ "$DEST" != /* && "$DEST" == *:* ]]; }}
 dest_path() {{
     if [[ "$DEST" == *: ]]; then echo "$DEST$1"; else echo "${{DEST%/}}/$1"; fi
+}}
+repo_ready() {{
+    if is_remote; then
+        [[ "$1" == "create" ]] && rclone mkdir "$DEST" >>"$RUN_LOG" 2>&1
+        if ! rclone lsf --max-depth 1 "$DEST" >/dev/null 2>>"$RUN_LOG"; then
+            log_line "ERROR: can't reach $DEST"
+            notify_discord "⚠️ Tar Destination Unreachable" 15158332 "Can't reach $DEST"
+            return 1
+        fi
+    elif [[ "$1" == "create" ]]; then
+        mkdir -p "$DEST" || return 1
+    elif [[ ! -d "$DEST" ]]; then
+        log_line "$DEST does not exist."
+        return 1
+    fi
+    return 0
 }}
 list_archives() {{
     if is_remote; then
@@ -3426,75 +4401,63 @@ decrypt_stream() {{
 fetch_archive() {{
     if is_remote; then rclone cat "$(dest_path "$1")"; else cat "$(dest_path "$1")"; fi
 }}
-prune_archives() {{
+prune_current() {{
     local ALL N A
     mapfile -t ALL < <(list_archives)
     N=${{#ALL[@]}}
     if (( N > KEEP_LAST )); then
         for A in "${{ALL[@]:0:N-KEEP_LAST}}"; do
-            log_line "Removing old archive $A"
+            log_line "Removing old archive $A from $DEST"
             if is_remote; then rclone deletefile "$(dest_path "$A")" >>"$RUN_LOG" 2>&1; else rm -f "$(dest_path "$A")"; fi
         done
     fi
+    return 0
 }}
+list_current() {{ list_archives; }}
+restore_current() {{ fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -x -C "$2"; }}
 
-case "$1" in
-    --list)
-        list_archives
-        exit 0
-        ;;
-    --restore)
-        restore_args_or_die "$2" "$3"
-        fetch_archive "$2" | decrypt_stream "$2" | $(decompressor "$2") | tar -x -C "$3"
-        exit $?
-        ;;
-    --prune-only)
-        prune_archives
-        exit 0
-        ;;
-esac
-
-require_source
-NAME="{slug}-$(date +%Y-%m-%d_%H-%M-%S)$EXT"
-PARENT=$(dirname "${{SOURCE_DIR%/}}")
-BASE=$(basename "${{SOURCE_DIR%/}}")
-TARGET=$(dest_path "$NAME")
-TAR_ERR=$(mktemp)
-log_line "Starting tar backup: $SOURCE_DIR -> $TARGET"
-
-if is_remote; then
-    tar -C "$PARENT" --exclude="$BASE/.sync" {exclude_flags} -cf - "$BASE" 2>"$TAR_ERR" \\
-        | $COMPRESS_CMD | encrypt_stream | rclone rcat "$TARGET" 2>>"$RUN_LOG"
-    RCS=("${{PIPESTATUS[@]}}")
+# One folder: stored as <name>/... (as before). Several: stored by full path (home/you/Photos/...),
+# so folders with the same name can't collide and a restore shows where each came from.
+TAR_ARGS=()
+if (( ${{#SOURCE_DIRS[@]}} == 1 )); then
+    ONE="${{SOURCE_DIRS[0]%/}}"
+    TAR_ARGS=(-C "$(dirname "$ONE")" --exclude="$(basename "$ONE")/.sync" "$(basename "$ONE")")
 else
-    mkdir -p "$DEST"
-    tar -C "$PARENT" --exclude="$BASE/.sync" {exclude_flags} -cf - "$BASE" 2>"$TAR_ERR" \\
-        | $COMPRESS_CMD | encrypt_stream > "$TARGET.partial"
-    RCS=("${{PIPESTATUS[@]}}")
+    TAR_ARGS=(-C /)
+    for S in "${{SOURCE_DIRS[@]}}"; do R="${{S%/}}"; TAR_ARGS+=(--exclude="${{R#/}}/.sync"); done
+    for S in "${{SOURCE_DIRS[@]}}"; do R="${{S%/}}"; TAR_ARGS+=("${{R#/}}"); done
 fi
-cat "$TAR_ERR" >> "$RUN_LOG"; rm -f "$TAR_ERR"
 
-TAR_RC=${{RCS[0]}}
-PIPE_FAIL=0
-for R in "${{RCS[@]:1}}"; do (( R != 0 )) && PIPE_FAIL=1; done
-
-# GNU tar: 1 = some files changed while being archived (archive still usable), 2 = fatal
-if (( TAR_RC > 1 || PIPE_FAIL )); then
-    if is_remote; then rclone deletefile "$TARGET" >/dev/null 2>&1; else rm -f "$TARGET.partial"; fi
-    LAST_ERR=$(tail -n 8 "$RUN_LOG")
-    log_line "ERROR: tar backup failed (exit codes: ${{RCS[*]}})."
-    notify_discord "⚠️ Tar Backup Failed" 15158332 "$LAST_ERR"
-    exit 1
-fi
-is_remote || mv "$TARGET.partial" "$TARGET"
-
-SUMMARY="Created $NAME"
-(( TAR_RC == 1 )) && SUMMARY="$SUMMARY (some files changed while archiving)"
-prune_archives
-log_line "Completed tar backup '{slug}': $SUMMARY"
-notify_discord "✅ Tar Backup Completed" 3066993 "$SUMMARY"
-exit 0
-"""
+# Each destination gets its own archive, written straight there (no big local temp copy).
+backup_current() {{
+    local NAME TARGET TAR_ERR RCS TAR_RC PIPE_FAIL R
+    NAME="{slug}-$(date +%Y-%m-%d_%H-%M-%S)$EXT"
+    TARGET=$(dest_path "$NAME")
+    TAR_ERR=$(mktemp)
+    if is_remote; then
+        tar {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
+            | $COMPRESS_CMD | encrypt_stream | rclone rcat "$TARGET" 2>>"$RUN_LOG"
+        RCS=("${{PIPESTATUS[@]}}")
+    else
+        tar {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
+            | $COMPRESS_CMD | encrypt_stream > "$TARGET.partial"
+        RCS=("${{PIPESTATUS[@]}}")
+    fi
+    cat "$TAR_ERR" >> "$RUN_LOG"; rm -f "$TAR_ERR"
+    TAR_RC=${{RCS[0]}}
+    PIPE_FAIL=0
+    for R in "${{RCS[@]:1}}"; do (( R != 0 )) && PIPE_FAIL=1; done
+    # GNU tar: 1 = some files changed while being archived (archive still usable), 2 = fatal
+    if (( TAR_RC > 1 || PIPE_FAIL )); then
+        if is_remote; then rclone deletefile "$TARGET" >/dev/null 2>&1; else rm -f "$TARGET.partial"; fi
+        return 1
+    fi
+    is_remote || mv "$TARGET.partial" "$TARGET"
+    BACKUP_NOTE="created $NAME"
+    (( TAR_RC == 1 )) && BACKUP_NOTE="$BACKUP_NOTE (some files changed while archiving)"
+    return 0
+}}
+""" + _engine_driver("Tar", "archives")
 
 
 def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
@@ -3507,7 +4470,8 @@ def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     body = {"borg": _borg_script_body, "kopia": _kopia_script_body, "tar": _tar_script_body}[engine](job)
     label = BACKUP_ENGINES[engine]["label"]
     script = _backup_script_preamble(
-        label, slug, unit_base, job["source"], job["repo"], state.get("discord_webhook", ""), log_dir
+        label, slug, unit_base, job_sources(job), ", ".join(r["repo"] for r in restic_repos(job)),
+        state.get("discord_webhook", ""), log_dir
     ) + body
     script_path = backup_script_path(engine, slug)
     script_path.write_text(script)
@@ -3953,6 +4917,12 @@ apply)
     [ "$ADDED" = 1 ] && echo "NOTE=added 'Include /etc/ssh/sshd_config.d/*.conf' to the top of $MAIN (backup kept)"
     echo "APPLIED=yes"
     show_effective
+    # Optional checks: "user=U,host=H,addr=A" specs, answered by sshd's own Match evaluation.
+    shift 4 2>/dev/null || shift $#
+    for SPEC in "$@"; do
+        V=$("$SSHD" -T -C "$SPEC" 2>/dev/null | awk 'tolower($1)=="passwordauthentication"{print $2; exit}')
+        echo "CHECK $SPEC passwordauthentication=${V:-unknown}"
+    done
     ;;
 remove)
     if [ -f "$DROPIN" ]; then
@@ -3978,6 +4948,46 @@ esac
 '''
 
 HARDEN_ROLLBACK_SECONDS = 120
+
+
+def ssh_config_hosts(path: Path | None = None) -> list[dict]:
+    """Named hosts from ~/.ssh/config (wildcard patterns skipped), with HostName/User/Port if set."""
+    path = path or (SSH_DIR / "config")
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return []
+    hosts: list[dict] = []
+    current: list[dict] = []
+    for raw in lines:
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        key, _, val = line.partition(" ")
+        if "=" in key:
+            key, _, val = line.partition("=")
+        key, val = key.strip().lower(), val.strip()
+        if key == "match":
+            current = []
+        elif key == "host":
+            current = [{"alias": a, "host": a, "user": "", "port": "", "key_file": ""}
+                       for a in val.split() if not any(ch in a for ch in "*?!")]
+            hosts.extend(current)
+        elif current and key in ("hostname", "user", "port", "identityfile"):
+            for h in current:
+                h[{"hostname": "host", "identityfile": "key_file"}.get(key, key)] = val
+    return hosts
+
+
+def ssh_session_command(h: dict, command: str = "") -> list[str]:
+    """An interactive ssh command line for a host from any of the lists."""
+    if h.get("alias"):
+        args = ["ssh", h["alias"]]  # let ~/.ssh/config supply user, port, key and options
+    else:
+        args = ssh_base_args(h, batch=False) + [f"{h['user']}@{h['host']}" if h.get("user") else h["host"]]
+    if command:
+        args = args[:1] + ["-t"] + args[1:] + [command]
+    return args
 
 
 def ssh_base_args(h: dict, batch: bool = True) -> list[str]:
@@ -4092,8 +5102,11 @@ def build_sshd_dropin(opts: dict, me_user: str, me_ip: str) -> tuple[str, list[s
         "# Managed by backupmanager. Delete this file (or use 'Undo Hardening') to undo.",
         f"# Written {datetime.now():%Y-%m-%d %H:%M}",
     ]
-    if opts.get("password") == "no":
+    pw_nets = list(opts.get("pw_nets", []))
+    if opts.get("password") in ("no", "except"):
         lines += ["PubkeyAuthentication yes", "PasswordAuthentication no", "KbdInteractiveAuthentication no"]
+    if opts.get("password") == "except":
+        notes.append("Password login is off, except from: " + ", ".join(pw_nets) + ". Everyone else needs a key.")
     if opts.get("root") in ("prohibit-password", "no"):
         lines.append(f"PermitRootLogin {opts['root']}")
     # "Block ALL except" is an allow list (sshd lets nobody else in once AllowUsers is set).
@@ -4122,7 +5135,33 @@ def build_sshd_dropin(opts: dict, me_user: str, me_ip: str) -> tuple[str, list[s
         lines.append("LoginGraceTime 30")
     if opts.get("no_x11"):
         lines.append("X11Forwarding no")
+    if opts.get("password") == "except" and pw_nets:
+        # A Match block must come after every global setting. "Match all" closes it, so any lines
+        # that follow this file in sshd_config are global again.
+        lines += [
+            "",
+            "# Password login is still allowed from these addresses:",
+            "Match Address " + ",".join(pw_nets),
+            "    PasswordAuthentication yes",
+            "    KbdInteractiveAuthentication yes",
+            "Match all",
+        ]
     return "\n".join(lines) + "\n", notes
+
+
+def password_exception_checks(opts: dict, user: str) -> list[str]:
+    """sshd -T -C specs: one address inside the password exception list, one outside it."""
+    nets = opts.get("pw_nets", [])
+    if opts.get("password") != "except" or not nets:
+        return []
+    inside = []
+    for n in nets[:2]:
+        net = ipaddress.ip_network(n, strict=False)
+        inside.append(str(next(net.hosts(), net.network_address)))
+    outside = next((c for c in ("198.51.100.7", "203.0.113.77", "192.0.2.33")
+                    if not _ip_in_any(c, nets)), None)
+    addrs = inside + ([outside] if outside else [])
+    return [f"user={user},host={a},addr={a}" for a in addrs]
 
 
 def hardening_lockout_problem(opts: dict, me_user: str, me_ip: str) -> str | None:
@@ -4148,7 +5187,7 @@ def hardening_lockout_problem(opts: dict, me_user: str, me_ip: str) -> str | Non
 
 
 def hardening_is_empty(opts: dict) -> bool:
-    return not (opts.get("password") == "no" or opts.get("root") in ("prohibit-password", "no")
+    return not (opts.get("password") in ("no", "except") or opts.get("root") in ("prohibit-password", "no")
                 or opts.get("ip_mode", "none") != "none"
                 or opts.get("allow_users") or opts.get("deny_users")
                 or opts.get("deny_nets") or opts.get("max_tries") or opts.get("grace") or opts.get("no_x11"))
@@ -4156,7 +5195,8 @@ def hardening_is_empty(opts: dict) -> bool:
 
 def parse_harden_status(text: str) -> dict:
     st: dict = {"openssh": "", "client_ip": "", "dropin": False, "include": None, "effective": {},
-                "dropin_lines": [], "errors": [], "notes": [], "applied": False, "rollback": "", "removed": ""}
+                "dropin_lines": [], "errors": [], "notes": [], "applied": False, "rollback": "", "removed": "",
+                "checks": []}
     for raw in text.splitlines():
         line = raw.rstrip("\r")
         if line.startswith("OPENSSH="):
@@ -4181,6 +5221,10 @@ def parse_harden_status(text: str) -> dict:
             st["applied"] = True
         elif line.startswith("ROLLBACK="):
             st["rollback"] = line.split("=", 1)[1]
+        elif line.startswith("CHECK "):
+            m = re.search(r"addr=([^,\s]+).*passwordauthentication=(\S+)", line)
+            if m:
+                st["checks"].append({"addr": m.group(1), "password": m.group(2)})
         elif line.startswith("REMOVED="):
             st["removed"] = line.split("=", 1)[1]
     return st
@@ -4754,6 +5798,652 @@ def remove_snapshot_job(job: dict) -> tuple[bool, str]:
     return True, f"Removed {base} (existing snapshots were kept)."
 
 
+# =========================================================================================
+# --- CONFIG BACKUP & RESTORE (everything this tool creates or relies on) ---
+# =========================================================================================
+CFGBAK_FORMAT = 1
+CFGBAK_PREFIX = "backupmanager-config-"
+CFGBAK_DEFAULT_DIR = HOME / "backupmanager-config-backups"
+CFGBAK_REFERENCE_DIR = HOME / "backupmanager-restored-reference"
+
+# (id, label, restored automatically?)
+CFGBAK_CATEGORIES: list[tuple[str, str]] = [
+    ("app", "backupmanager settings & job list"),
+    ("secrets", "Backup repository passwords (restic / borg / kopia keyfiles)"),
+    ("kopia", "Kopia repository connection files"),
+    ("rclone", "rclone remotes (rclone.conf)"),
+    ("units", "systemd user units (mounts, sync daemon, backup timers)"),
+    ("scripts", "Generated scripts in ~/scripts"),
+    ("ssh", "SSH client config, known_hosts & authorized_keys"),
+    ("sshkeys", "SSH key pairs (private keys!)"),
+    ("system", "Snapshot schedules & system mount units (root files)"),
+    ("reference", "/etc/fstab (saved for reference, never written back)"),
+]
+CFGBAK_CATEGORY_LABEL = dict(CFGBAK_CATEGORIES)
+CFGBAK_SENSITIVE = {"secrets", "rclone", "sshkeys", "kopia"}
+# Text files whose contents may hold the old home folder path (rewritten if the username changed).
+CFGBAK_REMAP_CATS = {"app", "units", "scripts", "kopia", "ssh", "system", "rclone"}
+
+
+def rclone_config_path() -> Path:
+    if shutil.which("rclone"):
+        try:
+            res = subprocess.run(["rclone", "config", "file"], capture_output=True, text=True, timeout=10)
+            for line in reversed(res.stdout.splitlines()):
+                line = line.strip()
+                if line.startswith("/"):
+                    return Path(line)
+        except Exception:
+            pass
+    env = os.environ.get("RCLONE_CONFIG")
+    if env:
+        return Path(env).expanduser()
+    return HOME / ".config" / "rclone" / "rclone.conf"
+
+
+def _portable_path(p: Path) -> str:
+    """Home-relative paths are stored as ~/... so a restore works under another username."""
+    try:
+        return "~/" + str(p.relative_to(HOME))
+    except ValueError:
+        return str(p)
+
+
+def _cfgbak_unit_enabled(unit: str, system: bool = False) -> str:
+    cmd = ["systemctl"] + ([] if system else ["--user"]) + ["is-enabled", unit]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        return (res.stdout.strip().splitlines() or ["unknown"])[0]
+    except Exception:
+        return "unknown"
+
+
+def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[dict]:
+    """Every file backupmanager created or depends on, grouped by category.
+
+    Not included on purpose: the Python venv (rebuilt automatically), logs, bisync 'initialized'
+    markers (rclone's own bisync listings live elsewhere, so a restored marker would make the
+    first bisync fail instead of doing the needed --resync), and *.bak / *.tmp leftovers.
+    """
+    found: dict[str, dict] = {}
+
+    def add(cat: str, p: Path, root: bool = False, unit: str | None = None) -> None:
+        try:
+            if not p.is_file():
+                return
+            st = p.stat()
+        except OSError:
+            return
+        key = str(p)
+        if key in found:
+            return
+        found[key] = {"cat": cat, "path": key, "size": st.st_size, "mode": st.st_mode & 0o7777,
+                      "root": root, "unit": unit, "readable": os.access(p, os.R_OK)}
+
+    skip_dirs = {"venv", "bisync-initialized", "__pycache__"}
+    if CONFIG_DIR.is_dir():
+        for dirpath, dirnames, filenames in os.walk(CONFIG_DIR):
+            rel_parts = Path(dirpath).relative_to(CONFIG_DIR).parts
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+            for fn in filenames:
+                if fn.endswith((".tmp", ".lock", ".log")) or fn.startswith("state.corrupt-") or ".bak-" in fn:
+                    continue
+                top = rel_parts[0] if rel_parts else ""
+                cat = {"restic-secrets": "secrets", "kopia": "kopia"}.get(top, "app")
+                if top == "" and fn.endswith(".pass"):
+                    cat = "secrets"
+                add(cat, Path(dirpath) / fn)
+
+    add("rclone", rclone_conf or rclone_config_path())
+
+    unit_patterns = ("rclone-mount-*.service", "rclone-sync.service", "rclone-copy*.service",
+                     "rclone-copy*.timer", "*-backup-*.service", "*-backup-*.timer")
+    if SYSTEMD_USER_DIR.is_dir():
+        for pat in unit_patterns:
+            for p in SYSTEMD_USER_DIR.glob(pat):
+                add("units", p, unit=p.name)
+    for m in state.get("mounts", []) + state.get("discovered_sync_units", []):
+        up = m.get("unit_path")
+        if not up:
+            continue
+        if m.get("scope", "user") == "system":
+            add("system", Path(up), root=True, unit=Path(up).name)
+        else:
+            add("units", Path(up), unit=Path(up).name)
+
+    if SCRIPTS_DIR.is_dir():
+        for pat in ("rclone-*.sh", "*-backup-*.sh"):
+            for p in SCRIPTS_DIR.glob(pat):
+                add("scripts", p)
+    for j in state.get("syncs", []):  # sync scripts can live in a folder of the user's choosing
+        if j.get("script_path"):
+            sp = Path(j["script_path"])
+            add("system" if sp.parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR) else "scripts", sp,
+                root=sp.parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR))
+
+    for name in ("config", "known_hosts", "authorized_keys"):
+        add("ssh", SSH_DIR / name)
+    key_files: set[Path] = set()
+    if SSH_DIR.is_dir():
+        for pub in SSH_DIR.glob("*.pub"):
+            key_files.add(pub)
+            priv = pub.with_suffix("")
+            if priv.exists():
+                key_files.add(priv)
+    for h in state.get("ssh_hosts", []):
+        if h.get("key_file"):
+            kp = Path(os.path.expanduser(h["key_file"]))
+            key_files.update({kp, kp.with_name(kp.name + ".pub")})
+    for kp in sorted(key_files):
+        add("sshkeys", kp)
+
+    sysd = Path("/etc/systemd/system")
+    for prefix in ("backupmanager-snap-", "rclone-tui-snap-"):
+        for ext in ("service", "timer"):
+            for p in sysd.glob(f"{prefix}*.{ext}"):
+                add("system", p, root=True, unit=p.name)
+    for lib in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR):
+        if lib.is_dir():
+            for p in lib.glob("*.sh"):
+                add("system", p, root=True)
+    add("reference", Path("/etc/fstab"), root=True)
+
+    order = {c: i for i, (c, _) in enumerate(CFGBAK_CATEGORIES)}
+    items = sorted(found.values(), key=lambda e: (order.get(e["cat"], 99), e["path"]))
+    for e in items:
+        if e["unit"]:
+            e["enabled"] = _cfgbak_unit_enabled(e["unit"], system=e["root"])
+    return items
+
+
+def _read_file_bytes(path: str, root: bool) -> bytes:
+    try:
+        return Path(path).read_bytes()
+    except PermissionError:
+        if not root:
+            raise
+        res = subprocess.run(["sudo", "-n", "cat", path], capture_output=True)
+        if res.returncode != 0:
+            raise PermissionError(f"{path}: needs root to read ({res.stderr.decode(errors='replace').strip()})")
+        return res.stdout
+
+
+def _member_name(portable: str) -> str:
+    if portable.startswith("~/"):
+        return "files/home/" + portable[2:]
+    return "files/root" + portable
+
+
+def gpg_binary() -> str | None:
+    return shutil.which("gpg") or shutil.which("gpg2")
+
+
+def _gpg_run(args: list[str], passphrase: str) -> tuple[bool, str]:
+    gpg = gpg_binary()
+    if not gpg:
+        return False, "gpg is not installed"
+    with tempfile.TemporaryDirectory(prefix="bm-gpg-") as gh:
+        # A throwaway GNUPGHOME: symmetric mode needs no keyring, and this avoids a gpg-agent
+        # pinentry popping up over the TUI or caching the passphrase.
+        os.chmod(gh, 0o700)
+        res = subprocess.run(
+            [gpg, "--homedir", gh, "--batch", "--yes", "--no-symkey-cache", "--pinentry-mode", "loopback",
+             "--passphrase-fd", "0", *args],
+            input=passphrase + "\n", capture_output=True, text=True,
+        )
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout).strip().splitlines()
+        return False, (err[-1] if err else f"gpg exited {res.returncode}")
+    return True, ""
+
+
+def create_config_backup(entries: list[dict], cats: set[str], dest_dir: str, source: str,
+                         passphrase: str = "", progress=None) -> tuple[bool, str, str]:
+    """Write a .tar.gz (or .tar.gz.gpg) of the chosen categories. Returns (ok, message, final location)."""
+    chosen = [e for e in entries if e["cat"] in cats]
+    if not chosen:
+        return False, "Nothing selected to back up.", ""
+    host = re.sub(r"[^A-Za-z0-9.-]", "-", socket.gethostname() or "host")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    name = f"{CFGBAK_PREFIX}{host}-{stamp}.tar.gz" + (".gpg" if passphrase else "")
+    manifest = {
+        "format": CFGBAK_FORMAT, "app_version": APP_VERSION, "created": time.strftime("%Y-%m-%d %H:%M:%S %z"),
+        "hostname": socket.gethostname(), "user": os.environ.get("USER", ""), "home": str(HOME),
+        "files": [], "skipped": [],
+    }
+    with tempfile.TemporaryDirectory(prefix="bm-cfgbak-") as td:
+        os.chmod(td, 0o700)
+        tar_path = Path(td) / "backup.tar.gz"
+        with tarfile.open(tar_path, "w:gz") as tar:
+            for i, e in enumerate(chosen):
+                if progress:
+                    progress(f"Reading {i + 1}/{len(chosen)}: {e['path']}")
+                try:
+                    data = _read_file_bytes(e["path"], e["root"])
+                except Exception as ex:
+                    manifest["skipped"].append({"path": e["path"], "error": str(ex)})
+                    continue
+                portable = _portable_path(Path(e["path"]))
+                member = _member_name(portable)
+                ti = tarfile.TarInfo(member)
+                ti.size = len(data)
+                ti.mode = 0o600
+                ti.mtime = int(time.time())
+                tar.addfile(ti, io.BytesIO(data))
+                manifest["files"].append({
+                    "cat": e["cat"], "path": portable, "member": member, "mode": e["mode"],
+                    "sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "root": e["root"],
+                    "unit": e.get("unit"), "enabled": e.get("enabled"),
+                })
+            mbytes = json.dumps(manifest, indent=2).encode()
+            ti = tarfile.TarInfo("manifest.json")
+            ti.size = len(mbytes)
+            ti.mode = 0o600
+            ti.mtime = int(time.time())
+            tar.addfile(ti, io.BytesIO(mbytes))
+            readme = (
+                "backupmanager configuration backup\n\n"
+                "Restore with backupmanager: Logs & System -> Config Backup & Restore.\n"
+                "manifest.json maps every file under files/ to its original location\n"
+                "(files/home/... = your home folder, files/root/... = absolute system paths).\n"
+            ).encode()
+            ti = tarfile.TarInfo("README.txt")
+            ti.size = len(readme)
+            ti.mode = 0o644
+            tar.addfile(ti, io.BytesIO(readme))
+
+        final = tar_path
+        if passphrase:
+            if progress:
+                progress("Encrypting with gpg (AES-256)…")
+            enc = Path(td) / (name)
+            ok, err = _gpg_run(["--symmetric", "--cipher-algo", "AES256", "-o", str(enc), str(tar_path)], passphrase)
+            if not ok:
+                return False, f"Encryption failed: {err}", ""
+            final = enc
+
+        n_ok, n_skip = len(manifest["files"]), len(manifest["skipped"])
+        summary = f"{n_ok} file(s)" + (f", {n_skip} unreadable and skipped" if n_skip else "")
+        if source == LOCAL_SOURCE:
+            out_dir = Path(os.path.expanduser(dest_dir or str(CFGBAK_DEFAULT_DIR)))
+            try:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                dest = out_dir / name
+                shutil.copyfile(final, dest)
+                os.chmod(dest, 0o600)
+            except OSError as ex:
+                return False, f"Couldn't write to {out_dir}: {ex.strerror or ex}", ""
+            return True, summary, str(dest)
+        dest_loc = join_location(source_location(source, dest_dir), name)
+        if progress:
+            progress(f"Uploading to {dest_loc}…")
+        res = subprocess.run(["rclone", "copyto", str(final), dest_loc], capture_output=True, text=True)
+        if res.returncode != 0:
+            return False, f"Upload failed: {(res.stderr or res.stdout).strip()[-300:]}", ""
+        return True, summary, dest_loc
+
+
+def list_config_backups(source: str, folder: str) -> tuple[list[dict], str]:
+    """Config backup archives in a local folder or on a remote, newest first."""
+    out: list[dict] = []
+    if source == LOCAL_SOURCE:
+        d = Path(os.path.expanduser(folder or str(CFGBAK_DEFAULT_DIR)))
+        if not d.is_dir():
+            return [], f"{d} doesn't exist yet"
+        for p in d.iterdir():
+            if p.name.startswith(CFGBAK_PREFIX) and p.name.endswith((".tar.gz", ".tar.gz.gpg")) and p.is_file():
+                st = p.stat()
+                out.append({"name": p.name, "location": str(p), "size": st.st_size,
+                            "modified": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))})
+    else:
+        if not shutil.which("rclone"):
+            return [], "rclone is not installed"
+        loc = source_location(source, folder)
+        try:
+            res = subprocess.run(["rclone", "lsf", "--files-only", "--format", "pst", "--separator", "\t",
+                                  "--include", f"{CFGBAK_PREFIX}*", loc],
+                                 capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            return [], "rclone timed out listing the folder"
+        if res.returncode != 0:
+            return [], (res.stderr or res.stdout).strip().splitlines()[-1:][0] if (res.stderr or res.stdout).strip() else "rclone lsf failed"
+        for line in res.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 3 or not parts[0].endswith((".tar.gz", ".tar.gz.gpg")):
+                continue
+            try:
+                size = int(parts[1])
+            except ValueError:
+                size = 0
+            out.append({"name": parts[0], "location": join_location(loc, parts[0]), "size": size,
+                        "modified": parts[2][:16]})
+    out.sort(key=lambda a: a["name"], reverse=True)  # names carry a sortable timestamp
+    return out, ""
+
+
+def fetch_config_backup(location: str, workdir: Path, passphrase: str = "") -> tuple[Path | None, str]:
+    """Copy (if remote) and decrypt (if .gpg) an archive into workdir; returns the plain .tar.gz."""
+    name = location.rstrip("/").rsplit("/", 1)[-1]
+    local = Path(location)
+    if is_rclone_remote(location):
+        local = workdir / name
+        res = subprocess.run(["rclone", "copyto", location, str(local)], capture_output=True, text=True)
+        if res.returncode != 0:
+            return None, f"Download failed: {(res.stderr or res.stdout).strip()[-300:]}"
+    if not local.is_file():
+        return None, f"{location} not found"
+    if name.endswith(".gpg"):
+        plain = workdir / name[:-4]
+        ok, err = _gpg_run(["--decrypt", "-o", str(plain), str(local)], passphrase)
+        if not ok:
+            if "bad session key" in err.lower() or "decryption failed" in err.lower():
+                return None, "Wrong passphrase (gpg couldn't decrypt the archive)."
+            return None, f"Decryption failed: {err}"
+        return plain, ""
+    return local, ""
+
+
+def read_config_backup(tar_path: Path) -> tuple[dict | None, dict[str, bytes], str]:
+    """Manifest + file contents, each checked against its recorded SHA-256."""
+    try:
+        with tarfile.open(tar_path, "r:gz") as tar:
+            mf = tar.extractfile("manifest.json")
+            if mf is None:
+                return None, {}, "manifest.json missing — not a backupmanager config backup"
+            manifest = json.loads(mf.read())
+            if manifest.get("format", 0) > CFGBAK_FORMAT:
+                return None, {}, "This backup was made by a newer backupmanager; update the script first."
+            blobs: dict[str, bytes] = {}
+            for f in manifest.get("files", []):
+                fh = tar.extractfile(f["member"])
+                if fh is None:
+                    return None, {}, f"{f['member']} missing from archive"
+                data = fh.read()
+                if hashlib.sha256(data).hexdigest() != f["sha256"]:
+                    return None, {}, f"Checksum mismatch for {f['path']} — the archive is damaged."
+                blobs[f["member"]] = data
+    except (tarfile.TarError, OSError, json.JSONDecodeError, KeyError) as e:
+        return None, {}, f"Couldn't read archive: {e}"
+    return manifest, blobs, ""
+
+
+def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
+    """Refuse to write anywhere a config backup has no business touching (crafted archives)."""
+    if ".." in dest.parts or not dest.is_absolute():
+        return False
+    def under(base: Path) -> bool:
+        try:
+            dest.relative_to(base)
+            return True
+        except ValueError:
+            return False
+    if cat in ("app", "secrets", "kopia"):
+        return under(CONFIG_DIR) and not under(CONFIG_DIR / "venv")
+    if cat == "rclone":
+        return under(HOME) and dest.name.endswith(".conf")
+    if cat == "units":
+        return dest.parent == SYSTEMD_USER_DIR and dest.suffix in (".service", ".timer")
+    if cat == "scripts":
+        if dest.parent == SCRIPTS_DIR and dest.suffix == ".sh":
+            return True
+        # per-job sync scripts may sit in a custom folder inside your home
+        return dest.name.startswith("rclone-sync-") and dest.suffix == ".sh" and \
+            str(dest).startswith(str(HOME).rstrip("/") + "/")
+    if cat in ("ssh", "sshkeys"):
+        return dest.parent == SSH_DIR
+    if cat == "system":
+        if dest.parent == Path("/etc/systemd/system") and dest.suffix in (".service", ".timer"):
+            return True
+        return dest.parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR) and dest.suffix == ".sh"
+    if cat == "reference":
+        return True  # never written to its original path (goes to CFGBAK_REFERENCE_DIR)
+    return False
+
+
+def cfgbak_dest_for(entry: dict) -> Path:
+    p = entry["path"]
+    return HOME / p[2:] if p.startswith("~/") else Path(p)
+
+
+def remap_home(data: bytes, old_home: str, new_home: str) -> bytes:
+    if not old_home or old_home == new_home:
+        return data
+    return re.sub(re.escape(old_home.encode()) + rb"(?=[/\"'\s:]|$)", new_home.encode(), data)
+
+
+def plan_config_restore(manifest: dict, blobs: dict[str, bytes]) -> list[dict]:
+    """Per file: what restoring it would do (new / same / changed / refused)."""
+    plan = []
+    old_home = manifest.get("home", "")
+    for f in manifest.get("files", []):
+        dest = cfgbak_dest_for(f)
+        data = blobs.get(f["member"], b"")
+        if f["cat"] in CFGBAK_REMAP_CATS:
+            data = remap_home(data, old_home, str(HOME))
+        item = {**f, "dest": str(dest), "data": data}
+        if f["cat"] == "reference":
+            item["dest"] = str(CFGBAK_REFERENCE_DIR / (dest.name + ".from-backup"))
+            item["status"] = "reference"
+        elif not _cfgbak_allowed_dest(f["cat"], dest):
+            item["status"] = "refused"
+        else:
+            try:
+                cur = _read_file_bytes(str(dest), f.get("root", False)) if dest.exists() else None
+            except Exception:
+                cur = None
+            item["status"] = "new" if cur is None and not dest.exists() else (
+                "same" if cur == data else "changed")
+        plan.append(item)
+    return plan
+
+
+def _sudo_install_bytes(data: bytes, dest: Path, mode: int, keep_bak: str = "") -> tuple[bool, str]:
+    with tempfile.NamedTemporaryFile(delete=False) as tmp:
+        tmp.write(data)
+        tmp_path = tmp.name
+    try:
+        if keep_bak and dest.exists():
+            subprocess.run(["sudo", "-n", "cp", "-p", str(dest), f"{dest}{keep_bak}"], capture_output=True)
+        res = subprocess.run(
+            ["sudo", "-n", "install", "-D", "-m", f"{mode:o}", "-o", "root", "-g", "root", tmp_path, str(dest)],
+            capture_output=True, text=True,
+        )
+    finally:
+        os.unlink(tmp_path)
+    return res.returncode == 0, (res.stderr or res.stdout).strip()
+
+
+def apply_config_restore(plan: list[dict], cats: set[str], keep_bak: bool, reenable: bool,
+                         progress=None) -> dict:
+    """Write the chosen categories back. Returns counts and per-file notes for the report."""
+    rep = {"written": [], "same": 0, "refused": [], "failed": [], "baks": 0, "enabled": [],
+           "enable_failed": [], "skipped_enable": [], "reference": []}
+    suffix = ".bak-" + time.strftime("%Y%m%d-%H%M%S")
+    user_units = system_units = False
+    for i, it in enumerate(p for p in plan if p["cat"] in cats):
+        if progress:
+            progress(f"Restoring {i + 1}: {it['path']}")
+        st = it["status"]
+        dest = Path(it["dest"])
+        if st == "refused":
+            rep["refused"].append(it["path"])
+            continue
+        if st == "same":
+            rep["same"] += 1
+            continue
+        try:
+            if st == "reference":
+                CFGBAK_REFERENCE_DIR.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(it["data"])
+                rep["reference"].append(str(dest))
+                continue
+            if it.get("root"):
+                ok, err = _sudo_install_bytes(it["data"], dest, it["mode"] or 0o644,
+                                              suffix if keep_bak and st == "changed" else "")
+                if not ok:
+                    rep["failed"].append(f"{it['path']}: {err}")
+                    continue
+                system_units |= bool(it.get("unit"))
+            else:
+                if dest.parent == SSH_DIR or dest.parent.name in ("restic-secrets",):
+                    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                else:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                if keep_bak and st == "changed":
+                    shutil.copy2(dest, dest.with_name(dest.name + suffix))
+                    rep["baks"] += 1
+                tmp = dest.with_name(f".{dest.name}.restore-tmp")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(it["data"])
+                os.chmod(tmp, it["mode"] or 0o600)
+                os.replace(tmp, dest)
+                user_units |= bool(it.get("unit"))
+            rep["written"].append(it["path"])
+        except OSError as e:
+            rep["failed"].append(f"{it['path']}: {e.strerror or e}")
+
+    if user_units:
+        run_systemctl_user("daemon-reload")
+    if system_units:
+        subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+    if reenable:
+        engine_bins = {"restic-backup-": "restic", "borg-backup-": "borg", "kopia-backup-": "kopia",
+                       "tar-backup-": "tar", "rclone-": "rclone"}
+        for it in plan:
+            if it["cat"] not in cats or not it.get("unit") or it.get("enabled") != "enabled":
+                continue
+            if it["path"] not in rep["written"] and it["status"] != "same":
+                continue
+            unit = it["unit"]
+            need = next((b for pre, b in engine_bins.items() if unit.startswith(pre)), None)
+            if need and not shutil.which(need):
+                rep["skipped_enable"].append(f"{unit} (install {need} first)")
+                continue
+            if it.get("root"):
+                res = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", unit],
+                                     capture_output=True, text=True)
+                ok, out = res.returncode == 0, (res.stderr or res.stdout).strip()
+            else:
+                ok, out = run_systemctl_user("enable", "--now", unit)
+            (rep["enabled"] if ok else rep["enable_failed"]).append(unit if ok else f"{unit}: {out[-200:]}")
+    return rep
+
+
+# =========================================================================================
+# --- SELF-UPDATE FROM GITHUB ---
+# =========================================================================================
+UPDATE_REPO = "sudoicezen/backupmanager"
+UPDATE_BRANCH = "main"
+UPDATE_SCRIPT_NAME = "backupmanager.py"
+UPDATE_CHECK_INTERVAL = 20 * 3600  # automatic checks at most about once a day
+
+
+def _update_url(path: str) -> str:
+    return f"https://raw.githubusercontent.com/{UPDATE_REPO}/{UPDATE_BRANCH}/{path}"
+
+
+def version_tuple(v: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in re.findall(r"\d+", v or ""))
+
+
+def _http_get(url: str, timeout: float = 15, max_bytes: int | None = None) -> bytes:
+    headers = {"User-Agent": f"backupmanager/{APP_VERSION}", "Cache-Control": "no-cache"}
+    if max_bytes:
+        headers["Range"] = f"bytes=0-{max_bytes - 1}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(max_bytes) if max_bytes else resp.read()
+
+
+def _version_in(text: str) -> str:
+    m = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    return m.group(1) if m else ""
+
+
+def changelog_since(readme: str, current: str) -> str:
+    """The README's changelog entries for versions newer than `current`."""
+    m = re.search(r"^## Changelog\s*$(.*?)(?=^## |\Z)", readme, re.MULTILINE | re.DOTALL)
+    if not m:
+        return ""
+    cur = version_tuple(current)
+    out: list[str] = []
+    for block in re.split(r"(?=^### )", m.group(1), flags=re.MULTILINE):
+        head = block.strip().splitlines()[0] if block.strip() else ""
+        if not head.startswith("### "):
+            continue
+        versions = [version_tuple(v) for v in re.findall(r"\d{4}\.\d{2}\.\d{2}\.\d+", head)]
+        if versions and max(versions) > cur:
+            out.append(block.strip())
+    return "\n\n".join(out)
+
+
+def check_for_update() -> dict:
+    """{'latest', 'newer', 'changelog', 'error'} — never raises."""
+    result = {"latest": "", "newer": False, "changelog": "", "error": "", "unversioned": False}
+    try:
+        # The version line is near the top, so the first 16 KB is enough (no 600 KB download).
+        head = _http_get(_update_url(UPDATE_SCRIPT_NAME), timeout=10, max_bytes=16384).decode("utf-8", "replace")
+        latest = _version_in(head)
+        if not latest:
+            # Files from before version numbers existed: whatever is there is older than this copy.
+            result["unversioned"] = True
+            return result
+        result["latest"] = latest
+        result["newer"] = version_tuple(latest) > version_tuple(APP_VERSION)
+        if result["newer"]:
+            try:
+                readme = _http_get(_update_url("README.md")).decode("utf-8", "replace")
+                result["changelog"] = changelog_since(readme, APP_VERSION)
+            except Exception:
+                pass
+    except Exception as e:
+        result["error"] = getattr(e, "reason", None) and str(e.reason) or str(e)
+    return result
+
+
+def running_script_path() -> Path:
+    return Path(os.path.abspath(sys.argv[0] if sys.argv and sys.argv[0].endswith(".py") else __file__))
+
+
+def install_update(expected_version: str) -> tuple[bool, str, str]:
+    """Download the newest script and swap it in. Returns (ok, message, backup path).
+
+    The download must carry the expected version and compile as Python before anything on disk
+    changes; the old script is kept next to it as <name>.bak-<old version>.
+    """
+    target = running_script_path()
+    try:
+        data = _http_get(_update_url(UPDATE_SCRIPT_NAME), timeout=60)
+    except Exception as e:
+        return False, f"Download failed: {getattr(e, 'reason', None) or e}", ""
+    text = data.decode("utf-8", "replace")
+    got = _version_in(text)
+    if not got or (expected_version and got != expected_version):
+        return False, f"The downloaded file reports version '{got or '?'}', expected {expected_version}.", ""
+    try:
+        compile(text, str(target), "exec")
+    except SyntaxError as e:
+        return False, f"The downloaded file isn't valid Python (line {e.lineno}); nothing was changed.", ""
+    backup = target.with_name(f"{target.name}.bak-{APP_VERSION}")
+    try:
+        if not os.access(target.parent, os.W_OK) or not os.access(target, os.W_OK):
+            fallback = HOME / "Downloads" / f"backupmanager-{got}.py"
+            fallback.parent.mkdir(parents=True, exist_ok=True)
+            fallback.write_bytes(data)
+            fallback.chmod(0o755)
+            return False, (f"{target} isn't writable by you, so the new version was saved to {fallback} — "
+                           f"copy it over the old one (e.g. with sudo)."), ""
+        shutil.copy2(target, backup)
+        tmp = target.with_name(f".{target.name}.update-tmp")
+        tmp.write_bytes(data)
+        tmp.chmod(target.stat().st_mode & 0o777 or 0o755)
+        os.replace(tmp, target)
+    except OSError as e:
+        return False, f"Couldn't replace {target}: {e.strerror or e}", ""
+    return True, f"Updated {target.name} to {got}.", str(backup)
+
+
 # --- MODALS ---
 class ZfsCreateModal(ModalScreen[dict | None]):
     def __init__(self, pool_names: list[str]):
@@ -4981,7 +6671,8 @@ class BtrfsEditTuneModal(ModalScreen[dict | None]):
             yield Label("Mount Options (for mount/fstab):")
             yield Input(value="noatime,compress=zstd:3", id="bt-mount-opts")
 
-            yield Checkbox("Persist mount entry in /etc/fstab (creates backup /etc/fstab.bak.backupmanager)", value=False, id="bt-fstab")
+            yield Checkbox("Persist mount entry in /etc/fstab", value=False, id="bt-fstab")
+            yield Label("A backup copy is kept as /etc/fstab.bak.backupmanager.", classes="check-hint")
 
             with Horizontal(classes="modal-buttons"):
                 yield Button("Apply Btrfs Settings", variant="primary", id="save")
@@ -5051,7 +6742,7 @@ class RemoteRemovalModal(ModalScreen[str | None]):
                         yield Label(f"  • {svc} ({m['remote']} → {m['mount_point']})")
 
                 if self.syncs:
-                    yield Label(f"\n[bold]Sync Mappings in rclone-sync.sh ({len(self.syncs)}):[/bold]")
+                    yield Label(f"\n[bold]Sync jobs using it ({len(self.syncs)}):[/bold]")
                     for _, s in self.syncs:
                         lbl = f"[{s['label']}] " if s.get("label") else ""
                         arrow = "↔" if s.get("mode") == "bisync" else "→"
@@ -5098,24 +6789,6 @@ class RemoteRemovalModal(ModalScreen[str | None]):
             self.dismiss("only")
         else:
             self.dismiss(None)
-
-
-class EnableSyncServicePromptModal(ModalScreen[bool]):
-    def compose(self) -> ComposeResult:
-        with Container(id="modal-box"):
-            yield Label("⚙️ Enable User Systemd Service for Sync Script?", classes="modal-title")
-            yield Label(
-                "Your sync script (`~/scripts/rclone-sync.sh`) has been updated, "
-                "but `rclone-sync.service` is not currently installed as a user systemd service.\n\n"
-                "Would you like to install, enable, and start `~/.config/systemd/user/rclone-sync.service` "
-                "so real-time file watching & remote polling run automatically in the background?"
-            )
-            with Horizontal(classes="modal-buttons"):
-                yield Button("Yes, Enable User Service", variant="success", id="yes")
-                yield Button("No, Keep Script Only", id="no")
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.dismiss(event.button.id == "yes")
 
 
 class SshKeyWizardModal(ModalScreen[dict | None]):
@@ -5228,8 +6901,11 @@ class ResticJobModal(ModalScreen[dict | None]):
             yield Label("Job Slug (e.g. documents):")
             yield Input(value=j.get("name", ""), placeholder="documents", id="r-name", disabled=bool(self.existing))
 
-            yield Label("Local Source Directory to Back Up:")
-            yield Input(value=j.get("source", ""), placeholder="/home/user/documents", id="r-src")
+            yield Label("Folders to back up (one per line — all go into the same snapshot):")
+            yield TextArea("\n".join(job_sources(j)), id="r-src", classes="form-paths")
+            with Horizontal(classes="toolbar"):
+                yield Button("📂 Add Folder…", variant="primary", id="r-src-add")
+                yield Label("[dim]Each folder needs its own .sync marker (ticked below).[/dim]", classes="inline-chk")
 
             yield Label("Restic Repository Path or Remote (local path, rclone:remote:path, or sftp:user@host:/path):")
             yield Input(
@@ -5276,7 +6952,7 @@ class ResticJobModal(ModalScreen[dict | None]):
                 id="r-import",
             )
             yield Label("[dim]   Never initialises a new repository; enter the repository's existing password above.[/dim]")
-            yield Checkbox("Ensure .sync safety marker exists in source folder", value=True, id="r-marker")
+            yield Checkbox("Ensure a .sync safety marker exists in every source folder", value=True, id="r-marker")
 
             with Horizontal(classes="modal-buttons"):
                 yield Button("Save & Initialize Backup Job", variant="success", id="save")
@@ -5289,12 +6965,23 @@ class ResticJobModal(ModalScreen[dict | None]):
                 self.query_one("#r-sched-custom", Input).value = val
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
         if event.button.id == "cancel":
             self.dismiss(None)
             return
+        if event.button.id == "r-src-add":
+            add_folder_to_textarea(self, self.query_one("#r-src", TextArea))
+            return
+        if event.button.id != "save":
+            return
 
         name = self.query_one("#r-name", Input).value.strip().replace(" ", "-")
-        source = os.path.expanduser(self.query_one("#r-src", Input).value.strip())
+        sources = parse_source_lines(self.query_one("#r-src", TextArea).text)
+        problem = sources_problem(sources)
+        if problem:
+            self.app.notify(problem, severity="error", timeout=10)
+            return
+        source = sources[0]
         repo = self.query_one("#r-repo", Input).value.strip()
         if ":" not in repo:
             repo = os.path.expanduser(repo)
@@ -5323,6 +7010,7 @@ class ResticJobModal(ModalScreen[dict | None]):
             self.dismiss({
                 "name": name,
                 "source": source,
+                "sources": sources,
                 "repo": repo,
                 "schedule": schedule,
                 "keep_daily": keep_daily,
@@ -5334,6 +7022,61 @@ class ResticJobModal(ModalScreen[dict | None]):
                 "create_marker": create_marker,
                 "import_existing": import_existing,
             })
+
+
+class ResticDestinationsModal(ModalScreen[dict | None]):
+    """Lists a backup job's destinations (Restic/Borg/Kopia repositories or Tar folders/remotes).
+
+    Returns {"action": "add"} / {"action": "remove", "index": i}.
+    """
+
+    def __init__(self, job: dict, kind: str = "restic"):
+        super().__init__()
+        self.job = job
+        self.kind = kind
+        self.repos = restic_repos(job)
+
+    def compose(self) -> ComposeResult:
+        with Container(id="modal-box-wide"):
+            yield Label(f"🗂️ Backup Destinations — {self.job['name']}", classes="modal-title")
+            if self.kind == "tar":
+                yield Label("Every run writes a fresh archive of the same folders to each destination below, one "
+                            "after another, and keeps the last N archives in each. One that fails doesn't stop the "
+                            "others. The first one is the job's main destination (change it with Edit).")
+            else:
+                yield Label("Every run backs the same folders up to each repository below, one after another. "
+                            "Each repository keeps its own password and its own history; one that fails doesn't "
+                            "stop the others. The first one is the job's main repository (change it with Edit).")
+            yield DataTable(id="rd-table")
+            with Horizontal(classes="modal-buttons"):
+                yield Button("+ Add Destination…", variant="success", id="rd-add")
+                yield Button("- Remove Selected", variant="error", id="rd-remove")
+                yield Button("Close", id="rd-close")
+
+    def on_mount(self) -> None:
+        t = self.query_one("#rd-table", DataTable)
+        t.add_columns("#", "Repository", "Type", "Password file")
+        t.cursor_type = "row"
+        for i, r in enumerate(self.repos):
+            kind = "main" if i == 0 else "extra"
+            if self.kind != "tar":
+                kind += " · existing" if r.get("import_existing") else " · created by this job"
+            t.add_row(str(i + 1), r["repo"], kind, r.get("password_file") or "-")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        bid = event.button.id
+        if bid == "rd-add":
+            self.dismiss({"action": "add"})
+        elif bid == "rd-remove":
+            row = self.query_one("#rd-table", DataTable).cursor_row
+            if row is None or row < 1 or row >= len(self.repos):
+                self.app.notify("Select an extra destination (row 2 or later) — the main repository is changed "
+                                "with Edit.", severity="warning")
+                return
+            self.dismiss({"action": "remove", "index": row})
+        else:
+            self.dismiss(None)
 
 
 class ResticSnapshotsModal(ModalScreen[None]):
@@ -5518,7 +7261,8 @@ class DependencyModal(ModalScreen[list[str] | None]):
                 if self.missing and self.pm_name:
                     yield Button("Install Missing Packages", variant="success", id="install")
                 if self._copyable_text():
-                    yield Button("Copy Command(s)", id="copy-cmd")
+                    yield Button("📋 Copy Command(s)", id="copy-cmd")
+                    yield Button("🖥️ Show in Terminal", id="show-cmd")
                 yield Button("Skip for Now" if self.missing else "OK", id="skip")
 
     def _command_text(self) -> str:
@@ -5536,9 +7280,21 @@ class DependencyModal(ModalScreen[list[str] | None]):
         event.stop()
         if event.button.id == "copy-cmd":
             text = self._copyable_text()
-            self.app.copy_to_clipboard(text)
-            backend = write_system_clipboard(text)
-            self.app.notify(f"Copied to clipboard (via {backend}).", timeout=4)
+            self.app.copy_to_clipboard(text)  # OSC 52 as well, for terminals that support it
+            backend, verified = write_system_clipboard(text)
+            msg, severity = clipboard_result_message("the command", backend, verified)
+            self.app.notify(msg, severity=severity, timeout=6 if verified else 15)
+        elif event.button.id == "show-cmd":
+            # Leave the TUI so the terminal's own mouse selection / Ctrl+Shift+C works everywhere.
+            with self.app.suspend():
+                print("\033[2J\033[H", end="")
+                print("Select the command below with your mouse and copy it (usually Ctrl+Shift+C),")
+                print("or just run it in another terminal:\n")
+                print(self._copyable_text())
+                try:
+                    input("\nPress Enter to return to backupmanager… ")
+                except EOFError:
+                    pass
         elif event.button.id == "install":
             self.dismiss([*self.install_prefix, *self.packages])
         else:
@@ -5546,10 +7302,31 @@ class DependencyModal(ModalScreen[list[str] | None]):
 
 
 class MountEditorModal(ModalScreen[dict | None]):
-    def __init__(self, existing: dict | None = None):
+    FIELD_IDS = {  # mount dict key -> Input id
+        "cache_size": "m-cache", "cache_age": "m-cacheage", "dir_cache_time": "m-dircache",
+        "poll_interval": "m-poll", "buffer_size": "m-buffer", "read_ahead": "m-readahead",
+        "read_chunk_size": "m-chunk", "read_chunk_limit": "m-chunklimit", "transfers": "m-transfers",
+        "attr_timeout": "m-attr",
+    }
+    DEFAULTS = {**MOUNT_PRESETS["general"]["values"], "cache_size": "10G"}
+
+    def __init__(self, existing: dict | None = None, remotes: list[dict] | None = None,
+                 preset_remote: str = "", validate=None):
         super().__init__()
         self.existing = existing
+        self.preset_remote = preset_remote
+        self.validate = validate
         self.findings = audit_mount_config(existing) if existing else []
+        self.remotes = remotes if remotes is not None else get_rclone_remotes_detailed()
+        self._auto_name = ""
+        self._auto_path = ""
+        self._preset_cache = ""
+
+    def _remote_options(self, current: str) -> list[tuple[str, str]]:
+        opts = [(f"☁️ {r['name']}  ({r['type']})", r["name"]) for r in self.remotes]
+        if current and current not in [v for _, v in opts]:
+            opts.insert(0, (f"⚠️ {current}  (not in your rclone config)", current))
+        return opts
 
     def compose(self) -> ComposeResult:
         m = self.existing or {}
@@ -5558,6 +7335,14 @@ class MountEditorModal(ModalScreen[dict | None]):
             if self.existing
             else "Create Rclone Mount Service"
         )
+        cur_remote, cur_sub = split_remote_spec(m.get("remote", "") or self.preset_remote)
+        # An existing unit without a flag runs on rclone's own default for it — show that, not a preset value.
+        base = {**self.DEFAULTS, **RCLONE_MOUNT_FLAG_DEFAULTS} if self.existing else self.DEFAULTS
+        vals = {**base, **{k: str(v) for k, v in m.items() if k in MOUNT_TUNABLES and v not in ("", None)}}
+        preset = detect_mount_preset(vals) if self.existing else "general"
+        if not self.existing:
+            self._preset_cache = vals["cache_size"] = suggest_cache_size(MOUNT_PRESETS["general"]["cache_gb"])
+
         with Container(id="modal-box-wide"):
             yield Label(title, classes="modal-title")
 
@@ -5578,36 +7363,49 @@ class MountEditorModal(ModalScreen[dict | None]):
                 else:
                     yield Label("[bold green]✅ Health Check Passed: All recommended VFS & systemd flags are active.[/bold green]")
 
-            yield Label("\nService Slug (e.g. myremote):")
-            yield Input(value=m.get("name", ""), placeholder="myremote", id="m-name", disabled=bool(self.existing))
-            yield Label("Rclone Remote & Subpath (e.g. myremote:):")
-            yield Input(value=m.get("remote", ""), placeholder="myremote:", id="m-remote")
-            yield Label("Local Mount Point:")
-            yield Input(value=m.get("mount_point", str(HOME / "mounts" / "remote")), id="m-path")
-
+            yield Label("\nRclone remote to mount:")
+            opts = self._remote_options(cur_remote)
+            if opts:
+                yield Select(opts, value=cur_remote if cur_remote else opts[0][1], allow_blank=False, id="m-remote")
+            else:
+                yield Select([], prompt="No rclone remotes configured", allow_blank=True, id="m-remote")
+                yield Label("[yellow]No rclone remotes found. Create one on Rclone: Remotes & Discovery "
+                            "(➕ / rclone config), then come back.[/yellow]")
+            yield Label("Full path inside the remote to mount (blank = the whole remote):")
+            with Horizontal(classes="form-row"):
+                yield Input(value=cur_sub, placeholder="e.g. Media/Movies", id="m-subpath")
+                yield Button("📂 Browse…", id="m-browse")
             with Horizontal(classes="form-row"):
                 with Vertical(classes="form-col"):
-                    yield Label("VFS Cache Mode (full/writes/minimal/off):")
-                    yield Input(value=m.get("vfs_cache_mode", "full"), id="m-vfsmode")
+                    yield Label("Service name — unique; letters, digits, - _ (unit: rclone-mount-<name>.service):")
+                    yield Input(value=m.get("name", ""), placeholder="myremote", id="m-name",
+                                disabled=bool(self.existing))
                 with Vertical(classes="form-col"):
-                    yield Label("VFS Max Cache Size (e.g. 10G):")
-                    yield Input(value=m.get("cache_size", "10G"), id="m-cache")
+                    yield Label("Local mount point:")
+                    yield Input(value=m.get("mount_point", str(HOME / "mounts" / "remote")), id="m-path")
 
-            with Horizontal(classes="form-row"):
-                with Vertical(classes="form-col"):
-                    yield Label("Dir Cache Time (e.g. 60s):")
-                    yield Input(value=m.get("dir_cache_time", "60s"), id="m-dircache")
-                with Vertical(classes="form-col"):
-                    yield Label("Poll Interval (e.g. 30s):")
-                    yield Input(value=m.get("poll_interval", "30s"), id="m-poll")
+            yield Label("\n[bold]Performance preset[/bold] — what kind of files does this remote hold?")
+            yield Select([(p["label"], pid) for pid, p in MOUNT_PRESETS.items()]
+                         + [("✏️ Custom — keep the values below as I set them", MOUNT_CUSTOM)],
+                         value=preset, allow_blank=False, id="m-preset")
+            yield Label(self._preset_desc(preset), id="m-preset-desc", classes="hint")
 
-            with Horizontal(classes="form-row"):
-                with Vertical(classes="form-col"):
-                    yield Label("Buffer Size (e.g. 64M):")
-                    yield Input(value=m.get("buffer_size", "64M"), id="m-buffer")
-                with Vertical(classes="form-col"):
-                    yield Label("VFS Read Ahead (e.g. 128M):")
-                    yield Input(value=m.get("read_ahead", "128M"), id="m-readahead")
+            yield Label("VFS cache mode:")
+            yield Select(VFS_CACHE_MODES, value=vals["vfs_cache_mode"] if vals["vfs_cache_mode"] in
+                         [v for _, v in VFS_CACHE_MODES] else "full", allow_blank=False, id="m-vfsmode")
+            rows = [
+                (("cache_size", "Max cache size on disk (e.g. 10G):"), ("cache_age", "Keep cached files for (e.g. 48h):")),
+                (("dir_cache_time", "Folder listing cache (e.g. 5m):"), ("poll_interval", "Check remote for changes every:")),
+                (("buffer_size", "Memory buffer per open file (e.g. 32M):"), ("read_ahead", "Read ahead on disk (e.g. 64M):")),
+                (("read_chunk_size", "First read chunk (e.g. 16M):"), ("read_chunk_limit", "Chunk grows up to (e.g. 256M, off):")),
+                (("transfers", "Parallel uploads:"), ("attr_timeout", "File info cache (e.g. 1s):")),
+            ]
+            for row in rows:
+                with Horizontal(classes="form-row"):
+                    for key, label in row:
+                        with Vertical(classes="form-col"):
+                            yield Label(label)
+                            yield Input(value=vals.get(key, ""), id=self.FIELD_IDS[key])
 
             yield Checkbox("Enable & Start/Restart systemd user service immediately", value=True, id="m-enable")
 
@@ -5615,20 +7413,115 @@ class MountEditorModal(ModalScreen[dict | None]):
                 yield Button("Save Mount Service", variant="primary", id="save")
                 yield Button("Cancel", id="cancel")
 
+    def on_mount(self) -> None:
+        if not self.existing:
+            self._autofill_from_remote()
+
+    @staticmethod
+    def _preset_desc(pid: str) -> str:
+        if pid == MOUNT_CUSTOM:
+            return "Your own values. Pick a preset above to load recommended settings."
+        p = MOUNT_PRESETS[pid]
+        return f"{p['desc']} Cache size is capped at a quarter of your free disk space."
+
+    def _remote_value(self) -> str:
+        v = self.query_one("#m-remote", Select).value
+        return "" if v == Select.BLANK else str(v)
+
+    def _autofill_from_remote(self) -> None:
+        """New mounts: name the service and mount point after the remote until the user types their own."""
+        remote = self._remote_value()
+        if not remote:
+            return
+        sub = self.query_one("#m-subpath", Input).value.strip().strip("/")
+        base = default_mount_name(remote + sub)
+        name_in = self.query_one("#m-name", Input)
+        path_in = self.query_one("#m-path", Input)
+        if name_in.value.strip() in ("", self._auto_name):
+            name_in.value = self._auto_name = base
+        default_path = str(HOME / "mounts" / "remote")
+        if path_in.value.strip() in ("", default_path, self._auto_path):
+            path_in.value = self._auto_path = str(HOME / "mounts" / base)
+
+    def _apply_preset(self, pid: str) -> None:
+        p = MOUNT_PRESETS[pid]
+        for key, val in p["values"].items():
+            if key == "vfs_cache_mode":
+                self.query_one("#m-vfsmode", Select).value = val
+            else:
+                self.query_one(f"#{self.FIELD_IDS[key]}", Input).value = val
+        self._preset_cache = suggest_cache_size(p["cache_gb"])
+        self.query_one("#m-cache", Input).value = self._preset_cache
+
+    def _matches_preset(self, pid: str) -> bool:
+        p = MOUNT_PRESETS[pid]
+        for key, val in p["values"].items():
+            if key == "vfs_cache_mode":
+                if str(self.query_one("#m-vfsmode", Select).value) != val:
+                    return False
+            elif self.query_one(f"#{self.FIELD_IDS[key]}", Input).value.strip() != val:
+                return False
+        return True
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        event.stop()
+        sid = event.select.id
+        if sid == "m-preset" and event.value != Select.BLANK:
+            pid = str(event.value)
+            self.query_one("#m-preset-desc", Label).update(self._preset_desc(pid))
+            if pid != MOUNT_CUSTOM and not self._matches_preset(pid):
+                self._apply_preset(pid)
+        elif sid == "m-remote":
+            if not self.existing:
+                self._autofill_from_remote()
+        elif sid == "m-vfsmode":
+            self._maybe_mark_custom()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        event.stop()
+        if event.input.id == "m-subpath" and not self.existing:
+            self._autofill_from_remote()
+        elif event.input.id in self.FIELD_IDS.values() and event.input.id != "m-cache":
+            self._maybe_mark_custom()
+
+    def _maybe_mark_custom(self) -> None:
+        """Typing your own value switches the preset dropdown to Custom so it never lies."""
+        sel = self.query_one("#m-preset", Select)
+        pid = "" if sel.value == Select.BLANK else str(sel.value)
+        if pid in MOUNT_PRESETS and not self._matches_preset(pid):
+            with self.prevent(Select.Changed):
+                sel.value = MOUNT_CUSTOM
+            self.query_one("#m-preset-desc", Label).update(self._preset_desc(MOUNT_CUSTOM))
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
         if event.button.id == "cancel":
             self.dismiss(None)
             return
 
+        if event.button.id == "m-browse":
+            remote = self._remote_value()
+            if not remote:
+                self.app.notify("Pick a remote first.", severity="warning")
+                return
+            sub_in = self.query_one("#m-subpath", Input)
+
+            def chosen(path: str | None) -> None:
+                if path is not None:
+                    sub_in.value = path
+
+            self.app.push_screen(FolderBrowserModal(remote, remote, sub_in.value.strip(),
+                                                    title="📂 Choose the Folder to Mount"), chosen)
+            return
+
         if event.button.id == "apply-fixes":
-            self.query_one("#m-vfsmode", Input).value = "full"
-            if not self.query_one("#m-cache", Input).value.strip():
-                self.query_one("#m-cache", Input).value = "10G"
-            if not self.query_one("#m-dircache", Input).value.strip():
-                self.query_one("#m-dircache", Input).value = "60s"
-            if not self.query_one("#m-poll", Input).value.strip():
-                self.query_one("#m-poll", Input).value = "30s"
-            if self.query_one("#m-buffer", Input).value.strip() in ("", "16M", "0"):
+            self.query_one("#m-vfsmode", Select).value = "full"
+            for key, default in (("cache_size", "10G"), ("dir_cache_time", "60s"), ("poll_interval", "30s")):
+                inp = self.query_one(f"#{self.FIELD_IDS[key]}", Input)
+                if not inp.value.strip():
+                    inp.value = default
+            if (self.existing or {}).get("preset") != "small" and \
+                    self.query_one("#m-buffer", Input).value.strip() in ("", "16M", "0"):
                 self.query_one("#m-buffer", Input).value = "64M"
             if self.query_one("#m-readahead", Input).value.strip() in ("", "0"):
                 self.query_one("#m-readahead", Input).value = "128M"
@@ -5637,39 +7530,50 @@ class MountEditorModal(ModalScreen[dict | None]):
             event.button.disabled = True
             return
 
-        name = self.query_one("#m-name", Input).value.strip().replace(" ", "-")
-        remote = self.query_one("#m-remote", Input).value.strip()
+        if event.button.id != "save":
+            return
+        name = re.sub(r"[^A-Za-z0-9_-]+", "-", self.query_one("#m-name", Input).value.strip()).strip("-")
+        remote_name = self._remote_value()
+        sub = self.query_one("#m-subpath", Input).value.strip().strip("/")
+        if is_rclone_remote(sub):  # a full remote:path was typed into the folder box
+            remote_name, sub = split_remote_spec(sub)
         path = os.path.expanduser(self.query_one("#m-path", Input).value.strip())
-        vfs_mode = self.query_one("#m-vfsmode", Input).value.strip() or "full"
-        cache = self.query_one("#m-cache", Input).value.strip() or "10G"
-        dir_cache = self.query_one("#m-dircache", Input).value.strip() or "60s"
-        poll_interval = self.query_one("#m-poll", Input).value.strip() or "30s"
-        buffer_size = self.query_one("#m-buffer", Input).value.strip() or "64M"
-        read_ahead = self.query_one("#m-readahead", Input).value.strip() or "128M"
-        enable = self.query_one("#m-enable", Checkbox).value
-
-        if name and remote and path:
-            self.dismiss({
-                "name": name,
-                "remote": remote,
-                "mount_point": path,
-                "vfs_cache_mode": vfs_mode,
-                "cache_size": cache,
-                "cache_age": (self.existing or {}).get("cache_age", "48h"),
-                "dir_cache_time": dir_cache,
-                "poll_interval": poll_interval,
-                "buffer_size": buffer_size,
-                "read_ahead": read_ahead,
-                "transfers": (self.existing or {}).get("transfers", "8"),
-                "fast_list": False,
-                "unit_type": "notify",
-                "has_lazy_unmount": True,
-                "has_pre_unmount": True,
-                "has_mkdir_pre": True,
-                "restart_policy": "on-failure",
-                "scope": "user",
-                "enable": enable,
-            })
+        if not remote_name:
+            self.app.notify("Choose an rclone remote to mount.", severity="error")
+            return
+        if not name or not path:
+            self.app.notify("Fill in the service name and mount point.", severity="error")
+            return
+        vals = {k: self.query_one(f"#{fid}", Input).value.strip() or self.DEFAULTS.get(k, "")
+                for k, fid in self.FIELD_IDS.items()}
+        vals["cache_size"] = vals["cache_size"] or "10G"
+        vfs = self.query_one("#m-vfsmode", Select).value
+        vals["vfs_cache_mode"] = "full" if vfs == Select.BLANK else str(vfs)
+        if not vals["transfers"].isdigit():
+            self.app.notify("Parallel uploads must be a number.", severity="error")
+            return
+        preset_sel = self.query_one("#m-preset", Select).value
+        result = {
+            "name": name,
+            "remote": remote_name + sub,
+            "mount_point": path,
+            **vals,
+            "preset": MOUNT_CUSTOM if preset_sel == Select.BLANK else str(preset_sel),
+            "fast_list": False,
+            "unit_type": "notify",
+            "has_lazy_unmount": True,
+            "has_pre_unmount": True,
+            "has_mkdir_pre": True,
+            "restart_policy": "on-failure",
+            "scope": "user",
+            "enable": self.query_one("#m-enable", Checkbox).value,
+        }
+        if self.validate:
+            err = self.validate(result)
+            if err:
+                self.app.notify(err, severity="error", timeout=15)
+                return
+        self.dismiss(result)
 
 
 class SyncAuditModal(ModalScreen[str | None]):
@@ -5715,66 +7619,332 @@ class SyncAuditModal(ModalScreen[str | None]):
             self.dismiss(None)
 
 
-class AddSyncModal(ModalScreen[dict | None]):
-    def __init__(self, existing: dict | None = None):
+class SyncJobModal(ModalScreen[dict | None]):
+    """Add / edit a sync job: pick local or an rclone remote for each side, then type the path in it."""
+
+    TRIGGER_HINTS = {
+        "manual": "Runs only when you press ▶ Sync Selected Now (or run its script yourself).",
+        "realtime": "A systemd user service syncs whenever the watched side(s) change, a few seconds after "
+                    "changes settle, and once at start-up.",
+        "cron-user": "Runs on the schedule below from your own crontab, as you.",
+        "cron-root": "Runs on the schedule below from root's crontab, as root — only for folders your user "
+                     "can't read. Files it creates locally are owned by root. Its script is installed to "
+                     "/usr/local/lib/backupmanager. You'll be asked for your sudo password.",
+    }
+
+    def __init__(self, existing: dict | None = None, remotes: list[dict] | None = None,
+                 prefill: dict | None = None, validate=None):
         super().__init__()
         self.existing = existing
+        self.remotes = remotes if remotes is not None else get_rclone_remotes_detailed()
+        self.prefill = prefill or {}
+        self.validate = validate
+
+    def _kind_options(self, current: str) -> list[tuple[str, str]]:
+        opts = [("💻 Local folder", LOCAL_SOURCE)] + [
+            (f"☁️ {r['name']}  ({r['type']})", r["name"]) for r in self.remotes]
+        if current and current not in [v for _, v in opts]:
+            opts.append((f"⚠️ {current}  (not in your rclone config)", current))
+        return opts
+
+    @staticmethod
+    def _split(loc: str) -> tuple[str, str]:
+        if not loc:
+            return LOCAL_SOURCE, ""
+        if is_rclone_remote(loc):
+            return split_remote_spec(loc)
+        return LOCAL_SOURCE, loc
+
+    def _side(self, key: str, title: str, loc: str) -> ComposeResult:
+        kind, path = self._split(loc)
+        yield Label(f"[bold]{title}[/bold]")
+        with Horizontal(classes="form-row"):
+            yield Select(self._kind_options(kind), value=kind, allow_blank=False, id=f"s-{key}-kind",
+                         classes="sync-kind")
+            yield Input(value=path, id=f"s-{key}-path", classes="sync-path")
+            yield Button("📂 Browse…", id=f"s-{key}-browse", classes="sync-browse")
+        yield Label("", id=f"s-{key}-hint", classes="hint")
 
     def compose(self) -> ComposeResult:
-        s = self.existing or {}
-        current_mode = s.get("mode", "oneway")
-        if current_mode not in ("oneway", "bisync", "copy"):
-            current_mode = "oneway"
-        with Container(id="modal-box"):
-            yield Label("Edit Sync Mapping" if self.existing else "Add Sync Mapping", classes="modal-title")
-            yield Label("Description / Label (optional):")
-            yield Input(value=s.get("label", ""), placeholder="photos to myremote", id="s-label")
-            yield Label("Sync Direction / Mode:")
-            yield Select(
-                [
-                    ("One-Way Sync (rclone sync — Local → Dest)", "oneway"),
-                    ("Two-Way Sync (rclone bisync — Bidirectional ↔)", "bisync"),
-                    ("Copy (rclone copy — Local → Dest, never deletes at Dest)", "copy"),
-                ],
-                value=current_mode,
-                allow_blank=False,
-                id="s-mode",
-            )
-            yield Label("Local Source Directory (Path 1):")
-            yield Input(value=s.get("source", ""), placeholder="/home/user/data/library", id="s-src")
-            yield Label("Destination (Path 2 — Rclone remote:path OR local path):")
-            yield Input(value=s.get("dest", ""), placeholder="myremote:pictures", id="s-dst")
-            yield Label(
-                "[dim]Note: Two-way bisync runs an automatic --resync baseline on first run, "
-                "uses --conflict-resolve newer, and polls remotely per Global Sync Settings.[/dim]"
-            )
-            yield Checkbox("Ensure .sync safety marker exists in source folder", value=True, id="s-marker")
+        s = {**self.prefill, **(self.existing or {})}
+        dests = sync_dests(s)
+        mode = s.get("mode", "oneway") if s.get("mode") in ("oneway", "bisync", "copy") else "oneway"
+        trigger = s.get("trigger", "manual") if s.get("trigger") in dict(SYNC_TRIGGERS) else "manual"
+        sched = s.get("schedule", "0 * * * *")
+        sched_values = [v for _, v in SYNC_SCHEDULES]
+        with Container(id="modal-box-wide"):
+            yield Label(f"Edit Sync Job: {s.get('label') or s.get('id')}" if self.existing else "Add Sync Job",
+                        classes="modal-title")
+            with Horizontal(classes="form-row"):
+                with Vertical(classes="form-col"):
+                    yield Label("Name (optional):")
+                    yield Input(value=s.get("label", ""), placeholder="e.g. Photos to Thor", id="s-label")
+                with Vertical(classes="form-col"):
+                    yield Label("Mode:")
+                    yield Select(SYNC_MODES, value=mode, allow_blank=False, id="s-mode")
+            yield from self._side("src", "Path 1 — from (source)", s.get("source", ""))
+            yield from self._side("dst", "Path 2 — to (destination)", dests[0] if dests else "")
+            yield Label("Also send Path 1 to (optional, one-way/copy only — full locations, comma-separated):")
+            yield Input(value=", ".join(dests[1:]), placeholder="e.g. gdrive:Backups/Photos, /mnt/usb/photos",
+                        id="s-extra")
+            yield Label("\n[bold]When should it run?[/bold]")
+            # SYNC_TRIGGERS is (id, label); a Select wants (label, value).
+            yield Select([(label, tid) for tid, label in SYNC_TRIGGERS], value=trigger, allow_blank=False,
+                         id="s-trigger")
+            with Horizontal(classes="form-row", id="s-watch-row"):
+                yield Label("Watch for changes in:", classes="inline-chk")
+                yield Select(self._watch_options(mode), value=sync_watch_sides({**s, "mode": mode}),
+                             allow_blank=False, id="s-watch")
+            with Horizontal(classes="form-row", id="s-timing-row"):
+                for key, label, ph in (
+                        ("settle_seconds", "Wait after the last change", "settle"),
+                        ("max_wait_seconds", "Sync anyway after (busy folder)", "maxwait"),
+                        ("bisync_poll_seconds", "Check remote sides every", "poll")):
+                    g = int(self._app_state().get(key, SYNC_TIMING_DEFAULTS[key]))
+                    with Vertical(classes="form-col"):
+                        yield Label(f"{label}:")
+                        yield Input(value=fmt_duration(int(s[key])) if s.get(key) not in (None, "") else "",
+                                    placeholder=f"default {fmt_duration(g)} (e.g. 10s, 2m, 1h)", id=f"s-{ph}")
+            with Horizontal(classes="form-row", id="s-sched-row"):
+                yield Select(SYNC_SCHEDULES + [("✏️ Custom cron schedule…", CUSTOM_CHOICE)],
+                             value=sched if sched in sched_values else CUSTOM_CHOICE, allow_blank=False,
+                             id="s-sched")
+                yield Input(value=sched, placeholder="min hour day month weekday, e.g. 30 1 * * *", id="s-cron")
+            yield Label("", id="s-trigger-hint", classes="hint")
+            yield Checkbox("Two-way: compare files by checksum (slow)", value=bool(s.get("download_hash")),
+                           id="s-dlhash")
+            yield Label("Downloads remote files to hash them, so it uses data on every run. Only needed for "
+                        "remotes like Seafile that can't report modification times, where an edit that keeps "
+                        "the file size would otherwise never be noticed.", classes="check-hint")
+            yield Checkbox("Create the .sync safety markers now", value=True, id="s-marker")
+            yield Label("Puts a .sync file in Path 1 and Path 2. A job only runs when BOTH sides have one — "
+                        "this protects against syncing an unmounted drive or the wrong folder.", classes="check-hint")
             with Horizontal(classes="modal-buttons"):
-                yield Button("Save Sync Pair", variant="primary", id="save")
+                yield Button("Save Sync Job", variant="primary", id="save")
                 yield Button("Cancel", id="cancel")
 
+    def on_mount(self) -> None:
+        for key in ("src", "dst"):
+            self._update_side_hint(key)
+        self._update_trigger_ui()
+
+    def _kind(self, key: str) -> str:
+        v = self.query_one(f"#s-{key}-kind", Select).value
+        return LOCAL_SOURCE if v == Select.BLANK else str(v)
+
+    def _update_side_hint(self, key: str) -> None:
+        kind = self._kind(key)
+        inp = self.query_one(f"#s-{key}-path", Input)
+        hint = self.query_one(f"#s-{key}-hint", Label)
+        if kind == LOCAL_SOURCE:
+            inp.placeholder = "Full path, e.g. /home/you/Photos"
+            hint.update("Type the full folder path on this computer (or Browse).")
+        else:
+            inp.placeholder = f"Path inside {kind}, e.g. Backups/Photos (blank = the whole remote)"
+            hint.update(f"Type the folder inside [bold]{kind}[/bold] → {self._location(key) or kind}")
+
+    def _location(self, key: str) -> str:
+        kind = self._kind(key)
+        raw = self.query_one(f"#s-{key}-path", Input).value.strip()
+        if kind == LOCAL_SOURCE:
+            if is_rclone_remote(raw):
+                return raw
+            return os.path.expanduser(raw) if raw else ""
+        if is_rclone_remote(raw):  # a full remote:path was pasted in
+            return raw
+        return join_location(kind, raw.strip("/"))
+
+    def _app_state(self) -> dict:
+        return getattr(self.app, "state", None) or {}
+
+    def _timing_value(self, key: str) -> int:
+        """The value typed in the editor, else the global default."""
+        ids = {"settle_seconds": "s-settle", "max_wait_seconds": "s-maxwait", "bisync_poll_seconds": "s-poll"}
+        try:
+            v = parse_duration(self.query_one(f"#{ids[key]}", Input).value)
+        except Exception:
+            v = None
+        return v if v is not None else int(self._app_state().get(key, SYNC_TIMING_DEFAULTS[key]))
+
+    @staticmethod
+    def _watch_options(mode: str) -> list[tuple[str, str]]:
+        if mode != "bisync":
+            return [("Path 1 (the source) — one-way and copy jobs only send Path 1's changes", "path1")]
+        return [("Both paths — recommended for two-way sync", "both"),
+                ("Path 1 only", "path1"), ("Path 2 only", "path2")]
+
+    def _watch_desc(self) -> str:
+        """How each watched side is watched: local folders instantly, remotes on an interval."""
+        wv = self.query_one("#s-watch", Select).value
+        sides = "path1" if wv == Select.BLANK else str(wv)
+        poll = self._timing_value("bisync_poll_seconds")
+        parts = []
+        for key, label, want in (("src", "Path 1", sides != "path2"), ("dst", "Path 2", sides != "path1")):
+            if not want:
+                continue
+            if self._kind(key) == LOCAL_SOURCE:
+                parts.append(f"{label}: changes noticed instantly, synced {fmt_duration(self._timing_value('settle_seconds'))}"
+                             f" after the last one (at most {fmt_duration(self._timing_value('max_wait_seconds'))} "
+                             "while it keeps changing)")
+            elif poll > 0:
+                parts.append(f"{label}: a remote, checked every {fmt_duration(poll)}")
+            else:
+                parts.append(f"{label}: a remote — [red]never checked (remote check interval is 0)[/red]")
+        return "\n".join(parts)
+
+    def _update_trigger_ui(self) -> None:
+        tv = self.query_one("#s-trigger", Select).value
+        trig = "manual" if tv == Select.BLANK else str(tv)
+        row = self.query_one("#s-sched-row")
+        if trig.startswith("cron-"):
+            row.remove_class("hidden")
+        else:
+            row.add_class("hidden")
+        custom = self.query_one("#s-sched", Select).value == CUSTOM_CHOICE
+        cron_in = self.query_one("#s-cron", Input)
+        if custom:
+            cron_in.remove_class("hidden")
+        else:
+            cron_in.add_class("hidden")
+        hint = self.TRIGGER_HINTS.get(trig, "")
+        for rid in ("#s-watch-row", "#s-timing-row"):
+            row = self.query_one(rid)
+            if trig == "realtime":
+                row.remove_class("hidden")
+            else:
+                row.add_class("hidden")
+        if trig == "realtime":
+            hint = f"{hint}\n{self._watch_desc()}"
+        self.query_one("#s-trigger-hint", Label).update(hint)
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        event.stop()
+        sid = event.select.id or ""
+        if sid in ("s-src-kind", "s-dst-kind"):
+            key = sid.split("-")[1]
+            inp = self.query_one(f"#s-{key}-path", Input)
+            if self._kind(key) != LOCAL_SOURCE and inp.value.startswith(("/", "~")):
+                inp.value = ""
+            self._update_side_hint(key)
+            self._update_trigger_ui()
+        elif sid == "s-mode":
+            sel = self.query_one("#s-watch", Select)
+            mode = str(event.value)
+            cur = sel.value
+            opts = self._watch_options(mode)
+            with self.prevent(Select.Changed):
+                sel.set_options(opts)
+                sel.value = cur if cur in [v for _, v in opts] else opts[0][1]
+            self._update_trigger_ui()
+        elif sid in ("s-trigger", "s-sched", "s-watch"):
+            if sid == "s-sched" and event.value not in (Select.BLANK, CUSTOM_CHOICE):
+                self.query_one("#s-cron", Input).value = str(event.value)
+            self._update_trigger_ui()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        event.stop()
+        if event.input.id in ("s-src-path", "s-dst-path"):
+            self._update_side_hint(event.input.id.split("-")[1])
+        elif event.input.id in ("s-settle", "s-maxwait", "s-poll"):
+            self._update_trigger_ui()
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "cancel":
+        event.stop()
+        bid = event.button.id or ""
+        if bid == "cancel":
             self.dismiss(None)
             return
-        label = self.query_one("#s-label", Input).value.strip()
-        mode_sel = self.query_one("#s-mode", Select)
-        mode = str(mode_sel.value) if mode_sel.value != Select.BLANK else "oneway"
-        src = os.path.expanduser(self.query_one("#s-src", Input).value.strip())
-        dst = self.query_one("#s-dst", Input).value.strip()
-        if ":" not in dst:
-            dst = os.path.expanduser(dst)
-        if "," in dst and mode == "bisync":
-            mode = "oneway"
-        marker = self.query_one("#s-marker", Checkbox).value
-        if src and dst:
-            self.dismiss({
-                "label": label,
-                "source": src,
-                "dest": dst,
-                "mode": mode,
-                "create_marker": marker,
-            })
+        if bid in ("s-src-browse", "s-dst-browse"):
+            key = bid.split("-")[1]
+            kind = self._kind(key)
+            inp = self.query_one(f"#s-{key}-path", Input)
+            start = inp.value.strip()
+            if kind == LOCAL_SOURCE and not start:
+                start = str(HOME)
+
+            def chosen(path: str | None) -> None:
+                if path is not None:
+                    inp.value = path
+
+            self.app.push_screen(FolderBrowserModal(kind, "Local disk" if kind == LOCAL_SOURCE else kind, start,
+                                                    title=f"📂 Choose {'Path 1' if key == 'src' else 'Path 2'}"),
+                                 chosen)
+            return
+        if bid != "save":
+            return
+
+        src, dst = self._location("src"), self._location("dst")
+        if not src or (not is_rclone_remote(src) and not os.path.isabs(src)):
+            self.app.notify("Path 1: type a full local path (starting with /) or pick a remote.", severity="error")
+            return
+        if not dst or (not is_rclone_remote(dst) and not os.path.isabs(dst)):
+            self.app.notify("Path 2: type a full local path (starting with /) or pick a remote.", severity="error")
+            return
+        extra = [x.strip() for x in self.query_one("#s-extra", Input).value.split(",") if x.strip()]
+        extra = [x if is_rclone_remote(x) else os.path.expanduser(x) for x in extra]
+        if any(not is_rclone_remote(x) and not os.path.isabs(x) for x in extra):
+            self.app.notify("Extra destinations must be full paths (/…) or remote:path.", severity="error")
+            return
+        mode = str(self.query_one("#s-mode", Select).value)
+        if mode == "bisync" and extra:
+            self.app.notify("Two-way sync works between exactly two places — remove the extra destinations "
+                            "or use one-way / copy.", severity="error")
+            return
+        tv = self.query_one("#s-trigger", Select).value
+        trigger = "manual" if tv == Select.BLANK else str(tv)
+        wv = self.query_one("#s-watch", Select).value
+        watch = "path1" if wv == Select.BLANK else str(wv)
+        timing: dict = {}
+        for key, iid, label in (("settle_seconds", "s-settle", "Wait after the last change"),
+                                ("max_wait_seconds", "s-maxwait", "Sync anyway after"),
+                                ("bisync_poll_seconds", "s-poll", "Check remote sides every")):
+            raw = self.query_one(f"#{iid}", Input).value.strip()
+            if not raw:
+                timing[key] = ""  # use the global setting
+                continue
+            val = parse_duration(raw)
+            if val is None:
+                self.app.notify(f"{label}: '{raw}' isn't a duration — use e.g. 45, 45s, 2m or 1h.", severity="error")
+                return
+            timing[key] = val
+        if trigger == "realtime":
+            settle, maxw = self._timing_value("settle_seconds"), self._timing_value("max_wait_seconds")
+            if settle < 1:
+                self.app.notify("Wait after the last change must be at least 1 second.", severity="error")
+                return
+            if maxw < settle:
+                self.app.notify("'Sync anyway after' must be at least as long as the wait after the last change.",
+                                severity="error")
+                return
+            problem = realtime_watch_problem({"source": src, "dest": ",".join([dst] + extra), "mode": mode,
+                                              "watch": watch}, self._timing_value("bisync_poll_seconds"))
+            if problem:
+                self.app.notify(problem, severity="error", timeout=12)
+                return
+        sv = self.query_one("#s-sched", Select).value
+        schedule = self.query_one("#s-cron", Input).value.strip() if sv == CUSTOM_CHOICE else str(sv)
+        if trigger.startswith("cron-") and not valid_cron_expr(schedule):
+            self.app.notify(f"'{schedule}' isn't a valid cron schedule (5 fields: min hour day month weekday, "
+                            "or @hourly / @daily / @weekly).", severity="error")
+            return
+        res = {
+            "label": self.query_one("#s-label", Input).value.strip(),
+            "source": src.rstrip("/") if src != "/" else src,
+            "dest": ",".join([dst] + extra),
+            "mode": mode,
+            "trigger": trigger,
+            "schedule": schedule,
+            "create_marker": self.query_one("#s-marker", Checkbox).value,
+            "download_hash": mode == "bisync" and self.query_one("#s-dlhash", Checkbox).value,
+            "watch": watch if mode == "bisync" else "path1",
+            **timing,
+        }
+        if self.validate:
+            err = self.validate(res)
+            if err:
+                self.app.notify(err, severity="error", timeout=15)
+                return
+        self.dismiss(res)
 
 
 class NetworkScanModal(ModalScreen[dict | None]):
@@ -6032,8 +8202,9 @@ class CopyModal(ModalScreen[dict | None]):
                            id="cp-update")
             yield Checkbox("Skip files that already exist at the destination (--ignore-existing)", value=False,
                            id="cp-ignore-existing")
-            yield Checkbox("Also save as a real-time Copy mapping (local source only — keeps copying new changes)",
-                           value=False, id="cp-save")
+            yield Checkbox("Also save as a Copy sync job", value=False, id="cp-save")
+            yield Label("Opens the sync job editor afterwards so you can choose manual, real-time or scheduled.",
+                        classes="check-hint")
             with Horizontal(classes="modal-buttons"):
                 yield Button("Start Copy", variant="success", id="cp-start")
                 yield Button("Cancel", id="cp-cancel")
@@ -6130,8 +8301,9 @@ class FolderBrowserModal(ModalScreen[str | None]):
     For a remote the result is relative to the remote ('' = its root); for local it's absolute.
     """
 
-    def __init__(self, source: str, source_label: str, start: str = ""):
+    def __init__(self, source: str, source_label: str, start: str = "", title: str = "📂 Choose a Folder to Scan"):
         super().__init__()
+        self.title_text = title
         self.source = source
         self.source_label = source_label
         self.local = source == LOCAL_SOURCE
@@ -6144,14 +8316,14 @@ class FolderBrowserModal(ModalScreen[str | None]):
     def _child(self, name: str) -> str:
         return os.path.join(self.current, name) if self.local else "/".join(p for p in (self.current, name) if p)
 
-    def _parent(self) -> str:
+    def _parent_path(self) -> str:
         if self.local:
             return str(Path(self.current).parent)
         return self.current.rpartition("/")[0]
 
     def compose(self) -> ComposeResult:
         with Container(id="modal-box-wide"):
-            yield Label(f"📂 Choose a Folder to Scan — {self.source_label}", classes="modal-title")
+            yield Label(f"{self.title_text} — {self.source_label}", classes="modal-title")
             yield Label("", id="fb-current")
             with Horizontal(classes="toolbar"):
                 yield Button("⬆ Up", id="fb-up")
@@ -6159,7 +8331,8 @@ class FolderBrowserModal(ModalScreen[str | None]):
             yield Label("", id="fb-status")
             yield DataTable(id="fb-table")
             with Horizontal(classes="modal-buttons"):
-                yield Button("Select This Folder", variant="success", id="fb-select")
+                yield Button("✔ Select Highlighted Folder", variant="success", id="fb-select")
+                yield Button("Use Current Folder", variant="primary", id="fb-select-current")
                 yield Button("Cancel", id="fb-cancel")
 
     def on_mount(self) -> None:
@@ -6175,14 +8348,15 @@ class FolderBrowserModal(ModalScreen[str | None]):
         self.query_one("#fb-status", Label).update("⏳ Listing folders…" + ("" if self.local else " (asking rclone)"))
         self.query_one("#fb-table", DataTable).clear()
         self.query_one("#fb-up", Button).disabled = (path in ("", "/")) if not self.local else path == "/"
+        self._update_select_buttons()
         self._list_worker(path)
 
     @work(thread=True, exclusive=True)
     def _list_worker(self, path: str) -> None:
         folders, err = list_subfolders(self.source, path)
-        self.app.call_from_thread(self._show, path, folders, err)
+        self.app.call_from_thread(self._show_folders, path, folders, err)
 
-    def _show(self, path: str, folders: list[str], err: str) -> None:
+    def _show_folders(self, path: str, folders: list[str], err: str) -> None:
         if path != self.current or not self.is_mounted:
             return  # the user already moved on to another folder
         self.folders = folders
@@ -6194,10 +8368,36 @@ class FolderBrowserModal(ModalScreen[str | None]):
         if err:
             status.update(f"[red]Couldn't list this folder: {err}[/red]")
         elif not folders:
-            status.update("[dim]No subfolders here. 'Select This Folder' scans this one.[/dim]")
+            status.update("[dim]No subfolders here — 'Use Current Folder' picks this one.[/dim]")
         else:
-            status.update(f"{len(folders)} folder(s). Enter/click opens one; 'Select This Folder' picks the current one.")
+            status.update(f"{len(folders)} folder(s). Arrow keys highlight · Enter/click opens · "
+                          "✔ picks the highlighted folder · 'Use Current Folder' picks the one you're in.")
         t.focus()
+        self._update_select_buttons()
+
+    def _highlighted(self) -> str | None:
+        t = self.query_one("#fb-table", DataTable)
+        idx = t.cursor_row
+        if self.folders and idx is not None and 0 <= idx < len(self.folders):
+            return self._child(self.folders[idx])
+        return None
+
+    @staticmethod
+    def _short(path: str) -> str:
+        name = path.rstrip("/").rsplit("/", 1)[-1] or path
+        return name if len(name) <= 28 else name[:25] + "…"
+
+    def _update_select_buttons(self) -> None:
+        hl = self._highlighted()
+        sel = self.query_one("#fb-select", Button)
+        sel.disabled = hl is None
+        sel.label = f"✔ Select '{self._short(hl)}'" if hl else "✔ Select Highlighted Folder"
+        cur = self.current or (self.source if not self.local else "/")
+        self.query_one("#fb-select-current", Button).label = f"Use Current Folder ('{self._short(cur)}')"
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        event.stop()
+        self._update_select_buttons()
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         event.stop()  # don't let the app's copy-row-to-clipboard handler see this
@@ -6222,11 +8422,49 @@ class FolderBrowserModal(ModalScreen[str | None]):
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
         if event.button.id == "fb-up":
-            self._load(self._parent())
+            self._load(self._parent_path())
         elif event.button.id == "fb-select":
+            # The highlighted row — what people expect "Select" to mean (it used to return the
+            # folder you were *in*, e.g. /home/you instead of the highlighted /home/you/Photos).
+            self.dismiss(self._highlighted() or self.current)
+        elif event.button.id == "fb-select-current":
             self.dismiss(self.current)
         elif event.button.id == "fb-cancel":
             self.dismiss(None)
+
+
+def add_folder_to_textarea(screen, area) -> None:
+    """Open the folder browser and append the chosen folder as a new line of `area`."""
+    lines = parse_source_lines(area.text)
+    start = lines[-1] if lines else str(HOME)
+
+    def chosen(path: str | None) -> None:
+        if not path:
+            return
+        cur = parse_source_lines(area.text)
+        if path not in cur:
+            cur.append(path)
+        area.load_text("\n".join(cur))
+
+    screen.app.push_screen(FolderBrowserModal(LOCAL_SOURCE, "Local disk", start,
+                                              title="📂 Add a Folder to Back Up"), chosen)
+
+
+def split_checkbox_label(text: str, limit: int = 70) -> tuple[str, str]:
+    """Split a long checkbox label into (short label, explanation shown below it)."""
+    if len(text) <= limit:
+        return text, ""
+    i = text.find(" — ")
+    if 0 < i <= limit:
+        rest = text[i + 3:].strip()
+        return text[:i].rstrip(), rest[:1].upper() + rest[1:]
+    if text.endswith(")"):
+        i = text.rfind(" (")
+        if 0 < i <= limit:
+            rest = text[i + 2:-1].strip()
+            return text[:i].rstrip(), rest[:1].upper() + rest[1:]
+    cut = text.rfind(" ", 0, limit)
+    return text[:cut] + "…", "…" + text[cut + 1:]
 
 
 class FormModal(ModalScreen[dict | None]):
@@ -6276,8 +8514,19 @@ class FormModal(ModalScreen[dict | None]):
                     values = [v for _, v in opts]
                     val = f.get("value") if f.get("value") in values else values[0]
                     yield Select(opts, value=val, allow_blank=False, id=f"f-{f['id']}")
+                elif kind == "paths":
+                    yield Label(f["label"])
+                    yield TextArea("\n".join(f.get("value") or []), id=f"f-{f['id']}", classes="form-paths")
+                    with Horizontal(classes="toolbar"):
+                        yield Button("📂 Add Folder…", variant="primary", id=f"f-{f['id']}-add")
+                        yield Label("[dim]One folder per line — type paths or add them with the browser.[/dim]",
+                                    classes="inline-chk")
                 elif kind == "checkbox":
-                    yield Checkbox(f["label"], value=bool(f.get("value")), id=f"f-{f['id']}")
+                    # Checkbox labels can't wrap: keep the box label short, explain underneath.
+                    short, rest = split_checkbox_label(f["label"])
+                    yield Checkbox(short, value=bool(f.get("value")), id=f"f-{f['id']}")
+                    if rest:
+                        yield Label(rest, classes="check-hint")
             with Horizontal(classes="modal-buttons"):
                 yield Button(self.confirm_label, variant=self.confirm_variant, id="form-ok")
                 yield Button("Cancel", id="form-cancel")
@@ -6295,11 +8544,15 @@ class FormModal(ModalScreen[dict | None]):
         if event.button.id == "form-cancel":
             self.dismiss(None)
             return
-        if event.button.id != "form-ok":
+        bid = event.button.id or ""
+        if bid.startswith("f-") and bid.endswith("-add"):
+            add_folder_to_textarea(self, self.query_one(f"#{bid[:-4]}", TextArea))
+            return
+        if bid != "form-ok":
             return
         values: dict = {}
         for f in self.fields:
-            if f["kind"] not in ("input", "select", "checkbox"):
+            if f["kind"] not in ("input", "select", "checkbox", "paths"):
                 continue
             try:
                 w = self.query_one(f"#f-{f['id']}")
@@ -6311,6 +8564,8 @@ class FormModal(ModalScreen[dict | None]):
                 values[f["id"]] = "" if w.value == Select.BLANK else str(w.value)
             elif isinstance(w, Checkbox):
                 values[f["id"]] = bool(w.value)
+            elif isinstance(w, TextArea):
+                values[f["id"]] = parse_source_lines(w.text)
         if self.validate:
             err = self.validate(values)
             if err:
@@ -6322,7 +8577,7 @@ class FormModal(ModalScreen[dict | None]):
 # --- MAIN TUI APP ---
 class BackupManagerApp(App):
     TITLE = "Backup Manager"
-    SUB_TITLE = "rclone · restic · borg · kopia · snapshots"
+    SUB_TITLE = f"v{APP_VERSION} · rclone · restic · borg · kopia · snapshots"
     CSS = """
     ModalScreen {
         align: center middle;
@@ -6498,6 +8753,11 @@ class BackupManagerApp(App):
     .hint {
         color: $text-muted;
         margin-top: 1;
+        width: 100%;
+    }
+    /* Labels size to their text by default, so long page headers were cut off at the edge. */
+    .view-pane > Label {
+        width: 100%;
     }
     .form-text {
         height: 14;
@@ -6511,6 +8771,69 @@ class BackupManagerApp(App):
     #disc-path {
         width: 1fr;
         margin-right: 1;
+    }
+    .sync-kind {
+        width: 34;
+        margin-right: 1;
+    }
+    .sync-path {
+        width: 1fr;
+        margin-right: 1;
+    }
+    .sync-browse {
+        width: auto;
+    }
+    #upd-changelog {
+        height: 1fr;
+        border: solid $primary;
+    }
+    #btn-update-available {
+        margin-left: 1;
+    }
+    .form-paths {
+        height: 6;
+        border: solid $accent;
+    }
+    .check-hint {
+        color: $text-muted;
+        padding: 0 0 1 4;
+    }
+    #s-watch {
+        width: 1fr;
+    }
+    #s-sched {
+        width: 40;
+        margin-right: 1;
+    }
+    #s-cron {
+        width: 1fr;
+    }
+    #cfg-scripts-dir {
+        width: 1fr;
+        margin-right: 1;
+    }
+    #m-subpath {
+        width: 1fr;
+        margin-right: 1;
+    }
+    #m-browse {
+        width: auto;
+    }
+    #m-preset-desc {
+        margin-top: 0;
+        margin-bottom: 1;
+    }
+    #cfgbak-source {
+        width: 34;
+        margin-right: 1;
+    }
+    #cfgbak-folder {
+        width: 1fr;
+        margin-right: 1;
+    }
+    #cfgbak-archives-table {
+        height: 8;
+        border: solid $primary;
     }
     #disc-target {
         width: 1fr;
@@ -6742,11 +9065,14 @@ class BackupManagerApp(App):
                 id="nav-tool-select",
             )
             yield Button("Checking dependencies…", id="btn-check-current-deps")
+            yield Button("⬆ Update", variant="success", id="btn-update-available", classes="hidden")
 
         with ContentSwitcher(initial="view-remotes", id="content-switcher"):
             with Vertical(id="view-remotes", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Button("Launch 'rclone config' Wizard", variant="primary", id="btn-rclone-config")
+                    yield Button("🗂️ Mount Selected Remote…", variant="success", id="btn-remote-mount")
+                    yield Button("🔁 Sync Selected Remote…", variant="success", id="btn-remote-sync")
                     yield Button("🔎 Find Backups on Selected Remote…", variant="primary", id="btn-remote-find-backups")
                     yield Button("- Remove Selected Remote", variant="error", id="btn-del-remote")
                     yield Button("Scan Existing Mount & Sync Services", variant="success", id="btn-scan-services")
@@ -6767,17 +9093,18 @@ class BackupManagerApp(App):
 
             with Vertical(id="view-syncs", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
-                    yield Button("+ Add Pair", variant="success", id="btn-add-sync")
-                    yield Button("Edit Pair", variant="primary", id="btn-edit-sync")
-                    yield Button("- Remove Pair", variant="error", id="btn-del-sync")
-                    yield Button("Audit & Optimize Syncs", variant="warning", id="btn-audit-sync")
-                    yield Button("Sync Selected Now", variant="primary", id="btn-sync-now")
-                    yield Button("Force Bisync --resync", variant="warning", id="btn-bisync-resync")
-                    yield Button("Restart Sync Daemon", variant="primary", id="btn-restart-sync")
+                    yield Button("+ Add Sync Job", variant="success", id="btn-add-sync")
+                    yield Button("Edit Job", variant="primary", id="btn-edit-sync")
+                    yield Button("- Remove Job", variant="error", id="btn-del-sync")
+                    yield Button("▶ Sync Selected Now", variant="primary", id="btn-sync-now")
+                    yield Button("Rebuild Two-Way Baseline…", variant="warning", id="btn-bisync-resync")
+                    yield Button("🧷 Create Missing .sync Markers", variant="warning", id="btn-sync-markers")
+                    yield Button("Audit & Optimize", variant="warning", id="btn-audit-sync")
                 with Horizontal(classes="toolbar"):
-                    yield Label("Sync User Service: checking...", id="sync-svc-status-label")
-                    yield Button("Install / Enable User Service", variant="success", id="btn-enable-sync-svc")
-                    yield Button("Disable / Remove User Service", variant="error", id="btn-disable-sync-svc")
+                    yield Label("Sync jobs: checking...", id="sync-svc-status-label")
+                    yield Button("🔄 Restart Selected Real-time Job", variant="primary", id="btn-restart-sync")
+                    yield Button("📜 View Script", id="btn-sync-viewscript")
+                    yield Button("🔍 Re-check Markers", id="btn-sync-checkmarkers")
                 with Horizontal(classes="toolbar"):
                     yield Button("📋 Copy Files…", variant="success", id="btn-copy-files")
                     yield Label("[dim]One-off rclone copy between any local folder or remote — browse or type "
@@ -6794,11 +9121,12 @@ class BackupManagerApp(App):
             with Vertical(id="view-settings", classes="view-pane"):
                 yield Label("Discord Webhook URL (leave blank to disable):")
                 yield Input(value=self.state["discord_webhook"], id="cfg-webhook")
-                yield Label("Settle Seconds (debounce delay after local file change):")
+                yield Label("Default wait after the last local change before syncing, seconds (jobs can override):")
                 yield Input(value=str(self.state["settle_seconds"]), id="cfg-settle")
-                yield Label("Max Wait Seconds (force sync cap during continuous edits):")
+                yield Label("Default 'sync anyway after' while files keep changing, seconds (jobs can override):")
                 yield Input(value=str(self.state["max_wait_seconds"]), id="cfg-maxwait")
-                yield Label("Two-Way Bisync Remote Poll Interval Seconds (e.g. 900 = 15m, 0 = disabled):")
+                yield Label("Default remote check interval for real-time jobs that watch a remote side, seconds "
+                            "(e.g. 900 = 15m, 0 = never; jobs can override):")
                 yield Input(value=str(self.state.get("bisync_poll_seconds", 900)), id="cfg-bisync-poll")
                 yield Label("Max Concurrent Rclone Jobs:")
                 yield Input(value=str(self.state["max_concurrent_jobs"]), id="cfg-jobs")
@@ -6807,12 +9135,13 @@ class BackupManagerApp(App):
                     value=bool(self.state.get("auto_fix_stale_mounts", True)),
                     id="cfg-autofix-mounts",
                 )
-                yield Checkbox(
-                    "Run rclone-sync.sh as an enabled user systemd service (rclone-sync.service)",
-                    value=SYNC_SERVICE_PATH.exists(),
-                    id="cfg-enable-sync-service",
-                )
-                yield Button("Save & Regenerate Sync Script", variant="primary", id="btn-save-settings")
+                yield Label("Folder for generated sync scripts (one rclone-sync-<job>.sh per job):")
+                with Horizontal(classes="toolbar"):
+                    yield Input(value=str(sync_scripts_dir(self.state)), id="cfg-scripts-dir")
+                    yield Button("📂 Browse…", id="btn-settings-browse-scripts")
+                yield Label("[dim]Root-scheduled jobs always keep their script in /usr/local/lib/backupmanager. "
+                            "Each job's own trigger (manual, real-time or cron) is set in the job itself.[/dim]")
+                yield Button("Save & Regenerate Sync Scripts", variant="primary", id="btn-save-settings")
 
             with Vertical(id="view-restic", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
@@ -6822,6 +9151,7 @@ class BackupManagerApp(App):
                     yield Button("View Snapshots", variant="primary", id="btn-snap-restic")
                     yield Button("Prune Now", variant="warning", id="btn-prune-restic")
                     yield Button("Restore…", variant="warning", id="btn-restic-restore")
+                    yield Button("🗂️ Destinations…", variant="primary", id="btn-restic-dests")
                     yield Button("Enable / Toggle Timer", variant="primary", id="btn-toggle-restic-timer")
                     yield Button("- Remove Job", variant="error", id="btn-del-restic")
                 yield DataTable(id="restic-table")
@@ -6849,12 +9179,15 @@ class BackupManagerApp(App):
                 yield DataTable(id="btrfs-subvols-table")
 
             yield from self._compose_ssh_pane()
+            yield from self._compose_ssh_connect_pane()
             yield from self._compose_extra_panes()
+            yield from self._compose_cfgbak_pane()
+            yield from self._compose_updates_pane()
 
             with Vertical(id="view-logs", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Select(
-                        [("All Rclone & Backup Services", "ALL"), ("rclone-sync.service", "rclone-sync.service")],
+                        [("All Rclone & Backup Services", "ALL")],
                         value="ALL",
                         allow_blank=False,
                         id="log-unit-select",
@@ -6882,7 +9215,7 @@ class BackupManagerApp(App):
         mt.cursor_type = "row"
 
         st = self.query_one("#syncs-table", DataTable)
-        st.add_columns("Label", "Mode", "Local Source", "Destination", ".sync Marker")
+        st.add_columns("Job", "Mode", "Path 1", "Path 2", "Runs", "Status", "Last Run", ".sync Markers (1 · 2)")
         st.cursor_type = "row"
 
         ajt = self.query_one("#active-jobs-table", DataTable)
@@ -6946,24 +9279,26 @@ class BackupManagerApp(App):
         self.set_interval(0.6, self._flash_dependency_indicator)
         self.set_interval(0.25, self._flush_log_entries)
         self._start_freeze_watchdog()
-        self._upgrade_old_sync_script()
-
-    def _upgrade_old_sync_script(self) -> None:
-        """Older generated scripts logged rclone stats every second, flooding the log viewer."""
-        try:
-            text = SYNC_SCRIPT_PATH.read_text(errors="replace") if SYNC_SCRIPT_PATH.exists() else ""
-        except OSError:
-            return
-        if ("Auto-generated by rclone-tui" in text or "Auto-generated by backupmanager" in text) \
-                and "--stats=1s" in text:
-            write_sync_script_only(self.state)
-            self.set_status("🔧 Updated rclone-sync.sh (quieter progress logging). Use 'Restart Sync Daemon' "
-                            "on the Syncs page to apply it now.")
+        self._startup_sync_and_mount_fixes()
+        self._maybe_auto_check_updates()
 
     def _tick_active_jobs(self) -> None:
         # The /proc walk + per-job RC HTTP calls block the UI; only do it when visible.
         if self.current_view == "view-syncs":
             self.refresh_active_jobs_table()
+            self._refresh_last_run_column()
+
+    def _refresh_last_run_column(self) -> None:
+        """Cheap (one small file per job): keeps 'Last Run' current even for runs shorter than a tick."""
+        st = self.query_one("#syncs-table", DataTable)
+        jobs = self.state.get("syncs", [])
+        if st.row_count != len(jobs):
+            return
+        for row, j in enumerate(jobs):
+            try:
+                st.update_cell_at(Coordinate(row, 6), sync_last_run(j))
+            except Exception:
+                return
 
     def _switch_to_view(self, view_id: str) -> None:
         if view_id not in VIEW_TO_CATEGORY:
@@ -7005,9 +9340,12 @@ class BackupManagerApp(App):
             self.set_status(f"Nothing to copy for {label}.")
             return
         self.copy_to_clipboard(text)
-        backend = write_system_clipboard(text)
+        backend, verified = write_system_clipboard(text)
         line_count = len(text.splitlines())
-        self.set_status(f"📋 Copied {label} ({line_count} line(s)) to clipboard via {backend}.")
+        msg, severity = clipboard_result_message(f"{label} ({line_count} line(s))", backend, verified)
+        self.set_status(msg)
+        if not verified:
+            self.notify(msg.replace("🖥️ Show in Terminal", "Select & Copy Mode"), severity=severity, timeout=12)
 
     LOG_FLUSH_MAX_LINES = 300
 
@@ -7034,6 +9372,11 @@ class BackupManagerApp(App):
         ta.scroll_end(animate=False)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.data_table.id == "sshc-table":
+            h = self._sshc_selected()
+            if h:
+                self._ssh_open_session(h, self.query_one("#sshc-cmd", Input).value.strip())
+            return
         try:
             row_vals = event.data_table.get_row(event.row_key)
             row_text = " | ".join(str(v) for v in row_vals)
@@ -7043,26 +9386,40 @@ class BackupManagerApp(App):
 
     def _deps_for_view(self, view_id: str) -> list[str]:
         deps = list(VIEW_TO_DEPS.get(view_id, []))
+        if view_id == "view-cfgbak" and self._cfgbak_source() != LOCAL_SOURCE:
+            deps.append("rclone")
+        if view_id == "view-logs" and graphical_session():
+            deps.append("clipboard")  # the copy buttons; over SSH no clipboard tool could help
+        if view_id in ("view-syncs", "view-settings"):
+            trig = {j.get("trigger") for j in self.state.get("syncs", [])}
+            if "realtime" in trig:
+                deps.append("inotifywait")
+            if trig & {"cron-user", "cron-root"}:
+                deps.append("cron")
+            if "cron-root" in trig:
+                deps.append("sudo")
         if not self.state.get("discord_webhook"):
             deps = [d for d in deps if d != "curl"]  # only used for Discord notifications
         if view_id == "view-restic":
             # A restic repo on an rclone remote or sftp needs those tools too.
             for rj in self.state.get("restic_jobs", []):
-                repo = rj.get("repo", "")
-                if repo.startswith("rclone:") and "rclone" not in deps:
-                    deps.append("rclone")
-                if repo.startswith("sftp:") and "ssh" not in deps:
-                    deps.append("ssh")
+                for r in restic_repos(rj):
+                    repo = r.get("repo", "")
+                    if repo.startswith("rclone:") and "rclone" not in deps:
+                        deps.append("rclone")
+                    if repo.startswith("sftp:") and "ssh" not in deps:
+                        deps.append("ssh")
         engine = next((e for e, cfg in BACKUP_ENGINES.items() if cfg["view"] == view_id), None)
         if engine:
             for j in self.state.get("backup_jobs", []):
                 if j.get("engine") != engine:
                     continue
-                repo = j.get("repo", "")
-                if repo.startswith("rclone:") or is_rclone_remote(repo):
-                    deps.append("rclone")
-                if repo.startswith("ssh://"):
-                    deps.append("ssh")
+                for r in restic_repos(j):
+                    repo = r.get("repo", "")
+                    if repo.startswith("rclone:") or is_rclone_remote(repo):
+                        deps.append("rclone")
+                    if repo.startswith("ssh://"):
+                        deps.append("ssh")
                 if engine == "tar":
                     comp_dep = TAR_COMPRESSION.get(j.get("compression", "zstd"), (None, None, None))[2]
                     if comp_dep:
@@ -7379,19 +9736,24 @@ class BackupManagerApp(App):
             for s in self.state.get("syncs", []):
                 if _spec_uses_remote(s.get("source", ""), prefix):
                     removed_syncs += 1
+                    remove_sync_job(s)
                     continue
-                dest_parts = [d.strip() for d in s.get("dest", "").split(",") if d.strip()]
+                dest_parts = sync_dests(s)
                 remaining_dests = [d for d in dest_parts if not _spec_uses_remote(d, prefix)]
                 if len(remaining_dests) < len(dest_parts):
                     removed_syncs += 1
                     if remaining_dests:
-                        updated_syncs.append({**s, "dest": ",".join(remaining_dests)})
+                        old = dict(s)
+                        s["dest"] = ",".join(remaining_dests)
+                        apply_sync_job(self.state, s, old)
+                        updated_syncs.append(s)
+                    else:
+                        remove_sync_job(s)
                 else:
                     updated_syncs.append(s)
 
             if removed_syncs > 0:
                 self.state["syncs"] = updated_syncs
-                regenerate_sync_files(self.state)
 
             keep_restic = []
             for rj in self.state.get("restic_jobs", []):
@@ -7513,22 +9875,240 @@ class BackupManagerApp(App):
         else:
             self._offer_rclone_remotes_batch(verified, str(priv_path))
 
-    def _offer_enable_sync_service_if_missing(self, base_status: str) -> None:
-        if SYNC_SERVICE_PATH.exists():
-            self.set_status(base_status)
-            return
+    # --- SYNC JOBS (app side) ---
+    def _selected_sync_job(self, quiet: bool = False) -> dict | None:
+        st = self.query_one("#syncs-table", DataTable)
+        jobs = self.state.get("syncs", [])
+        if st.cursor_row is not None and 0 <= st.cursor_row < len(jobs):
+            return jobs[st.cursor_row]
+        if not quiet:
+            self.set_status("Select a sync job row first.")
+        return None
 
-        def handle_service_choice(should_enable: bool) -> None:
-            if should_enable:
-                ok, msg = install_sync_user_service(self.state, enable_now=True)
-                self.refresh_all()
-                if self.log_streaming:
-                    self.restart_log_stream()
-                self.set_status(f"✅ {msg}" if ok else f"⚠️ {msg}")
+    def _marker_cell(self, job: dict) -> str:
+        cache = getattr(self, "sync_marker_cache", {})
+        parts = []
+        for loc in [job["source"]] + sync_dests(job):
+            if is_rclone_remote(loc):
+                v = cache.get(loc, "?")
             else:
-                self.set_status(f"{base_status} (Service not enabled; run ~/scripts/rclone-sync.sh manually or enable anytime.)")
+                v = Path(os.path.expanduser(loc), ".sync").is_file()
+            parts.append({True: "✅", False: "❌", None: "⚠️"}.get(v, "…"))
+        return f"{parts[0]} · {' '.join(parts[1:])}"
 
-        self.push_screen(EnableSyncServicePromptModal(), handle_service_choice)
+    def _render_syncs_table(self) -> None:
+        st = self.query_one("#syncs-table", DataTable)
+        prev = st.cursor_row
+        st.clear()
+        for j in self.state.get("syncs", []):
+            mode_label = {"bisync": "↔ Two-Way", "copy": "⇢ Copy"}.get(j.get("mode"), "→ One-Way")
+            runs = SYNC_TRIGGER_SHORT.get(j.get("trigger", "manual"), "▶️ Manual")
+            if j.get("trigger") == "realtime":
+                runs += (f" ({SYNC_WATCH_CHOICES[sync_watch_sides(j)].lower()}, "
+                         f"{fmt_duration(sync_timing(self.state, j, 'settle_seconds'))} delay)")
+            if j.get("trigger", "").startswith("cron-"):
+                runs += f" {j.get('schedule', '')}"
+            st.add_row(j.get("label") or j["id"], mode_label, j["source"], j["dest"], runs,
+                       sync_job_status(j), sync_last_run(j), self._marker_cell(j))
+        if prev is not None and 0 <= prev < len(self.state.get("syncs", [])):
+            st.move_cursor(row=prev)
+
+    def _update_sync_summary_label(self) -> None:
+        jobs = self.state.get("syncs", [])
+        n = {t: sum(1 for j in jobs if j.get("trigger") == t) for t in dict(SYNC_TRIGGERS)}
+        self.query_one("#sync-svc-status-label", Label).update(
+            f"{len(jobs)} job(s): {n['realtime']} real-time, {n['cron-user'] + n['cron-root']} scheduled, "
+            f"{n['manual']} manual · scripts in {sync_scripts_dir(self.state)}")
+
+    def _check_sync_markers(self) -> None:
+        remote_locs = sorted({loc for j in self.state.get("syncs", []) for loc in [j["source"]] + sync_dests(j)
+                              if is_rclone_remote(loc)})
+        if not remote_locs:
+            self._render_syncs_table()
+            return
+        if not shutil.which("rclone"):
+            return
+        self.set_status(f"🔍 Checking .sync markers on {len(remote_locs)} remote location(s)…")
+        self._sync_marker_worker(remote_locs)
+
+    @work(thread=True, exclusive=True, group="sync-markers")
+    def _sync_marker_worker(self, locs: list[str]) -> None:
+        results = {loc: sync_marker_present(loc) for loc in locs}
+        self.call_from_thread(self._sync_markers_checked, results)
+
+    def _sync_markers_checked(self, results: dict) -> None:
+        self.sync_marker_cache = {**getattr(self, "sync_marker_cache", {}), **results}
+        self._render_syncs_table()
+        missing = [loc for loc, v in results.items() if v is False]
+        self.set_status(f"⚠️ No .sync marker in: {', '.join(missing)}" if missing
+                        else "✅ Remote .sync markers checked.")
+
+    def _validate_sync_job(self, res: dict, editing: dict | None) -> str | None:
+        problem = sync_loop_problem(res["source"], sync_dests(res), self.state.get("mounts", []))
+        if problem:
+            return problem
+        for j in self.state.get("syncs", []):
+            if j is editing:
+                continue
+            if j["source"] == res["source"] and set(sync_dests(j)) & set(sync_dests(res)):
+                return f"Job '{j.get('label') or j['id']}' already syncs {res['source']} to that destination."
+        return None
+
+    def _open_sync_editor(self, existing: dict | None = None, prefill: dict | None = None) -> None:
+        def handle(res: dict | None) -> None:
+            if res:
+                self._save_sync_job(res, existing)
+
+        self.push_screen(SyncJobModal(existing=existing, remotes=self.remotes_list, prefill=prefill,
+                                      validate=lambda r: self._validate_sync_job(r, existing)), handle)
+
+    def _save_sync_job(self, res: dict, existing: dict | None) -> None:
+        create_marker = res.pop("create_marker", False)
+        trigger = res["trigger"]
+        need = {"realtime": ["inotifywait"], "cron-user": ["cron"], "cron-root": ["cron", "sudo"]}.get(trigger, [])
+        locs = [res["source"]] + sync_dests(res)
+        if any(is_rclone_remote(x) for x in locs):
+            need.append("rclone")
+        note = ""
+        if need and not self.require_dep_ids(need, f"Sync job ({SYNC_TRIGGER_SHORT[trigger]})"):
+            res["trigger"] = "manual"
+            note = (f" Saved as manual for now — install what's missing (see the prompt), then Edit the job and "
+                    f"choose {SYNC_TRIGGER_SHORT[trigger]} again.")
+        if res["trigger"] == "cron-root" or (existing or {}).get("trigger") == "cron-root":
+            if not self._prime_sudo():
+                self.set_status("Root-scheduled jobs need sudo; nothing was changed.")
+                return
+        old = dict(existing) if existing else None
+        if existing:
+            existing.update(res)
+            job = existing
+        else:
+            job = {**res}
+            job["id"] = make_sync_id(job, {j["id"] for j in self.state["syncs"]})
+            self.state["syncs"].append(job)
+        save_state(self.state)
+        self.set_status(f"⏳ Saving sync job {job['id']}…")
+        self._sync_save_worker(job, old, create_marker, note)
+
+    @work(thread=True, group="sync-save")
+    def _sync_save_worker(self, job: dict, old: dict | None, create_marker: bool, note: str) -> None:
+        marker_errs = []
+        if create_marker:
+            for loc in [job["source"]] + sync_dests(job):
+                ok, err = ensure_sync_marker(loc)
+                if not ok:
+                    marker_errs.append(f"{loc}: {err}")
+        ok, msg = apply_sync_job(self.state, job, old)
+        cron_warn = job.get("trigger", "").startswith("cron-") and not cron_daemon_running()
+        if job.get("mode") == "bisync" and not job.get("download_hash"):
+            for loc in [job["source"]] + sync_dests(job):
+                lim = remote_compare_limits(loc)
+                if not lim["modtime"] and not lim["hash"]:
+                    note += (f" ⚠️ {split_remote_spec(loc)[0]} can't tell rclone modification times or checksums, so "
+                             "two-way sync only notices new, deleted or resized files there (and 'newer wins' "
+                             "can't apply). Edit the job and tick 'compare files by checksum' to catch every edit.")
+                    break
+        self.call_from_thread(self._sync_saved, job, ok, msg, marker_errs, note, cron_warn)
+
+    def _sync_saved(self, job: dict, ok: bool, msg: str, marker_errs: list[str], note: str, cron_warn: bool) -> None:
+        save_state(self.state)
+        self.refresh_all()
+        self._check_sync_markers()
+        if self.log_streaming:
+            self.restart_log_stream()
+        extra = ""
+        if marker_errs:
+            extra += " ⚠️ Couldn't create .sync marker(s): " + "; ".join(marker_errs)
+        if cron_warn:
+            extra += (" ⚠️ No cron daemon is running, so the schedule won't fire — start it with "
+                      "'sudo systemctl enable --now cron' (or crond).")
+        self.set_status((f"✅ Saved {job['id']}: {msg}" if ok else f"⚠️ {job['id']}: {msg}") + note + extra)
+        if ok and job.get("trigger") == "realtime":
+            self._verify_unit_started(sync_unit_name(job))
+
+    def _create_sync_markers(self, jobs: list[dict], reapply: bool) -> None:
+        if not jobs:
+            self.set_status("No sync jobs yet.")
+            return
+        if reapply and any(j.get("trigger") == "cron-root" for j in jobs) and not self._prime_sudo():
+            jobs = [j for j in jobs if j.get("trigger") != "cron-root"]
+        self.set_status("🧷 Creating missing .sync markers…")
+        self._sync_markers_create_worker(jobs, reapply)
+
+    @work(thread=True, group="sync-save")
+    def _sync_markers_create_worker(self, jobs: list[dict], reapply: bool) -> None:
+        made, errs = [], []
+        for j in jobs:
+            for loc in [j["source"]] + sync_dests(j):
+                if sync_marker_present(loc):
+                    continue
+                ok, err = ensure_sync_marker(loc)
+                (made if ok else errs).append(loc if ok else f"{loc}: {err}")
+        if reapply:
+            migrate_legacy_sync_setup(self.state)
+            for j in jobs:
+                ok, msg = apply_sync_job(self.state, j, dict(j))
+                if not ok:
+                    errs.append(f"{j['id']}: {msg}")
+        self.call_from_thread(self._sync_markers_created, made, errs, reapply)
+
+    def _sync_markers_created(self, made: list[str], errs: list[str], reapply: bool) -> None:
+        save_state(self.state)
+        self.refresh_all()
+        self._check_sync_markers()
+        msg = f"✅ Created {len(made)} .sync marker(s)" if made else "✅ Every side already had its .sync marker"
+        if reapply:
+            msg += "; regenerated every job's script and trigger"
+        if errs:
+            msg += ". ⚠️ " + "; ".join(errs)
+        self.set_status(msg + ".")
+
+    def _apply_sync_jobs_worker(self, pairs: list[tuple[dict, dict]], verb: str) -> None:
+        self.set_status(f"⏳ {verb} {len(pairs)} sync job(s)…")
+        self._apply_sync_jobs_thread(pairs, verb)
+
+    @work(thread=True, group="sync-save")
+    def _apply_sync_jobs_thread(self, pairs: list[tuple[dict, dict]], verb: str) -> None:
+        errs = []
+        for job, old in pairs:
+            ok, msg = apply_sync_job(self.state, job, old)
+            if not ok:
+                errs.append(f"{job['id']}: {msg}")
+        self.call_from_thread(self._sync_jobs_applied, len(pairs), errs, verb)
+
+    def _sync_jobs_applied(self, n: int, errs: list[str], verb: str) -> None:
+        save_state(self.state)
+        self.refresh_all()
+        if self.log_streaming:
+            self.restart_log_stream()
+        self.set_status(f"✅ {verb} {n} sync job(s)." if not errs else f"⚠️ {verb}: " + "; ".join(errs))
+
+    @work(thread=True, group="verify-unit")
+    def _verify_unit_started(self, unit: str) -> None:
+        """A unit that fails right after starting: show the user why (from the journal)."""
+        time.sleep(4)
+        _, state = run_systemctl_user("is-active", unit)
+        if state in ("active", "activating"):
+            return
+        try:
+            res = subprocess.run(["journalctl", "--user", "-u", unit, "-n", "40", "--no-pager", "-o", "cat"],
+                                 capture_output=True, text=True, timeout=10)
+            journal = res.stdout.strip() or res.stderr.strip()
+        except Exception as e:
+            journal = str(e)
+        _, status = run_systemctl_user("status", "--no-pager", "-n", "0", unit)
+        text = (f"{unit} is '{state or 'inactive'}' a few seconds after starting.\n\n"
+                f"--- systemctl --user status ---\n{status}\n\n--- last journal lines ---\n{journal or '(none)'}")
+        self.call_from_thread(lambda: self.push_screen(ResticSnapshotsModal(f"⚠️ {unit} didn't start", text)))
+
+    def _startup_sync_and_mount_fixes(self) -> None:
+        notes = migrate_legacy_sync_setup(self.state)
+        renamed = fix_mount_unit_names(self.state)
+        if renamed:
+            notes.append("renamed mount unit(s): " + ", ".join(renamed))
+        if notes:
+            self.refresh_all()
+            self.set_status("🔧 " + "; ".join(notes))
 
     def refresh_active_jobs_table(self) -> None:
         # Scanning /proc and querying each rclone's stats endpoint happens in a thread.
@@ -7588,8 +10168,10 @@ class BackupManagerApp(App):
     def _build_log_unit_options(self) -> list[tuple[str, str]]:
         options = [
             ("All Rclone & Backup Services", "ALL"),
-            ("rclone-sync.service", "rclone-sync.service"),
         ]
+        for j in self.state.get("syncs", []):
+            if j.get("trigger") == "realtime":
+                options.append((sync_unit_name(j), sync_unit_name(j)))
         for m in self.state["mounts"]:
             svc = m.get("unit_name") or f"rclone-mount-{m['name']}.service"
             options.append((svc, svc))
@@ -7641,21 +10223,12 @@ class BackupManagerApp(App):
                 health_str = "✅ Optimized"
 
             vfs_summary = f"{m.get('vfs_cache_mode', 'full')} / {m.get('cache_size', '10G')}"
+            preset_id = m.get("preset") or detect_mount_preset(m)
+            if preset_id in MOUNT_PRESETS:
+                vfs_summary += " · " + MOUNT_PRESETS[preset_id]["label"].split(" — ")[0].split(" (")[0]
             mt.add_row(svc, m["remote"], m["mount_point"], vfs_summary, health_str, status_str)
 
-        st = self.query_one("#syncs-table", DataTable)
-        st.clear()
-        for s in self.state["syncs"]:
-            marker_exists = Path(s["source"], ".sync").exists()
-            mode_label = {"bisync": "↔ Two-Way (bisync)", "copy": "⇢ Copy (no deletes)"}.get(
-                s.get("mode"), "→ One-Way (sync)")
-            st.add_row(
-                s.get("label", "-"),
-                mode_label,
-                s["source"],
-                s["dest"],
-                "✅ Present" if marker_exists else "❌ Missing",
-            )
+        self._render_syncs_table()
 
         rst = self.query_one("#restic-table", DataTable)
         rst.clear()
@@ -7671,24 +10244,17 @@ class BackupManagerApp(App):
                 status_str = f"○ {tstat['timer_active']}"
 
             ret_str = f"{rj.get('keep_daily', 7)}d / {rj.get('keep_weekly', 4)}w / {rj.get('keep_monthly', 6)}m"
+            n_repos = len(restic_repos(rj))
             rst.add_row(
                 rj["name"],
-                rj["source"],
-                rj["repo"],
+                sources_display(rj),
+                rj["repo"] + (f"  (+{n_repos - 1} more)" if n_repos > 1 else ""),
                 rj.get("schedule", "manual"),
                 ret_str,
                 status_str,
             )
 
-        svc_info = get_sync_service_status()
-        svc_label = self.query_one("#sync-svc-status-label", Label)
-        if svc_info["installed"]:
-            icon = "●" if svc_info["active"] == "active" else "○"
-            svc_label.update(
-                f"User Systemd Service (rclone-sync.service): {icon} {svc_info['active']} ({svc_info['enabled']})"
-            )
-        else:
-            svc_label.update("User Systemd Service (rclone-sync.service): ○ Not installed (script-only mode)")
+        self._update_sync_summary_label()
 
         self.query_one("#cfg-webhook", Input).value = self.state.get("discord_webhook", "")
         self.query_one("#cfg-settle", Input).value = str(self.state.get("settle_seconds", 30))
@@ -7698,7 +10264,7 @@ class BackupManagerApp(App):
         self.query_one("#cfg-autofix-mounts", Checkbox).value = bool(
             self.state.get("auto_fix_stale_mounts", True)
         )
-        self.query_one("#cfg-enable-sync-service", Checkbox).value = svc_info["installed"]
+        self.query_one("#cfg-scripts-dir", Input).value = str(sync_scripts_dir(self.state))
 
         select = self.query_one("#log-unit-select", Select)
         options = self._build_log_unit_options()
@@ -7716,42 +10282,46 @@ class BackupManagerApp(App):
             self.refresh_btrfs_tables()
 
     # --- ONE-SHOT MANUAL SYNC & RESTIC WORKERS ---
-    @work
-    async def trigger_manual_sync(
-        self, source: str, dest: str, mode: str = "oneway", force_resync: bool = False
-    ) -> None:
-        if not SYNC_SCRIPT_PATH.exists():
-            write_sync_script_only(self.state)
-
-        arrow = "<->" if mode == "bisync" else "->"
-        resync_flag = "1" if force_resync else "0"
-        label = "Bisync --resync" if force_resync else f"Sync ({mode})"
-        self.set_status(f"{label} running: {source} {arrow} {dest} ...")
+    @work(group="sync-now")
+    async def trigger_manual_sync(self, job: dict, force_resync: bool = False) -> None:
+        script = Path(job.get("script_path") or sync_script_path(self.state, job))
+        if job.get("trigger") != "cron-root" and not script.exists():
+            ok, msg = await asyncio.to_thread(apply_sync_job, self.state, job, dict(job))
+            save_state(self.state)
+            if not ok:
+                self.set_status(f"❌ Couldn't create the job's script: {msg}")
+                return
+            script = Path(job["script_path"])
+        cmd = [str(script)] + (["--resync"] if force_resync else [])
+        if job.get("trigger") == "cron-root":
+            cmd = ["sudo", "-n"] + cmd
+        arrow = "<->" if job.get("mode") == "bisync" else "->"
+        label = "Bisync --resync" if force_resync else f"Sync ({job.get('mode', 'oneway')})"
+        where = f"{job['source']} {arrow} {job['dest']}"
+        self.set_status(f"{label} running: {where} ...")
         try:
             proc = await asyncio.create_subprocess_exec(
-                str(SYNC_SCRIPT_PATH),
-                "--once",
-                source,
-                dest,
-                mode,
-                resync_flag,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             _, stderr = await proc.communicate()
             self.refresh_active_jobs_table()
+            err = stderr.decode("utf-8", errors="replace").strip()
             if proc.returncode == 0:
-                self.set_status(f"✅ {label} finished: {source} {arrow} {dest}")
+                self.set_status(f"✅ {label} finished: {where} — {sync_last_run(job).split('· ', 1)[-1]}")
+                self._refresh_last_run_column()
+            elif proc.returncode == 4:
+                self.set_status("⏳ Not started: an earlier run of this job is still going (maybe one you stopped "
+                                "the app during). Check ⚡ Active Running Sync Jobs below — stop it there if it's "
+                                "stuck or syncing the wrong folder — then run it again.")
+            elif proc.returncode == 3 and "marker" in err:
+                self.set_status(f"🛑 Skipped — {err.splitlines()[0]}. Use 🧷 Create Missing .sync Markers if "
+                                "that location is correct.")
             else:
-                err_detail = stderr.decode("utf-8", errors="replace").strip()
-                self.set_status(
-                    f"❌ {label} exited ({proc.returncode}): {err_detail or 'See Live Logs'}"
-                )
+                self.set_status(f"❌ {label} exited ({proc.returncode}): {(err.splitlines() or ['See Live Logs'])[-1]}")
         except Exception as e:
-            self.set_status(f"❌ Error launching manual sync: {e}")
+            self.set_status(f"❌ Error launching sync: {e}")
 
     @work
-    async def run_restic_action_worker(self, job: dict, mode: str = "backup") -> None:
+    async def run_restic_action_worker(self, job: dict, mode: str = "backup", repo_index: int = 1) -> None:
         if not shutil.which("restic"):
             self.check_utility_dependencies("view-restic", silent_if_ok=False)
             return
@@ -7776,6 +10346,7 @@ class BackupManagerApp(App):
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
+                env={**os.environ, "REPO_INDEX": str(repo_index)},
             )
             stdout, _ = await proc.communicate()
             output = stdout.decode("utf-8", errors="replace").strip()
@@ -7826,7 +10397,9 @@ class BackupManagerApp(App):
     async def _stream_journal_task(self, unit_filter: str) -> None:
         cmd = ["journalctl", "--user", "-n", "100", "-f", "-o", "short-iso"]
         if unit_filter == "ALL":
-            cmd.extend(["-u", "rclone-sync.service"])
+            for j in self.state.get("syncs", []):
+                if j.get("trigger") == "realtime":
+                    cmd.extend(["-u", sync_unit_name(j)])
             for m in self.state["mounts"]:
                 if m.get("scope", "user") == "user":
                     svc = m.get("unit_name") or f"rclone-mount-{m['name']}.service"
@@ -7952,6 +10525,10 @@ class BackupManagerApp(App):
             self._switch_to_view(str(event.value))
         elif event.select.id == "disc-remote":
             self._on_discovery_source_changed(str(event.value))
+        elif event.select.id == "cfgbak-source":
+            inp = self.query_one("#cfgbak-folder", Input)
+            inp.value = str(CFGBAK_DEFAULT_DIR) if str(event.value) == LOCAL_SOURCE else "backupmanager-config"
+            self._cfgbak_list_archives()
         elif event.select.id == "log-unit-select":
             new_val = str(event.value)
             if new_val != self.selected_log_unit:
@@ -7960,6 +10537,11 @@ class BackupManagerApp(App):
                     self.restart_log_stream()
 
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
+        if event.checkbox.id == "upd-auto":
+            self.state["update_check"] = bool(event.value)
+            save_state(self.state)
+            self.set_status("Automatic update checks " + ("on." if event.value else "off."))
+            return
         if event.checkbox.id == "chk-tail-file":
             self.tail_sync_files = event.value
             if self.log_streaming:
@@ -7990,6 +10572,25 @@ class BackupManagerApp(App):
             pass
         self.exit()
 
+    def _validate_mount(self, res: dict, editing: dict | None) -> str | None:
+        others = [m for m in self.state.get("mounts", []) if m is not editing and m["name"] != (editing or {}).get("name")]
+        if not editing and any(m["name"] == res["name"] for m in others):
+            return (f"A mount named '{res['name']}' already exists (rclone-mount-{res['name']}.service). "
+                    "Each mount needs its own service name — e.g. add the folder: "
+                    f"{default_mount_name(res['remote'])}.")
+        mp = os.path.normpath(res["mount_point"])
+        for m in others:
+            omp = os.path.normpath(os.path.expanduser(m.get("mount_point", "")))
+            if mp == omp or mp.startswith(omp.rstrip("/") + "/") or omp.startswith(mp.rstrip("/") + "/"):
+                return (f"{res['mount_point']} overlaps the mount point of {m.get('unit_name') or m['name']} "
+                        f"({m['mount_point']}). Use a separate folder for each mount.")
+        mounts_after = others + [res]
+        for j in self.state.get("syncs", []):
+            problem = sync_loop_problem(j["source"], sync_dests(j), mounts_after)
+            if problem:
+                return (f"This mount would turn sync job '{j.get('label') or j['id']}' into a loop. {problem}")
+        return None
+
     def _save_mount_entry(self, res: dict) -> None:
         old = next((m for m in self.state["mounts"] if m["name"] == res["name"]), None)
         unit_path = generate_mount_service(res)
@@ -8016,8 +10617,10 @@ class BackupManagerApp(App):
         save_state(self.state)
         run_systemctl_user("daemon-reload")
         if res.get("enable", True):
+            run_systemctl_user("reset-failed", unit_path.name)
             run_systemctl_user("enable", "--now", unit_path.name)
             run_systemctl_user("restart", unit_path.name)
+            self._verify_unit_started(unit_path.name)
         self.refresh_all()
         if self.selected_log_unit == "ALL" and self.log_streaming:
             self.restart_log_stream()
@@ -8028,10 +10631,14 @@ class BackupManagerApp(App):
         if not shutil.which("restic"):
             self.check_utility_dependencies("view-restic", silent_if_ok=False)
 
-        src_path = Path(res["source"])
-        src_path.mkdir(parents=True, exist_ok=True)
-        if res.get("create_marker", True):
-            (src_path / ".sync").touch(exist_ok=True)
+        sources = res.get("sources") or [res["source"]]
+        for src in sources:
+            try:
+                Path(src).mkdir(parents=True, exist_ok=True)
+                if res.get("create_marker", True):
+                    (Path(src) / ".sync").touch(exist_ok=True)
+            except OSError as e:
+                self.notify(f"Couldn't prepare {src}: {e.strerror or e}", severity="warning")
 
         pass_path = ensure_restic_password_file(
             res["name"],
@@ -8041,7 +10648,8 @@ class BackupManagerApp(App):
         )
         job_entry = {
             "name": res["name"],
-            "source": res["source"],
+            "source": sources[0],
+            "sources": sources,
             "repo": res["repo"],
             "schedule": res["schedule"],
             "keep_daily": res["keep_daily"],
@@ -8052,6 +10660,10 @@ class BackupManagerApp(App):
             "timer_enabled": True,
             "import_existing": bool(res.get("import_existing")),
         }
+        previous = next((j for j in self.state.get("restic_jobs", []) if j["name"] == res["name"]), None)
+        if previous and previous.get("extra_repos"):
+            # Editing the job must keep its extra destinations (managed under 🗂️ Destinations).
+            job_entry["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != res["repo"]]
         self.state["restic_jobs"] = [
             j for j in self.state.get("restic_jobs", []) if j["name"] != res["name"]
         ]
@@ -8074,7 +10686,10 @@ class BackupManagerApp(App):
         ("btn-zsnap-", "view-zfs-snap"), ("btn-zsched-", "view-zfs-snap"),
         ("btn-bsnap-", "view-btrfs-snap"), ("btn-bsched-", "view-btrfs-snap"),
         ("btn-restic-restore", "view-restic"),
+        ("btn-restic-dests", "view-restic"),
         ("btn-ssh-", "view-ssh"),
+        ("btn-sshc-", "view-ssh-connect"),
+        ("btn-cfgbak-", "view-cfgbak"),
     ]
 
     def _extra_button_view(self, bid: str) -> str | None:
@@ -8120,6 +10735,7 @@ class BackupManagerApp(App):
                     yield Button(eng["list_label"], variant="primary", id=f"btn-{eng_id}-list")
                     yield Button("Restore…", variant="warning", id=f"btn-{eng_id}-restore")
                     yield Button("Prune Now", variant="warning", id=f"btn-{eng_id}-prune")
+                    yield Button("🗂️ Destinations…", variant="primary", id=f"btn-{eng_id}-dests")
                     yield Button("Toggle Timer", id=f"btn-{eng_id}-timer")
                     yield Button("- Remove", variant="error", id=f"btn-{eng_id}-del")
                 yield DataTable(id=f"{eng_id}-table")
@@ -8193,7 +10809,12 @@ class BackupManagerApp(App):
         self.cz_images: list[dict] = []
         self.zfs_snapshots: list[dict] = []
         self.btrfs_snapshots: list[dict] = []
+        self.cfgbak_entries: list[dict] = []
+        self.sync_marker_cache: dict = {}
+        self.cfgbak_archives: list[dict] = []
         cols = {
+            "cfgbak-files-table": ("What", "File", "Size", "Notes"),
+            "cfgbak-archives-table": ("Backup", "Date", "Size", "Encrypted"),
             **{f"{e}-table": ("Job", "Source", "Repository / Destination", "Schedule", "Retention", "Timer")
                for e in BACKUP_ENGINES},
             "cz-locs-table": ("Location", "Type", "Images"),
@@ -8210,7 +10831,15 @@ class BackupManagerApp(App):
             t.cursor_type = "row"
 
     def _on_extra_view_opened(self, view_id: str) -> None:
-        if view_id in ("view-ssh", "view-ssh-harden"):
+        if view_id == "view-updates":
+            self.refresh_updates_page()
+        elif view_id == "view-syncs":
+            self._check_sync_markers()
+        elif view_id == "view-ssh-connect":
+            self.refresh_ssh_connect()
+        elif view_id == "view-cfgbak":
+            self.refresh_cfgbak_page()
+        elif view_id == "view-ssh":
             self.refresh_ssh_page()
         elif view_id in (e["view"] for e in BACKUP_ENGINES.values()):
             self.refresh_engine_tables()
@@ -8223,13 +10852,732 @@ class BackupManagerApp(App):
         elif view_id == "view-btrfs-snap":
             self.refresh_btrfs_snapshots()
 
+    # =========================================================================================
+    # --- CONFIG BACKUP & RESTORE (APP SIDE) ---
+    # =========================================================================================
+    CFGBAK_SHORT = {
+        "app": "⚙️ App settings", "secrets": "🔑 Repo passwords", "kopia": "📦 Kopia config",
+        "rclone": "☁️ rclone remotes", "units": "🧩 User units", "scripts": "📜 Scripts",
+        "ssh": "🖧 SSH config", "sshkeys": "🔐 SSH keys", "system": "🛡️ System (root)",
+        "reference": "📄 Reference only",
+    }
+
+    def _compose_cfgbak_pane(self) -> ComposeResult:
+        with Vertical(id="view-cfgbak", classes="view-pane"):
+            yield Label(
+                "Save everything backupmanager set up or relies on — rclone remotes, mounts, sync & backup jobs and "
+                "their passwords, SSH keys & hosts, snapshot schedules — into one archive, and put it back after "
+                "reinstalling your OS. Keep the archive OFF this computer (USB drive or a cloud remote) and encrypt "
+                "it: it holds passwords and private keys.", classes="hint",
+            )
+            with Horizontal(classes="toolbar"):
+                yield Button("💾 Back Up Config Now…", variant="success", id="btn-cfgbak-create")
+                yield Button("♻️ Restore Selected Backup…", variant="warning", id="btn-cfgbak-restore")
+                yield Button("🔍 List Backups in Folder", variant="primary", id="btn-cfgbak-list")
+                yield Button("🔄 Rescan Files", id="btn-cfgbak-rescan")
+            with Horizontal(classes="toolbar"):
+                yield Label("Location:", classes="inline-chk")
+                yield Select([("💻 This computer / USB drive", LOCAL_SOURCE)], value=LOCAL_SOURCE,
+                             allow_blank=False, id="cfgbak-source")
+                yield Label("Folder:", classes="inline-chk")
+                yield Input(value=str(CFGBAK_DEFAULT_DIR), placeholder="Folder to save backups in / restore from",
+                            id="cfgbak-folder")
+                yield Button("📂 Browse…", variant="primary", id="btn-cfgbak-browse")
+            yield Label("", id="cfgbak-summary")
+            yield DataTable(id="cfgbak-files-table")
+            yield Label("Backups in the folder above — select one, then ♻️ Restore:", classes="section-header")
+            yield DataTable(id="cfgbak-archives-table")
+
+    def _cfgbak_source(self) -> str:
+        try:
+            val = self.query_one("#cfgbak-source", Select).value
+        except Exception:
+            return LOCAL_SOURCE
+        return LOCAL_SOURCE if val == Select.BLANK else str(val)
+
+    def _cfgbak_folder(self) -> str:
+        val = self.query_one("#cfgbak-folder", Input).value.strip()
+        if self._cfgbak_source() == LOCAL_SOURCE:
+            return val or str(CFGBAK_DEFAULT_DIR)
+        return val
+
+    def refresh_cfgbak_page(self) -> None:
+        sel = self.query_one("#cfgbak-source", Select)
+        opts = [("💻 This computer / USB drive", LOCAL_SOURCE)] + [
+            (f"☁️ {r['name']} ({r['type']})", r["name"]) for r in self.remotes_list
+        ]
+        with self.prevent(Select.Changed):
+            cur = sel.value
+            sel.set_options(opts)
+            sel.value = cur if cur in [v for _, v in opts] else LOCAL_SOURCE
+        self.query_one("#cfgbak-summary", Label).update("⏳ Looking for configuration files…")
+        self._cfgbak_scan_worker()
+        self._cfgbak_list_archives()
+
+    @work(thread=True, exclusive=True, group="cfgbak-scan")
+    def _cfgbak_scan_worker(self) -> None:
+        entries = collect_config_files(self.state)
+        self.call_from_thread(self._cfgbak_show_files, entries)
+
+    def _cfgbak_show_files(self, entries: list[dict]) -> None:
+        self.cfgbak_entries = entries
+        t = self.query_one("#cfgbak-files-table", DataTable)
+        t.clear()
+        counts: dict[str, int] = {}
+        total = 0
+        for e in entries:
+            counts[e["cat"]] = counts.get(e["cat"], 0) + 1
+            total += e["size"]
+            notes = []
+            if e["cat"] in CFGBAK_SENSITIVE:
+                notes.append("🔒 secret")
+            if e.get("enabled") and e["enabled"] not in ("unknown",):
+                notes.append(e["enabled"])
+            if not e["readable"]:
+                notes.append("needs sudo to read")
+            t.add_row(self.CFGBAK_SHORT.get(e["cat"], e["cat"]), _portable_path(Path(e["path"])),
+                      human_size(e["size"]), ", ".join(notes) or "-")
+        parts = [f"{n} {self.CFGBAK_SHORT.get(c, c).split(' ', 1)[-1].lower()}" for c, n in counts.items()]
+        self.query_one("#cfgbak-summary", Label).update(
+            f"[bold]{len(entries)} file(s), {human_size(total)}[/bold] will be backed up: " + ", ".join(parts)
+            if entries else "No configuration files found yet."
+        )
+
+    def _cfgbak_list_archives(self) -> None:
+        src, folder = self._cfgbak_source(), self._cfgbak_folder()
+        if src != LOCAL_SOURCE and not self.require_dep_ids(["rclone"], "List config backups on a remote"):
+            return
+        t = self.query_one("#cfgbak-archives-table", DataTable)
+        t.clear()
+        self.cfgbak_archives = []
+        self.set_status(f"🔍 Looking for config backups in {source_location(src, folder)}…")
+        self._cfgbak_list_worker(src, folder)
+
+    @work(thread=True, exclusive=True, group="cfgbak-list")
+    def _cfgbak_list_worker(self, src: str, folder: str) -> None:
+        archives, err = list_config_backups(src, folder)
+        self.call_from_thread(self._cfgbak_show_archives, src, folder, archives, err)
+
+    def _cfgbak_show_archives(self, src: str, folder: str, archives: list[dict], err: str) -> None:
+        if (src, folder) != (self._cfgbak_source(), self._cfgbak_folder()):
+            return  # the location changed while we were listing
+        self.cfgbak_archives = archives
+        t = self.query_one("#cfgbak-archives-table", DataTable)
+        t.clear()
+        for a in archives:
+            t.add_row(a["name"], a["modified"], human_size(a["size"]),
+                      "🔒 yes" if a["name"].endswith(".gpg") else "no")
+        where = source_location(src, folder)
+        if err:
+            self.set_status(f"No config backups listed in {where}: {err}")
+        else:
+            self.set_status(f"{len(archives)} config backup(s) in {where}.")
+
+    def _cfgbak_browse(self) -> None:
+        src = self._cfgbak_source()
+        if src != LOCAL_SOURCE and not self.require_dep_ids(["rclone"], "Browse a remote"):
+            return
+        inp = self.query_one("#cfgbak-folder", Input)
+        start = inp.value.strip()
+        if src != LOCAL_SOURCE and is_rclone_remote(start):
+            start = start.split(":", 1)[1] if start.startswith(src) else ""
+
+        def chosen(path: str | None) -> None:
+            if path is None:
+                return
+            inp.value = path
+            self._cfgbak_list_archives()
+
+        self.push_screen(FolderBrowserModal(src, "Local disk" if src == LOCAL_SOURCE else src, start,
+                                            title="📂 Choose the Config Backup Folder"), chosen)
+
+    # --- back up ---
+    def _cfgbak_create(self) -> None:
+        entries = getattr(self, "cfgbak_entries", None)
+        if not entries:
+            self.set_status("Still scanning for configuration files — try again in a moment.")
+            return
+        src, folder = self._cfgbak_source(), self._cfgbak_folder()
+        if src != LOCAL_SOURCE and not self.require_dep_ids(["rclone"], "Upload config backup"):
+            return
+        counts: dict[str, int] = {}
+        for e in entries:
+            counts[e["cat"]] = counts.get(e["cat"], 0) + 1
+        fields: list[dict] = [
+            {"kind": "note", "value": f"Saving to [bold]{source_location(src, folder)}[/bold]"},
+            {"kind": "note", "value": "[bold]Include:[/bold]"},
+        ]
+        for cat, label in CFGBAK_CATEGORIES:
+            if counts.get(cat):
+                fields.append({"kind": "checkbox", "id": f"cat-{cat}", "value": True,
+                               "label": f"{label} — {counts[cat]} file(s)"})
+        has_gpg = bool(gpg_binary())
+        fields += [
+            {"kind": "select", "id": "encrypt", "label": "Encryption:", "value": "gpg",
+             "options": [("🔒 Encrypt with a passphrase (AES-256 via gpg) — recommended", "gpg"),
+                         ("No encryption (anyone with the file can read your passwords & keys)", "none")]},
+            {"kind": "input", "id": "pw1", "label": "Passphrase (you'll need it to restore — don't lose it):",
+             "password": True},
+            {"kind": "input", "id": "pw2", "label": "Passphrase again:", "password": True},
+        ]
+        if not has_gpg:
+            fields.append({"kind": "note", "value": "[yellow]gpg isn't installed — choosing encryption will "
+                                                    "offer to install it.[/yellow]"})
+        if src == LOCAL_SOURCE and os.path.expanduser(folder).startswith(str(HOME)):
+            fields.append({"kind": "note", "value": "[yellow]⚠️ This folder is in your home folder — copy the "
+                                                    "archive somewhere else too, or a reinstall will wipe it.[/yellow]"})
+
+        def validate(v: dict) -> str | None:
+            if not any(v.get(f"cat-{c}") for c in counts):
+                return "Pick at least one thing to back up."
+            if v["encrypt"] == "gpg":
+                if len(v["pw1"]) < 8:
+                    return "Use a passphrase of at least 8 characters."
+                if v["pw1"] != v["pw2"]:
+                    return "The two passphrases don't match."
+            return None
+
+        def go(v: dict | None) -> None:
+            if v is None:
+                return
+            cats = {c for c in counts if v.get(f"cat-{c}")}
+            pw = v["pw1"] if v["encrypt"] == "gpg" else ""
+            if pw and not self.require_dep_ids(["gpg"], "Encrypt config backup"):
+                return
+            self.set_status("💾 Creating config backup…")
+            self._cfgbak_create_worker(entries, cats, folder, src, pw)
+
+        self.push_screen(FormModal("💾 Back Up backupmanager Configuration", fields, "Create Backup",
+                                   "success", validate), go)
+
+    @work(thread=True, exclusive=True, group="cfgbak-run")
+    def _cfgbak_create_worker(self, entries: list[dict], cats: set[str], folder: str, src: str, pw: str) -> None:
+        def progress(msg: str) -> None:
+            self.call_from_thread(self.set_status, f"💾 {msg}")
+
+        ok, msg, where = create_config_backup(entries, cats, folder, src, pw, progress)
+        self.call_from_thread(self._cfgbak_created, ok, msg, where, bool(pw))
+
+    def _cfgbak_created(self, ok: bool, msg: str, where: str, encrypted: bool) -> None:
+        if not ok:
+            self.set_status(f"⚠️ Config backup failed: {msg}")
+            self.push_screen(ResticSnapshotsModal("Config Backup Failed", msg))
+            return
+        self.set_status(f"✅ Config backup saved: {where} ({msg})")
+        self._cfgbak_list_archives()
+        self.push_screen(ResticSnapshotsModal("Config Backup Saved", "\n".join([
+            f"Saved {msg} to:", f"  {where}", "",
+            "🔒 Encrypted with your passphrase." if encrypted else
+            "⚠️ NOT encrypted — it contains passwords and private keys. Store it somewhere safe.",
+            "",
+            "To restore after reinstalling your OS:",
+            "  1. Install backupmanager again (see the README) and start it.",
+            "  2. Copy this archive to the new system, or reconnect the cloud remote it's on once",
+            "     with 'rclone config'.",
+            "  3. Open Logs & System → Config Backup & Restore, pick the folder, select the backup",
+            "     and press ♻️ Restore Selected Backup.",
+        ])))
+
+    # --- restore ---
+    def _cfgbak_restore_clicked(self) -> None:
+        arch = self._table_row("cfgbak-archives-table", getattr(self, "cfgbak_archives", []))
+        if not arch:
+            self.set_status("Pick the folder holding your backup, press 🔍 List Backups in Folder, then select one.")
+            return
+        remote = is_rclone_remote(arch["location"])
+        if remote and not self.require_dep_ids(["rclone"], "Download config backup"):
+            return
+        if arch["name"].endswith(".gpg"):
+            if not self.require_dep_ids(["gpg"], "Decrypt config backup"):
+                return
+
+            def got_pw(v: dict | None) -> None:
+                if v is not None:
+                    self.set_status("🔓 Decrypting backup…")
+                    self._cfgbak_load_worker(arch, v["pw"])
+
+            self.push_screen(FormModal(f"🔒 {arch['name']}",
+                                       [{"kind": "input", "id": "pw", "label": "Passphrase for this backup:",
+                                         "password": True}], "Open Backup", "primary",
+                                       lambda v: None if v["pw"] else "Enter the passphrase."), got_pw)
+        else:
+            self.set_status("📦 Opening backup…")
+            self._cfgbak_load_worker(arch, "")
+
+    @work(thread=True, exclusive=True, group="cfgbak-run")
+    def _cfgbak_load_worker(self, arch: dict, pw: str) -> None:
+        with tempfile.TemporaryDirectory(prefix="bm-cfgrestore-") as td:
+            os.chmod(td, 0o700)
+            tar_path, err = fetch_config_backup(arch["location"], Path(td), pw)
+            manifest, blobs, plan = None, {}, []
+            if tar_path:
+                manifest, blobs, err = read_config_backup(tar_path)
+                if manifest:
+                    plan = plan_config_restore(manifest, blobs)
+        self.call_from_thread(self._cfgbak_show_plan, arch, manifest, plan, err)
+
+    def _cfgbak_show_plan(self, arch: dict, manifest: dict | None, plan: list[dict], err: str) -> None:
+        if not manifest:
+            self.set_status(f"⚠️ {err}")
+            self.push_screen(ResticSnapshotsModal("Can't Open Config Backup", err))
+            return
+        self.set_status(f"Opened {arch['name']} — choose what to restore.")
+        by_cat: dict[str, list[dict]] = {}
+        for it in plan:
+            by_cat.setdefault(it["cat"], []).append(it)
+        fields: list[dict] = [{"kind": "note", "value":
+            f"Backup of [bold]{manifest.get('hostname', '?')}[/bold] (user {manifest.get('user', '?')}), "
+            f"made {manifest.get('created', '?')} by backupmanager {manifest.get('app_version', '?')}."}]
+        if manifest.get("home") and manifest["home"] != str(HOME):
+            fields.append({"kind": "note", "value": f"Your home folder changed ({manifest['home']} → {HOME}); "
+                                                    "paths inside restored files will be updated to match."})
+        if manifest.get("skipped"):
+            fields.append({"kind": "note", "value": f"[yellow]{len(manifest['skipped'])} file(s) couldn't be read "
+                                                    "when this backup was made and aren't in it.[/yellow]"})
+        fields.append({"kind": "note", "value": "[bold]Restore:[/bold]"})
+        for cat, label in CFGBAK_CATEGORIES:
+            items = by_cat.get(cat)
+            if not items:
+                continue
+            n = {s: sum(1 for i in items if i["status"] == s) for s in ("new", "changed", "same", "refused")}
+            bits = [f"{n['new']} new"] if n["new"] else []
+            if n["changed"]:
+                bits.append(f"{n['changed']} will replace a different version")
+            if n["same"]:
+                bits.append(f"{n['same']} already identical")
+            if n["refused"]:
+                bits.append(f"{n['refused']} refused (unsafe path)")
+            if cat == "reference":
+                bits = [f"saved to {CFGBAK_REFERENCE_DIR} for you to compare by hand"]
+            fields.append({"kind": "checkbox", "id": f"cat-{cat}", "value": True,
+                           "label": f"{label} — " + ", ".join(bits)})
+        fields += [
+            {"kind": "checkbox", "id": "keep_bak", "value": True,
+             "label": "Keep a .bak-<date> copy of every file that gets replaced"},
+            {"kind": "checkbox", "id": "reenable", "value": True,
+             "label": "Turn back on mounts, timers & services — the ones that were enabled when the backup was made"},
+        ]
+        if any(i.get("root") and i["cat"] != "reference" for i in plan):
+            fields.append({"kind": "note", "value": "System files are written with sudo — you may be asked for "
+                                                    "your password in the terminal."})
+        tag = {"new": "NEW    ", "changed": "REPLACE", "same": "SAME   ", "refused": "REFUSED", "reference": "REF    "}
+        fields.append({"kind": "text", "value": "\n".join(
+            f"{tag.get(i['status'], i['status'])}  {i['path']}" for i in plan)})
+
+        def validate(v: dict) -> str | None:
+            return None if any(v.get(f"cat-{c}") for c in by_cat) else "Pick at least one thing to restore."
+
+        def go(v: dict | None) -> None:
+            if v is None:
+                return
+            cats = {c for c in by_cat if v.get(f"cat-{c}")}
+            needs_root = any(i.get("root") and i["cat"] in cats and i["cat"] != "reference"
+                             and i["status"] in ("new", "changed") for i in plan)
+            note = ""
+            if needs_root:
+                if not self.require_dep_ids(["sudo"], "Restore system files"):
+                    return
+                if not self._prime_sudo():
+                    cats.discard("system")
+                    note = "sudo wasn't available, so the system files were skipped."
+            self.set_status("♻️ Restoring configuration…")
+            self._cfgbak_apply_worker(plan, cats, v["keep_bak"], v["reenable"], note)
+
+        self.push_screen(FormModal(f"♻️ Restore {arch['name']}", fields, "Restore Selected", "warning",
+                                   validate), go)
+
+    @work(thread=True, exclusive=True, group="cfgbak-run")
+    def _cfgbak_apply_worker(self, plan: list[dict], cats: set[str], keep_bak: bool, reenable: bool,
+                             note: str) -> None:
+        def progress(msg: str) -> None:
+            self.call_from_thread(self.set_status, f"♻️ {msg}")
+
+        # Every file is written first; units are re-enabled only after that (inside apply_config_restore).
+        rep = apply_config_restore(plan, cats, keep_bak, reenable, progress)
+        self.call_from_thread(self._cfgbak_restored, rep, cats, note)
+
+    def _cfgbak_restored(self, rep: dict, cats: set[str], note: str) -> None:
+        if "app" in cats and any(p.startswith(_portable_path(STATE_FILE)) for p in rep["written"]):
+            self.state = load_state()
+            save_state(self.state)
+            # Crontab lines aren't files we can restore, so re-create every sync job's trigger.
+            jobs = [j for j in self.state.get("syncs", []) if j.get("trigger") != "cron-root"]
+            for j in jobs:
+                if j.get("trigger") == "cron-user" and not shutil.which("crontab"):
+                    continue
+                ok, msg = apply_sync_job(self.state, j, dict(j))
+                if not ok:
+                    rep["enable_failed"].append(f"sync job {j['id']}: {msg}")
+                elif j.get("trigger") in ("realtime", "cron-user"):
+                    rep["enabled"].append(f"sync job {j['id']} ({SYNC_TRIGGER_SHORT[j['trigger']]})")
+            if any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])):
+                rep["skipped_enable"].append("root-scheduled sync jobs: open each one with Edit and Save "
+                                             "to reinstall it (needs sudo)")
+            save_state(self.state)
+        self.refresh_all()
+        self.refresh_cfgbak_page()
+        missing = self._deps_missing_for_state()
+        lines = [f"✅ Restored {len(rep['written'])} file(s); {rep['same']} were already identical."]
+        if rep["baks"]:
+            lines.append(f"   Replaced files were kept as *.bak-<date> next to the originals ({rep['baks']}).")
+        if note:
+            lines.append(f"⚠️ {note}")
+        for title, key in (("❌ Failed", "failed"), ("⛔ Refused (path not allowed)", "refused")):
+            if rep[key]:
+                lines += ["", f"{title}:"] + [f"   {x}" for x in rep[key]]
+        if rep["reference"]:
+            lines += ["", "📄 Saved for reference only (compare by hand, never applied automatically):"] + [
+                f"   {x}" for x in rep["reference"]]
+        if rep["enabled"]:
+            lines += ["", "▶️ Turned back on:"] + [f"   {x}" for x in rep["enabled"]]
+        if rep["skipped_enable"]:
+            lines += ["", "⏸️ Not turned on yet (missing tool):"] + [f"   {x}" for x in rep["skipped_enable"]]
+        if rep["enable_failed"]:
+            lines += ["", "⚠️ Couldn't turn on:"] + [f"   {x}" for x in rep["enable_failed"]]
+        if missing:
+            lines += ["", "🧰 Your restored setup needs tools that aren't installed yet: " + ", ".join(missing),
+                      "   Close this window to see the install command. Afterwards, use Start on the Mounts",
+                      "   page / Toggle Timer on the backup pages for anything listed under 'Not turned on yet'."]
+        self.set_status(f"✅ Config restore finished: {len(rep['written'])} file(s) restored.")
+
+        def after(_=None) -> None:
+            if missing:
+                self.check_utility_dependencies(silent_if_ok=True, force_prompt=True, dep_ids_override=missing,
+                                                label_override="Restored configuration")
+
+        self.push_screen(ResticSnapshotsModal("Config Restore Report", "\n".join(lines)), after)
+
+    def _deps_missing_for_state(self) -> list[str]:
+        """Tools needed by the jobs in the (restored) state that aren't installed."""
+        views: list[str] = []
+        st = self.state
+        if st.get("mounts"):
+            views.append("view-mounts")
+        if st.get("syncs"):
+            views.append("view-syncs")
+        if st.get("restic_jobs"):
+            views.append("view-restic")
+        for j in st.get("backup_jobs", []):
+            eng = BACKUP_ENGINES.get(j.get("engine", ""))
+            if eng:
+                views.append(eng["view"])
+        for j in st.get("snapshot_jobs", []):
+            views.append("view-zfs-snap" if j.get("fs") == "zfs" else "view-btrfs-snap")
+        if st.get("ssh_hosts"):
+            views.append("view-ssh")
+        if st.get("clonezilla_locations"):
+            views.append("view-clonezilla")
+        ids: list[str] = []
+        for v in dict.fromkeys(views):
+            for d in self._deps_for_view(v):
+                if d not in ids:
+                    ids.append(d)
+        return [d["id"] for d in scan_dependencies(dep_ids=ids) if not d["installed"]] if ids else []
+
+    def _handle_cfgbak_button(self, bid: str) -> bool:
+        handlers = {
+            "btn-cfgbak-create": self._cfgbak_create,
+            "btn-cfgbak-restore": self._cfgbak_restore_clicked,
+            "btn-cfgbak-list": self._cfgbak_list_archives,
+            "btn-cfgbak-rescan": self.refresh_cfgbak_page,
+            "btn-cfgbak-browse": self._cfgbak_browse,
+        }
+        h = handlers.get(bid)
+        if h:
+            h()
+            return True
+        return False
+
+    # --- Restic: extra backup destinations ---
+    def _restic_destinations_selected(self) -> None:
+        job = self._table_row("restic-table", self.state.get("restic_jobs", []))
+        if job:
+            self._open_restic_destinations(job)
+
+    def _open_restic_destinations(self, job: dict) -> None:
+        self._open_destinations("restic", job)
+
+    def _regenerate_job(self, kind: str, job: dict) -> tuple[bool, str]:
+        if kind == "restic":
+            return generate_restic_backup_files(job, self.state)
+        return generate_engine_backup_files(job, self.state)
+
+    def _open_destinations(self, kind: str, job: dict) -> None:
+        def handle(v: dict | None) -> None:
+            if not v:
+                return
+            if v["action"] == "add":
+                self._add_destination(kind, job)
+            elif v["action"] == "remove":
+                extra = job.get("extra_repos", [])
+                idx = v["index"] - 1
+                if 0 <= idx < len(extra):
+                    removed = extra.pop(idx)
+                    save_state(self.state)
+                    ok, msg = self._regenerate_job(kind, job)
+                    self.refresh_all()
+                    self.set_status(f"Removed destination {removed['repo']} from '{job['name']}' (what's already "
+                                    "stored there was left untouched)." if ok else f"⚠️ {msg}")
+                self._open_destinations(kind, job)
+
+        self.push_screen(ResticDestinationsModal(job, kind), handle)
+
+    def _restic_add_destination(self, job: dict, prefill: dict | None = None, notice: str = "") -> None:
+        self._add_destination("restic", job, prefill, notice)
+
+    def _add_destination(self, kind: str, job: dict, prefill: dict | None = None, notice: str = "") -> None:
+        pre = prefill or {}
+        label = "Restic" if kind == "restic" else BACKUP_ENGINES[kind]["label"]
+        has_pass = kind in ("restic", "borg", "kopia")
+        taken = {r["repo"] for r in restic_repos(job)}
+        found = [r["import"]["repo"] for r in getattr(self, "discovery_results", [])
+                 if r.get("tool") == kind and r.get("import") and r["import"].get("repo")
+                 and r["import"]["repo"] not in taken]
+        placeholder = {"restic": "rclone:myremote:restic-repo", "borg": "ssh://user@host/~/borg-repo or /mnt/backup/borg",
+                       "kopia": "rclone:myremote:kopia-repo or /mnt/backup/kopia",
+                       "tar": "myremote:tar-backups or /mnt/usb/tar-backups"}[kind]
+        what = "folder or remote" if kind == "tar" else "repository"
+        fields: list[dict] = []
+        if notice:
+            fields.append({"kind": "note", "value": f"[bold red]⚠️ {notice}[/bold red]"})
+        fields.append({"kind": "note", "value": f"Add another {label} {what} for [bold]{job['name']}[/bold] — "
+                       f"{sources_display(job)} will be backed up there too, on the same schedule."})
+        if found and not pre.get("repo"):
+            fields.append({"kind": "select", "id": "found", "label": f"{label} backups found by 'Find Existing Backups':",
+                           "options": [("— type a location below instead —", "")] + [(f, f) for f in found],
+                           "value": ""})
+        fields.append({"kind": "input", "id": "repo", "label": f"Location of the {what}:",
+                       "value": pre.get("repo", ""), "placeholder": placeholder})
+        if has_pass:
+            fields += [
+                {"kind": "input", "id": "rawpass", "label": "Its password (required for an existing repository; "
+                 "blank = generate one for a new repository):", "value": "", "password": True},
+                {"kind": "input", "id": "passfile", "label": "…or an existing password file (optional):",
+                 "value": pre.get("password_file", ""),
+                 "placeholder": "blank = stored in ~/.config/backupmanager/restic-secrets/"},
+                {"kind": "checkbox", "id": "import", "label": "Existing repository — use it as-is, never initialise it",
+                 "value": pre.get("import_existing", True)},
+            ]
+        elif job.get("encrypt"):
+            fields.append({"kind": "note", "value": "[dim]Archives are encrypted with this job's own passphrase, "
+                                                    "the same for every destination.[/dim]"})
+
+        def clean(v: dict) -> str:
+            repo = (v.get("found") or v.get("repo") or "").strip()
+            if kind == "kopia" and is_rclone_remote(repo):
+                repo = f"rclone:{repo}"
+            if not is_rclone_remote(repo) and not repo.startswith(("rclone:", "ssh://", "sftp:")):
+                repo = os.path.expanduser(repo)
+            return repo
+
+        def validate(v: dict) -> str | None:
+            repo = clean(v)
+            if not repo:
+                return f"Enter (or pick) a {what} location."
+            if repo in taken:
+                return "That's already one of this job's destinations."
+            if kind == "borg" and (is_rclone_remote(repo) or repo.startswith("rclone:")):
+                return ("Borg can't use rclone remotes directly. Mount the remote under 'Rclone: Systemd Mounts' "
+                        "and use the mount path, or use ssh://user@host/path.")
+            return None
+
+        def handle(v: dict | None) -> None:
+            if not v:
+                self._open_destinations(kind, job)
+                return
+            repo = clean(v)
+            prefix = "" if kind == "restic" else f"{kind}-"
+            secret_name = f"{prefix}{job['name']}--{slugify(repo, 'dest')}"
+
+            def save(mark_import: bool, force_new: bool) -> None:
+                imported = False if force_new else (mark_import or bool(v.get("import")))
+                pass_path = ""
+                if has_pass:
+                    pass_path = str(ensure_restic_password_file(
+                        secret_name, custom_pass_file=v.get("passfile", ""), raw_password=v.get("rawpass", ""),
+                        generate_if_missing=not imported))
+                job.setdefault("extra_repos", []).append(
+                    {"repo": repo, "password_file": pass_path, "import_existing": imported})
+                save_state(self.state)
+                ok, msg = self._regenerate_job(kind, job)
+                self.refresh_all()
+                self.update_dependency_indicator()
+                state = ("existing repository" if imported else "new — created on the next run") if has_pass \
+                    else "archives go there from the next run"
+                self.set_status(f"✅ Added {repo} to '{job['name']}' ({state})." if ok else f"⚠️ {msg}")
+                self._open_destinations(kind, job)
+
+            if not has_pass:
+                save(False, False)
+                return
+            password = self._probe_password(v.get("rawpass", ""), v.get("passfile", ""),
+                                            str(RESTIC_SECRETS_DIR / f"{secret_name}.pass"))
+
+            def reopen(msg: str) -> None:
+                self._add_destination(kind, job, {"repo": repo, "password_file": v.get("passfile", ""),
+                                                  "import_existing": bool(v.get("import"))}, msg)
+
+            self._check_repo_then(kind, label, repo, password, False, bool(v.get("import")), save, reopen)
+
+        self.push_screen(FormModal(f"🗂️ Add {label} Destination", fields, "Check & Add" if has_pass else "Add",
+                                   "success", validate), handle)
+
+    # =========================================================================================
+    # --- UPDATES (APP SIDE) ---
+    # =========================================================================================
+    def _compose_updates_pane(self) -> ComposeResult:
+        with Vertical(id="view-updates", classes="view-pane"):
+            yield Label(f"Looks for a newer backupmanager.py at github.com/{UPDATE_REPO} ({UPDATE_BRANCH} branch). "
+                        "Installing keeps your current version next to it as backupmanager.py.bak-<version>; "
+                        "your settings and jobs are untouched.", classes="hint")
+            yield Label("", id="upd-status")
+            with Horizontal(classes="toolbar"):
+                yield Button("🔄 Check Now", variant="primary", id="btn-upd-check")
+                yield Button("⬇ Download & Install", variant="success", id="btn-upd-install", disabled=True)
+                yield Button("Skip This Version", id="btn-upd-skip", disabled=True)
+            yield Checkbox("Check for updates when backupmanager starts (at most once a day)",
+                           value=bool(self.state.get("update_check", True)), id="upd-auto")
+            yield Label("What's new:", classes="section-header")
+            yield TextArea("", read_only=True, id="upd-changelog")
+
+    def _update_status_text(self) -> str:
+        info = getattr(self, "update_info", None) or {}
+        last = self.state.get("last_update_check") or 0
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(last)) if last else "never"
+        line = f"Installed: [bold]{APP_VERSION}[/bold]   ·   Last checked: {when}"
+        if getattr(self, "update_checking", False):
+            line += f"\n⏳ Checking github.com/{UPDATE_REPO}…"
+        elif info.get("unversioned"):
+            line += ("\n[yellow]The backupmanager.py on GitHub is older than this one (it's from before version "
+                     "numbers were added), so there's nothing newer to install.[/yellow] Push this version to "
+                     "GitHub; from then on, newer pushes show up here.")
+        elif info.get("error"):
+            line += f"\n[yellow]Couldn't check: {info['error']}[/yellow]"
+        elif info.get("newer"):
+            line += f"\n[bold green]Version {info['latest']} is available.[/bold green]"
+        elif info.get("latest"):
+            line += f"\n[green]You're up to date[/green] (GitHub has {info['latest']})."
+        path = running_script_path()
+        if (path.parent / ".git").exists():
+            line += f"\n[dim]{path.parent} is a git checkout — 'git pull' there works too.[/dim]"
+        return line
+
+    def refresh_updates_page(self) -> None:
+        info = getattr(self, "update_info", None) or {}
+        self.query_one("#upd-status", Label).update(self._update_status_text())
+        newer = bool(info.get("newer"))
+        checking = getattr(self, "update_checking", False)
+        self.query_one("#btn-upd-check", Button).disabled = checking
+        self.query_one("#btn-upd-check", Button).label = "⏳ Checking…" if checking else "🔄 Check Now"
+        inst = self.query_one("#btn-upd-install", Button)
+        inst.disabled = not newer
+        inst.label = f"⬇ Download & Install {info['latest']}" if newer else "⬇ Download & Install (no update found)"
+        self.query_one("#btn-upd-skip", Button).disabled = not newer
+        text = info.get("changelog") or ("" if not newer else "(No changelog entry found for this version.)")
+        self.query_one("#upd-changelog", TextArea).load_text(text)
+
+    def _maybe_auto_check_updates(self) -> None:
+        if not self.state.get("update_check", True):
+            return
+        if time.time() - float(self.state.get("last_update_check") or 0) < UPDATE_CHECK_INTERVAL:
+            return
+        self._update_check_worker(False)
+
+    @work(thread=True, exclusive=True, group="update-check")
+    def _update_check_worker(self, manual: bool) -> None:
+        info = check_for_update()
+        self.call_from_thread(self._update_checked, info, manual)
+
+    def _update_checked(self, info: dict, manual: bool) -> None:
+        self.update_info = info
+        self.update_checking = False
+        if not info.get("error"):  # includes "GitHub's copy is older/unversioned"
+            self.state["last_update_check"] = int(time.time())
+            save_state(self.state)
+        btn = self.query_one("#btn-update-available", Button)
+        show = info.get("newer") and (manual or info.get("latest") != self.state.get("update_skip"))
+        if show:
+            btn.label = f"⬆ Update {info['latest']}"
+            btn.remove_class("hidden")
+            if not manual:
+                self.notify(f"backupmanager {info['latest']} is available (you have {APP_VERSION}). "
+                            "Click ⬆ Update in the top bar to see what's new.", timeout=10)
+        else:
+            btn.add_class("hidden")
+        if self.current_view == "view-updates":
+            self.refresh_updates_page()
+        if manual:
+            if info.get("unversioned"):
+                self.set_status("ℹ️ GitHub has an older, unversioned backupmanager.py — nothing newer to install.")
+            elif info.get("error"):
+                self.set_status(f"⚠️ Couldn't check for updates: {info['error']}")
+            elif info.get("newer"):
+                self.set_status(f"⬆ Version {info['latest']} is available.")
+            else:
+                self.set_status(f"✅ You're up to date ({APP_VERSION}).")
+
+    def _handle_update_button(self, bid: str) -> bool:
+        if bid == "btn-update-available":
+            self._switch_to_view("view-updates")
+        elif bid == "btn-upd-check":
+            self.update_checking = True
+            self.refresh_updates_page()
+            self.set_status("🔄 Checking GitHub for updates…")
+            self._update_check_worker(True)
+        elif bid == "btn-upd-skip":
+            info = getattr(self, "update_info", None) or {}
+            self.state["update_skip"] = info.get("latest", "")
+            save_state(self.state)
+            self.query_one("#btn-update-available", Button).add_class("hidden")
+            self.set_status(f"Skipping {info.get('latest')} — you'll be told about the next version after it.")
+        elif bid == "btn-upd-install":
+            info = getattr(self, "update_info", None) or {}
+            if not info.get("newer"):
+                return True
+            self._confirm(f"Install backupmanager {info['latest']}?",
+                          f"Downloads backupmanager.py {info['latest']} from GitHub and replaces "
+                          f"[bold]{running_script_path()}[/bold]. Your current version is kept as "
+                          f"{running_script_path().name}.bak-{APP_VERSION}, and your settings and jobs are untouched."
+                          "\n\nbackupmanager restarts afterwards.",
+                          "Download & Install", lambda: self._update_install_worker(info["latest"]), variant="success")
+        else:
+            return False
+        return True
+
+    @work(thread=True, exclusive=True, group="update-install")
+    def _update_install_worker(self, version: str) -> None:
+        self.call_from_thread(self.set_status, f"⬇ Downloading backupmanager {version}…")
+        ok, msg, backup = install_update(version)
+        self.call_from_thread(self._update_installed, ok, msg, backup)
+
+    def _update_installed(self, ok: bool, msg: str, backup: str) -> None:
+        if not ok:
+            self.set_status(f"⚠️ {msg}")
+            self.push_screen(ResticSnapshotsModal("Update not installed", msg))
+            return
+        self.set_status(f"✅ {msg}")
+
+        def restart() -> None:
+            self.restart_after_exit = True
+            self.exit()
+
+        self._confirm("Update installed", f"{msg}\nThe previous version was saved as {backup}.\n\n"
+                      "Restart backupmanager now to use it?", "Restart Now", restart, variant="success")
+
     def _handle_extra_button(self, bid: str) -> bool:
+        if self._handle_update_button(bid):
+            return True
+        if self._handle_cfgbak_button(bid):
+            return True
+        if self._handle_sshc_button(bid):
+            return True
         if self._handle_ssh_button(bid):
             return True
         if self._handle_engine_button(bid):
             return True
         handlers = {
             "btn-restic-restore": self._restic_restore_selected,
+            "btn-restic-dests": self._restic_destinations_selected,
             "btn-copy-files": lambda: self.require_dep_ids(["rclone"], "Copy Files") and self._open_copy_dialog(),
             "btn-remote-find-backups": self._find_backups_on_selected_remote,
             "btn-disc-scan": self._discovery_scan_clicked,
@@ -8280,7 +11628,10 @@ class BackupManagerApp(App):
                     ret = f"last {j.get('keep_last', 5)}"
                     if engine == "tar":
                         ret += f" · {j.get('compression', 'zstd')}{' · gpg' if j.get('encrypt') else ''}"
-                t.add_row(j["name"], j["source"], j["repo"], j.get("schedule", "manual"), ret,
+                n_repos = len(restic_repos(j))
+                t.add_row(j["name"], sources_display(j),
+                          j["repo"] + (f"  (+{n_repos - 1} more)" if n_repos > 1 else ""),
+                          j.get("schedule", "manual"), ret,
                           timer_status_label(tstat, j.get("schedule", "manual")))
 
     def _backup_job_fields(self, engine: str, j: dict, editing: bool) -> list[dict]:
@@ -8291,8 +11642,8 @@ class BackupManagerApp(App):
             {"kind": "note", "value": f"[dim]{eng['blurb']}[/dim]"},
             {"kind": "input", "id": "name", "label": "Job Slug (letters, digits, - _ .):",
              "value": j.get("name", ""), "placeholder": "documents", "disabled": editing},
-            {"kind": "input", "id": "source", "label": "Local Source Directory to Back Up:",
-             "value": j.get("source", ""), "placeholder": str(HOME / "documents")},
+            {"kind": "paths", "id": "source", "label": "Folders to back up (one per line — all go into the same backup):",
+             "value": job_sources(j)},
             {"kind": "input", "id": "repo", "label": eng["repo_label"],
              "value": j.get("repo", ""), "placeholder": eng["repo_placeholder"]},
             {"kind": "select", "id": "sched-preset", "label": "Schedule Preset:", "options": SCHEDULE_PRESETS,
@@ -8334,7 +11685,7 @@ class BackupManagerApp(App):
             {"kind": "checkbox", "id": "import",
              "label": "Existing repository — import it",
              "value": j.get("import_existing", False)},
-            {"kind": "checkbox", "id": "marker", "label": "Ensure .sync safety marker exists in source folder",
+            {"kind": "checkbox", "id": "marker", "label": "Ensure a .sync safety marker exists in every source folder",
              "value": True},
         ]
         return fields
@@ -8347,8 +11698,11 @@ class BackupManagerApp(App):
 
         def validate(v: dict) -> str | None:
             name = sanitize_slug(v.get("name") or base.get("name", ""))
-            if not name or not v.get("source") or not v.get("repo"):
-                return "Slug, source and repository/destination are all required."
+            if not name or not v.get("repo"):
+                return "Slug and repository/destination are required."
+            problem = sources_problem(v.get("source") or [])
+            if problem:
+                return problem
             if not editing and any(j["name"] == name for j in self._engine_jobs(engine)):
                 return f"A {eng['label']} job named '{name}' already exists."
             try:
@@ -8381,20 +11735,21 @@ class BackupManagerApp(App):
     def _commit_backup_entry(self, engine: str, v: dict, existing: dict | None) -> None:
         eng = BACKUP_ENGINES[engine]
         name = sanitize_slug(v.get("name") or (existing or {}).get("name", ""))
-        source = os.path.expanduser(v["source"])
+        sources = list(v["source"])
+        source = sources[0]
         repo = v["repo"].strip()
         if engine == "kopia" and is_rclone_remote(repo):
             repo = f"rclone:{repo}"
         if not is_rclone_remote(repo) and not repo.startswith(("rclone:", "ssh://")):
             repo = os.path.expanduser(repo)
 
-        src_path = Path(source)
-        try:
-            src_path.mkdir(parents=True, exist_ok=True)
-            if v.get("marker"):
-                (src_path / ".sync").touch(exist_ok=True)
-        except OSError as e:
-            self.set_status(f"⚠️ Could not prepare source folder {source}: {e}")
+        for src in sources:
+            try:
+                Path(src).mkdir(parents=True, exist_ok=True)
+                if v.get("marker"):
+                    (Path(src) / ".sync").touch(exist_ok=True)
+            except OSError as e:
+                self.notify(f"Could not prepare source folder {src}: {e.strerror or e}", severity="warning")
 
         needs_pass = eng["password"] or (engine == "tar" and v.get("encrypt"))
         pass_file = ""
@@ -8409,6 +11764,7 @@ class BackupManagerApp(App):
             "engine": engine,
             "name": name,
             "source": source,
+            "sources": sources,
             "repo": repo,
             "schedule": v.get("sched-custom") or "manual",
             "excludes": v.get("excludes", ""),
@@ -8425,6 +11781,10 @@ class BackupManagerApp(App):
             job["encrypt"] = bool(v.get("encrypt"))
 
         jobs = self.state.setdefault("backup_jobs", [])
+        previous = next((j for j in jobs if j.get("engine") == engine and j["name"] == name), None)
+        if previous and previous.get("extra_repos"):
+            # Editing must keep the job's extra destinations (managed under 🗂️ Destinations).
+            job["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != repo]
         self.state["backup_jobs"] = [j for j in jobs if not (j.get("engine") == engine and j["name"] == name)]
         self.state["backup_jobs"].append(job)
         save_state(self.state)
@@ -8438,7 +11798,7 @@ class BackupManagerApp(App):
         self.update_dependency_indicator()
 
     def _handle_engine_button(self, bid: str) -> bool:
-        m = re.match(r"^btn-(borg|kopia|tar)-(add|edit|run|list|restore|prune|timer|del)$", bid)
+        m = re.match(r"^btn-(borg|kopia|tar)-(add|edit|run|list|restore|prune|timer|del|dests)$", bid)
         if not m:
             return False
         engine, action = m.groups()
@@ -8450,10 +11810,16 @@ class BackupManagerApp(App):
             return True
         if action == "edit":
             self._open_backup_job_modal(engine, existing=job)
-        elif action in ("run", "list", "prune"):
+        elif action == "dests":
+            self._open_destinations(engine, job)
+        elif action == "list":
+            self._pick_restic_repo(job, "List backups in which destination?",
+                                   lambda idx: self.run_engine_script_worker(engine, job, "list", idx))
+        elif action in ("run", "prune"):
             self.run_engine_script_worker(engine, job, action)
         elif action == "restore":
-            self.restore_flow_worker(engine, job)
+            self._pick_restic_repo(job, "Restore from which destination?",
+                                   lambda idx: self.restore_flow_worker(engine, job, idx))
         elif action == "timer":
             tstat = get_unit_timer_status(backup_unit_base(engine, job["name"]))
             if tstat["timer_active"] == "active":
@@ -8484,7 +11850,7 @@ class BackupManagerApp(App):
         return True
 
     @work
-    async def run_engine_script_worker(self, engine: str, job: dict, action: str) -> None:
+    async def run_engine_script_worker(self, engine: str, job: dict, action: str, repo_index: int = 1) -> None:
         script = backup_script_path(engine, job["name"])
         if not script.exists():
             generate_engine_backup_files(job, self.state)
@@ -8493,7 +11859,8 @@ class BackupManagerApp(App):
         self.set_status(f"⏳ Running {engine} {label} for '{job['name']}'...")
         try:
             proc = await asyncio.create_subprocess_exec(
-                str(script), *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+                str(script), *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                env={**os.environ, "REPO_INDEX": str(repo_index)},
             )
             stdout, _ = await proc.communicate()
         except Exception as e:
@@ -8517,10 +11884,23 @@ class BackupManagerApp(App):
         jobs = self.state.get("restic_jobs", [])
         job = self._table_row("restic-table", jobs)
         if job:
-            self.restore_flow_worker("restic", job)
+            self._pick_restic_repo(job, "Restore from which repository?",
+                                   lambda idx: self.restore_flow_worker("restic", job, idx))
+
+    def _pick_restic_repo(self, job: dict, title: str, then) -> None:
+        """Jobs with several destinations: ask which repository; otherwise use the main one."""
+        repos = restic_repos(job)
+        if len(repos) == 1:
+            then(1)
+            return
+        self.push_screen(FormModal(title, [
+            {"kind": "select", "id": "idx", "label": "Repository:",
+             "options": [(f"{i + 1}. {r['repo']}" + (" (main)" if i == 0 else ""), str(i + 1))
+                         for i, r in enumerate(repos)], "value": "1"},
+        ], "Continue", "primary"), lambda v: then(int(v["idx"])) if v else None)
 
     @work
-    async def restore_flow_worker(self, kind: str, job: dict) -> None:
+    async def restore_flow_worker(self, kind: str, job: dict, repo_index: int = 1) -> None:
         if kind == "restic":
             script = SCRIPTS_DIR / f"restic-backup-{job['name']}.sh"
             if not script.exists():
@@ -8536,7 +11916,8 @@ class BackupManagerApp(App):
         self.set_status(f"⏳ Loading restore points for '{job['name']}'...")
         try:
             proc = await asyncio.create_subprocess_exec(
-                str(script), *list_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+                str(script), *list_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                env={**os.environ, "REPO_INDEX": str(repo_index)},
             )
             stdout, _ = await proc.communicate()
         except Exception as e:
@@ -8547,21 +11928,23 @@ class BackupManagerApp(App):
             self.set_status(f"❌ Couldn't list restore points: {out.splitlines()[-1] if out else proc.returncode}")
             return
         listing, default_id = format_restore_listing(kind, out)
-        source = Path(job["source"]).resolve()
+        live = [Path(x).resolve() for x in job_sources(job)]
 
         def validate(v: dict) -> str | None:
             if not v.get("rid") or not v.get("target"):
                 return "Choose a restore point and a target directory."
             target = Path(os.path.expanduser(v["target"])).resolve()
-            if target == source or source in target.parents or target in source.parents:
-                return "Restore into a separate folder — not the live source, inside it, or above it."
+            for source in live:
+                if target == source or source in target.parents or target in source.parents:
+                    return (f"Restore into a separate folder — not a live source ({source}), inside it, "
+                            "or above it.")
             if target.exists() and any(target.iterdir()):
                 return "Target folder isn't empty — pick a new folder."
             return None
 
         def handle(v: dict | None) -> None:
             if v:
-                self._run_restore_in_terminal(script, v["rid"], os.path.expanduser(v["target"]))
+                self._run_restore_in_terminal(script, v["rid"], os.path.expanduser(v["target"]), repo_index)
 
         self.push_screen(FormModal(
             f"♻️ Restore — {job['name']} ({kind})",
@@ -8575,10 +11958,11 @@ class BackupManagerApp(App):
         ), handle)
         self.set_status("Pick a restore point.")
 
-    def _run_restore_in_terminal(self, script: Path, rid: str, target: str) -> None:
+    def _run_restore_in_terminal(self, script: Path, rid: str, target: str, repo_index: int = 1) -> None:
         with self.suspend():
             print(f"\n>>> Restoring '{rid}' into {target}\n")
-            res = subprocess.run([str(script), "--restore", rid, target])
+            res = subprocess.run([str(script), "--restore", rid, target],
+                                 env={**os.environ, "REPO_INDEX": str(repo_index)})
             print("\n✅ Restore finished." if res.returncode == 0 else f"\n❌ Restore exited with code {res.returncode}.")
             input("\nPress Enter to return to Backup Manager...")
         self.set_status(f"✅ Restored into {target}" if res.returncode == 0 else f"❌ Restore failed ({res.returncode}).")
@@ -8625,6 +12009,10 @@ class BackupManagerApp(App):
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "disc-path":
             self._update_discovery_target()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "cfgbak-folder":
+            self._cfgbak_list_archives()
 
     def _discovery_browse(self) -> None:
         src = self._discovery_source()
@@ -8801,11 +12189,63 @@ class BackupManagerApp(App):
                 if res:
                     self._save_restic_entry(res)
 
-            self._switch_to_view("view-restic")
-            self.push_screen(ResticJobModal(prefill=prefill), handle_restic)
+            def new_job() -> None:
+                self._switch_to_view("view-restic")
+                self.push_screen(ResticJobModal(prefill=prefill), handle_restic)
+
+            jobs = self.state.get("restic_jobs", [])
+            if not jobs:
+                new_job()
+                return
+
+            def chosen(v: dict | None) -> None:
+                if not v:
+                    return
+                if v["target"] == "__new__":
+                    new_job()
+                    return
+                job = next((j for j in jobs if j["name"] == v["target"]), None)
+                if job:
+                    self._switch_to_view("view-restic")
+                    self._restic_add_destination(job, {"repo": prefill["repo"], "import_existing": True})
+
+            self.push_screen(FormModal("📥 Import Restic Repository", [
+                {"kind": "note", "value": f"Found a Restic repository at [bold]{prefill['repo']}[/bold]."},
+                {"kind": "select", "id": "target", "label": "Use it for:",
+                 "options": [("A new backup job", "__new__")] + [
+                     (f"An extra destination of job '{j['name']}' ({sources_display(j)})", j["name"]) for j in jobs],
+                 "value": "__new__"},
+            ], "Continue", "primary"), chosen)
         elif tool in BACKUP_ENGINES:
-            self._switch_to_view(BACKUP_ENGINES[tool]["view"])
-            self._open_backup_job_modal(tool, prefill=prefill)
+            jobs = self._engine_jobs(tool)
+            label = BACKUP_ENGINES[tool]["label"]
+
+            def new_engine_job() -> None:
+                self._switch_to_view(BACKUP_ENGINES[tool]["view"])
+                self._open_backup_job_modal(tool, prefill=prefill)
+
+            if not jobs or not prefill.get("repo"):
+                new_engine_job()
+                return
+
+            def chosen_engine(v: dict | None) -> None:
+                if not v:
+                    return
+                if v["target"] == "__new__":
+                    new_engine_job()
+                    return
+                job = next((j for j in jobs if j["name"] == v["target"]), None)
+                if job:
+                    self._switch_to_view(BACKUP_ENGINES[tool]["view"])
+                    self._add_destination(tool, job, {"repo": prefill["repo"], "import_existing": True})
+
+            self.push_screen(FormModal(f"📥 Import {label} Backup", [
+                {"kind": "note", "value": f"Found a {label} backup at [bold]{prefill['repo']}[/bold]."},
+                {"kind": "select", "id": "target", "label": "Use it for:",
+                 "options": [("A new backup job", "__new__")] + [
+                     (f"An extra destination of job '{j['name']}' ({sources_display(j)})", j["name"]) for j in jobs],
+                 "value": "__new__"},
+            ], "Continue", "primary"), chosen_engine)
         elif tool == "clonezilla":
             locs = self.state.setdefault("clonezilla_locations", [])
             if prefill["location"] not in locs:
@@ -9066,7 +12506,7 @@ class BackupManagerApp(App):
             {"kind": "input", "id": "name", "label": "Snapshot name:",
              "value": f"manual-{datetime.now():%Y-%m-%d_%H%M%S}"},
             {"kind": "checkbox", "id": "readonly",
-             "label": "Read-only (required for 'Send', protects the snapshot from changes)", "value": True},
+             "label": "Read-only — required for 'Send', and protects the snapshot from changes", "value": True},
         ], "Take Snapshot", "success"), handle)
 
     def _bsnap_destroy(self) -> None:
@@ -9348,7 +12788,8 @@ class BackupManagerApp(App):
 
         def reopen(notice: str) -> None:
             job_like = {
-                "name": res["name"], "source": res["source"], "repo": res["repo"], "schedule": res["schedule"],
+                "name": res["name"], "source": res["source"], "sources": res.get("sources") or [res["source"]],
+                "repo": res["repo"], "schedule": res["schedule"],
                 "keep_daily": res["keep_daily"], "keep_weekly": res["keep_weekly"],
                 "keep_monthly": res["keep_monthly"], "excludes": res["excludes"],
                 "password_file": res.get("custom_pass_file", ""), "import_existing": True,
@@ -9392,7 +12833,8 @@ class BackupManagerApp(App):
 
         def reopen(notice: str) -> None:
             job_like = {
-                "name": name, "source": v.get("source", ""), "repo": v.get("repo", ""),
+                "name": name, "sources": list(v.get("source") or []),
+                "source": (list(v.get("source") or []) or [""])[0], "repo": v.get("repo", ""),
                 "schedule": v.get("sched-custom") or "manual", "excludes": v.get("excludes", ""),
                 "password_file": v.get("passfile", ""), "import_existing": True,
                 "compression": v.get("compression", "zstd"), "encrypt": encrypt,
@@ -9413,8 +12855,8 @@ class BackupManagerApp(App):
         with Vertical(id="view-ssh", classes="view-pane"):
             yield Label(
                 "Set up passwordless SSH logins (used by rclone SFTP remotes, Borg over ssh:// and restic sftp:). "
-                "After a key is set up on a host you'll be offered an rclone remote for it. To lock a host down, "
-                "use SSH → Harden Remote Hosts.",
+                "After a key is set up on a host you'll be offered an rclone remote for it. To lock a host's SSH "
+                "server down, select it below and press 🛡️ Harden SSH on Selected Host.",
                 classes="hint",
             )
             with Horizontal(classes="toolbar"):
@@ -9427,28 +12869,124 @@ class BackupManagerApp(App):
             yield DataTable(id="ssh-keys-table")
             yield Label("SSH Hosts & rclone SFTP Remotes:", classes="section-header")
             with Horizontal(classes="toolbar"):
+                yield Button("🛡️ Harden SSH on Selected Host…", variant="warning", id="btn-ssh-harden")
+                yield Button("🔓 Undo Hardening", id="btn-ssh-unharden")
+                yield Label("[dim]Keys-only login, allowed/blocked users & IPs — with automatic rollback.[/dim]",
+                            classes="inline-chk")
+            with Horizontal(classes="toolbar"):
+                yield Button("🖥️ Open SSH Session", variant="success", id="btn-ssh-open")
                 yield Button("🧪 Test Connection", variant="primary", id="btn-ssh-test")
                 yield Button("☁️ Create rclone Remote for Host…", variant="success", id="btn-ssh-mkremote")
                 yield Button("🔑 Re-run Key Setup for Host", id="btn-ssh-resetup")
                 yield Button("- Forget Host", variant="error", id="btn-ssh-forget-del")
             yield DataTable(id="ssh-hosts-table")
 
-        with Vertical(id="view-ssh-harden", classes="view-pane"):
-            yield Label(
-                "Lock down the SSH server on a host you've set up a key for. Every option is optional: key-only "
-                "login, root login rules, allowed/blocked users, blocking all private, public or all addresses "
-                "with exceptions, specific blocked IPs, and login limits. Your own user and address are always "
-                "kept allowed, and if a change would lock you out the host rolls it back by itself within 2 minutes.",
-                classes="hint",
-            )
+    def _compose_ssh_connect_pane(self) -> ComposeResult:
+        with Vertical(id="view-ssh-connect", classes="view-pane"):
+            yield Label("Open an interactive SSH session with any host you've set up here, any rclone SFTP remote, "
+                        "or any host named in ~/.ssh/config. The app steps aside while you're connected; type "
+                        "'exit' (or press Ctrl+D) to come back.", classes="hint")
             with Horizontal(classes="toolbar"):
-                yield Button("🛡️ Harden Selected Host…", variant="warning", id="btn-ssh-harden")
-                yield Button("🔓 Undo Hardening", id="btn-ssh-unharden")
-                yield Button("🧪 Test Connection", variant="primary", id="btn-ssh-h-test")
-                yield Button("Refresh", id="btn-ssh-h-refresh")
-            yield Label("Hosts (set up keys for more hosts under SSH → Keys, Hosts & Network Scan):",
-                        classes="section-header")
-            yield DataTable(id="ssh-harden-table")
+                yield Button("🖥️ Connect to Selected Host", variant="success", id="btn-sshc-connect")
+                yield Button("Connect to Another Host…", variant="primary", id="btn-sshc-other")
+                yield Button("📋 Copy ssh Command", id="btn-sshc-copy")
+                yield Button("Refresh", id="btn-sshc-refresh")
+            with Horizontal(classes="toolbar"):
+                yield Label("Run a command instead of a shell (optional):", classes="inline-chk")
+                yield Input(placeholder="e.g. htop, or sudo apt update && sudo apt upgrade", id="sshc-cmd")
+            yield DataTable(id="sshc-table")
+
+    def refresh_ssh_connect(self) -> None:
+        if not getattr(self, "ssh_hosts_view", None):
+            self.refresh_ssh_page()  # builds the hosts list (backupmanager hosts + rclone SFTP remotes)
+        seen = set()
+        rows: list[dict] = []
+        for h in self.ssh_hosts_view:
+            key = (h.get("user", ""), h["host"], str(h.get("port") or 22))
+            seen.add(key)
+            rows.append({**h, "from": "rclone remote " + h["remote"] if h.get("remote") else "backupmanager"})
+        for h in ssh_config_hosts():
+            key = (h.get("user", ""), h["host"], str(h.get("port") or 22))
+            if key in seen:
+                continue
+            rows.append({**h, "from": "~/.ssh/config"})
+        self.sshc_hosts = rows
+        t = self.query_one("#sshc-table", DataTable)
+        t.clear()
+        for h in rows:
+            name = h.get("alias") or h["host"]
+            t.add_row(name, h.get("host") or "-", h.get("user") or "(default)", str(h.get("port") or 22),
+                      h.get("key_file") or "(default)", h["from"])
+        if not rows:
+            t.add_row("No hosts yet", "-", "-", "-", "-", "Add some on 'SSH: Keys, Hosts & Network Scan'")
+
+    def _ssh_open_session(self, h: dict, command: str = "") -> None:
+        args = ssh_session_command(h, command)
+        who = h.get("alias") or (f"{h['user']}@{h['host']}" if h.get("user") else h["host"])
+        with self.suspend():
+            print("\033[2J\033[H", end="")
+            print(f">>> {' '.join(shlex.quote(a) for a in args)}")
+            print(">>> Type 'exit' or press Ctrl+D to return to backupmanager.\n")
+            try:
+                res = subprocess.run(args)
+                rc = res.returncode
+            except FileNotFoundError:
+                rc = 127
+                print("ssh is not installed.")
+            except KeyboardInterrupt:
+                rc = 130
+            if rc not in (0, 130):
+                try:
+                    input(f"\nssh exited with code {rc}. Press Enter to return to backupmanager… ")
+                except EOFError:
+                    pass
+        self.set_status(f"Closed SSH session with {who}" + (f" (exit code {rc})" if rc not in (0, 130) else "") + ".")
+
+    def _sshc_selected(self) -> dict | None:
+        return self._table_row("sshc-table", getattr(self, "sshc_hosts", []))
+
+    def _handle_sshc_button(self, bid: str) -> bool:
+        if not bid.startswith("btn-sshc-") and bid != "btn-ssh-open":
+            return False
+        cmd = self.query_one("#sshc-cmd", Input).value.strip()
+        if bid == "btn-ssh-open":
+            h = self._ssh_selected_host()
+            if h:
+                self._ssh_open_session(h)
+        elif bid == "btn-sshc-connect":
+            h = self._sshc_selected()
+            if h:
+                self._ssh_open_session(h, cmd)
+        elif bid == "btn-sshc-copy":
+            h = self._sshc_selected()
+            if h:
+                self._copy_text_with_feedback(" ".join(shlex.quote(a) for a in ssh_session_command(h, cmd)),
+                                              "ssh command")
+        elif bid == "btn-sshc-refresh":
+            self.refresh_ssh_page()
+            self.refresh_ssh_connect()
+            self.set_status("Host list refreshed.")
+        elif bid == "btn-sshc-other":
+            def go(v: dict | None) -> None:
+                if not v:
+                    return
+                target = v["target"].strip()
+                user, _, rest = target.rpartition("@")
+                host, _, port = rest.partition(":")
+                if not port.isdigit():
+                    host, port = rest, v.get("port") or "22"
+                self._ssh_open_session({"user": user, "host": host, "port": port, "key_file": v.get("key", "")},
+                                       cmd)
+
+            self.push_screen(FormModal("🖥️ Connect to Another Host", [
+                {"kind": "input", "id": "target", "label": "Host (user@host, host, or user@host:port):",
+                 "value": "", "placeholder": f"{os.environ.get('USER', 'user')}@192.168.1.50"},
+                {"kind": "input", "id": "port", "label": "Port (if not given above):", "value": "22"},
+                {"kind": "input", "id": "key", "label": "Key file (optional):", "value": "",
+                 "placeholder": "blank = ssh's defaults / ~/.ssh/config"},
+            ], "Connect", "success",
+                lambda v: None if v["target"].strip() else "Type a host to connect to."), go)
+        return True
 
     def _setup_ssh_tables(self) -> None:
         self.ssh_keys: list[dict] = []
@@ -9456,7 +12994,7 @@ class BackupManagerApp(App):
         for tid, cols in (
             ("ssh-keys-table", ("Key", "Type", "Comment", "Public Key File")),
             ("ssh-hosts-table", ("Host", "User", "Port", "Key File", "rclone Remote", "Last Verified", "Hardening")),
-            ("ssh-harden-table", ("Host", "User", "Port", "Hardening", "Applied")),
+            ("sshc-table", ("Name", "Host", "User", "Port", "Key File", "From")),
         ):
             t = self.query_one(f"#{tid}", DataTable)
             t.add_columns(*cols)
@@ -9490,13 +13028,6 @@ class BackupManagerApp(App):
                        h.get("remote") or "—", h.get("verified") or "-", self._hardening_summary(h.get("hardening")))
         if not self.ssh_hosts_view:
             ht.add_row("No hosts yet", "-", "-", "-", "-", "-", "-")
-        hh = self.query_one("#ssh-harden-table", DataTable)
-        hh.clear()
-        for h in self.ssh_hosts_view:
-            hd = h.get("hardening") or {}
-            hh.add_row(h["host"], h["user"], str(h["port"]), self._hardening_summary(hd), hd.get("applied", "-"))
-        if not self.ssh_hosts_view:
-            hh.add_row("No hosts yet — set up a key first under SSH → Keys, Hosts & Network Scan", "-", "-", "-", "-")
 
     @staticmethod
     def _hardening_summary(hd: dict | None) -> str:
@@ -9506,6 +13037,8 @@ class BackupManagerApp(App):
         parts = []
         if hd.get("password") == "no":
             parts.append("keys only")
+        elif hd.get("password") == "except":
+            parts.append(f"passwords only from {len(hd.get('pw_nets', []))} net(s)")
         if hd.get("root") in ("prohibit-password", "no"):
             parts.append("root " + ("key-only" if hd["root"] == "prohibit-password" else "off"))
         mode_label = {"private": "private IPs blocked", "public": "public IPs blocked", "all": "all IPs blocked"}
@@ -9520,10 +13053,9 @@ class BackupManagerApp(App):
 
     def _ssh_selected_host(self) -> dict | None:
         if not self.ssh_hosts_view:
-            self.set_status("No hosts yet — set up a key under SSH → Keys, Hosts & Network Scan first.")
+            self.set_status("No hosts yet — use 'Set Up Key on a Host…' first.")
             return None
-        table = "ssh-harden-table" if self.current_view == "view-ssh-harden" else "ssh-hosts-table"
-        return self._table_row(table, self.ssh_hosts_view)
+        return self._table_row("ssh-hosts-table", self.ssh_hosts_view)
 
     def _record_ssh_host(self, user: str, host: str, port: str, key_file: str) -> None:
         hosts = self.state.setdefault("ssh_hosts", [])
@@ -9563,13 +13095,6 @@ class BackupManagerApp(App):
             h = self._ssh_selected_host()
             if h:
                 self._open_ssh_setup(f"{h['user']}@{h['host']}", str(h["port"]))
-        elif bid == "btn-ssh-h-test":
-            h = self._ssh_selected_host()
-            if h:
-                self.ssh_test_worker(h)
-        elif bid == "btn-ssh-h-refresh":
-            self.refresh_ssh_page()
-            self.set_status("Refreshed hosts.")
         elif bid == "btn-ssh-harden":
             self._ssh_harden_selected()
         elif bid == "btn-ssh-unharden":
@@ -9746,6 +13271,10 @@ class BackupManagerApp(App):
         def handle(v: dict | None) -> None:
             if not v:
                 return
+            problem = sync_loop_problem(v["src"], [v["dst"]], self.state.get("mounts", []))
+            if problem:
+                self.push_screen(ResticSnapshotsModal("Copy blocked", problem))
+                return
             if v["save"]:
                 self._save_copy_mapping(v["src"], v["dst"])
             self.run_copy_worker(v["src"], v["dst"], v["flags"], v["dry"])
@@ -9753,17 +13282,9 @@ class BackupManagerApp(App):
         self.push_screen(CopyModal(self.remotes_list), handle)
 
     def _save_copy_mapping(self, src: str, dst: str) -> None:
-        src_path = Path(src)
-        try:
-            (src_path / ".sync").touch(exist_ok=True)  # the real-time daemon only syncs marked folders
-        except OSError as e:
-            self.notify(f"Couldn't create the .sync marker in {src}: {e}", severity="warning")
-        if not any(m["source"] == src and m["dest"] == dst for m in self.state["syncs"]):
-            self.state["syncs"].append({"label": f"copy to {dst}", "source": src, "dest": dst, "mode": "copy"})
-            save_state(self.state)
-            regenerate_sync_files(self.state)
-            self.refresh_all()
-            self._offer_enable_sync_service_if_missing(f"✅ Saved real-time Copy mapping {src} ⇢ {dst}.")
+        """'Save as a sync job' from the Copy dialog: open the job editor so the user picks when it runs."""
+        self._open_sync_editor(prefill={"label": f"copy to {dst}", "source": src, "dest": dst, "mode": "copy",
+                                        "trigger": "manual" if is_rclone_remote(src) else "realtime"})
 
     @work(group="copy")
     async def run_copy_worker(self, src: str, dst: str, flags: list[str], dry: bool) -> None:
@@ -9865,17 +13386,53 @@ class BackupManagerApp(App):
                                "sh -c " + shlex.quote(script)]).returncode
 
     def _ssh_harden_selected(self) -> None:
+        """First tell the user a login is needed; the options are built from what the host reports."""
+        if not self.ssh_hosts_view:
+            self.push_screen(ResticSnapshotsModal(
+                "🛡️ Harden SSH — no hosts yet",
+                "There are no SSH hosts to harden yet.\n\n"
+                "Use '🔍 Scan Network for SSH Hosts…' or '🔑 Set Up Key on a Host…' on this page to set up a key "
+                "login to a host first. It will then appear in the hosts table — select it and press "
+                "'🛡️ Harden SSH on Selected Host…' again."))
+            return
         h = self._ssh_selected_host()
         if not h:
             return
+        target = f"{h['user']}@{h['host']}"
+
+        def answer(v: dict | None) -> None:
+            if v is None:
+                self.set_status("SSH hardening cancelled — nothing was changed.")
+            else:
+                self._harden_login_and_open(h)
+
+        self.push_screen(FormModal(f"🛡️ Harden SSH on {target}", [
+            {"kind": "note", "value":
+                f"To show the hardening options, backupmanager first needs to [bold]log in to {target}[/bold] and "
+                "read its current SSH settings, so the options can start from what the host has now."},
+            {"kind": "note", "value":
+                "What happens next:\n"
+                f"  1. It logs in with your SSH key (port {h['port']}).\n"
+                f"  2. The screen switches to the terminal — enter [bold]{h['user']}'s sudo password on {h['host']}"
+                "[/bold] if asked. That's needed to read the SSH server's settings.\n"
+                "  3. You're brought back here with the options: password login, root login, whitelisted / "
+                "blacklisted IPs and whitelisted / blacklisted users.\n\n"
+                "[dim]Nothing is changed on the host until you review a preview and press Apply.[/dim]"},
+        ], "Log In & Continue", "primary"), answer)
+
+    def _harden_login_and_open(self, h: dict) -> None:
         target = f"{h['user']}@{h['host']}"
         token = secrets.token_hex(8)
         helper = f"/tmp/backupmanager-sshd-helper-{token}.sh"
         out = f"/tmp/backupmanager-sshd-out-{token}.txt"
         ok, err = self._remote_put(h, helper, SSHD_HELPER_SCRIPT)
         if not ok:
-            self.set_status(f"❌ Couldn't log in to {target} with your SSH key ({err or 'no detail'}). Hardening needs a "
-                            "working key login first — use '🔑 Re-run Key Setup for Host'.")
+            self.push_screen(ResticSnapshotsModal(
+                f"🛡️ Couldn't log in to {target}",
+                f"Logging in to {target} with your SSH key failed:\n\n    {err or 'no detail from ssh'}\n\n"
+                "Hardening needs a working key login (it's what keeps you able to log in once passwords are "
+                "turned off). Select the host and press '🔑 Re-run Key Setup for Host', then try again."))
+            self.set_status(f"❌ Couldn't log in to {target} with your SSH key.")
             return
         with self.suspend():
             print(f"\n>>> Reading the current SSH settings on {target}")
@@ -9908,8 +13465,14 @@ class BackupManagerApp(App):
             {"kind": "note", "value": "[bold]Login methods[/bold]"},
             {"kind": "select", "id": "password", "label": "Password logins:",
              "options": [("Leave as it is", "keep"),
-                         ("Disable — SSH keys only (your key login was just verified)", "no")],
+                         ("Disable — SSH keys only (your key login was just verified)", "no"),
+                         ("Disable — except from the IPs / networks below", "except")],
              "value": prev.get("password", "keep")},
+            {"kind": "input", "id": "pw_nets",
+             "label": "…IPs / networks that may still log in with a password (only used with the option above):",
+             "value": ", ".join(prev.get("pw_nets", [])) or
+                      (str(ipaddress.ip_network(f"{me_ip}/24", strict=False)) if me_ip and "." in me_ip else ""),
+             "placeholder": "e.g. 192.168.1.0/24, 10.0.0.5"},
             {"kind": "select", "id": "root", "label": "Root login:",
              "options": [("Leave as it is", "keep"),
                          ("Key only (prohibit-password)", "prohibit-password"),
@@ -9922,7 +13485,7 @@ class BackupManagerApp(App):
              "label": "Allowed IPs / networks — exceptions that the block option above never blocks:",
              "value": ", ".join(prev.get("allow_nets", [])), "placeholder": "e.g. 192.168.1.10, 203.0.113.5, 10.8.0.0/24"},
             {"kind": "checkbox", "id": "include_me_ip",
-             "label": f"Include my current address ({me_ip or 'unknown'}) in the allowed exceptions",
+             "label": f"Include my current address in the allowed exceptions — {me_ip or 'unknown'}",
              "value": prev.get("include_me_ip", True)},
             {"kind": "input", "id": "deny_nets",
              "label": "Blocked IPs / networks — blacklist (always refused, even inside an allowed network):",
@@ -9965,8 +13528,13 @@ class BackupManagerApp(App):
             if allow_nets and v.get("ip_mode", "none") == "none":
                 return None, ("Allowed IPs are exceptions to a 'Block by address' option — pick one "
                               "(e.g. 'Block ALL addresses' for a strict whitelist), or clear the allowed IPs.")
+            pw_nets, err = parse_networks(v.get("pw_nets", "")) if v.get("password") == "except" else ([], None)
+            if err:
+                return None, err
+            if v.get("password") == "except" and not pw_nets:
+                return None, "List the IPs / networks that may still use a password (e.g. 192.168.1.0/24)."
             opts = {
-                "ip_mode": v.get("ip_mode", "none"),
+                "ip_mode": v.get("ip_mode", "none"), "pw_nets": pw_nets,
                 "password": v.get("password", "keep"), "root": v.get("root", "keep"),
                 "allow_users": allow_users, "deny_users": deny_users,
                 "allow_nets": allow_nets, "deny_nets": deny_nets,
@@ -10035,7 +13603,8 @@ class BackupManagerApp(App):
         with self.suspend():
             print(f"\n>>> Applying SSH hardening on {target}")
             print(f"    (enter {h['user']}'s sudo password on {h['host']} if asked)\n")
-            self._remote_sudo(h, f"{helper} apply {new_conf} {token} {HARDEN_ROLLBACK_SECONDS}", out)
+            checks = " ".join(shlex.quote(c) for c in password_exception_checks(opts, h["user"]))
+            self._remote_sudo(h, f"{helper} apply {new_conf} {token} {HARDEN_ROLLBACK_SECONDS} {checks}".rstrip(), out)
             print(">>> Testing a brand-new key login…")
             q = shlex.quote
             rc, result = self._remote_run_batch(
@@ -10072,11 +13641,19 @@ class BackupManagerApp(App):
             save_state(self.state)
             self.refresh_ssh_page()
             extra = "".join(f"\n• {n}" for n in st["notes"])
+            if st["checks"]:
+                extra += "\n\nPassword login, as the host's own sshd answers (sshd -T -C):"
+                for c in st["checks"]:
+                    inside = _ip_in_any(c["addr"], opts.get("pw_nets", []))
+                    want = "yes" if inside else "no"
+                    ok_mark = "✅" if c["password"] == want else "⚠️ unexpected"
+                    extra += (f"\n  {ok_mark} from {c['addr']} ({'listed' if inside else 'not listed'}): "
+                              f"password {'allowed' if c['password'] == 'yes' else 'refused' if c['password'] == 'no' else c['password']}")
             self.push_screen(ResticSnapshotsModal(
                 f"SSH hardening applied on {target}",
                 "Effective settings now:\n\n" + "\n".join(
                     f"{k} {' '.join(v)}" for k, v in sorted(st["effective"].items())) + extra))
-            self.set_status(f"🛡️ SSH hardened on {target}. Undo any time with '🔓 Undo Hardening' (SSH → Harden Remote Hosts).")
+            self.set_status(f"🛡️ SSH hardened on {target}. Undo any time with '🔓 Undo Hardening' on the SSH page.")
         elif st["applied"]:
             self.set_status(f"⚠️ Couldn't reconnect to {target}; it will roll back automatically within "
                             f"{HARDEN_ROLLBACK_SECONDS // 60} minutes.")
@@ -10134,7 +13711,10 @@ class BackupManagerApp(App):
         "btn-sync-now": "view-syncs",
         "btn-bisync-resync": "view-syncs",
         "btn-restart-sync": "view-syncs",
-        "btn-enable-sync-svc": "view-syncs",
+        "btn-sync-markers": "view-syncs",
+        "btn-sync-checkmarkers": "view-syncs",
+        "btn-remote-mount": "view-mounts",
+        "btn-remote-sync": "view-syncs",
         "btn-save-settings": "view-settings",
         "btn-add-restic": "view-restic",
         "btn-edit-restic": "view-restic",
@@ -10230,6 +13810,23 @@ class BackupManagerApp(App):
             else:
                 self.set_status("Returned from rclone config.")
 
+        elif bid in ("btn-remote-mount", "btn-remote-sync"):
+            rt = self.query_one("#remotes-table", DataTable)
+            if rt.cursor_row is None or not (0 <= rt.cursor_row < len(self.remotes_list)):
+                self.set_status("Select a remote row first.")
+                return
+            rname = self.remotes_list[rt.cursor_row]["name"]
+            if bid == "btn-remote-mount":
+                def handle_new_mount(res: dict | None) -> None:
+                    if res:
+                        self._save_mount_entry(res)
+
+                self.push_screen(MountEditorModal(remotes=self.remotes_list, preset_remote=rname,
+                                                  validate=lambda r: self._validate_mount(r, None)),
+                                 handle_new_mount)
+            else:
+                self._open_sync_editor(prefill={"dest": rname})
+
         elif bid == "btn-del-remote":
             rt = self.query_one("#remotes-table", DataTable)
             if rt.cursor_row is not None and 0 <= rt.cursor_row < len(self.remotes_list):
@@ -10246,10 +13843,12 @@ class BackupManagerApp(App):
 
         elif bid == "btn-scan-services":
             summary = scan_existing_services(self.state)
+            notes = migrate_legacy_sync_setup(self.state) + fix_mount_unit_names(self.state)
             self.refresh_all()
             self.set_status(
                 f"🔍 Scan complete: {summary['total_mounts']} mount(s) ({summary['new_mounts']} new), "
-                f"{summary['total_syncs']} sync pair(s) ({summary['new_syncs']} new)."
+                f"{summary['total_syncs']} sync job(s) ({summary['new_syncs']} new)."
+                + (f" 🔧 {'; '.join(notes)}" if notes else "")
             )
 
         elif bid == "btn-scan-deps":
@@ -10278,7 +13877,9 @@ class BackupManagerApp(App):
                 if res:
                     self._save_mount_entry(res)
 
-            self.push_screen(MountEditorModal(), handle_mount_result)
+            self.push_screen(MountEditorModal(remotes=self.remotes_list,
+                                              validate=lambda r: self._validate_mount(r, None)),
+                             handle_mount_result)
 
         elif bid == "btn-edit-mount":
             mt = self.query_one("#mounts-table", DataTable)
@@ -10289,7 +13890,9 @@ class BackupManagerApp(App):
                     if res:
                         self._save_mount_entry(res)
 
-                self.push_screen(MountEditorModal(existing=target_mount), handle_edit_result)
+                self.push_screen(MountEditorModal(existing=target_mount, remotes=self.remotes_list,
+                                                  validate=lambda r: self._validate_mount(r, target_mount)),
+                                 handle_edit_result)
             else:
                 self.set_status("Select a mount service row first.")
 
@@ -10332,20 +13935,6 @@ class BackupManagerApp(App):
                 self.set_status(f"Stopped {svc}" if ok else f"Error: {out}")
 
         # --- SYNCS & ACTIVE JOBS ---
-        elif bid == "btn-enable-sync-svc":
-            ok, msg = install_sync_user_service(self.state, enable_now=True)
-            self.refresh_all()
-            if self.log_streaming:
-                self.restart_log_stream()
-            self.set_status(f"✅ {msg}" if ok else f"⚠️ {msg}")
-
-        elif bid == "btn-disable-sync-svc":
-            ok, msg = remove_sync_user_service()
-            self.refresh_all()
-            if self.log_streaming:
-                self.restart_log_stream()
-            self.set_status(f"✅ {msg}" if ok else f"⚠️ {msg}")
-
         elif bid == "btn-stop-active-job":
             ajt = self.query_one("#active-jobs-table", DataTable)
             if not self.active_jobs:
@@ -10368,128 +13957,104 @@ class BackupManagerApp(App):
             self.set_status("Refreshing active sync jobs…")
 
         elif bid == "btn-add-sync":
-            def handle_sync_result(res: dict | None) -> None:
-                if not res:
-                    return
-                src_path = Path(res["source"])
-                src_path.mkdir(parents=True, exist_ok=True)
-                if res["create_marker"]:
-                    (src_path / ".sync").touch(exist_ok=True)
-
-                self.state["syncs"].append({
-                    "label": res["label"],
-                    "source": res["source"],
-                    "dest": res["dest"],
-                    "mode": res.get("mode", "oneway"),
-                })
-                save_state(self.state)
-                regenerate_sync_files(self.state)
-                self.refresh_all()
-                mode_tag = {"bisync": "Two-Way (bisync)", "copy": "Copy (no deletes)"}.get(res.get("mode"), "One-Way (sync)")
-                self._offer_enable_sync_service_if_missing(f"✅ Added {mode_tag} pair to rclone-sync.sh.")
-
-            self.push_screen(AddSyncModal(), handle_sync_result)
+            self._open_sync_editor()
 
         elif bid == "btn-edit-sync":
-            st = self.query_one("#syncs-table", DataTable)
-            if st.cursor_row is not None and len(self.state["syncs"]) > 0:
-                idx = st.cursor_row
-                current_pair = self.state["syncs"][idx]
-
-                def handle_edit_sync(res: dict | None) -> None:
-                    if not res:
-                        return
-                    src_path = Path(res["source"])
-                    src_path.mkdir(parents=True, exist_ok=True)
-                    if res["create_marker"]:
-                        (src_path / ".sync").touch(exist_ok=True)
-                    self.state["syncs"][idx] = {
-                        "label": res["label"],
-                        "source": res["source"],
-                        "dest": res["dest"],
-                        "mode": res.get("mode", "oneway"),
-                    }
-                    save_state(self.state)
-                    regenerate_sync_files(self.state)
-                    self.refresh_all()
-                    mode_tag = {"bisync": "Two-Way (bisync)", "copy": "Copy (no deletes)"}.get(res.get("mode"), "One-Way (sync)")
-                    self._offer_enable_sync_service_if_missing(f"✅ Updated {mode_tag} pair in rclone-sync.sh.")
-
-                self.push_screen(AddSyncModal(existing=current_pair), handle_edit_sync)
-            else:
-                self.set_status("Select a sync pair row first.")
+            job = self._selected_sync_job()
+            if job:
+                self._open_sync_editor(existing=job)
 
         elif bid == "btn-audit-sync":
             scan_existing_services(self.state)
+            migrate_legacy_sync_setup(self.state)
 
             def handle_audit_action(action: str | None) -> None:
-                if action == "fix_markers":
-                    for s in self.state["syncs"]:
-                        p = Path(s["source"])
-                        p.mkdir(parents=True, exist_ok=True)
-                        (p / ".sync").touch(exist_ok=True)
-                    self.refresh_all()
-                    self.set_status("✅ Created missing .sync safety markers for all configured sources.")
-                elif action == "fix_all":
-                    for s in self.state["syncs"]:
-                        p = Path(s["source"])
-                        p.mkdir(parents=True, exist_ok=True)
-                        (p / ".sync").touch(exist_ok=True)
-                    regenerate_sync_files(self.state, ensure_service=True)
-                    scan_existing_services(self.state)
-                    self.refresh_all()
-                    self.set_status("✅ Regenerated hardened rclone-sync.sh & rclone-sync.service and restarted!")
+                if action in ("fix_markers", "fix_all"):
+                    self._create_sync_markers(list(self.state["syncs"]), reapply=(action == "fix_all"))
 
             self.push_screen(SyncAuditModal(self.state), handle_audit_action)
 
         elif bid == "btn-del-sync":
-            st = self.query_one("#syncs-table", DataTable)
-            if st.cursor_row is not None and len(self.state["syncs"]) > 0:
-                removed = self.state["syncs"].pop(st.cursor_row)
-                save_state(self.state)
-                regenerate_sync_files(self.state)
-                self.refresh_all()
-                self.set_status(f"Removed sync pair: {removed['source']} -> {removed['dest']}")
+            job = self._selected_sync_job()
+            if job:
+                def go() -> None:
+                    if job.get("trigger") == "cron-root" and not self._prime_sudo():
+                        self.set_status("Removing a root-scheduled job needs sudo.")
+                        return
+                    notes = remove_sync_job(job)
+                    self.state["syncs"] = [j for j in self.state["syncs"] if j is not job]
+                    save_state(self.state)
+                    self.refresh_all()
+                    if self.log_streaming:
+                        self.restart_log_stream()
+                    self.set_status(f"Removed sync job {job['id']}" + (f" ({'; '.join(notes)})" if notes else "")
+                                    + ". The .sync markers and your files were left alone.")
+
+                self._confirm("Remove sync job?", f"Remove [bold]{job.get('label') or job['id']}[/bold]\n"
+                              f"{job['source']} → {job['dest']}\n\nIts script, service and cron entry are "
+                              "removed. No files are deleted on either side.", "Remove", go)
 
         elif bid == "btn-sync-now":
-            st = self.query_one("#syncs-table", DataTable)
-            if st.cursor_row is not None and len(self.state["syncs"]) > 0:
-                pair = self.state["syncs"][st.cursor_row]
-                if not Path(pair["source"], ".sync").exists():
-                    self.set_status(f"🛑 Aborted: Missing .sync marker file in {pair['source']}")
+            job = self._selected_sync_job()
+            if job:
+                if job.get("trigger") == "cron-root" and not self._prime_sudo():
                     return
-                self.trigger_manual_sync(
-                    pair["source"],
-                    pair["dest"],
-                    mode=pair.get("mode", "oneway"),
-                    force_resync=False,
-                )
-            else:
-                self.set_status("Select a sync pair row first.")
+                self.trigger_manual_sync(job, force_resync=False)
 
         elif bid == "btn-bisync-resync":
-            st = self.query_one("#syncs-table", DataTable)
-            if st.cursor_row is not None and len(self.state["syncs"]) > 0:
-                pair = self.state["syncs"][st.cursor_row]
-                if pair.get("mode") != "bisync":
-                    self.set_status("⚠️ 'Force Bisync --resync' only applies to Two-Way (bisync) pairs. Edit the pair first to set Two-Way mode.")
+            job = self._selected_sync_job()
+            if job:
+                if job.get("mode") != "bisync":
+                    self.set_status("⚠️ 'Rebuild Two-Way Baseline' only applies to two-way (bisync) jobs.")
                     return
-                if not Path(pair["source"], ".sync").exists():
-                    self.set_status(f"🛑 Aborted: Missing .sync marker file in {pair['source']}")
-                    return
-                self.trigger_manual_sync(
-                    pair["source"],
-                    pair["dest"],
-                    mode="bisync",
-                    force_resync=True,
-                )
-            else:
-                self.set_status("Select a two-way sync pair row first.")
+                def go() -> None:
+                    if job.get("trigger") == "cron-root" and not self._prime_sudo():
+                        return
+                    self.trigger_manual_sync(job, force_resync=True)
+
+                self._confirm(
+                    "Rebuild the two-way baseline (--resync)?",
+                    "This is a repair tool, not a stronger 'sync now'. It forgets what bisync remembered about both "
+                    "sides and makes them match by [bold]copying anything that is missing on either side[/bold] — "
+                    "it never deletes.\n\n[yellow]So files you recently deleted on one side will come back from "
+                    "the other side.[/yellow]\n\nOnly use it when the log says bisync needs --resync. To pass on "
+                    "new files, edits and deletions, use ▶ Sync Selected Now instead.",
+                    "Rebuild Baseline", go, variant="warning")
 
         elif bid == "btn-restart-sync":
-            ok, msg = install_sync_user_service(self.state, enable_now=True)
-            self.refresh_all()
-            self.set_status(f"✅ {msg}" if ok else f"Error: {msg}")
+            job = self._selected_sync_job()
+            if job:
+                if job.get("trigger") != "realtime":
+                    self.set_status("Only real-time jobs have a service to restart. Use ▶ Sync Selected Now.")
+                    return
+                self._apply_sync_jobs_worker([(job, dict(job))], "Restarted")
+
+        elif bid == "btn-sync-markers":
+            job = self._selected_sync_job(quiet=True)
+            self._create_sync_markers([job] if job else list(self.state["syncs"]), reapply=False)
+
+        elif bid == "btn-sync-checkmarkers":
+            self._check_sync_markers()
+
+        elif bid == "btn-sync-viewscript":
+            job = self._selected_sync_job()
+            if job:
+                path = Path(job.get("script_path") or sync_script_path(self.state, job))
+                try:
+                    text = path.read_text(errors="replace")
+                except OSError as e:
+                    text = f"Couldn't read {path}: {e.strerror or e}"
+                self.push_screen(ResticSnapshotsModal(f"{path}", text))
+
+        elif bid == "btn-settings-browse-scripts":
+            inp = self.query_one("#cfg-scripts-dir", Input)
+
+            def chosen(path: str | None) -> None:
+                if path is not None:
+                    inp.value = path
+
+            self.push_screen(FolderBrowserModal(LOCAL_SOURCE, "Local disk", inp.value.strip() or str(HOME),
+                                                title="📂 Folder for Generated Sync Scripts"), chosen)
 
         # --- RESTIC BACKUPS ---
         elif bid == "btn-add-restic":
@@ -10525,7 +14090,9 @@ class BackupManagerApp(App):
             rst = self.query_one("#restic-table", DataTable)
             jobs = self.state.get("restic_jobs", [])
             if rst.cursor_row is not None and 0 <= rst.cursor_row < len(jobs):
-                self.run_restic_action_worker(jobs[rst.cursor_row], mode="snapshots")
+                job = jobs[rst.cursor_row]
+                self._pick_restic_repo(job, "Show snapshots from which repository?",
+                                       lambda idx: self.run_restic_action_worker(job, mode="snapshots", repo_index=idx))
             else:
                 self.set_status("Select a Restic backup job row first.")
 
@@ -10758,23 +14325,30 @@ class BackupManagerApp(App):
                 self.set_status("Error: Timers, poll interval, and job counts must be integers.")
                 return
             self.state["auto_fix_stale_mounts"] = self.query_one("#cfg-autofix-mounts", Checkbox).value
-            want_sync_service = self.query_one("#cfg-enable-sync-service", Checkbox).value
+            new_dir = os.path.expanduser(self.query_one("#cfg-scripts-dir", Input).value.strip()) or str(SCRIPTS_DIR)
+            if not os.path.isabs(new_dir):
+                self.set_status("Error: the sync scripts folder must be a full path (starting with /).")
+                return
+            try:
+                Path(new_dir).mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                self.set_status(f"Error: can't use {new_dir}: {e.strerror or e}")
+                return
+            self.state["sync_scripts_dir"] = new_dir if Path(new_dir) != SCRIPTS_DIR else ""
             save_state(self.state)
 
             for rj in self.state.get("restic_jobs", []):
                 generate_restic_backup_files(rj, self.state)
-
-            if want_sync_service:
-                ok, msg = install_sync_user_service(self.state, enable_now=True)
-                self.refresh_all()
-                self.set_status(f"✅ Settings saved & {msg}" if ok else f"⚠️ Settings saved, service error: {msg}")
-            else:
-                write_sync_script_only(self.state)
-                if SYNC_SERVICE_PATH.exists():
-                    remove_sync_user_service()
-                self.refresh_all()
-                self.set_status("✅ Settings saved & rclone-sync.sh regenerated (user service disabled).")
+            jobs = list(self.state.get("syncs", []))
+            if any(j.get("trigger") == "cron-root" for j in jobs) and not self._prime_sudo():
+                jobs = [j for j in jobs if j.get("trigger") != "cron-root"]
+            self._apply_sync_jobs_worker([(j, dict(j)) for j in jobs], "Settings saved; regenerated")
 
 
 if __name__ == "__main__":
-    BackupManagerApp().run()
+    app = BackupManagerApp()
+    app.run()
+    if getattr(app, "restart_after_exit", False):
+        # Start the freshly installed version (through the bootstrap, in case it needs new packages).
+        script = str(running_script_path())
+        os.execv(sys.executable, [sys.executable, script, *[a for a in sys.argv[1:] if a != "--bootstrapped"]])

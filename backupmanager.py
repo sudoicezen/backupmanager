@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.37"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.38"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -16801,7 +16801,6 @@ class BackupManagerApp(App):
         except Exception as e:
             self.set_status(f"❌ Error launching sync: {e}")
 
-    @work
     async def _run_backup_with_progress(self, title: str, cmd: list[str], env: dict, log_dir: Path, slug: str,
                                         restic: bool) -> tuple[int, str]:
         """Run a backup script with a live progress window. (exit code, full output)."""
@@ -16909,6 +16908,7 @@ class BackupManagerApp(App):
         self.push_screen(modal)
         self.call_after_refresh(lambda: modal.set_progress(run["pct"], run["status"], run["tail"]))
 
+    @work(group="restic-action")
     async def run_restic_action_worker(self, job: dict, mode: str = "backup", repo_index: int = 1) -> None:
         if not shutil.which("restic"):
             self.check_utility_dependencies("view-restic", silent_if_ok=False)

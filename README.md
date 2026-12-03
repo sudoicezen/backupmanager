@@ -285,9 +285,15 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.03.31
+### 2026.12.02.10 – 2026.12.03.33
 
 **New**
+- **☰ Actions menu on busy pages** (2026.12.03.33): pages with many buttons keep just the most used ones (the
+  first "add" and "run" button) plus **☰ Actions…**, which opens a menu like the main one — groups (Add & Import,
+  Run, View & Check, Change & Settings, Maintenance, Remove & Stop), then the actions, with Back.
+- **Backup progress window:** a progress bar with percentage, files / size done and ETA (restic), the live log,
+  and **⏹ Cancel Backup** (click twice) — stops the backup cleanly; restic removes its lock and the next run
+  carries on. **Hide** keeps it running; the status bar shows its progress and **p** reopens the window.
 - **🔑 Password / Key…** for restic repositories (2026.12.03.30, Restic page and Backrest migration page): change a
   repository's password, or replace its key (add a new key, check it, remove the old one), or list its keys.
   A strong random password can be generated; it's checked before anything old is removed, every stored copy
@@ -382,6 +388,8 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
   IPs, and asks you to confirm it.
 
 **Fixed**
+- Backup Now, Prune and Restore for plans imported from Backrest left the app for the terminal; they now run in
+  the in-app progress window (live progress and log), and View Snapshots opens in a window (2026.12.03.32).
 - Removing a SUSPENDED ZFS pool (its disk vanished) hung the terminal: ZFS blocks every command on such a pool,
   so backupmanager now explains the way out (re-attach the disk, or reboot) instead, and never waits more than
   90 s for an export (2026.12.03.27).

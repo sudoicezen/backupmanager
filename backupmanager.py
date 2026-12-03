@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.31"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.33"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -1660,17 +1660,6 @@ MKFS_TYPES: list[tuple[str, str, str]] = [
     ("FAT32 (vfat) — EFI partitions, old devices", "vfat", "mkfs.vfat"),
     ("NTFS — Windows disks", "ntfs", "mkfs.ntfs"),
 ]
-
-
-def human_size(n: int | float | None) -> str:
-    if not n:
-        return "0 B"
-    n = float(n)
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB", "PiB"):
-        if n < 1024 or unit == "PiB":
-            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
-        n /= 1024
-    return f"{n:.1f} PiB"
 
 
 def _device_links() -> dict[str, list[str]]:
@@ -11934,6 +11923,56 @@ def newest_log_since(log_dir: Path, slug: str, since: float) -> Path | None:
     return max(logs, key=lambda p: p.stat().st_mtime) if logs else None
 
 
+def process_tree(pid: int) -> list[int]:
+    """pid and all its descendants (children first), from /proc."""
+    children: dict[int, list[int]] = {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f"/proc/{d}/stat") as fh:
+                ppid = int(fh.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children.setdefault(ppid, []).append(int(d))
+    out: list[int] = []
+
+    def walk(p: int) -> None:
+        for c in children.get(p, []):
+            walk(c)
+        out.append(p)
+
+    walk(pid)
+    return out
+
+
+def cancel_process_tree(pid: int) -> None:
+    """Stop a running backup: SIGINT then SIGTERM to the whole tree (restic, borg… clean up their locks on
+    either). Processes running as root (sudo jobs) are signalled through sudo."""
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        need_sudo = []
+        for p in process_tree(pid):
+            try:
+                os.kill(p, sig)
+            except PermissionError:
+                need_sudo.append(str(p))
+            except ProcessLookupError:
+                pass
+        if need_sudo:
+            subprocess.run(["sudo", "-n", "kill", f"-{sig.name[3:]}", *need_sudo], capture_output=True)
+        time.sleep(2)
+
+
+def progress_detail(lines: list[str]) -> str:
+    """The useful part of the last restic progress line: '45 files 1.2 GiB, total 1000 files 2.3 GiB, ETA 0:35'."""
+    for ln in reversed(lines[-20:]):
+        m = RESTIC_PROGRESS_RE.match(ln.strip())
+        if m:
+            rest = re.sub(r"^\[[^\]]*\]\s*[\d.]+%\s*", "", ln.strip())
+            return rest[:110]
+    return ""
+
+
 def strip_progress_lines(path: Path) -> None:
     """Keep run logs readable: drop restic's periodic progress lines (keep the last one)."""
     try:
@@ -12452,24 +12491,150 @@ class NavMenuModal(ModalScreen[str | None]):
             self.dismiss(None)
 
 
+ACTION_GROUPS: list[tuple[str, str]] = [
+    ("add", "➕ Add, Create & Import"), ("run", "▶ Run & Start"), ("view", "🔍 View, Find & Check"),
+    ("change", "✏️ Change & Settings"), ("maint", "🧹 Maintenance"), ("remove", "🗑 Remove & Stop"),
+    ("more", "… More"),
+]
+
+
+def action_group(label: str) -> str:
+    """Which Actions-menu group a toolbar button belongs in, from its label."""
+    t = re.sub(r"\s+", " ", label).strip()
+    low = t.lower()
+    if re.match(r"^(- |🗑|⏏|🧨|⏹)", t) or re.search(r"\b(remove|delete|destroy|purge|wipe|unmount|stop|forget)\b", low):
+        return "remove"
+    if re.match(r"^(📜|📄|📊|🩺|🔄|ℹ️|🔍|🔎|🔗)", t) or re.search(r"\b(inspect|audit|rescan|refresh)\b", low):
+        return "view"
+    if re.match(r"^(⏯|✏️|🔑|🧭|🙋|🔐|🛡️|🔓)", t):
+        return "change"
+    if re.match(r"^(\+|➕|📥|🧩)", t) or re.search(r"\b(add|new|create|import|deploy|setup|set up|launch)\b", low):
+        return "add"
+    if re.match(r"^(▶|💾|🧪|🔁)", t) or re.search(r"\b(run|backup now|back up|start|mount|sync|test|dry|up|"
+                                                r"clone|send|connect|open)\b", low):
+        return "run"
+    if re.match(r"^(📂|👀)", t) or re.search(
+            r"\b(view|show|status|snapshots|log|logs|details|find|browse|preview|usage|list|check)\b", low):
+        return "view"
+    if re.match(r"^(🧹|♻️|✨)", t) or re.search(r"\b(prune|repair|update|install|format|partition|restore|rotate|"
+                                                r"rebuild|fix|clean|apply)\b", low):
+        return "maint"
+    if re.match(r"^(⚙️|🗂️)", t) or re.search(
+            r"\b(edit|toggle|timer|settings|rename|password|key|destinations|tune|routing|enable|disable|preset|"
+            r"boot|markers|options|permissions|harden|undo)\b", low):
+        return "change"
+    return "more"
+
+
+class ActionMenuModal(ModalScreen[str | None]):
+    """A page's less-used buttons, grouped the same way as the main menu: choose a group, then the action
+    (with Back). Returns the chosen button's id."""
+
+    BINDINGS = [
+        Binding("escape", "back", "Back / Close"),
+        Binding("down", "app.focus_next", "Next", show=False),
+        Binding("up", "app.focus_previous", "Previous", show=False),
+        Binding("left", "back", "Back", show=False),
+        Binding("backspace", "back", "Back", show=False),
+    ]
+
+    def __init__(self, title: str, items: list[tuple[str, str, str]]):
+        """items: (group key, label, button id)."""
+        super().__init__()
+        self.title_text = title
+        self.groups = [(k, lbl, [(l, b) for g, l, b in items if g == k]) for k, lbl in ACTION_GROUPS]
+        self.groups = [g for g in self.groups if g[2]]
+        self.open_group: str | None = None
+
+    def compose(self) -> ComposeResult:
+        longest = max([len(l) for _k, _g, its in self.groups for l, _b in its] + [len(g) + 6 for _k, g, _i in self.groups]
+                      + [len(self.title_text), 24])
+        with VerticalScroll(id="nav-menu-box") as box:
+            box.styles.width = min(longest + 8, 90)
+            with Vertical(id="act-main", classes="nav-level"):
+                yield Label(self.title_text, classes="nav-title")
+                for k, g, its in self.groups:
+                    yield Button(f"  {g}  ›  ({len(its)})", id=f"actgrp-{k}", classes="nav-cat")
+            for k, g, its in self.groups:
+                with Vertical(id=f"actlist-{k}", classes="nav-level hidden"):
+                    yield Button("‹ Back", id=f"actback-{k}", classes="nav-back")
+                    yield Label(g, classes="nav-title")
+                    for lbl, bid in its:
+                        b = Button("  " + lbl, classes="nav-tool")
+                        b.target_id = bid  # type: ignore[attr-defined]
+                        yield b
+
+    def on_mount(self) -> None:
+        if len(self.groups) == 1:
+            self.show_group(self.groups[0][0])
+        else:
+            self.show_main()
+
+    def show_main(self, focus: str | None = None) -> None:
+        self.open_group = None
+        for lvl in self.query(".nav-level"):
+            lvl.set_class(lvl.id != "act-main", "hidden")
+        btns = list(self.query_one("#act-main").query(Button))
+        target = next((b for b in btns if b.id == f"actgrp-{focus}"), btns[0] if btns else None)
+        if target:
+            target.focus()
+
+    def show_group(self, key: str) -> None:
+        self.open_group = key
+        for lvl in self.query(".nav-level"):
+            lvl.set_class(lvl.id != f"actlist-{key}", "hidden")
+        items = [b for b in self.query_one(f"#actlist-{key}").query(Button) if hasattr(b, "target_id")]
+        if items:
+            items[0].focus()
+
+    def action_back(self) -> None:
+        if self.open_group and len(self.groups) > 1:
+            self.show_main(self.open_group)
+        else:
+            self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        b = event.button
+        if hasattr(b, "target_id"):
+            self.dismiss(b.target_id)
+        elif (b.id or "").startswith("actgrp-"):
+            self.show_group(b.id[7:])
+        elif (b.id or "").startswith("actback-"):
+            if len(self.groups) > 1:
+                self.show_main(b.id[8:])
+            else:
+                self.dismiss(None)
+
+    def on_click(self, event: events.Click) -> None:
+        try:
+            widget, _ = self.get_widget_at(event.screen_x, event.screen_y)
+        except Exception:
+            return
+        if widget is self:
+            self.dismiss(None)
+
+
 class BackupProgressModal(ModalScreen[None]):
     """Live progress of a backup started from the app. Hiding it doesn't stop the backup."""
 
     BINDINGS = [Binding("escape", "hide", "Hide")]
 
-    def __init__(self, title: str):
+    def __init__(self, title: str, on_cancel=None):
         super().__init__()
         self.title_text = title
         self.done = False
+        self.on_cancel = on_cancel
 
     def compose(self) -> ComposeResult:
         with Container(id="modal-box-wide"):
             yield Label(self.title_text, classes="modal-title")
-            yield ProgressBar(total=None, show_eta=True, id="bp-bar")
+            yield ProgressBar(total=None, show_eta=True, show_percentage=True, id="bp-bar")
             yield Label("Starting…", id="bp-status")
             yield TextArea("", read_only=True, show_line_numbers=False, soft_wrap=True, id="bp-tail")
             with Horizontal(classes="modal-buttons"):
-                yield Button("Hide (keeps running)", id="bp-hide")
+                yield Button("Hide (keeps running — press p to reopen)", id="bp-hide")
+                yield Button("⏹ Cancel Backup", variant="error", id="bp-cancel")
 
     def set_progress(self, percent: float | None, status: str, tail: list[str]) -> None:
         bar = self.query_one("#bp-bar", ProgressBar)
@@ -12491,12 +12656,28 @@ class BackupProgressModal(ModalScreen[None]):
         btn = self.query_one("#bp-hide", Button)
         btn.label = "Close"
         btn.variant = "success" if ok else "error"
+        try:
+            self.query_one("#bp-cancel", Button).display = False
+        except Exception:
+            pass
 
     def action_hide(self) -> None:
         self.dismiss(None)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
+        if event.button.id == "bp-cancel":
+            if self.done or not self.on_cancel:
+                return
+            btn = event.button
+            if str(btn.label).startswith("⏹ Cancel Backup"):
+                btn.label = "Click again to stop it"
+                self.query_one("#bp-status", Label).update("Stop the running job? Click the red button again.")
+                return
+            btn.label = "Stopping…"
+            btn.disabled = True
+            self.on_cancel()
+            return
         self.dismiss(None)
 
 
@@ -14860,6 +15041,7 @@ class BackupManagerApp(App):
         Binding("m", "open_menu", "Menu"),
         Binding("f1", "show_help", "Help"),
         Binding("r", "refresh_all", "Refresh"),
+        Binding("p", "show_progress", "Progress", show=False),
         # Work everywhere, even while typing in a text box or with a dialog open.
         Binding("ctrl+q", "quit", "Quit", show=False, priority=True),
         Binding("ctrl+r", "refresh_all", "Refresh", show=False, priority=True),
@@ -15213,6 +15395,7 @@ class BackupManagerApp(App):
         bst.cursor_type = "row"
 
         self._setup_extra_tables()
+        self.call_after_refresh(self._compact_toolbars)
         self._setup_ssh_tables()
 
         summary = scan_existing_services(self.state)
@@ -16388,8 +16571,20 @@ class BackupManagerApp(App):
     async def _run_backup_with_progress(self, title: str, cmd: list[str], env: dict, log_dir: Path, slug: str,
                                         restic: bool) -> tuple[int, str]:
         """Run a backup script with a live progress window. (exit code, full output)."""
-        modal = BackupProgressModal(title)
+        run = {"title": title, "cancelled": False, "proc": None, "pct": None, "status": "Starting…", "tail": []}
+
+        def cancel() -> None:
+            run["cancelled"] = True
+            pr = run["proc"]
+            if pr is not None and pr.returncode is None:
+                threading.Thread(target=cancel_process_tree, args=(pr.pid,), daemon=True).start()
+
+        run["cancel"] = cancel
+        modal = BackupProgressModal(title, cancel)
+        run["modal"] = modal
         self.push_screen(modal)
+        self._running_jobs = [r for r in getattr(self, "_running_jobs", []) if r["proc"] is None or
+                              r["proc"].returncode is None] + [run]
         start = time.time()
         if restic:
             env = {**env, "RESTIC_PROGRESS_FPS": "0.5"}  # restic prints progress lines even without a terminal
@@ -16400,6 +16595,7 @@ class BackupManagerApp(App):
         except Exception as e:
             modal.finish(False, f"❌ Couldn't start: {e}")
             return 127, str(e)
+        run["proc"] = proc
 
         async def reader() -> None:
             assert proc.stdout is not None
@@ -16430,21 +16626,54 @@ class BackupManagerApp(App):
                     pass
             pct = progress_percent(tail)
             elapsed = fmt_duration(int(time.time() - start))
-            status = (f"{pct:.1f}% · running for {elapsed}" if pct is not None else
-                      f"Running for {elapsed} — this tool doesn't report a total, so the bar just shows it's busy.")
+            detail = progress_detail(tail)
+            status = (f"{pct:.1f}% · {detail + ' · ' if detail else ''}running for {elapsed}" if pct is not None else
+                      f"Running for {elapsed}" + (f" · {detail}" if detail else
+                                                  " — waiting for the first progress report…"))
+            if run["cancelled"]:
+                status = f"⏹ Stopping… ({elapsed})"
+            run.update(pct=pct, status=status, tail=tail)
+            modal = run["modal"]
             if modal.is_attached:
                 modal.set_progress(pct, status, tail)
+            else:
+                self.set_status(f"{title}: " + (f"{pct:.0f}%" if pct is not None else "running")
+                                + f" · {elapsed} — press p to show progress")
         await task
         rc = await proc.wait()
         if restic and log_path:
             strip_progress_lines(log_path)
+        elapsed = fmt_duration(int(time.time() - start))
+        final_ok = (rc == 0 or (restic and rc == 3)) and not run["cancelled"]
+        final_msg = (f"⏹ Cancelled after {elapsed}. Nothing half-finished is kept — the next run carries on."
+                     if run["cancelled"] else
+                     f"✅ Finished in {elapsed}." if rc == 0 else
+                     (f"⚠️ Finished in {elapsed}, but some files couldn't be read (see the log)." if restic and rc == 3
+                      else f"❌ Failed after {elapsed} (exit code {rc}) — the last lines are above."))
+        run["final"] = (final_ok, final_msg)
+        modal = run["modal"]
         if modal.is_attached:
-            elapsed = fmt_duration(int(time.time() - start))
-            modal.finish(rc == 0 or (restic and rc == 3),
-                         f"✅ Finished in {elapsed}." if rc == 0 else
-                         (f"⚠️ Finished in {elapsed}, but some files couldn't be read (see the log)." if restic and rc == 3
-                          else f"❌ Failed after {elapsed} (exit code {rc}) — the last lines are above."))
+            modal.finish(final_ok, final_msg)
+        else:
+            self.set_status(f"{title}: {final_msg}")
+        if run["cancelled"] and rc == 0:
+            rc = 130
         return rc, "\n".join(out_lines)
+
+    def action_show_progress(self) -> None:
+        """Reopen the progress window of a backup that's running in the background."""
+        runs = [r for r in getattr(self, "_running_jobs", []) if r.get("proc") is not None and
+                r["proc"].returncode is None]
+        if not runs:
+            self.set_status("No backup is running right now.")
+            return
+        run = runs[-1]
+        if run["modal"].is_attached:
+            return
+        modal = BackupProgressModal(run["title"], run["cancel"])
+        run["modal"] = modal
+        self.push_screen(modal)
+        self.call_after_refresh(lambda: modal.set_progress(run["pct"], run["status"], run["tail"]))
 
     async def run_restic_action_worker(self, job: dict, mode: str = "backup", repo_index: int = 1) -> None:
         if not shutil.which("restic"):
@@ -19065,15 +19294,22 @@ class BackupManagerApp(App):
         def go(v: dict | None) -> None:
             if not v or not self._prime_sudo():
                 return
-            script = ROOT_LIB_DIR / f"{br_unit_base(job)}.sh"
             t = os.path.expanduser(v["target"].strip())
-            cmd = ["sudo", str(script), "--restore", v["snap"].strip() or "latest", t]
-            if v["include"].strip():
-                cmd.append(v["include"].strip())
-            ok = self._run_terminal_steps([cmd], f"Restoring {job['plan_id']} into {t}.")
-            self.set_status(f"✅ Restored into {t}." if ok else "⚠️ Restore failed — see the terminal output.")
+            args = ["--restore", v["snap"].strip() or "latest", t] + ([v["include"].strip()] if v["include"].strip() else [])
+            self._br_run_progress(job, f"♻️ Restoring {job['plan_id']} into {t}", args)
 
         self.push_screen(FormModal(f"♻️ Restore '{job['plan_id']}'", fields, "Restore", "warning", validate), go)
+
+    @work(group="br-run")
+    async def _br_run_progress(self, job: dict, title: str, args: list[str]) -> None:
+        """Run the root job script with the in-app progress window (restic progress lines, live log)."""
+        script = str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")
+        self.set_status(f"{title}…")
+        rc, _out = await self._run_backup_with_progress(
+            title, ["sudo", "-n", "env", "RESTIC_PROGRESS_FPS=0.5", script, *args], dict(os.environ), BR_LOG_DIR,
+            br_unit_base(job), True)
+        self.refresh_backrest_page()
+        self.set_status(f"✅ {title} — done." if rc in (0, 3) else f"❌ {title} — failed (exit {rc}); see the window / log.")
 
     def _handle_backrest_button(self, bid: str, forced: dict | None = None) -> bool:
         if not bid.startswith("btn-br-"):
@@ -19092,17 +19328,25 @@ class BackupManagerApp(App):
             return True
         base = br_unit_base(job)
         script = str(ROOT_LIB_DIR / f"{base}.sh")
-        if bid in ("btn-br-run", "btn-br-dry", "btn-br-snaps"):
+        if bid in ("btn-br-run", "btn-br-dry", "btn-br-prune"):
             if not self._prime_sudo():
                 return True
-            arg = {"btn-br-run": [], "btn-br-dry": ["--dry-run"], "btn-br-snaps": ["--snapshots"]}[bid]
-            ok = self._run_terminal_steps([["sudo", script, *arg]],
-                                          {"btn-br-run": f"Backing up {job['plan_id']} now.",
-                                           "btn-br-dry": f"Dry run of {job['plan_id']} (nothing is saved).",
-                                           "btn-br-snaps": f"Snapshots of {job['plan_id']}."}[bid])
-            self.refresh_backrest_page()
-            if bid == "btn-br-run":
-                self.set_status(f"✅ {job['plan_id']} backed up." if ok else "⚠️ The backup had problems — see the log.")
+            arg = {"btn-br-run": [], "btn-br-dry": ["--dry-run"], "btn-br-prune": ["--prune"]}[bid]
+            title = {"btn-br-run": f"💾 Backing up {job['plan_id']}", "btn-br-dry": f"🧪 Dry run of {job['plan_id']}",
+                     "btn-br-prune": f"🧹 Pruning the repository of {job['plan_id']}"}[bid]
+            self._br_run_progress(job, title, arg)
+        elif bid == "btn-br-snaps":
+            if not self._prime_sudo():
+                return True
+            self.set_status(f"📜 Reading the snapshots of {job['plan_id']}…")
+
+            def work_() -> None:
+                rc, out = _run_quiet(["sudo", "-n", script, "--snapshots"], timeout=600)
+                self.call_from_thread(self._show_text, f"📜 Snapshots — {job['plan_id']}",
+                                      out.strip() or f"restic exited {rc} with no output.")
+                self.call_from_thread(self.set_status, "" if rc == 0 else "⚠️ Couldn't list the snapshots.")
+
+            self.run_worker(work_, thread=True, group="backrest")
         elif bid == "btn-br-restore":
             self._br_restore(job)
         elif bid == "btn-br-key":
@@ -19136,9 +19380,6 @@ class BackupManagerApp(App):
             else:
                 text, err = read_root_file(str(log))
                 self._show_text(f"📄 {log.name}", (text or err)[-20000:])
-        elif bid == "btn-br-prune":
-            if self._prime_sudo():
-                self._run_terminal_steps([["sudo", script, "--prune"]], f"Pruning the repository of {job['plan_id']}.")
         elif bid == "btn-br-del":
             def go() -> None:
                 if not self._prime_sudo():
@@ -25073,6 +25314,78 @@ class BackupManagerApp(App):
         "btn-btrfs-tune-sql": "view-btrfs",
     }
 
+    # Pages whose buttons stay as they are (controls you use constantly, or very few buttons).
+    COMPACT_SKIP = {"view-home", "view-logs", "view-settings", "view-health", "view-perms", "view-osalerts",
+                    "view-syscheck", "view-updates"}
+    COMPACT_MIN = 6      # pages with at least this many toolbar buttons get an Actions menu
+    COMPACT_PIN = 2      # buttons kept on the page next to ☰ Actions (the first "add" and "run" ones)
+
+    def _compact_toolbars(self) -> None:
+        """Keep each busy page tidy: a ☰ Actions… button opens a grouped menu with the less-used buttons."""
+        self.action_menus: dict[str, list[str]] = {}
+        try:
+            base = self.screen_stack[0]
+        except Exception:
+            return
+        for pane in base.query(".view-pane"):
+            pid = pane.id or ""
+            if pid in self.COMPACT_SKIP:
+                continue
+            rows = [r for r in pane.query("Horizontal.toolbar")]
+            btns = [c for r in rows for c in r.children if isinstance(c, Button) and c.id and c.display]
+            if len(btns) < self.COMPACT_MIN:
+                continue
+            pinned: list[Button] = []
+            for want in ("add", "run"):
+                b = next((x for x in btns if action_group(str(x.label)) == want and x not in pinned), None)
+                if b is not None and len(pinned) < self.COMPACT_PIN:
+                    pinned.append(b)
+            moved = [b for b in btns if b not in pinned]
+            for b in moved:
+                b.display = False
+            self.action_menus[pid] = [b.id for b in moved]
+            first_row = next(r for r in rows if any(c in btns for c in r.children))
+            act = Button(f"☰ Actions ({len(moved)})…", variant="primary", id=f"btn-actions-{pid}")
+            kids = list(first_row.children)
+            first_btn = next((c for c in kids if c in btns), None)
+            if first_btn is not None:
+                first_row.mount(act, before=first_btn)
+            else:
+                first_row.mount(act)
+            for r in rows:
+                if r is not first_row and r.children and \
+                        all(isinstance(c, Button) and not c.display for c in r.children):
+                    r.display = False   # nothing left in this row
+
+    def _open_actions_menu(self, pid: str) -> None:
+        ids = getattr(self, "action_menus", {}).get(pid, [])
+        items = []
+        base = self.screen_stack[0]
+        for bid in ids:
+            try:
+                b = base.query_one(f"#{bid}", Button)
+            except Exception:
+                continue
+            if b.disabled:
+                continue
+            label = re.sub(r"\s+", " ", str(b.label)).strip()
+            items.append((action_group(label), label, bid))
+        if not items:
+            self.set_status("No more actions on this page.")
+            return
+        title = next((lbl for _c, tools in CATEGORY_UTILITIES.items() for lbl, v in tools if v == pid), "Actions")
+
+        def chosen(bid: str | None) -> None:
+            if not bid:
+                return
+            try:
+                b = base.query_one(f"#{bid}", Button)
+            except Exception:
+                return
+            b.post_message(Button.Pressed(b))
+
+        self.push_screen(ActionMenuModal(f"☰ {title}", items), chosen)
+
     RESTIC_TO_BACKREST = {
         "btn-run-restic": "btn-br-run", "btn-snap-restic": "btn-br-snaps", "btn-restic-restore": "btn-br-restore",
         "btn-edit-restic": "btn-br-edit", "btn-toggle-restic-timer": "btn-br-timer", "btn-del-restic": "btn-br-del",
@@ -25094,6 +25407,9 @@ class BackupManagerApp(App):
     def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id
 
+        if bid and bid.startswith("btn-actions-"):
+            self._open_actions_menu(bid[len("btn-actions-"):])
+            return
         if bid == "btn-restic-backrest":
             self._br_import_file()
             return

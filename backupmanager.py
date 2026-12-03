@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.02.28"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.1"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -5157,7 +5157,8 @@ def password_exception_checks(opts: dict, user: str) -> list[str]:
     inside = []
     for n in nets[:2]:
         net = ipaddress.ip_network(n, strict=False)
-        inside.append(str(next(net.hosts(), net.network_address)))
+        # hosts() is a generator for most networks but a plain list for /32 and /31, so wrap it.
+        inside.append(str(next(iter(net.hosts()), net.network_address)))
     outside = next((c for c in ("198.51.100.7", "203.0.113.77", "192.0.2.33")
                     if not _ip_in_any(c, nets)), None)
     addrs = inside + ([outside] if outside else [])

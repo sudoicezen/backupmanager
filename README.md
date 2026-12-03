@@ -178,7 +178,7 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.02.28
+### 2026.12.02.10 – 2026.12.03.1
 
 **New**
 - **Config Backup & Restore** (Logs & System): one archive, optionally gpg-encrypted, with the
@@ -213,6 +213,8 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
   state); "Force Bisync --resync" is now "Rebuild Two-Way Baseline…" with a warning that it
   brings back recently deleted files.
 - Folder browser: "Select" picks the highlighted folder; the Up button no longer crashes.
+- SSH hardening no longer crashes when the password exception list is a single address
+  (e.g. `192.168.1.4/32`).
 - Copy buttons check the clipboard really changed (and say so if not); dependency dialogs gain
   "Show in Terminal".
 - Crash opening the sync job editor fixed; long checkbox labels and page headers no longer get

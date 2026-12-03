@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.33"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.37"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -12492,9 +12492,8 @@ class NavMenuModal(ModalScreen[str | None]):
 
 
 ACTION_GROUPS: list[tuple[str, str]] = [
-    ("add", "➕ Add, Create & Import"), ("run", "▶ Run & Start"), ("view", "🔍 View, Find & Check"),
-    ("change", "✏️ Change & Settings"), ("maint", "🧹 Maintenance"), ("remove", "🗑 Remove & Stop"),
-    ("more", "… More"),
+    ("add", "Add"), ("run", "Run"), ("view", "View"), ("change", "Change"), ("maint", "Maintenance"),
+    ("remove", "Remove"), ("more", "Other"),
 ]
 
 
@@ -12527,84 +12526,47 @@ def action_group(label: str) -> str:
 
 
 class ActionMenuModal(ModalScreen[str | None]):
-    """A page's less-used buttons, grouped the same way as the main menu: choose a group, then the action
-    (with Back). Returns the chosen button's id."""
+    """A simple list of choices — a page's other actions as a drop-down under its ☰ Actions button, or a list of
+    jobs to pick from. Returns the chosen value (button id / job key)."""
 
     BINDINGS = [
-        Binding("escape", "back", "Back / Close"),
+        Binding("escape", "close", "Close"),
         Binding("down", "app.focus_next", "Next", show=False),
         Binding("up", "app.focus_previous", "Previous", show=False),
-        Binding("left", "back", "Back", show=False),
-        Binding("backspace", "back", "Back", show=False),
     ]
 
-    def __init__(self, title: str, items: list[tuple[str, str, str]]):
-        """items: (group key, label, button id)."""
+    def __init__(self, items: list[tuple[str, str]], anchor: tuple[int, int] | None = None, title: str = ""):
+        """items: (label, value); anchor: (x, y) on screen to open at (centred when None)."""
         super().__init__()
+        self.items = items
+        self.anchor = anchor
         self.title_text = title
-        self.groups = [(k, lbl, [(l, b) for g, l, b in items if g == k]) for k, lbl in ACTION_GROUPS]
-        self.groups = [g for g in self.groups if g[2]]
-        self.open_group: str | None = None
+        self.set_class(anchor is None, "-centred")
 
     def compose(self) -> ComposeResult:
-        longest = max([len(l) for _k, _g, its in self.groups for l, _b in its] + [len(g) + 6 for _k, g, _i in self.groups]
-                      + [len(self.title_text), 24])
-        with VerticalScroll(id="nav-menu-box") as box:
-            box.styles.width = min(longest + 8, 90)
-            with Vertical(id="act-main", classes="nav-level"):
-                yield Label(self.title_text, classes="nav-title")
-                for k, g, its in self.groups:
-                    yield Button(f"  {g}  ›  ({len(its)})", id=f"actgrp-{k}", classes="nav-cat")
-            for k, g, its in self.groups:
-                with Vertical(id=f"actlist-{k}", classes="nav-level hidden"):
-                    yield Button("‹ Back", id=f"actback-{k}", classes="nav-back")
-                    yield Label(g, classes="nav-title")
-                    for lbl, bid in its:
-                        b = Button("  " + lbl, classes="nav-tool")
-                        b.target_id = bid  # type: ignore[attr-defined]
-                        yield b
+        longest = max([len(l) for l, _v in self.items] + [len(self.title_text), 24])
+        with VerticalScroll(id="act-menu-box") as box:
+            box.styles.width = min(longest + 12, 120)
+            if self.anchor:
+                box.styles.margin = (self.anchor[1], 0, 0, self.anchor[0])
+            if self.title_text:
+                yield Label(self.title_text, classes="act-heading")
+            for lbl, val in self.items:
+                b = Button(lbl, classes="nav-tool")
+                b.target_id = val  # type: ignore[attr-defined]
+                yield b
 
     def on_mount(self) -> None:
-        if len(self.groups) == 1:
-            self.show_group(self.groups[0][0])
-        else:
-            self.show_main()
+        btns = list(self.query(Button))
+        if btns:
+            btns[0].focus()
 
-    def show_main(self, focus: str | None = None) -> None:
-        self.open_group = None
-        for lvl in self.query(".nav-level"):
-            lvl.set_class(lvl.id != "act-main", "hidden")
-        btns = list(self.query_one("#act-main").query(Button))
-        target = next((b for b in btns if b.id == f"actgrp-{focus}"), btns[0] if btns else None)
-        if target:
-            target.focus()
-
-    def show_group(self, key: str) -> None:
-        self.open_group = key
-        for lvl in self.query(".nav-level"):
-            lvl.set_class(lvl.id != f"actlist-{key}", "hidden")
-        items = [b for b in self.query_one(f"#actlist-{key}").query(Button) if hasattr(b, "target_id")]
-        if items:
-            items[0].focus()
-
-    def action_back(self) -> None:
-        if self.open_group and len(self.groups) > 1:
-            self.show_main(self.open_group)
-        else:
-            self.dismiss(None)
+    def action_close(self) -> None:
+        self.dismiss(None)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
-        b = event.button
-        if hasattr(b, "target_id"):
-            self.dismiss(b.target_id)
-        elif (b.id or "").startswith("actgrp-"):
-            self.show_group(b.id[7:])
-        elif (b.id or "").startswith("actback-"):
-            if len(self.groups) > 1:
-                self.show_main(b.id[8:])
-            else:
-                self.dismiss(None)
+        self.dismiss(getattr(event.button, "target_id", None))
 
     def on_click(self, event: events.Click) -> None:
         try:
@@ -12613,6 +12575,226 @@ class ActionMenuModal(ModalScreen[str | None]):
             return
         if widget is self:
             self.dismiss(None)
+
+
+def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
+    """A restic command for a repository context (user job or root-run migrated plan)."""
+    env = [f"RESTIC_REPOSITORY={ctx['repo']}", f"RESTIC_PASSWORD_FILE={ctx['pass_file']}"] + \
+        [f"{k}={v}" for k, v in (ctx.get("env") or {}).items()]
+    return (["sudo", "-n", "env"] if ctx.get("sudo") else ["env"]) + env + ["restic", *ctx.get("flags", []), *args]
+
+
+_RESTIC_VER: tuple | None = None
+
+
+def restic_version() -> tuple:
+    global _RESTIC_VER
+    if _RESTIC_VER is None:
+        rc, out = _run_quiet(["restic", "version"], timeout=15)
+        m = re.search(r"restic (\d+)\.(\d+)\.(\d+)", out)
+        _RESTIC_VER = tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+    return _RESTIC_VER
+
+
+def restic_json_lines(out: str) -> list[dict]:
+    rows = []
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+    return rows
+
+
+class SnapshotBrowserModal(ModalScreen[None]):
+    """Browse a restic repository's snapshots and their files; restore a whole snapshot, a folder or a file."""
+
+    BINDINGS = [Binding("escape", "close", "Close"), Binding("backspace", "up", "Up a folder", show=False)]
+
+    def __init__(self, ctx: dict):
+        super().__init__()
+        self.ctx = ctx
+        self.snaps: list[dict] = []
+        self.snap: dict | None = None
+        self.cwd = "/"
+        self.entries: list[dict] = []
+        self.loading = False
+
+    def compose(self) -> ComposeResult:
+        with Container(id="snap-box"):
+            yield Label(f"📜 Snapshots — {self.ctx['label']}", classes="modal-title")
+            with Horizontal(id="snap-panes"):
+                with Vertical(id="snap-left"):
+                    yield Label("1. Pick a snapshot (newest first):", classes="section-header")
+                    yield DataTable(id="snap-list")
+                with Vertical(id="snap-right"):
+                    yield Label("", id="snap-path", classes="section-header")
+                    yield DataTable(id="snap-files")
+            yield Label("⏳ Reading the snapshots…", id="snap-status")
+            with Horizontal(classes="modal-buttons"):
+                yield Button("📂 Open Folder", variant="primary", id="snap-open")
+                yield Button("⬆ Up", id="snap-up")
+                yield Button("♻️ Restore Selected…", variant="warning", id="snap-restore-sel")
+                yield Button("♻️ Restore Whole Snapshot…", variant="warning", id="snap-restore-all")
+                yield Button("🔄 Refresh", id="snap-refresh")
+                yield Button("Close", variant="primary", id="snap-close")
+
+    def on_mount(self) -> None:
+        sl = self.query_one("#snap-list", DataTable)
+        sl.add_columns("ID", "Date", "Host", "Paths", "Tags", "Size")
+        sl.cursor_type = "row"
+        sf = self.query_one("#snap-files", DataTable)
+        sf.add_columns("Name", "Type", "Size", "Modified")
+        sf.cursor_type = "row"
+        self.load_snapshots()
+
+    def status(self, text: str) -> None:
+        try:
+            self.query_one("#snap-status", Label).update(text)
+        except Exception:
+            pass
+
+    def load_snapshots(self) -> None:
+        self.status("⏳ Reading the snapshots…")
+
+        def work_() -> None:
+            rc, out = _run_quiet(restic_ctx_cmd(self.ctx, "snapshots", "--json", *self.ctx.get("filter", [])),
+                                 timeout=600)
+            try:
+                snaps = json.loads(out[out.index("["):]) if rc == 0 and "[" in out else None
+            except ValueError:
+                snaps = None
+            self.app.call_from_thread(self._snaps_loaded, snaps, out if snaps is None else "")
+
+        self.run_worker(work_, thread=True, group="snap-list", exclusive=True)
+
+    def _snaps_loaded(self, snaps: list | None, err: str) -> None:
+        if snaps is None:
+            self.status("❌ " + ("Wrong password." if "wrong password" in err.lower() else
+                                 (err.strip().splitlines() or ["restic failed"])[-1][:200]))
+            return
+        self.snaps = sorted(snaps, key=lambda x: x.get("time", ""), reverse=True)
+        sl = self.query_one("#snap-list", DataTable)
+        sl.clear()
+        for sn in self.snaps:
+            size = (sn.get("summary") or {}).get("total_bytes_processed")
+            sl.add_row(sn.get("short_id", sn.get("id", "")[:8]), sn.get("time", "")[:16].replace("T", " "),
+                       sn.get("hostname", ""), ", ".join(sn.get("paths", []))[:50], ", ".join(sn.get("tags") or [])[:30],
+                       human_size(size) if size else "")
+        if not self.snaps:
+            self.status("This repository has no snapshots yet.")
+            return
+        self.status(f"{len(self.snaps)} snapshot(s). Open one to see its files.")
+        self.open_snapshot(self.snaps[0])
+
+    def open_snapshot(self, sn: dict) -> None:
+        self.snap = sn
+        paths = sn.get("paths") or ["/"]
+        start = paths[0] if len(paths) == 1 else os.path.commonpath(paths) or "/"
+        self.list_dir(start)
+
+    def list_dir(self, path: str) -> None:
+        if not self.snap:
+            return
+        self.cwd = path
+        self.query_one("#snap-path", Label).update(
+            f"2. Files in {self.snap.get('short_id', '')} ({self.snap.get('time', '')[:16].replace('T', ' ')}): {path}")
+        self.status(f"⏳ Listing {path}…")
+        self.loading = True
+        sid = self.snap["id"]
+
+        def work_() -> None:
+            rc, out = _run_quiet(restic_ctx_cmd(self.ctx, "ls", "--json", sid, path), timeout=600)
+            nodes = [n for n in restic_json_lines(out) if n.get("struct_type", "node") == "node" and "path" in n]
+            self.app.call_from_thread(self._dir_loaded, path, nodes, "" if rc == 0 else out)
+
+        self.run_worker(work_, thread=True, group="snap-ls", exclusive=True)
+
+    def _dir_loaded(self, path: str, nodes: list[dict], err: str) -> None:
+        self.loading = False
+        if path != self.cwd:
+            return
+        base = path.rstrip("/") or "/"
+        kids = [n for n in nodes if (n["path"].rstrip("/") or "/") != base and
+                os.path.dirname(n["path"].rstrip("/")) == base]
+        kids.sort(key=lambda n: (n.get("type") != "dir", n.get("name", "").lower()))
+        self.entries = kids
+        sf = self.query_one("#snap-files", DataTable)
+        sf.clear()
+        for n in kids:
+            t = n.get("type", "")
+            sf.add_row(("📁 " if t == "dir" else "📄 " if t == "file" else "🔗 ") + n.get("name", ""), t,
+                       human_size(n.get("size", 0)) if t == "file" else "", str(n.get("mtime", ""))[:16].replace("T", " "))
+        if err and not kids:
+            self.status("❌ " + (err.strip().splitlines() or ["restic ls failed"])[-1][:200])
+        else:
+            nd = sum(1 for n in kids if n.get("type") == "dir")
+            self.status(f"{nd} folder(s), {len(kids) - nd} file(s). Click a 📁 folder twice (or Enter / 📂 Open Folder) "
+                        "to go in, ⬆ Up to go back. Select any file or folder and press ♻️ Restore Selected.")
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        # Moving through the snapshot list opens the highlighted snapshot after a short pause.
+        if event.data_table.id != "snap-list":
+            return
+        i = event.cursor_row
+        if not (0 <= i < len(self.snaps)) or (self.snap is not None and self.snaps[i] is self.snap):
+            return
+        if getattr(self, "_hl_timer", None):
+            self._hl_timer.stop()
+        self._hl_timer = self.set_timer(0.5, lambda: self.open_snapshot(self.snaps[i]))
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.data_table.id == "snap-list":
+            i = event.cursor_row
+            if 0 <= i < len(self.snaps):
+                self.open_snapshot(self.snaps[i])
+        elif event.data_table.id == "snap-files":
+            i = event.cursor_row
+            if 0 <= i < len(self.entries) and self.entries[i].get("type") == "dir":
+                self.list_dir(self.entries[i]["path"])
+
+    def action_up(self) -> None:
+        if self.cwd != "/":
+            self.list_dir(os.path.dirname(self.cwd.rstrip("/")) or "/")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    def selected_entry(self) -> dict | None:
+        sf = self.query_one("#snap-files", DataTable)
+        if sf.cursor_row is not None and 0 <= sf.cursor_row < len(self.entries):
+            return self.entries[sf.cursor_row]
+        return None
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        bid = event.button.id
+        if bid == "snap-close":
+            self.dismiss(None)
+        elif bid == "snap-up":
+            self.action_up()
+        elif bid == "snap-open":
+            e = self.selected_entry()
+            if e and e.get("type") == "dir":
+                self.list_dir(e["path"])
+            else:
+                self.status("Select a folder (📁) in the right-hand list first.")
+        elif bid == "snap-refresh":
+            self.load_snapshots()
+        elif bid in ("snap-restore-sel", "snap-restore-all"):
+            if not self.snap:
+                self.status("Open a snapshot first.")
+                return
+            if bid == "snap-restore-all":
+                self.app._snapshot_restore(self.ctx, self.snap, None, True)
+                return
+            e = self.selected_entry()
+            if not e:
+                self.status("Select a file or folder in the right-hand list first.")
+                return
+            self.app._snapshot_restore(self.ctx, self.snap, e["path"], e.get("type") == "dir")
 
 
 class BackupProgressModal(ModalScreen[None]):
@@ -14402,6 +14584,32 @@ class BackupManagerApp(App):
     Button.-primary:hover, Button.-success:hover, Button.-warning:hover, Button.-error:hover {
         border: round $accent;
     }
+    ActionMenuModal {
+        align: left top;
+        background: $background 20%;
+    }
+    ActionMenuModal.-centred {
+        align: center middle;
+    }
+    #act-menu-box {
+        height: auto;
+        max-height: 80%;
+        border: round $accent;
+        background: $panel;
+    }
+    .act-heading {
+        width: 100%;
+        padding: 0 1;
+        color: $accent;
+        text-style: bold;
+    }
+    .act-heading.act-gap {
+        margin-top: 1;
+    }
+    App.-win95 #act-menu-box {
+        background: #c0c0c0;
+        border: outer #ffffff;
+    }
     NavMenuModal {
         align: left top;
         background: $background 40%;
@@ -14491,6 +14699,32 @@ class BackupManagerApp(App):
     #lost-markers-list {
         height: auto;
         max-height: 26;
+    }
+    #snap-box {
+        width: 96%;
+        height: 92%;
+        border: thick $accent;
+        background: $panel;
+        padding: 0 1;
+    }
+    #snap-panes {
+        height: 1fr;
+    }
+    #snap-left {
+        width: 45%;
+        height: 100%;
+    }
+    #snap-right {
+        width: 1fr;
+        height: 100%;
+        padding-left: 1;
+    }
+    #snap-list, #snap-files {
+        height: 1fr;
+    }
+    #snap-status {
+        height: auto;
+        padding: 0 1;
     }
     #modal-box-wide {
         width: 120;
@@ -15277,7 +15511,7 @@ class BackupManagerApp(App):
             with Vertical(id="view-restic", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Button("+ Add Restic Backup Job", variant="success", id="btn-add-restic")
-                    yield Button("Edit Selected Job", variant="primary", id="btn-edit-restic")
+                    yield Button("✏️ Edit Jobs…", variant="primary", id="btn-edit-restic")
                     yield Button("Backup Now", variant="success", id="btn-run-restic")
                     yield Button("🔍 Find Existing Repos…", id="btn-restic-find")
                     yield Button("View Snapshots", variant="primary", id="btn-snap-restic")
@@ -19122,6 +19356,141 @@ class BackupManagerApp(App):
         self.push_screen(FormModal("✅ Ready to migrate", [{"kind": "text", "value": "\n".join(lines)}],
                                    f"Create {len(ok_plans)} Job(s)", "success"), go)
 
+    # ----- snapshot browser (restic) -----
+    def _restic_ctx_for_job(self, job: dict, idx: int = 1) -> dict:
+        r = restic_repos(job)[idx - 1]
+        return {"label": f"{job['name']} → {r['repo']}", "repo": r["repo"], "pass_file": r["password_file"],
+                "sudo": False, "env": {}, "flags": [], "filter": [], "maps": [], "name": job["name"]}
+
+    def _restic_ctx_for_br(self, job: dict) -> dict:
+        env = dict(job.get("env", {}))
+        if job.get("rclone_conf"):
+            env["RCLONE_CONFIG"] = job["rclone_conf"]
+        env["RESTIC_CACHE_DIR"] = BR_CACHE_DIR
+        return {"label": f"{job['plan_id']} (from Backrest) → {job['uri']}", "repo": job["uri"],
+                "pass_file": str(BR_SECRET_DIR / job["name"]) + ".pass", "sudo": True, "env": env,
+                "flags": list(job.get("repo_flags", [])),
+                "filter": (["--host", job["host"]] if job.get("host") else []) +
+                          (["--tag", job["tags"][0]] if job.get("tags") else []),
+                "maps": job.get("maps", []), "name": job["name"]}
+
+    def _open_snapshot_browser(self, ctx: dict) -> None:
+        if not shutil.which("restic"):
+            self.check_utility_dependencies("view-restic", silent_if_ok=False)
+            return
+        if ctx["sudo"] and not self._prime_sudo():
+            return
+        self.push_screen(SnapshotBrowserModal(ctx))
+
+    def _snapshot_restore(self, ctx: dict, snap: dict, path: str | None, is_dir: bool) -> None:
+        sid = snap["id"]
+        what = f"the whole snapshot {snap.get('short_id', '')}" if path is None else \
+            f"{'folder' if is_dir else 'file'} {path}"
+        stamp = snap.get("time", "")[:16].replace(":", "").replace("T", "-")
+        default_target = str(HOME / f"restore-{ctx['name']}-{stamp}")
+        maps = ctx.get("maps") or []
+        if maps:
+            orig_note = ("Original location = the real folders on this computer that Backrest's paths came from "
+                         "(e.g. /sonarr → its folder in your docker config).")
+        else:
+            orig_note = "Original location = exactly where the files were when they were backed up."
+        newer = restic_version() >= (0, 17, 0)
+        fields = [
+            {"kind": "note", "value": f"Restore [bold]{what}[/bold] from {snap.get('time', '')[:16].replace('T', ' ')}"},
+            {"kind": "select", "id": "where", "label": "Restore to:", "value": "folder",
+             "options": [("📁 A separate folder (safe — nothing existing is touched)", "folder"),
+                         ("↩️ The original location (puts the files back in place)", "original")]},
+            {"kind": "input", "id": "target", "label": "Folder (for 'a separate folder'):", "value": default_target},
+            {"kind": "note", "value": f"[dim]{orig_note} In a separate folder the files keep their full paths, e.g. "
+                                      f"<folder>{(path or (snap.get('paths') or ['/'])[0])}.[/dim]"},
+        ]
+        if newer:
+            fields.append({"kind": "select", "id": "overwrite", "label": "Files that already exist:", "value": "if-changed",
+                           "options": [("Replace them if they differ (recommended)", "if-changed"),
+                                       ("Replace only if the backup copy is newer", "if-newer"),
+                                       ("Never replace — only restore missing files", "never"),
+                                       ("Always replace", "always")]})
+        if ctx["sudo"]:
+            fields.append({"kind": "checkbox", "id": "mine", "value": True,
+                           "label": "Make files restored into a separate folder mine (they're restored as root)"})
+        guard_paths = [path] if path else list(snap.get("paths") or [])
+        fields += [{"kind": "checkbox", "id": "override", "value": False,
+                    "label": "Override protection — I really want to restore over a system or home folder"}]
+
+        def host_targets(p: str) -> list[tuple[str, str, str]]:
+            """(restic source 'ID:path' or ID, include, host target) commands to put p back in place."""
+            if not maps:
+                return [(sid, p, "/")]
+            out = []
+            for m in maps:
+                sm = m["snap"].rstrip("/")
+                if p == sm or p.startswith(sm + "/"):
+                    rel = p[len(sm):]
+                    host = m["host"].rstrip("/") + rel
+                    if is_dir or p == sm:
+                        return [(f"{sid}:{p}", "", host)]
+                    return [(f"{sid}:{os.path.dirname(p)}", "/" + os.path.basename(p), os.path.dirname(host))]
+                if sm.startswith(p.rstrip("/") + "/") or p == "/":
+                    out.append((f"{sid}:{sm}", "", m["host"]))
+            return out
+
+        def validate(v: dict) -> str | None:
+            if v["where"] == "folder":
+                t = os.path.expanduser(v["target"].strip())
+                if not os.path.isabs(t):
+                    return "Use a full path for the folder."
+                g = path_guard(t)
+                if g and not v.get("override"):
+                    return f"Not into {t}: {g}. Pick another folder (or tick Override)."
+            else:
+                if maps and not any(host_targets(p) for p in guard_paths):
+                    return "That path isn't on one of the plan's folder mappings, so it has no original location."
+                for p in guard_paths:
+                    g = path_guard(p if not maps else (host_targets(p)[0][2] if host_targets(p) else p))
+                    if g and not v.get("override"):
+                        return f"Restoring over {p}: {g}. Tick Override if you mean it."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            ow = ["--overwrite", v["overwrite"]] if newer and v.get("overwrite") else []
+            cmds: list[list[str]] = []
+            if v["where"] == "folder":
+                t = os.path.expanduser(v["target"].strip())
+                c = ["restore", sid, "--target", t] + (["--include", path] if path else []) + ow
+                cmds.append(restic_ctx_cmd(ctx, *c))
+                if ctx["sudo"] and v.get("mine"):
+                    cmds.append(["sudo", "-n", "chown", "-R", f"{os.getuid()}:{os.getgid()}", t])
+                elif not ctx["sudo"]:
+                    Path(t).mkdir(parents=True, exist_ok=True)
+                dest = t
+            else:
+                for p in guard_paths:
+                    for src, inc, tgt in host_targets(p):
+                        c = ["restore", src, "--target", tgt] + (["--include", inc] if inc else []) + ow
+                        if src == sid and path is None:
+                            c = ["restore", sid, "--target", "/"] + ow
+                        cmds.append(restic_ctx_cmd(ctx, *c))
+                    if not maps and path is None:
+                        break
+                dest = "the original location"
+            if not cmds:
+                self.set_status("Nothing to restore.")
+                return
+            if ctx["sudo"] and not self._prime_sudo():
+                return
+            full = cmds[0] if len(cmds) == 1 else ["sh", "-c", " && ".join(shlex.join(c) for c in cmds)]
+            self._snapshot_restore_run(f"♻️ Restoring {what} → {dest}", full)
+
+        self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate), go)
+
+    @work(group="snap-restore")
+    async def _snapshot_restore_run(self, title: str, cmd: list[str]) -> None:
+        rc, _out = await self._run_backup_with_progress(title, cmd, dict(os.environ), RESTIC_LOGS_DIR,
+                                                        "no-log-for-restores", True)
+        self.set_status(f"✅ {title} — done." if rc == 0 else f"❌ {title} — failed (exit {rc}).")
+
     # ----- restic repository password / key -----
     def _restic_key_sharers(self, repo: str) -> list[tuple[str, str, bool]]:
         """Every stored password file for this repository: (description, path, root-owned)."""
@@ -19335,7 +19704,9 @@ class BackupManagerApp(App):
             title = {"btn-br-run": f"💾 Backing up {job['plan_id']}", "btn-br-dry": f"🧪 Dry run of {job['plan_id']}",
                      "btn-br-prune": f"🧹 Pruning the repository of {job['plan_id']}"}[bid]
             self._br_run_progress(job, title, arg)
-        elif bid == "btn-br-snaps":
+        elif bid in ("btn-br-snaps", "btn-br-restore"):
+            self._open_snapshot_browser(self._restic_ctx_for_br(job))
+        elif bid == "btn-br-snaps-text":
             if not self._prime_sudo():
                 return True
             self.set_status(f"📜 Reading the snapshots of {job['plan_id']}…")
@@ -19347,8 +19718,6 @@ class BackupManagerApp(App):
                 self.call_from_thread(self.set_status, "" if rc == 0 else "⚠️ Couldn't list the snapshots.")
 
             self.run_worker(work_, thread=True, group="backrest")
-        elif bid == "btn-br-restore":
-            self._br_restore(job)
         elif bid == "btn-br-key":
             env = dict(job.get("env", {}))
             if job.get("rclone_conf"):
@@ -22725,7 +23094,7 @@ class BackupManagerApp(App):
         if self._handle_engine_button(bid):
             return True
         handlers = {
-            "btn-restic-restore": self._restic_restore_selected,
+            "btn-restic-restore": self._restic_browse_selected,
             "btn-restic-dests": self._restic_destinations_selected,
             "btn-copy-files": lambda: self.require_dep_ids(["rclone"], "Copy Files") and self._open_copy_dialog(),
             "btn-remote-find-backups": self._find_backups_on_selected_remote,
@@ -23044,6 +23413,12 @@ class BackupManagerApp(App):
         if job:
             self._pick_restic_repo(job, "Restore from which repository?",
                                    lambda idx: self.restore_flow_worker("restic", job, idx))
+
+    def _restic_browse_selected(self) -> None:
+        job = self._table_row("restic-table", self.state.get("restic_jobs", []))
+        if job:
+            self._pick_restic_repo(job, "Restore from which repository?",
+                                   lambda idx: self._open_snapshot_browser(self._restic_ctx_for_job(job, idx)))
 
     def _pick_restic_repo(self, job: dict, title: str, then) -> None:
         """Jobs with several destinations: ask which repository; otherwise use the main one."""
@@ -25319,6 +25694,9 @@ class BackupManagerApp(App):
                     "view-syscheck", "view-updates"}
     COMPACT_MIN = 6      # pages with at least this many toolbar buttons get an Actions menu
     COMPACT_PIN = 2      # buttons kept on the page next to ☰ Actions (the first "add" and "run" ones)
+    COMPACT_PINNED = {   # pages that keep specific buttons instead
+        "view-restic": ["btn-run-restic", "btn-del-restic"],
+    }
 
     def _compact_toolbars(self) -> None:
         """Keep each busy page tidy: a ☰ Actions… button opens a grouped menu with the less-used buttons."""
@@ -25336,10 +25714,13 @@ class BackupManagerApp(App):
             if len(btns) < self.COMPACT_MIN:
                 continue
             pinned: list[Button] = []
-            for want in ("add", "run"):
-                b = next((x for x in btns if action_group(str(x.label)) == want and x not in pinned), None)
-                if b is not None and len(pinned) < self.COMPACT_PIN:
-                    pinned.append(b)
+            if pid in self.COMPACT_PINNED:
+                pinned = [b for want in self.COMPACT_PINNED[pid] for b in btns if b.id == want]
+            else:
+                for want in ("add", "run"):
+                    b = next((x for x in btns if action_group(str(x.label)) == want and x not in pinned), None)
+                    if b is not None and len(pinned) < self.COMPACT_PIN:
+                        pinned.append(b)
             moved = [b for b in btns if b not in pinned]
             for b in moved:
                 b.display = False
@@ -25357,6 +25738,30 @@ class BackupManagerApp(App):
                         all(isinstance(c, Button) and not c.display for c in r.children):
                     r.display = False   # nothing left in this row
 
+    def _pick_restic_job_to_edit(self) -> None:
+        """✏️ Edit Jobs…: choose the job from a list, then open its editor."""
+        rj = self.state.get("restic_jobs", [])
+        bj = self.state.get("backrest_jobs", [])
+        items = [(f"{j['name']}  —  {sources_display(j)} → {j['repo']}"[:110], str(i)) for i, j in enumerate(rj)]
+        items += [(f"{j['name']} ⟵ Backrest  —  {', '.join(j.get('paths', []))} → {j['uri']}"[:110], str(len(rj) + i))
+                  for i, j in enumerate(bj)]
+        if not items:
+            self.set_status("There are no restic jobs yet — add one from ☰ Actions.")
+            return
+
+        def chosen(v: str | None) -> None:
+            if v is None:
+                return
+            try:
+                self.query_one("#restic-table", DataTable).move_cursor(row=int(v))
+            except Exception:
+                return
+            self._edit_picked = True
+            b = self.query_one("#btn-edit-restic", Button)
+            b.post_message(Button.Pressed(b))
+
+        self.push_screen(ActionMenuModal(items, None, "✏️ Which job do you want to edit?"), chosen)
+
     def _open_actions_menu(self, pid: str) -> None:
         ids = getattr(self, "action_menus", {}).get(pid, [])
         items = []
@@ -25370,10 +25775,18 @@ class BackupManagerApp(App):
                 continue
             label = re.sub(r"\s+", " ", str(b.label)).strip()
             items.append((action_group(label), label, bid))
+        order = [k for k, _h in ACTION_GROUPS]
+        items.sort(key=lambda it: order.index(it[0]))
         if not items:
             self.set_status("No more actions on this page.")
             return
-        title = next((lbl for _c, tools in CATEGORY_UTILITIES.items() for lbl, v in tools if v == pid), "Actions")
+        anchor = None
+        try:
+            ab = base.query_one(f"#btn-actions-{pid}", Button)
+            r = ab.region
+            anchor = (max(0, r.x), r.y + r.height)
+        except Exception:
+            pass
 
         def chosen(bid: str | None) -> None:
             if not bid:
@@ -25384,7 +25797,7 @@ class BackupManagerApp(App):
                 return
             b.post_message(Button.Pressed(b))
 
-        self.push_screen(ActionMenuModal(f"☰ {title}", items), chosen)
+        self.push_screen(ActionMenuModal([(lbl, bid) for _g, lbl, bid in items], anchor), chosen)
 
     RESTIC_TO_BACKREST = {
         "btn-run-restic": "btn-br-run", "btn-snap-restic": "btn-br-snaps", "btn-restic-restore": "btn-br-restore",
@@ -25410,6 +25823,10 @@ class BackupManagerApp(App):
         if bid and bid.startswith("btn-actions-"):
             self._open_actions_menu(bid[len("btn-actions-"):])
             return
+        if bid == "btn-edit-restic" and not getattr(self, "_edit_picked", False):
+            self._pick_restic_job_to_edit()
+            return
+        self._edit_picked = False
         if bid == "btn-restic-backrest":
             self._br_import_file()
             return
@@ -25772,7 +26189,7 @@ class BackupManagerApp(App):
             if rst.cursor_row is not None and 0 <= rst.cursor_row < len(jobs):
                 job = jobs[rst.cursor_row]
                 self._pick_restic_repo(job, "Show snapshots from which repository?",
-                                       lambda idx: self.run_restic_action_worker(job, mode="snapshots", repo_index=idx))
+                                       lambda idx: self._open_snapshot_browser(self._restic_ctx_for_job(job, idx)))
             else:
                 self.set_status("Select a Restic backup job row first.")
 

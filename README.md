@@ -6,11 +6,9 @@ access, all from one place on Linux.
 
 ## Features
 
-**Cloud Sync & Mounts**
+**Rclone**
 - **Remotes:** launch `rclone config`, see where each remote is used, remove a remote together with
   everything that depends on it, and find existing backups on a remote.
-- **SSH:** generate keys, scan your network for SSH servers, set up passwordless login on one or
-  many hosts at once, and create rclone SFTP remotes for them automatically.
 - **Systemd mounts:** create and audit `rclone mount` user services, fix stale or duplicate FUSE
   mounts, and diagnose why a mount crashed.
 - **Real-time sync:** an inotify-driven daemon with One-Way (sync), Two-Way (bisync) and Copy
@@ -18,6 +16,10 @@ access, all from one place on Linux.
   progress/speed/ETA for running jobs.
 - **Copy Files:** one-off `rclone copy` between any local folder or remote, with folder browsers,
   dry runs and live progress.
+
+**SSH**
+- Generate keys, scan your network for SSH servers, set up passwordless login on one or many
+  hosts at once, and create rclone SFTP remotes for them automatically.
 
 **Encrypted Backups**
 - **Restic, Borg, Kopia and Tar** jobs with systemd timers, retention, list/prune/restore, and

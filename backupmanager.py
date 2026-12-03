@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.43"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.44"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -12027,6 +12027,34 @@ def running_backup_units(state: dict) -> list[dict]:
     return found
 
 
+def add_progress_to_restic_scripts(sudo: bool = False) -> int:
+    """Older generated restic scripts don't log progress during timer runs; add the one line they need."""
+    n = 0
+    line = 'export RESTIC_PROGRESS_FPS="${RESTIC_PROGRESS_FPS:-0.1}"   # progress lines in the log for the app\n'
+    if not sudo:
+        for f in SCRIPTS_DIR.glob("restic-backup-*.sh"):
+            try:
+                t = f.read_text()
+                if "RESTIC_PROGRESS_FPS" in t or "\nLOCK_FILE=" not in t:
+                    continue
+                i = t.index("\nLOCK_FILE=")
+                j = t.index("\n", i + 1) + 1
+                f.write_text(t[:j] + line + t[j:])
+                n += 1
+            except (OSError, ValueError):
+                continue
+        return n
+    for f in ROOT_LIB_DIR.glob("backupmanager-backrest-*.sh") if ROOT_LIB_DIR.is_dir() else []:
+        rc, t = _run_quiet(["sudo", "-n", "cat", str(f)], timeout=10)
+        if rc != 0 or "RESTIC_PROGRESS_FPS" in t or "\nexport RESTIC_CACHE_DIR=" not in t:
+            continue
+        i = t.index("\nexport RESTIC_CACHE_DIR=")
+        j = t.index("\n", i + 1) + 1
+        ok, _e = _sudo_install_file(t[:j] + line + t[j:], f, "0700")
+        n += ok
+    return n
+
+
 def latest_log_tail(log_dir: Path | None, slug: str, since: float | None, n: int = 40) -> tuple[list[str], Path | None]:
     if not log_dir or not slug:
         return [], None
@@ -15645,6 +15673,7 @@ class BackupManagerApp(App):
                     yield Button("Restore…", variant="warning", id="btn-restic-restore")
                     yield Button("🗂️ Destinations…", variant="primary", id="btn-restic-dests")
                     yield Button("🔑 Password / Key…", id="btn-restic-key")
+                    yield Button("📈 Show Progress / Cancel", id="btn-restic-progress")
                     yield Button("📥 Import from Backrest…", variant="success", id="btn-restic-backrest")
                     yield Button("Enable / Toggle Timer", variant="primary", id="btn-toggle-restic-timer")
                     yield Button("- Remove Job", variant="error", id="btn-del-restic")
@@ -15758,6 +15787,7 @@ class BackupManagerApp(App):
         self.call_after_refresh(self._compact_toolbars)
         self.set_interval(3.0, self._home_running_tick)
         self.set_interval(2.0, self._restic_live_tick)
+        threading.Thread(target=add_progress_to_restic_scripts, daemon=True).start()
         self.call_after_refresh(self._home_running_tick)
         self._setup_ssh_tables()
 
@@ -16117,11 +16147,19 @@ class BackupManagerApp(App):
         if os.geteuid() == 0 or not shutil.which("sudo"):
             return True
         if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0:
+            self._root_scripts_progress()
             return True
         with self.suspend():
             print("\n>>> Root privileges are needed for this operation.\n")
             ok = subprocess.run(["sudo", "-v"]).returncode == 0
+        if ok:
+            self._root_scripts_progress()
         return ok
+
+    def _root_scripts_progress(self) -> None:
+        if not getattr(self, "_root_scripts_patched", False) and self.state.get("backrest_jobs"):
+            self._root_scripts_patched = True
+            threading.Thread(target=add_progress_to_restic_scripts, args=(True,), daemon=True).start()
 
     def refresh_zfs_tables(self) -> None:
         zpt = self.query_one("#zfs-pools-table", DataTable)
@@ -19642,21 +19680,23 @@ class BackupManagerApp(App):
         return None
 
     def _stop_unit(self, u: dict) -> None:
+        # --no-block: systemd sends the stop signal and returns; restic then shuts down cleanly in the background
         if u["system"]:
             if not self._prime_sudo():
                 return
-            rc, out = _run_quiet(["sudo", "-n", "systemctl", "stop", u["unit"]], timeout=120)
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "stop", "--no-block", u["unit"]], timeout=30)
         else:
-            rc, out = _run_quiet(["systemctl", "--user", "stop", u["unit"]], timeout=120)
-        self.set_status(f"⏹ Stopped {u['label']}." if rc == 0 else f"❌ Couldn't stop it: {out.strip()[-200:]}")
+            rc, out = _run_quiet(["systemctl", "--user", "stop", "--no-block", u["unit"]], timeout=30)
+        if rc == 0:
+            self._stopped_units = getattr(self, "_stopped_units", set()) | {u["unit"]}
+        self.set_status(f"⏹ Stopping {u['label']}…" if rc == 0 else f"❌ Couldn't stop it: {out.strip()[-200:]}")
         self._home_running_tick()
 
     @work(group="watch-unit")
     async def _watch_unit(self, u: dict) -> None:
         """Progress window for a backup systemd is running: follows its log until it finishes."""
         title = f"📈 {u['label']}"
-        modal = BackupProgressModal(title, lambda: self._confirm(
-            f"Stop {u['label']}?", "The backup stops cleanly; the next run carries on.", "Stop", lambda: self._stop_unit(u)))
+        modal = BackupProgressModal(title, lambda: self._stop_unit(u))
         self.push_screen(modal)
         if not u["log_dir"]:
             modal.set_progress(None, "Running — this kind of job has no live log to follow.", [])
@@ -19678,14 +19718,20 @@ class BackupManagerApp(App):
                                    (f"{detail} · " if detail else "") + f"running for {el}", tail)
             if state not in ("activating", "active", "deactivating"):
                 break
+            if state == "deactivating" and modal.is_attached:
+                modal.set_progress(pct, "⏹ Stopping…", tail)
             if not modal.is_attached:
                 return
             await asyncio.sleep(2)
         if modal.is_attached:
             rc, out = _run_quiet(["systemctl"] + ([] if u["system"] else ["--user"]) +
                                  ["show", u["unit"], "-p", "Result", "--value"], timeout=10)
-            ok = out.strip() in ("success", "")
-            modal.finish(ok, "✅ Finished." if ok else f"❌ Finished with result '{out.strip()}' — see the log.")
+            res = out.strip()
+            ok = res in ("success", "")
+            modal.finish(ok, "✅ Finished." if ok else
+                         "⏹ Stopped. Nothing half-finished is kept — the next run carries on." if res in ("signal", "exit-code")
+                         and getattr(self, "_stopped_units", set()) & {u["unit"]} else
+                         f"❌ Finished with result '{res}' — see the log.")
         self._home_running_tick()
 
     def _handle_home_running_button(self, bid: str) -> bool:
@@ -26094,6 +26140,41 @@ class BackupManagerApp(App):
                         all(isinstance(c, Button) and not c.display for c in r.children):
                     r.display = False   # nothing left in this row
 
+    def _restic_running_now(self) -> list[tuple[str, dict | None, dict | None]]:
+        """(label, in-app run, systemd unit) for every restic job backing up right now."""
+        out: list[tuple[str, dict | None, dict | None]] = []
+        keys = set()
+        for r in getattr(self, "_running_jobs", []):
+            if r.get("job_key") and r.get("proc") is not None and r["proc"].returncode is None:
+                out.append((r["title"], r, None))
+                keys.add(r["job_key"])
+        for u in running_backup_units(self.state):
+            if u["kind"] in ("restic", "restic (root)"):
+                out.append((f"{u['label']} — started by its timer", None, u))
+        return out
+
+    def _restic_show_progress(self) -> None:
+        """Open the full progress window (with Cancel) for a running backup — also one its timer started."""
+        running = self._restic_running_now()
+        if not running:
+            self.set_status("No restic backup is running right now.")
+            return
+
+        def open_one(i: int) -> None:
+            _label, run, unit = running[i]
+            if run is not None:
+                if not run["modal"].is_attached:
+                    self.action_show_progress_for(run)
+            else:
+                self._watch_unit(unit)
+
+        if len(running) == 1:
+            open_one(0)
+            return
+        self.push_screen(ActionMenuModal([(lbl, str(i)) for i, (lbl, _r, _u) in enumerate(running)], None,
+                                         "📈 Which running backup?"),
+                         lambda v: open_one(int(v)) if v is not None else None)
+
     def _pick_restic_jobs_to_run(self) -> None:
         """Backup Now: tick one or more restic jobs (yours and plans imported from Backrest) or run them all."""
         rj = self.state.get("restic_jobs", [])
@@ -26303,6 +26384,9 @@ class BackupManagerApp(App):
             return
         if bid == "btn-run-restic":
             self._pick_restic_jobs_to_run()
+            return
+        if bid == "btn-restic-progress":
+            self._restic_show_progress()
             return
         if bid == "btn-edit-restic" and not getattr(self, "_edit_picked", False):
             self._pick_restic_job_to_edit()

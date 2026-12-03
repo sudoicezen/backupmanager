@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.30"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.31"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -282,7 +282,6 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("Tar: Archive Backups", "view-tar"),
         ("Clonezilla: Disk Images", "view-clonezilla"),
         ("Find Existing Backups (Remotes & Paths)", "view-discover"),
-        ("Migrate from Backrest → restic", "view-backrest"),
         ("Config Backup & Restore (reinstall / new PC)", "view-cfgbak"),
     ],
     "cat-fs": [
@@ -11281,36 +11280,7 @@ read-only archive, scripts, container data, SSH folder repair — or your own ow
 - 🛡 `/`, system folders, your home folder (and folders containing it) and `~/.ssh`, `~/.config`… are
   protected: they need an override box and typing the folder name.
 """,
-    "view-backrest": """
-# Migrate from Backrest → restic
 
-Backrest stores its backups in ordinary restic repositories, so you can switch to plain restic **without
-uploading anything again** and without losing history.
-
-1. **📥 Import Backrest config.json…** — point it at Backrest's `config.json`. If a Backrest container (Docker or
-   Podman) uses that file, its folder mappings are read automatically; otherwise you fill in the
-   `host:container` lines (pre-filled with every path your plans use). **🔍 Find Backrest Container…** starts
-   from the container instead. A Backrest that ran directly on this computer needs no mappings.
-   Relative plan paths (`dockhand/`) are handled, and each plan's Discord webhook comes along (failures only).
-2. Pick the plans. For each one you see its repository, folders, schedule and retention, and any problem
-   (e.g. a password that isn't in the config).
-3. backupmanager checks each repository **as root** and finds Backrest's latest snapshot of the plan — its
-   host name, tags and paths.
-4. It creates a root backup job per plan (`backupmanager-backrest-<plan>` service + timer) that runs restic
-   with the **same repository, password, host name, tags and paths** as Backrest.
-
-**Why the same paths matter:** Backrest ran inside a container, so its snapshots contain paths like
-`/sonarr`. The job shows your real folders at exactly those paths (read-only bind mounts in a private
-mount namespace that only the backup sees and that disappears when it ends). restic then finds Backrest's
-last snapshot as the parent and only reads and uploads what changed; retention keeps treating old and new
-snapshots as one series. The empty mount-point folders (e.g. `/sonarr`) stay behind on your system.
-
-- Secrets are stored root-only in `/etc/backupmanager/backrest/`; logs in `/var/log/backupmanager/`.
-- Retention runs after each backup (`forget` for the plan's tag), and `prune` once a week (Sunday).
-- **Turn the plans off in Backrest** (or stop its container) once you've migrated, or both will back up.
-- **♻️ Restore…** restores a snapshot into a folder you choose (paths inside keep Backrest's names, e.g.
-  `<folder>/sonarr/…`).
-""",
     "view-wg": """
 # WireGuard: VPN Tunnels
 
@@ -11553,6 +11523,37 @@ Encrypted, deduplicated snapshots of one or more folders, on a systemd timer.
 
 **Backup Now**, **View Snapshots**, **Restore…** (into a new, empty folder), **Prune Now** and
 **Enable / Toggle Timer** act on the selected job. Each source folder needs a `.sync` marker.
+
+## Import from Backrest (📥 Import from Backrest…)
+
+Backrest stores its backups in ordinary restic repositories, so you can switch to plain restic **without
+uploading anything again** and without losing history.
+
+1. Point it at Backrest's `config.json`. If a Backrest container (Docker or
+   Podman) uses that file, its folder mappings are read automatically; otherwise you fill in the
+   `host:container` lines (pre-filled with every path your plans use). A Backrest that ran directly on this computer needs no mappings.
+   Relative plan paths (`dockhand/`) are handled, and each plan's Discord webhook comes along (failures only).
+2. Pick the plans. For each one you see its repository, folders, schedule and retention, and any problem
+   (e.g. a password that isn't in the config).
+3. backupmanager checks each repository **as root** and finds Backrest's latest snapshot of the plan — its
+   host name, tags and paths.
+4. It creates a root backup job per plan (`backupmanager-backrest-<plan>` service + timer) that runs restic
+   with the **same repository, password, host name, tags and paths** as Backrest.
+
+**Why the same paths matter:** Backrest ran inside a container, so its snapshots contain paths like
+`/sonarr`. The job shows your real folders at exactly those paths (read-only bind mounts in a private
+mount namespace that only the backup sees and that disappears when it ends). restic then finds Backrest's
+last snapshot as the parent and only reads and uploads what changed; retention keeps treating old and new
+snapshots as one series. The empty mount-point folders (e.g. `/sonarr`) stay behind on your system.
+
+- Secrets are stored root-only in `/etc/backupmanager/backrest/`; logs in `/var/log/backupmanager/`.
+- Retention runs after each backup (`forget` for the plan's tag), and `prune` once a week (Sunday).
+- **Turn the plans off in Backrest** (or stop its container) once you've migrated, or both will back up.
+- **♻️ Restore…** restores a snapshot into a folder you choose (paths inside keep Backrest's names, e.g.
+  `<folder>/sonarr/…`).
+
+Migrated plans appear in the table after your own jobs, marked **⟵ Backrest**. Backup Now, View
+Snapshots, Prune, Restore, Edit, Toggle Timer, Password / Key and Remove all work on them (they run as root).
 """,
     "view-borg": """
 # Borg: Backups & Schedules
@@ -15102,6 +15103,7 @@ class BackupManagerApp(App):
                     yield Button("Restore…", variant="warning", id="btn-restic-restore")
                     yield Button("🗂️ Destinations…", variant="primary", id="btn-restic-dests")
                     yield Button("🔑 Password / Key…", id="btn-restic-key")
+                    yield Button("📥 Import from Backrest…", variant="success", id="btn-restic-backrest")
                     yield Button("Enable / Toggle Timer", variant="primary", id="btn-toggle-restic-timer")
                     yield Button("- Remove Job", variant="error", id="btn-del-restic")
                 yield DataTable(id="restic-table")
@@ -16314,29 +16316,7 @@ class BackupManagerApp(App):
 
         self._render_syncs_table()
 
-        rst = self.query_one("#restic-table", DataTable)
-        rst.clear()
-        for rj in self.state.get("restic_jobs", []):
-            tstat = get_restic_timer_status(rj["name"])
-            if tstat["svc_active"] == "activating":
-                status_str = "⚡ backing up..."
-            elif rj.get("schedule", "manual").lower() == "manual" or not tstat["installed"]:
-                status_str = "○ Manual only"
-            elif tstat["timer_active"] == "active":
-                status_str = f"● {tstat['timer_active']} ({tstat['timer_enabled']})"
-            else:
-                status_str = f"○ {tstat['timer_active']}"
-
-            ret_str = f"{rj.get('keep_daily', 7)}d / {rj.get('keep_weekly', 4)}w / {rj.get('keep_monthly', 6)}m"
-            n_repos = len(restic_repos(rj))
-            rst.add_row(
-                rj["name"],
-                sources_display(rj),
-                rj["repo"] + (f"  (+{n_repos - 1} more)" if n_repos > 1 else ""),
-                rj.get("schedule", "manual"),
-                ret_str,
-                status_str,
-            )
+        self._render_restic_table()
 
         self._update_sync_summary_label()
 
@@ -18542,6 +18522,41 @@ class BackupManagerApp(App):
                 yield Button("🔄 Refresh", id="btn-br-refresh")
             yield DataTable(id="br-table")
 
+    def _render_restic_table(self) -> None:
+        rst = self.query_one("#restic-table", DataTable)
+        rst.clear()
+        for rj in self.state.get("restic_jobs", []):
+            tstat = get_restic_timer_status(rj["name"])
+            if tstat["svc_active"] == "activating":
+                status_str = "⚡ backing up..."
+            elif rj.get("schedule", "manual").lower() == "manual" or not tstat["installed"]:
+                status_str = "○ Manual only"
+            elif tstat["timer_active"] == "active":
+                status_str = f"● {tstat['timer_active']} ({tstat['timer_enabled']})"
+            else:
+                status_str = f"○ {tstat['timer_active']}"
+
+            ret_str = f"{rj.get('keep_daily', 7)}d / {rj.get('keep_weekly', 4)}w / {rj.get('keep_monthly', 6)}m"
+            n_repos = len(restic_repos(rj))
+            rst.add_row(
+                rj["name"],
+                sources_display(rj),
+                rj["repo"] + (f"  (+{n_repos - 1} more)" if n_repos > 1 else ""),
+                rj.get("schedule", "manual"),
+                ret_str,
+                status_str,
+            )
+        # Backrest plans migrated to plain restic (root jobs) are listed after your own restic jobs.
+        for j in self.state.get("backrest_jobs", []):
+            ret = " ".join(f"{k.replace('keep-', '')[0]}{v}" for k, v in j.get("retention", {}).items()) or "keep all"
+            if not j.get("schedule"):
+                st = "○ Manual only (root)"
+            else:
+                st = "● active (root)" if run_systemctl_system_active(f"{br_unit_base(j)}.timer") else "○ off (root)"
+            src = ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j["paths"])
+            rst.add_row(f"{j['name']} ⟵ Backrest", src[:60] + ("…" if len(src) > 60 else ""), j["uri"],
+                        j.get("schedule") or "manual", ret, st)
+
     def _br_jobs(self) -> list[dict]:
         return self.state.setdefault("backrest_jobs", [])
 
@@ -18553,6 +18568,10 @@ class BackupManagerApp(App):
         return logs[-1] if logs else None
 
     def refresh_backrest_page(self) -> None:
+        try:
+            self._render_restic_table()
+        except Exception:
+            pass
         try:
             t = self.query_one("#br-table", DataTable)
         except Exception:
@@ -18867,7 +18886,7 @@ class BackupManagerApp(App):
                 notes.append(f"Stopped container {container['name']}." if rc == 0 else f"⚠️ Couldn't stop it: {out[-200:]}")
             else:
                 notes.append("Remember to turn these plans off in Backrest (or stop its container).")
-            notes.append("Tip: 🧪 Dry Run shows what the first backup would read.")
+            notes.append("The plans are now listed on Restic: Backups & Schedules (marked ⟵ Backrest).")
             self.refresh_backrest_page()
             self._show_text("Backrest → restic", "\n".join(notes))
 
@@ -19056,7 +19075,7 @@ class BackupManagerApp(App):
 
         self.push_screen(FormModal(f"♻️ Restore '{job['plan_id']}'", fields, "Restore", "warning", validate), go)
 
-    def _handle_backrest_button(self, bid: str) -> bool:
+    def _handle_backrest_button(self, bid: str, forced: dict | None = None) -> bool:
         if not bid.startswith("btn-br-"):
             return False
         if bid == "btn-br-import":
@@ -19068,7 +19087,7 @@ class BackupManagerApp(App):
         if bid == "btn-br-refresh":
             self.refresh_backrest_page()
             return True
-        job = self._br_selected()
+        job = forced or self._br_selected()
         if not job:
             return True
         base = br_unit_base(job)
@@ -19117,6 +19136,9 @@ class BackupManagerApp(App):
             else:
                 text, err = read_root_file(str(log))
                 self._show_text(f"📄 {log.name}", (text or err)[-20000:])
+        elif bid == "btn-br-prune":
+            if self._prime_sudo():
+                self._run_terminal_steps([["sudo", script, "--prune"]], f"Pruning the repository of {job['plan_id']}.")
         elif bid == "btn-br-del":
             def go() -> None:
                 if not self._prime_sudo():
@@ -25051,8 +25073,39 @@ class BackupManagerApp(App):
         "btn-btrfs-tune-sql": "view-btrfs",
     }
 
+    RESTIC_TO_BACKREST = {
+        "btn-run-restic": "btn-br-run", "btn-snap-restic": "btn-br-snaps", "btn-restic-restore": "btn-br-restore",
+        "btn-edit-restic": "btn-br-edit", "btn-toggle-restic-timer": "btn-br-timer", "btn-del-restic": "btn-br-del",
+        "btn-restic-key": "btn-br-key", "btn-prune-restic": "btn-br-prune", "btn-restic-dests": "",
+    }
+
+    def _restic_row_backrest_job(self) -> dict | None:
+        """The migrated Backrest plan selected in the restic table (its rows come after the restic jobs)."""
+        try:
+            row = self.query_one("#restic-table", DataTable).cursor_row
+        except Exception:
+            return None
+        n = len(self.state.get("restic_jobs", []))
+        brj = self.state.get("backrest_jobs", [])
+        if row is not None and n <= row < n + len(brj):
+            return brj[row - n]
+        return None
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id
+
+        if bid == "btn-restic-backrest":
+            self._br_import_file()
+            return
+        if bid in self.RESTIC_TO_BACKREST:
+            brj = self._restic_row_backrest_job()
+            if brj is not None:
+                target = self.RESTIC_TO_BACKREST[bid]
+                if not target:
+                    self.set_status("A plan migrated from Backrest backs up to one repository — use ✏️ Edit Selected Job.")
+                else:
+                    self._handle_backrest_button(target, brj)
+                return
 
         if bid in self.ACTION_DEPS and not self.require_deps(self.ACTION_DEPS[bid]):
             return

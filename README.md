@@ -97,7 +97,7 @@ access, all from one place on Linux.
 - fstab → Add Mount: SMB, NFS or a local drive / partition / zvol.
 - Ownership & Permissions: presets for common uses, with a preview of every command.
 
-**Backrest → restic migration** (Backups)
+**Backrest → restic migration** (Restic: Backups & Schedules → 📥 Import from Backrest…)
 - Turns Backrest plans into plain restic jobs that continue the same repositories and snapshot history,
   including Backrest's container paths, without re-uploading.
 
@@ -285,14 +285,15 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.03.30
+### 2026.12.02.10 – 2026.12.03.31
 
 **New**
 - **🔑 Password / Key…** for restic repositories (2026.12.03.30, Restic page and Backrest migration page): change a
   repository's password, or replace its key (add a new key, check it, remove the old one), or list its keys.
   A strong random password can be generated; it's checked before anything old is removed, every stored copy
   (all jobs using that repository) is updated, and it's shown once so you can save it.
-- **Migrate from Backrest → restic** (2026.12.03.28, Backups): finds the Backrest container (Docker / Podman) or
+- **Import from Backrest** (2026.12.03.28; since .31 a button on *Restic: Backups & Schedules*, where the
+  migrated plans are listed and managed alongside your own restic jobs): finds the Backrest container (Docker / Podman) or
   takes a config path and `host:container` mappings, reads its plans (repository, password, folders, excludes,
   schedule, retention), checks each repository as root and finds Backrest's last snapshot, then creates a root
   restic job per plan that uses the same repository, password, host name, tags **and paths** — the container

@@ -285,9 +285,16 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.38
+### 2026.12.02.10 – 2026.12.04.39
 
 **New**
+- **Existing WireGuard tunnels are found** (2026.12.04.39): the WireGuard page looks for tunnels set up outside this
+  tool — `/etc/wireguard/*.conf`, `wg-quick@` services, NetworkManager WireGuard connections and running interfaces —
+  and lists them as 🔍 found. **🔍 Add Existing Tunnels…** adds the ones you tick without changing their config:
+  ▶ Up, ⏹ Down, ⏯ Start at Boot, 📊 Status and 📄 Show Config (keys hidden) work on them (through nmcli for
+  NetworkManager ones). Peers and routing stay in their own config, so they're never rewritten (PresharedKeys,
+  PostUp rules and the like stay safe). Removing one only takes it off the list; unticked ones aren't suggested again.
+- The deleted-jobs "How long to keep them" setting also clears the compose editor's earlier versions.
 - **Clean-up for deleted-job copies** (2026.12.04.38): ♻ Deleted Jobs → ⚙ Settings → "How long to keep them":
   a number of days (default 30), **0** = until you delete them, or **N** = until the computer restarts. A small user
   timer (`backupmanager-deleted-cleanup.timer`, daily and after each start-up) clears them even when backupmanager

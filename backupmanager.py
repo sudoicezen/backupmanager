@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.16"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.17"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -10260,10 +10260,10 @@ def deliver_config_archive(path: Path, name: str, source: str, dest_dir: str, pr
     if not shutil.which("rclone"):
         return False, "rclone is not installed", ""
     folder_loc = source_location(source, dest_dir)
-    dest_loc = join_location(folder_loc, name)
-    ok, err = ensure_remote_folder(folder_loc)
+    ok, err, folder_loc = ensure_remote_folder(folder_loc)
     if not ok:
         return False, err, ""
+    dest_loc = join_location(folder_loc, name)
     if progress:
         progress(f"Uploading to {dest_loc}…")
     res = subprocess.run(["rclone", "copyto", str(path), dest_loc], capture_output=True, text=True)
@@ -10279,26 +10279,38 @@ def remote_type(remote: str) -> str:
     return m.group(1) if rc == 0 and m else ""
 
 
-def ensure_remote_folder(loc: str) -> tuple[bool, str]:
-    """Make sure a folder on a remote exists (create it if needed). Seafile's first folder is a library."""
+def ensure_remote_folder(loc: str) -> tuple[bool, str, str]:
+    """Make sure a folder on a remote exists, creating it if needed. Returns (ok, error, location to use).
+    Seafile's first folder is a library: if a new library can't be created there, the folder is made inside an
+    existing library instead ('My Library' if there is one) and that location is returned."""
     if not is_rclone_remote(loc):
-        return True, ""
+        return True, "", loc
+
+    def run(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["rclone", *args], capture_output=True, text=True, timeout=120)
+
     try:
-        r = subprocess.run(["rclone", "lsf", "--max-depth", "1", "--dirs-only", loc], capture_output=True, text=True,
-                           timeout=120)
+        if run("lsf", "--max-depth", "1", "--dirs-only", loc).returncode == 0:
+            return True, "", loc
+        r = run("mkdir", loc)
         if r.returncode == 0:
-            return True, ""
-        r = subprocess.run(["rclone", "mkdir", loc], capture_output=True, text=True, timeout=120)
+            return True, "", loc
+        err = ((r.stderr or r.stdout).strip().splitlines()[-1:] or ["rclone mkdir failed"])[0][-200:]
+        remote, path = loc.split(":", 1)
+        path = path.strip("/")
+        if remote_type(loc) == "seafile" and path:
+            libs = [x.rstrip("/") for x in run("lsf", "--dirs-only", f"{remote}:").stdout.splitlines() if x.strip()]
+            first = path.split("/", 1)[0]
+            if first not in libs and libs:   # it tried to create a new library: use an existing one instead
+                lib = "My Library" if "My Library" in libs else libs[0]
+                alt = f"{remote}:{lib}/{path}"
+                if run("lsf", "--max-depth", "1", "--dirs-only", alt).returncode == 0 or run("mkdir", alt).returncode == 0:
+                    return True, "", alt
+            return False, (f"The folder {loc} doesn't exist and couldn't be created ({err}), and no Seafile library "
+                           "could take it — check the account's permissions."), loc
     except subprocess.TimeoutExpired:
-        return False, f"rclone timed out reaching {loc}"
-    if r.returncode == 0:
-        return True, ""
-    err = (r.stderr or r.stdout).strip().splitlines()[-1:] or ["rclone mkdir failed"]
-    hint = ""
-    if remote_type(loc) == "seafile":
-        hint = (" On Seafile the first folder is a library — put the backups inside one you already have, e.g. "
-                "'My Library/backupmanager-config-backups'.")
-    return False, f"The folder {loc} doesn't exist and couldn't be created: {err[0][-200:]}.{hint}"
+        return False, f"rclone timed out reaching {loc}", loc
+    return False, f"The folder {loc} doesn't exist and couldn't be created: {err}", loc
 
 
 def create_config_backup(entries: list[dict], cats: set[str], dest_dir: str, source: str,
@@ -10630,6 +10642,12 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
                         say(f"❌ {label}: {err}")
                         ok_all = False
                         continue
+                    if d["source"] != LOCAL_SOURCE:
+                        used = where.rsplit("/", 1)[0].split(":", 1)[1]
+                        if used.strip("/") != d["folder"].strip("/"):
+                            say(f"ℹ️ {label} couldn't be created, so the folder is now {where.rsplit('/', 1)[0]}")
+                            d["folder"] = used
+                            save_state(state)
                     say(f"✅ {where}")
                     keep, days = int(job.get("keep", 0) or 0), int(job.get("max_days", 0) or 0)
                     if keep or days:
@@ -20395,8 +20413,9 @@ class BackupManagerApp(App):
         fields += [
             {"kind": "input", "id": "rfolder", "label": "Folder on the ticked remote(s) — created if it doesn't exist:",
              "value": next(iter(cur_remote.values()), CFGBAK_REMOTE_FOLDER)},
-            {"kind": "note", "value": "[dim]Seafile: the first folder is a library — use one you have, e.g. "
-                                      "'My Library/backupmanager-config-backups'.[/dim]"},
+            {"kind": "note", "value": "[dim]Seafile: the first folder is a library. If a new library can't be "
+                                      "created, the folder is made inside an existing one (My Library if you have "
+                                      "it) and the schedule is updated to match.[/dim]"},
             {"kind": "paths", "id": "local", "label": "Local folders — USB drive, second disk… (optional):",
              "value": cur_local},
             {"kind": "note", "value": "[dim]A local folder on a separate drive is skipped (and reported) while that "
@@ -20508,7 +20527,7 @@ class BackupManagerApp(App):
             remote_dests = [cfgbak_dest_label(d) for d in job["dests"] if d["source"] != LOCAL_SOURCE]
             if ok and remote_dests:
                 self.set_status(f"📂 Checking {len(remote_dests)} remote folder(s)…")
-                self.run_worker(lambda: self._cfgbak_check_remote_folders(remote_dests), thread=True,
+                self.run_worker(lambda: self._cfgbak_check_remote_folders(remote_dests, job), thread=True,
                                 group="cfgbak-remote-check")
             new_local = [d["folder"] for d in job["dests"] if d["source"] == LOCAL_SOURCE and d["folder"] not in old_local]
             if ok and new_local:   # offer to protect the new local copies too
@@ -20517,11 +20536,20 @@ class BackupManagerApp(App):
         title = f"✏️ Edit Scheduled Config Backup '{cur['name']}'" if cur else "⏱️ New Scheduled Config Backup"
         self.push_screen(FormModal(title, fields, "Save Schedule", "success", validate), save)
 
-    def _cfgbak_check_remote_folders(self, locs: list[str]) -> None:
+    def _cfgbak_check_remote_folders(self, locs: list[str], job: dict | None = None) -> None:
         notes, bad = [], False
         for loc in locs:
-            ok, err = ensure_remote_folder(loc)
-            notes.append(f"✅ {loc} — ready" if ok else f"❌ {err}")
+            ok, err, used = ensure_remote_folder(loc)
+            if ok and used != loc:
+                notes.append(f"✅ {used} — Seafile wouldn't create a new library for {loc}, so the folder was made "
+                             "inside an existing library; the schedule now uses it")
+                for d in (job or {}).get("dests", []):
+                    if d["source"] != LOCAL_SOURCE and cfgbak_dest_label(d) == loc:
+                        d["folder"] = used.split(":", 1)[1]
+                self.call_from_thread(save_state, self.state)
+                self.call_from_thread(self._refresh_cfgbak_schedules)
+            else:
+                notes.append(f"✅ {loc} — ready" if ok else f"❌ {err}")
             bad = bad or not ok
         self.call_from_thread(self._result, "Config backup destinations", not bad,
                               ("The remote folders are ready (created where they didn't exist)." if not bad else

@@ -285,7 +285,7 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.16
+### 2026.12.02.10 – 2026.12.04.17
 
 **New**
 - **The sync editor matches its page** (2026.12.04.15): Add on Rclone: Real-Time Sync & Jobs makes an rclone job
@@ -499,7 +499,8 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
 
 **Fixed**
 - 2026.12.04.16: config backups to a remote failed when the folder didn't exist there yet. The folder is now created
-  before uploading (Seafile: a clear hint that the first folder is a library), checked as soon as a schedule is
+  before uploading (2026.12.04.17: on Seafile, where the first folder is a library, it's made inside an existing
+  library — My Library if there is one — when a new library can't be created, and the schedule is updated), checked as soon as a schedule is
   saved, and an empty / missing folder no longer counts as an error when listing or rotating.
 - 2026.12.04.13: renaming or copying a remote failed with "command config needs 0 arguments maximum" — rclone has
   no rename / copy command (only its interactive menu does), so the app now edits rclone.conf itself (a backup is

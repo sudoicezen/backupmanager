@@ -285,9 +285,13 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.03.58
+### 2026.12.02.10 – 2026.12.04.01
 
 **New**
+- **A job's own menu** (2026.12.04.01): pressing Enter on (or clicking) a job lists only what applies to that job —
+  ▶ Back up this job now, ✏️ Edit this job, snapshots, restore, prune, check, drill, unlock, repair… — and acts on it
+  directly. Page-wide actions (add a job, import from Backrest, find existing repos) stay in ☰ Actions.
+- Pre-backup Steps left both menus: they're set up in the add / edit job forms.
 - **🛠 Repair Repository** (2026.12.03.57, ☰ Actions on the restic page, also for ⟵ Backrest plans): `restic repair
   index` (or `rebuild-index` on older restic), the slow read-every-pack variant, and `repair snapshots --forget` for
   data that's truly missing — stale locks are removed first and a check can run afterwards. When a backup, prune or

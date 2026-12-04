@@ -285,9 +285,13 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.03.53
+### 2026.12.02.10 – 2026.12.03.54
 
 **New**
+- **🔓 Unlock Repository** (2026.12.03.54, ☰ Actions on the restic page — also for ⟵ Backrest plans — and the borg
+  page): remove stale restic locks (safe), remove all locks, or break a borg lock; shows the lock count before and
+  after. **Always unlock** option: removes stale restic locks (or a leftover borg lock when no other borg runs on this
+  computer) before each backup.
 - **Health column** on the restic (including ⟵ Backrest plans), borg, kopia and tar pages (2026.12.03.53): ✅ ok and
   how long ago, ⚠️ overdue, ❌ last run or check / drill failed, ○ never run — the same rules as the home page.
 - **Discord message types** (2026.12.03.53, Notifications → Configure): choose failures, warnings and/or successes.
@@ -436,6 +440,8 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
   IPs, and asks you to confirm it.
 
 **Fixed**
+- 2026.12.03.54: Limits & Conditions with only speed limits (no hours / battery / metered rules) wrote a
+  file with a bash syntax error, so those jobs' backups failed to start.
 - 2026.12.03.51: Check for Updates could report the previous version for a few minutes after a push
   (GitHub's file cache); it now asks for the newest commit directly.
 - 2026.12.03.38: Backup Now crashed with "object Worker can't be used in 'await'".

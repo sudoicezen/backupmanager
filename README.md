@@ -285,9 +285,13 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.03
+### 2026.12.02.10 – 2026.12.04.04
 
 **New**
+- **A sync job's own menu** (2026.12.04.04, Real-time Sync & Jobs page): Enter on (or click) a job for ▶ Sync this
+  job now, ✏️ Edit, 🔄 Restart its real-time service (real-time jobs), ♻️ Rebuild the two-way baseline (two-way jobs),
+  🧷 its .sync markers, 📜 its script, 🗑 Remove, 🧨 Remove & wipe its remote copy (jobs with a remote side). A running
+  sync's row offers ⏹ Safely stop. ☰ Actions is unchanged.
 - **Pre-sync steps** (2026.12.04.03, the sync job's Add / Edit form → 🗄️ Pre-sync Steps / Detect Databases…): dump
   databases before a sync, like the backup jobs. Only for one-way sync or copy from a folder on this computer, run by
   hand or on a schedule no more often than every 3 hours — not two-way, not real-time.

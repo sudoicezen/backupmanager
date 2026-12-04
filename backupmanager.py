@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.03"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.04"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -17749,7 +17749,7 @@ class BackupManagerApp(App):
         if pane is not None and pane.id in getattr(self, "action_menus", {}):
             first = re.sub(r"\s+", " ", str(row_vals[0])).strip() if row_vals else "this row"
             self._open_actions_menu(pane.id, title=f"☰ {first[:60]}", extra=[("📋 Copy this row", "__copyrow__")],
-                                    row_text=row_text)
+                                    row_text=row_text, table_id=event.data_table.id or "")
             return
         if row_text:
             self._copy_text_with_feedback(row_text, "selected table row")
@@ -29334,6 +29334,27 @@ class BackupManagerApp(App):
     ROW_PICK_NOT_RE = re.compile(r"\ball\b|refresh|scan|find|install|\badd\b|\bnew\b|create|import|check now|"
                                  r"missing|update|setup|set up|browse", re.I)
 
+    def _custom_row_items(self, table_id: str) -> list[tuple[str, str]] | None:
+        """A sync job's own menu: only what makes sense for that job (None = use the generic filter)."""
+        if table_id == "active-jobs-table":
+            return [("⏹ Safely stop this sync (SIGINT)", "btn-stop-active-job")]
+        if table_id != "syncs-table":
+            return None
+        job = self._selected_sync_job(quiet=True)
+        if not job:
+            return []
+        items = [("▶ Sync this job now", "btn-sync-now"), ("✏️ Edit this job", "btn-edit-sync")]
+        if job.get("trigger") == "realtime":
+            items.append(("🔄 Restart its real-time service", "btn-restart-sync"))
+        if job.get("mode") == "bisync":
+            items.append(("♻️ Rebuild the two-way baseline…", "btn-bisync-resync"))
+        items += [("🧷 Create this job's missing .sync markers", "btn-sync-markers"),
+                  ("📜 View its script", "btn-sync-viewscript"),
+                  ("🗑 Remove this job", "btn-del-sync")]
+        if any(is_remote_location(d) for d in [job["source"]] + sync_dests(job)):
+            items.append(("🧨 Remove this job & wipe its remote copy…", "btn-sync-wipe"))
+        return items
+
     # labels in a job's own menu (Enter on a row)
     ROW_LABELS = {"btn-run-restic": "▶ Back up this job now", "btn-edit-restic": "✏️ Edit this job",
                   "btn-del-restic": "🗑 Remove this job", "del": "🗑 Remove this job",
@@ -29407,11 +29428,15 @@ class BackupManagerApp(App):
         self.push_screen(ActionMenuModal(items, None, f"{label} — which one?"), picked)
 
     def _open_actions_menu(self, pid: str, title: str = "", extra: list[tuple[str, str]] | None = None,
-                           row_text: str = "") -> None:
+                           row_text: str = "", table_id: str = "") -> None:
         ids = getattr(self, "action_menus", {}).get(pid, [])
         items = []
         base = self.screen_stack[0]
         from_row = bool(title)
+        custom = self._custom_row_items(table_id) if from_row else None
+        if custom is not None:   # a page whose job menus are listed by hand (sync jobs)
+            ids = []
+            items = [("", lbl, bid) for lbl, bid in custom]
         br_row = from_row and pid == "view-restic" and self._restic_row_backrest_job() is not None
         for bid in ids:
             try:
@@ -29430,7 +29455,8 @@ class BackupManagerApp(App):
                                             else bid, label)
             items.append((action_group(label), label, bid))
         order = [k for k, _h in ACTION_GROUPS]
-        items.sort(key=lambda it: order.index(it[0]))
+        if custom is None:
+            items.sort(key=lambda it: order.index(it[0]))
         if not items:
             self.set_status("No more actions on this page.")
             return

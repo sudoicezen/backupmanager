@@ -285,9 +285,10 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.13
+### 2026.12.02.10 – 2026.12.04.14
 
 **New**
+- Rclone: Systemd Mounts is now in the Rclone / Rsync menu too (it stays under Filesystems & Volumes) (2026.12.04.14).
 - **Protect scheduled config backups** (2026.12.04.11): when a scheduled config backup saves to a local folder, the
   app offers to add that folder to one of your restic / borg / kopia / tar jobs or ⟵ Backrest plans (2026.12.04.12:
   shown at /backupmanager-config-backups in the plan's snapshots), or to create a one-way sync job

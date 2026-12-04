@@ -285,9 +285,13 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.49
+### 2026.12.02.10 – 2026.12.04.50
 
 **New**
+- **scp shows its progress** (2026.12.04.50): a progress window with a bar, how much is copied of the total, the
+  speed and the time left (measured on the receiving side; the size is checked first). ⏹ Cancel stops the copy;
+  Hide keeps it running and a notice says when it's done. scp and the size checks share one SSH connection, so
+  there's no extra login.
 - **scp from a host's own menu** (2026.12.04.49): Enter on a host — on 🔑 Hosts & Keys or 🖥 Sessions — opens
   that host's menu: open a session, ⬆ upload / ⬇ download files (scp), test, create an rclone remote, re-run the
   key setup, harden / undo, forget (Sessions: manage the remote system, copy the ssh command). On Sessions, Enter

@@ -217,3 +217,10 @@ async def test_detached_task_runs_and_is_watchable():
     assert "hello bar" in (BM.Path(d) / "log").read_text()
     assert not (BM.Path(d) / "env").exists()
     assert BM.task_start("t", ["bash", "-c", "sudo -n true"], {}, {}) is None
+
+
+def test_restore_kit_embedded_matches_tools_copy():
+    kit = (BM.Path(__file__).resolve().parents[1] / "tools" / "backupmanager-restore.sh").read_text()
+    assert BM.RESTORE_KIT_SH == kit, "run /tmp/work/embed_kit.py: the embedded restore script is out of date"
+    import subprocess
+    assert subprocess.run(["bash", "-n", "-c", kit]).returncode == 0

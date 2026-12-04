@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.49"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.50"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -26743,9 +26743,28 @@ class BackupManagerApp(App):
         else:
             self._scp_run(h, direction, src, dst, o)
 
+    def _scp_mux(self) -> list[str]:
+        """Share one SSH connection between scp and the size checks (no extra logins)."""
+        d = (_RUNTIME_DIR if _RUNTIME_DIR.is_dir() else Path("/tmp"))
+        return ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/bm-ssh-%C", "-o", "ControlPersist=60"]
+
+    def _scp_size(self, h: dict, path: str, remote: bool) -> int:
+        """Bytes in a file or folder (here, or on the host). 0 if it doesn't exist (yet)."""
+        if remote:
+            base = (["ssh", h["alias"], "-o", "BatchMode=yes"] if h.get("alias") else
+                    ssh_base_args(h, batch=True) + [self._scp_target(h)])
+            rc, out = _run_quiet(base[:1] + self._scp_mux() + base[1:] +
+                                 ["--", f"du -sb {self._rq(path)} 2>/dev/null | tail -1"], timeout=30)
+        else:
+            rc, out = _run_quiet(["du", "-sb", path], timeout=30) if os.path.exists(path) else (1, "")
+        try:
+            return int(out.split()[0]) if rc == 0 and out.strip() else 0
+        except (ValueError, IndexError):
+            return 0
+
     def _scp_run(self, h: dict, direction: str, src: str, dst: str, o: dict) -> None:
         t = self._scp_target(h)
-        args = ["scp"] + self._scp_args(h) + ["-r"]
+        args = ["scp"] + self._scp_mux() + self._scp_args(h) + ["-r", "-q"]
         if o.get("preserve"):
             args.append("-p")
         if o.get("compress"):
@@ -26755,6 +26774,8 @@ class BackupManagerApp(App):
         rsrc = f"{t}:{src}" if direction == "down" else src
         rdst = f"{t}:{dst}" if direction == "up" else dst
         args += [rsrc, rdst]
+        name = os.path.basename(src.rstrip("/")) or src
+        target = os.path.join(dst, name) if direction == "down" else f"{dst.rstrip('/')}/{name}"
         hist = self.state.setdefault("scp_history", [])
         entry = {"when": time.time(), "dir": direction, "target": t, "host_label": h.get("alias") or h["host"],
                  "src": src, "dst": dst, "opts": o, "result": "⏳"}
@@ -26762,15 +26783,70 @@ class BackupManagerApp(App):
         del hist[:-30]
         save_state(self.state)
         self.refresh_scp_page()
+        title = f"📁 {'Uploading' if direction == 'up' else 'Downloading'} {name} " \
+                f"{'to' if direction == 'up' else 'from'} {t}"
+        run = {"proc": None, "cancelled": False}
+
+        def cancel() -> None:
+            run["cancelled"] = True
+            if run["proc"] is not None:
+                run["proc"].terminate()
+        modal = BackupProgressModal(title, cancel)
+        self.push_screen(modal)
+
+        def show(pct, status) -> None:
+            try:
+                modal.set_progress(pct, status, [])
+                modal.query_one("#bp-hide", Button).label = "Hide (keeps copying)"
+            except Exception:  # noqa: BLE001
+                pass
 
         def work() -> None:
-            rc, out = _run_quiet(args, timeout=24 * 3600)
-            entry["result"] = "✅" if rc == 0 else "❌"
+            self.call_from_thread(show, None, "Measuring…")
+            total = self._scp_size(h, src, remote=(direction == "down"))
+            before = self._scp_size(h, target, remote=(direction == "up"))   # an existing copy being replaced
+            started = time.time()
+            try:
+                run["proc"] = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            except FileNotFoundError:
+                self.call_from_thread(modal.finish, False, "scp isn't installed.")
+                return
+            last = 0
+            while run["proc"].poll() is None:
+                time.sleep(1.5 if direction == "down" else 3)
+                if run["proc"].poll() is not None:
+                    break
+                done = max(0, self._scp_size(h, target, remote=(direction == "up")) - (before if before < total
+                                                                                       else 0))
+                el = max(time.time() - started, 0.1)
+                speed = done / el
+                if total:
+                    pct = min(99.0, done * 100 / total)
+                    left = (total - done) / speed if speed > 0 else 0
+                    status = (f"{human_size(done)} of {human_size(total)} · {human_size(speed)}/s"
+                              + (f" · about {fmt_duration(int(left))} left" if speed > 0 and left >= 1 else ""))
+                else:
+                    pct, status = None, f"{human_size(done)} copied · {human_size(speed)}/s"
+                if done != last or total:
+                    self.call_from_thread(show, pct, status)
+                last = done
+            err = (run["proc"].stderr.read() or "").strip()
+            rc = run["proc"].returncode
+            el = time.time() - started
+            ok = rc == 0 and not run["cancelled"]
+            entry["result"] = "✅" if ok else ("⏹" if run["cancelled"] else "❌")
             save_state(self.state)
             self.call_from_thread(self.refresh_scp_page)
-            self.call_from_thread(self._result, "📁 " + ("Uploaded" if direction == "up" else "Downloaded"), rc == 0,
-                                  (f"{rsrc}\n→ {rdst}" if rc == 0 else f"scp failed (exit {rc}):\n{out.strip()[-1500:]}"))
-        self.set_status(f"📁 Copying {os.path.basename(src.rstrip('/'))} {'to' if direction == 'up' else 'from'} {t}…")
+            if ok:
+                msg = (f"✅ Done — {human_size(total)} in {fmt_duration(int(el))}"
+                       + (f" ({human_size(total / max(el, 0.1))}/s)" if total else "") + f"\n{rsrc} → {rdst}")
+            elif run["cancelled"]:
+                msg = f"⏹ Stopped. Part of {name} may already be at {rdst} — copy it again to finish."
+            else:
+                msg = f"❌ scp failed (exit {rc}): {err[-600:]}"
+            self.call_from_thread(modal.finish, ok, msg)
+            self.call_from_thread(self.notify, msg.splitlines()[0], severity="information" if ok else "error",
+                                  timeout=10)
         self.run_worker(work, thread=True, group="scp")
 
     # ----- 🔥 Firewall -----

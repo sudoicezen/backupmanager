@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.14"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.15"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -15679,10 +15679,15 @@ class SyncJobModal(ModalScreen[dict | None]):
         src = {**self.prefill, **(existing or {})}
         self.draft = {"pre_steps": [dict(x) for x in src.get("pre_steps") or []],
                       "pre_strict": bool(src.get("pre_strict"))}
+        # rclone jobs are added on the rclone page and rsync jobs on the rsync page: each only offers its own options
+        self.tool = "rsync" if src.get("tool") == "rsync" else "rclone"
 
     def _kind_options(self, current: str) -> list[tuple[str, str]]:
-        opts = [("💻 Local folder", LOCAL_SOURCE), ("🖧 SSH host — user@host:/path (rsync)", SSH_KIND)] + [
-            (f"☁️ {r['name']}  ({r['type']})", r["name"]) for r in self.remotes]
+        if self.tool == "rsync":
+            opts = [("💻 Local folder", LOCAL_SOURCE), ("🖧 SSH host — user@host:/path", SSH_KIND)]
+        else:
+            opts = [("💻 Local folder", LOCAL_SOURCE)] + [
+                (f"☁️ {r['name']}  ({r['type']})", r["name"]) for r in self.remotes]
         if current and current not in [v for _, v in opts]:
             opts.append((f"⚠️ {current}  (not in your rclone config)", current))
         return opts
@@ -15715,24 +15720,29 @@ class SyncJobModal(ModalScreen[dict | None]):
         sched = s.get("schedule", "0 * * * *")
         sched_values = [v for _, v in SYNC_SCHEDULES]
         with Container(id="modal-box-wide"):
-            yield Label(f"Edit Sync Job: {s.get('label') or s.get('id')}" if self.existing else "Add Sync Job",
+            what = "rsync Job" if self.tool == "rsync" else "rclone Sync Job"
+            yield Label(f"Edit {what}: {s.get('label') or s.get('id')}" if self.existing else f"Add {what}",
                         classes="modal-title")
             with Horizontal(classes="form-row"):
                 with Vertical(classes="form-col"):
                     yield Label("Name (optional):")
                     yield Input(value=s.get("label", ""), placeholder="e.g. Photos to NAS", id="s-label")
+                modes = [m for m in SYNC_MODES if not (self.tool == "rsync" and m[1] == "bisync")]
+                if self.tool == "rsync" and mode == "bisync":
+                    mode = "oneway"
                 with Vertical(classes="form-col"):
                     yield Label("Mode:")
-                    yield Select(SYNC_MODES, value=mode, allow_blank=False, id="s-mode")
-                with Vertical(classes="form-col"):
+                    yield Select(modes, value=mode, allow_blank=False, id="s-mode")
+                with Vertical(classes="form-col hidden"):   # fixed by the page the job is added on
                     yield Label("Tool:")
-                    yield Select(SYNC_TOOLS, value="rsync" if s.get("tool") == "rsync" else "rclone",
+                    yield Select([x for x in SYNC_TOOLS if x[1] == self.tool], value=self.tool,
                                  allow_blank=False, id="s-tool")
             yield from self._side("src", "Path 1 — from (source)", s.get("source", ""))
             yield from self._side("dst", "Path 2 — to (destination)", dests[0] if dests else "")
             yield Label("Also send Path 1 to (optional, one-way/copy only — full locations, comma-separated):")
-            yield Input(value=", ".join(dests[1:]), placeholder="e.g. gdrive:Backups/Photos, /mnt/usb/photos",
-                        id="s-extra")
+            yield Input(value=", ".join(dests[1:]), id="s-extra",
+                        placeholder="e.g. /mnt/usb/photos, me@nas:/backup/photos" if self.tool == "rsync"
+                        else "e.g. gdrive:Backups/Photos, /mnt/usb/photos")
             yield Label("\n[bold]When should it run?[/bold]")
             # SYNC_TRIGGERS is (id, label); a Select wants (label, value).
             yield Select([(label, tid) for tid, label in SYNC_TRIGGERS], value=trigger, allow_blank=False,
@@ -15757,11 +15767,12 @@ class SyncJobModal(ModalScreen[dict | None]):
                              id="s-sched")
                 yield Input(value=sched, placeholder="min hour day month weekday, e.g. 30 1 * * *", id="s-cron")
             yield Label("", id="s-trigger-hint", classes="hint")
+            rs_hidden = " hidden" if self.tool == "rsync" else ""
             yield Checkbox("Two-way: compare files by checksum (slow)", value=bool(s.get("download_hash")),
-                           id="s-dlhash")
+                           id="s-dlhash", classes=rs_hidden.strip())
             yield Label("Downloads remote files to hash them, so it uses data on every run. Only needed for "
                         "remotes like Seafile that can't report modification times, where an edit that keeps "
-                        "the file size would otherwise never be noticed.", classes="check-hint")
+                        "the file size would otherwise never be noticed.", classes="check-hint" + rs_hidden)
             yield Label("Before each sync (database dumps…) — one-way / copy jobs that run by hand or at most "
                         f"every {SYNC_PRESTEP_MIN_HOURS} hours:")
             with Horizontal(classes="toolbar"):
@@ -15996,15 +16007,15 @@ class SyncJobModal(ModalScreen[dict | None]):
                 return
             if any(is_rclone_remote(x) for x in locs):
                 self.app.notify("rsync works with local folders and SSH hosts (user@host:/path), not rclone remotes "
-                                "— switch the Tool to rclone for those.", severity="error", timeout=10)
+                                "— add this job on the Rclone: Real-Time Sync & Jobs page instead.", severity="error", timeout=10)
                 return
             if is_ssh_location(src) and any(is_ssh_location(x) for x in [dst] + extra):
                 self.app.notify("rsync can't copy from one SSH host straight to another — one side must be this "
                                 "computer.", severity="error", timeout=10)
                 return
         elif any(is_ssh_location(x) for x in locs):
-            self.app.notify("user@host:/path locations need the rsync tool (or set up an SFTP remote in rclone).",
-                            severity="error", timeout=10)
+            self.app.notify("user@host:/path locations are for rsync jobs (Rsync: Sync & Copy Jobs page) — or set up "
+                            "an SFTP remote in rclone and pick it here.", severity="error", timeout=10)
             return
         if mode == "bisync" and extra:
             self.app.notify("Two-way sync works between exactly two places — remove the extra destinations "

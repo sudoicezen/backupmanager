@@ -285,9 +285,37 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.03.35
+### 2026.12.02.10 – 2026.12.03.49
 
 **New**
+- **🚦 Limits & Conditions** (2026.12.03.49, ☰ Actions on the restic / borg / kopia / tar pages and for Backrest plans):
+  upload and download speed limits, low CPU / disk priority, and — for scheduled runs — only run between certain
+  hours, skip on battery, skip on a metered connection. Backup Now in the app ignores the skip rules.
+- **🧪 Restore Drill** (2026.12.03.49): restores random files from the newest backup into a temporary folder and
+  compares them with the files on this computer (files changed since the backup are reported, not failed); run now or
+  on a schedule (monthly by default). Failures are notified; the last result shows in the home page's health table.
+- **📋 Backup health** (2026.12.03.48, home page): every job's last success, age, overdue warnings, repository size
+  and growth, last check / drill result.
+- **🔔 Notifications** (2026.12.03.48): ntfy, Gotify or email for failures, optionally successes, overdue backups
+  and a weekly digest (alongside the existing Discord webhooks).
+- **🔍 Find / compare snapshots** (2026.12.03.48, snapshot browser): search every snapshot for a file name, see which
+  snapshots contain it, and compare two snapshots (added / removed / changed).
+- **🗓 Retention Preview** (2026.12.03.48): shows which snapshots a prune would keep and which it would remove,
+  before anything is deleted.
+- **🗄 Pre-backup Steps** (2026.12.03.46): dump PostgreSQL / MySQL / MariaDB containers (e.g. Immich, Nextcloud) or
+  run your own command before each backup; keeps the newest N dumps; optionally skip the backup if a step fails.
+- **🩺 Repository Check** (2026.12.03.46): run `restic check` / `borg check` / `kopia snapshot verify` now or on a
+  schedule (monthly by default), optionally reading a percentage of the data.
+- **`--self-test`** (2026.12.03.46): checks the installation, tools, jobs, scripts, timers and password files and
+  prints a report.
+- **Borg / kopia / tar parity** (2026.12.03.45): job checklist for Backup Now, ⚡ running indicator, progress window
+  with Cancel, and the snapshot browser with restore.
+- **Progress for timer-started backups** (2026.12.03.44): open the same progress window (with Cancel) for a backup
+  that a schedule started.
+- **Live progress in the jobs table** (2026.12.03.43) and a **Running now** panel on the home page (2026.12.03.42).
+- **Backup Now / Edit Jobs pickers** (2026.12.03.40–.42): every action asks which job(s) in a pop-out; Backup Now
+  lets you tick several jobs or run them all. Pages are now for monitoring; all actions live in ☰ Actions, and
+  Enter on a row opens that row's actions.
 - **Snapshot browser** (2026.12.03.34, restic jobs and plans imported from Backrest — View Snapshots / Restore…):
   all snapshots (date, host, paths, tags, size); open one and browse its folders and files inside the app; restore
   the **whole snapshot, a folder or a single file** to a separate folder or back to its original location (for
@@ -393,6 +421,8 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
   IPs, and asks you to confirm it.
 
 **Fixed**
+- 2026.12.03.38: Backup Now crashed with "object Worker can't be used in 'await'".
+- 2026.12.03.36: a stylesheet error (invalid border type) stopped the app from starting.
 - Backup Now / Prune Now for restic jobs did nothing, and Backup Now for plans imported from Backrest crashed
   ("object Worker can't be used in 'await' expression") (2026.12.03.38).
 - Backup Now, Prune and Restore for plans imported from Backrest left the app for the terminal; they now run in

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.56"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.57"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -151,6 +151,7 @@ import copy
 import errno
 import faulthandler
 import hashlib
+import html
 import io
 import ipaddress
 import json
@@ -315,6 +316,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     ],
     "cat-system": [
         ("Live Service & Sync Logs", "view-logs"),
+        ("🕘 Activity Log: What Changed (and Undo)", "view-activity"),
         ("Config Backup & Restore (reinstall / new PC)", "view-cfgbak"),
         ("Check for Updates", "view-updates"),
         ("Tool Updates (rclone, restic, ZFS…)", "view-toolupdates"),
@@ -3641,6 +3643,325 @@ def trash_keep_setting(state: dict) -> str:
     return k if k == "N" or k.isdigit() else "30"
 
 
+ACTIVITY_LOG = CONFIG_DIR / "activity.log"                 # one JSON line per change made with this tool
+ACTIVITY_SNAP_DIR = CONFIG_DIR / "activity-snapshots"     # the settings file as it was before each change
+ACTIVITY_MAX = 2000
+_ACT_SKIP_KEYS = {"repo_sizes", "last_update_check", "last_tool_check", "discovered_sync_units", "plugins_known",
+                  "update_skip", "theme"}
+_ACT_NOISE = re.compile(r"^(last_|_)|(_at|_ts|_time|_seen|_cache|cache|status|_ok|_checked|_size|_sizes|_count)$")
+_ACT_SECRET = re.compile(r"webhook|pass|token|secret|apikey|api_key|private|credential", re.I)
+_ACT_AREAS = {"mounts": "Mount", "syncs": "Sync job", "restic_jobs": "Restic job", "backup_jobs": "Backup job",
+              "snapshot_jobs": "Snapshot schedule", "cfgbak_jobs": "Config backup", "wg_tunnels": "WireGuard tunnel",
+              "backrest_jobs": "Backrest job", "ssh_hosts": "SSH host", "clonezilla_locations": "Clonezilla location"}
+
+
+def log_activity(area: str, what: str, detail: str = "", links: list[dict] | None = None,
+                 merge_secs: int = 0) -> None:
+    """Add one line to the activity log. links: [{"type": "trash"|"fw"|"file"|"state", "path": ..., ...}].
+    merge_secs: replace the newest line instead of adding one when it says the same thing and is that recent."""
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        lines = ACTIVITY_LOG.read_text().splitlines() if ACTIVITY_LOG.exists() else []
+        rec = {"t": time.time(), "area": area, "what": what, "detail": detail[:4000], "links": links or []}
+        if merge_secs and lines:
+            try:
+                last = json.loads(lines[-1])
+                if last.get("what") == what and rec["t"] - last.get("t", 0) < merge_secs:
+                    rec["links"] = last.get("links") or rec["links"]   # keep the copy from BEFORE the first change
+                    lines.pop()
+            except ValueError:
+                pass
+        lines.append(json.dumps(rec, default=str))
+        tmp = ACTIVITY_LOG.with_suffix(".tmp")
+        tmp.write_text("\n".join(lines[-ACTIVITY_MAX:]) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, ACTIVITY_LOG)
+    except OSError:
+        pass
+
+
+def activity_items() -> list[dict]:
+    out = []
+    try:
+        for line in ACTIVITY_LOG.read_text().splitlines():
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+    except OSError:
+        pass
+    return out[::-1]
+
+
+def _act_ident(e: dict) -> str:
+    for k in ("name", "label", "id", "host", "mount_point", "path", "remote", "iface"):
+        if e.get(k):
+            return str(e[k])
+    return json.dumps(e, sort_keys=True, default=str)[:60]
+
+
+def _act_clean(v):
+    if isinstance(v, dict):
+        return {k: _act_clean(x) for k, x in v.items() if not _ACT_NOISE.search(str(k))}
+    if isinstance(v, list):
+        return [_act_clean(x) for x in v]
+    return v
+
+
+def _act_show(k: str, v) -> str:
+    if _ACT_SECRET.search(k) and v and not (isinstance(v, str) and v.startswith(("/", "~"))):
+        return "(hidden)"
+    s = json.dumps(v, default=str) if not isinstance(v, str) else v
+    return s if len(s) <= 160 else s[:157] + "…"
+
+
+def state_changes(old: dict, new: dict) -> list[dict]:
+    """What a settings save changed, in words: one item per job / host / setting added, removed or edited."""
+    out = []
+    for key in sorted(set(old) | set(new)):
+        if key in _ACT_SKIP_KEYS or _ACT_NOISE.search(key):
+            continue
+        a, b = _act_clean(old.get(key)), _act_clean(new.get(key))
+        if a == b:
+            continue
+        lists = [x for x in (a, b) if x is not None]
+        if lists and all(isinstance(x, list) and all(isinstance(e, dict) for e in x) for x in lists):
+            area = _ACT_AREAS.get(key, key.replace("_", " "))
+            am = {_act_ident(e): e for e in (a or [])}
+            bm = {_act_ident(e): e for e in (b or [])}
+            for ident in sorted(set(am) | set(bm)):
+                ea, eb = am.get(ident), bm.get(ident)
+                if ea == eb:
+                    continue
+                kind = (eb or ea).get("engine")
+                label = f"{area} ({kind})" if kind and key == "backup_jobs" else area
+                if ea is None:
+                    out.append({"area": label, "what": f"{label} '{ident}' added", "key": key, "id": ident,
+                                "change": "added", "detail": ""})
+                elif eb is None:
+                    out.append({"area": label, "what": f"{label} '{ident}' removed", "key": key, "id": ident,
+                                "change": "removed", "detail": ""})
+                else:
+                    fields = sorted(k for k in set(ea) | set(eb) if ea.get(k) != eb.get(k))
+                    detail = "\n".join(f"{k}: {_act_show(k, ea.get(k))}  →  {_act_show(k, eb.get(k))}" for k in fields)
+                    out.append({"area": label, "what": f"{label} '{ident}' changed ({', '.join(fields)[:80]})",
+                                "key": key, "id": ident, "change": "changed", "detail": detail})
+        elif isinstance(a, dict) and isinstance(b, dict):
+            fields = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+            detail = "\n".join(f"{k}: {_act_show(k, a.get(k))}  →  {_act_show(k, b.get(k))}" for k in fields)
+            name = "Notifications" if key == "notify" else key.replace("_", " ").capitalize()
+            out.append({"area": "Settings", "what": f"{name} changed ({', '.join(fields)[:80]})", "key": key,
+                        "id": "", "change": "changed", "detail": detail})
+        else:
+            out.append({"area": "Settings", "what": f"Setting '{key.replace('_', ' ')}' changed", "key": key,
+                        "id": "", "change": "changed", "detail": f"{key}: {_act_show(key, a)}  →  {_act_show(key, b)}"})
+    return out
+
+
+def _act_snapshot(old_text: str) -> str:
+    try:
+        ACTIVITY_SNAP_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(ACTIVITY_SNAP_DIR, 0o700)
+        p = ACTIVITY_SNAP_DIR / f"{time.strftime('%Y-%m-%d_%H%M%S')}-{os.getpid()}-{int(time.time() * 1000) % 1000:03d}.json"
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(old_text)
+        olds = sorted(ACTIVITY_SNAP_DIR.glob("*.json"))
+        for o in olds[:-200]:
+            o.unlink(missing_ok=True)
+        return str(p)
+    except OSError:
+        return ""
+
+
+def _log_state_changes(old_text: str, new: dict) -> None:
+    try:
+        old = json.loads(old_text)
+    except ValueError:
+        return
+    changes = state_changes(old, new)
+    if not changes:
+        return
+    snap = _act_snapshot(old_text)
+    recent_trash = [m for m in trash_items() if time.time() - m.get("when", 0) < 600]
+    for c in changes:
+        links = []
+        if c["change"] == "removed":
+            t = next((m for m in recent_trash if m.get("entry") and _act_ident(_act_clean(m["entry"])) == c["id"]), None)
+            if t:
+                links.append({"type": "trash", "path": t["dir"]})
+        if snap:
+            links.append({"type": "state", "path": snap, "key": c["key"], "id": c["id"], "change": c["change"]})
+        log_activity(c["area"], c["what"], c["detail"], links, merge_secs=120 if c["change"] == "changed" else 0)
+
+
+def activity_undo_entry(state: dict, link: dict) -> tuple[bool, str]:
+    """Put one job / setting back the way it was in the saved copy (only the settings — the caller rewrites files)."""
+    try:
+        old = json.loads(Path(link["path"]).read_text())
+    except (OSError, ValueError) as e:
+        return False, f"The saved copy can't be read: {e}"
+    key, ident = link.get("key"), link.get("id")
+    if not key:
+        return False, "Nothing to put back."
+    if not ident:
+        if key in old:
+            state[key] = old[key]
+        else:
+            state.pop(key, None)
+        return True, f"'{key}' is back to how it was."
+    before = next((e for e in old.get(key, []) if isinstance(e, dict) and _act_ident(_act_clean(e)) == ident), None)
+    lst = state.setdefault(key, [])
+    idx = next((i for i, e in enumerate(lst) if isinstance(e, dict) and _act_ident(_act_clean(e)) == ident), None)
+    if before is None:          # it was added by that change: take it out again
+        if idx is None:
+            return False, f"'{ident}' isn't there any more."
+        lst.pop(idx)
+        return True, f"'{ident}' removed again (it didn't exist before that change)."
+    if idx is None:
+        lst.append(before)
+    else:
+        lst[idx] = before
+    return True, f"'{ident}' is back to how it was before that change."
+
+
+def recovery_sheet(state: dict) -> list[tuple[str, list]]:
+    """A disaster-recovery sheet: everything needed to get the data back on a new computer — never any secret."""
+    host = socket.gethostname()
+    sec: list[tuple[str, list]] = []
+    sec.append(("This computer", [
+        ("Host name", host), ("System", distro_name()), ("Made", time.strftime("%Y-%m-%d %H:%M")),
+        ("backupmanager version", APP_VERSION), ("User", getpass_user()),
+        ("Settings folder", str(CONFIG_DIR))]))
+    sec.append(("1. Get backupmanager back", [
+        "Install git and python3, then:",
+        ("cmd", f"git clone https://github.com/{UPDATE_REPO}.git ~/backupmanager && cd ~/backupmanager && "
+                "python3 backupmanager.py"),
+        "On first start it offers to install the tools it needs (rclone, restic, borg …).",
+        "If you made a config backup (Logs & System › Config Backup & Restore), restore it first — that brings back "
+        "every job, remote and setting in one go. Config backups:"] +
+        [f"  • '{j.get('name', '?')}' → {j.get('dest') or j.get('remote') or j.get('target') or '?'}"
+         for j in state.get("cfgbak_jobs", [])] +
+        ([] if state.get("cfgbak_jobs") else ["  • none scheduled — add one, this sheet is the fallback"])))
+    remotes = get_rclone_remotes_detailed()
+    sec.append(("2. Cloud / network remotes (rclone)", [
+        "Recreate these with `rclone config` (the passwords / tokens are NOT on this sheet — keep them in your "
+        "password manager):"] + [f"  • {r['name']}  ({r['type']})" for r in remotes] +
+        ([] if remotes else ["  • none"])))
+    pw_note = ("The PASSWORD itself is never printed here. Without it the repository can't be opened — keep a copy "
+               "in a password manager or on paper, away from this computer.")
+    rows = []
+    for j in state.get("restic_jobs", []):
+        for r in restic_repos(j):
+            rows.append(("restic", j["name"], r["repo"], ", ".join(job_sources(j)),
+                         r.get("password_file") or str(RESTIC_SECRETS_DIR / f"{j['name']}.pass"),
+                         f"restic -r {shlex.quote(r['repo'])} --password-file <file> restore latest --target /restore"))
+    for j in state.get("backup_jobs", []):
+        eng = j.get("engine", "borg")
+        repo = j.get("repo") or j.get("dest") or ""
+        pf = next((v for k, v in j.items() if "pass" in k and isinstance(v, str) and v.startswith(("/", "~"))), "") \
+            or str(RESTIC_SECRETS_DIR / f"{j['name']}.pass")
+        cmd = {"borg": f"BORG_PASSCOMMAND='cat <file>' borg extract {shlex.quote(repo)}::<archive>  (borg list first)",
+               "kopia": f"kopia repository connect … then: kopia snapshot restore <id> /restore",
+               "tar": f"tar -xpf <newest file in {repo}> -C /restore  (decrypt first if it ends in .gpg / .age)"}.get(
+                   eng, "")
+        rows.append((eng, j["name"], repo, ", ".join(job_sources(j)), pf, cmd))
+    for j in state.get("backrest_jobs", []):
+        rows.append(("restic (Backrest)", j.get("plan_id") or j.get("name", "?"), j.get("uri") or j.get("repo", ""),
+                     ", ".join(j.get("paths") or []), j.get("password_file", "") or "(in Backrest's config)",
+                     "restic -r <repo> restore latest --target /restore"))
+    sec.append(("3. Backups — where every copy lives", [pw_note, ("table", ("Tool", "Job", "Repository", "Backs up",
+                                                                            "Password file (path only)",
+                                                                            "Restore example"), rows)]
+                if rows else ["No backup jobs yet."]))
+    srows = [(j.get("label") or j.get("id", "?"), j.get("mode", ""), j.get("source", ""), ", ".join(sync_dests(j)))
+             for j in state.get("syncs", [])]
+    sec.append(("4. Sync & copy jobs (mirrors — no history)", [("table", ("Job", "Mode", "From", "To"), srows)]
+                if srows else ["None."]))
+    mrows = [(m.get("name", ""), m.get("remote", ""), m.get("mount_point", "")) for m in state.get("mounts", [])]
+    sec.append(("5. Mounts", [("table", ("Name", "Remote", "Mounted at"), mrows)] if mrows else ["None."]))
+    snaps = [(j.get("name", ""), j.get("kind", j.get("fs", "")), j.get("target") or j.get("dataset") or j.get("path", ""))
+             for j in state.get("snapshot_jobs", [])]
+    if snaps:
+        sec.append(("6. Snapshot schedules (same disk — not a backup on their own)",
+                    [("table", ("Name", "Kind", "Of"), snaps)]))
+    hosts = [(h.get("name") or h.get("host", ""), f"{h.get('user', '')}@{h.get('host', '')}:{h.get('port', 22)}",
+              h.get("key_file", "")) for h in state.get("ssh_hosts", [])]
+    if hosts:
+        sec.append(("7. SSH hosts (key logins — the private keys are NOT on this sheet)",
+                    [("table", ("Name", "Login", "Key file"), hosts)]))
+    wgs = [(t.get("name") or t.get("iface", ""), t.get("endpoint", ""), "/etc/wireguard/") for t in state.get("wg_tunnels", [])]
+    if wgs:
+        sec.append(("8. WireGuard tunnels (keys live in /etc/wireguard — back that folder up separately)",
+                    [("table", ("Tunnel", "Endpoint", "Config folder"), wgs)]))
+    sec.append(("If this computer is gone — in order", [
+        "1. Install Linux, then backupmanager (section 1).",
+        "2. Put the password files back (from your password manager) at the paths in section 3.",
+        "3. Recreate the rclone remotes (section 2) and test: rclone lsd <remote>:",
+        "4. Restore the config backup if you have one — otherwise re-add each job with ‘Import Existing’, "
+        "pointing at the repositories in section 3.",
+        "5. Restore your data (examples in section 3), newest first: documents, then photos, then the rest.",
+        "6. Run a 🧪 Restore Drill on each job, then let the timers run again."]))
+    return sec
+
+
+def recovery_sheet_markdown(sec: list[tuple[str, list]]) -> str:
+    out = [f"# 🛟 Disaster-recovery sheet — {socket.gethostname()}", "",
+           "_Print this and keep it away from the computer. It holds no passwords._", ""]
+    for title, items in sec:
+        out += [f"## {title}", ""]
+        for it in items:
+            if isinstance(it, tuple) and it and it[0] == "cmd":
+                out += ["```", it[1], "```"]
+            elif isinstance(it, tuple) and it and it[0] == "table":
+                head, rows = it[1], it[2]
+                out.append("| " + " | ".join(head) + " |")
+                out.append("|" + "---|" * len(head))
+                for r in rows:
+                    out.append("| " + " | ".join(str(c).replace("|", "\\|") for c in r) + " |")
+            elif isinstance(it, tuple):
+                out.append(f"- **{it[0]}:** {it[1]}")
+            else:
+                out.append(it)
+        out.append("")
+    return "\n".join(out)
+
+
+def recovery_sheet_html(sec: list[tuple[str, list]]) -> str:
+    esc = html.escape
+    body = []
+    for title, items in sec:
+        body.append(f"<h2>{esc(title)}</h2>")
+        plain = []
+        for it in items:
+            if isinstance(it, tuple) and it and it[0] in ("cmd", "table"):
+                if plain:
+                    body.append("<p>" + "<br>".join(plain) + "</p>")
+                    plain = []
+                if it[0] == "cmd":
+                    body.append(f"<pre>{esc(it[1])}</pre>")
+                else:
+                    body.append("<table><tr>" + "".join(f"<th>{esc(h)}</th>" for h in it[1]) + "</tr>" +
+                                "".join("<tr>" + "".join(f"<td>{esc(str(c))}</td>" for c in r) + "</tr>"
+                                        for r in it[2]) + "</table>")
+            elif isinstance(it, tuple):
+                plain.append(f"<b>{esc(it[0])}:</b> {esc(str(it[1]))}")
+            else:
+                plain.append(esc(it))
+        if plain:
+            body.append("<p>" + "<br>".join(plain) + "</p>")
+    return ("<!DOCTYPE html><html><head><meta charset='utf-8'><title>Disaster-recovery sheet — "
+            f"{esc(socket.gethostname())}</title><style>"
+            "body{font-family:system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem;color:#111}"
+            "h1{font-size:1.6rem}h2{font-size:1.15rem;border-bottom:1px solid #999;margin-top:1.6rem}"
+            "table{border-collapse:collapse;width:100%;font-size:.85rem}td,th{border:1px solid #bbb;padding:.3rem;"
+            "text-align:left;vertical-align:top;word-break:break-all}th{background:#eee}"
+            "pre{background:#f4f4f4;padding:.5rem;white-space:pre-wrap}@media print{body{margin:0}}"
+            f"</style></head><body><h1>🛟 Disaster-recovery sheet — {esc(socket.gethostname())}</h1>"
+            "<p><i>Print this and keep it away from the computer. It holds no passwords.</i></p>"
+            + "\n".join(body) + "</body></html>")
+
+
 COMPOSE_HISTORY_DIR = CONFIG_DIR / "compose-history"     # earlier versions of edited compose / .env files
 
 
@@ -4519,9 +4840,19 @@ def load_state() -> dict:
 
 def save_state(state: dict) -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        old_text = STATE_FILE.read_text() if STATE_FILE.exists() else ""
+    except OSError:
+        old_text = ""
+    text = json.dumps(state, indent=2)
     tmp = STATE_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2))
+    tmp.write_text(text)
     os.replace(tmp, STATE_FILE)
+    if old_text and old_text != text:
+        try:
+            _log_state_changes(old_text, state)   # 🕘 Activity Log: what changed, with the copy from before
+        except Exception:  # noqa: BLE001 — the log must never break saving
+            pass
 
 
 def get_rclone_remotes_detailed() -> list[dict]:
@@ -12053,7 +12384,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "9abf176f9f1450b106e1fd7184ab2593601f1462b1e81e2eb176b8c88865f6ca", "requires": [], "view": "",
+                         "sha256": "35e8c6a1bf8e4eb4932c87a7b56b7fa415f4a9f9973ed090611e1c19cb4ea0ed", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -12971,6 +13302,26 @@ column on Real-Time Sync & Jobs says which one a job uses.
 """
 
 VIEW_HELP: dict[str, str] = {
+    "view-activity": """
+# Activity Log
+
+Every change made with backupmanager, newest first: jobs and mounts added, edited or removed, settings and
+notification changes, firewall changes, compose / .env edits, rclone remotes renamed or deleted, and every
+command it ran as admin. Nothing secret is written to the log (webhooks and passwords show as *(hidden)*).
+
+**Enter on a line** for its details and, where a copy from before was kept:
+* **↩ Undo** — puts that one job or setting back the way it was (and rewrites its script / timer).
+* **♻ Restore** — for removed jobs, opens Deleted Jobs with it selected (brings back its files too).
+* **🛡** — puts the firewall rules back from the copy saved just before.
+* **📄** — shows the earlier compose / .env file.
+
+**🧾 Disaster-Recovery Sheet** writes a printable page (HTML + Markdown, in your home folder) listing every
+repository, what it backs up, where the password FILE is (never the password), remotes, SSH hosts, mounts and
+restore commands — what you'd need if this computer were gone.
+
+The log keeps the newest 2000 lines; the settings copies the newest 200. Press **Ctrl+P** anywhere to jump
+to any page or button by typing part of its name.
+""",
     "view-docker": """
 # Docker
 
@@ -18952,9 +19303,73 @@ class FormModal(ModalScreen[dict | None]):
 
 
 # --- MAIN TUI APP ---
+try:
+    from textual.command import Hit, Provider
+except ImportError:   # very old Textual: no command palette
+    Hit = Provider = None
+try:
+    from textual.command import DiscoveryHit
+except ImportError:
+    DiscoveryHit = None
+
+
+def palette_entries(app) -> list[tuple[str, object, str]]:
+    """Ctrl+P: every page in the menu and every button on those pages, as (text, function, hint)."""
+    cats = dict((cid, name) for name, cid in MENU_CATEGORIES)
+    labels: dict[str, str] = {}
+    for cid, items in CATEGORY_UTILITIES.items():
+        for label, vid in items:
+            if vid not in HIDDEN_VIEWS:
+                labels.setdefault(vid, f"{cats.get(cid, '').strip()} › {label}" if cats.get(cid) else label)
+    for vid, label in SUB_VIEW_LABELS.items():
+        if vid not in HIDDEN_VIEWS:
+            labels.setdefault(vid, label)
+    out = [(f"Go to: {lbl}", (lambda v=vid: app._switch_to_view(v)), "page") for vid, lbl in labels.items()]
+    try:
+        base = app.screen_stack[0]
+        panes = list(base.query(".view-pane"))
+    except Exception:  # noqa: BLE001
+        panes = []
+    for pane in panes:
+        vid = pane.id or ""
+        if vid not in labels:
+            continue
+        short = labels[vid].split(" › ")[-1]
+        seen = set()
+        for b in pane.query(Button):
+            if not b.id or b.id.startswith("btn-actions-") or b.disabled:
+                continue
+            text = re.sub(r"\s+", " ", str(b.label)).strip()
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            out.append((f"{text}  ({short})", (lambda v=vid, bid=b.id: app._palette_press(v, bid)), "button"))
+    return out
+
+
+if Provider is not None:
+    class BMCommands(Provider):
+        """Jump to any page, or press any button, by typing part of its name."""
+
+        async def search(self, query: str):
+            matcher = self.matcher(query)
+            for text, fn, hint in palette_entries(self.app):
+                score = matcher.match(text)
+                if score > 0:
+                    yield Hit(score, matcher.highlight(text), fn,
+                              help="open this page" if hint == "page" else "press this button")
+
+        if DiscoveryHit is not None:
+            async def discover(self):
+                for text, fn, hint in palette_entries(self.app):
+                    if hint == "page":
+                        yield DiscoveryHit(text, fn, help="open this page")
+
+
 class BackupManagerApp(App):
 
     TITLE = "Backup Manager"
+    COMMANDS = (App.COMMANDS | {BMCommands}) if Provider is not None else App.COMMANDS
     SUB_TITLE = f"v{APP_VERSION} · rclone · restic · borg · kopia · snapshots"
     CSS = """
     /* Textual's default "tall" borders are drawn with partial-block characters that many terminal
@@ -20048,6 +20463,7 @@ class BackupManagerApp(App):
                 with Horizontal(classes="toolbar"):
                     yield Button("🔄 Refresh", variant="primary", id="btn-rec-refresh")
                     yield Button("📖 What's 3-2-1?", id="btn-rec-rule")
+                    yield Button("🧾 Disaster-Recovery Sheet (print)", id="btn-rec-sheet")
                 yield DataTable(id="rec-table")
                 yield Label("🔍 Not backed up — places that usually matter that no job covers (Enter on one to back "
                             "it up):", classes="section-header")
@@ -20072,6 +20488,17 @@ class BackupManagerApp(App):
                 yield DataTable(id="sched-table")
                 yield Label("The week:", classes="section-header")
                 yield TextArea("", id="sched-week", read_only=True)
+            with Vertical(id="view-activity", classes="view-pane"):
+                yield Label("[bold]🕘 Activity log[/bold] — every change made with this tool: jobs added, edited or "
+                            "removed, settings, firewall changes, compose edits, commands run as admin. Where a copy "
+                            "from before was kept, Enter on the line offers ↩ Undo.", classes="hint")
+                yield Label("", id="act-summary", classes="hint")
+                with Horizontal(classes="toolbar"):
+                    yield Button("🔄 Refresh", variant="primary", id="btn-act-refresh")
+                    yield Button("🔎 Filter…", id="btn-act-filter")
+                    yield Button("🧾 Disaster-Recovery Sheet", id="btn-act-sheet")
+                    yield Button("🧹 Clear Log", id="btn-act-clear")
+                yield DataTable(id="act-table")
             with Vertical(id="view-trash", classes="view-pane"):
                 yield Label("[bold]♻ Deleted jobs[/bold] — when you remove a mount, sync job, backup job, Backrest plan "
                             "or snapshot schedule, its settings and the files it needed (services, timers, scripts) "
@@ -20140,6 +20567,7 @@ class BackupManagerApp(App):
         self.module_row_menus["ssh-hosts-table"] = self._ssh_hosts_row_menu
         self.module_row_menus["scp-table"] = self._scp_row_menu
         self.module_row_menus["rec-table"] = self._rec_row_menu
+        self.module_row_menus["act-table"] = self._act_row_menu
         self.module_row_menus["rec-missing"] = self._rec_missing_menu
         self.module_row_menus["ransom-table"] = self._ransom_row_menu
         self.module_row_menus["dh-disks"] = self._dh_disk_menu
@@ -20703,6 +21131,7 @@ class BackupManagerApp(App):
             err = (res.stderr or res.stdout).strip()
             self.set_status(f"❌ Failed to delete remote {clean_name}: {err}")
             return
+        log_activity("Remote", f"rclone remote '{clean_name}' deleted" + (" (with its jobs)" if cascade else ""))
 
         removed_mounts = 0
         removed_syncs = 0
@@ -22142,6 +22571,7 @@ class BackupManagerApp(App):
             "home-remotes": ("", "Remote", "Type", "Status", "Checked"),
             "mods-table": ("Plugin", "Status", "Programs it uses (installed?)", "Comes from"),
             "trash-table": ("Deleted", "What", "Name", "Files kept"),
+            "act-table": ("When", "Area", "What changed", "Saved copy"),
             "rec-table": ("", "Folder", "Copies", "Storage", "Off-site", "Newest backup", "Proven", "Protected by"),
             "rec-missing": ("Folder", "What it is", "Note"),
             "ransom-table": ("", "Job", "Tool", "Stored at", "Why"),
@@ -23997,6 +24427,8 @@ class BackupManagerApp(App):
                     print(f"\n!!! That command failed (exit {rc}); stopping here.")
                     ok = False
                     break
+            log_activity("Admin command", (intro.strip().splitlines() or [shlex.join(steps[0]) if steps else "commands"])[0][:100]
+                         + ("" if ok else " (failed)"), "\n".join(shlex.join(c) for c in steps))
             try:
                 input("\nPress Enter to return to backupmanager… ")
             except EOFError:
@@ -26341,6 +26773,185 @@ class BackupManagerApp(App):
                         "computer's keys are listed on SSH → 🔑 Hosts & Keys (📋 Copy Public Key).")
 
     # ----- 🛟 recovery scorecard -----
+    def _palette_press(self, vid: str, bid: str) -> None:
+        """A button picked in the Ctrl+P palette: open its page, then press it (even if it's in ☰ Actions)."""
+        self._switch_to_view(vid)
+
+        def press() -> None:
+            try:
+                b = self.screen_stack[0].query_one(f"#{bid}", Button)
+            except Exception:
+                return
+            b.post_message(Button.Pressed(b))
+        self.call_after_refresh(press)
+
+    # ----- 🕘 Activity Log -----
+    def _act_refresh(self) -> None:
+        try:
+            t = self.query_one("#act-table", DataTable)
+        except Exception:
+            return
+        items = activity_items()
+        flt = getattr(self, "_act_filter", "")
+        if flt:
+            items = [a for a in items if flt in a.get("area", "") or flt in a.get("what", "")]
+        self._act_rows = items
+        t.clear()
+        icons = {"trash": "♻", "fw": "🛡", "file": "📄", "state": "↩"}
+        for a in items:
+            t.add_row(time.strftime("%Y-%m-%d %H:%M", time.localtime(a.get("t", 0))), a.get("area", "")[:24],
+                      a.get("what", "")[:110], " ".join(dict.fromkeys(icons.get(l.get("type"), "") for l in
+                                                                       a.get("links", []))))
+        if not items:
+            t.add_row("", "", "Nothing yet — every change made here is listed (newest first).", "")
+        try:
+            self.query_one("#act-summary", Label).update(
+                f"{len(items)} change(s){' matching ' + repr(flt) if flt else ''}. ↩ = the settings from before can "
+                "be put back · ♻ = in Deleted Jobs · 🛡 = firewall rules saved before · 📄 = earlier file kept. "
+                f"Log: {ACTIVITY_LOG}")
+        except Exception:
+            pass
+
+    def _act_filter_ask(self) -> None:
+        def handle(v: dict | None) -> None:
+            if v is not None:
+                self._act_filter = v.get("q", "").strip()
+                self._act_refresh()
+        self.push_screen(FormModal("🔎 Filter the activity log", [
+            {"kind": "input", "id": "q", "label": "Show lines containing (blank = everything):",
+             "value": getattr(self, "_act_filter", "")}], "Filter", "primary"), handle)
+
+    def _act_row_menu(self) -> list:
+        a = self._table_row("act-table", getattr(self, "_act_rows", []))
+        if not a:
+            return []
+        items = [("🔍 Details", lambda: self._show_text(
+            f"🕘 {a.get('what', '')}", time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(a.get("t", 0))) +
+            f"\n{a.get('area', '')}: {a.get('what', '')}\n\n" + (a.get("detail") or "(no more detail)") +
+            "".join(f"\n\nSaved copy ({l.get('type')}): {l.get('path')}" for l in a.get("links", []))))]
+        for l in a.get("links", []):
+            typ, path = l.get("type"), l.get("path", "")
+            if typ == "trash" and os.path.isdir(path):
+                items.append(("♻ Restore it from Deleted Jobs…", lambda p=path: self._act_open_trash(p)))
+            elif typ == "fw" and os.path.isdir(path):
+                items.append(("🛡 Put the firewall rules back as they were before…",
+                              lambda p=path: self._act_fw_restore(p)))
+            elif typ == "file" and os.path.isfile(path):
+                items.append(("📄 Show the earlier version", lambda p=path: self._show_text(
+                    f"📄 {os.path.basename(p)}", Path(p).read_text(errors="replace"))))
+            elif typ == "state" and os.path.isfile(path):
+                what = {"added": "↩ Undo: take it out again…", "removed": "↩ Undo: put it back (settings)…"}.get(
+                    l.get("change"), "↩ Undo: put it back the way it was before…")
+                if l.get("change") == "removed" and any(x.get("type") == "trash" for x in a.get("links", [])):
+                    continue   # Deleted Jobs brings back its files too — offered above
+                items.append((what, lambda ln=l, aa=a: self._act_undo(aa, ln)))
+        return items
+
+    def _act_open_trash(self, path: str) -> None:
+        self._trash_filter = None
+        self._switch_to_view("view-trash")
+
+        def pick() -> None:
+            self._trash_refresh()
+            idx = next((i for i, m in enumerate(getattr(self, "_trash_rows", [])) if m.get("dir") == path), None)
+            if idx is not None:
+                try:
+                    t = self.query_one("#trash-table", DataTable)
+                    t.move_cursor(row=idx)
+                    t.focus()
+                except Exception:
+                    pass
+            self.set_status("♻ Selected — press ♻ Restore Selected (or Enter) to bring it back.")
+        self.call_after_refresh(pick)
+
+    def _act_fw_restore(self, path: str) -> None:
+        self._switch_to_view("view-firewall")
+        self.call_after_refresh(lambda: self._fw_restore(pick=path))
+
+    def _act_undo(self, a: dict, link: dict) -> None:
+        key, ident = link.get("key", ""), link.get("id", "")
+        name = f"'{ident}'" if ident else f"the '{key.replace('_', ' ')}' setting"
+
+        def go() -> None:
+            ok, msg = activity_undo_entry(self.state, link)
+            if not ok:
+                self._result("↩ Undo", False, msg)
+                return
+            save_state(self.state)
+            notes = [msg]
+            job = next((j for j in self.state.get(key, []) if isinstance(j, dict) and
+                        _act_ident(_act_clean(j)) == ident), None) if ident and isinstance(self.state.get(key), list) else None
+            try:
+                if job is not None and key == "restic_jobs":
+                    ok2, m2 = self._regenerate_job("restic", job)
+                    notes.append("Its script and timer were rewritten." if ok2 else f"⚠️ {m2}")
+                elif job is not None and key == "backup_jobs":
+                    ok2, m2 = self._regenerate_job(job.get("engine", "borg"), job)
+                    notes.append("Its script and timer were rewritten." if ok2 else f"⚠️ {m2}")
+                elif job is not None and key == "syncs":
+                    ok2, m2 = apply_sync_job(self.state, job)
+                    notes.append("Its script and trigger were rewritten." if ok2 else f"⚠️ {m2}")
+                elif job is not None:
+                    notes.append("Only the settings were put back — open it on its page and press Save (or "
+                                 "Restart) so its service files match.")
+                elif link.get("change") == "added" and key in ("restic_jobs", "backup_jobs", "syncs", "mounts"):
+                    notes.append("Its settings are gone again; if it had a timer or service, remove that on its page "
+                                 "with the job still listed, or ignore the leftover file.")
+            except Exception as e:  # noqa: BLE001
+                notes.append(f"⚠️ Rewriting its files failed: {e}")
+            log_activity("Undo", f"Undid: {a.get('what', '')}", "\n".join(notes))
+            self.refresh_all()
+            self._act_refresh()
+            self._result("↩ Undo", True, "\n".join(notes))
+        self._confirm("↩ Undo this change?",
+                      f"{a.get('what', '')}\n\nThis puts {name} back the way it was before that change "
+                      f"({time.strftime('%Y-%m-%d %H:%M', time.localtime(a.get('t', 0)))}). Later edits to it are "
+                      "replaced. Today's version is logged here too, so you can undo the undo.",
+                      "↩ Undo", go, variant="warning")
+
+    def _act_clear(self) -> None:
+        def go() -> None:
+            try:
+                ACTIVITY_LOG.unlink(missing_ok=True)
+                for f in ACTIVITY_SNAP_DIR.glob("*.json") if ACTIVITY_SNAP_DIR.is_dir() else []:
+                    f.unlink(missing_ok=True)
+            except OSError as e:
+                self._result("🧹 Clear", False, str(e))
+                return
+            self._act_refresh()
+            self.set_status("🧹 Activity log cleared.")
+        self._confirm("🧹 Clear the activity log?",
+                      "Forgets the list of changes and the settings copies kept for ↩ Undo. Your jobs, Deleted Jobs "
+                      "and firewall backups are not touched.", "🧹 Clear", go, variant="warning")
+
+    def _recovery_sheet_make(self) -> None:
+        try:
+            sec = recovery_sheet(self.state)
+            stem = Path.home() / f"backupmanager-recovery-sheet-{time.strftime('%Y-%m-%d')}"
+            md, ht = stem.with_suffix(".md"), stem.with_suffix(".html")
+            for p, text in ((md, recovery_sheet_markdown(sec)), (ht, recovery_sheet_html(sec))):
+                fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+        except Exception as e:  # noqa: BLE001
+            self._result("🧾 Recovery sheet", False, f"Couldn't write it: {e}")
+            return
+        log_activity("Recovery", "Disaster-recovery sheet made", str(md), [{"type": "file", "path": str(md)}])
+        opened = ""
+        if graphical_session() and shutil.which("xdg-open"):
+            try:
+                subprocess.Popen(["xdg-open", str(ht)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+                opened = "\nIt's open in your browser — print it from there (Ctrl+P)."
+            except OSError:
+                pass
+        self._result("🧾 Recovery sheet", True,
+                     f"Saved:\n  {ht}  (print this one)\n  {md}\n\nIt lists every repository, source, password-file "
+                     "PATH, remote name, SSH host and mount, plus restore commands — but no passwords, keys or tokens."
+                     f"{opened}\n\nPrint it and keep it away from this computer; make a new one after big changes.")
+        if not opened:
+            self._show_text("🧾 Disaster-recovery sheet", recovery_sheet_markdown(sec))
+
     def _rec_refresh(self) -> None:
         try:
             self.query_one("#rec-summary", Label).update("⏳ Checking every job…")
@@ -26820,6 +27431,8 @@ class BackupManagerApp(App):
             self._trash_refresh()
         if view_id == "view-recovery":
             self._rec_refresh()
+        if view_id == "view-activity":
+            self._act_refresh()
         if view_id == "view-ransom":
             self._ransom_refresh()
         if view_id == "view-schedule":
@@ -28107,6 +28720,8 @@ class BackupManagerApp(App):
             outs.append(f"$ {shlex.join(c)}\n{out.strip()}")
             if rc != 0:
                 break
+        log_activity("Firewall", f"{title}" + ("" if rc == 0 else " (failed)"), "\n".join(shlex.join(c) for c in cmds),
+                     [{"type": "fw", "path": backup}] if backup and os.path.isdir(backup) else [])
         self._fw_after(title, rc, "\n\n".join(outs), backup)
 
     def _handle_fw_button(self, bid: str) -> bool:
@@ -28389,7 +29004,7 @@ class BackupManagerApp(App):
             return []
         return [(f"🗑 Delete this {row[0]} rule…", lambda: self._fw_delete(row[0], row))]
 
-    def _fw_restore(self) -> None:
+    def _fw_restore(self, pick: str = "") -> None:
         if not self._prime_sudo():
             return
         dirs = sorted((d for d in FW_BACKUP_DIR.iterdir() if d.is_dir()), reverse=True) if FW_BACKUP_DIR.is_dir() else []
@@ -28399,7 +29014,8 @@ class BackupManagerApp(App):
             return
         r = firewall_report(True)
         opts = [(d.name.replace("_", " "), str(d)) for d in dirs[:40]]
-        fields = [{"kind": "select", "id": "dir", "label": "Saved rules:", "options": opts, "value": opts[0][1]},
+        fields = [{"kind": "select", "id": "dir", "label": "Saved rules:", "options": opts,
+                   "value": pick if pick in [o[1] for o in opts] else opts[0][1]},
                   {"kind": "select", "id": "what", "label": "Restore:", "value": "ufw" if shutil.which("ufw") else "ipt",
                    "options": [("ufw's rule files, then reload ufw (when ufw manages the firewall)", "ufw"),
                                ("The whole iptables rule set (iptables-restore)", "ipt")]},
@@ -32075,6 +32691,7 @@ class BackupManagerApp(App):
             def work_() -> None:
                 rep_ = br_msgs + rename_remote_everywhere(self.state, name, new, os.geteuid() == 0 or subprocess.run(
                     ["sudo", "-n", "true"], capture_output=True).returncode == 0, also)
+                log_activity("Remote", f"rclone remote '{name}' renamed to '{new}'", "\n".join(rep_))
                 self.call_from_thread(save_state, self.state)
                 self.call_from_thread(self.refresh_all)
                 bad = any(x.startswith(("❌", "⚠️")) for x in rep_)
@@ -35819,6 +36436,13 @@ class BackupManagerApp(App):
                 self._show_text("📖 Protecting backups from ransomware", RANSOM_GUIDE)
             else:
                 self._ransom_refresh()
+            return
+        if bid in ("btn-rec-sheet", "btn-act-sheet"):
+            self._recovery_sheet_make()
+            return
+        if bid and bid.startswith("btn-act-"):
+            {"btn-act-refresh": self._act_refresh, "btn-act-filter": self._act_filter_ask,
+             "btn-act-clear": self._act_clear}.get(bid, lambda: None)()
             return
         if bid in ("btn-rec-refresh", "btn-rec-rule"):
             if bid == "btn-rec-rule":

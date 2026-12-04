@@ -226,6 +226,7 @@ installs Textual there. It asks before running anything with `sudo`.
 |---|---|
 | `m` | Open the menu (categories → utilities) |
 | `F1` | Help for the current page |
+| `Ctrl+P` | Jump to any page or button by typing part of its name |
 | `q` / `Ctrl+Q` | Quit |
 | `r` / `Ctrl+R` | Refresh |
 | `Esc` | Leave a text box so `q`/`r` work again |
@@ -285,9 +286,21 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.56
+### 2026.12.02.10 – 2026.12.04.57
 
 **New**
+- **🕘 Activity Log: What Changed (and Undo)** (2026.12.04.57, Logs & System): every change made with the tool —
+  jobs, mounts, SSH hosts and tunnels added / edited / removed, settings and notifications, firewall changes,
+  compose / .env edits, rclone remotes renamed or deleted, commands run as admin. Secrets show as *(hidden)*.
+  Enter on a line: **↩ Undo** puts that one job or setting back (and rewrites its script / timer), removed jobs
+  open in Deleted Jobs, firewall changes restore from the copy saved just before, compose edits show the earlier
+  file. Keeps the newest 2000 lines.
+- **🧾 Disaster-Recovery Sheet** (2026.12.04.57, Recovery Scorecard and Activity Log): a printable page (HTML +
+  Markdown in your home folder) with every repository, what it backs up, where its password *file* is (never the
+  password), rclone remote names, SSH hosts, mounts, WireGuard tunnels, restore commands and the order to do
+  things in if the computer is gone.
+- **Ctrl+P: jump anywhere** (2026.12.04.57): type part of any page or button name — buttons tucked in ☰ Actions
+  included — and Enter goes there and presses it.
 - **📅 Schedule: When Everything Runs (and Clashes)** (2026.12.04.56, Logs & System): every backup, repository
   check, restore drill, Backrest plan, snapshot schedule, config backup, scrub, disk check and sync job (timers and
   cron; real-time syncs as "always") with its next run, schedule and how long it usually takes (measured from its

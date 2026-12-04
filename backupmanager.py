@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.40"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.41"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -735,6 +735,9 @@ DEPENDENCIES.extend([
                   "apk": "iproute2"}},
     {"id": "parted", "bins": ["parted"], "purpose": "Creating partition tables and partitions (Disks & Partitions)",
      "packages": {"apt": "parted", "dnf": "parted", "pacman": "parted", "zypper": "parted", "apk": "parted"}},
+    {"id": "cryptsetup", "bins": ["cryptsetup"], "purpose": "Encrypted (LUKS) partitions (Disks → Guided Partitioning)",
+     "packages": {"apt": "cryptsetup", "dnf": "cryptsetup", "pacman": "cryptsetup", "zypper": "cryptsetup",
+                  "apk": "cryptsetup"}},
     {"id": "xfsprogs", "bins": ["mkfs.xfs"], "purpose": "Formatting partitions as XFS",
      "packages": {"apt": "xfsprogs", "dnf": "xfsprogs", "pacman": "xfsprogs", "zypper": "xfsprogs", "apk": "xfsprogs"}},
     {"id": "dosfstools", "bins": ["mkfs.vfat"], "purpose": "Formatting partitions as FAT32 (EFI, old devices)",
@@ -3355,7 +3358,7 @@ def br_script(job: dict) -> str:
     paths = " ".join(q(x) for x in job["paths"])
     host = q(job["host"])
     first_tag = q(job["tags"][0]) if job["tags"] else ""
-    webhook = q(job.get("webhook") or "")
+    webhook = q(_NOTIFY_STATE.get("discord_webhook", "") if notify_forced() else (job.get("webhook") or ""))
     retention = (f'echo "--- retention: {keep} ---"\n'
                  f"restic {flags} forget --host {host} --tag {first_tag} --group-by '' {keep} "
                  f'|| notify "⚠️ Retention failed" 15105570') if keep and first_tag else \
@@ -3376,7 +3379,7 @@ if [ -f {q(str(secret) + '.env')} ]; then set -a; . {q(str(secret) + '.env')}; s
 {(f"trap 'chown {os.getuid()}:{os.getgid()} \"$RCLONE_CONFIG\" 2>/dev/null' EXIT   # token refreshes rewrite it as root"
   ) if job.get('rclone_conf', '').startswith(str(HOME) + '/') else ':'}
 WEBHOOK={webhook}
-
+{bm_tag_bash("Backrest plan (restic)", job['name'])}
 notify() {{   # notify TITLE COLOR [DETAIL]
     [ -z "$WEBHOOK" ] && return 0
     {discord_levels_bash("$2")}
@@ -3387,7 +3390,7 @@ notify() {{   # notify TITLE COLOR [DETAIL]
     else
         P="{{\\"embeds\\":[{{\\"title\\":\\"$T\\",\\"color\\":$2}}]}}"
     fi
-    curl -s -m 20 -H 'Content-Type: application/json' -X POST "$WEBHOOK" -d "$P" >/dev/null 2>&1
+    curl -s -m 20 -H 'Content-Type: application/json' -X POST "$WEBHOOK" -d "$(bm_tag "$P")" >/dev/null 2>&1
 }}
 notify_discord() {{ notify "$@"; }}   # used by the pre-backup steps
 summary() {{ grep -E "^(Files:|Dirs:|Added to the repository|processed|snapshot [0-9a-f]+ saved)" "$LOG" | tail -n 5; }}
@@ -4299,6 +4302,12 @@ def check_runtime_environment(view_id: str | None = None) -> list[str]:
     return problems
 
 
+def _remember_state(state: dict) -> dict:
+    _NOTIFY_STATE.clear()
+    _NOTIFY_STATE.update({"notify": state.get("notify") or {}, "discord_webhook": state.get("discord_webhook", "")})
+    return state
+
+
 def load_state() -> dict:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     if STATE_FILE.exists():
@@ -4308,14 +4317,14 @@ def load_state() -> dict:
                 if "mode" not in s:
                     s["mode"] = "oneway"
             normalize_sync_jobs(data)
-            return data
+            return _remember_state(data)
         except json.JSONDecodeError:
             # Keep the broken file instead of silently overwriting it on the next save
             # (restic jobs are not re-discoverable from disk).
             backup = STATE_FILE.with_name(f"state.corrupt-{int(time.time())}.json")
             STATE_FILE.rename(backup)
             print(f"WARNING: {STATE_FILE} was unreadable; moved to {backup}", file=sys.stderr)
-    return copy.deepcopy(DEFAULT_STATE)
+    return _remember_state(copy.deepcopy(DEFAULT_STATE))
 
 
 def save_state(state: dict) -> None:
@@ -6537,11 +6546,12 @@ json_escape() {
     fi
 }
 
+@@BMTAG@@
 post_to_discord() {
     [[ -z "$DISCORD_WEBHOOK" ]] && return
     local RESP_FILE HTTP_STATUS
     RESP_FILE=$(mktemp)
-    HTTP_STATUS=$(curl -s -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$1" "$DISCORD_WEBHOOK")
+    HTTP_STATUS=$(curl -s -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" "$DISCORD_WEBHOOK")
     if [[ "$HTTP_STATUS" != "204" && "$HTTP_STATUS" != "200" ]]; then
         log_msg "Discord webhook failed (HTTP $HTTP_STATUS): $(cat "$RESP_FILE")"
     fi
@@ -7127,7 +7137,9 @@ def render_sync_script(state: dict, job: dict) -> str:
         "PATH": extra_path or "/usr/bin",
         "PRE_HOOK": str(HOOKS_DIR / f"sync-{job['id']}.pre.sh"),
     }
-    out = SYNC_SCRIPT_TEMPLATE.replace("@@MARKER_FUNCS@@", marker_check_bash())
+    out = SYNC_SCRIPT_TEMPLATE.replace("@@MARKER_FUNCS@@", marker_check_bash()).replace(
+        "@@BMTAG@@", bm_tag_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
+                                 job.get("label") or job["id"]))
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
         safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA") else _bash_dq(val)
@@ -8093,6 +8105,7 @@ def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     keep_monthly = int(job.get("keep_monthly", 6))
     schedule = job.get("schedule", "daily").strip()
     discord_webhook = job_webhook(state, job)
+    bm_tag_src = bm_tag_bash("Restic backup", slug)
 
     # Each line carries its own continuation so an empty list leaves no blank line
     # (a blank line would end the `restic backup` command early).
@@ -8141,6 +8154,7 @@ json_escape() {{
     fi
 }}
 
+{bm_tag_src}
 notify_discord() {{
     local TITLE="$1" COLOR="$2" DETAIL="$3"
     {notify_hook_line()}
@@ -8168,7 +8182,7 @@ notify_discord() {{
 }}
 EOF
 )
-    curl -s -H "Content-Type: application/json" -X POST -d "$PAYLOAD" "$DISCORD_WEBHOOK" >/dev/null 2>&1
+    curl -s -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" "$DISCORD_WEBHOOK" >/dev/null 2>&1
 }}
 
 use_repo() {{
@@ -8633,6 +8647,7 @@ def _bash_array(paths: list[str]) -> str:
 
 def _backup_script_preamble(engine_label: str, slug: str, unit_base: str, sources: list[str],
                             target_display: str, discord_webhook: str, log_dir: Path) -> str:
+    bm_tag_src = bm_tag_bash(f"{engine_label} backup", slug)
     return f"""#!/usr/bin/env bash
 set -o pipefail
 
@@ -8660,6 +8675,7 @@ json_escape() {{
     fi
 }}
 
+{bm_tag_src}
 notify_discord() {{
     local TITLE="$1" COLOR="$2" DETAIL="$3"
     {notify_hook_line()}
@@ -8687,7 +8703,7 @@ notify_discord() {{
 }}
 EOF
 )
-    curl -s -H "Content-Type: application/json" -X POST -d "$PAYLOAD" "$DISCORD_WEBHOOK" >/dev/null 2>&1
+    curl -s -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" "$DISCORD_WEBHOOK" >/dev/null 2>&1
 }}
 
 exec 200>"$LOCK_FILE"
@@ -11354,12 +11370,14 @@ def read_cfgbak_status(job: dict) -> dict:
         return {}
 
 
-def _post_discord(webhook: str, title: str, text: str, ok: bool) -> None:
+def _post_discord(webhook: str, title: str, text: str, ok: bool, source: str = "Config backup",
+                  detail: str = "") -> None:
     if not webhook:
         return
     import urllib.request
-    body = json.dumps({"embeds": [{"title": title, "description": text[:1800],
-                                   "color": 3066993 if ok else 15158332}]}).encode()
+    body = json.dumps(tag_payload({"embeds": [{"title": title, "description": text[:1800],
+                                               "color": 3066993 if ok else 15158332}]}, source,
+                                  detail or socket.gethostname())).encode()
     try:
         req = urllib.request.Request(webhook, data=body, headers={"Content-Type": "application/json",
                                                                   "User-Agent": "backupmanager"})
@@ -13881,7 +13899,8 @@ def check_script(kind: str, job: dict, state: dict) -> str:
     pct = max(0, min(100, int(c.get("percent", 5) or 0)))
     base = check_unit_base(kind, job)
     if kind == "backrest":
-        log_dir, webhook = BR_LOG_DIR, job.get("webhook", "")
+        log_dir, webhook = BR_LOG_DIR, (state.get("discord_webhook", "") if notify_forced(state)
+                                        else job.get("webhook", ""))
     else:
         log_dir = RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind)
         webhook = job_webhook(state, job)
@@ -13893,9 +13912,10 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         f"LOG=\"$LOG_DIR/check-{job_stem(kind, job)}-$(date +%Y-%m-%d_%H-%M-%S).log\"",
         "exec > >(tee -a \"$LOG\") 2>&1",
         f"WEBHOOK={q(webhook or '')}",
+        bm_tag_bash("Repository check", f"{kind} {job['name']}"),
         "notify() { [ -z \"$WEBHOOK\" ] && return 0; command -v curl >/dev/null || return 0;",
         "  curl -s -m 20 -H 'Content-Type: application/json' -X POST \"$WEBHOOK\" "
-        "-d \"{\\\"embeds\\\":[{\\\"title\\\":\\\"$1\\\",\\\"description\\\":\\\"$2\\\",\\\"color\\\":15158332}]}\" "
+        "-d \"$(bm_tag \"{\\\"embeds\\\":[{\\\"title\\\":\\\"$1\\\",\\\"description\\\":\\\"$2\\\",\\\"color\\\":15158332}]}\")\" "
         ">/dev/null 2>&1; }",
         "FAILED=()",
         f"echo \"=== $(date) — checking {kind} job '{job['name']}' ===\"",
@@ -14067,6 +14087,35 @@ def notify_cfg(state: dict) -> dict:
     return {**NOTIFY_DEFAULTS, **(state.get("notify") or {})}
 
 
+# Every alert says which part of backupmanager sent it: Discord shows it as the sender name ("backupmanager · Sync")
+# plus a header line (job and computer); email / ntfy / Gotify put it in front of the subject.
+BM_TAG_FN = r"""bm_tag() {   # adds which system sent the alert (Discord sender name + header line)
+    command -v python3 >/dev/null 2>&1 || { printf '%s' "$1"; return; }
+    python3 -c 'import json,sys
+try:
+    p = json.loads(sys.argv[1])
+except Exception:
+    print(sys.argv[1]); sys.exit()
+src, det = sys.argv[2], sys.argv[3]
+p["username"] = ("backupmanager · " + src)[:80]
+for e in p.get("embeds") or []:
+    e["author"] = {"name": (src + (" · " + det if det else ""))[:250]}
+print(json.dumps(p))' "$1" "${BM_SOURCE:-backupmanager}" "${BM_DETAIL:-}" 2>/dev/null || printf '%s' "$1"
+}"""
+
+
+def bm_tag_bash(source: str, detail: str) -> str:
+    """The lines a generated script needs so its alerts carry their source."""
+    return (f'BM_SOURCE="{_bash_dq(source)}"\nBM_DETAIL="{_bash_dq(detail)} on $(hostname)"\n' + BM_TAG_FN + "\n")
+
+
+def tag_payload(payload: dict, source: str, detail: str = "") -> dict:
+    payload["username"] = ("backupmanager · " + source)[:80]
+    for e in payload.get("embeds") or []:
+        e["author"] = {"name": (source + (" · " + detail if detail else ""))[:250]}
+    return payload
+
+
 def notify_secrets() -> dict:
     try:
         return json.loads(NOTIFY_SECRETS.read_text())
@@ -14082,8 +14131,12 @@ def save_notify_secrets(d: dict) -> None:
 
 
 def send_notifications(state: dict, title: str, text: str, ok: bool = False, discord: bool = True,
-                       is_success_event: bool = False) -> list[str]:
-    """Send to every configured channel. Returns what went wrong (empty = all fine)."""
+                       is_success_event: bool = False, source: str = "", detail: str = "") -> list[str]:
+    """Send to every configured channel. Returns what went wrong (empty = all fine). 'source' names the part of
+    backupmanager that's reporting (shown as the sender / subject prefix)."""
+    source = source or "backupmanager"
+    detail = detail or socket.gethostname()
+    tagged = f"[{source}] {title}" if source != "backupmanager" else title
     import urllib.request
     cfg, sec = notify_cfg(state), notify_secrets()
     if is_success_event and not cfg.get("on_success"):
@@ -14096,14 +14149,14 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
 
     if discord and state.get("discord_webhook"):
         try:
-            post(state["discord_webhook"], json.dumps({"embeds": [{"title": title, "description": text[:3800],
-                                                                   "color": COLOR_OK if ok else 15158332}]}).encode(),
-                 {"Content-Type": "application/json"})
+            post(state["discord_webhook"], json.dumps(tag_payload(
+                {"embeds": [{"title": title, "description": text[:3800], "color": COLOR_OK if ok else 15158332}]},
+                source, detail)).encode(), {"Content-Type": "application/json"})
         except Exception as e:
             errors.append(f"Discord: {e}")
     if cfg.get("ntfy_url"):
         try:
-            h = {"Title": title.encode("ascii", "ignore").decode() or "backupmanager",
+            h = {"Title": tagged.encode("ascii", "ignore").decode().strip() or "backupmanager",
                  "Priority": "default" if ok else "high", "Tags": "white_check_mark" if ok else "warning"}
             if sec.get("ntfy_token"):
                 h["Authorization"] = f"Bearer {sec['ntfy_token']}"
@@ -14113,7 +14166,8 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
     if cfg.get("gotify_url") and sec.get("gotify_token"):
         try:
             post(cfg["gotify_url"].rstrip("/") + "/message?token=" + sec["gotify_token"],
-                 json.dumps({"title": title, "message": text, "priority": 4 if ok else 8}).encode(),
+                 json.dumps({"title": tagged, "message": f"{source} · {detail}\n\n{text}",
+                             "priority": 4 if ok else 8}).encode(),
                  {"Content-Type": "application/json"})
         except Exception as e:
             errors.append(f"Gotify: {e}")
@@ -14122,9 +14176,9 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
             import smtplib
             from email.message import EmailMessage
             m = EmailMessage()
-            m["Subject"], m["To"] = title, cfg["email_to"]
+            m["Subject"], m["To"] = tagged, cfg["email_to"]
             m["From"] = cfg.get("email_from") or cfg.get("smtp_user") or f"backupmanager@{socket.gethostname()}"
-            m.set_content(text)
+            m.set_content(f"From: {source} · {detail}\n\n{text}")
             port = int(cfg.get("smtp_port") or 587)
             if cfg.get("smtp_security") == "ssl":
                 srv = smtplib.SMTP_SSL(cfg["smtp_host"], port, timeout=30)
@@ -14145,7 +14199,7 @@ def notify_hook_line() -> str:
     """Bash line added to the scripts' notify functions: forwards each message to ntfy / Gotify / email."""
     py = str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3"
     return (f'[[ -f "{CFGBAK_JOB_BIN}" ]] && ( "{py}" "{CFGBAK_JOB_BIN}" --notify "$TITLE" "$COLOR" "$DETAIL" '
-            '>/dev/null 2>&1 & )')
+            '"${BM_SOURCE:-}" "${BM_DETAIL:-}" >/dev/null 2>&1 & )')
 
 
 def add_notify_hook_to_scripts() -> int:
@@ -14395,11 +14449,11 @@ def run_health_alerts() -> int:
         if bad:
             send_notifications(state, f"⚠️ Overdue backups on {host}",
                                "\n".join(f"{r['name']} ({r['kind']}): last success {fmt_age(r['age'])}, schedule "
-                                         f"{r['schedule']}" for r in bad))
+                                         f"{r['schedule']}" for r in bad), source="Overdue-backup check")
     if cfg.get("digest") and time.strftime("%a") == cfg.get("digest_day", "Mon"):
         text, nbad = health_report(state)
         send_notifications(state, f"📰 Weekly backup summary — {host}" + (f" ({nbad} need attention)" if nbad else ""),
-                           text, ok=not nbad)
+                           text, ok=not nbad, source="Weekly summary")
     return 0
 
 
@@ -14704,7 +14758,8 @@ def run_restore_drill(kind: str, name: str, n_files: int = 20, max_mb: int = 200
     log(f"=== RESULT: {ok} identical, {changed} changed since the backup, {bad} failed ===")
     if bad:
         send_notifications(state, f"❌ Restore drill failed — {job.get('plan_id') or name} on {socket.gethostname()}",
-                           f"{bad} of {len(pick)} test files could not be restored correctly. See the drill log.")
+                           f"{bad} of {len(pick)} test files could not be restored correctly. See the drill log.",
+                           source="Restore drill", detail=f"{name} on {socket.gethostname()}")
     return 1 if bad else 0
 
 
@@ -14879,6 +14934,7 @@ OS_ALERTS_DEFAULTS = {"enabled": False, "interval": 15, "journal": True, "failed
 OS_ALERTS_TEMPLATE = r"""#!/usr/bin/env bash
 # backupmanager: OS error alerts to Discord (generated — change it on Logs & System → OS Error Alerts)
 WEBHOOK="@@WEBHOOK@@"
+@@BMTAG@@
 STATE_DIR="@@STATE_DIR@@"
 CHECK_JOURNAL=@@JOURNAL@@
 CHECK_UNITS=@@UNITS@@
@@ -14958,7 +15014,7 @@ fi
 [[ ${#MSG[@]} -eq 0 || -z "$WEBHOOK" ]] && exit 0
 TEXT=$(printf '%s\n' "${MSG[@]}" | head -c 1800)
 PAYLOAD=$(python3 -c 'import json,sys; t=sys.stdin.read(); print(json.dumps({"embeds":[{"title":"🚨 OS alert on '"$HOST"'","description":t,"color":15158332}]}))' <<< "$TEXT")
-curl -fsS -m 20 -H "Content-Type: application/json" -d "$PAYLOAD" "$WEBHOOK" >/dev/null
+curl -fsS -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" "$WEBHOOK" >/dev/null
 """
 
 
@@ -14974,9 +15030,11 @@ def journal_readable() -> bool:
 
 def write_os_alerts_script(state: dict) -> Path:
     cfg = os_alerts_settings(state)
-    webhook = (cfg["webhook"] or state.get("discord_webhook", "")).strip()
+    webhook = (state.get("discord_webhook", "") if notify_forced(state)
+               else (cfg["webhook"] or state.get("discord_webhook", ""))).strip()
     ignore = "|".join(p.strip() for p in cfg["ignore"].split(",") if p.strip())
     script = (OS_ALERTS_TEMPLATE.replace("@@WEBHOOK@@", _bash_dq(webhook))
+              .replace("@@BMTAG@@", bm_tag_bash("OS error alerts", "system journal & disks"))
               .replace("@@STATE_DIR@@", _bash_dq(str(OS_ALERTS_STATE)))
               .replace("@@JOURNAL@@", "1" if cfg["journal"] else "0")
               .replace("@@UNITS@@", "1" if cfg["failed_units"] else "0")
@@ -15025,12 +15083,87 @@ WantedBy=timers.target
     return ok, (f"OS error alerts on: checking every {cfg['interval']} min." if ok else f"Timer didn't start: {out}")
 
 
+_NOTIFY_STATE: dict = {}      # the loaded settings, for script builders that only get a job
+
+
+def notify_forced(state: dict | None = None) -> bool:
+    """🔒 Universal override: every system sends to the one global webhook; jobs' own webhooks are ignored."""
+    st = state if state is not None else _NOTIFY_STATE
+    return bool((st.get("notify") or {}).get("force_global")) and bool((st.get("discord_webhook") or "").strip())
+
+
 def job_webhook(state: dict, job: dict) -> str:
-    """A job's own Discord webhook if it has one; 'off' silences that job; otherwise the global one."""
+    """A job's own Discord webhook if it has one; 'off' silences that job; otherwise the global one. With the
+    universal override on, always the global one."""
+    if notify_forced(state):
+        return state.get("discord_webhook", "").strip()
     own = (job.get("webhook") or "").strip()
     if own.lower() == "off":
         return ""
     return own or state.get("discord_webhook", "")
+
+
+def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
+    """Rewrite every generated script so it uses the current webhook choice and source headers.
+    Root-owned ones (Backrest plans, their checks, root cron syncs) only when root_ok (cached sudo)."""
+    _remember_state(state)
+    notes, skipped = [], 0
+    n = 0
+    for j in state.get("syncs", []):
+        if j.get("trigger") == "cron-root" and not root_ok:
+            skipped += 1
+            continue
+        ok, _m = apply_sync_job(state, j)
+        n += ok
+    for j in state.get("restic_jobs", []):
+        ok, _m = generate_restic_backup_files(j, state)
+        n += ok
+    for j in state.get("backup_jobs", []):
+        ok, _m = generate_engine_backup_files(j, state)
+        n += ok
+    for j in state.get("restic_jobs", []):
+        if j.get("check"):
+            ok, _m, _p = install_check("restic", j, state)
+            n += ok
+    for j in state.get("backrest_jobs", []):
+        if j.get("check"):
+            if not root_ok:
+                skipped += 1
+                continue
+            ok, _m, _p = install_check("backrest", j, state)
+            n += ok
+    for j in state.get("backup_jobs", []):
+        if j.get("check"):
+            ok, _m, _p = install_check(j.get("engine", "borg"), j, state)
+            n += ok
+    if root_ok:
+        for j in state.get("backrest_jobs", []):
+            ok, _m = install_br_job(j, None)
+            n += ok
+    else:
+        skipped += len(state.get("backrest_jobs", []))
+    if OS_ALERTS_SCRIPT.exists():
+        write_os_alerts_script(state)
+        n += 1
+    notes.append(f"Rewrote {n} script(s).")
+    if skipped:
+        notes.append(f"{skipped} root-owned script(s) weren't changed (no sudo) — 🔄 Apply to All Jobs Now does them.")
+    return notes
+
+
+def clear_job_webhooks(state: dict) -> int:
+    """🧹 Remove every job's own Discord webhook (they then use the global one)."""
+    n = 0
+    for key in ("syncs", "restic_jobs", "backup_jobs", "backrest_jobs", "cfgbak_jobs"):
+        for j in state.get(key, []):
+            if (j.get("webhook") or "").strip():
+                j["webhook"] = ""
+                n += 1
+    osa = state.get("os_alerts") or {}
+    if (osa.get("webhook") or "").strip():
+        osa["webhook"] = ""
+        n += 1
+    return n
 
 
 WEBHOOK_FIELD_HINT = ("Discord webhook for this job only (optional): empty = the global webhook from Global Sync "
@@ -18900,6 +19033,7 @@ class BackupManagerApp(App):
                     yield Button("⚙️ Configure…", variant="primary", id="btn-notify-config")
                     yield Button("🧪 Send Test", id="btn-notify-test")
                     yield Button("📰 Send Summary Now", id="btn-notify-digest")
+                    yield Button("🔄 Apply to All Jobs Now", id="btn-notify-apply")
                 yield TextArea("", id="notify-info", read_only=True)
 
             with Vertical(id="view-logs", classes="view-pane"):
@@ -23649,8 +23783,20 @@ class BackupManagerApp(App):
              "options": [("STARTTLS (port 587)", "starttls"), ("SSL/TLS (port 465)", "ssl"), ("None", "none")]},
             {"kind": "input", "id": "smtp_user", "label": "SMTP user:", "value": cfg["smtp_user"]},
             {"kind": "input", "id": "smtp_pass", "label": "SMTP password (blank = keep):", "value": "", "password": True},
-            {"kind": "note", "value": "[bold]Discord[/bold] (webhook in Settings, or per Backrest plan) — which messages "
-                                      "the backup scripts send:"},
+            {"kind": "note", "value": "[bold]Discord — one webhook for everything[/bold]"},
+            {"kind": "input", "id": "discord_webhook", "label": "Universal Discord webhook (the same one as in Global "
+                                                                "Sync Settings):",
+             "value": self.state.get("discord_webhook", ""), "placeholder": "https://discord.com/api/webhooks/…"},
+            {"kind": "checkbox", "id": "force_global", "value": bool(cfg.get("force_global")),
+             "label": "🔒 Override — every system (sync jobs, backups, Backrest plans, checks, OS alerts, config "
+                      "backups) sends here; each one's own webhook (or 'off') is ignored"},
+            {"kind": "checkbox", "id": "clear_own", "value": False,
+             "label": "🧹 Also clear every job's own webhook for good (can't be undone)"},
+            {"kind": "note", "value": "[dim]Every alert says which system sent it: on Discord the sender reads "
+                                      "'backupmanager · Restic backup' (or Sync job, Backrest plan, OS error alerts…) "
+                                      "with the job and computer above the message; email / ntfy / Gotify put "
+                                      "[system] in front of the subject.[/dim]"},
+            {"kind": "note", "value": "Which messages the backup scripts send to Discord:"},
             {"kind": "checkbox", "id": "dl_error", "value": "error" in cfg["discord_levels"],
              "label": "❌ Failures (backup failed, repository unreachable…)"},
             {"kind": "checkbox", "id": "dl_warning", "value": "warning" in cfg["discord_levels"],
@@ -23669,6 +23815,12 @@ class BackupManagerApp(App):
         ]
 
         def validate(v: dict) -> str | None:
+            wp = webhook_problem(v.get("discord_webhook", "")) if v.get("discord_webhook", "").lower() != "off" else \
+                "The universal webhook can't be 'off' — leave it empty for no Discord messages."
+            if wp:
+                return wp
+            if v.get("force_global") and not v.get("discord_webhook", "").strip():
+                return "The override needs a universal webhook to send to."
             for k in ("ntfy_url", "gotify_url"):
                 if v[k].strip() and not v[k].strip().startswith(("https://", "http://")):
                     return f"{k.split('_')[0]} URL must start with https:// or http://"
@@ -23683,8 +23835,13 @@ class BackupManagerApp(App):
             new.update(smtp_port=int(v["smtp_port"]), smtp_security=v["smtp_security"], on_success=bool(v["on_success"]),
                        stale_alerts=bool(v["stale_alerts"]), stale_days=int(v["stale_days"]), digest=bool(v["digest"]),
                        digest_day=v["digest_day"],
-                       discord_levels=[x for x in DISCORD_LEVELS if v.get(f"dl_{x}")])
+                       discord_levels=[x for x in DISCORD_LEVELS if v.get(f"dl_{x}")],
+                       force_global=bool(v.get("force_global")))
+            old_route = (self.state.get("discord_webhook", ""), bool(cfg.get("force_global")))
             self.state["notify"] = new
+            self.state["discord_webhook"] = v.get("discord_webhook", "").strip()
+            cleared = clear_job_webhooks(self.state) if v.get("clear_own") else 0
+            route_changed = cleared or old_route != (self.state["discord_webhook"], new["force_global"])
             write_discord_levels(new["discord_levels"])
             sec2 = dict(sec)
             for k in ("ntfy_token", "gotify_token", "smtp_pass"):
@@ -23697,15 +23854,31 @@ class BackupManagerApp(App):
             threading.Thread(target=add_discord_levels_to_scripts, daemon=True).start()
             self._notify_show()
             self.set_status(("✅ Saved. " if ok else "⚠️ Saved, but: ") + msg)
+            if route_changed:
+                self._notify_apply_all(f"Cleared {cleared} job webhook(s). " if cleared else "")
 
         self.push_screen(FormModal("🔔 Notifications & Alerts", fields, "Save", "success", validate), go)
+
+    def _notify_apply_all(self, prefix: str = "") -> None:
+        """Rewrite every job's script so the webhook choice and the source headers take effect."""
+        root = any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])) or \
+            bool(self.state.get("backrest_jobs"))
+        root_ok = self._prime_sudo() if root else False
+        self.set_status("🔄 Applying the notification settings to every job…")
+
+        def work_() -> None:
+            notes = regenerate_alert_scripts(self.state, root_ok)
+            self.call_from_thread(self._result, "🔔 Notifications", True, prefix + " ".join(notes) + (
+                "\n\n🔒 Override on: every system sends to the universal webhook." if notify_forced(self.state)
+                else "\n\nJobs with their own webhook keep using it; the rest use the universal one."))
+        self.run_worker(work_, thread=True, group="notify-apply")
 
     def _notify_test(self) -> None:
         self.set_status("🧪 Sending a test to every channel…")
 
         def work_() -> None:
             errs = send_notifications(self.state, f"🧪 Test from backupmanager on {socket.gethostname()}",
-                                      "If you can read this, notifications work.", ok=True)
+                                      "If you can read this, notifications work.", ok=True, source="Test")
             self.call_from_thread(self._show_text, "🧪 Test notifications",
                                   "Sent to every configured channel." if not errs else "Problems:\n" + "\n".join(errs))
 
@@ -23715,7 +23888,7 @@ class BackupManagerApp(App):
         def work_() -> None:
             text, nbad = health_report(self.state)
             errs = send_notifications(self.state, f"📰 Backup summary — {socket.gethostname()}" +
-                                      (f" ({nbad} need attention)" if nbad else ""), text, ok=not nbad)
+                                      (f" ({nbad} need attention)" if nbad else ""), text, ok=not nbad, source="Backup summary")
             self.call_from_thread(self.set_status, "📰 Summary sent." if not errs else "⚠️ " + "; ".join(errs))
 
         self.run_worker(work_, thread=True, group="notify")
@@ -23851,6 +24024,9 @@ class BackupManagerApp(App):
             return True
         if bid == "btn-home-notify":
             self._switch_to_view("view-notify")
+            return True
+        if bid == "btn-notify-apply":
+            self._notify_apply_all()
             return True
         if bid in ("btn-notify-config", "btn-notify-test", "btn-notify-digest"):
             {"btn-notify-config": self._notify_config, "btn-notify-test": self._notify_test,
@@ -26859,6 +27035,10 @@ class BackupManagerApp(App):
                 yield Button("🧨 Wipe…", variant="error", id="btn-disk-wipe")
                 yield Button("🖥 Partition Editor (terminal)", id="btn-disk-editor")
                 yield Button("ℹ️ Details", id="btn-disk-info")
+            with Horizontal(classes="toolbar"):
+                yield Button("🧭 Guided Partitioning…", variant="success", id="btn-disk-guided")
+                yield Button("💿 Make a Bootable USB…", variant="primary", id="btn-disk-usb")
+                yield Button("☢ NUKE: Zero a Whole Drive…", variant="error", id="btn-disk-nuke")
             yield Label("", id="disks-summary")
             yield DataTable(id="disks-table")
         with Vertical(id="view-perms", classes="view-pane"):
@@ -27186,6 +27366,315 @@ class BackupManagerApp(App):
         self._disk_guarded(target, "🖥 Partition Editor", f"Opens [bold]{tool[1]}[/bold] in the terminal for "
                            "anything the buttons don't cover.", [], "Open Editor", go, typed=False)
 
+    # ----- 🧭 guided partitioning -----
+    GUIDED_LAYOUTS = [
+        ("💾 Data disk — one partition for files (most common)", "data"),
+        ("🔌 USB stick / drive shared with Windows & macOS — one exFAT partition", "usb"),
+        ("✂️ Several partitions — choose sizes and filesystems", "split"),
+        ("🐧 Linux system disk — EFI boot + swap + root (to install or restore a system onto)", "linux"),
+        ("🔒 Encrypted data disk — LUKS2 with a passphrase", "crypt"),
+    ]
+
+    def _disk_guided(self, d: dict) -> None:
+        if d["type"] not in ("disk", "zvol"):
+            self._show_text("Pick a whole disk", "Guided partitioning lays out a whole disk — select the disk (not one of "
+                                                 f"its partitions; {d['path']} is a {d['type']}).")
+            return
+        if not self.require_dep_ids(["parted", "sudo"], "Guided partitioning"):
+            return
+        self.push_screen(FormModal("🧭 Guided Partitioning", [
+            {"kind": "note", "value": self._disk_summary(d)},
+            {"kind": "select", "id": "layout", "label": "What is this disk for?", "options": self.GUIDED_LAYOUTS,
+             "value": "data"},
+            {"kind": "note", "value": "[dim]Next you'll pick the details and see the exact plan before anything is "
+                                      "written.[/dim]"}], "Next ›", "primary"),
+            lambda v: v and self._disk_guided_details(d, v["layout"]))
+
+    def _disk_guided_details(self, d: dict, layout: str) -> None:
+        size_g = d["size"] / 1073741824
+        fs_opts = self._fs_options()
+        linux_fs = [o for o in fs_opts if o[1] in ("ext4", "xfs", "btrfs")]
+        fields: list[dict] = []
+        if layout == "data":
+            fields = [{"kind": "select", "id": "fs", "label": "Filesystem:", "value": "ext4", "options": fs_opts},
+                      {"kind": "input", "id": "label", "label": "Label:", "value": "data"},
+                      {"kind": "checkbox", "id": "mount", "value": True, "label": "Then add it to fstab and mount it"}]
+        elif layout == "usb":
+            fields = [{"kind": "select", "id": "fs", "label": "Filesystem:", "value": "exfat", "options": [
+                ("exFAT — files of any size; Windows, macOS and Linux", "exfat"),
+                ("FAT32 — also very old devices (TVs, car stereos); files up to 4 GB", "vfat")]},
+                {"kind": "input", "id": "label", "label": "Label:", "value": "USB"},
+                {"kind": "checkbox", "id": "mount", "value": False, "label": "Then add it to fstab and mount it"}]
+        elif layout == "split":
+            fields = [{"kind": "note", "value": f"The disk is {size_g:.1f} GB. One partition per line: "
+                                                "[bold]size filesystem label[/bold] — size like 200G, 512M or "
+                                                "[bold]rest[/bold] (only on the last line). Filesystems: ext4, xfs, "
+                                                "btrfs, exfat, vfat, ntfs, swap, none."},
+                      {"kind": "textarea", "id": "parts", "label": "Partitions:",
+                       "value": f"{max(1, int(size_g * 0.5))}G ext4 data\nrest exfat share"},
+                      {"kind": "select", "id": "table", "label": "Partition table:", "value": "gpt",
+                       "options": [("GPT (recommended)", "gpt"), ("MBR / msdos — old BIOS systems, max 4 partitions",
+                                                                  "msdos")]}]
+        elif layout == "linux":
+            fields = [{"kind": "input", "id": "esp", "label": "EFI boot partition size:", "value": "1G"},
+                      {"kind": "input", "id": "swap", "label": "Swap size (0 = no swap partition):",
+                       "value": "8G" if size_g > 120 else "2G"},
+                      {"kind": "select", "id": "fs", "label": "Root filesystem:", "value": "ext4", "options": linux_fs},
+                      {"kind": "note", "value": "[dim]Makes the layout only — install or restore the system onto it "
+                                                "afterwards (e.g. with Clonezilla or your distro's installer).[/dim]"}]
+        elif layout == "crypt":
+            if not self.require_dep_ids(["cryptsetup"], "Encrypted partition"):
+                return
+            fields = [{"kind": "select", "id": "fs", "label": "Filesystem inside:", "value": "ext4",
+                       "options": linux_fs},
+                      {"kind": "input", "id": "label", "label": "Name (used for /dev/mapper/<name>):", "value": "secure"},
+                      {"kind": "note", "value": "You'll type the passphrase in the terminal (twice to set it, once to "
+                                                "unlock for formatting). [bold red]Lose it and the data is gone — there "
+                                                "is no recovery.[/bold red]"}]
+
+        def plan_of(v: dict) -> tuple[str, list[tuple[float | None, str, str, str]]] | str:
+            """(table, [(size MiB or None = rest, fs, label, flag)]) or an error."""
+            if layout in ("data", "usb", "crypt"):
+                fs = v["fs"]
+                return ("msdos" if layout == "usb" else "gpt",
+                        [(None, "luks:" + fs if layout == "crypt" else fs, v.get("label", "").strip(), "")])
+            if layout == "linux":
+                esp, swap = parse_size_mib(v["esp"]), parse_size_mib(v["swap"]) if v["swap"].strip() != "0" else 0
+                if not esp or esp == -1 or swap == -1:
+                    return "Sizes look like 1G or 512M."
+                parts = [(esp, "vfat", "EFI", "esp")]
+                if swap:
+                    parts.append((swap, "swap", "swap", ""))
+                parts.append((None, v["fs"], "root", ""))
+                return "gpt", parts
+            parts = []
+            lines = [x.split() for x in (v.get("parts") or "").splitlines() if x.strip()]
+            for i, bits in enumerate(lines):
+                if len(bits) < 2:
+                    return f"Line {i + 1}: write size, filesystem and (optional) label."
+                size = None if bits[0].lower() in ("rest", "100%") else parse_size_mib(bits[0])
+                if size == -1 or (size is None and i != len(lines) - 1):
+                    return f"Line {i + 1}: size like 200G / 512M, or 'rest' on the last line only."
+                if bits[1] not in {t for _l, t in fs_opts} | {"swap", "none"}:
+                    return f"Line {i + 1}: '{bits[1]}' isn't one of ext4, xfs, btrfs, exfat, vfat, ntfs, swap, none."
+                parts.append((size, bits[1], " ".join(bits[2:])[:16], ""))
+            if not parts:
+                return "Add at least one partition."
+            if v["table"] == "msdos" and len(parts) > 4:
+                return "MBR allows at most 4 partitions — use GPT."
+            return v["table"], parts
+
+        def validate(v: dict) -> str | None:
+            r = plan_of(v)
+            if isinstance(r, str):
+                return r
+            used = sum(x[0] or 0 for x in r[1]) + 2
+            if used > d["size"] / 1048576:
+                return f"That adds up to {used / 1024:.1f} GB — more than the {size_g:.1f} GB disk."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            table, parts = plan_of(v)
+            need = {FS_DEP.get(fs.split(":")[-1], "") for _s, fs, _l, _f in parts} - {""}
+            if need and not self.require_dep_ids(sorted(need), "Formatting"):
+                return
+            dev = d["path"]
+            steps = [["sudo", "wipefs", "-a", dev], ["sudo", "parted", "-s", dev, "mklabel", table]]
+            plan_txt, start, mkfs = [], 1.0, []
+            for n, (size, fs, label, flag) in enumerate(parts, 1):
+                end = f"{int(start + size)}MiB" if size else "100%"
+                name = "primary" if table == "msdos" else (label or f"part{n}").replace(" ", "_")
+                # the type hint makes Windows / macOS recognise FAT / exFAT / NTFS partitions
+                hint = {"swap": "linux-swap", "vfat": "fat32", "exfat": "ntfs", "ntfs": "ntfs"}.get(fs, "")
+                steps.append(["sudo", "parted", "-s", "-a", "optimal", dev, "mkpart", name,
+                              *([hint] if hint else []), f"{int(start)}MiB", end])
+                if flag:
+                    steps.append(["sudo", "parted", "-s", dev, "set", str(n), flag, "on"])
+                part = partition_path(dev, n)
+                mkfs.append(self._settle_step(part))
+                if fs == "swap":
+                    mkfs.append(["sudo", "mkswap", "-L", label or "swap", part])
+                elif fs.startswith("luks:"):
+                    mapper = re.sub(r"[^A-Za-z0-9_-]", "", label) or "secure"
+                    mkfs += [["sudo", "cryptsetup", "luksFormat", "--type", "luks2", part],
+                             ["sudo", "cryptsetup", "open", part, mapper],
+                             ["sudo", *mkfs_command(fs[5:], f"/dev/mapper/{mapper}", mapper)],
+                             ["sudo", "cryptsetup", "close", mapper]]
+                elif fs != "none":
+                    mkfs.append(["sudo", *mkfs_command(fs, part, label)])
+                plan_txt.append(f"  {n}. {human_size(size * 1048576) if size else 'the rest':>10}  "
+                                f"{fs.replace('luks:', 'encrypted (LUKS2) + '):<22} {label}"
+                                + (" (EFI boot)" if flag == "esp" else ""))
+                start += size or 0
+            one = len(parts) == 1 and not parts[0][1].startswith("luks:") and parts[0][1] not in ("swap", "none")
+
+            def run(v2: dict) -> None:
+                if not self._prime_sudo():
+                    return
+                ok = self._run_terminal_steps(steps + mkfs, f"Guided partitioning of {d['stable']} ({dev}) — "
+                                                            "everything on it is erased.")
+                note = ""
+                if any(fs.startswith("luks:") for _s, fs, _l, _f in parts):
+                    m = re.sub(r"[^A-Za-z0-9_-]", "", parts[0][2]) or "secure"
+                    note = (f" Unlock it with: sudo cryptsetup open {partition_path(dev, 1)} {m} — then mount "
+                            f"/dev/mapper/{m}.")
+                self.set_status((f"✅ Partitioned {d['stable']}." + note) if ok else
+                                "⚠️ Stopped — see the terminal output.")
+                self._disk_after(dev, ok and one and bool(v.get("mount")), partition_path(dev, 1))
+
+            self._disk_guarded(d, "🧭 Guided Partitioning — the plan",
+                               f"[bold red]Erases everything on this disk[/bold red] and creates a new "
+                               f"{table.upper()} table:\n" + "\n".join(plan_txt), [], "Erase & Partition", run)
+
+        self.push_screen(FormModal("🧭 " + dict((v, l) for l, v in self.GUIDED_LAYOUTS)[layout].split(" — ")[0],
+                                   [{"kind": "note", "value": self._disk_summary(d)}] + fields, "Show the Plan ›",
+                                   "primary", validate), go)
+
+    # ----- 💿 bootable USB -----
+    def _disk_bootable(self, d: dict) -> None:
+        if d["type"] != "disk":
+            self._show_text("Pick a whole drive", "A bootable image is written to a whole USB drive — select the drive "
+                                                  f"itself, not {d['path']} ({d['type']}).")
+            return
+        isos = []
+        for folder in (HOME / "Downloads", HOME, HOME / "ISOs", HOME / "isos", HOME / "Images"):
+            try:
+                for f in sorted(folder.iterdir()):
+                    if f.is_file() and f.suffix.lower() in (".iso", ".img") and str(f) not in isos:
+                        isos.append(str(f))
+            except OSError:
+                pass
+        opts = [(f"{Path(f).name} ({human_size(Path(f).stat().st_size)})", f) for f in isos[:40]] + \
+               [("Another file (type its path below)", "")]
+        extra = [
+            {"kind": "select", "id": "iso", "label": "Image to write (.iso / .img found in Downloads and your home):",
+             "options": opts, "value": opts[0][1]},
+            {"kind": "input", "id": "other", "label": "…or the full path of the image:", "value": ""},
+            {"kind": "input", "id": "sha", "label": "SHA-256 from the download page (optional — checked before "
+                                                    "writing):", "value": ""},
+            {"kind": "checkbox", "id": "verify", "value": True, "label": "Read the USB back afterwards and compare it "
+                                                                        "with the image"},
+            {"kind": "note", "value": "[dim]Linux and most other .iso images boot when written like this. Windows "
+                                      "installer ISOs don't — use Ventoy or WoeUSB for those.[/dim]"},
+        ]
+        if not d["removable"] and d.get("tran") != "usb":
+            extra.insert(0, {"kind": "note", "value": "[bold yellow]⚠️ This drive doesn't report itself as a "
+                                                      "removable / USB drive.[/bold yellow]"})
+            extra.insert(1, {"kind": "checkbox", "id": "notusb", "value": False,
+                             "label": "Write to it anyway — I'm sure this is the right drive"})
+
+        def check(v: dict) -> str | None:
+            f = os.path.expanduser(v["other"].strip() or v["iso"])
+            if not f or not os.path.isfile(f):
+                return "Choose an image file (or type its full path)."
+            if os.path.getsize(f) > d["size"]:
+                return f"The image ({human_size(os.path.getsize(f))}) is bigger than the drive ({human_size(d['size'])})."
+            if v.get("sha", "").strip() and not re.fullmatch(r"[0-9a-fA-F]{64}", v["sha"].strip()):
+                return "A SHA-256 is 64 hexadecimal characters."
+            if "notusb" in v and not v["notusb"]:
+                return "This isn't a USB drive — tick the box if you're sure."
+            return None
+
+        def go(v: dict) -> None:
+            if not self._prime_sudo():
+                return
+            f = os.path.realpath(os.path.expanduser(v["other"].strip() or v["iso"]))
+            dev, size = d["path"], os.path.getsize(f)
+            steps = []
+            if v.get("sha", "").strip():
+                steps.append(["sh", "-c", f"echo '>>> Checking the SHA-256…'; echo {shlex.quote(v['sha'].strip().lower())}"
+                                          f"'  '{shlex.quote(f)} | sha256sum -c - || {{ echo '❌ The image doesn't "
+                                          "match the SHA-256 — download it again. Nothing was written.'; exit 1; }"])
+            steps += [["sudo", "wipefs", "-a", dev],
+                      ["sudo", "dd", f"if={f}", f"of={dev}", "bs=4M", "conv=fsync", "oflag=direct", "status=progress"],
+                      ["sync"]]
+            if v.get("verify"):
+                steps.append(["sudo", "sh", "-c", f"echo '>>> Verifying…'; cmp -n {size} {shlex.quote(f)} "
+                                                  f"{shlex.quote(dev)} && echo '✅ The USB matches the image.'"])
+            ok = self._run_terminal_steps(steps, f"Writing {Path(f).name} to {d['stable']} ({dev}).")
+            self.set_status(f"✅ {d['stable']} is ready to boot from." if ok else "⚠️ Stopped — see the terminal output.")
+            self.refresh_disks_page()
+
+        self._disk_guarded(d, "💿 Make a Bootable USB", "[bold red]Erases everything on this drive[/bold red] and "
+                           "writes the image to it.", extra, "Erase & Write", go, validate_extra=check)
+
+    # ----- ☢ nuke -----
+    def _disk_nuke(self, d: dict) -> None:
+        block, warn = device_guard(d, getattr(self, "disk_rows", []), getattr(self, "disk_protected", {}))
+        if block:
+            self._show_text("Can't nuke a drive that's in use", block)
+            return
+        if warn:
+            self._show_text("☢ Refused", f"{warn}.\n\nNUKE never touches a drive that holds this system, its boot "
+                            "files or a home folder. (🧨 Wipe… can, with an override, if you really must.)")
+            return
+        if d["type"] not in ("disk", "zvol", "part"):
+            self._show_text("Pick a drive", "Select a drive (or a partition) to zero.")
+            return
+        short = d["path"].rsplit("/", 1)[-1]
+        kids = [x for x in getattr(self, "disk_rows", []) if x.get("parent") == d["path"]]
+        inside = "\n".join(f"    • {x['path'].rsplit('/', 1)[-1]}: {human_size(x['size'])} {x['fstype'] or ''} "
+                           f"{('“' + x['label'] + '”') if x['label'] else ''}" for x in kids) or \
+            (f"    • {d['fstype'] or 'no filesystem'} {d['label']}")
+        hours = d["size"] / (150 * 1048576) / 3600
+        fields = [
+            {"kind": "note", "value": "[bold red on default]☢☢☢  DANGER — THIS DESTROYS EVERYTHING ON THE DRIVE  ☢☢☢"
+                                      "[/bold red on default]"},
+            {"kind": "note", "value": self._disk_summary(d)},
+            {"kind": "note", "value": f"[bold]What's on it now — all of this will be gone for good:[/bold]\n{inside}"},
+            {"kind": "note", "value": "[bold red]There is no undo, no recycle bin and no recovery — not with this tool, "
+                                      "not with recovery software, not by a data-recovery company.[/bold red]"},
+            {"kind": "select", "id": "how", "label": "Method:", "value": "zero", "options": [
+                (f"Zeros, one pass (about {max(hours, 0.02):.1f} h at 150 MB/s) — enough for any normal disk", "zero"),
+                (f"Random data, then zeros (about {max(2 * hours, 0.04):.1f} h)", "rand"),
+                ("SSD / NVMe: discard every block (blkdiscard — seconds; the drive's own erase)", "discard"),
+                ("SSD / NVMe: secure discard (blkdiscard --secure — if the drive supports it)", "secure")]},
+            {"kind": "checkbox", "id": "verify", "value": False,
+             "label": "Read the whole drive back afterwards to prove it's all zeros (takes as long again)"},
+            {"kind": "checkbox", "id": "sure", "value": False,
+             "label": f"I understand every file on {d['stable']} will be destroyed forever"},
+            {"kind": "input", "id": "confirm", "label": f"Type  NUKE {short}  to arm it:", "value": ""},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if not v.get("sure"):
+                return "Tick the box to confirm you understand."
+            if v.get("confirm", "").strip() != f"NUKE {short}":
+                return f"Type NUKE {short} exactly."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            dev = d["path"]
+            steps = [["sudo", "wipefs", "-a", dev]]
+            if v["how"] == "rand":
+                steps.append(["sudo", "dd", "if=/dev/urandom", f"of={dev}", "bs=4M", f"count={d['size']}",
+                              "iflag=count_bytes", "conv=fsync", "status=progress"])
+            if v["how"] in ("zero", "rand"):
+                steps.append(["sudo", "dd", "if=/dev/zero", f"of={dev}", "bs=4M", f"count={d['size']}",
+                              "iflag=count_bytes", "conv=fsync", "status=progress"])
+            else:
+                steps.append(["sudo", "blkdiscard", "-f"] + (["--secure"] if v["how"] == "secure" else []) + [dev])
+            if v.get("verify"):
+                steps.append(["sudo", "sh", "-c", f"echo '>>> Verifying…'; cmp -n {d['size']} /dev/zero "
+                                                  f"{shlex.quote(dev)} && echo '✅ Every byte is zero.'"])
+
+            def fire() -> None:
+                if not self._prime_sudo():
+                    return
+                ok = self._run_terminal_steps(steps, f"☢ NUKING {d['stable']} ({dev}). Ctrl+C stops it (whatever "
+                                                     "was already overwritten stays gone).")
+                self.set_status(f"☢ {d['stable']} has been zeroed." if ok else "⚠️ Stopped — see the terminal output.")
+                self.refresh_disks_page()
+
+            self._confirm("☢ LAST CHANCE", f"Destroy everything on [bold]{d['stable']}[/bold] ({dev}, "
+                          f"{human_size(d['size'])})?\n\nThis is the final question.", "☢ NUKE IT", fire)
+
+        self.push_screen(FormModal("☢ NUKE — zero a whole drive", fields, "Continue ›", "error", validate), go)
+
     def _handle_disks_button(self, bid: str) -> bool:
         if not bid.startswith("btn-disk-"):
             return False
@@ -27209,6 +27698,12 @@ class BackupManagerApp(App):
             self._disk_wipe(d)
         elif bid == "btn-disk-editor":
             self._disk_editor(d)
+        elif bid == "btn-disk-guided":
+            self._disk_guided(d)
+        elif bid == "btn-disk-usb":
+            self._disk_bootable(d)
+        elif bid == "btn-disk-nuke":
+            self._disk_nuke(d)
         elif bid == "btn-disk-info":
             p = self.disk_protected.get(d["path"])
             self._show_text(d["stable"], "\n".join(filter(None, [
@@ -33170,6 +33665,7 @@ class BackupManagerApp(App):
         # --- SETTINGS ---
         elif bid == "btn-save-settings":
             self.state["discord_webhook"] = self.query_one("#cfg-webhook", Input).value.strip()
+            _remember_state(self.state)
             try:
                 self.state["settle_seconds"] = int(self.query_one("#cfg-settle", Input).value)
                 self.state["max_wait_seconds"] = int(self.query_one("#cfg-maxwait", Input).value)
@@ -33270,11 +33766,12 @@ if __name__ == "__main__":
         sys.exit(run_restore_drill(_a[0], _a[1]))
     if "--notify" in sys.argv[1:]:
         _i = sys.argv.index("--notify")
-        _a = sys.argv[_i + 1:] + ["", "", ""]
+        _a = sys.argv[_i + 1:] + ["", "", "", "", ""]
         _st = load_state()
         _ok = _a[1] == str(COLOR_OK)
         # Discord already got it from the script itself; send to the other channels
-        send_notifications(_st, _a[0], _a[2], ok=_ok, discord=False, is_success_event=_ok)
+        send_notifications(_st, _a[0], _a[2], ok=_ok, discord=False, is_success_event=_ok, source=_a[3],
+                           detail=_a[4])
         sys.exit(0)
     if "--run-config-backup" in sys.argv[1:]:
         _i = sys.argv.index("--run-config-backup")

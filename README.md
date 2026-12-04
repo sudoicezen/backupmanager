@@ -285,9 +285,14 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.03.52
+### 2026.12.02.10 – 2026.12.03.53
 
 **New**
+- **Health column** on the restic (including ⟵ Backrest plans), borg, kopia and tar pages (2026.12.03.53): ✅ ok and
+  how long ago, ⚠️ overdue, ❌ last run or check / drill failed, ○ never run — the same rules as the home page.
+- **Discord message types** (2026.12.03.53, Notifications → Configure): choose failures, warnings and/or successes.
+  Backrest plans now also send ✅ completed (with a short summary) and ⚠️ finished-with-warnings messages, and their
+  pre-backup step alerts reach Discord. Existing scripts are updated automatically.
 - **🗄️ Pre-backup Steps / Detect Databases…** button in the add and edit forms (2026.12.03.52) for restic, borg,
   kopia and tar jobs and Backrest plans: set up database dumps while creating or editing the job — detection uses
   the folders currently in the form, ▶ Test works before saving, and nothing is written until you press Save.

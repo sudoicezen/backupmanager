@@ -298,9 +298,25 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.58
+### 2026.12.02.10 – 2026.12.04.59
 
 **New**
+- **🔎 Find a File in Any Backup** (2026.12.04.59, Backups): type part of a name (or `*.jpg`, `invoice-2024*`)
+  and every version in every restic, Backrest, Borg, Kopia and tar job — and every ZFS / Btrfs snapshot — is
+  listed, grouped by file, newest first. Enter: restore that version to a separate folder or back where it was,
+  or show only that file's versions. Restic searches all snapshots at once; Borg / Kopia / tar search the newest
+  N backups (10 by default).
+- **📡 Check-ins (dead-man's switch)** (2026.12.04.59, Notifications): a computer that's off or broken can't send
+  an alert — so every backup reports in to **Healthchecks.io** (paste the ping key; a check per job is created
+  automatically, failures report straight away) or an **Uptime Kuma** / any push URL, and that service tells you
+  when one goes quiet. Optional heartbeat timer for the computer itself. Restic / Borg / Kopia / tar jobs report
+  in right away; sync jobs and Backrest plans after 🔄 Update (offered after Save). Only job and computer names
+  are sent.
+- **🧹 Exclude Advisor** (2026.12.04.59, Backups): scans each backup job for big things that come back by
+  themselves — caches, node_modules, Python environments, the trash, Flatpak apps, Docker / Podman image
+  layers, search indexes — plus Steam games and disk / ISO images (your call), shows how much each saves, and
+  adds the ones you tick in each tool's own exclude syntax. Also flags backups kept inside what a job backs up
+  and two jobs copying the same folder to the same place.
 - **🌐 All My Computers: Backup Status** (2026.12.04.58, Backups): this computer and every SSH host with a key
   login, in one table — failed backup / sync jobs, backups that haven't finished in 3 days, mounts that are down,
   the fullest disk and which backupmanager version each runs. Read-only (systemd status over SSH). Enter on a

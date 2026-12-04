@@ -172,3 +172,22 @@ def test_fleet_summary_and_quiesce_script():
     sh = BM.pre_hook_script([{"type": "quiesce", "containers": ["db"], "mode": "stop"},
                              {"type": "command", "command": "true"}], "docker")
     assert sh.index("running: true") < sh.index("stopping container db") and "bm_resume_containers" in sh
+
+
+def test_exclude_advice_and_checkin(tmp_path):
+    home = tmp_path / "h"
+    (home / "p" / "node_modules").mkdir(parents=True)
+    (home / "p" / "node_modules" / "f").write_bytes(b"x" * 3_000_000)
+    (home / ".cache").mkdir()
+    (home / ".cache" / "c").write_bytes(b"x" * 2_000_000)
+    job = {"name": "j", "source": str(home), "sources": [str(home)], "repo": str(tmp_path / "r"), "excludes": "",
+           "password_file": ""}
+    st = {"restic_jobs": [job], "backup_jobs": [], "syncs": []}
+    pats = {x["pattern"] for x in BM.exclude_advice("kopia", job, st, 10)["items"]}
+    assert "node_modules/" in pats and "/.cache" in pats
+    pats = {x["pattern"] for x in BM.exclude_advice("restic", job, st, 10)["items"]}
+    assert "node_modules" in pats and str(home / ".cache") in pats
+    sh = BM.checkin_script({"kind": "hc", "base": "https://hc-ping.com", "key": "abcdefgh", "url_ok": "",
+                            "url_fail": ""})
+    assert "create=1" in sh and "abcdefgh" in sh
+    assert BM.checkin_slug("Host", "Restic backup", "My Job") == "host-restic-backup-my-job"

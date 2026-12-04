@@ -285,9 +285,18 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.41
+### 2026.12.02.10 – 2026.12.04.42
 
 **New**
+- **Disks & Partitions works per device** (2026.12.04.42): **Enter on a disk or partition** opens everything you can do
+  with it — details, mount, unlock (LUKS), guided partitioning, new table, add partition, format, create a ZFS pool,
+  add it to a ZFS pool as a mirror, create a Btrfs filesystem, add it to a mounted Btrfs filesystem, bootable USB,
+  partition editor, delete, wipe, nuke. Devices in use only offer details and a way to the fstab page to unmount.
+  The buttons (and ☰ Actions) no longer act on the highlighted row: each asks which device to use, listing only
+  devices that fit and aren't in use.
+- **🗄 New ZFS Pool** — single, mirror, stripe or RAID-Z1/2/3 across the devices you tick; ashift 12, lz4 / zstd
+  compression, optional encryption; uses stable /dev/disk/by-id names. **🌳 New Btrfs Filesystem** — single, RAID1,
+  RAID1C3 or RAID10 across several devices, then offers to mount it.
 - **Disk tools** (2026.12.04.41, Filesystems & Volumes → Disks & Partitions):
   - **🧭 Guided Partitioning** — pick what the disk is for: a data disk, a USB drive shared with Windows / macOS
     (exFAT or FAT32 on MBR, typed so other systems recognise it), several partitions of your choice (`200G ext4 data`

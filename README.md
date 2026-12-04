@@ -285,9 +285,14 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.32
+### 2026.12.02.10 – 2026.12.04.33
 
 **New**
+- **Updating also updates plugins** (2026.12.04.33): Check for Updates now brings every installed plugin file
+  (downloaded ones, and a `modules/` folder next to the script) up to the fingerprints the new version expects, in the
+  same step, and lists them in the update report. A plugin download always finds the copy that matches the running
+  version — from an earlier commit if the newest one has moved on — so a version that's behind still gets working
+  plugins. Anything that couldn't be fetched is fetched again when the new version starts.
 - **Compose editor & stack backups** (2026.12.04.32, Docker / Podman plugins):
   - **📝 Edit compose & .env** (Enter on a stack): the compose file and its `.env` side by side, checked as you type.
     Problems are listed with the line (Enter jumps to it) and a suggestion: tabs used for indenting, YAML syntax

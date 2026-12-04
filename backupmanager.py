@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.60"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.61"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -14389,6 +14389,161 @@ def process_tree(pid: int) -> list[int]:
     return out
 
 
+# --- Long jobs that outlive the window: backups, restores, repairs, checks, prunes ---
+# Each runs as its own systemd unit (user, or system for sudo jobs) with a log file, so closing backupmanager
+# doesn't stop it and any copy of backupmanager — this one later, or one opened over SSH — can watch it.
+TASKS_DIR = CONFIG_DIR / "tasks"
+_USER_SYSTEMD_OK: bool | None = None
+
+
+def _user_systemd_ok() -> bool:
+    global _USER_SYSTEMD_OK
+    if _USER_SYSTEMD_OK is None:
+        _USER_SYSTEMD_OK = bool(shutil.which("systemd-run")) and \
+            _run_quiet(["systemctl", "--user", "show-environment"], timeout=10)[0] == 0
+    return _USER_SYSTEMD_OK
+
+
+def task_start(title: str, cmd: list[str], env: dict, meta: dict) -> str | None:
+    """Start cmd detached; returns its task folder (None = couldn't — the caller runs it the old way)."""
+    sudo = cmd[:2] == ["sudo", "-n"]
+    if sudo and not shutil.which("systemd-run"):
+        return None
+    if not sudo and any(a == "sudo" or "sudo -n " in a for a in cmd):
+        return None   # sudo inside the command only works from this terminal (sudo remembers the password per tty)
+    tid = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+    d = TASKS_DIR / tid
+    try:
+        d.mkdir(parents=True, mode=0o700)
+        os.chmod(TASKS_DIR, 0o700)
+        inner = cmd[2:] if sudo else cmd
+        q = shlex.quote
+        if not sudo:   # sudo resets the environment anyway; the command carries what it needs (env X=Y …)
+            fd = os.open(d / "env", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                for k, v in env.items():
+                    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k) and k not in ("PWD", "OLDPWD", "SHLVL", "_"):
+                        fh.write(f"export {k}={q(v)}\n")
+        (d / "run.sh").write_text(
+            "#!/bin/bash\n# backupmanager task — " + title.replace("\n", " ") + "\n"
+            f"D={q(str(d))}\n"
+            'if [ -f "$D/env" ]; then . "$D/env"; rm -f "$D/env"; fi\n'
+            'echo $$ > "$D/pid"\n'
+            f"cd {q(str(HOME))} 2>/dev/null\n"
+            f'{shlex.join(inner)} >>"$D/log" 2>&1 </dev/null\n'
+            'RC=$?\necho $RC > "$D/rc.tmp" && mv -f "$D/rc.tmp" "$D/rc"\n'
+            + (f'chown -R {os.getuid()}:{os.getgid()} "$D" 2>/dev/null\n' if sudo else ""))
+        unit = f"bm-task-{tid}"
+        meta = {**meta, "title": title, "start": time.time(), "unit": unit, "sudo": sudo, "id": tid,
+                "host_pid": os.getpid()}
+        (d / "meta.json").write_text(json.dumps(meta, default=str))
+        run_sh = str(d / "run.sh")
+        if sudo:
+            rc, out = _run_quiet(["sudo", "-n", "systemd-run", "--quiet", "--collect", f"--unit={unit}",
+                                  f"--description=backupmanager: {title[:120]}", "/bin/bash", run_sh], timeout=30)
+        elif _user_systemd_ok():
+            rc, out = _run_quiet(["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}",
+                                  f"--description=backupmanager: {title[:120]}", "/bin/bash", run_sh], timeout=30)
+        else:   # no user systemd (e.g. some SSH sessions): its own session, so closing the terminal doesn't stop it
+            meta["unit"] = ""
+            (d / "meta.json").write_text(json.dumps(meta, default=str))
+            subprocess.Popen(["/bin/bash", run_sh], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            rc = 0
+        if rc != 0:
+            shutil.rmtree(d, ignore_errors=True)
+            return None
+        return str(d)
+    except OSError:
+        shutil.rmtree(d, ignore_errors=True)
+        return None
+
+
+def task_meta(d: str | Path) -> dict:
+    try:
+        return json.loads((Path(d) / "meta.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+class TaskProc:
+    """Looks like an asyncio process for the progress window, but watches a detached task's folder."""
+
+    def __init__(self, d: str, start: float | None = None):
+        self.dir = Path(d)
+        self.start = start or task_meta(d).get("start") or time.time()
+        self._rc: int | None = None
+
+    @property
+    def pid(self) -> int | None:
+        try:
+            return int((self.dir / "pid").read_text().strip())
+        except (OSError, ValueError):
+            return None
+
+    def _read_rc(self) -> int | None:
+        try:
+            return int((self.dir / "rc").read_text().strip())
+        except (OSError, ValueError):
+            return None
+
+    @property
+    def returncode(self) -> int | None:
+        if self._rc is not None:
+            return self._rc
+        rc = self._read_rc()
+        if rc is not None:
+            self._rc = rc
+            return rc
+        pid = self.pid
+        if pid is None:
+            if time.time() - self.start > 120:
+                self._rc = 127    # never started
+            return self._rc
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            time.sleep(0.3)
+            self._rc = self._read_rc()
+            if self._rc is None:
+                self._rc = 130    # stopped (cancelled, killed, or the computer restarted)
+        except PermissionError:
+            pass                  # a root task that's still running
+        return self._rc
+
+    async def wait(self) -> int:
+        while self.returncode is None:
+            await asyncio.sleep(1)
+        return self._rc  # type: ignore[return-value]
+
+
+def tasks_running() -> list[tuple[str, dict]]:
+    """Detached tasks still going (started by any copy of backupmanager), newest first."""
+    out = []
+    if not TASKS_DIR.is_dir():
+        return out
+    for d in sorted(TASKS_DIR.iterdir(), reverse=True):
+        m = task_meta(d)
+        if m and TaskProc(str(d), m.get("start")).returncode is None:
+            out.append((str(d), m))
+    return out
+
+
+def tasks_cleanup(days: int = 14) -> None:
+    if not TASKS_DIR.is_dir():
+        return
+    for d in TASKS_DIR.iterdir():
+        try:
+            age = time.time() - d.stat().st_mtime
+            if not (d / "meta.json").exists():
+                if age > 86400:
+                    shutil.rmtree(d, ignore_errors=True)
+            elif age > days * 86400 and TaskProc(str(d)).returncode is not None:
+                shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            continue
+
+
 def cancel_process_tree(pid: int) -> None:
     """Stop a running backup: SIGINT then SIGTERM to the whole tree (restic, borg… clean up their locks on
     either). Processes running as root (sudo jobs) are signalled through sudo."""
@@ -22581,16 +22736,25 @@ class BackupManagerApp(App):
             self.set_status(f"❌ Error launching sync: {e}")
 
     async def _run_backup_with_progress(self, title: str, cmd: list[str], env: dict, log_dir: Path, slug: str,
-                                        restic: bool, job_key: str = "", repair_key: str = "") -> tuple[int, str]:
-        """Run a backup script with a live progress window. (exit code, full output)."""
+                                        restic: bool, job_key: str = "", repair_key: str = "", detach: bool = True,
+                                        attach_dir: str = "") -> tuple[int, str]:
+        """Run a backup script with a live progress window. (exit code, full output).
+        detach: it runs as its own task (systemd unit + log), so it keeps going when backupmanager is closed and
+        any copy of backupmanager can watch it. attach_dir: watch such a task that's already running."""
         run = {"title": title, "cancelled": False, "proc": None, "pct": None, "status": "Starting…", "tail": [],
-               "job_key": job_key}
+               "job_key": job_key, "task_dir": attach_dir}
 
         def cancel() -> None:
             run["cancelled"] = True
             pr = run["proc"]
             if pr is not None and pr.returncode is None:
-                threading.Thread(target=cancel_process_tree, args=(pr.pid,), daemon=True).start()
+                if pr.pid:
+                    threading.Thread(target=cancel_process_tree, args=(pr.pid,), daemon=True).start()
+                elif run.get("task_dir"):
+                    m = task_meta(run["task_dir"])
+                    if m.get("unit"):
+                        _run_quiet((["sudo", "-n", "systemctl"] if m.get("sudo") else ["systemctl", "--user"]) +
+                                   ["stop", m["unit"]], timeout=30)
 
         run["cancel"] = cancel
         modal = BackupProgressModal(title, cancel)
@@ -22602,14 +22766,56 @@ class BackupManagerApp(App):
         if restic:
             env = {**env, "RESTIC_PROGRESS_FPS": "0.5"}  # restic prints progress lines even without a terminal
         out_lines: list[str] = []
-        try:
-            proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
-                                                        stderr=asyncio.subprocess.STDOUT, env=env)
-        except Exception as e:
-            modal.finish(False, f"❌ Couldn't start: {e}")
-            return 127, str(e)
+        tdir = attach_dir
+        if not tdir and detach:
+            tdir = await asyncio.to_thread(task_start, title, cmd, env, {
+                "slug": slug, "log_dir": str(log_dir), "restic": restic, "job_key": job_key,
+                "repair_key": repair_key}) or ""
+            run["task_dir"] = tdir
+        if tdir:
+            proc = TaskProc(tdir)
+            start = proc.start
+            m = task_meta(tdir)
+            if not attach_dir and not m.get("sudo") and m.get("unit") and not getattr(self, "_linger_told", False) \
+                    and getattr(self, "bm_session", {}).get("remote") and \
+                    not Path(f"/var/lib/systemd/linger/{getpass_user()}").exists():
+                self._linger_told = True
+                self.notify("It keeps running if you close backupmanager — but logging out of every session on "
+                            "this computer stops it. To keep tasks going after logout: loginctl enable-linger",
+                            title="⏳ Runs in the background", timeout=20)
+        else:
+            try:
+                proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
+                                                            stderr=asyncio.subprocess.STDOUT, env=env)
+            except Exception as e:
+                modal.finish(False, f"❌ Couldn't start: {e}")
+                return 127, str(e)
         run["proc"] = proc
         run["start"] = start
+
+        async def task_reader() -> None:   # a detached task: follow its log file
+            pos, buf = 0, b""
+            logf = Path(tdir) / "log"
+            while True:
+                data = b""
+                try:
+                    with open(logf, "rb") as fh:
+                        fh.seek(pos)
+                        data = fh.read()
+                except OSError:
+                    pass
+                pos += len(data)
+                if data:
+                    buf += data
+                    parts = re.split(rb"[\r\n]", buf)
+                    buf = parts.pop()
+                    out_lines.extend(p.decode("utf-8", "replace") for p in parts if p.strip())
+                    del out_lines[:-5000]
+                elif proc.returncode is not None:
+                    break
+                await asyncio.sleep(0.5)
+            if buf.strip():
+                out_lines.append(buf.decode("utf-8", "replace"))
 
         async def reader() -> None:
             assert proc.stdout is not None
@@ -22625,7 +22831,7 @@ class BackupManagerApp(App):
             if buf.strip():
                 out_lines.append(buf.decode("utf-8", "replace"))
 
-        task = asyncio.create_task(reader())
+        task = asyncio.create_task(task_reader() if tdir else reader())
         log_path = None
         while not task.done():
             await asyncio.sleep(1.0)
@@ -22682,10 +22888,44 @@ class BackupManagerApp(App):
         self.push_screen(modal)
         self.call_after_refresh(lambda: modal.set_progress(run["pct"], run["status"], run["tail"]))
 
+    def _foreign_tasks(self) -> list[tuple[str, dict]]:
+        """Detached tasks this window isn't showing yet (started earlier, or by another backupmanager)."""
+        mine = {r.get("task_dir") for r in getattr(self, "_running_jobs", []) if r.get("task_dir")}
+        return [(d, m) for d, m in tasks_running() if d not in mine]
+
+    @work(group="task-attach")
+    async def _attach_task(self, d: str, m: dict) -> None:
+        rc, _o = await self._run_backup_with_progress(m.get("title", "Task"), [], {}, Path(m.get("log_dir") or HOME),
+                                                      m.get("slug", "no-log"), bool(m.get("restic")),
+                                                      m.get("job_key", ""), m.get("repair_key", ""), attach_dir=d)
+        self.set_status(f"{m.get('title', 'Task')}: " + ("✅ done." if rc == 0 else f"finished (exit {rc})."))
+
+    def _tasks_notice(self) -> None:
+        try:
+            tasks_cleanup()
+            fl = self._foreign_tasks()
+        except Exception:  # noqa: BLE001
+            return
+        if fl:
+            when = time.strftime("%H:%M", time.localtime(fl[0][1].get("start", 0)))
+            self.notify(f"{fl[0][1].get('title', 'A task')} (started {when})"
+                        + (f" and {len(fl) - 1} more" if len(fl) > 1 else "") + " — still running. Press p to watch.",
+                        title="⏳ Still running", timeout=20)
+
     def action_show_progress(self) -> None:
         """Reopen the progress window of a backup that's running in the background."""
         runs = [r for r in getattr(self, "_running_jobs", []) if r.get("proc") is not None and
                 r["proc"].returncode is None]
+        foreign = self._foreign_tasks()
+        if foreign and (not runs or runs[-1]["modal"].is_attached):
+            if len(foreign) == 1 and not runs:
+                self._attach_task(*foreign[0])
+                return
+            items = [(f"{m.get('title', '?')}  (started {time.strftime('%a %H:%M', time.localtime(m.get('start', 0)))})",
+                      (lambda d=d, m=m: self._attach_task(d, m))) for d, m in foreign]
+            items += [(f"{r['title']}  (this window)", (lambda r=r: self.action_show_progress_for(r))) for r in runs]
+            self._menu_fns("⏳ Running now — which one?", items)
+            return
         if not runs:
             self.set_status("No backup is running right now.")
             return
@@ -23281,6 +23521,7 @@ class BackupManagerApp(App):
                 yield DataTable(id=f"{fs}sched-table")
 
     def _setup_extra_tables(self) -> None:
+        self.set_timer(3, self._tasks_notice)   # a restore / repair from earlier (or another window) still going?
         if self.state.get("cfgbak_jobs") or CHECKIN_BIN.exists():
             install_job_script_copy()   # the timers run this copy; keep it current with the running version
         self.discovery_results: list[dict] = []
@@ -26306,6 +26547,16 @@ class BackupManagerApp(App):
                     tail, _p = latest_log_tail(u["log_dir"], u["slug"], u["since"])
                     u["pct"] = progress_percent(tail) if u["restic"] else None
                     u["latest"] = (progress_detail(tail) or (tail[-1] if tail else ""))[:70]
+                for d, m in self._foreign_tasks():
+                    try:
+                        with open(Path(d) / "log", "rb") as fh:
+                            fh.seek(max(0, (Path(d) / "log").stat().st_size - 16384))
+                            tail = [ln for ln in re.split(r"[\r\n]", fh.read().decode("utf-8", "replace")) if ln.strip()]
+                    except OSError:
+                        tail = []
+                    units.append({"task": (d, m), "label": m.get("title", "Task"), "since": m.get("start"),
+                                  "pct": progress_percent(tail), "latest": (progress_detail(tail) or
+                                                                           (tail[-1] if tail else ""))[:70]})
             except Exception:
                 units = []
             self.call_from_thread(self._home_running_render, units)
@@ -26320,6 +26571,10 @@ class BackupManagerApp(App):
                 rows.append({"label": r["title"], "source": "this window", "since": r.get("start"), "pct": r.get("pct"),
                              "latest": str(r.get("status", ""))[:70], "run": r})
         for u in units:
+            if "task" in u:
+                rows.append({"label": u["label"], "source": "started earlier / other window", "since": u["since"],
+                             "pct": u.get("pct"), "latest": u.get("latest", ""), "task": u["task"]})
+                continue
             rows.append({"label": u["label"], "source": "timer / systemd", "since": u["since"], "pct": u.get("pct"),
                          "latest": u.get("latest", ""), "unit": u})
         self.home_running = rows
@@ -26444,10 +26699,27 @@ class BackupManagerApp(App):
             if "run" in r:
                 if not r["run"]["modal"].is_attached:
                     self.action_show_progress_for(r["run"])
+            elif "task" in r:
+                self._attach_task(*r["task"])
             else:
                 self._watch_unit(r["unit"])
         else:
-            if "run" in r:
+            if "task" in r:
+                d, m = r["task"]
+
+                def stop_task() -> None:
+                    pid = TaskProc(d, m.get("start")).pid
+                    if m.get("sudo") and not self._prime_sudo():
+                        return
+                    if pid:
+                        threading.Thread(target=cancel_process_tree, args=(pid,), daemon=True).start()
+                    elif m.get("unit"):
+                        _run_quiet((["sudo", "-n", "systemctl"] if m.get("sudo") else ["systemctl", "--user"]) +
+                                   ["stop", m["unit"]], timeout=30)
+                    self.set_status(f"⏹ Stopping {r['label']}…")
+                self._confirm(f"Stop {r['label']}?", "It stops cleanly (restic / borg release their locks); the next "
+                              "run carries on.", "Stop", stop_task, "warning")
+            elif "run" in r:
                 self._confirm(f"Stop {r['label']}?", "The backup stops cleanly; the next run carries on.", "Stop",
                               r["run"]["cancel"], "warning")
             else:

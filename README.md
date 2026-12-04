@@ -298,9 +298,16 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.60
+### 2026.12.02.10 – 2026.12.04.61
 
 **New**
+- **Long jobs keep running when backupmanager closes — and any copy can watch them** (2026.12.04.61): backups
+  started from the app, restores, repairs, checks and prunes now run as their own background task (a systemd
+  unit with a log; root jobs as a system unit). Closing the window, the terminal or the SSH connection doesn't stop
+  them. Open backupmanager again — on the computer or over SSH — and it says what's still running; **p** or
+  Home › ⚡ Running now › 📈 Show Progress reopens the live progress window, and ⏹ Stop stops it cleanly.
+  (Logging out of every session stops user tasks unless `loginctl enable-linger` is on — it tells you when that
+  matters.)
 - **🔁 Backrest plans: switch to real paths** (2026.12.04.60, a migrated plan's menu or the Backrest page): the
   plan stops showing your folders at Backrest's container paths (`/sonarr`) and backs up the real ones
   (`/home/you/docker/sonarr`) directly. Nothing is uploaded again — restic stores content, not paths — but the

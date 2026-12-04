@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.23"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.24"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -4665,6 +4665,63 @@ def _decode_proc_mount_path(raw_path: str) -> str:
         .replace("\\012", "\n")
         .replace("\\134", "\\")
     )
+
+
+def _proc_mounts() -> list[tuple[str, str, str]]:
+    """(source, mount point, type) of everything mounted now — read from /proc, so a stale network mount
+    can't hang us the way os.path.ismount() can."""
+    out = []
+    try:
+        for line in Path("/proc/mounts").read_text(errors="replace").splitlines():
+            f = line.split()
+            if len(f) >= 3:
+                out.append((_decode_proc_mount_path(f[0]), _decode_proc_mount_path(f[1]), f[2]))
+    except OSError:
+        pass
+    return out
+
+
+def _norm_src(src: str) -> str:
+    src = (src or "").strip()
+    return src.rstrip("/") if src not in ("/",) else src
+
+
+def mount_conflicts(state: dict, fstab_entries: list[dict], kind: str, src: str, path: str,
+                    editing: dict | None = None) -> tuple[str | None, list[str]]:
+    """(why the mount point can't be used, [places the same source is already mounted]).
+    Two mounts on one folder are always refused; the same source in two places is allowed after a warning."""
+    path = os.path.normpath(os.path.expanduser(path or ""))
+    nsrc = _norm_src(src)
+    own_paths = set()
+    if editing:
+        own_paths.add(os.path.normpath(os.path.expanduser(editing.get("mount_point") or editing.get("file") or "")))
+    clash, dups = None, []
+    for m in state.get("mounts", []):
+        if kind == "rclone" and editing and m.get("name") == editing.get("name"):
+            continue
+        mp = os.path.normpath(os.path.expanduser(m.get("mount_point", "")))
+        if mp == path:
+            clash = clash or f"{path} is already the mount point of the rclone mount '{m.get('name')}' ({m.get('remote')})."
+        elif nsrc and _norm_src(m.get("remote", "")) == nsrc:
+            dups.append(f"rclone mount '{m.get('name')}' at {mp}")
+    for e in fstab_entries or []:
+        if e.get("disabled") or e.get("file") in ("none", "swap"):
+            continue
+        if kind == "fstab" and editing and e.get("line") == editing.get("line"):
+            continue
+        fp = os.path.normpath(e.get("file", ""))
+        if fp == path:
+            clash = clash or f"{path} is already the mount point of the fstab entry for {e.get('spec')}."
+        elif nsrc and _norm_src(e.get("spec", "")) == nsrc:
+            dups.append(f"fstab entry at {fp}")
+    for msrc, mpt, _t in _proc_mounts():
+        mpt = os.path.normpath(mpt)
+        if mpt == path and path not in own_paths and not clash:
+            clash = f"Something is already mounted at {path} right now ({msrc}). Unmount it or pick another folder."
+        elif nsrc and _norm_src(msrc) == nsrc and mpt != path and not any(mpt in d for d in dups):
+            dups.append(f"mounted right now at {mpt}")
+    return clash, dups
+
 
 
 def get_fuse_rclone_mounts() -> list[dict]:
@@ -17232,7 +17289,7 @@ class BackupManagerApp(App):
         min-height: 5;
         overflow-y: auto;
     }
-    #home-health, #home-syncs {
+    #home-health, #home-syncs, #home-mounts, #home-remotes {
         height: auto;
     }
     #notify-info {
@@ -17837,6 +17894,10 @@ class BackupManagerApp(App):
                     yield DataTable(id="home-health")
                     yield Label("🔁 Sync jobs", id="home-syncs-label", classes="section-header")
                     yield DataTable(id="home-syncs")
+                    yield Label("🗂️ Mounts", id="home-mounts-label", classes="section-header")
+                    yield DataTable(id="home-mounts")
+                    yield Label("☁️ Remotes", id="home-remotes-label", classes="section-header")
+                    yield DataTable(id="home-remotes")
                 with Horizontal(classes="toolbar"):
                     yield Button("🔔 Notifications & Alerts…", id="btn-home-notify")
                     yield Button("🎨 Change Theme", id="btn-home-theme")
@@ -19672,6 +19733,25 @@ class BackupManagerApp(App):
                 return (f"This mount would turn sync job '{j.get('label') or j['id']}' into a loop. {problem}")
         return None
 
+    def _mount_guard(self, kind: str, src: str, path: str, editing: dict | None, proceed) -> None:
+        """Never two mounts on one folder; the same thing mounted twice only after 'Mount anyway'."""
+        clash, dups = mount_conflicts(self.state, getattr(self, "fstab_entries", None) or
+                                      parse_fstab(FSTAB_PATH.read_text() if FSTAB_PATH.exists() else ""),
+                                      kind, src, path, editing)
+        if clash:
+            self._result("Mount point already in use", False, clash + "\n\nEach mount needs its own empty folder — "
+                                                                    "nothing was changed.")
+            return
+        if dups:
+            self._confirm("⚠️ Already mounted elsewhere",
+                          f"[bold]{src}[/bold] is already mounted:\n" + "\n".join(f"• {d}" for d in dups) +
+                          f"\n\nMounting it a second time at {path} works, but two mounts of the same place "
+                          "double the network traffic and caches, and changes can look out of date in one of "
+                          "them. Usually one mount and a link (ln -s) to it is better.",
+                          "Mount anyway", proceed, "warning")
+            return
+        proceed()
+
     def _save_mount_entry(self, res: dict) -> None:
         old = next((m for m in self.state["mounts"] if m["name"] == res["name"]), None)
         unit_path = generate_mount_service(res)
@@ -19934,6 +20014,8 @@ class BackupManagerApp(App):
             "home-running": ("Job", "Started by", "Running for", "Progress", "Latest"),
             "home-health": ("", "Job", "Kind", "Last success", "Last run", "Repository check", "Size (growth)"),
             "home-syncs": ("", "Sync job", "Mode", "From", "To", "Runs", "Status", "Last run"),
+            "home-mounts": ("", "Mount", "What", "Mounted at", "Kind", "Status"),
+            "home-remotes": ("", "Remote", "Type", "Status", "Checked"),
             "br-table": ("Plan", "Repository", "Folders (snapshot ← this computer)", "Schedule", "Retention",
                          "Host / Tags", "Timer", "Last Run"),
             "wg-table": ("Tunnel", "Role", "Address", "Port / Endpoint", "Peers", "Routing", "State", "At Boot"),
@@ -22339,6 +22421,10 @@ class BackupManagerApp(App):
                     status, last = "?", "—"
                 syncs.append((j, status, last))
             self.call_from_thread(self._home_syncs_render, syncs)
+            self.call_from_thread(self._home_mounts_render, self._home_mount_rows())
+            if time.time() - getattr(self, "_remote_check_at", 0) > 300:   # remotes: every 5 minutes
+                self._remote_check_at = time.time()
+                self._home_remote_check()
 
         self.run_worker(work_, thread=True, group="home-health", exclusive=True)
 
@@ -22362,6 +22448,107 @@ class BackupManagerApp(App):
         t.display = bool(rows)
         lbl.update(f"📋 Backup health — {len(rows)} job(s)" + (f", [bold]{nbad} need attention[/bold]" if nbad else
                                                                 ", all fine") if rows else "📋 Backup health — no jobs yet")
+
+    def _home_mount_rows(self) -> list[tuple]:
+        """rclone mounts and network / extra fstab mounts, with whether they're mounted right now."""
+        mounted = {os.path.normpath(mp): src for src, mp, _t in _proc_mounts()}
+        rows = []
+        for m in self.state.get("mounts", []):
+            mp = os.path.normpath(os.path.expanduser(m.get("mount_point", "")))
+            unit = m.get("unit_name") or f"rclone-mount-{m['name']}.service"
+            ok_u, active = run_systemctl_user("is-active", unit)
+            active = (active or "").strip() or "unknown"
+            if mp in mounted:
+                flag, st = "✅", "mounted"
+            elif not m.get("enable", True):
+                flag, st = "○", "off"
+            else:
+                flag, st = "❌", f"not mounted (service {active})"
+            rows.append((flag, m["name"], m.get("remote", ""), mp, "rclone (systemd user)", st))
+        try:
+            fst = parse_fstab(FSTAB_PATH.read_text()) if FSTAB_PATH.exists() else []
+        except OSError:
+            fst = []
+        net = ("cifs", "smb3", "nfs", "nfs4", "sshfs", "fuse.sshfs", "fuse.rclone", "davfs")
+        for e in fst:
+            if e["disabled"] or e["file"] in ("none", "swap", "/") or e["file"].startswith(("/boot", "/proc", "/sys")):
+                continue
+            if e["type"] not in net and "backupmanager" not in (e.get("label") or ""):
+                continue   # the system's own disks stay on the fstab page
+            fp = os.path.normpath(e["file"])
+            on_demand = "noauto" in e["options"] or "x-systemd.automount" in e["options"]
+            if fp in mounted:
+                flag, st = "✅", "mounted"
+            elif on_demand:
+                flag, st = "○", "mounts when used" if "automount" in e["options"] else "not mounted (noauto)"
+            else:
+                flag, st = "❌", "not mounted"
+            rows.append((flag, e.get("label") or fp.rsplit("/", 1)[-1], e["spec"], fp, f"fstab ({e['type']})", st))
+        return rows
+
+    def _home_mounts_render(self, rows: list[tuple]) -> None:
+        try:
+            t = self.query_one("#home-mounts", DataTable)
+            lbl = self.query_one("#home-mounts-label", Label)
+        except Exception:
+            return
+        t.clear()
+        for r in rows:
+            t.add_row(*r)
+        t.display = bool(rows)
+        bad = sum(r[0] == "❌" for r in rows)
+        lbl.update(f"🗂️ Mounts — {len(rows)}" + (f", [bold]{bad} not mounted[/bold]" if bad else ", all fine")
+                   if rows else "🗂️ Mounts — none")
+
+    def _home_remote_check(self) -> None:
+        remotes = [r for r in getattr(self, "remotes_list", [])]
+        if not remotes or not shutil.which("rclone"):
+            self.call_from_thread(self._home_remotes_render, remotes, {})
+            return
+        res: dict[str, tuple[bool, str, float]] = dict(getattr(self, "_remote_status", {}))
+        self.call_from_thread(self._home_remotes_render, remotes, res, True)
+        lock = threading.Lock()
+
+        def one(r: dict) -> None:
+            try:
+                p = subprocess.run(["rclone", "lsd", "--max-depth", "1", "--contimeout", "10s", "--timeout", "20s",
+                                    "--low-level-retries", "1", "--retries", "1", r["name"]],
+                                   capture_output=True, text=True, timeout=45)
+                ok = p.returncode == 0
+                msg = "connected" if ok else ((p.stderr or "").strip().splitlines()[-1:] or ["failed"])[0][-90:]
+            except subprocess.TimeoutExpired:
+                ok, msg = False, "no answer within 45 s"
+            with lock:
+                res[r["name"]] = (ok, msg, time.time())
+
+        ths = [threading.Thread(target=one, args=(r,), daemon=True) for r in remotes]
+        for th in ths:
+            th.start()
+        for th in ths:
+            th.join(60)
+        self._remote_status = res
+        self.call_from_thread(self._home_remotes_render, remotes, res)
+
+    def _home_remotes_render(self, remotes: list[dict], res: dict, checking: bool = False) -> None:
+        try:
+            t = self.query_one("#home-remotes", DataTable)
+            lbl = self.query_one("#home-remotes-label", Label)
+        except Exception:
+            return
+        t.clear()
+        bad = 0
+        for r in remotes:
+            st = res.get(r["name"])
+            if st is None:
+                t.add_row("…", r["name"], r.get("type", ""), "checking…", "")
+                continue
+            bad += not st[0]
+            t.add_row("✅" if st[0] else "❌", r["name"], r.get("type", ""), st[1],
+                      time.strftime("%H:%M", time.localtime(st[2])))
+        t.display = bool(remotes)
+        lbl.update(f"☁️ Remotes — {len(remotes)}" + (" (checking…)" if checking else "") +
+                   (f", [bold]{bad} not reachable[/bold]" if bad else (", all connected" if res and not checking else ""))
+                   if remotes else "☁️ Remotes — none set up")
 
     def _home_syncs_render(self, syncs: list) -> None:
         try:
@@ -25460,7 +25647,8 @@ class BackupManagerApp(App):
                 if ok is None:
                     return
                 text = fstab_with(getattr(self, "fstab_text", None) or FSTAB_PATH.read_text(), entry)
-                self._fs_save(text, f"Added {d['stable']} at {mp}.", mount_after=entry if v["now"] else None)
+                self._mount_guard("fstab", entry["spec"], mp, None, lambda: self._fs_save(
+                    text, f"Added {d['stable']} at {mp}.", mount_after=entry if v["now"] else None))
 
             self.push_screen(FormModal("💽 Check and save", [{"kind": "text", "value": "\n".join(notes)}],
                                        "Save to fstab" + (" & Mount" if v["now"] else ""), "success"), save)
@@ -25734,7 +25922,11 @@ class BackupManagerApp(App):
                 return
             entry = {k: v[k] for k in ("spec", "file", "type", "options", "dump", "pass", "label")}
             text = fstab_with(self.fstab_text, entry, e["line"] if e else None)
-            self._fs_save(text, f"{'Updated' if e else 'Added'} {entry['file']}.")
+            if entry["file"] in ("none", "swap"):
+                self._fs_save(text, f"{'Updated' if e else 'Added'} {entry['file']}.")
+                return
+            self._mount_guard("fstab", entry["spec"], entry["file"], e,
+                              lambda: self._fs_save(text, f"{'Updated' if e else 'Added'} {entry['file']}."))
 
         self.push_screen(FormModal("✏️ Edit fstab entry" if e else "➕ New fstab entry", fields,
                                    "Save", "primary", validate), handle)
@@ -25835,8 +26027,9 @@ class BackupManagerApp(App):
             if not self._prime_sudo():
                 self.set_status("Saving needs sudo; nothing was changed.")
                 return
-            self.set_status("⏳ Connecting…" if x["test"] else "⏳ Saving…")
-            self._fs_netmount_worker(entry, x, None if x["guest"] else cred)
+            self._mount_guard("fstab", entry["spec"], entry["file"], None, lambda: (
+                self.set_status("⏳ Connecting…" if x["test"] else "⏳ Saving…"),
+                self._fs_netmount_worker(entry, x, None if x["guest"] else cred)))
 
         self.push_screen(FormModal("🗂 Connect an SMB / Windows share", fields, "Save & Mount", "success"), go)
 
@@ -25941,8 +26134,9 @@ class BackupManagerApp(App):
                 if not self._prime_sudo():
                     self.set_status("Saving needs sudo; nothing was changed.")
                     return
-                self.set_status("⏳ Connecting…" if x["test"] else "⏳ Saving…")
-                self._fs_netmount_worker(entry, spec, None)
+                self._mount_guard("fstab", entry["spec"], entry["file"], None, lambda: (
+                    self.set_status("⏳ Connecting…" if x["test"] else "⏳ Saving…"),
+                    self._fs_netmount_worker(entry, spec, None)))
 
             self.push_screen(FormModal("🗂 Connect an NFS share",
                                        [{"kind": "note", "value": "Step 3 of 3 — check and save."},
@@ -30698,7 +30892,8 @@ class BackupManagerApp(App):
             if bid == "btn-remote-mount":
                 def handle_new_mount(res: dict | None) -> None:
                     if res:
-                        self._save_mount_entry(res)
+                        self._mount_guard("rclone", res["remote"], res["mount_point"], None,
+                                          lambda: self._save_mount_entry(res))
 
                 self.push_screen(MountEditorModal(remotes=self.remotes_list, preset_remote=rname,
                                                   validate=lambda r: self._validate_mount(r, None)),
@@ -30754,7 +30949,8 @@ class BackupManagerApp(App):
         elif bid == "btn-add-mount":
             def handle_mount_result(res: dict | None) -> None:
                 if res:
-                    self._save_mount_entry(res)
+                    self._mount_guard("rclone", res["remote"], res["mount_point"], None,
+                                      lambda: self._save_mount_entry(res))
 
             self.push_screen(MountEditorModal(remotes=self.remotes_list,
                                               validate=lambda r: self._validate_mount(r, None)),
@@ -30767,7 +30963,8 @@ class BackupManagerApp(App):
 
                 def handle_edit_result(res: dict | None) -> None:
                     if res:
-                        self._save_mount_entry(res)
+                        self._mount_guard("rclone", res["remote"], res["mount_point"], target_mount,
+                                          lambda: self._save_mount_entry(res))
 
                 self.push_screen(MountEditorModal(existing=target_mount, remotes=self.remotes_list,
                                                   validate=lambda r: self._validate_mount(r, target_mount)),

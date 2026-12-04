@@ -285,9 +285,21 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.19
+### 2026.12.02.10 – 2026.12.04.21
 
 **New**
+- **Config Backup list covers every location** (2026.12.04.21): the default folder, the Location / Folder at the top
+  and every schedule's destinations (local and remotes), with Schedule and Stored in columns; Enter on a backup to
+  restore or delete it (wherever it is). Run reports start with the schedule's name and where the archive went.
+- **New schedules save to ~/backupmanager-config-backups by default** (a ticked checkbox you can untick), and saving
+  a schedule that shares a destination with another one asks whether to drop it from this schedule, from the other
+  one, or keep both.
+- **SSH sessions need a key too** (2026.12.04.21): only setting up SSH (installing a key) may use a password.
+- **SSH key policy** (2026.12.04.20): mounts, sync jobs (rsync over SSH, rclone SFTP remotes), backup repositories
+  (restic sftp:, borg ssh://, rclone SFTP remotes, extra destinations), Manage a Remote System, Harden SSH and
+  WireGuard deployment only work with hosts that let you log in with an SSH key. An rclone SFTP remote that logs in
+  with a password is refused for them. A password is still fine for setting SSH up (installing a key) and for an
+  interactive session. Each refusal says how to set up the key.
 - **Config Backup page** (2026.12.04.19): 🗑 Delete Selected Backup… (local file or on a remote); the backups list
   says where it's looking and how many it found; Enter on a backup offers Restore / Delete, on a schedule its own
   actions; switching Location to a remote fills in that remote's schedule folder. The schedule button is now

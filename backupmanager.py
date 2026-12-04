@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.35"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.36"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -5590,6 +5590,8 @@ def scan_existing_services(state: dict) -> dict:
         if not directory.exists():
             continue
         for unit_file in sorted(directory.glob("*.service")):
+            if str(unit_file) in state.get("ignored_mount_units", []):
+                continue        # the user removed it from the list and chose to leave the service alone
             try:
                 content = unit_file.read_text(errors="replace")
             except Exception:
@@ -18989,11 +18991,22 @@ class BackupManagerApp(App):
             for m in self.state.get("mounts", []):
                 if _spec_uses_remote(m.get("remote", ""), prefix):
                     svc = m.get("unit_name") or f"rclone-mount-{m['name']}.service"
+                    if m.get("scope") == "system":       # a system service found on the computer: needs sudo
+                        if not self._prime_sudo():
+                            keep_mounts.append(m)
+                            continue
+                        self._sudo_systemctl("disable", "--now", svc)
+                        unmount_path_lazy(m["mount_point"])
+                        subprocess.run(["sudo", "-n", "rm", "-f", m.get("unit_path") or str(SYSTEMD_SYSTEM_DIR / svc)],
+                                       capture_output=True)
+                        self._sudo_systemctl("daemon-reload")
+                        removed_mounts += 1
+                        continue
                     run_systemctl_user("disable", "--now", svc)
                     unmount_path_lazy(m["mount_point"])
-                    svc_file = SYSTEMD_USER_DIR / svc
-                    if svc_file.exists():
-                        svc_file.unlink()
+                    for svc_file in {SYSTEMD_USER_DIR / svc, Path(m.get("unit_path") or SYSTEMD_USER_DIR / svc)}:
+                        if svc_file.exists():
+                            svc_file.unlink()
                     removed_mounts += 1
                 else:
                     keep_mounts.append(m)
@@ -24125,6 +24138,85 @@ class BackupManagerApp(App):
                       "🔗 Use This Computer's rclone Config.[/dim]\n\nEach plan is tested right after the switch "
                       "(remote reachable, repository found and opened); a plan that fails the test is switched back.",
                       "Switch & test", yes, "primary")
+
+    # ----- removing an rclone mount (user units made here, or system units found on the computer) -----
+    def _sudo_systemctl(self, *args: str) -> tuple[bool, str]:
+        r = subprocess.run(["sudo", "-n", "systemctl", *args], capture_output=True, text=True)
+        return r.returncode == 0, (r.stderr or r.stdout).strip()
+
+    def _remove_mount(self, mount: dict) -> None:
+        svc = mount.get("unit_name") or f"rclone-mount-{mount['name']}.service"
+        system = mount.get("scope") == "system"
+        path = mount.get("unit_path") or str((SYSTEMD_SYSTEM_DIR if system else SYSTEMD_USER_DIR) / svc)
+        where = (f"a system service ({path}) — not one this tool made; removing it needs sudo" if system
+                 else f"a user service ({path})")
+
+        def drop_from_list() -> None:
+            self.state["mounts"] = [m for m in self.state["mounts"] if m is not mount]
+
+        def remove(v: dict | None) -> None:
+            if v is None:
+                return
+            if v.get("how") == "forget":
+                drop_from_list()
+                ign = self.state.setdefault("ignored_mount_units", [])
+                if path not in ign:
+                    ign.append(path)
+                save_state(self.state)
+                self.refresh_all()
+                self._result(f"Mount {mount['name']}", True, f"Removed from the list — {svc} itself is untouched and "
+                             "keeps running, and it won't be added back when the tool starts.")
+                return
+            notes = []
+            if system:
+                if not self._prime_sudo():
+                    self._result(f"Mount {mount['name']}", False, "Removing a system service needs sudo — nothing "
+                                 "was changed.")
+                    return
+                ok, out = self._sudo_systemctl("disable", "--now", svc)
+                notes.append("⏹ stopped and disabled" if ok else f"⚠️ disable: {out}")
+                unmount_path_lazy(mount["mount_point"])
+                r = subprocess.run(["sudo", "-n", "rm", "-f", path], capture_output=True, text=True)
+                gone = r.returncode == 0 and not Path(path).exists()
+                notes.append(f"🗑 deleted {path}" if gone else f"❌ couldn't delete {path}: {(r.stderr or '').strip()}")
+                self._sudo_systemctl("daemon-reload")
+                self._sudo_systemctl("reset-failed", svc)
+            else:
+                ok, out = run_systemctl_user("disable", "--now", svc)
+                notes.append("⏹ stopped and disabled" if ok else f"⚠️ disable: {out}")
+                unmount_path_lazy(mount["mount_point"])
+                gone = True
+                for f in {Path(path), SYSTEMD_USER_DIR / svc}:
+                    try:
+                        if f.exists():
+                            f.unlink()
+                            notes.append(f"🗑 deleted {f}")
+                    except OSError as e:
+                        gone = False
+                        notes.append(f"❌ couldn't delete {f}: {e.strerror}")
+                run_systemctl_user("daemon-reload")
+                run_systemctl_user("reset-failed", svc)
+            if gone:
+                drop_from_list()
+                ign = self.state.get("ignored_mount_units", [])
+                if path in ign:
+                    ign.remove(path)
+            save_state(self.state)
+            self.refresh_all()
+            if self.log_streaming:
+                self.restart_log_stream()
+            self._result(f"Mount {mount['name']}", gone, "\n".join(notes) + (
+                "" if gone else "\n\nThe service file is still there, so it would come back the next time the tool "
+                                "starts — it stays in the list until it can be deleted (or choose 'only remove it "
+                                "from this list')."))
+
+        self.push_screen(FormModal(f"Remove the mount {mount['name']}?", [
+            {"kind": "note", "value": f"{mount.get('remote', '')} → {mount['mount_point']}\nIt's {where}."},
+            {"kind": "select", "id": "how", "label": "What should happen?", "value": "delete", "options": [
+                ("Stop it, unmount it and delete the service (it won't come back)", "delete"),
+                ("Only remove it from this list — leave the service running", "forget")]},
+            {"kind": "note", "value": "[dim]Files on the remote aren't touched either way.[/dim]"}],
+            "Remove", "error"), remove)
 
     # ----- plugins -----
     def _plugins_startup(self) -> None:
@@ -31719,27 +31811,22 @@ class BackupManagerApp(App):
 
         elif bid == "btn-del-mount":
             mt = self.query_one("#mounts-table", DataTable)
-            if mt.cursor_row is not None and len(self.state["mounts"]) > 0:
-                idx = mt.cursor_row
-                mount = self.state["mounts"].pop(idx)
-                svc = mount.get("unit_name") or f"rclone-mount-{mount['name']}.service"
-                run_systemctl_user("disable", "--now", svc)
-                unmount_path_lazy(mount["mount_point"])
-                svc_file = SYSTEMD_USER_DIR / svc
-                if svc_file.exists():
-                    svc_file.unlink()
-                run_systemctl_user("daemon-reload")
-                save_state(self.state)
-                self.refresh_all()
-                if self.log_streaming:
-                    self.restart_log_stream()
-                self.set_status(f"Removed {svc}")
+            if mt.cursor_row is not None and 0 <= mt.cursor_row < len(self.state["mounts"]):
+                self._remove_mount(self.state["mounts"][mt.cursor_row])
 
         elif bid == "btn-start-mount":
             mt = self.query_one("#mounts-table", DataTable)
             if mt.cursor_row is not None and len(self.state["mounts"]) > 0:
                 mount = self.state["mounts"][mt.cursor_row]
                 svc = mount.get("unit_name") or f"rclone-mount-{mount['name']}.service"
+                if mount.get("scope") == "system":
+                    if not self._prime_sudo():
+                        return
+                    self._sudo_systemctl("reset-failed", svc)
+                    ok, out = self._sudo_systemctl("restart", svc)
+                    self.refresh_all()
+                    self.set_status(f"Restarted {svc} (system service)" if ok else f"Error: {out}")
+                    return
                 run_systemctl_user("reset-failed", svc)
                 ok, out = run_systemctl_user("restart", svc)
                 self.refresh_all()
@@ -31750,7 +31837,12 @@ class BackupManagerApp(App):
             if mt.cursor_row is not None and len(self.state["mounts"]) > 0:
                 mount = self.state["mounts"][mt.cursor_row]
                 svc = mount.get("unit_name") or f"rclone-mount-{mount['name']}.service"
-                ok, out = run_systemctl_user("stop", svc)
+                if mount.get("scope") == "system":
+                    if not self._prime_sudo():
+                        return
+                    ok, out = self._sudo_systemctl("stop", svc)
+                else:
+                    ok, out = run_systemctl_user("stop", svc)
                 unmount_path_lazy(mount["mount_point"])
                 self.refresh_all()
                 self.set_status(f"Stopped {svc}" if ok else f"Error: {out}")

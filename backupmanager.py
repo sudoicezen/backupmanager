@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.52"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.53"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -281,6 +281,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     ],
     "cat-backup": [
         ("🛟 Recovery Scorecard: Am I Protected?", "view-recovery"),
+        ("🔒 Ransomware Protection: Can My Backups Be Deleted?", "view-ransom"),
         ("Restic: Backups & Schedules", "view-restic"),
         ("Borg: Backups & Schedules", "view-borg"),
         ("Kopia: Backups & Schedules", "view-kopia"),
@@ -14856,6 +14857,97 @@ def find_unprotected(state: dict, protected: list[str], repo_dirs: set[str]) -> 
     return out
 
 
+# =========================================================================================
+# --- 🔒 RANSOMWARE PROTECTION: could something that takes over this computer delete its backups? ---
+# =========================================================================================
+RANSOM_GUIDE = """Ransomware (or anyone who takes over this computer) can delete the backups too — if this computer is
+allowed to. A backup only survives that if the place it's stored refuses deletions from here.
+
+Ways to get there, from simplest:
+
+1. Append-only Borg repositories
+   Borg can mark a repository append-only: new backups are added, nothing is ever really deleted (a delete is
+   only recorded, and can be undone on the server). 🔒 Make Borg Append-only does it here.
+   ⚠ Pruning then no longer frees space — prune from a trusted machine, or switch it off briefly.
+   Over SSH it's even better to force it on the server, in ~/.ssh/authorized_keys of the backup account:
+     command="borg serve --append-only --restrict-to-path /path/to/repo",restrict ssh-ed25519 AAAA… backup-key
+   (use a key that's only for backups — that line stops the key from doing anything else).
+
+2. restic with an append-only REST server
+   On another machine (a NAS, a Raspberry Pi…), run restic's rest-server with --append-only, or rclone:
+     rest-server --path /srv/restic --append-only --private-repos
+     rclone serve restic --addr :8000 --append-only /srv/restic
+   and use rest:http://that-machine:8000/repo as the repository. Backups can be added, not deleted. Prune on the
+   server itself.
+
+3. Cloud storage keys that can't delete
+   • Backblaze B2: create an application key for the bucket WITHOUT the deleteFiles capability, and keep the
+     bucket's "keep all versions" lifecycle. With rclone, also set hard_delete = false (the default).
+   • S3 / Wasabi / MinIO: turn on Object Lock (governance or compliance mode) with a retention period, or give the
+     key a policy without s3:DeleteObject.
+   • Restic / Kopia over such a remote: backups still work; forget / prune must run from somewhere that has a
+     deleting key.
+
+4. An offline copy
+   A USB disk you plug in now and then, back up to, and unplug (rotate two). Nothing on the network can touch it.
+
+5. Snapshots on the backup server
+   ZFS or Btrfs snapshots taken by the backup server itself (not by this computer) protect even a repository
+   this computer can write to.
+"""
+
+
+def ransom_assess(dest: str, engine: str) -> tuple[str, str]:
+    """(grade, why) — can this computer delete what's stored at dest?"""
+    d = (dest or "").strip()
+    if d.startswith("rest:"):
+        return "🟡", "REST server — protected only if it runs with --append-only (can't be seen from here)"
+    if engine == "borg":
+        rc, out = _run_quiet(["borg", "config", d, "append_only"], timeout=30) if shutil.which("borg") else (1, "")
+        if rc == 0 and out.strip() == "1":
+            return "✅", "Borg repository is append-only"
+        if d.startswith(("ssh://",)) or is_ssh_location(d):
+            return "🟡", "Borg over SSH — protected only if the server forces --append-only for this key"
+        return "❌", "Borg repository isn't append-only — this computer can delete or prune it"
+    if d.startswith("sftp:") or is_ssh_location(d):
+        return "❌", "SFTP / SSH — this computer's key can delete files there"
+    if is_rclone_remote(d) or d.startswith(("rclone:", "s3:", "b2:", "azure:", "gs:")):
+        name = d.split(":", 2)[1] if d.startswith("rclone:") else d.split(":", 1)[0]
+        try:
+            rt = remote_type(name) if (is_rclone_remote(d) or d.startswith("rclone:")) else name
+        except Exception:  # noqa: BLE001
+            rt = name
+        return "🟡", (f"cloud / remote storage ({rt or 'remote'}) — protected only if its key can't delete, or "
+                      "Object Lock / versioning is on (can't be seen from here)")
+    if d.startswith(("/", "~")):
+        typ = _mount_of(os.path.expanduser(d))[2]
+        if typ in NETWORK_FS:
+            return "❌", f"network share ({typ}) — writable from here, so deletable"
+        return "❌", "on this computer — anything that takes it over can delete it"
+    return "🟡", "unknown storage"
+
+
+def ransom_report(state: dict) -> list[dict]:
+    rows = []
+    for kind, lst in (("restic", state.get("restic_jobs", [])), ("engine", state.get("backup_jobs", [])),
+                      ("backrest", state.get("backrest_jobs", []))):
+        for j in lst:
+            eng = j.get("engine", "borg") if kind == "engine" else "restic"
+            repos = [r["repo"] for r in restic_repos(j)] if kind != "backrest" else [j.get("uri") or j.get("repo", "")]
+            for r in repos:
+                g, why = ransom_assess(r, eng)
+                rows.append({"grade": g, "job": j.get("plan_id") or j["name"], "engine": eng, "kind": kind,
+                             "repo": r, "why": why, "jobref": j})
+    for j in state.get("syncs", []):
+        if j.get("mode") in ("oneway", "copy"):
+            for d in sync_dests(j):
+                g, why = ransom_assess(d, "sync")
+                rows.append({"grade": "❌" if g != "✅" else g, "job": j.get("label") or j["id"], "engine": "sync",
+                             "kind": "sync", "repo": d, "why": why + " — and a mirror copies damage across",
+                             "jobref": j})
+    return rows
+
+
 def health_flag(r: dict) -> str:
     if r["last_ok"] is False or r.get("needs_repair") or "❌" in (r.get("check") or ""):
         return "❌"
@@ -19655,6 +19747,15 @@ class BackupManagerApp(App):
                 yield Label("🔍 Not backed up — places that usually matter that no job covers (Enter on one to back "
                             "it up):", classes="section-header")
                 yield DataTable(id="rec-missing")
+            with Vertical(id="view-ransom", classes="view-pane"):
+                yield Label("[bold]🔒 Could ransomware delete your backups?[/bold] Anything that takes over this "
+                            "computer can delete the backups it's allowed to delete. Each destination is checked "
+                            "below; Enter on one for how to protect it.", classes="hint")
+                yield Label("", id="ransom-summary")
+                with Horizontal(classes="toolbar"):
+                    yield Button("🔄 Refresh", variant="primary", id="btn-ransom-refresh")
+                    yield Button("📖 How to protect backups", id="btn-ransom-guide")
+                yield DataTable(id="ransom-table")
             with Vertical(id="view-trash", classes="view-pane"):
                 yield Label("[bold]♻ Deleted jobs[/bold] — when you remove a mount, sync job, backup job, Backrest plan "
                             "or snapshot schedule, its settings and the files it needed (services, timers, scripts) "
@@ -19724,6 +19825,7 @@ class BackupManagerApp(App):
         self.module_row_menus["scp-table"] = self._scp_row_menu
         self.module_row_menus["rec-table"] = self._rec_row_menu
         self.module_row_menus["rec-missing"] = self._rec_missing_menu
+        self.module_row_menus["ransom-table"] = self._ransom_row_menu
         rt = self.query_one("#remotes-table", DataTable)
         rt.add_columns("Remote Name", "Type", "Used In")
         rt.cursor_type = "row"
@@ -21718,6 +21820,7 @@ class BackupManagerApp(App):
             "trash-table": ("Deleted", "What", "Name", "Files kept"),
             "rec-table": ("", "Folder", "Copies", "Storage", "Off-site", "Newest backup", "Proven", "Protected by"),
             "rec-missing": ("Folder", "What it is", "Note"),
+            "ransom-table": ("", "Job", "Tool", "Stored at", "Why"),
             "br-table": ("Plan", "Repository", "Folders (snapshot ← this computer)", "Schedule", "Retention",
                          "Host / Tags", "Timer", "Last Run"),
             "wg-table": ("Tunnel", "Role", "Address", "Port / Endpoint", "Peers", "Routing", "State", "At Boot"),
@@ -25616,6 +25719,93 @@ class BackupManagerApp(App):
             {"kind": "note", "value": "[dim]Files on the remote aren't touched either way.[/dim]"}],
             "Remove", "error", agree=lambda v: v.get("how") == "delete", agree_footer=AGREE_RESTORABLE), remove)
 
+    # ----- 🔒 ransomware protection -----
+    def _ransom_refresh(self) -> None:
+        try:
+            self.query_one("#ransom-summary", Label).update("⏳ Checking every backup destination…")
+        except Exception:
+            return
+        self._ransom_worker()
+
+    @work(thread=True, exclusive=True, group="ransom")
+    def _ransom_worker(self) -> None:
+        rows = ransom_report(self.state)
+        self.call_from_thread(self._ransom_show, rows)
+
+    def _ransom_show(self, rows: list[dict]) -> None:
+        self.ransom_rows = rows
+        try:
+            t = self.query_one("#ransom-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        for r in rows:
+            t.add_row(r["grade"], r["job"], r["engine"], r["repo"][:60], r["why"][:110])
+        if not rows:
+            t.add_row("", "No backup jobs yet", "", "", "")
+        good = sum(r["grade"] == "✅" for r in rows)
+        maybe = sum(r["grade"] == "🟡" for r in rows)
+        bad = sum(r["grade"] == "❌" for r in rows)
+        self.query_one("#ransom-summary", Label).update(
+            f"✅ {good} protected · 🟡 {maybe} depend on the server or the key · ❌ {bad} deletable from here"
+            + ("   —   aim for at least one ✅ (or an offline USB copy) per important folder" if bad or maybe else ""))
+
+    def _ransom_row_menu(self) -> list:
+        r = self._table_row("ransom-table", getattr(self, "ransom_rows", []))
+        if not r:
+            return []
+        items = [("📖 How to protect this kind of storage", lambda: self._show_text(
+            "📖 Protecting backups from ransomware", RANSOM_GUIDE))]
+        if r["engine"] == "borg" and r["grade"] != "✅":
+            items.insert(0, ("🔒 Make this Borg repository append-only…", lambda: self._borg_append_only(r)))
+        if r["engine"] == "borg" and (r["repo"].startswith("ssh://") or is_ssh_location(r["repo"])):
+            items.insert(1, ("📋 The authorized_keys line that forces append-only on the server",
+                             lambda: self._borg_ssh_line(r)))
+        if r["grade"] == "✅" and r["engine"] == "borg":
+            items.insert(0, ("🔓 Allow deletions again (prune)…", lambda: self._borg_append_only(r, off=True)))
+        return items
+
+    def _borg_append_only(self, r: dict, off: bool = False) -> None:
+        j = r["jobref"]
+        pf = next((x.get("password_file", "") for x in restic_repos(j) if x["repo"] == r["repo"]), "")
+
+        def go() -> None:
+            env = {**os.environ, "BORG_PASSCOMMAND": f"cat {shlex.quote(pf)}", "BORG_RSH": "ssh -o BatchMode=yes"}
+            try:
+                p = subprocess.run(["borg", "config", r["repo"], "append_only", "0" if off else "1"],
+                                   capture_output=True, text=True, env=env, timeout=120)
+                ok, out = p.returncode == 0, (p.stderr or p.stdout).strip()
+            except (OSError, subprocess.TimeoutExpired) as e:
+                ok, out = False, str(e)
+            if ok and not off and j.get("prune_weekly", True):
+                note = ("\n\n⚠️ This job still prunes — pruning an append-only repository doesn't free space (it's "
+                        "only recorded). Turn pruning off in the job, or prune from a trusted machine.")
+            else:
+                note = ""
+            self._result("🔒 Borg append-only", ok, (("Deletions are allowed again." if off else
+                                                     "The repository is append-only now: backups can be added, not "
+                                                     "deleted.") + note) if ok else f"borg config failed: {out[-800:]}")
+            self._ransom_refresh()
+        if off:
+            self._confirm("🔓 Allow deletions again?", f"{r['repo']} stops being append-only: this computer (and "
+                          "anything that takes it over) can delete and prune its backups again.", "Allow Deletions", go)
+        else:
+            self._confirm("🔒 Make it append-only?", f"{r['repo']}: from now on backups can be added but not deleted "
+                          "from here. Pruning no longer frees space (prune from a trusted machine instead).",
+                          "Make Append-only", go, "warning")
+
+    def _borg_ssh_line(self, r: dict) -> None:
+        repo = r["repo"]
+        m = re.match(r"^(?:ssh://)?([^@/]+@)?([^:/]+)(?::\d+)?[:/](.*)$", repo)
+        path = ("/" + m.group(3).lstrip("/")) if m and repo.startswith("ssh://") else (m.group(3) if m else "/path/to/repo")
+        line = (f'command="borg serve --append-only --restrict-to-path {path}",restrict '
+                "ssh-ed25519 AAAA…your-backup-key… backup-key")
+        self._show_text("📋 Force append-only on the server", "Put this line (with this computer's public key) in "
+                        "~/.ssh/authorized_keys of the backup account on the server — replacing the plain line for "
+                        "that key. The key can then only add Borg backups to that repository: no shell, no deleting.\n\n"
+                        f"{line}\n\nUse a key that's only for backups (it can't log in normally any more). This "
+                        "computer's keys are listed on SSH → 🔑 Hosts & Keys (📋 Copy Public Key).")
+
     # ----- 🛟 recovery scorecard -----
     def _rec_refresh(self) -> None:
         try:
@@ -26096,6 +26286,8 @@ class BackupManagerApp(App):
             self._trash_refresh()
         if view_id == "view-recovery":
             self._rec_refresh()
+        if view_id == "view-ransom":
+            self._ransom_refresh()
 
     def _modules_refresh(self) -> None:
         try:
@@ -35062,6 +35254,12 @@ class BackupManagerApp(App):
         if bid and self._handle_module_button(bid):
             return
         if bid and self._handle_trash_button(bid):
+            return
+        if bid in ("btn-ransom-refresh", "btn-ransom-guide"):
+            if bid == "btn-ransom-guide":
+                self._show_text("📖 Protecting backups from ransomware", RANSOM_GUIDE)
+            else:
+                self._ransom_refresh()
             return
         if bid in ("btn-rec-refresh", "btn-rec-rule"):
             if bid == "btn-rec-rule":

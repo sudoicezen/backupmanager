@@ -285,9 +285,13 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.50
+### 2026.12.02.10 – 2026.12.04.51
 
 **New**
+- **Cancel a transfer from anywhere** (2026.12.04.51): besides ⏹ Cancel Transfer in the progress window, a running
+  scp copy can be stopped (or its window shown again) from Recent File Copies (Enter on it — it shows ⏳ and the %),
+  the ⏹ Cancel a Running Transfer… / 📈 Show a Transfer's Progress… actions, and the host's own menu. After a
+  cancel you're offered to delete the partial copy — only when it didn't exist before the transfer started.
 - **scp shows its progress** (2026.12.04.50): a progress window with a bar, how much is copied of the total, the
   speed and the time left (measured on the receiving side; the size is checked first). ⏹ Cancel stops the copy;
   Hide keeps it running and a notice says when it's done. scp and the size checks share one SSH connection, so

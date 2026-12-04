@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.50"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.51"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -16451,7 +16451,8 @@ def task_word(title: str) -> str:
     t = title.lower()
     for keys, word in ((("check",), "Check"), (("drill",), "Drill"), (("restor",), "Restore"), (("unlock",), "Unlock"),
                        (("testing", "test "), "Test"), (("prune",), "Prune"), (("repair",), "Repair"), (("sync",), "Sync"),
-                       (("backup", "backing up", "back up"), "Backup")):
+                       (("backup", "backing up", "back up"), "Backup"),
+                       (("uploading", "downloading", "copying"), "Transfer")):
         if any(k in t for k in keys):
             return word
     return ""
@@ -19496,6 +19497,7 @@ class BackupManagerApp(App):
         self.module_row_menus["fw-table"] = self._fw_row_menu
         self.module_row_menus["sshc-table"] = self._sshc_row_menu
         self.module_row_menus["ssh-hosts-table"] = self._ssh_hosts_row_menu
+        self.module_row_menus["scp-table"] = self._scp_row_menu
         rt = self.query_one("#remotes-table", DataTable)
         rt.add_columns("Remote Name", "Type", "Used In")
         rt.cursor_type = "row"
@@ -26467,6 +26469,8 @@ class BackupManagerApp(App):
                         "SSH tabs — key login only, like every SSH feature. You're asked before anything existing is "
                         "overwritten.", classes="hint")
             with Horizontal(classes="toolbar"):
+                yield Button("⏹ Cancel a Running Transfer…", variant="error", id="btn-scp-cancel")
+                yield Button("📈 Show a Transfer's Progress…", id="btn-scp-show")
                 yield Button("⬆ Upload to a Host…", variant="success", id="btn-scp-up")
                 yield Button("⬇ Download from a Host…", variant="primary", id="btn-scp-down")
                 yield Button("🔁 Run Selected Again", id="btn-scp-again")
@@ -26537,7 +26541,8 @@ class BackupManagerApp(App):
         for e in self.scp_rows:
             t.add_row(time.strftime("%m-%d %H:%M", time.localtime(e.get("when", 0))),
                       "⬆ upload" if e["dir"] == "up" else "⬇ download", e["host_label"], e["src"][:60], e["dst"][:60],
-                      e.get("result", ""))
+                      (f"⏳ {self.scp_active[e['id']]['pct']}" if e.get("id") in getattr(self, "scp_active", {})
+                       else e.get("result", "")))
         if not self.scp_rows:
             t.add_row("", "", "No copies yet", "⬆ Upload or ⬇ Download to start", "", "")
 
@@ -26559,6 +26564,19 @@ class BackupManagerApp(App):
             self.state["scp_history"] = []
             save_state(self.state)
             self.refresh_scp_page()
+        elif bid in ("btn-scp-cancel", "btn-scp-show"):
+            act = getattr(self, "scp_active", {})
+            if not act:
+                self._result("📁 scp", True, "No transfer is running.")
+                return True
+            opts = [(f"{a['title']} — {a['pct']}", k) for k, a in act.items()]
+            fn = self._scp_cancel if bid == "btn-scp-cancel" else self._scp_show
+            if len(opts) == 1:
+                fn(opts[0][1])
+            else:
+                self.push_screen(FormModal("Which transfer?", [{"kind": "select", "id": "k", "label": "Transfer:",
+                                                                "options": opts, "value": opts[0][1]}],
+                                           "Next ›", "primary"), lambda v: v and fn(v["k"]))
         elif bid == "btn-scp-again":
             e = self._table_row("scp-table", getattr(self, "scp_rows", []))
             if e:
@@ -26589,7 +26607,12 @@ class BackupManagerApp(App):
                 ("🛰 Manage this remote system (run backupmanager there)",
                  lambda: self._press_with_row("btn-sshc-manage")),
                 ("📋 Copy the ssh command", lambda: self._press_with_row("btn-sshc-copy")),
-                ("📜 Recent file copies", lambda: self._switch_to_view("view-scp"))]
+                ("📜 Recent file copies", lambda: self._switch_to_view("view-scp"))] + self._scp_host_running(h)
+
+    def _scp_host_running(self, h: dict) -> list:
+        t = self._scp_target(h)
+        return [(f"⏹ Cancel: {a['title']} ({a['pct']})…", (lambda k=k: self._scp_cancel(k)))
+                for k, a in getattr(self, "scp_active", {}).items() if f" {t}" in a["title"]]
 
     def _press_with_row(self, bid: str) -> None:
         self._handle_sshc_button(bid)
@@ -26609,7 +26632,7 @@ class BackupManagerApp(App):
                 ("🛡️ Harden its SSH server…", lambda: act("btn-ssh-harden")),
                 ("🔓 Undo the hardening", lambda: act("btn-ssh-unharden")),
                 ("📜 Recent file copies", lambda: self._switch_to_view("view-scp")),
-                ("- Forget this host", lambda: act("btn-ssh-forget-del"))]
+                ("- Forget this host", lambda: act("btn-ssh-forget-del"))] + self._scp_host_running(h)
 
     def _scp_start(self, direction: str) -> None:
         hosts = self._scp_hosts()
@@ -26762,6 +26785,45 @@ class BackupManagerApp(App):
         except (ValueError, IndexError):
             return 0
 
+    def _scp_cancel(self, key: str) -> None:
+        a = getattr(self, "scp_active", {}).get(key)
+        if a:
+            self._confirm("⏹ Cancel the transfer?", f"{a['title']} ({a['pct']}) stops now. Whatever was already "
+                          "copied stays on the other side — you'll be asked whether to delete that partial copy.",
+                          "Cancel Transfer", a["cancel"], "warning")
+
+    def _scp_show(self, key: str) -> None:
+        a = getattr(self, "scp_active", {}).get(key)
+        if a and a["modal"] not in self.screen_stack:
+            self.push_screen(a["modal"])
+
+    def _scp_row_menu(self) -> list:
+        e = self._table_row("scp-table", getattr(self, "scp_rows", []))
+        if not e or not e.get("src"):
+            return []
+        if e.get("id") in getattr(self, "scp_active", {}):
+            return [("📈 Show its progress", lambda: self._scp_show(e["id"])),
+                    ("⏹ Cancel this transfer…", lambda: self._scp_cancel(e["id"]))]
+        return [("🔁 Run it again", lambda: self._handle_scp_button("btn-scp-again"))]
+
+    def _scp_cleanup_partial(self, h: dict, direction: str, target: str, name: str) -> None:
+        where = target if direction == "down" else f"{self._scp_target(h)}:{target}"
+
+        def rm() -> None:
+            if direction == "down":
+                try:
+                    shutil.rmtree(target) if os.path.isdir(target) and not os.path.islink(target) else os.unlink(target)
+                    ok, out = True, ""
+                except OSError as e:
+                    ok, out = False, e.strerror or str(e)
+            else:
+                rc, out = self._scp_ssh(h, f"rm -rf -- {self._rq(target)}")
+                ok = rc == 0
+            self._result("🗑 Partial copy", ok, f"Deleted {where}." if ok else f"Couldn't delete {where}: {out[-300:]}")
+        self._confirm("Delete the partial copy?", f"The transfer was stopped, so {where} is incomplete. It didn't "
+                      "exist before this transfer started, so deleting it removes only the unfinished copy.",
+                      "Delete It", rm, "warning")
+
     def _scp_run(self, h: dict, direction: str, src: str, dst: str, o: dict) -> None:
         t = self._scp_target(h)
         args = ["scp"] + self._scp_mux() + self._scp_args(h) + ["-r", "-q"]
@@ -26778,7 +26840,7 @@ class BackupManagerApp(App):
         target = os.path.join(dst, name) if direction == "down" else f"{dst.rstrip('/')}/{name}"
         hist = self.state.setdefault("scp_history", [])
         entry = {"when": time.time(), "dir": direction, "target": t, "host_label": h.get("alias") or h["host"],
-                 "src": src, "dst": dst, "opts": o, "result": "⏳"}
+                 "src": src, "dst": dst, "opts": o, "result": "⏳", "id": f"{time.time():.6f}"}
         hist.append(entry)
         del hist[:-30]
         save_state(self.state)
@@ -26793,19 +26855,31 @@ class BackupManagerApp(App):
                 run["proc"].terminate()
         modal = BackupProgressModal(title, cancel)
         self.push_screen(modal)
+        self.scp_active = getattr(self, "scp_active", {})
+        self.scp_active[entry["id"]] = {"title": title, "pct": "starting", "cancel": cancel, "modal": modal}
 
         def show(pct, status) -> None:
+            if entry["id"] in self.scp_active:
+                self.scp_active[entry["id"]]["pct"] = f"{pct:.0f}%" if pct is not None else "running"
             try:
                 modal.set_progress(pct, status, [])
-                modal.query_one("#bp-hide", Button).label = "Hide (keeps copying)"
+                modal.query_one("#bp-hide", Button).label = "Hide (keeps copying — ⏹ Cancel is also in Recent copies)"
             except Exception:  # noqa: BLE001
                 pass
+            if self.current_view == "view-scp":
+                self.refresh_scp_page()
 
         def work() -> None:
             self.call_from_thread(show, None, "Measuring…")
             total = self._scp_size(h, src, remote=(direction == "down"))
             before = self._scp_size(h, target, remote=(direction == "up"))   # an existing copy being replaced
             started = time.time()
+            if run["cancelled"]:            # cancelled while measuring
+                self.scp_active.pop(entry["id"], None)
+                entry["result"] = "⏹"
+                self.call_from_thread(self.refresh_scp_page)
+                self.call_from_thread(modal.finish, False, "⏹ Cancelled before anything was copied.")
+                return
             try:
                 run["proc"] = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             except FileNotFoundError:
@@ -26844,9 +26918,13 @@ class BackupManagerApp(App):
                 msg = f"⏹ Stopped. Part of {name} may already be at {rdst} — copy it again to finish."
             else:
                 msg = f"❌ scp failed (exit {rc}): {err[-600:]}"
+            self.scp_active.pop(entry["id"], None)
+            self.call_from_thread(self.refresh_scp_page)
             self.call_from_thread(modal.finish, ok, msg)
             self.call_from_thread(self.notify, msg.splitlines()[0], severity="information" if ok else "error",
                                   timeout=10)
+            if run["cancelled"] and not before:      # it wasn't there before: offer to remove the partial copy
+                self.call_from_thread(self._scp_cleanup_partial, h, direction, target, name)
         self.run_worker(work, thread=True, group="scp")
 
     # ----- 🔥 Firewall -----

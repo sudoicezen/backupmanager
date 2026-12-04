@@ -285,9 +285,25 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.31
+### 2026.12.02.10 – 2026.12.04.32
 
 **New**
+- **Compose editor & stack backups** (2026.12.04.32, Docker / Podman plugins):
+  - **📝 Edit compose & .env** (Enter on a stack): the compose file and its `.env` side by side, checked as you type.
+    Problems are listed with the line (Enter jumps to it) and a suggestion: tabs used for indenting, YAML syntax
+    errors, misspelled settings (`enviroment` → `environment`), settings at the wrong depth, invalid `restart:`
+    values, `depends_on` / networks / named volumes that don't exist, unquoted `true`/`false` in environment, ports
+    like `22:22` that YAML can misread, `${VARS}` missing from `.env`, and `.env` lines that aren't `NAME=value`.
+    🪄 fixes the simple ones. Saving runs `compose config` on the edited text first and warns if Compose would refuse
+    it; **Save & Apply** also runs `up -d`. The previous version is kept (🕘 Earlier Versions brings it back).
+    Root-owned files are read and saved with sudo, keeping their owner.
+  - **💾 Back up** a stack (or every stack, from the toolbar): just the compose files + `.env`, the stack's folder, or
+    the folder that holds all your stacks — as a tarball now (optionally gpg-encrypted, to a folder, USB drive or
+    remote), added to an existing restic / borg / kopia / tar job, a new scheduled job, or an rclone / rsync sync job.
+    Shows the size first, and offers sudo when some files are only readable by root.
+  - Stacks stay listed after ▶ Down (⏹), **📂 Open a Compose Folder** adds a stack that isn't running, and
+    **➕ New Stack** creates a folder with a commented `compose.yaml` and `.env`.
+  - Plugin files that this version expects newer copies of are fetched (and fingerprint-checked) at start-up.
 - **🧩 Plugins** (2026.12.04.31): every feature area (rclone, rsync, Restic, Borg, Kopia, Tar, Clonezilla, SSH,
   WireGuard, ZFS, Btrfs, Disks/fstab, SMB/NFS shares, Docker, Podman) is now a plugin you turn on or off under
   🧩 Plugins in the menu; only plugins that are on appear in the menu. The home page, config backups, logs, updates,

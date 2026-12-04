@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.47"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.48"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -26676,6 +26676,10 @@ class BackupManagerApp(App):
 
     def _scp_check_and_run(self, h: dict, direction: str, src: str, dst: str, o: dict) -> None:
         """Find out whether the copy would overwrite something, ask if so, then copy."""
+        why = ssh_host_problem(h)
+        if why:   # checked again here, so 🔁 Run Selected Again can't skip it either
+            self._result("SSH key required", False, f"Copying files needs a key login to {self._scp_target(h)}. {why}")
+            return
         name = os.path.basename(src.rstrip("/")) or src
         if direction == "up":
             rc, out = self._scp_ssh(h, f"cd {self._rq(dst)} 2>/dev/null && "

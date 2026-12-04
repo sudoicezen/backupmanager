@@ -285,9 +285,11 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.47
+### 2026.12.02.10 – 2026.12.04.48
 
 **Fixed**
+- 2026.12.04.48: 📁 Copy Files' 🔁 Run Selected Again now checks for a key login too (scp's BatchMode already
+  refused password logins, but the check is now explicit for every copy).
 - 2026.12.04.47: confirming with "I agree" crashed with *ScreenError: Can't await screen.dismiss() from the
   screen's message handler* (e.g. when removing a mount). The confirmation callbacks no longer hand Textual a
   dismiss to await.

@@ -285,9 +285,12 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.03.50
+### 2026.12.02.10 – 2026.12.03.52
 
 **New**
+- **🗄️ Pre-backup Steps / Detect Databases…** button in the add and edit forms (2026.12.03.52) for restic, borg,
+  kopia and tar jobs and Backrest plans: set up database dumps while creating or editing the job — detection uses
+  the folders currently in the form, ▶ Test works before saving, and nothing is written until you press Save.
 - **🔍 Detect databases** (2026.12.03.50, ☰ Actions → Pre-backup Steps): finds running Postgres / MySQL / MariaDB
   containers that belong to the job — by their compose project folder, a folder named after the container, or their
   data being inside the job's folders — reads the user name from the container's settings or the compose / .env
@@ -428,6 +431,8 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
   IPs, and asks you to confirm it.
 
 **Fixed**
+- 2026.12.03.51: Check for Updates could report the previous version for a few minutes after a push
+  (GitHub's file cache); it now asks for the newest commit directly.
 - 2026.12.03.38: Backup Now crashed with "object Worker can't be used in 'await'".
 - 2026.12.03.36: a stylesheet error (invalid border type) stopped the app from starting.
 - Backup Now / Prune Now for restic jobs did nothing, and Backup Now for plans imported from Backrest crashed

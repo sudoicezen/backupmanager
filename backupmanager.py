@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.50"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.52"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -10427,8 +10427,30 @@ UPDATE_SCRIPT_NAME = "backupmanager.py"
 UPDATE_CHECK_INTERVAL = 20 * 3600  # automatic checks at most about once a day
 
 
+_UPDATE_REF: dict = {"sha": "", "at": 0.0}
+
+
+def _update_ref() -> str:
+    """The branch's newest commit id. raw.githubusercontent.com caches a branch name for ~5 minutes, so a
+    check right after a push saw the old version; a commit id is never stale. Falls back to the branch."""
+    if time.time() - _UPDATE_REF["at"] < 60 and _UPDATE_REF["sha"]:
+        return _UPDATE_REF["sha"]
+    try:
+        req = urllib.request.Request(f"https://api.github.com/repos/{UPDATE_REPO}/commits/{UPDATE_BRANCH}",
+                                     headers={"Accept": "application/vnd.github.sha",
+                                              "User-Agent": f"backupmanager/{APP_VERSION}"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            sha = resp.read(100).decode().strip()
+        if re.fullmatch(r"[0-9a-f]{40}", sha):
+            _UPDATE_REF.update(sha=sha, at=time.time())
+            return sha
+    except Exception:
+        pass
+    return UPDATE_BRANCH
+
+
 def _update_url(path: str) -> str:
-    return f"https://raw.githubusercontent.com/{UPDATE_REPO}/{UPDATE_BRANCH}/{path}"
+    return f"https://raw.githubusercontent.com/{UPDATE_REPO}/{_update_ref()}/{path}"
 
 
 def version_tuple(v: str) -> tuple[int, ...]:
@@ -10970,6 +10992,9 @@ class ResticJobModal(ModalScreen[dict | None]):
         self.existing = existing
         self.prefill = prefill
         self.notice = notice
+        src = prefill if (prefill and "pre_steps" in prefill) else (existing or {})
+        self.draft = {"pre_steps": [dict(x) for x in src.get("pre_steps") or []],
+                      "pre_strict": bool(src.get("pre_strict"))}
 
     def compose(self) -> ComposeResult:
         j = self.prefill or self.existing or {}
@@ -11042,6 +11067,12 @@ class ResticJobModal(ModalScreen[dict | None]):
             yield Label("[dim]   Never initialises a new repository; enter the repository's existing password above.[/dim]")
             yield Checkbox("Ensure a .sync safety marker exists in every source folder", value=True, id="r-marker")
 
+            yield Label("Before each backup (database dumps, commands):")
+            with Horizontal(classes="toolbar"):
+                yield Button("🗄️ Pre-backup Steps / Detect Databases…", variant="primary", id="r-presteps")
+                yield Label(presteps_summary(self.draft["pre_steps"], self.draft["pre_strict"]), id="r-presteps-status",
+                            classes="inline-chk")
+
             with Horizontal(classes="modal-buttons"):
                 yield Button("Save & Initialize Backup Job", variant="success", id="save")
                 yield Button("Cancel", id="cancel")
@@ -11059,6 +11090,17 @@ class ResticJobModal(ModalScreen[dict | None]):
             return
         if event.button.id == "r-src-add":
             add_folder_to_textarea(self, self.query_one("#r-src", TextArea))
+            return
+        if event.button.id == "r-presteps":
+            draft = {"name": self.query_one("#r-name", Input).value.strip() or "new-job",
+                     "sources": parse_source_lines(self.query_one("#r-src", TextArea).text), **self.draft}
+
+            def changed() -> None:
+                self.draft = {"pre_steps": draft["pre_steps"], "pre_strict": bool(draft.get("pre_strict"))}
+                self.query_one("#r-presteps-status", Label).update(
+                    presteps_summary(self.draft["pre_steps"], self.draft["pre_strict"]))
+
+            self.app._presteps_dialog("restic", draft, changed)  # type: ignore[attr-defined]
             return
         if event.button.id != "save":
             return
@@ -11109,6 +11151,8 @@ class ResticJobModal(ModalScreen[dict | None]):
                 "raw_pass": raw_pass,
                 "create_marker": create_marker,
                 "import_existing": import_existing,
+                "pre_steps": self.draft["pre_steps"],
+                "pre_strict": self.draft["pre_strict"],
             })
 
 
@@ -12291,6 +12335,15 @@ def detect_databases(folders: list[str]) -> dict:
                 if not any(_inside(r["compose_dir"], d) or r["compose_dir"] == d for r in res["dbs"]):
                     res["stopped"].append(f"{d}: {img}{(' (' + cn + ')') if cn else ''}")
     return res
+
+
+def presteps_summary(steps: list[dict], strict: bool = False) -> str:
+    if not steps:
+        return "[dim]Nothing runs before the backup.[/dim]"
+    dbs = [st["container"] for st in steps if st["type"] in ("postgres", "mysql")]
+    cmds = len(steps) - len(dbs)
+    parts = ([f"dumps {', '.join(dbs)}"] if dbs else []) + ([f"{cmds} command(s)"] if cmds else [])
+    return "✅ Before each backup: " + "; ".join(parts) + (" (skips the backup if one fails)" if strict else "")
 
 
 def pre_hook_script(steps: list[dict], cli: str) -> str:
@@ -15956,6 +16009,8 @@ class FormModal(ModalScreen[dict | None]):
       select:   id, label, options [(label, value)], value
       checkbox: id, label, value
       note:     value (markup line)          text: value (read-only scrollable box)
+      button:   id, label (button text), status (text beside it), on_press(modal) — opens something
+                without closing the form; modal.collect() gives the current values, set_status(id, text)
     validate(values) -> error message or None. Returns {} when there are no fields.
     """
 
@@ -16011,6 +16066,10 @@ class FormModal(ModalScreen[dict | None]):
                     yield Checkbox(short, value=bool(f.get("value")), id=f"f-{f['id']}")
                     if rest:
                         yield Label(rest, classes="check-hint")
+                elif kind == "button":
+                    with Horizontal(classes="toolbar"):
+                        yield Button(f["label"], variant="primary", id=f"f-{f['id']}")
+                        yield Label(f.get("status", ""), id=f"f-{f['id']}-status", classes="inline-chk")
             with Horizontal(classes="modal-buttons"):
                 yield Button(self.confirm_label, variant=self.confirm_variant, id="form-ok")
                 yield Button("Cancel", id="form-cancel")
@@ -16032,8 +16091,27 @@ class FormModal(ModalScreen[dict | None]):
         if bid.startswith("f-") and bid.endswith("-add"):
             add_folder_to_textarea(self, self.query_one(f"#{bid[:-4]}", TextArea))
             return
+        btn = next((f for f in self.fields if f["kind"] == "button" and bid == f"f-{f['id']}"), None)
+        if btn:
+            btn["on_press"](self)
+            return
         if bid != "form-ok":
             return
+        values = self.collect()
+        if self.validate:
+            err = self.validate(values)
+            if err:
+                self.app.notify(err, severity="error", timeout=8)
+                return
+        self.dismiss(values)
+
+    def set_status(self, fid: str, text: str) -> None:
+        try:
+            self.query_one(f"#f-{fid}-status", Label).update(text)
+        except Exception:
+            pass
+
+    def collect(self) -> dict:
         values: dict = {}
         for f in self.fields:
             if f["kind"] not in ("input", "select", "checkbox", "paths", "textarea"):
@@ -16050,12 +16128,7 @@ class FormModal(ModalScreen[dict | None]):
                 values[f["id"]] = bool(w.value)
             elif isinstance(w, TextArea):
                 values[f["id"]] = w.text if f["kind"] == "textarea" else parse_source_lines(w.text)
-        if self.validate:
-            err = self.validate(values)
-            if err:
-                self.app.notify(err, severity="error", timeout=8)
-                return
-        self.dismiss(values)
+        return values
 
 
 # --- MAIN TUI APP ---
@@ -21716,8 +21789,37 @@ class BackupManagerApp(App):
             return [m["host"].rstrip("/") for m in job.get("maps", [])] or list(job.get("paths", []))
         return [x.rstrip("/") for x in job_sources(job)]
 
-    def _presteps_dialog(self, kind: str, job: dict) -> None:
-        """A small menu: test, detect databases, add / remove steps, what happens when a step fails."""
+    def _presteps_field(self, kind: str, draft: dict, job_from_form) -> dict:
+        """A form row: '🗄️ Pre-backup Steps / Detect Databases…' button + summary. job_from_form(modal) gives the
+        job as the form currently describes it (name, folders); the steps are kept in `draft` until Save."""
+        def press(modal) -> None:
+            work = {**job_from_form(modal), **draft}
+
+            def changed() -> None:
+                draft["pre_steps"], draft["pre_strict"] = work["pre_steps"], bool(work.get("pre_strict"))
+                modal.set_status("presteps", presteps_summary(draft["pre_steps"], draft["pre_strict"]))
+
+            self._presteps_dialog(kind, work, changed)
+
+        return {"kind": "button", "id": "presteps", "label": "🗄️ Pre-backup Steps / Detect Databases…",
+                "status": presteps_summary(draft["pre_steps"], draft["pre_strict"]), "on_press": press}
+
+    def _apply_draft_presteps(self, kind: str, name: str, src: dict) -> None:
+        """After Save in the add / edit form: store the steps drafted there and write the job's hook."""
+        if "pre_steps" not in src:
+            return
+        key = "restic_jobs" if kind == "restic" else "backup_jobs"
+        job = next((j for j in self.state.get(key, []) if j.get("name") == name and
+                    (kind == "restic" or j.get("engine") == kind)), None)
+        if not job:
+            return
+        job["pre_steps"], job["pre_strict"] = list(src["pre_steps"]), bool(src.get("pre_strict"))
+        install_pre_hook(kind, job)
+        save_state(self.state)
+
+    def _presteps_dialog(self, kind: str, job: dict, draft_cb=None) -> None:
+        """A small menu: test, detect databases, add / remove steps, what happens when a step fails.
+        With draft_cb (opened from an add / edit form) nothing is written until that form is saved."""
         steps = job.setdefault("pre_steps", [])
         name = job.get("plan_id") or job["name"]
         listing = "\n".join(f"  {i}. {st.get('label', st['type'])}" for i, st in enumerate(steps, 1)) or "  (none yet)"
@@ -21735,13 +21837,17 @@ class BackupManagerApp(App):
                       + "  (change)", "strict"))
 
         def saved(msg: str = "", reopen: bool = True) -> None:
-            if kind == "backrest" and not self._prime_sudo():
-                return
-            ok, out = install_pre_hook(kind, job)
-            save_state(self.state)
-            self.set_status(("✅ " if ok else "❌ ") + (msg or out))
+            if draft_cb:
+                draft_cb()
+                self.set_status("✅ " + (msg or "Updated.") + " Saved with the job when you press Save.")
+            else:
+                if kind == "backrest" and not self._prime_sudo():
+                    return
+                ok, out = install_pre_hook(kind, job)
+                save_state(self.state)
+                self.set_status(("✅ " if ok else "❌ ") + (msg or out))
             if reopen:
-                self._presteps_dialog(kind, job)
+                self._presteps_dialog(kind, job, draft_cb)
 
         def go(a: str | None) -> None:
             if a is None:
@@ -21760,16 +21866,22 @@ class BackupManagerApp(App):
                 self.push_screen(ActionMenuModal([(st.get("label", st["type"]), str(i)) for i, st in enumerate(steps)],
                                                  None, "🗑 Remove which step?"),
                                  lambda x: (steps.pop(int(x)), saved("Removed the step.")) if x is not None
-                                 else self._presteps_dialog(kind, job))
+                                 else self._presteps_dialog(kind, job, draft_cb))
             elif a == "test":
-                install_pre_hook(kind, job)
-                hook = pre_hook_path(kind, job)
-                if kind == "backrest":
-                    if not self._prime_sudo():
-                        return
-                    cmd = ["sudo", "-n", str(hook)]
+                if kind == "backrest" and not self._prime_sudo():
+                    return
+                if draft_cb:   # not saved yet: test a temporary copy
+                    cli = ("docker" if shutil.which("docker") else "podman") if kind == "backrest" else \
+                        (container_cli_plain() or "docker")
+                    fd, tmp = tempfile.mkstemp(prefix="bm-presteps-", suffix=".sh")
+                    with os.fdopen(fd, "w") as fh:
+                        fh.write(pre_hook_script(steps, cli))
+                    os.chmod(tmp, 0o700)
+                    hook = Path(tmp)
                 else:
-                    cmd = [str(hook)]
+                    install_pre_hook(kind, job)
+                    hook = pre_hook_path(kind, job)
+                cmd = ["sudo", "-n", "bash", str(hook)] if kind == "backrest" else ["bash", str(hook)]
                 self._engine_restore_run("🗄️ Testing pre-backup steps", cmd, dict(os.environ))
 
         self.push_screen(ActionMenuModal(items, None, title), go)
@@ -21823,7 +21935,7 @@ class BackupManagerApp(App):
 
         def go(chosen: list[str] | None) -> None:
             if not chosen:
-                self._presteps_dialog(kind, job)
+                saved("No databases added.")
                 return
             for d in dbs:
                 if d["name"] not in chosen:
@@ -22235,6 +22347,9 @@ class BackupManagerApp(App):
              "value": job.get("webhook", "")},
             {"kind": "checkbox", "id": "prune", "value": job.get("prune_weekly", True), "label": "Prune weekly (Sunday)"},
         ]
+        draft = {"pre_steps": [dict(x) for x in job.get("pre_steps") or []], "pre_strict": bool(job.get("pre_strict"))}
+        fields.append(self._presteps_field("backrest", draft, lambda m: {
+            **job, "maps": [{"host": x["host"], "snap": x["container"]} for x in parse_mappings(m.collect()["maps"])[0]]}))
 
         def validate(v: dict) -> str | None:
             for k in ("keep-last", "keep-hourly", "keep-daily", "keep-weekly", "keep-monthly", "keep-yearly"):
@@ -22261,6 +22376,8 @@ class BackupManagerApp(App):
             job["excludes"] = [e.strip() for e in v["excludes"].split(",") if e.strip()]
             job["webhook"] = v.get("webhook", "").strip()
             job["prune_weekly"] = bool(v["prune"])
+            job["pre_steps"], job["pre_strict"] = draft["pre_steps"], draft["pre_strict"]
+            install_pre_hook("backrest", job)
             ok, msg = install_br_job(job, None)
             save_state(self.state)
             self.refresh_backrest_page()
@@ -25881,8 +25998,11 @@ class BackupManagerApp(App):
                     return "Importing an existing repository needs its password (or an existing password file)."
             return None
 
+        draft = {"pre_steps": [dict(x) for x in base.get("pre_steps") or []], "pre_strict": bool(base.get("pre_strict"))}
+
         def handle(v: dict | None) -> None:
             if v:
+                v.update(pre_steps=draft["pre_steps"], pre_strict=draft["pre_strict"])
                 self._save_backup_entry(engine, v, existing)
 
         title = f"🛡️ Edit {eng['label']} Job: {existing['name']}" if editing else (
@@ -25890,6 +26010,9 @@ class BackupManagerApp(App):
         fields = self._backup_job_fields(engine, base, editing)
         if notice:
             fields.insert(0, {"kind": "note", "value": f"[bold red]⚠️ {notice}[/bold red]"})
+        fields.append(self._presteps_field(engine, draft, lambda m: {
+            "name": sanitize_slug(m.collect().get("name") or base.get("name", "")) or "new-job",
+            "sources": list(m.collect().get("source") or [])}))
         self.push_screen(FormModal(title, fields, "Save Job", "success", validate), handle)
 
     def _commit_backup_entry(self, engine: str, v: dict, existing: dict | None) -> None:
@@ -27076,6 +27199,7 @@ class BackupManagerApp(App):
         def save(mark_import: bool, force_new: bool) -> None:
             res["import_existing"] = False if force_new else (mark_import or bool(res.get("import_existing")))
             self._commit_restic_entry(res)
+            self._apply_draft_presteps("restic", res["name"], res)
 
         def reopen(notice: str) -> None:
             job_like = {
@@ -27084,6 +27208,7 @@ class BackupManagerApp(App):
                 "keep_daily": res["keep_daily"], "keep_weekly": res["keep_weekly"],
                 "keep_monthly": res["keep_monthly"], "excludes": res["excludes"],
                 "password_file": res.get("custom_pass_file", ""), "import_existing": True,
+                "pre_steps": res.get("pre_steps") or [], "pre_strict": bool(res.get("pre_strict")),
             }
 
             def handle(again: dict | None) -> None:
@@ -27110,6 +27235,7 @@ class BackupManagerApp(App):
         def save(mark_import: bool, force_new: bool) -> None:
             v["import"] = False if force_new else (mark_import or bool(v.get("import")))
             self._commit_backup_entry(engine, v, existing)
+            self._apply_draft_presteps(engine, name, v)
 
         if not needs_pass:
             save(False, False)
@@ -27127,6 +27253,7 @@ class BackupManagerApp(App):
                 "name": name, "sources": list(v.get("source") or []),
                 "source": (list(v.get("source") or []) or [""])[0], "repo": v.get("repo", ""),
                 "schedule": v.get("sched-custom") or "manual", "excludes": v.get("excludes", ""),
+                "pre_steps": v.get("pre_steps") or [], "pre_strict": bool(v.get("pre_strict")),
                 "password_file": v.get("passfile", ""), "import_existing": True,
                 "compression": v.get("compression", "zstd"), "encrypt": encrypt,
             }

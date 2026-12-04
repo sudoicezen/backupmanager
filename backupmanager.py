@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.54"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.55"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -18794,6 +18794,18 @@ class FormModal(ModalScreen[dict | None]):
 
 # --- MAIN TUI APP ---
 class BackupManagerApp(App):
+    def query_one(self, selector, expect_type=None):
+        """Widgets of the main pages are found even while a window is open on top (timers keep updating the
+        page underneath; App.query_one alone only looks at the window in front)."""
+        from textual.css.query import NoMatches
+        try:
+            return super().query_one(selector, expect_type) if expect_type else super().query_one(selector)
+        except NoMatches:
+            if len(self.screen_stack) > 1:
+                base = self.screen_stack[0]
+                return base.query_one(selector, expect_type) if expect_type else base.query_one(selector)
+            raise
+
     TITLE = "Backup Manager"
     SUB_TITLE = f"v{APP_VERSION} · rclone · restic · borg · kopia · snapshots"
     CSS = """

@@ -285,9 +285,19 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.28
+### 2026.12.02.10 – 2026.12.04.29
 
 **New**
+- **Containers menu & optional modules** (2026.12.04.29): Docker and Podman pages that you install only if you want
+  them (Containers → Docker / Podman → 📦 Install, or Modules: Install, Update & Remove). Modules are downloaded from
+  this repository's `modules/` folder and run only if their SHA-256 matches the fingerprint built into this version;
+  a `modules/` folder next to backupmanager.py (a git clone) is used without downloading.
+  - Containers with health, ports, CPU / memory and their compose stack; Enter on one: start / stop / restart, shell,
+    logs (or follow them live), inspect, remove, recreate with a newer image.
+  - Compose stacks: up, restart, update (pull + recreate), logs, show the compose file, down.
+  - Images (pull newest, remove), volumes (inspect, delete unused), ⬆ check for newer images, 🧹 clean-up with a
+    preview (stopped containers, dangling images, unused networks; unused volumes only if you tick them).
+  - Works through sudo when your user isn't in the docker group. Kubernetes is planned as its own module.
 - **Back Up Config Now: pick the place and browse** (2026.12.04.28): a Save to drop-down (this computer / USB drive or
   any remote) and 📂 Browse for the folder…; without browsing it uses the default folder there. Folders picked by hand
   stay in the backups list.

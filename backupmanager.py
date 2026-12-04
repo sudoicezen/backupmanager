@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.13"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.14"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -267,6 +267,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     ],
     "cat-cloud": [
         ("Rclone: Remotes & Discovery", "view-remotes"),
+        ("Rclone: Systemd Mounts", "view-mounts"),
         ("Rclone: Real-Time Sync & Jobs", "view-syncs"),
         ("Rsync: Sync & Copy Jobs", "view-rsync"),
         ("Rclone: Global Sync Settings", "view-settings"),

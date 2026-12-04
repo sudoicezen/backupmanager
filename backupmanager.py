@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.38"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.39"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -2529,6 +2529,101 @@ def parse_wg_conf(text: str) -> tuple[dict, str]:
     return iface, priv
 
 
+# --- WireGuard tunnels set up outside this tool (wg-quick configs, NetworkManager, running interfaces) ---
+def _quiet_out(cmd: list[str], timeout: int = 10) -> str:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.stdout if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def wg_find_existing(known: set[str]) -> list[dict]:
+    """Tunnels on this computer that aren't in the list yet. Works without root (a cached sudo adds the
+    /etc/wireguard files that aren't running or enabled)."""
+    found: dict[str, dict] = {}
+
+    def add(name: str, **kw) -> None:
+        if not name or name in known or not re.fullmatch(r"[\w .:@=+-]{1,60}", name):
+            return
+        found.setdefault(name, {"name": name, "source": "wg-quick", "running": False, "boot": "no",
+                                "address": ""}).update({k: v for k, v in kw.items() if v})
+    # running interfaces
+    try:
+        links = json.loads(_quiet_out(["ip", "-j", "link", "show", "type", "wireguard"]) or "[]")
+    except ValueError:
+        links = []
+    for l in links:
+        add(l.get("ifname", ""), running=True)
+    # wg-quick@ units (enabled or known to systemd)
+    for line in _quiet_out(["systemctl", "list-unit-files", "wg-quick@*", "--no-legend", "--no-pager"]).splitlines():
+        m = re.match(r"wg-quick@(.+?)\.service\s+(\S+)", line.strip())
+        if m and m.group(1):
+            add(m.group(1), boot="yes" if m.group(2) == "enabled" else "no")
+    for line in _quiet_out(["systemctl", "list-units", "wg-quick@*", "--all", "--no-legend", "--no-pager"]).splitlines():
+        m = re.search(r"wg-quick@(.+?)\.service", line)
+        if m:
+            add(m.group(1))
+    # /etc/wireguard/*.conf (the folder is usually root-only: readable directly, or with a cached sudo)
+    names = []
+    try:
+        names = [f for f in os.listdir(WG_DIR)]
+    except PermissionError:
+        names = _quiet_out(["sudo", "-n", "ls", "-1", str(WG_DIR)]).split()
+    except OSError:
+        pass
+    for f in names:
+        if f.endswith(".conf"):
+            add(f[:-5], conf=str(WG_DIR / f))
+    # NetworkManager WireGuard connections
+    for line in _quiet_out(["nmcli", "-t", "-f", "NAME,TYPE,DEVICE,AUTOCONNECT", "connection", "show"]).splitlines():
+        parts = re.split(r"(?<!\\):", line)
+        if len(parts) >= 2 and parts[1] == "wireguard":
+            nm = parts[0].replace("\\:", ":")
+            add(nm, source="NetworkManager", running=bool(len(parts) > 2 and parts[2]),
+                boot="yes" if len(parts) > 3 and parts[3] == "yes" else "no")
+    for f in found.values():
+        if f["source"] == "wg-quick" and not f.get("conf") and (WG_DIR / f"{f['name']}.conf").exists():
+            f["conf"] = str(WG_DIR / f"{f['name']}.conf")
+        try:
+            a = json.loads(_quiet_out(["ip", "-j", "addr", "show", "dev", f["name"]]) or "[]")
+            f["address"] = ", ".join(f"{x['local']}/{x['prefixlen']}" for x in (a[0].get("addr_info") or [])) if a else ""
+        except (ValueError, KeyError, IndexError):
+            pass
+        f["running"] = f["running"] or wg_iface_up(f["name"])
+    return sorted(found.values(), key=lambda f: f["name"])
+
+
+def wg_parse_any(text: str) -> dict:
+    """Lenient read of any wg-quick config (server or client, PresharedKeys, PostUp…) — for showing it, not
+    rewriting it."""
+    iface: dict = {"peers": []}
+    cur = iface
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line.lower() == "[peer]":
+            cur = {}
+            iface["peers"].append(cur)
+            continue
+        if "=" not in line:
+            continue
+        k, v = (x.strip() for x in line.split("=", 1))
+        k = k.lower()
+        if cur is iface:
+            if k in ("address", "dns", "listenport", "mtu"):
+                iface[{"listenport": "listen_port"}.get(k, k)] = v
+            elif k in ("postup", "preup"):
+                iface["has_hooks"] = True
+        else:
+            key = {"publickey": "public_key", "allowedips": "allowed_ips", "endpoint": "endpoint",
+                   "persistentkeepalive": "keepalive"}.get(k)
+            if key:
+                cur[key] = v
+            elif k == "presharedkey":
+                cur["psk"] = True
+    return iface
+
+
 def wg_iface_up(name: str) -> bool:
     return Path(f"/sys/class/net/{name}").exists()
 
@@ -3423,14 +3518,34 @@ def trash_keep_setting(state: dict) -> str:
     return k if k == "N" or k.isdigit() else "30"
 
 
+COMPOSE_HISTORY_DIR = CONFIG_DIR / "compose-history"     # earlier versions of edited compose / .env files
+
+
+def _boot_time() -> float:
+    try:
+        return float(next(l.split()[1] for l in Path("/proc/stat").read_text().splitlines() if l.startswith("btime")))
+    except (OSError, StopIteration, ValueError, IndexError):
+        return 0.0
+
+
 def trash_purge(keep: str) -> int:
-    n, boot = 0, _boot_id()
+    """Clear copies of deleted jobs — and earlier compose / .env versions — past the 'keep' setting."""
+    n, boot, btime = 0, _boot_id(), _boot_time()
     for m in trash_items():
         old = (keep == "N" and m.get("boot_id") != boot) or \
               (keep.isdigit() and int(keep) > 0 and time.time() - m.get("when", 0) > int(keep) * 86400)
         if old:
             shutil.rmtree(m["dir"], ignore_errors=True)
             n += 1
+    if COMPOSE_HISTORY_DIR.is_dir() and keep != "0":
+        limit = btime if keep == "N" else time.time() - int(keep) * 86400
+        for f in COMPOSE_HISTORY_DIR.rglob("*"):
+            try:
+                if f.is_file() and f.stat().st_mtime < limit:
+                    f.unlink()
+                    n += 1
+            except OSError:
+                pass
     return n
 
 
@@ -3457,6 +3572,9 @@ done
 """
     else:
         rule = f"[ -d {d} ] && find {d} -mindepth 1 -maxdepth 1 -type d -mtime +{int(keep) - 1} -exec rm -rf {{}} +\n"
+    h = shlex.quote(str(COMPOSE_HISTORY_DIR))
+    rule += (f'[ -d {h} ] && find {h} -type f ! -newermt "@$(awk \'/^btime/{{print $2}}\' /proc/stat)" -delete\n'
+             if keep == "N" else f"[ -d {h} ] && find {h} -type f -mtime +{int(keep) - 1} -delete\n")
     script = SCRIPTS_DIR / f"{TRASH_TIMER}.sh"
     try:
         SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
@@ -24581,6 +24699,8 @@ class BackupManagerApp(App):
                  "value": trash_keep_setting(self.state)},
                 {"kind": "note", "value": "  [bold]30[/bold] (any number) = that many days   ·   [bold]0[/bold] = until "
                                           "I delete them   ·   [bold]N[/bold] = until the computer restarts"},
+                {"kind": "note", "value": "[dim]The same setting applies to the earlier versions the Docker / Podman "
+                                          "compose editor keeps (🕘 Earlier Versions; at most 15 per file either way).[/dim]"},
                 {"kind": "note", "value": f"[dim]A small user timer ({TRASH_TIMER}.timer) does the clearing daily and "
                                           f"after each start-up, even when backupmanager isn't open. Copies live in "
                                           f"{TRASH_DIR} (only your user can read it). Copies of Backrest plans "
@@ -25521,6 +25641,7 @@ class BackupManagerApp(App):
             with Horizontal(classes="toolbar"):
                 yield Button("➕ New Tunnel…", variant="success", id="btn-wg-new")
                 yield Button("📥 Import Config…", variant="primary", id="btn-wg-import")
+                yield Button("🔍 Add Existing Tunnels…", variant="primary", id="btn-wg-find")
                 yield Button("➕ Add Device…", variant="success", id="btn-wg-peer")
                 yield Button("📦 Deploy to Hosts…", variant="success", id="btn-wg-deploy")
                 yield Button("🧭 Routing…", variant="primary", id="btn-wg-routing")
@@ -25575,20 +25696,119 @@ class BackupManagerApp(App):
                 if r.get("users"):
                     route += f" · users: {', '.join(r['users'])}" + (" · kill switch" if r.get("killswitch") else "")
                 where = ", ".join(p.get("endpoint", "") for p in tun.get("peers", []))[:40]
-            boot = run_systemctl_user_enabled_system(f"wg-quick@{tun['name']}")
+            boot = ({"yes": "yes", "no": "no"}.get(_quiet_out(["nmcli", "-g", "connection.autoconnect", "connection",
+                                                               "show", tun["name"]]).strip(), "?")
+                    if tun.get("source") == "NetworkManager" else run_systemctl_user_enabled_system(f"wg-quick@{tun['name']}"))
             t.add_row(tun["name"], tun.get("role", "client"), tun["address"], where, str(len(tun.get("peers", []))),
                       route, "● up" if wg_iface_up(tun["name"]) else "○ down", boot)
             for p in tun.get("peers", []):
                 self.wg_peer_rows.append((tun, p))
                 pt.add_row(tun["name"], p.get("name", ""), p.get("allowed_ips", ""), p.get("endpoint", ""),
                            p.get("public_key", "")[:12] + "…", p.get("deployed", ""))
-        if not self._wg_tunnels():
+        for f in getattr(self, "wg_found", []):
+            t.add_row(f"🔍 {f['name']}", "found", f.get("address", ""), f"{f['source']} — not managed here", "?",
+                      "—", "● up" if f.get("running") else "○ down", f.get("boot", "?"))
+        if not self._wg_tunnels() and not getattr(self, "wg_found", []):
             t.add_row("No tunnels yet", "", "", "Press ➕ New Tunnel… or 📥 Import Config…", "", "", "", "")
+        if not getattr(self, "_wg_scanning", False):
+            self._wg_scanning = True
+            self._wg_scan_worker()
 
-    def _wg_selected(self, role: str | None = None) -> dict | None:
-        tun = self._table_row("wg-table", self._wg_tunnels())
+    @work(thread=True, group="wg-scan")
+    def _wg_scan_worker(self) -> None:
+        try:
+            found = wg_find_existing({t["name"] for t in self._wg_tunnels()} |
+                                     set(self.state.get("wg_ignored", [])))
+        finally:
+            self._wg_scanning = False
+        if [f["name"] for f in found] != [f["name"] for f in getattr(self, "wg_found", [])]:
+            self.wg_found = found
+            self.call_from_thread(self._wg_found_changed)
+
+    def _wg_found_changed(self) -> None:
+        self._wg_scanning = True        # don't scan again for this redraw
+        self.refresh_wg_page()
+        self._wg_scanning = False
+        n = len(self.wg_found)
+        if n and self.current_view == "view-wg":
+            self.set_status(f"🔍 Found {n} WireGuard tunnel(s) set up outside this tool — 🔍 Add Existing Tunnels… "
+                            "to manage them here.")
+
+    def _wg_find(self) -> None:
+        if not self._prime_sudo():
+            self._result("🔍 Existing tunnels", False, "Reading /etc/wireguard needs sudo.")
+            return
+        found = wg_find_existing({t["name"] for t in self._wg_tunnels()})
+        self.wg_found = [f for f in found if f["name"] not in self.state.get("wg_ignored", [])]
+        if not found:
+            self._result("🔍 Existing tunnels", True, "No WireGuard tunnels found outside this tool (looked at "
+                         "/etc/wireguard, wg-quick services, NetworkManager and running interfaces).")
+            self.refresh_wg_page()
+            return
+        items = [(f"{f['name']}  ({f['source']}, {'up' if f.get('running') else 'down'}"
+                  f"{', starts at boot' if f.get('boot') == 'yes' else ''}{', ' + f['address'] if f.get('address') else ''})",
+                  f["name"]) for f in found]
+
+        def chosen(names: list[str] | None) -> None:
+            if names is None:
+                return
+            added = []
+            for f in found:
+                if f["name"] not in names:
+                    continue
+                t = {"name": f["name"], "external": True, "source": f["source"], "conf_path": f.get("conf", ""),
+                     "role": "client", "address": f.get("address", ""), "peers": []}
+                if f.get("conf"):
+                    text = _quiet_out(["sudo", "-n", "cat", f["conf"]])
+                    c = wg_parse_any(text)
+                    t["address"] = c.get("address") or t["address"]
+                    t["listen_port"] = c.get("listen_port", "")
+                    t["peers"] = [{"name": f"peer{i + 1}", **{k: v for k, v in p.items() if k != "psk"}}
+                                  for i, p in enumerate(c["peers"])]
+                    t["role"] = "server" if c.get("listen_port") and not all(p.get("endpoint") for p in c["peers"]) \
+                        else "client"
+                full = any("0.0.0.0/0" in p.get("allowed_ips", "") for p in t["peers"])
+                t["routing"] = {"mode": "full" if full else "imported"}
+                self._wg_tunnels().append(t)
+                added.append(f["name"])
+            ign = self.state.setdefault("wg_ignored", [])
+            for f in found:     # the ones left unticked aren't suggested again
+                if f["name"] not in names and f["name"] not in ign:
+                    ign.append(f["name"])
+            save_state(self.state)
+            self.wg_found = []
+            self.refresh_wg_page()
+            if added:
+                self._result("🔍 Existing tunnels", True, "Added: " + ", ".join(added) + "\n\nThey keep their own "
+                             "config files — nothing was changed. ▶ Up, ⏹ Down, ⏯ Start at Boot, 📊 Status and 📄 Show "
+                             "Config work on them. Peers and routing are edited in their own config "
+                             "(or NetworkManager), so those buttons explain instead of rewriting it.")
+        self.push_screen(JobChecklistModal("🔍 WireGuard tunnels found on this computer", items,
+                                           {f["name"] for f in found},
+                                           "Tick the ones to show and control here. Their config files aren't "
+                                           "changed. Unticked ones won't be suggested again.",
+                                           "✅ Add Selected", None), chosen)
+
+    def _wg_selected(self, role: str | None = None, editing: bool = False) -> dict | None:
+        rows = self._wg_tunnels()
+        try:
+            r = self.query_one("#wg-table", DataTable).cursor_row
+        except Exception:
+            r = None
+        if r is not None and r >= len(rows) and r - len(rows) < len(getattr(self, "wg_found", [])):
+            self.set_status("That tunnel isn't managed here yet — 🔍 Add Existing Tunnels… adds it.")
+            return None
+        tun = self._table_row("wg-table", rows)
         if not tun:
             self.set_status("Select a tunnel first.")
+            return None
+        if editing and tun.get("external"):
+            where = ("NetworkManager (nm-connection-editor, or nmcli connection edit " + tun["name"] + ")"
+                     if tun.get("source") == "NetworkManager" else (tun.get("conf_path") or f"/etc/wireguard/{tun['name']}.conf"))
+            self._result(f"WireGuard {tun['name']}", False,
+                         f"{tun['name']} was set up outside this tool, so its peers and routing live in {where}. "
+                         "To keep anything custom in it safe (PresharedKeys, PostUp rules), it isn't rewritten from "
+                         "here. ▶ Up, ⏹ Down, ⏯ Start at Boot, 📊 Status and 📄 Show Config work on it.")
             return None
         if role and tun.get("role", "client") != role:
             self.set_status(f"That needs a {role} tunnel — '{tun['name']}' is a {tun.get('role', 'client')}.")
@@ -25804,7 +26024,7 @@ class BackupManagerApp(App):
         self.push_screen(FormModal("📥 Import a WireGuard config", fields, "Import", "success", validate), go)
 
     def _wg_routing(self) -> None:
-        t = self._wg_selected()
+        t = self._wg_selected(editing=True)
         if not t:
             return
         if t.get("role") == "server":
@@ -25930,7 +26150,7 @@ class BackupManagerApp(App):
         return None
 
     def _wg_add_peer(self) -> None:
-        t = self._wg_selected("server")
+        t = self._wg_selected("server", editing=True)
         if not t:
             return
         fields = [{"kind": "input", "id": "name", "label": "Device name (e.g. phone, laptop):", "value": ""},
@@ -25972,7 +26192,7 @@ class BackupManagerApp(App):
         self.push_screen(FormModal(f"➕ Add a device to {t['name']}", fields, "Create", "success", validate), go)
 
     def _wg_deploy(self) -> None:
-        t = self._wg_selected("server")
+        t = self._wg_selected("server", editing=True)
         if not t:
             return
         if not getattr(self, "sshc_hosts", None):
@@ -26064,10 +26284,65 @@ class BackupManagerApp(App):
 
         self.push_screen(FormModal(f"📦 Deploy '{t['name']}' to hosts", fields, "Deploy", "success", validate), go)
 
+    def _wg_external_button(self, bid: str, t: dict) -> bool:
+        name, nm = t["name"], t.get("source") == "NetworkManager"
+        if bid == "btn-wg-del":
+            def forget() -> None:
+                self.state["wg_tunnels"] = [x for x in self._wg_tunnels() if x is not t]
+                save_state(self.state)
+                self.refresh_wg_page()
+                self.set_status(f"✅ {name} is no longer shown here (the tunnel itself wasn't touched).")
+            self._confirm(f"Stop managing '{name}' here?", "It's only removed from this list — the tunnel, its config "
+                          "and whether it starts at boot stay exactly as they are. 🔍 Add Existing Tunnels… brings it "
+                          "back.", "Remove from List", forget, "warning")
+            return True
+        if nm:
+            if bid == "btn-wg-show":
+                self._show_text(f"📄 {name} (NetworkManager)", _quiet_out(["nmcli", "connection", "show", name])
+                                or "nmcli couldn't show it.")
+                return True
+            if bid == "btn-wg-status":
+                out = _quiet_out(["sudo", "-n", "wg", "show", name]) if self._prime_sudo() else ""
+                self._show_text(f"📊 {name}", out.strip() or "The tunnel is down (or wg isn't installed).")
+                return True
+            cmd = {"btn-wg-up": ["nmcli", "connection", "up", name], "btn-wg-down": ["nmcli", "connection", "down", name],
+                   "btn-wg-boot": ["nmcli", "connection", "modify", name, "connection.autoconnect",
+                                   "no" if _quiet_out(["nmcli", "-g", "connection.autoconnect", "connection", "show",
+                                                       name]).strip() == "yes" else "yes"]}[bid]
+            rc, out = _run_quiet(cmd, timeout=60)
+            self.set_status(f"✅ {name}: done." if rc == 0 else f"❌ {out.strip()[-200:]}")
+            self.refresh_wg_page()
+            return True
+        if not self._prime_sudo():
+            return True
+        unit = f"wg-quick@{name}"
+        if bid == "btn-wg-show":
+            text = _quiet_out(["sudo", "-n", "cat", t.get("conf_path") or str(WG_DIR / f"{name}.conf")])
+            text = re.sub(r"(?im)^(\s*(PrivateKey|PresharedKey)\s*=\s*).*$", r"\1(hidden)", text)
+            self._show_text(f"📄 {t.get('conf_path') or name}", text or "Couldn't read the config.")
+        elif bid == "btn-wg-status":
+            self._show_text(f"📊 {name}", _quiet_out(["sudo", "-n", "wg", "show", name]).strip() or "The tunnel is down.")
+        elif bid == "btn-wg-up":
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "restart", unit], timeout=60)
+            self.set_status(f"✅ {name} is up." if rc == 0 else f"❌ {out.strip()[-200:]}")
+        elif bid == "btn-wg-down":
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "stop", unit], timeout=60)
+            if rc == 0 and wg_iface_up(name):
+                rc, out = _run_quiet(["sudo", "-n", "wg-quick", "down", name], timeout=60)
+            self.set_status(f"✅ {name} is down." if rc == 0 else f"❌ {out.strip()[-200:]}")
+        elif bid == "btn-wg-boot":
+            on = run_systemctl_user_enabled_system(unit) == "yes"
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "disable" if on else "enable", unit], timeout=30)
+            self.set_status((f"✅ {name} {'no longer starts' if on else 'starts'} at boot.") if rc == 0
+                            else f"❌ {out.strip()[-200:]}")
+        self.refresh_wg_page()
+        return True
+
     def _handle_wg_button(self, bid: str) -> bool:
         if not bid.startswith("btn-wg-"):
             return False
         simple = {"btn-wg-new": self._wg_new, "btn-wg-import": self._wg_import, "btn-wg-peer": self._wg_add_peer,
+                  "btn-wg-find": self._wg_find,
                   "btn-wg-deploy": self._wg_deploy, "btn-wg-routing": self._wg_routing,
                   "btn-wg-refresh": self.refresh_wg_page}
         if bid in simple:
@@ -26079,6 +26354,9 @@ class BackupManagerApp(App):
                 self.set_status("Select a device in the lower table first.")
                 return True
             t, p = row
+            if t.get("external"):
+                self._wg_selected(editing=True)
+                return True
 
             def go_del() -> None:
                 if not self._prime_sudo():
@@ -26098,6 +26376,9 @@ class BackupManagerApp(App):
         if not t:
             return True
         unit = f"wg-quick@{t['name']}"
+        if bid in ("btn-wg-up", "btn-wg-down", "btn-wg-boot", "btn-wg-status", "btn-wg-show", "btn-wg-del") \
+                and t.get("external"):
+            return self._wg_external_button(bid, t)
         if bid in ("btn-wg-up", "btn-wg-down", "btn-wg-boot", "btn-wg-status"):
             if not self._prime_sudo():
                 return True

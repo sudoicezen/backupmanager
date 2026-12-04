@@ -139,3 +139,36 @@ async def test_activity_log_records_and_undoes(bm):
     assert ok and st["mounts"] == []
     sheet = bm.recovery_sheet_markdown(bm.recovery_sheet(st))
     assert "Disaster-recovery sheet" in sheet
+
+
+def test_signed_release_verification(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+    if not shutil.which("ssh-keygen"):
+        pytest.skip("no ssh-keygen")
+    for n in ("k", "other"):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(tmp_path / n)], check=True)
+    data = b"APP_VERSION = \"1\"\nprint('hi')\n"
+    (tmp_path / "backupmanager.py").write_bytes(data)
+    subprocess.run("sha256sum backupmanager.py > SHA256SUMS", shell=True, cwd=tmp_path, check=True)
+    subprocess.run(["ssh-keygen", "-Y", "sign", "-f", "k", "-n", BM.RELEASE_NAMESPACE, "SHA256SUMS"], cwd=tmp_path,
+                   check=True, capture_output=True)
+    monkeypatch.setattr(BM, "_update_url", lambda p: p)
+    monkeypatch.setattr(BM, "_http_get", lambda u, timeout=0, max_bytes=None: (tmp_path / u).read_bytes())
+    good = (tmp_path / "k.pub").read_text().strip()
+    bad = (tmp_path / "other.pub").read_text().strip()
+    assert BM._SSH_PUBKEY_RE.match(good)
+    assert BM.verify_release(data, "backupmanager.py", [good])[0] == "signed"
+    assert BM.verify_release(data, "backupmanager.py", [bad])[0] == "bad"
+    assert BM.verify_release(data + b"#", "backupmanager.py", [good])[0] == "bad"
+    assert BM.verify_release(data, "backupmanager.py", [])[0] == "unsigned"
+
+
+def test_fleet_summary_and_quiesce_script():
+    out = ("HOST=x\nNOW=1000000\nBMVER=1\nUNIT=user|restic-backup-a.service|700000|ActiveState=inactive|"
+           "Result=success|\nUNIT=user|rclone-sync-b.service||ActiveState=failed|Result=exit-code|\nDISK=/|95\n")
+    s = BM.fleet_summary(BM.parse_fleet(out))
+    assert s["grade"] == "❌" and len(s["bad"]) == 1 and len(s["stale"]) == 1
+    sh = BM.pre_hook_script([{"type": "quiesce", "containers": ["db"], "mode": "stop"},
+                             {"type": "command", "command": "true"}], "docker")
+    assert sh.index("running: true") < sh.index("stopping container db") and "bm_resume_containers" in sh

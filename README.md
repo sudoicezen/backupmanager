@@ -285,9 +285,15 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.23
+### 2026.12.02.10 – 2026.12.04.24
 
 **New**
+- **Home page: Mounts and Remotes** (2026.12.04.24): rclone mounts and network / backupmanager-added fstab mounts
+  with whether they're mounted right now, and every rclone remote with whether it answers (checked every 5 minutes).
+- **No double mounts** (2026.12.04.24): a folder that is already a mount point (rclone mount, fstab entry, or
+  anything mounted right now) can't be used for another mount — for rclone mounts, fstab entries, the Disks page
+  and the SMB / NFS wizards. Mounting the same remote / share / device a second time somewhere else asks first
+  ("Mount anyway").
 - **Config Backup page without the Location / Folder row** (2026.12.04.23): 💾 Back Up Config Now asks where to save
   (this computer, any remote — in its backupmanager-config-backups folder — or another local folder); the list
   covers every known place automatically (and every remote's backupmanager-config-backups folder when there are no

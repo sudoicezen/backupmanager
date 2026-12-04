@@ -98,7 +98,10 @@ class Engine:
             state = (c.get("State") or "").lower()
             if isinstance(c.get("State"), dict):
                 state = (c["State"].get("Status") or "").lower()
+            nets = c.get("Networks") or ""
+            nets = [n for n in (nets if isinstance(nets, list) else nets.split(",")) if n]
             rows.append({"id": c.get("ID") or c.get("Id") or "", "name": name, "image": c.get("Image") or "",
+                         "networks": nets,
                          "state": state, "status": status, "ports": ports.replace("0.0.0.0:", "").replace(":::", ""),
                          "labels": labels or {}, "image_id": c.get("ImageID") or ""})
         return rows
@@ -149,7 +152,130 @@ class Engine:
         unused = set(out.split()) if rc == 0 else set()
         for n in nets:
             n["unused"] = n["name"] in unused and n["name"] not in ("bridge", "host", "none", "podman")
+            n["subnet"] = ""
+        if nets:
+            rc, out = self.run("network", "inspect", *[n["name"] for n in nets])
+            try:
+                info = {(d.get("Name") or d.get("name")): d for d in json.loads(out)} if rc == 0 else {}
+            except ValueError:
+                info = {}
+            for n in nets:
+                d = info.get(n["name"]) or {}
+                subs = [c.get("Subnet") for c in ((d.get("IPAM") or {}).get("Config") or []) if c.get("Subnet")] + \
+                       [c.get("subnet") for c in (d.get("subnets") or []) if c.get("subnet")]
+                n["subnet"] = ", ".join(subs)
+                n["internal"] = bool(d.get("Internal") or d.get("internal"))
         return nets
+
+    def inspect(self, *names: str) -> list[dict]:
+        rc, out = self.run("inspect", *names)
+        try:
+            return json.loads(out) if rc == 0 else []
+        except ValueError:
+            return []
+
+
+def container_data_paths(info: dict) -> list[str]:
+    """The folders and volumes a container keeps its data in (not sockets, devices or system files)."""
+    skip = ("/var/run/docker.sock", "/run/docker.sock", "/etc/localtime", "/etc/timezone", "/dev", "/proc", "/sys",
+            "/run/podman", "/etc/hosts", "/etc/resolv.conf")
+    out = []
+    for m in info.get("Mounts") or []:
+        src = m.get("Source") or ""
+        if not src or any(src == x or src.startswith(x + "/") for x in skip) or src.endswith(".sock"):
+            continue
+        if m.get("Type") not in ("bind", "volume") or re.fullmatch(r"[0-9a-f]{64}", m.get("Name") or ""):
+            continue            # (anonymous volumes are throw-away caches the image recreates)
+        out.append(src)
+    out = sorted(set(out))
+    # drop paths inside another one in the list
+    return [p for p in out if not any(p != q and (p.rstrip("/") + "/").startswith(q.rstrip("/") + "/") for q in out)]
+
+
+def compose_from_inspect(info: dict, img: dict) -> tuple[str, str]:
+    """A compose.yaml (and .env) that recreates a container from `inspect` output."""
+    q = json.dumps
+    cfg, host = info.get("Config") or {}, info.get("HostConfig") or {}
+    icfg = img.get("Config") or {}
+    name = (info.get("Name") or "app").lstrip("/")
+    svc = re.sub(r"[^a-z0-9_-]", "", name.lower()) or "app"
+    y = [f"services:\n  {svc}:", f"    image: {q(cfg.get('Image') or info.get('ImageName') or '')}",
+         f"    container_name: {q(name)}"]
+    rp = (host.get("RestartPolicy") or {}).get("Name") or ""
+    if rp and rp != "no":
+        y.append(f"    restart: {rp}")
+    img_env = set(icfg.get("Env") or [])
+    env = [e for e in (cfg.get("Env") or []) if e not in img_env and not e.startswith(("PATH=", "HOSTNAME=",
+                                                                                       "container="))]
+    if env:
+        y.append("    env_file: .env")
+    nm = host.get("NetworkMode") or ""
+    nets = [n for n in ((info.get("NetworkSettings") or {}).get("Networks") or {})
+            if n not in ("bridge", "podman", "default", "host", "none")]
+    if nm in ("host", "none") or nm.startswith(("container:", "service:")):
+        y.append(f"    network_mode: {q(nm)}")
+    pb = host.get("PortBindings") or {}
+    ports = []
+    for cport, binds in sorted(pb.items()):
+        for b in binds or []:
+            hp, hip = b.get("HostPort") or "", b.get("HostIp") or ""
+            cp, proto = (cport.split("/") + ["tcp"])[:2]
+            spec = (f"{hip}:" if hip and hip not in ("0.0.0.0", "::") else "") + (f"{hp}:" if hp else "") + cp + \
+                ("" if proto == "tcp" else f"/{proto}")
+            if spec not in ports:
+                ports.append(spec)
+    if ports and nm != "host":
+        y.append("    ports:\n" + "\n".join(f"      - {q(p)}" for p in ports))
+    vols, named = [], []
+    for m in info.get("Mounts") or []:
+        dst, ro = m.get("Destination") or "", "" if m.get("RW", True) else ":ro"
+        if m.get("Type") == "bind":
+            vols.append(f"{m.get('Source')}:{dst}{ro}")
+        elif m.get("Type") == "volume" and m.get("Name"):
+            if re.fullmatch(r"[0-9a-f]{64}", m["Name"]):
+                continue            # anonymous volume: the image makes a new one
+            vols.append(f"{m['Name']}:{dst}{ro}")
+            named.append(m["Name"])
+    if vols:
+        y.append("    volumes:\n" + "\n".join(f"      - {q(v)}" for v in vols))
+    if nets and not y[-1].startswith("    network_mode"):
+        y.append("    networks:\n" + "\n".join(f"      - {q(n)}" for n in nets))
+    for key, val in (("cap_add", host.get("CapAdd")), ("security_opt", host.get("SecurityOpt")),
+                     ("extra_hosts", host.get("ExtraHosts"))):
+        if val:
+            y.append(f"    {key}:\n" + "\n".join(f"      - {q(x)}" for x in val))
+    devs = [f"{d.get('PathOnHost')}:{d.get('PathInContainer')}" for d in host.get("Devices") or []]
+    if devs:
+        y.append("    devices:\n" + "\n".join(f"      - {q(d)}" for d in devs))
+    if host.get("Privileged"):
+        y.append("    privileged: true")
+    if cfg.get("User") and cfg.get("User") != icfg.get("User"):
+        y.append(f"    user: {q(cfg['User'])}")
+    if cfg.get("Entrypoint") and cfg.get("Entrypoint") != icfg.get("Entrypoint"):
+        y.append(f"    entrypoint: {q(cfg['Entrypoint'])}")
+    if cfg.get("Cmd") and cfg.get("Cmd") != icfg.get("Cmd"):
+        y.append(f"    command: {q(cfg['Cmd'])}")
+    labels = {k: v for k, v in (cfg.get("Labels") or {}).items()
+              if k not in (icfg.get("Labels") or {}) and not k.startswith(("com.docker.compose.", "io.podman.",
+                                                                            "org.opencontainers."))}
+    if labels:
+        y.append("    labels:\n" + "\n".join(f"      {q(k)}: {q(v)}" for k, v in sorted(labels.items())))
+    if nets and not any(l.startswith("    network_mode") for l in y):
+        y.append("networks:\n" + "\n".join(f"  {q(n)}:\n    external: true" for n in nets))
+    if named:
+        y.append("volumes:\n" + "\n".join(f"  {q(n)}:\n    external: true    # the existing volume, data and all"
+                                          for n in sorted(set(named))))
+    return "\n".join(y) + "\n", "".join(_env_line(e) + "\n" for e in env)
+
+
+def _env_line(e: str) -> str:
+    """NAME=value for a .env file: values with spaces, #, quotes or $ are quoted so compose reads them as-is."""
+    k, _, v = e.partition("=")
+    if not re.search(r"[\s#'\"$\\]", v):
+        return f"{k}={v}"
+    if "'" not in v:
+        return f"{k}='{v}'"
+    return k + '="' + v.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$") + '"'
 
 
 def stacks_from(containers: list[dict]) -> list[dict]:
@@ -892,7 +1018,8 @@ class Page:
         cols = {"ct": ("", "Container", "Image", "State", "Ports", "CPU", "Memory", "Stack"),
                 "st": ("", "Stack", "Running", "Folder"),
                 "im": ("Image", "ID", "Size", "Created", "Used by"),
-                "vo": ("Volume", "Driver", "In use")}
+                "vo": ("Volume", "Driver", "In use"),
+                "nw": ("Network", "Driver", "Subnet", "Containers")}
         tables = {}
         for k, c in cols.items():   # columns are set before mounting
             t = tables[k] = D(id=f"{p}-{k}")
@@ -900,7 +1027,8 @@ class Page:
             t.cursor_type = "row"
         body.mount(
             L(f"⏳ Connecting to {self.eng.name}…", id=f"{p}-status", classes="hint"),
-            H(B("🔄 Refresh", id=f"{p}-refresh"), B("⬆ Check for Newer Images…", id=f"{p}-updates"),
+            H(B("☰ Actions…", variant="primary", id=f"{p}-actions"),
+              B("🔄 Refresh", id=f"{p}-refresh"), B("⬆ Check for Newer Images…", id=f"{p}-updates"),
               B("🧹 Clean Up…", variant="warning", id=f"{p}-cleanup"),
               B("📈 Live Resource Use", id=f"{p}-stats"), classes="toolbar"),
             L("📦 Containers — Enter on one for its actions", id=f"{p}-ct-label", classes="section-header"),
@@ -914,6 +1042,8 @@ class Page:
             tables["im"],
             L("💾 Volumes", id=f"{p}-vo-label", classes="section-header"),
             tables["vo"],
+            L("🌐 Networks", id=f"{p}-nw-label", classes="section-header"),
+            tables["nw"],
         )
         mb = self.app.module_buttons = getattr(self.app, "module_buttons", {})
         mb[f"{p}-refresh"] = lambda: self.refresh(force=True)
@@ -921,6 +1051,7 @@ class Page:
         mb[f"{p}-cleanup"] = self.cleanup
         mb[f"{p}-stats"] = self.live_stats
         mb[f"{p}-openf"] = self.open_folder
+        mb[f"{p}-actions"] = self.actions_menu
         mb[f"{p}-newst"] = self.new_stack
         mb[f"{p}-bkall"] = self.backup_all
         rm = self.app.module_row_menus = getattr(self.app, "module_row_menus", {})
@@ -928,6 +1059,7 @@ class Page:
         rm[f"{p}-st"] = self.stack_menu
         rm[f"{p}-im"] = self.image_menu
         rm[f"{p}-vo"] = self.volume_menu
+        rm[f"{p}-nw"] = self.network_menu
         self.app.set_interval(15.0, lambda: self.refresh() if self.app.current_view == self.view else None)
 
     # -- data
@@ -949,6 +1081,7 @@ class Page:
             for c in cs:
                 c["cpu"], c["mem"] = stats.get(c["name"], ("", ""))
             ims, vols = self.eng.images(), self.eng.volumes()
+            self.networks = self.eng.networks()
             self.app.call_from_thread(self._render, cs, ims, vols)
         finally:
             self._busy = False
@@ -991,6 +1124,12 @@ class Page:
         vo.clear()
         for v in vols:
             vo.add_row(v["name"][:64], v["driver"], "no" if v["unused"] else "yes")
+        nw = self.app.query_one(f"#{self.p}-nw", D)
+        nw.clear()
+        for n in self.networks:
+            users = [c["name"] for c in cs if n["name"] in c.get("networks", [])]
+            nw.add_row(n["name"] + (" 🔒" if n.get("internal") else ""), n["driver"], n.get("subnet", ""),
+                       ", ".join(users)[:60] or "—")
         bad = sum(health_flag(c) in ("❌", "⚠️") for c in cs)
         running = sum(c["state"] == "running" for c in cs)
         via = " (via sudo)" if self.eng.base[0] == "sudo" else ""
@@ -1057,6 +1196,667 @@ class Page:
             cmd += ["-f", f]
         return cmd + list(args)
 
+    # ================================================================ ☰ Actions
+    def _menu(self, title: str, items: list, back: bool = True) -> None:
+        if back:
+            items = items + [("‹ Back", self.actions_menu)]
+        fns = [f for _l, f in items]
+        self.app.push_screen(bm.ActionMenuModal([(l, str(i)) for i, (l, _f) in enumerate(items)], title=title),
+                             lambda v: fns[int(v)]() if v is not None else None)
+
+    def actions_menu(self) -> None:
+        if not self.ready:
+            self.refresh(True)
+            self.app.notify(f"Still connecting to {self.eng.name}…", timeout=4)
+            return
+        e = self.eng.name.capitalize()
+        self._menu(f"☰ {e} actions", [
+            ("📦 Containers ›", self._m_containers), ("🧩 Compose stacks ›", self._m_stacks),
+            ("🖼 Images ›", self._m_images), ("🌐 Networks ›", self._m_networks),
+            ("💾 Volumes ›", self._m_volumes), ("🖥 System ›", self._m_system)], back=False)
+
+    def _m_containers(self) -> None:
+        unhealthy = [c for c in self.containers if "unhealthy" in c["status"].lower()]
+        self._menu("📦 Containers", [
+            ("➕ Run a new container…", self.run_new),
+            ("🧩 Turn a container into a compose stack…", lambda: self._pick_container("🧩 Which container?",
+                                                                                    self.to_compose, standalone=True)),
+            ("💾 Back up a container's data…", lambda: self._pick_container("💾 Whose data?", self.backup_container)),
+            ("▶ Start several…", lambda: self._multi("start", "▶ Start", lambda c: c["state"] != "running")),
+            ("⏹ Stop several…", lambda: self._multi("stop", "⏹ Stop", lambda c: c["state"] == "running")),
+            ("🔁 Restart several…", lambda: self._multi("restart", "🔁 Restart", lambda c: c["state"] == "running")),
+            (f"🩺 Restart the unhealthy ones ({len(unhealthy)})", lambda: self._run(
+                "🩺 Restarting unhealthy containers", ["restart"] + [c["name"] for c in unhealthy])
+             if unhealthy else self.app._result("🩺 Unhealthy", True, "No container reports itself unhealthy.")),
+            ("📋 Copy files into / out of a container…", lambda: self._pick_container("📋 Which container?",
+                                                                                   self.copy_files)),
+            ("🔌 Port map — which container uses which host port", self.port_map)])
+
+    def _m_stacks(self) -> None:
+        running = [s for s in self.stacks if not s.get("down") and s["running"]]
+        self._menu("🧩 Compose stacks", [
+            ("➕ New stack…", self.new_stack), ("📂 Open a compose folder…", self.open_folder),
+            ("💾 Back up compose files…", self.backup_all),
+            (f"⬆ Update every running stack ({len(running)}): pull & recreate", lambda: self.update_all(running)),
+            ("✔ Check every compose file", self.check_all)])
+
+    def _m_images(self) -> None:
+        self._menu("🖼 Images", [
+            ("⬇ Pull an image…", self.pull_image), ("🔨 Build an image from a folder (Dockerfile)…", self.build_image),
+            ("🏷 Tag an image…", self.tag_image), ("💾 Save images to a file (for backup / another computer)…",
+                                                  self.save_images),
+            ("📥 Load images from a file…", self.load_images),
+            ("🧹 Remove images no container uses…", self.prune_images)])
+
+    def _m_networks(self) -> None:
+        self._menu("🌐 Networks", [
+            ("➕ Create a network…", self.create_network),
+            ("🔌 Connect / disconnect a container…", lambda: self._pick_container("🔌 Which container?",
+                                                                               self.net_connect)),
+            ("🔍 Inspect a network…", lambda: self._pick_network("🔍 Which network?", lambda n: self._text(
+                f"🌐 {n}", ["network", "inspect", n]))),
+            ("🗑 Remove a network…", lambda: self._pick_network("🗑 Remove which network?", self.remove_network,
+                                                               removable=True))])
+
+    def _m_volumes(self) -> None:
+        self._menu("💾 Volumes", [
+            ("➕ Create a volume…", self.create_volume),
+            ("💾 Back up a volume…", lambda: self._pick_volume("💾 Back up which volume?", self.backup_volume)),
+            ("📥 Restore a volume from a tarball…", lambda: self._pick_volume("📥 Restore which volume?",
+                                                                            self.restore_volume))])
+
+    def _m_system(self) -> None:
+        self._menu("🖥 System", [
+            ("📊 Disk use (images, containers, volumes, build cache)", lambda: self._text(
+                f"📊 {self.eng.name} disk use", ["system", "df", "-v"], 120)),
+            ("ℹ Engine information", lambda: self._text(f"ℹ {self.eng.name} info", ["info"])),
+            ("📈 Live resource use", self.live_stats),
+            ("📡 Watch events live (Ctrl+C to stop)", lambda: self._terminal(
+                self.eng.base + ["events"], f">>> {self.eng.name} events — Ctrl+C to stop.\n")),
+            ("🔐 Log in to a registry (Docker Hub, ghcr.io…)", self.registry_login),
+            ("🧹 Clean up…", self.cleanup)])
+
+    # -- pickers
+    def _pick(self, title: str, opts: list, then, note: str = "") -> None:
+        if not opts:
+            self.app._result(title, True, "Nothing to choose from.")
+            return
+        fields = ([{"kind": "note", "value": note}] if note else []) + \
+            [{"kind": "select", "id": "x", "label": "Choose:", "options": opts, "value": opts[0][1]}]
+        self.app.push_screen(bm.FormModal(title, fields, "Next ›", "primary"), lambda v: v and then(v["x"]))
+
+    def _pick_container(self, title: str, then, standalone: bool = False) -> None:
+        cs = [c for c in self.containers if not standalone or not c["labels"].get("com.docker.compose.project")]
+        self._pick(title, [(f"{c['name']} ({c['state']}, {c['image'][:40]})", c["name"]) for c in cs],
+                   lambda n: then(next(c for c in self.containers if c["name"] == n)),
+                   "Only containers that aren't already part of a compose stack." if standalone else "")
+
+    def _pick_network(self, title: str, then, removable: bool = False) -> None:
+        nets = [n for n in self.networks if not removable or n["name"] not in ("bridge", "host", "none", "podman")]
+        self._pick(title, [(f"{n['name']} ({n['driver']}{', ' + n['subnet'] if n.get('subnet') else ''})", n["name"])
+                           for n in nets], then)
+
+    def _pick_volume(self, title: str, then) -> None:
+        self._pick(title, [(f"{v['name']}{'' if not v['unused'] else '  (not in use)'}", v["name"])
+                           for v in self.volumes], then)
+
+    # -- containers
+    def _multi(self, verb: str, title: str, which) -> None:
+        cs = [c for c in self.containers if which(c)]
+        if not cs:
+            self.app._result(title, True, "No containers in a state where that makes sense.")
+            return
+        self.app.push_screen(bm.JobChecklistModal(f"{title} which containers?", [(c["name"], c["name"]) for c in cs],
+                                                  set(), "Tick the containers.", f"{title} Selected", None),
+                             lambda ch: ch and self._run(f"{title}: {', '.join(ch)}", [verb] + list(ch)))
+
+    def port_map(self) -> None:
+        rows = []
+        for c in self.containers:
+            for part in [x.strip() for x in c["ports"].split(",") if "->" in x]:
+                host, cont = part.split("->", 1)
+                rows.append((host.rsplit(":", 1)[-1], host, cont, c["name"], c["state"]))
+        rows.sort(key=lambda r: (int(re.sub(r"\D.*", "", r[0]) or 0), r[3]))
+        txt = "\n".join(f"{r[1]:>22}  →  {r[2]:<14} {r[3]}" + ("" if r[4] == "running" else f"  ({r[4]})")
+                        for r in rows)
+        self.app._show_text(f"🔌 {self.eng.name} port map", txt or "No container publishes a port on the host.")
+
+    def run_new(self) -> None:
+        root = self._stacks_root() or str(bm.HOME / "docker")
+        nets = [n["name"] for n in self.networks if n["name"] not in ("host", "none")]
+        fields = [
+            {"kind": "input", "id": "name", "label": "Name:", "placeholder": "e.g. uptime-kuma"},
+            {"kind": "input", "id": "image", "label": "Image:", "placeholder": "e.g. louislam/uptime-kuma:1"},
+            {"kind": "select", "id": "as", "label": "Create it as:", "value": "stack", "options": [
+                ("🧩 A compose stack — recommended: you can edit it and back it up from here", "stack"),
+                (f"📦 A plain container ({self.eng.name} run)", "run")]},
+            {"kind": "textarea", "id": "ports", "label": "Ports, one per line (host:container, e.g. 3001:3001):"},
+            {"kind": "textarea", "id": "vols", "label": "Folders / volumes, one per line (./data:/app/data, "
+                                                       "/srv/media:/media:ro, or volume-name:/data):"},
+            {"kind": "textarea", "id": "env", "label": "Environment, one NAME=value per line (a stack keeps "
+                                                      "them in its .env file):"},
+            {"kind": "select", "id": "restart", "label": "Restart:", "value": "unless-stopped", "options": [
+                ("unless-stopped — come back after reboots unless you stopped it", "unless-stopped"),
+                ("always", "always"), ("on-failure — only after a crash", "on-failure"), ("no", "no")]},
+            {"kind": "select", "id": "net", "label": "Network:", "value": "",
+             "options": [("Default", "")] + [(n, n) for n in nets] + [("host — share this computer's network", "host")]},
+            {"kind": "input", "id": "parent", "label": "Stack folder goes in (stacks only):", "value": root},
+            {"kind": "checkbox", "id": "start", "value": True, "label": "Start it now"},
+        ]
+
+        def lines(t: str) -> list[str]:
+            return [x.strip() for x in (t or "").splitlines() if x.strip() and not x.strip().startswith("#")]
+
+        def validate(v) -> str | None:
+            if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$", v["name"]):
+                return "Name: letters, digits, '.', '-' and '_' (starting with a letter or digit)."
+            if not v["image"]:
+                return "Which image should it run?"
+            for pl in lines(v["ports"]):
+                if not re.match(r"^(\[?[0-9a-fA-F.:]+\]?:)?\d+(-\d+)?(:\d+(-\d+)?)?(/(tcp|udp|sctp))?$", pl):
+                    return f"Port '{pl}' should look like 8080:80 (or 53:53/udp)."
+            for vl in lines(v["vols"]):
+                if ":" not in vl:
+                    return f"'{vl}' should be source:/path/in/container."
+                if v["as"] == "run" and vl.startswith("."):
+                    return f"'{vl}': a plain container needs a full path (/…) — ./ paths only work in a stack."
+            for el in lines(v["env"]):
+                if "=" not in el:
+                    return f"'{el}' should be NAME=value."
+            if v["as"] == "stack" and (v["name"].lower() in self._known()
+                                       or any(s["name"] == v["name"].lower() for s in self.stacks)):
+                return f"A stack called {v['name']} already exists."
+            if any(c["name"] == v["name"] for c in self.containers):
+                return f"A container called {v['name']} already exists."
+            return None
+
+        def go(v) -> None:
+            if not v:
+                return
+            name, ports, vols, env = v["name"], lines(v["ports"]), lines(v["vols"]), lines(v["env"])
+            if v["as"] == "run":
+                args = ["run", "-d", "--name", name, "--restart", v["restart"]]
+                for pl in ports:
+                    args += ["-p", pl]
+                for vl in vols:
+                    src, rest = vl.split(":", 1)
+                    args += ["-v", f"{os.path.expanduser(src)}:{rest}"]
+                for el in env:
+                    args += ["-e", el]
+                if v["net"]:
+                    args += ["--network", v["net"]]
+                args.append(v["image"])
+                if not v["start"]:
+                    args[0:2] = ["create"]
+                self._progress(f"📦 {name}", self.eng.base + args)
+                return
+            folder = os.path.join(os.path.expanduser(v["parent"]), name.lower())
+            q = json.dumps
+            y = [f"services:\n  {name.lower()}:\n    image: {q(v['image'])}\n    container_name: {q(name)}\n"
+                 f"    restart: {v['restart']}"]
+            if env:
+                y.append("    env_file: .env")
+            if v["net"] == "host":
+                y.append("    network_mode: host")
+            if ports and v["net"] != "host":
+                y.append("    ports:\n" + "\n".join(f"      - {q(pl)}" for pl in ports))
+            named = sorted({vl.split(":", 1)[0] for vl in vols if not vl.startswith(("/", ".", "~", "$"))})
+            if vols:
+                y.append("    volumes:\n" + "\n".join(f"      - {q(vl)}" for vl in vols))
+            if v["net"] and v["net"] != "host":
+                y.append(f"    networks:\n      - {q(v['net'])}\nnetworks:\n  {q(v['net'])}:\n    external: true")
+            if named:
+                y.append("volumes:\n" + "\n".join(f"  {q(n)}: {{}}" for n in named))
+            self._create_stack(name.lower(), folder, "\n".join(y) + "\n", "\n".join(env) + ("\n" if env else ""),
+                               v["start"])
+        self.app.push_screen(bm.FormModal("➕ Run a new container", fields, "Create", "success", validate), go)
+
+    def _create_stack(self, name: str, folder: str, compose: str, env: str, start: bool) -> None:
+        if find_compose_file(folder):
+            self.app._result("➕ New", False, f"{folder} already has a compose file — use 📂 Open instead.")
+            return
+        try:
+            os.makedirs(folder, exist_ok=True)
+            cf = os.path.join(folder, "compose.yaml")
+            with open(cf, "w", encoding="utf-8") as fh:
+                fh.write(compose)
+            if env:
+                fd = os.open(os.path.join(folder, ".env"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(env)
+        except OSError as e:
+            self.app._result("➕ New", False, f"Couldn't write {folder}: {e.strerror}")
+            return
+        self._remember(name, folder, cf)
+        s = {"name": name, "dir": folder, "files": cf, "containers": [], "running": 0, "down": True}
+        if start:
+            self._stack_cmd(s, f"▶ {name} up", "up", "-d")
+        else:
+            self.refresh(True)
+            self.edit_stack(s)
+
+    def to_compose(self, c: dict) -> None:
+        def work() -> None:
+            info = (self.eng.inspect(c["name"]) or [{}])[0]
+            img = (self.eng.inspect(info.get("Image") or c["image"]) or [{}])[0] if info else {}
+            self.app.call_from_thread(self._to_compose_form, c, info, img)
+        self.app.run_worker(work, thread=True, group=f"{self.p}-op")
+
+    def _to_compose_form(self, c: dict, info: dict, img: dict) -> None:
+        if not info:
+            self.app._result("🧩 To compose", False, f"Couldn't inspect {c['name']}.")
+            return
+        compose, env = compose_from_inspect(info, img)
+        name = re.sub(r"[^a-z0-9_-]", "", c["name"].lower()) or "stack"
+        root = self._stacks_root() or str(bm.HOME / "docker")
+        fields = [
+            {"kind": "note", "value": f"Built from {c['name']}'s current settings (its environment goes into .env). "
+                                      "Check it — anything unusual (devices, special options) may need a touch-up."},
+            {"kind": "text", "value": compose + ("\n# .env\n" + "\n".join(
+                re.sub(r"=.*", "=…", l) for l in env.splitlines()) if env else "")},
+            {"kind": "input", "id": "folder", "label": "Save it in:", "value": os.path.join(root, name)},
+            {"kind": "checkbox", "id": "switch", "value": False,
+             "label": f"Switch over now — remove the old {c['name']} container and start it from the stack "
+                      "(volumes and folders are kept; the container is recreated)"},
+        ]
+
+        def go(v) -> None:
+            if not v:
+                return
+            folder = os.path.expanduser(v["folder"])
+            if v["switch"]:
+                rm = self.eng.base + ["rm", "-f", c["name"]]
+                if find_compose_file(folder):
+                    self.app._result("🧩 To compose", False, f"{folder} already has a compose file.")
+                    return
+                self._create_stack(name, folder, compose, env, False)
+                s = {"name": name, "dir": folder, "files": os.path.join(folder, "compose.yaml")}
+                up = self._compose(s, "up", "-d")
+                if up:
+                    self._progress(f"🧩 Switching {c['name']} to the {name} stack",
+                                   ["bash", "-c", f"{shlex.join(rm)} && {shlex.join(up)}"])
+            else:
+                self._create_stack(name, folder, compose, env, False)
+        self.app.push_screen(bm.FormModal(f"🧩 {c['name']} as a compose stack", fields, "Create Stack", "success"), go)
+
+    def backup_container(self, c: dict) -> None:
+        def work() -> None:
+            info = (self.eng.inspect(c["name"]) or [{}])[0]
+            paths = container_data_paths(info)
+            self.app.call_from_thread(lambda: self._backup_scan(c["name"], [(
+                f"Its folders & volumes ({len(paths)}): " + ", ".join(paths)[:150], "data", paths)])
+                if paths else self.app._result("💾 " + c["name"], True,
+                                               "It has no folders or volumes of its own — nothing to back up "
+                                               "beyond its image (🖼 Images › Save images)."))
+        self.app.run_worker(work, thread=True, group=f"{self.p}-op")
+
+    def copy_files(self, c: dict) -> None:
+        chosen = {"host": str(bm.HOME)}
+
+        def browse(modal) -> None:
+            def picked(path) -> None:
+                if path:
+                    chosen["host"] = path
+                    modal.set_status("browse", f"→ {path}")
+            self.app.push_screen(bm.FolderBrowserModal(bm.LOCAL_SOURCE, "Local disk", chosen["host"],
+                                                       title="📂 The folder on this computer"), picked)
+        fields = [
+            {"kind": "select", "id": "dir", "label": "Direction:", "value": "out", "options": [
+                (f"⬅ Out of {c['name']} → this computer", "out"), (f"➡ From this computer → into {c['name']}", "in")]},
+            {"kind": "input", "id": "cpath", "label": "Path inside the container (file or folder):",
+             "placeholder": "e.g. /app/config"},
+            {"kind": "button", "id": "browse", "label": "📂 Folder on this computer…", "status": f"→ {chosen['host']}",
+             "on_press": browse},
+            {"kind": "input", "id": "hfile", "label": "…or a file / folder name inside it to copy in (optional):"},
+        ]
+
+        def go(v) -> None:
+            if not v or not v["cpath"].startswith("/"):
+                if v:
+                    self.app.notify("The container path must start with /.", severity="error")
+                return
+            host = os.path.join(chosen["host"], v["hfile"]) if v["hfile"] else chosen["host"]
+            if v["dir"] == "out":
+                self._run(f"📋 {c['name']}:{v['cpath']} → {host}", ["cp", f"{c['name']}:{v['cpath']}", host],
+                          refresh=False, ok_msg=f"Copied to {host}.")
+            else:
+                self._run(f"📋 {host} → {c['name']}:{v['cpath']}", ["cp", host, f"{c['name']}:{v['cpath']}"],
+                          refresh=False, ok_msg="Copied.")
+        self.app.push_screen(bm.FormModal(f"📋 Copy files — {c['name']}", fields, "Copy", "primary"), go)
+
+    # -- stacks
+    def update_all(self, stacks: list[dict]) -> None:
+        if not stacks or not self.eng.compose:
+            self.app._result("⬆ Update", True, "No running stacks." if self.eng.compose else "Compose isn't installed.")
+            return
+        cmds = []
+        for s in stacks:
+            pull, up = self._compose(s, "pull"), self._compose(s, "up", "-d")
+            cmds.append(f"echo '>>> {s['name']}' && {shlex.join(pull)} && {shlex.join(up)} || "
+                        f"echo '❌ {s['name']} failed'")
+        self.app._confirm(f"⬆ Update {len(stacks)} stack(s)?", "Pulls newer images for every running stack and "
+                          "recreates the containers whose image changed (a short restart each):\n\n"
+                          + "\n".join(f"• {s['name']}" for s in stacks), "Update All",
+                          lambda: self._progress("⬆ Updating every running stack", ["bash", "-c", "; ".join(cmds)]),
+                          "primary")
+
+    def check_all(self) -> None:
+        out, bad = [], 0
+        for s in self.stacks:
+            for f in self._stack_files(s):
+                c, _e = read_text(f)
+                e, _e2 = read_text(os.path.join(s["dir"], ".env")) if s.get("dir") else ("", "")
+                if c is None:
+                    out.append(f"🔒 {s['name']}: {f} — only root can read it (open it with 📝 Edit)")
+                    continue
+                probs = lint_compose(c, e or "", s.get("dir", "")) + lint_env(e or "")
+                errs = [p for p in probs if p["sev"] == "❌"]
+                bad += bool(errs)
+                out.append(f"{'❌' if errs else ('⚠️' if probs else '✅')} {s['name']} — {f}")
+                out += [f"     {p['sev']} {'.env ' if p['target'] == 'env' else ''}line {p['line']}: {p['msg']}"
+                        for p in probs[:8]]
+        self.app._result("✔ Compose files", not bad, "\n".join(out) or "No compose stacks found."
+                         + "\n\nOpen a stack with 📝 Edit to see suggestions and 🪄 fixes.")
+
+    # -- images
+    def pull_image(self) -> None:
+        self.app.push_screen(bm.FormModal("⬇ Pull an image", [
+            {"kind": "input", "id": "ref", "label": "Image:", "placeholder": "e.g. nginx:latest or ghcr.io/owner/app:1"}],
+            "Pull", "primary"), lambda v: v and v["ref"] and self._progress(f"⬇ {v['ref']}",
+                                                                           self.eng.base + ["pull", v["ref"]]))
+
+    def build_image(self) -> None:
+        def picked(folder) -> None:
+            if not folder:
+                return
+            df = next((n for n in ("Dockerfile", "Containerfile") if os.path.isfile(os.path.join(folder, n))), "")
+            if not df:
+                self.app._result("🔨 Build", False, f"No Dockerfile or Containerfile in {folder}.")
+                return
+            self.app.push_screen(bm.FormModal("🔨 Build an image", [
+                {"kind": "note", "value": f"Builds {os.path.join(folder, df)}."},
+                {"kind": "input", "id": "tag", "label": "Name it (image:tag):",
+                 "value": f"{os.path.basename(folder.rstrip('/')).lower()}:latest"},
+                {"kind": "checkbox", "id": "pull", "value": True, "label": "Pull a newer base image first"}],
+                "Build", "primary"),
+                lambda v: v and self._progress(f"🔨 Building {v['tag']}", self.eng.base + [
+                    "build"] + (["--pull"] if v["pull"] else []) + ["-t", v["tag"], "-f", os.path.join(folder, df),
+                                                                     folder]))
+        self.app.push_screen(bm.FolderBrowserModal(bm.LOCAL_SOURCE, "Local disk", str(bm.HOME),
+                                                   title="📂 The folder with the Dockerfile"), picked)
+
+    def tag_image(self) -> None:
+        ims = [i for i in self.images if not i["dangling"]]
+
+        def go(ref) -> None:
+            self.app.push_screen(bm.FormModal(f"🏷 Tag {ref}", [
+                {"kind": "input", "id": "new", "label": "New name (image:tag):", "placeholder": "e.g. myapp:backup"}],
+                "Tag", "primary"), lambda v: v and v["new"] and self._run(f"🏷 {ref} → {v['new']}",
+                                                                          ["tag", ref, v["new"]]))
+        self._pick("🏷 Tag which image?", [(i["ref"], i["ref"]) for i in ims], go)
+
+    def save_images(self) -> None:
+        used = {c["image"] for c in self.containers}
+        ims = [i for i in self.images if not i["dangling"]]
+        if not ims:
+            self.app._result("💾 Save images", True, "No tagged images.")
+            return
+
+        def chosen(refs) -> None:
+            if not refs:
+                return
+
+            def picked(folder) -> None:
+                if not folder:
+                    return
+                zst = bool(shutil.which("zstd"))
+                out = os.path.join(folder, f"{self.eng.name}-images-{time.strftime('%Y-%m-%d_%H%M%S')}.tar"
+                                           + (".zst" if zst else ".gz"))
+                comp = "zstd -T0 -q" if zst else "gzip"
+                self._progress(f"💾 Saving {len(refs)} image(s)", ["bash", "-c", (
+                    f"set -o pipefail; umask 077; {shlex.join(self.eng.base + ['save'] + list(refs))} | {comp} > "
+                    f"{shlex.quote(out)} && echo '>>> ✅ Saved {out}' || {{ rm -f {shlex.quote(out)}; exit 1; }}")])
+            self.app.push_screen(bm.FolderBrowserModal(bm.LOCAL_SOURCE, "Local disk", str(bm.HOME),
+                                                       title="📂 Save the image file in…"), picked)
+        self.app.push_screen(bm.JobChecklistModal("💾 Save which images?", [(i["ref"] + ("  (in use)" if i["ref"] in used
+                                                                                     else ""), i["ref"]) for i in ims],
+                                                  {i["ref"] for i in ims if i["ref"] in used},
+                                                  "Saves them into one file — load it on another computer (or after a "
+                                                  "reinstall) with 📥 Load. Handy for images you built yourself or "
+                                                  "that may disappear from their registry.", "💾 Save Selected", None),
+                             chosen)
+
+    def load_images(self) -> None:
+        def go(v) -> None:
+            if not v:
+                return
+            f = os.path.expanduser(v["file"])
+            if not os.path.isfile(f):
+                self.app.notify(f"{f} doesn't exist.", severity="error")
+                return
+            dec = "zstd -dc" if f.endswith(".zst") else ("gzip -dc" if f.endswith(".gz") else "cat")
+            self._progress("📥 Loading images", ["bash", "-c", f"set -o pipefail; {dec} {shlex.quote(f)} | "
+                                                               f"{shlex.join(self.eng.base + ['load'])}"])
+        self.app.push_screen(bm.FormModal("📥 Load images from a file", [
+            {"kind": "input", "id": "file", "label": "The file (.tar, .tar.gz or .tar.zst):",
+             "placeholder": str(bm.HOME / "docker-images-….tar.zst")}], "Load", "primary"), go)
+
+    def prune_images(self) -> None:
+        used_ids = {c.get("image_id", "").replace("sha256:", "")[:12] for c in self.containers}
+        used_refs = {c["image"] for c in self.containers}
+        unused = [i for i in self.images if i["id"] not in used_ids and i["ref"] not in used_refs]
+        if not unused:
+            self.app._result("🧹 Images", True, "Every image is used by a container.")
+            return
+        self.app._confirm(f"🧹 Remove {len(unused)} unused image(s)?", "No container (running or stopped) uses these; "
+                          "they'd be downloaded again if you need them:\n\n" + "\n".join(
+                              f"• {i['ref']} ({i['size']})" for i in unused[:30]) +
+                          (f"\n… and {len(unused) - 30} more" if len(unused) > 30 else ""), "Remove",
+                          lambda: self._run("🧹 Removing unused images", ["image", "prune", "-a", "-f"]))
+
+    # -- networks
+    def network_menu(self) -> list:
+        n = self._sel("nw", self.networks)
+        if not n:
+            return []
+        items = [("🔍 Inspect", lambda: self._text(f"🌐 {n['name']}", ["network", "inspect", n["name"]])),
+                 ("🔌 Connect a container to it…", lambda: self._pick_container(
+                     f"🔌 Connect which container to {n['name']}?", lambda c: self._net_do("connect", n["name"], c)))]
+        users = [c for c in self.containers if n["name"] in c.get("networks", [])]
+        if users:
+            items.append(("✂ Disconnect a container from it…", lambda: self._pick(
+                f"✂ Disconnect from {n['name']}", [(c["name"], c["name"]) for c in users],
+                lambda name: self._run(f"✂ {name} ✕ {n['name']}", ["network", "disconnect", n["name"], name]))))
+        if n["name"] not in ("bridge", "host", "none", "podman"):
+            items.append(("🗑 Remove this network…", lambda: self.remove_network(n["name"])))
+        return items
+
+    def create_network(self) -> None:
+        try:
+            ifaces = sorted(x for x in os.listdir("/sys/class/net") if x != "lo" and not x.startswith(("veth", "br-",
+                                                                                                       "docker")))
+        except OSError:
+            ifaces = []
+        fields = [
+            {"kind": "input", "id": "name", "label": "Name:", "placeholder": "e.g. proxy"},
+            {"kind": "select", "id": "driver", "label": "Type:", "value": "bridge", "options": [
+                ("bridge — a private network on this computer (the usual choice)", "bridge"),
+                ("macvlan — containers get their own address on your LAN", "macvlan"),
+                ("ipvlan — like macvlan, sharing this computer's MAC address", "ipvlan")]},
+            {"kind": "input", "id": "subnet", "label": "Subnet (optional for bridge, needed for macvlan/ipvlan):",
+             "placeholder": "e.g. 172.30.0.0/24 or 192.168.1.0/24"},
+            {"kind": "input", "id": "gw", "label": "Gateway (optional; for macvlan your router, e.g. 192.168.1.1):"},
+            {"kind": "input", "id": "range", "label": "Only hand out addresses from (optional, e.g. 192.168.1.192/27 "
+                                                      "— keep it outside your router's DHCP range):"},
+            {"kind": "select", "id": "parent", "label": "LAN interface (macvlan / ipvlan):",
+             "options": [(i, i) for i in ifaces] or [("(none found)", "")], "value": ifaces[0] if ifaces else ""},
+            {"kind": "checkbox", "id": "internal", "value": False,
+             "label": "Internal — containers on it can't reach the internet"},
+            {"kind": "note", "value": "[dim]💡 With macvlan this computer can't talk to those containers directly "
+                                      "(a Linux limitation) — other devices on the LAN can.[/dim]"},
+        ]
+
+        def validate(v) -> str | None:
+            if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$", v["name"]):
+                return "Name: letters, digits, '.', '-' and '_'."
+            if any(n["name"] == v["name"] for n in self.networks):
+                return f"There's already a network called {v['name']}."
+            if v["driver"] != "bridge" and not (v["subnet"] and v["parent"]):
+                return f"{v['driver']} needs a subnet (your LAN's) and an interface."
+            for k in ("subnet", "range"):
+                if v[k] and not re.match(r"^[0-9a-fA-F:.]+/\d{1,3}$", v[k]):
+                    return f"'{v[k]}' should look like 192.168.1.0/24."
+            return None
+
+        def go(v) -> None:
+            if not v:
+                return
+            args = ["network", "create", "-d", v["driver"]]
+            if v["subnet"]:
+                args += ["--subnet", v["subnet"]]
+            if v["gw"]:
+                args += ["--gateway", v["gw"]]
+            if v["range"]:
+                args += ["--ip-range", v["range"]]
+            if v["driver"] != "bridge":
+                args += ["-o", f"parent={v['parent']}"]
+            if v["internal"]:
+                args.append("--internal")
+            self._run(f"➕ Network {v['name']}", args + [v["name"]],
+                      ok_msg=f"Created. Use it in a compose file with networks: [{v['name']}] plus a top-level "
+                             f"networks: {{{v['name']}: {{external: true}}}}.")
+        self.app.push_screen(bm.FormModal("➕ Create a network", fields, "Create", "success", validate), go)
+
+    def net_connect(self, c: dict) -> None:
+        mine = c.get("networks", [])
+        opts = [(f"🔌 Connect to {n['name']} ({n['driver']})", f"connect|{n['name']}") for n in self.networks
+                if n["name"] not in mine and n["name"] not in ("host", "none")] + \
+               [(f"✂ Disconnect from {n}", f"disconnect|{n}") for n in mine]
+        self._pick(f"🌐 {c['name']} — networks", opts, lambda x: self._net_do(x.split("|")[0], x.split("|")[1], c),
+                   f"On now: {', '.join(mine) or 'none'}")
+
+    def _net_do(self, verb: str, net: str, c: dict) -> None:
+        if verb == "connect":
+            self.app.push_screen(bm.FormModal(f"🔌 {c['name']} → {net}", [
+                {"kind": "input", "id": "ip", "label": "Fixed address (optional, must be inside the network's subnet):"},
+                {"kind": "input", "id": "alias", "label": "Extra name other containers can use (optional):"}],
+                "Connect", "primary"), lambda v: v is not None and self._run(
+                    f"🔌 {c['name']} → {net}", ["network", "connect"] + (["--ip", v["ip"]] if v["ip"] else []) +
+                    (["--alias", v["alias"]] if v["alias"] else []) + [net, c["name"]],
+                    ok_msg="Connected (until the container is recreated — put it in the compose file to keep it)."))
+        else:
+            self._run(f"✂ {c['name']} ✕ {net}", ["network", "disconnect", net, c["name"]])
+
+    def remove_network(self, name: str) -> None:
+        users = [c["name"] for c in self.containers if name in c.get("networks", [])]
+        if users:
+            self.app._result("🗑 " + name, False, f"Still used by {', '.join(users)} — disconnect or remove them "
+                             "first.")
+            return
+        self.app._confirm(f"Remove network {name}?", "No container uses it.", "Remove",
+                          lambda: self._run(f"🗑 Network {name}", ["network", "rm", name]))
+
+    # -- volumes
+    def create_volume(self) -> None:
+        self.app.push_screen(bm.FormModal("➕ Create a volume", [
+            {"kind": "input", "id": "name", "label": "Name:", "placeholder": "e.g. app-data"}], "Create", "success"),
+            lambda v: v and v["name"] and self._run(f"➕ Volume {v['name']}", ["volume", "create", v["name"]]))
+
+    def _vol_mount(self, name: str) -> tuple[str, list[str]]:
+        rc, out = self.eng.run("volume", "inspect", name)
+        try:
+            d = json.loads(out)[0] if rc == 0 else {}
+        except (ValueError, IndexError):
+            d = {}
+        return d.get("Mountpoint") or d.get("mountpoint") or "", []
+
+    def backup_volume(self, name: str) -> None:
+        def work() -> None:
+            mp, _u = self._vol_mount(name)
+            rc, out = self.eng.run("ps", "-q", "--filter", f"volume={name}", "--filter", "status=running")
+            running = len(out.split()) if rc == 0 else 0
+            if not mp:
+                self.app.call_from_thread(self.app._result, "💾 " + name, False, "Couldn't find where its data lives.")
+                return
+            lbl = f"Volume {name}: {mp}" + (f" — ⚠️ {running} running container(s) use it" if running else "")
+            self.app.call_from_thread(self._backup_scan, f"volume-{name}", [(lbl, "vol", [mp])])
+        self.app.run_worker(work, thread=True, group=f"{self.p}-op")
+
+    def restore_volume(self, name: str) -> None:
+        def work() -> None:
+            mp, _u = self._vol_mount(name)
+            rc, out = self.eng.run("ps", "-a", "--filter", f"volume={name}", "--filter", "status=running",
+                                   "--format", "{{.Names}}")
+            running = out.split() if rc == 0 else []
+            self.app.call_from_thread(self._restore_form, name, mp, running)
+        self.app.run_worker(work, thread=True, group=f"{self.p}-op")
+
+    def _restore_form(self, name: str, mp: str, running: list[str]) -> None:
+        if not mp:
+            self.app._result("📥 " + name, False, "Couldn't find where its data lives.")
+            return
+        if running:
+            self.app._result("📥 " + name, False, f"Stop the containers using it first: {', '.join(running)} "
+                             "(Actions › Containers › Stop several).")
+            return
+        default_dir = (self.app.state.get("compose_backup_dest") or {}).get("folder") or \
+            str(bm.HOME / "backupmanager-compose-backups")
+        fields = [
+            {"kind": "note", "value": f"Puts a tarball made with 💾 Back up (to a tarball) back into {name} "
+                                      f"({mp}). Needs sudo — the files keep their original owners."},
+            {"kind": "input", "id": "file", "label": "Tarball (.tar.zst / .tar.gz, optionally .gpg):",
+             "value": default_dir + "/"},
+            {"kind": "input", "id": "pw", "label": "Passphrase (only for .gpg files):", "password": True},
+            {"kind": "checkbox", "id": "wipe", "value": True,
+             "label": "Empty the volume first — otherwise files not in the backup stay"},
+        ]
+
+        def go(v) -> None:
+            if not v:
+                return
+            f = os.path.expanduser(v["file"])
+            if not os.path.isfile(f):
+                self.app.notify(f"{f} isn't a file.", severity="error")
+                return
+            if f.endswith(".gpg") and not v["pw"]:
+                self.app.notify("That file is encrypted — type its passphrase.", severity="error")
+                return
+            if not self.app._prime_sudo():
+                return
+            base = f[:-4] if f.endswith(".gpg") else f
+            dec = "--zstd" if base.endswith(".zst") else ("-z" if base.endswith(".gz") else "")
+            src = (f'printf "%s" "$BM_PW" | gpg --batch --pinentry-mode loopback --passphrase-fd 0 -d {shlex.quote(f)}'
+                   if f.endswith(".gpg") else f"cat {shlex.quote(f)}")
+            mpq = shlex.quote(mp)
+            script = f"""set -o pipefail
+first=$({src} | tar {dec} -t 2>/dev/null | head -1)
+[ -n "$first" ] || {{ echo "❌ Couldn't read the tarball (wrong passphrase?)"; exit 1; }}
+strip=$(printf '%s' "${{first%/}}" | awk -F/ '{{print NF}}')
+echo ">>> The tarball holds $first — restoring its contents into {mp}"
+{'sudo -n find ' + mpq + ' -mindepth 1 -delete && echo ">>> Emptied the volume"' if v['wipe'] else ':'}
+{src} | sudo -n tar {dec} -x -p --numeric-owner --strip-components="$strip" -C {mpq} || {{ echo "❌ restore failed"; exit 1; }}
+echo ">>> ✅ Restored {name} — start its containers again."
+"""
+            env = dict(os.environ)
+            if v["pw"]:
+                env["BM_PW"] = v["pw"]
+            self.app._confirm(f"Restore volume {name}?", ("⚠️ Everything in it is replaced by the tarball's "
+                              "contents." if v["wipe"] else "Files from the tarball overwrite the ones with the same "
+                              "name."), "Restore",
+                              lambda: self.app._engine_restore_run(f"📥 Restoring {name}", ["bash", "-c", script], env),
+                              "warning")
+        self.app.push_screen(bm.FormModal(f"📥 Restore volume {name}", fields, "Next ›", "warning"), go)
+
+    # -- system
+    def registry_login(self) -> None:
+        self.app.push_screen(bm.FormModal("🔐 Log in to a registry", [
+            {"kind": "note", "value": "Opens the terminal for the login (your password is typed there, not here). "
+                                      "For ghcr.io use a GitHub token as the password."},
+            {"kind": "input", "id": "reg", "label": "Registry (empty = Docker Hub):", "placeholder": "e.g. ghcr.io"}],
+            "Log In ›", "primary"),
+            lambda v: v is not None and self._terminal(self.eng.base + ["login"] + ([v["reg"]] if v["reg"] else []),
+                                                       ">>> Registry login\n"))
+
     # -- container menu
     def container_menu(self) -> list:
         c = self._sel("ct", self.containers)
@@ -1084,6 +1884,11 @@ class Page:
             if s and svc:
                 items.append(("⬆ Recreate with the newer image", lambda: self._stack_cmd(
                     s, f"⬆ Updating {n}", "up", "-d", svc)))
+        items += [("💾 Back up its data (folders & volumes)…", lambda: self.backup_container(c)),
+                  ("📋 Copy files into / out of it…", lambda: self.copy_files(c)),
+                  ("🌐 Connect to / disconnect from a network…", lambda: self.net_connect(c))]
+        if not proj:
+            items.append(("🧩 Turn it into a compose stack…", lambda: self.to_compose(c)))
         items.append(("🗑 Remove…", lambda: self._remove_container(c)))
         return items
 
@@ -1357,7 +2162,7 @@ class Page:
             {"kind": "note", "value": "[dim]🔑 .env files usually hold passwords — keep copies encrypted, or in an "
                                       "encrypted backup (restic / borg / kopia always are).[/dim]"},
         ]
-        if any(k in ("dir", "root", "dirs") for _l, k, _p in scopes):
+        if any(k in ("dir", "root", "dirs", "data", "vol") for _l, k, _p in scopes):
             fields.append({"kind": "note", "value": "[dim]⚠️ Database files (Postgres, MariaDB…) inside these folders "
                                                     "can't be copied safely while the container runs. For a backup "
                                                     "job, add a dump in its 🗄 Pre-backup Steps (🔍 Detect Databases "
@@ -1621,7 +2426,9 @@ rm -f "$out"
         v = self._sel("vo", self.volumes)
         if not v:
             return []
-        items = [("🔍 Inspect (where its data lives)", lambda: self._text(f"💾 {v['name']}", ["volume", "inspect", v["name"]]))]
+        items = [("🔍 Inspect (where its data lives)", lambda: self._text(f"💾 {v['name']}", ["volume", "inspect", v["name"]])),
+                 ("💾 Back up this volume…", lambda: self.backup_volume(v["name"])),
+                 ("📥 Restore it from a tarball…", lambda: self.restore_volume(v["name"]))]
         if v["unused"]:
             items.append(("🗑 Delete this volume and its data…", lambda: self.app._confirm(
                 f"Delete volume {v['name']}?", "⚠️ Its data is deleted for good. No container uses it right now.",

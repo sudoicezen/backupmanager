@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.58"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.01"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -29161,6 +29161,43 @@ class BackupManagerApp(App):
     ROW_PICK_NOT_RE = re.compile(r"\ball\b|refresh|scan|find|install|\badd\b|\bnew\b|create|import|check now|"
                                  r"missing|update|setup|set up|browse", re.I)
 
+    # labels in a job's own menu (Enter on a row)
+    ROW_LABELS = {"btn-run-restic": "▶ Back up this job now", "btn-edit-restic": "✏️ Edit this job",
+                  "btn-del-restic": "🗑 Remove this job", "del": "🗑 Remove this job",
+                  "run": "▶ Back up this job now", "edit": "✏️ Edit this job"}
+    ROW_ALWAYS = {"btn-borg-list", "btn-kopia-list", "btn-tar-list"}
+
+    def _is_row_action(self, b: Button, label: str) -> bool:
+        if b.id in self.ROW_PICK_SKIP or b.id in self.ROW_ALWAYS:
+            return True
+        return bool(self.ROW_PICK_RE.search(label)) and not self.ROW_PICK_NOT_RE.search(label)
+
+    def _row_direct_action(self, bid: str) -> bool:
+        """From a job's own menu, Back up / Edit act on that job instead of asking which one."""
+        if bid == "btn-run-restic":
+            if not shutil.which("restic"):
+                self.check_utility_dependencies("view-restic", silent_if_ok=False)
+                return True
+            brj = self._restic_row_backrest_job()
+            if brj is not None:
+                if self._prime_sudo():
+                    self._run_restic_queue([(brj, "b")])
+                return True
+            job = self._table_row("restic-table", self.state.get("restic_jobs", []))
+            if job:
+                self._run_restic_queue([(job, "r")])
+            return True
+        if bid == "btn-edit-restic":
+            self._edit_picked = True
+            return False
+        m = re.match(r"^btn-(borg|kopia|tar)-run$", bid)
+        if m:
+            job = self._table_row(f"{m.group(1)}-table", self._engine_jobs(m.group(1)))
+            if job:
+                self._run_engine_queue(m.group(1), [job])
+            return True
+        return False
+
     def _needs_row_pick(self, pid: str, b: Button) -> bool:
         if b.id in self.ROW_PICK_SKIP:
             return False
@@ -29201,14 +29238,23 @@ class BackupManagerApp(App):
         ids = getattr(self, "action_menus", {}).get(pid, [])
         items = []
         base = self.screen_stack[0]
+        from_row = bool(title)
+        br_row = from_row and pid == "view-restic" and self._restic_row_backrest_job() is not None
         for bid in ids:
             try:
                 b = base.query_one(f"#{bid}", Button)
             except Exception:
                 continue
-            if b.disabled:
+            if b.disabled or bid.endswith("-presteps"):   # pre-backup steps live in the add / edit forms
                 continue
             label = re.sub(r"\s+", " ", str(b.label)).strip()
+            if from_row:   # a job's own menu: only what applies to that job
+                if not self._is_row_action(b, label):
+                    continue
+                if br_row and self.RESTIC_TO_BACKREST.get(bid, None) == "":
+                    continue
+                label = self.ROW_LABELS.get(bid.split("-")[-1] if bid.startswith(("btn-borg", "btn-kopia", "btn-tar"))
+                                            else bid, label)
             items.append((action_group(label), label, bid))
         order = [k for k, _h in ACTION_GROUPS]
         items.sort(key=lambda it: order.index(it[0]))
@@ -29224,8 +29270,6 @@ class BackupManagerApp(App):
             except Exception:
                 pass
 
-        from_row = bool(title)
-
         def chosen(bid: str | None) -> None:
             if not bid:
                 return
@@ -29235,6 +29279,8 @@ class BackupManagerApp(App):
             try:
                 b = base.query_one(f"#{bid}", Button)
             except Exception:
+                return
+            if from_row and self._row_direct_action(bid):
                 return
             if not from_row and self._needs_row_pick(pid, b):
                 self._pick_row_then_press(pid, b)

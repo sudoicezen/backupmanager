@@ -285,9 +285,16 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.53
+### 2026.12.02.10 – 2026.12.04.54
 
 **New**
+- **🩺 Disk Health: SMART & Scrubs** (2026.12.04.54, Filesystems & Volumes): every disk's SMART verdict,
+  temperature, age, last self-test and the warning counters that predict failure (reallocated / pending /
+  uncorrectable sectors, cable errors, NVMe media errors, wear, spare blocks). Enter on a disk: full report, short or
+  long self-test. ZFS pools and Btrfs filesystems with their last scrub and whether one is scheduled — Enter: scrub
+  now, status, or 🗓 scrub every month (also recognises zfs-scrub / btrfs-scrub timers and the zfsutils cron).
+  **🔔 Daily Check & Alerts** installs a small root timer that checks SMART, ZFS and Btrfs daily and sends a Discord
+  alert (labelled "Disk health") when a new problem appears — not again every day for the same one.
 - **🔒 Ransomware Protection** (2026.12.04.53, Backups): checks every backup and sync destination for whether
   something that takes over this computer could delete it — ✅ protected (e.g. an append-only Borg repository),
   🟡 depends on the server or the key (REST server, cloud storage, Borg over SSH), ❌ deletable from here (local

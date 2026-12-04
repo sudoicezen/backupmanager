@@ -285,9 +285,16 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.37
+### 2026.12.02.10 – 2026.12.04.38
 
 **New**
+- **Clean-up for deleted-job copies** (2026.12.04.38): ♻ Deleted Jobs → ⚙ Settings → "How long to keep them":
+  a number of days (default 30), **0** = until you delete them, or **N** = until the computer restarts. A small user
+  timer (`backupmanager-deleted-cleanup.timer`, daily and after each start-up) clears them even when backupmanager
+  isn't open; the app also clears them when it starts and every 6 hours while it runs.
+- **rclone remote setup is two clear steps** (2026.12.04.38): the first menu is ➕ Add a NEW remote, 🗂 Work with an
+  existing remote ›, or the classic `rclone config` — the list of existing remotes only appears after choosing to
+  work with one, so adding a remote no longer looks like editing one.
 - **♻ Deleted jobs can be restored** (2026.12.04.37): removing an rclone mount, sync / rsync job, Restic / Borg /
   Kopia / Tar job, Backrest plan or snapshot schedule first copies its settings and the files it needed (services,
   timers, scripts — root-owned ones with sudo) to `~/.config/backupmanager/deleted`. **♻ Restore Deleted…** on each

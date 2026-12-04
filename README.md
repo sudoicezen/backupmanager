@@ -285,7 +285,7 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.07
+### 2026.12.02.10 – 2026.12.04.08
 
 **New**
 - **Backrest import uses your rclone config** (2026.12.04.07): the import wizard copies each plan's remote from
@@ -485,6 +485,9 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
   IPs, and asks you to confirm it.
 
 **Fixed**
+- 2026.12.04.08: changing a remote gave little or no feedback (and a rename asked to scan for backups instead of
+  confirming) — editing, renaming, copying, reconnecting, creating a remote and switching Backrest plans to your
+  rclone config now show a notification and a result window.
 - 2026.12.03.55: the progress window's red button said "Cancel Backup" for checks, restores, drills and
   tests too; it now names the task (Cancel Check, Cancel Restore…).
 - 2026.12.03.54: Limits & Conditions with only speed limits (no hours / battery / metered rules) wrote a

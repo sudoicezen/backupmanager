@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.10"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.12"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -19849,6 +19849,7 @@ class BackupManagerApp(App):
                 yield Button("▶ Run Now", variant="primary", id="btn-cfgbak-sched-run")
                 yield Button("📜 Last Run", id="btn-cfgbak-sched-log")
                 yield Button("🧹 Prune Now…", id="btn-cfgbak-sched-prune")
+                yield Button("🛡 Also Back Up / Sync the Archives…", id="btn-cfgbak-sched-protect")
                 yield Button("- Remove", variant="error", id="btn-cfgbak-sched-del")
             yield DataTable(id="cfgbak-sched-table")
 
@@ -20410,15 +20411,165 @@ class BackupManagerApp(App):
                 save_cfgbak_passphrase(job, v["pw1"])
             elif not job["encrypt"]:
                 cfgbak_pass_file(job).unlink(missing_ok=True)
+            old_local = set(cur_local)
             if cur is None:
                 self._cfgbak_jobs().append(job)
             save_state(self.state)
             ok, msg = write_cfgbak_job_units(job)
             self._refresh_cfgbak_schedules()
             self.set_status(f"✅ {msg}" if ok else f"❌ {msg}")
+            new_local = [d["folder"] for d in job["dests"] if d["source"] == LOCAL_SOURCE and d["folder"] not in old_local]
+            if ok and new_local:   # offer to protect the new local copies too
+                self._cfgbak_protect(job, False, new_local)
 
         title = f"✏️ Edit Scheduled Config Backup '{cur['name']}'" if cur else "⏱️ New Scheduled Config Backup"
         self.push_screen(FormModal(title, fields, "Save Schedule", "success", validate), save)
+
+    # --- config backups: also include the archives in a backup job or sync them to a remote ---
+    def _cfgbak_covered_by(self, folder: str) -> list[str]:
+        out = []
+        for kind, j in [("restic", j) for j in self.state.get("restic_jobs", [])] + \
+                [(j.get("engine", "borg"), j) for j in self.state.get("backup_jobs", [])]:
+            if any(_inside(folder, src) for src in job_sources(j)):
+                out.append(f"{kind} job {j['name']}")
+        for j in self.state.get("backrest_jobs", []):
+            if any(_inside(folder, m["host"]) for m in j.get("maps", [])):
+                out.append(f"Backrest plan {j['name']}")
+        for j in self.state.get("syncs", []):
+            if _inside(folder, j.get("source", "")):
+                out.append(f"sync {j.get('label') or j['id']}")
+        return out
+
+    def _cfgbak_add_to_br(self, cfg: dict, folder: str, name: str) -> None:
+        """A Backrest plan backs up container paths: show the folder at a new path inside the backup's private
+        mount namespace, like its other folders."""
+        bj = next((j for j in self.state.get("backrest_jobs", []) if j["name"] == name), None)
+        if not bj or not self._prime_sudo():
+            return
+        if any(_inside(folder, m["host"]) for m in bj.get("maps", [])):
+            self._result("Already included", True, f"{folder} is already backed up by the Backrest plan '{name}'.")
+            return
+        snap, i = "/backupmanager-config-backups", 2
+        while any(m["snap"] == snap for m in bj["maps"]) or snap in bj["paths"]:
+            snap, i = f"/backupmanager-config-backups-{i}", i + 1
+        prev = json.loads(json.dumps(bj))
+        bj["maps"].append({"host": folder.rstrip("/"), "snap": snap})
+        bj["paths"].append(snap)
+        ok, msg = install_br_job(bj, None)
+        if not ok:
+            bj.clear()
+            bj.update(prev)
+            install_br_job(bj, None)
+        else:
+            cfg.setdefault("protected_by", []).append(f"Backrest plan {name}")
+        save_state(self.state)
+        self.refresh_all()
+        self._result("Config archives → Backrest plan", ok,
+                     (f"Added {folder} to the Backrest plan '{name}'. In its snapshots it appears as {snap} (next to "
+                      f"{', '.join(prev['paths'][:3])}{'…' if len(prev['paths']) > 3 else ''}).\n\n"
+                      "Because the plan's list of folders changed, its next run reads every file once to compare "
+                      "(it doesn't upload them again) — that run takes longer than usual. Backrest itself, if it "
+                      "still runs, doesn't know about this folder.") if ok else f"Couldn't update the plan: {msg}")
+
+    def _cfgbak_protect(self, job: dict | None, asked: bool, folders: list[str] | None = None) -> None:
+        if not job:
+            return
+        locals_ = folders or [d["folder"] for d in job.get("dests", []) if d["source"] == LOCAL_SOURCE]
+        if not locals_:
+            if asked:
+                self._result("Nothing to add", True,
+                             f"'{job['name']}' only saves to remotes — the archives are already off this computer. "
+                             "Add a local folder to the schedule (Edit) if you also want them in a backup or sync job.")
+            return
+        covered = {f: self._cfgbak_covered_by(f) for f in locals_}
+        if not asked and all(covered.values()):
+            return   # already backed up / synced — nothing to offer
+        opts = [("🔁 Create a sync job that copies it to a remote (one-way mirror, follows the rotation)", "sync")]
+        for j in self.state.get("restic_jobs", []):
+            opts.append((f"➕ Add it to the restic job '{j['name']}' ({j['repo']})", f"job:restic:{j['name']}"))
+        for j in self.state.get("backup_jobs", []):
+            e = j.get("engine", "borg")
+            opts.append((f"➕ Add it to the {e} job '{j['name']}' ({j['repo']})", f"job:{e}:{j['name']}"))
+        for j in self.state.get("backrest_jobs", []):
+            opts.append((f"➕ Add it to the ⟵ Backrest plan '{j['name']}' ({j['uri']})", f"job:backrest:{j['name']}"))
+        opts.append(("No thanks", "none"))
+        remotes = [r["name"].rstrip(":") for r in self.remotes_list]
+        m = re.match(r"^\*-\*-\* (\d\d):(\d\d)", job.get("schedule", ""))
+        after = f"{int(m.group(2))} {(int(m.group(1)) + 1) % 24} * * *" if m else "30 4 * * *"
+        scheds = [(f"Daily, an hour after the config backup ({after})", after)] + \
+            [x for x in SYNC_SCHEDULES if x[1] != after]
+        lines = [f"• {f}" + (f" — already covered by {', '.join(covered[f])}" if covered[f] else "") for f in locals_]
+        fields = [
+            {"kind": "note", "value": f"[bold]{job['name']}[/bold] saves config archives here:\n" + "\n".join(lines)
+                                      + "\n\nA copy that only lives on this computer is lost with it. Also protect them:"},
+        ]
+        if len(locals_) > 1:
+            fields.append({"kind": "select", "id": "folder", "label": "Folder:", "value": locals_[0],
+                           "options": [(f, f) for f in locals_]})
+        fields += [
+            {"kind": "select", "id": "how", "label": "How?", "options": opts,
+             "value": "none" if all(covered.values()) else ("sync" if remotes else opts[-1][1])},
+            {"kind": "note", "value": "[bold]For a sync job:[/bold]"},
+        ]
+        if remotes:
+            fields += [{"kind": "select", "id": "remote", "label": "Remote:", "options": [(r, r) for r in remotes],
+                        "value": remotes[0]},
+                       {"kind": "input", "id": "rpath", "label": "Folder on the remote:", "value": CFGBAK_REMOTE_FOLDER},
+                       {"kind": "select", "id": "when", "label": "When:", "options": scheds, "value": after}]
+        else:
+            fields.append({"kind": "note", "value": "[dim]No rclone remotes yet — set one up on Remotes & Discovery "
+                                                    "to sync there.[/dim]"})
+
+        def validate(v: dict) -> str | None:
+            if v["how"] == "sync" and not remotes:
+                return "There's no rclone remote to sync to yet."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v or v["how"] == "none":
+                return
+            folder = v.get("folder") or locals_[0]
+            if v["how"] == "sync":
+                dest = join_location(v["remote"] + ":", v.get("rpath", "").strip().strip("/") or CFGBAK_REMOTE_FOLDER)
+                res = {"label": f"config-backups-{job['name']}", "webhook": "", "source": folder.rstrip("/"),
+                       "dest": dest, "mode": "oneway", "tool": "rclone", "trigger": "cron-user",
+                       "schedule": v["when"], "create_marker": True, "download_hash": False, "watch": "path1",
+                       "settle_seconds": "", "max_wait_seconds": "", "bisync_poll_seconds": ""}
+                self._save_sync_job(res, None)
+                job.setdefault("protected_by", []).append(f"sync → {dest}")
+                save_state(self.state)
+                self._result("Config archives → sync job", True,
+                             f"Created the sync job 'config-backups-{job['name']}': {folder} → {dest}, "
+                             f"{v['when']} (cron). It mirrors the folder, so the rotation applies on the remote too."
+                             "\n\nIt's on the Real-time Sync & Jobs page — ▶ Sync this job now to send the first copy.")
+                return
+            _x, kind, name = v["how"].split(":", 2)
+            if kind == "backrest":
+                self._cfgbak_add_to_br(job, folder, name)
+                return
+            key = "restic_jobs" if kind == "restic" else "backup_jobs"
+            bj = next((j for j in self.state.get(key, []) if j["name"] == name and
+                       (kind == "restic" or j.get("engine") == kind)), None)
+            if not bj:
+                return
+            srcs = job_sources(bj)
+            if any(_inside(folder, x) for x in srcs):
+                self._result("Already included", True, f"{folder} is already backed up by the {kind} job '{name}'.")
+                return
+            bj["sources"] = srcs + [folder.rstrip("/")]
+            bj["source"] = bj["sources"][0]
+            ensure_sync_marker(folder, self.state.get("mounts", []), create_folder=True)
+            ok, msg = (generate_restic_backup_files(bj, self.state) if kind == "restic"
+                       else generate_engine_backup_files(bj, self.state))
+            job.setdefault("protected_by", []).append(f"{kind} job {name}")
+            save_state(self.state)
+            self.refresh_all()
+            self._result("Config archives → backup job", ok,
+                         (f"Added {folder} to the {kind} job '{name}' — its next run backs up the config archives "
+                          "too (with versions, so even rotated-away archives stay restorable from older snapshots)."
+                          if ok else f"Couldn't update the {kind} job '{name}': {msg}"))
+
+        self.push_screen(FormModal("🛡 Also protect the config backups", fields, "Apply", "success", validate), go)
 
     def _cfgbak_sched_run(self) -> None:
         j = self._cfgbak_sched_selected()
@@ -20570,6 +20721,7 @@ class BackupManagerApp(App):
             "btn-cfgbak-sched-log": self._cfgbak_sched_log,
             "btn-cfgbak-sched-prune": self._cfgbak_sched_prune,
             "btn-cfgbak-sched-del": self._cfgbak_sched_remove,
+            "btn-cfgbak-sched-protect": lambda: self._cfgbak_protect(self._cfgbak_sched_selected(), True),
         }
         h = handlers.get(bid)
         if h:

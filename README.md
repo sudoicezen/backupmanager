@@ -285,9 +285,14 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.10
+### 2026.12.02.10 – 2026.12.04.12
 
 **New**
+- **Protect scheduled config backups** (2026.12.04.11): when a scheduled config backup saves to a local folder, the
+  app offers to add that folder to one of your restic / borg / kopia / tar jobs or ⟵ Backrest plans (2026.12.04.12:
+  shown at /backupmanager-config-backups in the plan's snapshots), or to create a one-way sync job
+  that mirrors it to a remote (daily, an hour after the config backup, by default). Folders that a backup or sync
+  job already covers are pointed out. Later: Config Backup → 🛡 Also Back Up / Sync the Archives….
 - **Switching to your rclone config is tested** (2026.12.04.10): after a Backrest plan is switched (from the import,
   the start-up offer or 🔗 Use This Computer's rclone Config) it's tested as root with your config — rclone reaches
   the remote, the restic repository is there, and the password opens it (shows the newest snapshot). If the test

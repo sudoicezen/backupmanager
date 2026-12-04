@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.04"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.07"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3062,6 +3062,8 @@ export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
 export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log for the app
 if [ -f {q(str(secret) + '.env')} ]; then set -a; . {q(str(secret) + '.env')}; set +a; fi
 {('export RCLONE_CONFIG=' + q(job['rclone_conf'])) if job.get('rclone_conf') else ':'}
+{(f"trap 'chown {os.getuid()}:{os.getgid()} \"$RCLONE_CONFIG\" 2>/dev/null' EXIT   # token refreshes rewrite it as root"
+  ) if job.get('rclone_conf', '').startswith(str(HOME) + '/') else ':'}
 WEBHOOK={webhook}
 
 notify() {{   # notify TITLE COLOR [DETAIL]
@@ -4361,6 +4363,225 @@ def find_remote_dependents(state: dict, remote_name: str) -> dict:
         "restic": affected_restic,
         "backups": affected_backups,
     }
+
+
+
+# --- renaming an rclone remote: carry every job, mount and script over to the new name ---
+def _remote_ref_re(old: str) -> re.Pattern:
+    # 'old:' at the start of a location, after a comma / space / quote, or after 'rclone:' (restic repositories)
+    return re.compile(r"(?<![\w.@-])" + re.escape(old) + r":")
+
+
+def _rename_in(obj, rx: re.Pattern, new: str):
+    if isinstance(obj, str):
+        return rx.sub(new.replace("\\", "\\\\") + ":", obj)
+    if isinstance(obj, list):
+        return [_rename_in(x, rx, new) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _rename_in(v, rx, new) for k, v in obj.items()}
+    return obj
+
+
+def _uses_own_rclone_conf(job: dict) -> bool:
+    rc = job.get("rclone_conf")
+    if not rc:
+        return True
+    try:
+        return Path(rc).resolve() == rclone_config_path().resolve()
+    except OSError:
+        return False
+
+
+def rclone_conf_sections(text: str) -> dict[str, str]:
+    """{remote name: its section text, header included} from an rclone.conf."""
+    out, cur, buf = {}, None, []
+    for line in text.splitlines():
+        m = re.match(r"^\[([^\]]+)\]\s*$", line)
+        if m:
+            if cur is not None:
+                out[cur] = "\n".join(buf).rstrip() + "\n"
+            cur, buf = m.group(1), [line]
+        elif cur is not None:
+            buf.append(line)
+    if cur is not None:
+        out[cur] = "\n".join(buf).rstrip() + "\n"
+    return out
+
+
+def read_maybe_root(path: str) -> str | None:
+    try:
+        return Path(path).read_text()
+    except PermissionError:
+        rc, out = _run_quiet(["sudo", "-n", "cat", path], timeout=10)
+        return out if rc == 0 else None
+    except OSError:
+        return None
+
+
+def rclone_conf_encrypted(text: str) -> bool:
+    return "RCLONE_ENCRYPT_V0:" in (text or "")
+
+
+def br_confs_with_remote(state: dict, name: str) -> dict[str, list[str]]:
+    """Backrest plans that use their own rclone.conf which has this remote: {conf path: [plan names]}."""
+    out: dict[str, list[str]] = {}
+    rx = _remote_ref_re(name)
+    for j in state.get("backrest_jobs", []):
+        if _uses_own_rclone_conf(j) or not rx.search(j.get("uri", "")):
+            continue
+        t = read_maybe_root(j["rclone_conf"])
+        if t and name in rclone_conf_sections(t):
+            out.setdefault(j["rclone_conf"], []).append(j["name"])
+    return out
+
+
+
+def br_adopt_user_conf(job: dict, new_name: str | None = None) -> tuple[bool, str]:
+    """Point a Backrest plan at this computer's rclone config: copy its remote from Backrest's rclone.conf into
+    yours (identical one already there → just use it; a different one with that name → copy it as NAME-backrest).
+    Changes the job dict and your rclone.conf only; the caller re-installs the plan."""
+    if _uses_own_rclone_conf(job):
+        return True, "already uses this computer's rclone config"
+    m = re.match(r"^rclone:([^:]+):", job.get("uri", ""))
+    if not m:
+        return True, "not an rclone repository"
+    remote = m.group(1)
+    theirs = read_maybe_root(job["rclone_conf"])
+    if theirs is None:
+        return False, f"couldn't read {job['rclone_conf']}"
+    mine_path = rclone_config_path()
+    mine = mine_path.read_text() if mine_path.exists() else ""
+    if rclone_conf_encrypted(theirs) or rclone_conf_encrypted(mine):
+        return False, "an rclone config is password-protected — copy the remote by hand with 'rclone config'"
+    sec = rclone_conf_sections(theirs).get(remote)
+    if not sec:
+        return False, f"{job['rclone_conf']} has no remote called {remote}"
+    have = rclone_conf_sections(mine)
+    norm = lambda t: "\n".join(sorted(ln.strip() for ln in t.splitlines()[1:] if ln.strip()))  # noqa: E731
+    name = remote
+    if remote in have and norm(have[remote]) != norm(sec):
+        name = new_name or f"{remote}-backrest"
+        i = 2
+        while not new_name and name in have and norm(have[name]) != norm(sec):
+            name, i = f"{remote}-backrest{i}", i + 1
+    if name not in have:
+        body = sec.split("\n", 1)[1] if "\n" in sec else ""
+        mine_path.parent.mkdir(parents=True, exist_ok=True)
+        if mine_path.exists():
+            shutil.copy2(mine_path, str(mine_path) + ".bak-backupmanager")
+        text = mine.rstrip("\n") + ("\n\n" if mine.strip() else "") + f"[{name}]\n{body}"
+        mine_path.write_text(text if text.endswith("\n") else text + "\n")
+        mine_path.chmod(0o600)
+        mine = mine_path.read_text()
+    if name != remote:
+        upd = _rename_in(job, _remote_ref_re(remote), name)
+        job.clear()
+        job.update(upd)
+    job["rclone_conf"] = str(mine_path)
+    return True, (f"uses your remote {name}:" + (" (copied from Backrest's config)" if name not in have else "")
+                  + (f" — renamed from {remote}: because yours already has a different {remote}:" if name != remote
+                     else ""))
+
+
+
+def rename_remote_everywhere(state: dict, old: str, new: str, root_ok: bool,
+                             also_confs: set[str] | frozenset = frozenset()) -> list[str]:
+    """After `rclone config rename old new`: update mounts, sync jobs, backup jobs (and their scripts,
+    timers, kopia connections, check scripts) and config-backup destinations. Returns a report."""
+    old, new = old.rstrip(":"), new.rstrip(":")
+    rx = _remote_ref_re(old)
+    report: list[str] = []
+
+    def changed(item: dict) -> tuple[dict, bool]:
+        upd = _rename_in(item, rx, new)
+        return upd, upd != item
+
+    # mounts: rewrite the unit and restart it
+    for i, m in enumerate(state.get("mounts", [])):
+        upd, ch = changed(m)
+        if not ch:
+            continue
+        state["mounts"][i] = upd
+        try:
+            unit = generate_mount_service(upd)
+            run_systemctl_user("daemon-reload")
+            if upd.get("enable", True) and upd.get("scope", "user") == "user":
+                run_systemctl_user("restart", unit.name)
+            report.append(f"✅ mount {upd['name']}: unit rewritten" + (" and restarted" if upd.get("enable", True) else ""))
+        except Exception as e:  # noqa: BLE001
+            report.append(f"❌ mount {m.get('name')}: {e}")
+    # sync jobs: tear the old one down and apply the new one (cron line, real-time service, script)
+    for i, j in enumerate(state.get("syncs", [])):
+        upd, ch = changed(j)
+        if not ch:
+            continue
+        if upd.get("trigger") == "cron-root" and not root_ok:
+            report.append(f"⚠️ sync {j.get('label') or j['id']}: runs as root — open its Edit form and Save once")
+        state["syncs"][i] = upd
+        ok, msg = apply_sync_job(state, upd, j)
+        report.append(("✅ " if ok else "❌ ") + f"sync {upd.get('label') or upd['id']}: {msg}")
+    # restic jobs
+    for i, j in enumerate(state.get("restic_jobs", [])):
+        upd, ch = changed(j)
+        if not ch:
+            continue
+        state["restic_jobs"][i] = upd
+        ok, msg = generate_restic_backup_files(upd, state)
+        if (upd.get("check") or {}).get("enabled"):
+            install_check("restic", upd, state)
+        report.append(("✅ " if ok else "❌ ") + f"restic job {upd['name']}: script regenerated")
+    # borg / kopia / tar jobs
+    for i, j in enumerate(state.get("backup_jobs", [])):
+        upd, ch = changed(j)
+        if not ch:
+            continue
+        eng = j.get("engine", "borg")
+        if eng == "kopia":   # kopia keeps the remote name inside its connection files
+            for r_old, r_new in zip(restic_repos(j), restic_repos(upd)):
+                a, b = kopia_config_path(j, r_old["repo"]), kopia_config_path(upd, r_new["repo"])
+                try:
+                    if a.exists():
+                        t = rx.sub(new + ":", a.read_text())
+                        b.parent.mkdir(parents=True, exist_ok=True)
+                        b.write_text(t)
+                        b.chmod(0o600)
+                        if a != b:
+                            a.unlink()
+                except OSError as e:
+                    report.append(f"⚠️ kopia job {j['name']}: couldn't update its connection file ({e})")
+        state["backup_jobs"][i] = upd
+        ok, msg = generate_engine_backup_files(upd, state)
+        if (upd.get("check") or {}).get("enabled"):
+            install_check(eng, upd, state)
+        report.append(("✅ " if ok else "❌ ") + f"{eng} job {upd['name']}: script regenerated")
+    # Backrest plans (root): only those that use this computer's rclone config
+    for i, j in enumerate(state.get("backrest_jobs", [])):
+        upd, ch = changed(j)
+        if not ch:
+            continue
+        if not _uses_own_rclone_conf(j) and j.get("rclone_conf") not in also_confs:
+            report.append(f"ℹ️ Backrest plan {j['name']}: uses its own rclone config ({j.get('rclone_conf')}) — "
+                          "left as it is")
+            continue
+        if not root_ok:
+            report.append(f"⚠️ Backrest plan {j['name']}: needs your sudo password — rename again from the app, "
+                          "or Edit the plan and Save")
+            continue
+        state["backrest_jobs"][i] = upd
+        ok, msg = install_br_job(upd, None)
+        if (upd.get("check") or {}).get("enabled"):
+            install_check("backrest", upd, state)
+        report.append(("✅ " if ok else "❌ ") + f"Backrest plan {upd['name']}: {msg}")
+    # scheduled config backups store the remote name on its own
+    for j in state.get("cfgbak_jobs", []):
+        hit = False
+        for d in j.get("dests", []):
+            if d.get("source", "").rstrip(":") == old:
+                d["source"] = new + (":" if d["source"].endswith(":") else "")
+                hit = True
+        if hit:
+            report.append(f"✅ config backup {j.get('name')}: destination updated")
+    return report
 
 
 # --- STALE & DUPLICATE MOUNT SCANNER, CLEANER & ROOT-CAUSE DIAGNOSTICS ---
@@ -17385,7 +17606,8 @@ class BackupManagerApp(App):
                     yield Button("🎨 Change Theme", id="btn-home-theme")
             with Vertical(id="view-remotes", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
-                    yield Button("⚙️ Remote Setup (rclone config)…", variant="primary", id="btn-rclone-config")
+                    yield Button("⚙️ Remote Setup — add / edit / rename / classic rclone config…", variant="primary",
+                                 id="btn-rclone-config")
                     yield Button("🗂️ Mount Selected Remote…", variant="success", id="btn-remote-mount")
                     yield Button("🔁 Sync Selected Remote…", variant="success", id="btn-remote-sync")
                     yield Button("🔎 Find Backups on Selected Remote…", variant="primary", id="btn-remote-find-backups")
@@ -17483,6 +17705,7 @@ class BackupManagerApp(App):
                     yield Button("🔓 Unlock Repository…", id="btn-restic-unlock")
                     yield Button("🛠 Repair Repository…", id="btn-restic-repair")
                     yield Button("📏 Measure Repository Sizes", id="btn-restic-sizes")
+                    yield Button("🔗 Use This Computer's rclone Config…", id="btn-restic-userconf")
                     yield Button("📥 Import from Backrest…", variant="success", id="btn-restic-backrest")
                     yield Button("Enable / Toggle Timer", variant="primary", id="btn-toggle-restic-timer")
                     yield Button("- Remove Job", variant="error", id="btn-del-restic")
@@ -17612,6 +17835,7 @@ class BackupManagerApp(App):
         threading.Thread(target=add_pre_hook_to_scripts, daemon=True).start()
         threading.Thread(target=add_discord_levels_to_scripts, daemon=True).start()
         threading.Thread(target=add_stale_unlock_to_scripts, daemon=True).start()
+        self.set_timer(3.0, self._br_conf_startup_check)
         self.call_after_refresh(self._home_running_tick)
         self._setup_ssh_tables()
 
@@ -21388,6 +21612,9 @@ class BackupManagerApp(App):
             {"kind": "checkbox", "id": "prune", "value": True,
              "label": "Prune once a week (Sunday) — frees space after retention, like Backrest's prune schedule"},
             {"kind": "checkbox", "id": "timers", "value": True, "label": "Turn the schedules on now"},
+            {"kind": "checkbox", "id": "userconf", "value": True,
+             "label": "Use this computer's rclone config (recommended) — Backrest's remotes are copied into yours, so "
+                      "the Remotes page manages them; Backrest's file isn't changed"},
         ]
         if container:
             fields.append({"kind": "checkbox", "id": "stop", "value": False,
@@ -21416,7 +21643,8 @@ class BackupManagerApp(App):
                 if not c["password"]:
                     c["password"] = v.get(f"pw-{c['repo_id']}", "")
             opts = {"webhook": v.get("webhook", "").strip(), "prune": v.get("prune", True),
-                    "timers": v.get("timers", True), "stop": v.get("stop", False)}
+                    "timers": v.get("timers", True), "stop": v.get("stop", False),
+                    "userconf": v.get("userconf", True)}
             self.set_status(f"🔐 Checking {len(chosen)} repositor{'y' if len(chosen) == 1 else 'ies'} as root…")
 
             def probe() -> None:
@@ -21479,7 +21707,12 @@ class BackupManagerApp(App):
                                             "max_unused", "check")}
                 job.update({"name": name, "host": host, "tags": tags, "webhook": opts["webhook"] or view.get("webhook", ""),
                             "prune_weekly": opts["prune"], "timer_enabled": opts["timers"]})
+                conf_note = ""
+                if opts.get("userconf", True) and job.get("rclone_conf") and not _uses_own_rclone_conf(job):
+                    cok, cmsg = br_adopt_user_conf(job)
+                    conf_note = f" rclone: {cmsg}." if cok else f" ⚠️ kept Backrest's rclone config ({cmsg})."
                 ok, msg = install_br_job(job, view["password"])
+                msg += conf_note
                 if ok:
                     self._br_jobs().append(job)
                     if job["check"].get("enabled"):
@@ -22562,6 +22795,64 @@ class BackupManagerApp(App):
 
         self.push_screen(FormModal("🚦 Limits & Conditions", fields, "Save", "success", validate), go)
 
+    # ----- Backrest plan → this computer's rclone config -----
+    def _br_use_user_conf(self, job: dict) -> None:
+        if _uses_own_rclone_conf(job):
+            self.set_status(f"✅ {job['name']} already uses this computer's rclone config.")
+            return
+        if not self._prime_sudo():
+            return
+        self._confirm("🔗 Use this computer's rclone config",
+                      f"[bold]{job['name']}[/bold] uses a remote from Backrest's rclone config ({job['rclone_conf']}). "
+                      f"Switching copies it into your rclone config ({rclone_config_path()}) — under a new name only "
+                      "if yours already has a different remote with that name — so Remote Setup's edit, test, "
+                      "reconnect and rename cover this plan.\n\n"
+                      "  [green]+[/green] one place for all your remotes\n"
+                      "  [green]+[/green] login refreshes (OAuth tokens) are saved in your config\n"
+                      "  [red]−[/red] Backrest's own file is no longer used by this plan (it isn't changed)",
+                      "Switch", lambda: self._br_switch_confs([job]), "primary")
+
+    def _br_switch_confs(self, jobs: list[dict]) -> None:
+        notes = []
+        for job in jobs:
+            ok, msg = br_adopt_user_conf(job)
+            if ok and not _uses_own_rclone_conf(job):
+                ok, msg = False, msg
+            if ok:
+                iok, imsg = install_br_job(job, None)
+                if (job.get("check") or {}).get("enabled"):
+                    install_check("backrest", job, self.state)
+                ok = ok and iok
+                msg = msg if iok else imsg
+            notes.append(("✅ " if ok else "❌ ") + f"{job['name']}: {msg}")
+        save_state(self.state)
+        self.refresh_all()
+        if len(jobs) == 1:
+            self.set_status(notes[0])
+        else:
+            self._show_text("🔗 Backrest plans → this computer's rclone config", "\n".join(notes))
+
+    def _br_conf_startup_check(self) -> None:
+        """Plans imported by an older version still use Backrest's rclone.conf: offer the switch once."""
+        old = [j for j in self.state.get("backrest_jobs", [])
+               if j.get("uri", "").startswith("rclone:") and not _uses_own_rclone_conf(j)]
+        if not old or self.state.get("br_conf_switch_asked"):
+            return
+        self.state["br_conf_switch_asked"] = True
+        save_state(self.state)
+
+        def yes() -> None:
+            if self._prime_sudo():
+                self._br_switch_confs(old)
+
+        self._confirm("🔗 Your Backrest plans still use Backrest's rclone config",
+                      f"{len(old)} plan(s) imported from Backrest ({', '.join(j['name'] for j in old)}) read their "
+                      "remotes from Backrest's own rclone.conf, so the Remotes page (edit, test, reconnect, rename) "
+                      "doesn't cover them. Switch them to this computer's rclone config now? Each remote is copied "
+                      "into yours (under a new name only if yours has a different remote with that name); "
+                      "Backrest's file isn't changed.\n\n[dim]You can also do it later per plan: ☰ Actions → "
+                      "🔗 Use This Computer's rclone Config.[/dim]", "Switch now", yes, "primary")
+
     # ----- restic repository repair -----
     def _offer_repair_from_output(self, text: str, key: str) -> None:
         """A failed restic run whose output says the index is damaged or out of date: offer the repair."""
@@ -23139,6 +23430,8 @@ class BackupManagerApp(App):
             self._unlock_dialog("backrest", job)
         elif bid == "btn-br-repair":
             self._repair_dialog("backrest", job)
+        elif bid == "btn-br-userconf":
+            self._br_use_user_conf(job)
         elif bid == "btn-br-presteps":
             self._presteps_dialog("backrest", job)
         elif bid == "btn-br-check":
@@ -25805,6 +26098,28 @@ class BackupManagerApp(App):
             pass
         return ""
 
+    def _rclone_row_action(self, a: str) -> None:
+        name = self._rclone_selected_name()
+        if a == "classic":
+            self._rclone_classic()
+        elif a == "edit":
+            self._rclone_edit(name)
+        elif a == "test":
+            self.set_status(f"🧪 Testing {name}:…")
+            self._rclone_test_worker(name)
+        elif a == "reconnect":
+            before = {r["name"].rstrip(":") for r in self.remotes_list}
+            with self.suspend():
+                print(f"\n>>> rclone config reconnect {name}:\n", flush=True)
+                subprocess.run(["rclone", "config", "reconnect", f"{name}:"])
+                try:
+                    input("\nPress Enter to return to backupmanager… ")
+                except EOFError:
+                    pass
+            self._rclone_after_change(before)
+        elif a in ("rename", "copy"):
+            self._rclone_rename_copy(name, a)
+
     def _rclone_menu(self) -> None:
         sel = self._rclone_selected_name()
         names = [r["name"].rstrip(":") for r in self.remotes_list]
@@ -25855,15 +26170,40 @@ class BackupManagerApp(App):
                               (f"Works. Top-level folders:\n{out.strip() or '(none)'}" if rc == 0
                                else f"rclone couldn't list {name}:\n\n{out.strip()[-1500:]}"))
 
+    def _remote_users(self, name: str) -> list[str]:
+        rx = _remote_ref_re(name.rstrip(":"))
+        out = []
+        for key, word in (("mounts", "mount"), ("syncs", "sync"), ("restic_jobs", "restic"), ("backup_jobs", None),
+                          ("backrest_jobs", "Backrest")):
+            for j in self.state.get(key, []):
+                if rx.search(json.dumps(j)):
+                    out.append(f"{word or j.get('engine', 'borg')} {j.get('label') or j.get('name') or j.get('id')}")
+        for j in self.state.get("cfgbak_jobs", []):
+            if any(d.get("source", "").rstrip(":") == name.rstrip(":") for d in j.get("dests", [])):
+                out.append(f"config backup {j.get('name')}")
+        return out
+
     def _rclone_rename_copy(self, name: str, how: str) -> None:
         names = {r["name"].rstrip(":") for r in self.remotes_list}
         deps = find_remote_dependents(self.state, f"{name}:")
         n_deps = sum(len(v) for v in deps.values() if isinstance(v, list))
         fields = [{"kind": "input", "id": "new", "label": f"New name for {'the copy of ' if how == 'copy' else ''}{name}:",
                    "value": f"{name}-copy" if how == "copy" else ""}]
-        if how == "rename" and n_deps:
-            fields.append({"kind": "note", "value": f"[yellow]⚠️ {n_deps} mount(s) / job(s) here use {name}: — they "
-                                                    "keep the old name and stop working until you edit them.[/yellow]"})
+        uses = self._remote_users(name)
+        br_confs = br_confs_with_remote(self.state, name) if how == "rename" else {}
+        if br_confs:
+            plans = sorted({p for v in br_confs.values() for p in v})
+            fields.append({"kind": "checkbox", "id": "also_br", "value": True,
+                           "label": f"Also rename it in the rclone config your Backrest plan(s) use "
+                                    f"({', '.join(plans)}): {', '.join(br_confs)}"})
+            fields.append({"kind": "note", "value": "[dim]If the Backrest container still runs, it reads that file too "
+                                                    "— its own plans would need the new name. Untick to leave "
+                                                    "Backrest's file as it is.[/dim]"})
+        if how == "rename" and (n_deps or uses):
+            fields.append({"kind": "note", "value": f"Used by: {', '.join(uses) or f'{n_deps} item(s)'}."})
+            fields.append({"kind": "checkbox", "id": "carry", "value": True,
+                           "label": "Update all of them to the new name (mounts, sync jobs, backup jobs and their "
+                                    "scripts) so they keep working"})
 
         def validate(v: dict) -> str | None:
             n = v["new"].strip()
@@ -25874,10 +26214,46 @@ class BackupManagerApp(App):
         def go(v: dict | None) -> None:
             if not v:
                 return
-            rc, out = _run_quiet(["rclone", "config", how, name, v["new"].strip()], timeout=60)
+            new = v["new"].strip()
+            carry = how == "rename" and v.get("carry", False)
+            if carry and any(j for j in self.state.get("backrest_jobs", []) if _remote_ref_re(name).search(
+                    json.dumps(j))) and not self._prime_sudo():
+                self.set_status("Rename cancelled — the Backrest plans that use this remote need your sudo password.")
+                return
+            rc, out = _run_quiet(["rclone", "config", how, name, new], timeout=60)
             self._rclone_after_change(names)
-            self.set_status(f"✅ {'Renamed' if how == 'rename' else 'Copied'} {name} → {v['new'].strip()}."
-                            if rc == 0 else f"❌ {out.strip()[-200:]}")
+            if rc != 0:
+                self.set_status(f"❌ {out.strip()[-200:]}")
+                return
+            also: set[str] = set()
+            br_msgs: list[str] = []
+            if v.get("also_br") and br_confs:
+                if not self._prime_sudo():
+                    br_msgs.append("⚠️ Backrest's rclone config: no sudo password — not renamed there")
+                else:
+                    for conf in br_confs:
+                        r2 = subprocess.run(["sudo", "-n", "rclone", "--config", conf, "config", "rename", name, new],
+                                            capture_output=True, text=True, timeout=60)
+                        if r2.returncode == 0:
+                            also.add(conf)
+                            br_msgs.append(f"✅ renamed in {conf}")
+                        else:
+                            br_msgs.append(f"❌ {conf}: {(r2.stderr or r2.stdout).strip()[-150:]}")
+                carry = True
+            if not carry:
+                self.set_status(f"✅ {'Renamed' if how == 'rename' else 'Copied'} {name} → {new}.")
+                return
+            self.set_status(f"✅ Renamed {name} → {new}. Updating everything that uses it…")
+
+            def work_() -> None:
+                rep_ = br_msgs + rename_remote_everywhere(self.state, name, new, os.geteuid() == 0 or subprocess.run(
+                    ["sudo", "-n", "true"], capture_output=True).returncode == 0, also)
+                self.call_from_thread(save_state, self.state)
+                self.call_from_thread(self.refresh_all)
+                self.call_from_thread(self._show_text, f"🏷 Renamed {name}: → {new}:",
+                                      "\n".join(rep_) or "Nothing else used this remote.")
+
+            self.run_worker(work_, thread=True, group="remote-rename", exclusive=True)
 
         self.push_screen(FormModal(f"{'🏷 Rename' if how == 'rename' else '📑 Copy'} {name}", fields,
                                    "Rename" if how == "rename" else "Copy", "primary", validate), go)
@@ -29330,7 +29706,7 @@ class BackupManagerApp(App):
     ROW_PICK_RE = re.compile(r"selected|\bjob\b|remove|delete|edit|toggle|timer|snapshots|restore|prune|run now|"
                              r"backup now|start|stop|details|status|last log|last run|destinations|password|\bkey\b|"
                              r"\bmount\b|unmount|rename|test|enable|disable|show config|routing|wipe|forget|"
-                             r"connect|deploy|harden|manage|view script|pre-backup|repository check|retention preview|limits|drill|unlock|repair", re.I)
+                             r"connect|deploy|harden|manage|view script|pre-backup|repository check|retention preview|limits|drill|unlock|repair|this computer's rclone", re.I)
     ROW_PICK_NOT_RE = re.compile(r"\ball\b|refresh|scan|find|install|\badd\b|\bnew\b|create|import|check now|"
                                  r"missing|update|setup|set up|browse", re.I)
 
@@ -29338,6 +29714,15 @@ class BackupManagerApp(App):
         """A sync job's own menu: only what makes sense for that job (None = use the generic filter)."""
         if table_id == "active-jobs-table":
             return [("⏹ Safely stop this sync (SIGINT)", "btn-stop-active-job")]
+        if table_id == "remotes-table":
+            if not self._rclone_selected_name():
+                return []
+            return [("✏️ Edit this remote's settings", "__rc:edit"), ("🧪 Test it (list its top folders)", "__rc:test"),
+                    ("🔄 Reconnect / refresh login", "__rc:reconnect"), ("🏷 Rename it (updates your jobs)", "__rc:rename"),
+                    ("📑 Copy it", "__rc:copy"), ("🗂️ Mount it…", "btn-remote-mount"), ("🔁 Sync it…", "btn-remote-sync"),
+                    ("🔎 Find backups on it…", "btn-remote-find-backups"),
+                    ("🖥 Open the classic 'rclone config' in the terminal", "__rc:classic"),
+                    ("- Remove this remote", "btn-del-remote")]
         if table_id != "syncs-table":
             return None
         job = self._selected_sync_job(quiet=True)
@@ -29451,6 +29836,8 @@ class BackupManagerApp(App):
                     continue
                 if br_row and self.RESTIC_TO_BACKREST.get(bid, None) == "":
                     continue
+                if not br_row and bid == "btn-restic-userconf":
+                    continue
                 label = self.ROW_LABELS.get(bid.split("-")[-1] if bid.startswith(("btn-borg", "btn-kopia", "btn-tar"))
                                             else bid, label)
             items.append((action_group(label), label, bid))
@@ -29475,6 +29862,9 @@ class BackupManagerApp(App):
             if bid == "__copyrow__":
                 self._copy_text_with_feedback(row_text, "selected table row")
                 return
+            if bid.startswith("__rc:"):
+                self._rclone_row_action(bid[5:])
+                return
             try:
                 b = base.query_one(f"#{bid}", Button)
             except Exception:
@@ -29493,7 +29883,7 @@ class BackupManagerApp(App):
         "btn-edit-restic": "btn-br-edit", "btn-toggle-restic-timer": "btn-br-timer", "btn-del-restic": "btn-br-del",
         "btn-restic-key": "btn-br-key", "btn-prune-restic": "btn-br-prune", "btn-restic-dests": "",
         "btn-restic-presteps": "btn-br-presteps", "btn-restic-check": "btn-br-check",
-        "btn-restic-retprev": "btn-br-retprev", "btn-restic-limits": "btn-br-limits", "btn-restic-drill": "btn-br-drill", "btn-restic-unlock": "btn-br-unlock", "btn-restic-repair": "btn-br-repair",
+        "btn-restic-retprev": "btn-br-retprev", "btn-restic-limits": "btn-br-limits", "btn-restic-drill": "btn-br-drill", "btn-restic-unlock": "btn-br-unlock", "btn-restic-repair": "btn-br-repair", "btn-restic-userconf": "btn-br-userconf",
     }
 
     def _restic_row_backrest_job(self) -> dict | None:
@@ -29544,6 +29934,10 @@ class BackupManagerApp(App):
             job = self._table_row("restic-table", self.state.get("restic_jobs", []))
             if job:
                 self._retention_preview("restic", job)
+            return
+        if bid == "btn-restic-userconf":   # a Backrest row is routed to btn-br-userconf above
+            self.set_status("This is for plans imported from Backrest (⟵ Backrest rows) — your own restic jobs "
+                            "already use this computer's rclone config.")
             return
         if bid in ("btn-restic-limits", "btn-restic-drill", "btn-restic-unlock", "btn-restic-repair"):
             job = self._table_row("restic-table", self.state.get("restic_jobs", []))

@@ -285,9 +285,16 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.52
+### 2026.12.02.10 – 2026.12.04.53
 
 **New**
+- **🔒 Ransomware Protection** (2026.12.04.53, Backups): checks every backup and sync destination for whether
+  something that takes over this computer could delete it — ✅ protected (e.g. an append-only Borg repository),
+  🟡 depends on the server or the key (REST server, cloud storage, Borg over SSH), ❌ deletable from here (local
+  folders, network shares, SFTP, mirrors). Enter on one for what to do: 🔒 make a Borg repository append-only (and
+  back), the `authorized_keys` line that forces append-only on a Borg server, and a guide covering restic's
+  append-only REST server, B2 / S3 keys without delete rights and Object Lock, offline USB copies and server-side
+  snapshots.
 - **🛟 Recovery Scorecard** (2026.12.04.52, Backups → first item; a 3-2-1 summary also shows on the home page):
   every folder your backup and one-way sync jobs protect, scored against the 3-2-1 rule — copies (3), kinds of
   storage (2: same disk / other disk / network share / remote), off-site (1) — plus whether the newest backup is

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.15"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.16"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -10259,13 +10259,46 @@ def deliver_config_archive(path: Path, name: str, source: str, dest_dir: str, pr
         return True, "", str(dest)
     if not shutil.which("rclone"):
         return False, "rclone is not installed", ""
-    dest_loc = join_location(source_location(source, dest_dir), name)
+    folder_loc = source_location(source, dest_dir)
+    dest_loc = join_location(folder_loc, name)
+    ok, err = ensure_remote_folder(folder_loc)
+    if not ok:
+        return False, err, ""
     if progress:
         progress(f"Uploading to {dest_loc}…")
     res = subprocess.run(["rclone", "copyto", str(path), dest_loc], capture_output=True, text=True)
     if res.returncode != 0:
         return False, f"Upload failed: {(res.stderr or res.stdout).strip()[-300:]}", ""
     return True, "", dest_loc
+
+
+def remote_type(remote: str) -> str:
+    name = remote.split(":", 1)[0]
+    rc, out = _run_quiet(["rclone", "config", "show", name], timeout=20)
+    m = re.search(r"^type\s*=\s*(\S+)", out or "", re.M)
+    return m.group(1) if rc == 0 and m else ""
+
+
+def ensure_remote_folder(loc: str) -> tuple[bool, str]:
+    """Make sure a folder on a remote exists (create it if needed). Seafile's first folder is a library."""
+    if not is_rclone_remote(loc):
+        return True, ""
+    try:
+        r = subprocess.run(["rclone", "lsf", "--max-depth", "1", "--dirs-only", loc], capture_output=True, text=True,
+                           timeout=120)
+        if r.returncode == 0:
+            return True, ""
+        r = subprocess.run(["rclone", "mkdir", loc], capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return False, f"rclone timed out reaching {loc}"
+    if r.returncode == 0:
+        return True, ""
+    err = (r.stderr or r.stdout).strip().splitlines()[-1:] or ["rclone mkdir failed"]
+    hint = ""
+    if remote_type(loc) == "seafile":
+        hint = (" On Seafile the first folder is a library — put the backups inside one you already have, e.g. "
+                "'My Library/backupmanager-config-backups'.")
+    return False, f"The folder {loc} doesn't exist and couldn't be created: {err[0][-200:]}.{hint}"
 
 
 def create_config_backup(entries: list[dict], cats: set[str], dest_dir: str, source: str,
@@ -10303,7 +10336,10 @@ def list_config_backups(source: str, folder: str) -> tuple[list[dict], str]:
         except subprocess.TimeoutExpired:
             return [], "rclone timed out listing the folder"
         if res.returncode != 0:
-            return [], (res.stderr or res.stdout).strip().splitlines()[-1:][0] if (res.stderr or res.stdout).strip() else "rclone lsf failed"
+            msg = (res.stderr or res.stdout).strip()
+            if re.search(r"directory not found|not found|doesn't exist|does not exist", msg, re.I):
+                return [], ""   # nothing uploaded there yet
+            return [], msg.splitlines()[-1:][0] if msg else "rclone lsf failed"
         for line in res.stdout.splitlines():
             parts = line.split("\t")
             if len(parts) < 3 or not parts[0].endswith((".tar.gz", ".tar.gz.gpg")):
@@ -20357,8 +20393,10 @@ class BackupManagerApp(App):
         for i, r in enumerate(remotes):
             fields.append({"kind": "checkbox", "id": f"rem-{i}", "label": f"☁️ {r}", "value": r in cur_remote})
         fields += [
-            {"kind": "input", "id": "rfolder", "label": "Folder on the ticked remote(s):",
+            {"kind": "input", "id": "rfolder", "label": "Folder on the ticked remote(s) — created if it doesn't exist:",
              "value": next(iter(cur_remote.values()), CFGBAK_REMOTE_FOLDER)},
+            {"kind": "note", "value": "[dim]Seafile: the first folder is a library — use one you have, e.g. "
+                                      "'My Library/backupmanager-config-backups'.[/dim]"},
             {"kind": "paths", "id": "local", "label": "Local folders — USB drive, second disk… (optional):",
              "value": cur_local},
             {"kind": "note", "value": "[dim]A local folder on a separate drive is skipped (and reported) while that "
@@ -20467,12 +20505,28 @@ class BackupManagerApp(App):
             ok, msg = write_cfgbak_job_units(job)
             self._refresh_cfgbak_schedules()
             self.set_status(f"✅ {msg}" if ok else f"❌ {msg}")
+            remote_dests = [cfgbak_dest_label(d) for d in job["dests"] if d["source"] != LOCAL_SOURCE]
+            if ok and remote_dests:
+                self.set_status(f"📂 Checking {len(remote_dests)} remote folder(s)…")
+                self.run_worker(lambda: self._cfgbak_check_remote_folders(remote_dests), thread=True,
+                                group="cfgbak-remote-check")
             new_local = [d["folder"] for d in job["dests"] if d["source"] == LOCAL_SOURCE and d["folder"] not in old_local]
             if ok and new_local:   # offer to protect the new local copies too
                 self._cfgbak_protect(job, False, new_local)
 
         title = f"✏️ Edit Scheduled Config Backup '{cur['name']}'" if cur else "⏱️ New Scheduled Config Backup"
         self.push_screen(FormModal(title, fields, "Save Schedule", "success", validate), save)
+
+    def _cfgbak_check_remote_folders(self, locs: list[str]) -> None:
+        notes, bad = [], False
+        for loc in locs:
+            ok, err = ensure_remote_folder(loc)
+            notes.append(f"✅ {loc} — ready" if ok else f"❌ {err}")
+            bad = bad or not ok
+        self.call_from_thread(self._result, "Config backup destinations", not bad,
+                              ("The remote folders are ready (created where they didn't exist)." if not bad else
+                               "A remote folder isn't usable — edit the schedule and change the folder.")
+                              + "\n\n" + "\n".join(notes))
 
     # --- config backups: also include the archives in a backup job or sync them to a remote ---
     def _cfgbak_covered_by(self, folder: str) -> list[str]:

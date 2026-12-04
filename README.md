@@ -285,9 +285,21 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.39
+### 2026.12.02.10 – 2026.12.04.40
 
 **New**
+- **🛠 Take over an existing WireGuard tunnel** (2026.12.04.40): converts a tunnel added with 🔍 Add Existing Tunnels
+  into one this tool manages, so ➕ Add Device, 🧭 Routing, 📦 Deploy and 🗑 Remove Device work on it. The original
+  config is copied to `<name>.conf.bak-before-backupmanager` first; the window lists what's kept — addresses, port,
+  DNS, MTU, peers (names from the comments above them), your own PreUp / PostUp / PreDown / PostDown commands, Table,
+  FwMark, and preshared keys (moved to root-only files) — and anything that can't be (e.g. SaveConfig = true). If
+  applying fails the original is put back. NetworkManager tunnels stay with NetworkManager.
+- **🗑 Delete a compose stack** (2026.12.04.40, Docker / Podman): from a stack's menu or ☰ Actions › Stacks. Takes
+  it down and deletes its compose file(s) + `.env` — or its whole folder (only offered when it's safely the stack's
+  own folder) and, if ticked, its named volumes; deleting data asks you to type the stack name. A copy of the compose
+  file(s) and `.env` goes to the deleted-items safety net: **♻ Restore Deleted…** (compose toolbar, or Logs & System →
+  ♻ Deleted Jobs) puts them back and lists the stack again. 💾 Back Up First… is right in the delete window, since
+  data isn't copied.
 - **Existing WireGuard tunnels are found** (2026.12.04.39): the WireGuard page looks for tunnels set up outside this
   tool — `/etc/wireguard/*.conf`, `wg-quick@` services, NetworkManager WireGuard connections and running interfaces —
   and lists them as 🔍 found. **🔍 Add Existing Tunnels…** adds the ones you tick without changing their config:

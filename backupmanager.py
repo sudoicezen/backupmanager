@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.39"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.40"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -2456,11 +2456,20 @@ def wg_render_conf(t: dict) -> str:
         lines.append(f"MTU = {t['mtu']}")
     uup, udown = wg_user_rules(t)
     nup, ndown = wg_nat_rules(t)
+    extra = [(k, v) for k, v in t.get("extra_iface", [])]
     if uup:
         lines.append("Table = off")
+        extra = [(k, v) for k, v in extra if k != "Table"]
+    lines += [f"{k} = {v}" for k, v in extra if k in ("Table", "FwMark")]
+    lines += [f"PreUp = {v}" for k, v in extra if k == "PreUp"]
     lines.append(f"PostUp = wg set %i private-key {WG_DIR / (name + '.key')}")
+    lines += [f"PostUp = wg set %i peer {pr['public_key']} preshared-key {pr['psk_file']}"
+              for pr in t.get("peers", []) if pr.get("psk_file")]
     lines += [f"PostUp = {x}" for x in uup + nup]
+    lines += [f"PostUp = {v}" for k, v in extra if k == "PostUp"]
+    lines += [f"PreDown = {v}" for k, v in extra if k == "PreDown"]
     lines += [f"PostDown = {x}" for x in udown + ndown]
+    lines += [f"PostDown = {v}" for k, v in extra if k == "PostDown"]
     for pr in t.get("peers", []):
         lines += ["", f"# {pr.get('name', 'peer')}", "[Peer]", f"PublicKey = {pr['public_key']}"]
         if pr.get("allowed_ips"):
@@ -2470,6 +2479,88 @@ def wg_render_conf(t: dict) -> str:
         if pr.get("keepalive"):
             lines.append(f"PersistentKeepalive = {pr['keepalive']}")
     return "\n".join(lines) + "\n"
+
+
+def wg_takeover_plan(text: str) -> tuple[dict, str, dict, list[str], list[str]]:
+    """Read a hand-made wg-quick config for taking it over: (tunnel fields, private key, {peer public key: preshared
+    key}, what's kept, what can't be kept)."""
+    t: dict = {"peers": [], "extra_iface": []}
+    priv, psks, kept, dropped = "", {}, [], []
+    cur = None
+    addrs, dns = [], []
+    note = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith(("#", ";")):
+            note = line.lstrip("#; ").strip()[:40]     # a comment right above [Peer] is usually its name
+            continue
+        if not line:
+            continue
+        if line.lower() == "[interface]":
+            cur = t
+            continue
+        if line.lower() == "[peer]":
+            cur = {"name": note} if note else {}
+            t["peers"].append(cur)
+            note = ""
+            continue
+        if cur is not None and cur is not t and not cur.get("name") and note:
+            cur["name"] = note
+        note = ""
+        if "=" not in line or cur is None:
+            continue
+        k, v = (x.strip() for x in line.split("=", 1))
+        kl = k.lower()
+        if cur is t:
+            if kl == "privatekey":
+                priv = v
+            elif kl == "address":
+                addrs += [a.strip() for a in v.split(",") if a.strip()]
+            elif kl == "dns":
+                dns += [a.strip() for a in v.split(",") if a.strip()]
+            elif kl == "listenport":
+                t["listen_port"] = v
+            elif kl == "mtu":
+                t["mtu"] = v
+            elif kl in ("preup", "postup", "predown", "postdown", "table", "fwmark"):
+                canon = {"preup": "PreUp", "postup": "PostUp", "predown": "PreDown", "postdown": "PostDown",
+                         "table": "Table", "fwmark": "FwMark"}[kl]
+                t["extra_iface"].append((canon, v))
+                kept.append(f"{canon} = {v[:70]}")
+            elif kl == "saveconfig":
+                if v.lower() == "true":
+                    dropped.append("SaveConfig = true (it would overwrite the managed config when the tunnel stops)")
+            else:
+                dropped.append(f"[Interface] {k} = {v[:40]}")
+        else:
+            if kl == "publickey":
+                cur["public_key"] = v
+            elif kl == "allowedips":
+                cur["allowed_ips"] = ", ".join(a.strip() for a in ([cur["allowed_ips"]] if cur.get("allowed_ips")
+                                                                     else []) + v.split(",") if a.strip())
+            elif kl == "endpoint":
+                cur["endpoint"] = v
+            elif kl == "persistentkeepalive":
+                cur["keepalive"] = v
+            elif kl == "presharedkey":
+                cur["_psk"] = v
+            else:
+                dropped.append(f"[Peer] {k} = {v[:40]}")
+    t["address"] = ", ".join(addrs)
+    if dns:
+        t["dns"] = ", ".join(dns)
+    for i, pr in enumerate(t["peers"]):
+        pr.setdefault("name", f"peer{i + 1}")
+        if pr.get("_psk") and pr.get("public_key"):
+            psks[pr["public_key"]] = pr.pop("_psk")
+        pr.pop("_psk", None)
+    t["peers"] = [pr for pr in t["peers"] if pr.get("public_key")]
+    if psks:
+        kept.append(f"{len(psks)} preshared key(s) — moved to root-only files next to the config")
+    t["role"] = "server" if t.get("listen_port") and not all(pr.get("endpoint") for pr in t["peers"]) else "client"
+    full = any("0.0.0.0/0" in pr.get("allowed_ips", "") for pr in t["peers"])
+    t["routing"] = {"mode": "full" if full else "imported"} if t["role"] == "client" else {}
+    return t, priv, psks, kept, dropped
 
 
 def wg_client_conf(t: dict, peer: dict, peer_priv: str, endpoint: str, routing: dict) -> str:
@@ -3416,6 +3507,7 @@ TRASH_KINDS = {   # kind → (state list, label, page)
     "tar": ("backup_jobs", "Tar job", "view-tar"),
     "br": ("backrest_jobs", "Backrest plan", "view-restic"),
     "snapshot": ("snapshot_jobs", "snapshot schedule", "view-zfs-snap"),
+    "stack": ("compose_stacks", "compose stack", "view-docker"),
 }
 _TRASH_STATE: dict = {}     # the app's state, so helpers deep inside removals can read the settings
 
@@ -3431,6 +3523,8 @@ def _trash_label(kind: str, e: dict) -> str:
         return f"{e.get('label') or e.get('id')}  ({e.get('source', '')} → {', '.join(sync_dests(e))[:60]})"
     if kind == "snapshot":
         return f"{e.get('name')}  ({e.get('dataset') or e.get('target') or e.get('path') or ''})"
+    if kind == "stack":
+        return f"{e.get('name')}  ({e.get('engine', 'docker')}: {e.get('dir', '')})"
     return f"{e.get('name')}  (→ {e.get('repo', '')})"
 
 
@@ -3608,12 +3702,46 @@ WantedBy=timers.target
                                          else f"copies older than {keep} days are cleared daily.")) if ok else out
 
 
+def _trash_restore_stack(m: dict, state: dict) -> tuple[bool, list[str]]:
+    """A deleted compose stack: its compose file(s) and .env go back, and it's listed again (start it with ▶ Up)."""
+    e = m["entry"]
+    for f in m.get("files", []):
+        if Path(f["path"]).exists():
+            return False, [f"{f['path']} exists again — move it away first, so it isn't overwritten."]
+    notes = []
+    for f in m.get("files", []):
+        src, dst = Path(m["dir"]) / "files" / f["stored"], Path(f["path"])
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+            os.chmod(dst, f["mode"])
+        except PermissionError:
+            r = subprocess.run(["sudo", "-n", "install", "-D", "-m", f"{f['mode']:o}"] +
+                               (["-o", "root", "-g", "root"] if f.get("root") else []) + [str(src), str(dst)],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                return False, notes + [f"❌ couldn't put back {dst}: {(r.stderr or r.stdout).strip()}"]
+        except OSError as err:
+            return False, notes + [f"❌ couldn't put back {dst}: {err.strerror}"]
+        notes.append(f"✅ put back {dst}")
+    state.setdefault("compose_stacks", {}).setdefault(e.get("engine", "docker"), {})[e["name"]] = \
+        {"dir": e.get("dir", ""), "files": e.get("files", "")}
+    notes.append(f"It's listed again on the {e.get('engine', 'docker').capitalize()} page — ▶ Up starts it."
+                 + (" Its data folders and volumes were deleted with it, so it starts empty unless you restore "
+                    "them from a backup." if e.get("data_deleted") else ""))
+    save_state(state)
+    shutil.rmtree(m["dir"], ignore_errors=True)
+    return True, notes
+
+
 def trash_restore(m: dict, state: dict) -> tuple[bool, list[str]]:
     """Put a deleted job back: its files (with sudo for root-owned ones), its settings, and its timers / services
     as they were (enabled ones are enabled again). Sync jobs are re-installed from their settings."""
     kind, entry = m["kind"], m["entry"]
     lst_key = TRASH_KINDS[kind][0]
     key = _trash_key(kind, entry)
+    if kind == "stack":
+        return _trash_restore_stack(m, state)
     for j in state.get(lst_key, []):
         if _trash_key(kind, j) == key and (kind not in ("borg", "kopia", "tar") or j.get("engine") == kind):
             return False, [f"There's already a {TRASH_KINDS[kind][1]} called '{key}' — remove or rename it first."]
@@ -11569,7 +11697,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "4da94e732b25be19a6ee0b7bcdf3ac3235cb1aae0e6874ddb3b57ed474ce3b3b", "requires": [], "view": "",
+                         "sha256": "586bc4496aaccc2eb678bbaf1386af3f41c28a01a6c24976362d60ce68d340d7", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -25642,6 +25770,7 @@ class BackupManagerApp(App):
                 yield Button("➕ New Tunnel…", variant="success", id="btn-wg-new")
                 yield Button("📥 Import Config…", variant="primary", id="btn-wg-import")
                 yield Button("🔍 Add Existing Tunnels…", variant="primary", id="btn-wg-find")
+                yield Button("🛠 Take Over Management…", id="btn-wg-takeover")
                 yield Button("➕ Add Device…", variant="success", id="btn-wg-peer")
                 yield Button("📦 Deploy to Hosts…", variant="success", id="btn-wg-deploy")
                 yield Button("🧭 Routing…", variant="primary", id="btn-wg-routing")
@@ -25807,8 +25936,11 @@ class BackupManagerApp(App):
                      if tun.get("source") == "NetworkManager" else (tun.get("conf_path") or f"/etc/wireguard/{tun['name']}.conf"))
             self._result(f"WireGuard {tun['name']}", False,
                          f"{tun['name']} was set up outside this tool, so its peers and routing live in {where}. "
-                         "To keep anything custom in it safe (PresharedKeys, PostUp rules), it isn't rewritten from "
-                         "here. ▶ Up, ⏹ Down, ⏯ Start at Boot, 📊 Status and 📄 Show Config work on it.")
+                         "It isn't rewritten unless you ask: " + (
+                             "NetworkManager tunnels stay with NetworkManager." if tun.get("source") == "NetworkManager"
+                             else "🛠 Take Over Management… converts it (the original is kept as a backup) so peers, "
+                                  "routing and deploying work here too.")
+                         + "\n\n▶ Up, ⏹ Down, ⏯ Start at Boot, 📊 Status and 📄 Show Config work on it either way.")
             return None
         if role and tun.get("role", "client") != role:
             self.set_status(f"That needs a {role} tunnel — '{tun['name']}' is a {tun.get('role', 'client')}.")
@@ -26284,6 +26416,91 @@ class BackupManagerApp(App):
 
         self.push_screen(FormModal(f"📦 Deploy '{t['name']}' to hosts", fields, "Deploy", "success", validate), go)
 
+    def _wg_takeover(self) -> None:
+        rows = self._wg_tunnels()
+        try:
+            r = self.query_one("#wg-table", DataTable).cursor_row
+        except Exception:
+            r = None
+        t = rows[r] if r is not None and 0 <= r < len(rows) else None
+        if not t or not t.get("external"):
+            self._result("🛠 Take over", False, "Select a tunnel that was added with 🔍 Add Existing Tunnels… — "
+                         "tunnels made here are already managed.")
+            return
+        if t.get("source") == "NetworkManager":
+            self._result("🛠 Take over", False, f"{t['name']} belongs to NetworkManager, which keeps its own settings — "
+                         "taking it over would mean two tools fighting over one tunnel. Edit it with "
+                         "nm-connection-editor, or delete it there and 📥 Import its config here.")
+            return
+        if not self._prime_sudo():
+            return
+        conf = t.get("conf_path") or str(WG_DIR / f"{t['name']}.conf")
+        text = _quiet_out(["sudo", "-n", "cat", conf])
+        if not text.strip():
+            self._result("🛠 Take over", False, f"Couldn't read {conf}.")
+            return
+        new, priv, psks, kept, dropped = wg_takeover_plan(text)
+        problems = []
+        if not priv:
+            if "wg set %i private-key" in text:
+                problems.append("its private key is loaded from another file (PostUp) — not supported")
+            else:
+                problems.append("it has no PrivateKey")
+        if not new.get("address"):
+            problems.append("it has no Address")
+        if problems:
+            self._result("🛠 Take over", False, f"{t['name']} can't be taken over: " + "; ".join(problems) + ".")
+            return
+        bak = f"{conf}.bak-before-backupmanager"
+        body = (f"Rewrites {conf} in the format this tool manages, so ➕ Add Device, 🧭 Routing, 📦 Deploy and "
+                f"🗑 Remove Device work on {t['name']}.\n\n"
+                f"• The original is copied to {bak} first.\n"
+                f"• Its private key moves to {WG_DIR / (t['name'] + '.key')} (root only).\n"
+                f"• Kept: address{'es' if ',' in new['address'] else ''} {new['address']}"
+                + (f", port {new['listen_port']}" if new.get("listen_port") else "")
+                + (f", DNS {new['dns']}" if new.get("dns") else "") + f", {len(new['peers'])} peer(s)"
+                + ("".join(f"\n    – {k}" for k in kept)) + "\n"
+                + (("[bold yellow]⚠️ Can't be kept (gone after the rewrite — still in the backup):[/bold yellow]"
+                    + "".join(f"\n    – {d}" for d in dropped) + "\n") if dropped else "")
+                + "\nIf it's up, it restarts once (a few seconds without the tunnel).")
+
+        def go() -> None:
+            if not self._prime_sudo():
+                return
+            rc, out = _run_quiet(["sudo", "-n", "cp", "-p", conf, bak], timeout=15)
+            if rc != 0:
+                self._result("🛠 Take over", False, f"Couldn't back up {conf}: {out.strip()[-200:]} — nothing changed.")
+                return
+            for pub, psk in psks.items():
+                f = WG_DIR / f"{t['name']}-{hashlib.sha256(pub.encode()).hexdigest()[:10]}.psk"
+                ok, err = _sudo_install_bytes((psk + "\n").encode(), f, 0o600)
+                if not ok:
+                    self._result("🛠 Take over", False, f"Couldn't save a preshared key: {err} — nothing changed "
+                                 f"(the original is in {bak}).")
+                    return
+                for pr in new["peers"]:
+                    if pr["public_key"] == pub:
+                        pr["psk_file"] = str(f)
+            try:
+                pub_key = wg_pubkey(priv)
+            except (OSError, subprocess.CalledProcessError):
+                self._result("🛠 Take over", False, "The PrivateKey in that config isn't valid — nothing changed.")
+                return
+            t2 = {**{k: v for k, v in t.items() if k not in ("external", "source", "conf_path")}, **new,
+                  "name": t["name"], "public_key": pub_key, "taken_over_from": bak}
+            t2["table_offset"] = max([x.get("table_offset", 0) for x in self._wg_tunnels()] + [0]) + 1
+            ok, msg = apply_wg_tunnel(t2, priv)
+            if not ok:
+                _run_quiet(["sudo", "-n", "cp", "-p", bak, conf], timeout=15)
+                self._result("🛠 Take over", False, f"{msg}\n\nThe original config was put back.")
+                return
+            self.state["wg_tunnels"] = [t2 if x is t else x for x in self._wg_tunnels()]
+            save_state(self.state)
+            self.refresh_wg_page()
+            self._result("🛠 Take over", True, f"{t['name']} is now managed here. {msg}\nOriginal: {bak} "
+                         "(copy it back over the .conf to undo).")
+        self._confirm(f"🛠 Take over {t['name']}?", body, "Take Over", go, "warning")
+
     def _wg_external_button(self, bid: str, t: dict) -> bool:
         name, nm = t["name"], t.get("source") == "NetworkManager"
         if bid == "btn-wg-del":
@@ -26342,7 +26559,7 @@ class BackupManagerApp(App):
         if not bid.startswith("btn-wg-"):
             return False
         simple = {"btn-wg-new": self._wg_new, "btn-wg-import": self._wg_import, "btn-wg-peer": self._wg_add_peer,
-                  "btn-wg-find": self._wg_find,
+                  "btn-wg-find": self._wg_find, "btn-wg-takeover": self._wg_takeover,
                   "btn-wg-deploy": self._wg_deploy, "btn-wg-routing": self._wg_routing,
                   "btn-wg-refresh": self.refresh_wg_page}
         if bid in simple:
@@ -26420,7 +26637,8 @@ class BackupManagerApp(App):
                 if wg_iface_up(t["name"]):
                     _run_quiet(["sudo", "-n", "wg-quick", "down", t["name"]], timeout=60)
                 _run_quiet(["sudo", "-n", "rm", "-f", str(WG_DIR / f"{t['name']}.conf"),
-                            str(WG_DIR / f"{t['name']}.key")], timeout=15)
+                            str(WG_DIR / f"{t['name']}.key")] + [p["psk_file"] for p in t.get("peers", [])
+                                                                if p.get("psk_file")], timeout=15)
                 self.state["wg_tunnels"] = [x for x in self._wg_tunnels() if x is not t]
                 save_state(self.state)
                 self.refresh_wg_page()

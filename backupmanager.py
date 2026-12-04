@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.24"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.25"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -10811,6 +10811,24 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
                             + (f" ({', '.join(gone)})" if gone else ""))
                         for e in errs:
                             say(f"   ⚠️ {e}")
+    # sync jobs made for this schedule (🛡 Also Back Up / Sync the Archives) run right after it, so the new
+    # archive goes out straight away instead of waiting for the sync's own schedule
+    if ok_all is not False:
+        for sj in cfgbak_linked_syncs(state, job):
+            script = Path(sj.get("script_path") or sync_script_path(state, sj))
+            if not script.exists():
+                say(f"⚠️ sync '{sj.get('label') or sj['id']}': its script is missing — open the job and Save it once")
+                continue
+            try:
+                r = subprocess.run((["sudo", "-n"] if sj.get("trigger") == "cron-root" else []) + [str(script),
+                                   "after-config-backup"], capture_output=True, text=True, timeout=3600)
+                say(("✅" if r.returncode == 0 else "❌") + f" sync '{sj.get('label') or sj['id']}' → {sj['dest']}: "
+                    + (sync_last_run(sj).split("· ", 1)[-1] if r.returncode == 0 else
+                       ((r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"])[-1][-200:]))
+                ok_all = ok_all and r.returncode == 0
+            except subprocess.TimeoutExpired:
+                say(f"❌ sync '{sj.get('label') or sj['id']}': still running after an hour — stopped waiting")
+                ok_all = False
     status = {"time": time.strftime("%Y-%m-%d %H:%M"), "ok": ok_all, "log": lines[-40:]}
     try:
         CFGBAK_STATUS_DIR.mkdir(parents=True, exist_ok=True)
@@ -10821,6 +10839,13 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
         _post_discord(job_webhook(state, job), f"⚠️ Config backup '{job['name']}' on {socket.gethostname()} had problems",
                       "\n".join(lines), False)
     return ok_all, lines
+
+
+def cfgbak_linked_syncs(state: dict, job: dict) -> list[dict]:
+    """Sync jobs that mirror this schedule's archives (made by 🛡 Also Back Up / Sync the Archives)."""
+    ids = set(job.get("linked_syncs") or [])
+    label = f"config-backups-{job['name']}"
+    return [j for j in state.get("syncs", []) if j.get("id") in ids or j.get("label") == label]
 
 
 def run_scheduled_config_backup(name: str) -> int:
@@ -21002,12 +21027,16 @@ class BackupManagerApp(App):
                        "schedule": v["when"], "create_marker": True, "download_hash": False, "watch": "path1",
                        "settle_seconds": "", "max_wait_seconds": "", "bisync_poll_seconds": ""}
                 self._save_sync_job(res, None)
+                made = next((j for j in self.state.get("syncs", []) if j.get("label") == res["label"]), None)
+                if made:
+                    job.setdefault("linked_syncs", []).append(made["id"])
                 job.setdefault("protected_by", []).append(f"sync → {dest}")
                 save_state(self.state)
                 self._result("Config archives → sync job", True,
                              f"Created the sync job 'config-backups-{job['name']}': {folder} → {dest}, "
-                             f"{v['when']} (cron). It mirrors the folder, so the rotation applies on the remote too."
-                             "\n\nIt's on the Real-time Sync & Jobs page — ▶ Sync this job now to send the first copy.")
+                             f"{v['when']} (cron), and also right after every run of the config backup. It mirrors "
+                             "the folder, so the rotation applies on the remote too.\n\nIt's on the Real-time Sync "
+                             "& Jobs page — ▶ Sync this job now to send the first copy.")
                 return
             _x, kind, name = v["how"].split(":", 2)
             if kind == "backrest":
@@ -21052,6 +21081,7 @@ class BackupManagerApp(App):
 
     def _cfgbak_sched_ran(self, job: dict, ok: bool, lines: list[str]) -> None:
         self._refresh_cfgbak_schedules()
+        self._home_health_refresh()   # the sync jobs table on the home page
         self._cfgbak_list_archives()
         stored = [ln.strip()[2:].strip() for ln in lines if ln.startswith("✅ ")]
         head = [f"Schedule: {job['name']}",

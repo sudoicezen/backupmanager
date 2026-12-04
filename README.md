@@ -285,9 +285,11 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.24
+### 2026.12.02.10 – 2026.12.04.25
 
 **New**
+- **Config backup → its sync job** (2026.12.04.25): a sync job made with 🛡 Also Back Up / Sync the Archives now runs
+  right after every run of that config backup (scheduled or ▶ Run Now), and the run report shows its result.
 - **Home page: Mounts and Remotes** (2026.12.04.24): rclone mounts and network / backupmanager-added fstab mounts
   with whether they're mounted right now, and every rclone remote with whether it answers (checked every 5 minutes).
 - **No double mounts** (2026.12.04.24): a folder that is already a mount point (rclone mount, fstab entry, or

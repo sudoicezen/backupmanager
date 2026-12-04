@@ -1,0 +1,18 @@
+name: tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  screens:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install textual pytest pytest-asyncio pytest-timeout
+      - run: python -m py_compile backupmanager.py modules/*.py
+      - name: Every page, button, row menu and dialog (headless)
+        run: cd tests && python -m pytest -q -p no:cacheprovider --timeout=180 -rf

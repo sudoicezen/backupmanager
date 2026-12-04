@@ -1,0 +1,82 @@
+"""Shared set-up for the headless screen tests.
+
+backupmanager is loaded from the repository with HOME pointed at a throw-away folder, so nothing on the test
+machine is touched. Root, terminal and network actions are stubbed: the tests check that every page, button,
+menu and dialog works, not that sudo or a real disk does.
+"""
+import builtins
+import contextlib
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+_HOME = tempfile.mkdtemp(prefix="bm-test-home-")
+os.environ["HOME"] = _HOME
+os.environ.pop("SSH_CONNECTION", None)
+(Path(_HOME) / ".config" / "backupmanager").mkdir(parents=True, exist_ok=True)
+
+
+def load_bm():
+    if "bm_under_test" in sys.modules:
+        return sys.modules["bm_under_test"]
+    spec = importlib.util.spec_from_file_location("bm_under_test", ROOT / "backupmanager.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["bm_under_test"] = mod
+    sys.argv = ["backupmanager.py"]
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def write_state(bm) -> None:
+    st = json.loads(json.dumps(bm.DEFAULT_STATE))
+    st.update({"update_check": False, "tool_update_check": False, "plugins_enabled": sorted(bm.PLUGINS),
+               "plugins_known": sorted(bm.PLUGINS), "modules_enabled": []})
+    bm.save_state(st)
+
+
+@pytest.fixture()
+def bm(monkeypatch):
+    mod = load_bm()
+    write_state(mod)
+    App = mod.BackupManagerApp
+    monkeypatch.setattr(App, "_prime_sudo", lambda self: False)            # no sudo in tests
+    monkeypatch.setattr(App, "_run_terminal_steps", lambda self, steps, intro="": False)
+
+    @contextlib.contextmanager
+    def no_suspend(self):
+        yield
+    monkeypatch.setattr(App, "suspend", no_suspend)                          # no real terminal hand-over
+
+    def no_input(*_a, **_k):
+        raise EOFError
+    monkeypatch.setattr(builtins, "input", no_input)
+    real_run = mod.subprocess.run
+
+    def guarded_run(cmd, *a, **k):
+        # never run anything that asks for a password or touches disks / firewalls for real
+        c = cmd if isinstance(cmd, list) else [str(cmd)]
+        first = os.path.basename(str(c[0])) if c else ""
+        if first in ("sudo", "ssh", "scp", "rclone", "parted", "wipefs", "dd", "mkfs.ext4", "zpool", "ufw",
+                     "iptables", "cryptsetup", "blkdiscard", "docker", "podman"):
+            return mod.subprocess.CompletedProcess(c, 1, "", "disabled in tests")
+        k.setdefault("timeout", 20)
+        try:
+            return real_run(cmd, *a, **k)
+        except (mod.subprocess.TimeoutExpired, OSError) as e:
+            return mod.subprocess.CompletedProcess(c, 1, "", str(e))
+    monkeypatch.setattr(mod.subprocess, "run", guarded_run)
+    return mod
+
+
+def pytest_runtest_logreport(report):
+    """On GitHub, turn each failure into an annotation (readable on the commit without logging in)."""
+    if report.failed and os.environ.get("GITHUB_ACTIONS"):
+        text = str(report.longrepr)
+        tail = text[-1800:].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+        print(f"\n::error title={report.nodeid[-90:]}::{tail}")

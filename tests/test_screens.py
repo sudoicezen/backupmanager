@@ -1,0 +1,107 @@
+"""Open every page, press every button, open every row menu and close what pops up — headless."""
+import asyncio
+
+import pytest
+
+from conftest import load_bm
+
+BM = load_bm()
+VIEWS = sorted(BM.VIEW_TO_CATEGORY)
+SKIP_BUTTONS = {"btn-quit", "btn-restart"}
+
+
+async def close_popups(app, pilot) -> None:
+    for _ in range(12):
+        if len(app.screen_stack) <= 1:
+            return
+        app.pop_screen()
+        await pilot.pause(0.05)
+
+
+async def start(bm):
+    app = bm.BackupManagerApp()
+    return app
+
+
+@pytest.mark.parametrize("view", VIEWS)
+async def test_page_and_its_buttons(bm, view):
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(220, 70)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app._switch_to_view(view)
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        if app.current_view != view:        # a plugin page that's off asks first; it's on in tests
+            pytest.fail(f"couldn't open {view}")
+        pane = app.query_one(f"#{view}")
+        ids = [b.id for b in pane.query(bm.Button) if b.id and b.id not in SKIP_BUTTONS]
+        for bid in ids:
+            if app.current_view != view:
+                app._switch_to_view(view)
+                await pilot.pause(0.1)
+            try:
+                btn = app.query_one(f"#{bid}", bm.Button)
+            except Exception:
+                continue
+            btn.press()
+            await pilot.pause(0.15)
+            await close_popups(app, pilot)
+        # row menus: Enter on the first row of every table on the page
+        for t in pane.query(bm.DataTable):
+            if t.row_count and t.display:
+                t.focus()
+                t.move_cursor(row=0)
+                await pilot.press("enter")
+                await pilot.pause(0.15)
+                await close_popups(app, pilot)
+        await pilot.pause(0.2)
+
+
+async def test_menu_opens_every_category(bm):
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.action_open_menu()
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, bm.NavMenuModal)
+        await close_popups(app, pilot)
+
+
+async def test_i_agree_dismisses_cleanly(bm):
+    """Regression: typing 'I agree' must close both windows without ScreenError."""
+    app = bm.BackupManagerApp()
+    got = []
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.push_screen(bm.FormModal("Remove something?", [{"kind": "note", "value": "test"}], "Remove", "error"),
+                        lambda v: got.append(v))
+        await pilot.pause(0.2)
+        app.screen.query_one("#form-ok", bm.Button).press()
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, bm.AgreeModal)
+        assert app.screen.query_one("#agree-ok", bm.Button).disabled
+        app.screen.query_one("#agree-input", bm.Input).value = "I agree"
+        await pilot.pause(0.1)
+        app.screen.query_one("#agree-ok", bm.Button).press()
+        await pilot.pause(0.3)
+        assert got == [{}]
+        assert len(app.screen_stack) == 1
+        # and the shared confirm helper
+        hit = []
+        app._confirm("Delete?", "body", "Delete", lambda: hit.append(1))
+        await pilot.pause(0.2)
+        app.screen.query_one("#agree-input", bm.Input).value = "i agree"
+        await pilot.pause(0.1)
+        app.screen.query_one("#agree-ok", bm.Button).press()
+        await pilot.pause(0.3)
+        assert hit == [1] and len(app.screen_stack) == 1
+
+
+def test_module_fingerprints_match_the_files():
+    import hashlib
+    for mid, info in BM.MODULE_INDEX.items():
+        data = (BM.Path(__file__).resolve().parents[1] / "modules" / info["file"]).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == info["sha256"], f"{info['file']}: pinned hash is out of date"

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.54"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.55"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -14491,6 +14491,17 @@ class JobChecklistModal(ModalScreen[list[str] | None]):
             self.dismiss(chosen)
 
 
+def task_word(title: str) -> str:
+    """What a progress window is running, for its Cancel button: 'Check', 'Restore', 'Backup'…"""
+    t = title.lower()
+    for keys, word in ((("check",), "Check"), (("drill",), "Drill"), (("restor",), "Restore"), (("unlock",), "Unlock"),
+                       (("testing", "test "), "Test"), (("prune",), "Prune"), (("sync",), "Sync"),
+                       (("backup", "backing up", "back up"), "Backup")):
+        if any(k in t for k in keys):
+            return word
+    return ""
+
+
 class BackupProgressModal(ModalScreen[None]):
     """Live progress of a backup started from the app. Hiding it doesn't stop the backup."""
 
@@ -14510,7 +14521,7 @@ class BackupProgressModal(ModalScreen[None]):
             yield TextArea("", read_only=True, show_line_numbers=False, soft_wrap=True, id="bp-tail")
             with Horizontal(classes="modal-buttons"):
                 yield Button("Hide (keeps running — press p to reopen)", id="bp-hide")
-                yield Button("⏹ Cancel Backup", variant="error", id="bp-cancel")
+                yield Button(f"⏹ Cancel {task_word(self.title_text)}".rstrip(), variant="error", id="bp-cancel")
 
     def set_progress(self, percent: float | None, status: str, tail: list[str]) -> None:
         bar = self.query_one("#bp-bar", ProgressBar)
@@ -14546,7 +14557,7 @@ class BackupProgressModal(ModalScreen[None]):
             if self.done or not self.on_cancel:
                 return
             btn = event.button
-            if str(btn.label).startswith("⏹ Cancel Backup"):
+            if str(btn.label).startswith("⏹ Cancel"):
                 btn.label = "Click again to stop it"
                 self.query_one("#bp-status", Label).update("Stop the running job? Click the red button again.")
                 return

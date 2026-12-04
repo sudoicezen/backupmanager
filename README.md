@@ -285,9 +285,14 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.22
+### 2026.12.02.10 – 2026.12.04.23
 
 **New**
+- **Config Backup page without the Location / Folder row** (2026.12.04.23): 💾 Back Up Config Now asks where to save
+  (this computer, any remote — in its backupmanager-config-backups folder — or another local folder); the list
+  covers every known place automatically (and every remote's backupmanager-config-backups folder when there are no
+  schedules yet, e.g. after a reinstall); 📂 Look for Backups Elsewhere… adds a USB stick or another folder;
+  🧹 Prune works on the selected backup's folder.
 - **Config Backup list covers every location** (2026.12.04.21): the default folder, the Location / Folder at the top
   and every schedule's destinations (local and remotes), with Schedule and Stored in columns; Enter on a backup to
   restore or delete it (wherever it is). Run reports start with the schedule's name and where the archive went.

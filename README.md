@@ -285,9 +285,20 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.30
+### 2026.12.02.10 – 2026.12.04.31
 
 **New**
+- **🧩 Plugins** (2026.12.04.31): every feature area (rclone, rsync, Restic, Borg, Kopia, Tar, Clonezilla, SSH,
+  WireGuard, ZFS, Btrfs, Disks/fstab, SMB/NFS shares, Docker, Podman) is now a plugin you turn on or off under
+  🧩 Plugins in the menu; only plugins that are on appear in the menu. The home page, config backups, logs, updates,
+  system check and notifications are always there.
+  - **Upgrading from an older version:** the first start switches on every plugin you already use (mounts, sync jobs,
+    rclone remotes, backup jobs, SSH hosts, tunnels, snapshot schedules, ZFS pools…) and offers the ones whose
+    programs are already installed on the computer. A new install asks which plugins you want.
+  - **A plugin installs only the app's pages — never the programs it works with.** rclone, restic, Docker, ZFS… are
+    installed only when you open that page and say yes to its install offer.
+  - Turning a plugin off only hides its pages: jobs, timers and mounts it set up keep running. Opening a page of a
+    plugin that's off asks whether to turn it on.
 - **Containers menu & optional modules** (2026.12.04.29): Docker and Podman pages that you install only if you want
   them (Containers → Docker / Podman → 📦 Install, or Modules: Install, Update & Remove). Modules are downloaded from
   this repository's `modules/` folder and run only if their SHA-256 matches the fingerprint built into this version;

@@ -1036,7 +1036,8 @@ class Page:
             L("🧩 Compose stacks — Enter on one to edit, back up, start or stop it", id=f"{p}-st-label",
               classes="section-header"),
             H(B("📂 Open a Compose Folder…", id=f"{p}-openf"), B("➕ New Stack…", id=f"{p}-newst"),
-              B("💾 Back Up Compose Files…", variant="success", id=f"{p}-bkall"), classes="toolbar"),
+              B("💾 Back Up Compose Files…", variant="success", id=f"{p}-bkall"),
+              B("♻ Restore Deleted…", id=f"{p}-trash"), classes="toolbar"),
             tables["st"],
             L("🖼 Images", id=f"{p}-im-label", classes="section-header"),
             tables["im"],
@@ -1052,6 +1053,7 @@ class Page:
         mb[f"{p}-stats"] = self.live_stats
         mb[f"{p}-openf"] = self.open_folder
         mb[f"{p}-actions"] = self.actions_menu
+        mb[f"{p}-trash"] = lambda: self.app._trash_open({"stack"})
         mb[f"{p}-newst"] = self.new_stack
         mb[f"{p}-bkall"] = self.backup_all
         rm = self.app.module_row_menus = getattr(self.app, "module_row_menus", {})
@@ -1237,6 +1239,11 @@ class Page:
         self._menu("🧩 Compose stacks", [
             ("➕ New stack…", self.new_stack), ("📂 Open a compose folder…", self.open_folder),
             ("💾 Back up compose files…", self.backup_all),
+            ("🗑 Delete a stack…", lambda: self._pick("🗑 Delete which stack?", [(x["name"], x["name"])
+                                                                              for x in self.stacks],
+                                                     lambda n: self.delete_stack(next(x for x in self.stacks
+                                                                                      if x["name"] == n)))),
+            ("♻ Restore a deleted stack…", lambda: self.app._trash_open({"stack"})),
             (f"⬆ Update every running stack ({len(running)}): pull & recreate", lambda: self.update_all(running)),
             ("✔ Check every compose file", self.check_all)])
 
@@ -1911,13 +1918,15 @@ echo ">>> ✅ Restored {name} — start its containers again."
             return [("▶ Up (start / create everything)", lambda: self._stack_cmd(s, f"▶ {nm} up", "up", "-d")),
                     ("📝 Edit compose & .env (side by side)", lambda: self.edit_stack(s)),
                     ("💾 Back up the compose files / folder…", lambda: self.backup_stack(s)),
-                    ("✖ Forget (remove from this list — files aren't touched)", lambda: self._forget(s))]
+                    ("✖ Forget (remove from this list — files aren't touched)", lambda: self._forget(s)),
+                    ("🗑 Delete this stack…", lambda: self.delete_stack(s))]
         return [("▶ Up (start / create everything)", lambda: self._stack_cmd(s, f"▶ {nm} up", "up", "-d")),
                 ("📝 Edit compose & .env (side by side)", lambda: self.edit_stack(s)),
                 ("💾 Back up the compose files / folder…", lambda: self.backup_stack(s)),
                 ("🔁 Restart", lambda: self._stack_cmd(s, f"🔁 Restarting {nm}", "restart")),
                 ("⬆ Update: pull newer images & recreate", lambda: self._stack_update(s)),
                 ("📜 Logs (last 200 lines per service)", lambda: self._stack_text(s, "logs", "--tail", "200", "-t")),
+                ("🗑 Delete this stack…", lambda: self.delete_stack(s)),
                 ("⏹ Down (stop & remove its containers)…", lambda: self.app._confirm(
                     f"Take '{nm}' down?", "Stops and removes the stack's containers and networks. Volumes and the "
                     "compose files are kept, so ▶ Up brings it back.", "Down",
@@ -2385,6 +2394,118 @@ rm -f "$out"
         cmd = self._compose(s, *args)
         if cmd:
             self._progress(title, cmd)
+
+    # -- deleting a stack (its compose file + .env are kept for ♻ Restore Deleted)
+    def delete_stack(self, s: dict) -> None:
+        def work() -> None:
+            rc, out = self.eng.run("volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={s['name']}")
+            vols = out.split() if rc == 0 else []
+            size = ""
+            if s.get("dir") and os.path.isdir(s["dir"]):
+                try:
+                    r = subprocess.run(["du", "-sh", s["dir"]], capture_output=True, text=True, timeout=30)
+                    size = r.stdout.split()[0] if r.stdout else ""
+                except (subprocess.TimeoutExpired, OSError, IndexError):
+                    size = ""
+            self.app.call_from_thread(self._delete_form, s, vols, size)
+        self.app.run_worker(work, thread=True, group=f"{self.p}-op")
+
+    def _folder_ok_to_delete(self, d: str) -> str:
+        """'' when the folder may be deleted, otherwise why not."""
+        if not d or not os.path.isabs(d):
+            return "its folder isn't known"
+        rp = os.path.realpath(d)
+        home = os.path.realpath(str(bm.HOME))
+        if len(os.path.normpath(rp).split(os.sep)) < 3 or rp in ("/home", "/root", "/srv", "/opt", "/mnt", "/media"):
+            return f"{rp} is too close to the top of the disk"
+        if rp == home or home.startswith(rp.rstrip("/") + "/"):
+            return f"{rp} is (or holds) your home folder"
+        if rp == os.path.realpath(self._stacks_root() or "/nonexistent"):
+            return f"{rp} is the folder that holds all your stacks"
+        if any(os.path.realpath(x.get("dir") or "") != rp and
+               (os.path.realpath(x.get("dir") or "/x") + "/").startswith(rp.rstrip("/") + "/") for x in self.stacks):
+            return f"{rp} also holds other stacks"
+        if not find_compose_file(rp) and not self._stack_files(next((x for x in self.stacks if x.get("dir") == d),
+                                                                     {"dir": d})):
+            return f"{rp} has no compose file — it doesn't look like this stack's folder"
+        return ""
+
+    def _delete_form(self, s: dict, vols: list[str], size: str) -> None:
+        files = self._stack_files(s)
+        env = os.path.join(s["dir"], ".env") if s.get("dir") else ""
+        if env and os.path.exists(env):
+            files.append(env)
+        folder_problem = self._folder_ok_to_delete(s.get("dir", ""))
+        running = sum(1 for c in s.get("containers", []) if c.get("state") == "running")
+        opts = [("Take it down and delete its compose file(s) + .env — data folders and volumes are kept", "files")]
+        if not folder_problem:
+            opts.append((f"…and delete its whole folder {s['dir']}" + (f" ({size})" if size else "")
+                         + " — including any data stored in it", "folder"))
+        fields = [
+            {"kind": "note", "value": f"[bold]{s['name']}[/bold] — {s.get('dir') or '?'}"
+                                      + (f" — {running} container(s) running" if running else "")},
+            {"kind": "select", "id": "what", "label": "Delete:", "options": opts, "value": "files"},
+        ]
+        if folder_problem:
+            fields.append({"kind": "note", "value": f"[dim]Deleting the whole folder isn't offered: {folder_problem}."
+                                                    "[/dim]"})
+        if vols:
+            fields.append({"kind": "checkbox", "id": "vols", "value": False,
+                           "label": f"Also delete its {len(vols)} named volume(s) — their data is gone for good: "
+                                    + ", ".join(vols)[:120]})
+        fields += [
+            {"kind": "note", "value": "💾 A copy of the compose file(s) and .env is kept — ♻ Restore Deleted brings "
+                                      "the stack back (▶ Up starts it again). [bold]Data isn't copied[/bold]: back it "
+                                      "up first if you might need it."},
+            {"kind": "button", "id": "bk", "label": "💾 Back Up First…", "status": "",
+             "on_press": lambda m: self.backup_stack(s)},
+            {"kind": "input", "id": "confirm", "label": "Type the stack name to confirm (only needed when data is "
+                                                        "deleted):", "placeholder": s["name"]},
+        ]
+
+        def validate(v) -> str | None:
+            data = v["what"] == "folder" or v.get("vols")
+            if data and v["confirm"].strip() != s["name"]:
+                return f"Type {s['name']} to confirm deleting its data."
+            return None
+
+        def go(v) -> None:
+            if not v:
+                return
+            whole, rm_vols = v["what"] == "folder", bool(v.get("vols"))
+            if whole and self._folder_ok_to_delete(s["dir"]):
+                return
+            if (whole or any(not os.access(f, os.W_OK) for f in files if os.path.exists(f))) and \
+                    not self.app._prime_sudo():
+                self.app._result("🗑 Delete", False, "Some of these files need sudo to delete — nothing was changed.")
+                return
+            kept = bm.trash_save("stack", {"name": s["name"], "engine": self.eng.name, "dir": s.get("dir", ""),
+                                           "files": ",".join(self._stack_files(s)),
+                                           "data_deleted": whole or rm_vols}, files)
+            down = self._compose(s, "down", "--remove-orphans", *(["-v"] if rm_vols else [])) if self.eng.compose else None
+            label = f"label=com.docker.compose.project={s['name']}"
+            base = shlex.join(self.eng.base)
+            lines = ["set -u", f"echo '>>> Taking {s['name']} down'"]
+            fallback = (f"ids=$({base} ps -aq --filter {shlex.quote(label)}); "
+                        f"[ -z \"$ids\" ] || {base} rm -f $ids")
+            lines.append(f"{shlex.join(down)} || {{ echo '(compose down failed — removing its containers directly)'; "
+                         f"{fallback}; }}" if down else fallback)
+            if rm_vols and vols:
+                lines.append(f"{base} volume rm {' '.join(shlex.quote(x) for x in vols)} 2>/dev/null; true")
+            if whole:
+                q = shlex.quote(os.path.realpath(s["dir"]))
+                lines.append(f"echo '>>> Deleting {s['dir']}'; rm -rf -- {q} 2>/dev/null || sudo -n rm -rf -- {q}")
+            else:
+                for f in files:
+                    q = shlex.quote(f)
+                    lines.append(f"rm -f -- {q} 2>/dev/null || sudo -n rm -f -- {q}")
+                if s.get("dir"):
+                    lines.append(f"rmdir -- {shlex.quote(s['dir'])} 2>/dev/null; true")
+            lines.append(f"echo '>>> ✅ {s['name']} deleted. {kept or ''}'")
+            self._known().pop(s["name"], None)
+            bm.save_state(self.app.state)
+            self._progress(f"🗑 Deleting {s['name']}", ["bash", "-c", "\n".join(lines)])
+        self.app.push_screen(bm.FormModal(f"🗑 Delete stack {s['name']}?", fields, "Delete", "error", validate), go)
 
     def _forget(self, s: dict) -> None:
         self._known().pop(s["name"], None)

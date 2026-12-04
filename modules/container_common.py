@@ -854,7 +854,7 @@ class ComposeEditor(bm.ModalScreen):
     def action_close(self) -> None:
         if self._texts() != (self.orig_c, self.orig_e):
             self.app._confirm("Close without saving?", "Your changes to the compose file / .env will be lost.",
-                              "Discard Changes", lambda: self.dismiss(None))
+                              "Discard Changes", lambda: self.dismiss(None), "warning")
         else:
             self.dismiss(None)
 
@@ -1851,7 +1851,7 @@ echo ">>> ✅ Restored {name} — start its containers again."
                               "contents." if v["wipe"] else "Files from the tarball overwrite the ones with the same "
                               "name."), "Restore",
                               lambda: self.app._engine_restore_run(f"📥 Restoring {name}", ["bash", "-c", script], env),
-                              "warning")
+                              "error")
         self.app.push_screen(bm.FormModal(f"📥 Restore volume {name}", fields, "Next ›", "warning"), go)
 
     # -- system
@@ -1930,7 +1930,7 @@ echo ">>> ✅ Restored {name} — start its containers again."
                 ("⏹ Down (stop & remove its containers)…", lambda: self.app._confirm(
                     f"Take '{nm}' down?", "Stops and removes the stack's containers and networks. Volumes and the "
                     "compose files are kept, so ▶ Up brings it back.", "Down",
-                    lambda: self._stack_cmd(s, f"⏹ {nm} down", "down")))]
+                    lambda: self._stack_cmd(s, f"⏹ {nm} down", "down"), "warning"))]
 
     # -- stacks we've seen stay listed after ▶ Down (their folder is remembered)
     def _known(self) -> dict:
@@ -2459,14 +2459,9 @@ rm -f "$out"
                                       "up first if you might need it."},
             {"kind": "button", "id": "bk", "label": "💾 Back Up First…", "status": "",
              "on_press": lambda m: self.backup_stack(s)},
-            {"kind": "input", "id": "confirm", "label": "Type the stack name to confirm (only needed when data is "
-                                                        "deleted):", "placeholder": s["name"]},
         ]
 
         def validate(v) -> str | None:
-            data = v["what"] == "folder" or v.get("vols")
-            if data and v["confirm"].strip() != s["name"]:
-                return f"Type {s['name']} to confirm deleting its data."
             return None
 
         def go(v) -> None:
@@ -2625,7 +2620,7 @@ rm -f "$out"
                 self.app.call_from_thread(self.refresh, True)
             self.app.run_worker(work, thread=True, group=f"{self.p}-op")
 
-        self.app.push_screen(bm.FormModal(f"🧹 {self.eng.name} clean-up", fields, "Clean Up", "warning"), go)
+        self.app.push_screen(bm.FormModal(f"🧹 {self.eng.name} clean-up", fields, "Clean Up", "warning", agree=True), go)
 
     # -- newer images
     def check_updates(self) -> None:

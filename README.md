@@ -285,9 +285,20 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.42
+### 2026.12.02.10 – 2026.12.04.43
 
 **New**
+- **"I agree" before anything that can lose data** (2026.12.04.43): one warning window explains what will be
+  removed or overwritten — on this computer or a remote — and the button only works after typing **I agree**
+  (Cancel / Esc backs out). It covers: removing mounts, sync / rsync / backup jobs, Backrest plans, snapshot
+  schedules, config backups and their schedules, WireGuard tunnels and devices; deleting a remote; Remove & Wipe
+  Remote; pruning (restic, Borg / Kopia / Tar, config backups); every restore; destroying / rolling back snapshots;
+  removing a ZFS pool; every disk action (partition table, partitions, format, wipe, guided partitioning, bootable
+  USB, ZFS / Btrfs creation, NUKE); containers, images, volumes, networks, stacks, container clean-up and volume
+  restores. Typing the device name / `NUKE sdX` / the stack name is replaced by it. Non-destructive questions (stop
+  a job, stop sharing, take a stack down, close the editor) stay a plain yes / cancel. Removing a Restic job and
+  pruning now ask first (they didn't).
+- **Bootable USB only lists USB drives** (2026.12.04.43) — internal disks can't be picked, even by mistake.
 - **Disks & Partitions works per device** (2026.12.04.42): **Enter on a disk or partition** opens everything you can do
   with it — details, mount, unlock (LUKS), guided partitioning, new table, add partition, format, create a ZFS pool,
   add it to a ZFS pool as a mirror, create a Btrfs filesystem, add it to a mounted Btrfs filesystem, bootable USB,

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.42"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.43"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -1951,6 +1951,11 @@ def protected_devices() -> dict[str, str]:
             for a in _ancestors(real):
                 out.setdefault(a, why)
     return out
+
+
+def is_usb_drive(d: dict) -> bool:
+    """A whole drive connected over USB (sticks, card readers, USB disks) — the only targets for bootable images."""
+    return d.get("type") == "disk" and (d.get("tran") or "").lower() == "usb"
 
 
 def device_guard(dev: dict, devices: list[dict], protected: dict[str, str]) -> tuple[str | None, str | None]:
@@ -11715,7 +11720,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "586bc4496aaccc2eb678bbaf1386af3f41c28a01a6c24976362d60ce68d340d7", "requires": [], "view": "",
+                         "sha256": "f0d23caaca6baf0df8d00171303bb1d964d76da1402f39b2d2fde5edbf55a5da", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -17787,6 +17792,61 @@ def split_checkbox_label(text: str, limit: int = 70) -> tuple[str, str]:
     return text[:cut] + "…", "…" + text[cut + 1:]
 
 
+class AgreeModal(ModalScreen[bool]):
+    """The last step before anything that can lose data (on this computer or a remote): what will happen, and a
+    box where the user must type "I agree". Cancel (or Esc) backs out."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    AgreeModal { align: center middle; }
+    #agree-box { width: 84; max-width: 96%; height: auto; max-height: 90%; border: heavy $error;
+                 background: $surface; padding: 1 2; }
+    #agree-head { color: $error; text-style: bold; margin-bottom: 1; }
+    #agree-body { height: auto; max-height: 20; margin-bottom: 1; }
+    #agree-buttons { height: auto; margin-top: 1; }
+    #agree-buttons Button { margin-right: 2; }
+    """
+
+    def __init__(self, title: str, body: str, confirm_label: str = "Continue"):
+        super().__init__()
+        self.title_text, self.body, self.confirm_label = title, body, confirm_label
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="agree-box"):
+            yield Label(f"⚠️  {self.title_text}", id="agree-head")
+            with VerticalScroll(id="agree-body"):
+                yield Label(self.body + "\n\n[bold red]This can't be undone. Data it removes or overwrites is lost — "
+                                        "on this computer or the remote it works on.[/bold red]")
+            yield Label('Type [bold]I agree[/bold] to continue:')
+            yield Input(placeholder="I agree", id="agree-input")
+            with Horizontal(id="agree-buttons"):
+                yield Button(self.confirm_label, variant="error", id="agree-ok", disabled=True)
+                yield Button("Cancel", variant="primary", id="agree-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#agree-input", Input).focus()
+
+    @staticmethod
+    def _ok(text: str) -> bool:
+        return re.sub(r"\s+", " ", (text or "").strip().strip('"').lower()) == "i agree"
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        event.stop()
+        self.query_one("#agree-ok", Button).disabled = not self._ok(event.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        if self._ok(event.value):
+            self.dismiss(True)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.dismiss(event.button.id == "agree-ok" and self._ok(self.query_one("#agree-input", Input).value))
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
 class FormModal(ModalScreen[dict | None]):
     """Generic form used by the snapshot, Borg/Kopia/Tar, Clonezilla and restore dialogs.
 
@@ -17801,13 +17861,16 @@ class FormModal(ModalScreen[dict | None]):
     """
 
     def __init__(self, title: str, fields: list[dict], confirm_label: str = "OK",
-                 confirm_variant: str = "primary", validate=None):
+                 confirm_variant: str = "primary", validate=None, agree=None):
+        """agree: None = ask for "I agree" when the button is red (confirm_variant "error"); True / False to force;
+        or a function of the values (e.g. only when a destructive option is chosen)."""
         super().__init__()
         self.title_text = title
         self.fields = fields
         self.confirm_label = confirm_label
         self.confirm_variant = confirm_variant
         self.validate = validate
+        self.agree = (confirm_variant == "error") if agree is None else agree
 
     def compose(self) -> ComposeResult:
         with Container(id="modal-box-wide"):
@@ -17889,6 +17952,13 @@ class FormModal(ModalScreen[dict | None]):
             if err:
                 self.app.notify(err, severity="error", timeout=8)
                 return
+        need = self.agree(values) if callable(self.agree) else self.agree
+        if need:
+            notes = [re.sub(r"\[/?[a-z ]+\]", "", f["value"]) for f in self.fields if f["kind"] == "note"][:6]
+            body = "\n\n".join(n for n in notes if n.strip()) or self.title_text
+            self.app.push_screen(AgreeModal(self.title_text, body, self.confirm_label),
+                                 lambda ok: self.dismiss(values) if ok else None)
+            return
         self.dismiss(values)
 
     def set_status(self, fid: str, text: str) -> None:
@@ -20897,6 +20967,10 @@ class BackupManagerApp(App):
         return False
 
     def _confirm(self, title: str, body: str, confirm_label: str, on_yes, variant: str = "error") -> None:
+        """Red (variant 'error') = can lose data: the "I agree" window. Others: a plain yes / cancel."""
+        if variant == "error":
+            self.push_screen(AgreeModal(title, body, confirm_label), lambda ok: on_yes() if ok else None)
+            return
         self.push_screen(
             FormModal(title, [{"kind": "note", "value": body}], confirm_label, variant),
             lambda v: on_yes() if v is not None else None,
@@ -21550,7 +21624,7 @@ class BackupManagerApp(App):
             self._cfgbak_apply_worker(plan, cats, v["keep_bak"], v["reenable"], note)
 
         self.push_screen(FormModal(f"♻️ Restore {arch['name']}", fields, "Restore Selected", "warning",
-                                   validate), go)
+                                   validate, agree=True), go)
 
     @work(thread=True, exclusive=True, group="cfgbak-run")
     def _cfgbak_apply_worker(self, plan: list[dict], cats: set[str], keep_bak: bool, reenable: bool,
@@ -22261,7 +22335,7 @@ class BackupManagerApp(App):
                                               "" if v["scope"] == "manual" else None, "old config backups")
 
         self.push_screen(FormModal("🧹 Prune Old Config Backups", fields, "Show What Would Go", "warning",
-                                   validate), go)
+                                   validate, agree=True), go)
 
     @work(thread=True, exclusive=True, group="cfgbak-run")
     def _cfgbak_prune_preview_worker(self, places: list[tuple[str, str]], keep: int, days: int,
@@ -24048,10 +24122,10 @@ class BackupManagerApp(App):
         else:
             if "run" in r:
                 self._confirm(f"Stop {r['label']}?", "The backup stops cleanly; the next run carries on.", "Stop",
-                              r["run"]["cancel"])
+                              r["run"]["cancel"], "warning")
             else:
                 self._confirm(f"Stop {r['label']}?", "The backup stops cleanly; the next run carries on.", "Stop",
-                              lambda: self._stop_unit(r["unit"]))
+                              lambda: self._stop_unit(r["unit"]), "warning")
         return True
 
     # ----- snapshot browser (restic) -----
@@ -24184,7 +24258,7 @@ class BackupManagerApp(App):
             full = cmds[0] if len(cmds) == 1 else ["sh", "-c", " && ".join(shlex.join(c) for c in cmds)]
             self._snapshot_restore_run(f"♻️ Restoring {what} → {dest}", full)
 
-        self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate), go)
+        self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate, agree=True), go)
 
     @work(group="snap-restore")
     async def _snapshot_restore_run(self, title: str, cmd: list[str]) -> None:
@@ -24242,7 +24316,7 @@ class BackupManagerApp(App):
             dest = t if v["where"] == "folder" else "the original location"
             self._engine_restore_run(f"♻️ Restoring {what} → {dest}", cmd, env)
 
-        self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate), go)
+        self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate, agree=True), go)
 
     @work(group="snap-restore")
     async def _engine_restore_run(self, title: str, cmd: list[str], env: dict) -> None:
@@ -24909,7 +24983,7 @@ class BackupManagerApp(App):
                 ("Stop it, unmount it and delete the service (it won't come back)", "delete"),
                 ("Only remove it from this list — leave the service running", "forget")]},
             {"kind": "note", "value": "[dim]Files on the remote aren't touched either way.[/dim]"}],
-            "Remove", "error"), remove)
+            "Remove", "error", agree=lambda v: v.get("how") == "delete"), remove)
 
     # ----- ♻ deleted jobs -----
     def _trash_settings_sync(self) -> None:
@@ -25306,7 +25380,7 @@ class BackupManagerApp(App):
                 self._result(p["title"], True, f"Removed its file from {MODULES_DIR}. Your containers aren't touched. "
                              "(A copy in a modules/ folder next to the script, e.g. a git clone, stays.)")
             self._confirm(f"Remove the {p['title']} plugin?", f"Deletes its downloaded file from {MODULES_DIR}. "
-                          "Your containers and the programs themselves aren't touched.", "Remove", go)
+                          "Your containers and the programs themselves aren't touched.", "Remove", go, "warning")
         return True
 
     # ----- restic repository repair -----
@@ -25824,7 +25898,7 @@ class BackupManagerApp(App):
             args = ["--restore", v["snap"].strip() or "latest", t] + ([v["include"].strip()] if v["include"].strip() else [])
             self._br_run_progress(job, f"♻️ Restoring {job['plan_id']} into {t}", args)
 
-        self.push_screen(FormModal(f"♻️ Restore '{job['plan_id']}'", fields, "Restore", "warning", validate), go)
+        self.push_screen(FormModal(f"♻️ Restore '{job['plan_id']}'", fields, "Restore", "warning", validate, agree=True), go)
 
     @work(group="br-run")
     async def _br_run_progress(self, job: dict, title: str, args: list[str]) -> None:
@@ -27115,7 +27189,7 @@ class BackupManagerApp(App):
         return f"[bold]{d['stable']}[/bold]\n  = {d['path']} · " + " · ".join(bits)
 
     def _disk_guarded(self, d: dict, title: str, what: str, extra: list[dict], button: str, go,
-                      typed: bool = True, validate_extra=None) -> None:
+                      typed: bool = False, validate_extra=None) -> None:
         block, warn = device_guard(d, getattr(self, "disk_rows", []), getattr(self, "disk_protected", {}))
         if block:
             self._show_text("Can't change a device that's in use", block)
@@ -27538,9 +27612,10 @@ class BackupManagerApp(App):
 
     # ----- 💿 bootable USB -----
     def _disk_bootable(self, d: dict) -> None:
-        if d["type"] != "disk":
-            self._show_text("Pick a whole drive", "A bootable image is written to a whole USB drive — select the drive "
-                                                  f"itself, not {d['path']} ({d['type']}).")
+        if not is_usb_drive(d):
+            self._show_text("Only USB drives", f"{d['stable']} isn't a whole USB drive ({d['type']}, connected via "
+                            f"{d.get('tran') or 'an internal bus'}). Bootable images are only written to USB drives, so "
+                            "an internal disk can't be overwritten by mistake.")
             return
         isos = []
         for folder in (HOME / "Downloads", HOME, HOME / "ISOs", HOME / "isos", HOME / "Images"):
@@ -27563,11 +27638,6 @@ class BackupManagerApp(App):
             {"kind": "note", "value": "[dim]Linux and most other .iso images boot when written like this. Windows "
                                       "installer ISOs don't — use Ventoy or WoeUSB for those.[/dim]"},
         ]
-        if not d["removable"] and d.get("tran") != "usb":
-            extra.insert(0, {"kind": "note", "value": "[bold yellow]⚠️ This drive doesn't report itself as a "
-                                                      "removable / USB drive.[/bold yellow]"})
-            extra.insert(1, {"kind": "checkbox", "id": "notusb", "value": False,
-                             "label": "Write to it anyway — I'm sure this is the right drive"})
 
         def check(v: dict) -> str | None:
             f = os.path.expanduser(v["other"].strip() or v["iso"])
@@ -27577,8 +27647,6 @@ class BackupManagerApp(App):
                 return f"The image ({human_size(os.path.getsize(f))}) is bigger than the drive ({human_size(d['size'])})."
             if v.get("sha", "").strip() and not re.fullmatch(r"[0-9a-fA-F]{64}", v["sha"].strip()):
                 return "A SHA-256 is 64 hexadecimal characters."
-            if "notusb" in v and not v["notusb"]:
-                return "This isn't a USB drive — tick the box if you're sure."
             return None
 
         def go(v: dict) -> None:
@@ -27638,16 +27706,11 @@ class BackupManagerApp(App):
             {"kind": "checkbox", "id": "verify", "value": False,
              "label": "Read the whole drive back afterwards to prove it's all zeros (takes as long again)"},
             {"kind": "checkbox", "id": "sure", "value": False,
-             "label": f"I understand every file on {d['stable']} will be destroyed forever"},
-            {"kind": "input", "id": "confirm", "label": f"Type  NUKE {short}  to arm it:", "value": ""},
+             "label": f"I understand every file on {d['stable']} ({short}) will be destroyed forever"},
         ]
 
         def validate(v: dict) -> str | None:
-            if not v.get("sure"):
-                return "Tick the box to confirm you understand."
-            if v.get("confirm", "").strip() != f"NUKE {short}":
-                return f"Type NUKE {short} exactly."
-            return None
+            return None if v.get("sure") else "Tick the box to confirm you understand."
 
         def go(v: dict | None) -> None:
             if not v:
@@ -27666,18 +27729,14 @@ class BackupManagerApp(App):
                 steps.append(["sudo", "sh", "-c", f"echo '>>> Verifying…'; cmp -n {d['size']} /dev/zero "
                                                   f"{shlex.quote(dev)} && echo '✅ Every byte is zero.'"])
 
-            def fire() -> None:
-                if not self._prime_sudo():
-                    return
-                ok = self._run_terminal_steps(steps, f"☢ NUKING {d['stable']} ({dev}). Ctrl+C stops it (whatever "
-                                                     "was already overwritten stays gone).")
-                self.set_status(f"☢ {d['stable']} has been zeroed." if ok else "⚠️ Stopped — see the terminal output.")
-                self.refresh_disks_page()
+            if not self._prime_sudo():
+                return
+            ok = self._run_terminal_steps(steps, f"☢ NUKING {d['stable']} ({dev}). Ctrl+C stops it (whatever "
+                                                 "was already overwritten stays gone).")
+            self.set_status(f"☢ {d['stable']} has been zeroed." if ok else "⚠️ Stopped — see the terminal output.")
+            self.refresh_disks_page()
 
-            self._confirm("☢ LAST CHANCE", f"Destroy everything on [bold]{d['stable']}[/bold] ({dev}, "
-                          f"{human_size(d['size'])})?\n\nThis is the final question.", "☢ NUKE IT", fire)
-
-        self.push_screen(FormModal("☢ NUKE — zero a whole drive", fields, "Continue ›", "error", validate), go)
+        self.push_screen(FormModal("☢ NUKE — zero a whole drive", fields, "☢ NUKE IT", "error", validate), go)
 
     # what each button works on: (title, which devices fit, action)
     def _disk_actions(self) -> dict:
@@ -27697,8 +27756,7 @@ class BackupManagerApp(App):
             "btn-disk-editor": ("🖥 Open the partition editor on which disk?", whole, self._disk_editor),
             "btn-disk-info": ("ℹ️ Details of which device?", anyd, self._disk_info),
             "btn-disk-guided": ("🧭 Guided partitioning — which disk?", whole, self._disk_guided),
-            "btn-disk-usb": ("💿 Write the bootable image to which USB drive?", lambda x: x["type"] == "disk",
-                             self._disk_bootable),
+            "btn-disk-usb": ("💿 Write the bootable image to which USB drive?", is_usb_drive, self._disk_bootable),
             "btn-disk-nuke": ("☢ Which drive should be zeroed?", anyd, self._disk_nuke),
             "btn-disk-zpool": ("🗄 Create the ZFS pool on which disk (more can be added next)?",
                                lambda x: anyd(x) and not (whole(x) and x["children"]), self._disk_zfs_pool),
@@ -27791,7 +27849,7 @@ class BackupManagerApp(App):
             if whole or part:
                 it += [("🗄 Add it to a ZFS pool as a mirror…", lambda: self._disk_zfs_attach(d)),
                        ("🌳 Add it to a mounted Btrfs filesystem…", lambda: self._disk_btrfs_add(d))]
-            if d["type"] == "disk":
+            if is_usb_drive(d):
                 it.append(("💿 Make it a bootable USB…", lambda: self._disk_bootable(d)))
             if whole:
                 it.append(("🖥 Partition editor (terminal)…", lambda: self._disk_editor(d)))
@@ -28692,7 +28750,7 @@ class BackupManagerApp(App):
 
                 if off and self._fs_is_system(e):
                     self._confirm("Disable a system entry?", f"[bold red]{e['file']}[/bold red] is a system mount; "
-                                  "disabling it can stop the computer from booting.", "Disable", go_toggle)
+                                  "disabling it can stop the computer from booting.", "Disable", go_toggle, "warning")
                 else:
                     go_toggle()
             elif bid == "btn-fs-del":
@@ -28735,7 +28793,7 @@ class BackupManagerApp(App):
                 return
             self._fs_save(text, f"Restored {Path(v['bak']).name}.")
 
-        self.push_screen(FormModal("🕘 Restore an fstab backup", fields, "Restore", "warning"), go)
+        self.push_screen(FormModal("🕘 Restore an fstab backup", fields, "Restore", "warning", agree=True), go)
 
     # ---------------- SMB shares (server) ----------------
     def refresh_smbshares_page(self) -> None:
@@ -29023,7 +29081,7 @@ class BackupManagerApp(App):
             self.refresh_smbshares_page()
 
         self._confirm("Stop sharing?", f"Removes the share [bold]{share['name']}[/bold] ({share['path']}). The folder "
-                      "and its files stay. Firewall rules and Samba passwords are left as they are.", "Stop Sharing", go)
+                      "and its files stay. Firewall rules and Samba passwords are left as they are.", "Stop Sharing", go, "warning")
 
     def _connect_info(self, kind: str) -> None:
         rc, out = _run_quiet(["hostname", "-I"], timeout=5)
@@ -29300,7 +29358,7 @@ class BackupManagerApp(App):
                     self.refresh_nfsexports_page()
 
                 self._confirm("Stop sharing?", f"Stops exporting [bold]{ex['path']}[/bold]. Machines that have it "
-                              "mounted lose access; the folder and files stay.", "Stop Sharing", go)
+                              "mounted lose access; the folder and files stay.", "Stop Sharing", go, "warning")
         return True
 
     # =========================================================================================
@@ -30510,7 +30568,11 @@ class BackupManagerApp(App):
         elif action in ("list", "restore"):
             self._pick_restic_repo(job, "Browse backups in which destination?",
                                    lambda idx: self.push_screen(SnapshotBrowserModal(self._engine_ctx(engine, job, idx))))
-        elif action in ("run", "prune"):
+        elif action == "prune":
+            self._confirm(f"Prune '{job['name']}' now?", "Deletes the old backups the retention settings no longer "
+                          "keep — they can't be restored afterwards.", "Prune",
+                          lambda: self.run_engine_script_worker(engine, job, "prune"))
+        elif action == "run":
             self.run_engine_script_worker(engine, job, action)
         elif action == "timer":
             tstat = get_unit_timer_status(backup_unit_base(engine, job["name"]))
@@ -30661,8 +30723,7 @@ class BackupManagerApp(App):
                 {"kind": "input", "id": "target", "label": "Restore into (new, empty folder):",
                  "value": str(HOME / "restore" / f"{kind}-{job['name']}")},
             ],
-            "Restore", "warning", validate,
-        ), handle)
+            "Restore", "warning", validate, agree=True), handle)
         self.set_status("Pick a restore point.")
 
     def _run_restore_in_terminal(self, script: Path, rid: str, target: str, repo_index: int = 1) -> None:
@@ -32054,7 +32115,7 @@ class BackupManagerApp(App):
             self.refresh_ssh_connect()
             self.set_status(f"⚠️ {who}: {note}" if note else f"🧹 Removed backupmanager's login setup from {who}.")
 
-        self.push_screen(FormModal(f"🧹 Remove from {who}", fields, "Remove", "warning"), go)
+        self.push_screen(FormModal(f"🧹 Remove from {who}", fields, "Remove", "warning", agree=True), go)
 
     def _sshc_selected(self) -> dict | None:
         return self._table_row("sshc-table", getattr(self, "sshc_hosts", []))
@@ -33438,7 +33499,13 @@ class BackupManagerApp(App):
 
                 def handle_remote_del(choice: str | None) -> None:
                     if choice in ("cascade", "only"):
-                        self._delete_remote_and_cascade(target_remote, cascade=(choice == "cascade"))
+                        self._confirm(f"Delete the remote {target_remote}?",
+                                      f"Removes {target_remote} (and its saved login) from your rclone config"
+                                      + (" and removes the mounts, sync jobs and backup jobs that use it (copies of "
+                                         "those jobs are kept for ♻ Restore Deleted)." if choice == "cascade" else ".")
+                                      + " Files stored on the remote itself aren't deleted.", "Delete Remote",
+                                      lambda: self._delete_remote_and_cascade(target_remote,
+                                                                              cascade=(choice == "cascade")))
 
                 self.push_screen(RemoteRemovalModal(deps), handle_remote_del)
             else:
@@ -33713,7 +33780,11 @@ class BackupManagerApp(App):
             rst = self.query_one("#restic-table", DataTable)
             jobs = self.state.get("restic_jobs", [])
             if rst.cursor_row is not None and 0 <= rst.cursor_row < len(jobs):
-                self.run_restic_action_worker(jobs[rst.cursor_row], mode="prune")
+                pj = jobs[rst.cursor_row]
+                self._confirm(f"Prune '{pj['name']}' now?", "Deletes the snapshots the retention policy no longer "
+                              "keeps and frees their space in the repository — they can't be restored afterwards. "
+                              "(🗓 Retention Preview shows which ones first.)", "Prune",
+                              lambda: self.run_restic_action_worker(pj, mode="prune"))
             else:
                 self.set_status("Select a Restic backup job row first.")
 
@@ -33745,13 +33816,22 @@ class BackupManagerApp(App):
             rst = self.query_one("#restic-table", DataTable)
             jobs = self.state.get("restic_jobs", [])
             if rst.cursor_row is not None and 0 <= rst.cursor_row < len(jobs):
-                removed = jobs.pop(rst.cursor_row)
-                remove_restic_job_files(removed["name"], removed)
-                save_state(self.state)
-                self.refresh_all()
-                if self.log_streaming:
-                    self.restart_log_stream()
-                self.set_status(f"Removed Restic backup job '{removed['name']}' (repository data & password file preserved).")
+                victim = jobs[rst.cursor_row]
+
+                def go_rm() -> None:
+                    if victim not in self.state.get("restic_jobs", []):
+                        return
+                    self.state["restic_jobs"].remove(victim)
+                    remove_restic_job_files(victim["name"], victim)
+                    save_state(self.state)
+                    self.refresh_all()
+                    if self.log_streaming:
+                        self.restart_log_stream()
+                    self.set_status(f"Removed Restic backup job '{victim['name']}' (repository data & password file "
+                                    "preserved).")
+                self._confirm(f"Remove Restic job '{victim['name']}'?", "Stops its timer and deletes its script and "
+                              "schedule. The backups already in the repository stay (a copy of the job is kept — "
+                              "♻ Restore Deleted brings it back).", "Remove Job", go_rm)
             else:
                 self.set_status("Select a Restic backup job row first.")
 

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.21"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.22"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -20766,7 +20766,9 @@ class BackupManagerApp(App):
                 self.run_worker(lambda: self._cfgbak_check_remote_folders(remote_dests, job), thread=True,
                                 group="cfgbak-remote-check")
             new_local = [d["folder"] for d in job["dests"] if d["source"] == LOCAL_SOURCE and d["folder"] not in old_local]
-            if ok and new_local:   # offer to protect the new local copies too
+            # only worth asking when every copy stays on this computer (no remote destination), and not again
+            # after "No thanks"; 🛡 Also Back Up / Sync the Archives… is always there for later
+            if ok and new_local and not remote_dests and not job.get("protect_declined"):
                 self._cfgbak_protect(job, False, new_local)
 
         title = f"✏️ Edit Scheduled Config Backup '{cur['name']}'" if cur else "⏱️ New Scheduled Config Backup"
@@ -20867,8 +20869,11 @@ class BackupManagerApp(App):
             [x for x in SYNC_SCHEDULES if x[1] != after]
         lines = [f"• {f}" + (f" — already covered by {', '.join(covered[f])}" if covered[f] else "") for f in locals_]
         fields = [
-            {"kind": "note", "value": f"[bold]{job['name']}[/bold] saves config archives here:\n" + "\n".join(lines)
-                                      + "\n\nA copy that only lives on this computer is lost with it. Also protect them:"},
+            {"kind": "note", "value": f"[bold]{job['name']}[/bold] saves config archives only on this computer:\n"
+                                      + "\n".join(lines) + "\n\nIf this computer's disk dies, they go with it — and "
+                                      "they're what you need to set everything up again. Also keep a copy elsewhere?"
+                                      + ("" if asked else "\n[dim](Asked once — later: ☰ Actions → 🛡 Also Back Up / "
+                                                          "Sync the Archives…)[/dim]")},
         ]
         if len(locals_) > 1:
             fields.append({"kind": "select", "id": "folder", "label": "Folder:", "value": locals_[0],
@@ -20893,6 +20898,9 @@ class BackupManagerApp(App):
             return None
 
         def go(v: dict | None) -> None:
+            if v and v["how"] == "none" and not asked:
+                job["protect_declined"] = True   # don't offer again on later saves
+                save_state(self.state)
             if not v or v["how"] == "none":
                 return
             folder = v.get("folder") or locals_[0]

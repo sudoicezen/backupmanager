@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.48"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.49"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -413,9 +413,10 @@ for _cat_id, _items in CATEGORY_UTILITIES.items():
         VIEW_TO_CATEGORY.setdefault(_view_id, _cat_id)
 # The SSH page is one menu entry with tabs along its top; each tab is its own pane.
 SSH_TABS: list[tuple[str, str]] = [("🔑 Hosts & Keys", "view-ssh"), ("🖥 Sessions & Remote Systems", "view-ssh-connect"),
-                                   ("📁 Copy Files (scp)", "view-scp"), ("📈 Health Monitor", "view-health")]
+                                   ("📈 Health Monitor", "view-health")]
 SUB_VIEW_LABELS = {v: f"SSH › {l.split(' ', 1)[1]}" for l, v in SSH_TABS}
-for _l, _v in SSH_TABS:
+SUB_VIEW_LABELS["view-scp"] = "SSH › Recent File Copies (scp)"
+for _l, _v in SSH_TABS + [("", "view-scp")]:
     VIEW_TO_CATEGORY.setdefault(_v, "cat-ssh")
 
 # Checked once at startup: without these the TUI itself can't do its job
@@ -13292,10 +13293,11 @@ addresses), root-login rules, allowed/blocked users and IP ranges. Changes are c
 `sshd -t`, rolled back automatically if a fresh login fails, and can be undone with one click.
 """,
     "view-scp": """
-# SSH › Copy Files (scp)
+# SSH › Recent File Copies (scp)
 
 Copy files and folders to or from any SSH host from the lists (hosts set up here, rclone SFTP remotes,
-~/.ssh/config).
+~/.ssh/config). Start a copy from a host's own menu (Enter on it, on 🔑 Hosts & Keys or 🖥 Sessions), from
+☰ Actions there (scp: Upload / Download — asks which host), or with the buttons on this page.
 
 - **⬆ Upload** — pick a local folder (📂) and optionally a file or folder inside it, then the destination
   folder on the host (📂 browses the host's folders over SSH, or type a path).
@@ -19492,6 +19494,8 @@ class BackupManagerApp(App):
         self.module_row_menus = getattr(self, "module_row_menus", {})
         self.module_row_menus["disks-table"] = self._disk_row_menu
         self.module_row_menus["fw-table"] = self._fw_row_menu
+        self.module_row_menus["sshc-table"] = self._sshc_row_menu
+        self.module_row_menus["ssh-hosts-table"] = self._ssh_hosts_row_menu
         rt = self.query_one("#remotes-table", DataTable)
         rt.add_columns("Remote Name", "Type", "Used In")
         rt.cursor_type = "row"
@@ -19678,11 +19682,6 @@ class BackupManagerApp(App):
         ta.scroll_end(animate=False)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        if event.data_table.id == "sshc-table":
-            h = self._sshc_selected()
-            if h:
-                self._ssh_open_session(h, self.query_one("#sshc-cmd", Input).value.strip())
-            return
         try:
             row_vals = event.data_table.get_row(event.row_key)
             row_text = " | ".join(str(v) for v in row_vals)
@@ -26463,10 +26462,10 @@ class BackupManagerApp(App):
             yield Label("Peers / devices (select one for Remove Device):", classes="section-header")
             yield DataTable(id="wg-peers-table")
         with Vertical(id="view-scp", classes="view-pane"):
-            yield self._ssh_tabbar("view-scp")
-            yield Label("Copy files and folders to or from your SSH hosts with scp (key login only, like every other "
-                        "SSH feature). Folders are copied with everything inside. You'll be asked before anything "
-                        "existing is overwritten.", classes="hint")
+            yield self._ssh_tabbar("")
+            yield Label("Recent file copies (scp). Start one from a host's own menu (Enter on it) or ☰ Actions on the "
+                        "SSH tabs — key login only, like every SSH feature. You're asked before anything existing is "
+                        "overwritten.", classes="hint")
             with Horizontal(classes="toolbar"):
                 yield Button("⬆ Upload to a Host…", variant="success", id="btn-scp-up")
                 yield Button("⬇ Download from a Host…", variant="primary", id="btn-scp-down")
@@ -26490,7 +26489,8 @@ class BackupManagerApp(App):
 
     # ----- SSH tabs + 📁 scp -----
     def _ssh_tabbar(self, current: str) -> Horizontal:
-        return Horizontal(*[Button(lbl, id=f"btn-sshtab-{v}", variant="primary" if v == current else "default")
+        return Horizontal(*[Button(lbl, id=f"btn-sshtab-{v}" if current else f"btn-sshtab-{v}-scp",
+                                   variant="primary" if v == current else "default")
                             for lbl, v in SSH_TABS], classes="ssh-tabs")
 
     def _scp_hosts(self) -> list[dict]:
@@ -26543,7 +26543,13 @@ class BackupManagerApp(App):
 
     def _handle_scp_button(self, bid: str) -> bool:
         if bid.startswith("btn-sshtab-"):
-            self._switch_to_view(bid[len("btn-sshtab-"):])
+            self._switch_to_view(bid[len("btn-sshtab-"):].removesuffix("-scp"))
+            return True
+        if bid in ("btn-ssh-scp-up", "btn-ssh-scp-down", "btn-sshc-scp-up", "btn-sshc-scp-down"):
+            self._scp_start("up" if bid.endswith("-up") else "down")      # asks which host
+            return True
+        if bid in ("btn-ssh-scp-history", "btn-sshc-scp-history"):
+            self._switch_to_view("view-scp")
             return True
         if not bid.startswith("btn-scp-"):
             return False
@@ -26562,6 +26568,48 @@ class BackupManagerApp(App):
                     return True
                 self._scp_check_and_run(h, e["dir"], e["src"], e["dst"], e.get("opts", {}))
         return True
+
+    def _scp_for_host(self, h: dict, direction: str) -> None:
+        why = ssh_host_problem(h)
+        if why:
+            self._result("SSH key required", False, f"Copying files needs a key login to {self._scp_target(h)}. {why}")
+            return
+        self._scp_form(h, direction)
+
+    def _sshc_row_menu(self) -> list:
+        """Enter on a host (Sessions tab): everything for that host, scp included."""
+        h = self._sshc_selected()
+        if not h:
+            return []
+        cmd = self.query_one("#sshc-cmd", Input).value.strip()
+        return [(f"🖥 Open an SSH session" + (f" and run: {cmd[:40]}" if cmd else ""),
+                 lambda: self._ssh_open_session(h, cmd)),
+                ("⬆ scp: Upload files to this host…", lambda: self._scp_for_host(h, "up")),
+                ("⬇ scp: Download files from this host…", lambda: self._scp_for_host(h, "down")),
+                ("🛰 Manage this remote system (run backupmanager there)",
+                 lambda: self._press_with_row("btn-sshc-manage")),
+                ("📋 Copy the ssh command", lambda: self._press_with_row("btn-sshc-copy")),
+                ("📜 Recent file copies", lambda: self._switch_to_view("view-scp"))]
+
+    def _press_with_row(self, bid: str) -> None:
+        self._handle_sshc_button(bid)
+
+    def _ssh_hosts_row_menu(self) -> list:
+        """Enter on a host (Hosts & Keys tab): everything for that host, scp included."""
+        h = self._ssh_selected_host()
+        if not h:
+            return []
+        act = self._handle_ssh_button
+        return [("🖥️ Open an SSH session", lambda: self._handle_sshc_button("btn-ssh-open")),
+                ("⬆ scp: Upload files to this host…", lambda: self._scp_for_host(h, "up")),
+                ("⬇ scp: Download files from this host…", lambda: self._scp_for_host(h, "down")),
+                ("🧪 Test the connection", lambda: act("btn-ssh-test")),
+                ("☁️ Create an rclone remote for it…", lambda: act("btn-ssh-mkremote")),
+                ("🔑 Re-run the key setup", lambda: act("btn-ssh-resetup")),
+                ("🛡️ Harden its SSH server…", lambda: act("btn-ssh-harden")),
+                ("🔓 Undo the hardening", lambda: act("btn-ssh-unharden")),
+                ("📜 Recent file copies", lambda: self._switch_to_view("view-scp")),
+                ("- Forget this host", lambda: act("btn-ssh-forget-del"))]
 
     def _scp_start(self, direction: str) -> None:
         hosts = self._scp_hosts()
@@ -32884,6 +32932,10 @@ class BackupManagerApp(App):
                 yield Button("☁️ Create rclone Remote for Host…", variant="success", id="btn-ssh-mkremote")
                 yield Button("🔑 Re-run Key Setup for Host", id="btn-ssh-resetup")
                 yield Button("- Forget Host", variant="error", id="btn-ssh-forget-del")
+            with Horizontal(classes="toolbar"):
+                yield Button("⬆ scp: Upload Files to a Host…", id="btn-ssh-scp-up")
+                yield Button("⬇ scp: Download Files from a Host…", id="btn-ssh-scp-down")
+                yield Button("📜 scp: Recent File Copies", id="btn-ssh-scp-history")
             yield DataTable(id="ssh-hosts-table")
 
     def _compose_ssh_connect_pane(self) -> ComposeResult:
@@ -32902,6 +32954,10 @@ class BackupManagerApp(App):
                 yield Button("📦 Deploy to Hosts…", variant="success", id="btn-sshc-deploy")
                 yield Button("🧹 Remove from Host…", id="btn-sshc-undeploy")
                 yield Button("🔍 Check Remote Versions", id="btn-sshc-versions")
+            with Horizontal(classes="toolbar"):
+                yield Button("⬆ scp: Upload Files to a Host…", id="btn-sshc-scp-up")
+                yield Button("⬇ scp: Download Files from a Host…", id="btn-sshc-scp-down")
+                yield Button("📜 scp: Recent File Copies", id="btn-sshc-scp-history")
 
             with Horizontal(classes="toolbar"):
                 yield Label("Run a command instead of a shell (optional):", classes="inline-chk")

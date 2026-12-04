@@ -285,7 +285,7 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.26
+### 2026.12.02.10 – 2026.12.04.27
 
 **New**
 - **Two kinds of config backup schedule** (2026.12.04.26): 💻 *On this computer* (default folder filled in) with an
@@ -535,6 +535,8 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
   IPs, and asks you to confirm it.
 
 **Fixed**
+- 2026.12.04.27: removing a config backup schedule left the sync job made for it behind; it's now removed too, and
+  leftovers from earlier are offered for removal when the app starts.
 - 2026.12.04.22: "Also protect the config backups" popped up after every schedule save; it now only appears when the
   schedule saves to this computer alone (no remote), and not again after "No thanks".
 - 2026.12.04.16: config backups to a remote failed when the folder didn't exist there yet. The folder is now created

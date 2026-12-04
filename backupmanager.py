@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.26"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.27"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -18158,6 +18158,7 @@ class BackupManagerApp(App):
         threading.Thread(target=add_discord_levels_to_scripts, daemon=True).start()
         threading.Thread(target=add_stale_unlock_to_scripts, daemon=True).start()
         self.set_timer(3.0, self._br_conf_startup_check)
+        self.set_timer(5.0, self._cfgbak_orphan_check)
         self.call_after_refresh(self._home_running_tick)
         self._setup_ssh_tables()
 
@@ -21148,16 +21149,59 @@ class BackupManagerApp(App):
         if not j:
             return
 
+        linked = cfgbak_linked_syncs(self.state, j)
+
         def go() -> None:
             remove_cfgbak_job_units(j)
             self.state["cfgbak_jobs"] = [x for x in self._cfgbak_jobs() if x is not j]
+            gone = self._remove_sync_jobs_quietly(linked)
             save_state(self.state)
             self._refresh_cfgbak_schedules()
-            self.set_status(f"✅ Removed scheduled config backup '{j['name']}'.")
+            self._home_health_refresh()
+            self._result("Schedule removed", True, f"Removed the scheduled config backup '{j['name']}'."
+                         + (f"\nAlso removed its sync job(s): {', '.join(gone)}." if gone else "")
+                         + "\nArchives it already made are kept.")
 
         self._confirm(f"Remove scheduled config backup '{j['name']}'?",
-                      "The timer and its stored passphrase are removed. Archives it already made are kept.",
+                      "The timer and its stored passphrase are removed"
+                      + (f", and the sync job(s) made for it ({', '.join(x.get('label') or x['id'] for x in linked)})"
+                         if linked else "") + ". Archives it already made are kept.",
                       "Remove", go)
+
+    def _remove_sync_jobs_quietly(self, jobs: list[dict]) -> list[str]:
+        gone = []
+        for sj in jobs:
+            if sj.get("trigger") == "cron-root" and not self._prime_sudo():
+                continue
+            remove_sync_job(sj)
+            self.state["syncs"] = [x for x in self.state.get("syncs", []) if x is not sj]
+            gone.append(sj.get("label") or sj["id"])
+        if gone:
+            self.refresh_all()
+        return gone
+
+    def _cfgbak_orphan_check(self) -> None:
+        """Sync jobs made for a config backup schedule that no longer exists: offer to remove them."""
+        names = {j["name"] for j in self.state.get("cfgbak_jobs", [])}
+        linked_ids = {i for j in self.state.get("cfgbak_jobs", []) for i in j.get("linked_syncs") or []}
+        orphans = [sj for sj in self.state.get("syncs", []) if (sj.get("label") or "").startswith("config-backups-")
+                   and sj["label"][len("config-backups-"):] not in names and sj.get("id") not in linked_ids]
+        if not orphans or self.state.get("cfgbak_orphans_asked") == sorted(o["id"] for o in orphans):
+            return
+        self.state["cfgbak_orphans_asked"] = sorted(o["id"] for o in orphans)
+        save_state(self.state)
+
+        def go() -> None:
+            gone = self._remove_sync_jobs_quietly(orphans)
+            save_state(self.state)
+            self._home_health_refresh()
+            self._result("Leftover sync jobs removed", True, "Removed: " + ", ".join(gone) + ". No files were deleted.")
+
+        self._confirm("🧹 Leftover sync job(s)",
+                      "These sync jobs were made for config backup schedules that no longer exist:\n"
+                      + "\n".join(f"• {o.get('label')} — {o['source']} → {o['dest']}" for o in orphans)
+                      + "\n\nRemove them? Their script and cron entry go; no files are deleted.", "Remove", go,
+                      "warning")
 
     def _cfgbak_sched_prune(self) -> None:
         j = self._cfgbak_sched_selected()

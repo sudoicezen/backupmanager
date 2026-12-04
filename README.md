@@ -288,9 +288,8 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
 ### 2026.12.02.10 – 2026.12.04.55
 
 **Fixed**
-- 2026.12.04.55 (found by the new screen tests): the page's timers (dependency badge, running-job ticks, live logs)
-  could crash with *NoMatches* while a window was open on top, because they looked for their widgets in that
-  window. They now find them on the page underneath.
+- 2026.12.04.55 (found by the new screen tests): the flashing dependency badge could crash the app with
+  *NoMatches* when its timer fired while the screen was being rebuilt or closed.
 
 **New**
 - **🩺 Disk Health: SMART & Scrubs** (2026.12.04.54, Filesystems & Volumes): every disk's SMART verdict,

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.49"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.50"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -12146,6 +12146,153 @@ def list_db_containers(cli: list[str]) -> list[dict]:
     return found
 
 
+# --- find the databases that belong to a job: running DB containers + compose / .env files in its folders ---
+COMPOSE_NAMES = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
+DB_USER_KEYS = {"postgres": ("POSTGRES_USER", "DB_USERNAME", "DB_USER", "POSTGRES_USERNAME", "PGUSER"),
+                "mysql": ("MYSQL_USER", "MARIADB_USER", "DB_USERNAME", "DB_USER")}
+
+
+def _read_env_file(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        for line in path.read_text(errors="replace").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip().removeprefix("export ").strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+                v = v[1:-1]
+            else:
+                v = v.split(" #")[0].strip()
+            out[k] = v
+    except OSError:
+        pass
+    return out
+
+
+def _resolve_vars(val: str, env: dict[str, str]) -> str:
+    def sub(m):
+        name, default = m.group(1), m.group(3) or ""
+        return env.get(name) or default
+    return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(:?-([^}]*))?\}", sub, val).strip("'\" ")
+
+
+def compose_db_settings(folder: Path) -> dict:
+    """A compose project folder: its .env plus the environment: lines in its compose file, with ${VARS}
+    filled in from the .env. Returns {"env": {...}, "compose": path|None, "images": [...], "names": [...]}"""
+    env = _read_env_file(folder / ".env")
+    comp = next((folder / n for n in COMPOSE_NAMES if (folder / n).is_file()), None)
+    merged = dict(env)
+    images, names = [], []
+    if comp:
+        try:
+            text = comp.read_text(errors="replace")
+        except OSError:
+            text = ""
+        for m in re.finditer(r"^\s*-?\s*([A-Z][A-Z0-9_]*)\s*[:=]\s*(.+?)\s*$", text, re.M):
+            merged.setdefault(m.group(1), _resolve_vars(m.group(2), env))
+        images = [_resolve_vars(x, env) for x in re.findall(r"^\s*image:\s*(\S+)", text, re.M)]
+        names = [_resolve_vars(x, env) for x in re.findall(r"^\s*container_name:\s*(\S+)", text, re.M)]
+    return {"env": merged, "compose": str(comp) if comp else None, "images": images, "names": names}
+
+
+def _find_compose_dirs(roots: list[str], depth: int = 3, max_dirs: int = 4000) -> list[Path]:
+    found, seen = [], 0
+    for root in roots:
+        base = len(Path(root).parts)
+        for dp, dns, fns in os.walk(root):
+            seen += 1
+            if seen > max_dirs:
+                return found
+            if any(n in fns for n in COMPOSE_NAMES) or ".env" in fns:
+                found.append(Path(dp))
+            if len(Path(dp).parts) - base >= depth:
+                dns[:] = []
+            else:
+                dns[:] = [d for d in dns if not d.startswith(".") and d not in ("node_modules", "library", "upload",
+                                                                                 "thumbs", "encoded-video")]
+    return found
+
+
+def _inside(path: str, folder: str) -> bool:
+    path, folder = path.rstrip("/"), folder.rstrip("/")
+    return bool(path) and bool(folder) and (path == folder or path.startswith(folder + "/"))
+
+
+def detect_databases(folders: list[str]) -> dict:
+    """Database containers related to a job's folders, with the user name to dump as.
+    Returns {"dbs": [...], "stopped": [...], "notes": [...]}."""
+    res: dict = {"dbs": [], "stopped": [], "notes": []}
+    cli = _container_cli()
+    folders = [f.rstrip("/") for f in folders if f]
+    compose_dirs = _find_compose_dirs(folders)
+    by_dir = {str(d): compose_db_settings(d) for d in compose_dirs}
+    if not cli:
+        res["notes"].append("Docker / Podman isn't available (or not without a password), so running databases "
+                            "can't be listed.")
+    running = list_db_containers(cli) if cli else []
+    infos: dict[str, dict] = {}
+    if running:
+        rc, js = _run_quiet(cli + ["inspect"] + [c["name"] for c in running], timeout=30)
+        try:
+            for i in json.loads(js) if rc == 0 else []:
+                infos[(i.get("Name") or "").lstrip("/")] = i
+        except ValueError:
+            pass
+    for c in running:
+        info = infos.get(c["name"], {})
+        labels = (info.get("Config") or {}).get("Labels") or {}
+        cenv = dict(e.split("=", 1) for e in (info.get("Config") or {}).get("Env") or [] if "=" in e)
+        mounts = [m.get("Source", "") for m in info.get("Mounts") or [] if m.get("Source")]
+        wd = labels.get("com.docker.compose.project.working_dir", "")
+        project = labels.get("com.docker.compose.project", "")
+        why = ""
+        cdir = ""
+        if wd and any(_inside(wd, f) for f in folders):
+            why, cdir = f"compose project in {wd}", wd
+        for d in by_dir:   # a folder named after the container or its compose project
+            if not why and Path(d).name.lower() in {c["name"].lower(), project.lower()} | \
+                    {c["name"].lower().split("_")[0], c["name"].lower().split("-")[0]}:
+                why, cdir = f"folder {d}", d
+            if not why and c["name"] in by_dir[d]["names"]:
+                why, cdir = f"container_name in {by_dir[d]['compose']}", d
+        live = [m for m in mounts if any(_inside(m, f) for f in folders)]
+        if not why and live:
+            why = f"its data is in {live[0]}"
+        # who to dump as: the container's own environment first, then the project's compose / .env files
+        settings = by_dir.get(cdir or wd, {}).get("env", {}) if (cdir or wd) else {}
+        if not settings and wd and Path(wd).is_dir():
+            settings = compose_db_settings(Path(wd))["env"]
+        user, src = "", ""
+        for k in ("POSTGRES_USER",) if c["kind"] == "postgres" else ("MYSQL_USER", "MARIADB_USER"):
+            if cenv.get(k):
+                user, src = cenv[k], f"container setting {k}"
+                break
+        if c["kind"] == "mysql" and (cenv.get("MYSQL_ROOT_PASSWORD") or cenv.get("MARIADB_ROOT_PASSWORD")):
+            user, src = "root", "root password is set in the container"
+        if not user:
+            for k in DB_USER_KEYS[c["kind"]]:
+                if settings.get(k):
+                    user, src = settings[k], f"{k} in the compose / .env files"
+                    break
+        if not user:
+            user, src = ("postgres", "default") if c["kind"] == "postgres" else ("root", "default")
+        res["dbs"].append({"name": c["name"], "image": c["image"], "kind": c["kind"], "user": user, "user_from": src,
+                           "related": bool(why), "why": why, "compose_dir": cdir or wd,
+                           "live_data": [m for m in live if not m.endswith((".sock", ".conf"))]})
+    names = {c["name"] for c in running}
+    for d, st in by_dir.items():
+        for img in st["images"]:
+            low = img.lower()
+            if any(k in low for k in ("postgres", "pgvecto", "postgis", "timescale", "mysql", "mariadb")):
+                cn = next((n for n in st["names"] if n not in names), "")
+                if not any(_inside(r["compose_dir"], d) or r["compose_dir"] == d for r in res["dbs"]):
+                    res["stopped"].append(f"{d}: {img}{(' (' + cn + ')') if cn else ''}")
+    return res
+
+
 def pre_hook_script(steps: list[dict], cli: str) -> str:
     """Bash for a job's pre-backup steps. Each dump goes to <name>-<date>.sql.gz in its folder (written to a
     .part file first), and only the newest N are kept."""
@@ -12162,10 +12309,16 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
             if st["type"] == "postgres":
                 dump = f"{cli or 'docker'} exec {q(c)} pg_dumpall --clean --if-exists --username={q(st.get('user') or 'postgres')}"
             else:
-                dump = (f"{cli or 'docker'} exec {q(c)} sh -c "
-                        + q('D=$(command -v mariadb-dump || command -v mysqldump); '
-                            'exec "$D" --all-databases --single-transaction --routines --events -uroot '
-                            '-p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"'))
+                u = st.get("user") or "root"
+                if u == "root":
+                    inner = ('D=$(command -v mariadb-dump || command -v mysqldump); '
+                             'exec "$D" --all-databases --single-transaction --routines --events -uroot '
+                             '-p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"')
+                else:   # an app user can only dump its own database
+                    inner = ('D=$(command -v mariadb-dump || command -v mysqldump); '
+                             f'exec "$D" --single-transaction --routines -u{shlex.quote(u)} '
+                             '-p"${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" --databases "${MYSQL_DATABASE:-$MARIADB_DATABASE}"')
+                dump = f"{cli or 'docker'} exec {q(c)} sh -c " + q(inner)
             lines += [
                 f"OUT={q(out)}; mkdir -p \"$OUT\"",
                 f"F=\"$OUT/{prefix}-$(date +%Y-%m-%d_%H%M%S).sql.gz\"",
@@ -13567,7 +13720,7 @@ class ActionMenuModal(ModalScreen[str | None]):
         self.set_class(anchor is None, "-centred")
 
     def compose(self) -> ComposeResult:
-        longest = max([len(l) for l, _v in self.items] + [len(self.title_text), 24])
+        longest = max([len(l) for l, _v in self.items] + [len(x) for x in self.title_text.splitlines()] + [24])
         with VerticalScroll(id="act-menu-box") as box:
             box.styles.width = min(longest + 12, 120)
             if self.anchor:
@@ -14124,22 +14277,26 @@ class JobChecklistModal(ModalScreen[list[str] | None]):
 
     BINDINGS = [Binding("escape", "close", "Close")]
 
-    def __init__(self, title: str, items: list[tuple[str, str]], preselected: set[str] | None = None):
+    def __init__(self, title: str, items: list[tuple[str, str]], preselected: set[str] | None = None,
+                 hint: str = "Tick the jobs to run — they run one after another, each in the progress window.",
+                 ok_label: str = "▶ Run Selected", all_label: str | None = "▶▶ Run All"):
         super().__init__()
         self.title_text = title
         self.items = items
         self.pre = preselected or set()
+        self.hint, self.ok_label, self.all_label = hint, ok_label, all_label
 
     def compose(self) -> ComposeResult:
         with Container(id="modal-box-wide"):
             yield Label(self.title_text, classes="modal-title")
-            yield Label("[dim]Tick the jobs to run — they run one after another, each in the progress window.[/dim]")
+            yield Label(f"[dim]{self.hint}[/dim]")
             with VerticalScroll(id="jobcheck-list"):
                 for i, (lbl, key) in enumerate(self.items):
                     yield Checkbox(lbl, value=key in self.pre, id=f"jc-{i}")
             with Horizontal(classes="modal-buttons"):
-                yield Button("▶ Run Selected", variant="success", id="jc-run")
-                yield Button("▶▶ Run All", variant="primary", id="jc-all")
+                yield Button(self.ok_label, variant="success", id="jc-run")
+                if self.all_label:
+                    yield Button(self.all_label, variant="primary", id="jc-all")
                 yield Button("Cancel", id="jc-cancel")
 
     def on_mount(self) -> None:
@@ -14159,7 +14316,7 @@ class JobChecklistModal(ModalScreen[list[str] | None]):
         else:
             chosen = [self.items[i][1] for i, cb in enumerate(self.query(Checkbox)) if cb.value]
             if not chosen:
-                self.app.notify("Tick at least one job (or press Run All).", severity="warning")
+                self.app.notify("Tick at least one.", severity="warning")
                 return
             self.dismiss(chosen)
 
@@ -21560,48 +21717,52 @@ class BackupManagerApp(App):
         return [x.rstrip("/") for x in job_sources(job)]
 
     def _presteps_dialog(self, kind: str, job: dict) -> None:
+        """A small menu: test, detect databases, add / remove steps, what happens when a step fails."""
         steps = job.setdefault("pre_steps", [])
+        name = job.get("plan_id") or job["name"]
         listing = "\n".join(f"  {i}. {st.get('label', st['type'])}" for i, st in enumerate(steps, 1)) or "  (none yet)"
-        opts = [("➕ Add a database dump (Postgres / MySQL / MariaDB in Docker)", "db"),
-                ("➕ Add a command", "cmd")]
+        title = (f"🗄️ Pre-backup Steps — {name}\nRun before every backup (scheduled or Backup Now).\n\n"
+                 f"Current steps:\n{listing}")
+        items = []
         if steps:
-            opts += [("🗑 Remove a step", "remove"), ("▶ Test the steps now", "test")]
-        fields = [
-            {"kind": "note", "value": f"[bold]{job.get('plan_id') or job['name']}[/bold] — these run before every backup "
-                                      "(scheduled or Backup Now), e.g. to dump a database into a folder the backup "
-                                      "includes. Copying a running database's files doesn't give a usable backup; a "
-                                      "dump does."},
-            {"kind": "text", "value": "Current steps:\n" + listing},
-            {"kind": "select", "id": "action", "label": "What do you want to do?", "options": opts, "value": opts[0][1]},
-            {"kind": "checkbox", "id": "strict", "value": bool(job.get("pre_strict")),
-             "label": "Skip the backup if a step fails (otherwise it backs up anyway and warns you)"},
-        ]
-        state_key = "backrest_jobs" if kind == "backrest" else ("restic_jobs" if kind == "restic" else "backup_jobs")
+            items.append(("▶ Test the steps now", "test"))
+        items += [("🔍 Detect databases in this job's folders", "detect"),
+                  ("➕ Add a database dump by hand", "db"),
+                  ("➕ Add a command", "cmd")]
+        if steps:
+            items.append(("🗑 Remove a step", "remove"))
+        items.append(("⚙ If a step fails: " + ("skip the backup" if job.get("pre_strict") else "back up anyway, and warn")
+                      + "  (change)", "strict"))
 
-        def saved(msg: str = "") -> None:
+        def saved(msg: str = "", reopen: bool = True) -> None:
             if kind == "backrest" and not self._prime_sudo():
                 return
             ok, out = install_pre_hook(kind, job)
             save_state(self.state)
             self.set_status(("✅ " if ok else "❌ ") + (msg or out))
+            if reopen:
+                self._presteps_dialog(kind, job)
 
-        def go(v: dict | None) -> None:
-            if not v:
+        def go(a: str | None) -> None:
+            if a is None:
                 return
-            if bool(v["strict"]) != bool(job.get("pre_strict")):
-                job["pre_strict"] = bool(v["strict"])
+            if a == "strict":
+                job["pre_strict"] = not job.get("pre_strict")
                 saved("Saved: " + ("backups are skipped when a step fails." if job["pre_strict"] else
                                    "backups run even if a step fails."))
-            a = v["action"]
-            if a == "db":
+            elif a == "detect":
+                self._presteps_detect(kind, job, saved)
+            elif a == "db":
                 self._presteps_add_db(kind, job, saved)
             elif a == "cmd":
                 self._presteps_add_cmd(kind, job, saved)
             elif a == "remove":
                 self.push_screen(ActionMenuModal([(st.get("label", st["type"]), str(i)) for i, st in enumerate(steps)],
                                                  None, "🗑 Remove which step?"),
-                                 lambda x: (steps.pop(int(x)), saved("Removed the step.")) if x is not None else None)
+                                 lambda x: (steps.pop(int(x)), saved("Removed the step.")) if x is not None
+                                 else self._presteps_dialog(kind, job))
             elif a == "test":
+                install_pre_hook(kind, job)
                 hook = pre_hook_path(kind, job)
                 if kind == "backrest":
                     if not self._prime_sudo():
@@ -21611,7 +21772,71 @@ class BackupManagerApp(App):
                     cmd = [str(hook)]
                 self._engine_restore_run("🗄️ Testing pre-backup steps", cmd, dict(os.environ))
 
-        self.push_screen(FormModal("🗄️ Pre-backup Steps", fields, "Next ›", "primary"), go)
+        self.push_screen(ActionMenuModal(items, None, title), go)
+
+    def _presteps_detect(self, kind: str, job: dict, saved) -> None:
+        folders = self._job_folders(kind, job)
+        self.set_status("🔍 Looking for databases (running containers, compose and .env files)…")
+
+        def work_() -> None:
+            try:
+                res = detect_databases(folders)
+            except Exception as e:  # noqa: BLE001 — show it rather than crash the worker
+                res = {"dbs": [], "stopped": [], "notes": [f"Detection failed: {e}"]}
+            self.call_from_thread(self._presteps_detected, kind, job, saved, folders, res)
+
+        self.run_worker(work_, thread=True, group="db-detect", exclusive=True)
+
+    def _presteps_detected(self, kind: str, job: dict, saved, folders: list[str], res: dict) -> None:
+        have = {st.get("container") for st in job.get("pre_steps", [])}
+        dbs = [d for d in res["dbs"] if d["name"] not in have]
+        notes = list(res["notes"])
+        for d in res["dbs"]:
+            for m in d["live_data"]:
+                notes.append(f"⚠️ This job backs up {d['name']}'s live database files ({m}). Those copies usually "
+                             "can't be restored — keep the dump and consider excluding that folder.")
+        for x in res["stopped"]:
+            notes.append(f"ℹ️ A database in {x} isn't running, so it can't be dumped right now.")
+        if not dbs:
+            already = [d["name"] for d in res["dbs"] if d["name"] in have]
+            msg = ("No running database containers found." if not res["dbs"] else
+                   "Every database found already has a dump step: " + ", ".join(already) + ".")
+            self._show_text("🔍 Detect databases", "\n\n".join([msg] + notes))
+            return
+
+        def dump_dir(d: dict) -> str:
+            cd = d.get("compose_dir") or ""
+            if cd and any(_inside(cd, f) for f in folders):
+                return cd.rstrip("/") + "/db-dumps"
+            return (folders[0] + "/db-dumps") if folders else str(HOME / "db-dumps")
+
+        rows = []
+        for d in dbs:
+            tag = "✓ belongs to this job" if d["related"] else "not linked to this job's folders"
+            rows.append((f"{d['name']}  [{d['kind']}, user {d['user']} — {d['user_from']}]\n"
+                         f"      {tag}{(' (' + d['why'] + ')') if d['why'] else ''} → dumps to {dump_dir(d)}",
+                         d["name"]))
+        hint = ("Tick the databases to dump before each backup. The user name comes from the container's own settings "
+                "or its compose / .env files; dumps keep the newest 3.")
+        if notes:
+            hint += "\n" + "\n".join(notes)
+
+        def go(chosen: list[str] | None) -> None:
+            if not chosen:
+                self._presteps_dialog(kind, job)
+                return
+            for d in dbs:
+                if d["name"] not in chosen:
+                    continue
+                folder = dump_dir(d)
+                job.setdefault("pre_steps", []).append({
+                    "type": d["kind"], "container": d["name"], "user": d["user"], "folder": folder, "keep": 3,
+                    "label": f"{'Postgres' if d['kind'] == 'postgres' else 'MySQL/MariaDB'} dump of '{d['name']}' "
+                             f"→ {folder} (keep 3)"})
+            saved(f"Added {len(chosen)} database dump(s). Choose ▶ Test the steps now to try them.")
+
+        self.push_screen(JobChecklistModal("🔍 Databases found", rows, {d["name"] for d in dbs if d["related"]},
+                                           hint, "➕ Add Selected", None), go)
 
     def _presteps_add_db(self, kind: str, job: dict, saved) -> None:
         plain = container_cli_plain()
@@ -21634,7 +21859,8 @@ class BackupManagerApp(App):
             {"kind": "select", "id": "type", "label": "Database:", "value": found[0]["kind"] if found else "postgres",
              "options": [("PostgreSQL (Immich, Nextcloud, Paperless…) — pg_dumpall", "postgres"),
                          ("MySQL / MariaDB — dump of all databases", "mysql")]},
-            {"kind": "input", "id": "user", "label": "Postgres user (Immich: postgres):", "value": "postgres"},
+            {"kind": "input", "id": "user", "label": "Database user (Postgres: usually postgres; MySQL: root, or the app's user):",
+             "value": "postgres"},
             {"kind": "input", "id": "folder", "value": default_folder,
              "label": "Save dumps in (must be inside a folder this job backs up):"},
             {"kind": "input", "id": "keep", "label": "Keep the newest N dumps there:", "value": "3"},
@@ -21660,12 +21886,13 @@ class BackupManagerApp(App):
             if not v:
                 return
             name = (v["other"].strip() or v["container"]).strip()
-            st = {"type": v["type"], "container": name, "user": v["user"].strip() or "postgres",
+            st = {"type": v["type"], "container": name,
+                  "user": v["user"].strip() or ("postgres" if v["type"] == "postgres" else "root"),
                   "folder": os.path.expanduser(v["folder"].strip()).rstrip("/"), "keep": int(v["keep"]),
                   "label": f"{'Postgres' if v['type'] == 'postgres' else 'MySQL/MariaDB'} dump of '{name}' → "
                            f"{os.path.expanduser(v['folder'].strip())} (keep {v['keep']})"}
             job.setdefault("pre_steps", []).append(st)
-            saved(f"Added: {st['label']}. Use ▶ Test the steps now to try it.")
+            saved(f"Added: {st['label']}. Choose ▶ Test the steps now to try it.")
 
         self.push_screen(FormModal("🗄️ Add a database dump", fields, "Add", "success", validate), go)
 

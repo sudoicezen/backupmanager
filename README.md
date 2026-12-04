@@ -285,9 +285,16 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.03.49
+### 2026.12.02.10 – 2026.12.03.50
 
 **New**
+- **🔍 Detect databases** (2026.12.03.50, ☰ Actions → Pre-backup Steps): finds running Postgres / MySQL / MariaDB
+  containers that belong to the job — by their compose project folder, a folder named after the container, or their
+  data being inside the job's folders — reads the user name from the container's settings or the compose / .env
+  files, and adds the dump steps you tick. Warns when the job backs up a database's live files, and about databases
+  in compose files that aren't running.
+- Pre-backup Steps is now a small menu with **▶ Test the steps now** at the top; MySQL / MariaDB dumps can use an
+  app user (its own database) when there's no root password.
 - **🚦 Limits & Conditions** (2026.12.03.49, ☰ Actions on the restic / borg / kopia / tar pages and for Backrest plans):
   upload and download speed limits, low CPU / disk priority, and — for scheduled runs — only run between certain
   hours, skip on battery, skip on a metered connection. Backup Now in the app ignores the skip rules.

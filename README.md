@@ -285,9 +285,23 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.33
+### 2026.12.02.10 – 2026.12.04.34
 
 **New**
+- **☰ Actions on the Docker / Podman pages** (2026.12.04.34), plus a 🌐 Networks table:
+  - **Containers:** run a new container (as a compose stack — recommended — or a plain container), turn an existing
+    container into a compose stack (built from its settings; can switch it over), back up a container's folders &
+    volumes, start / stop / restart several at once, restart the unhealthy ones, copy files in or out, port map.
+  - **Stacks:** new stack, open a compose folder, back up compose files, update every running stack, check every
+    compose file.
+  - **Images:** pull, build from a folder with a Dockerfile, tag, save images to a file and load them back, remove
+    images no container uses (with a preview).
+  - **Networks:** create (bridge, macvlan, ipvlan — subnet, gateway, address range, internal), connect / disconnect a
+    container (optionally with a fixed address), inspect, remove.
+  - **Volumes:** create, back up (tarball, existing or new backup job, sync job), restore from a tarball (refuses while
+    a running container uses the volume; keeps file owners).
+  - **System:** disk use, engine info, live resource use, live events, registry login, clean up.
+  - Container and volume menus (Enter on a row) gained the same backup / copy / network / to-compose entries.
 - **Updating also updates plugins** (2026.12.04.33): Check for Updates now brings every installed plugin file
   (downloaded ones, and a `modules/` folder next to the script) up to the fingerprints the new version expects, in the
   same step, and lists them in the update report. A plugin download always finds the copy that matches the running

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.02"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.03"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -5918,6 +5918,21 @@ case "$1" in
         ;;
     *)
         log_msg "Run started (${1:-manual})"
+        # Steps before the sync (database dumps…) — backupmanager: the job's Edit form → Pre-sync Steps.
+        PRE_HOOK="@@PRE_HOOK@@"
+        if [[ -x "$PRE_HOOK" ]]; then
+            log_msg "Running pre-sync steps (database dumps...)"
+            PRE_OUT=$("$PRE_HOOK" 2>&1); PRE_RC=$?
+            while IFS= read -r L; do [[ -n "$L" ]] && log_msg "  $L"; done <<<"$PRE_OUT"
+            if (( PRE_RC != 0 )); then
+                if [[ -f "${PRE_HOOK%.sh}.strict" ]]; then
+                    log_msg "SKIPPED - a pre-sync step failed"
+                    set_status skipped 0 "a pre-sync step failed"
+                    exit 1
+                fi
+                log_msg "WARNING: a pre-sync step failed - syncing anyway"
+            fi
+        fi
         run_job 0
         exit $?
         ;;
@@ -6154,6 +6169,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "OWNER": f"{os.getuid()}:{os.getgid()}",
         "RCLONE_CONFIG": str(rclone_config_path()),
         "PATH": extra_path or "/usr/bin",
+        "PRE_HOOK": str(HOOKS_DIR / f"sync-{job['id']}.pre.sh"),
     }
     out = SYNC_SCRIPT_TEMPLATE.replace("@@MARKER_FUNCS@@", marker_check_bash())
     for key, val in vals.items():
@@ -6161,6 +6177,66 @@ def render_sync_script(state: dict, job: dict) -> str:
         safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out
+
+
+def _cron_field_values(field: str, lo: int, hi: int) -> list[int] | None:
+    out: set[int] = set()
+    for part in field.split(","):
+        m = re.fullmatch(r"(\*|\d+(?:-\d+)?)(?:/(\d+))?", part)
+        if not m:
+            return None
+        rng, step = m.group(1), int(m.group(2) or 1)
+        if rng == "*":
+            a, b = lo, hi
+        elif "-" in rng:
+            a, b = (int(x) for x in rng.split("-"))
+        else:
+            a = int(rng)
+            b = hi if m.group(2) else a
+        out.update(range(a, b + 1, max(1, step)))
+    return sorted(v for v in out if lo <= v <= hi)
+
+
+def cron_min_gap_minutes(expr: str) -> int | None:
+    """Shortest time between two runs of a cron schedule, in minutes (None = can't tell)."""
+    expr = (expr or "").strip()
+    macros = {"@hourly": 60, "@daily": 1440, "@midnight": 1440, "@weekly": 10080, "@monthly": 40320,
+              "@yearly": 525600, "@annually": 525600, "@reboot": 10 ** 6}
+    if expr in macros:
+        return macros[expr]
+    f = expr.split()
+    if len(f) != 5:
+        return None
+    mins, hours = _cron_field_values(f[0], 0, 59), _cron_field_values(f[1], 0, 23)
+    if not mins or not hours:
+        return None
+    times = sorted(h * 60 + m for h in hours for m in mins)
+    gaps = [b - a for a, b in zip(times, times[1:])] + [times[0] + 1440 - times[-1]]
+    return min(gaps)
+
+
+SYNC_PRESTEP_MIN_HOURS = 3
+
+
+def sync_presteps_problem(job: dict) -> str | None:
+    """Pre-sync steps (database dumps) are only allowed for one-way / copy jobs that run by hand or at most
+    every 3 hours: dumping a database on every live change, or every few minutes, would hammer it."""
+    if job.get("mode") == "bisync":
+        return "Pre-sync steps only work with one-way sync or copy — a two-way sync could carry an old dump back."
+    if job.get("trigger") == "realtime":
+        return "Pre-sync steps can't be used with real-time sync (a database dump on every change is too much)."
+    src = job.get("source", "")
+    if src and is_remote_location(src):
+        return "Pre-sync steps need Path 1 to be a folder on this computer (the dumps are written there)."
+    if (job.get("trigger") or "").startswith("cron-"):
+        gap = cron_min_gap_minutes(job.get("schedule", ""))
+        if gap is None:
+            return "Couldn't work out how often this schedule runs — pre-sync steps need a schedule of every " \
+                   f"{SYNC_PRESTEP_MIN_HOURS} hours or less often."
+        if gap < SYNC_PRESTEP_MIN_HOURS * 60:
+            return (f"This schedule runs every {fmt_duration(gap * 60)} — pre-sync steps need it to run every "
+                    f"{SYNC_PRESTEP_MIN_HOURS} hours or less often.")
+    return None
 
 
 def _write_user_script(path: Path, content: str) -> None:
@@ -12158,6 +12234,8 @@ HOOKS_DIR = CONFIG_DIR / "hooks"
 
 def job_stem(kind: str, job: dict) -> str:
     """Base name shared by a job's script, hook and check units."""
+    if kind == "sync":
+        return f"sync-{job['id']}"
     if kind == "restic":
         return f"restic-backup-{job['name']}"
     if kind == "backrest":
@@ -15304,6 +15382,9 @@ class SyncJobModal(ModalScreen[dict | None]):
         self.remotes = remotes if remotes is not None else get_rclone_remotes_detailed()
         self.prefill = prefill or {}
         self.validate = validate
+        src = {**self.prefill, **(existing or {})}
+        self.draft = {"pre_steps": [dict(x) for x in src.get("pre_steps") or []],
+                      "pre_strict": bool(src.get("pre_strict"))}
 
     def _kind_options(self, current: str) -> list[tuple[str, str]]:
         opts = [("💻 Local folder", LOCAL_SOURCE), ("🖧 SSH host — user@host:/path (rsync)", SSH_KIND)] + [
@@ -15387,6 +15468,12 @@ class SyncJobModal(ModalScreen[dict | None]):
             yield Label("Downloads remote files to hash them, so it uses data on every run. Only needed for "
                         "remotes like Seafile that can't report modification times, where an edit that keeps "
                         "the file size would otherwise never be noticed.", classes="check-hint")
+            yield Label("Before each sync (database dumps…) — one-way / copy jobs that run by hand or at most "
+                        f"every {SYNC_PRESTEP_MIN_HOURS} hours:")
+            with Horizontal(classes="toolbar"):
+                yield Button("🗄️ Pre-sync Steps / Detect Databases…", variant="primary", id="s-presteps")
+                yield Label(presteps_summary(self.draft["pre_steps"], self.draft["pre_strict"]).replace(
+                    "backup", "sync"), id="s-presteps-status", classes="inline-chk")
             yield Label("Discord webhook for this job (optional):")
             yield Input(value=s.get("webhook", ""), placeholder="empty = global webhook · 'off' = none · or paste a URL",
                         id="s-webhook")
@@ -15546,6 +15633,30 @@ class SyncJobModal(ModalScreen[dict | None]):
         if bid == "cancel":
             self.dismiss(None)
             return
+        if bid == "s-presteps":
+            mv, tv = self.query_one("#s-mode", Select).value, self.query_one("#s-trigger", Select).value
+            sv = self.query_one("#s-sched", Select).value
+            src = self._location("src")
+            probe = {"mode": str(mv), "trigger": "manual" if tv == Select.BLANK else str(tv), "source": src,
+                     "schedule": self.query_one("#s-cron", Input).value.strip() if sv == CUSTOM_CHOICE else str(sv)}
+            why = sync_presteps_problem(probe)
+            if why and not self.draft["pre_steps"]:
+                self.app.notify(why, severity="error", timeout=12)
+                return
+            if why:
+                self.app.notify(why + " Remove the steps, or change the job's settings.", severity="warning",
+                                timeout=12)
+            work = {"id": (self.existing or {}).get("id") or "new-sync",
+                    "name": self.query_one("#s-label", Input).value.strip() or "sync",
+                    "sources": [src] if src and not is_remote_location(src) else [], **self.draft}
+
+            def changed() -> None:
+                self.draft = {"pre_steps": work["pre_steps"], "pre_strict": bool(work.get("pre_strict"))}
+                self.query_one("#s-presteps-status", Label).update(
+                    presteps_summary(self.draft["pre_steps"], self.draft["pre_strict"]).replace("backup", "sync"))
+
+            self.app._presteps_dialog("sync", work, changed)  # type: ignore[attr-defined]
+            return
         if bid in ("s-src-browse", "s-dst-browse"):
             key = bid.split("-")[1]
             kind = self._kind(key)
@@ -15663,7 +15774,15 @@ class SyncJobModal(ModalScreen[dict | None]):
             "download_hash": mode == "bisync" and self.query_one("#s-dlhash", Checkbox).value,
             "watch": watch if mode == "bisync" else "path1",
             **timing,
+            "pre_steps": self.draft["pre_steps"],
+            "pre_strict": self.draft["pre_strict"],
         }
+        if res["pre_steps"]:
+            why = sync_presteps_problem(res)
+            if why:
+                self.app.notify(why + " Remove the pre-sync steps (🗄️ button) or change the job.", severity="error",
+                                timeout=15)
+                return
         if self.validate:
             err = self.validate(res)
             if err:
@@ -16648,23 +16767,22 @@ class BackupManagerApp(App):
     }
     #help-scroll {
         height: 1fr;
-        min-height: 6;
+        min-height: 5;
         overflow-y: auto;
     }
-    #home-health {
-        height: auto;
-        max-height: 12;
+    #home-status {
+        height: 1fr;
+        min-height: 5;
+        overflow-y: auto;
     }
-    #home-syncs {
+    #home-health, #home-syncs {
         height: auto;
-        max-height: 8;
     }
     #notify-info {
         height: 1fr;
     }
     #home-running {
         height: auto;
-        max-height: 9;
     }
     #home-md {
         height: auto;
@@ -17252,15 +17370,16 @@ class BackupManagerApp(App):
             with Vertical(id="view-home", classes="view-pane"):
                 with Vertical(id="help-scroll"):
                     yield Markdown(help_for("view-home"), id="home-md")
-                yield Label("📋 Backup health", id="home-health-label", classes="section-header")
-                yield DataTable(id="home-health")
-                yield Label("🔁 Sync jobs", id="home-syncs-label", classes="section-header")
-                yield DataTable(id="home-syncs")
-                yield Label("⚡ Running now: nothing", id="home-running-label", classes="section-header")
-                yield DataTable(id="home-running")
-                with Horizontal(classes="toolbar", id="home-running-bar"):
-                    yield Button("📈 Show Progress", variant="primary", id="btn-home-progress")
-                    yield Button("⏹ Stop Selected…", variant="error", id="btn-home-stop")
+                with VerticalScroll(id="home-status"):
+                    yield Label("⚡ Running now: nothing", id="home-running-label", classes="section-header")
+                    yield DataTable(id="home-running")
+                    with Horizontal(classes="toolbar", id="home-running-bar"):
+                        yield Button("📈 Show Progress", variant="primary", id="btn-home-progress")
+                        yield Button("⏹ Stop Selected…", variant="error", id="btn-home-stop")
+                    yield Label("📋 Backup health", id="home-health-label", classes="section-header")
+                    yield DataTable(id="home-health")
+                    yield Label("🔁 Sync jobs", id="home-syncs-label", classes="section-header")
+                    yield DataTable(id="home-syncs")
                 with Horizontal(classes="toolbar"):
                     yield Button("🔔 Notifications & Alerts…", id="btn-home-notify")
                     yield Button("🎨 Change Theme", id="btn-home-theme")
@@ -18298,6 +18417,7 @@ class BackupManagerApp(App):
     @work(thread=True, group="sync-save")
     def _sync_save_worker(self, job: dict, old: dict | None, create_marker: bool, note: str) -> None:
         marker_errs = []
+        install_pre_hook("sync", job)
         if create_marker:
             for loc in [job["source"]] + sync_dests(job):
                 ok, err = ensure_sync_marker(loc, self.state.get("mounts", []), create_folder=True)
@@ -22153,8 +22273,10 @@ class BackupManagerApp(App):
         steps = job.setdefault("pre_steps", [])
         name = job.get("plan_id") or job["name"]
         listing = "\n".join(f"  {i}. {st.get('label', st['type'])}" for i, st in enumerate(steps, 1)) or "  (none yet)"
-        title = (f"🗄️ Pre-backup Steps — {name}\nRun before every backup (scheduled or Backup Now).\n\n"
-                 f"Current steps:\n{listing}")
+        title = (f"🗄️ Pre-sync Steps — {name}\nRun before every manual or scheduled sync.\n\n"
+                 if kind == "sync" else
+                 f"🗄️ Pre-backup Steps — {name}\nRun before every backup (scheduled or Backup Now).\n\n") + \
+            f"Current steps:\n{listing}"
         items = []
         if steps:
             items.append(("▶ Test the steps now", "test"))

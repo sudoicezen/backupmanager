@@ -285,9 +285,18 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.35
+### 2026.12.02.10 – 2026.12.04.36
 
 **New**
+- **Removing an rclone mount asks how** (2026.12.04.36): stop it, unmount it and delete its service — or only remove
+  it from the list and leave the service running (it then isn't added back at start-up).
+
+**Fixed**
+- 2026.12.04.36: removing a mount whose service is a *system* service found on the computer (e.g.
+  /etc/systemd/system/rclonemount.service) only dropped it from the list — the service file stayed, so it came back
+  the next time the tool started. It's now stopped, disabled and deleted with sudo (and reported if it can't be).
+  Start / Stop on such mounts use the system service too, and deleting a remote with its mounts handles them the
+  same way.
 - **New stacks follow your layout** (2026.12.04.35): a new stack (➕ New Stack, Run a new container, Turn a container
   into a compose stack) goes in the folder most of your stacks live in, in a subfolder named after the container,
   and its compose file uses the same name your other stacks use (e.g. `docker-compose.yml`) — `compose.yaml` only

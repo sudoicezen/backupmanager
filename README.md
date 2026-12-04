@@ -285,9 +285,16 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.17
+### 2026.12.02.10 – 2026.12.04.19
 
 **New**
+- **Config Backup page** (2026.12.04.19): 🗑 Delete Selected Backup… (local file or on a remote); the backups list
+  says where it's looking and how many it found; Enter on a backup offers Restore / Delete, on a schedule its own
+  actions; switching Location to a remote fills in that remote's schedule folder. The schedule button is now
+  "- Remove Selected Schedule" (it never deleted backups).
+- **Scheduled config backups: fixed folder + 📂 per remote** (2026.12.04.18): on every remote the archives always go
+  into a folder called backupmanager-config-backups; a 📂 Choose library / folder… button next to each remote picks
+  where that folder lives (e.g. a Seafile library). The free-text remote folder field is gone.
 - **The sync editor matches its page** (2026.12.04.15): Add on Rclone: Real-Time Sync & Jobs makes an rclone job
   (local folders and rclone remotes; one-way, two-way, copy); New rsync Job on Rsync: Sync & Copy Jobs makes an rsync
   job (local folders and SSH hosts; one-way, copy). The Tool drop-down is gone; editing a job keeps its own tool.

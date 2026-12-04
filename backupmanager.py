@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.17"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.19"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -19492,7 +19492,10 @@ class BackupManagerApp(App):
             self._render_discovery_rows()
         elif event.select.id == "cfgbak-source":
             inp = self.query_one("#cfgbak-folder", Input)
-            inp.value = str(CFGBAK_DEFAULT_DIR) if str(event.value) == LOCAL_SOURCE else "backupmanager-config"
+            src_ = str(event.value)
+            sched_folder = next((d["folder"] for j in self.state.get("cfgbak_jobs", []) for d in j.get("dests", [])
+                                 if d["source"] == src_), "")
+            inp.value = str(CFGBAK_DEFAULT_DIR) if src_ == LOCAL_SOURCE else (sched_folder or CFGBAK_REMOTE_FOLDER)
             self._cfgbak_list_archives()
         elif event.select.id == "log-unit-select":
             new_val = str(event.value)
@@ -19929,6 +19932,7 @@ class BackupManagerApp(App):
             with Horizontal(classes="toolbar"):
                 yield Button("💾 Back Up Config Now…", variant="success", id="btn-cfgbak-create")
                 yield Button("♻️ Restore Selected Backup…", variant="warning", id="btn-cfgbak-restore")
+                yield Button("🗑 Delete Selected Backup…", variant="error", id="btn-cfgbak-delete")
                 yield Button("🔍 List Backups in Folder", variant="primary", id="btn-cfgbak-list")
                 yield Button("🧹 Prune Old Backups…", id="btn-cfgbak-prune")
                 yield Button("🔄 Rescan Files", id="btn-cfgbak-rescan")
@@ -19942,7 +19946,8 @@ class BackupManagerApp(App):
                 yield Button("📂 Browse…", variant="primary", id="btn-cfgbak-browse")
             yield Label("", id="cfgbak-summary")
             yield DataTable(id="cfgbak-files-table")
-            yield Label("Backups in the folder above — select one, then ♻️ Restore:", classes="section-header")
+            yield Label("📦 Backups — pick a Location and Folder at the top, then 🔍 List:", classes="section-header",
+                        id="cfgbak-archives-label")
             yield DataTable(id="cfgbak-archives-table")
             yield Label("Scheduled config backups (user timers — optional passphrase, several destinations, "
                         "automatic rotation):", classes="section-header")
@@ -19953,7 +19958,7 @@ class BackupManagerApp(App):
                 yield Button("📜 Last Run", id="btn-cfgbak-sched-log")
                 yield Button("🧹 Prune Now…", id="btn-cfgbak-sched-prune")
                 yield Button("🛡 Also Back Up / Sync the Archives…", id="btn-cfgbak-sched-protect")
-                yield Button("- Remove", variant="error", id="btn-cfgbak-sched-del")
+                yield Button("- Remove Selected Schedule", variant="error", id="btn-cfgbak-sched-del")
             yield DataTable(id="cfgbak-sched-table")
 
     def _cfgbak_source(self) -> str:
@@ -20037,6 +20042,13 @@ class BackupManagerApp(App):
             t.add_row(a["name"], a["modified"], human_size(a["size"]),
                       "🔒 yes" if a["name"].endswith(".gpg") else "no")
         where = source_location(src, folder)
+        try:
+            self.query_one("#cfgbak-archives-label", Label).update(
+                f"📦 {len(archives)} backup(s) in {where}" + (" — select one (Enter) to restore or delete it:"
+                                                               if archives else
+                                                               (f" — couldn't list it: {err}" if err else " — none yet")))
+        except Exception:
+            pass
         if err:
             self.set_status(f"No config backups listed in {where}: {err}")
         else:
@@ -20148,6 +20160,31 @@ class BackupManagerApp(App):
         ])))
 
     # --- restore ---
+    def _cfgbak_delete_clicked(self) -> None:
+        arch = self._table_row("cfgbak-archives-table", getattr(self, "cfgbak_archives", []))
+        if not arch:
+            self._result("Delete a backup", False, "Select a backup in the 📦 list first (🔍 List if it's empty).")
+            return
+        loc = arch["location"]
+
+        def go() -> None:
+            if is_rclone_remote(loc):
+                rc, out = _run_quiet(["rclone", "deletefile", loc], timeout=120)
+                ok, err = rc == 0, out.strip()[-300:]
+                if not ok and re.search(r"not found|doesn't exist|does not exist", out, re.I):
+                    ok, err = True, ""   # already gone (deleted elsewhere)
+            else:
+                try:
+                    Path(loc).unlink(missing_ok=True)
+                    ok, err = True, ""
+                except OSError as e:
+                    ok, err = False, str(e.strerror or e)
+            self._cfgbak_list_archives()
+            self._result("Delete a backup", ok, f"Deleted {arch['name']}." if ok else f"Couldn't delete {loc}: {err}")
+
+        self._confirm("🗑 Delete this config backup?",
+                      f"[bold]{arch['name']}[/bold]\n{loc}\n\nThis can't be undone.", "Delete", go)
+
     def _cfgbak_restore_clicked(self) -> None:
         arch = self._table_row("cfgbak-archives-table", getattr(self, "cfgbak_archives", []))
         if not arch:
@@ -20407,15 +20444,46 @@ class BackupManagerApp(App):
             if n or (cur_cats and cat in cur_cats):
                 fields.append({"kind": "checkbox", "id": f"cat-{cat}", "label": f"{label} — {n} file(s) now",
                                "value": (cat in cur_cats) if cur_cats is not None else cat != "reference"})
-        fields.append({"kind": "note", "value": "[bold]Destinations[/bold] — tick any number:"})
+        fields.append({"kind": "note", "value": "[bold]Destinations[/bold] — tick any number. On every remote the "
+                                                f"archives go into a folder called [bold]{CFGBAK_REMOTE_FOLDER}[/bold] "
+                                                "(created if needed); 📂 picks where that folder lives — e.g. a "
+                                                "Seafile library."})
+        # where the fixed folder lives on each remote ('' = the remote's top level)
+        base_for: dict[str, str] = {}
+        for r in remotes:
+            f = cur_remote.get(r, "").strip("/")
+            base_for[r] = f[:-len(CFGBAK_REMOTE_FOLDER)].strip("/") if f.endswith(CFGBAK_REMOTE_FOLDER) else f
+
+        def where(r: str) -> str:
+            return source_location(r, "/".join(x for x in (base_for[r], CFGBAK_REMOTE_FOLDER) if x))
+
+        def browse(i: int, r: str):
+            def press(modal) -> None:
+                def chosen(path: str | None) -> None:
+                    if path is None:
+                        return
+                    path = path.strip("/")
+                    if path.endswith(CFGBAK_REMOTE_FOLDER):   # picked the backups folder itself
+                        path = path[:-len(CFGBAK_REMOTE_FOLDER)].strip("/")
+                    base_for[r] = path
+                    modal.set_status(f"rb-{i}", f"→ {where(r)}")
+                    try:
+                        modal.query_one(f"#f-rem-{i}", Checkbox).value = True
+                    except Exception:
+                        pass
+
+                self.push_screen(FolderBrowserModal(r, r, base_for[r],
+                                                    title=f"📂 Where should {CFGBAK_REMOTE_FOLDER} go?"), chosen)
+            return press
+
         for i, r in enumerate(remotes):
             fields.append({"kind": "checkbox", "id": f"rem-{i}", "label": f"☁️ {r}", "value": r in cur_remote})
+            fields.append({"kind": "button", "id": f"rb-{i}", "label": "📂 Choose library / folder…",
+                           "status": f"→ {where(r)}", "on_press": browse(i, r)})
         fields += [
-            {"kind": "input", "id": "rfolder", "label": "Folder on the ticked remote(s) — created if it doesn't exist:",
-             "value": next(iter(cur_remote.values()), CFGBAK_REMOTE_FOLDER)},
-            {"kind": "note", "value": "[dim]Seafile: the first folder is a library. If a new library can't be "
-                                      "created, the folder is made inside an existing one (My Library if you have "
-                                      "it) and the schedule is updated to match.[/dim]"},
+            {"kind": "note", "value": "[dim]Seafile: the top level holds libraries — pick one with 📂. If you don't "
+                                      "and a new library can't be created, the folder goes into an existing library "
+                                      "(My Library if you have it) and the schedule is updated to match.[/dim]"},
             {"kind": "paths", "id": "local", "label": "Local folders — USB drive, second disk… (optional):",
              "value": cur_local},
             {"kind": "note", "value": "[dim]A local folder on a separate drive is skipped (and reported) while that "
@@ -20451,7 +20519,7 @@ class BackupManagerApp(App):
         existing = {j["name"] for j in self._cfgbak_jobs() if j is not cur}
 
         def collect(v: dict) -> list[dict]:
-            dests = [{"source": r, "folder": v.get("rfolder", "").strip().strip("/") or CFGBAK_REMOTE_FOLDER}
+            dests = [{"source": r, "folder": "/".join(x for x in (base_for[r], CFGBAK_REMOTE_FOLDER) if x)}
                      for i, r in enumerate(remotes) if v.get(f"rem-{i}")]
             for f in v.get("local") or []:
                 f = os.path.expanduser(f.strip())
@@ -20842,6 +20910,7 @@ class BackupManagerApp(App):
         handlers = {
             "btn-cfgbak-create": self._cfgbak_create,
             "btn-cfgbak-restore": self._cfgbak_restore_clicked,
+            "btn-cfgbak-delete": self._cfgbak_delete_clicked,
             "btn-cfgbak-list": self._cfgbak_list_archives,
             "btn-cfgbak-rescan": self.refresh_cfgbak_page,
             "btn-cfgbak-browse": self._cfgbak_browse,
@@ -30086,6 +30155,15 @@ class BackupManagerApp(App):
         """A sync job's own menu: only what makes sense for that job (None = use the generic filter)."""
         if table_id == "active-jobs-table":
             return [("⏹ Safely stop this sync (SIGINT)", "btn-stop-active-job")]
+        if table_id == "cfgbak-archives-table":
+            return [("♻️ Restore this backup…", "btn-cfgbak-restore"), ("🗑 Delete this backup…", "btn-cfgbak-delete")]
+        if table_id == "cfgbak-sched-table":
+            return [("▶ Run this schedule now", "btn-cfgbak-sched-run"), ("✏️ Edit this schedule…", "btn-cfgbak-sched-edit"),
+                    ("📜 Its last run", "btn-cfgbak-sched-log"), ("🧹 Prune its old backups now…", "btn-cfgbak-sched-prune"),
+                    ("🛡 Also back up / sync its archives…", "btn-cfgbak-sched-protect"),
+                    ("- Remove this schedule", "btn-cfgbak-sched-del")]
+        if table_id == "cfgbak-files-table":
+            return []
         if table_id == "remotes-table":
             if not self._rclone_selected_name():
                 return []

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.51"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.52"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -280,6 +280,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("Firewall: ufw, iptables & nftables", "view-firewall"),
     ],
     "cat-backup": [
+        ("🛟 Recovery Scorecard: Am I Protected?", "view-recovery"),
         ("Restic: Backups & Schedules", "view-restic"),
         ("Borg: Backups & Schedules", "view-borg"),
         ("Kopia: Backups & Schedules", "view-kopia"),
@@ -14645,6 +14646,216 @@ def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dic
     return rows
 
 
+# =========================================================================================
+# --- 🛟 RECOVERY SCORECARD (3-2-1) & UNPROTECTED-DATA FINDER ---
+# =========================================================================================
+RULE_321 = """The 3-2-1 rule
+
+Keep 3 copies of anything you can't lose (the original + 2 backups), on 2 different kinds of storage (e.g. this
+disk and another disk / a NAS / the cloud), with 1 copy off-site (another building or the cloud) — so one broken
+disk, one stolen or burnt-down computer, or one ransomware attack can't take everything.
+
+How the scorecard counts:
+• Copies — the original plus every backup job (restic, Borg, Kopia, Tar, Backrest) and one-way sync job that
+  includes the folder.
+• Storage — where each copy lives: the same disk, another disk in this computer, a network share, or a remote.
+• Off-site — an rclone remote, SFTP / SSH host, S3 / B2 / Azure / GCS, a restic REST server, or a network share.
+• Fresh — the newest successful backup is within its schedule (a daily job: about a day).
+• Verified — a 🧪 Restore Drill proved files can be restored in the last 90 days (a repository check counts as
+  half: it proves the repository is intact, not that your files come back).
+• A sync job mirrors the folder: it's a copy, but deletions and ransomware damage are mirrored too — it doesn't
+  replace a versioned backup.
+"""
+OFFSITE_PREFIX = ("sftp:", "s3:", "b2:", "azure:", "gs:", "swift:", "rest:", "rclone:", "ssh://", "sftp://")
+NETWORK_FS = ("nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "fuse.rclone", "9p", "glusterfs", "ceph")
+
+
+def _mount_of(path: str) -> tuple[str, str, str]:
+    """(source, mount point, fs type) holding a local path."""
+    best = ("", "/", "")
+    p = os.path.realpath(path)
+    for src, mp, typ in _proc_mounts():
+        if (p == mp or p.startswith(mp.rstrip("/") + "/")) and len(mp) >= len(best[1]):
+            best = (src, mp, typ)
+    return best
+
+
+def copy_place(dest: str, source: str) -> str:
+    """Where a backup copy lives, relative to its source: offsite · network · other-disk · same-disk."""
+    d = (dest or "").strip()
+    if d.startswith(OFFSITE_PREFIX) or is_rclone_remote(d) or is_ssh_location(d) or re.match(r"^[a-z0-9]+://", d):
+        return "offsite"
+    if not d.startswith(("/", "~")):
+        return "offsite"
+    d = os.path.expanduser(d)
+    src_dev, _m1, _t1 = _mount_of(source)
+    dst_dev, _m2, typ = _mount_of(d)
+    if typ in NETWORK_FS:
+        return "network"
+    return "other-disk" if dst_dev and dst_dev != src_dev else "same-disk"
+
+
+def _log_time(kind: str, job: dict, prefix: str) -> float | None:
+    log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
+    try:
+        logs = sorted(Path(log_dir).glob(f"{prefix}-{job_stem(kind, job)}-*.log"), key=lambda q: q.stat().st_mtime)
+        if not logs:
+            return None
+        t = logs[-1].read_text(errors="replace")
+        ok = ("RESULT: all repositories OK" in t) if prefix == "check" else \
+            bool(re.search(r"RESULT: \d+ identical, \d+ changed since the backup, 0 failed", t))
+        return logs[-1].stat().st_mtime if ok else None
+    except OSError:
+        return None
+
+
+def _sync_last_ok(job: dict) -> float | None:
+    try:
+        ts, st = (SYNC_STATUS_DIR / f"{job['id']}.last").read_text().strip().split("|")[:2]
+        return float(ts) if st == "ok" else None
+    except (OSError, ValueError):
+        return None
+
+
+def _norm(p: str) -> str:
+    return os.path.realpath(os.path.expanduser(p)).rstrip("/") or "/"
+
+
+def _inside(child: str, parent: str) -> bool:
+    return child == parent or child.startswith(parent.rstrip("/") + "/")
+
+
+def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
+    """One row per protected folder: every copy of it, how many / where / how fresh / verified.
+    Also returns the local folders that hold backups (so they aren't suggested as 'unprotected')."""
+    rows: dict[str, dict] = {}
+    repo_dirs: set[str] = set()
+    now = time.time()
+    health = {r["key"]: r for r in backup_health(state)}
+
+    def add(src: str, copy: dict) -> None:
+        k = _norm(src)
+        rows.setdefault(k, {"path": k, "copies": []})["copies"].append(copy)
+
+    jobs = [("restic", j) for j in state.get("restic_jobs", [])] + \
+        [(j.get("engine", "borg"), j) for j in state.get("backup_jobs", [])] + \
+        [("backrest", j) for j in state.get("backrest_jobs", [])]
+    for kind, j in jobs:
+        h = health.get(f"{kind}:{j['name']}") or {}
+        repos = [r["repo"] for r in restic_repos(j)] if kind != "backrest" else [j.get("uri") or j.get("repo", "")]
+        for r in repos:
+            if r and r.startswith(("/", "~")):
+                repo_dirs.add(_norm(r))
+        drill, check = _log_time(kind, j, "drill"), _log_time(kind, j, "check")
+        for src in (job_sources(j) if kind != "backrest" else (j.get("paths") or [])):
+            for r in repos:
+                add(src, {"kind": "restic (Backrest)" if kind == "backrest" else kind, "name": j.get("plan_id") or
+                          j["name"], "dest": r, "place": copy_place(r, src), "versioned": True,
+                          "last": h.get("last_success"), "stale": bool(h.get("stale")), "failed": h.get("last_ok") is False,
+                          "drill": drill, "check": check})
+    for j in state.get("syncs", []):
+        if j.get("mode") not in ("oneway", "copy"):
+            continue
+        for d in sync_dests(j):
+            if d.startswith(("/", "~")):
+                repo_dirs.add(_norm(d))
+            add(j["source"], {"kind": "rsync" if j.get("tool") == "rsync" else "sync", "name": j.get("label") or j["id"],
+                              "dest": d, "place": copy_place(d, j["source"]), "versioned": False,
+                              "last": _sync_last_ok(j), "stale": False, "failed": False, "drill": None, "check": None})
+    out = []
+    for k, r in sorted(rows.items()):
+        cps = r["copies"]
+        places = {c["place"] for c in cps}
+        media = 1 + len({"other" if p in ("other-disk",) else p for p in places if p != "same-disk"})
+        offsite = bool(places & {"offsite", "network"})
+        newest = max([c["last"] for c in cps if c["last"]] or [0]) or None
+        fresh = any(c["last"] and not c["stale"] and not c["failed"] for c in cps)
+        drilled = max([c["drill"] for c in cps if c["drill"]] or [0]) or None
+        checked = max([c["check"] for c in cps if c["check"]] or [0]) or None
+        verified = "drill" if drilled and now - drilled < 90 * 86400 else \
+            ("check" if checked and now - checked < 35 * 86400 else "")
+        total = 1 + len(cps)
+        versioned = any(c["versioned"] for c in cps)
+        problems = []
+        if total < 3:
+            problems.append(f"only {total} cop{'y' if total == 1 else 'ies'} (3 recommended)")
+        if media < 2:
+            problems.append("every copy is on the same disk")
+        if not offsite:
+            problems.append("no off-site copy")
+        if not versioned:
+            problems.append("only mirrored (no history)")
+        if not fresh:
+            problems.append("no recent successful backup")
+        if not verified:
+            problems.append("never proven restorable")
+        grade = "✅" if not problems else ("🔴" if (not fresh or total < 2) else "🟡")
+        out.append({**r, "total": total, "media": media, "offsite": offsite, "newest": newest, "fresh": fresh,
+                    "verified": verified, "problems": problems, "grade": grade})
+    return out, repo_dirs
+
+
+def find_unprotected(state: dict, protected: list[str], repo_dirs: set[str]) -> list[dict]:
+    """Places that usually matter but no backup job covers: home folders, /etc, database folders, container data,
+    compose stacks and mounted data drives."""
+    cands: dict[str, str] = {}
+
+    def cand(p: str, why: str) -> None:
+        if p and os.path.isdir(p):
+            cands.setdefault(_norm(p), why)
+    try:
+        for d in Path("/home").iterdir():
+            if d.is_dir() and not d.name.startswith("."):
+                cand(str(d), "a home folder")
+    except OSError:
+        pass
+    cand(str(HOME), "your home folder")
+    cand("/etc", "system settings (/etc)")
+    for d, why in (("/var/lib/postgresql", "PostgreSQL databases"), ("/var/lib/mysql", "MySQL / MariaDB databases"),
+                   ("/var/lib/mongodb", "MongoDB databases"), ("/var/lib/redis", "Redis data"),
+                   ("/var/www", "web sites (/var/www)"), ("/srv", "served data (/srv)")):
+        cand(d, why)
+    for eng, stacks in (state.get("compose_stacks") or {}).items():
+        for n, st in stacks.items():
+            cand(st.get("dir", ""), f"{eng} compose stack {n}")
+    for eng in ("docker", "podman"):
+        if not shutil.which(eng):
+            continue
+        rc, ids = _run_quiet([eng, "ps", "-q"], timeout=15)
+        if rc != 0 or not ids.split():
+            continue
+        rc, out = _run_quiet([eng, "inspect", *ids.split()], timeout=30)
+        try:
+            for c in json.loads(out) if rc == 0 else []:
+                name = (c.get("Name") or "").lstrip("/")
+                for m in c.get("Mounts") or []:
+                    src = m.get("Source") or ""
+                    if m.get("Type") in ("bind", "volume") and src.startswith("/") and not src.endswith(".sock") and \
+                            not src.startswith(("/etc/", "/dev", "/proc", "/sys", "/run", "/var/run")) and \
+                            not re.fullmatch(r"[0-9a-f]{64}", m.get("Name") or ""):
+                        cand(src, f"data of container {name}")
+        except ValueError:
+            pass
+    for src, mp, typ in _proc_mounts():
+        if typ in ("ext4", "xfs", "btrfs", "zfs", "ntfs", "ntfs3", "exfat", "vfat", "f2fs") and \
+                mp.startswith(("/mnt/", "/media/", "/srv/", "/data", "/storage", "/tank")):
+            cand(mp, f"a data drive ({typ})")
+    prot = [_norm(p) for p in protected]
+    ignored = {_norm(p) for p in state.get("recovery_ignore", [])}
+    out = []
+    for p, why in sorted(cands.items()):
+        if p in ignored:
+            continue
+        if any(_inside(p, q) for q in prot):
+            continue                                   # fully covered
+        if any(_inside(p, r) or _inside(r, p) and r == p for r in repo_dirs):
+            continue                                   # it's where backups are kept
+        partly = [q for q in prot if _inside(q, p)]
+        holds = [r for r in repo_dirs if _inside(r, p)]
+        out.append({"path": p, "why": why, "partly": partly, "holds_backups": holds})
+    return out
+
+
 def health_flag(r: dict) -> str:
     if r["last_ok"] is False or r.get("needs_repair") or "❌" in (r.get("check") or ""):
         return "❌"
@@ -19431,6 +19642,19 @@ class BackupManagerApp(App):
                 yield Label("A Kubernetes module (kubectl: contexts, namespaces, pods, deployments, logs, scale, "
                             "rollout restart) is planned. It will install from Modules like Docker and Podman.",
                             classes="hint")
+            with Vertical(id="view-recovery", classes="view-pane"):
+                yield Label("[bold]🛟 Could you get your data back?[/bold] Every folder your backup and sync jobs "
+                            "protect, scored against the 3-2-1 rule: 3 copies, on 2 kinds of storage, 1 off-site — "
+                            "plus whether the newest backup is recent and whether a restore was ever proven. "
+                            "Enter on a folder for details and fixes.", classes="hint")
+                yield Label("", id="rec-summary")
+                with Horizontal(classes="toolbar"):
+                    yield Button("🔄 Refresh", variant="primary", id="btn-rec-refresh")
+                    yield Button("📖 What's 3-2-1?", id="btn-rec-rule")
+                yield DataTable(id="rec-table")
+                yield Label("🔍 Not backed up — places that usually matter that no job covers (Enter on one to back "
+                            "it up):", classes="section-header")
+                yield DataTable(id="rec-missing")
             with Vertical(id="view-trash", classes="view-pane"):
                 yield Label("[bold]♻ Deleted jobs[/bold] — when you remove a mount, sync job, backup job, Backrest plan "
                             "or snapshot schedule, its settings and the files it needed (services, timers, scripts) "
@@ -19498,6 +19722,8 @@ class BackupManagerApp(App):
         self.module_row_menus["sshc-table"] = self._sshc_row_menu
         self.module_row_menus["ssh-hosts-table"] = self._ssh_hosts_row_menu
         self.module_row_menus["scp-table"] = self._scp_row_menu
+        self.module_row_menus["rec-table"] = self._rec_row_menu
+        self.module_row_menus["rec-missing"] = self._rec_missing_menu
         rt = self.query_one("#remotes-table", DataTable)
         rt.add_columns("Remote Name", "Type", "Used In")
         rt.cursor_type = "row"
@@ -21490,6 +21716,8 @@ class BackupManagerApp(App):
             "home-remotes": ("", "Remote", "Type", "Status", "Checked"),
             "mods-table": ("Plugin", "Status", "Programs it uses (installed?)", "Comes from"),
             "trash-table": ("Deleted", "What", "Name", "Files kept"),
+            "rec-table": ("", "Folder", "Copies", "Storage", "Off-site", "Newest backup", "Proven", "Protected by"),
+            "rec-missing": ("Folder", "What it is", "Note"),
             "br-table": ("Plan", "Repository", "Folders (snapshot ← this computer)", "Schedule", "Retention",
                          "Host / Tags", "Timer", "Last Run"),
             "wg-table": ("Tunnel", "Role", "Address", "Port / Endpoint", "Peers", "Routing", "State", "At Boot"),
@@ -24012,6 +24240,12 @@ class BackupManagerApp(App):
                 rows = backup_health(self.state)
             except Exception:
                 rows = []
+            try:
+                rec, _rd = recovery_scorecard(self.state)
+                self.rec_home = (sum(r["grade"] == "✅" for r in rec), sum(r["grade"] == "🟡" for r in rec),
+                                 sum(r["grade"] == "🔴" for r in rec))
+            except Exception:
+                self.rec_home = None
             self.call_from_thread(self._home_health_render, rows)
             syncs = []
             for j in self.state.get("syncs", []):
@@ -24046,8 +24280,12 @@ class BackupManagerApp(App):
             t.add_row(flag, r["name"], r["kind"], fmt_age(r["age"]) + (" — overdue" if r["stale"] else ""), last_run,
                       r["check"] or "—", size)
         t.display = bool(rows)
-        lbl.update(f"📋 Backup health — {len(rows)} job(s)" + (f", [bold]{nbad} need attention[/bold]" if nbad else
-                                                                ", all fine") if rows else "📋 Backup health — no jobs yet")
+        rec = getattr(self, "rec_home", None)
+        rec_txt = (f"   ·   🛟 3-2-1: ✅ {rec[0]} 🟡 {rec[1]} 🔴 {rec[2]} (Backups › Recovery Scorecard)"
+                   if rec and any(rec) else "")
+        lbl.update((f"📋 Backup health — {len(rows)} job(s)" + (f", [bold]{nbad} need attention[/bold]" if nbad else
+                                                                 ", all fine") if rows else "📋 Backup health — no jobs yet")
+                   + rec_txt)
 
     def _home_mount_rows(self) -> list[tuple]:
         """rclone mounts and network / extra fstab mounts, with whether they're mounted right now."""
@@ -25378,6 +25616,143 @@ class BackupManagerApp(App):
             {"kind": "note", "value": "[dim]Files on the remote aren't touched either way.[/dim]"}],
             "Remove", "error", agree=lambda v: v.get("how") == "delete", agree_footer=AGREE_RESTORABLE), remove)
 
+    # ----- 🛟 recovery scorecard -----
+    def _rec_refresh(self) -> None:
+        try:
+            self.query_one("#rec-summary", Label).update("⏳ Checking every job…")
+        except Exception:
+            return
+        self._rec_worker()
+
+    @work(thread=True, exclusive=True, group="recovery")
+    def _rec_worker(self) -> None:
+        rows, repo_dirs = recovery_scorecard(self.state)
+        missing = find_unprotected(self.state, [r["path"] for r in rows], repo_dirs)
+        self.call_from_thread(self._rec_show, rows, missing)
+
+    def _rec_show(self, rows: list[dict], missing: list[dict]) -> None:
+        self.rec_rows, self.rec_missing = rows, missing
+        self.rec_summary = (sum(r["grade"] == "✅" for r in rows), sum(r["grade"] == "🟡" for r in rows),
+                            sum(r["grade"] == "🔴" for r in rows), len(missing))
+        try:
+            t = self.query_one("#rec-table", DataTable)
+            m = self.query_one("#rec-missing", DataTable)
+        except Exception:
+            return
+        t.clear()
+        names = {"offsite": "remote", "network": "network share", "other-disk": "other disk", "same-disk": "same disk"}
+        for r in rows:
+            places = sorted({names[c["place"]] for c in r["copies"]})
+            t.add_row(r["grade"], r["path"], f"{r['total']} (3)", f"{r['media']} (2): " + ", ".join(places),
+                      "✅" if r["offsite"] else "❌",
+                      (fmt_age((time.time() - r["newest"]) / 86400) if r["newest"] else "never") +
+                      ("" if r["fresh"] else " ⚠️"),
+                      {"drill": "✅ restore drill", "check": "◐ repository check"}.get(r["verified"], "❌ never"),
+                      ", ".join(sorted({f"{c['kind']} {c['name']}" for c in r["copies"]}))[:70])
+        if not rows:
+            t.add_row("🔴", "Nothing is backed up yet", "", "", "", "", "", "add a backup job, or see the list below")
+        m.clear()
+        for x in missing:
+            note = ""
+            if x["partly"]:
+                note = "partly: " + ", ".join(x["partly"])[:60]
+            if x["holds_backups"]:
+                note += (" · " if note else "") + "holds backups — exclude them"
+            m.add_row(x["path"], x["why"], note)
+        if not missing:
+            m.add_row("✅ Nothing obvious is missing", "", "")
+        ok, warn, bad, miss = self.rec_summary
+        self.query_one("#rec-summary", Label).update(
+            f"✅ {ok} fully protected · 🟡 {warn} could be better · 🔴 {bad} at risk · 🔍 {miss} place(s) not backed up")
+
+    def _rec_row_menu(self) -> list:
+        r = self._table_row("rec-table", getattr(self, "rec_rows", []))
+        if not r:
+            return []
+        names = {"offsite": "off-site (remote)", "network": "network share", "other-disk": "another disk here",
+                 "same-disk": "the same disk"}
+
+        def details() -> None:
+            lines = [f"{r['grade']} {r['path']}", "", "Copies:", "  • the original"]
+            for c in r["copies"]:
+                lines.append(f"  • {c['kind']} '{c['name']}' → {c['dest']}  ({names[c['place']]}"
+                             + (", versioned" if c["versioned"] else ", mirror — no history") + ")"
+                             + (f", last success {fmt_age((time.time() - c['last']) / 86400)}" if c["last"] else
+                                ", never succeeded") + (" — OVERDUE" if c["stale"] else "")
+                             + (" — LAST RUN FAILED" if c["failed"] else ""))
+            lines += ["", "To reach 3-2-1:" if r["problems"] else "Meets 3-2-1. 👍"] + \
+                [f"  – {p}" for p in r["problems"]]
+            if "never proven restorable" in r["problems"]:
+                lines.append("    → run a 🧪 Restore Drill on one of its jobs (and schedule it monthly)")
+            if "no off-site copy" in r["problems"]:
+                lines.append("    → add a second destination on a remote (🗂️ Destinations… on the job), or a new job")
+            self._show_text(f"🛟 {r['path']}", "\n".join(lines))
+        return [("🔍 What protects it, and what's missing", details),
+                ("➕ Add another backup of it…", lambda: self._offer_backup_for([r["path"]], os.path.basename(r["path"])))]
+
+    def _rec_missing_menu(self) -> list:
+        x = self._table_row("rec-missing", getattr(self, "rec_missing", []))
+        if not x:
+            return []
+        return [("➕ Back it up…", lambda: self._offer_backup_for([x["path"]], os.path.basename(x["path"]) or "data",
+                                                                    x["holds_backups"])),
+                ("🙈 Don't suggest this folder again", lambda: self._rec_ignore(x["path"]))]
+
+    def _rec_ignore(self, path: str) -> None:
+        ign = self.state.setdefault("recovery_ignore", [])
+        if path not in ign:
+            ign.append(path)
+        save_state(self.state)
+        self._rec_refresh()
+
+    def _offer_backup_for(self, paths: list[str], label: str, exclude: list[str] | None = None) -> None:
+        """Add folders to an existing backup job, or start a new one prefilled with them."""
+        jobs = [(f"🛡 restic · {j['name']} → {j.get('repo', '')}", f"restic:{j['name']}")
+                for j in self.state.get("restic_jobs", [])] + \
+               [(f"🛡 {j.get('engine', 'borg')} · {j['name']} → {j.get('repo', '')}", f"{j.get('engine', 'borg')}:{j['name']}")
+                for j in self.state.get("backup_jobs", [])]
+        opts = jobs + [("🆕 A new Restic job (encrypted, versioned — recommended)", "new:restic"),
+                       ("🆕 A new Borg job", "new:borg"), ("🆕 A new Kopia job", "new:kopia"),
+                       ("🆕 A new Tar archive job", "new:tar")]
+        fields = [{"kind": "note", "value": "Back up: " + ", ".join(paths)},
+                  {"kind": "select", "id": "to", "label": "Into:", "options": opts, "value": opts[0][1]}]
+        if exclude:
+            fields.append({"kind": "note", "value": "[yellow]⚠️ It holds backups (" + ", ".join(exclude) +
+                                                    ") — add them to the job's excludes so backups don't back up "
+                                                    "backups.[/yellow]"})
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            kind, name = v["to"].split(":", 1)
+            slug = sanitize_slug(label) or "data"
+            if kind == "new":
+                pf = {"name": slug, "source": paths[0], "sources": paths}
+                if name == "restic":
+                    self.push_screen(ResticJobModal(prefill={**pf, "_new": True, "pre_steps": [],
+                                                             "excludes": ",".join(exclude or [])},
+                                                    notice="Prefilled — pick where it goes and Save."),
+                                     lambda r: r and self._save_restic_entry(r))
+                else:
+                    self._open_backup_job_modal(name, prefill=pf, notice="Prefilled — pick where it goes and Save.")
+                return
+            lst = self.state.get("restic_jobs", []) if kind == "restic" else self.state.get("backup_jobs", [])
+            job = next((j for j in lst if j["name"] == name and (kind == "restic" or j.get("engine", "borg") == kind)),
+                       None)
+            if not job:
+                return
+            old = job_sources(job)
+            kept = [x for x in old if not any(_inside(_norm(x), _norm(p)) for p in paths)]
+            new = kept + [p for p in paths if p not in kept]
+            pf = dict(job, sources=new, source=new[0])
+            note = f"Added {', '.join(paths)} — check and Save."
+            if kind == "restic":
+                self.push_screen(ResticJobModal(existing=job, prefill=pf, notice=note),
+                                 lambda r: r and self._save_restic_entry(r))
+            else:
+                self._open_backup_job_modal(kind, existing=job, prefill=pf, notice=note)
+        self.push_screen(FormModal("➕ Back it up", fields, "Open Editor ›", "primary"), go)
+
     # ----- ♻ deleted jobs -----
     def _trash_settings_sync(self) -> None:
         _TRASH_STATE["trash_enabled"] = self.state.get("trash_enabled", True)
@@ -25719,6 +26094,8 @@ class BackupManagerApp(App):
             self._modules_refresh()
         if view_id == "view-trash":
             self._trash_refresh()
+        if view_id == "view-recovery":
+            self._rec_refresh()
 
     def _modules_refresh(self) -> None:
         try:
@@ -34685,6 +35062,12 @@ class BackupManagerApp(App):
         if bid and self._handle_module_button(bid):
             return
         if bid and self._handle_trash_button(bid):
+            return
+        if bid in ("btn-rec-refresh", "btn-rec-rule"):
+            if bid == "btn-rec-rule":
+                self._show_text("📖 The 3-2-1 rule", RULE_321)
+            else:
+                self._rec_refresh()
             return
         if bid and bid in getattr(self, "module_buttons", {}):   # buttons on a module's page
             self.module_buttons[bid]()

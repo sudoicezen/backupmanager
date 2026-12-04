@@ -285,9 +285,22 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.51
+### 2026.12.02.10 – 2026.12.04.52
 
 **New**
+- **🛟 Recovery Scorecard** (2026.12.04.52, Backups → first item; a 3-2-1 summary also shows on the home page):
+  every folder your backup and one-way sync jobs protect, scored against the 3-2-1 rule — copies (3), kinds of
+  storage (2: same disk / other disk / network share / remote), off-site (1) — plus whether the newest backup is
+  recent and whether a 🧪 Restore Drill (or at least a repository check) proved it restorable. Mirrors (sync jobs)
+  count as copies but are flagged for having no history. Enter on a folder: what protects it, what's missing and
+  how to fix it, or ➕ add another backup of it.
+- **🔍 Not backed up**: home folders, /etc, database folders (PostgreSQL, MySQL / MariaDB, MongoDB, Redis),
+  /var/www, /srv, compose stacks, running containers' data and mounted data drives that no job covers — Enter on one
+  to add it to an existing job or start a new one prefilled (it warns when the folder holds backups, so backups
+  don't back up backups), or hide it from the list.
+- **Automated screen tests** run on every push (GitHub Actions): every page is opened, every button pressed, every
+  table's row menu opened and every dialog closed, headless, plus a regression test for the "I agree" window and a
+  check that plugin fingerprints match their files.
 - **Cancel a transfer from anywhere** (2026.12.04.51): besides ⏹ Cancel Transfer in the progress window, a running
   scp copy can be stopped (or its window shown again) from Recent File Copies (Enter on it — it shows ⏳ and the %),
   the ⏹ Cancel a Running Transfer… / 📈 Show a Transfer's Progress… actions, and the host's own menu. After a

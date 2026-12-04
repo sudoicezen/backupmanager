@@ -80,3 +80,10 @@ def pytest_runtest_logreport(report):
         text = str(report.longrepr)
         tail = text[-1800:].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
         print(f"\n::error title={report.nodeid[-90:]}::{tail}")
+
+
+def pytest_terminal_summary(terminalreporter):
+    if os.environ.get("GITHUB_ACTIONS"):
+        st = terminalreporter.stats
+        print(f"\n::notice title=screen tests::{len(st.get('passed', []))} passed, "
+              f"{len(st.get('failed', []))} failed, {len(st.get('error', []))} errors")

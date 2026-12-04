@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.28"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.29"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -256,6 +256,7 @@ MENU_CATEGORIES: list[tuple[str, str]] = [
     ("Rclone / Rsync", "cat-cloud"),
     ("SSH / Security", "cat-ssh"),
     ("Backups", "cat-backup"),
+    ("Containers", "cat-containers"),
     ("Filesystems & Volumes", "cat-fs"),
     ("Network Shares", "cat-shares"),
     ("Logs & System", "cat-system"),
@@ -286,6 +287,12 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("Clonezilla: Disk Images", "view-clonezilla"),
         ("Find Existing Backups (Remotes & Paths)", "view-discover"),
         ("Config Backup & Restore (reinstall / new PC)", "view-cfgbak"),
+    ],
+    "cat-containers": [
+        ("Docker: Containers, Stacks & Images", "view-docker"),
+        ("Podman: Containers, Stacks & Images", "view-podman"),
+        ("Kubernetes (module coming later)", "view-k8s"),
+        ("Modules: Install, Update & Remove", "view-modules"),
     ],
     "cat-fs": [
         ("ZFS: Pools, Datasets & Volumes", "view-zfs"),
@@ -11078,6 +11085,93 @@ def _update_ref() -> str:
     return UPDATE_BRANCH
 
 
+# --- OPTIONAL MODULES: downloaded on request, verified against this version's fingerprints ---
+MODULES_DIR = CONFIG_DIR / "modules"
+# id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
+MODULE_INDEX: dict[str, dict] = {
+    "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
+                         "sha256": "ca15c8186018858b89d69cd533cd8913647b21f19d5e81643ec04345895d5c00", "requires": [], "view": "",
+                         "about": "Used by the Docker and Podman modules; installed with them."},
+    "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
+               "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
+    "podman": {"title": "Podman", "file": "podman.py", "sha256": "a3f89eb17970047f120fa16b94689a2dd60035baf576927dafd9c24b05283e72", "requires": ["container_common"],
+               "view": "view-podman", "about": "The same as Docker, for Podman (rootless or rootful)."},
+}
+
+
+def _sha256_bytes(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def module_candidates(mid: str) -> list[Path]:
+    f = MODULE_INDEX[mid]["file"]
+    return [MODULES_DIR / f, Path(os.path.abspath(sys.argv[0] or __file__)).parent / "modules" / f]
+
+
+def module_file(mid: str) -> tuple[Path | None, str]:
+    """(verified file, problem). Only a file whose SHA-256 matches this version's fingerprint counts."""
+    seen_bad = ""
+    for c in module_candidates(mid):
+        try:
+            if c.is_file():
+                if _sha256_bytes(c.read_bytes()) == MODULE_INDEX[mid]["sha256"]:
+                    return c, ""
+                seen_bad = f"{c} doesn't match this version of backupmanager (update both together)"
+        except OSError:
+            continue
+    return None, seen_bad
+
+
+def module_state(state: dict, mid: str) -> str:
+    """enabled · installed (present & verified, off) · mismatch · available."""
+    f, bad = module_file(mid)
+    if f and mid in state.get("modules_enabled", []):
+        return "enabled"
+    if f:
+        return "installed"
+    return "mismatch" if bad else "available"
+
+
+def download_module(mid: str) -> tuple[bool, str]:
+    """Fetch modules/<file> from the repository, verify it, save it under MODULES_DIR."""
+    info = MODULE_INDEX[mid]
+    url = f"https://raw.githubusercontent.com/{UPDATE_REPO}/{_update_ref()}/modules/{info['file']}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"backupmanager/{APP_VERSION}"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = resp.read(20 * 2 ** 20)
+    except Exception as e:  # noqa: BLE001
+        return False, f"couldn't download {url}: {e}"
+    digest = _sha256_bytes(data)
+    if digest != info["sha256"]:
+        return False, (f"the downloaded {info['file']} doesn't match the fingerprint this version expects "
+                       f"(got {digest[:16]}…, want {info['sha256'][:16]}…). Update backupmanager first "
+                       "(Check for Updates), then try again. Nothing was installed.")
+    MODULES_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = MODULES_DIR / (info["file"] + ".part")
+    tmp.write_bytes(data)
+    tmp.chmod(0o644)
+    os.replace(tmp, MODULES_DIR / info["file"])
+    return True, f"{info['file']} ({human_size(len(data))}, sha256 {digest[:16]}…)"
+
+
+def load_module(mid: str):
+    """Import a verified module file (checked again right before running it)."""
+    f, bad = module_file(mid)
+    if not f:
+        raise RuntimeError(bad or f"module {mid} isn't installed")
+    data = f.read_bytes()
+    if _sha256_bytes(data) != MODULE_INDEX[mid]["sha256"]:
+        raise RuntimeError(f"{f} changed since it was checked")
+    import types
+    mod = types.ModuleType(f"backupmanager_module_{mid}")
+    mod.__file__ = str(f)
+    mod.bm = sys.modules[__name__]            # the module uses the app's building blocks through `bm`
+    exec(compile(data, str(f), "exec"), mod.__dict__)
+    return mod
+
+
+
 def _update_url(path: str) -> str:
     return f"https://raw.githubusercontent.com/{UPDATE_REPO}/{_update_ref()}/{path}"
 
@@ -11863,6 +11957,32 @@ column on Real-Time Sync & Jobs says which one a job uses.
 """
 
 VIEW_HELP: dict[str, str] = {
+    "view-docker": """
+# Docker
+
+Managed by the optional **docker** module (with **container_common**). Install it from this page or
+*Modules: Install, Update & Remove*. Then: containers (Enter on one for start / stop / restart / logs / shell /
+remove…), compose stacks (up / down / restart / update), images, volumes and networks, and a clean-up that shows
+what would go before anything is deleted.
+""",
+    "view-podman": """
+# Podman
+
+The same pages as Docker, for Podman (rootless or rootful), from the optional **podman** module.
+""",
+    "view-k8s": """
+# Kubernetes
+
+A Kubernetes module (kubectl: contexts, namespaces, pods, deployments, logs, scale, rollout restart) is planned.
+""",
+    "view-modules": """
+# Modules
+
+Optional parts of backupmanager that you download only if you need them. Each download is checked against the
+SHA-256 fingerprint that this version of backupmanager expects — a file that doesn't match is refused and never
+run. Modules come from the same GitHub repository and release as backupmanager; ⟳ Check for Updates keeps them in
+step. A modules/ folder next to backupmanager.py (e.g. a git clone) is used without downloading, after the same check.
+""",
     "view-osalerts": """
 **OS Error Alerts** send a Discord message when the operating system reports a problem.
 
@@ -17314,6 +17434,10 @@ class BackupManagerApp(App):
         min-height: 5;
         overflow-y: auto;
     }
+    #view-docker-body, #view-podman-body {
+        height: 1fr;
+        overflow-y: auto;
+    }
     #home-health, #home-syncs, #home-mounts, #home-remotes {
         height: auto;
     }
@@ -18072,6 +18196,26 @@ class BackupManagerApp(App):
             yield from self._compose_disks_panes()
             yield from self._compose_wg_health_panes()
             yield from self._compose_backrest_pane()
+            for _vid, _mid in (("view-docker", "docker"), ("view-podman", "podman")):
+                with Vertical(id=_vid, classes="view-pane"):
+                    with Vertical(id=f"{_vid}-body"):
+                        yield Label(f"The {MODULE_INDEX[_mid]['title']} pages are an optional module — "
+                                    f"{MODULE_INDEX[_mid]['about']}", classes="hint")
+                        yield Button(f"📦 Install the {MODULE_INDEX[_mid]['title']} module…", variant="success",
+                                     id=f"btn-mod-install-{_mid}")
+            with Vertical(id="view-k8s", classes="view-pane"):
+                yield Label("A Kubernetes module (kubectl: contexts, namespaces, pods, deployments, logs, scale, "
+                            "rollout restart) is planned. It will install from Modules like Docker and Podman.",
+                            classes="hint")
+            with Vertical(id="view-modules", classes="view-pane"):
+                yield Label("Optional modules — downloaded only when you want them, and checked against this "
+                            "version's SHA-256 fingerprints before they run.", classes="hint")
+                with Horizontal(classes="toolbar"):
+                    yield Button("📦 Install / Enable Selected", variant="success", id="btn-mod-install")
+                    yield Button("⏸ Disable Selected", id="btn-mod-disable")
+                    yield Button("🗑 Remove Selected", variant="error", id="btn-mod-remove")
+                    yield Button("🔄 Refresh", id="btn-mod-refresh")
+                yield DataTable(id="mods-table")
             with Vertical(id="view-notify", classes="view-pane"):
                 yield Label("Notifications for backup failures, overdue backups and a weekly summary.", classes="hint")
                 with Horizontal(classes="toolbar"):
@@ -18159,6 +18303,7 @@ class BackupManagerApp(App):
         threading.Thread(target=add_stale_unlock_to_scripts, daemon=True).start()
         self.set_timer(3.0, self._br_conf_startup_check)
         self.set_timer(5.0, self._cfgbak_orphan_check)
+        self.call_after_refresh(self._modules_startup)
         self.call_after_refresh(self._home_running_tick)
         self._setup_ssh_tables()
 
@@ -18236,6 +18381,7 @@ class BackupManagerApp(App):
         elif view_id == "view-syncs":
             self.refresh_active_jobs_table()
         self._on_extra_view_opened(view_id)
+        self._module_view_opened(view_id)
 
         # After the dropdown closes it re-focuses itself, so move focus once that has happened.
         self.call_after_refresh(self._focus_view_table, view_id)
@@ -18293,7 +18439,8 @@ class BackupManagerApp(App):
         except Exception:
             row_vals, row_text = [], ""
         pane = next((a for a in event.data_table.ancestors if "view-pane" in getattr(a, "classes", ())), None)
-        if pane is not None and pane.id in getattr(self, "action_menus", {}):
+        if pane is not None and (pane.id in getattr(self, "action_menus", {}) or
+                                 event.data_table.id in getattr(self, "module_row_menus", {})):
             first = re.sub(r"\s+", " ", str(row_vals[0])).strip() if row_vals else "this row"
             self._open_actions_menu(pane.id, title=f"☰ {first[:60]}", extra=[("📋 Copy this row", "__copyrow__")],
                                     row_text=row_text, table_id=event.data_table.id or "")
@@ -20042,6 +20189,7 @@ class BackupManagerApp(App):
             "home-syncs": ("", "Sync job", "Mode", "From", "To", "Runs", "Status", "Last run"),
             "home-mounts": ("", "Mount", "What", "Mounted at", "Kind", "Status"),
             "home-remotes": ("", "Remote", "Type", "Status", "Checked"),
+            "mods-table": ("Module", "Status", "What it does", "File"),
             "br-table": ("Plan", "Repository", "Folders (snapshot ← this computer)", "Schedule", "Retention",
                          "Host / Tags", "Timer", "Last Run"),
             "wg-table": ("Tunnel", "Role", "Address", "Port / Endpoint", "Peers", "Routing", "State", "At Boot"),
@@ -23798,6 +23946,149 @@ class BackupManagerApp(App):
                       "🔗 Use This Computer's rclone Config.[/dim]\n\nEach plan is tested right after the switch "
                       "(remote reachable, repository found and opened); a plan that fails the test is switched back.",
                       "Switch & test", yes, "primary")
+
+    # ----- optional modules -----
+    def _modules_startup(self) -> None:
+        self.module_row_menus: dict = getattr(self, "module_row_menus", {})
+        self.loaded_modules: dict = getattr(self, "loaded_modules", {})
+        for mid in list(self.state.get("modules_enabled", [])):
+            if MODULE_INDEX.get(mid, {}).get("view"):
+                self._module_activate(mid, quiet=True)
+
+    def _module_activate(self, mid: str, quiet: bool = False) -> bool:
+        info = MODULE_INDEX[mid]
+        try:
+            for dep in info["requires"]:
+                if dep not in self.loaded_modules:
+                    self.loaded_modules[dep] = load_module(dep)
+            if mid not in self.loaded_modules:
+                self.loaded_modules[mid] = load_module(mid)
+            self.loaded_modules[mid].register(self, info["view"])
+            return True
+        except Exception as e:  # noqa: BLE001
+            if not quiet:
+                self._result(f"Module {info['title']}", False, f"Couldn't start it: {e}")
+            else:
+                self.notify(f"Module {info['title']} is off: {e}", severity="warning", timeout=10)
+            return False
+
+    def _module_install(self, mid: str) -> None:
+        info = MODULE_INDEX[mid]
+        need = [d for d in info["requires"] + [mid] if module_state(self.state, d) in ("available", "mismatch")]
+        if not need:
+            self._module_enable(mid)
+            return
+        files = ", ".join(MODULE_INDEX[d]["file"] for d in need)
+        self._confirm(f"📦 Install the {info['title']} module?",
+                      f"Downloads {files} from github.com/{UPDATE_REPO} (modules/ folder) into {MODULES_DIR}, and "
+                      "checks each file's SHA-256 fingerprint against the one this version of backupmanager "
+                      "expects. A file that doesn't match is refused and never run.\n\n"
+                      f"{info['about']}", "Download & Install", lambda: self._module_download_worker(mid, need),
+                      "success")
+
+    @work(thread=True, exclusive=True, group="module-download")
+    def _module_download_worker(self, mid: str, need: list[str]) -> None:
+        notes, ok_all = [], True
+        for d in need:
+            self.call_from_thread(self.set_status, f"📦 Downloading {MODULE_INDEX[d]['file']}…")
+            ok, msg = download_module(d)
+            notes.append(("✅ " if ok else "❌ ") + msg)
+            ok_all = ok_all and ok
+        self.call_from_thread(self._module_downloaded, mid, ok_all, notes)
+
+    def _module_downloaded(self, mid: str, ok: bool, notes: list[str]) -> None:
+        if ok:
+            self._module_enable(mid, "\n".join(notes))
+        else:
+            self._result(f"Module {MODULE_INDEX[mid]['title']}", False, "\n".join(notes))
+        self._modules_refresh()
+
+    def _module_enable(self, mid: str, note: str = "") -> None:
+        en = self.state.setdefault("modules_enabled", [])
+        if mid not in en:
+            en.append(mid)
+        save_state(self.state)
+        if self._module_activate(mid):
+            self._result(f"Module {MODULE_INDEX[mid]['title']}", True,
+                         f"Installed and turned on — open it under Containers.\n\n{note}".strip())
+            if self.current_view == MODULE_INDEX[mid]["view"]:
+                self._module_view_opened(MODULE_INDEX[mid]["view"])
+        self._modules_refresh()
+
+    def _module_view_opened(self, view_id: str) -> None:
+        for mid, info in MODULE_INDEX.items():
+            if info["view"] == view_id and mid in getattr(self, "loaded_modules", {}) and \
+                    mid in self.state.get("modules_enabled", []):
+                try:
+                    self.loaded_modules[mid].on_show(self, view_id)
+                except Exception as e:  # noqa: BLE001
+                    self.set_status(f"❌ {info['title']}: {e}")
+        if view_id == "view-modules":
+            self._modules_refresh()
+
+    def _modules_refresh(self) -> None:
+        try:
+            t = self.query_one("#mods-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        self._mods_rows = list(MODULE_INDEX)
+        label = {"enabled": "✅ on", "installed": "⏸ installed, off", "available": "○ not installed",
+                 "mismatch": "⚠️ wrong version — update"}
+        for mid in self._mods_rows:
+            info = MODULE_INDEX[mid]
+            f, _bad = module_file(mid)
+            st = module_state(self.state, mid)
+            if not info["view"] and st == "installed":
+                st = "enabled" if any(m in self.state.get("modules_enabled", []) for m, i in MODULE_INDEX.items()
+                                      if mid in i["requires"]) else st
+            t.add_row(info["title"], label[st], info["about"], str(f) if f else "—")
+
+    def _module_selected(self) -> str | None:
+        rows = getattr(self, "_mods_rows", [])
+        try:
+            r = self.query_one("#mods-table", DataTable).cursor_row
+        except Exception:
+            return None
+        return rows[r] if r is not None and 0 <= r < len(rows) else None
+
+    def _handle_module_button(self, bid: str) -> bool:
+        if bid.startswith("btn-mod-install-"):
+            self._module_install(bid[len("btn-mod-install-"):])
+            return True
+        if bid not in ("btn-mod-install", "btn-mod-disable", "btn-mod-remove", "btn-mod-refresh"):
+            return False
+        if bid == "btn-mod-refresh":
+            self._modules_refresh()
+            return True
+        mid = self._module_selected()
+        if not mid:
+            return True
+        info = MODULE_INDEX[mid]
+        if not info["view"]:
+            self._result(info["title"], True, "This one comes and goes with the Docker / Podman modules.")
+            return True
+        if bid == "btn-mod-install":
+            self._module_install(mid)
+        elif bid == "btn-mod-disable":
+            self.state["modules_enabled"] = [m for m in self.state.get("modules_enabled", []) if m != mid]
+            save_state(self.state)
+            self._result(info["title"], True, "Turned off — it's gone from the menu pages after the app restarts.")
+        else:
+            def go() -> None:
+                self.state["modules_enabled"] = [m for m in self.state.get("modules_enabled", []) if m != mid]
+                (MODULES_DIR / info["file"]).unlink(missing_ok=True)
+                still = [m for m in self.state["modules_enabled"] if MODULE_INDEX[m]["requires"]]
+                if not still:   # nothing needs the shared part any more
+                    for d in info["requires"]:
+                        (MODULES_DIR / MODULE_INDEX[d]["file"]).unlink(missing_ok=True)
+                save_state(self.state)
+                self._modules_refresh()
+                self._result(info["title"], True, "Removed. Restart the app to clear its pages.")
+            self._confirm(f"Remove the {info['title']} module?", "Deletes its file from "
+                          f"{MODULES_DIR}. Your containers aren't touched.", "Remove", go)
+        self._modules_refresh()
+        return True
 
     # ----- restic repository repair -----
     def _offer_repair_from_output(self, text: str, key: str) -> None:
@@ -30712,6 +31003,11 @@ class BackupManagerApp(App):
 
     def _custom_row_items(self, table_id: str) -> list[tuple[str, str]] | None:
         """A sync job's own menu: only what makes sense for that job (None = use the generic filter)."""
+        prov = getattr(self, "module_row_menus", {}).get(table_id)
+        if prov:   # a module's table: provider gives (label, callable)
+            items = prov() or []
+            self._row_fns = [fn for _l, fn in items]
+            return [(lbl, f"__fn:{i}") for i, (lbl, _fn) in enumerate(items)]
         if table_id == "active-jobs-table":
             return [("⏹ Safely stop this sync (SIGINT)", "btn-stop-active-job")]
         if table_id == "cfgbak-archives-table":
@@ -30874,6 +31170,12 @@ class BackupManagerApp(App):
             if bid.startswith("__rc:"):
                 self._rclone_row_action(bid[5:])
                 return
+            if bid.startswith("__fn:"):
+                fns = getattr(self, "_row_fns", [])
+                i = int(bid[5:])
+                if 0 <= i < len(fns):
+                    fns[i]()
+                return
             try:
                 b = base.query_one(f"#{bid}", Button)
             except Exception:
@@ -30912,6 +31214,11 @@ class BackupManagerApp(App):
 
         if bid and bid.startswith("btn-actions-"):
             self._open_actions_menu(bid[len("btn-actions-"):])
+            return
+        if bid and self._handle_module_button(bid):
+            return
+        if bid and bid in getattr(self, "module_buttons", {}):   # buttons on a module's page
+            self.module_buttons[bid]()
             return
         if bid in ("btn-restic-sizes", "btn-borg-sizes", "btn-kopia-sizes", "btn-tar-sizes"):
             self._handle_home_running_button(bid)

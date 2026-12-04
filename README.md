@@ -184,6 +184,29 @@ previous file as `backupmanager.py.bak-<version>`.
 **Throughout:** each page checks the tools it needs. A flashing indicator in the top bar shows
 anything missing and installs it the right way for your distro (see Supported distributions).
 
+## You never depend on backupmanager
+
+backupmanager is a guide that **writes ordinary files for you** — bash scripts, systemd user / system units, cron
+lines, fstab entries, rclone remotes. Everything it sets up keeps working if you delete it, and every file is
+plain text you can read and edit.
+
+To rebuild a computer **without** it, use the config backup plus `backupmanager-restore.sh` — a standalone bash
+script that's saved next to every config backup (and inside it, and in `tools/` here):
+
+```bash
+bash backupmanager-restore.sh backupmanager-config-<host>-<date>.tar.gz.gpg      # asks before each step
+bash backupmanager-restore.sh ARCHIVE --yes            # no questions (settings only)
+bash backupmanager-restore.sh ARCHIVE --data           # …and put the data back from the newest backups
+bash backupmanager-restore.sh ARCHIVE --dry-run        # just show what it would do
+```
+
+It unpacks the archive (asking for the passphrase), installs rclone / restic / borg / fuse with your package
+manager, puts back the rclone remotes, repository passwords, scripts, systemd units, SSH config & keys and
+root files (an existing different file is kept as `*.before-restore-<date>`), adds only the **missing** fstab and
+crontab lines (shown first), turns timers and mounts back on as they were, and — with `--data`, after you type
+"I agree" — restores each job's newest backup to where its files were. Needs only bash, tar and python3 (gpg for
+encrypted archives).
+
 ## Requirements
 
 - Linux with **systemd** (user services are used for mounts, the sync daemon and backup timers)
@@ -298,9 +321,15 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.61
+### 2026.12.02.10 – 2026.12.04.62
 
 **New**
+- **🧰 Standalone restore script** (2026.12.04.62, Config Backup & Restore): `backupmanager-restore.sh` rebuilds
+  everything from a config backup with plain bash — no backupmanager needed (see *You never depend on
+  backupmanager* above). It's written next to every config backup (local folders and remotes) and inside the
+  archive; 🧰 Standalone Restore Script… saves a copy to your home folder for a USB stick. Config backups now also
+  include sync job units and timers, check / health / heartbeat timers, migrated Backrest plans' root units and
+  password files, and the crontab lines that run your jobs.
 - **Long jobs keep running when backupmanager closes — and any copy can watch them** (2026.12.04.61): backups
   started from the app, restores, repairs, checks and prunes now run as their own background task (a systemd
   unit with a log; root jobs as a system unit). Closing the window, the terminal or the SSH connection doesn't stop

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.61"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.62"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -11624,6 +11624,346 @@ def _cfgbak_unit_enabled(unit: str, system: bool = False) -> str:
         return "unknown"
 
 
+# The standalone restore script (also tools/backupmanager-restore.sh in the repository). It's written next to every
+# config backup and inside it, so the setup can be rebuilt with plain bash — backupmanager isn't needed.
+RESTORE_KIT_NAME = "backupmanager-restore.sh"
+RESTORE_KIT_SH = r'''#!/usr/bin/env bash
+# =====================================================================================================
+#  backupmanager-restore.sh — rebuild this computer's backups, syncs and mounts from a config backup,
+#  WITHOUT backupmanager. Plain bash + standard tools (tar, python3; gpg only for encrypted archives).
+#
+#    bash backupmanager-restore.sh                      newest backupmanager-config-*.tar.gz[.gpg] next to it
+#    bash backupmanager-restore.sh ARCHIVE              a specific archive (local file, or remote:path if rclone
+#                                                       is already set up)
+#    options:  --yes        don't ask (installs programs, restores settings, enables timers / mounts)
+#              --data       also put your DATA back from the newest backup of every job (asks "I agree" first)
+#              --dry-run    only show what would be done
+#
+#  What it does, in order — every step is shown before it runs and can be skipped:
+#    1. unpacks the archive (asks for the passphrase if it's encrypted)
+#    2. installs the programs the jobs use (rclone, restic, borg, fuse…) with your package manager
+#    3. puts every file back: rclone remotes, repository passwords, scripts, systemd units, SSH config & keys,
+#       root scripts / units — an existing file that differs is kept as <name>.before-restore-<date>
+#    4. adds the fstab lines and crontab lines that are missing (shown first, never replaces the file)
+#    5. creates mount points, reloads systemd and turns on the timers / mounts that were on
+#    6. (--data, or if you say yes) restores the newest backup of each job to where its files were
+#
+#  Nothing in here is specific to one computer: it reads everything from the archive. It's written next to
+#  every config backup, so it's there when you need it. Source: github.com/sudoicezen/backupmanager
+# =====================================================================================================
+set -o pipefail
+YES=0; DATA=0; DRY=0; ARCHIVE=""
+for a in "$@"; do
+    case "$a" in
+        --yes|-y) YES=1 ;;
+        --data) DATA=1 ;;
+        --dry-run|-n) DRY=1 ;;
+        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+        *) ARCHIVE="$a" ;;
+    esac
+done
+STAMP=$(date +%Y%m%d-%H%M%S)
+B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; N=$'\e[0m'
+[ -t 1 ] || { B=; G=; Y=; R=; N=; }
+say()  { printf '%s\n' "$*"; }
+step() { printf '\n%s== %s ==%s\n' "$B" "$*" "$N"; }
+ok()   { printf '%s✔%s %s\n' "$G" "$N" "$*"; }
+warn() { printf '%s!%s %s\n' "$Y" "$N" "$*"; }
+die()  { printf '%s✘ %s%s\n' "$R" "$*" "$N" >&2; exit 1; }
+ask()  {   # ask "question" [default y|n]
+    local def="${2:-y}" r
+    if [ "$YES" = 1 ]; then return 0; fi
+    read -r -p "$1 [$([ "$def" = y ] && echo Y/n || echo y/N)] " r </dev/tty || r=""
+    r="${r:-$def}"; [[ "$r" =~ ^[Yy] ]]
+}
+run()  { if [ "$DRY" = 1 ]; then say "   would run: $*"; else "$@"; fi; }
+SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo"
+asroot() { if [ "$DRY" = 1 ]; then say "   would run as root: $*"; else $SUDO "$@"; fi; }
+
+# ---------- 0. the package manager ----------
+PM=""
+for p in apt-get dnf zypper pacman apk; do command -v "$p" >/dev/null 2>&1 && { PM=$p; break; }; done
+pkg_install() {   # pkg_install name… (best effort, one at a time so one missing name doesn't stop the rest)
+    local p
+    for p in "$@"; do
+        case "$PM" in
+            apt-get) asroot env DEBIAN_FRONTEND=noninteractive apt-get install -y "$p" ;;
+            dnf) asroot dnf install -y "$p" ;;
+            zypper) asroot zypper --non-interactive install "$p" ;;
+            pacman) asroot pacman -S --noconfirm --needed "$p" ;;
+            apk) asroot apk add "$p" ;;
+            *) warn "No known package manager — install $p yourself."; return 1 ;;
+        esac || warn "Couldn't install $p."
+    done
+}
+need() {   # need COMMAND PACKAGE — install if missing
+    command -v "$1" >/dev/null 2>&1 && return 0
+    say "   $1 isn't installed — installing $2…"
+    [ "$PM" = apt-get ] && [ -z "$APT_UPDATED" ] && { asroot apt-get update -qq; APT_UPDATED=1; }
+    pkg_install "$2"
+    command -v "$1" >/dev/null 2>&1
+}
+need python3 python3 || die "python3 is needed to read the archive's list of files."
+
+# ---------- 1. find and unpack the archive ----------
+step "1. The config backup"
+HERE=$(cd "$(dirname "$0")" && pwd)
+if [ -z "$ARCHIVE" ]; then
+    ARCHIVE=$(ls -1t "$HERE"/backupmanager-config-*.tar.gz* "$PWD"/backupmanager-config-*.tar.gz* \
+              "$HOME"/backupmanager-config-backups/backupmanager-config-*.tar.gz* 2>/dev/null | head -n 1)
+    [ -n "$ARCHIVE" ] || die "No backupmanager-config-*.tar.gz found next to this script — pass the archive's path."
+fi
+WORK=$(mktemp -d /tmp/bm-restore-XXXXXX) || die "mktemp failed"
+chmod 700 "$WORK"
+trap 'rm -rf "$WORK"' EXIT
+if [[ "$ARCHIVE" == *:* && ! -e "$ARCHIVE" ]]; then
+    command -v rclone >/dev/null 2>&1 || die "$ARCHIVE looks like an rclone remote, but rclone isn't set up here. Download the archive (e.g. from the provider's website) and pass the file instead."
+    say "Downloading $ARCHIVE…"
+    rclone copyto "$ARCHIVE" "$WORK/$(basename "$ARCHIVE")" || die "Download failed."
+    ARCHIVE="$WORK/$(basename "$ARCHIVE")"
+fi
+[ -f "$ARCHIVE" ] || die "$ARCHIVE not found."
+say "Using: $ARCHIVE"
+TAR="$ARCHIVE"
+if [ "$(head -c 2 "$ARCHIVE" | od -An -tx1 | tr -d ' \n')" != "1f8b" ]; then
+    need gpg gnupg || need gpg gpg || die "gpg is needed to decrypt this archive."
+    say "The archive is encrypted — enter the passphrase you chose when it was made."
+    gpg --quiet --pinentry-mode loopback --no-symkey-cache -o "$WORK/config.tar.gz" -d "$ARCHIVE" </dev/tty || die "Couldn't decrypt (wrong passphrase?)."
+    TAR="$WORK/config.tar.gz"
+fi
+mkdir "$WORK/x"
+tar -xzf "$TAR" -C "$WORK/x" || die "The archive is damaged (tar failed)."
+[ -f "$WORK/x/manifest.json" ] || die "No manifest.json inside — is this a backupmanager config backup?"
+X="$WORK/x"
+
+# One python helper reads manifest.json and the saved settings; bash does the work.
+cat > "$WORK/h.py" <<'PY'
+import json, os, sys, shlex
+X = sys.argv[1]; cmd = sys.argv[2]
+man = json.load(open(os.path.join(X, "manifest.json")))
+HOME = os.path.expanduser("~")
+def real(p): return HOME + p[1:] if p.startswith("~/") else p
+def pfile(j):   # the job's password file (the default place when none was chosen)
+    return real(j.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
+def state():
+    for f in man["files"]:
+        if f["path"].endswith("/backupmanager/state.json") or f["path"].endswith("/rclone-tui/state.json"):
+            try: return json.load(open(os.path.join(X, f["member"])))
+            except Exception: pass
+    return {}
+if cmd == "info":
+    st = state()
+    print(f"Made {man.get('created','?')} on {man.get('hostname','?')} (user {man.get('user','?')}, home {man.get('home','?')}), backupmanager {man.get('app_version','?')}")
+    print(f"{len(man['files'])} files. Jobs: {len(st.get('restic_jobs',[]))} restic, {len(st.get('backup_jobs',[]))} borg/kopia/tar, "
+          f"{len(st.get('backrest_jobs',[]))} Backrest plans, {len(st.get('syncs',[]))} syncs, {len(st.get('mounts',[]))} mounts, "
+          f"{len(st.get('snapshot_jobs',[]))} snapshot schedules")
+elif cmd == "files":   # member \t real path \t mode \t root \t category
+    for f in man["files"]:
+        print("\t".join([f["member"], real(f["path"]), oct(f.get("mode") or 0o600)[2:], "1" if f.get("root") else "0", f.get("cat","")]))
+elif cmd == "units":   # unit \t system? \t enabled-state
+    for f in man["files"]:
+        if f.get("unit"):
+            print("\t".join([f["unit"], "1" if f.get("root") else "0", f.get("enabled") or ""]))
+elif cmd == "oldhome":
+    print(man.get("home",""))
+elif cmd == "tools":
+    st = state(); names = {os.path.basename(f["path"]) for f in man["files"]}
+    need = set()
+    if any(n == "rclone.conf" for n in names) or st.get("mounts") or st.get("syncs"): need.add("rclone")
+    if st.get("restic_jobs") or st.get("backrest_jobs"): need.add("restic")
+    eng = {j.get("engine","borg") for j in st.get("backup_jobs",[])}
+    need |= eng & {"borg", "kopia"}
+    if st.get("mounts"): need.add("fuse")
+    if any(s.get("tool") == "rsync" for s in st.get("syncs",[])): need.add("rsync")
+    print(" ".join(sorted(need)))
+elif cmd == "mountpoints":
+    for m in state().get("mounts", []):
+        if m.get("mount_point"): print(real(m["mount_point"]) if m["mount_point"].startswith("~") else m["mount_point"])
+elif cmd == "datajobs":   # one shell-quoted line per job: KIND NAME WHAT… (bash evals the restore commands below)
+    st = state()
+    def q(s): return shlex.quote(str(s))
+    for j in st.get("restic_jobs", []):
+        srcs = j.get("sources") or [j.get("source","")]
+        print("\t".join(["restic", j["name"], ", ".join(srcs), j["repo"],
+              f"RESTIC_PASSWORD_FILE={q(pfile(j))} restic -r {q(j['repo'])} restore latest --tag {q(j['name'])} --target /"]))
+    for j in st.get("backup_jobs", []):
+        eng = j.get("engine","borg"); srcs = j.get("sources") or [j.get("source","")]
+        pf = pfile(j)
+        if eng == "borg":
+            c = (f"export BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf))} BORG_RELOCATED_REPO_ACCESS_IS_OK=yes; "
+                 f"A=$(borg list --short {q(j['repo'])} | grep -E {q('^' + j['name'] + '-')} | tail -n 1); "
+                 f"[ -n \"$A\" ] && cd / && borg extract --list {q(j['repo'])}::\"$A\"")
+        elif eng == "kopia":
+            cfg = os.path.join(HOME, ".config/backupmanager/kopia", j["name"] + ".config")
+            c = "; ".join(f"export KOPIA_PASSWORD=\"$(cat {q(pf)})\"; "
+                          f"ID=$(kopia --config-file {q(cfg)} snapshot list {q(s)} --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[-1][\"id\"] if d else \"\")'); "
+                          f"[ -n \"$ID\" ] && kopia --config-file {q(cfg)} snapshot restore \"$ID\" {q(s)}" for s in srcs)
+        else:
+            c = f"echo 'tar job: extract the newest {j['name']}-*.tar* from {j['repo']} with: tar -xpf FILE -C /'"
+        print("\t".join([eng, j["name"], ", ".join(srcs), j["repo"], c]))
+    for j in st.get("backrest_jobs", []):
+        pf = f"/etc/backupmanager/backrest/{j['name']}.pass"
+        tag = (j.get("tags") or [""])[0]
+        base = f"sudo env RESTIC_PASSWORD_FILE={q(pf)} restic -r {q(j['uri'])}"
+        if j.get("real_paths") or not j.get("maps"):
+            c = f"{base} restore latest --host {q(j.get('host',''))} --tag {q(tag)} --target /"
+        else:
+            c = "; ".join(f"{base} restore latest:{q(m['snap'])} --host {q(j.get('host',''))} --tag {q(tag)} --target {q(m['host'])}"
+                          for m in j["maps"])
+        print("\t".join(["backrest", j.get("plan_id") or j["name"], ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j.get("paths", [])), j["uri"], c]))
+PY
+H() { python3 "$WORK/h.py" "$X" "$@"; }
+H info
+ask "Rebuild this computer's backup setup from it?" y || exit 0
+
+# ---------- 2. programs ----------
+step "2. Programs the jobs use"
+TOOLS=$(H tools)
+say "Needed: ${TOOLS:-nothing special}"
+if [ -n "$TOOLS" ] && ask "Install the missing ones (with $PM, needs sudo)?" y; then
+    for t in $TOOLS; do
+        case "$t" in
+            rclone) need rclone rclone ;;
+            restic) need restic restic ;;
+            borg) need borg borgbackup || need borg borg ;;
+            kopia) command -v kopia >/dev/null 2>&1 || warn "Kopia isn't in most distributions — install it from https://kopia.io/docs/installation/" ;;
+            rsync) need rsync rsync ;;
+            fuse) command -v fusermount3 >/dev/null 2>&1 || command -v fusermount >/dev/null 2>&1 || pkg_install fuse3 ;;
+        esac
+    done
+    ok "Programs checked (anything that failed is listed above)."
+fi
+
+# ---------- 3. files ----------
+step "3. Settings, passwords, scripts and service files"
+OLDHOME=$(H oldhome)
+NF=0; KEPT=0
+while IFS=$'\t' read -r member dest mode root cat; do
+    [ "$cat" = reference ] && continue             # /etc/fstab: only the missing lines are added (step 4)
+    src="$X/$member"; [ -f "$src" ] || continue
+    # files from another home folder (new username): fix the paths inside text files
+    if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ] && [[ "$cat" != secrets && "$cat" != sshkeys ]] && grep -Iq . "$src" 2>/dev/null; then
+        sed -i "s#${OLDHOME}#${HOME}#g" "$src"
+    fi
+    if [ "$root" = 1 ]; then
+        if $SUDO test -f "$dest" && ! $SUDO cmp -s "$src" "$dest"; then asroot cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi
+        asroot install -D -m "$mode" "$src" "$dest"
+    else
+        if [ -f "$dest" ] && ! cmp -s "$src" "$dest"; then run cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi
+        run install -D -m "$mode" "$src" "$dest"
+    fi
+    NF=$((NF+1))
+done < <(H files)
+ok "$NF file(s) put back$([ $KEPT -gt 0 ] && echo " — $KEPT different file(s) kept as *.before-restore-$STAMP")."
+[ -d "$HOME/.ssh" ] && run chmod 700 "$HOME/.ssh"
+
+# ---------- 4. fstab and crontab ----------
+step "4. /etc/fstab and crontab (only lines that are missing)"
+FSTAB=$(find "$X/files/root/etc" -maxdepth 1 -name fstab 2>/dev/null | head -n 1)
+if [ -n "$FSTAB" ]; then
+    MISSING=$(grep -vE '^\s*(#|$)' "$FSTAB" | while IFS= read -r l; do
+        set -- $l; [ -n "$2" ] || continue
+        [ "$2" = / ] || [ "$2" = /boot ] || [ "$2" = /boot/efi ] || [ "$2" = none ] || [ "$3" = swap ] && continue
+        grep -qE "^[^#]*[[:space:]]$(printf '%s' "$2" | sed 's/[.[\*^$/]/\\&/g')[[:space:]]" /etc/fstab || printf '%s\n' "$l"
+    done)
+    if [ -n "$MISSING" ]; then
+        say "These mounts were in the old /etc/fstab but aren't in this one:"; say "$MISSING" | sed 's/^/    /'
+        warn "Disks are matched by UUID / LABEL — check the devices exist here (lsblk -f) before adding them."
+        if ask "Add them to /etc/fstab (the current file is kept as /etc/fstab.before-restore-$STAMP)?" n; then
+            asroot cp -p /etc/fstab "/etc/fstab.before-restore-$STAMP"
+            printf '\n# added by backupmanager-restore.sh %s\n%s\n' "$STAMP" "$MISSING" | asroot tee -a /etc/fstab >/dev/null
+            say "$MISSING" | awk '{print $2}' | while read -r mp; do asroot mkdir -p "$mp"; done
+            asroot systemctl daemon-reload
+            ok "Added. They mount at the next start, or now with: sudo mount -a"
+        fi
+    else
+        ok "Nothing missing in /etc/fstab."
+    fi
+fi
+for who in user root; do
+    CT="$X/extra/crontab-$who"
+    [ -s "$CT" ] || continue
+    if ! command -v crontab >/dev/null 2>&1; then
+        need crontab cron || need crontab cronie || { warn "No crontab here — add these $who lines by hand:"; sed 's/^/    /' "$CT"; continue; }
+    fi
+    if [ "$who" = root ]; then CUR=$($SUDO crontab -l 2>/dev/null); else CUR=$(crontab -l 2>/dev/null); fi
+    ADD=$(grep -vE '^\s*(#|$)' "$CT" | while IFS= read -r l; do grep -qxF -- "$l" <<<"$CUR" || printf '%s\n' "$l"; done)
+    [ -n "$ADD" ] || continue
+    say "Missing from the $who crontab:"; say "$ADD" | sed 's/^/    /'
+    if ask "Add them?" y; then
+        if [ "$who" = root ]; then { [ -n "$CUR" ] && printf '%s\n' "$CUR"; printf '%s\n' "$ADD"; } | asroot crontab -
+        else { [ -n "$CUR" ] && printf '%s\n' "$CUR"; printf '%s\n' "$ADD"; } | run crontab -; fi \
+            && ok "$who crontab updated." || warn "Couldn't update the $who crontab."
+    fi
+done
+
+# ---------- 5. turn things on ----------
+step "5. Mount points, timers and mounts"
+H mountpoints | while read -r mp; do [ -n "$mp" ] && run mkdir -p "$mp"; done
+run systemctl --user daemon-reload 2>/dev/null
+asroot systemctl daemon-reload 2>/dev/null
+ON=0
+while IFS=$'\t' read -r unit sys state; do
+    [ "$state" = enabled ] || continue
+    if [ "$sys" = 1 ]; then asroot systemctl enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || warn "Couldn't start $unit (sudo systemctl status $unit)"
+    else run systemctl --user enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || warn "Couldn't start $unit (systemctl --user status $unit)"; fi
+done < <(H units)
+ok "$ON timer(s) / mount(s) / service(s) turned on, as they were."
+if command -v loginctl >/dev/null 2>&1 && [ ! -e "/var/lib/systemd/linger/$(id -un)" ]; then
+    warn "Timers run while you're logged in. To run them even when you aren't: loginctl enable-linger"
+fi
+
+# ---------- 6. data ----------
+step "6. Your data (optional)"
+JOBS=$(H datajobs)
+if [ -z "$JOBS" ]; then
+    say "No backup jobs in this archive."
+else
+    say "Each job's newest backup can be put back where its files were:"
+    if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ]; then
+        warn "The backups hold paths under $OLDHOME (the old home folder) — that's where restored files land; move them to $HOME afterwards."
+    fi
+    while IFS=$'\t' read -r kind name what repo cmd; do say "    • $kind '$name': $what  ←  $repo"; done <<<"$JOBS"
+    if [ "$DATA" = 1 ] || { [ "$YES" = 0 ] && ask "Restore the data now?" n; }; then
+        warn "This writes the backed-up files over whatever is at those paths now (newer files there are replaced)."
+        if [ "$YES" = 0 ] || [ "$DATA" = 1 ]; then
+            read -r -p "Type I agree to continue: " AG </dev/tty || AG=""
+            [ "$(printf '%s' "$AG" | tr 'A-Z' 'a-z' | xargs)" = "i agree" ] || { say "Skipped."; JOBS=""; }
+        fi
+        while IFS=$'\t' read -r kind name what repo cmd; do
+            [ -n "$name" ] || continue
+            if [ "$YES" = 1 ] || ask "Restore $kind '$name' ($what)?" y; then
+                say "--- $kind '$name' ---"
+                if [ "$DRY" = 1 ]; then say "   would run: $cmd"; else bash -c "$cmd" && ok "$name restored." || warn "$name: the restore reported a problem (see above)."; fi
+            fi
+        done <<<"$JOBS"
+    fi
+fi
+
+step "Done"
+say "Your backups, syncs and mounts are set up again. Check them with:"
+say "    systemctl --user list-timers         systemctl --user --failed"
+say "Want the app back too?  git clone https://github.com/sudoicezen/backupmanager && python3 backupmanager/backupmanager.py"
+'''
+
+
+def write_restore_kit(folder: Path) -> Path:
+    p = Path(folder) / RESTORE_KIT_NAME
+    p.write_text(RESTORE_KIT_SH)
+    p.chmod(0o755)
+    return p
+
+
+def related_crontab(root: bool = False) -> str:
+    """The crontab lines that run backupmanager's scripts (for the standalone restore)."""
+    rc, out = _run_quiet((["sudo", "-n"] if root else []) + ["crontab", "-l"], timeout=15)
+    if rc != 0:
+        return ""
+    keys = (str(SCRIPTS_DIR), str(ROOT_LIB_DIR), "backupmanager", "rclone-sync-", "restic-backup-", "-backup-")
+    return "".join(l + "\n" for l in out.splitlines() if l.strip() and not l.lstrip().startswith("#")
+                   and any(k in l for k in keys))
+
+
 def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[dict]:
     """Every file backupmanager created or depends on, grouped by category.
 
@@ -11663,7 +12003,8 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
     add("rclone", rclone_conf or rclone_config_path())
 
     unit_patterns = ("rclone-mount-*.service", "rclone-sync.service", "rclone-copy*.service",
-                     "rclone-copy*.timer", "*-backup-*.service", "*-backup-*.timer")
+                     "rclone-copy*.timer", "*-backup-*.service", "*-backup-*.timer", "rclone-sync-*.service",
+                     "rclone-sync-*.timer", "rclone-sync-*.path", "backupmanager-*.service", "backupmanager-*.timer")
     if SYSTEMD_USER_DIR.is_dir():
         for pat in unit_patterns:
             for p in SYSTEMD_USER_DIR.glob(pat):
@@ -11678,7 +12019,7 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
             add("units", Path(up), unit=Path(up).name)
 
     if SCRIPTS_DIR.is_dir():
-        for pat in ("rclone-*.sh", "*-backup-*.sh"):
+        for pat in ("rclone-*.sh", "*-backup-*.sh", "backupmanager-*.sh"):
             for p in SCRIPTS_DIR.glob(pat):
                 add("scripts", p)
     for j in state.get("syncs", []):  # sync scripts can live in a folder of the user's choosing
@@ -11704,7 +12045,8 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
         add("sshkeys", kp)
 
     sysd = Path("/etc/systemd/system")
-    for prefix in ("backupmanager-snap-", "rclone-tui-snap-"):
+    for prefix in ("backupmanager-snap-", "rclone-tui-snap-", "backupmanager-backrest-", "backupmanager-check-",
+                   "backupmanager-disk-health", "rclone-sync-"):
         for ext in ("service", "timer"):
             for p in sysd.glob(f"{prefix}*.{ext}"):
                 add("system", p, root=True, unit=p.name)
@@ -11713,6 +12055,15 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
             for p in lib.glob("*.sh"):
                 add("system", p, root=True)
     add("reference", Path("/etc/fstab"), root=True)
+    if state.get("backrest_jobs"):   # migrated Backrest plans: their password / env files live in a root folder
+        rc, out = _run_quiet(["sudo", "-n", "find", str(BR_SECRET_DIR), "-maxdepth", "1", "-type", "f"], timeout=15)
+        for line in out.splitlines() if rc == 0 else []:
+            p = Path(line.strip())
+            if p.suffix in (".pass", ".env", ".sh", ".strict") or p.name.endswith(".pre.sh"):
+                key = str(p)
+                if key not in found:
+                    found[key] = {"cat": "secrets", "path": key, "size": 0, "mode": 0o600, "root": True,
+                                  "unit": None, "readable": False}
 
     order = {c: i for i, (c, _) in enumerate(CFGBAK_CATEGORIES)}
     items = sorted(found.values(), key=lambda e: (order.get(e["cat"], 99), e["path"]))
@@ -11806,9 +12157,23 @@ def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, pas
         ti.mode = 0o600
         ti.mtime = int(time.time())
         tar.addfile(ti, io.BytesIO(mbytes))
+        extras = [(RESTORE_KIT_NAME, RESTORE_KIT_SH.encode(), 0o755)]
+        for who, root in (("user", False), ("root", True)):
+            ct = related_crontab(root)
+            if ct:
+                extras.append((f"extra/crontab-{who}", ct.encode(), 0o600))
+        for nm, data, mode in extras:
+            ti = tarfile.TarInfo(nm)
+            ti.size, ti.mode, ti.mtime = len(data), mode, int(time.time())
+            tar.addfile(ti, io.BytesIO(data))
         readme = (
             "backupmanager configuration backup\n\n"
-            "Restore with backupmanager: Logs & System -> Config Backup & Restore.\n"
+            "Restore WITHOUT backupmanager (plain bash):\n"
+            "    bash backupmanager-restore.sh  <this archive>\n"
+            "  (the script is next to the archive, and inside it). It installs the programs, puts every file back,\n"
+            "  adds missing fstab / crontab lines, turns timers and mounts back on and — if you want — restores\n"
+            "  your data from the newest backups.\n\n"
+            "Or with backupmanager: Logs & System -> Config Backup & Restore.\n"
             "manifest.json maps every file under files/ to its original location\n"
             "(files/home/... = your home folder, files/root/... = absolute system paths).\n"
         ).encode()
@@ -11844,6 +12209,7 @@ def deliver_config_archive(path: Path, name: str, source: str, dest_dir: str, pr
             dest = out_dir / name
             shutil.copyfile(path, dest)
             os.chmod(dest, 0o600)
+            write_restore_kit(out_dir)   # so the archive can be restored without backupmanager
         except OSError as ex:
             return False, f"Couldn't write to {out_dir}: {ex.strerror or ex}", ""
         return True, "", str(dest)
@@ -11859,6 +12225,12 @@ def deliver_config_archive(path: Path, name: str, source: str, dest_dir: str, pr
     res = subprocess.run(["rclone", "copyto", str(path), dest_loc], capture_output=True, text=True)
     if res.returncode != 0:
         return False, f"Upload failed: {(res.stderr or res.stdout).strip()[-300:]}", ""
+    try:   # the standalone restore script next to it (no secrets in it)
+        kit = write_restore_kit(path.parent)
+        subprocess.run(["rclone", "copyto", str(kit), join_location(folder_loc, RESTORE_KIT_NAME)],
+                       capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
     return True, "", dest_loc
 
 
@@ -23672,6 +24044,7 @@ class BackupManagerApp(App):
                 yield Button("🧹 Prune Old Backups…", id="btn-cfgbak-prune")
                 yield Button("🔄 Rescan Files", id="btn-cfgbak-rescan")
                 yield Button("📂 Look for Backups Elsewhere…", id="btn-cfgbak-browse")
+                yield Button("🧰 Standalone Restore Script…", id="btn-cfgbak-kit")
             yield Label("", id="cfgbak-summary")
             yield DataTable(id="cfgbak-files-table")
             yield Label("📦 Config backups — looking…", classes="section-header", id="cfgbak-archives-label")
@@ -24844,6 +25217,26 @@ class BackupManagerApp(App):
         if errors:
             self._show_text("Some Backups Weren't Deleted", "\n".join(errors))
 
+    def _cfgbak_kit(self) -> None:
+        try:
+            p = write_restore_kit(HOME)
+        except OSError as e:
+            self._result("🧰 Restore script", False, f"Couldn't write it: {e}")
+            return
+        self._result("🧰 Standalone restore script", True,
+                     f"Saved {p}.\n\n"
+                     "It rebuilds everything from a config backup with plain bash — no backupmanager needed:\n"
+                     f"    bash {RESTORE_KIT_NAME} /path/to/backupmanager-config-….tar.gz[.gpg]\n\n"
+                     "1. unpacks it (asks for the passphrase if encrypted)\n"
+                     "2. installs rclone / restic / borg / fuse with the package manager\n"
+                     "3. puts back rclone remotes, repository passwords, scripts, systemd units, SSH config & keys\n"
+                     "4. adds the fstab and crontab lines that are missing (shows them first)\n"
+                     "5. turns the timers and mounts back on, as they were\n"
+                     "6. optionally (--data) restores your files from the newest backup of each job\n\n"
+                     "Every config backup already gets a copy next to it, and one inside it. Keep one on a USB "
+                     "stick with your newest config backup and your passphrase written down — that's a full "
+                     "rebuild without this program.\nOptions: --yes (don't ask), --data, --dry-run (just show).")
+
     def _handle_cfgbak_button(self, bid: str) -> bool:
         handlers = {
             "btn-cfgbak-create": self._cfgbak_create,
@@ -24853,6 +25246,7 @@ class BackupManagerApp(App):
             "btn-cfgbak-rescan": self.refresh_cfgbak_page,
             "btn-cfgbak-browse": self._cfgbak_browse,
             "btn-cfgbak-prune": self._cfgbak_prune_folder,
+            "btn-cfgbak-kit": self._cfgbak_kit,
             "btn-cfgbak-sched-add": lambda: self._cfgbak_sched_form(None),
             "btn-cfgbak-sched-edit": lambda: self._cfgbak_sched_form(self._cfgbak_sched_selected()),
             "btn-cfgbak-sched-run": self._cfgbak_sched_run,

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.09"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.10"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -4481,6 +4481,41 @@ def br_adopt_user_conf(job: dict, new_name: str | None = None) -> tuple[bool, st
     return True, (f"uses your remote {name}:" + (" (copied from Backrest's config)" if name not in have else "")
                   + (f" — renamed from {remote}: because yours already has a different {remote}:" if name != remote
                      else ""))
+
+
+
+def br_test_repo(job: dict) -> tuple[bool, str]:
+    """As the plan would run (root, its rclone config): can rclone reach the remote, is there a restic repository
+    there, and does the password open it?"""
+    m = re.match(r"^rclone:(.+)$", job.get("uri", ""))
+    if not m:
+        return True, "not an rclone repository"
+    rpath = m.group(1)
+    conf = job.get("rclone_conf") or str(rclone_config_path())
+    root = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    rc, out = _run_quiet(root + ["env", f"RCLONE_CONFIG={conf}", "rclone", "lsf", "--max-depth", "1", rpath],
+                         timeout=90)
+    if rc != 0:
+        return False, f"rclone can't reach {rpath}:\n{out.strip()[-600:]}"
+    entries = set(out.split())
+    if "config" not in entries or not ({"keys/", "data/", "snapshots/", "index/"} & entries):
+        return False, (f"the remote works, but there's no restic repository at {rpath} "
+                       f"(it holds: {', '.join(sorted(entries)[:12]) or 'nothing'})")
+    secret = str(BR_SECRET_DIR / job["name"])
+    inner = (f"if [ -f {shlex.quote(secret + '.env')} ]; then set -a; . {shlex.quote(secret + '.env')}; set +a; fi; "
+             f"export RCLONE_CONFIG={shlex.quote(conf)} RESTIC_REPOSITORY={shlex.quote(job['uri'])} "
+             f"RESTIC_PASSWORD_FILE={shlex.quote(secret + '.pass')} RESTIC_CACHE_DIR={shlex.quote(BR_CACHE_DIR)}; "
+             f"exec restic {' '.join(shlex.quote(f) for f in job.get('repo_flags', []))} snapshots --json --latest 1")
+    rc, out = _run_quiet(root + ["bash", "-c", inner], timeout=180)
+    if rc != 0:
+        return False, f"the repository is there, but restic couldn't open it:\n{out.strip()[-600:]}"
+    try:
+        snaps = json.loads(out[out.index("["):]) if "[" in out else []
+    except ValueError:
+        snaps = []
+    last = (snaps[-1].get("time", "")[:16].replace("T", " ") if snaps else "")
+    return True, f"rclone reached {rpath}, found the restic repository and opened it" + \
+        (f" (newest snapshot {last})" if last else "")
 
 
 
@@ -21708,10 +21743,22 @@ class BackupManagerApp(App):
                 job.update({"name": name, "host": host, "tags": tags, "webhook": opts["webhook"] or view.get("webhook", ""),
                             "prune_weekly": opts["prune"], "timer_enabled": opts["timers"]})
                 conf_note = ""
+                prev = json.loads(json.dumps(job))
+                adopted = False
                 if opts.get("userconf", True) and job.get("rclone_conf") and not _uses_own_rclone_conf(job):
                     cok, cmsg = br_adopt_user_conf(job)
+                    adopted = cok and _uses_own_rclone_conf(job)
                     conf_note = f" rclone: {cmsg}." if cok else f" ⚠️ kept Backrest's rclone config ({cmsg})."
                 ok, msg = install_br_job(job, view["password"])
+                if ok and adopted:
+                    tok, tmsg = br_test_repo(job)
+                    if tok:
+                        conf_note += f" 🧪 {tmsg}."
+                    else:
+                        job.clear()
+                        job.update(prev)
+                        ok, msg = install_br_job(job, view["password"])
+                        conf_note = (f" ⚠️ your rclone config failed the test, so it uses Backrest's ({tmsg.splitlines()[0]}).")
                 msg += conf_note
                 if ok:
                     self._br_jobs().append(job)
@@ -22812,8 +22859,10 @@ class BackupManagerApp(App):
                       "reconnect and rename cover this plan.\n\n"
                       "  [green]+[/green] one place for all your remotes\n"
                       "  [green]+[/green] login refreshes (OAuth tokens) are saved in your config\n"
-                      "  [red]−[/red] Backrest's own file is no longer used by this plan (it isn't changed)",
-                      "Switch", lambda: self._br_switch_confs([job]), "primary")
+                      "  [red]−[/red] Backrest's own file is no longer used by this plan (it isn't changed)\n\n"
+                      "Afterwards it tests the plan with your config — the remote is reachable, the restic repository "
+                      "is there and opens — and switches back automatically if the test fails.",
+                      "Switch & test", lambda: self._br_switch_confs([job]), "primary")
 
     def _br_switch_confs(self, jobs: list[dict]) -> None:
         self.set_status(f"🔗 Switching {len(jobs)} plan(s) to this computer's rclone config…")
@@ -22822,22 +22871,33 @@ class BackupManagerApp(App):
 
     def _br_switch_confs_work(self, jobs: list[dict]) -> None:
         notes = []
-        for job in jobs:
+        for n, job in enumerate(jobs, 1):
+            self.call_from_thread(self.set_status, f"🔗 [{n}/{len(jobs)}] {job['name']}: switching and testing…")
+            prev = json.loads(json.dumps(job))
             ok, msg = br_adopt_user_conf(job)
             if ok and not _uses_own_rclone_conf(job):
-                ok, msg = False, msg
+                ok = False
             if ok:
                 iok, imsg = install_br_job(job, None)
-                if (job.get("check") or {}).get("enabled"):
-                    install_check("backrest", job, self.state)
-                ok = ok and iok
-                msg = msg if iok else imsg
+                ok, msg = (ok and iok), (msg if iok else imsg)
+            if ok:   # prove it works before keeping it
+                tok, tmsg = br_test_repo(job)
+                if tok:
+                    msg += f"\n    🧪 test: {tmsg}"
+                else:
+                    job.clear()
+                    job.update(prev)
+                    install_br_job(job, None)
+                    ok, msg = False, (f"the test failed, so it was switched back to Backrest's rclone config "
+                                      f"(backups keep working as before).\n    🧪 {tmsg}")
+            if (job.get("check") or {}).get("enabled"):
+                install_check("backrest", job, self.state)
             notes.append(("✅ " if ok else "❌ ") + f"{job['name']}: {msg}")
         bad = any(n.startswith("❌") for n in notes)
         self.call_from_thread(save_state, self.state)
         self.call_from_thread(self.refresh_all)
         self.call_from_thread(self._result, "Backrest plans → this computer's rclone config", not bad,
-                              ("Done — the plan(s) now use your rclone config." if not bad else
+                              ("Done — tested and working with your rclone config." if not bad else
                                "Some plans couldn't be switched — details below.") + "\n\n" + "\n".join(notes))
 
     def _br_conf_startup_check(self) -> None:
@@ -22859,7 +22919,9 @@ class BackupManagerApp(App):
                       "doesn't cover them. Switch them to this computer's rclone config now? Each remote is copied "
                       "into yours (under a new name only if yours has a different remote with that name); "
                       "Backrest's file isn't changed.\n\n[dim]You can also do it later per plan: ☰ Actions → "
-                      "🔗 Use This Computer's rclone Config.[/dim]", "Switch now", yes, "primary")
+                      "🔗 Use This Computer's rclone Config.[/dim]\n\nEach plan is tested right after the switch "
+                      "(remote reachable, repository found and opened); a plan that fails the test is switched back.",
+                      "Switch & test", yes, "primary")
 
     # ----- restic repository repair -----
     def _offer_repair_from_output(self, text: str, key: str) -> None:

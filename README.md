@@ -285,9 +285,13 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.09
+### 2026.12.02.10 – 2026.12.04.10
 
 **New**
+- **Switching to your rclone config is tested** (2026.12.04.10): after a Backrest plan is switched (from the import,
+  the start-up offer or 🔗 Use This Computer's rclone Config) it's tested as root with your config — rclone reaches
+  the remote, the restic repository is there, and the password opens it (shows the newest snapshot). If the test
+  fails, the plan goes back to Backrest's rclone config automatically and the result window says why.
 - **Backrest import uses your rclone config** (2026.12.04.07): the import wizard copies each plan's remote from
   Backrest's rclone.conf into yours (an identical one is reused; a different one with the same name is copied as
   NAME-backrest) — on by default, with a checkbox to keep Backrest's file instead.

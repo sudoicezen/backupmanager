@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.30"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.31"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -260,6 +260,7 @@ MENU_CATEGORIES: list[tuple[str, str]] = [
     ("Filesystems & Volumes", "cat-fs"),
     ("Network Shares", "cat-shares"),
     ("Logs & System", "cat-system"),
+    ("🧩 Plugins", "cat-plugins"),
 ]
 
 CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
@@ -291,8 +292,10 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     "cat-containers": [
         ("Docker: Containers, Stacks & Images", "view-docker"),
         ("Podman: Containers, Stacks & Images", "view-podman"),
-        ("Kubernetes (module coming later)", "view-k8s"),
-        ("Modules: Install, Update & Remove", "view-modules"),
+        ("Kubernetes (plugin coming later)", "view-k8s"),
+    ],
+    "cat-plugins": [
+        ("Plugins: Install, Turn On / Off & Remove", "view-modules"),
     ],
     "cat-fs": [
         ("ZFS: Pools, Datasets & Volumes", "view-zfs"),
@@ -318,6 +321,89 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("Notifications & Backup Alerts", "view-notify"),
     ],
 }
+
+
+# --- PLUGINS: each feature area can be switched on or off; only switched-on ones are in the menu ---
+# A plugin is only the app's pages for something. Installing it never installs the programs it works with
+# (rclone, restic, Docker, ZFS…) — each page offers that when you open it, and only does it if you say so.
+PLUGINS: dict[str, dict] = {
+    "rclone": {"title": "rclone: remotes, mounts & sync jobs", "tools": ["rclone", "fuse", "inotifywait"],
+               "views": ["view-remotes", "view-mounts", "view-syncs", "view-settings"]},
+    "rsync": {"title": "rsync: sync & copy jobs", "tools": ["rsync"], "views": ["view-rsync"]},
+    "restic": {"title": "Restic backups (+ Backrest import)", "tools": ["restic"], "views": ["view-restic"]},
+    "borg": {"title": "Borg backups", "tools": ["borg"], "views": ["view-borg"]},
+    "kopia": {"title": "Kopia backups", "tools": ["kopia"], "views": ["view-kopia"]},
+    "tar": {"title": "Tar archive backups", "tools": ["zstd", "gpg"], "views": ["view-tar"]},
+    "clonezilla": {"title": "Clonezilla disk images", "tools": ["clonezilla"], "views": ["view-clonezilla"]},
+    "ssh": {"title": "SSH: keys, hosts, sessions & health monitor", "tools": ["ssh"],
+            "views": ["view-ssh", "view-ssh-connect", "view-health"]},
+    "wireguard": {"title": "WireGuard VPN tunnels", "tools": ["wireguard"], "views": ["view-wg"]},
+    "zfs": {"title": "ZFS pools, datasets & snapshots", "tools": ["zfs"], "views": ["view-zfs", "view-zfs-snap"]},
+    "btrfs": {"title": "Btrfs subvolumes & snapshots", "tools": ["btrfs"], "views": ["view-btrfs", "view-btrfs-snap"]},
+    "disks": {"title": "Disks, fstab mounts & permissions", "tools": [], "views": ["view-disks", "view-fstab", "view-perms"]},
+    "shares": {"title": "SMB & NFS shares", "tools": ["samba", "nfs-server"], "views": ["view-smbshares", "view-nfsexports"]},
+    "docker": {"title": "Docker containers", "tools": ["docker"], "views": ["view-docker"], "module": "docker"},
+    "podman": {"title": "Podman containers", "tools": ["podman"], "views": ["view-podman"], "module": "podman"},
+}
+PLUGIN_OF_VIEW = {v: pid for pid, p in PLUGINS.items() for v in p["views"]}
+HIDDEN_VIEWS: set[str] = {"view-k8s"}      # pages of plugins that are off (kept up to date by the app)
+
+
+def plugins_in_use(state: dict) -> set[str]:
+    """What an existing setup already uses — these are switched on automatically."""
+    used = set()
+    if state.get("mounts") or any(j.get("tool") != "rsync" for j in state.get("syncs", [])):
+        used.add("rclone")
+    elif shutil.which("rclone"):
+        try:
+            if subprocess.run(["rclone", "listremotes"], capture_output=True, text=True, timeout=15).stdout.strip():
+                used.add("rclone")
+        except Exception:  # noqa: BLE001
+            pass
+    if any(j.get("tool") == "rsync" for j in state.get("syncs", [])):
+        used.add("rsync")
+    if state.get("restic_jobs") or state.get("backrest_jobs"):
+        used.add("restic")
+    for j in state.get("backup_jobs", []):
+        used.add(j.get("engine", "borg"))
+    if state.get("clonezilla_locations"):
+        used.add("clonezilla")
+    if state.get("ssh_hosts") or (state.get("health") or {}).get("hosts"):
+        used.add("ssh")
+    if state.get("wg_tunnels"):
+        used.add("wireguard")
+    for j in state.get("snapshot_jobs", []):
+        used.add("btrfs" if j.get("fs") == "btrfs" or j.get("kind") == "btrfs" else "zfs")
+    if shutil.which("zpool"):
+        try:
+            if subprocess.run(["zpool", "list", "-H", "-o", "name"], capture_output=True, text=True,
+                              timeout=10).stdout.strip():
+                used.add("zfs")
+        except Exception:  # noqa: BLE001
+            pass
+    if any(m.startswith("/") for m in (fstab_backupmanager_entries() or [])):
+        used.add("disks")
+    for mid in state.get("modules_enabled", []):
+        if mid in PLUGINS:
+            used.add(mid)
+    return used
+
+
+def fstab_backupmanager_entries() -> list[str]:
+    try:
+        return [e["file"] for e in parse_fstab(FSTAB_PATH.read_text()) if "backupmanager" in (e.get("label") or "")]
+    except (OSError, NameError):
+        return []
+
+
+def refresh_hidden_views(state: dict) -> None:
+    on = set(state.get("plugins_enabled") or [])
+    HIDDEN_VIEWS.clear()
+    HIDDEN_VIEWS.add("view-k8s")
+    for pid, p in PLUGINS.items():
+        if pid not in on:
+            HIDDEN_VIEWS.update(p["views"])
+
 
 VIEW_TO_CATEGORY: dict[str, str] = {}
 for _cat_id, _items in CATEGORY_UTILITIES.items():
@@ -876,6 +962,15 @@ def detect_package_manager() -> tuple[str | None, list[str]]:
     if shutil.which("apk"):
         return "apk", ["sudo", "apk", "add"]
     return None, []
+
+
+def dep_installed(dep_id: str) -> bool:
+    """Quick yes/no: is a dependency's program there (no version check)."""
+    dep = next((d for d in DEPENDENCIES if d["id"] == dep_id), None)
+    if not dep:
+        return True
+    present = [b for b in dep["bins"] if shutil.which(b)]
+    return len(present) == len(dep["bins"]) if dep.get("require", "any") == "all" else bool(present)
 
 
 def scan_dependencies(dep_ids: list[str] | None = None) -> list[dict]:
@@ -14589,21 +14684,22 @@ class NavMenuModal(ModalScreen[str | None]):
         self.open_cat: str | None = None
 
     def compose(self) -> ComposeResult:
+        utils = {c: [(lbl, v) for lbl, v in CATEGORY_UTILITIES[c] if v not in HIDDEN_VIEWS] for _l, c in MENU_CATEGORIES}
+        cats = [(lbl, c) for lbl, c in MENU_CATEGORIES if utils[c]]
         # Wide enough for the longest entry, so nothing gets cut off.
-        longest = max([len(lbl) + 6 for lbl, _ in MENU_CATEGORIES] + [22] +
-                      [len(short_tool_label(cl, lbl)) + 4 for cl, c in MENU_CATEGORIES
-                       for lbl, _ in CATEGORY_UTILITIES[c]])
+        longest = max([len(lbl) + 6 for lbl, _ in cats] + [22] +
+                      [len(short_tool_label(cl, lbl)) + 4 for cl, c in cats for lbl, _ in utils[c]])
         with VerticalScroll(id="nav-menu-box") as box:
             box.styles.width = longest + 4
             with Vertical(id="nav-main", classes="nav-level"):
                 yield Label("Main Menu", classes="nav-title")
-                for cat_label, cat_id in MENU_CATEGORIES:
+                for cat_label, cat_id in cats:
                     yield NavCategoryItem(cat_label, cat_id, cat_id == self.current_cat)
-            for cat_label, cat_id in MENU_CATEGORIES:
+            for cat_label, cat_id in cats:
                 with Vertical(id=f"navtools-{cat_id}", classes="nav-level hidden"):
                     yield NavBackItem(cat_id)
                     yield Label(cat_label, classes="nav-title")
-                    for label, view_id in CATEGORY_UTILITIES[cat_id]:
+                    for label, view_id in utils[cat_id]:
                         yield NavToolItem(short_tool_label(cat_label, label), view_id, cat_id,
                                           view_id == self.current_view and cat_id == self.current_cat)
 
@@ -18229,12 +18325,15 @@ class BackupManagerApp(App):
                             "rollout restart) is planned. It will install from Modules like Docker and Podman.",
                             classes="hint")
             with Vertical(id="view-modules", classes="view-pane"):
-                yield Label("Optional modules — downloaded only when you want them, and checked against this "
-                            "version's SHA-256 fingerprints before they run.", classes="hint")
+                yield Label("[bold]🧩 Plugins[/bold] — each one adds the app's pages for something. Only plugins "
+                            "that are on appear in the menu.\n[bold]Installing a plugin does NOT install the programs "
+                            "it works with[/bold] (rclone, restic, Docker, ZFS…): its page checks for them when you open "
+                            "it and offers to install them — only if you say yes. Downloaded plugins (Docker, Podman) "
+                            "are checked against this version's SHA-256 fingerprints before they run.", classes="hint")
                 with Horizontal(classes="toolbar"):
-                    yield Button("📦 Install / Enable Selected", variant="success", id="btn-mod-install")
-                    yield Button("⏸ Disable Selected", id="btn-mod-disable")
-                    yield Button("🗑 Remove Selected", variant="error", id="btn-mod-remove")
+                    yield Button("✅ Install / Turn On Selected", variant="success", id="btn-mod-install")
+                    yield Button("⏸ Turn Off Selected", id="btn-mod-disable")
+                    yield Button("🗑 Remove Selected (downloaded ones)", variant="error", id="btn-mod-remove")
                     yield Button("🔄 Refresh", id="btn-mod-refresh")
                 yield DataTable(id="mods-table")
             with Vertical(id="view-notify", classes="view-pane"):
@@ -18325,6 +18424,7 @@ class BackupManagerApp(App):
         self.set_timer(3.0, self._br_conf_startup_check)
         self.set_timer(5.0, self._cfgbak_orphan_check)
         self.call_after_refresh(self._modules_startup)
+        self.call_after_refresh(self._plugins_startup)
         self.call_after_refresh(self._home_running_tick)
         self._setup_ssh_tables()
 
@@ -18389,6 +18489,13 @@ class BackupManagerApp(App):
 
     def _switch_to_view(self, view_id: str) -> None:
         if view_id not in VIEW_TO_CATEGORY:
+            return
+        if view_id in HIDDEN_VIEWS and view_id in PLUGIN_OF_VIEW:
+            pid = PLUGIN_OF_VIEW[view_id]
+            self._confirm(f"🧩 {PLUGINS[pid]['title']} is off",
+                          "That page belongs to a plugin that isn't turned on. Turn it on? (It only adds its pages — "
+                          "the programs it uses are installed only if you ask on its page.)", "Turn On",
+                          lambda: self._plugin_on(pid, then_open=view_id), "primary")
             return
         self.current_view = view_id
         self.query_one("#content-switcher", ContentSwitcher).current = view_id
@@ -20210,7 +20317,7 @@ class BackupManagerApp(App):
             "home-syncs": ("", "Sync job", "Mode", "From", "To", "Runs", "Status", "Last run"),
             "home-mounts": ("", "Mount", "What", "Mounted at", "Kind", "Status"),
             "home-remotes": ("", "Remote", "Type", "Status", "Checked"),
-            "mods-table": ("Module", "Status", "What it does", "File"),
+            "mods-table": ("Plugin", "Status", "Programs it uses (installed?)", "Comes from"),
             "br-table": ("Plan", "Repository", "Folders (snapshot ← this computer)", "Schedule", "Retention",
                          "Host / Tags", "Timer", "Last Run"),
             "wg-table": ("Tunnel", "Role", "Address", "Port / Endpoint", "Peers", "Routing", "State", "At Boot"),
@@ -23968,6 +24075,93 @@ class BackupManagerApp(App):
                       "(remote reachable, repository found and opened); a plan that fails the test is switched back.",
                       "Switch & test", yes, "primary")
 
+    # ----- plugins -----
+    def _plugins_startup(self) -> None:
+        """First start with plugins: switch on what this setup already uses (older versions had everything),
+        and offer the ones whose programs are already installed here."""
+        if "plugins_enabled" not in self.state:
+            used = plugins_in_use(self.state)
+            self.state["plugins_enabled"] = sorted(used)
+            save_state(self.state)
+            refresh_hidden_views(self.state)
+            spare = [pid for pid, p in PLUGINS.items() if pid not in used and p["tools"]
+                     and all(dep_installed(t) for t in p["tools"][:1])]
+            if not used:
+                self._plugin_picker(first=True, preselect=set(spare))
+            elif spare:
+                hint = ("This version splits the app into plugins — only the ones that are on appear in the menu. "
+                        "Already switched on, because you use them:\n"
+                        + "\n".join(f"  ✅ {PLUGINS[p]['title']}" for p in sorted(used))
+                        + "\n\nThe programs for the ones below are installed on this computer — add their pages too? "
+                          "(A plugin only adds pages; it never installs programs unless you ask on its page.)")
+                self.push_screen(JobChecklistModal("🧩 Plugins", [(PLUGINS[p]["title"], p) for p in spare], set(),
+                                                   hint, "✅ Turn On Selected", None),
+                                 lambda chosen: [self._plugin_on(pid, quiet=True) for pid in (chosen or [])])
+            else:
+                self._result("🧩 Plugins", True,
+                             "This version splits the app into plugins — only the ones that are on appear in the "
+                             "menu. Switched on for what you already use:\n"
+                             + "\n".join(f"  • {PLUGINS[p]['title']}" for p in sorted(used))
+                             + "\n\nThe rest are under 🧩 Plugins in the menu. A plugin only adds pages: the programs "
+                               "it works with are installed only when you say so on its page.")
+        refresh_hidden_views(self.state)
+
+    def _plugin_picker(self, first: bool = False, preselect: set | None = None) -> None:
+        items = [(f"{p['title']}", pid) for pid, p in PLUGINS.items()]
+        hint = ("Pick what you want in the menu (you can change it any time under 🧩 Plugins). This only adds the "
+                "app's pages — rclone, restic, Docker… are installed later, only if you ask on their page.")
+        self.push_screen(JobChecklistModal("🧩 Welcome — which plugins?" if first else "🧩 Turn on plugins",
+                                           items, set(self.state.get("plugins_enabled") or []) | (preselect or set()),
+                                           hint,
+                                           "✅ Turn On Selected", None),
+                         self._plugin_picked)
+
+    def _plugin_picked(self, chosen: list[str] | None) -> None:
+        if not chosen:
+            return
+        for pid in chosen:
+            self._plugin_on(pid, quiet=True)
+        self._result("🧩 Plugins", True, "Turned on:\n" + "\n".join(f"  • {PLUGINS[p]['title']}" for p in chosen)
+                     + "\n\nThese are the app's pages only — each page offers to install the programs it needs "
+                       "when you open it, and only does it if you say yes.")
+
+    def _plugin_on(self, pid: str, then_open: str = "", quiet: bool = False) -> None:
+        p = PLUGINS[pid]
+        if p.get("module") and module_state(self.state, p["module"]) in ("available", "mismatch"):
+            self._module_install(p["module"])   # download first (asks); it turns the plugin on when done
+            return
+        on = self.state.setdefault("plugins_enabled", [])
+        if pid not in on:
+            on.append(pid)
+        if p.get("module"):
+            en = self.state.setdefault("modules_enabled", [])
+            if p["module"] not in en:
+                en.append(p["module"])
+            if p["module"] not in getattr(self, "loaded_modules", {}):
+                self._module_activate(p["module"])
+        save_state(self.state)
+        refresh_hidden_views(self.state)
+        self._modules_refresh()
+        if then_open:
+            self._switch_to_view(then_open)
+        elif not quiet:
+            self._result("🧩 " + p["title"], True, "Turned on — it's in the menu now. Its page checks for "
+                         + (", ".join(p["tools"]) if p["tools"] else "what it needs")
+                         + " when you open it and offers to install anything missing (only if you say yes).")
+
+    def _plugin_off(self, pid: str) -> None:
+        self.state["plugins_enabled"] = [x for x in self.state.get("plugins_enabled", []) if x != pid]
+        if PLUGINS[pid].get("module"):
+            self.state["modules_enabled"] = [m for m in self.state.get("modules_enabled", [])
+                                             if m != PLUGINS[pid]["module"]]
+        save_state(self.state)
+        refresh_hidden_views(self.state)
+        if self.current_view in PLUGINS[pid]["views"]:
+            self._switch_to_view("view-home")
+        self._modules_refresh()
+        self._result("🧩 " + PLUGINS[pid]["title"], True, "Turned off — its pages are gone from the menu. Nothing it "
+                     "set up (jobs, timers, mounts) is changed or removed; turn it on again to manage them.")
+
     # ----- optional modules -----
     def _modules_startup(self) -> None:
         self.module_row_menus: dict = getattr(self, "module_row_menus", {})
@@ -24004,7 +24198,9 @@ class BackupManagerApp(App):
                       f"Downloads {files} from github.com/{UPDATE_REPO} (modules/ folder) into {MODULES_DIR}, and "
                       "checks each file's SHA-256 fingerprint against the one this version of backupmanager "
                       "expects. A file that doesn't match is refused and never run.\n\n"
-                      f"{info['about']}", "Download & Install", lambda: self._module_download_worker(mid, need),
+                      f"{info['about']}\n\n[bold]This installs the app's pages only[/bold] — not {mid} itself. Its "
+                      "page checks for it and offers to install it, only if you say yes.",
+                      "Download & Install", lambda: self._module_download_worker(mid, need),
                       "success")
 
     @work(thread=True, exclusive=True, group="module-download")
@@ -24028,10 +24224,16 @@ class BackupManagerApp(App):
         en = self.state.setdefault("modules_enabled", [])
         if mid not in en:
             en.append(mid)
+        if mid in PLUGINS:
+            pe = self.state.setdefault("plugins_enabled", [])
+            if mid not in pe:
+                pe.append(mid)
+            refresh_hidden_views(self.state)
         save_state(self.state)
         if self._module_activate(mid):
-            self._result(f"Module {MODULE_INDEX[mid]['title']}", True,
-                         f"Installed and turned on — open it under Containers.\n\n{note}".strip())
+            self._result(f"Plugin {MODULE_INDEX[mid]['title']}", True,
+                         "Installed and turned on — open it under Containers. This added the app's pages only: "
+                         f"{mid} itself is installed only if you say yes when its page asks.\n\n{note}".strip())
             if self.current_view == MODULE_INDEX[mid]["view"]:
                 self._module_view_opened(MODULE_INDEX[mid]["view"])
         self._modules_refresh()
@@ -24053,17 +24255,20 @@ class BackupManagerApp(App):
         except Exception:
             return
         t.clear()
-        self._mods_rows = list(MODULE_INDEX)
-        label = {"enabled": "✅ on", "installed": "⏸ installed, off", "available": "○ not installed",
-                 "mismatch": "⚠️ wrong version — update"}
-        for mid in self._mods_rows:
-            info = MODULE_INDEX[mid]
-            f, _bad = module_file(mid)
-            st = module_state(self.state, mid)
-            if not info["view"] and st == "installed":
-                st = "enabled" if any(m in self.state.get("modules_enabled", []) for m, i in MODULE_INDEX.items()
-                                      if mid in i["requires"]) else st
-            t.add_row(info["title"], label[st], info["about"], str(f) if f else "—")
+        self._mods_rows = list(PLUGINS)
+        on = set(self.state.get("plugins_enabled") or [])
+        for pid in self._mods_rows:
+            p = PLUGINS[pid]
+            if p.get("module"):
+                ms = module_state(self.state, p["module"])
+                st = ("✅ on" if pid in on and ms in ("enabled", "installed") else
+                      "⏸ installed, off" if ms in ("enabled", "installed") else
+                      "⚠️ wrong version — update" if ms == "mismatch" else "○ not installed (download)")
+                src = "download (checked)"
+            else:
+                st, src = ("✅ on" if pid in on else "⏸ off"), "built in"
+            tools = ", ".join(f"{d} {'✓' if dep_installed(d) else '✗'}" for d in p["tools"]) or "—"
+            t.add_row(p["title"], st, tools, src)
 
     def _module_selected(self) -> str | None:
         rows = getattr(self, "_mods_rows", [])
@@ -24075,40 +24280,38 @@ class BackupManagerApp(App):
 
     def _handle_module_button(self, bid: str) -> bool:
         if bid.startswith("btn-mod-install-"):
-            self._module_install(bid[len("btn-mod-install-"):])
+            mid = bid[len("btn-mod-install-"):]
+            self._plugin_on(mid)
             return True
         if bid not in ("btn-mod-install", "btn-mod-disable", "btn-mod-remove", "btn-mod-refresh"):
             return False
         if bid == "btn-mod-refresh":
             self._modules_refresh()
             return True
-        mid = self._module_selected()
-        if not mid:
+        pid = self._module_selected()
+        if not pid:
             return True
-        info = MODULE_INDEX[mid]
-        if not info["view"]:
-            self._result(info["title"], True, "This one comes and goes with the Docker / Podman modules.")
-            return True
+        p = PLUGINS[pid]
         if bid == "btn-mod-install":
-            self._module_install(mid)
+            self._plugin_on(pid)
         elif bid == "btn-mod-disable":
-            self.state["modules_enabled"] = [m for m in self.state.get("modules_enabled", []) if m != mid]
-            save_state(self.state)
-            self._result(info["title"], True, "Turned off — it's gone from the menu pages after the app restarts.")
+            self._plugin_off(pid)
+        elif not p.get("module"):
+            self._result(p["title"], True, "This plugin is built in — there's nothing to remove; ⏸ Turn Off hides it.")
         else:
+            info = MODULE_INDEX[p["module"]]
+
             def go() -> None:
-                self.state["modules_enabled"] = [m for m in self.state.get("modules_enabled", []) if m != mid]
+                self._plugin_off(pid)
                 (MODULES_DIR / info["file"]).unlink(missing_ok=True)
-                still = [m for m in self.state["modules_enabled"] if MODULE_INDEX[m]["requires"]]
-                if not still:   # nothing needs the shared part any more
+                if not any(PLUGINS[x].get("module") and x in self.state.get("plugins_enabled", []) for x in PLUGINS):
                     for d in info["requires"]:
                         (MODULES_DIR / MODULE_INDEX[d]["file"]).unlink(missing_ok=True)
-                save_state(self.state)
                 self._modules_refresh()
-                self._result(info["title"], True, "Removed. Restart the app to clear its pages.")
-            self._confirm(f"Remove the {info['title']} module?", "Deletes its file from "
-                          f"{MODULES_DIR}. Your containers aren't touched.", "Remove", go)
-        self._modules_refresh()
+                self._result(p["title"], True, f"Removed its file from {MODULES_DIR}. Your containers aren't touched. "
+                             "(A copy in a modules/ folder next to the script, e.g. a git clone, stays.)")
+            self._confirm(f"Remove the {p['title']} plugin?", f"Deletes its downloaded file from {MODULES_DIR}. "
+                          "Your containers and the programs themselves aren't touched.", "Remove", go)
         return True
 
     # ----- restic repository repair -----

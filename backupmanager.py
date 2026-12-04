@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.57"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.58"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -282,6 +282,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     ],
     "cat-backup": [
         ("🛟 Recovery Scorecard: Am I Protected?", "view-recovery"),
+        ("🌐 All My Computers: Backup Status", "view-fleet"),
         ("🔒 Ransomware Protection: Can My Backups Be Deleted?", "view-ransom"),
         ("Restic: Backups & Schedules", "view-restic"),
         ("Borg: Backups & Schedules", "view-borg"),
@@ -2916,6 +2917,120 @@ def fetch_health(h: dict | None) -> dict:
         return {"error": (res.stderr.strip().splitlines() or ["no data"])[-1][:120]}
     data["time"] = time.time()
     return data
+
+
+FLEET_PROBE = r"""
+echo "HOST=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname)"
+echo "NOW=$(date +%s)"
+V=""
+for f in "$HOME/backupmanager/backupmanager.py" "$HOME/Downloads/backupmanager/backupmanager.py" \
+         "$HOME/.local/bin/backupmanager" /opt/backupmanager/backupmanager.py "$(command -v backupmanager 2>/dev/null)"; do
+  [ -n "$f" ] && [ -r "$f" ] || continue
+  V=$(sed -n 's/^APP_VERSION = "\([^"]*\)".*/\1/p' "$f" 2>/dev/null | head -n 1)
+  [ -n "$V" ] && break
+done
+echo "BMVER=$V"
+[ -r "$HOME/.config/backupmanager/state.json" ] && echo "BMCFG=1"
+for scope in user system; do
+  if [ "$scope" = user ]; then S="systemctl --user"; else S="systemctl"; fi
+  for u in $($S list-units --all --plain --no-legend --type=service 'restic-backup-*' 'borg-backup-*' \
+             'kopia-backup-*' 'tar-backup-*' 'rclone-sync-*' 'rclone-mount-*' 'backupmanager-*' \
+             'rclone-tui-snap-*' 2>/dev/null | awk '{print $1}'); do
+    P=$($S show -p ActiveState -p Result -p ExecMainStatus -p ExecMainExitTimestamp "$u" 2>/dev/null | tr '\n' '|')
+    TS=$($S show -p ExecMainExitTimestamp --value "$u" 2>/dev/null)
+    T=""; [ -n "$TS" ] && T=$(date -d "$TS" +%s 2>/dev/null)
+    echo "UNIT=$scope|$u|$T|$P"
+  done
+  echo "FAILED_$scope=$($S --failed --plain --no-legend 2>/dev/null | grep -c .)"
+done
+df -P -k -l -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk 'NR>1 && $2>0{print "DISK=" $6 "|" int(100*$3/$2)}'
+"""
+FLEET_STALE_DAYS = 3
+
+
+def _fleet_kind(unit: str) -> str:
+    for pre, kind in (("restic-backup-", "backup"), ("borg-backup-", "backup"), ("kopia-backup-", "backup"),
+                      ("tar-backup-", "backup"), ("backupmanager-backrest-", "backup"), ("rclone-sync-", "sync"),
+                      ("rclone-mount-", "mount"), ("rclone-tui-snap-", "snapshot"), ("backupmanager-cfgbak-", "backup")):
+        if unit.startswith(pre):
+            return kind
+    return "other"
+
+
+def parse_fleet(out: str) -> dict:
+    d: dict = {"units": [], "disks": [], "failed": 0, "version": "", "configured": False, "host": "", "now": 0}
+    for line in out.splitlines():
+        k, _, v = line.partition("=")
+        if k == "HOST":
+            d["host"] = v.strip()
+        elif k == "NOW":
+            d["now"] = int(v or 0) if v.strip().isdigit() else 0
+        elif k == "BMVER":
+            d["version"] = v.strip()
+        elif k == "BMCFG":
+            d["configured"] = True
+        elif k.startswith("FAILED_"):
+            d["failed"] += int(v) if v.strip().isdigit() else 0
+        elif k == "DISK":
+            mp, _, pct = v.rpartition("|")
+            if pct.isdigit():
+                d["disks"].append((mp, int(pct)))
+        elif k == "UNIT":
+            scope, unit, ts, rest = (v.split("|", 3) + ["", "", "", ""])[:4]
+            props = dict(x.split("=", 1) for x in rest.split("|") if "=" in x)
+            d["units"].append({"scope": scope, "unit": unit, "kind": _fleet_kind(unit),
+                               "end": int(ts) if ts.isdigit() else 0, "active": props.get("ActiveState", ""),
+                               "result": props.get("Result", ""), "status": props.get("ExecMainStatus", "")})
+    return d
+
+
+def fleet_summary(d: dict) -> dict:
+    """What a dashboard row says: ok / needs a look, and why."""
+    now = d.get("now") or time.time()
+    backups = [u for u in d["units"] if u["kind"] in ("backup", "sync", "snapshot")]
+    bad = [u for u in d["units"] if u["active"] == "failed" or (u["result"] not in ("", "success") and
+                                                                 u["kind"] != "mount")]
+    mounts_down = [u for u in d["units"] if u["kind"] == "mount" and u["active"] != "active"]
+    ends = [u["end"] for u in backups if u["end"] and u["result"] in ("", "success")]
+    newest = max(ends) if ends else 0
+    oldest = min(ends) if ends else 0
+    stale = [u for u in backups if u["kind"] == "backup" and u["end"] and now - u["end"] > FLEET_STALE_DAYS * 86400]
+    full = [(m, p) for m, p in d["disks"] if p >= 90]
+    why = []
+    if bad:
+        why.append(f"{len(bad)} job(s) failed")
+    if stale:
+        why.append(f"{len(stale)} backup(s) older than {FLEET_STALE_DAYS} days")
+    if mounts_down:
+        why.append(f"{len(mounts_down)} mount(s) down")
+    if full:
+        why.append("disk " + ", ".join(f"{m} {p}%" for m, p in full[:2]))
+    if d["failed"] and not bad:
+        why.append(f"{d['failed']} failed service(s)")
+    if not backups:
+        why.append("no backup jobs found")
+    grade = "✅" if not why else ("❌" if bad or not backups else "🟡")
+    return {"grade": grade, "why": "; ".join(why) or "all good", "jobs": len(backups), "bad": bad, "stale": stale,
+            "newest": newest, "oldest": oldest, "disk": max((p for _m, p in d["disks"]), default=0), "now": now}
+
+
+def fetch_fleet(h: dict | None) -> dict:
+    try:
+        cmd = ["bash", "-c", FLEET_PROBE] if h is None else remote_ssh(h, FLEET_PROBE, batch=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
+    except subprocess.TimeoutExpired:
+        return {"error": "timed out"}
+    except OSError as e:
+        return {"error": str(e)}
+    if h is not None and res.returncode == 255:
+        err = res.stderr.lower()
+        return {"error": "needs a key login (set it up on the SSH page)"
+                if ("permission denied" in err or "password" in err or "publickey" in err) else "unreachable"}
+    d = parse_fleet(res.stdout)
+    if not d["now"]:
+        return {"error": (res.stderr.strip().splitlines() or ["no answer"])[-1][:120]}
+    d["time"] = time.time()
+    return d
 
 
 def fmt_rate(bps: float) -> str:
@@ -7525,8 +7640,10 @@ on_exit() {
     local KIDS
     KIDS=$(jobs -rp)
     [[ -n "$KIDS" ]] && kill $KIDS 2>/dev/null
+    [[ -n "${PRE_HOOK:-}" ]] && bm_resume_containers "${PRE_HOOK%.pre.sh}.resume" 2>&1 | while IFS= read -r L; do log_msg "  $L"; done
     give_back "$RCLONE_CONFIG"
 }
+@@RESUME_BASH@@
 trap on_exit EXIT
 trap 'exit 130' INT TERM
 
@@ -7805,13 +7922,14 @@ def render_sync_script(state: dict, job: dict) -> str:
         "RCLONE_CONFIG": str(rclone_config_path()),
         "PATH": extra_path or "/usr/bin",
         "PRE_HOOK": str(HOOKS_DIR / f"sync-{job['id']}.pre.sh"),
+        "RESUME_BASH": RESUME_BASH,
     }
     out = SYNC_SCRIPT_TEMPLATE.replace("@@MARKER_FUNCS@@", marker_check_bash()).replace(
         "@@BMTAG@@", bm_tag_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
-        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA") else _bash_dq(val)
+        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out
 
@@ -12354,6 +12472,14 @@ def apply_config_restore(plan: list[dict], cats: set[str], keep_bak: bool, reena
 UPDATE_REPO = "sudoicezen/backupmanager"
 UPDATE_BRANCH = "main"
 UPDATE_SCRIPT_NAME = "backupmanager.py"
+# Signed releases: SHA256SUMS lists the script's checksum and SHA256SUMS.sig is an SSH signature of it
+# (tools/sign-release.sh). Public keys listed here — or trusted on the Updates page — are required to have signed
+# an update before it's installed. Public keys only (never a private key).
+RELEASE_SIGNERS: list[str] = []
+RELEASE_NAMESPACE = "backupmanager-release"
+SUMS_NAME = "SHA256SUMS"
+_SSH_PUBKEY_RE = re.compile(r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp\d+|sk-ssh-ed25519@openssh\.com|"
+                            r"sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+={0,3}( .*)?$")
 UPDATE_CHECK_INTERVAL = 20 * 3600  # automatic checks at most about once a day
 
 
@@ -12578,11 +12704,56 @@ def check_for_update() -> dict:
     return result
 
 
+def release_signers(state: dict) -> list[str]:
+    return [k.strip() for k in RELEASE_SIGNERS + [state.get("update_signer") or ""] if k.strip()]
+
+
+def verify_release(data: bytes, name: str, signers: list[str]) -> tuple[str, str]:
+    """Is the downloaded file the one the maintainer signed? ('signed' | 'unsigned' | 'bad', why).
+    Without a trusted key nothing is enforced ('unsigned')."""
+    try:
+        sums = _http_get(_update_url(SUMS_NAME), timeout=20, max_bytes=65536)
+    except Exception:  # noqa: BLE001
+        sums = None
+    if sums is None:
+        return ("bad" if signers else "unsigned"), "No signed checksums (SHA256SUMS) are published for this version."
+    want = next((ln.split()[0] for ln in sums.decode("utf-8", "replace").splitlines()
+                 if len(ln.split()) == 2 and ln.split()[1].lstrip("*") == name), "")
+    if want != _sha256_bytes(data):
+        return ("bad" if signers else "unsigned"), (
+            f"The download doesn't match the published SHA256SUMS for {name}" +
+            (" (not signed for this version yet)." if want else " (it isn't listed)."))
+    if not signers:
+        return "unsigned", ("Matches SHA256SUMS, but no signing key is trusted here, so the signature wasn't "
+                            "checked (🔏 Signed Updates…).")
+    if not shutil.which("ssh-keygen"):
+        return "bad", "ssh-keygen (openssh-client) isn't installed, so the signature can't be checked."
+    try:
+        sig = _http_get(_update_url(SUMS_NAME + ".sig"), timeout=20, max_bytes=65536)
+    except Exception:  # noqa: BLE001
+        return "bad", "SHA256SUMS isn't signed (no SHA256SUMS.sig)."
+    with tempfile.TemporaryDirectory(prefix="bm-verify-") as td:
+        allowed = Path(td) / "allowed_signers"
+        allowed.write_text("".join(f'{RELEASE_NAMESPACE} namespaces="{RELEASE_NAMESPACE}" {k}\n' for k in signers))
+        sigf = Path(td) / "SHA256SUMS.sig"
+        sigf.write_bytes(sig)
+        try:
+            r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(allowed), "-I", RELEASE_NAMESPACE,
+                                "-n", RELEASE_NAMESPACE, "-s", str(sigf)], input=sums, capture_output=True,
+                               timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return "bad", f"Couldn't run ssh-keygen: {e}"
+    if r.returncode == 0:
+        return "signed", "🔏 Signature checked: signed by a key you trust."
+    err = (r.stderr or r.stdout).decode("utf-8", "replace").strip().splitlines()
+    return "bad", "The signature isn't from a key you trust" + (f" ({err[-1][:120]})" if err else "") + "."
+
+
 def running_script_path() -> Path:
     return Path(os.path.abspath(sys.argv[0] if sys.argv and sys.argv[0].endswith(".py") else __file__))
 
 
-def install_update(expected_version: str) -> tuple[bool, str, str]:
+def install_update(expected_version: str, signers: list[str] | None = None) -> tuple[bool, str, str]:
     """Download the newest script and swap it in. Returns (ok, message, backup path).
 
     The download must carry the expected version and compile as Python before anything on disk
@@ -12601,6 +12772,10 @@ def install_update(expected_version: str) -> tuple[bool, str, str]:
         compile(text, str(target), "exec")
     except SyntaxError as e:
         return False, f"The downloaded file isn't valid Python (line {e.lineno}); nothing was changed.", ""
+    sig_state, sig_msg = verify_release(data, UPDATE_SCRIPT_NAME, list(signers or []))
+    if signers and sig_state != "signed":
+        return False, ("🔏 Not installed — this computer only accepts updates signed by a key it trusts.\n"
+                       f"{sig_msg}\nNothing was changed. (Updates page › 🔏 Signed Updates… to change this.)"), ""
     backup = target.with_name(f"{target.name}.bak-{APP_VERSION}")
     try:
         if not os.access(target.parent, os.W_OK) or not os.access(target, os.W_OK):
@@ -12618,7 +12793,8 @@ def install_update(expected_version: str) -> tuple[bool, str, str]:
     except OSError as e:
         return False, f"Couldn't replace {target}: {e.strerror or e}", ""
     notes = update_installed_modules(text, target.parent)
-    return True, f"Updated {target.name} to {got}." + ("\n" + "\n".join(notes) if notes else ""), str(backup)
+    return True, (f"Updated {target.name} to {got}. {sig_msg}" + ("\n" + "\n".join(notes) if notes else "")), \
+        str(backup)
 
 
 # --- MODALS ---
@@ -13302,6 +13478,20 @@ column on Real-Time Sync & Jobs says which one a job uses.
 """
 
 VIEW_HELP: dict[str, str] = {
+    "view-fleet": """
+# All My Computers: Backup Status
+
+One row for this computer and one for every host on the SSH page that has a key login. Each is asked (over SSH,
+read-only) for the state of its backup, sync, snapshot and mount services — the ones backupmanager makes:
+did the last run fail, when did each last finish, are mounts up, how full is the fullest disk, and which
+backupmanager version it has.
+
+* ✅ all good · 🟡 a backup hasn't finished in 3 days, a mount is down or a disk is over 90% · ❌ a job failed,
+  no backup jobs at all, or the host can't be reached.
+* **Enter** on a row: its jobs one by one, an SSH session, or the log of a failed job.
+
+Hosts with password logins can't be checked — set up a key on the SSH page first.
+""",
     "view-activity": """
 # Activity Log
 
@@ -14279,14 +14469,24 @@ def pre_hook_path(kind: str, job: dict) -> Path:
     return (BR_SECRET_DIR / f"{job['name']}.pre.sh") if kind == "backrest" else HOOKS_DIR / f"{job_stem(kind, job)}.pre.sh"
 
 
+RESUME_BASH = 'bm_resume_containers() {   # start / unpause the containers the pre-steps stopped — also after a failure\n    local f="$1" how cli c\n    [[ -n "$f" && -s "$f" ]] || return 0\n    while read -r how cli c; do\n        [[ -n "$c" ]] || continue\n        echo "$(date): ${how/unpause/resum}ing container $c again"\n        "$cli" "$how" "$c" >/dev/null 2>&1 || echo "$(date): WARNING: couldn\'t $how container $c — start it by hand"\n    done < "$f"\n    rm -f "$f"\n}\n'
+
+
 def pre_hook_bash(hook: str) -> str:
     """The lines a backup script runs before backing up (only does something if the hook file exists)."""
     limits = hook[:-len(".pre.sh")] + ".limits.sh" if hook.endswith(".pre.sh") else hook + ".limits.sh"
+    resume = RESUME_BASH.replace('echo "', 'echo >>"${RUN_LOG:-/dev/stderr}" "')
     return f"""# Speed limits & run conditions — backupmanager: ☰ Actions → Limits & Conditions.
 LIMITS="{limits}"
 if [[ -f "$LIMITS" ]]; then . "$LIMITS"; fi
 # Steps that run before the backup (database dumps…) — backupmanager: ☰ Actions → Pre-backup Steps.
 PRE_HOOK="{hook}"
+# Containers a step stopped for a consistent copy are started again when this script ends, however it ends.
+{resume}_bm_prev_exit() {{ _BM_PREV_EXIT=$1; }}
+_BM_PREV_EXIT=""; _BM_T="$(trap -p EXIT)"; [[ -n "$_BM_T" ]] && eval "_bm_prev_exit ${{_BM_T#trap -- }}"
+trap 'bm_resume_containers "${{PRE_HOOK%.pre.sh}}.resume"; [[ -n "$_BM_PREV_EXIT" ]] && eval "$_BM_PREV_EXIT"' EXIT
+[[ -z "$(trap -p TERM)" ]] && trap 'exit 143' TERM
+[[ -z "$(trap -p INT)" ]] && trap 'exit 130' INT
 if [[ -x "$PRE_HOOK" ]]; then
     log_line "Running pre-backup steps…"
     if ! "$PRE_HOOK" >>"$RUN_LOG" 2>&1; then
@@ -14476,8 +14676,10 @@ def presteps_summary(steps: list[dict], strict: bool = False) -> str:
     if not steps:
         return "[dim]Nothing runs before the backup.[/dim]"
     dbs = [st["container"] for st in steps if st["type"] in ("postgres", "mysql")]
-    cmds = len(steps) - len(dbs)
-    parts = ([f"dumps {', '.join(dbs)}"] if dbs else []) + ([f"{cmds} command(s)"] if cmds else [])
+    held = [c for st in steps if st["type"] == "quiesce" for c in st.get("containers") or []]
+    cmds = len([st for st in steps if st["type"] == "command"])
+    parts = ([f"dumps {', '.join(dbs)}"] if dbs else []) + ([f"{cmds} command(s)"] if cmds else []) + \
+        ([f"stops {', '.join(held)} until it's done"] if held else [])
     return "✅ Before each backup: " + "; ".join(parts) + (" (skips the backup if one fails)" if strict else "")
 
 
@@ -14487,7 +14689,11 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
     q = shlex.quote
     lines = ["#!/usr/bin/env bash", "# Pre-backup steps — generated by backupmanager; edit them there.",
              "set -o pipefail", "FAIL=0", ""]
-    for i, st in enumerate(steps, 1):
+    quiesce = [st for st in steps if st["type"] == "quiesce"]
+    if quiesce:   # the backup script starts them again when it ends (bm_resume_containers)
+        lines += ['RESUME="${BM_RESUME_FILE:-${0%.pre.sh}.resume}"', RESUME_BASH]
+    # containers are stopped last, so database dumps still find them running
+    for i, st in enumerate([x for x in steps if x["type"] != "quiesce"] + quiesce, 1):
         lines.append(f"# step {i}: {st.get('label', st['type'])}")
         if st["type"] in ("postgres", "mysql"):
             c = st["container"]
@@ -14517,9 +14723,24 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                 "else",
                 f"    rm -f \"$F.part\"; echo \"    FAILED: database dump of {c}\"; FAIL=1",
                 "fi", ""]
+        elif st["type"] == "quiesce":
+            how, back = ("pause", "unpause") if st.get("mode") == "pause" else ("stop", "start")
+            c_cli = cli or "docker"
+            for c in st.get("containers") or []:
+                lines += [
+                    f"if [[ \"$({c_cli} inspect -f '{{{{.State.Running}}}} {{{{.State.Paused}}}}' {q(c)} 2>/dev/null)\" == \"true false\" ]]; then",
+                    f"    echo \"$(date): {'pausing' if how == 'pause' else 'stopping'} container {c} for a consistent copy\"",
+                    f"    if {c_cli} {how} {'-t 60 ' if how == 'stop' else ''}{q(c)} >/dev/null; then echo {q(back + ' ' + c_cli + ' ' + c)} >> \"$RESUME\"",
+                    f"    else echo \"    FAILED: couldn't {how} {c}\"; FAIL=1; fi",
+                    "else",
+                    f"    echo \"$(date): container {c} isn't running — left as it is\"",
+                    "fi"]
+            lines.append("")
         else:
             lines += [f"echo \"$(date): running: {st['command'][:80]}\"",
                       f"bash -c {q(st['command'])} || {{ echo \"    FAILED (exit $?)\"; FAIL=1; }}", ""]
+    if quiesce:   # ▶ Test the steps: nothing backs up, so start them again straight away
+        lines += ['if [[ -n "${BM_PRESTEP_TEST:-}" ]]; then sleep 2; bm_resume_containers "$RESUME"; fi', ""]
     lines.append("exit $FAIL")
     return "\n".join(lines) + "\n"
 
@@ -20468,6 +20689,15 @@ class BackupManagerApp(App):
                 yield Label("🔍 Not backed up — places that usually matter that no job covers (Enter on one to back "
                             "it up):", classes="section-header")
                 yield DataTable(id="rec-missing")
+            with Vertical(id="view-fleet", classes="view-pane"):
+                yield Label("[bold]🌐 Are the backups running on all my computers?[/bold] This computer plus every "
+                            "host on the SSH page (key logins only): failed jobs, backups that stopped, mounts that "
+                            "are down, full disks and which backupmanager version each runs. Nothing is changed "
+                            "there — it only reads systemd's status.", classes="hint")
+                yield Label("", id="fleet-summary")
+                with Horizontal(classes="toolbar"):
+                    yield Button("🔄 Check All Now", variant="primary", id="btn-fleet-refresh")
+                yield DataTable(id="fleet-table")
             with Vertical(id="view-ransom", classes="view-pane"):
                 yield Label("[bold]🔒 Could ransomware delete your backups?[/bold] Anything that takes over this "
                             "computer can delete the backups it's allowed to delete. Each destination is checked "
@@ -20568,6 +20798,7 @@ class BackupManagerApp(App):
         self.module_row_menus["scp-table"] = self._scp_row_menu
         self.module_row_menus["rec-table"] = self._rec_row_menu
         self.module_row_menus["act-table"] = self._act_row_menu
+        self.module_row_menus["fleet-table"] = self._fleet_row_menu
         self.module_row_menus["rec-missing"] = self._rec_missing_menu
         self.module_row_menus["ransom-table"] = self._ransom_row_menu
         self.module_row_menus["dh-disks"] = self._dh_disk_menu
@@ -22572,6 +22803,8 @@ class BackupManagerApp(App):
             "mods-table": ("Plugin", "Status", "Programs it uses (installed?)", "Comes from"),
             "trash-table": ("Deleted", "What", "Name", "Files kept"),
             "act-table": ("When", "Area", "What changed", "Saved copy"),
+            "fleet-table": ("", "Computer", "Status", "backupmanager", "Jobs", "Failed", "Newest run", "Oldest run",
+                            "Fullest disk"),
             "rec-table": ("", "Folder", "Copies", "Storage", "Off-site", "Newest backup", "Proven", "Protected by"),
             "rec-missing": ("Folder", "What it is", "Note"),
             "ransom-table": ("", "Job", "Tool", "Stored at", "Why"),
@@ -26035,6 +26268,7 @@ class BackupManagerApp(App):
             items.append(("▶ Test the steps now", "test"))
         items += [("🔍 Detect databases in this job's folders", "detect"),
                   ("➕ Add a database dump by hand", "db"),
+                  ("⏸ Stop containers while it runs (consistent copy)…", "quiesce"),
                   ("➕ Add a command", "cmd")]
         if steps:
             items.append(("🗑 Remove a step", "remove"))
@@ -26050,6 +26284,10 @@ class BackupManagerApp(App):
                     return
                 ok, out = install_pre_hook(kind, job)
                 save_state(self.state)
+                if ok and any(st.get("type") == "quiesce" for st in job.get("pre_steps") or []):
+                    out2 = self._quiesce_script_update(kind, job)
+                    if out2:
+                        out = f"{out} {out2}"
                 self.set_status(("✅ " if ok else "❌ ") + (msg or out))
             if reopen:
                 self._presteps_dialog(kind, job, draft_cb)
@@ -26067,6 +26305,8 @@ class BackupManagerApp(App):
                 self._presteps_add_db(kind, job, saved)
             elif a == "cmd":
                 self._presteps_add_cmd(kind, job, saved)
+            elif a == "quiesce":
+                self._presteps_add_quiesce(kind, job, saved)
             elif a == "remove":
                 self.push_screen(ActionMenuModal([(st.get("label", st["type"]), str(i)) for i, st in enumerate(steps)],
                                                  None, "🗑 Remove which step?"),
@@ -26086,8 +26326,9 @@ class BackupManagerApp(App):
                 else:
                     install_pre_hook(kind, job)
                     hook = pre_hook_path(kind, job)
-                cmd = ["sudo", "-n", "bash", str(hook)] if kind == "backrest" else ["bash", str(hook)]
-                self._engine_restore_run("🗄️ Testing pre-backup steps", cmd, dict(os.environ))
+                cmd = ["sudo", "-n", "env", "BM_PRESTEP_TEST=1", "bash", str(hook)] if kind == "backrest" else \
+                    ["bash", str(hook)]
+                self._engine_restore_run("🗄️ Testing pre-backup steps", cmd, {**os.environ, "BM_PRESTEP_TEST": "1"})
 
         self.push_screen(ActionMenuModal(items, None, title), go)
 
@@ -26212,6 +26453,80 @@ class BackupManagerApp(App):
             saved(f"Added: {st['label']}. Choose ▶ Test the steps now to try it.")
 
         self.push_screen(FormModal("🗄️ Add a database dump", fields, "Add", "success", validate), go)
+
+    def _quiesce_script_update(self, kind: str, job: dict) -> str:
+        """Scripts written before 2026.12.04.58 can't start stopped containers again: rewrite this job's."""
+        try:
+            if kind == "backrest":
+                ok, m = install_br_job(job, None)
+            elif kind == "sync":
+                ok, m = apply_sync_job(self.state, job)
+            elif kind in ("restic", "borg", "kopia", "tar"):
+                ok, m = self._regenerate_job(kind, job)
+            else:
+                return ""
+        except Exception as e:  # noqa: BLE001
+            ok, m = False, str(e)
+        return "" if ok else f"⚠️ The job's script couldn't be updated ({m}) — open the job and Save."
+
+    def _presteps_add_quiesce(self, kind: str, job: dict, saved) -> None:
+        """Stop (or pause) containers before the backup and start them again after — files of a stopped app are
+        a consistent copy; a running database's files usually are not."""
+        cli = _container_cli()
+        if not cli:
+            self._result("⏸ Stop containers", False, "Docker / Podman isn't available (or needs a password).")
+            return
+        if kind not in ("backrest",) and cli[0] == "sudo":
+            self._result("⏸ Stop containers", False,
+                         "Your user can't run docker without sudo, and this job runs as you — it couldn't stop or "
+                         "start them. Add yourself to the docker group (sudo usermod -aG docker $USER, then log out "
+                         "and in), or use a root-run job.")
+            return
+        rc, out = _run_quiet(cli + ["ps", "-a", "--format", "{{.Names}}\t{{.Image}}\t{{.State}}"], timeout=20)
+        conts = [l.split("\t") for l in out.splitlines() if l.count("\t") >= 2] if rc == 0 else []
+        if not conts:
+            self._result("⏸ Stop containers", False, "No containers found.")
+            return
+        folders = [os.path.realpath(os.path.expanduser(f)) for f in self._job_folders(kind, job)]
+        rc2, mo = _run_quiet(cli + ["inspect", "-f", "{{.Name}}|{{range .Mounts}}{{.Source}};{{end}}"] +
+                             [c[0] for c in conts], timeout=30)
+        related = set()
+        for line in mo.splitlines() if rc2 == 0 else []:
+            name, _, srcs = line.partition("|")
+            for src in filter(None, srcs.split(";")):
+                if any(_inside(src, f) or _inside(f, src) for f in folders):
+                    related.add(name.lstrip("/"))
+        have = {c for st in job.get("pre_steps") or [] if st["type"] == "quiesce" for c in st.get("containers") or []}
+        rows = [(f"{n}  ({img}, {state})" + ("  ✓ its data is in this job's folders" if n in related else ""), n)
+                for n, img, state, *_ in conts if n not in have]
+        if not rows:
+            self._result("⏸ Stop containers", True, "Every container is already stopped by this job's steps.")
+            return
+        hint = ("Tick the containers to stop before each backup — they're started again when it ends, even if it "
+                "fails. Ones not running then are left alone. ✓ = keeps its data in what this job backs up.\n"
+                "Downtime = the backup's length; with restic / borg that's usually minutes after the first run. "
+                "For a big database, a dump (🔍 Detect databases) avoids the downtime.")
+
+        def pick(chosen: list[str] | None) -> None:
+            if not chosen:
+                return
+
+            def mode(m: str | None) -> None:
+                if m is None:
+                    return
+                job.setdefault("pre_steps", []).append({
+                    "type": "quiesce", "containers": list(chosen), "mode": m,
+                    "label": f"{'Pause' if m == 'pause' else 'Stop'} {', '.join(chosen)} during the backup "
+                             "(started again after)"})
+                saved(f"Added: {'pause' if m == 'pause' else 'stop'} {', '.join(chosen)} while it runs. "
+                      "▶ Test the steps stops and restarts them once.")
+            self.push_screen(ActionMenuModal([
+                ("⏹ Stop them (safest: everything is written to disk)", "stop"),
+                ("⏸ Pause them (faster: frozen in place, connections kept)", "pause")], None,
+                "⏸ Stop or pause?"), mode)
+
+        self.push_screen(JobChecklistModal("⏸ Stop containers during the backup", rows, related & {r[1] for r in rows},
+                                           hint, "➕ Add Selected", None), pick)
 
     def _presteps_add_cmd(self, kind: str, job: dict, saved) -> None:
         fields = [{"kind": "input", "id": "cmd", "label": "Command (runs with bash; "
@@ -26784,6 +27099,83 @@ class BackupManagerApp(App):
                 return
             b.post_message(Button.Pressed(b))
         self.call_after_refresh(press)
+
+    # ----- 🌐 All My Computers -----
+    def _fleet_refresh(self) -> None:
+        try:
+            self.query_one("#fleet-summary", Label).update("⏳ Asking every computer (key logins only)…")
+        except Exception:
+            return
+        self._fleet_worker()
+
+    @work(thread=True, exclusive=True, group="fleet")
+    def _fleet_worker(self) -> None:
+        hosts = self.call_from_thread(self._health_all_hosts)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            res = list(ex.map(lambda x: (x[0], x[1], x[2], fetch_fleet(x[2])), hosts))
+        self.call_from_thread(self._fleet_show, res)
+
+    def _fleet_show(self, res: list) -> None:
+        self._fleet_rows = res
+        try:
+            t = self.query_one("#fleet-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        mine = APP_VERSION
+        n_ok = n_warn = n_bad = 0
+        for _key, label, _h, d in res:
+            if d.get("error"):
+                n_bad += 1
+                t.add_row("❌", label, d["error"], "", "", "", "", "", "")
+                continue
+            s = fleet_summary(d)
+            n_ok += s["grade"] == "✅"
+            n_warn += s["grade"] == "🟡"
+            n_bad += s["grade"] == "❌"
+            ver = d["version"] or ("—" if not d["configured"] else "?")
+            if d["version"] and d["version"] != mine:
+                vt = lambda v: tuple(int(x) for x in re.findall(r"\d+", v))  # noqa: E731
+                ver += " (older)" if vt(d["version"]) < vt(mine) else " (newer)"
+            age = lambda ts: fmt_age((s["now"] - ts) / 86400) if ts else "never"  # noqa: E731
+            t.add_row(s["grade"], label, s["why"][:70], ver, str(s["jobs"]), str(len(s["bad"])), age(s["newest"]),
+                      age(s["oldest"]), f"{s['disk']}%", )
+        self.query_one("#fleet-summary", Label).update(
+            f"✅ {n_ok} fine · 🟡 {n_warn} need a look · ❌ {n_bad} failing or unreachable — "
+            f"checked {time.strftime('%H:%M')}. Hosts come from the SSH page; Enter on one for its jobs.")
+
+    def _fleet_row_menu(self) -> list:
+        r = self._table_row("fleet-table", getattr(self, "_fleet_rows", []))
+        if not r:
+            return []
+        _key, label, h, d = r
+
+        def details() -> None:
+            if d.get("error"):
+                self._show_text(f"🌐 {label}", d["error"])
+                return
+            s = fleet_summary(d)
+            lines = [f"{label}  —  {s['why']}", f"backupmanager: {d['version'] or 'not found'}", ""]
+            for u in sorted(d["units"], key=lambda u: (u["kind"], u["unit"])):
+                when = fmt_age((s["now"] - u["end"]) / 86400) if u["end"] else "never finished"
+                flag = "❌" if u in s["bad"] else ("🟡" if u in s["stale"] else "✅")
+                lines.append(f"{flag} {u['unit']}  ({u['scope']}, {u['kind']})  last ended {when}, "
+                             f"{u['active']}, result {u['result'] or '—'}")
+            lines += ["", "Disks: " + ", ".join(f"{m} {p}%" for m, p in d["disks"])]
+            self._show_text(f"🌐 {label}", "\n".join(lines))
+        items = [("🔍 Its jobs and what's wrong", details)]
+        if h is not None:
+            items.append(("🖥 Open an SSH session", lambda: self._ssh_open_session(h, "")))
+            bad = [] if d.get("error") else fleet_summary(d)["bad"]
+            if bad:
+                u = bad[0]
+                sc = "--user " if u["scope"] == "user" else ""
+                items.append((f"📜 Show the log of {u['unit']}", lambda: self._ssh_open_session(
+                    h, f"journalctl {sc}-u {u['unit']} -n 80 --no-pager; read -r -p 'Enter to close' _")))
+        else:
+            items.append(("🛟 Open this computer's Recovery Scorecard", lambda: self._switch_to_view("view-recovery")))
+        items.append(("🔄 Check again", self._fleet_refresh))
+        return items
 
     # ----- 🕘 Activity Log -----
     def _act_refresh(self) -> None:
@@ -27433,6 +27825,8 @@ class BackupManagerApp(App):
             self._rec_refresh()
         if view_id == "view-activity":
             self._act_refresh()
+        if view_id == "view-fleet" and not getattr(self, "_fleet_rows", None):
+            self._fleet_refresh()
         if view_id == "view-ransom":
             self._ransom_refresh()
         if view_id == "view-schedule":
@@ -33073,6 +33467,7 @@ class BackupManagerApp(App):
                 yield Button("🔄 Check Now", variant="primary", id="btn-upd-check")
                 yield Button("⬇ Download & Install", variant="success", id="btn-upd-install", disabled=True)
                 yield Button("Skip This Version", id="btn-upd-skip", disabled=True)
+                yield Button("🔏 Signed Updates…", id="btn-upd-signing")
             yield Checkbox("Check for updates when backupmanager starts (at most once a day)",
                            value=bool(self.state.get("update_check", True)), id="upd-auto")
             yield Label("What's new:", classes="section-header")
@@ -33207,6 +33602,8 @@ class BackupManagerApp(App):
             save_state(self.state)
             self.query_one("#btn-update-available", Button).add_class("hidden")
             self.set_status(f"Skipping {info.get('latest')} — you'll be told about the next version after it.")
+        elif bid == "btn-upd-signing":
+            self._update_signing()
         elif bid == "btn-upd-install":
             info = getattr(self, "update_info", None) or {}
             if not info.get("newer"):
@@ -33215,16 +33612,65 @@ class BackupManagerApp(App):
                           f"Downloads backupmanager.py {info['latest']} from GitHub and replaces "
                           f"[bold]{running_script_path()}[/bold]. Your current version is kept as "
                           f"{running_script_path().name}.bak-{APP_VERSION}, and your settings and jobs are untouched."
-                          "\n\nbackupmanager restarts afterwards.",
+                          + ("\n\n🔏 It's only installed if it was signed by a key you trust."
+                             if release_signers(self.state) else
+                             "\n\n[dim]Signatures aren't checked (no trusted key — 🔏 Signed Updates…).[/dim]")
+                          + "\n\nbackupmanager restarts afterwards.",
                           "Download & Install", lambda: self._update_install_worker(info["latest"]), variant="success")
         else:
             return False
         return True
 
+    def _update_signing(self) -> None:
+        cur = (self.state.get("update_signer") or "").strip()
+        pubs = []
+        for f in sorted((HOME / ".ssh").glob("*.pub")) if (HOME / ".ssh").is_dir() else []:
+            try:
+                line = f.read_text().strip().splitlines()[0]
+            except (OSError, IndexError):
+                continue
+            if _SSH_PUBKEY_RE.match(line):
+                pubs.append((f"{f.name}  ({line.split()[0]} …{line.split()[1][-12:]})", line))
+        opts = [("Keep as it is" if cur else "Don't check signatures (accept any update)", "keep" if cur else "none")]
+        if cur:
+            opts.append(("Stop checking signatures (accept any update)", "none"))
+        opts += [(f"Trust {lbl}", k) for lbl, k in pubs] + [("Paste a public key below", "paste")]
+        fields = [
+            {"kind": "note", "value": (
+                "When a key is trusted, an update is installed only if [bold]SHA256SUMS[/bold] on GitHub is signed by "
+                "that key and the download matches it. Whoever publishes the releases signs them with "
+                "[bold]tools/sign-release.sh[/bold] (an ssh-keygen signature) and you trust their PUBLIC key here.\n"
+                + (f"Trusted now: [bold]{cur.split()[0]} …{cur.split()[1][-16:]}[/bold]" if cur and len(cur.split()) > 1
+                   else "[yellow]No key is trusted — updates are checked for a valid version and valid Python "
+                        "only.[/yellow]")
+                + ("\nAlso trusted (built in): " + ", ".join(k.split()[0] for k in RELEASE_SIGNERS)
+                   if RELEASE_SIGNERS else ""))},
+            {"kind": "select", "id": "pick", "label": "Signing key:", "options": opts, "value": opts[0][1]},
+            {"kind": "input", "id": "key", "label": "…or paste a public key (ssh-ed25519 AAAA… comment):", "value": ""},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if v["pick"] == "paste" and not _SSH_PUBKEY_RE.match(v["key"].strip()):
+                return "That doesn't look like an SSH public key (it starts with ssh-ed25519, ssh-rsa or ecdsa-…)."
+            if v["pick"] == "paste" and "PRIVATE KEY" in v["key"]:
+                return "That's a private key — never paste it anywhere. Use the .pub file."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v or v["pick"] == "keep":
+                return
+            new = "" if v["pick"] == "none" else (v["key"].strip() if v["pick"] == "paste" else v["pick"])
+            self.state["update_signer"] = new
+            save_state(self.state)
+            self._result("🔏 Signed updates", True,
+                         "Updates must now be signed by that key (and match SHA256SUMS)." if new else
+                         "Signatures are no longer checked.")
+        self.push_screen(FormModal("🔏 Signed updates", fields, "Save", "primary", validate), go)
+
     @work(thread=True, exclusive=True, group="update-install")
     def _update_install_worker(self, version: str) -> None:
         self.call_from_thread(self.set_status, f"⬇ Downloading backupmanager {version}…")
-        ok, msg, backup = install_update(version)
+        ok, msg, backup = install_update(version, release_signers(self.state))
         self.call_from_thread(self._update_installed, ok, msg, backup)
 
     def _update_installed(self, ok: bool, msg: str, backup: str) -> None:
@@ -36436,6 +36882,9 @@ class BackupManagerApp(App):
                 self._show_text("📖 Protecting backups from ransomware", RANSOM_GUIDE)
             else:
                 self._ransom_refresh()
+            return
+        if bid == "btn-fleet-refresh":
+            self._fleet_refresh()
             return
         if bid in ("btn-rec-sheet", "btn-act-sheet"):
             self._recovery_sheet_make()

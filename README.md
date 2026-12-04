@@ -282,13 +282,37 @@ that folder to `~/.config/backupmanager` and leaves a link at the old name, so e
 scripts and password files keep working. Snapshot schedules created earlier keep their original
 `rclone-tui-snap-*` timer names.
 
+## Signed releases (optional)
+
+To make your computers accept only updates you signed:
+
+1. After the last change of a release, run `tools/sign-release.sh` (uses `~/.ssh/id_ed25519`, or pass another
+   private key). It writes `SHA256SUMS` and `SHA256SUMS.sig`; commit and push both with the release.
+2. On each computer: *Logs & System › Check for Updates › 🔏 Signed Updates…* and trust that key's **public**
+   key (`.pub`).
+
+From then on an update that isn't signed by that key — or doesn't match `SHA256SUMS` — is refused and nothing
+changes. Plugins are already pinned by checksum inside the script, so they're covered too.
+
 ## Changelog
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.57
+### 2026.12.02.10 – 2026.12.04.58
 
 **New**
+- **🌐 All My Computers: Backup Status** (2026.12.04.58, Backups): this computer and every SSH host with a key
+  login, in one table — failed backup / sync jobs, backups that haven't finished in 3 days, mounts that are down,
+  the fullest disk and which backupmanager version each runs. Read-only (systemd status over SSH). Enter on a
+  row: its jobs one by one, an SSH session, or the log of the failed job.
+- **⏸ Stop containers while a backup runs** (2026.12.04.58, a job's Pre-backup / Pre-sync Steps): pick the
+  containers (the ones whose data is in the job's folders are ticked) and stop — or pause — them for a
+  consistent copy. They're started again when the backup ends, even when it fails or is cancelled; ones that
+  weren't running are left alone; database dumps still run first. ▶ Test the steps stops and restarts them once.
+- **🔏 Signed updates** (2026.12.04.58, Check for Updates › 🔏 Signed Updates…): trust a maintainer's SSH
+  public key and an update is installed only if `SHA256SUMS` is signed by that key and the download matches.
+  Releases are signed with `tools/sign-release.sh` (an `ssh-keygen -Y sign` signature); CI warns when
+  `SHA256SUMS` is out of date. Without a trusted key nothing changes.
 - **🕘 Activity Log: What Changed (and Undo)** (2026.12.04.57, Logs & System): every change made with the tool —
   jobs, mounts, SSH hosts and tunnels added / edited / removed, settings and notifications, firewall changes,
   compose / .env edits, rclone remotes renamed or deleted, commands run as admin. Secrets show as *(hidden)*.

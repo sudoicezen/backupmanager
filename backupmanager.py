@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.31"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.32"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -11206,7 +11206,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "4762339dec906f7ed005232c0945acd0d8d1b305ea269ce074105ed7f02e369f", "requires": [], "view": "",
+                         "sha256": "28f5fe9c611ee6f3a96dbfe56f1abc8335e35f7a008324e3808753ed7fbd108a", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -11844,7 +11844,8 @@ class ResticJobModal(ModalScreen[dict | None]):
         with Container(id="modal-box-wide"):
             yield Label(
                 f"🛡️ Edit Restic Backup Job: {j.get('name')}" if self.existing
-                else ("📥 Import Existing Restic Repository" if self.prefill else "🛡️ Create Restic Backup Job & Schedule"),
+                else ("📥 Import Existing Restic Repository" if self.prefill and not self.prefill.get("_new")
+                      else "🛡️ Create Restic Backup Job & Schedule"),
                 classes="modal-title",
             )
             if self.notice:
@@ -24166,9 +24167,27 @@ class BackupManagerApp(App):
     def _modules_startup(self) -> None:
         self.module_row_menus: dict = getattr(self, "module_row_menus", {})
         self.loaded_modules: dict = getattr(self, "loaded_modules", {})
+        stale = []
         for mid in list(self.state.get("modules_enabled", [])):
-            if MODULE_INDEX.get(mid, {}).get("view"):
+            if not MODULE_INDEX.get(mid, {}).get("view"):
+                continue
+            need = [d for d in MODULE_INDEX[mid]["requires"] + [mid]
+                    if module_state(self.state, d) in ("available", "mismatch")]
+            if need:
+                stale.append((mid, need))      # this version expects newer plugin files: fetch them quietly
+            else:
                 self._module_activate(mid, quiet=True)
+        if stale:
+            def work() -> None:
+                for mid, need in stale:
+                    errs = [e for d in need for ok, e in [download_module(d)] if not ok]
+                    if errs:
+                        self.call_from_thread(self.notify, f"Couldn't update the {MODULE_INDEX[mid]['title']} plugin "
+                                              f"files ({errs[0][:120]}) — 🧩 Plugins can retry.", severity="warning",
+                                              timeout=12)
+                    else:
+                        self.call_from_thread(self._module_activate, mid, True)
+            self.run_worker(work, thread=True, group="mod-update")
 
     def _module_activate(self, mid: str, quiet: bool = False) -> bool:
         info = MODULE_INDEX[mid]

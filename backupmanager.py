@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.08"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.09"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -22798,9 +22798,12 @@ class BackupManagerApp(App):
     # ----- Backrest plan → this computer's rclone config -----
     def _br_use_user_conf(self, job: dict) -> None:
         if _uses_own_rclone_conf(job):
-            self.set_status(f"✅ {job['name']} already uses this computer's rclone config.")
+            self._result("Already using your rclone config", True,
+                         f"{job['name']} already uses this computer's rclone config ({job.get('rclone_conf') or rclone_config_path()})"
+                         " — nothing to switch. Remote Setup's edit, test, reconnect and rename cover it.")
             return
         if not self._prime_sudo():
+            self._result("rclone config", False, "Switching needs your sudo password (the plan runs as root).")
             return
         self._confirm("🔗 Use this computer's rclone config",
                       f"[bold]{job['name']}[/bold] uses a remote from Backrest's rclone config ({job['rclone_conf']}). "
@@ -29960,8 +29963,11 @@ class BackupManagerApp(App):
                 self._retention_preview("restic", job)
             return
         if bid == "btn-restic-userconf":   # a Backrest row is routed to btn-br-userconf above
-            self.set_status("This is for plans imported from Backrest (⟵ Backrest rows) — your own restic jobs "
-                            "already use this computer's rclone config.")
+            job = self._table_row("restic-table", self.state.get("restic_jobs", []))
+            self._result("Already using your rclone config", True,
+                         f"{(job or {}).get('name', 'This job')} is one of your own restic jobs — it already uses this "
+                         f"computer's rclone config ({rclone_config_path()}), so there's nothing to switch.\n\n"
+                         "This action is for plans imported from Backrest (the rows marked ⟵ Backrest).")
             return
         if bid in ("btn-restic-limits", "btn-restic-drill", "btn-restic-unlock", "btn-restic-repair"):
             job = self._table_row("restic-table", self.state.get("restic_jobs", []))

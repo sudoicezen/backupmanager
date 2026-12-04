@@ -285,9 +285,25 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.04
+### 2026.12.02.10 – 2026.12.04.07
 
 **New**
+- **Backrest import uses your rclone config** (2026.12.04.07): the import wizard copies each plan's remote from
+  Backrest's rclone.conf into yours (an identical one is reused; a different one with the same name is copied as
+  NAME-backrest) — on by default, with a checkbox to keep Backrest's file instead.
+- Plans imported by an older version: on start-up the app offers (once) to switch them all to your rclone config.
+- **Backrest plans and remote renames** (2026.12.04.06): renaming a remote can also rename it in the rclone config
+  your imported Backrest plans use, and those plans are updated with everything else.
+- **🔗 Use This Computer's rclone Config…** (☰ Actions on a ⟵ Backrest plan): copies the plan's remote from Backrest's
+  rclone.conf into yours (under a new name if yours already has a different one with that name) and switches the plan
+  to it, so Remote Setup's edit, test, reconnect and rename cover it. Backrest's file isn't changed. Plans that use
+  your config keep it owned by you after root runs refresh a login token.
+- **Renaming a remote updates everything that uses it** (2026.12.04.05, Remote Setup → Rename): mounts (unit
+  rewritten and restarted), sync jobs (script, cron line or real-time service), restic / borg / kopia / tar jobs
+  (scripts, check scripts, kopia connection files), Backrest plans that use this computer's rclone config, and
+  scheduled config backups — with a report of what changed.
+- **A remote's own menu** (Remotes & Discovery): Enter on (or click) a remote for Edit, Test, Reconnect, Rename,
+  Copy, Mount, Sync, Find backups, the classic `rclone config`, and Remove.
 - **A sync job's own menu** (2026.12.04.04, Real-time Sync & Jobs page): Enter on (or click) a job for ▶ Sync this
   job now, ✏️ Edit, 🔄 Restart its real-time service (real-time jobs), ♻️ Rebuild the two-way baseline (two-way jobs),
   🧷 its .sync markers, 📜 its script, 🗑 Remove, 🧨 Remove & wipe its remote copy (jobs with a remote side). A running

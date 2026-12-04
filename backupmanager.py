@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.45"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.49"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -234,6 +234,8 @@ DEFAULT_STATE = {
     "backup_jobs": [],          # borg / kopia / tar jobs ({"engine": ..., ...})
     "snapshot_jobs": [],        # automatic ZFS / Btrfs snapshot schedules (root timers)
     "cfgbak_jobs": [],          # scheduled config backups (user timers)
+    "notify": {},               # extra notification channels (ntfy, Gotify, email) and alert settings
+    "repo_sizes": {},           # measured repository sizes (with history for growth)
     "wg_tunnels": [],           # WireGuard tunnels managed here (configs live in /etc/wireguard)
     "backrest_jobs": [],        # Backrest plans migrated to plain restic (root timers)
     "health": {"hosts": [], "interval": 10, "auto": True},  # remote health monitor (opt-in per host)
@@ -305,6 +307,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("Tool Updates (rclone, restic, ZFS…)", "view-toolupdates"),
         ("System Check: Packages & Warnings", "view-syscheck"),
         ("OS Error Alerts (Discord)", "view-osalerts"),
+        ("Notifications & Backup Alerts", "view-notify"),
     ],
 }
 
@@ -3010,6 +3013,8 @@ def backrest_plan_view(cfg: dict, plan: dict, mounts: list[dict], container_env:
             problems.append(f"{m['snap']} would be mounted over a system folder ({guard}) — refused.")
     cal, note = backrest_schedule(plan)
     prune = repo.get("prunePolicy") or {}
+    chk = repo.get("checkPolicy") or {}
+    chk_sched = backrest_schedule({"schedule": chk.get("schedule") or {"disabled": True}})[0] if chk else ""
     flags = list(plan.get("backup_flags") or plan.get("backupFlags") or [])
     return {
         "plan_id": plan.get("id", ""), "repo_id": repo.get("id", ""), "uri": uri, "env": env,
@@ -3018,6 +3023,8 @@ def backrest_plan_view(cfg: dict, plan: dict, mounts: list[dict], container_env:
         "flags": flags, "repo_flags": list(repo.get("flags") or []), "schedule": cal, "schedule_note": note,
         "retention": backrest_retention(plan), "instance": cfg.get("instance", ""),
         "max_unused": prune.get("maxUnusedPercent", 10) or 10, "problems": problems, "webhook": webhook,
+        "check": {"enabled": bool(chk_sched), "schedule": chk_sched or CHECK_DEFAULT_SCHEDULE,
+                  "percent": int(chk.get("readDataSubsetPercent") or 0)},
     }
 
 
@@ -3067,7 +3074,7 @@ notify() {{
 if [ "$1" = "--inner" ]; then
     # Inside the private namespace: nothing here is visible to the rest of the system.
 {mounts}
-    exec restic {flags} backup $2 --host {host} {tags} {excl} {bflags} {paths}
+    exec restic {flags} $BM_RESTIC_FLAGS backup $2 --host {host} {tags} {excl} {bflags} {paths}
 fi
 
 case "$1" in
@@ -3081,6 +3088,7 @@ LOG={q(str(BR_LOG_DIR))}/{base}-$(date +%Y-%m-%d_%H-%M-%S).log
 exec > >(tee -a "$LOG") 2>&1
 DRY=""; [ "$1" = "--dry-run" ] && DRY="--dry-run"
 echo "=== $(date) - backing up {', '.join(job['paths'])} (Backrest plan {job['plan_id']}) ==="
+{pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh'))).replace('log_line "', 'echo "$(date): ')}
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
 unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY"
 RC=$?
@@ -7083,6 +7091,7 @@ json_escape() {{
 
 notify_discord() {{
     local TITLE="$1" COLOR="$2" DETAIL="$3"
+    {notify_hook_line()}
     [[ -z "$DISCORD_WEBHOOK" ]] && return
     local SAFE_DETAIL=$(json_escape "$DETAIL")
     local SAFE_SRC=$(json_escape "$SOURCE_DIR")
@@ -7201,6 +7210,7 @@ for S in "${{SOURCE_DIRS[@]}}"; do
     fi
 done
 
+{pre_hook_bash(str(HOOKS_DIR / f"restic-backup-{slug}.pre.sh"))}
 OK_REPOS=()
 FAILED_REPOS=()
 for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
@@ -7592,6 +7602,7 @@ json_escape() {{
 
 notify_discord() {{
     local TITLE="$1" COLOR="$2" DETAIL="$3"
+    {notify_hook_line()}
     [[ -z "$DISCORD_WEBHOOK" ]] && return
     local SAFE_DETAIL=$(json_escape "$DETAIL")
     local SAFE_SRC=$(json_escape "$SOURCE_DIR")
@@ -7695,6 +7706,7 @@ esac
 
 require_source
 
+{pre_hook_bash(str(HOOKS_DIR) + '/$(basename "$0" .sh).pre.sh')}
 OK_REPOS=()
 FAILED_REPOS=()
 NOTES=""
@@ -11272,6 +11284,20 @@ read-only archive, scripts, container data, SSH folder repair — or your own ow
   protected: they need an override box and typing the folder name.
 """,
 
+    "view-notify": """
+# Notifications & Backup Alerts
+
+Where backupmanager sends news about your backups — besides the Discord webhook set under Settings:
+
+- **ntfy** (ntfy.sh or your own server — phone push), **Gotify**, and **email** (any SMTP server).
+- Every backup failure (and, if you want, every success) goes to all of them.
+- **Overdue-backup alerts**: once a day, any scheduled job whose last *successful* backup is older than expected
+  (daily jobs: more than ~2 days) is reported — this catches a timer that silently stopped.
+- **Weekly summary**: every job's last success, repository check result and size.
+- **🧪 Send Test** checks every channel; **📰 Send Summary Now** sends the summary immediately.
+
+Tokens and the SMTP password are kept readable only by you in `~/.config/backupmanager/notify-secrets.json`.
+""",
     "view-wg": """
 # WireGuard: VPN Tunnels
 
@@ -12053,6 +12079,907 @@ def add_progress_to_restic_scripts(sudo: bool = False) -> int:
         ok, _e = _sudo_install_file(t[:j] + line + t[j:], f, "0700")
         n += ok
     return n
+
+
+# =========================================================================================
+# --- PRE-BACKUP STEPS (database dumps…) and REPOSITORY CHECKS ---
+# =========================================================================================
+HOOKS_DIR = CONFIG_DIR / "hooks"
+
+
+def job_stem(kind: str, job: dict) -> str:
+    """Base name shared by a job's script, hook and check units."""
+    if kind == "restic":
+        return f"restic-backup-{job['name']}"
+    if kind == "backrest":
+        return br_unit_base(job)
+    return backup_unit_base(kind, job["name"])
+
+
+def pre_hook_path(kind: str, job: dict) -> Path:
+    return (BR_SECRET_DIR / f"{job['name']}.pre.sh") if kind == "backrest" else HOOKS_DIR / f"{job_stem(kind, job)}.pre.sh"
+
+
+def pre_hook_bash(hook: str) -> str:
+    """The lines a backup script runs before backing up (only does something if the hook file exists)."""
+    limits = hook[:-len(".pre.sh")] + ".limits.sh" if hook.endswith(".pre.sh") else hook + ".limits.sh"
+    return f"""# Speed limits & run conditions — backupmanager: ☰ Actions → Limits & Conditions.
+LIMITS="{limits}"
+if [[ -f "$LIMITS" ]]; then . "$LIMITS"; fi
+# Steps that run before the backup (database dumps…) — backupmanager: ☰ Actions → Pre-backup Steps.
+PRE_HOOK="{hook}"
+if [[ -x "$PRE_HOOK" ]]; then
+    log_line "Running pre-backup steps…"
+    if ! "$PRE_HOOK" >>"$RUN_LOG" 2>&1; then
+        if [[ -f "${{PRE_HOOK%.sh}}.strict" ]]; then
+            log_line "ABORTED: a pre-backup step failed (see the log)."
+            notify_discord "🛑 Backup Aborted (pre-backup step failed)" 15158332 "$(tail -n 8 "$RUN_LOG")"
+            exit 1
+        fi
+        log_line "WARNING: a pre-backup step failed — backing up anyway."
+        notify_discord "⚠️ Pre-backup step failed" 15105570 "$(tail -n 8 "$RUN_LOG")"
+    fi
+fi
+"""
+
+
+def container_cli_plain() -> str:
+    """docker or podman, usable without sudo (what a user timer can run)."""
+    for tool in ("docker", "podman"):
+        if shutil.which(tool) and _run_quiet([tool, "ps", "-q"], timeout=15)[0] == 0:
+            return tool
+    return ""
+
+
+def list_db_containers(cli: list[str]) -> list[dict]:
+    rc, out = _run_quiet(cli + ["ps", "--format", "{{.Names}}\t{{.Image}}"], timeout=20)
+    found = []
+    for line in out.splitlines() if rc == 0 else []:
+        f = line.split("\t")
+        if len(f) < 2:
+            continue
+        img = f[1].lower()
+        kind = "postgres" if any(k in img for k in ("postgres", "pgvecto", "postgis", "timescale")) else \
+            "mysql" if any(k in img for k in ("mysql", "mariadb", "percona")) else ""
+        if kind:
+            found.append({"name": f[0], "image": f[1], "kind": kind})
+    return found
+
+
+def pre_hook_script(steps: list[dict], cli: str) -> str:
+    """Bash for a job's pre-backup steps. Each dump goes to <name>-<date>.sql.gz in its folder (written to a
+    .part file first), and only the newest N are kept."""
+    q = shlex.quote
+    lines = ["#!/usr/bin/env bash", "# Pre-backup steps — generated by backupmanager; edit them there.",
+             "set -o pipefail", "FAIL=0", ""]
+    for i, st in enumerate(steps, 1):
+        lines.append(f"# step {i}: {st.get('label', st['type'])}")
+        if st["type"] in ("postgres", "mysql"):
+            c = st["container"]
+            out = st["folder"]
+            keep = max(1, int(st.get("keep", 3)))
+            prefix = re.sub(r"[^A-Za-z0-9_.-]", "_", c)
+            if st["type"] == "postgres":
+                dump = f"{cli or 'docker'} exec {q(c)} pg_dumpall --clean --if-exists --username={q(st.get('user') or 'postgres')}"
+            else:
+                dump = (f"{cli or 'docker'} exec {q(c)} sh -c "
+                        + q('D=$(command -v mariadb-dump || command -v mysqldump); '
+                            'exec "$D" --all-databases --single-transaction --routines --events -uroot '
+                            '-p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"'))
+            lines += [
+                f"OUT={q(out)}; mkdir -p \"$OUT\"",
+                f"F=\"$OUT/{prefix}-$(date +%Y-%m-%d_%H%M%S).sql.gz\"",
+                f"echo \"$(date): dumping {st['type']} in container {c} → $F\"",
+                f"if {dump} | gzip > \"$F.part\" && [ -s \"$F.part\" ]; then",
+                "    mv \"$F.part\" \"$F\"; echo \"    ok ($(du -h \"$F\" | cut -f1))\"",
+                f"    ls -1t \"$OUT\"/{prefix}-*.sql.gz 2>/dev/null | tail -n +{keep + 1} | xargs -r rm -f --",
+                "else",
+                f"    rm -f \"$F.part\"; echo \"    FAILED: database dump of {c}\"; FAIL=1",
+                "fi", ""]
+        else:
+            lines += [f"echo \"$(date): running: {st['command'][:80]}\"",
+                      f"bash -c {q(st['command'])} || {{ echo \"    FAILED (exit $?)\"; FAIL=1; }}", ""]
+    lines.append("exit $FAIL")
+    return "\n".join(lines) + "\n"
+
+
+def install_pre_hook(kind: str, job: dict) -> tuple[bool, str]:
+    """Write (or remove) a job's pre-backup steps. Backrest jobs run as root, so theirs are root-owned."""
+    steps = job.get("pre_steps") or []
+    path = pre_hook_path(kind, job)
+    strict = Path(str(path)[:-3] + ".strict")
+    if kind == "backrest":
+        if not steps:
+            subprocess.run(["sudo", "-n", "rm", "-f", str(path), str(strict)], capture_output=True)
+            return True, "No pre-backup steps."
+        ok, err = _sudo_install_file(pre_hook_script(steps, "docker" if shutil.which("docker") else "podman"),
+                                     path, "0700")
+        if ok:
+            if job.get("pre_strict"):
+                _sudo_install_file("", strict, "0600")
+            else:
+                subprocess.run(["sudo", "-n", "rm", "-f", str(strict)], capture_output=True)
+        return ok, err or f"Saved {len(steps)} step(s)."
+    if not steps:
+        path.unlink(missing_ok=True)
+        strict.unlink(missing_ok=True)
+        return True, "No pre-backup steps."
+    HOOKS_DIR.mkdir(parents=True, exist_ok=True)
+    path.write_text(pre_hook_script(steps, container_cli_plain() or "docker"))
+    path.chmod(0o700)
+    if job.get("pre_strict"):
+        strict.write_text("")
+    else:
+        strict.unlink(missing_ok=True)
+    return True, f"Saved {len(steps)} step(s)."
+
+
+def add_pre_hook_to_scripts(sudo: bool = False) -> int:
+    """Older generated scripts don't call pre-backup steps yet: add the call (it does nothing without steps)."""
+    n = 0
+    if not sudo:
+        for f in list(SCRIPTS_DIR.glob("restic-backup-*.sh")) + [x for e in ("borg", "kopia", "tar")
+                                                                  for x in SCRIPTS_DIR.glob(f"{e}-backup-*.sh")]:
+            try:
+                t = f.read_text()
+                if "\nOK_REPOS=()\n" not in t or "LIMITS=" in t:
+                    continue
+                if "PRE_HOOK=" in t:   # an earlier version added only the pre-backup steps
+                    i = t.index("# Steps that run before the backup")
+                    lim = str(HOOKS_DIR / f"{f.stem}.limits.sh")
+                    f.write_text(t[:i] + f'LIMITS="{lim}"\nif [[ -f "$LIMITS" ]]; then . "$LIMITS"; fi\n' + t[i:])
+                    n += 1
+                    continue
+                snippet = pre_hook_bash(str(HOOKS_DIR / f"{f.stem}.pre.sh"))
+                i = t.index("\nOK_REPOS=()\n") + 1
+                f.write_text(t[:i] + snippet + "\n" + t[i:])
+                n += 1
+            except (OSError, ValueError):
+                continue
+        return n
+    for f in ROOT_LIB_DIR.glob("backupmanager-backrest-*.sh") if ROOT_LIB_DIR.is_dir() else []:
+        rc, t = _run_quiet(["sudo", "-n", "cat", str(f)], timeout=10)
+        marker = "\nunshare --mount"
+        if rc != 0 or "PRE_HOOK=" in t or marker not in t:
+            continue
+        name = f.stem[len("backupmanager-backrest-"):]
+        snippet = pre_hook_bash(str(BR_SECRET_DIR / f"{name}.pre.sh")).replace(
+            'log_line "', 'echo "$(date): ').replace("log_line '", "echo '")
+        i = t.index(marker) + 1
+        ok, _e = _sudo_install_file(t[:i] + snippet + "\n" + t[i:], f, "0700")
+        n += ok
+    return n
+
+
+# --- repository checks ---
+CHECK_DEFAULT_SCHEDULE = "*-*-01 03:30:00"   # monthly, like Backrest's default
+
+
+def check_unit_base(kind: str, job: dict) -> str:
+    return f"backupmanager-check-{job_stem(kind, job)}"
+
+
+def check_script(kind: str, job: dict, state: dict) -> str:
+    """A script that verifies a job's repositories and reports problems to Discord."""
+    q = shlex.quote
+    c = job.get("check") or {}
+    pct = max(0, min(100, int(c.get("percent", 5) or 0)))
+    base = check_unit_base(kind, job)
+    if kind == "backrest":
+        log_dir, webhook = BR_LOG_DIR, job.get("webhook", "")
+    else:
+        log_dir = RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind)
+        webhook = job_webhook(state, job)
+    head = [
+        "#!/usr/bin/env bash",
+        f"# backupmanager: repository check for {kind} job '{job['name']}'",
+        "set -o pipefail",
+        f"LOG_DIR={q(str(log_dir))}; mkdir -p \"$LOG_DIR\"",
+        f"LOG=\"$LOG_DIR/check-{job_stem(kind, job)}-$(date +%Y-%m-%d_%H-%M-%S).log\"",
+        "exec > >(tee -a \"$LOG\") 2>&1",
+        f"WEBHOOK={q(webhook or '')}",
+        "notify() { [ -z \"$WEBHOOK\" ] && return 0; command -v curl >/dev/null || return 0;",
+        "  curl -s -m 20 -H 'Content-Type: application/json' -X POST \"$WEBHOOK\" "
+        "-d \"{\\\"embeds\\\":[{\\\"title\\\":\\\"$1\\\",\\\"description\\\":\\\"$2\\\",\\\"color\\\":15158332}]}\" "
+        ">/dev/null 2>&1; }",
+        "FAILED=()",
+        f"echo \"=== $(date) — checking {kind} job '{job['name']}' ===\"",
+    ]
+    body: list[str] = []
+    if kind == "backrest":
+        secret = BR_SECRET_DIR / job["name"]
+        body += [f"export RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')} RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}",
+                 f"[ -f {q(str(secret) + '.env')} ] && {{ set -a; . {q(str(secret) + '.env')}; set +a; }}"]
+        if job.get("rclone_conf"):
+            body.append(f"export RCLONE_CONFIG={q(job['rclone_conf'])}")
+        repos = [(job["uri"], None)]
+    else:
+        repos = [(r["repo"], r.get("password_file")) for r in restic_repos(job)]
+    for repo, pf in repos:
+        if kind in ("restic", "backrest"):
+            env = f"RESTIC_REPOSITORY={q(repo)}" + (f" RESTIC_PASSWORD_FILE={q(pf)}" if pf else "")
+            cmd = f"env {env} restic check" + (f" --read-data-subset={pct}%" if pct else "")
+        elif kind == "borg":
+            cmd = (f"env BORG_REPO={q(repo)} BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf or ''))} "
+                   f"BORG_RSH='ssh -o BatchMode=yes' BORG_RELOCATED_REPO_ACCESS_IS_OK=yes borg check"
+                   + (" --verify-data" if c.get("thorough") else ""))
+        elif kind == "kopia":
+            cmd = (f"env KOPIA_CONFIG_PATH={q(str(kopia_config_path(job, repo)))} KOPIA_PASSWORD=\"$(cat {q(pf or '')})\" "
+                   f"KOPIA_CHECK_FOR_UPDATES=false kopia snapshot verify --verify-files-percent={pct}")
+        else:  # tar: unpack the newest archive into a temporary folder and count what's in it
+            script = backup_script_path("tar", job["name"])
+            idx = [r["repo"] for r in restic_repos(job)].index(repo) + 1
+            cmd = (f"bash -c {q(f'N=$(REPO_INDEX={idx} {shlex.quote(str(script))} --list | grep -E \"[.]tar\" | sort | tail -n 1); '
+                                 f'[ -n \"$N\" ] || {{ echo \"no archives\"; exit 1; }}; T=$(mktemp -d); '
+                                 f'echo \"unpacking $N to test it…\"; REPO_INDEX={idx} {shlex.quote(str(script))} --restore \"$N\" \"$T\" '
+                                 f'>/dev/null && echo \"ok: $(find \"$T\" -type f | wc -l) files readable\"; R=$?; rm -rf \"$T\"; exit $R')}")
+        body += [f"echo; echo \">>> {repo}\"",
+                 f"if {cmd}; then echo \"✅ {repo}: OK\"; else echo \"❌ {repo}: PROBLEMS FOUND\"; FAILED+=({q(repo)}); fi"]
+    tail = ["echo",
+            "if [ ${#FAILED[@]} -gt 0 ]; then",
+            f"  notify \"❌ Repository check failed — {kind} job {job['name']} on $(hostname)\" \"${{FAILED[*]}}\"",
+            "  echo \"=== RESULT: problems in ${FAILED[*]} ===\"; exit 1",
+            "fi",
+            "echo \"=== RESULT: all repositories OK ===\""]
+    return "\n".join(head + body + tail) + "\n"
+
+
+def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
+    """Write the check script and (when scheduled) its timer. Returns (ok, message, script path)."""
+    base = check_unit_base(kind, job)
+    c = job.get("check") or {}
+    text = check_script(kind, job, state)
+    if kind == "backrest":
+        script = ROOT_LIB_DIR / f"{base}.sh"
+        ok, err = _sudo_install_file(text, script, "0700")
+        if not ok:
+            return False, err, script
+        svc = f"[Unit]\nDescription=backupmanager: repository check ({job['name']})\nAfter=network-online.target\n\n" \
+              f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart={script}\n"
+        tmr = f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={c.get('schedule') or CHECK_DEFAULT_SCHEDULE}\n" \
+              "Persistent=true\nRandomizedDelaySec=30m\n\n[Install]\nWantedBy=timers.target\n"
+        _sudo_install_file(svc, Path(f"/etc/systemd/system/{base}.service"), "0644")
+        if c.get("enabled"):
+            _sudo_install_file(tmr, Path(f"/etc/systemd/system/{base}.timer"), "0644")
+            subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+            r = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", f"{base}.timer"], capture_output=True, text=True)
+            return r.returncode == 0, (r.stderr.strip() or f"Checks scheduled: {c.get('schedule')}."), script
+        subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+        subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer"], capture_output=True)
+        subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+        return True, "Scheduled checks are off.", script
+    SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    script = SCRIPTS_DIR / f"{base}.sh"
+    script.write_text(text)
+    script.chmod(0o700)
+    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    (SYSTEMD_USER_DIR / f"{base}.service").write_text(
+        f"[Unit]\nDescription=backupmanager: repository check ({job['name']})\nAfter=network-online.target\n\n"
+        f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart={script}\n")
+    timer = SYSTEMD_USER_DIR / f"{base}.timer"
+    if c.get("enabled"):
+        timer.write_text(f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={c.get('schedule') or CHECK_DEFAULT_SCHEDULE}\n"
+                         "Persistent=true\nRandomizedDelaySec=30m\n\n[Install]\nWantedBy=timers.target\n")
+        run_systemctl_user("daemon-reload")
+        ok, out = run_systemctl_user("enable", "--now", f"{base}.timer")
+        return ok, (f"Checks scheduled: {c.get('schedule')}." if ok else out), script
+    run_systemctl_user("disable", "--now", f"{base}.timer")
+    timer.unlink(missing_ok=True)
+    run_systemctl_user("daemon-reload")
+    return True, "Scheduled checks are off.", script
+
+
+def last_check_result(kind: str, job: dict) -> str:
+    log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
+    try:
+        logs = sorted(Path(log_dir).glob(f"check-{job_stem(kind, job)}-*.log"))
+    except OSError:
+        return ""
+    if not logs:
+        return "never checked"
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(logs[-1].stat().st_mtime))
+    try:
+        t = logs[-1].read_text(errors="replace")
+    except OSError:
+        return f"last check {when}"
+    if "RESULT: all repositories OK" in t:
+        return f"✅ OK on {when}"
+    if "RESULT: problems" in t:
+        return f"❌ problems found on {when}"
+    return f"⏳ unfinished check from {when}"
+
+
+# =========================================================================================
+# --- NOTIFICATIONS (Discord, ntfy, Gotify, email), BACKUP HEALTH, REPOSITORY SIZES ---
+# =========================================================================================
+NOTIFY_SECRETS = CONFIG_DIR / "notify-secrets.json"
+NOTIFY_DEFAULTS = {"ntfy_url": "", "gotify_url": "", "email_to": "", "email_from": "", "smtp_host": "",
+                   "smtp_port": 587, "smtp_user": "", "smtp_security": "starttls", "on_success": False,
+                   "digest": True, "digest_day": "Mon", "stale_alerts": True, "stale_days": 2}
+COLOR_OK = 3066993
+
+
+def notify_cfg(state: dict) -> dict:
+    return {**NOTIFY_DEFAULTS, **(state.get("notify") or {})}
+
+
+def notify_secrets() -> dict:
+    try:
+        return json.loads(NOTIFY_SECRETS.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_notify_secrets(d: dict) -> None:
+    NOTIFY_SECRETS.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(NOTIFY_SECRETS, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(d, fh)
+
+
+def send_notifications(state: dict, title: str, text: str, ok: bool = False, discord: bool = True,
+                       is_success_event: bool = False) -> list[str]:
+    """Send to every configured channel. Returns what went wrong (empty = all fine)."""
+    import urllib.request
+    cfg, sec = notify_cfg(state), notify_secrets()
+    if is_success_event and not cfg.get("on_success"):
+        return []
+    errors = []
+
+    def post(url: str, data: bytes, headers: dict) -> None:
+        req = urllib.request.Request(url, data=data, headers={"User-Agent": "backupmanager", **headers})
+        urllib.request.urlopen(req, timeout=20).read()
+
+    if discord and state.get("discord_webhook"):
+        try:
+            post(state["discord_webhook"], json.dumps({"embeds": [{"title": title, "description": text[:3800],
+                                                                   "color": COLOR_OK if ok else 15158332}]}).encode(),
+                 {"Content-Type": "application/json"})
+        except Exception as e:
+            errors.append(f"Discord: {e}")
+    if cfg.get("ntfy_url"):
+        try:
+            h = {"Title": title.encode("ascii", "ignore").decode() or "backupmanager",
+                 "Priority": "default" if ok else "high", "Tags": "white_check_mark" if ok else "warning"}
+            if sec.get("ntfy_token"):
+                h["Authorization"] = f"Bearer {sec['ntfy_token']}"
+            post(cfg["ntfy_url"], text.encode(), h)
+        except Exception as e:
+            errors.append(f"ntfy: {e}")
+    if cfg.get("gotify_url") and sec.get("gotify_token"):
+        try:
+            post(cfg["gotify_url"].rstrip("/") + "/message?token=" + sec["gotify_token"],
+                 json.dumps({"title": title, "message": text, "priority": 4 if ok else 8}).encode(),
+                 {"Content-Type": "application/json"})
+        except Exception as e:
+            errors.append(f"Gotify: {e}")
+    if cfg.get("email_to") and cfg.get("smtp_host"):
+        try:
+            import smtplib
+            from email.message import EmailMessage
+            m = EmailMessage()
+            m["Subject"], m["To"] = title, cfg["email_to"]
+            m["From"] = cfg.get("email_from") or cfg.get("smtp_user") or f"backupmanager@{socket.gethostname()}"
+            m.set_content(text)
+            port = int(cfg.get("smtp_port") or 587)
+            if cfg.get("smtp_security") == "ssl":
+                srv = smtplib.SMTP_SSL(cfg["smtp_host"], port, timeout=30)
+            else:
+                srv = smtplib.SMTP(cfg["smtp_host"], port, timeout=30)
+                if cfg.get("smtp_security") == "starttls":
+                    srv.starttls()
+            if cfg.get("smtp_user"):
+                srv.login(cfg["smtp_user"], sec.get("smtp_pass", ""))
+            srv.send_message(m)
+            srv.quit()
+        except Exception as e:
+            errors.append(f"email: {e}")
+    return errors
+
+
+def notify_hook_line() -> str:
+    """Bash line added to the scripts' notify functions: forwards each message to ntfy / Gotify / email."""
+    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3"
+    return (f'[[ -f "{CFGBAK_JOB_BIN}" ]] && ( "{py}" "{CFGBAK_JOB_BIN}" --notify "$TITLE" "$COLOR" "$DETAIL" '
+            '>/dev/null 2>&1 & )')
+
+
+def add_notify_hook_to_scripts() -> int:
+    """Existing user scripts: forward their messages to the extra channels too."""
+    n = 0
+    old = 'local TITLE="$1" COLOR="$2" DETAIL="$3"\n'
+    for f in SCRIPTS_DIR.glob("*.sh"):
+        try:
+            t = f.read_text()
+        except OSError:
+            continue
+        if old not in t or "--notify" in t:
+            continue
+        f.write_text(t.replace(old, old + "    " + notify_hook_line() + "\n"))
+        n += 1
+    return n
+
+
+# --- backup health ---
+def _job_logs(kind: str, job: dict) -> tuple[Path, str]:
+    if kind == "backrest":
+        return BR_LOG_DIR, br_unit_base(job)
+    if kind == "restic":
+        return RESTIC_LOGS_DIR, job["name"]
+    return backup_logs_dir(kind), job["name"]
+
+
+def last_backup_results(kind: str, job: dict) -> dict:
+    """Newest run's result and the time of the newest successful run, read from the job's logs."""
+    log_dir, slug = _job_logs(kind, job)
+    try:
+        pat = re.compile(rf"^{re.escape(slug)}-\d{{4}}-\d\d-\d\d")   # not another job whose name starts the same
+        logs = sorted((p for p in Path(log_dir).glob(f"{slug}-*.log") if pat.match(p.name)),
+                      key=lambda p: p.stat().st_mtime, reverse=True)[:40]
+    except OSError:
+        logs = []
+    res = {"last_time": None, "last_ok": None, "last_success": None}
+    for i, lp in enumerate(logs):
+        try:
+            with open(lp, "rb") as fh:
+                fh.seek(max(0, lp.stat().st_size - 6000))
+                tail = fh.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        ok = ("Completed " in tail and " backup " in tail) or "=== done" in tail
+        bad = "finished with errors" in tail or "backup failed" in tail or "!!!" in tail
+        if i == 0:
+            res["last_time"] = lp.stat().st_mtime
+            res["last_ok"] = True if ok and not bad else (False if bad else None)
+        if ok and not bad:
+            res["last_success"] = lp.stat().st_mtime
+            break
+    return res
+
+
+def expected_interval_days(schedule: str) -> float | None:
+    sc = (schedule or "").lower()
+    if not sc or sc == "manual":
+        return None
+    if "monthly" in sc or re.search(r"\*-\*-0?1\b", sc):
+        return 32
+    if "weekly" in sc or re.search(r"\b(mon|tue|wed|thu|fri|sat|sun)\b", sc):
+        return 8
+    return 1
+
+
+def backup_health(state: dict) -> list[dict]:
+    """One row per backup job: when it last succeeded, whether that's too long ago, last check, size."""
+    cfg = notify_cfg(state)
+    rows = []
+    jobs = [("restic", j) for j in state.get("restic_jobs", [])] + \
+        [(j.get("engine", "borg"), j) for j in state.get("backup_jobs", [])] + \
+        [("backrest", j) for j in state.get("backrest_jobs", [])]
+    now = time.time()
+    sizes = state.get("repo_sizes") or {}
+    for kind, j in jobs:
+        r = last_backup_results(kind, j)
+        sched = j.get("schedule", "manual") or "manual"
+        interval = expected_interval_days(sched)
+        age = (now - r["last_success"]) / 86400 if r["last_success"] else None
+        limit = None if interval is None else max(interval, 1) + max(0, int(cfg.get("stale_days", 2)) - 1)
+        stale = limit is not None and (age is None or age > limit)
+        key = f"{kind}:{j['name']}"
+        sz = sizes.get(key) or {}
+        rows.append({"kind": "restic (Backrest)" if kind == "backrest" else kind, "kind_raw": kind,
+                     "name": j.get("plan_id") or j["name"], "job": j, "schedule": sched, "age": age, "stale": stale,
+                     "last_ok": r["last_ok"], "last_time": r["last_time"], "last_success": r["last_success"],
+                     "check": " · ".join(x for x in (last_check_result(kind, j), last_drill_result(kind, j)) if x),
+                     "size": sz.get("bytes"), "growth": size_growth(sz), "key": key})
+    return rows
+
+
+def size_growth(sz: dict) -> str:
+    hist = sz.get("history") or []
+    if len(hist) < 2:
+        return ""
+    (t0, b0), (t1, b1) = hist[0], hist[-1]
+    days = max(1, round((t1 - t0) / 86400))
+    d = b1 - b0
+    return f"{'+' if d >= 0 else '−'}{human_size(abs(d))} in {days}d"
+
+
+def fmt_age(days: float | None) -> str:
+    if days is None:
+        return "never"
+    if days < 1 / 24:
+        return "just now"
+    if days < 1:
+        return f"{int(days * 24)}h ago"
+    return f"{days:.0f}d ago" if days >= 2 else "1d ago"
+
+
+def health_report(state: dict) -> tuple[str, int]:
+    rows = backup_health(state)
+    bad = [r for r in rows if r["stale"] or r["last_ok"] is False or r["check"].startswith("❌")]
+    lines = []
+    for r in rows:
+        flag = "❌" if r["last_ok"] is False or r["check"].startswith("❌") else "⚠️" if r["stale"] else "✅"
+        lines.append(f"{flag} {r['name']} ({r['kind']}): last success {fmt_age(r['age'])}"
+                     + (f", size {human_size(r['size'])}" if r["size"] else "")
+                     + (f" ({r['growth']})" if r["growth"] else "") + (f" — check {r['check']}" if r["check"] else ""))
+    return "\n".join(lines) or "No backup jobs.", len(bad)
+
+
+# --- repository sizes ---
+def measure_repo_size(kind: str, job: dict) -> int | None:
+    try:
+        if kind == "restic":
+            r = restic_repos(job)[0]
+            out = subprocess.run(["restic", "stats", "--mode", "raw-data", "--json"], capture_output=True, text=True,
+                                 timeout=1800, env={**os.environ, "RESTIC_REPOSITORY": r["repo"],
+                                                    "RESTIC_PASSWORD_FILE": r["password_file"]}).stdout
+            return int(json.loads(out[out.index("{"):]).get("total_size"))
+        if kind == "backrest":
+            env = [f"RESTIC_REPOSITORY={job['uri']}", f"RESTIC_PASSWORD_FILE={BR_SECRET_DIR / job['name']}.pass",
+                   f"RESTIC_CACHE_DIR={BR_CACHE_DIR}"] + ([f"RCLONE_CONFIG={job['rclone_conf']}"] if job.get("rclone_conf") else []) \
+                + [f"{k}={v}" for k, v in (job.get("env") or {}).items()]
+            rc, out = _run_quiet(["sudo", "-n", "env", *env, "restic", "stats", "--mode", "raw-data", "--json"], timeout=1800)
+            return int(json.loads(out[out.index("{"):]).get("total_size")) if rc == 0 else None
+        if kind == "borg":
+            r = restic_repos(job)[0]
+            out = subprocess.run(["borg", "info", "--json"], capture_output=True, text=True, timeout=1800,
+                                 env={**os.environ, "BORG_REPO": r["repo"], "BORG_PASSCOMMAND": f"cat {shlex.quote(r['password_file'])}",
+                                      "BORG_RELOCATED_REPO_ACCESS_IS_OK": "yes"}).stdout
+            st = json.loads(out)["cache"]["stats"]
+            return int(st.get("unique_csize") or st.get("total_unique_csize") or 0)
+        if kind == "tar":
+            repo = restic_repos(job)[0]["repo"]
+            if repo.startswith("/"):
+                return sum(f.stat().st_size for f in Path(repo).glob(f"{job['name']}-*.tar*"))
+            out = subprocess.run(["rclone", "size", "--json", "--include", f"{job['name']}-*.tar*", repo],
+                                 capture_output=True, text=True, timeout=1800).stdout
+            return int(json.loads(out).get("bytes"))
+        if kind == "kopia":
+            r = restic_repos(job)[0]
+            env = {**os.environ, "KOPIA_CONFIG_PATH": str(kopia_config_path(job, r["repo"])),
+                   "KOPIA_PASSWORD": Path(r["password_file"]).read_text().strip(), "KOPIA_CHECK_FOR_UPDATES": "false"}
+            out = subprocess.run(["kopia", "content", "stats", "--raw"], capture_output=True, text=True, timeout=1800,
+                                 env=env).stdout
+            m = re.search(r"Total Packed:\s*(\d+)", out) or re.search(r"Total Bytes:\s*(\d+)", out)
+            return int(m.group(1)) if m else None
+    except Exception:
+        return None
+    return None
+
+
+def record_repo_size(state: dict, key: str, size: int) -> None:
+    sizes = state.setdefault("repo_sizes", {})
+    e = sizes.setdefault(key, {"history": []})
+    e["bytes"], e["time"] = size, time.time()
+    e["history"] = [h for h in e["history"] if time.time() - h[0] < 90 * 86400] + [[time.time(), size]]
+
+
+# --- daily alerts / weekly digest (user timer) ---
+HEALTH_UNIT = "backupmanager-health"
+
+
+def install_health_timer(state: dict) -> tuple[bool, str]:
+    cfg = notify_cfg(state)
+    ok, err = install_job_script_copy()
+    if not ok:
+        return False, err
+    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    (SYSTEMD_USER_DIR / f"{HEALTH_UNIT}.service").write_text(
+        f"[Unit]\nDescription=backupmanager: overdue-backup alerts and weekly digest\n\n"
+        f"[Service]\nType=oneshot\nExecStart={py} {CFGBAK_JOB_BIN} --health-alerts\n")
+    timer = SYSTEMD_USER_DIR / f"{HEALTH_UNIT}.timer"
+    if cfg.get("stale_alerts") or cfg.get("digest"):
+        timer.write_text("[Unit]\nDescription=Daily backupmanager health check\n\n[Timer]\nOnCalendar=*-*-* 09:07:00\n"
+                         "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
+        run_systemctl_user("daemon-reload")
+        ok, out = run_systemctl_user("enable", "--now", f"{HEALTH_UNIT}.timer")
+        return ok, "Daily health check at 09:07." if ok else out
+    run_systemctl_user("disable", "--now", f"{HEALTH_UNIT}.timer")
+    timer.unlink(missing_ok=True)
+    run_systemctl_user("daemon-reload")
+    return True, "Health alerts and digest are off."
+
+
+def run_health_alerts() -> int:
+    state = load_state()
+    cfg = notify_cfg(state)
+    rows = backup_health(state)
+    host = socket.gethostname()
+    if cfg.get("stale_alerts"):
+        bad = [r for r in rows if r["stale"]]
+        if bad:
+            send_notifications(state, f"⚠️ Overdue backups on {host}",
+                               "\n".join(f"{r['name']} ({r['kind']}): last success {fmt_age(r['age'])}, schedule "
+                                         f"{r['schedule']}" for r in bad))
+    if cfg.get("digest") and time.strftime("%a") == cfg.get("digest_day", "Mon"):
+        text, nbad = health_report(state)
+        send_notifications(state, f"📰 Weekly backup summary — {host}" + (f" ({nbad} need attention)" if nbad else ""),
+                           text, ok=not nbad)
+    return 0
+
+
+# --- speed limits & run conditions ---
+def limits_path(kind: str, job: dict) -> Path:
+    return Path(str(pre_hook_path(kind, job))[:-len(".pre.sh")] + ".limits.sh")
+
+
+def limits_script(kind: str, lim: dict) -> str:
+    """Sourced by the backup script before it starts: skip rules (timer runs only) and limits."""
+    up, down = int(lim.get("up_kib") or 0), int(lim.get("down_kib") or 0)
+    lines = ["# Speed limits & run conditions — generated by backupmanager (☰ Actions → Limits & Conditions).",
+             "type log_line >/dev/null 2>&1 || log_line() { echo \"$(date): $*\"; }",
+             'if [[ "${BM_MANUAL:-0}" != 1 ]]; then   # Backup Now in the app ignores these rules']
+    if lim.get("window"):
+        a, b = (int(x) for x in lim["window"].split("-"))
+        lines += [f"    H=$((10#$(date +%H)))",
+                  f"    if {{ (( {a} <= {b} )) && ! (( H >= {a} && H < {b} )); }} || {{ (( {a} > {b} )) && ! (( H >= {a} || H < {b} )); }}; then",
+                  f"        log_line \"SKIPPED: outside the allowed hours ({a:02d}:00–{b:02d}:00).\"; exit 0",
+                  "    fi"]
+    if lim.get("battery"):
+        lines += ["    BAT=0; AC=0",
+                  "    for d in /sys/class/power_supply/*; do",
+                  "        [[ \"$(cat \"$d/type\" 2>/dev/null)\" == Battery ]] && BAT=1",
+                  "        [[ \"$(cat \"$d/type\" 2>/dev/null)\" =~ ^(Mains|USB)$ && \"$(cat \"$d/online\" 2>/dev/null)\" == 1 ]] && AC=1",
+                  "    done",
+                  "    if (( BAT == 1 && AC == 0 )); then log_line \"SKIPPED: running on battery.\"; exit 0; fi"]
+    if lim.get("metered"):
+        lines += ["    if command -v nmcli >/dev/null 2>&1; then",
+                  "        DEV=$(ip route show default 2>/dev/null | awk '{print $5; exit}')",
+                  "        case \"$(nmcli -g GENERAL.METERED dev show \"$DEV\" 2>/dev/null)\" in",
+                  "            yes*) log_line \"SKIPPED: the network connection is metered.\"; exit 0 ;;",
+                  "        esac",
+                  "    fi"]
+    lines.append("fi")
+    if lim.get("low_priority", True):
+        lines += ["renice -n 15 -p $$ >/dev/null 2>&1", "ionice -c 3 -p $$ >/dev/null 2>&1"]
+    if up or down:
+        rate = f"{(str(up) + 'k') if up else 'off'}:{(str(down) + 'k') if down else 'off'}"
+        lines.append(f'export RCLONE_BWLIMIT="{rate}"   # rclone-based remotes (kopia, tar, rclone: repositories)')
+        flags = (f"--limit-upload {up} " if up else "") + (f"--limit-download {down}" if down else "")
+        lines.append(f'export BM_RESTIC_FLAGS="{flags.strip()}"')
+        if kind in ("restic", "backrest"):
+            lines.append('restic() { command restic $BM_RESTIC_FLAGS "$@"; }')
+        if kind == "borg" and up:
+            lines.append(f'borg() {{ command borg --upload-ratelimit {up} "$@"; }}   # borg ≥ 1.2, ssh repositories')
+    return "\n".join(lines) + "\n"
+
+
+def install_limits(kind: str, job: dict) -> tuple[bool, str]:
+    lim = job.get("limits") or {}
+    path = limits_path(kind, job)
+    active = any(lim.get(k) for k in ("up_kib", "down_kib", "window", "battery", "metered")) or \
+        lim.get("low_priority", True)
+    if kind == "backrest":
+        if not active:
+            subprocess.run(["sudo", "-n", "rm", "-f", str(path)], capture_output=True)
+            return True, "No limits."
+        ok, err = _sudo_install_file(limits_script(kind, lim), path, "0600")
+        return ok, err or "Saved."
+    if not active:
+        path.unlink(missing_ok=True)
+        return True, "No limits."
+    HOOKS_DIR.mkdir(parents=True, exist_ok=True)
+    path.write_text(limits_script(kind, lim))
+    return True, "Saved."
+
+
+# --- restore drills: restore a few random files and compare them with the live copies ---
+def _drill_ctx(state: dict, kind: str, name: str) -> tuple[dict | None, dict | None]:
+    if kind == "backrest":
+        job = next((j for j in state.get("backrest_jobs", []) if j["name"] == name), None)
+        if not job:
+            return None, None
+        env = dict(job.get("env", {}))
+        if job.get("rclone_conf"):
+            env["RCLONE_CONFIG"] = job["rclone_conf"]
+        env["RESTIC_CACHE_DIR"] = BR_CACHE_DIR
+        return job, {"kind": "restic", "repo": job["uri"], "pass_file": str(BR_SECRET_DIR / job["name"]) + ".pass",
+                     "sudo": os.geteuid() != 0, "env": env, "flags": list(job.get("repo_flags", [])),
+                     "filter": (["--host", job["host"]] if job.get("host") else []) +
+                               (["--tag", job["tags"][0]] if job.get("tags") else []), "maps": job.get("maps", [])}
+    if kind == "restic":
+        job = next((j for j in state.get("restic_jobs", []) if j["name"] == name), None)
+        if not job:
+            return None, None
+        r = restic_repos(job)[0]
+        return job, {"kind": "restic", "repo": r["repo"], "pass_file": r["password_file"], "sudo": False, "env": {},
+                     "flags": [], "filter": ["--tag", job["name"]], "maps": []}
+    job = next((j for j in state.get("backup_jobs", []) if j["name"] == name and j.get("engine") == kind), None)
+    if not job:
+        return None, None
+    r = restic_repos(job)[0]
+    srcs = [x.rstrip("/") for x in job_sources(job)]
+    envd = {}
+    if kind == "borg":
+        envd = {"BORG_REPO": r["repo"], "BORG_RSH": "ssh -o BatchMode=yes", "BORG_RELOCATED_REPO_ACCESS_IS_OK": "yes",
+                "BORG_PASSCOMMAND": f"cat {shlex.quote(r['password_file'])}"}
+    elif kind == "kopia":
+        envd = {"KOPIA_CONFIG_PATH": str(kopia_config_path(job, r["repo"])),
+                "KOPIA_PASSWORD": Path(r["password_file"]).read_text().strip(), "KOPIA_CHECK_FOR_UPDATES": "false"}
+    return job, {"kind": kind, "repo": r["repo"], "pass_file": r.get("password_file", ""), "envd": envd,
+                 "script": str(backup_script_path(kind, job["name"])), "repo_index": 1, "sources": srcs,
+                 "tar_base": os.path.dirname(srcs[0]) if len(srcs) == 1 else "/", "maps": []}
+
+
+def _drill_live_path(ctx: dict, path: str) -> str:
+    for m in ctx.get("maps") or []:
+        sm = m["snap"].rstrip("/")
+        if path == sm or path.startswith(sm + "/"):
+            return m["host"].rstrip("/") + path[len(sm):]
+    return path
+
+
+def _sha256_file(path: str, sudo: bool) -> str | None:
+    if sudo:
+        rc, out = _run_quiet(["sudo", "-n", "sha256sum", path], timeout=600)
+        return out.split()[0] if rc == 0 and out.split() else None
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def run_restore_drill(kind: str, name: str, n_files: int = 20, max_mb: int = 200, log=print) -> int:
+    """Restore N random files from the newest backup into a temporary folder and compare each with the live
+    file. Exit 0 = everything restored (and matched where the live file hasn't changed since)."""
+    import random
+    state = load_state()
+    job, ctx = _drill_ctx(state, kind, name)
+    if not job:
+        log(f"No {kind} job called {name}.")
+        return 2
+    log(f"=== {time.strftime('%Y-%m-%d %H:%M')} — restore drill for {kind} job '{job.get('plan_id') or name}' ===")
+    snaps, err = snap_list(ctx)
+    if not snaps:
+        log(f"❌ Couldn't list the backups: {(err or 'none found').strip()[-300:]}")
+        return 1
+    snap = snaps[0]
+    log(f"Newest backup: {snap.get('short_id', '')} from {snap.get('time', '')[:16].replace('T', ' ')}")
+    files: list[dict] = []
+    if ctx["kind"] == "restic":
+        rc, out = _run_quiet(restic_ctx_cmd(ctx, "ls", "--json", snap["id"]), timeout=3600)
+        files = [n for n in restic_json_lines(out) if n.get("type") == "file" and 0 < int(n.get("size") or 0) <= max_mb * 2**20]
+    else:
+        roots = snap.get("paths") or ["/"]
+        tries = 0
+        seen = set()
+        while len(files) < n_files * 3 and tries < n_files * 12:
+            tries += 1
+            cur = random.choice(roots)
+            for _depth in range(12):
+                kids, _e = snap_ls(ctx, snap, cur)
+                fs = [k for k in kids if k.get("type") == "file" and 0 < int(k.get("size") or 0) <= max_mb * 2**20]
+                ds = [k for k in kids if k.get("type") == "dir"]
+                if fs and (not ds or random.random() < 0.5):
+                    f = random.choice(fs)
+                    if f["path"] not in seen:
+                        seen.add(f["path"])
+                        files.append(f)
+                    break
+                if not ds:
+                    break
+                cur = random.choice(ds)["path"]
+    if not files:
+        log("❌ No files to test in the newest backup.")
+        return 1
+    pick = random.sample(files, min(n_files, len(files)))
+    log(f"Testing {len(pick)} random file(s) (of {len(files)} candidates)…")
+    snap_time = 0.0
+    try:
+        snap_time = time.mktime(time.strptime(snap.get("time", "")[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        pass
+    sudo = bool(ctx.get("sudo"))
+    ok = changed = bad = 0
+    with tempfile.TemporaryDirectory(prefix="bm-drill-") as td:
+        os.chmod(td, 0o755 if sudo else 0o700)
+        for f in pick:
+            p = f["path"]
+            tgt = os.path.join(td, f"f{ok + changed + bad}")
+            os.makedirs(tgt, exist_ok=True)
+            if ctx["kind"] == "restic":
+                rc, out = _run_quiet(restic_ctx_cmd(ctx, "restore", snap["id"], "--target", tgt, "--include", p), timeout=1800)
+            else:
+                cmd, env = snap_restore_cmd(ctx, snap, p, tgt, False)
+                r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=1800)
+                rc, out = r.returncode, r.stdout + r.stderr
+            restored = os.path.join(tgt, p.lstrip("/")) if ctx["kind"] != "tar" else \
+                os.path.join(tgt, ctx.get("tar_base", "/").lstrip("/"), os.path.relpath(p, ctx.get("tar_base", "/")))
+            h_rest = _sha256_file(restored, sudo)
+            if rc != 0 or h_rest is None:
+                bad += 1
+                log(f"  ❌ couldn't restore {p}: {(out or '').strip()[-160:]}")
+                continue
+            live = _drill_live_path(ctx, p)
+            h_live = _sha256_file(live, sudo)
+            if h_live == h_rest:
+                ok += 1
+                log(f"  ✅ {p}")
+            else:
+                try:
+                    mt = os.stat(live).st_mtime if not sudo else float(_run_quiet(["sudo", "-n", "stat", "-c", "%Y", live])[1] or 0)
+                except (OSError, ValueError):
+                    mt = 0
+                if h_live is None or (snap_time and mt > snap_time - 60):
+                    changed += 1
+                    log(f"  ↻ {p} — restored fine; the live file changed or was removed since the backup")
+                else:
+                    bad += 1
+                    log(f"  ❌ {p} — restored copy differs from the unchanged live file!")
+        if sudo:
+            subprocess.run(["sudo", "-n", "rm", "-rf", td], capture_output=True)
+    log(f"=== RESULT: {ok} identical, {changed} changed since the backup, {bad} failed ===")
+    if bad:
+        send_notifications(state, f"❌ Restore drill failed — {job.get('plan_id') or name} on {socket.gethostname()}",
+                           f"{bad} of {len(pick)} test files could not be restored correctly. See the drill log.")
+    return 1 if bad else 0
+
+
+def drill_unit_base(kind: str, job: dict) -> str:
+    return f"backupmanager-drill-{job_stem(kind, job)}"
+
+
+def install_drill_timer(kind: str, job: dict) -> tuple[bool, str]:
+    d = job.get("drill") or {}
+    base = drill_unit_base(kind, job)
+    ok, err = install_job_script_copy()
+    if not ok:
+        return False, err
+    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+    log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
+    cmd = (f"/bin/sh -c 'mkdir -p {log_dir} && {('HOME=' + str(HOME) + ' ') if kind == 'backrest' else ''}"
+           f"{py} {CFGBAK_JOB_BIN} --restore-drill {kind} {job['name']} > {log_dir}/drill-{job_stem(kind, job)}-$$(date +%%Y-%%m-%%d_%%H-%%M-%%S).log 2>&1'")
+    svc = f"[Unit]\nDescription=backupmanager: restore drill ({job['name']})\nAfter=network-online.target\n\n" \
+          f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart={cmd}\n"
+    tmr = f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={d.get('schedule') or '*-*-15 04:10:00'}\n" \
+          "Persistent=true\nRandomizedDelaySec=30m\n\n[Install]\nWantedBy=timers.target\n"
+    if kind == "backrest":
+        _sudo_install_file(svc, Path(f"/etc/systemd/system/{base}.service"), "0644")
+        if d.get("enabled"):
+            _sudo_install_file(tmr, Path(f"/etc/systemd/system/{base}.timer"), "0644")
+            subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+            r = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", f"{base}.timer"], capture_output=True, text=True)
+            return r.returncode == 0, r.stderr.strip() or f"Drills scheduled: {d.get('schedule')}."
+        subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+        subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer"], capture_output=True)
+        return True, "Scheduled drills are off."
+    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    (SYSTEMD_USER_DIR / f"{base}.service").write_text(svc)
+    if d.get("enabled"):
+        (SYSTEMD_USER_DIR / f"{base}.timer").write_text(tmr)
+        run_systemctl_user("daemon-reload")
+        ok, out = run_systemctl_user("enable", "--now", f"{base}.timer")
+        return ok, f"Drills scheduled: {d.get('schedule')}." if ok else out
+    run_systemctl_user("disable", "--now", f"{base}.timer")
+    (SYSTEMD_USER_DIR / f"{base}.timer").unlink(missing_ok=True)
+    run_systemctl_user("daemon-reload")
+    return True, "Scheduled drills are off."
+
+
+def last_drill_result(kind: str, job: dict) -> str:
+    log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
+    try:
+        logs = sorted(Path(log_dir).glob(f"drill-{job_stem(kind, job)}-*.log"), key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return ""
+    if not logs:
+        return ""
+    try:
+        t = logs[-1].read_text(errors="replace")
+    except OSError:
+        return ""
+    m = re.search(r"RESULT: (\d+) identical, (\d+) changed since the backup, (\d+) failed", t)
+    when = time.strftime("%m-%d", time.localtime(logs[-1].stat().st_mtime))
+    if not m:
+        return f"drill {when}: unfinished"
+    return (f"drill {when}: ✅ {int(m.group(1)) + int(m.group(2))} restored" if m.group(3) == "0"
+            else f"drill {when}: ❌ {m.group(3)} failed")
 
 
 def latest_log_tail(log_dir: Path | None, slug: str, since: float | None, n: int = 40) -> tuple[list[str], Path | None]:
@@ -12927,6 +13854,8 @@ class SnapshotBrowserModal(ModalScreen[None]):
                 yield Button("⬆ Up", id="snap-up")
                 yield Button("♻️ Restore Selected…", variant="warning", id="snap-restore-sel")
                 yield Button("♻️ Restore Whole Snapshot…", variant="warning", id="snap-restore-all")
+                yield Button("🔎 Find a File…", id="snap-find")
+                yield Button("⚖️ Compare…", id="snap-compare")
                 yield Button("🔄 Refresh", id="snap-refresh")
                 yield Button("Close", variant="primary", id="snap-close")
 
@@ -13021,6 +13950,13 @@ class SnapshotBrowserModal(ModalScreen[None]):
         if err and not kids:
             self.status("❌ " + (err.strip().splitlines() or ["restic ls failed"])[-1][:200])
         else:
+            want = getattr(self, "_select_after_load", None)
+            if want:
+                self._select_after_load = None
+                idx = next((i for i, n in enumerate(kids) if n.get("name") == want), None)
+                if idx is not None:
+                    sf.move_cursor(row=idx)
+                    sf.focus()
             nd = sum(1 for n in kids if n.get("type") == "dir")
             self.status(f"{nd} folder(s), {len(kids) - nd} file(s). Click a 📁 folder twice (or Enter / 📂 Open Folder) "
                         "to go in, ⬆ Up to go back. Select any file or folder and press ♻️ Restore Selected.")
@@ -13045,6 +13981,97 @@ class SnapshotBrowserModal(ModalScreen[None]):
             i = event.cursor_row
             if 0 <= i < len(self.entries) and self.entries[i].get("type") == "dir":
                 self.list_dir(self.entries[i]["path"])
+
+    # --- find a file across all snapshots (restic) ---
+    def find_dialog(self) -> None:
+        if self.ctx.get("kind", "restic") != "restic":
+            self.status("Searching across snapshots is available for restic; browse the folders instead.")
+            return
+        fields = [{"kind": "input", "id": "pat", "label": "File or folder name (wildcards allowed, e.g. *.jpg, "
+                                                        "invoice-2024*, config.xml):", "value": ""},
+                  {"kind": "checkbox", "id": "icase", "value": True, "label": "Ignore upper / lower case"}]
+
+        def go(v: dict | None) -> None:
+            if not v or not v["pat"].strip():
+                return
+            self.status(f"🔎 Searching every snapshot for {v['pat'].strip()}…")
+            args = ["find", "--json", *self.ctx.get("filter", [])] + (["--ignore-case"] if v["icase"] else []) +                 [v["pat"].strip()]
+
+            def work_() -> None:
+                rc, out = _run_quiet(restic_ctx_cmd(self.ctx, *args), timeout=3600)
+                try:
+                    res = json.loads(out[out.index("["):]) if "[" in out else []
+                except ValueError:
+                    res = []
+                self.app.call_from_thread(self._find_done, res, out if rc != 0 else "")
+
+            self.run_worker(work_, thread=True, group="snap-find", exclusive=True)
+
+        self.app.push_screen(FormModal("🔎 Find in all snapshots", fields, "Search", "primary"), go)
+
+    def _find_done(self, res: list, err: str) -> None:
+        by_id = {sn["id"]: sn for sn in self.snaps}
+        items = []
+        for block in res if isinstance(res, list) else []:
+            sid = block.get("snapshot", "")
+            sn = by_id.get(sid) or next((x for x in self.snaps if x["id"].startswith(sid)), None)
+            when = (sn or {}).get("time", "")[:16].replace("T", " ")
+            for m in block.get("matches", [])[:200]:
+                items.append((f"{when}  {sid[:8]}  {m.get('path', '')}"[:150], f"{sid}|{m.get('path', '')}"))
+        if not items:
+            self.status("Nothing found." if not err else "❌ " + (err.strip().splitlines() or ["search failed"])[-1][:160])
+            return
+        self.status(f"Found {len(items)} match(es).")
+
+        def chosen(v: str | None) -> None:
+            if not v:
+                return
+            sid, path = v.split("|", 1)
+            sn = by_id.get(sid) or next((x for x in self.snaps if x["id"].startswith(sid)), None)
+            if not sn:
+                return
+            self.snap = sn
+            self._select_after_load = os.path.basename(path.rstrip("/"))
+            self.list_dir(os.path.dirname(path.rstrip("/")) or "/")
+
+        self.app.push_screen(ActionMenuModal(items[:300], None, "🔎 Matches — pick one to open its folder"), chosen)
+
+    # --- compare two snapshots ---
+    def compare_dialog(self) -> None:
+        kind = self.ctx.get("kind", "restic")
+        if kind not in ("restic", "borg"):
+            self.status("Comparing is available for restic and borg.")
+            return
+        if not self.snap:
+            self.status("Open a snapshot first.")
+            return
+        others = [(f"{x.get('time', '')[:16].replace('T', ' ')}  {x.get('short_id', '')}", x["id"])
+                  for x in self.snaps if x is not self.snap]
+        if not others:
+            self.status("There's only one snapshot.")
+            return
+
+        def chosen(other: str | None) -> None:
+            if not other:
+                return
+            a = next(x for x in self.snaps if x["id"] == other)
+            older, newer = sorted([a, self.snap], key=lambda x: x.get("time", ""))
+            self.status("⚖️ Comparing…")
+
+            def work_() -> None:
+                if kind == "restic":
+                    rc, out = _run_quiet(restic_ctx_cmd(self.ctx, "diff", older["id"], newer["id"]), timeout=3600)
+                else:
+                    r = subprocess.run(["borg", "diff", f"::{older['id']}", newer["id"]], capture_output=True, text=True,
+                                       env=_ctx_env(self.ctx), timeout=3600)
+                    rc, out = r.returncode, r.stdout + r.stderr
+                title = f"⚖️ {older.get('short_id', '')} ({older.get('time', '')[:16]}) → {newer.get('short_id', '')} ({newer.get('time', '')[:16]})"
+                self.app.call_from_thread(self.app._show_text, title, out.strip() or "No differences.")
+                self.app.call_from_thread(self.status, "" if rc == 0 else "⚠️ The comparison reported a problem.")
+
+            self.run_worker(work_, thread=True, group="snap-diff", exclusive=True)
+
+        self.app.push_screen(ActionMenuModal(others, None, f"⚖️ Compare {self.snap.get('short_id', '')} with…"), chosen)
 
     def action_up(self) -> None:
         if self.cwd != "/":
@@ -13074,6 +14101,10 @@ class SnapshotBrowserModal(ModalScreen[None]):
                 self.status("Select a folder (📁) in the right-hand list first.")
         elif bid == "snap-refresh":
             self.load_snapshots()
+        elif bid == "snap-find":
+            self.find_dialog()
+        elif bid == "snap-compare":
+            self.compare_dialog()
         elif bid in ("snap-restore-sel", "snap-restore-all"):
             if not self.snap:
                 self.status("Open a snapshot first.")
@@ -15173,6 +16204,13 @@ class BackupManagerApp(App):
         height: 1fr;
         overflow-y: auto;
     }
+    #home-health {
+        height: auto;
+        max-height: 12;
+    }
+    #notify-info {
+        height: 1fr;
+    }
     #home-running {
         height: auto;
         max-height: 9;
@@ -15763,6 +16801,11 @@ class BackupManagerApp(App):
             with Vertical(id="view-home", classes="view-pane"):
                 with Vertical(id="help-scroll"):
                     yield Markdown(help_for("view-home"), id="home-md")
+                yield Label("📋 Backup health", id="home-health-label", classes="section-header")
+                yield DataTable(id="home-health")
+                with Horizontal(classes="toolbar"):
+                    yield Button("📏 Measure Repository Sizes", id="btn-home-sizes")
+                    yield Button("🔔 Notifications & Alerts…", id="btn-home-notify")
                 yield Label("⚡ Running now: nothing", id="home-running-label", classes="section-header")
                 yield DataTable(id="home-running")
                 with Horizontal(classes="toolbar", id="home-running-bar"):
@@ -15869,6 +16912,11 @@ class BackupManagerApp(App):
                     yield Button("🗂️ Destinations…", variant="primary", id="btn-restic-dests")
                     yield Button("🔑 Password / Key…", id="btn-restic-key")
                     yield Button("📈 Show Progress / Cancel", id="btn-restic-progress")
+                    yield Button("🗄️ Pre-backup Steps (database dumps)…", id="btn-restic-presteps")
+                    yield Button("🩺 Repository Check…", id="btn-restic-check")
+                    yield Button("🗓 Retention Preview…", id="btn-restic-retprev")
+                    yield Button("🚦 Limits & Conditions…", id="btn-restic-limits")
+                    yield Button("🧪 Restore Drill…", id="btn-restic-drill")
                     yield Button("📥 Import from Backrest…", variant="success", id="btn-restic-backrest")
                     yield Button("Enable / Toggle Timer", variant="primary", id="btn-toggle-restic-timer")
                     yield Button("- Remove Job", variant="error", id="btn-del-restic")
@@ -15913,6 +16961,13 @@ class BackupManagerApp(App):
             yield from self._compose_disks_panes()
             yield from self._compose_wg_health_panes()
             yield from self._compose_backrest_pane()
+            with Vertical(id="view-notify", classes="view-pane"):
+                yield Label("Notifications for backup failures, overdue backups and a weekly summary.", classes="hint")
+                with Horizontal(classes="toolbar"):
+                    yield Button("⚙️ Configure…", variant="primary", id="btn-notify-config")
+                    yield Button("🧪 Send Test", id="btn-notify-test")
+                    yield Button("📰 Send Summary Now", id="btn-notify-digest")
+                yield TextArea("", id="notify-info", read_only=True)
 
             with Vertical(id="view-logs", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
@@ -15981,9 +17036,13 @@ class BackupManagerApp(App):
         self._setup_extra_tables()
         self.call_after_refresh(self._compact_toolbars)
         self.set_interval(3.0, self._home_running_tick)
+        self.set_interval(60.0, lambda: self._home_health_refresh() if getattr(self, "current_view", "") == "view-home" else None)
+        self.call_after_refresh(self._home_health_refresh)
+        threading.Thread(target=add_notify_hook_to_scripts, daemon=True).start()
         self.set_interval(2.0, self._restic_live_tick)
         self.set_interval(2.0, self._engine_live_tick)
         threading.Thread(target=add_progress_to_restic_scripts, daemon=True).start()
+        threading.Thread(target=add_pre_hook_to_scripts, daemon=True).start()
         self.call_after_refresh(self._home_running_tick)
         self._setup_ssh_tables()
 
@@ -16356,6 +17415,7 @@ class BackupManagerApp(App):
         if not getattr(self, "_root_scripts_patched", False) and self.state.get("backrest_jobs"):
             self._root_scripts_patched = True
             threading.Thread(target=add_progress_to_restic_scripts, args=(True,), daemon=True).start()
+            threading.Thread(target=add_pre_hook_to_scripts, args=(True,), daemon=True).start()
 
     def refresh_zfs_tables(self) -> None:
         zpt = self.query_one("#zfs-pools-table", DataTable)
@@ -17310,7 +18370,7 @@ class BackupManagerApp(App):
         try:
             if mode == "backup":
                 rc, output = await self._run_backup_with_progress(
-                    f"💾 Restic backup — {slug}", cmd, {**os.environ, "REPO_INDEX": str(repo_index)},
+                    f"💾 Restic backup — {slug}", cmd, {**os.environ, "REPO_INDEX": str(repo_index), "BM_MANUAL": "1"},
                     RESTIC_LOGS_DIR, slug, restic=True, job_key=f"restic:{slug}")
                 self.refresh_all()
                 self.set_status(f"✅ Restic backup completed for '{slug}'." if rc in (0, 3) else
@@ -17733,6 +18793,10 @@ class BackupManagerApp(App):
                     yield Button("Toggle Timer", id=f"btn-{eng_id}-timer")
                     yield Button("- Remove", variant="error", id=f"btn-{eng_id}-del")
                     yield Button("📈 Show Progress / Cancel", id=f"btn-{eng_id}-progress")
+                    yield Button("🗄️ Pre-backup Steps (database dumps)…", id=f"btn-{eng_id}-presteps")
+                    yield Button("🩺 Repository Check…", id=f"btn-{eng_id}-check")
+                    yield Button("🚦 Limits & Conditions…", id=f"btn-{eng_id}-limits")
+                    yield Button("🧪 Restore Drill…", id=f"btn-{eng_id}-drill")
                 yield DataTable(id=f"{eng_id}-table")
 
         with Vertical(id="view-clonezilla", classes="view-pane"):
@@ -17821,6 +18885,7 @@ class BackupManagerApp(App):
             "rs-table": ("Job", "Mode", "From", "To", "Runs", "Status", "Last Run", ".sync Markers (1 · 2)"),
             "fs-table": ("Status", "What", "Mount point", "Type", "Options"),
             "home-running": ("Job", "Started by", "Running for", "Progress", "Latest"),
+            "home-health": ("", "Job", "Kind", "Last success", "Last run", "Repository check", "Size (growth)"),
             "br-table": ("Plan", "Repository", "Folders (snapshot ← this computer)", "Schedule", "Retention",
                          "Host / Tags", "Timer", "Last Run"),
             "wg-table": ("Tunnel", "Role", "Address", "Port / Endpoint", "Peers", "Routing", "State", "At Boot"),
@@ -17854,6 +18919,9 @@ class BackupManagerApp(App):
             self.refresh_updates_page()
         elif view_id == "view-home":
             self._home_running_tick()
+            self._home_health_refresh()
+        elif view_id == "view-notify":
+            self._notify_show()
         elif view_id == "view-backrest":
             self.refresh_backrest_page()
         elif view_id == "view-wg":
@@ -19790,12 +20858,15 @@ class BackupManagerApp(App):
                 names.add(name)
                 job = {k: view[k] for k in ("plan_id", "repo_id", "uri", "env", "rclone_conf", "paths", "maps",
                                             "excludes", "iexcludes", "flags", "repo_flags", "schedule", "retention",
-                                            "max_unused")}
+                                            "max_unused", "check")}
                 job.update({"name": name, "host": host, "tags": tags, "webhook": opts["webhook"] or view.get("webhook", ""),
                             "prune_weekly": opts["prune"], "timer_enabled": opts["timers"]})
                 ok, msg = install_br_job(job, view["password"])
                 if ok:
                     self._br_jobs().append(job)
+                    if job["check"].get("enabled"):
+                        cok, cmsg, _sc = install_check("backrest", job, self.state)
+                        msg += f" Repository checks: {cmsg}"
                 notes.append(("✅ " if ok else "❌ ") + f"{view['plan_id']}: {msg}")
             save_state(self.state)
             if opts.get("stop") and container:
@@ -19809,6 +20880,175 @@ class BackupManagerApp(App):
 
         self.push_screen(FormModal("✅ Ready to migrate", [{"kind": "text", "value": "\n".join(lines)}],
                                    f"Create {len(ok_plans)} Job(s)", "success"), go)
+
+    # ----- backup health on the home page -----
+    def _home_health_refresh(self) -> None:
+        def work_() -> None:
+            try:
+                rows = backup_health(self.state)
+            except Exception:
+                rows = []
+            self.call_from_thread(self._home_health_render, rows)
+
+        self.run_worker(work_, thread=True, group="home-health", exclusive=True)
+
+    def _home_health_render(self, rows: list[dict]) -> None:
+        try:
+            t = self.query_one("#home-health", DataTable)
+            lbl = self.query_one("#home-health-label", Label)
+        except Exception:
+            return
+        t.clear()
+        nbad = 0
+        for r in rows:
+            if r["last_ok"] is False or r["check"].startswith("❌"):
+                flag = "❌"
+            elif r["stale"]:
+                flag = "⚠️"
+            else:
+                flag = "✅"
+            nbad += flag != "✅"
+            last_run = ("—" if r["last_time"] is None else
+                        ("ok " if r["last_ok"] else "FAILED " if r["last_ok"] is False else "") +
+                        time.strftime("%m-%d %H:%M", time.localtime(r["last_time"])))
+            size = (human_size(r["size"]) + (f" ({r['growth']})" if r["growth"] else "")) if r["size"] else "—"
+            t.add_row(flag, r["name"], r["kind"], fmt_age(r["age"]) + (" — overdue" if r["stale"] else ""), last_run,
+                      r["check"] or "—", size)
+        t.display = bool(rows)
+        lbl.update(f"📋 Backup health — {len(rows)} job(s)" + (f", [bold]{nbad} need attention[/bold]" if nbad else
+                                                                ", all fine") if rows else "📋 Backup health — no jobs yet")
+
+    def _measure_sizes(self) -> None:
+        jobs = [("restic", j) for j in self.state.get("restic_jobs", [])] + \
+            [(j.get("engine", "borg"), j) for j in self.state.get("backup_jobs", [])] + \
+            [("backrest", j) for j in self.state.get("backrest_jobs", [])]
+        if not jobs:
+            self.set_status("No backup jobs yet.")
+            return
+        if any(k == "backrest" for k, _ in jobs) and not self._prime_sudo():
+            return
+        self.set_status(f"📏 Measuring {len(jobs)} repositor{'y' if len(jobs) == 1 else 'ies'} (can take a few minutes)…")
+
+        def work_() -> None:
+            done = 0
+            for n, (kind, j) in enumerate(jobs, 1):
+                self.call_from_thread(self.set_status, f"📏 [{n}/{len(jobs)}] {j.get('plan_id') or j['name']}…")
+                size = measure_repo_size(kind, j)
+                if size is not None:
+                    record_repo_size(self.state, f"{kind}:{j['name']}", size)
+                    done += 1
+            self.call_from_thread(save_state, self.state)
+            self.call_from_thread(self.set_status, f"📏 Measured {done} of {len(jobs)} repositories.")
+            self.call_from_thread(self._home_health_refresh)
+
+        self.run_worker(work_, thread=True, group="sizes", exclusive=True)
+
+    # ----- notifications page -----
+    def _notify_show(self) -> None:
+        cfg, sec = notify_cfg(self.state), notify_secrets()
+        lines = [
+            f"Discord (Settings):   {'set' if self.state.get('discord_webhook') else '—'}",
+            f"ntfy:                 {cfg['ntfy_url'] or '—'}" + (" (token set)" if sec.get("ntfy_token") else ""),
+            f"Gotify:               {cfg['gotify_url'] or '—'}" + (" (token set)" if sec.get("gotify_token") else ""),
+            f"Email:                {cfg['email_to'] or '—'}" + (f" via {cfg['smtp_host']}:{cfg['smtp_port']}" if cfg['smtp_host'] else ""),
+            "",
+            f"Successful backups:   {'notify' if cfg['on_success'] else 'only failures are sent (Discord keeps its own setting)'}",
+            f"Overdue alerts:       {'on — daily at 09:07' if cfg['stale_alerts'] else 'off'} (allowed slack: {cfg['stale_days']} day(s))",
+            f"Weekly summary:       {'on — ' + cfg['digest_day'] if cfg['digest'] else 'off'}",
+            "",
+        ]
+        try:
+            text, _n = health_report(self.state)
+            lines += ["Current summary:", text]
+        except Exception:
+            pass
+        try:
+            self.query_one("#notify-info", TextArea).text = "\n".join(lines)
+        except Exception:
+            pass
+
+    def _notify_config(self) -> None:
+        cfg, sec = notify_cfg(self.state), notify_secrets()
+        days = [("Monday", "Mon"), ("Tuesday", "Tue"), ("Wednesday", "Wed"), ("Thursday", "Thu"), ("Friday", "Fri"),
+                ("Saturday", "Sat"), ("Sunday", "Sun")]
+        fields = [
+            {"kind": "note", "value": "[bold]ntfy[/bold] — e.g. https://ntfy.sh/my-secret-topic (pick a hard-to-guess "
+                                      "topic), or your own server."},
+            {"kind": "input", "id": "ntfy_url", "label": "ntfy topic URL:", "value": cfg["ntfy_url"]},
+            {"kind": "input", "id": "ntfy_token", "label": "ntfy access token (optional; blank = keep):", "value": "",
+             "password": True},
+            {"kind": "note", "value": "[bold]Gotify[/bold]"},
+            {"kind": "input", "id": "gotify_url", "label": "Gotify server URL:", "value": cfg["gotify_url"]},
+            {"kind": "input", "id": "gotify_token", "label": "Gotify app token (blank = keep):", "value": "",
+             "password": True},
+            {"kind": "note", "value": "[bold]Email[/bold]"},
+            {"kind": "input", "id": "email_to", "label": "Send to:", "value": cfg["email_to"]},
+            {"kind": "input", "id": "email_from", "label": "From (blank = the SMTP user):", "value": cfg["email_from"]},
+            {"kind": "input", "id": "smtp_host", "label": "SMTP server:", "value": cfg["smtp_host"]},
+            {"kind": "input", "id": "smtp_port", "label": "SMTP port:", "value": str(cfg["smtp_port"])},
+            {"kind": "select", "id": "smtp_security", "label": "Security:", "value": cfg["smtp_security"],
+             "options": [("STARTTLS (port 587)", "starttls"), ("SSL/TLS (port 465)", "ssl"), ("None", "none")]},
+            {"kind": "input", "id": "smtp_user", "label": "SMTP user:", "value": cfg["smtp_user"]},
+            {"kind": "input", "id": "smtp_pass", "label": "SMTP password (blank = keep):", "value": "", "password": True},
+            {"kind": "note", "value": "[bold]What to send[/bold]"},
+            {"kind": "checkbox", "id": "on_success", "value": cfg["on_success"],
+             "label": "Also tell me about successful backups (to ntfy / Gotify / email)"},
+            {"kind": "checkbox", "id": "stale_alerts", "value": cfg["stale_alerts"],
+             "label": "Overdue-backup alerts — once a day, report scheduled jobs that haven't succeeded in time"},
+            {"kind": "input", "id": "stale_days", "label": "Extra days allowed before a daily job counts as overdue:",
+             "value": str(cfg["stale_days"])},
+            {"kind": "checkbox", "id": "digest", "value": cfg["digest"], "label": "Weekly summary of all jobs"},
+            {"kind": "select", "id": "digest_day", "label": "Summary day:", "value": cfg["digest_day"], "options": days},
+        ]
+
+        def validate(v: dict) -> str | None:
+            for k in ("ntfy_url", "gotify_url"):
+                if v[k].strip() and not v[k].strip().startswith(("https://", "http://")):
+                    return f"{k.split('_')[0]} URL must start with https:// or http://"
+            if not v["smtp_port"].strip().isdigit() or not v["stale_days"].strip().isdigit():
+                return "Port and days must be numbers."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            new = {k: v[k].strip() for k in ("ntfy_url", "gotify_url", "email_to", "email_from", "smtp_host", "smtp_user")}
+            new.update(smtp_port=int(v["smtp_port"]), smtp_security=v["smtp_security"], on_success=bool(v["on_success"]),
+                       stale_alerts=bool(v["stale_alerts"]), stale_days=int(v["stale_days"]), digest=bool(v["digest"]),
+                       digest_day=v["digest_day"])
+            self.state["notify"] = new
+            sec2 = dict(sec)
+            for k in ("ntfy_token", "gotify_token", "smtp_pass"):
+                if v[k]:
+                    sec2[k] = v[k]
+            save_notify_secrets(sec2)
+            save_state(self.state)
+            ok, msg = install_health_timer(self.state)
+            threading.Thread(target=add_notify_hook_to_scripts, daemon=True).start()
+            self._notify_show()
+            self.set_status(("✅ Saved. " if ok else "⚠️ Saved, but: ") + msg)
+
+        self.push_screen(FormModal("🔔 Notifications & Alerts", fields, "Save", "success", validate), go)
+
+    def _notify_test(self) -> None:
+        self.set_status("🧪 Sending a test to every channel…")
+
+        def work_() -> None:
+            errs = send_notifications(self.state, f"🧪 Test from backupmanager on {socket.gethostname()}",
+                                      "If you can read this, notifications work.", ok=True)
+            self.call_from_thread(self._show_text, "🧪 Test notifications",
+                                  "Sent to every configured channel." if not errs else "Problems:\n" + "\n".join(errs))
+
+        self.run_worker(work_, thread=True, group="notify")
+
+    def _notify_digest(self) -> None:
+        def work_() -> None:
+            text, nbad = health_report(self.state)
+            errs = send_notifications(self.state, f"📰 Backup summary — {socket.gethostname()}" +
+                                      (f" ({nbad} need attention)" if nbad else ""), text, ok=not nbad)
+            self.call_from_thread(self.set_status, "📰 Summary sent." if not errs else "⚠️ " + "; ".join(errs))
+
+        self.run_worker(work_, thread=True, group="notify")
 
     # ----- home page: what's running now -----
     def _home_running_tick(self) -> None:
@@ -19932,6 +21172,16 @@ class BackupManagerApp(App):
         self._home_running_tick()
 
     def _handle_home_running_button(self, bid: str) -> bool:
+        if bid == "btn-home-sizes":
+            self._measure_sizes()
+            return True
+        if bid == "btn-home-notify":
+            self._switch_to_view("view-notify")
+            return True
+        if bid in ("btn-notify-config", "btn-notify-test", "btn-notify-digest"):
+            {"btn-notify-config": self._notify_config, "btn-notify-test": self._notify_test,
+             "btn-notify-digest": self._notify_digest}[bid]()
+            return True
         if bid not in ("btn-home-progress", "btn-home-stop"):
             return False
         r = self._home_selected_running()
@@ -20203,7 +21453,7 @@ class BackupManagerApp(App):
                 generate_engine_backup_files(job, self.state)
             prefix = f"[{n}/{len(queue)}] " if len(queue) > 1 else ""
             title = f"{prefix}💾 {BACKUP_ENGINES[engine]['label']} backup — {job['name']}"
-            rc, _o = await self._run_backup_with_progress(title, [str(script)], {**os.environ, "REPO_INDEX": "1"},
+            rc, _o = await self._run_backup_with_progress(title, [str(script)], {**os.environ, "REPO_INDEX": "1", "BM_MANUAL": "1"},
                                                           backup_logs_dir(engine), job["name"], restic=False,
                                                           job_key=f"{engine}:{job['name']}")
             runs = getattr(self, "_running_jobs", [])
@@ -20301,6 +21551,344 @@ class BackupManagerApp(App):
             self.push_screen(ActionMenuModal([(lbl, str(i)) for i, (lbl, _r, _u) in enumerate(running)], None,
                                              "📈 Which running backup?"),
                              lambda v: open_one(int(v)) if v is not None else None)
+
+    # ----- pre-backup steps (database dumps) -----
+    def _job_folders(self, kind: str, job: dict) -> list[str]:
+        """Real folders on this computer that the job backs up (where a dump must go to be included)."""
+        if kind == "backrest":
+            return [m["host"].rstrip("/") for m in job.get("maps", [])] or list(job.get("paths", []))
+        return [x.rstrip("/") for x in job_sources(job)]
+
+    def _presteps_dialog(self, kind: str, job: dict) -> None:
+        steps = job.setdefault("pre_steps", [])
+        listing = "\n".join(f"  {i}. {st.get('label', st['type'])}" for i, st in enumerate(steps, 1)) or "  (none yet)"
+        opts = [("➕ Add a database dump (Postgres / MySQL / MariaDB in Docker)", "db"),
+                ("➕ Add a command", "cmd")]
+        if steps:
+            opts += [("🗑 Remove a step", "remove"), ("▶ Test the steps now", "test")]
+        fields = [
+            {"kind": "note", "value": f"[bold]{job.get('plan_id') or job['name']}[/bold] — these run before every backup "
+                                      "(scheduled or Backup Now), e.g. to dump a database into a folder the backup "
+                                      "includes. Copying a running database's files doesn't give a usable backup; a "
+                                      "dump does."},
+            {"kind": "text", "value": "Current steps:\n" + listing},
+            {"kind": "select", "id": "action", "label": "What do you want to do?", "options": opts, "value": opts[0][1]},
+            {"kind": "checkbox", "id": "strict", "value": bool(job.get("pre_strict")),
+             "label": "Skip the backup if a step fails (otherwise it backs up anyway and warns you)"},
+        ]
+        state_key = "backrest_jobs" if kind == "backrest" else ("restic_jobs" if kind == "restic" else "backup_jobs")
+
+        def saved(msg: str = "") -> None:
+            if kind == "backrest" and not self._prime_sudo():
+                return
+            ok, out = install_pre_hook(kind, job)
+            save_state(self.state)
+            self.set_status(("✅ " if ok else "❌ ") + (msg or out))
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            if bool(v["strict"]) != bool(job.get("pre_strict")):
+                job["pre_strict"] = bool(v["strict"])
+                saved("Saved: " + ("backups are skipped when a step fails." if job["pre_strict"] else
+                                   "backups run even if a step fails."))
+            a = v["action"]
+            if a == "db":
+                self._presteps_add_db(kind, job, saved)
+            elif a == "cmd":
+                self._presteps_add_cmd(kind, job, saved)
+            elif a == "remove":
+                self.push_screen(ActionMenuModal([(st.get("label", st["type"]), str(i)) for i, st in enumerate(steps)],
+                                                 None, "🗑 Remove which step?"),
+                                 lambda x: (steps.pop(int(x)), saved("Removed the step.")) if x is not None else None)
+            elif a == "test":
+                hook = pre_hook_path(kind, job)
+                if kind == "backrest":
+                    if not self._prime_sudo():
+                        return
+                    cmd = ["sudo", "-n", str(hook)]
+                else:
+                    cmd = [str(hook)]
+                self._engine_restore_run("🗄️ Testing pre-backup steps", cmd, dict(os.environ))
+
+        self.push_screen(FormModal("🗄️ Pre-backup Steps", fields, "Next ›", "primary"), go)
+
+    def _presteps_add_db(self, kind: str, job: dict, saved) -> None:
+        plain = container_cli_plain()
+        cli = _container_cli()
+        found = list_db_containers(cli) if cli else []
+        folders = self._job_folders(kind, job)
+        default_folder = (folders[0] + "/db-dumps") if folders else str(HOME / "db-dumps")
+        fields: list[dict] = []
+        if not cli:
+            fields.append({"kind": "note", "value": "[yellow]Docker / Podman isn't available — enter the container "
+                                                    "name by hand.[/yellow]"})
+        elif kind != "backrest" and not plain:
+            fields.append({"kind": "note", "value": "[yellow]⚠️ Your user can't run docker without sudo, and this job "
+                                                    "runs as you, so the dump would fail. Add yourself to the docker "
+                                                    "group (sudo usermod -aG docker $USER, then log out and in).[/yellow]"})
+        copts = [(f"{c['name']}  ({c['image']})", c["name"]) for c in found] + [("Another container (type it below)", "")]
+        fields += [
+            {"kind": "select", "id": "container", "label": "Database container:", "options": copts, "value": copts[0][1]},
+            {"kind": "input", "id": "other", "label": "…or container name:", "value": ""},
+            {"kind": "select", "id": "type", "label": "Database:", "value": found[0]["kind"] if found else "postgres",
+             "options": [("PostgreSQL (Immich, Nextcloud, Paperless…) — pg_dumpall", "postgres"),
+                         ("MySQL / MariaDB — dump of all databases", "mysql")]},
+            {"kind": "input", "id": "user", "label": "Postgres user (Immich: postgres):", "value": "postgres"},
+            {"kind": "input", "id": "folder", "value": default_folder,
+             "label": "Save dumps in (must be inside a folder this job backs up):"},
+            {"kind": "input", "id": "keep", "label": "Keep the newest N dumps there:", "value": "3"},
+            {"kind": "note", "value": "[dim]Immich: the dump is the supported way to back up its database — keep "
+                                      "excluding the live database folder.[/dim]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            name = (v["other"].strip() or v["container"]).strip()
+            if not name:
+                return "Pick or type the container."
+            f = os.path.expanduser(v["folder"].strip()).rstrip("/")
+            if not os.path.isabs(f):
+                return "Use a full path for the dump folder."
+            if folders and not any(f == x or f.startswith(x + "/") for x in folders):
+                return "That folder isn't inside what this job backs up, so the dumps wouldn't be saved: " + \
+                    ", ".join(folders)
+            if not v["keep"].strip().isdigit() or int(v["keep"]) < 1:
+                return "Keep at least 1 dump."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            name = (v["other"].strip() or v["container"]).strip()
+            st = {"type": v["type"], "container": name, "user": v["user"].strip() or "postgres",
+                  "folder": os.path.expanduser(v["folder"].strip()).rstrip("/"), "keep": int(v["keep"]),
+                  "label": f"{'Postgres' if v['type'] == 'postgres' else 'MySQL/MariaDB'} dump of '{name}' → "
+                           f"{os.path.expanduser(v['folder'].strip())} (keep {v['keep']})"}
+            job.setdefault("pre_steps", []).append(st)
+            saved(f"Added: {st['label']}. Use ▶ Test the steps now to try it.")
+
+        self.push_screen(FormModal("🗄️ Add a database dump", fields, "Add", "success", validate), go)
+
+    def _presteps_add_cmd(self, kind: str, job: dict, saved) -> None:
+        fields = [{"kind": "input", "id": "cmd", "label": "Command (runs with bash; "
+                                                         + ("as root" if kind == "backrest" else "as you") + "):",
+                   "value": "", "placeholder": "e.g. docker stop paperless"},
+                  {"kind": "input", "id": "label", "label": "Short description (optional):", "value": ""}]
+
+        def go(v: dict | None) -> None:
+            if v and v["cmd"].strip():
+                job.setdefault("pre_steps", []).append({"type": "command", "command": v["cmd"].strip(),
+                                                        "label": v["label"].strip() or f"Run: {v['cmd'].strip()[:60]}"})
+                saved()
+
+        self.push_screen(FormModal("🗄️ Add a command", fields, "Add", "success"), go)
+
+    # ----- retention preview -----
+    def _retention_preview(self, kind: str, job: dict) -> None:
+        """What the job's retention ('forget') would remove right now — nothing is deleted."""
+        if kind == "backrest":
+            if not self._prime_sudo():
+                return
+            ctx = self._restic_ctx_for_br(job)
+            keep = [f"--{k}={v}" for k, v in (job.get("retention") or {}).items()]
+            if not keep:
+                self._show_text("🗓 Retention", "This plan keeps every snapshot (no retention rules).")
+                return
+            cmd = restic_ctx_cmd(ctx, "forget", "--dry-run", "--host", job["host"],
+                                 *(["--tag", job["tags"][0]] if job.get("tags") else []), "--group-by", "", *keep)
+        else:
+            ctx = self._restic_ctx_for_job(job, 1)
+            cmd = restic_ctx_cmd(ctx, "forget", "--dry-run", "--tag", job["name"], "--group-by", "host,tags",
+                                 f"--keep-daily={job.get('keep_daily', 7)}", f"--keep-weekly={job.get('keep_weekly', 4)}",
+                                 f"--keep-monthly={job.get('keep_monthly', 6)}")
+        self.set_status("🗓 Working out what retention would remove…")
+
+        def work_() -> None:
+            rc, out = _run_quiet(cmd, timeout=1800)
+            total = sum(int(x) for x in re.findall(r"remove (\d+) snapshots?", out))
+            head = (f"Retention would remove {total} snapshot(s) now (dry run — nothing was deleted).\n\n" if rc == 0
+                    else "restic reported a problem:\n\n")
+            self.call_from_thread(self._show_text, f"🗓 Retention preview — {job.get('plan_id') or job['name']}",
+                                  head + out.strip())
+            self.call_from_thread(self.set_status, "")
+
+        self.run_worker(work_, thread=True, group="retprev")
+
+    # ----- speed limits & run conditions -----
+    def _limits_dialog(self, kind: str, job: dict) -> None:
+        lim = job.setdefault("limits", {})
+        fields = [
+            {"kind": "note", "value": f"[bold]{job.get('plan_id') or job['name']}[/bold] — apply to scheduled runs; "
+                                      "Backup Now in the app ignores the hours / battery / metered rules (limits and "
+                                      "low priority still apply)."},
+            {"kind": "input", "id": "up", "label": "Upload limit in MB/s (0 = no limit):",
+             "value": f"{(lim.get('up_kib') or 0) / 1024:g}"},
+            {"kind": "input", "id": "down", "label": "Download limit in MB/s (0 = no limit — affects restores and checks):",
+             "value": f"{(lim.get('down_kib') or 0) / 1024:g}"},
+            {"kind": "checkbox", "id": "low", "value": lim.get("low_priority", True),
+             "label": "Low CPU and disk priority, so the computer stays responsive"},
+            {"kind": "input", "id": "window", "label": "Only run between these hours, e.g. 22-6 (blank = any time):",
+             "value": lim.get("window", "")},
+            {"kind": "checkbox", "id": "battery", "value": bool(lim.get("battery")),
+             "label": "Skip when running on battery (laptops)"},
+            {"kind": "checkbox", "id": "metered", "value": bool(lim.get("metered")),
+             "label": "Skip on a metered connection (phone hotspot…) — needs NetworkManager"},
+            {"kind": "note", "value": "[dim]Skipped runs show up as overdue on the home page if they keep being "
+                                      "skipped.[/dim]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            for k in ("up", "down"):
+                try:
+                    if float(v[k] or 0) < 0:
+                        raise ValueError
+                except ValueError:
+                    return "Limits must be numbers (MB/s)."
+            w = v["window"].strip()
+            if w and not re.fullmatch(r"([01]?\d|2[0-3])-([01]?\d|2[0-4])", w):
+                return "Hours look like 22-6 or 1-5 (start-end, 24-hour clock)."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            if kind == "backrest" and not self._prime_sudo():
+                return
+            job["limits"] = {"up_kib": int(float(v["up"] or 0) * 1024), "down_kib": int(float(v["down"] or 0) * 1024),
+                             "low_priority": bool(v["low"]), "window": v["window"].strip(),
+                             "battery": bool(v["battery"]), "metered": bool(v["metered"])}
+            ok, msg = install_limits(kind, job)
+            # make sure the job's script loads them (regenerate it)
+            if kind == "restic":
+                generate_restic_backup_files(job, self.state)
+            elif kind == "backrest":
+                install_br_job(job, None)
+            else:
+                generate_engine_backup_files(job, self.state)
+            save_state(self.state)
+            self.set_status(("✅ " if ok else "❌ ") + f"Limits & conditions: {msg}")
+
+        self.push_screen(FormModal("🚦 Limits & Conditions", fields, "Save", "success", validate), go)
+
+    # ----- restore drills -----
+    def _drill_dialog(self, kind: str, job: dict) -> None:
+        d = job.setdefault("drill", {})
+        fields = [
+            {"kind": "note", "value": f"[bold]{job.get('plan_id') or job['name']}[/bold] — last drill: "
+                                      f"{last_drill_result(kind, job) or 'never'}."},
+            {"kind": "note", "value": "A restore drill restores some random files from the newest backup into a "
+                                      "temporary folder and compares them with the files on this computer — the only "
+                                      "real proof that you can get your data back. Files changed since the backup "
+                                      "are expected to differ; nothing on this computer is touched."},
+            {"kind": "select", "id": "action", "label": "What do you want to do?", "value": "run",
+             "options": [("▶ Run a drill now", "run"), ("⏱ Run drills on a schedule", "schedule"),
+                         ("⏸ Turn scheduled drills off", "off")]},
+            {"kind": "select", "id": "sched-preset", "label": "Schedule:", "value": "CUSTOM", "options": SCHEDULE_PRESETS},
+            {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar:", "value": d.get("schedule") or "*-*-15 04:10:00"},
+        ]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            if kind == "backrest" and not self._prime_sudo():
+                return
+            if v["action"] == "schedule":
+                d["enabled"], d["schedule"] = True, v["sched-custom"].strip()
+            elif v["action"] == "off":
+                d["enabled"] = False
+            if v["action"] != "run":
+                ok, msg = install_drill_timer(kind, job)
+                save_state(self.state)
+                self.set_status(("✅ " if ok else "❌ ") + msg)
+                return
+            ok, err = install_job_script_copy()
+            if not ok:
+                self.set_status(f"❌ {err}")
+                return
+            py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+            log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
+            inner = shlex.join([py, str(CFGBAK_JOB_BIN), "--restore-drill", kind, job["name"]])
+            line = (f"mkdir -p {shlex.quote(str(log_dir))} && {inner} 2>&1 | tee "
+                    f"{shlex.quote(str(log_dir))}/drill-{job_stem(kind, job)}-$(date +%Y-%m-%d_%H-%M-%S).log; "
+                    "exit ${PIPESTATUS[0]}")
+            cmd = (["sudo", "-n", "env", f"HOME={HOME}", "bash", "-c", line] if kind == "backrest" else ["bash", "-c", line])
+            self._check_run(f"🧪 Restore drill — {job.get('plan_id') or job['name']}", cmd, Path(tempfile.gettempdir()),
+                            "no-log-for-drills", "restored correctly")
+
+        self.push_screen(FormModal("🧪 Restore Drill", fields, "Go", "primary"), go)
+
+    # ----- repository checks -----
+    def _check_dialog(self, kind: str, job: dict) -> None:
+        c = job.setdefault("check", {})
+        last = last_check_result(kind, job)
+        fields = [
+            {"kind": "note", "value": f"[bold]{job.get('plan_id') or job['name']}[/bold] — last check: {last or 'never'}. "
+                                      f"Scheduled checks are {'ON (' + c.get('schedule', '') + ')' if c.get('enabled') else 'off'}."},
+            {"kind": "note", "value": "A check confirms the repository is intact and can be restored from — it "
+                                      "catches damaged or missing data on the remote before you need it."},
+            {"kind": "select", "id": "action", "label": "What do you want to do?", "value": "run",
+             "options": [("▶ Check now", "run"), ("⏱ Check on a schedule", "schedule"),
+                         ("⏸ Turn scheduled checks off", "off")]},
+        ]
+        if kind in ("restic", "backrest", "kopia"):
+            fields.append({"kind": "input", "id": "percent", "value": str(c.get("percent", 5)),
+                           "label": "Also download and verify this % of the stored data (0 = structure only; "
+                                    "more = slower, uses download quota):"})
+        if kind == "borg":
+            fields.append({"kind": "checkbox", "id": "thorough", "value": bool(c.get("thorough")),
+                           "label": "Thorough — read and verify all data (slow on big repositories)"})
+        if kind == "tar":
+            fields.append({"kind": "note", "value": "[dim]Tar: the newest archive is downloaded and unpacked into a "
+                                                    "temporary folder to prove it's readable (needs that much free "
+                                                    "space).[/dim]"})
+        fields += [
+            {"kind": "select", "id": "sched-preset", "label": "Schedule (for 'on a schedule'):", "value": "CUSTOM",
+             "options": SCHEDULE_PRESETS},
+            {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar:",
+             "value": c.get("schedule") or CHECK_DEFAULT_SCHEDULE},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if "percent" in v and (not v["percent"].strip().isdigit() or int(v["percent"]) > 100):
+                return "Use a percentage from 0 to 100."
+            if v["action"] == "schedule" and (not v["sched-custom"].strip() or v["sched-custom"].lower() == "manual"):
+                return "Enter a schedule."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            if kind == "backrest" and not self._prime_sudo():
+                return
+            if "percent" in v:
+                c["percent"] = int(v["percent"])
+            if "thorough" in v:
+                c["thorough"] = bool(v["thorough"])
+            if v["action"] == "schedule":
+                c["enabled"], c["schedule"] = True, v["sched-custom"].strip()
+            elif v["action"] == "off":
+                c["enabled"] = False
+            ok, msg, script = install_check(kind, job, self.state)
+            save_state(self.state)
+            if v["action"] != "run":
+                self.set_status(("✅ " if ok else "❌ ") + msg)
+                return
+            if not ok:
+                self.set_status(f"❌ {msg}")
+                return
+            log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
+            cmd = ["sudo", "-n", str(script)] if kind == "backrest" else [str(script)]
+            self._check_run(f"🩺 Checking {job.get('plan_id') or job['name']}", cmd, log_dir,
+                            f"check-{job_stem(kind, job)}")
+
+        self.push_screen(FormModal("🩺 Repository Check", fields, "Go", "primary", validate), go)
+
+    @work(group="repo-check")
+    async def _check_run(self, title: str, cmd: list[str], log_dir: Path, slug: str,
+                         ok_text: str = "all repositories OK") -> None:
+        rc, _o = await self._run_backup_with_progress(title, cmd, dict(os.environ), log_dir, slug, False)
+        self.set_status(f"✅ {title}: {ok_text}." if rc == 0 else f"❌ {title}: problems found — see the window.")
+        self._home_health_refresh()
 
     # ----- restic repository password / key -----
     def _restic_key_sharers(self, repo: str) -> list[tuple[str, str, bool]]:
@@ -20486,7 +22074,7 @@ class BackupManagerApp(App):
         script = str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")
         self.set_status(f"{title}…")
         rc, _out = await self._run_backup_with_progress(
-            title, ["sudo", "-n", "env", "RESTIC_PROGRESS_FPS=0.5", script, *args], dict(os.environ), BR_LOG_DIR,
+            title, ["sudo", "-n", "env", "RESTIC_PROGRESS_FPS=0.5", "BM_MANUAL=1", script, *args], dict(os.environ), BR_LOG_DIR,
             br_unit_base(job), True, job_key=f"br:{job['name']}" if not args else "")
         self.refresh_backrest_page()
         self.set_status(f"✅ {title} — done." if rc in (0, 3) else f"❌ {title} — failed (exit {rc}); see the window / log.")
@@ -20529,6 +22117,16 @@ class BackupManagerApp(App):
                 self.call_from_thread(self.set_status, "" if rc == 0 else "⚠️ Couldn't list the snapshots.")
 
             self.run_worker(work_, thread=True, group="backrest")
+        elif bid == "btn-br-retprev":
+            self._retention_preview("backrest", job)
+        elif bid == "btn-br-limits":
+            self._limits_dialog("backrest", job)
+        elif bid == "btn-br-drill":
+            self._drill_dialog("backrest", job)
+        elif bid == "btn-br-presteps":
+            self._presteps_dialog("backrest", job)
+        elif bid == "btn-br-check":
+            self._check_dialog("backrest", job)
         elif bid == "btn-br-key":
             env = dict(job.get("env", {}))
             if job.get("rclone_conf"):
@@ -24127,7 +25725,7 @@ class BackupManagerApp(App):
         self.update_dependency_indicator()
 
     def _handle_engine_button(self, bid: str) -> bool:
-        m = re.match(r"^btn-(borg|kopia|tar)-(add|edit|run|list|restore|prune|timer|del|dests|find|progress)$", bid)
+        m = re.match(r"^btn-(borg|kopia|tar)-(add|edit|run|list|restore|prune|timer|del|dests|find|progress|presteps|check|limits|drill)$", bid)
         if not m:
             return False
         engine, action = m.groups()
@@ -24145,6 +25743,18 @@ class BackupManagerApp(App):
             return True
         job = self._table_row(f"{engine}-table", self._engine_jobs(engine))
         if not job:
+            return True
+        if action == "presteps":
+            self._presteps_dialog(engine, job)
+            return True
+        if action == "check":
+            self._check_dialog(engine, job)
+            return True
+        if action == "limits":
+            self._limits_dialog(engine, job)
+            return True
+        if action == "drill":
+            self._drill_dialog(engine, job)
             return True
         if action == "edit":
             self._open_backup_job_modal(engine, existing=job)
@@ -24195,7 +25805,8 @@ class BackupManagerApp(App):
         if action == "run":
             rc, _ = await self._run_backup_with_progress(
                 f"💾 {BACKUP_ENGINES[engine]['label']} backup — {job['name']}", [str(script)],
-                {**os.environ, "REPO_INDEX": str(repo_index)}, backup_logs_dir(engine), job["name"], restic=False)
+                {**os.environ, "REPO_INDEX": str(repo_index), "BM_MANUAL": "1"}, backup_logs_dir(engine), job["name"],
+                restic=False)
             self.refresh_engine_tables()
             self.set_status(f"✅ {engine} backup completed for '{job['name']}'." if rc == 0 else
                             f"❌ {engine} backup failed for '{job['name']}' (exit {rc}) — see the progress window.")
@@ -26506,7 +28117,7 @@ class BackupManagerApp(App):
     }
 
     # Pages whose buttons stay as they are (controls you use constantly, or very few buttons).
-    COMPACT_SKIP = {"view-home", "view-logs", "view-settings", "view-health", "view-perms", "view-osalerts",
+    COMPACT_SKIP = {"view-notify", "view-home", "view-logs", "view-settings", "view-health", "view-perms", "view-osalerts",
                     "view-syscheck", "view-updates"}
     COMPACT_MIN = 3      # pages with at least this many toolbar buttons get an Actions menu
     COMPACT_PIN = 0      # buttons kept on the page next to ☰ Actions — none: pages are for monitoring
@@ -26630,14 +28241,14 @@ class BackupManagerApp(App):
                 if not script.exists():
                     generate_restic_backup_files(job, self.state)
                 title = f"{prefix}💾 Restic backup — {job['name']}"
-                rc, _o = await self._run_backup_with_progress(title, [str(script)], {**os.environ, "REPO_INDEX": "1"},
+                rc, _o = await self._run_backup_with_progress(title, [str(script)], {**os.environ, "REPO_INDEX": "1", "BM_MANUAL": "1"},
                                                               RESTIC_LOGS_DIR, job["name"], restic=True,
                                                               job_key=f"restic:{job['name']}")
             else:
                 script = str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")
                 title = f"{prefix}💾 Backing up {job['plan_id']} (from Backrest)"
                 rc, _o = await self._run_backup_with_progress(
-                    title, ["sudo", "-n", "env", "RESTIC_PROGRESS_FPS=0.5", script], dict(os.environ), BR_LOG_DIR,
+                    title, ["sudo", "-n", "env", "RESTIC_PROGRESS_FPS=0.5", "BM_MANUAL=1", script], dict(os.environ), BR_LOG_DIR,
                     br_unit_base(job), True, job_key=f"br:{job['name']}")
             runs = getattr(self, "_running_jobs", [])
             cancelled = bool(runs and runs[-1].get("title") == title and runs[-1].get("cancelled"))
@@ -26688,7 +28299,7 @@ class BackupManagerApp(App):
     ROW_PICK_RE = re.compile(r"selected|\bjob\b|remove|delete|edit|toggle|timer|snapshots|restore|prune|run now|"
                              r"backup now|start|stop|details|status|last log|last run|destinations|password|\bkey\b|"
                              r"\bmount\b|unmount|rename|test|enable|disable|show config|routing|wipe|forget|"
-                             r"connect|deploy|harden|manage|view script", re.I)
+                             r"connect|deploy|harden|manage|view script|pre-backup|repository check|retention preview|limits|drill", re.I)
     ROW_PICK_NOT_RE = re.compile(r"\ball\b|refresh|scan|find|install|\badd\b|\bnew\b|create|import|check now|"
                                  r"missing|update|setup|set up|browse", re.I)
 
@@ -26778,6 +28389,8 @@ class BackupManagerApp(App):
         "btn-run-restic": "btn-br-run", "btn-snap-restic": "btn-br-snaps", "btn-restic-restore": "btn-br-restore",
         "btn-edit-restic": "btn-br-edit", "btn-toggle-restic-timer": "btn-br-timer", "btn-del-restic": "btn-br-del",
         "btn-restic-key": "btn-br-key", "btn-prune-restic": "btn-br-prune", "btn-restic-dests": "",
+        "btn-restic-presteps": "btn-br-presteps", "btn-restic-check": "btn-br-check",
+        "btn-restic-retprev": "btn-br-retprev", "btn-restic-limits": "btn-br-limits", "btn-restic-drill": "btn-br-drill",
     }
 
     def _restic_row_backrest_job(self) -> dict | None:
@@ -26820,6 +28433,22 @@ class BackupManagerApp(App):
                 else:
                     self._handle_backrest_button(target, brj)
                 return
+
+        if bid == "btn-restic-retprev":
+            job = self._table_row("restic-table", self.state.get("restic_jobs", []))
+            if job:
+                self._retention_preview("restic", job)
+            return
+        if bid in ("btn-restic-limits", "btn-restic-drill"):
+            job = self._table_row("restic-table", self.state.get("restic_jobs", []))
+            if job:
+                (self._limits_dialog if bid.endswith("limits") else self._drill_dialog)("restic", job)
+            return
+        if bid in ("btn-restic-presteps", "btn-restic-check"):
+            job = self._table_row("restic-table", self.state.get("restic_jobs", []))
+            if job:
+                (self._presteps_dialog if bid.endswith("presteps") else self._check_dialog)("restic", job)
+            return
 
         if bid in self.ACTION_DEPS and not self.require_deps(self.ACTION_DEPS[bid]):
             return
@@ -27452,7 +29081,83 @@ class BackupManagerApp(App):
             self._apply_sync_jobs_worker([(j, dict(j)) for j in jobs], "Settings saved; regenerated")
 
 
+def run_self_test() -> int:
+    """Start the app invisibly, open every page, menu and Actions list, and report anything that breaks.
+    Changes nothing: no job is run and nothing is saved."""
+    import asyncio as _aio
+    problems: list[str] = []
+    visited = 0
+
+    async def main() -> None:
+        nonlocal visited
+        global save_state
+        real_save = save_state
+        save_state = lambda *_a, **_k: None   # never write state during the test
+        app = BackupManagerApp()
+        try:
+            async with app.run_test(size=(180, 55)) as pilot:
+                await pilot.pause(1.0)
+                for _cat, tools in CATEGORY_UTILITIES.items():
+                    for label, vid in tools:
+                        try:
+                            app._switch_to_view(vid)
+                            await pilot.pause(0.3)
+                            visited += 1
+                        except Exception as e:
+                            problems.append(f"page {label}: {type(e).__name__}: {e}")
+                try:
+                    app.push_screen(NavMenuModal(app.current_view or "view-home"))
+                    await pilot.pause(0.3)
+                    app.pop_screen()
+                except Exception as e:
+                    problems.append(f"main menu: {type(e).__name__}: {e}")
+                for pid in list(getattr(app, "action_menus", {})):
+                    try:
+                        app._switch_to_view(pid)
+                        await pilot.pause(0.2)
+                        app._open_actions_menu(pid)
+                        await pilot.pause(0.2)
+                        while len(app.screen_stack) > 1:
+                            app.pop_screen()
+                    except Exception as e:
+                        problems.append(f"☰ Actions on {pid}: {type(e).__name__}: {e}")
+                await pilot.pause(0.5)
+        except Exception as e:
+            problems.append(f"app: {type(e).__name__}: {e}")
+        finally:
+            save_state = real_save
+
+    try:
+        _aio.run(main())
+    except Exception as e:
+        problems.append(f"could not start: {type(e).__name__}: {e}")
+    print(f"backupmanager {APP_VERSION} self-test: {visited} page(s) opened.")
+    if problems:
+        print(f"❌ {len(problems)} problem(s):")
+        for pr in problems:
+            print("  - " + pr)
+        return 1
+    print("✅ No problems found (stylesheet, pages, main menu, Actions menus).")
+    return 0
+
+
 if __name__ == "__main__":
+    if "--self-test" in sys.argv[1:]:
+        sys.exit(run_self_test())
+    if "--health-alerts" in sys.argv[1:]:
+        sys.exit(run_health_alerts())
+    if "--restore-drill" in sys.argv[1:]:
+        _i = sys.argv.index("--restore-drill")
+        _a = sys.argv[_i + 1:] + ["", ""]
+        sys.exit(run_restore_drill(_a[0], _a[1]))
+    if "--notify" in sys.argv[1:]:
+        _i = sys.argv.index("--notify")
+        _a = sys.argv[_i + 1:] + ["", "", ""]
+        _st = load_state()
+        _ok = _a[1] == str(COLOR_OK)
+        # Discord already got it from the script itself; send to the other channels
+        send_notifications(_st, _a[0], _a[2], ok=_ok, discord=False, is_success_event=_ok)
+        sys.exit(0)
     if "--run-config-backup" in sys.argv[1:]:
         _i = sys.argv.index("--run-config-backup")
         sys.exit(run_scheduled_config_backup(sys.argv[_i + 1] if len(sys.argv) > _i + 1 else ""))

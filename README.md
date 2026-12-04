@@ -298,9 +298,15 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.59
+### 2026.12.02.10 – 2026.12.04.60
 
 **New**
+- **🔁 Backrest plans: switch to real paths** (2026.12.04.60, a migrated plan's menu or the Backrest page): the
+  plan stops showing your folders at Backrest's container paths (`/sonarr`) and backs up the real ones
+  (`/home/you/docker/sonarr`) directly. Nothing is uploaded again — restic stores content, not paths — but the
+  first run reads every file once, so it offers to run that one while you watch. Older snapshots stay as they
+  are and still restore to the right folders, retention keeps old and new snapshots as one history, and absolute
+  excludes follow the folders. (Turn the plan off in Backrest itself if it still runs.)
 - **🔎 Find a File in Any Backup** (2026.12.04.59, Backups): type part of a name (or `*.jpg`, `invoice-2024*`)
   and every version in every restic, Backrest, Borg, Kopia and tar job — and every ZFS / Btrfs snapshot — is
   listed, grouped by file, newest first. Enter: restore that version to a separate folder or back where it was,

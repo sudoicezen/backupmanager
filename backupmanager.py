@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.55"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.56"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -322,6 +322,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("OS Error Alerts (Discord)", "view-osalerts"),
         ("Notifications & Backup Alerts", "view-notify"),
         ("♻ Deleted Jobs: Restore", "view-trash"),
+        ("📅 Schedule: When Everything Runs (and Clashes)", "view-schedule"),
     ],
 }
 
@@ -15089,6 +15090,164 @@ curl -fsS -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$P")" "$WEBHOO
 """
 
 
+# =========================================================================================
+# --- 📅 SCHEDULE OVERVIEW: every timer and cron job over the next week, and what collides ---
+# =========================================================================================
+SCHED_DEFAULT_MIN = {"backup": 30, "prune": 20, "check": 60, "drill": 15, "sync": 10, "snapshot": 2, "config": 2,
+                     "scrub": 180, "health": 2}
+
+
+def _systemctl_show(unit: str, scope: str, props: list[str]) -> dict:
+    cmd = ["systemctl"] + (["--user"] if scope == "user" else []) + ["show", unit] + [f"-p{p}" for p in props]
+    rc, out = _run_quiet(cmd, timeout=10)
+    return dict(l.split("=", 1) for l in out.splitlines() if "=" in l) if rc == 0 else {}
+
+
+def _calendar_runs(expr: str, days: int = 7) -> list[float]:
+    """Start times of an OnCalendar expression over the next 'days' days."""
+    rc, out = _run_quiet(["systemd-analyze", "calendar", "--iterations=400", expr], timeout=15)
+    runs, limit = [], time.time() + days * 86400
+    for m in re.finditer(r"(?:Next elapse|Iteration #\d+): \w{3} (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", out or ""):
+        t = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+        if t > limit:
+            break
+        runs.append(t)
+    return runs
+
+
+def _cron_runs(expr: str, days: int = 7) -> list[float]:
+    f = expr.split()
+    if len(f) != 5:
+        return []
+    mins, hrs = _cron_field_values(f[0], 0, 59), _cron_field_values(f[1], 0, 23)
+    doms, mons, dows = _cron_field_values(f[2], 1, 31), _cron_field_values(f[3], 1, 12), _cron_field_values(f[4], 0, 7)
+    if None in (mins, hrs, doms, mons, dows):
+        return []
+    dows = {d % 7 for d in dows}
+    out, t0 = [], int(time.time() // 60 + 1) * 60
+    for k in range(days * 1440):
+        tm = time.localtime(t0 + k * 60)
+        dow = (tm.tm_wday + 1) % 7
+        dom_any, dow_any = f[2] == "*", f[4] == "*"
+        day_ok = (tm.tm_mday in doms or dow in dows) if not (dom_any or dow_any) else \
+            (tm.tm_mday in doms and dow in dows)
+        if tm.tm_min in mins and tm.tm_hour in hrs and tm.tm_mon in mons and day_ok:
+            out.append(t0 + k * 60)
+            if len(out) > 500:
+                break
+    return out
+
+
+def _last_duration_min(unit: str, scope: str) -> float | None:
+    d = _systemctl_show(unit, scope, ["ExecMainStartTimestampMonotonic", "ExecMainExitTimestampMonotonic"])
+    try:
+        a, b = int(d.get("ExecMainStartTimestampMonotonic", 0)), int(d.get("ExecMainExitTimestampMonotonic", 0))
+        return (b - a) / 60e6 if b > a > 0 else None
+    except ValueError:
+        return None
+
+
+def schedule_items(state: dict) -> list[dict]:
+    """Everything that runs by itself: which unit, what it touches, when it runs next week, how long it takes."""
+    items: list[dict] = []
+
+    def timer(unit: str, scope: str, what: str, kind: str, repos=(), reads=(), writes=()) -> None:
+        d = _systemctl_show(f"{unit}.timer", scope, ["TimersCalendar", "ActiveState", "UnitFileState"])
+        if not d or d.get("ActiveState") != "active":
+            return
+        m = re.search(r"OnCalendar=([^;]+?)\s*;", d.get("TimersCalendar", ""))
+        if not m:
+            return
+        expr = m.group(1).strip()
+        dur = _last_duration_min(f"{unit}.service", scope)
+        items.append({"what": what, "kind": kind, "unit": unit, "scope": scope, "schedule": expr,
+                      "runs": _calendar_runs(expr), "minutes": dur or SCHED_DEFAULT_MIN.get(kind, 15),
+                      "measured": dur is not None, "repos": [r for r in repos if r], "reads": list(reads),
+                      "writes": list(writes)})
+    for j in state.get("restic_jobs", []):
+        repos = [r["repo"] for r in restic_repos(j)]
+        timer(f"restic-backup-{j['name']}", "user", f"Restic backup {j['name']}", "backup", repos, job_sources(j))
+        timer(check_unit_base("restic", j), "user", f"Check of {j['name']}", "check", repos)
+        timer(drill_unit_base("restic", j), "user", f"Restore drill of {j['name']}", "drill", repos)
+    for j in state.get("backup_jobs", []):
+        eng = j.get("engine", "borg")
+        repos = [r["repo"] for r in restic_repos(j)]
+        timer(backup_unit_base(eng, j["name"]), "user", f"{eng.capitalize()} backup {j['name']}", "backup", repos,
+              job_sources(j))
+        timer(check_unit_base(eng, j), "user", f"Check of {j['name']}", "check", repos)
+        timer(drill_unit_base(eng, j), "user", f"Restore drill of {j['name']}", "drill", repos)
+    for j in state.get("backrest_jobs", []):
+        repos = [j.get("uri") or j.get("repo", "")]
+        timer(br_unit_base(j), "system", f"Backrest plan {j.get('plan_id') or j['name']}", "backup", repos,
+              j.get("paths") or [])
+        timer(check_unit_base("backrest", j), "system", f"Check of {j['name']}", "check", repos)
+    for j in state.get("snapshot_jobs", []):
+        timer(snapshot_unit_base(j), "system", f"Snapshots {j['name']}", "snapshot")
+    for j in state.get("cfgbak_jobs", []):
+        timer(cfgbak_unit_base(j), "user", f"Config backup {j['name']}", "config")
+    timer(DISK_HEALTH_UNIT, "system", "Disk health check", "health")
+    rc, tl = _run_quiet(["systemctl", "list-timers", "--all", "--no-legend", "--plain"], timeout=10)
+    for line in tl.splitlines() if rc == 0 else []:
+        mm = re.search(r"((?:zfs-scrub-(?:monthly|weekly)@|btrfs-scrub@|" + re.escape(DISK_HEALTH_UNIT) +
+                       r"-scrub-)\S+)\.timer", line)
+        if mm:
+            timer(mm.group(1), "system", f"Scrub ({mm.group(1).split('@')[-1].split('-scrub-')[-1]})", "scrub")
+    for j in state.get("syncs", []):
+        name = f"{'rsync' if j.get('tool') == 'rsync' else 'Sync'} {j.get('label') or j['id']}"
+        rw = ([j["source"]] + sync_dests(j)) if j.get("mode") == "bisync" else sync_dests(j)
+        if j.get("trigger") in ("cron-user", "cron-root") and j.get("schedule"):
+            items.append({"what": name, "kind": "sync", "unit": f"cron ({j['id']})", "scope": "cron",
+                          "schedule": j["schedule"], "runs": _cron_runs(j["schedule"]), "minutes": 10, "measured": False,
+                          "repos": [], "reads": [j["source"]], "writes": rw})
+        elif j.get("trigger") == "realtime":
+            items.append({"what": name, "kind": "sync", "unit": sync_unit_name(j), "scope": "user",
+                          "schedule": "real time (on every change)", "runs": [], "minutes": 0, "measured": False,
+                          "repos": [], "reads": [j["source"]], "writes": rw, "continuous": True})
+    return items
+
+
+def schedule_clashes(items: list[dict]) -> list[dict]:
+    """Pairs (and crowds) of runs that overlap in time and get in each other's way."""
+    runs = [(t, t + max(i["minutes"], 1) * 60, i) for i in items for t in i["runs"]]
+    runs.sort(key=lambda x: x[0])
+    clashes, seen = [], set()
+
+    def touches(a: list[str], b: list[str]) -> bool:
+        na, nb = [_norm(x) if x.startswith(("/", "~")) else x.rstrip("/") for x in a], \
+            [_norm(x) if x.startswith(("/", "~")) else x.rstrip("/") for x in b]
+        return any(x == y or _inside(x, y) or _inside(y, x) for x in na for y in nb)
+    for i, (s1, e1, a) in enumerate(runs):
+        crowd = [a]
+        for s2, e2, b in runs[i + 1:]:
+            if s2 >= e1:
+                break
+            crowd.append(b)
+            if a is b:
+                continue
+            key = tuple(sorted((a["unit"], b["unit"])))
+            why = ""
+            if a["repos"] and b["repos"] and touches(a["repos"], b["repos"]):
+                why = "both use the same repository — one waits for (or fails on) the other's lock"
+            elif touches(a["reads"], b["writes"]) or touches(b["reads"], a["writes"]):
+                why = "one backs up / syncs files while the other is changing them"
+            elif {a["kind"], b["kind"]} & {"scrub"} and {a["kind"], b["kind"]} & {"backup", "check"}:
+                why = "a scrub keeps the disks busy — the other runs much slower"
+            if why and key not in seen:
+                seen.add(key)
+                clashes.append({"when": max(s1, s2), "a": a, "b": b, "why": why})
+        heavy = [c for c in crowd if c["kind"] in ("backup", "check", "scrub", "drill")]
+        names = tuple(sorted({c["unit"] for c in heavy}))
+        if len(names) >= 3 and names not in seen:
+            seen.add(names)
+            clashes.append({"when": s1, "a": heavy[0], "b": None, "crowd": heavy,
+                            "why": f"{len(names)} heavy jobs at once — they compete for disk, CPU and network"})
+    for it in items:
+        for c in clashes:
+            if c["a"] is it or c.get("b") is it or it in c.get("crowd", []):
+                it.setdefault("clash", c["why"])
+    return clashes
+
+
 def health_flag(r: dict) -> str:
     if r["last_ok"] is False or r.get("needs_repair") or "❌" in (r.get("check") or ""):
         return "❌"
@@ -19902,6 +20061,17 @@ class BackupManagerApp(App):
                     yield Button("🔄 Refresh", variant="primary", id="btn-ransom-refresh")
                     yield Button("📖 How to protect backups", id="btn-ransom-guide")
                 yield DataTable(id="ransom-table")
+            with Vertical(id="view-schedule", classes="view-pane"):
+                yield Label("[bold]📅 When everything runs[/bold] — every backup, check, restore drill, snapshot, "
+                            "sync, config backup and scrub that runs by itself, over the next 7 days, and the runs "
+                            "that get in each other's way. 'Usually takes' is measured from the last run when there "
+                            "was one.", classes="hint")
+                yield Label("", id="sched-summary")
+                with Horizontal(classes="toolbar"):
+                    yield Button("🔄 Refresh", variant="primary", id="btn-sched-refresh")
+                yield DataTable(id="sched-table")
+                yield Label("The week:", classes="section-header")
+                yield TextArea("", id="sched-week", read_only=True)
             with Vertical(id="view-trash", classes="view-pane"):
                 yield Label("[bold]♻ Deleted jobs[/bold] — when you remove a mount, sync job, backup job, Backrest plan "
                             "or snapshot schedule, its settings and the files it needed (services, timers, scripts) "
@@ -21975,6 +22145,7 @@ class BackupManagerApp(App):
             "rec-table": ("", "Folder", "Copies", "Storage", "Off-site", "Newest backup", "Proven", "Protected by"),
             "rec-missing": ("Folder", "What it is", "Note"),
             "ransom-table": ("", "Job", "Tool", "Stored at", "Why"),
+            "sched-table": ("", "Next run", "What", "Kind", "Schedule", "Usually takes", "Clash"),
             "dh-disks": ("", "Disk", "Model", "Temp", "Age (power-on)", "Last self-test", "Problems"),
             "dh-scrubs": ("", "Kind", "Pool / filesystem", "Last scrub", "Scheduled"),
             "br-table": ("Plan", "Repository", "Folders (snapshot ← this computer)", "Schedule", "Retention",
@@ -25875,6 +26046,58 @@ class BackupManagerApp(App):
             {"kind": "note", "value": "[dim]Files on the remote aren't touched either way.[/dim]"}],
             "Remove", "error", agree=lambda v: v.get("how") == "delete", agree_footer=AGREE_RESTORABLE), remove)
 
+    # ----- 📅 schedule overview -----
+    def _sched_refresh(self) -> None:
+        try:
+            self.query_one("#sched-summary", Label).update("⏳ Reading every timer…")
+        except Exception:
+            return
+        self._sched_worker()
+
+    @work(thread=True, exclusive=True, group="schedule")
+    def _sched_worker(self) -> None:
+        items = schedule_items(self.state)
+        clashes = schedule_clashes(items)
+        self.call_from_thread(self._sched_show, items, clashes)
+
+    def _sched_show(self, items: list[dict], clashes: list[dict]) -> None:
+        try:
+            t = self.query_one("#sched-table", DataTable)
+            wk = self.query_one("#sched-week", TextArea)
+        except Exception:
+            return
+        t.clear()
+        items.sort(key=lambda i: (i["runs"][0] if i["runs"] else (0 if i.get("continuous") else 9e12)))
+        for i in items:
+            nxt = time.strftime("%a %d %b %H:%M", time.localtime(i["runs"][0])) if i["runs"] else \
+                ("always" if i.get("continuous") else "not in the next 7 days")
+            took = "—" if i.get("continuous") else (f"{i['minutes']:.0f} min" + ("" if i["measured"] else " (guess)"))
+            t.add_row("⚠️" if i.get("clash") else "✅", nxt, i["what"], i["kind"], i["schedule"][:34], took,
+                      (i.get("clash") or "")[:70])
+        if not items:
+            t.add_row("", "", "Nothing runs by itself yet", "", "", "", "")
+        lines = []
+        for day in range(7):
+            d0 = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1)) + day * 86400
+            todays = sorted((r, i) for i in items for r in i["runs"] if d0 <= r < d0 + 86400)
+            lines.append(time.strftime("%A %d %B", time.localtime(d0)) + ("" if todays else " — nothing scheduled"))
+            for r, i in todays:
+                end = r + i["minutes"] * 60
+                lines.append(f"   {time.strftime('%H:%M', time.localtime(r))}–{time.strftime('%H:%M', time.localtime(end))}"
+                             f"  {i['what']}" + (f"   ⚠️ {i['clash']}" if i.get("clash") else ""))
+        if clashes:
+            lines += ["", "Clashes:"]
+            for c in clashes[:30]:
+                who = (f"{c['a']['what']} + {c['b']['what']}" if c.get("b") else
+                       " + ".join(x["what"] for x in c.get("crowd", [])))
+                lines.append(f"  ⚠️ {time.strftime('%a %H:%M', time.localtime(c['when']))}: {who} — {c['why']}")
+            lines.append("  → move one of them: Edit the job and pick another time (an hour apart is usually enough).")
+        wk.load_text("\n".join(lines))
+        cont = sum(1 for i in items if i.get("continuous"))
+        self.query_one("#sched-summary", Label).update(
+            f"{len(items)} scheduled item(s){f' ({cont} running continuously)' if cont else ''} · "
+            + (f"[bold]⚠️ {len(clashes)} clash(es)[/bold]" if clashes else "✅ no clashes in the next 7 days"))
+
     # ----- 🩺 disk health -----
     def _dh_refresh(self, prompt: bool = True) -> None:
         root = (prompt and self._prime_sudo()) or \
@@ -26599,6 +26822,8 @@ class BackupManagerApp(App):
             self._rec_refresh()
         if view_id == "view-ransom":
             self._ransom_refresh()
+        if view_id == "view-schedule":
+            self._sched_refresh()
         if view_id == "view-diskhealth":
             self._dh_refresh(prompt=False)
 
@@ -35579,6 +35804,9 @@ class BackupManagerApp(App):
         if bid and self._handle_module_button(bid):
             return
         if bid and self._handle_trash_button(bid):
+            return
+        if bid == "btn-sched-refresh":
+            self._sched_refresh()
             return
         if bid == "btn-dh-refresh":
             self._dh_refresh()

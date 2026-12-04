@@ -285,7 +285,15 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.55
+### 2026.12.02.10 – 2026.12.04.56
+
+**New**
+- **📅 Schedule: When Everything Runs (and Clashes)** (2026.12.04.56, Logs & System): every backup, repository
+  check, restore drill, Backrest plan, snapshot schedule, config backup, scrub, disk check and sync job (timers and
+  cron; real-time syncs as "always") with its next run, schedule and how long it usually takes (measured from its
+  last run). A day-by-day view of the next 7 days, and the clashes: two jobs needing the same repository's lock at
+  once, a backup reading files a sync is changing at the same time, a scrub slowing a backup, or three or more heavy
+  jobs at once.
 
 **Fixed**
 - 2026.12.04.55 (found by the new screen tests): the flashing dependency badge could crash the app with

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.41"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.42"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -19063,6 +19063,8 @@ class BackupManagerApp(App):
             # The terminal window / tab title says it too.
             self.title = f"Backup Manager — REMOTE: {self.bm_session['host']}"
             self.sub_title = session_summary(self.bm_session)
+        self.module_row_menus = getattr(self, "module_row_menus", {})
+        self.module_row_menus["disks-table"] = self._disk_row_menu
         rt = self.query_one("#remotes-table", DataTable)
         rt.add_columns("Remote Name", "Type", "Used In")
         rt.cursor_type = "row"
@@ -27022,8 +27024,8 @@ class BackupManagerApp(App):
     def _compose_disks_panes(self) -> ComposeResult:
         with Vertical(id="view-disks", classes="view-pane"):
             yield Label("Disks, partitions and ZFS volumes. 🛡 = holds the system, boot files or a home folder "
-                        "(protected). Select a row, then an action — you'll see exactly what runs first.",
-                        classes="hint")
+                        "(protected). [bold]Enter on a disk or partition[/bold] for everything you can do with it; the "
+                        "buttons ask which device to use. You always see exactly what runs first.", classes="hint")
             with Horizontal(classes="toolbar"):
                 yield Button("🔄 Refresh", id="btn-disk-refresh")
                 yield Button("📂 Mount (fstab)…", variant="success", id="btn-disk-mount")
@@ -27039,6 +27041,8 @@ class BackupManagerApp(App):
                 yield Button("🧭 Guided Partitioning…", variant="success", id="btn-disk-guided")
                 yield Button("💿 Make a Bootable USB…", variant="primary", id="btn-disk-usb")
                 yield Button("☢ NUKE: Zero a Whole Drive…", variant="error", id="btn-disk-nuke")
+                yield Button("🗄 New ZFS Pool…", id="btn-disk-zpool")
+                yield Button("🌳 New Btrfs Filesystem…", id="btn-disk-mkbtrfs")
             yield Label("", id="disks-summary")
             yield DataTable(id="disks-table")
         with Vertical(id="view-perms", classes="view-pane"):
@@ -27675,47 +27679,330 @@ class BackupManagerApp(App):
 
         self.push_screen(FormModal("☢ NUKE — zero a whole drive", fields, "Continue ›", "error", validate), go)
 
+    # what each button works on: (title, which devices fit, action)
+    def _disk_actions(self) -> dict:
+        whole = lambda x: x["type"] in ("disk", "zvol")
+        part = lambda x: x["type"] == "part"
+        anyd = lambda x: x["type"] in ("disk", "zvol", "part")
+        return {
+            "btn-disk-mount": ("📂 Mount which partition?", lambda x: x["fstype"] and x["fstype"] not in
+                               NOT_MOUNTABLE_FS and not x["mounts"],
+                               lambda d: self._fs_local_form(self.disk_rows, self.disk_protected, d["path"])),
+            "btn-disk-table": ("🧩 New partition table on which disk?", whole, self._disk_new_table),
+            "btn-disk-addpart": ("➕ Add a partition to which disk?", whole, self._disk_add_partition),
+            "btn-disk-format": ("🧹 Format which device?", lambda x: part(x) or (whole(x) and not x["children"]),
+                                self._disk_format),
+            "btn-disk-delpart": ("🗑 Delete which partition?", part, self._disk_delete_partition),
+            "btn-disk-wipe": ("🧨 Wipe which device?", anyd, self._disk_wipe),
+            "btn-disk-editor": ("🖥 Open the partition editor on which disk?", whole, self._disk_editor),
+            "btn-disk-info": ("ℹ️ Details of which device?", anyd, self._disk_info),
+            "btn-disk-guided": ("🧭 Guided partitioning — which disk?", whole, self._disk_guided),
+            "btn-disk-usb": ("💿 Write the bootable image to which USB drive?", lambda x: x["type"] == "disk",
+                             self._disk_bootable),
+            "btn-disk-nuke": ("☢ Which drive should be zeroed?", anyd, self._disk_nuke),
+            "btn-disk-zpool": ("🗄 Create the ZFS pool on which disk (more can be added next)?",
+                               lambda x: anyd(x) and not (whole(x) and x["children"]), self._disk_zfs_pool),
+            "btn-disk-mkbtrfs": ("🌳 Create the Btrfs filesystem on which device (more can be added next)?",
+                                 lambda x: anyd(x) and not (whole(x) and x["children"]), self._disk_btrfs_new),
+        }
+
+    def _disk_label(self, d: dict) -> str:
+        prot = getattr(self, "disk_protected", {}).get(d["path"])
+        bits = [human_size(d["size"]), d["type"], d["fstype"] or "empty"]
+        if d["label"]:
+            bits.append(f"“{d['label']}”")
+        if d["model"]:
+            bits.append(d["model"])
+        if d["mounts"]:
+            bits.append("in use: " + ", ".join(d["mounts"])[:40])
+        return (("🛡 " if prot else "") + d["path"].rsplit("/", 1)[-1] + " — " + " · ".join(bits))[:110]
+
+    def _disk_pick(self, title: str, fits, then) -> None:
+        def show(devices: list[dict], protected: dict) -> None:
+            def busy(x: dict) -> bool:      # mounted, or a disk with a mounted partition
+                return bool(x["mounts"]) or any(y["mounts"] for y in devices if y.get("parent") == x["path"])
+            cands = [d for d in devices if fits(d) and (title.startswith("ℹ️") or not busy(d))]
+            if not cands:
+                self._show_text(title.rstrip("?"), "No device fits that action right now.")
+                return
+            opts = [(self._disk_label(d), d["path"]) for d in cands]
+            self.push_screen(FormModal(title, [
+                {"kind": "note", "value": "[dim]🛡 = holds the system, boot files or a home folder.[/dim]"},
+                {"kind": "select", "id": "dev", "label": "Device:", "options": opts, "value": opts[0][1]}],
+                "Next ›", "primary"),
+                lambda v: v and then(next(d for d in cands if d["path"] == v["dev"])))
+        self._disks_worker(show)      # always fresh, so nothing stale is offered
+
     def _handle_disks_button(self, bid: str) -> bool:
         if not bid.startswith("btn-disk-"):
             return False
         if bid == "btn-disk-refresh":
             self.refresh_disks_page()
             return True
-        d = self._disk_selected()
-        if not d:
-            return True
-        if bid == "btn-disk-mount":
-            self._fs_local_form(self.disk_rows, self.disk_protected, d["path"])
-        elif bid == "btn-disk-table":
-            self._disk_new_table(d)
-        elif bid == "btn-disk-addpart":
-            self._disk_add_partition(d)
-        elif bid == "btn-disk-format":
-            self._disk_format(d)
-        elif bid == "btn-disk-delpart":
-            self._disk_delete_partition(d)
-        elif bid == "btn-disk-wipe":
-            self._disk_wipe(d)
-        elif bid == "btn-disk-editor":
-            self._disk_editor(d)
-        elif bid == "btn-disk-guided":
-            self._disk_guided(d)
-        elif bid == "btn-disk-usb":
-            self._disk_bootable(d)
-        elif bid == "btn-disk-nuke":
-            self._disk_nuke(d)
-        elif bid == "btn-disk-info":
-            p = self.disk_protected.get(d["path"])
-            self._show_text(d["stable"], "\n".join(filter(None, [
-                f"Stable name:  {d['stable']}" + ("  (no by-id name exists — the kernel name can change!)"
-                                                  if d["stable_kind"] == "kernel" else ""),
-                f"Kernel name:  {d['path']}", f"Size:         {human_size(d['size'])} ({d['size']} bytes)",
-                f"Type:         {d['type']}", f"Filesystem:   {d['fstype'] or '—'}", f"Label:        {d['label']}",
-                f"UUID:         {d['uuid']}", f"Model:        {d['model']}", f"Serial:       {d['serial']}",
-                f"Connection:   {d['tran']}" if d["tran"] else "", f"Mounted at:   {', '.join(d['mounts']) or '—'}",
-                f"🛡 Protected:  {p}" if p else "",
-            ])))
+        act = self._disk_actions().get(bid)
+        if act:
+            self._disk_pick(*act)
         return True
+
+    def _disk_info(self, d: dict) -> None:
+        p = getattr(self, "disk_protected", {}).get(d["path"])
+        self._show_text(d["stable"], "\n".join(filter(None, [
+            f"Stable name:  {d['stable']}" + ("  (no by-id name exists — the kernel name can change!)"
+                                              if d["stable_kind"] == "kernel" else ""),
+            f"Kernel name:  {d['path']}", f"Size:         {human_size(d['size'])} ({d['size']} bytes)",
+            f"Type:         {d['type']}", f"Filesystem:   {d['fstype'] or '—'}", f"Label:        {d['label']}",
+            f"UUID:         {d['uuid']}", f"Model:        {d['model']}", f"Serial:       {d['serial']}",
+            f"Connection:   {d['tran']}" if d["tran"] else "", f"Mounted at:   {', '.join(d['mounts']) or '—'}",
+            f"🛡 Protected:  {p}" if p else "",
+        ])))
+
+    # ----- Enter on a device: everything that fits it -----
+    def _disk_row_menu(self) -> list:
+        d = self._table_row("disks-table", getattr(self, "disk_rows", []))
+        if not d:
+            return []
+        whole, part = d["type"] in ("disk", "zvol"), d["type"] == "part"
+        rows = getattr(self, "disk_rows", [])
+        family_mounts = [m for x in rows if x["path"] == d["path"] or x.get("parent") == d["path"] for m in x["mounts"]]
+        prot = getattr(self, "disk_protected", {}).get(d["path"])
+        fs = d["fstype"] or ""
+        it: list = [("ℹ️ Details", lambda: self._disk_info(d))]
+        if fs and fs not in NOT_MOUNTABLE_FS and not d["mounts"]:
+            it.append(("📂 Mount it (fstab)…", lambda: self._fs_local_form(rows, self.disk_protected, d["path"])))
+        if family_mounts:
+            it.append((f"⏏ In use ({', '.join(family_mounts)[:50]}) — unmount it on the fstab page",
+                       lambda: self._switch_to_view("view-fstab")))
+        if fs == "crypto_LUKS":
+            it.append(("🔓 Unlock it (encrypted — asks for the passphrase)…", lambda: self._disk_luks_open(d)))
+        if fs == "zfs_member":
+            it.append(("🗄 It's part of a ZFS pool — open ZFS Pools", lambda: self._switch_to_view("view-zfs")))
+        if fs == "btrfs":
+            it.append(("🌳 It's Btrfs — open Btrfs Subvolumes", lambda: self._switch_to_view("view-btrfs")))
+        if not family_mounts:
+            if whole:
+                it += [("🧭 Guided partitioning…", lambda: self._disk_guided(d)),
+                       ("🧩 New partition table…", lambda: self._disk_new_table(d))]
+                it.append(("➕ Add a partition…", lambda: self._disk_add_partition(d)))
+            if part or (whole and not d["children"]):
+                it.append(("🧹 Format…", lambda: self._disk_format(d)))
+            if part or (whole and not d["children"]):
+                it += [("🗄 Create a ZFS pool on it…", lambda: self._disk_zfs_pool(d)),
+                       ("🌳 Create a Btrfs filesystem on it…", lambda: self._disk_btrfs_new(d))]
+            if whole or part:
+                it += [("🗄 Add it to a ZFS pool as a mirror…", lambda: self._disk_zfs_attach(d)),
+                       ("🌳 Add it to a mounted Btrfs filesystem…", lambda: self._disk_btrfs_add(d))]
+            if d["type"] == "disk":
+                it.append(("💿 Make it a bootable USB…", lambda: self._disk_bootable(d)))
+            if whole:
+                it.append(("🖥 Partition editor (terminal)…", lambda: self._disk_editor(d)))
+            if part:
+                it.append(("🗑 Delete this partition…", lambda: self._disk_delete_partition(d)))
+            it.append(("🧨 Wipe…", lambda: self._disk_wipe(d)))
+            if not prot:
+                it.append(("☢ NUKE — zero all of it…", lambda: self._disk_nuke(d)))
+        return it
+
+    def _disk_extra_devices(self, d: dict, title: str, then, min_n: int = 0) -> None:
+        """Tick more whole disks / partitions to use together with d (only free, unprotected ones)."""
+        rows = getattr(self, "disk_rows", [])
+        prot = getattr(self, "disk_protected", {})
+        free = [x for x in rows if x["path"] != d["path"] and x["type"] in ("disk", "zvol", "part")
+                and not (x["type"] in ("disk", "zvol") and x["children"]) and x.get("parent") != d["path"]
+                and x["path"] != d.get("parent") and not device_guard(x, rows, prot)[0] and not device_guard(x, rows, prot)[1]]
+        if not free:
+            then([])
+            return
+        self.push_screen(JobChecklistModal(title, [(self._disk_label(x), x["path"]) for x in free], set(),
+                                           "Tick the other devices to use too (everything on them is erased). "
+                                           "Leave all unticked to use just this one.", "Next ›", None),
+                         lambda ch: then([x for x in free if x["path"] in (ch or [])]) if ch is not None else None)
+
+    # ----- ZFS -----
+    def _disk_zfs_pool(self, d: dict) -> None:
+        if not self.require_dep_ids(["zfs", "sudo"], "Create a ZFS pool"):
+            return
+
+        def with_extra(extra: list[dict]) -> None:
+            devs = [d] + extra
+            n = len(devs)
+            layouts = [("Single disk — no redundancy", "single")] if n == 1 else \
+                [("Stripe — all space, no redundancy (one failed disk loses everything)", "stripe")]
+            if n >= 2:
+                layouts.insert(0, (f"Mirror — {n} copies, survives {n - 1} failed disk(s)", "mirror"))
+            if n >= 3:
+                layouts.append(("RAID-Z1 — survives 1 failed disk", "raidz1"))
+            if n >= 4:
+                layouts.append(("RAID-Z2 — survives 2 failed disks", "raidz2"))
+            if n >= 5:
+                layouts.append(("RAID-Z3 — survives 3 failed disks", "raidz3"))
+            fields = [
+                {"kind": "note", "value": "Devices: " + ", ".join(x["stable"].rsplit("/", 1)[-1] for x in devs)},
+                {"kind": "input", "id": "name", "label": "Pool name:", "value": "tank"},
+                {"kind": "select", "id": "layout", "label": "Layout:", "options": layouts, "value": layouts[0][1]},
+                {"kind": "input", "id": "mp", "label": "Mount it at (blank = /<pool name>):", "value": ""},
+                {"kind": "select", "id": "comp", "label": "Compression:", "value": "lz4", "options": [
+                    ("lz4 — fast, recommended", "lz4"), ("zstd — smaller, a bit more CPU", "zstd"), ("off", "off")]},
+                {"kind": "checkbox", "id": "enc", "value": False,
+                 "label": "Encrypt it (passphrase typed in the terminal; needed after every reboot)"},
+            ]
+
+            def check(v: dict) -> str | None:
+                if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,60}", v["name"]) or \
+                        v["name"] in ("mirror", "raidz", "raidz1", "raidz2", "raidz3", "spare", "log", "cache"):
+                    return "Pool name: start with a letter; letters, digits, _ . : - (not mirror / raidz / spare…)."
+                if v["mp"].strip() and not v["mp"].strip().startswith("/"):
+                    return "The mount point must start with /."
+                return None
+
+            def go(v: dict) -> None:
+                if not self._prime_sudo():
+                    return
+                paths = [x["stable"] for x in devs]
+                cmd = ["sudo", "zpool", "create", "-f", "-o", "ashift=12", "-O", f"compression={v['comp']}",
+                       "-O", "atime=off", "-O", "xattr=sa", "-O", "acltype=posixacl"]
+                if v["enc"]:
+                    cmd += ["-O", "encryption=aes-256-gcm", "-O", "keyformat=passphrase", "-O", "keylocation=prompt"]
+                if v["mp"].strip():
+                    cmd += ["-m", v["mp"].strip()]
+                cmd.append(v["name"])
+                if v["layout"] not in ("single", "stripe"):
+                    cmd.append(v["layout"])
+                cmd += paths
+                steps = [["sudo", "wipefs", "-a", x["path"]] for x in devs] + [cmd]
+                ok = self._run_terminal_steps(steps, f"Creating ZFS pool '{v['name']}' ({v['layout']}) on "
+                                                     f"{len(devs)} device(s).")
+                self.set_status(f"✅ ZFS pool {v['name']} created." if ok else "⚠️ Stopped — see the terminal output.")
+                self.refresh_disks_page()
+
+            self._disk_guarded(d, "🗄 Create a ZFS pool", "[bold red]Erases everything on "
+                               + ("these devices" if n > 1 else "this device") + "[/bold red] and makes a ZFS pool "
+                               "(stable /dev/disk/by-id names are used, so it survives disks being reordered).",
+                               fields, "Erase & Create Pool", go, validate_extra=check)
+
+        self._disk_extra_devices(d, "🗄 More devices for this pool? (for a mirror or RAID-Z)", with_extra)
+
+    def _disk_zfs_attach(self, d: dict) -> None:
+        if not self.require_dep_ids(["zfs", "sudo"], "ZFS mirror") or not self._prime_sudo():
+            return
+        pools = _quiet_out(["sudo", "-n", "zpool", "list", "-H", "-o", "name"]).split()
+        if not pools:
+            self._show_text("No ZFS pools", "There's no imported ZFS pool to add it to.")
+            return
+        members = []
+        for pl in pools:
+            for line in _quiet_out(["sudo", "-n", "zpool", "status", "-P", pl]).splitlines():
+                m = re.match(r"\s+(/dev/\S+)\s+(\S+)", line)
+                if m:
+                    members.append((f"{pl}: mirror {m.group(1).rsplit('/', 1)[-1]} ({m.group(2)})", f"{pl}|{m.group(1)}"))
+        if not members:
+            self._show_text("No devices found", "Couldn't read the pools' devices (zpool status).")
+            return
+        extra = [{"kind": "select", "id": "target", "label": "Make it a mirror (copy) of:", "options": members,
+                  "value": members[0][1]},
+                 {"kind": "note", "value": "[dim]It must be at least as big as that device. ZFS copies everything "
+                                           "over in the background (resilvering) — 🩺 Pool Status shows progress. "
+                                           "To add space instead, create a new pool or add a whole new mirror on the "
+                                           "ZFS page.[/dim]"}]
+
+        def go(v: dict) -> None:
+            pool, dev = v["target"].split("|", 1)
+            ok = self._run_terminal_steps([["sudo", "wipefs", "-a", d["path"]],
+                                           ["sudo", "zpool", "attach", "-f", pool, dev, d["stable"]]],
+                                          f"Adding {d['stable']} to {pool} as a mirror of {dev}.")
+            self.set_status(f"✅ Added to {pool} — resilvering." if ok else "⚠️ Stopped — see the terminal output.")
+            self.refresh_disks_page()
+
+        self._disk_guarded(d, "🗄 Add to a ZFS pool as a mirror", "[bold red]Erases everything on this device"
+                           "[/bold red] and makes it a mirror of a device already in a pool.", extra, "Erase & Attach", go)
+
+    # ----- Btrfs -----
+    def _disk_btrfs_new(self, d: dict) -> None:
+        if not self.require_dep_ids(["btrfs", "sudo"], "Create a Btrfs filesystem"):
+            return
+
+        def with_extra(extra: list[dict]) -> None:
+            devs = [d] + extra
+            n = len(devs)
+            profs = [("single — all space, no redundancy", "single")]
+            if n >= 2:
+                profs.insert(0, ("RAID1 — two copies of everything (survives 1 failed disk)", "raid1"))
+            if n >= 3:
+                profs.append(("RAID1C3 — three copies (survives 2 failed disks)", "raid1c3"))
+            if n >= 4:
+                profs.append(("RAID10 — striped mirrors", "raid10"))
+            fields = [
+                {"kind": "note", "value": "Devices: " + ", ".join(x["stable"].rsplit("/", 1)[-1] for x in devs)},
+                {"kind": "input", "id": "label", "label": "Label:", "value": "data"},
+                {"kind": "select", "id": "prof", "label": "Data layout:", "options": profs, "value": profs[0][1]},
+                {"kind": "checkbox", "id": "mount", "value": True, "label": "Then add it to fstab and mount it"},
+                {"kind": "note", "value": "[dim]Metadata is always kept twice (on two disks when there are two or "
+                                          "more). RAID5/6 isn't offered — it's still not safe on Btrfs.[/dim]"},
+            ]
+
+            def go(v: dict) -> None:
+                if not self._prime_sudo():
+                    return
+                meta = "raid1" if n >= 2 else "dup"
+                steps = [["sudo", "wipefs", "-a", x["path"]] for x in devs] + [
+                    ["sudo", "mkfs.btrfs", "-f", "-L", v["label"].strip()[:255] or "data", "-d", v["prof"],
+                     "-m", meta] + [x["path"] for x in devs]]
+                ok = self._run_terminal_steps(steps, f"Creating a Btrfs filesystem ({v['prof']}) on {n} device(s).")
+                self.set_status("✅ Btrfs filesystem created." if ok else "⚠️ Stopped — see the terminal output.")
+                self._disk_after(d.get("parent") or d["path"], ok and v["mount"], d["path"])
+
+            self._disk_guarded(d, "🌳 Create a Btrfs filesystem", "[bold red]Erases everything on "
+                               + ("these devices" if n > 1 else "this device") + "[/bold red].", fields,
+                               "Erase & Create", go)
+
+        self._disk_extra_devices(d, "🌳 More devices for this filesystem? (for RAID1)", with_extra)
+
+    def _disk_btrfs_add(self, d: dict) -> None:
+        if not self.require_dep_ids(["btrfs", "sudo"], "Add to Btrfs"):
+            return
+        mounts = sorted({l.split()[0] for l in _quiet_out(["findmnt", "-rn", "-t", "btrfs", "-o", "TARGET"]).splitlines()
+                         if l.strip()})
+        if not mounts:
+            self._show_text("No Btrfs filesystem mounted", "Mount the Btrfs filesystem you want to grow first.")
+            return
+        extra = [{"kind": "select", "id": "mnt", "label": "Add it to the filesystem mounted at:",
+                  "options": [(m, m) for m in mounts], "value": mounts[0]},
+                 {"kind": "select", "id": "after", "label": "Then:", "value": "balance", "options": [
+                     ("Spread the existing data over all devices (balance — runs in the background)", "balance"),
+                     ("Turn it into RAID1 — two copies of everything (needs 2+ devices; takes a while)", "raid1"),
+                     ("Nothing — new data uses the space as it comes", "none")]}]
+
+        def go(v: dict) -> None:
+            if not self._prime_sudo():
+                return
+            steps = [["sudo", "wipefs", "-a", d["path"]], ["sudo", "btrfs", "device", "add", "-f", d["path"], v["mnt"]]]
+            if v["after"] == "balance":
+                steps.append(["sudo", "btrfs", "balance", "start", "--bg", "--full-balance", v["mnt"]])
+            elif v["after"] == "raid1":
+                steps.append(["sudo", "btrfs", "balance", "start", "--bg", "-dconvert=raid1", "-mconvert=raid1",
+                              v["mnt"]])
+            ok = self._run_terminal_steps(steps, f"Adding {d['stable']} to the Btrfs filesystem at {v['mnt']}.")
+            self.set_status(f"✅ Added to {v['mnt']}." if ok else "⚠️ Stopped — see the terminal output.")
+            self.refresh_disks_page()
+
+        self._disk_guarded(d, "🌳 Add to a Btrfs filesystem", "[bold red]Erases everything on this device"
+                           "[/bold red] and adds its space to a mounted Btrfs filesystem.", extra, "Erase & Add", go)
+
+    def _disk_luks_open(self, d: dict) -> None:
+        if not self.require_dep_ids(["cryptsetup", "sudo"], "Unlock"):
+            return
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            name = re.sub(r"[^A-Za-z0-9_-]", "", v["name"]) or "secure"
+            ok = self._run_terminal_steps([["sudo", "cryptsetup", "open", d["path"], name]],
+                                          f"Unlocking {d['stable']} as /dev/mapper/{name}.")
+            self.set_status(f"🔓 Unlocked as /dev/mapper/{name}." if ok else "⚠️ Not unlocked.")
+            self._disk_after(d["path"], ok, f"/dev/mapper/{name}")
+        self.push_screen(FormModal("🔓 Unlock an encrypted device", [
+            {"kind": "note", "value": self._disk_summary(d)},
+            {"kind": "input", "id": "name", "label": "Name for the unlocked device (/dev/mapper/<name>):",
+             "value": (d["label"] or "secure")}], "Unlock ›", "primary"), go)
 
     def _disk_prepare_new(self, path: str) -> None:
         """After a zvol is created: find it and offer the new-partition-table flow."""
@@ -32871,7 +33158,7 @@ class BackupManagerApp(App):
         return False
 
     def _needs_row_pick(self, pid: str, b: Button) -> bool:
-        if b.id in self.ROW_PICK_SKIP:
+        if b.id in self.ROW_PICK_SKIP or (b.id or "").startswith("btn-disk-"):   # disk buttons ask for themselves
             return False
         try:
             tables = list(self.screen_stack[0].query_one(f"#{pid}").query(DataTable))

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.59"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.60"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3488,20 +3488,36 @@ def backrest_plan_view(cfg: dict, plan: dict, mounts: list[dict], container_env:
     }
 
 
+def br_real_path(path: str, maps: list[dict]) -> str | None:
+    """A Backrest (container) path → the folder on this computer (None = not on any mapped folder)."""
+    return map_to_host(path, [{"container": m["snap"], "host": m["host"]} for m in maps or []])
+
+
+def br_live_paths(job: dict) -> list[str]:
+    """The folders a migrated plan really backs up, as paths on this computer."""
+    return [br_real_path(p, job.get("maps", [])) or p for p in job.get("paths") or []]
+
+
 def br_script(job: dict) -> str:
     """The root backup script for a migrated plan. It re-runs itself inside a private mount namespace
     (--inner) where the real folders appear at Backrest's container paths."""
     q = shlex.quote
     base = br_unit_base(job)
     secret = BR_SECRET_DIR / job["name"]
-    mounts = "\n".join(f"        mount -o bind,ro {q(m['host'])} {q(m['snap'])} || exit 21" for m in job["maps"])
-    mkdirs = " ".join(q(m["snap"]) for m in job["maps"])
+    real = bool(job.get("real_paths"))   # 🔁 switched to the real folders: no private mount namespace any more
+    mounts = "" if real else \
+        "\n".join(f"        mount -o bind,ro {q(m['host'])} {q(m['snap'])} || exit 21" for m in job["maps"])
+    mkdirs = "" if real else " ".join(q(m["snap"]) for m in job["maps"])
     tags = " ".join(f"--tag {q(t)}" for t in job["tags"])
-    excl = " ".join([f"--exclude {q(e)}" for e in job["excludes"]] + [f"--iexclude {q(e)}" for e in job["iexcludes"]])
+
+    def ex(e: str) -> str:   # absolute excludes follow the folders to their real paths
+        return (br_real_path(e, job["maps"]) or e) if real and e.startswith("/") else e
+    excl = " ".join([f"--exclude {q(ex(e))}" for e in job["excludes"]] +
+                    [f"--iexclude {q(ex(e))}" for e in job["iexcludes"]])
     keep = " ".join(f"--{k} {int(v)}" for k, v in job["retention"].items())
     flags = " ".join(q(f) for f in job["repo_flags"])
     bflags = " ".join(q(f) for f in job["flags"])
-    paths = " ".join(q(x) for x in job["paths"])
+    paths = " ".join(q(x) for x in (br_live_paths(job) if real else job["paths"]))
     host = q(job["host"])
     first_tag = q(job["tags"][0]) if job["tags"] else ""
     webhook = q(_NOTIFY_STATE.get("discord_webhook", "") if notify_forced() else (job.get("webhook") or ""))
@@ -3562,10 +3578,11 @@ LOG={q(str(BR_LOG_DIR))}/{base}-$(date +%Y-%m-%d_%H-%M-%S).log
 RUN_LOG="$LOG"
 exec > >(tee -a "$LOG") 2>&1
 DRY=""; [ "$1" = "--dry-run" ] && DRY="--dry-run"
-echo "=== $(date) - backing up {', '.join(job['paths'])} (Backrest plan {job['plan_id']}) ==="
+echo "=== $(date) - backing up {', '.join(br_live_paths(job) if real else job['paths'])} (Backrest plan {job['plan_id']}) ==="
 {pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh'))).replace('log_line "', 'echo "$(date): ')}
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
-unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY"
+{f'restic {flags} $BM_RESTIC_FLAGS backup $DRY --host {host} {tags} {excl} {bflags} {paths}   # real folders (bm-realpaths)'
+ if real else 'unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY"'}
 RC=$?
 WARN=0
 if [ $RC -eq 3 ]; then
@@ -3988,7 +4005,7 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
         rows.append((eng, j["name"], repo, ", ".join(job_sources(j)), pf, cmd))
     for j in state.get("backrest_jobs", []):
         rows.append(("restic (Backrest)", j.get("plan_id") or j.get("name", "?"), j.get("uri") or j.get("repo", ""),
-                     ", ".join(j.get("paths") or []), j.get("password_file", "") or "(in Backrest's config)",
+                     ", ".join(br_live_paths(j)), j.get("password_file", "") or "(in Backrest's config)",
                      "restic -r <repo> restore latest --target /restore"))
     sec.append(("3. Backups — where every copy lives", [pw_note, ("table", ("Tool", "Job", "Repository", "Backs up",
                                                                             "Password file (path only)",
@@ -15454,7 +15471,7 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
             if r and r.startswith(("/", "~")):
                 repo_dirs.add(_norm(r))
         drill, check = _log_time(kind, j, "drill"), _log_time(kind, j, "check")
-        for src in (job_sources(j) if kind != "backrest" else (j.get("paths") or [])):
+        for src in (job_sources(j) if kind != "backrest" else br_live_paths(j)):
             for r in repos:
                 add(src, {"kind": "restic (Backrest)" if kind == "backrest" else kind, "name": j.get("plan_id") or
                           j["name"], "dest": r, "place": copy_place(r, src), "versioned": True,
@@ -21081,6 +21098,7 @@ class BackupManagerApp(App):
                     yield Button("🛠 Repair Repository…", id="btn-restic-repair")
                     yield Button("📏 Measure Repository Sizes", id="btn-restic-sizes")
                     yield Button("🔗 Use This Computer's rclone Config…", id="btn-restic-userconf")
+                    yield Button("🔁 Backrest Plan: Switch to Real Paths…", id="btn-restic-brreal")
                     yield Button("📥 Import from Backrest…", variant="success", id="btn-restic-backrest")
                     yield Button("Enable / Toggle Timer", variant="primary", id="btn-toggle-restic-timer")
                     yield Button("- Remove Job", variant="error", id="btn-del-restic")
@@ -24285,8 +24303,10 @@ class BackupManagerApp(App):
         save_state(self.state)
         self.refresh_all()
         self._result("Config archives → Backrest plan", ok,
-                     (f"Added {folder} to the Backrest plan '{name}'. In its snapshots it appears as {snap} (next to "
-                      f"{', '.join(prev['paths'][:3])}{'…' if len(prev['paths']) > 3 else ''}).\n\n"
+                     (f"Added {folder} to the Backrest plan '{name}'." + (
+                         "" if bj.get("real_paths") else
+                         f" In its snapshots it appears as {snap} (next to "
+                         f"{', '.join(prev['paths'][:3])}{'…' if len(prev['paths']) > 3 else ''}).") + "\n\n"
                       "Because the plan's list of folders changed, its next run reads every file once to compare "
                       "(it doesn't upload them again) — that run takes longer than usual. Backrest itself, if it "
                       "still runs, doesn't know about this folder.") if ok else f"Couldn't update the plan: {msg}")
@@ -25305,6 +25325,7 @@ class BackupManagerApp(App):
                 yield Button("✏️ Edit…", variant="primary", id="btn-br-edit")
                 yield Button("⏯ Timer On / Off", id="btn-br-timer")
                 yield Button("📄 Last Log", id="btn-br-log")
+                yield Button("🔁 Switch to Real Paths…", id="btn-br-realpaths")
                 yield Button("🔑 Password / Key…", id="btn-br-key")
                 yield Button("🗑 Remove…", variant="error", id="btn-br-del")
                 yield Button("🔄 Refresh", id="btn-br-refresh")
@@ -29298,6 +29319,57 @@ class BackupManagerApp(App):
         self.refresh_backrest_page()
         self.set_status(f"✅ {title} — done." if rc in (0, 3) else f"❌ {title} — failed (exit {rc}); see the window / log.")
 
+    def _br_real_paths(self, job: dict) -> None:
+        """Back up the real folders instead of showing them at Backrest's container paths. Nothing is uploaded
+        again (restic stores content, not paths); older snapshots stay and still restore to the right place."""
+        name = job.get("plan_id") or job["name"]
+        if job.get("real_paths"):
+            self._result("🔁 Real paths", True, f"'{name}' already backs up the real folders:\n  " +
+                         "\n  ".join(br_live_paths(job)))
+            return
+        pairs = [(p, br_real_path(p, job.get("maps", []))) for p in job.get("paths") or []]
+        missing = [p for p, r in pairs if not r]
+        if missing:
+            self._result("🔁 Real paths", False, "These plan folders aren't on any folder mapped into the Backrest "
+                         "container, so there's no real path to switch to:\n  " + "\n  ".join(missing))
+            return
+        if not self._prime_sudo():
+            return
+        gone = [r for _p, r in pairs if subprocess.run(["sudo", "-n", "test", "-e", r], capture_output=True).returncode]
+        if gone:
+            self._result("🔁 Real paths", False, "These folders don't exist on this computer, so the backup would "
+                         "fail:\n  " + "\n  ".join(gone) + "\n\nFix the mapping (✏️ Edit…) or create them first.")
+            return
+        body = ("New snapshots will hold the folders under their real names:\n" +
+                "\n".join(f"  {p}  →  {r}" for p, r in pairs) +
+                "\n\n• Nothing is uploaded again — restic keeps files by content, and all of it is already in the "
+                "repository. But the first run reads and checks every file once (there's no earlier snapshot "
+                "with these paths to compare with), so it takes about as long as reading the folders from disk."
+                "\n• Older snapshots stay exactly as they are and still restore to the right folders."
+                "\n• Retention keeps treating old and new snapshots as one history (same host and tag)."
+                "\n• Backrest itself can't continue this plan afterwards — if it still runs it, turn that plan off "
+                "there, or it keeps adding snapshots under the old paths.")
+
+        def go() -> None:
+            prev = json.loads(json.dumps(job))
+            job["real_paths"] = True
+            ok, msg = install_br_job(job, None)
+            if not ok:
+                job.clear()
+                job.update(prev)
+                install_br_job(job, None)
+                self._result("🔁 Real paths", False, f"Couldn't update the plan (nothing changed): {msg}")
+                return
+            save_state(self.state)
+            self.refresh_all()
+
+            def run() -> None:
+                self._br_run_progress(job, f"💾 First backup of {name} with real paths (reads every file once)", [])
+            self._menu_fns(f"🔁 '{name}' now backs up the real folders.", [
+                ("▶ Run the first backup now (recommended — the slow one, while you're watching)", run),
+                ("⏰ Let the timer do it at its next run", lambda: None)])
+        self._confirm(f"🔁 Switch '{name}' to the real paths?", body, "🔁 Switch", go, variant="warning")
+
     def _handle_backrest_button(self, bid: str, forced: dict | None = None) -> bool:
         if not bid.startswith("btn-br-"):
             return False
@@ -29348,6 +29420,8 @@ class BackupManagerApp(App):
             self._repair_dialog("backrest", job)
         elif bid == "btn-br-userconf":
             self._br_use_user_conf(job)
+        elif bid == "btn-br-realpaths":
+            self._br_real_paths(job)
         elif bid == "btn-br-presteps":
             self._presteps_dialog("backrest", job)
         elif bid == "btn-br-check":
@@ -37660,7 +37734,7 @@ class BackupManagerApp(App):
                     continue
                 if br_row and self.RESTIC_TO_BACKREST.get(bid, None) == "":
                     continue
-                if not br_row and bid == "btn-restic-userconf":
+                if not br_row and bid in ("btn-restic-userconf", "btn-restic-brreal"):
                     continue
                 label = self.ROW_LABELS.get(bid.split("-")[-1] if bid.startswith(("btn-borg", "btn-kopia", "btn-tar"))
                                             else bid, label)
@@ -37714,6 +37788,7 @@ class BackupManagerApp(App):
         "btn-restic-key": "btn-br-key", "btn-prune-restic": "btn-br-prune", "btn-restic-dests": "",
         "btn-restic-presteps": "btn-br-presteps", "btn-restic-check": "btn-br-check",
         "btn-restic-retprev": "btn-br-retprev", "btn-restic-limits": "btn-br-limits", "btn-restic-drill": "btn-br-drill", "btn-restic-unlock": "btn-br-unlock", "btn-restic-repair": "btn-br-repair", "btn-restic-userconf": "btn-br-userconf",
+        "btn-restic-brreal": "btn-br-realpaths",
     }
 
     def _restic_row_backrest_job(self) -> dict | None:
@@ -37813,6 +37888,10 @@ class BackupManagerApp(App):
             job = self._table_row("restic-table", self.state.get("restic_jobs", []))
             if job:
                 self._retention_preview("restic", job)
+            return
+        if bid == "btn-restic-brreal":   # a Backrest row is routed to btn-br-realpaths above
+            self._result("Not a Backrest plan", True, "This is one of your own restic jobs — it already backs up "
+                         "the real folders. This action is for plans imported from Backrest (rows marked ⟵ Backrest).")
             return
         if bid == "btn-restic-userconf":   # a Backrest row is routed to btn-br-userconf above
             job = self._table_row("restic-table", self.state.get("restic_jobs", []))

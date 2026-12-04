@@ -191,3 +191,18 @@ def test_exclude_advice_and_checkin(tmp_path):
                             "url_fail": ""})
     assert "create=1" in sh and "abcdefgh" in sh
     assert BM.checkin_slug("Host", "Restic backup", "My Job") == "host-restic-backup-my-job"
+
+
+def test_backrest_real_paths_script():
+    job = {"name": "plan1", "plan_id": "plan1", "uri": "/srv/repo", "env": {}, "rclone_conf": "",
+           "paths": ["/sonarr", "/data/photos"], "maps": [{"host": "/home/u/docker/sonarr", "snap": "/sonarr"},
+                                                         {"host": "/mnt/pool/photos", "snap": "/data/photos"}],
+           "tags": ["plan:plan1"], "excludes": ["/sonarr/logs", "*.tmp"], "iexcludes": [], "flags": [],
+           "repo_flags": [], "retention": {"keep-daily": 7}, "host": "box", "webhook": ""}
+    old = BM.br_script(job)
+    assert "unshare --mount" in old and "/home/u/docker/sonarr" in old
+    job["real_paths"] = True
+    new = BM.br_script(job)
+    assert "bm-realpaths" in new and "mount -o bind" not in new
+    assert "/home/u/docker/sonarr/logs" in new and "/mnt/pool/photos" in new
+    assert BM.br_live_paths(job) == ["/home/u/docker/sonarr", "/mnt/pool/photos"]

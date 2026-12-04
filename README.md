@@ -321,9 +321,17 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.62
+### 2026.12.02.10 – 2026.12.04.63
 
 **New**
+- **⏳ Running badge in the top bar** (2026.12.04.63): on every page, how many backups / restores / repairs are
+  running in any backupmanager window; click it (or press p) to watch one.
+
+**Fixed**
+- Repairs and restores of migrated Backrest plans (root jobs) now also run as their own background task, so they
+  survive closing the window and show up in other windows (2026.12.04.61 left them attached to the window that
+  started them, invisible elsewhere). Anything that still has to stay attached is now listed in other windows too
+  (watch-only, with its live output).
 - **🧰 Standalone restore script** (2026.12.04.62, Config Backup & Restore): `backupmanager-restore.sh` rebuilds
   everything from a config backup with plain bash — no backupmanager needed (see *You never depend on
   backupmanager* above). It's written next to every config backup (local folders and remotes) and inside the

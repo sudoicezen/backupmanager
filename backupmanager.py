@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.46"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.47"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -12043,7 +12043,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "f0d23caaca6baf0df8d00171303bb1d964d76da1402f39b2d2fde5edbf55a5da", "requires": [], "view": "",
+                         "sha256": "9abf176f9f1450b106e1fd7184ab2593601f1462b1e81e2eb176b8c88865f6ca", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -18134,6 +18134,13 @@ def split_checkbox_label(text: str, limit: int = 70) -> tuple[str, str]:
     return text[:cut] + "…", "…" + text[cut + 1:]
 
 
+AGREE_LOSS = ("[bold red]This can't be undone. Data it removes or overwrites is lost — on this computer or the "
+              "remote it works on.[/bold red]")
+AGREE_RESTORABLE = ("[bold yellow]No files are deleted — not on this computer, not on the remote. Only this tool's "
+                    "settings and the service / script files it made are removed, and a copy of them is kept: "
+                    "♻ Restore Deleted… puts it back exactly as it was.[/bold yellow]")
+
+
 class AgreeModal(ModalScreen[bool]):
     """The last step before anything that can lose data (on this computer or a remote): what will happen, and a
     box where the user must type "I agree". Cancel (or Esc) backs out."""
@@ -18149,16 +18156,16 @@ class AgreeModal(ModalScreen[bool]):
     #agree-buttons Button { margin-right: 2; }
     """
 
-    def __init__(self, title: str, body: str, confirm_label: str = "Continue"):
+    def __init__(self, title: str, body: str, confirm_label: str = "Continue", footer: str | None = None):
         super().__init__()
         self.title_text, self.body, self.confirm_label = title, body, confirm_label
+        self.footer = footer or AGREE_LOSS
 
     def compose(self) -> ComposeResult:
         with Vertical(id="agree-box"):
             yield Label(f"⚠️  {self.title_text}", id="agree-head")
             with VerticalScroll(id="agree-body"):
-                yield Label(self.body + "\n\n[bold red]This can't be undone. Data it removes or overwrites is lost — "
-                                        "on this computer or the remote it works on.[/bold red]")
+                yield Label(self.body + "\n\n" + self.footer)
             yield Label('Type [bold]I agree[/bold] to continue:')
             yield Input(placeholder="I agree", id="agree-input")
             with Horizontal(id="agree-buttons"):
@@ -18203,7 +18210,7 @@ class FormModal(ModalScreen[dict | None]):
     """
 
     def __init__(self, title: str, fields: list[dict], confirm_label: str = "OK",
-                 confirm_variant: str = "primary", validate=None, agree=None):
+                 confirm_variant: str = "primary", validate=None, agree=None, agree_footer=None):
         """agree: None = ask for "I agree" when the button is red (confirm_variant "error"); True / False to force;
         or a function of the values (e.g. only when a destructive option is chosen)."""
         super().__init__()
@@ -18213,6 +18220,7 @@ class FormModal(ModalScreen[dict | None]):
         self.confirm_variant = confirm_variant
         self.validate = validate
         self.agree = (confirm_variant == "error") if agree is None else agree
+        self.agree_footer = agree_footer      # text (or a function of the values) under the warning
 
     def compose(self) -> ComposeResult:
         with Container(id="modal-box-wide"):
@@ -18298,8 +18306,12 @@ class FormModal(ModalScreen[dict | None]):
         if need:
             notes = [re.sub(r"\[/?[a-z ]+\]", "", f["value"]) for f in self.fields if f["kind"] == "note"][:6]
             body = "\n\n".join(n for n in notes if n.strip()) or self.title_text
-            self.app.push_screen(AgreeModal(self.title_text, body, self.confirm_label),
-                                 lambda ok: self.dismiss(values) if ok else None)
+            footer = self.agree_footer(values) if callable(self.agree_footer) else self.agree_footer
+
+            def agreed(ok: bool | None) -> None:     # returns nothing: an awaited dismiss here raises ScreenError
+                if ok:
+                    self.dismiss(values)
+            self.app.push_screen(AgreeModal(self.title_text, body, self.confirm_label, footer), agreed)
             return
         self.dismiss(values)
 
@@ -21337,15 +21349,18 @@ class BackupManagerApp(App):
         )
         return False
 
-    def _confirm(self, title: str, body: str, confirm_label: str, on_yes, variant: str = "error") -> None:
-        """Red (variant 'error') = can lose data: the "I agree" window. Others: a plain yes / cancel."""
+    def _confirm(self, title: str, body: str, confirm_label: str, on_yes, variant: str = "error",
+                 footer: str | None = None) -> None:
+        """Red (variant 'error') = can lose data: the "I agree" window (footer = what's lost / that it's restorable).
+        Others: a plain yes / cancel."""
+        def run(ok) -> None:          # never hand Textual an awaitable (e.g. a dismiss) to await in a callback
+            if ok:
+                on_yes()
         if variant == "error":
-            self.push_screen(AgreeModal(title, body, confirm_label), lambda ok: on_yes() if ok else None)
+            self.push_screen(AgreeModal(title, body, confirm_label, footer), run)
             return
-        self.push_screen(
-            FormModal(title, [{"kind": "note", "value": body}], confirm_label, variant),
-            lambda v: on_yes() if v is not None else None,
-        )
+        self.push_screen(FormModal(title, [{"kind": "note", "value": body}], confirm_label, variant),
+                         lambda v: run(v is not None))
 
     def _table_row(self, table_id: str, items: list) -> object | None:
         t = self.query_one(f"#{table_id}", DataTable)
@@ -23046,7 +23061,7 @@ class BackupManagerApp(App):
 
         self._confirm("Remove sync job?", f"Remove [bold]{job.get('label') or job['id']}[/bold]\n"
                       f"{job['source']} → {job['dest']}\n\nIts script, service and cron entry are "
-                      "removed. No files are deleted on either side.", "Remove", go)
+                      "removed. No files are deleted on either side.", "Remove", go, footer=AGREE_RESTORABLE)
 
     def _rsync_preview(self, job: dict) -> None:
         opts = ["-a", "--dry-run", "--itemize-changes", "--human-readable", "--stats",
@@ -25360,7 +25375,7 @@ class BackupManagerApp(App):
                 ("Stop it, unmount it and delete the service (it won't come back)", "delete"),
                 ("Only remove it from this list — leave the service running", "forget")]},
             {"kind": "note", "value": "[dim]Files on the remote aren't touched either way.[/dim]"}],
-            "Remove", "error", agree=lambda v: v.get("how") == "delete"), remove)
+            "Remove", "error", agree=lambda v: v.get("how") == "delete", agree_footer=AGREE_RESTORABLE), remove)
 
     # ----- ♻ deleted jobs -----
     def _trash_settings_sync(self) -> None:
@@ -26394,7 +26409,7 @@ class BackupManagerApp(App):
                 self.set_status(f"✅ Removed the job for {job['plan_id']}. Its snapshots stay in the repository.")
 
             self._confirm(f"Remove the job for '{job['plan_id']}'?", "Removes the timer, script and stored password. "
-                          "The repository and all snapshots are kept.", "Remove", go)
+                          "The repository and all snapshots are kept.", "Remove", go, footer=AGREE_RESTORABLE)
         return True
 
     # =========================================================================================
@@ -31700,7 +31715,7 @@ class BackupManagerApp(App):
 
             self._confirm(f"Remove {BACKUP_ENGINES[engine]['label']} job '{job['name']}'?",
                           "The script, service and timer are removed. Your backups and password file are kept.",
-                          "Remove Job", do_remove)
+                          "Remove Job", do_remove, footer=AGREE_RESTORABLE)
         return True
 
     @work
@@ -32666,7 +32681,7 @@ class BackupManagerApp(App):
             self.set_status(f"✅ {msg}" if ok else f"⚠️ Removed from config, but cleanup reported: {msg}")
 
         self._confirm(f"Remove snapshot schedule '{j['name']}'?",
-                      "The timer and script are removed. Snapshots already taken are kept.", "Remove", go)
+                      "The timer and script are removed. Snapshots already taken are kept.", "Remove", go, footer=AGREE_RESTORABLE)
 
     # --- Check the repository before saving a job (password safety) ---
     @work(thread=True, group="repo-probe")
@@ -34607,7 +34622,11 @@ class BackupManagerApp(App):
                                          "those jobs are kept for ♻ Restore Deleted)." if choice == "cascade" else ".")
                                       + " Files stored on the remote itself aren't deleted.", "Delete Remote",
                                       lambda: self._delete_remote_and_cascade(target_remote,
-                                                                              cascade=(choice == "cascade")))
+                                                                              cascade=(choice == "cascade")),
+                                      footer="[bold yellow]No files are deleted — not here, not on the remote. "
+                                             "What's lost is the remote's saved login: to use it again you'd set it "
+                                             "up again (🔐 rclone config). Jobs removed with it are kept for "
+                                             "♻ Restore Deleted.[/bold yellow]")
 
                 self.push_screen(RemoteRemovalModal(deps), handle_remote_del)
             else:
@@ -34933,7 +34952,7 @@ class BackupManagerApp(App):
                                     "preserved).")
                 self._confirm(f"Remove Restic job '{victim['name']}'?", "Stops its timer and deletes its script and "
                               "schedule. The backups already in the repository stay (a copy of the job is kept — "
-                              "♻ Restore Deleted brings it back).", "Remove Job", go_rm)
+                              "♻ Restore Deleted brings it back).", "Remove Job", go_rm, footer=AGREE_RESTORABLE)
             else:
                 self.set_status("Select a Restic backup job row first.")
 

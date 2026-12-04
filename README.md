@@ -285,7 +285,17 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.46
+### 2026.12.02.10 – 2026.12.04.47
+
+**Fixed**
+- 2026.12.04.47: confirming with "I agree" crashed with *ScreenError: Can't await screen.dismiss() from the
+  screen's message handler* (e.g. when removing a mount). The confirmation callbacks no longer hand Textual a
+  dismiss to await.
+- 2026.12.04.47: the "I agree" warning said data would be lost even when nothing is deleted. Removing a mount,
+  sync / rsync job, Restic / Borg / Kopia / Tar job, Backrest plan or snapshot schedule — and deleting only a
+  stack's compose files — now says plainly that no files are deleted (here or on the remote), only this tool's
+  settings and service / script files, and that ♻ Restore Deleted puts it back. Deleting a remote explains that
+  its saved login is what's lost. Actions that really delete data keep the red can't-be-undone warning.
 
 **New**
 - **One SSH entry in the menu** (2026.12.04.46): Security → **SSH: Hosts, Sessions, File Copy & Health** opens a page

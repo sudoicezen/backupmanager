@@ -2500,7 +2500,14 @@ rm -f "$out"
             self._known().pop(s["name"], None)
             bm.save_state(self.app.state)
             self._progress(f"🗑 Deleting {s['name']}", ["bash", "-c", "\n".join(lines)])
-        self.app.push_screen(bm.FormModal(f"🗑 Delete stack {s['name']}?", fields, "Delete", "error", validate), go)
+        def footer(v) -> str | None:
+            if v.get("what") == "files" and not v.get("vols"):
+                return ("[bold yellow]Your data isn't touched — folders and volumes stay. Only the compose file(s) and "
+                        ".env are deleted, and a copy of them is kept: ♻ Restore Deleted… brings the stack back."
+                        "[/bold yellow]")
+            return None      # data is deleted: the standard can't-be-undone warning
+        self.app.push_screen(bm.FormModal(f"🗑 Delete stack {s['name']}?", fields, "Delete", "error", validate,
+                                          agree_footer=footer), go)
 
     def _forget(self, s: dict) -> None:
         self._known().pop(s["name"], None)

@@ -285,13 +285,16 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.03.57
+### 2026.12.02.10 – 2026.12.03.58
 
 **New**
 - **🛠 Repair Repository** (2026.12.03.57, ☰ Actions on the restic page, also for ⟵ Backrest plans): `restic repair
   index` (or `rebuild-index` on older restic), the slow read-every-pack variant, and `repair snapshots --forget` for
   data that's truly missing — stale locks are removed first and a check can run afterwards. When a backup, prune or
   check fails with an index error, the app offers the repair, and the Health column shows "index damaged".
+- **Step-by-step repair** (2026.12.03.58): the repair is three steps — repair the index, repair it reading every
+  stored file, repair the snapshots — each shown with its pros and cons. When a step (and the check after it) doesn't
+  fix the repository, the app offers the next step; nothing escalates without your OK.
 - **Prune and checks clear stale locks** (2026.12.03.56): Prune and Repository Check started from the app first remove
   stale restic locks (left by a killed run; locks in use are never touched — for borg only when no other borg runs on
   this computer). With 🔓 Unlock Repository → Always, scheduled prunes and checks do the same. Existing scripts are

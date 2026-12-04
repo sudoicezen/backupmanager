@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.57"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.58"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -22409,55 +22409,120 @@ class BackupManagerApp(App):
                       f"[bold]{job.get('plan_id') or job['name']}[/bold]: restic reports that the repository's index "
                       f"(its table of contents) is damaged or out of date:\n\n[dim]{line}[/dim]\n\n"
                       "Repairing the index rebuilds it from the data that's actually stored. Your backed-up data "
-                      "isn't changed. Open the repair options?", "🛠 Repair…",
+                      "isn't changed. Open the repair options (pros and cons of each are shown)?", "🛠 Repair…",
                       lambda: self._repair_dialog(kind, job), "warning")
 
-    def _repair_dialog(self, kind: str, job: dict) -> None:
-        new_cmds = restic_version() >= (0, 16, 0)
-        fields = [
-            {"kind": "note", "value": f"[bold]{job.get('plan_id') or job['name']}[/bold] — fix errors like 'pack … not "
-                                      "found in index', 'unable to load index' or check saying to run 'repair index'."},
-            {"kind": "select", "id": "action", "label": "What do you want to do?", "value": "index",
-             "options": [("🛠 Repair the index (recommended first step — safe, keeps all data)", "index"),
-                         ("🛠 Repair the index reading every pack — slow, downloads the whole repository; use when "
-                          "the normal repair wasn't enough", "allpacks"),
-                         ("⚠️ Repair snapshots — removes references to data that is truly missing (only after the "
-                          "index repair, when check still reports missing blobs)", "snapshots")]},
-            {"kind": "checkbox", "id": "check", "value": True,
-             "label": "Run a check afterwards to confirm the repository is healthy"},
-            {"kind": "note", "value": "[dim]Stale locks are removed first. Don't run this while a backup, prune or "
-                                      "check is using the repository from another computer.[/dim]"},
-        ]
+    REPAIR_STEPS = {
+        1: ("🛠 Step 1 — Repair the index",
+            "Rebuilds the repository's table of contents from the files that are actually stored.",
+            ["Fast — usually minutes", "Safe — nothing is deleted, your backed-up data isn't touched",
+             "Fixes most 'index' errors (e.g. after an interrupted backup or prune)"],
+            ["Trusts each stored file's header: it can't help if stored files themselves are damaged or missing"]),
+        2: ("🛠 Step 2 — Repair the index, reading every stored file",
+            "Same as step 1, but downloads and verifies every stored file while rebuilding.",
+            ["Finds damaged stored files that step 1 can't see and leaves them out of the index",
+             "Still deletes none of your backed-up data"],
+            ["Downloads the WHOLE repository — can take hours on a cloud remote and use a lot of bandwidth",
+             "Some providers charge for downloads (e.g. Backblaze B2 beyond its free daily allowance)"]),
+        3: ("⚠️ Step 3 — Repair the snapshots (last resort)",
+            "Rewrites the affected snapshots without the files whose data is gone, so the repository is "
+            "consistent again.",
+            ["Backups, prunes and checks work again", "Every file whose data still exists stays restorable",
+             "Only touches snapshots that reference missing data"],
+            ["PERMANENT: files whose data is lost are dropped from those snapshots (they couldn't be restored "
+             "anyway, but the record of them is gone)",
+             "The original snapshots are replaced by rewritten ones (new IDs)",
+             "Run a backup right afterwards so current versions of the missing files are uploaded again"]),
+    }
+
+    def _repair_pros_cons(self, step: int) -> str:
+        title, what, pros, cons = self.REPAIR_STEPS[step]
+        return (f"[bold]{title}[/bold]\n{what}\n"
+                + "".join(f"  [green]+[/green] {p}\n" for p in pros)
+                + "".join(f"  [red]−[/red] {c}\n" for c in cons))
+
+    def _repair_dialog(self, kind: str, job: dict, step: int = 0, failed_text: str = "") -> None:
+        """Choose a repair step (step=0), or — after a step failed — offer the next one."""
+        name = job.get("plan_id") or job["name"]
+        if step:
+            intro = (f"[bold]{name}[/bold] — {failed_text or 'the previous step did not fix the repository.'}\n"
+                     f"The next step is below. Weigh it before going on:")
+            fields = [{"kind": "note", "value": intro},
+                      {"kind": "note", "value": self._repair_pros_cons(step)},
+                      {"kind": "checkbox", "id": "check", "value": True,
+                       "label": "Run a check afterwards (needed to tell whether it worked)"}]
+            label, variant = ("Run step 3" if step == 3 else f"Run step {step}"), ("error" if step == 3 else "warning")
+        else:
+            fields = [{"kind": "note", "value": f"[bold]{name}[/bold] — fixes errors like 'pack … not found in index', "
+                                                "'unable to load index', or check telling you to run 'repair index'. "
+                                                "Start with step 1; if it doesn't fix things, you'll be offered the "
+                                                "next step."}]
+            fields += [{"kind": "note", "value": self._repair_pros_cons(i)} for i in (1, 2, 3)]
+            fields += [{"kind": "select", "id": "step", "label": "Run:", "value": "1",
+                        "options": [(self.REPAIR_STEPS[i][0], str(i)) for i in (1, 2, 3)]},
+                       {"kind": "checkbox", "id": "check", "value": True,
+                        "label": "Run a check afterwards (needed to tell whether it worked)"}]
+            label, variant = "Repair", "warning"
+        fields.append({"kind": "note", "value": "[dim]Stale locks are removed first. Don't run this while a backup, "
+                                                "prune or check is using the repository from another computer.[/dim]"})
 
         def go(v: dict | None) -> None:
             if not v:
                 return
             if kind == "backrest" and not self._prime_sudo():
                 return
-            ctxs = [self._restic_ctx_for_br(job)] if kind == "backrest" else \
-                [self._restic_ctx_for_job(job, i) for i in range(1, len(restic_repos(job)) + 1)]
-            a = v["action"]
-            if a == "snapshots":
-                args = ["repair", "snapshots", "--forget"]
-            else:
-                args = (["repair", "index"] if new_cmds else ["rebuild-index"]) + \
-                    (["--read-all-packs"] if a == "allpacks" else [])
-            q = shlex.join
-            parts = ["RC=0"]
-            for ctx in ctxs:
-                parts += [f"echo {shlex.quote('=== ' + ctx['repo'] + ' ===')}",
-                          f"{q(restic_ctx_cmd(ctx, 'unlock'))} 2>&1 | tail -n 2",
-                          f"echo '>>> restic {' '.join(args)}'",
-                          f"{q(restic_ctx_cmd(ctx, *args))} || RC=1"]
-                if v["check"]:
-                    parts += ["echo '>>> restic check'", f"{q(restic_ctx_cmd(ctx, 'check'))} || RC=1"]
-            parts += ['[ $RC = 0 ] && echo "=== Repair finished — the repository is OK. ===" || '
-                      'echo "=== Problems remain — see above. If check still lists missing blobs, run Repair snapshots, '
-                      'then back up again. ==="', "exit $RC"]
-            self._engine_restore_run(f"🛠 Repairing {job.get('plan_id') or job['name']}",
-                                     ["bash", "-c", "\n".join(parts)], dict(os.environ))
+            self._repair_run(kind, job, step or int(v["step"]), bool(v["check"]))
 
-        self.push_screen(FormModal("🛠 Repair Repository", fields, "Repair", "warning"), go)
+        self.push_screen(FormModal("🛠 Repair Repository", fields, label, variant), go)
+
+    @work(group="repo-repair")
+    async def _repair_run(self, kind: str, job: dict, step: int, do_check: bool) -> None:
+        ctxs = [self._restic_ctx_for_br(job)] if kind == "backrest" else \
+            [self._restic_ctx_for_job(job, i) for i in range(1, len(restic_repos(job)) + 1)]
+        if step == 3:
+            args = ["repair", "snapshots", "--forget"]
+        else:
+            args = (["repair", "index"] if restic_version() >= (0, 16, 0) else ["rebuild-index"]) + \
+                (["--read-all-packs"] if step == 2 else [])
+        q = shlex.join
+        parts = ["RC=0"]
+        for ctx in ctxs:
+            parts += [f"echo {shlex.quote('=== ' + ctx['repo'] + ' ===')}",
+                      f"{q(restic_ctx_cmd(ctx, 'unlock'))} 2>&1 | tail -n 2",
+                      f"echo '>>> restic {' '.join(args)}'",
+                      f"{q(restic_ctx_cmd(ctx, *args))} || RC=1"]
+            if do_check:
+                parts += ["echo '>>> restic check'", f"{q(restic_ctx_cmd(ctx, 'check'))} || RC=1"]
+        parts += ['[ $RC = 0 ] && echo "=== Repair finished — the repository is OK. ===" || '
+                  'echo "=== Problems remain — see above. ==="', "exit $RC"]
+        name = job.get("plan_id") or job["name"]
+        rc, out = await self._run_backup_with_progress(
+            f"🛠 Repairing {name} — step {step}", ["bash", "-c", "\n".join(parts)], dict(os.environ),
+            RESTIC_LOGS_DIR, "no-log-for-restores", False)
+        if rc == 0:
+            self.set_status(f"✅ {name}: repaired (step {step})" + (" and the check passed." if do_check else "."))
+            if step == 3:
+                self.notify("Run a backup of this job now so current versions of any lost files are uploaded again.",
+                            title="Next: back up", timeout=15)
+            self._home_health_refresh()
+            return
+        if rc == 130:
+            self.set_status(f"⏹ {name}: repair cancelled.")
+            return
+        if step < 3:
+            self._repair_dialog(kind, job, step + 1,
+                                f"step {step} finished but the repository still has problems"
+                                + ("" if do_check else " (or the repair command failed)") + ".")
+            return
+        self._show_text("🛠 Repair — all steps tried",
+                        f"{name}: the repository still reports problems after all three repair steps.\n\n"
+                        "What's left:\n"
+                        "  • Run a new backup — it re-uploads anything that's missing for the current files.\n"
+                        "  • Restore what you need from the snapshots that still work (View Snapshots).\n"
+                        "  • If the storage itself is failing, start a fresh repository for this job and keep the "
+                        "old one read-only until you no longer need its history.\n"
+                        "  • The restic forum (forum.restic.net) helps with unusual cases — include the check "
+                        "output from the window.")
 
     # ----- unlock repositories -----
     def _unlock_dialog(self, kind: str, job: dict) -> None:

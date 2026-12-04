@@ -285,9 +285,14 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.25
+### 2026.12.02.10 – 2026.12.04.26
 
 **New**
+- **Two kinds of config backup schedule** (2026.12.04.26): 💻 *On this computer* (default folder filled in) with an
+  optional "also copy every new backup to" list of remotes / other folders, or ☁️ *Straight to remotes* with an
+  optional (on by default) copy on this computer. Each run saves the archive to every destination itself, so no
+  separate sync job is needed; the automatic "also protect" question is gone (a one-time tip remains for
+  computer-only schedules).
 - **Config backup → its sync job** (2026.12.04.25): a sync job made with 🛡 Also Back Up / Sync the Archives now runs
   right after every run of that config backup (scheduled or ▶ Run Now), and the run report shows its result.
 - **Home page: Mounts and Remotes** (2026.12.04.24): rclone mounts and network / backupmanager-added fstab mounts

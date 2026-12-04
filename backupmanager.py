@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.25"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.26"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -20658,7 +20658,25 @@ class BackupManagerApp(App):
             self.set_status("Select a scheduled config backup first.")
         return j
 
-    def _cfgbak_sched_form(self, cur: dict | None) -> None:
+    def _cfgbak_sched_form(self, cur: dict | None, mode: str | None = None) -> None:
+        """Two kinds of schedule: 💻 on this computer (+ optional copies elsewhere), or ☁️ straight to remote(s)
+        (+ an optional copy on this computer). Either way one run builds the archive once and saves it to every
+        destination itself — no extra sync job needed."""
+        if mode is None:
+            if cur is not None:
+                has_remote = any(d["source"] != LOCAL_SOURCE for d in cur.get("dests", []))
+                mode = cur.get("mode") or ("remote" if has_remote and not any(
+                    d["source"] == LOCAL_SOURCE and d["folder"] == str(CFGBAK_DEFAULT_DIR) for d in cur["dests"])
+                    else "local")
+            else:
+                self.push_screen(FormModal("⏱️ New Scheduled Config Backup", [
+                    {"kind": "note", "value": "Where should the backups go?"},
+                    {"kind": "select", "id": "mode", "label": "", "value": "local", "options": [
+                        (f"💻 On this computer ({CFGBAK_DEFAULT_DIR}) — optionally also copied to remotes / other "
+                         "folders", "local"),
+                        ("☁️ Straight to a remote (or several) — optionally also a copy on this computer", "remote")]},
+                ], "Next ›", "primary"), lambda v: self._cfgbak_sched_form(None, v["mode"]) if v else None)
+                return
         entries = getattr(self, "cfgbak_entries", None) or []
         counts: dict[str, int] = {}
         for e in entries:
@@ -20680,10 +20698,22 @@ class BackupManagerApp(App):
             if n or (cur_cats and cat in cur_cats):
                 fields.append({"kind": "checkbox", "id": f"cat-{cat}", "label": f"{label} — {n} file(s) now",
                                "value": (cat in cur_cats) if cur_cats is not None else cat != "reference"})
-        fields.append({"kind": "note", "value": "[bold]Destinations[/bold] — tick any number. On every remote the "
-                                                f"archives go into a folder called [bold]{CFGBAK_REMOTE_FOLDER}[/bold] "
-                                                "(created if needed); 📂 picks where that folder lives — e.g. a "
-                                                "Seafile library."})
+        primary_local = next((f for f in cur_local if f == str(CFGBAK_DEFAULT_DIR)), None) or \
+            (cur_local[0] if (cur_local and mode == "local") else str(CFGBAK_DEFAULT_DIR))
+        if mode == "local":
+            fields += [
+                {"kind": "note", "value": "[bold]💻 Saved on this computer in:[/bold]"},
+                {"kind": "input", "id": "primary", "label": "Folder:", "value": primary_local},
+                {"kind": "note", "value": "[bold]Also copy every new backup to[/bold] (optional — a copy only on "
+                                          "this computer is lost with it). On a remote it goes into a folder called "
+                                          f"[bold]{CFGBAK_REMOTE_FOLDER}[/bold]; 📂 picks where — e.g. a Seafile "
+                                          "library:"},
+            ]
+        else:
+            fields.append({"kind": "note", "value": "[bold]☁️ Save to these remotes[/bold] (at least one). The "
+                                                    f"archives go into a folder called [bold]{CFGBAK_REMOTE_FOLDER}"
+                                                    "[/bold] (created if needed); 📂 picks where it lives — e.g. a "
+                                                    "Seafile library:"})
         # where the fixed folder lives on each remote ('' = the remote's top level)
         base_for: dict[str, str] = {}
         for r in remotes:
@@ -20720,11 +20750,15 @@ class BackupManagerApp(App):
             {"kind": "note", "value": "[dim]Seafile: the top level holds libraries — pick one with 📂. If you don't "
                                       "and a new library can't be created, the folder goes into an existing library "
                                       "(My Library if you have it) and the schedule is updated to match.[/dim]"},
-            {"kind": "checkbox", "id": "defdir",
-             "value": cur is None or str(CFGBAK_DEFAULT_DIR) in cur_local,
-             "label": f"💻 Save in {CFGBAK_DEFAULT_DIR} on this computer (the default — untick to opt out)"},
+        ]
+        if mode == "remote":
+            fields.append({"kind": "checkbox", "id": "defdir",
+                           "value": cur is None or str(CFGBAK_DEFAULT_DIR) in cur_local,
+                           "label": f"💻 Also keep a copy in {CFGBAK_DEFAULT_DIR} on this computer "
+                                    "(on by default — untick to opt out)"})
+        fields += [
             {"kind": "paths", "id": "local", "label": "Other local folders — USB drive, second disk… (optional):",
-             "value": [f for f in cur_local if f != str(CFGBAK_DEFAULT_DIR)]},
+             "value": [f for f in cur_local if f not in (str(CFGBAK_DEFAULT_DIR), primary_local)]},
             {"kind": "note", "value": "[dim]A local folder on a separate drive is skipped (and reported) while that "
                                       "drive isn't mounted, instead of filling the empty mount-point folder.[/dim]"},
             {"kind": "select", "id": "encrypt", "label": "Password protection:",
@@ -20760,13 +20794,18 @@ class BackupManagerApp(App):
         def collect(v: dict) -> list[dict]:
             dests = [{"source": r, "folder": "/".join(x for x in (base_for[r], CFGBAK_REMOTE_FOLDER) if x)}
                      for i, r in enumerate(remotes) if v.get(f"rem-{i}")]
-            if v.get("defdir"):
-                CFGBAK_DEFAULT_DIR.mkdir(parents=True, exist_ok=True)
-                dests.append({"source": LOCAL_SOURCE, "folder": str(CFGBAK_DEFAULT_DIR),
-                              "mount": cfgbak_dest_mount(str(CFGBAK_DEFAULT_DIR))})
+            first = ""
+            if mode == "local" and v.get("primary", "").strip():
+                first = os.path.expanduser(v["primary"].strip())
+            elif mode == "remote" and v.get("defdir"):
+                first = str(CFGBAK_DEFAULT_DIR)
+            if first:
+                if first == str(CFGBAK_DEFAULT_DIR):
+                    CFGBAK_DEFAULT_DIR.mkdir(parents=True, exist_ok=True)
+                dests.insert(0, {"source": LOCAL_SOURCE, "folder": first, "mount": cfgbak_dest_mount(first)})
             for f in v.get("local") or []:
                 f = os.path.expanduser(f.strip())
-                if f and f != str(CFGBAK_DEFAULT_DIR):
+                if f and f != first:
                     dests.append({"source": LOCAL_SOURCE, "folder": f, "mount": cfgbak_dest_mount(f)})
             return dests
 
@@ -20779,6 +20818,10 @@ class BackupManagerApp(App):
                     return f"A scheduled config backup named '{name}' already exists."
             if not any(v.get(f"cat-{c}") for c, _ in CFGBAK_CATEGORIES):
                 return "Pick at least one thing to back up."
+            if mode == "remote" and not any(v.get(f"rem-{i}") for i in range(len(remotes))):
+                return "Tick at least one remote (or go back and choose 'On this computer')."
+            if mode == "local" and not v.get("primary", "").strip():
+                return "Give the folder on this computer."
             dests = collect(v)
             if not dests:
                 return "Tick at least one remote or add a local folder."
@@ -20859,6 +20902,7 @@ class BackupManagerApp(App):
                 return
             job = cur if cur is not None else {"name": sanitize_slug(v["name"])}
             job.update({
+                "mode": mode,
                 "cats": [c for c, _ in CFGBAK_CATEGORIES if v.get(f"cat-{c}")],
                 "dests": [d for d in collect(v) if cfgbak_dest_label(d) not in v.get("_drop", [])],
                 "encrypt": v["encrypt"] == "gpg", "schedule": v["sched-custom"].strip(),
@@ -20884,10 +20928,13 @@ class BackupManagerApp(App):
             new_local = [d["folder"] for d in job["dests"] if d["source"] == LOCAL_SOURCE and d["folder"] not in old_local]
             # only worth asking when every copy stays on this computer (no remote destination), and not again
             # after "No thanks"; 🛡 Also Back Up / Sync the Archives… is always there for later
-            if ok and new_local and not remote_dests and not job.get("protect_declined"):
-                self._cfgbak_protect(job, False, new_local)
+            if ok and mode == "local" and not remote_dests and len(job["dests"]) == 1 and \
+                    not job.get("protect_declined") and cur is None:
+                self.notify("Tip: Edit the schedule and tick a remote under 'Also copy every new backup to' — a "
+                            "copy only on this computer is lost with it.", title="Config backup", timeout=12)
 
-        title = f"✏️ Edit Scheduled Config Backup '{cur['name']}'" if cur else "⏱️ New Scheduled Config Backup"
+        title = (f"✏️ Edit Scheduled Config Backup '{cur['name']}'" if cur else "⏱️ New Scheduled Config Backup") + \
+            (" — 💻 on this computer" if mode == "local" else " — ☁️ straight to remotes")
         self.push_screen(FormModal(title, fields, "Save Schedule", "success", validate), save)
 
     def _cfgbak_check_remote_folders(self, locs: list[str], job: dict | None = None) -> None:

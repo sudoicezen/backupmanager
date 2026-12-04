@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.53"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.54"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -306,6 +306,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("Disks & Partitions (zvols, USB, new drives)", "view-disks"),
         ("fstab: Mounts & Network Drives", "view-fstab"),
         ("Ownership & Permissions", "view-perms"),
+        ("🩺 Disk Health: SMART & Scrubs", "view-diskhealth"),
         ("Rclone: Systemd Mounts", "view-mounts"),
     ],
     "cat-shares": [
@@ -343,7 +344,8 @@ PLUGINS: dict[str, dict] = {
     "firewall": {"title": "Firewall: ufw, iptables & nftables", "tools": ["ufw"], "views": ["view-firewall"]},
     "zfs": {"title": "ZFS pools, datasets & snapshots", "tools": ["zfs"], "views": ["view-zfs", "view-zfs-snap"]},
     "btrfs": {"title": "Btrfs subvolumes & snapshots", "tools": ["btrfs"], "views": ["view-btrfs", "view-btrfs-snap"]},
-    "disks": {"title": "Disks, fstab mounts & permissions", "tools": [], "views": ["view-disks", "view-fstab", "view-perms"]},
+    "disks": {"title": "Disks, fstab mounts, permissions & disk health", "tools": [],
+              "views": ["view-disks", "view-fstab", "view-perms", "view-diskhealth"]},
     "shares": {"title": "SMB & NFS shares", "tools": ["samba", "nfs-server"], "views": ["view-smbshares", "view-nfsexports"]},
     "docker": {"title": "Docker containers", "tools": ["docker"], "views": ["view-docker"], "module": "docker"},
     "podman": {"title": "Podman containers", "tools": ["podman"], "views": ["view-podman"], "module": "podman"},
@@ -459,6 +461,7 @@ VIEW_TO_DEPS: dict[str, list[str]] = {
     "view-fstab": ["mount", "sudo", "systemd"],
     # mkfs tools are checked per filesystem when you format.
     "view-disks": ["parted", "mount", "sudo"],
+    "view-diskhealth": ["smartmontools", "sudo"],
     "view-wg": ["wireguard", "iproute2", "sudo", "systemd"],
     "view-firewall": ["sudo"],
     "view-scp": ["ssh"],
@@ -747,6 +750,9 @@ DEPENDENCIES.extend([
                   "apk": "iproute2"}},
     {"id": "parted", "bins": ["parted"], "purpose": "Creating partition tables and partitions (Disks & Partitions)",
      "packages": {"apt": "parted", "dnf": "parted", "pacman": "parted", "zypper": "parted", "apk": "parted"}},
+    {"id": "smartmontools", "bins": ["smartctl"], "purpose": "Disk health (SMART) checks and self-tests",
+     "packages": {"apt": "smartmontools", "dnf": "smartmontools", "pacman": "smartmontools", "zypper": "smartmontools",
+                  "apk": "smartmontools"}},
     {"id": "ufw", "bins": ["ufw"], "purpose": "Uncomplicated Firewall (Security → Firewall) — optional",
      "packages": {"apt": "ufw", "dnf": "ufw", "pacman": "ufw", "zypper": "ufw", "apk": "ufw"}},
     {"id": "cryptsetup", "bins": ["cryptsetup"], "purpose": "Encrypted (LUKS) partitions (Disks → Guided Partitioning)",
@@ -14948,6 +14954,141 @@ def ransom_report(state: dict) -> list[dict]:
     return rows
 
 
+# =========================================================================================
+# --- 🩺 DISK HEALTH: SMART, scrubs and a daily check with alerts ---
+# =========================================================================================
+DISK_HEALTH_UNIT = "backupmanager-disk-health"
+SMART_WATCH = {5: "reallocated sectors", 187: "uncorrectable errors", 197: "pending sectors",
+               198: "offline-uncorrectable sectors", 199: "cable (CRC) errors"}
+
+
+def smart_disk(dev: str) -> dict:
+    """SMART summary of one disk (needs cached sudo)."""
+    rc, out = _run_quiet(["sudo", "-n", "smartctl", "-j", "-a", dev], timeout=60)
+    try:
+        d = json.loads(out)
+    except ValueError:
+        return {"dev": dev, "ok": None, "note": "SMART not readable (no sudo, or not supported)"}
+    r = {"dev": dev, "model": d.get("model_name") or d.get("model_family") or "", "ok": None, "temp": "",
+         "hours": "", "issues": [], "note": ""}
+    st = d.get("smart_status") or {}
+    if "passed" in st:
+        r["ok"] = bool(st["passed"])
+        if not st["passed"]:
+            r["issues"].append("SMART says it's FAILING — back it up and replace it")
+    elif "smart_support" in d and not (d["smart_support"] or {}).get("enabled", True):
+        r["note"] = "SMART is switched off on this disk"
+    t = (d.get("temperature") or {}).get("current")
+    if t is not None:
+        r["temp"] = f"{t}°C"
+        if t >= 60:
+            r["issues"].append(f"hot ({t}°C)")
+    h = (d.get("power_on_time") or {}).get("hours")
+    if h is not None:
+        r["hours"] = f"{h / 8766:.1f} y" if h > 8766 else f"{h} h"
+    for a in (d.get("ata_smart_attributes") or {}).get("table", []):
+        raw = (a.get("raw") or {}).get("value", 0) or 0
+        if a.get("id") in SMART_WATCH and raw > 0:
+            r["issues"].append(f"{raw} {SMART_WATCH[a['id']]}")
+    nv = d.get("nvme_smart_health_information_log") or {}
+    if nv:
+        if nv.get("critical_warning"):
+            r["issues"].append(f"NVMe critical warning {nv['critical_warning']:#x}")
+        if (nv.get("media_errors") or 0) > 0:
+            r["issues"].append(f"{nv['media_errors']} media errors")
+        if (nv.get("percentage_used") or 0) >= 90:
+            r["issues"].append(f"{nv['percentage_used']}% of its rated writes used")
+        if nv.get("available_spare") is not None and nv.get("available_spare_threshold") is not None and \
+                nv["available_spare"] <= nv["available_spare_threshold"]:
+            r["issues"].append("spare blocks used up")
+    tests = ((d.get("ata_smart_self_test_log") or {}).get("standard") or {}).get("table") or \
+        ((d.get("nvme_self_test_log") or {}).get("table") or [])
+    if tests:
+        last = tests[0]
+        r["last_test"] = (last.get("type") or {}).get("string", "") + ": " + \
+            ((last.get("status") or {}).get("string", "") or str(last.get("self_test_result", {}).get("string", "")))
+    return r
+
+
+def scrub_targets() -> list[dict]:
+    """ZFS pools and mounted Btrfs filesystems, with their last scrub and whether one is scheduled."""
+    out = []
+    if shutil.which("zpool"):
+        rc, pools = _run_quiet(["zpool", "list", "-H", "-o", "name"], timeout=15)
+        for p in pools.split() if rc == 0 else []:
+            rc, st = _run_quiet(["zpool", "status", p], timeout=20)
+            m = re.search(r"scan: (.*)", st)
+            sched = run_systemctl_system_enabled(f"zfs-scrub-monthly@{p}.timer") and "monthly (zfs-scrub-monthly)" or \
+                run_systemctl_system_enabled(f"zfs-scrub-weekly@{p}.timer") and "weekly (zfs-scrub-weekly)" or \
+                run_systemctl_system_enabled(f"{DISK_HEALTH_UNIT}-scrub-zfs-{p}.timer") and "monthly (backupmanager)" or \
+                (Path("/etc/cron.d/zfsutils-linux").exists() and "monthly (zfsutils cron)") or ""
+            errs = "errors: No known data errors" not in st
+            out.append({"kind": "zfs", "name": p, "target": p, "last": (m.group(1).strip() if m else "never"),
+                        "schedule": sched, "problem": errs})
+    rc, mnts = _run_quiet(["findmnt", "-rn", "-t", "btrfs", "-o", "TARGET,SOURCE"], timeout=10)
+    seen = set()
+    for line in mnts.splitlines() if rc == 0 else []:
+        mp, src = (line.split() + [""])[:2]
+        dev = src.split("[")[0]
+        if dev in seen:
+            continue
+        seen.add(dev)
+        rc, st = _run_quiet(["btrfs", "scrub", "status", mp], timeout=20) if shutil.which("btrfs") else (1, "")
+        m = re.search(r"Scrub (?:started|resumed):\s+(.*)", st)
+        esc = _run_quiet(["systemd-escape", "-p", mp], timeout=5)[1].strip()
+        sched = run_systemctl_system_enabled(f"btrfs-scrub@{esc}.timer") and "monthly (btrfs-scrub)" or \
+            run_systemctl_system_enabled(f"{DISK_HEALTH_UNIT}-scrub-btrfs-{esc}.timer") and "monthly (backupmanager)" or ""
+        out.append({"kind": "btrfs", "name": mp, "target": mp, "last": m.group(1).strip() if m else "never",
+                    "schedule": sched, "problem": "Error summary:" in st and "no errors found" not in st})
+    return out
+
+
+def disk_health_script(state: dict) -> str:
+    webhook = state.get("discord_webhook", "")
+    return f"""#!/usr/bin/env bash
+# backupmanager: daily disk health check (SMART, ZFS, Btrfs) — alerts when something changes
+WEBHOOK={shlex.quote(webhook)}
+{bm_tag_bash("Disk health", "SMART, ZFS & Btrfs")}
+STATE=/var/lib/backupmanager; mkdir -p "$STATE"
+MSG=()
+for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{{print $1}}'); do
+    command -v smartctl >/dev/null || break
+    H=$(smartctl -H "$d" 2>/dev/null)
+    grep -qiE "FAILED|FAILING" <<< "$H" && MSG+=("❌ $d: SMART says the disk is failing — back it up and replace it")
+    A=$(smartctl -A "$d" 2>/dev/null)
+    for pair in "5:reallocated sectors" "187:uncorrectable errors" "197:pending sectors" "198:offline-uncorrectable sectors" "199:cable (CRC) errors"; do
+        id=${{pair%%:*}}; what=${{pair#*:}}
+        v=$(awk -v id="$id" '$1==id{{print $10}}' <<< "$A" | head -1)
+        [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -gt 0 ] && MSG+=("⚠️ $d: $v $what")
+    done
+    me=$(awk -F: '/Media and Data Integrity Errors/{{gsub(/[ ,]/,"",$2); print $2}}' <<< "$A")
+    [[ "$me" =~ ^[0-9]+$ ]] && [ "$me" -gt 0 ] && MSG+=("⚠️ $d: $me NVMe media errors")
+    cw=$(awk -F: '/Critical Warning/{{gsub(/ /,"",$2); print $2}}' <<< "$A")
+    [ -n "$cw" ] && [ "$cw" != "0x00" ] && MSG+=("❌ $d: NVMe critical warning $cw")
+done
+if command -v zpool >/dev/null; then
+    Z=$(zpool status -x 2>/dev/null)
+    [ -n "$Z" ] && ! grep -q "all pools are healthy\\|no pools available" <<< "$Z" && MSG+=("❌ ZFS: $(head -n 6 <<< "$Z")")
+fi
+if command -v btrfs >/dev/null; then
+    for m in $(findmnt -rn -t btrfs -o TARGET | sort -u); do
+        E=$(btrfs device stats "$m" 2>/dev/null | awk '$2!=0')
+        [ -n "$E" ] && MSG+=("⚠️ Btrfs $m has errors: $(head -n 4 <<< "$E")")
+    done
+fi
+SIG=$(printf '%s\\n' "${{MSG[@]}}" | md5sum | cut -c1-12)
+[ "$1" = "--test" ] && MSG=("This is a test from backupmanager's disk health check on $(hostname).") && SIG=test
+[ "$1" = "--dry-run" ] && {{ printf '%s\\n' "${{MSG[@]:-All disks look healthy.}}"; exit 0; }}
+[ ${{#MSG[@]}} -eq 0 ] && {{ rm -f "$STATE/disk-health.sig"; exit 0; }}
+[ "$SIG" = "$(cat "$STATE/disk-health.sig" 2>/dev/null)" ] && exit 0      # already reported
+echo "$SIG" > "$STATE/disk-health.sig"
+[ -z "$WEBHOOK" ] && {{ printf '%s\\n' "${{MSG[@]}}"; exit 1; }}
+TEXT=$(printf '%s\\n' "${{MSG[@]}}" | head -c 1800)
+P=$(python3 -c 'import json,sys; print(json.dumps({{"embeds":[{{"title":"🩺 Disk health problem on '"$(hostname)"'","description":sys.stdin.read(),"color":15158332}}]}}))' <<< "$TEXT")
+curl -fsS -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$P")" "$WEBHOOK" >/dev/null
+"""
+
+
 def health_flag(r: dict) -> str:
     if r["last_ok"] is False or r.get("needs_repair") or "❌" in (r.get("check") or ""):
         return "❌"
@@ -15790,6 +15931,10 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
     if root_ok:
         for j in state.get("backrest_jobs", []):
             ok, _m = install_br_job(j, None)
+            n += ok
+        dh = ROOT_LIB_DIR / f"{DISK_HEALTH_UNIT}.sh"
+        if subprocess.run(["sudo", "-n", "test", "-f", str(dh)], capture_output=True).returncode == 0:
+            ok, _m = _sudo_install_file(disk_health_script(state), dh, "0700")
             n += ok
     else:
         skipped += len(state.get("backrest_jobs", []))
@@ -19826,6 +19971,8 @@ class BackupManagerApp(App):
         self.module_row_menus["rec-table"] = self._rec_row_menu
         self.module_row_menus["rec-missing"] = self._rec_missing_menu
         self.module_row_menus["ransom-table"] = self._ransom_row_menu
+        self.module_row_menus["dh-disks"] = self._dh_disk_menu
+        self.module_row_menus["dh-scrubs"] = self._dh_scrub_menu
         rt = self.query_one("#remotes-table", DataTable)
         rt.add_columns("Remote Name", "Type", "Used In")
         rt.cursor_type = "row"
@@ -21821,6 +21968,8 @@ class BackupManagerApp(App):
             "rec-table": ("", "Folder", "Copies", "Storage", "Off-site", "Newest backup", "Proven", "Protected by"),
             "rec-missing": ("Folder", "What it is", "Note"),
             "ransom-table": ("", "Job", "Tool", "Stored at", "Why"),
+            "dh-disks": ("", "Disk", "Model", "Temp", "Age (power-on)", "Last self-test", "Problems"),
+            "dh-scrubs": ("", "Kind", "Pool / filesystem", "Last scrub", "Scheduled"),
             "br-table": ("Plan", "Repository", "Folders (snapshot ← this computer)", "Schedule", "Retention",
                          "Host / Tags", "Timer", "Last Run"),
             "wg-table": ("Tunnel", "Role", "Address", "Port / Endpoint", "Peers", "Routing", "State", "At Boot"),
@@ -25719,6 +25868,161 @@ class BackupManagerApp(App):
             {"kind": "note", "value": "[dim]Files on the remote aren't touched either way.[/dim]"}],
             "Remove", "error", agree=lambda v: v.get("how") == "delete", agree_footer=AGREE_RESTORABLE), remove)
 
+    # ----- 🩺 disk health -----
+    def _dh_refresh(self, prompt: bool = True) -> None:
+        root = (prompt and self._prime_sudo()) or \
+            subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+        try:
+            self.query_one("#dh-summary", Label).update("⏳ Reading the disks…" if root else
+                                                        "🔒 SMART needs sudo — press 🔄 Refresh.")
+        except Exception:
+            return
+        self._dh_worker(root)
+
+    @work(thread=True, exclusive=True, group="diskhealth")
+    def _dh_worker(self, root: bool) -> None:
+        devs, _e = list_block_devices()
+        disks = [d for d in devs if d["type"] == "disk" and not d["path"].startswith(("/dev/loop", "/dev/zram"))]
+        rows = [{**smart_disk(d["path"]), "model": d["model"]} if root and shutil.which("smartctl") else
+                {"dev": d["path"], "model": d["model"], "ok": None, "issues": [], "temp": "", "hours": "",
+                 "note": "needs sudo" if shutil.which("smartctl") else "smartmontools isn't installed"}
+                for d in disks]
+        self.call_from_thread(self._dh_show, rows, scrub_targets())
+
+    def _dh_show(self, rows: list[dict], scrubs: list[dict]) -> None:
+        self.dh_rows, self.dh_scrubs = rows, scrubs
+        try:
+            t, sc = self.query_one("#dh-disks", DataTable), self.query_one("#dh-scrubs", DataTable)
+        except Exception:
+            return
+        t.clear()
+        for r in rows:
+            flag = "❌" if r["ok"] is False or any("FAILING" in i or "critical" in i for i in r["issues"]) else \
+                ("⚠️" if r["issues"] else ("✅" if r["ok"] else "○"))
+            r["flag"] = flag
+            t.add_row(flag, r["dev"], (r.get("model") or "")[:30], r.get("temp", ""), r.get("hours", ""),
+                      (r.get("last_test") or "—")[:40], ", ".join(r["issues"]) or r.get("note") or "—")
+        sc.clear()
+        for x in scrubs:
+            sc.add_row("❌" if x["problem"] else ("✅" if x["schedule"] else "⚠️"), x["kind"], x["name"],
+                       x["last"][:60], x["schedule"] or "not scheduled")
+        if not scrubs:
+            sc.add_row("", "", "No ZFS pools or Btrfs filesystems", "", "")
+        bad = sum(r.get("flag") in ("❌", "⚠️") for r in rows)
+        unsched = sum(not x["schedule"] for x in scrubs)
+        alert = run_systemctl_system_enabled(f"{DISK_HEALTH_UNIT}.timer")
+        self.query_one("#dh-summary", Label).update(
+            f"{len(rows)} disk(s){', ' + str(bad) + ' need attention' if bad else ', all healthy as far as SMART can tell'}"
+            f" · {len(scrubs)} pool(s) / filesystem(s){', ' + str(unsched) + ' without a scrub schedule' if unsched else ''}"
+            f" · daily check & alerts: {'on' if alert else 'off'}")
+
+    def _dh_disk_menu(self) -> list:
+        r = self._table_row("dh-disks", getattr(self, "dh_rows", []))
+        if not r:
+            return []
+
+        def full() -> None:
+            if self._prime_sudo():
+                self._show_text(f"🩺 {r['dev']}", _run_quiet(["sudo", "-n", "smartctl", "-x", r["dev"]], timeout=60)[1])
+
+        def test(kind: str) -> None:
+            def go() -> None:
+                if not self._prime_sudo():
+                    return
+                rc, out = _run_quiet(["sudo", "-n", "smartctl", "-t", kind, r["dev"]], timeout=60)
+                m = re.search(r"Please wait (\d+) minutes", out)
+                self._result(f"🧪 {r['dev']}", rc == 0, (f"The {kind} self-test is running inside the disk"
+                             + (f" (about {m.group(1)} minutes)" if m else "") + ". The disk stays usable; the result "
+                             "appears under 'Last self-test' afterwards.") if rc == 0 else out[-800:])
+            self._confirm(f"Start a {kind} self-test?", f"{r['dev']} tests itself in the background "
+                          + ("(a few minutes)." if kind == "short" else "(hours on a big disk — it reads every sector)."),
+                          "Start Test", go, "primary")
+        return [("📄 Full SMART report", full), ("🧪 Run a short self-test (minutes)", lambda: test("short")),
+                ("🧪 Run a long self-test (reads the whole disk)", lambda: test("long"))]
+
+    def _dh_scrub_menu(self) -> list:
+        x = self._table_row("dh-scrubs", getattr(self, "dh_scrubs", []))
+        if not x or not x.get("kind"):
+            return []
+
+        def now() -> None:
+            def go() -> None:
+                if not self._prime_sudo():
+                    return
+                cmd = ["zpool", "scrub", x["target"]] if x["kind"] == "zfs" else ["btrfs", "scrub", "start", x["target"]]
+                rc, out = _run_quiet(["sudo", "-n", *cmd], timeout=60)
+                self._result("🧽 Scrub", rc == 0, "Started — it runs in the background (hours on big pools); "
+                             "everything stays usable, a bit slower." if rc == 0 else out[-800:])
+                self._dh_refresh(prompt=False)
+            self._confirm(f"Scrub {x['name']} now?", "Reads every block back and repairs what it can from "
+                          "redundant copies. Safe to run while in use, but it keeps the disks busy for a while.",
+                          "Start Scrub", go, "primary")
+
+        def schedule() -> None:
+            if not self._prime_sudo():
+                return
+            esc = _run_quiet(["systemd-escape", "-p", x["target"]], timeout=5)[1].strip() if x["kind"] == "btrfs" \
+                else x["target"]
+            base = f"{DISK_HEALTH_UNIT}-scrub-{x['kind']}-{esc}"
+            cmd = f"/sbin/zpool scrub {shlex.quote(x['target'])}" if x["kind"] == "zfs" else \
+                f"{shutil.which('btrfs') or '/usr/bin/btrfs'} scrub start -B {shlex.quote(x['target'])}"
+            svc = f"[Unit]\nDescription=backupmanager: scrub {x['name']}\n\n[Service]\nType=oneshot\nNice=19\n" \
+                  f"IOSchedulingClass=idle\nExecStart={cmd}\n"
+            tmr = f"[Unit]\nDescription=Monthly scrub of {x['name']}\n\n[Timer]\nOnCalendar=*-*-01 03:00:00\n" \
+                  "RandomizedDelaySec=2h\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
+            ok1, e1 = _sudo_install_file(svc, Path(f"/etc/systemd/system/{base}.service"), "0644")
+            ok2, e2 = _sudo_install_file(tmr, Path(f"/etc/systemd/system/{base}.timer"), "0644")
+            _run_quiet(["sudo", "-n", "systemctl", "daemon-reload"], timeout=30)
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "enable", "--now", f"{base}.timer"], timeout=30)
+            ok = ok1 and ok2 and rc == 0
+            self._result("🗓 Monthly scrub", ok, f"{x['name']} is scrubbed on the 1st of every month (03:00–05:00)."
+                         if ok else (e1 or e2 or out)[-600:])
+            self._dh_refresh(prompt=False)
+
+        items = [("🧽 Scrub now", now), ("📄 Status", lambda: self._show_text(
+            f"🧽 {x['name']}", _run_quiet(["zpool", "status", "-v", x["target"]] if x["kind"] == "zfs" else
+                                          ["sudo", "-n", "btrfs", "scrub", "status", x["target"]], timeout=30)[1]))]
+        if not x["schedule"]:
+            items.insert(1, ("🗓 Scrub it every month", schedule))
+        return items
+
+    def _dh_alerts(self) -> None:
+        on = run_systemctl_system_enabled(f"{DISK_HEALTH_UNIT}.timer")
+        fields = [
+            {"kind": "note", "value": "Once a day (as root), every disk's SMART health and key warning counters, "
+                                      "ZFS pool status and Btrfs error counters are checked. A Discord alert goes out "
+                                      "when something new turns up (not again every day for the same problem)."},
+            {"kind": "checkbox", "id": "on", "value": True, "label": "Daily check & alerts on"
+                                                                   + (" (it's on now — untick to turn it off)" if on else "")},
+        ]
+        if not self.state.get("discord_webhook"):
+            fields.append({"kind": "note", "value": "[yellow]No universal Discord webhook is set (Notifications → "
+                                                    "⚙️ Configure) — problems are only written to the journal.[/yellow]"})
+
+        def go(v: dict | None) -> None:
+            if v is None or not self._prime_sudo():
+                return
+            script = ROOT_LIB_DIR / f"{DISK_HEALTH_UNIT}.sh"
+            if not v["on"]:
+                _run_quiet(["sudo", "-n", "systemctl", "disable", "--now", f"{DISK_HEALTH_UNIT}.timer"], timeout=30)
+                self._result("🔔 Disk health alerts", True, "The daily check is off.")
+                self._dh_refresh(prompt=False)
+                return
+            ok, err = _sudo_install_file(disk_health_script(self.state), script, "0700")
+            svc = f"[Unit]\nDescription=backupmanager: daily disk health check\n\n[Service]\nType=oneshot\n" \
+                  f"ExecStart={script}\n"
+            tmr = "[Unit]\nDescription=Daily disk health check\n\n[Timer]\nOnCalendar=daily\nRandomizedDelaySec=1h\n" \
+                  "Persistent=true\n\n[Install]\nWantedBy=timers.target\n"
+            ok2, _ = _sudo_install_file(svc, Path(f"/etc/systemd/system/{DISK_HEALTH_UNIT}.service"), "0644")
+            ok3, _ = _sudo_install_file(tmr, Path(f"/etc/systemd/system/{DISK_HEALTH_UNIT}.timer"), "0644")
+            _run_quiet(["sudo", "-n", "systemctl", "daemon-reload"], timeout=30)
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "enable", "--now", f"{DISK_HEALTH_UNIT}.timer"], timeout=30)
+            _rc, now = _run_quiet(["sudo", "-n", str(script), "--dry-run"], timeout=120)
+            self._result("🔔 Disk health alerts", ok and ok2 and ok3 and rc == 0,
+                         ("Daily check on. Right now:\n\n" + now.strip()) if ok and rc == 0 else (err or out)[-600:])
+            self._dh_refresh(prompt=False)
+        self.push_screen(FormModal("🔔 Daily disk health check", fields, "Save", "primary"), go)
+
     # ----- 🔒 ransomware protection -----
     def _ransom_refresh(self) -> None:
         try:
@@ -26288,6 +26592,8 @@ class BackupManagerApp(App):
             self._rec_refresh()
         if view_id == "view-ransom":
             self._ransom_refresh()
+        if view_id == "view-diskhealth":
+            self._dh_refresh(prompt=False)
 
     def _modules_refresh(self) -> None:
         try:
@@ -28958,6 +29264,18 @@ class BackupManagerApp(App):
                 yield Button("🌳 New Btrfs Filesystem…", id="btn-disk-mkbtrfs")
             yield Label("", id="disks-summary")
             yield DataTable(id="disks-table")
+        with Vertical(id="view-diskhealth", classes="view-pane"):
+            yield Label("Disk health from SMART (the drives' own self-monitoring), and ZFS / Btrfs scrubs (reading "
+                        "everything back to find and repair silent corruption). Enter on a disk or pool for tests and "
+                        "schedules.", classes="hint")
+            yield Label("", id="dh-summary")
+            with Horizontal(classes="toolbar"):
+                yield Button("🔄 Refresh (sudo)", variant="primary", id="btn-dh-refresh")
+                yield Button("🔔 Daily Check & Alerts…", variant="success", id="btn-dh-alerts")
+            yield Label("Disks (SMART):", classes="section-header")
+            yield DataTable(id="dh-disks")
+            yield Label("Scrubs (ZFS pools, Btrfs filesystems):", classes="section-header")
+            yield DataTable(id="dh-scrubs")
         with Vertical(id="view-perms", classes="view-pane"):
             yield Label("Change who owns a file or folder and who may read or change it, with presets for common "
                         "uses. You'll see the commands and how many files they touch before anything changes.",
@@ -35254,6 +35572,12 @@ class BackupManagerApp(App):
         if bid and self._handle_module_button(bid):
             return
         if bid and self._handle_trash_button(bid):
+            return
+        if bid == "btn-dh-refresh":
+            self._dh_refresh()
+            return
+        if bid == "btn-dh-alerts":
+            self._dh_alerts()
             return
         if bid in ("btn-ransom-refresh", "btn-ransom-guide"):
             if bid == "btn-ransom-guide":

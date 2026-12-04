@@ -105,3 +105,37 @@ def test_module_fingerprints_match_the_files():
     for mid, info in BM.MODULE_INDEX.items():
         data = (BM.Path(__file__).resolve().parents[1] / "modules" / info["file"]).read_bytes()
         assert hashlib.sha256(data).hexdigest() == info["sha256"], f"{info['file']}: pinned hash is out of date"
+
+
+async def test_palette_lists_pages_and_buttons(bm):
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        entries = bm.palette_entries(app)
+        texts = [t for t, _f, _h in entries]
+        assert any("Activity Log" in t for t in texts)
+        assert any("Disaster-Recovery Sheet" in t for t in texts)
+        page = next(f for t, f, h in entries if h == "page" and "Activity Log" in t)
+        page()
+        await pilot.pause(0.3)
+        assert app.current_view == "view-activity"
+        if bm.Provider is not None:
+            await pilot.press("ctrl+p")
+            await pilot.pause(0.3)
+            await close_popups(app, pilot)
+
+
+async def test_activity_log_records_and_undoes(bm):
+    st = bm.load_state()
+    st["syncs"] = []
+    bm.save_state(st)
+    st["mounts"] = [{"name": "m1", "remote": "x:", "mount_point": "/tmp/m1"}]
+    bm.save_state(st)
+    items = bm.activity_items()
+    assert items and "m1" in items[0]["what"] and "added" in items[0]["what"]
+    link = next(l for l in items[0]["links"] if l["type"] == "state")
+    ok, _msg = bm.activity_undo_entry(st, link)
+    assert ok and st["mounts"] == []
+    sheet = bm.recovery_sheet_markdown(bm.recovery_sheet(st))
+    assert "Disaster-recovery sheet" in sheet

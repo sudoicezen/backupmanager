@@ -701,6 +701,9 @@ def save_history(engine: str, stack: str, path: str, text: str, keep: int = 15) 
         olds = sorted(d.glob(f"{base}.*"))
         for o in olds[:-keep]:
             o.unlink(missing_ok=True)
+        if hasattr(bm, "log_activity"):
+            bm.log_activity(f"Compose ({engine})", f"{stack}: {base} edited", path,
+                            [{"type": "file", "path": str(f)}])
     except OSError:
         pass
 

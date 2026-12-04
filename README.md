@@ -285,7 +285,15 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.48
+### 2026.12.02.10 – 2026.12.04.49
+
+**New**
+- **scp from a host's own menu** (2026.12.04.49): Enter on a host — on 🔑 Hosts & Keys or 🖥 Sessions — opens
+  that host's menu: open a session, ⬆ upload / ⬇ download files (scp), test, create an rclone remote, re-run the
+  key setup, harden / undo, forget (Sessions: manage the remote system, copy the ssh command). On Sessions, Enter
+  used to connect straight away; it now opens this menu (🖥 Open an SSH session is first).
+- ☰ Actions on both SSH tabs has **scp: Upload Files to a Host…**, **scp: Download Files from a Host…** and
+  **scp: Recent File Copies**. The 📁 Copy Files tab is gone from the top of the SSH page.
 
 **Fixed**
 - 2026.12.04.48: 📁 Copy Files' 🔁 Run Selected Again now checks for a key login too (scp's BatchMode already

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.19"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.21"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -9137,6 +9137,96 @@ def probe_remote_batch(h: dict) -> dict:
     return parse_remote_probe(res.stdout)
 
 
+# --- SSH key policy: advanced features only talk to hosts that accept an SSH key ---
+# A password is fine for setting SSH up (installing a key, an interactive session). Mounts, sync jobs, backups,
+# managing a remote system and WireGuard deployment only run against hosts that let you in with a key.
+_SSH_KEY_OK: dict[str, float] = {}
+SSH_KEY_SETUP_HINT = ("Set up a key first: SSH / Security → SSH: Keys, Hosts & Network Scan → 🔑 Set Up Key on a "
+                      "Host… (your password is used once, to install the key).")
+
+
+def ssh_key_login_problem(user: str, host: str, port: str | int = 22, key_file: str = "",
+                          alias: str = "") -> str | None:
+    """None if `user@host` lets us in with an SSH key (no password); otherwise why not."""
+    who = alias or (f"{user}@{host}" if user else host)
+    ck = f"{who}|{port}|{key_file}"
+    if time.time() - _SSH_KEY_OK.get(ck, 0) < 600:
+        return None
+    if not shutil.which("ssh"):
+        return "ssh isn't installed."
+    args = ["ssh", "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
+            "-o", "PreferredAuthentications=publickey", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+            "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new"]
+    if not alias:
+        args += ["-p", str(port or 22)]
+    if key_file:
+        args += ["-i", os.path.expanduser(key_file)]
+    args += [who, "true"]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        return f"{who} didn't answer over SSH."
+    if r.returncode == 0:
+        _SSH_KEY_OK[ck] = time.time()
+        return None
+    err = (r.stderr or "").strip().splitlines()[-1:] or [""]
+    if re.search(r"permission denied|no more authentication|publickey", err[0], re.I) or not err[0]:
+        return f"🔒 {who} doesn't accept an SSH key from you yet (it would need a password). {SSH_KEY_SETUP_HINT}"
+    return f"🔒 Couldn't log in to {who} with an SSH key ({err[0][-160:]}). {SSH_KEY_SETUP_HINT}"
+
+
+def rclone_remote_settings(name: str) -> dict[str, str]:
+    rc, out = _run_quiet(["rclone", "config", "show", name.rstrip(":")], timeout=20)
+    conf: dict[str, str] = {}
+    if rc == 0:
+        for line in out.splitlines():
+            if "=" in line and not line.startswith("["):
+                k, v = line.split("=", 1)
+                conf[k.strip()] = v.strip()
+    return conf
+
+
+def ssh_policy_problem(locations: list[str]) -> str | None:
+    """Mounts, syncs and backups may only use SSH / SFTP with a key. Returns the first problem, or None."""
+    for loc in locations:
+        loc = (loc or "").strip()
+        if not loc:
+            continue
+        target = None
+        if is_ssh_location(loc):                                        # rsync: user@host:/path
+            target = (loc.split("@", 1)[0], loc.split("@", 1)[1].split(":", 1)[0], 22, "")
+        m = re.match(r"^sftp:(?://)?(?:([^@/]+)@)?([^:/]+)(?::(\d+))?[:/]", loc)   # restic sftp:
+        if m:
+            target = (m.group(1) or "", m.group(2), m.group(3) or 22, "")
+        m = re.match(r"^ssh://(?:([^@/]+)@)?([^:/]+)(?::(\d+))?/", loc)              # borg ssh://
+        if m:
+            target = (m.group(1) or "", m.group(2), m.group(3) or 22, "")
+        rm = re.match(r"^(?:rclone:)?([^/:\s][^:]*):", loc)
+        if target is None and rm and (is_rclone_remote(loc) or loc.startswith("rclone:")):
+            conf = rclone_remote_settings(rm.group(1))
+            if conf.get("type") == "sftp":
+                keyed = conf.get("key_file") or conf.get("key_pem") or conf.get("key_use_agent", "").lower() == "true"
+                if not keyed:
+                    return (f"🔒 The rclone remote {rm.group(1)}: logs in to {conf.get('host', 'its SSH server')} with "
+                            "a password. Mounts, sync jobs and backups only use SSH remotes that log in with a key — "
+                            "edit the remote (Remote Setup → Edit) to use a key file instead. " + SSH_KEY_SETUP_HINT)
+                if conf.get("key_file"):
+                    target = (conf.get("user", ""), conf.get("host", ""), conf.get("port") or 22, conf["key_file"])
+        if target and target[1]:
+            why = ssh_key_login_problem(*target)
+            if why:
+                return why
+    return None
+
+
+def ssh_host_problem(h: dict) -> str | None:
+    """The same rule for a host from the SSH lists (alias from ~/.ssh/config, or user/host/port/key)."""
+    if h.get("alias"):
+        return ssh_key_login_problem("", h["alias"], 22, "", alias=h["alias"])
+    return ssh_key_login_problem(h.get("user", ""), h.get("host", ""), h.get("port") or 22, h.get("key_file", ""))
+
+
+
 def ssh_base_args(h: dict, batch: bool = True) -> list[str]:
     args = ["ssh", "-p", str(h.get("port") or 22), "-o", "ConnectTimeout=10"]
     if batch:
@@ -10323,6 +10413,14 @@ def create_config_backup(entries: list[dict], cats: set[str], dest_dir: str, sou
             return False, summary, ""
         ok, err, where = deliver_config_archive(path, name, source, dest_dir, progress)
         return (True, summary, where) if ok else (False, err, "")
+
+
+def cfgbak_name_info(name: str) -> dict:
+    """host, timestamp and schedule name from a config backup's file name."""
+    m = re.match(rf"^{re.escape(CFGBAK_PREFIX)}(.+?)-(\d{{8}}-\d{{6}})(?:-(.+?))?\.tar\.gz(?:\.gpg)?$", name)
+    if not m:
+        return {"host": "", "stamp": "", "schedule": ""}
+    return {"host": m.group(1), "stamp": m.group(2), "schedule": m.group(3) or ""}
 
 
 def list_config_backups(source: str, folder: str) -> tuple[list[dict], str]:
@@ -18726,6 +18824,9 @@ class BackupManagerApp(App):
                         timeout=12 if (bad or unknown) else 6)
 
     def _validate_sync_job(self, res: dict, editing: dict | None) -> str | None:
+        why = ssh_policy_problem([res["source"]] + sync_dests(res))
+        if why:
+            return why
         problem = sync_loop_problem(res["source"], sync_dests(res), self.state.get("mounts", []))
         if problem:
             return problem
@@ -19549,6 +19650,9 @@ class BackupManagerApp(App):
         self.exit()
 
     def _validate_mount(self, res: dict, editing: dict | None) -> str | None:
+        why = ssh_policy_problem([res.get("remote", "")])
+        if why:
+            return why
         others = [m for m in self.state.get("mounts", []) if m is not editing and m["name"] != (editing or {}).get("name")]
         if not editing and any(m["name"] == res["name"] for m in others):
             return (f"A mount named '{res['name']}' already exists (rclone-mount-{res['name']}.service). "
@@ -19840,7 +19944,7 @@ class BackupManagerApp(App):
             "smb-table": ("Share", "Folder", "Who", "Mode", "Managed by"),
             "nfs-table": ("Folder", "Allowed machines", "Mode", "Users", "Managed by"),
             "cfgbak-files-table": ("What", "File", "Size", "Notes"),
-            "cfgbak-archives-table": ("Backup", "Date", "Size", "Encrypted"),
+            "cfgbak-archives-table": ("Backup", "Date", "Size", "Encrypted", "Schedule", "Stored in"),
             "cfgbak-sched-table": ("Job", "Destinations", "Schedule", "Rotation", "Encrypted", "Last Run", "Timer"),
             **{f"{e}-table": ("Job", "Source", "Repository / Destination", "Schedule", "Retention", "Timer", "Health",
                               "Size (growth)")
@@ -20017,42 +20121,58 @@ class BackupManagerApp(App):
             if entries else "No configuration files found yet."
         )
 
+    def _cfgbak_places(self) -> list[tuple[str, str]]:
+        """Every place config backups are known to live: the Location / Folder at the top, the default folder,
+        and every schedule's destinations."""
+        places = [(self._cfgbak_source(), self._cfgbak_folder()), (LOCAL_SOURCE, str(CFGBAK_DEFAULT_DIR))]
+        for j in self.state.get("cfgbak_jobs", []):
+            places += [(d["source"], d["folder"]) for d in j.get("dests", [])]
+        seen, out = set(), []
+        for src, folder in places:
+            key = cfgbak_dest_label({"source": src, "folder": folder}).rstrip("/")
+            if key not in seen and (src == LOCAL_SOURCE or shutil.which("rclone")):
+                seen.add(key)
+                out.append((src, folder))
+        return out
+
     def _cfgbak_list_archives(self) -> None:
-        src, folder = self._cfgbak_source(), self._cfgbak_folder()
-        if src != LOCAL_SOURCE and not self.require_dep_ids(["rclone"], "List config backups on a remote"):
-            return
         t = self.query_one("#cfgbak-archives-table", DataTable)
         t.clear()
         self.cfgbak_archives = []
-        self.set_status(f"🔍 Looking for config backups in {source_location(src, folder)}…")
-        self._cfgbak_list_worker(src, folder)
+        places = self._cfgbak_places()
+        self.set_status(f"🔍 Looking for config backups in {len(places)} location(s)…")
+        self._cfgbak_list_worker(places)
 
     @work(thread=True, exclusive=True, group="cfgbak-list")
-    def _cfgbak_list_worker(self, src: str, folder: str) -> None:
-        archives, err = list_config_backups(src, folder)
-        self.call_from_thread(self._cfgbak_show_archives, src, folder, archives, err)
+    def _cfgbak_list_worker(self, places: list[tuple[str, str]]) -> None:
+        allx, errs = [], []
+        for src, folder in places:
+            where = cfgbak_dest_label({"source": src, "folder": folder})
+            archives, err = list_config_backups(src, folder)
+            if err and "doesn't exist" not in err:
+                errs.append(f"{where}: {err}")
+            for a in archives:
+                a["where"] = where
+                allx.append(a)
+        self.call_from_thread(self._cfgbak_show_archives, places, allx, errs)
 
-    def _cfgbak_show_archives(self, src: str, folder: str, archives: list[dict], err: str) -> None:
-        if (src, folder) != (self._cfgbak_source(), self._cfgbak_folder()):
-            return  # the location changed while we were listing
+    def _cfgbak_show_archives(self, places: list, archives: list[dict], errs: list[str]) -> None:
+        archives.sort(key=lambda a: (cfgbak_name_info(a["name"])["stamp"], a["where"]), reverse=True)
         self.cfgbak_archives = archives
         t = self.query_one("#cfgbak-archives-table", DataTable)
         t.clear()
         for a in archives:
-            t.add_row(a["name"], a["modified"], human_size(a["size"]),
-                      "🔒 yes" if a["name"].endswith(".gpg") else "no")
-        where = source_location(src, folder)
+            info = cfgbak_name_info(a["name"])
+            t.add_row(a["name"], a["modified"], human_size(a["size"]), "🔒 yes" if a["name"].endswith(".gpg") else "no",
+                      info["schedule"] or "— (made by hand)", a["where"])
+        n_where = len({a["where"] for a in archives})
         try:
             self.query_one("#cfgbak-archives-label", Label).update(
-                f"📦 {len(archives)} backup(s) in {where}" + (" — select one (Enter) to restore or delete it:"
-                                                               if archives else
-                                                               (f" — couldn't list it: {err}" if err else " — none yet")))
+                f"📦 {len(archives)} config backup(s) in {n_where} of {len(places)} location(s) — Enter on one to "
+                "restore or delete it" + (f"   ⚠️ couldn't list: {'; '.join(errs)}" if errs else ""))
         except Exception:
             pass
-        if err:
-            self.set_status(f"No config backups listed in {where}: {err}")
-        else:
-            self.set_status(f"{len(archives)} config backup(s) in {where}.")
+        self.set_status(f"{len(archives)} config backup(s) found." + (f" Couldn't list {len(errs)} location(s)." if errs else ""))
 
     def _cfgbak_browse(self) -> None:
         src = self._cfgbak_source()
@@ -20484,8 +20604,11 @@ class BackupManagerApp(App):
             {"kind": "note", "value": "[dim]Seafile: the top level holds libraries — pick one with 📂. If you don't "
                                       "and a new library can't be created, the folder goes into an existing library "
                                       "(My Library if you have it) and the schedule is updated to match.[/dim]"},
-            {"kind": "paths", "id": "local", "label": "Local folders — USB drive, second disk… (optional):",
-             "value": cur_local},
+            {"kind": "checkbox", "id": "defdir",
+             "value": cur is None or str(CFGBAK_DEFAULT_DIR) in cur_local,
+             "label": f"💻 Save in {CFGBAK_DEFAULT_DIR} on this computer (the default — untick to opt out)"},
+            {"kind": "paths", "id": "local", "label": "Other local folders — USB drive, second disk… (optional):",
+             "value": [f for f in cur_local if f != str(CFGBAK_DEFAULT_DIR)]},
             {"kind": "note", "value": "[dim]A local folder on a separate drive is skipped (and reported) while that "
                                       "drive isn't mounted, instead of filling the empty mount-point folder.[/dim]"},
             {"kind": "select", "id": "encrypt", "label": "Password protection:",
@@ -20521,9 +20644,13 @@ class BackupManagerApp(App):
         def collect(v: dict) -> list[dict]:
             dests = [{"source": r, "folder": "/".join(x for x in (base_for[r], CFGBAK_REMOTE_FOLDER) if x)}
                      for i, r in enumerate(remotes) if v.get(f"rem-{i}")]
+            if v.get("defdir"):
+                CFGBAK_DEFAULT_DIR.mkdir(parents=True, exist_ok=True)
+                dests.append({"source": LOCAL_SOURCE, "folder": str(CFGBAK_DEFAULT_DIR),
+                              "mount": cfgbak_dest_mount(str(CFGBAK_DEFAULT_DIR))})
             for f in v.get("local") or []:
                 f = os.path.expanduser(f.strip())
-                if f:
+                if f and f != str(CFGBAK_DEFAULT_DIR):
                     dests.append({"source": LOCAL_SOURCE, "folder": f, "mount": cfgbak_dest_mount(f)})
             return dests
 
@@ -20569,6 +20696,46 @@ class BackupManagerApp(App):
         def save(v: dict | None) -> None:
             if v is None:
                 return
+            dests = collect(v)
+            mine = {cfgbak_dest_label(d).rstrip("/") for d in dests}
+            shared = [(j, d) for j in self._cfgbak_jobs() if j is not cur for d in j.get("dests", [])
+                      if cfgbak_dest_label(d).rstrip("/") in mine]
+            if shared:
+                where_ = sorted({cfgbak_dest_label(d) for _j, d in shared})
+                fields_ = [
+                    {"kind": "note", "value": "[yellow]⚠️ Another schedule already saves config backups to the same "
+                                              "place:[/yellow]\n" + "\n".join(
+                                                  f"• {cfgbak_dest_label(d)} — schedule '{j['name']}'" for j, d in shared)},
+                    {"kind": "select", "id": "fix", "label": "What should happen?", "value": "mine",
+                     "options": [("Remove it from THIS schedule (the other one keeps backing up there)", "mine"),
+                                 ("Remove it from the OTHER schedule(s) (this one takes over)", "theirs"),
+                                 ("Keep both — each schedule only rotates its own archives there", "both")]},
+                ]
+
+                def fixed(f: dict | None) -> None:
+                    if not f:
+                        return
+                    if f["fix"] == "mine":
+                        if len(where_) >= len(mine):
+                            self._result("Nothing left to save to", False, "Every destination of this schedule is "
+                                         "already used by another schedule — pick another destination, or choose to "
+                                         "remove it from the other schedule.")
+                            return
+                        v["_drop"] = where_
+                    elif f["fix"] == "theirs":
+                        for j in {id(j): j for j, _d in shared}.values():
+                            j["dests"] = [d for d in j["dests"] if cfgbak_dest_label(d) not in where_]
+                            if j["dests"]:
+                                write_cfgbak_job_units(j)
+                            else:
+                                self._result(f"Schedule '{j['name']}'", False, f"'{j['name']}' had no other "
+                                             "destination left, so it was kept as is — remove or edit it yourself.")
+                    v["_shared_ok"] = True
+                    save(v)
+
+                if not v.get("_shared_ok"):
+                    self.push_screen(FormModal("⚠️ Shared destination", fields_, "Continue", "warning"), fixed)
+                    return
             if v["encrypt"] == "gpg" and not self.require_dep_ids(["gpg"], "Encrypt scheduled config backups"):
                 return
             if any(d["source"] != LOCAL_SOURCE for d in collect(v)) and \
@@ -20577,7 +20744,8 @@ class BackupManagerApp(App):
             job = cur if cur is not None else {"name": sanitize_slug(v["name"])}
             job.update({
                 "cats": [c for c, _ in CFGBAK_CATEGORIES if v.get(f"cat-{c}")],
-                "dests": collect(v), "encrypt": v["encrypt"] == "gpg", "schedule": v["sched-custom"].strip(),
+                "dests": [d for d in collect(v) if cfgbak_dest_label(d) not in v.get("_drop", [])],
+                "encrypt": v["encrypt"] == "gpg", "schedule": v["sched-custom"].strip(),
                 "keep": int(v.get("keep") or 0), "max_days": int(v.get("max_days") or 0),
                 "webhook": v.get("webhook", "").strip(),
             })
@@ -20786,9 +20954,10 @@ class BackupManagerApp(App):
     def _cfgbak_sched_ran(self, job: dict, ok: bool, lines: list[str]) -> None:
         self._refresh_cfgbak_schedules()
         self._cfgbak_list_archives()
-        self.set_status(f"✅ Config backup '{job['name']}' done." if ok
-                        else f"⚠️ Config backup '{job['name']}' had problems — see the report.")
-        self._show_text(f"Config backup '{job['name']}'", "\n".join(lines))
+        stored = [ln.strip()[2:].strip() for ln in lines if ln.startswith("✅ ")]
+        head = [f"Schedule: {job['name']}",
+                "Stored in:" + ("".join(f"\n  • {x}" for x in stored) if stored else " (nowhere — see below)"), ""]
+        self._result(f"Config backup '{job['name']}'", ok, "\n".join(head + lines))
 
     def _cfgbak_sched_log(self) -> None:
         j = self._cfgbak_sched_selected()
@@ -21027,6 +21196,11 @@ class BackupManagerApp(App):
                 self._open_destinations(kind, job)
                 return
             repo = clean(v)
+            why = ssh_policy_problem([repo])
+            if why:
+                self._result("SSH key required", False, why)
+                self._open_destinations(kind, job)
+                return
             prefix = "" if kind == "restic" else f"{kind}-"
             secret_name = f"{prefix}{job['name']}--{slugify(repo, 'dest')}"
 
@@ -24401,6 +24575,12 @@ class BackupManagerApp(App):
             if not v or not self._prime_sudo():
                 return
             chosen = [h for i, h in enumerate(hosts) if v.get(f"h{i}")]
+            refused = [(h, ssh_host_problem(h)) for h in chosen]
+            refused = [(h, w) for h, w in refused if w]
+            if refused:
+                self._result("SSH key required", False, "WireGuard is only deployed to hosts that accept your SSH key "
+                             "— nothing was changed.\n\n" + "\n".join(f"• {w}" for _h, w in refused))
+                return
             iface = v["iface"].strip()
             jobs = []
             for h in chosen:
@@ -28712,6 +28892,10 @@ class BackupManagerApp(App):
             self.push_screen(ResticJobModal(existing=existing, prefill=job_like, notice=notice), handle)
             self.set_status("⚠️ " + notice)
 
+        why = ssh_policy_problem([res["repo"]])
+        if why:
+            reopen(why)
+            return
         self._check_repo_then("restic", "Restic", res["repo"], password, False,
                               bool(res.get("import_existing")), save, reopen)
 
@@ -28731,6 +28915,11 @@ class BackupManagerApp(App):
             self._commit_backup_entry(engine, v, existing)
             self._apply_draft_presteps(engine, name, v)
 
+        why = ssh_policy_problem([repo])
+        if why:
+            self._result("SSH key required", False, why)
+            self._open_backup_job_modal(engine, existing=existing, notice=why)
+            return
         if not needs_pass:
             save(False, False)
             return
@@ -28842,6 +29031,10 @@ class BackupManagerApp(App):
     def _ssh_open_session(self, h: dict, command: str = "") -> None:
         args = ssh_session_command(h, command)
         who = h.get("alias") or (f"{h['user']}@{h['host']}" if h.get("user") else h["host"])
+        why = ssh_host_problem(h)
+        if why:   # only the initial SSH setup (installing a key) may use a password
+            self._result("SSH key required", False, f"Sessions to {who} need a key login. {why}")
+            return
         with self.suspend():
             print("\033[2J\033[H", end="")
             print(f">>> {' '.join(shlex.quote(a) for a in args)}")
@@ -28989,6 +29182,10 @@ class BackupManagerApp(App):
 
     def _manage_remote(self, h: dict) -> None:
         who = h.get("alias") or (f"{h['user']}@{h['host']}" if h.get("user") else h["host"])
+        why = ssh_host_problem(h)
+        if why:
+            self._result("SSH key required", False, f"Managing {who} needs a key login. {why}")
+            return
         got = self._local_script_bytes()
         if not got:
             return
@@ -29610,6 +29807,11 @@ class BackupManagerApp(App):
         if not h:
             return
         target = f"{h['user']}@{h['host']}"
+        why = ssh_host_problem(h)
+        if why:
+            self._result("SSH key required", False, f"Hardening {target} needs a key login first (hardening turns "
+                                                    f"password logins off). {why}")
+            return
 
         def answer(v: dict | None) -> None:
             if v is None:

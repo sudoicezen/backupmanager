@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.32"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.33"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -11248,27 +11248,76 @@ def module_state(state: dict, mid: str) -> str:
     return "mismatch" if bad else "available"
 
 
+def _fetch_raw(ref: str, path: str) -> bytes:
+    req = urllib.request.Request(f"https://raw.githubusercontent.com/{UPDATE_REPO}/{ref}/{path}",
+                                 headers={"User-Agent": f"backupmanager/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.read(20 * 2 ** 20)
+
+
+def fetch_module_bytes(file: str, want_sha: str) -> tuple[bytes | None, str]:
+    """A plugin file whose SHA-256 is want_sha: the newest copy if it matches, otherwise the copy from an earlier
+    commit (so a version that's behind the newest still gets exactly the plugin files it was released with)."""
+    try:
+        data = _fetch_raw(_update_ref(), f"modules/{file}")
+    except Exception as e:  # noqa: BLE001
+        return None, f"couldn't download modules/{file}: {e}"
+    if _sha256_bytes(data) == want_sha:
+        return data, ""
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{UPDATE_REPO}/commits?sha={UPDATE_BRANCH}&path=modules/{file}&per_page=40",
+            headers={"Accept": "application/vnd.github+json", "User-Agent": f"backupmanager/{APP_VERSION}"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            shas = [c["sha"] for c in json.loads(resp.read(2 ** 21))]
+        for sha in shas[1:]:
+            old = _fetch_raw(sha, f"modules/{file}")
+            if _sha256_bytes(old) == want_sha:
+                return old, ""
+    except Exception:  # noqa: BLE001
+        pass
+    return None, (f"no copy of {file} on GitHub matches the fingerprint this version expects "
+                  f"({want_sha[:16]}…). Nothing was installed.")
+
+
 def download_module(mid: str) -> tuple[bool, str]:
     """Fetch modules/<file> from the repository, verify it, save it under MODULES_DIR."""
     info = MODULE_INDEX[mid]
-    url = f"https://raw.githubusercontent.com/{UPDATE_REPO}/{_update_ref()}/modules/{info['file']}"
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": f"backupmanager/{APP_VERSION}"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = resp.read(20 * 2 ** 20)
-    except Exception as e:  # noqa: BLE001
-        return False, f"couldn't download {url}: {e}"
-    digest = _sha256_bytes(data)
-    if digest != info["sha256"]:
-        return False, (f"the downloaded {info['file']} doesn't match the fingerprint this version expects "
-                       f"(got {digest[:16]}…, want {info['sha256'][:16]}…). Update backupmanager first "
-                       "(Check for Updates), then try again. Nothing was installed.")
+    data, err = fetch_module_bytes(info["file"], info["sha256"])
+    if data is None:
+        return False, err
     MODULES_DIR.mkdir(parents=True, exist_ok=True)
     tmp = MODULES_DIR / (info["file"] + ".part")
     tmp.write_bytes(data)
     tmp.chmod(0o644)
     os.replace(tmp, MODULES_DIR / info["file"])
-    return True, f"{info['file']} ({human_size(len(data))}, sha256 {digest[:16]}…)"
+    return True, f"{info['file']} ({human_size(len(data))}, sha256 {_sha256_bytes(data)[:16]}…)"
+
+
+def update_installed_modules(new_script: str, script_dir: Path) -> list[str]:
+    """After a self-update: bring every plugin file that's installed (in MODULES_DIR, or a modules/ folder next to
+    the script) up to the fingerprints the NEW version expects. Returns notes for the update report."""
+    want = dict(re.findall(r'"file": "([A-Za-z0-9_.-]+\.py)",\s*"sha256": "([0-9a-f]{64})"', new_script))
+    notes = []
+    for folder in (MODULES_DIR, script_dir / "modules"):
+        for file, sha in want.items():
+            f = folder / file
+            if not f.is_file() or _sha256_bytes(f.read_bytes()) == sha:
+                continue
+            data, err = fetch_module_bytes(file, sha)
+            if data is None:
+                notes.append(f"⚠️ plugin {file}: {err} (the new version fetches it again when it starts)")
+                continue
+            try:
+                tmp = f.with_name(f".{file}.part")
+                tmp.write_bytes(data)
+                tmp.chmod(0o644)
+                os.replace(tmp, f)
+                notes.append(f"✅ plugin {file} updated")
+            except OSError as e:
+                notes.append(f"⚠️ plugin {file}: couldn't write {f} ({e.strerror}) — the new version fetches it "
+                             "again when it starts")
+    return notes
 
 
 def load_module(mid: str):
@@ -11390,7 +11439,8 @@ def install_update(expected_version: str) -> tuple[bool, str, str]:
         os.replace(tmp, target)
     except OSError as e:
         return False, f"Couldn't replace {target}: {e.strerror or e}", ""
-    return True, f"Updated {target.name} to {got}.", str(backup)
+    notes = update_installed_modules(text, target.parent)
+    return True, f"Updated {target.name} to {got}." + ("\n" + "\n".join(notes) if notes else ""), str(backup)
 
 
 # --- MODALS ---
@@ -28286,7 +28336,7 @@ class BackupManagerApp(App):
             self.set_status(f"⚠️ {msg}")
             self.push_screen(ResticSnapshotsModal("Update not installed", msg))
             return
-        self.set_status(f"✅ {msg}")
+        self.set_status(f"✅ {msg.splitlines()[0]}")
 
         def restart() -> None:
             self.restart_after_exit = True

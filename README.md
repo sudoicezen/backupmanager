@@ -285,9 +285,14 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.02
+### 2026.12.02.10 – 2026.12.04.03
 
 **New**
+- **Pre-sync steps** (2026.12.04.03, the sync job's Add / Edit form → 🗄️ Pre-sync Steps / Detect Databases…): dump
+  databases before a sync, like the backup jobs. Only for one-way sync or copy from a folder on this computer, run by
+  hand or on a schedule no more often than every 3 hours — not two-way, not real-time.
+- **Home page** split in half: the welcome text on top, and running jobs, backup health and sync jobs below in their
+  own scrolling area.
 - **Home page** (2026.12.04.02): a 🔁 Sync jobs table (status and last run of each) under 📋 Backup health; the
   shortcut buttons at the bottom are gone (the menu covers them) — Notifications & Alerts and Change Theme remain;
   the welcome text keeps a minimum height and scrolls.

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.44"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.45"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -12673,6 +12673,199 @@ class ActionMenuModal(ModalScreen[str | None]):
             self.dismiss(None)
 
 
+# --- snapshot browser backends: restic, borg, kopia, tar ---
+def _ctx_env(ctx: dict) -> dict:
+    """Environment for a borg / kopia / tar context (secrets via env or a pass command, never argv)."""
+    env = dict(os.environ)
+    env.update(ctx.get("envd") or {})
+    return env
+
+
+def _tree_from_entries(entries: list[tuple[str, str, int, str]]) -> dict[str, list[dict]]:
+    """(absolute path, 'dir'|'file'|'link', size, mtime) → {folder: [child nodes]} (parents filled in)."""
+    tree: dict[str, dict[str, dict]] = {}
+    for path, typ, size, mtime in entries:
+        path = "/" + path.strip("/")
+        if path == "/":
+            continue
+        parent = os.path.dirname(path)
+        tree.setdefault(parent, {})[path] = {"name": os.path.basename(path), "type": typ, "path": path,
+                                              "size": size, "mtime": mtime}
+        # make sure every ancestor folder exists in its parent
+        p = parent
+        while p != "/":
+            pp = os.path.dirname(p)
+            tree.setdefault(pp, {}).setdefault(p, {"name": os.path.basename(p), "type": "dir", "path": p,
+                                                   "size": 0, "mtime": ""})
+            p = pp
+    return {k: list(v.values()) for k, v in tree.items()}
+
+
+def snap_list(ctx: dict) -> tuple[list[dict] | None, str]:
+    """Restore points of a repository, newest first, as dicts with id/short_id/time/hostname/paths/tags/size."""
+    kind = ctx.get("kind", "restic")
+    if kind == "restic":
+        rc, out = _run_quiet(restic_ctx_cmd(ctx, "snapshots", "--json", *ctx.get("filter", [])), timeout=600)
+        try:
+            snaps = json.loads(out[out.index("["):]) if rc == 0 and "[" in out else None
+        except ValueError:
+            snaps = None
+        if snaps is None:
+            return None, out
+        for sn in snaps:
+            sn["size"] = (sn.get("summary") or {}).get("total_bytes_processed")
+        return sorted(snaps, key=lambda x: x.get("time", ""), reverse=True), ""
+    if kind == "borg":
+        res = subprocess.run(["borg", "list", "--json"], capture_output=True, text=True, env=_ctx_env(ctx), timeout=600)
+        try:
+            arcs = json.loads(res.stdout).get("archives", []) if res.returncode == 0 else None
+        except ValueError:
+            arcs = None
+        if arcs is None:
+            return None, res.stderr or res.stdout
+        snaps = [{"id": a["name"], "short_id": a["name"][-25:], "time": a.get("time", a.get("start", "")),
+                  "hostname": "", "paths": ctx.get("sources", []), "tags": [], "size": None} for a in arcs]
+        return sorted(snaps, key=lambda x: x["time"], reverse=True), ""
+    if kind == "kopia":
+        res = subprocess.run([ctx["script"], "--list"], capture_output=True, text=True,
+                             env={**_ctx_env(ctx), "REPO_INDEX": str(ctx.get("repo_index", 1))}, timeout=600)
+        out = res.stdout
+        try:
+            items = json.loads(out[out.index("["):]) if res.returncode == 0 and "[" in out else None
+        except ValueError:
+            items = None
+        if items is None:
+            return None, res.stderr or out
+        snaps = []
+        for it in items:
+            src = it.get("source") or {}
+            root = (it.get("rootEntry") or {})
+            snaps.append({"id": it.get("id", ""), "short_id": it.get("id", "")[:10], "time": it.get("startTime", ""),
+                          "hostname": src.get("host", ""), "paths": [src.get("path", "/")], "tags": [],
+                          "size": ((root.get("summ") or {}).get("size")), "root": root.get("obj", "")})
+        return sorted(snaps, key=lambda x: x["time"], reverse=True), ""
+    if kind == "tar":
+        res = subprocess.run([ctx["script"], "--list"], capture_output=True, text=True,
+                             env={**_ctx_env(ctx), "REPO_INDEX": str(ctx.get("repo_index", 1))}, timeout=600)
+        if res.returncode != 0:
+            return None, res.stderr or res.stdout
+        snaps = []
+        for name in (l.strip() for l in res.stdout.splitlines()):
+            if not re.search(r"\.tar(\.\w+)?(\.gpg)?$", name):
+                continue
+            m = re.search(r"(\d{4}-\d\d-\d\d)_(\d\d)-(\d\d)-(\d\d)", name)
+            t = f"{m.group(1)}T{m.group(2)}:{m.group(3)}:{m.group(4)}" if m else ""
+            snaps.append({"id": name, "short_id": name[-30:], "time": t, "hostname": "",
+                          "paths": ctx.get("sources", []), "tags": ["gpg"] if name.endswith(".gpg") else [],
+                          "size": None})
+        return sorted(snaps, key=lambda x: x["time"], reverse=True), ""
+    return None, f"unknown kind {kind}"
+
+
+def _tar_pipeline(ctx: dict, name: str) -> str:
+    """Shell pipeline that streams the decrypted, decompressed tar archive to stdout."""
+    q = shlex.quote
+    dest = ctx["repo"]
+    remote = not dest.startswith("/") and ":" in dest
+    loc = (dest + name if dest.endswith(":") else dest.rstrip("/") + "/" + name)
+    fetch = f"rclone cat {q(loc)}" if remote else f"cat {q(loc)}"
+    dec = f" | gpg --batch --yes --pinentry-mode loopback --passphrase-file {q(ctx['pass_file'])} -d" \
+        if name.endswith(".gpg") else ""
+    base = name[:-4] if name.endswith(".gpg") else name
+    unz = {".zst": "zstd -dc", ".gz": "gzip -dc", ".tgz": "gzip -dc", ".xz": "xz -dc", ".bz2": "bzip2 -dc"}
+    dz = next((c for e, c in unz.items() if base.endswith(e)), "cat")
+    return f"{fetch}{dec} | {dz}"
+
+
+_SNAP_TREE_CACHE: dict[str, dict] = {}
+
+
+def snap_ls(ctx: dict, snap: dict, path: str) -> tuple[list[dict], str]:
+    """Direct children of path inside a restore point."""
+    kind = ctx.get("kind", "restic")
+    if kind == "restic":
+        rc, out = _run_quiet(restic_ctx_cmd(ctx, "ls", "--json", snap["id"], path), timeout=600)
+        nodes = [n for n in restic_json_lines(out) if n.get("struct_type", "node") == "node" and "path" in n]
+        return nodes, "" if rc == 0 else out
+    if kind == "kopia":
+        src = (snap.get("paths") or ["/"])[0].rstrip("/") or "/"
+        rel = path[len(src):] if path.startswith(src) else ""
+        res = subprocess.run(["kopia", "ls", "-l", snap["root"] + rel], capture_output=True, text=True,
+                             env=_ctx_env(ctx), timeout=600)
+        nodes = []
+        for line in res.stdout.splitlines():
+            m = re.match(r"^(\S+)\s+(\d+)\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+\S+\s+\S+\s+(.+)$", line)
+            if not m:
+                continue
+            name = m.group(4)
+            is_dir = m.group(1).startswith("d") or name.endswith("/")
+            name = name.rstrip("/")
+            nodes.append({"name": name, "type": "dir" if is_dir else "file",
+                          "path": (path.rstrip("/") + "/" + name) if path != "/" else "/" + name,
+                          "size": int(m.group(2)), "mtime": m.group(3)})
+        return nodes, "" if res.returncode == 0 else (res.stderr or res.stdout)
+    key = f"{kind}|{ctx.get('repo')}|{snap['id']}"
+    if key not in _SNAP_TREE_CACHE:
+        entries: list[tuple[str, str, int, str]] = []
+        if kind == "borg":
+            res = subprocess.run(["borg", "list", "--json-lines", f"::{snap['id']}"], capture_output=True, text=True,
+                                 env=_ctx_env(ctx), timeout=3600)
+            if res.returncode != 0:
+                return [], res.stderr or res.stdout
+            for line in res.stdout.splitlines():
+                try:
+                    it = json.loads(line)
+                except ValueError:
+                    continue
+                t = it.get("type", "-")
+                entries.append(("/" + it.get("path", "").lstrip("/"), "dir" if t == "d" else "link" if t == "l" else "file",
+                                int(it.get("size") or 0), str(it.get("mtime", ""))[:16].replace("T", " ")))
+        else:  # tar: read the whole archive once (it has no index)
+            res = subprocess.run(["sh", "-c", _tar_pipeline(ctx, snap["id"]) + " | tar -tvf -"], capture_output=True,
+                                 text=True, env=_ctx_env(ctx), timeout=7200)
+            if res.returncode != 0 and not res.stdout:
+                return [], res.stderr
+            base = ctx.get("tar_base", "/")
+            for line in res.stdout.splitlines():
+                m = re.match(r"^(\S)\S*\s+\S+\s+(\d+)\s+(\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?)\s+(.*)$", line)
+                if not m:
+                    continue
+                name = m.group(4).split(" -> ")[0].split(" link to ")[0]
+                entries.append((os.path.join(base, name.rstrip("/")), "dir" if m.group(1) == "d" else
+                                "link" if m.group(1) in ("l", "h") else "file", int(m.group(2)), m.group(3)))
+        _SNAP_TREE_CACHE[key] = _tree_from_entries(entries)
+    tree = _SNAP_TREE_CACHE[key]
+    return tree.get(path.rstrip("/") or "/", []), ""
+
+
+def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, original: bool,
+                     overwrite: str = "") -> tuple[list[str], dict]:
+    """Command (and environment) to restore a whole restore point or one path from it."""
+    kind = ctx.get("kind")
+    q = shlex.quote
+    env = _ctx_env(ctx)
+    if kind == "borg":
+        rel = path.lstrip("/") if path else ""
+        dest = "/" if original else target
+        os.makedirs(dest, exist_ok=True) if not original else None
+        return ["sh", "-c", f"cd {q(dest)} && borg extract --list ::{q(snap['id'])}" + (f" {q(rel)}" if rel else "")], env
+    if kind == "kopia":
+        src = (snap.get("paths") or ["/"])[0].rstrip("/") or "/"
+        p = path or src
+        rel = p[len(src):] if p.startswith(src) else ""
+        dest = p if original else os.path.join(target, p.lstrip("/"))
+        flags = ["--no-overwrite-files"] if overwrite == "never" else []
+        return ["kopia", "snapshot", "restore", *flags, snap["root"] + rel, dest], env
+    if kind == "tar":
+        base = ctx.get("tar_base", "/")
+        member = os.path.relpath(path, base) if path else ""
+        dest = base if original else os.path.join(target, base.lstrip("/"))
+        keep = " --keep-old-files" if overwrite == "never" else ""
+        return ["sh", "-c", f"mkdir -p {q(dest)} && " + _tar_pipeline(ctx, snap["id"]) +
+                f" | tar -x{keep} -C {q(dest)} -f -" + (f" {q(member)}" if member else "")], env
+    raise ValueError(kind)
+
+
 def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
     """A restic command for a repository context (user job or root-run migrated plan)."""
     env = [f"RESTIC_REPOSITORY={ctx['repo']}", f"RESTIC_PASSWORD_FILE={ctx['pass_file']}"] + \
@@ -12756,13 +12949,11 @@ class SnapshotBrowserModal(ModalScreen[None]):
         self.status("⏳ Reading the snapshots…")
 
         def work_() -> None:
-            rc, out = _run_quiet(restic_ctx_cmd(self.ctx, "snapshots", "--json", *self.ctx.get("filter", [])),
-                                 timeout=600)
             try:
-                snaps = json.loads(out[out.index("["):]) if rc == 0 and "[" in out else None
-            except ValueError:
-                snaps = None
-            self.app.call_from_thread(self._snaps_loaded, snaps, out if snaps is None else "")
+                snaps, err = snap_list(self.ctx)
+            except Exception as e:  # missing tool, timeout…
+                snaps, err = None, str(e)
+            self.app.call_from_thread(self._snaps_loaded, snaps, err)
 
         self.run_worker(work_, thread=True, group="snap-list", exclusive=True)
 
@@ -12775,7 +12966,7 @@ class SnapshotBrowserModal(ModalScreen[None]):
         sl = self.query_one("#snap-list", DataTable)
         sl.clear()
         for sn in self.snaps:
-            size = (sn.get("summary") or {}).get("total_bytes_processed")
+            size = sn.get("size")
             sl.add_row(sn.get("short_id", sn.get("id", "")[:8]), sn.get("time", "")[:16].replace("T", " "),
                        sn.get("hostname", ""), ", ".join(sn.get("paths", []))[:50], ", ".join(sn.get("tags") or [])[:30],
                        human_size(size) if size else "")
@@ -12797,14 +12988,18 @@ class SnapshotBrowserModal(ModalScreen[None]):
         self.cwd = path
         self.query_one("#snap-path", Label).update(
             f"2. Files in {self.snap.get('short_id', '')} ({self.snap.get('time', '')[:16].replace('T', ' ')}): {path}")
-        self.status(f"⏳ Listing {path}…")
+        slow = self.ctx.get("kind") in ("borg", "tar") and \
+            f"{self.ctx.get('kind')}|{self.ctx.get('repo')}|{self.snap['id']}" not in _SNAP_TREE_CACHE
+        self.status(f"⏳ Listing {path}…" + (" (reading the whole archive once — this can take a while)" if slow else ""))
         self.loading = True
-        sid = self.snap["id"]
+        snap = self.snap
 
         def work_() -> None:
-            rc, out = _run_quiet(restic_ctx_cmd(self.ctx, "ls", "--json", sid, path), timeout=600)
-            nodes = [n for n in restic_json_lines(out) if n.get("struct_type", "node") == "node" and "path" in n]
-            self.app.call_from_thread(self._dir_loaded, path, nodes, "" if rc == 0 else out)
+            try:
+                nodes, err = snap_ls(self.ctx, snap, path)
+            except Exception as e:
+                nodes, err = [], str(e)
+            self.app.call_from_thread(self._dir_loaded, path, nodes, err)
 
         self.run_worker(work_, thread=True, group="snap-ls", exclusive=True)
 
@@ -15787,6 +15982,7 @@ class BackupManagerApp(App):
         self.call_after_refresh(self._compact_toolbars)
         self.set_interval(3.0, self._home_running_tick)
         self.set_interval(2.0, self._restic_live_tick)
+        self.set_interval(2.0, self._engine_live_tick)
         threading.Thread(target=add_progress_to_restic_scripts, daemon=True).start()
         self.call_after_refresh(self._home_running_tick)
         self._setup_ssh_tables()
@@ -17536,6 +17732,7 @@ class BackupManagerApp(App):
                     yield Button("🗂️ Destinations…", variant="primary", id=f"btn-{eng_id}-dests")
                     yield Button("Toggle Timer", id=f"btn-{eng_id}-timer")
                     yield Button("- Remove", variant="error", id=f"btn-{eng_id}-del")
+                    yield Button("📈 Show Progress / Cancel", id=f"btn-{eng_id}-progress")
                 yield DataTable(id=f"{eng_id}-table")
 
         with Vertical(id="view-clonezilla", classes="view-pane"):
@@ -19782,6 +19979,9 @@ class BackupManagerApp(App):
         self.push_screen(SnapshotBrowserModal(ctx))
 
     def _snapshot_restore(self, ctx: dict, snap: dict, path: str | None, is_dir: bool) -> None:
+        if ctx.get("kind", "restic") != "restic":
+            self._engine_restore(ctx, snap, path, is_dir)
+            return
         sid = snap["id"]
         what = f"the whole snapshot {snap.get('short_id', '')}" if path is None else \
             f"{'folder' if is_dir else 'file'} {path}"
@@ -19889,6 +20089,218 @@ class BackupManagerApp(App):
         rc, _out = await self._run_backup_with_progress(title, cmd, dict(os.environ), RESTIC_LOGS_DIR,
                                                         "no-log-for-restores", True)
         self.set_status(f"✅ {title} — done." if rc == 0 else f"❌ {title} — failed (exit {rc}).")
+
+    def _engine_restore(self, ctx: dict, snap: dict, path: str | None, is_dir: bool) -> None:
+        kind = ctx["kind"]
+        what = f"the whole backup {snap.get('short_id', '')}" if path is None else \
+            f"{'folder' if is_dir else 'file'} {path}"
+        stamp = (snap.get("time", "")[:16] or "x").replace(":", "").replace("T", "-")
+        fields = [
+            {"kind": "note", "value": f"Restore [bold]{what}[/bold] ({kind}, {snap.get('time', '')[:16].replace('T', ' ')})"},
+            {"kind": "select", "id": "where", "label": "Restore to:", "value": "folder",
+             "options": [("📁 A separate folder (safe — nothing existing is touched)", "folder"),
+                         ("↩️ The original location (puts the files back in place)", "original")]},
+            {"kind": "input", "id": "target", "label": "Folder (for 'a separate folder'):",
+             "value": str(HOME / f"restore-{ctx['name']}-{stamp}")},
+            {"kind": "note", "value": "[dim]In a separate folder the files keep their full paths inside it.[/dim]"},
+        ]
+        if kind in ("kopia", "tar"):
+            fields.append({"kind": "select", "id": "overwrite", "label": "Files that already exist:", "value": "replace",
+                           "options": [("Replace them", "replace"), ("Never replace — only restore missing files", "never")]})
+        else:
+            fields.append({"kind": "note", "value": "[dim]borg replaces files that already exist.[/dim]"})
+        fields.append({"kind": "checkbox", "id": "override", "value": False,
+                       "label": "Override protection — I really want to restore over a system or home folder"})
+        guard_paths = [path] if path else list(snap.get("paths") or [])
+
+        def validate(v: dict) -> str | None:
+            if v["where"] == "folder":
+                t = os.path.expanduser(v["target"].strip())
+                if not os.path.isabs(t):
+                    return "Use a full path for the folder."
+                g = path_guard(t)
+                if g and not v.get("override"):
+                    return f"Not into {t}: {g}. Pick another folder (or tick Override)."
+            else:
+                for p in guard_paths:
+                    g = path_guard(p)
+                    if g and not v.get("override"):
+                        return f"Restoring over {p}: {g}. Tick Override if you mean it."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            t = os.path.expanduser(v["target"].strip())
+            try:
+                cmd, env = snap_restore_cmd(ctx, snap, path, t, v["where"] == "original", v.get("overwrite", ""))
+            except Exception as e:
+                self.set_status(f"❌ {e}")
+                return
+            dest = t if v["where"] == "folder" else "the original location"
+            self._engine_restore_run(f"♻️ Restoring {what} → {dest}", cmd, env)
+
+        self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate), go)
+
+    @work(group="snap-restore")
+    async def _engine_restore_run(self, title: str, cmd: list[str], env: dict) -> None:
+        rc, _o = await self._run_backup_with_progress(title, cmd, env, RESTIC_LOGS_DIR, "no-log-for-restores", False)
+        self.set_status(f"✅ {title} — done." if rc == 0 else f"❌ {title} — failed (exit {rc}).")
+
+    def _engine_ctx(self, engine: str, job: dict, idx: int = 1) -> dict:
+        r = restic_repos(job)[idx - 1]
+        script = backup_script_path(engine, job["name"])
+        if not script.exists():
+            generate_engine_backup_files(job, self.state)
+        srcs = [x.rstrip("/") for x in job_sources(job)]
+        envd: dict[str, str] = {}
+        if engine == "borg":
+            envd = {"BORG_REPO": r["repo"], "BORG_RSH": "ssh -o BatchMode=yes",
+                    "BORG_RELOCATED_REPO_ACCESS_IS_OK": "yes",
+                    "BORG_PASSCOMMAND": f"cat {shlex.quote(r['password_file'])}"}
+        elif engine == "kopia":
+            try:
+                pw = Path(r["password_file"]).read_text().strip()
+            except OSError:
+                pw = ""
+            envd = {"KOPIA_CONFIG_PATH": str(kopia_config_path(job, r["repo"])), "KOPIA_PASSWORD": pw,
+                    "KOPIA_CHECK_FOR_UPDATES": "false"}
+        ctx = {"kind": engine, "label": f"{job['name']} ({engine}) → {r['repo']}", "repo": r["repo"],
+               "pass_file": r.get("password_file") or job.get("password_file", ""), "sudo": False, "env": {},
+               "envd": envd, "flags": [], "filter": [], "maps": [], "name": job["name"], "script": str(script),
+               "repo_index": idx, "sources": srcs,
+               "tar_base": os.path.dirname(srcs[0]) if len(srcs) == 1 else "/"}
+        return ctx
+
+    # ----- borg / kopia / tar pages: same conveniences as restic -----
+    def _engine_pick_jobs_to_run(self, engine: str) -> None:
+        jobs = self._engine_jobs(engine)
+        if not jobs:
+            self.set_status(f"There are no {engine} jobs yet — add one from ☰ Actions.")
+            return
+        items = [(f"{j['name']}  —  {sources_display(j)} → {j['repo']}"[:110], str(i)) for i, j in enumerate(jobs)]
+        pre: set[str] = set()
+        try:
+            row = self.query_one(f"#{engine}-table", DataTable).cursor_row
+            if row is not None and 0 <= row < len(items):
+                pre.add(str(row))
+        except Exception:
+            pass
+
+        def chosen(keys: list[str] | None) -> None:
+            if keys:
+                self._run_engine_queue(engine, [jobs[int(k)] for k in keys])
+
+        self.push_screen(JobChecklistModal(f"💾 Back up now — which {BACKUP_ENGINES[engine]['label']} jobs?",
+                                           items, pre), chosen)
+
+    @work(group="engine-queue", exclusive=True)
+    async def _run_engine_queue(self, engine: str, queue: list[dict]) -> None:
+        results = []
+        for n, job in enumerate(queue, 1):
+            script = backup_script_path(engine, job["name"])
+            if not script.exists():
+                generate_engine_backup_files(job, self.state)
+            prefix = f"[{n}/{len(queue)}] " if len(queue) > 1 else ""
+            title = f"{prefix}💾 {BACKUP_ENGINES[engine]['label']} backup — {job['name']}"
+            rc, _o = await self._run_backup_with_progress(title, [str(script)], {**os.environ, "REPO_INDEX": "1"},
+                                                          backup_logs_dir(engine), job["name"], restic=False,
+                                                          job_key=f"{engine}:{job['name']}")
+            runs = getattr(self, "_running_jobs", [])
+            cancelled = bool(runs and runs[-1].get("title") == title and runs[-1].get("cancelled"))
+            results.append(("⏹ " if cancelled else "✅ " if rc == 0 else "❌ ") + job["name"] +
+                           ("" if rc == 0 or cancelled else f" (exit {rc})"))
+            if cancelled:
+                results += [f"⏭ {j['name']} — skipped" for j in queue[n:]]
+                break
+            if n < len(queue) and runs and runs[-1].get("title") == title and rc == 0:
+                m = runs[-1].get("modal")
+                if m is not None and m.is_attached:
+                    m.dismiss(None)
+        self.refresh_engine_tables()
+        if len(queue) > 1:
+            self._show_text("💾 Backup results", "\n".join(results))
+
+    def _engine_status_rows(self, engine: str, units: list[dict] | None = None) -> list[str]:
+        live: dict[str, str] = {}
+        now = time.time()
+        for r in list(getattr(self, "_running_jobs", [])):
+            if (r.get("job_key") or "").startswith(engine + ":") and r.get("proc") is not None and \
+                    r["proc"].returncode is None:
+                live[r["job_key"]] = f"⚡ running · {fmt_duration(int(now - (r.get('start') or now)))}"
+        for u in units or []:
+            if u["kind"] == engine and f"{engine}:{u['slug']}" not in live:
+                live[f"{engine}:{u['slug']}"] = "⚡ running (timer)" + (
+                    f" · {fmt_duration(int(now - u['since']))}" if u.get("since") else "")
+        out = []
+        for j in self._engine_jobs(engine):
+            k = f"{engine}:{j['name']}"
+            if k in live:
+                out.append(live[k])
+            else:
+                out.append(timer_status_label(get_unit_timer_status(backup_unit_base(engine, j["name"])),
+                                              j.get("schedule", "manual")))
+        return out
+
+    def _engine_live_tick(self) -> None:
+        view = getattr(self, "current_view", "")
+        engine = {"view-borg": "borg", "view-kopia": "kopia", "view-tar": "tar"}.get(view)
+        if not engine or getattr(self, "_engine_tick_busy", False):
+            return
+        self._engine_tick_busy = True
+
+        def work_() -> None:
+            try:
+                rows = self._engine_status_rows(engine, running_backup_units(self.state))
+            except Exception:
+                rows = None
+            self.call_from_thread(self._engine_live_apply, engine, rows)
+
+        self.run_worker(work_, thread=True, group="engine-live", exclusive=True)
+
+    def _engine_live_apply(self, engine: str, rows: list[str] | None) -> None:
+        self._engine_tick_busy = False
+        if rows is None:
+            return
+        try:
+            t = self.query_one(f"#{engine}-table", DataTable)
+        except Exception:
+            return
+        if t.row_count != len(rows):
+            return
+        for i, txt in enumerate(rows):
+            try:
+                t.update_cell_at(Coordinate(i, 5), txt)
+            except Exception:
+                pass
+
+    def _engine_show_progress(self, engine: str) -> None:
+        running: list[tuple[str, dict | None, dict | None]] = []
+        for r in getattr(self, "_running_jobs", []):
+            if (r.get("job_key") or "").startswith(engine + ":") and r.get("proc") is not None and \
+                    r["proc"].returncode is None:
+                running.append((r["title"], r, None))
+        for u in running_backup_units(self.state):
+            if u["kind"] == engine:
+                running.append((f"{u['label']} — started by its timer", None, u))
+        if not running:
+            self.set_status(f"No {engine} backup is running right now.")
+            return
+
+        def open_one(i: int) -> None:
+            _l, run, unit = running[i]
+            if run is not None:
+                if not run["modal"].is_attached:
+                    self.action_show_progress_for(run)
+            else:
+                self._watch_unit(unit)
+
+        if len(running) == 1:
+            open_one(0)
+        else:
+            self.push_screen(ActionMenuModal([(lbl, str(i)) for i, (lbl, _r, _u) in enumerate(running)], None,
+                                             "📈 Which running backup?"),
+                             lambda v: open_one(int(v)) if v is not None else None)
 
     # ----- restic repository password / key -----
     def _restic_key_sharers(self, repo: str) -> list[tuple[str, str, bool]]:
@@ -23715,10 +24127,16 @@ class BackupManagerApp(App):
         self.update_dependency_indicator()
 
     def _handle_engine_button(self, bid: str) -> bool:
-        m = re.match(r"^btn-(borg|kopia|tar)-(add|edit|run|list|restore|prune|timer|del|dests|find)$", bid)
+        m = re.match(r"^btn-(borg|kopia|tar)-(add|edit|run|list|restore|prune|timer|del|dests|find|progress)$", bid)
         if not m:
             return False
         engine, action = m.groups()
+        if action == "run":
+            self._engine_pick_jobs_to_run(engine)
+            return True
+        if action == "progress":
+            self._engine_show_progress(engine)
+            return True
         if action == "add":
             self._open_backup_job_modal(engine)
             return True
@@ -23732,14 +24150,11 @@ class BackupManagerApp(App):
             self._open_backup_job_modal(engine, existing=job)
         elif action == "dests":
             self._open_destinations(engine, job)
-        elif action == "list":
-            self._pick_restic_repo(job, "List backups in which destination?",
-                                   lambda idx: self.run_engine_script_worker(engine, job, "list", idx))
+        elif action in ("list", "restore"):
+            self._pick_restic_repo(job, "Browse backups in which destination?",
+                                   lambda idx: self.push_screen(SnapshotBrowserModal(self._engine_ctx(engine, job, idx))))
         elif action in ("run", "prune"):
             self.run_engine_script_worker(engine, job, action)
-        elif action == "restore":
-            self._pick_restic_repo(job, "Restore from which destination?",
-                                   lambda idx: self.restore_flow_worker(engine, job, idx))
         elif action == "timer":
             tstat = get_unit_timer_status(backup_unit_base(engine, job["name"]))
             if tstat["timer_active"] == "active":
@@ -26268,7 +26683,8 @@ class BackupManagerApp(App):
 
     # Actions that work on "the selected row" ask which row first when chosen from ☰ Actions (from a row's own
     # Enter pop-out the row is already chosen). Only on pages with a single table, so the right list is used.
-    ROW_PICK_SKIP = {"btn-edit-restic", "btn-run-restic"}   # these open their own job lists
+    ROW_PICK_SKIP = {"btn-edit-restic", "btn-run-restic", "btn-restic-progress", "btn-borg-run", "btn-kopia-run",
+                     "btn-tar-run", "btn-borg-progress", "btn-kopia-progress", "btn-tar-progress"}
     ROW_PICK_RE = re.compile(r"selected|\bjob\b|remove|delete|edit|toggle|timer|snapshots|restore|prune|run now|"
                              r"backup now|start|stop|details|status|last log|last run|destinations|password|\bkey\b|"
                              r"\bmount\b|unmount|rename|test|enable|disable|show config|routing|wipe|forget|"

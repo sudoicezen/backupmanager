@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.62"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.63"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -14831,6 +14831,21 @@ def task_start(title: str, cmd: list[str], env: dict, meta: dict) -> str | None:
         return None
 
 
+def task_register(title: str, meta: dict) -> str:
+    """A job that has to stay attached to this window (sudo inside a script): still listed, with a log, so
+    other copies of backupmanager can see it and watch it (it stops if this window closes)."""
+    tid = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+    d = TASKS_DIR / tid
+    try:
+        d.mkdir(parents=True, mode=0o700)
+        (d / "meta.json").write_text(json.dumps({**meta, "title": title, "start": time.time(), "unit": "",
+                                                 "sudo": False, "id": tid, "attached": True,
+                                                 "host_pid": os.getpid()}, default=str))
+        return str(d)
+    except OSError:
+        return ""
+
+
 def task_meta(d: str | Path) -> dict:
     try:
         return json.loads((Path(d) / "meta.json").read_text())
@@ -21496,6 +21511,7 @@ class BackupManagerApp(App):
                 yield Label(nav_location("view-home"), id="nav-location")
             yield Button("Checking dependencies…", id="btn-check-current-deps")
             yield Button("⬆ Update", variant="success", id="btn-update-available", classes="hidden")
+            yield Button("⏳ Running", variant="warning", id="btn-tasks-running", classes="hidden")
             yield Button("🎨 Theme", id="btn-theme")
             yield Button("❓ Help", id="btn-help")
             yield Button("ℹ️ About", id="btn-about")
@@ -21875,6 +21891,7 @@ class BackupManagerApp(App):
         self._setup_extra_tables()
         self.call_after_refresh(self._compact_toolbars)
         self.set_interval(3.0, self._home_running_tick)
+        self.set_interval(4.0, self._tasks_badge)
         self.set_interval(60.0, lambda: self._home_health_refresh() if getattr(self, "current_view", "") == "view-home" else None)
         self.call_after_refresh(self._home_health_refresh)
         threading.Thread(target=add_notify_hook_to_scripts, daemon=True).start()
@@ -23162,8 +23179,23 @@ class BackupManagerApp(App):
             except Exception as e:
                 modal.finish(False, f"❌ Couldn't start: {e}")
                 return 127, str(e)
+            if detach:   # listed for other windows too (watch-only; it stops if this window closes)
+                reg = task_register(title, {"slug": slug, "log_dir": str(log_dir), "restic": restic,
+                                            "job_key": job_key, "repair_key": repair_key})
+                if reg:
+                    try:
+                        (Path(reg) / "pid").write_text(str(proc.pid))
+                    except OSError:
+                        pass
+                    run["task_dir"] = reg
         run["proc"] = proc
         run["start"] = start
+        reg_log = None
+        if not tdir and run.get("task_dir"):
+            try:
+                reg_log = open(Path(run["task_dir"]) / "log", "ab")
+            except OSError:
+                reg_log = None
 
         async def task_reader() -> None:   # a detached task: follow its log file
             pos, buf = 0, b""
@@ -23196,6 +23228,12 @@ class BackupManagerApp(App):
                 chunk = await proc.stdout.read(4096)
                 if not chunk:
                     break
+                if reg_log is not None:
+                    try:
+                        reg_log.write(chunk)
+                        reg_log.flush()
+                    except OSError:
+                        pass
                 buf += chunk
                 parts = re.split(rb"[\r\n]", buf)
                 buf = parts.pop()
@@ -23233,6 +23271,12 @@ class BackupManagerApp(App):
                                 + f" · {elapsed} — press p to show progress")
         await task
         rc = await proc.wait()
+        if reg_log is not None:
+            try:
+                reg_log.close()
+                (Path(run["task_dir"]) / "rc").write_text(str(rc))
+            except OSError:
+                pass
         if restic and log_path:
             strip_progress_lines(log_path)
         elapsed = fmt_duration(int(time.time() - start))
@@ -23271,6 +23315,21 @@ class BackupManagerApp(App):
                                                       m.get("slug", "no-log"), bool(m.get("restic")),
                                                       m.get("job_key", ""), m.get("repair_key", ""), attach_dir=d)
         self.set_status(f"{m.get('title', 'Task')}: " + ("✅ done." if rc == 0 else f"finished (exit {rc})."))
+
+    def _tasks_badge(self) -> None:
+        """Top bar, every page: how many backups / restores / repairs are running (any window)."""
+        try:
+            b = self.query_one("#btn-tasks-running", Button)
+        except Exception:
+            return
+        try:
+            mine = [r for r in getattr(self, "_running_jobs", []) if r.get("proc") is not None and
+                    r["proc"].returncode is None]
+            n = len(mine) + len(self._foreign_tasks())
+        except Exception:  # noqa: BLE001
+            return
+        b.label = f"⏳ {n} running — p" if n else "⏳"
+        b.set_class(not n, "hidden")
 
     def _tasks_notice(self) -> None:
         try:
@@ -27248,7 +27307,12 @@ class BackupManagerApp(App):
                 return
             if ctx["sudo"] and not self._prime_sudo():
                 return
-            full = cmds[0] if len(cmds) == 1 else ["sh", "-c", " && ".join(shlex.join(c) for c in cmds)]
+            if len(cmds) == 1:
+                full = cmds[0]
+            elif all(c[:2] == ["sudo", "-n"] for c in cmds):   # one root task rather than sudo inside a script
+                full = ["sudo", "-n", "sh", "-c", " && ".join(shlex.join(c[2:]) for c in cmds)]
+            else:
+                full = ["sh", "-c", " && ".join(shlex.join(c) for c in cmds)]
             self._snapshot_restore_run(f"♻️ Restoring {what} → {dest}", full)
 
         self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate, agree=True), go)
@@ -29553,6 +29617,9 @@ class BackupManagerApp(App):
                 (["--read-all-packs"] if step == 2 else [])
         q = shlex.join
         parts = ["RC=0"]
+        as_root = all(c.get("sudo") for c in ctxs)
+        if as_root:   # one root script instead of sudo inside it: it can then run on its own (survives closing)
+            ctxs = [{**c, "sudo": False} for c in ctxs]
         for ctx in ctxs:
             parts += [f"echo {shlex.quote('=== ' + ctx['repo'] + ' ===')}",
                       f"{q(restic_ctx_cmd(ctx, 'unlock'))} 2>&1 | tail -n 2",
@@ -29564,7 +29631,8 @@ class BackupManagerApp(App):
                   'echo "=== Problems remain — see above. ==="', "exit $RC"]
         name = job.get("plan_id") or job["name"]
         rc, out = await self._run_backup_with_progress(
-            f"🛠 Repairing {name} — step {step}", ["bash", "-c", "\n".join(parts)], dict(os.environ),
+            f"🛠 Repairing {name} — step {step}",
+            (["sudo", "-n", "bash", "-c"] if as_root else ["bash", "-c"]) + ["\n".join(parts)], dict(os.environ),
             RESTIC_LOGS_DIR, "no-log-for-restores", False)
         if rc == 0:
             self.set_status(f"✅ {name}: repaired (step {step})" + (" and the check passed." if do_check else "."))
@@ -38474,6 +38542,9 @@ class BackupManagerApp(App):
 
         if bid and bid.startswith("btn-actions-"):
             self._open_actions_menu(bid[len("btn-actions-"):])
+            return
+        if bid == "btn-tasks-running":
+            self.action_show_progress()
             return
         if bid and self._handle_module_button(bid):
             return

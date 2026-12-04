@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.58"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.59"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -149,6 +149,7 @@ import asyncio
 import concurrent.futures
 import copy
 import errno
+import fnmatch
 import faulthandler
 import hashlib
 import html
@@ -283,6 +284,8 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     "cat-backup": [
         ("🛟 Recovery Scorecard: Am I Protected?", "view-recovery"),
         ("🌐 All My Computers: Backup Status", "view-fleet"),
+        ("🔎 Find a File in Any Backup", "view-findfile"),
+        ("🧹 Exclude Advisor: Smaller, Faster Backups", "view-exclude"),
         ("🔒 Ransomware Protection: Can My Backups Be Deleted?", "view-ransom"),
         ("Restic: Backups & Schedules", "view-restic"),
         ("Borg: Backups & Schedules", "view-borg"),
@@ -3523,7 +3526,9 @@ if [ -f {q(str(secret) + '.env')} ]; then set -a; . {q(str(secret) + '.env')}; s
   ) if job.get('rclone_conf', '').startswith(str(HOME) + '/') else ':'}
 WEBHOOK={webhook}
 {bm_tag_bash("Backrest plan (restic)", job['name'])}
+{checkin_bash("Backrest plan", job['name'])}
 notify() {{   # notify TITLE COLOR [DETAIL]
+    case "$2" in 3066993) ckin ok ;; 15158332) ckin fail ;; esac
     [ -z "$WEBHOOK" ] && return 0
     {discord_levels_bash("$2")}
     command -v curl >/dev/null 2>&1 || return 0
@@ -7292,7 +7297,9 @@ set_status() {
     give_back "${STATUS_FILE%/*}"
     echo "$(date +%s)|$1|$2|$3" > "$STATUS_FILE.tmp.$$" && mv -f "$STATUS_FILE.tmp.$$" "$STATUS_FILE"
     give_back "$STATUS_FILE"
+    case "$1" in ok) ckin ok ;; error) ckin fail ;; esac
 }
+@@CHECKIN_FN@@
 
 # Lock files are shared by user and root runs of the same job, so make them openable by both.
 lock_file() {
@@ -7923,13 +7930,15 @@ def render_sync_script(state: dict, job: dict) -> str:
         "PATH": extra_path or "/usr/bin",
         "PRE_HOOK": str(HOOKS_DIR / f"sync-{job['id']}.pre.sh"),
         "RESUME_BASH": RESUME_BASH,
+        "CHECKIN_FN": checkin_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
+                                   job.get("label") or job["id"]),
     }
     out = SYNC_SCRIPT_TEMPLATE.replace("@@MARKER_FUNCS@@", marker_check_bash()).replace(
         "@@BMTAG@@", bm_tag_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
-        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH") else _bash_dq(val)
+        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out
 
@@ -13478,6 +13487,28 @@ column on Real-Time Sync & Jobs says which one a job uses.
 """
 
 VIEW_HELP: dict[str, str] = {
+    "view-findfile": """
+# Find a File in Any Backup
+
+Type part of a name (or wildcards: `*.jpg`, `invoice-2024*`, `Documents/taxes*`). Every version in every backup
+job — restic, Backrest, Borg, Kopia and tar — and in ZFS / Btrfs snapshots is listed, grouped by file, newest
+first. Restic searches all snapshots at once; Borg, Kopia and tar read each backup whole, so they search the
+newest N (10 by default).
+
+**Enter** on a result: restore that version — to a separate folder (nothing existing is touched) or back where
+it was — or show just that file's versions to pick the right day.
+""",
+    "view-exclude": """
+# Exclude Advisor
+
+Scans each backup job's folders (about a minute per job) for things that are big and come back by themselves:
+caches, node_modules, Python environments, the trash, Flatpak apps, Docker / Podman image layers, search
+indexes — plus Steam games and disk / ISO images (unticked: your call). It flags backups kept inside what a job
+backs up, and jobs that copy the same folder to the same place.
+
+**Enter** on a job to tick what to leave out; its script is rewritten with the new excludes in that tool's own
+syntax. Older backups keep what they already have.
+""",
     "view-fleet": """
 # All My Computers: Backup Status
 
@@ -15006,7 +15037,7 @@ def regenerate_br_scripts_for_levels(state: dict) -> int:
     n = 0
     for job in state.get("backrest_jobs", []):
         rc, t = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")], timeout=10)
-        if rc == 0 and ("discord-levels" not in t or "bm-stale-unlock" not in t):
+        if rc == 0 and ("discord-levels" not in t or "bm-stale-unlock" not in t or "bm-checkin" not in t):
             ok, _m = install_br_job(job, None)
             n += ok
     return n
@@ -15122,6 +15153,102 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
         except Exception as e:
             errors.append(f"email: {e}")
     return errors
+
+
+# --- 📡 Check-ins (dead-man's switch): an outside service notices when backups — or the whole computer — go quiet ---
+CHECKIN_BIN = CONFIG_DIR / "bin" / "bm-checkin.sh"
+HEARTBEAT_UNIT = "backupmanager-heartbeat"
+
+
+def checkin_cfg() -> dict:
+    c = notify_secrets().get("checkin") or {}
+    return {"kind": c.get("kind", "off"), "base": c.get("base") or "https://hc-ping.com", "key": c.get("key", ""),
+            "url_ok": c.get("url_ok", ""), "url_fail": c.get("url_fail", ""),
+            "heartbeat": bool(c.get("heartbeat", True)), "minutes": int(c.get("minutes") or 15)}
+
+
+def checkin_slug(*parts: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", " ".join(p for p in parts if p).lower()).strip("-")
+    return s[:90] or "backupmanager"
+
+
+def checkin_script(c: dict) -> str:
+    q = shlex.quote
+    return f"""#!/usr/bin/env bash
+# bm-checkin.sh ok|fail|start SOURCE NAME — generated by backupmanager (Notifications › 📡 Check-ins).
+# Tells an outside monitor that a job ran, so it can warn you when one stops running (or the computer is off).
+MODE="$1"; SRC="$2"; NAME="$3"
+HOST=$(hostname -s 2>/dev/null || hostname)
+slug() {{ printf '%s' "$*" | tr 'A-Z' 'a-z' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//' | cut -c1-90; }}
+KIND={q(c['kind'])}; BASE={q(c['base'].rstrip('/'))}; KEY={q(c['key'])}
+URL_OK={q(c['url_ok'])}; URL_FAIL={q(c['url_fail'])}
+S=$(slug "$HOST $SRC $NAME")
+case "$KIND" in
+  hc)  U="$BASE/$KEY/$S"; case "$MODE" in fail) U="$U/fail" ;; start) U="$U/start" ;; esac; U="$U?create=1" ;;
+  url) [ "$MODE" = start ] && exit 0
+       if [ "$MODE" = fail ]; then U="$URL_FAIL"; else U="$URL_OK"; fi
+       U="${{U//\\{{job\\}}/$S}}" ;;
+  *)   exit 0 ;;
+esac
+[ -n "$U" ] || exit 0
+if command -v curl >/dev/null 2>&1; then curl -fsS -m 10 --retry 3 -o /dev/null "$U" 2>/dev/null
+else wget -q -T 10 -O /dev/null "$U" 2>/dev/null; fi
+exit 0
+"""
+
+
+def checkin_install(c: dict) -> tuple[bool, str]:
+    """Write the helper and the heartbeat timer (or remove them when check-ins are off)."""
+    svc, tmr = SYSTEMD_USER_DIR / f"{HEARTBEAT_UNIT}.service", SYSTEMD_USER_DIR / f"{HEARTBEAT_UNIT}.timer"
+    if c["kind"] == "off":
+        CHECKIN_BIN.unlink(missing_ok=True)
+        run_systemctl_user("disable", "--now", f"{HEARTBEAT_UNIT}.timer")
+        svc.unlink(missing_ok=True)
+        tmr.unlink(missing_ok=True)
+        run_systemctl_user("daemon-reload")
+        return True, "Check-ins are off."
+    try:
+        CHECKIN_BIN.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(CHECKIN_BIN, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(checkin_script(c))
+        os.chmod(CHECKIN_BIN, 0o755)   # root-run jobs call it too; the ping key isn't a password (it can only ping)
+    except OSError as e:
+        return False, f"Couldn't write {CHECKIN_BIN}: {e.strerror or e}"
+    if not c["heartbeat"]:
+        run_systemctl_user("disable", "--now", f"{HEARTBEAT_UNIT}.timer")
+        svc.unlink(missing_ok=True)
+        tmr.unlink(missing_ok=True)
+        run_systemctl_user("daemon-reload")
+        return True, "Check-ins on (jobs only — no computer heartbeat)."
+    try:
+        SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+        svc.write_text(f"[Unit]\nDescription=backupmanager: tell the monitor this computer is on\n\n"
+                       f"[Service]\nType=oneshot\nExecStart=/bin/bash {CHECKIN_BIN} ok Computer alive\n")
+        tmr.write_text(f"[Unit]\nDescription=backupmanager: computer heartbeat\n\n[Timer]\nOnBootSec=2min\n"
+                       f"OnUnitActiveSec={max(1, c['minutes'])}min\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n")
+    except OSError as e:
+        return False, f"Couldn't write the heartbeat timer: {e.strerror}"
+    run_systemctl_user("daemon-reload")
+    ok, out = run_systemctl_user("enable", "--now", f"{HEARTBEAT_UNIT}.timer")
+    return ok, (f"Check-ins on: every backup reports in, and this computer sends a heartbeat every "
+                f"{c['minutes']} min." if ok else out)
+
+
+def checkin_send(mode: str, source: str, name: str) -> None:
+    """Called for every job message (--notify): success → ok, failure → fail. Never raises."""
+    if not CHECKIN_BIN.exists() or mode not in ("ok", "fail", "start"):
+        return
+    try:
+        subprocess.run(["bash", str(CHECKIN_BIN), mode, source or "job", name or ""], capture_output=True, timeout=45)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def checkin_bash(source: str, name_expr: str) -> str:  # name_expr: the job's name (quoted for bash here)
+    """Bash for scripts that report results themselves (syncs, Backrest plans): ckin ok|fail."""
+    return (f'ckin() {{ [[ -x "{CHECKIN_BIN}" ]] && ( "{CHECKIN_BIN}" "$1" "{_bash_dq(source)}" '
+            f'"{_bash_dq(name_expr)}" >/dev/null 2>&1 & ); return 0; }}   # bm-checkin')
 
 
 def notify_hook_line() -> str:
@@ -17212,6 +17339,341 @@ def snap_ls(ctx: dict, snap: dict, path: str) -> tuple[list[dict], str]:
         _SNAP_TREE_CACHE[key] = _tree_from_entries(entries)
     tree = _SNAP_TREE_CACHE[key]
     return tree.get(path.rstrip("/") or "/", []), ""
+
+
+# --- 🔎 Find a file in any backup ---
+def _find_match(pattern: str, icase: bool):
+    pat = pattern.strip()
+    if not any(ch in pat for ch in "*?["):
+        pat = f"*{pat}*"
+    if icase:
+        pat = pat.lower()
+    full = "/" in pat
+
+    def ok(path: str) -> bool:
+        s = path if full else os.path.basename(path.rstrip("/"))
+        return fnmatch.fnmatchcase(s.lower() if icase else s, pat)
+    return ok
+
+
+def search_backup(ctx: dict, pattern: str, icase: bool = True, max_snaps: int = 10, cancel=None,
+                  limit: int = 2000) -> tuple[list[dict], str]:
+    """Every version of matching files in one job's backups: [{snap, path, type, size, mtime}], error."""
+    kind = ctx.get("kind", "restic")
+    snaps, err = snap_list(ctx)
+    if snaps is None:
+        return [], (err.strip().splitlines() or ["couldn't list the backups"])[-1][:200]
+    snaps = sorted(snaps, key=lambda x: x.get("time", ""), reverse=True)
+    out: list[dict] = []
+    if kind == "restic":
+        pat = pattern.strip() if any(ch in pattern for ch in "*?[") else f"*{pattern.strip()}*"
+        args = ["find", "--json", *ctx.get("filter", [])] + (["--ignore-case"] if icase else []) + [pat]
+        rc, txt = _run_quiet(restic_ctx_cmd(ctx, *args), timeout=3600)
+        try:
+            res = json.loads(txt[txt.index("["):]) if "[" in txt else []
+        except ValueError:
+            res = []
+        by_id = {s["id"]: s for s in snaps}
+        for block in res if isinstance(res, list) else []:
+            sid = block.get("snapshot", "")
+            sn = by_id.get(sid) or next((x for x in snaps if x["id"].startswith(sid)), None)
+            if not sn:
+                continue
+            for m in block.get("matches", []):
+                out.append({"snap": sn, "path": m.get("path", ""), "type": m.get("type", "file"),
+                            "size": m.get("size") or 0, "mtime": str(m.get("mtime", ""))[:16].replace("T", " ")})
+                if len(out) >= limit:
+                    return out, ""
+        return out, "" if rc == 0 or out else (txt.strip().splitlines() or [""])[-1][:200]
+    ok = _find_match(pattern, icase)
+    for sn in snaps[:max_snaps]:
+        if cancel is not None and cancel.is_set():
+            break
+        if kind == "kopia":
+            src = (sn.get("paths") or ["/"])[0].rstrip("/") or "/"
+            try:
+                res = subprocess.run(["kopia", "ls", "-l", "-r", sn["root"]], capture_output=True, text=True,
+                                     env=_ctx_env(ctx), timeout=1800)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return out, str(e)
+            for line in res.stdout.splitlines():
+                m = re.match(r"^(\S+)\s+(\d+)\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+\S+\s+\S+\s+(.+)$", line)
+                if not m:
+                    continue
+                rel = m.group(4).rstrip("/")
+                path = (src.rstrip("/") + "/" + rel.lstrip("/")) if src != "/" else "/" + rel.lstrip("/")
+                if ok(path):
+                    out.append({"snap": sn, "path": path, "type": "dir" if m.group(1).startswith("d") else "file",
+                                "size": int(m.group(2)), "mtime": m.group(3)[:16]})
+        else:   # borg / tar: the whole listing, kept in the browser's cache
+            _nodes, e = snap_ls(ctx, sn, "/")
+            if e:
+                return out, (e.strip().splitlines() or [""])[-1][:200]
+            tree = _SNAP_TREE_CACHE.get(f"{kind}|{ctx.get('repo')}|{sn['id']}", {})
+            for kids in tree.values():
+                for n in kids:
+                    if ok(n["path"]):
+                        out.append({"snap": sn, "path": n["path"], "type": n["type"], "size": n.get("size") or 0,
+                                    "mtime": n.get("mtime", "")})
+        if len(out) >= limit:
+            break
+    return out, ""
+
+
+def search_fs_snapshots(pattern: str, icase: bool = True, cancel=None, limit: int = 2000,
+                        deadline: float = 0) -> list[dict]:
+    """ZFS (.zfs/snapshot) and Btrfs read-only snapshots this user can read."""
+    ok = _find_match(pattern, icase)
+    out: list[dict] = []
+    roots: list[tuple[str, str, str, str]] = []   # (snapshot folder, label, time, original folder)
+    if shutil.which("zfs"):
+        rc, txt = _run_quiet(["zfs", "list", "-H", "-t", "snapshot", "-o", "name,creation", "-p"], timeout=60)
+        mps: dict[str, str] = {}
+        for line in txt.splitlines() if rc == 0 else []:
+            name, _, created = line.partition("\t")
+            ds, _, snapname = name.partition("@")
+            if ds not in mps:
+                r2, mp = _run_quiet(["zfs", "get", "-H", "-o", "value", "mountpoint", ds], timeout=20)
+                mps[ds] = mp.strip() if r2 == 0 else ""
+            mp = mps[ds]
+            if mp.startswith("/") and os.path.isdir(f"{mp}/.zfs/snapshot/{snapname}"):
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(created))) if created.isdigit() else ""
+                roots.append((f"{mp}/.zfs/snapshot/{snapname}", f"ZFS {name}", when, mp))
+    for line in Path("/proc/mounts").read_text().splitlines() if os.path.exists("/proc/mounts") else []:
+        f = line.split()
+        if len(f) > 2 and f[2] == "btrfs":
+            for d in ("/.snapshots", "/snapshots", "/@snapshots"):
+                base = f[1].rstrip("/") + d
+                if os.path.isdir(base):
+                    for e in sorted(os.listdir(base), reverse=True)[:30]:
+                        p = os.path.join(base, e, "snapshot") if os.path.isdir(os.path.join(base, e, "snapshot")) \
+                            else os.path.join(base, e)
+                        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.stat(p).st_mtime))
+                        roots.append((p, f"Btrfs {e}", when, f[1]))
+    seen = set()
+    for root, label, when, orig in roots:
+        if root in seen:
+            continue
+        seen.add(root)
+        for dirpath, dirs, files in os.walk(root, onerror=lambda e: None):
+            if (cancel is not None and cancel.is_set()) or (deadline and time.time() > deadline):
+                return out
+            for nm in dirs + files:
+                p = os.path.join(dirpath, nm)
+                if ok(p):
+                    rel = os.path.relpath(p, root)
+                    try:
+                        st = os.lstat(p)
+                    except OSError:
+                        continue
+                    out.append({"snap": {"id": root, "short_id": label, "time": when.replace(" ", "T")},
+                                "path": os.path.join(orig, rel), "src": p, "type": "dir" if nm in dirs else "file",
+                                "size": st.st_size, "mtime": time.strftime("%Y-%m-%d %H:%M",
+                                                                           time.localtime(st.st_mtime))})
+                    if len(out) >= limit:
+                        return out
+    return out
+
+
+# --- 🧹 Exclude advisor: big things in a backup that rarely need backing up ---
+EXCLUDE_RULES: list[dict] = [
+    # name: folder name matched anywhere; path: ending of the path (…/a/b); safe: ticked by default
+    {"name": "node_modules", "why": "JavaScript packages — `npm install` brings them back", "safe": True, "anywhere": True},
+    {"name": ".cache", "why": "app caches — rebuilt automatically", "safe": True},
+    {"path": ".local/share/Trash", "why": "the desktop's trash", "safe": True},
+    {"name": "__pycache__", "why": "compiled Python — rebuilt automatically", "safe": True, "anywhere": True},
+    {"name": ".venv", "why": "a Python virtual environment — recreated with pip", "safe": True, "venv": True},
+    {"name": "venv", "why": "a Python virtual environment — recreated with pip", "safe": True, "venv": True},
+    {"name": "steamapps", "why": "Steam games — Steam downloads them again (saves are usually in the cloud)",
+     "safe": False},
+    {"path": ".local/share/flatpak", "why": "Flatpak apps — reinstalled from Flathub", "safe": True},
+    {"path": ".local/share/containers/storage", "why": "Podman images and layers — pulled again (check for "
+                                                       "volumes you need first)", "safe": False},
+    {"path": "var/lib/docker/overlay2", "why": "Docker image layers — pulled again (volumes are kept)", "safe": True},
+    {"path": "var/lib/docker/image", "why": "Docker image metadata — pulled again", "safe": True},
+    {"name": ".npm", "why": "npm's download cache", "safe": True},
+    {"path": ".cargo/registry", "why": "Rust's download cache", "safe": True},
+    {"path": ".rustup/toolchains", "why": "Rust toolchains — `rustup` installs them again", "safe": True},
+    {"path": "go/pkg/mod", "why": "Go's module cache", "safe": True},
+    {"path": ".gradle/caches", "why": "Gradle's build cache", "safe": True},
+    {"path": ".m2/repository", "why": "Maven's download cache", "safe": True},
+    {"name": "GPUCache", "why": "a browser / Electron GPU cache", "safe": True, "anywhere": True},
+    {"name": "Code Cache", "why": "a browser / Electron code cache", "safe": True, "anywhere": True},
+    {"path": ".local/share/baloo", "why": "KDE's search index — rebuilt automatically", "safe": True},
+    {"path": ".local/share/tracker3", "why": "GNOME's search index — rebuilt automatically", "safe": True},
+]
+EXCLUDE_BIG_EXT = (".iso", ".qcow2", ".vdi", ".vmdk", ".vhd", ".vhdx", ".img")
+EXCLUDE_BIG_MIN = 512 * 1024 * 1024
+
+
+def _dir_size(path: str, deadline: float) -> tuple[int, bool]:
+    """Bytes used under path (not crossing into other filesystems); (size, finished in time)."""
+    total, done = 0, True
+    try:
+        dev = os.lstat(path).st_dev
+    except OSError:
+        return 0, True
+    for root, dirs, files in os.walk(path, onerror=lambda e: None):
+        if time.time() > deadline:
+            return total, False
+        keep = []
+        for d in dirs:
+            try:
+                st = os.lstat(os.path.join(root, d))
+                if st.st_dev == dev and not os.path.islink(os.path.join(root, d)):
+                    keep.append(d)
+            except OSError:
+                pass
+        dirs[:] = keep
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(root, f)).st_blocks * 512
+            except OSError:
+                pass
+    return total, done
+
+
+def _rule_for(path: str, name: str) -> dict | None:
+    for r in EXCLUDE_RULES:
+        if "path" in r and (path.endswith("/" + r["path"]) or path == "/" + r["path"]):
+            return r
+        if r.get("name") == name:
+            if r.get("venv") and not os.path.exists(os.path.join(path, "pyvenv.cfg")):
+                continue
+            return r
+    return None
+
+
+def exclude_pattern(kind: str, path: str, source: str, name_wide: str = "", tar_base: str = "/") -> str:
+    """The exclude for one folder (or, with name_wide, every folder of that name) in each tool's own syntax."""
+    if name_wide:
+        return {"borg": f"*/{name_wide}", "kopia": f"{name_wide}/"}.get(kind, name_wide)
+    if kind == "kopia":
+        rel = os.path.relpath(path, source)
+        return "/" + rel if rel != "." else "/"
+    if kind == "tar":
+        return os.path.relpath(path, tar_base)
+    return path
+
+
+def exclude_advice(kind: str, job: dict, state: dict, budget: float = 60.0, cancel=None) -> dict:
+    """Scan a job's folders for things worth excluding. {'items': [...], 'overlaps': [...], 'partial': bool}."""
+    sources = [os.path.realpath(os.path.expanduser(s)) for s in
+               (job.get("paths") or [] if kind == "backrest" else job_sources(job))]
+    tar_base = os.path.dirname(sources[0]) if len(sources) == 1 else "/"
+    current = job.get("excludes") or []
+    if isinstance(current, str):
+        current = [e.strip() for e in current.split(",") if e.strip()]
+    have = set(current)
+    deadline = time.time() + budget
+    items: dict[str, dict] = {}
+    name_hits: dict[str, list] = {}
+    partial = False
+    # backups kept inside what this job backs up (the backup would back itself up)
+    for k2, j2 in [("restic", j) for j in state.get("restic_jobs", [])] + \
+            [(j.get("engine", "borg"), j) for j in state.get("backup_jobs", [])]:
+        for r in restic_repos(j2):
+            rp = os.path.realpath(os.path.expanduser(r["repo"])) if r["repo"].startswith(("/", "~")) else ""
+            for src in sources:
+                if rp and (rp == src or rp.startswith(src.rstrip("/") + "/")) and rp != src:
+                    items[rp] = {"path": rp, "size": 0, "done": True, "safe": True, "source": src,
+                                 "why": f"holds the backups of {k2} job '{j2['name']}' — a backup of backups "
+                                        "only wastes space", "name": ""}
+    for src in sources:
+        if not os.path.isdir(src):
+            continue
+        try:
+            dev = os.lstat(src).st_dev
+        except OSError:
+            continue
+        for root, dirs, files in os.walk(src, onerror=lambda e: None):
+            if (cancel and cancel.is_set()) or time.time() > deadline:
+                partial = True
+                break
+            keep = []
+            for d in dirs:
+                p = os.path.join(root, d)
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                if st.st_dev != dev or os.path.islink(p):
+                    continue
+                r = _rule_for(p, d)
+                if r:
+                    size, done = _dir_size(p, min(deadline, time.time() + 20))
+                    if r.get("anywhere"):
+                        name_hits.setdefault(r["name"], []).append((p, size, src))
+                    elif size >= 1024 * 1024:
+                        items[p] = {"path": p, "size": size, "done": done, "safe": r["safe"], "why": r["why"],
+                                    "source": src, "name": ""}
+                    continue    # don't look inside what's suggested
+                if p in items:
+                    continue
+                keep.append(d)
+            dirs[:] = keep
+            for f in files:
+                if f.lower().endswith(EXCLUDE_BIG_EXT):
+                    p = os.path.join(root, f)
+                    try:
+                        size = os.lstat(p).st_blocks * 512
+                    except OSError:
+                        continue
+                    if size >= EXCLUDE_BIG_MIN:
+                        items[p] = {"path": p, "size": size, "done": True, "safe": False, "source": src, "name": "",
+                                    "why": "a disk / ISO image — huge, and any change re-uploads a lot; back it "
+                                           "up separately if you need it"}
+    for name, hits in name_hits.items():
+        size = sum(h[1] for h in hits)
+        if size < 1024 * 1024:
+            continue
+        r = next(x for x in EXCLUDE_RULES if x.get("name") == name)
+        items[f"*{name}"] = {"path": f"every '{name}' folder ({len(hits)} found)", "size": size, "done": True,
+                             "safe": r["safe"], "why": r["why"], "source": hits[0][2], "name": name}
+    out = []
+    for it in sorted(items.values(), key=lambda x: -x["size"]):
+        it["pattern"] = exclude_pattern(kind, it["path"], it["source"], it["name"], tar_base)
+        if it["pattern"] in have:
+            continue
+        out.append(it)
+    return {"items": out, "overlaps": job_overlaps(kind, job, state), "partial": partial}
+
+
+def _dest_key(d: str) -> str:
+    """Where a backup goes, roughly: the remote's name, or the local folder."""
+    if re.match(r"^[A-Za-z0-9_.-]+:", d) and not d.startswith(("/", "~")):
+        return d.split(":", 1)[0] + ":" + d.split(":", 1)[1].strip("/").split("/")[0]
+    return os.path.realpath(os.path.expanduser(d))
+
+
+def job_overlaps(kind: str, job: dict, state: dict) -> list[str]:
+    """Other jobs that already copy (part of) the same folders to the same place."""
+    mine_src = [os.path.realpath(os.path.expanduser(s)) for s in
+                (job.get("paths") or [] if kind == "backrest" else job_sources(job))]
+    mine_dst = {_dest_key(r["repo"]) for r in restic_repos(job)} if kind != "backrest" else \
+        {_dest_key(job.get("uri") or "")}
+    others = [("restic", j, [r["repo"] for r in restic_repos(j)], job_sources(j)) for j in state.get("restic_jobs", [])] + \
+        [(j.get("engine", "borg"), j, [r["repo"] for r in restic_repos(j)], job_sources(j))
+         for j in state.get("backup_jobs", [])] + \
+        [("sync", j, sync_dests(j), [j["source"]]) for j in state.get("syncs", []) if j.get("source")]
+    out = []
+    for k2, j2, dests, srcs in others:
+        if j2 is job:
+            continue
+        both = [d for d in dests if _dest_key(d) in mine_dst]
+        if not both:
+            continue
+        for s2 in srcs:
+            s2 = os.path.realpath(os.path.expanduser(s2))
+            for s in mine_src:
+                if s == s2 or s.startswith(s2.rstrip("/") + "/") or s2.startswith(s.rstrip("/") + "/"):
+                    out.append(f"{k2} job '{j2.get('name') or j2.get('label') or j2.get('id')}' also copies {s2} "
+                               f"to {both[0]}")
+                    break
+            else:
+                continue
+            break
+    return out
 
 
 def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, original: bool,
@@ -20698,6 +21160,27 @@ class BackupManagerApp(App):
                 with Horizontal(classes="toolbar"):
                     yield Button("🔄 Check All Now", variant="primary", id="btn-fleet-refresh")
                 yield DataTable(id="fleet-table")
+            with Vertical(id="view-findfile", classes="view-pane"):
+                yield Label("[bold]🔎 Find a file in any backup[/bold] — type part of its name; every version in "
+                            "every backup job (restic, Backrest, Borg, Kopia, tar) and ZFS / Btrfs snapshot is "
+                            "listed, newest first. Enter on one to restore it — to a separate folder, or back where "
+                            "it was.", classes="hint")
+                yield Label("", id="ff-summary")
+                with Horizontal(classes="toolbar"):
+                    yield Button("🔎 Search…", variant="primary", id="btn-ff-search")
+                    yield Button("⏹ Stop Searching", id="btn-ff-stop")
+                yield DataTable(id="ff-table")
+            with Vertical(id="view-exclude", classes="view-pane"):
+                yield Label("[bold]🧹 Exclude advisor[/bold] — looks through what each backup job covers for big "
+                            "things that rarely need backing up: caches, node_modules, Python environments, the "
+                            "trash, game libraries, container images, disk images — and for backups kept inside what's "
+                            "being backed up. It also spots two jobs copying the same folder to the same place. "
+                            "Nothing is changed until you pick what to exclude.", classes="hint")
+                yield Label("", id="ex-summary")
+                with Horizontal(classes="toolbar"):
+                    yield Button("🔍 Scan All Jobs", variant="primary", id="btn-ex-scan")
+                    yield Button("⏹ Stop", id="btn-ex-stop")
+                yield DataTable(id="ex-table")
             with Vertical(id="view-ransom", classes="view-pane"):
                 yield Label("[bold]🔒 Could ransomware delete your backups?[/bold] Anything that takes over this "
                             "computer can delete the backups it's allowed to delete. Each destination is checked "
@@ -20761,6 +21244,7 @@ class BackupManagerApp(App):
                     yield Button("🧪 Send Test", id="btn-notify-test")
                     yield Button("📰 Send Summary Now", id="btn-notify-digest")
                     yield Button("🔄 Apply to All Jobs Now", id="btn-notify-apply")
+                    yield Button("📡 Check-ins (Dead-Man's Switch)…", id="btn-notify-checkin")
                 yield TextArea("", id="notify-info", read_only=True)
 
             with Vertical(id="view-logs", classes="view-pane"):
@@ -20799,6 +21283,8 @@ class BackupManagerApp(App):
         self.module_row_menus["rec-table"] = self._rec_row_menu
         self.module_row_menus["act-table"] = self._act_row_menu
         self.module_row_menus["fleet-table"] = self._fleet_row_menu
+        self.module_row_menus["ff-table"] = self._ff_row_menu
+        self.module_row_menus["ex-table"] = self._ex_row_menu
         self.module_row_menus["rec-missing"] = self._rec_missing_menu
         self.module_row_menus["ransom-table"] = self._ransom_row_menu
         self.module_row_menus["dh-disks"] = self._dh_disk_menu
@@ -22777,7 +23263,7 @@ class BackupManagerApp(App):
                 yield DataTable(id=f"{fs}sched-table")
 
     def _setup_extra_tables(self) -> None:
-        if self.state.get("cfgbak_jobs"):
+        if self.state.get("cfgbak_jobs") or CHECKIN_BIN.exists():
             install_job_script_copy()   # the timers run this copy; keep it current with the running version
         self.discovery_results: list[dict] = []
         self._disc_progress: dict = {}
@@ -22803,6 +23289,8 @@ class BackupManagerApp(App):
             "mods-table": ("Plugin", "Status", "Programs it uses (installed?)", "Comes from"),
             "trash-table": ("Deleted", "What", "Name", "Files kept"),
             "act-table": ("When", "Area", "What changed", "Saved copy"),
+            "ff-table": ("Name", "Backed up", "Size", "Modified", "Job", "Folder"),
+            "ex-table": ("Job", "Tool", "Backs up", "Could save", "Suggestions", "Also copied by"),
             "fleet-table": ("", "Computer", "Status", "backupmanager", "Jobs", "Failed", "Newest run", "Oldest run",
                             "Fullest disk"),
             "rec-table": ("", "Folder", "Copies", "Storage", "Off-site", "Newest backup", "Proven", "Protected by"),
@@ -25562,6 +26050,95 @@ class BackupManagerApp(App):
         except Exception:
             pass
 
+    def _checkin_config(self) -> None:
+        c = checkin_cfg()
+        fields = [
+            {"kind": "note", "value": (
+                "Alerts can't come from a computer that's off, broken or stolen. A [bold]check-in[/bold] service "
+                "turns that around: every backup reports in when it finishes, and the service warns you (email, "
+                "phone, Discord…) when one [italic]doesn't[/italic] report in on time.\n"
+                "• [bold]Healthchecks.io[/bold] (free tier, or self-hosted): paste your project's [bold]ping key[/bold] "
+                "(Settings › API Access › Ping key). A check is created automatically for every job and for this "
+                "computer — then set each one's period / grace on their site.\n"
+                "• [bold]Uptime Kuma or any URL[/bold]: one push URL; {job} in it is replaced by the job's name.")},
+            {"kind": "select", "id": "kind", "label": "Service:", "value": c["kind"],
+             "options": [("Off", "off"), ("Healthchecks.io (or self-hosted Healthchecks)", "hc"),
+                         ("Uptime Kuma push URL / any URL", "url")]},
+            {"kind": "input", "id": "base", "label": "Healthchecks address:", "value": c["base"]},
+            {"kind": "input", "id": "key", "label": "Healthchecks ping key:", "value": c["key"], "password": True},
+            {"kind": "input", "id": "url_ok", "label": "URL to call when a job succeeds:", "value": c["url_ok"],
+             "placeholder": "https://kuma.example/api/push/AbCd?status=up&msg={job}"},
+            {"kind": "input", "id": "url_fail", "label": "URL to call when a job fails (optional):",
+             "value": c["url_fail"], "placeholder": "https://kuma.example/api/push/AbCd?status=down&msg={job}"},
+            {"kind": "checkbox", "id": "heartbeat", "value": c["heartbeat"],
+             "label": "Also send a heartbeat for this computer (so you hear when it's off or offline)"},
+            {"kind": "input", "id": "minutes", "label": "Heartbeat every (minutes):", "value": str(c["minutes"])},
+            {"kind": "note", "value": "[dim]Restic, Borg, Kopia and tar jobs report in right away; sync jobs and "
+                                      "Backrest plans after 🔄 Apply (offered after Save). Nothing but the job's name "
+                                      "and this computer's name is sent.[/dim]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if v["kind"] == "hc":
+                if not re.match(r"^https?://\S+$", v["base"].strip()):
+                    return "The Healthchecks address should look like https://hc-ping.com"
+                if not re.match(r"^[A-Za-z0-9_-]{8,}$", v["key"].strip()):
+                    return "Paste the project's ping key (letters, digits, - and _) — not a check's URL."
+            if v["kind"] == "url":
+                for k in ("url_ok", "url_fail"):
+                    if v[k].strip() and not re.match(r"^https?://\S+$", v[k].strip()):
+                        return "URLs start with https:// (or http://)."
+                if not v["url_ok"].strip():
+                    return "Give at least the URL to call on success."
+            if not v["minutes"].strip().isdigit() or not 1 <= int(v["minutes"]) <= 1440:
+                return "Heartbeat: 1 to 1440 minutes."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            new = {"kind": v["kind"], "base": v["base"].strip().rstrip("/") or "https://hc-ping.com",
+                   "key": v["key"].strip(), "url_ok": v["url_ok"].strip(), "url_fail": v["url_fail"].strip(),
+                   "heartbeat": bool(v["heartbeat"]), "minutes": int(v["minutes"])}
+            sec = notify_secrets()
+            sec["checkin"] = new
+            save_notify_secrets(sec)
+            ok, msg = checkin_install(new)
+            if new["kind"] != "off":
+                install_job_script_copy()
+            log_activity("Notifications", f"Check-ins: {dict(off='off', hc='Healthchecks', url='own URL')[new['kind']]}"
+                         + (f", heartbeat every {new['minutes']} min" if new["kind"] != "off" and new["heartbeat"] else ""))
+            if not ok or new["kind"] == "off":
+                self._result("📡 Check-ins", ok, msg)
+                return
+
+            def test() -> None:
+                checkin_send("ok", "backupmanager", "test")
+                self.set_status("📡 Test check-in sent as '" + checkin_slug(socket.gethostname().split(".")[0],
+                                                                            "backupmanager", "test") + "'.")
+            self._menu_fns(f"📡 {msg}", [
+                ("🔄 Update sync jobs and Backrest plans so they report in too", self._checkin_apply),
+                ("🧪 Send a test check-in now", test),
+                ("✅ Done", lambda: None)])
+        self.push_screen(FormModal("📡 Check-ins (dead-man's switch)", fields, "Save", "primary", validate), go)
+
+    def _checkin_apply(self) -> None:
+        notes = []
+        for j in self.state.get("syncs", []):
+            try:
+                ok, m = apply_sync_job(self.state, j)
+            except Exception as e:  # noqa: BLE001
+                ok, m = False, str(e)
+            if not ok:
+                notes.append(f"⚠️ sync {j.get('label') or j['id']}: {m}")
+        n_sync = len(self.state.get("syncs", []))
+        n_br = 0
+        if self.state.get("backrest_jobs") and self._prime_sudo():
+            n_br = regenerate_br_scripts_for_levels(self.state)
+        self._result("📡 Check-ins", not notes,
+                     f"Updated {n_sync - len(notes)} sync job(s) and {n_br} Backrest plan(s)." +
+                     ("\n" + "\n".join(notes) if notes else ""))
+
     def _notify_config(self) -> None:
         cfg, sec = notify_cfg(self.state), notify_secrets()
         days = [("Monday", "Mon"), ("Tuesday", "Tue"), ("Wednesday", "Wed"), ("Thursday", "Thu"), ("Friday", "Fri"),
@@ -25829,6 +26406,9 @@ class BackupManagerApp(App):
             return True
         if bid == "btn-notify-apply":
             self._notify_apply_all()
+            return True
+        if bid == "btn-notify-checkin":
+            self._checkin_config()
             return True
         if bid in ("btn-notify-config", "btn-notify-test", "btn-notify-digest"):
             {"btn-notify-config": self._notify_config, "btn-notify-test": self._notify_test,
@@ -27100,6 +27680,292 @@ class BackupManagerApp(App):
             b.post_message(Button.Pressed(b))
         self.call_after_refresh(press)
 
+    # ----- 🔎 Find a File in Any Backup -----
+    def _ff_jobs(self, which: str) -> list[dict]:
+        """Search contexts for every backup job (restic, Backrest, Borg, Kopia, tar)."""
+        out = []
+        if which in ("all", "restic"):
+            for j in self.state.get("restic_jobs", []):
+                for i in range(1, len(restic_repos(j)) + 1):
+                    out.append({**self._restic_ctx_for_job(j, i), "kind": "restic"})
+            for j in self.state.get("backrest_jobs", []):
+                out.append({**self._restic_ctx_for_br(j), "kind": "restic"})
+        for j in self.state.get("backup_jobs", []):
+            eng = j.get("engine", "borg")
+            if which in ("all", eng) and shutil.which(eng if eng != "tar" else "tar"):
+                try:
+                    out.append(self._engine_ctx(eng, j))
+                except Exception:  # noqa: BLE001
+                    continue
+        return out
+
+    def _ff_search_ask(self) -> None:
+        last = getattr(self, "_ff_last", {})
+        fields = [
+            {"kind": "input", "id": "pat", "label": "File or folder name (part of it, or wildcards: *.jpg, "
+                                                    "invoice-2024*, Documents/taxes*):", "value": last.get("pat", "")},
+            {"kind": "checkbox", "id": "icase", "value": last.get("icase", True), "label": "Ignore upper / lower case"},
+            {"kind": "select", "id": "which", "label": "Look in:", "value": last.get("which", "all"),
+             "options": [("Every backup job and snapshot", "all"), ("Restic jobs and Backrest plans", "restic"),
+                         ("Borg jobs", "borg"), ("Kopia jobs", "kopia"), ("tar jobs", "tar"),
+                         ("ZFS / Btrfs snapshots only", "fs")]},
+            {"kind": "input", "id": "n", "label": "Borg, Kopia and tar: search the newest N backups of each job "
+                                                  "(each one is read whole):", "value": str(last.get("n", 10))},
+            {"kind": "note", "value": "[dim]Restic searches every snapshot at once and is quick. Remote Borg / tar "
+                                      "backups are downloaded to be read — keep N small for those.[/dim]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if not v["pat"].strip():
+                return "Type what to look for."
+            if not v["n"].strip().isdigit() or int(v["n"]) < 1:
+                return "N must be 1 or more."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            self._ff_last = {"pat": v["pat"].strip(), "icase": bool(v["icase"]), "which": v["which"], "n": int(v["n"])}
+            ctxs = [] if v["which"] == "fs" else self._ff_jobs(v["which"])
+            if any(c.get("sudo") for c in ctxs) and not self._prime_sudo():
+                ctxs = [c for c in ctxs if not c.get("sudo")]
+            self._ff_cancel = threading.Event()
+            self._ff_rows, self._ff_filter = [], ""
+            self._ff_show()
+            self._ff_worker(ctxs, dict(self._ff_last), v["which"] in ("all", "fs"))
+        self.push_screen(FormModal("🔎 Find a file in any backup", fields, "Search", "primary", validate), go)
+
+    @work(thread=True, exclusive=True, group="findfile")
+    def _ff_worker(self, ctxs: list[dict], q: dict, fs: bool) -> None:
+        rows, errs = [], []
+        cancel = self._ff_cancel
+        total = len(ctxs) + (1 if fs else 0)
+        for i, ctx in enumerate(ctxs, 1):
+            if cancel.is_set():
+                break
+            self.call_from_thread(self._ff_status, f"🔎 {i}/{total}: {ctx.get('label', ctx.get('name'))}… "
+                                                   f"({len(rows)} found so far)")
+            try:
+                found, err = search_backup(ctx, q["pat"], q["icase"], q["n"], cancel)
+            except Exception as e:  # noqa: BLE001
+                found, err = [], str(e)
+            rows += [(ctx, m) for m in found]
+            if err:
+                errs.append(f"{ctx.get('label', ctx.get('name'))}: {err}")
+            self.call_from_thread(self._ff_set_rows, list(rows))
+        if fs and not cancel.is_set():
+            self.call_from_thread(self._ff_status, f"🔎 {total}/{total}: ZFS / Btrfs snapshots…")
+            try:
+                rows += [({"kind": "fs", "label": m["snap"]["short_id"], "name": "snapshot"}, m)
+                         for m in search_fs_snapshots(q["pat"], q["icase"], cancel, deadline=time.time() + 300)]
+            except Exception as e:  # noqa: BLE001
+                errs.append(f"snapshots: {e}")
+        self.call_from_thread(self._ff_done, rows, errs, cancel.is_set())
+
+    def _ff_status(self, text: str) -> None:
+        try:
+            self.query_one("#ff-summary", Label).update(text)
+        except Exception:
+            pass
+
+    def _ff_set_rows(self, rows: list) -> None:
+        self._ff_rows = rows
+        self._ff_show()
+
+    def _ff_done(self, rows: list, errs: list, stopped: bool) -> None:
+        self._ff_rows = rows
+        self._ff_show()
+        files = len({m["path"] for _c, m in rows})
+        self._ff_status((f"⏹ Stopped. " if stopped else "") +
+                        (f"Found {files} file(s) / folder(s) in {len(rows)} version(s). Enter on one to restore it "
+                         "or see its other versions." if rows else "Nothing found.") +
+                        (f"  ⚠️ {len(errs)} job(s) couldn't be searched (Enter on a result › 🔍 Problems)." if errs else ""))
+        self._ff_errs = errs
+        if errs and not rows:
+            self._show_text("🔎 Couldn't search everywhere", "\n".join(errs))
+
+    def _ff_show(self) -> None:
+        try:
+            t = self.query_one("#ff-table", DataTable)
+        except Exception:
+            return
+        flt = getattr(self, "_ff_filter", "")
+        rows = [r for r in getattr(self, "_ff_rows", []) if not flt or r[1]["path"] == flt]
+        rows.sort(key=lambda r: (r[1]["path"], r[1]["snap"].get("time", "")), reverse=False)
+        # newest version first within each path
+        grouped: dict[str, list] = {}
+        for r in rows:
+            grouped.setdefault(r[1]["path"], []).append(r)
+        ordered = [x for p in sorted(grouped) for x in sorted(grouped[p], key=lambda r: r[1]["snap"].get("time", ""),
+                                                                 reverse=True)]
+        self._ff_view = ordered
+        t.clear()
+        for ctx, m in ordered[:3000]:
+            t.add_row(("📁 " if m["type"] == "dir" else "📄 ") + os.path.basename(m["path"].rstrip("/"))[:50],
+                      m["snap"].get("time", "")[:16].replace("T", " "), human_size(m["size"]) if m["size"] else "",
+                      m.get("mtime", ""), (ctx.get("name") or ctx.get("label", ""))[:28] + f" ({ctx.get('kind')})",
+                      os.path.dirname(m["path"].rstrip("/"))[:80])
+        if not ordered:
+            t.add_row("", "", "", "", "", "🔎 Search… finds every version of a file in all your backups")
+
+    def _ff_row_menu(self) -> list:
+        r = self._table_row("ff-table", getattr(self, "_ff_view", []))
+        if not r:
+            return []
+        ctx, m = r
+        is_dir = m["type"] == "dir"
+        n = sum(1 for _c, x in getattr(self, "_ff_rows", []) if x["path"] == m["path"])
+        items = [("↩ Restore this version…", lambda: self._ff_restore(ctx, m))]
+        if getattr(self, "_ff_filter", ""):
+            items.append(("📋 Show every result again", lambda: (setattr(self, "_ff_filter", ""), self._ff_show())))
+        elif n > 1:
+            items.append((f"🕘 Show only this {'folder' if is_dir else 'file'}'s {n} versions",
+                          lambda: (setattr(self, "_ff_filter", m["path"]), self._ff_show())))
+        if getattr(self, "_ff_errs", []):
+            items.append(("🔍 Problems while searching", lambda: self._show_text("🔎 Problems", "\n".join(self._ff_errs))))
+        return items
+
+    def _ff_restore(self, ctx: dict, m: dict) -> None:
+        if ctx.get("kind") != "fs":
+            if ctx.get("sudo") and not self._prime_sudo():
+                return
+            self._snapshot_restore(ctx, m["snap"], m["path"], m["type"] == "dir")
+            return
+        stamp = m["snap"].get("time", "").replace(":", "").replace("T", "-")[:15]
+        fields = [
+            {"kind": "note", "value": f"Copy [bold]{m['path']}[/bold] back from {m['snap']['short_id']} "
+                                      f"({m['snap'].get('time', '').replace('T', ' ')})."},
+            {"kind": "select", "id": "where", "label": "Restore to:", "value": "folder",
+             "options": [("📁 A separate folder (safe — nothing existing is touched)", "folder"),
+                         ("↩️ The original location (replaces what's there now)", "original")]},
+            {"kind": "input", "id": "target", "label": "Folder:", "value": str(HOME / f"restore-snapshot-{stamp}")},
+        ]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            dest = m["path"] if v["where"] == "original" else \
+                os.path.join(os.path.expanduser(v["target"].strip()), os.path.basename(m["path"].rstrip("/")))
+
+            def copy() -> None:
+                os.makedirs(os.path.dirname(dest), exist_ok=True) if v["where"] != "original" else None
+                cmd = ["cp", "-a", "--", m["src"], dest] if m["type"] != "dir" else \
+                    ["cp", "-a", "-T", "--", m["src"], dest]
+                rc, out = _run_quiet(cmd, timeout=3600)
+                if rc != 0 and ("denied" in out.lower() or "not permitted" in out.lower()) and self._prime_sudo():
+                    rc, out = _run_quiet(["sudo", "-n"] + cmd, timeout=3600)
+                log_activity("Restore", f"Restored {m['path']} from {m['snap']['short_id']}" + ("" if rc == 0 else
+                                                                                               " (failed)"), dest)
+                self._result("↩ Restore", rc == 0, f"Copied to {dest}." if rc == 0 else out.strip()[-400:])
+            if os.path.lexists(dest):
+                self._confirm("Replace what's there now?",
+                              f"{dest} already exists. The copy from the snapshot replaces it"
+                              + (" (files in it that aren't in the snapshot are kept)." if m["type"] == "dir" else "."),
+                              "Replace", copy, footer="Snapshots aren't changed, so you can restore again later.")
+            else:
+                copy()
+        self.push_screen(FormModal("↩ Restore from a snapshot", fields, "Restore", "success"), go)
+
+    # ----- 🧹 Exclude Advisor -----
+    def _ex_jobs(self) -> list[tuple[str, dict]]:
+        return [("restic", j) for j in self.state.get("restic_jobs", [])] + \
+            [(j.get("engine", "borg"), j) for j in self.state.get("backup_jobs", [])]
+
+    def _ex_scan(self, only: str = "") -> None:
+        self._ex_cancel = threading.Event()
+        jobs = [x for x in self._ex_jobs() if not only or f"{x[0]}:{x[1]['name']}" == only]
+        if not hasattr(self, "_ex_res"):
+            self._ex_res = {}
+        self._ex_worker(jobs)
+
+    @work(thread=True, exclusive=True, group="exclude-advisor")
+    def _ex_worker(self, jobs: list) -> None:
+        for i, (kind, job) in enumerate(jobs, 1):
+            if self._ex_cancel.is_set():
+                break
+            self.call_from_thread(self._ex_status, f"🔍 {i}/{len(jobs)}: looking through {kind} job "
+                                                   f"'{job['name']}' (up to a minute)…")
+            try:
+                res = exclude_advice(kind, job, self.state, 60, self._ex_cancel)
+            except Exception as e:  # noqa: BLE001
+                res = {"items": [], "overlaps": [], "partial": True, "error": str(e)}
+            self._ex_res[f"{kind}:{job['name']}"] = res
+            self.call_from_thread(self._ex_show)
+        self.call_from_thread(self._ex_show, True)
+
+    def _ex_status(self, text: str) -> None:
+        try:
+            self.query_one("#ex-summary", Label).update(text)
+        except Exception:
+            pass
+
+    def _ex_show(self, done: bool = False) -> None:
+        try:
+            t = self.query_one("#ex-table", DataTable)
+        except Exception:
+            return
+        res = getattr(self, "_ex_res", {})
+        self._ex_rows = []
+        t.clear()
+        total = 0
+        for kind, job in self._ex_jobs():
+            r = res.get(f"{kind}:{job['name']}")
+            self._ex_rows.append((kind, job, r))
+            if r is None:
+                t.add_row(job["name"], kind, ", ".join(job_sources(job))[:50], "not scanned", "", "")
+                continue
+            save = sum(x["size"] for x in r["items"])
+            total += save
+            t.add_row(job["name"], kind, ", ".join(job_sources(job))[:50],
+                      (human_size(save) if save else "—") + (" +" if r.get("partial") else ""),
+                      str(len(r["items"])) if r["items"] else "✅ none",
+                      ("⚠️ " + "; ".join(r["overlaps"])[:70]) if r["overlaps"] else "—")
+        if not self._ex_rows:
+            t.add_row("No backup jobs yet", "", "", "", "", "")
+        if done or res:
+            self._ex_status(f"Could save about {human_size(total)} across all jobs (+ = the scan ran out of time; "
+                            "there may be more). Enter on a job to review its suggestions." if res else "")
+
+    def _ex_row_menu(self) -> list:
+        r = self._table_row("ex-table", getattr(self, "_ex_rows", []))
+        if not r:
+            return []
+        kind, job, res = r
+        items = []
+        if res and res["items"]:
+            items.append((f"🧹 Review {len(res['items'])} suggestion(s) and exclude…", lambda: self._ex_review(kind, job, res)))
+        if res and res["overlaps"]:
+            items.append(("🔁 Other jobs copying the same folders to the same place", lambda: self._show_text(
+                "🔁 Overlapping jobs", "\n".join(res["overlaps"]) + "\n\nTwo jobs sending the same files to the same "
+                "place usually just doubles the time and space. Keep one, or point the other somewhere else "
+                "(that makes it a real second copy).")))
+        items.append(("🔍 Scan this job again", lambda: self._ex_scan(f"{kind}:{job['name']}")))
+        return items
+
+    def _ex_review(self, kind: str, job: dict, res: dict) -> None:
+        rows = [(f"{human_size(x['size']) + ('+' if not x['done'] else ''):>9}  {x['path']}\n"
+                 f"           {x['why']}  →  exclude: {x['pattern']}", str(i)) for i, x in enumerate(res["items"])]
+        pre = {str(i) for i, x in enumerate(res["items"]) if x["safe"]}
+        hint = ("Ticked = safe to leave out (it comes back by itself). Unticked ones are your call. Excluding only "
+                "affects new backups — older ones keep what they have.")
+
+        def go(chosen: list[str] | None) -> None:
+            if not chosen:
+                return
+            pats = [res["items"][int(c)]["pattern"] for c in chosen]
+            cur = [e.strip() for e in (job.get("excludes") or "").split(",") if e.strip()]
+            job["excludes"] = ",".join(cur + [p for p in pats if p not in cur])
+            save_state(self.state)
+            ok, msg = self._regenerate_job(kind, job)
+            saved = sum(res["items"][int(c)]["size"] for c in chosen)
+            res["items"] = [x for i, x in enumerate(res["items"]) if str(i) not in chosen]
+            self._ex_show()
+            self._result("🧹 Excluded", ok, (f"'{job['name']}' now leaves out {len(pats)} more thing(s) — about "
+                                             f"{human_size(saved)} less to back up:\n  " + "\n  ".join(pats))
+                         if ok else msg)
+        self.push_screen(JobChecklistModal(f"🧹 {job['name']} — leave these out?", rows, pre, hint,
+                                           "🧹 Exclude Selected", None), go)
+
     # ----- 🌐 All My Computers -----
     def _fleet_refresh(self) -> None:
         try:
@@ -27825,6 +28691,10 @@ class BackupManagerApp(App):
             self._rec_refresh()
         if view_id == "view-activity":
             self._act_refresh()
+        if view_id == "view-findfile":
+            self._ff_show()
+        if view_id == "view-exclude":
+            self._ex_show()
         if view_id == "view-fleet" and not getattr(self, "_fleet_rows", None):
             self._fleet_refresh()
         if view_id == "view-ransom":
@@ -36883,6 +37753,17 @@ class BackupManagerApp(App):
             else:
                 self._ransom_refresh()
             return
+        if bid in ("btn-ff-search", "btn-ff-stop", "btn-ex-scan", "btn-ex-stop"):
+            if bid == "btn-ff-search":
+                self._ff_search_ask()
+            elif bid == "btn-ex-scan":
+                self._ex_scan()
+            else:
+                ev = getattr(self, "_ff_cancel" if bid == "btn-ff-stop" else "_ex_cancel", None)
+                if ev is not None:
+                    ev.set()
+                    self.set_status("⏹ Stopping after the current job…")
+            return
         if bid == "btn-fleet-refresh":
             self._fleet_refresh()
             return
@@ -37687,6 +38568,8 @@ if __name__ == "__main__":
         # Discord already got it from the script itself; send to the other channels
         send_notifications(_st, _a[0], _a[2], ok=_ok, discord=False, is_success_event=_ok, source=_a[3],
                            detail=_a[4])
+        checkin_send("ok" if _ok else "fail" if _a[1] == "15158332" else "", _a[3],
+                     re.sub(r" on \S+$", "", _a[4]))
         sys.exit(0)
     if "--run-config-backup" in sys.argv[1:]:
         _i = sys.argv.index("--run-config-backup")

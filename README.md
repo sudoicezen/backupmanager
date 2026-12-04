@@ -285,9 +285,16 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.43
+### 2026.12.02.10 – 2026.12.04.44
 
 **New**
+- **Moving a mount point carries everything along** (2026.12.04.44): when an fstab entry's mount point changes (or
+  an rclone mount's folder), the tool lists every mount, sync / rsync job, Restic / Borg / Kopia / Tar job, Backrest
+  plan, config-backup schedule and compose stack that uses folders under the old place and — ticked by default —
+  updates their settings and rewrites their scripts / units to the new place (including paths inside pre-backup
+  steps; remote paths like `nas:/mnt/data` are left alone). For fstab it can also move the mount right away (unmount
+  the old folder, mount at the new one — refused safely if busy). What it can't change itself is listed: SMB / NFS
+  shares, snapshot schedules, paths written inside compose files, and running containers (▶ Up the stack).
 - **"I agree" before anything that can lose data** (2026.12.04.43): one warning window explains what will be
   removed or overwritten — on this computer or a remote — and the button only works after typing **I agree**
   (Cancel / Esc backs out). It covers: removing mounts, sync / rsync / backup jobs, Backrest plans, snapshot

@@ -285,9 +285,28 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.40
+### 2026.12.02.10 – 2026.12.04.41
 
 **New**
+- **Disk tools** (2026.12.04.41, Filesystems & Volumes → Disks & Partitions):
+  - **🧭 Guided Partitioning** — pick what the disk is for: a data disk, a USB drive shared with Windows / macOS
+    (exFAT or FAT32 on MBR, typed so other systems recognise it), several partitions of your choice (`200G ext4 data`
+    … `rest exfat share`, swap included), a Linux system layout (EFI + swap + root), or an encrypted LUKS2 data disk.
+    It shows the exact plan before anything is written.
+  - **💿 Make a Bootable USB** — finds .iso / .img files in Downloads and your home, optionally checks the
+    SHA-256 first, writes the image and reads the USB back to verify it. Warns when the target isn't a USB /
+    removable drive and that Windows ISOs need Ventoy / WoeUSB.
+  - **☢ NUKE: Zero a Whole Drive** — zeros (one pass, or random + zeros), or for SSDs a full / secure discard;
+    optional read-back proving every byte is zero. It lists what's on the drive, needs a tick and `NUKE <device>`
+    typed, then asks a last time — and it never touches a drive that holds this system, its boot files or a home
+    folder.
+- **Universal notifications** (2026.12.04.41, Notifications → ⚙️ Configure): one Discord webhook for everything,
+  with a **🔒 Override** that makes every system (sync jobs, backups, Backrest plans, repository checks, OS alerts,
+  config backups) send there and ignore its own webhook (or 'off'), and **🧹 Clear** to remove every job's own
+  webhook. **🔄 Apply to All Jobs Now** rewrites the scripts (root-owned ones with sudo).
+- **Every alert says who sent it**: on Discord the sender reads `backupmanager · Restic backup` (Sync job, rsync
+  job, Borg backup, Backrest plan, Repository check, OS error alerts, Config backup, Weekly summary…) with the job
+  and computer in a header line; email / ntfy / Gotify put `[system]` in front of the subject.
 - **🛠 Take over an existing WireGuard tunnel** (2026.12.04.40): converts a tunnel added with 🔍 Add Existing Tunnels
   into one this tool manages, so ➕ Add Device, 🧭 Routing, 📦 Deploy and 🗑 Remove Device work on it. The original
   config is copied to `<name>.conf.bak-before-backupmanager` first; the window lists what's kept — addresses, port,

@@ -285,7 +285,7 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.21
+### 2026.12.02.10 – 2026.12.04.22
 
 **New**
 - **Config Backup list covers every location** (2026.12.04.21): the default folder, the Location / Folder at the top
@@ -517,6 +517,8 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
   IPs, and asks you to confirm it.
 
 **Fixed**
+- 2026.12.04.22: "Also protect the config backups" popped up after every schedule save; it now only appears when the
+  schedule saves to this computer alone (no remote), and not again after "No thanks".
 - 2026.12.04.16: config backups to a remote failed when the folder didn't exist there yet. The folder is now created
   before uploading (2026.12.04.17: on Seafile, where the first folder is a library, it's made inside an existing
   library — My Library if there is one — when a new library can't be created, and the schedule is updated), checked as soon as a schedule is

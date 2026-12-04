@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.07"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.08"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -22813,6 +22813,11 @@ class BackupManagerApp(App):
                       "Switch", lambda: self._br_switch_confs([job]), "primary")
 
     def _br_switch_confs(self, jobs: list[dict]) -> None:
+        self.set_status(f"🔗 Switching {len(jobs)} plan(s) to this computer's rclone config…")
+        self.notify("Switching… this takes a few seconds.", title="🔗 rclone config", timeout=4)
+        self.run_worker(lambda: self._br_switch_confs_work(jobs), thread=True, group="br-conf", exclusive=True)
+
+    def _br_switch_confs_work(self, jobs: list[dict]) -> None:
         notes = []
         for job in jobs:
             ok, msg = br_adopt_user_conf(job)
@@ -22825,12 +22830,12 @@ class BackupManagerApp(App):
                 ok = ok and iok
                 msg = msg if iok else imsg
             notes.append(("✅ " if ok else "❌ ") + f"{job['name']}: {msg}")
-        save_state(self.state)
-        self.refresh_all()
-        if len(jobs) == 1:
-            self.set_status(notes[0])
-        else:
-            self._show_text("🔗 Backrest plans → this computer's rclone config", "\n".join(notes))
+        bad = any(n.startswith("❌") for n in notes)
+        self.call_from_thread(save_state, self.state)
+        self.call_from_thread(self.refresh_all)
+        self.call_from_thread(self._result, "Backrest plans → this computer's rclone config", not bad,
+                              ("Done — the plan(s) now use your rclone config." if not bad else
+                               "Some plans couldn't be switched — details below.") + "\n\n" + "\n".join(notes))
 
     def _br_conf_startup_check(self) -> None:
         """Plans imported by an older version still use Backrest's rclone.conf: offer the switch once."""
@@ -26066,12 +26071,19 @@ class BackupManagerApp(App):
         elif event.data_table.id == "health-table":
             self._health_detail()
 
-    def _rclone_after_change(self, before: set[str]) -> None:
+    def _result(self, title: str, ok: bool, text: str) -> None:
+        """Clear feedback for an action: a toast, the status line, and a window with the details."""
+        self.notify(text.splitlines()[0][:150] if text else title, title=title,
+                    severity="information" if ok else "error", timeout=8)
+        self.set_status(("✅ " if ok else "❌ ") + (text.splitlines()[0] if text else title))
+        self._show_text(("✅ " if ok else "❌ ") + title, text)
+
+    def _rclone_after_change(self, before: set[str], scan: bool = True) -> None:
         """After remotes changed: refresh, and offer to look for backups on new ones."""
         self.refresh_all()
         old = {b.rstrip(":") for b in before}
         new_remotes = [r["name"] for r in self.remotes_list if r["name"].rstrip(":") not in old]
-        if new_remotes:
+        if new_remotes and scan:
             self.set_status(f"Added remote(s): {', '.join(new_remotes)}")
             self._confirm(
                 "🔎 Look for existing backups?",
@@ -26080,7 +26092,7 @@ class BackupManagerApp(App):
                 "as jobs? (Large remotes can take a few minutes.)",
                 "Scan Now", lambda: self._start_discovery(new_remotes), variant="success",
             )
-        else:
+        elif not new_remotes:
             self.set_status("Remotes updated.")
 
     def _rclone_classic(self) -> None:
@@ -26098,8 +26110,8 @@ class BackupManagerApp(App):
             pass
         return ""
 
-    def _rclone_row_action(self, a: str) -> None:
-        name = self._rclone_selected_name()
+    def _rclone_row_action(self, a: str, name: str = "") -> None:
+        name = name or self._rclone_selected_name()
         if a == "classic":
             self._rclone_classic()
         elif a == "edit":
@@ -26111,12 +26123,14 @@ class BackupManagerApp(App):
             before = {r["name"].rstrip(":") for r in self.remotes_list}
             with self.suspend():
                 print(f"\n>>> rclone config reconnect {name}:\n", flush=True)
-                subprocess.run(["rclone", "config", "reconnect", f"{name}:"])
+                rrc = subprocess.run(["rclone", "config", "reconnect", f"{name}:"]).returncode
                 try:
                     input("\nPress Enter to return to backupmanager… ")
                 except EOFError:
                     pass
-            self._rclone_after_change(before)
+            self._rclone_after_change(before, scan=False)
+            self._result(f"Reconnect {name}:", rrc == 0, f"Reconnected {name}: — the new login is saved." if rrc == 0
+                         else f"rclone config reconnect {name}: failed (exit {rrc}) — see the terminal output.")
         elif a in ("rename", "copy"):
             self._rclone_rename_copy(name, a)
 
@@ -26149,15 +26163,7 @@ class BackupManagerApp(App):
                 self.set_status(f"🧪 Testing {name}:…")
                 self._rclone_test_worker(name)
             elif a == "reconnect":
-                before = set(names)
-                with self.suspend():
-                    print(f"\n>>> rclone config reconnect {name}:\n", flush=True)
-                    subprocess.run(["rclone", "config", "reconnect", f"{name}:"])
-                    try:
-                        input("\nPress Enter to return to backupmanager… ")
-                    except EOFError:
-                        pass
-                self._rclone_after_change(before)
+                self._rclone_row_action("reconnect", name)
             elif a in ("rename", "copy"):
                 self._rclone_rename_copy(name, a)
 
@@ -26221,9 +26227,10 @@ class BackupManagerApp(App):
                 self.set_status("Rename cancelled — the Backrest plans that use this remote need your sudo password.")
                 return
             rc, out = _run_quiet(["rclone", "config", how, name, new], timeout=60)
-            self._rclone_after_change(names)
+            self._rclone_after_change(names | {new}, scan=False)
             if rc != 0:
-                self.set_status(f"❌ {out.strip()[-200:]}")
+                self._result(f"{'Rename' if how == 'rename' else 'Copy'} {name}:", False,
+                             f"rclone couldn't {how} it:\n\n{out.strip()[-1500:]}")
                 return
             also: set[str] = set()
             br_msgs: list[str] = []
@@ -26241,17 +26248,23 @@ class BackupManagerApp(App):
                             br_msgs.append(f"❌ {conf}: {(r2.stderr or r2.stdout).strip()[-150:]}")
                 carry = True
             if not carry:
-                self.set_status(f"✅ {'Renamed' if how == 'rename' else 'Copied'} {name} → {new}.")
+                self._result(f"{'Renamed' if how == 'rename' else 'Copied'} {name}:", True,
+                             f"{'Renamed' if how == 'rename' else 'Copied'} {name}: → {new}:" +
+                             ("\n\nNothing else used it." if how == "rename" and not uses else ""))
                 return
             self.set_status(f"✅ Renamed {name} → {new}. Updating everything that uses it…")
+            self.notify(f"Renamed {name}: → {new}: — updating everything that uses it…", title="Rename", timeout=6)
 
             def work_() -> None:
                 rep_ = br_msgs + rename_remote_everywhere(self.state, name, new, os.geteuid() == 0 or subprocess.run(
                     ["sudo", "-n", "true"], capture_output=True).returncode == 0, also)
                 self.call_from_thread(save_state, self.state)
                 self.call_from_thread(self.refresh_all)
-                self.call_from_thread(self._show_text, f"🏷 Renamed {name}: → {new}:",
-                                      "\n".join(rep_) or "Nothing else used this remote.")
+                bad = any(x.startswith(("❌", "⚠️")) for x in rep_)
+                self.call_from_thread(self._result, f"Renamed {name}: → {new}:", not bad,
+                                      f"Renamed {name}: → {new}:" + (" — some items need attention." if bad else
+                                                                     " and updated everything that uses it.")
+                                      + "\n\n" + ("\n".join(rep_) or "Nothing else used this remote."))
 
             self.run_worker(work_, thread=True, group="remote-rename", exclusive=True)
 
@@ -26350,7 +26363,12 @@ class BackupManagerApp(App):
             if rc != 0 and "unknown flag" in out:
                 rc, out = _run_quiet(["rclone", "config", "update", name, *args], timeout=120)
             self._rclone_after_change(before)
-            self.set_status(f"✅ Updated {name}." if rc == 0 else f"❌ {out.strip()[-200:]}")
+            users = self._remote_users(name)
+            self._result(f"Remote {name}:", rc == 0,
+                         (f"Saved the changes to {name}:." + (
+                             f"\n\nUsed by: {', '.join(users)}.\nJobs pick the change up on their next run; a mount "
+                             "of it picks it up after a restart (Mounts → Start / Restart)." if users else ""))
+                         if rc == 0 else f"rclone couldn't save the changes:\n\n{out.strip()[-1500:]}")
             return
         cmd = ["rclone", "config", "create", name, backend["Name"], *args]
         if oauth and not has_browser:
@@ -26368,6 +26386,12 @@ class BackupManagerApp(App):
                 input("\nPress Enter to return to backupmanager… ")
             except EOFError:
                 pass
+        if rc != 0:
+            self._result(f"New remote {name}:", False, f"rclone config create failed (exit {rc}) — see the terminal "
+                                                         "output; nothing was added.")
+            self._rclone_after_change(before, scan=False)
+            return
+        self.notify(f"Remote {name}: created.", title="rclone", timeout=8)
         self._rclone_after_change(before)
 
     def _rclone_edit(self, name: str) -> None:

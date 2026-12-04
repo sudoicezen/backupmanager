@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.29"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.30"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -331,6 +331,8 @@ STARTUP_DEPS: list[str] = ["bash", "systemd", "coreutils", "flock"]
 VIEW_TO_DEPS: dict[str, list[str]] = {
     "view-home": [],
     "view-remotes": ["rclone"],
+    "view-docker": ["docker"],
+    "view-podman": ["podman"],
     "view-ssh": ["ssh"],
     "view-ssh-connect": ["ssh"],
     "view-mounts": ["rclone", "fuse", "systemd"],
@@ -369,6 +371,11 @@ VIEW_TO_DEPS: dict[str, list[str]] = {
 }
 
 # --- PER-UTILITY DEPENDENCY DEFINITIONS ---
+def getpass_user() -> str:
+    import getpass
+    return getpass.getuser()
+
+
 DEPENDENCIES = [
     # "require": "all" -> every binary must exist; "any" (default) -> one is enough.
     {
@@ -617,6 +624,17 @@ DEPENDENCIES.append({
 })
 
 DEPENDENCIES.extend([
+    {"id": "docker", "bins": ["docker"], "purpose": "Docker containers (the Docker plugin) — with compose",
+     "packages": {"apt": "docker.io", "dnf": "moby-engine docker-compose",
+                  "pacman": "docker docker-compose", "zypper": "docker docker-compose",
+                  "apk": "docker docker-cli-compose"},
+     "pm_note": {"*": "The docker service is started and your user is added to the 'docker' group (log out and in "
+                      "again for that to take effect — until then the app uses sudo). On Debian / Ubuntu, compose is a separate "
+                      "package: 'docker-compose-v2' (Ubuntu) or 'docker-compose' (Debian). Docker's own repository "
+                      "(docs.docker.com/engine/install) has newer versions than most distros."}},
+    {"id": "podman", "bins": ["podman"], "purpose": "Podman containers (the Podman plugin) — with compose",
+     "packages": {"apt": "podman podman-compose", "dnf": "podman podman-compose", "pacman": "podman podman-compose",
+                  "zypper": "podman podman-compose", "apk": "podman podman-compose"}},
     {"id": "rsync", "bins": ["rsync"], "purpose": "rsync sync & copy jobs (local disks and SSH hosts)",
      "packages": {"apt": "rsync", "dnf": "rsync", "pacman": "rsync", "zypper": "rsync", "apk": "rsync"}},
     {"id": "wireguard", "bins": ["wg", "wg-quick"], "require": "all", "purpose": "WireGuard VPN tunnels",
@@ -827,6 +845,9 @@ def install_plan(missing: list[dict], family: str | None = None) -> tuple[list[l
             steps.append([*prefix, *repo_pkgs])
         if any(m["id"] == "cron" for m in missing) and shutil.which("systemctl"):
             steps.append(["sudo", "systemctl", "enable", "--now", CRON_SERVICE.get(family, "cron")])
+        if any(m["id"] == "docker" for m in missing) and shutil.which("systemctl"):
+            steps.append(["sudo", "systemctl", "enable", "--now", "docker"])
+            steps.append(["sudo", "usermod", "-aG", "docker", os.environ.get("USER") or getpass_user()])
     if aur_pkgs:
         helper = aur_helper()
         if helper:
@@ -11090,7 +11111,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "ca15c8186018858b89d69cd533cd8913647b21f19d5e81643ec04345895d5c00", "requires": [], "view": "",
+                         "sha256": "4762339dec906f7ed005232c0945acd0d8d1b305ea269ce074105ed7f02e369f", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},

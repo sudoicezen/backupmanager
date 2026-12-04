@@ -304,7 +304,9 @@ class Page:
         self.app.query_one(f"#{self.p}-status", bm.Label).update(
             f"{self.eng.name}{via}: {running} running of {len(cs)} containers, {len(self.stacks)} compose stack(s), "
             f"{len(ims)} images, {len(vols)} volumes" + (f" — [bold]{bad} need attention[/bold]" if bad else "")
-            + ("" if self.eng.compose else " — compose isn't installed"))
+            + ("" if self.eng.compose else (" — compose isn't installed (Debian / Ubuntu: sudo apt install "
+                                            "docker-compose-v2, or docker-compose)" if self.eng.name == "docker"
+                                            else " — compose isn't installed (podman-compose)")))
         self.app.query_one(f"#{self.p}-ct-label", bm.Label).update(
             f"📦 Containers ({len(cs)}) — Enter on one for its actions" + (f" — ⬆ {len(self.updates)} with a newer "
                                                                            "image pulled" if self.updates else ""))

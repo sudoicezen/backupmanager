@@ -285,7 +285,7 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.29
+### 2026.12.02.10 – 2026.12.04.30
 
 **New**
 - **Containers menu & optional modules** (2026.12.04.29): Docker and Podman pages that you install only if you want
@@ -298,6 +298,8 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
   - Images (pull newest, remove), volumes (inspect, delete unused), ⬆ check for newer images, 🧹 clean-up with a
     preview (stopped containers, dangling images, unused networks; unused volumes only if you tick them).
   - Works through sudo when your user isn't in the docker group. Kubernetes is planned as its own module.
+  - 2026.12.04.30: the Docker / Podman pages check that docker / podman is installed and offer to install it (Docker:
+    the service is started and you're added to the docker group), like the rclone and restic pages.
 - **Back Up Config Now: pick the place and browse** (2026.12.04.28): a Save to drop-down (this computer / USB drive or
   any remote) and 📂 Browse for the folder…; without browsing it uses the default folder there. Folders picked by hand
   stay in the backups list.

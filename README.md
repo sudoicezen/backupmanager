@@ -285,9 +285,26 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.44
+### 2026.12.02.10 – 2026.12.04.45
 
 **New**
+- **Security → Firewall: ufw, iptables & nftables** (2026.12.04.45; the "SSH / Security" menu is now "Security"):
+  - Shows what's active (ufw, firewalld, iptables variant, nftables tables, Docker, fail2ban,
+    iptables-persistent, the SSH port) and lists every **collision** it finds: ufw + firewalld, nftables.service
+    flushing ufw's rules at boot, ufw + iptables-persistent, rules in both iptables-legacy and iptables-nft, rules
+    added outside ufw, Docker-published ports bypassing ufw.
+  - **📖 ufw vs iptables — which one?** explains the pros and cons of each and how they collide.
+  - **ufw**: turn on (always allows SSH first — with rate limiting — and offers the ports of your Samba / NFS
+    shares and WireGuard servers), turn off, allow / deny / reject / limit a port, range or service (optionally only
+    from an address or network), delete a rule (warns if it's the SSH rule while you're connected over SSH),
+    defaults & logging, reset.
+  - **iptables**: allow / drop / reject a port, delete a rule, make the rules permanent — each warns when ufw or
+    firewalld manages the firewall and needs a tick to go outside it.
+  - The rules table lists ufw's rules and hand-made iptables rules; Enter on one to delete it.
+  - Every change saves the current rules first (ufw files, iptables-save, nft ruleset) to
+    `~/.config/backupmanager/firewall-backups`; **🕘 Restore Rules…** puts ufw's files or the whole iptables set back.
+  - Nothing is changed unless you choose it on this page. The Firewall plugin is switched on once for existing setups
+    (🧩 Plugins can turn it off).
 - **Moving a mount point carries everything along** (2026.12.04.44): when an fstab entry's mount point changes (or
   an rclone mount's folder), the tool lists every mount, sync / rsync job, Restic / Borg / Kopia / Tar job, Backrest
   plan, config-backup schedule and compose stack that uses folders under the old place and — ticked by default —

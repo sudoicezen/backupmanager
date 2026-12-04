@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.52"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.53"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3064,12 +3064,20 @@ if [ -f {q(str(secret) + '.env')} ]; then set -a; . {q(str(secret) + '.env')}; s
 {('export RCLONE_CONFIG=' + q(job['rclone_conf'])) if job.get('rclone_conf') else ':'}
 WEBHOOK={webhook}
 
-notify() {{
+notify() {{   # notify TITLE COLOR [DETAIL]
     [ -z "$WEBHOOK" ] && return 0
+    {discord_levels_bash("$2")}
     command -v curl >/dev/null 2>&1 || return 0
-    curl -s -m 20 -H 'Content-Type: application/json' -X POST "$WEBHOOK" \\
-      -d "{{\\"embeds\\":[{{\\"title\\":\\"$1 - restic plan {job['name']} on $(hostname)\\",\\"color\\":$2}}]}}" >/dev/null 2>&1
+    local T="$1 - restic plan {job['name']} on $(hostname)" P
+    if command -v python3 >/dev/null 2>&1; then
+        P=$(python3 -c 'import json,sys; print(json.dumps({{"embeds": [{{"title": sys.argv[1], "color": int(sys.argv[2]), "description": sys.argv[3][-3500:]}}]}}))' "$T" "$2" "${{3:-}}")
+    else
+        P="{{\\"embeds\\":[{{\\"title\\":\\"$T\\",\\"color\\":$2}}]}}"
+    fi
+    curl -s -m 20 -H 'Content-Type: application/json' -X POST "$WEBHOOK" -d "$P" >/dev/null 2>&1
 }}
+notify_discord() {{ notify "$@"; }}   # used by the pre-backup steps
+summary() {{ grep -E "^(Files:|Dirs:|Added to the repository|processed|snapshot [0-9a-f]+ saved)" "$LOG" | tail -n 5; }}
 
 if [ "$1" = "--inner" ]; then
     # Inside the private namespace: nothing here is visible to the rest of the system.
@@ -3085,6 +3093,7 @@ esac
 
 mkdir -p {q(str(BR_LOG_DIR))} {q(BR_CACHE_DIR)}
 LOG={q(str(BR_LOG_DIR))}/{base}-$(date +%Y-%m-%d_%H-%M-%S).log
+RUN_LOG="$LOG"
 exec > >(tee -a "$LOG") 2>&1
 DRY=""; [ "$1" = "--dry-run" ] && DRY="--dry-run"
 echo "=== $(date) - backing up {', '.join(job['paths'])} (Backrest plan {job['plan_id']}) ==="
@@ -3092,18 +3101,26 @@ echo "=== $(date) - backing up {', '.join(job['paths'])} (Backrest plan {job['pl
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
 unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY"
 RC=$?
+WARN=0
 if [ $RC -eq 3 ]; then
     echo "Some files couldn't be read - the snapshot was still saved."
+    WARN=1
 elif [ $RC -ne 0 ]; then
     echo "!!! backup failed (exit $RC)"
-    notify "Backup failed" 15158332
+    notify "❌ Backup failed" 15158332 "$(tail -n 8 "$LOG")"
     exit $RC
 fi
 [ -n "$DRY" ] && exit 0
 {retention}
 if [ "{1 if job.get('prune_weekly', True) else 0}" = 1 ] && [ "$(date +%u)" = 7 ]; then
     echo "--- weekly prune ---"
-    restic {flags} prune --max-unused {int(job.get('max_unused', 10))}% || notify "Prune failed" 15105570
+    restic {flags} prune --max-unused {int(job.get('max_unused', 10))}% || notify "⚠️ Prune failed" 15105570
+fi
+if [ $WARN = 1 ]; then
+    notify "⚠️ Backup finished with warnings (some files couldn't be read)" 15105570 "$(grep -iE 'error|denied|cannot' "$LOG" | tail -n 5)
+$(summary)"
+else
+    notify "✅ Backup completed" 3066993 "$(summary)"
 fi
 echo "=== done $(date) ==="
 """
@@ -7093,6 +7110,7 @@ notify_discord() {{
     local TITLE="$1" COLOR="$2" DETAIL="$3"
     {notify_hook_line()}
     [[ -z "$DISCORD_WEBHOOK" ]] && return
+    {discord_levels_bash("$COLOR")}
     local SAFE_DETAIL=$(json_escape "$DETAIL")
     local SAFE_SRC=$(json_escape "$SOURCE_DIR")
     local SAFE_REPO=$(json_escape "${{RESTIC_REPOSITORY:-${{REPOS[*]}}}}")
@@ -7604,6 +7622,7 @@ notify_discord() {{
     local TITLE="$1" COLOR="$2" DETAIL="$3"
     {notify_hook_line()}
     [[ -z "$DISCORD_WEBHOOK" ]] && return
+    {discord_levels_bash("$COLOR")}
     local SAFE_DETAIL=$(json_escape "$DETAIL")
     local SAFE_SRC=$(json_escape "$SOURCE_DIR")
     local SAFE_TGT=$(json_escape "$TARGET_DISPLAY")
@@ -12601,8 +12620,54 @@ def last_check_result(kind: str, job: dict) -> str:
 NOTIFY_SECRETS = CONFIG_DIR / "notify-secrets.json"
 NOTIFY_DEFAULTS = {"ntfy_url": "", "gotify_url": "", "email_to": "", "email_from": "", "smtp_host": "",
                    "smtp_port": 587, "smtp_user": "", "smtp_security": "starttls", "on_success": False,
-                   "digest": True, "digest_day": "Mon", "stale_alerts": True, "stale_days": 2}
+                   "digest": True, "digest_day": "Mon", "stale_alerts": True, "stale_days": 2,
+                   "discord_levels": ["error", "warning", "success"]}
 COLOR_OK = 3066993
+DISCORD_LEVELS_FILE = CONFIG_DIR / "discord-levels"   # read by the backup scripts at run time; absent = send all
+DISCORD_LEVELS = ("error", "warning", "success")
+
+
+def discord_levels_bash(color_var: str) -> str:
+    """Bash for a notify function: return early when this kind of message is switched off for Discord."""
+    f = shlex.quote(str(DISCORD_LEVELS_FILE))
+    return (f'case "{color_var}" in 3066993) _LVL=success ;; 15105570|16753920|16776960) _LVL=warning ;; '
+            f'*) _LVL=error ;; esac\n'
+            f'    if [ -f {f} ] && ! grep -qw "$_LVL" {f}; then return 0; fi   # discord-levels')
+
+
+def write_discord_levels(levels: list[str]) -> None:
+    DISCORD_LEVELS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    DISCORD_LEVELS_FILE.write_text(" ".join(levels) + "\n")
+    DISCORD_LEVELS_FILE.chmod(0o644)
+
+
+def add_discord_levels_to_scripts() -> int:
+    """Existing user scripts: honour the Discord message-type setting."""
+    n = 0
+    old = '    [[ -z "$DISCORD_WEBHOOK" ]] && return\n'
+    for f in SCRIPTS_DIR.glob("*.sh"):
+        try:
+            t = f.read_text()
+        except OSError:
+            continue
+        if "discord-levels" in t or "notify_discord() {" not in t or old not in t:
+            continue
+        i = t.index("notify_discord() {")
+        j = t.index(old, i) + len(old)
+        f.write_text(t[:j] + "    " + discord_levels_bash("$COLOR") + "\n" + t[j:])
+        n += 1
+    return n
+
+
+def regenerate_br_scripts_for_levels(state: dict) -> int:
+    """Backrest plan scripts from before message types: rebuild them (needs cached sudo)."""
+    n = 0
+    for job in state.get("backrest_jobs", []):
+        rc, t = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")], timeout=10)
+        if rc == 0 and "discord-levels" not in t:
+            ok, _m = install_br_job(job, None)
+            n += ok
+    return n
 
 
 def notify_cfg(state: dict) -> dict:
@@ -12754,13 +12819,15 @@ def expected_interval_days(schedule: str) -> float | None:
     return 1
 
 
-def backup_health(state: dict) -> list[dict]:
+def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dict]:
     """One row per backup job: when it last succeeded, whether that's too long ago, last check, size."""
     cfg = notify_cfg(state)
     rows = []
     jobs = [("restic", j) for j in state.get("restic_jobs", [])] + \
         [(j.get("engine", "borg"), j) for j in state.get("backup_jobs", [])] + \
         [("backrest", j) for j in state.get("backrest_jobs", [])]
+    if kinds:
+        jobs = [(k, j) for k, j in jobs if k in kinds]
     now = time.time()
     sizes = state.get("repo_sizes") or {}
     for kind, j in jobs:
@@ -12778,6 +12845,32 @@ def backup_health(state: dict) -> list[dict]:
                      "check": " · ".join(x for x in (last_check_result(kind, j), last_drill_result(kind, j)) if x),
                      "size": sz.get("bytes"), "growth": size_growth(sz), "key": key})
     return rows
+
+
+def health_flag(r: dict) -> str:
+    if r["last_ok"] is False or "❌" in (r.get("check") or ""):
+        return "❌"
+    if r["stale"]:
+        return "⚠️"
+    return "○" if r["last_time"] is None else "✅"
+
+
+def health_cell(r: dict) -> str:
+    """Short text for a jobs table: ✅ ok 5h ago / ⚠️ overdue / ❌ last run failed / ○ never run."""
+    f = health_flag(r)
+    if f == "❌":
+        return "❌ last run failed" if r["last_ok"] is False else "❌ " + next(
+            x.strip() for x in r["check"].split("·") if "❌" in x).replace("❌", "").strip()
+    if f == "⚠️":
+        return "⚠️ overdue — never succeeded" if r["age"] is None else f"⚠️ overdue — last ok {fmt_age(r['age'])}"
+    if f == "○":
+        return "○ never run"
+    return f"✅ ok {fmt_age(r['age'])}"
+
+
+def health_cells(state: dict, kinds: tuple[str, ...]) -> dict[str, str]:
+    """{'kind:name': cell} for the jobs of these kinds."""
+    return {r["key"]: health_cell(r) for r in backup_health(state, kinds)}
 
 
 def size_growth(sz: dict) -> str:
@@ -12802,10 +12895,10 @@ def fmt_age(days: float | None) -> str:
 
 def health_report(state: dict) -> tuple[str, int]:
     rows = backup_health(state)
-    bad = [r for r in rows if r["stale"] or r["last_ok"] is False or r["check"].startswith("❌")]
+    bad = [r for r in rows if health_flag(r) in ("❌", "⚠️")]
     lines = []
     for r in rows:
-        flag = "❌" if r["last_ok"] is False or r["check"].startswith("❌") else "⚠️" if r["stale"] else "✅"
+        flag = health_flag(r)
         lines.append(f"{flag} {r['name']} ({r['kind']}): last success {fmt_age(r['age'])}"
                      + (f", size {human_size(r['size'])}" if r["size"] else "")
                      + (f" ({r['growth']})" if r["growth"] else "") + (f" — check {r['check']}" if r["check"] else ""))
@@ -17244,7 +17337,8 @@ class BackupManagerApp(App):
         ajt.cursor_type = "row"
 
         rst = self.query_one("#restic-table", DataTable)
-        rst.add_columns("Job Slug", "Source", "Repository", "Schedule", "Retention (D/W/M)", "Status / Progress")
+        rst.add_columns("Job Slug", "Source", "Repository", "Schedule", "Retention (D/W/M)", "Status / Progress",
+                        "Health")
         rst.cursor_type = "row"
 
         zpt = self.query_one("#zfs-pools-table", DataTable)
@@ -17273,6 +17367,7 @@ class BackupManagerApp(App):
         self.set_interval(2.0, self._engine_live_tick)
         threading.Thread(target=add_progress_to_restic_scripts, daemon=True).start()
         threading.Thread(target=add_pre_hook_to_scripts, daemon=True).start()
+        threading.Thread(target=add_discord_levels_to_scripts, daemon=True).start()
         self.call_after_refresh(self._home_running_tick)
         self._setup_ssh_tables()
 
@@ -17646,6 +17741,7 @@ class BackupManagerApp(App):
             self._root_scripts_patched = True
             threading.Thread(target=add_progress_to_restic_scripts, args=(True,), daemon=True).start()
             threading.Thread(target=add_pre_hook_to_scripts, args=(True,), daemon=True).start()
+            threading.Thread(target=regenerate_br_scripts_for_levels, args=(self.state,), daemon=True).start()
 
     def refresh_zfs_tables(self) -> None:
         zpt = self.query_one("#zfs-pools-table", DataTable)
@@ -19129,7 +19225,7 @@ class BackupManagerApp(App):
             "cfgbak-files-table": ("What", "File", "Size", "Notes"),
             "cfgbak-archives-table": ("Backup", "Date", "Size", "Encrypted"),
             "cfgbak-sched-table": ("Job", "Destinations", "Schedule", "Rotation", "Encrypted", "Last Run", "Timer"),
-            **{f"{e}-table": ("Job", "Source", "Repository / Destination", "Schedule", "Retention", "Timer")
+            **{f"{e}-table": ("Job", "Source", "Repository / Destination", "Schedule", "Retention", "Timer", "Health")
                for e in BACKUP_ENGINES},
             "cz-locs-table": ("Location", "Type", "Images"),
             "cz-images-table": ("Image", "Location", "Disk / Partitions"),
@@ -20715,6 +20811,7 @@ class BackupManagerApp(App):
         cur = rst.cursor_row
         rst.clear()
         status = self._restic_status_rows()
+        health = getattr(self, "_restic_health_cache", {})
         i = 0
         for rj in self.state.get("restic_jobs", []):
             ret_str = f"{rj.get('keep_daily', 7)}d / {rj.get('keep_weekly', 4)}w / {rj.get('keep_monthly', 6)}m"
@@ -20726,6 +20823,7 @@ class BackupManagerApp(App):
                 rj.get("schedule", "manual"),
                 ret_str,
                 status[i],
+                health.get(f"restic:{rj['name']}", "…"),
             )
             i += 1
         # Backrest plans migrated to plain restic (root jobs) are listed after your own restic jobs.
@@ -20733,11 +20831,33 @@ class BackupManagerApp(App):
             ret = " ".join(f"{k.replace('keep-', '')[0]}{v}" for k, v in j.get("retention", {}).items()) or "keep all"
             src = ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j["paths"])
             rst.add_row(f"{j['name']} ⟵ Backrest", src[:60] + ("…" if len(src) > 60 else ""), j["uri"],
-                        j.get("schedule") or "manual", ret, status[i])
+                        j.get("schedule") or "manual", ret, status[i], health.get(f"backrest:{j['name']}", "…"))
             i += 1
         if cur is not None and rst.row_count:
             try:
                 rst.move_cursor(row=min(cur, rst.row_count - 1))
+            except Exception:
+                pass
+        self._restic_health_at = 0.0   # refresh the Health column now
+
+    def _table_health_keys(self, table: str) -> list[str]:
+        if table == "restic-table":
+            return [f"restic:{j['name']}" for j in self.state.get("restic_jobs", [])] + \
+                [f"backrest:{j['name']}" for j in self.state.get("backrest_jobs", [])]
+        engine = table[:-len("-table")]
+        return [f"{engine}:{j['name']}" for j in self._engine_jobs(engine)]
+
+    def _apply_health_column(self, table: str, cells: dict[str, str]) -> None:
+        try:
+            t = self.query_one(f"#{table}", DataTable)
+        except Exception:
+            return
+        keys = self._table_health_keys(table)
+        if t.row_count != len(keys):
+            return
+        for i, k in enumerate(keys):
+            try:
+                t.update_cell_at(Coordinate(i, 6), cells.get(k, "—"))
             except Exception:
                 pass
 
@@ -20747,14 +20867,27 @@ class BackupManagerApp(App):
             return
         self._restic_tick_busy = True
 
+        want_health = time.time() - getattr(self, "_restic_health_at", 0.0) > 20
+
         def work_() -> None:
             try:
                 rows = self._restic_status_rows(running_backup_units(self.state))
             except Exception:
                 rows = None
             self.call_from_thread(self._restic_live_apply, rows)
+            if want_health:
+                try:
+                    cells = health_cells(self.state, ("restic", "backrest"))
+                except Exception:
+                    return
+                self.call_from_thread(self._restic_health_apply, cells)
 
         self.run_worker(work_, thread=True, group="restic-live", exclusive=True)
+
+    def _restic_health_apply(self, cells: dict[str, str]) -> None:
+        self._restic_health_cache = cells
+        self._restic_health_at = time.time()
+        self._apply_health_column("restic-table", cells)
 
     def _restic_live_apply(self, rows: list[str] | None) -> None:
         self._restic_tick_busy = False
@@ -21131,13 +21264,8 @@ class BackupManagerApp(App):
         t.clear()
         nbad = 0
         for r in rows:
-            if r["last_ok"] is False or r["check"].startswith("❌"):
-                flag = "❌"
-            elif r["stale"]:
-                flag = "⚠️"
-            else:
-                flag = "✅"
-            nbad += flag != "✅"
+            flag = health_flag(r)
+            nbad += flag in ("❌", "⚠️")
             last_run = ("—" if r["last_time"] is None else
                         ("ok " if r["last_ok"] else "FAILED " if r["last_ok"] is False else "") +
                         time.strftime("%m-%d %H:%M", time.localtime(r["last_time"])))
@@ -21177,12 +21305,13 @@ class BackupManagerApp(App):
     def _notify_show(self) -> None:
         cfg, sec = notify_cfg(self.state), notify_secrets()
         lines = [
-            f"Discord (Settings):   {'set' if self.state.get('discord_webhook') else '—'}",
+            f"Discord (Settings):   {'set' if self.state.get('discord_webhook') else '—'}"
+            f" — sends: {', '.join(cfg['discord_levels']) or 'nothing'}",
             f"ntfy:                 {cfg['ntfy_url'] or '—'}" + (" (token set)" if sec.get("ntfy_token") else ""),
             f"Gotify:               {cfg['gotify_url'] or '—'}" + (" (token set)" if sec.get("gotify_token") else ""),
             f"Email:                {cfg['email_to'] or '—'}" + (f" via {cfg['smtp_host']}:{cfg['smtp_port']}" if cfg['smtp_host'] else ""),
             "",
-            f"Successful backups:   {'notify' if cfg['on_success'] else 'only failures are sent (Discord keeps its own setting)'}",
+            f"Successful backups:   {'notify' if cfg['on_success'] else 'only failures are sent'} (ntfy / Gotify / email)",
             f"Overdue alerts:       {'on — daily at 09:07' if cfg['stale_alerts'] else 'off'} (allowed slack: {cfg['stale_days']} day(s))",
             f"Weekly summary:       {'on — ' + cfg['digest_day'] if cfg['digest'] else 'off'}",
             "",
@@ -21220,7 +21349,15 @@ class BackupManagerApp(App):
              "options": [("STARTTLS (port 587)", "starttls"), ("SSL/TLS (port 465)", "ssl"), ("None", "none")]},
             {"kind": "input", "id": "smtp_user", "label": "SMTP user:", "value": cfg["smtp_user"]},
             {"kind": "input", "id": "smtp_pass", "label": "SMTP password (blank = keep):", "value": "", "password": True},
-            {"kind": "note", "value": "[bold]What to send[/bold]"},
+            {"kind": "note", "value": "[bold]Discord[/bold] (webhook in Settings, or per Backrest plan) — which messages "
+                                      "the backup scripts send:"},
+            {"kind": "checkbox", "id": "dl_error", "value": "error" in cfg["discord_levels"],
+             "label": "❌ Failures (backup failed, repository unreachable…)"},
+            {"kind": "checkbox", "id": "dl_warning", "value": "warning" in cfg["discord_levels"],
+             "label": "⚠️ Warnings (finished with unreadable files, pre-backup step or prune failed, .sync marker abort)"},
+            {"kind": "checkbox", "id": "dl_success", "value": "success" in cfg["discord_levels"],
+             "label": "✅ Successes (every completed backup, with a short summary)"},
+            {"kind": "note", "value": "[bold]What to send[/bold] (ntfy / Gotify / email)"},
             {"kind": "checkbox", "id": "on_success", "value": cfg["on_success"],
              "label": "Also tell me about successful backups (to ntfy / Gotify / email)"},
             {"kind": "checkbox", "id": "stale_alerts", "value": cfg["stale_alerts"],
@@ -21245,8 +21382,10 @@ class BackupManagerApp(App):
             new = {k: v[k].strip() for k in ("ntfy_url", "gotify_url", "email_to", "email_from", "smtp_host", "smtp_user")}
             new.update(smtp_port=int(v["smtp_port"]), smtp_security=v["smtp_security"], on_success=bool(v["on_success"]),
                        stale_alerts=bool(v["stale_alerts"]), stale_days=int(v["stale_days"]), digest=bool(v["digest"]),
-                       digest_day=v["digest_day"])
+                       digest_day=v["digest_day"],
+                       discord_levels=[x for x in DISCORD_LEVELS if v.get(f"dl_{x}")])
             self.state["notify"] = new
+            write_discord_levels(new["discord_levels"])
             sec2 = dict(sec)
             for k in ("ntfy_token", "gotify_token", "smtp_pass"):
                 if v[k]:
@@ -21255,6 +21394,7 @@ class BackupManagerApp(App):
             save_state(self.state)
             ok, msg = install_health_timer(self.state)
             threading.Thread(target=add_notify_hook_to_scripts, daemon=True).start()
+            threading.Thread(target=add_discord_levels_to_scripts, daemon=True).start()
             self._notify_show()
             self.set_status(("✅ Saved. " if ok else "⚠️ Saved, but: ") + msg)
 
@@ -21729,14 +21869,28 @@ class BackupManagerApp(App):
             return
         self._engine_tick_busy = True
 
+        want_health = time.time() - getattr(self, "_engine_health_at", 0.0) > 20
+
         def work_() -> None:
             try:
                 rows = self._engine_status_rows(engine, running_backup_units(self.state))
             except Exception:
                 rows = None
             self.call_from_thread(self._engine_live_apply, engine, rows)
+            if want_health:
+                try:
+                    cells = health_cells(self.state, ("borg", "kopia", "tar"))
+                except Exception:
+                    return
+                self.call_from_thread(self._engine_health_apply, cells)
 
         self.run_worker(work_, thread=True, group="engine-live", exclusive=True)
+
+    def _engine_health_apply(self, cells: dict[str, str]) -> None:
+        self._engine_health_cache = cells
+        self._engine_health_at = time.time()
+        for e in ("borg", "kopia", "tar"):
+            self._apply_health_column(f"{e}-table", cells)
 
     def _engine_live_apply(self, engine: str, rows: list[str] | None) -> None:
         self._engine_tick_busy = False
@@ -25909,7 +26063,9 @@ class BackupManagerApp(App):
                 t.add_row(j["name"], sources_display(j),
                           j["repo"] + (f"  (+{n_repos - 1} more)" if n_repos > 1 else ""),
                           j.get("schedule", "manual"), ret,
-                          timer_status_label(tstat, j.get("schedule", "manual")))
+                          timer_status_label(tstat, j.get("schedule", "manual")),
+                          getattr(self, "_engine_health_cache", {}).get(f"{engine}:{j['name']}", "…"))
+        self._engine_health_at = 0.0
 
     def _backup_job_fields(self, engine: str, j: dict, editing: bool) -> list[dict]:
         eng = BACKUP_ENGINES[engine]

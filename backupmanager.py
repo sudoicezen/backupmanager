@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.01"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.02"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -12882,9 +12882,15 @@ def health_cell(r: dict) -> str:
     return f"✅ ok {fmt_age(r['age'])}"
 
 
-def health_cells(state: dict, kinds: tuple[str, ...]) -> dict[str, str]:
-    """{'kind:name': cell} for the jobs of these kinds."""
-    return {r["key"]: health_cell(r) for r in backup_health(state, kinds)}
+def size_cell(r: dict) -> str:
+    if not r.get("size"):
+        return "— (☰ Actions → Measure)"
+    return human_size(r["size"]) + (f" ({r['growth']})" if r.get("growth") else "")
+
+
+def health_cells(state: dict, kinds: tuple[str, ...]) -> dict[str, tuple[str, str]]:
+    """{'kind:name': (health cell, size cell)} for the jobs of these kinds."""
+    return {r["key"]: (health_cell(r), size_cell(r)) for r in backup_health(state, kinds)}
 
 
 def size_growth(sz: dict) -> str:
@@ -16642,11 +16648,16 @@ class BackupManagerApp(App):
     }
     #help-scroll {
         height: 1fr;
+        min-height: 6;
         overflow-y: auto;
     }
     #home-health {
         height: auto;
         max-height: 12;
+    }
+    #home-syncs {
+        height: auto;
+        max-height: 8;
     }
     #notify-info {
         height: 1fr;
@@ -17243,22 +17254,15 @@ class BackupManagerApp(App):
                     yield Markdown(help_for("view-home"), id="home-md")
                 yield Label("📋 Backup health", id="home-health-label", classes="section-header")
                 yield DataTable(id="home-health")
-                with Horizontal(classes="toolbar"):
-                    yield Button("📏 Measure Repository Sizes", id="btn-home-sizes")
-                    yield Button("🔔 Notifications & Alerts…", id="btn-home-notify")
+                yield Label("🔁 Sync jobs", id="home-syncs-label", classes="section-header")
+                yield DataTable(id="home-syncs")
                 yield Label("⚡ Running now: nothing", id="home-running-label", classes="section-header")
                 yield DataTable(id="home-running")
                 with Horizontal(classes="toolbar", id="home-running-bar"):
                     yield Button("📈 Show Progress", variant="primary", id="btn-home-progress")
                     yield Button("⏹ Stop Selected…", variant="error", id="btn-home-stop")
                 with Horizontal(classes="toolbar"):
-                    yield Button("☰ Open the Menu", variant="primary", id="btn-home-menu")
-                    yield Button("☁️ Rclone Remotes", id="btn-home-go-view-remotes")
-                    yield Button("🔁 Sync Jobs", id="btn-home-go-view-syncs")
-                    yield Button("🛡️ Restic Backups", id="btn-home-go-view-restic")
-                    yield Button("🔑 SSH", id="btn-home-go-view-ssh")
-                    yield Button("💾 Config Backup", id="btn-home-go-view-cfgbak")
-                    yield Button("🗂️ Network Shares", id="btn-home-go-view-fstab")
+                    yield Button("🔔 Notifications & Alerts…", id="btn-home-notify")
                     yield Button("🎨 Change Theme", id="btn-home-theme")
             with Vertical(id="view-remotes", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
@@ -17359,6 +17363,7 @@ class BackupManagerApp(App):
                     yield Button("🧪 Restore Drill…", id="btn-restic-drill")
                     yield Button("🔓 Unlock Repository…", id="btn-restic-unlock")
                     yield Button("🛠 Repair Repository…", id="btn-restic-repair")
+                    yield Button("📏 Measure Repository Sizes", id="btn-restic-sizes")
                     yield Button("📥 Import from Backrest…", variant="success", id="btn-restic-backrest")
                     yield Button("Enable / Toggle Timer", variant="primary", id="btn-toggle-restic-timer")
                     yield Button("- Remove Job", variant="error", id="btn-del-restic")
@@ -17457,7 +17462,7 @@ class BackupManagerApp(App):
 
         rst = self.query_one("#restic-table", DataTable)
         rst.add_columns("Job Slug", "Source", "Repository", "Schedule", "Retention (D/W/M)", "Status / Progress",
-                        "Health")
+                        "Health", "Size (growth)")
         rst.cursor_type = "row"
 
         zpt = self.query_one("#zfs-pools-table", DataTable)
@@ -19248,6 +19253,7 @@ class BackupManagerApp(App):
                     yield Button("🧪 Restore Drill…", id=f"btn-{eng_id}-drill")
                     if eng_id == "borg":
                         yield Button("🔓 Unlock Repository…", id=f"btn-{eng_id}-unlock")
+                    yield Button("📏 Measure Repository Sizes", id=f"btn-{eng_id}-sizes")
                 yield DataTable(id=f"{eng_id}-table")
 
         with Vertical(id="view-clonezilla", classes="view-pane"):
@@ -19337,6 +19343,7 @@ class BackupManagerApp(App):
             "fs-table": ("Status", "What", "Mount point", "Type", "Options"),
             "home-running": ("Job", "Started by", "Running for", "Progress", "Latest"),
             "home-health": ("", "Job", "Kind", "Last success", "Last run", "Repository check", "Size (growth)"),
+            "home-syncs": ("", "Sync job", "Mode", "From", "To", "Runs", "Status", "Last run"),
             "br-table": ("Plan", "Repository", "Folders (snapshot ← this computer)", "Schedule", "Retention",
                          "Host / Tags", "Timer", "Last Run"),
             "wg-table": ("Tunnel", "Role", "Address", "Port / Endpoint", "Peers", "Routing", "State", "At Boot"),
@@ -19350,7 +19357,8 @@ class BackupManagerApp(App):
             "cfgbak-files-table": ("What", "File", "Size", "Notes"),
             "cfgbak-archives-table": ("Backup", "Date", "Size", "Encrypted"),
             "cfgbak-sched-table": ("Job", "Destinations", "Schedule", "Rotation", "Encrypted", "Last Run", "Timer"),
-            **{f"{e}-table": ("Job", "Source", "Repository / Destination", "Schedule", "Retention", "Timer", "Health")
+            **{f"{e}-table": ("Job", "Source", "Repository / Destination", "Schedule", "Retention", "Timer", "Health",
+                              "Size (growth)")
                for e in BACKUP_ENGINES},
             "cz-locs-table": ("Location", "Type", "Images"),
             "cz-images-table": ("Image", "Location", "Disk / Partitions"),
@@ -20948,7 +20956,7 @@ class BackupManagerApp(App):
                 rj.get("schedule", "manual"),
                 ret_str,
                 status[i],
-                health.get(f"restic:{rj['name']}", "…"),
+                *health.get(f"restic:{rj['name']}", ("…", "…")),
             )
             i += 1
         # Backrest plans migrated to plain restic (root jobs) are listed after your own restic jobs.
@@ -20956,7 +20964,7 @@ class BackupManagerApp(App):
             ret = " ".join(f"{k.replace('keep-', '')[0]}{v}" for k, v in j.get("retention", {}).items()) or "keep all"
             src = ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j["paths"])
             rst.add_row(f"{j['name']} ⟵ Backrest", src[:60] + ("…" if len(src) > 60 else ""), j["uri"],
-                        j.get("schedule") or "manual", ret, status[i], health.get(f"backrest:{j['name']}", "…"))
+                        j.get("schedule") or "manual", ret, status[i], *health.get(f"backrest:{j['name']}", ("…", "…")))
             i += 1
         if cur is not None and rst.row_count:
             try:
@@ -20972,7 +20980,7 @@ class BackupManagerApp(App):
         engine = table[:-len("-table")]
         return [f"{engine}:{j['name']}" for j in self._engine_jobs(engine)]
 
-    def _apply_health_column(self, table: str, cells: dict[str, str]) -> None:
+    def _apply_health_column(self, table: str, cells: dict[str, tuple[str, str]]) -> None:
         try:
             t = self.query_one(f"#{table}", DataTable)
         except Exception:
@@ -20981,8 +20989,10 @@ class BackupManagerApp(App):
         if t.row_count != len(keys):
             return
         for i, k in enumerate(keys):
+            h, z = cells.get(k, ("—", "—"))
             try:
-                t.update_cell_at(Coordinate(i, 6), cells.get(k, "—"))
+                t.update_cell_at(Coordinate(i, 6), h)
+                t.update_cell_at(Coordinate(i, 7), z)
             except Exception:
                 pass
 
@@ -21377,6 +21387,14 @@ class BackupManagerApp(App):
             except Exception:
                 rows = []
             self.call_from_thread(self._home_health_render, rows)
+            syncs = []
+            for j in self.state.get("syncs", []):
+                try:
+                    status, last = sync_job_status(j), sync_last_run(j)
+                except Exception:
+                    status, last = "?", "—"
+                syncs.append((j, status, last))
+            self.call_from_thread(self._home_syncs_render, syncs)
 
         self.run_worker(work_, thread=True, group="home-health", exclusive=True)
 
@@ -21401,10 +21419,38 @@ class BackupManagerApp(App):
         lbl.update(f"📋 Backup health — {len(rows)} job(s)" + (f", [bold]{nbad} need attention[/bold]" if nbad else
                                                                 ", all fine") if rows else "📋 Backup health — no jobs yet")
 
-    def _measure_sizes(self) -> None:
+    def _home_syncs_render(self, syncs: list) -> None:
+        try:
+            t = self.query_one("#home-syncs", DataTable)
+            lbl = self.query_one("#home-syncs-label", Label)
+        except Exception:
+            return
+        t.clear()
+        nbad = 0
+        for j, status, last in syncs:
+            trig = j.get("trigger", "manual")
+            if last.startswith(("❌", "🛑")) or (trig != "manual" and status.startswith("○")):
+                flag = "❌"                       # last run failed / was skipped, or its service / timer isn't set up
+            elif last.startswith("⏳"):
+                flag = "⚡"
+            elif last.startswith("✅"):
+                flag = "✅"
+            else:
+                flag = "○"                        # never run
+            nbad += flag == "❌"
+            mode = {"bisync": "↔ Two-way", "copy": "⇢ Copy"}.get(j.get("mode"), "→ One-way")
+            runs = SYNC_TRIGGER_SHORT.get(j.get("trigger", "manual"), "▶️ Manual")
+            t.add_row(flag, j.get("label") or j["id"], mode, j["source"], j["dest"], runs, status, last)
+        t.display = bool(syncs)
+        lbl.update(f"🔁 Sync jobs — {len(syncs)}" + (f", [bold]{nbad} need attention[/bold]" if nbad else ", all fine")
+                   if syncs else "🔁 Sync jobs — none yet")
+
+    def _measure_sizes(self, kinds: tuple[str, ...] | None = None) -> None:
         jobs = [("restic", j) for j in self.state.get("restic_jobs", [])] + \
             [(j.get("engine", "borg"), j) for j in self.state.get("backup_jobs", [])] + \
             [("backrest", j) for j in self.state.get("backrest_jobs", [])]
+        if kinds:
+            jobs = [(k, j) for k, j in jobs if k in kinds]
         if not jobs:
             self.set_status("No backup jobs yet.")
             return
@@ -21423,6 +21469,7 @@ class BackupManagerApp(App):
             self.call_from_thread(save_state, self.state)
             self.call_from_thread(self.set_status, f"📏 Measured {done} of {len(jobs)} repositories.")
             self.call_from_thread(self._home_health_refresh)
+            self._restic_health_at = self._engine_health_at = 0.0   # the pages' Size column refreshes too
 
         self.run_worker(work_, thread=True, group="sizes", exclusive=True)
 
@@ -21667,8 +21714,12 @@ class BackupManagerApp(App):
         self._home_running_tick()
 
     def _handle_home_running_button(self, bid: str) -> bool:
-        if bid == "btn-home-sizes":
-            self._measure_sizes()
+        if bid == "btn-restic-sizes":
+            self._measure_sizes(("restic", "backrest"))
+            return True
+        m = re.match(r"^btn-(borg|kopia|tar)-sizes$", bid)
+        if m:
+            self._measure_sizes((m.group(1),))
             return True
         if bid == "btn-home-notify":
             self._switch_to_view("view-notify")
@@ -26409,7 +26460,7 @@ class BackupManagerApp(App):
                           j["repo"] + (f"  (+{n_repos - 1} more)" if n_repos > 1 else ""),
                           j.get("schedule", "manual"), ret,
                           timer_status_label(tstat, j.get("schedule", "manual")),
-                          getattr(self, "_engine_health_cache", {}).get(f"{engine}:{j['name']}", "…"))
+                          *getattr(self, "_engine_health_cache", {}).get(f"{engine}:{j['name']}", ("…", "…")))
         self._engine_health_at = 0.0
 
     def _backup_job_fields(self, engine: str, j: dict, editing: bool) -> list[dict]:
@@ -29314,6 +29365,9 @@ class BackupManagerApp(App):
 
         if bid and bid.startswith("btn-actions-"):
             self._open_actions_menu(bid[len("btn-actions-"):])
+            return
+        if bid in ("btn-restic-sizes", "btn-borg-sizes", "btn-kopia-sizes", "btn-tar-sizes"):
+            self._handle_home_running_button(bid)
             return
         if bid == "btn-run-restic":
             self._pick_restic_jobs_to_run()

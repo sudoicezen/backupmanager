@@ -285,9 +285,14 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.01
+### 2026.12.02.10 – 2026.12.04.02
 
 **New**
+- **Home page** (2026.12.04.02): a 🔁 Sync jobs table (status and last run of each) under 📋 Backup health; the
+  shortcut buttons at the bottom are gone (the menu covers them) — Notifications & Alerts and Change Theme remain;
+  the welcome text keeps a minimum height and scrolls.
+- **📏 Measure Repository Sizes** moved to ☰ Actions on the restic / borg / kopia / tar pages; each page has a
+  **Size (growth)** column next to Health.
 - **A job's own menu** (2026.12.04.01): pressing Enter on (or clicking) a job lists only what applies to that job —
   ▶ Back up this job now, ✏️ Edit this job, snapshots, restore, prune, check, drill, unlock, repair… — and acts on it
   directly. Page-wide actions (add a job, import from Backrest, find existing repos) stay in ☰ Actions.

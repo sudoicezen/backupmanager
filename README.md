@@ -285,9 +285,13 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.34
+### 2026.12.02.10 – 2026.12.04.35
 
 **New**
+- **New stacks follow your layout** (2026.12.04.35): a new stack (➕ New Stack, Run a new container, Turn a container
+  into a compose stack) goes in the folder most of your stacks live in, in a subfolder named after the container,
+  and its compose file uses the same name your other stacks use (e.g. `docker-compose.yml`) — `compose.yaml` only
+  when there's nothing to copy. Everything is shown in the form first and can be changed.
 - **☰ Actions on the Docker / Podman pages** (2026.12.04.34), plus a 🌐 Networks table:
   - **Containers:** run a new container (as a compose stack — recommended — or a plain container), turn an existing
     container into a compose stack (built from its settings; can switch it over), back up a container's folders &

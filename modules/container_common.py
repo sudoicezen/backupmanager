@@ -1390,7 +1390,7 @@ class Page:
                     args[0:2] = ["create"]
                 self._progress(f"📦 {name}", self.eng.base + args)
                 return
-            folder = os.path.join(os.path.expanduser(v["parent"]), name.lower())
+            folder = os.path.join(os.path.expanduser(v["parent"]), name)   # folder named after the container
             q = json.dumps
             y = [f"services:\n  {name.lower()}:\n    image: {q(v['image'])}\n    container_name: {q(name)}\n"
                  f"    restart: {v['restart']}"]
@@ -1417,7 +1417,7 @@ class Page:
             return
         try:
             os.makedirs(folder, exist_ok=True)
-            cf = os.path.join(folder, "compose.yaml")
+            cf = os.path.join(folder, self._compose_name())
             with open(cf, "w", encoding="utf-8") as fh:
                 fh.write(compose)
             if env:
@@ -1454,7 +1454,7 @@ class Page:
                                       "Check it — anything unusual (devices, special options) may need a touch-up."},
             {"kind": "text", "value": compose + ("\n# .env\n" + "\n".join(
                 re.sub(r"=.*", "=…", l) for l in env.splitlines()) if env else "")},
-            {"kind": "input", "id": "folder", "label": "Save it in:", "value": os.path.join(root, name)},
+            {"kind": "input", "id": "folder", "label": "Save it in:", "value": os.path.join(root, c["name"])},
             {"kind": "checkbox", "id": "switch", "value": False,
              "label": f"Switch over now — remove the old {c['name']} container and start it from the stack "
                       "(volumes and folders are kept; the container is recreated)"},
@@ -1470,7 +1470,7 @@ class Page:
                     self.app._result("🧩 To compose", False, f"{folder} already has a compose file.")
                     return
                 self._create_stack(name, folder, compose, env, False)
-                s = {"name": name, "dir": folder, "files": os.path.join(folder, "compose.yaml")}
+                s = {"name": name, "dir": folder, "files": os.path.join(folder, self._compose_name())}
                 up = self._compose(s, "up", "-d")
                 if up:
                     self._progress(f"🧩 Switching {c['name']} to the {name} stack",
@@ -2010,6 +2010,16 @@ echo ">>> ✅ Restored {name} — start its containers again."
         best = max(parents.items(), key=lambda kv: kv[1], default=("", 0))
         return best[0] if best[1] >= 2 or (best[1] == 1 and len(dirs) == 1) else ""
 
+    def _compose_name(self) -> str:
+        """The file name the existing stacks use (docker-compose.yml, compose.yaml…), so new ones match."""
+        counts: dict[str, int] = {}
+        for st in self.stacks:
+            for f in self._stack_files(st):
+                b = os.path.basename(f)
+                if b in COMPOSE_NAMES:
+                    counts[b] = counts.get(b, 0) + 1
+        return max(counts.items(), key=lambda kv: kv[1])[0] if counts else "compose.yaml"
+
     def new_stack(self) -> None:
         root = self._stacks_root() or str(bm.HOME / "docker")
         tz = os.environ.get("TZ") or ""
@@ -2024,12 +2034,12 @@ echo ">>> ✅ Restored {name} — start its containers again."
                 return
             name = v["name"]
             folder = os.path.join(os.path.expanduser(v["parent"]), name)
-            if os.path.exists(os.path.join(folder, "compose.yaml")) or find_compose_file(folder):
+            if find_compose_file(folder):
                 self.app._result("➕ New Stack", False, f"{folder} already has a compose file — use 📂 Open instead.")
                 return
             try:
                 os.makedirs(folder, exist_ok=True)
-                cf = os.path.join(folder, "compose.yaml")
+                cf = os.path.join(folder, self._compose_name())
                 with open(cf, "w", encoding="utf-8") as fh:
                     fh.write(f"""services:
   {name}:
@@ -2045,7 +2055,7 @@ echo ">>> ✅ Restored {name} — start its containers again."
 """)
                 fd = os.open(os.path.join(folder, ".env"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(fd, "w") as fh:
-                    fh.write(f"# Variables used in compose.yaml as ${{NAME}}\nTZ={tz}\n")
+                    fh.write(f"# Variables used in the compose file as ${{NAME}}\nTZ={tz}\n")
             except OSError as e:
                 self.app._result("➕ New Stack", False, f"Couldn't create {folder}: {e.strerror}")
                 return
@@ -2061,8 +2071,9 @@ echo ">>> ✅ Restored {name} — start its containers again."
                 return "The folder must be a full path."
             return None
         self.app.push_screen(bm.FormModal("➕ New compose stack", [
-            {"kind": "note", "value": "Creates <folder>/<name>/compose.yaml and a .env, then opens them in the editor. "
-                                      "Nothing starts until you ▶ Up (or Save & Apply)."},
+            {"kind": "note", "value": f"Creates <folder>/<name>/{self._compose_name()} and a .env (named like your "
+                                      "other stacks), then opens them in the editor. Nothing starts until you ▶ Up "
+                                      "(or Save & Apply)."},
             {"kind": "input", "id": "name", "label": "Stack name:", "placeholder": "e.g. jellyfin"},
             {"kind": "input", "id": "image", "label": "Image (you can change it in the editor):",
              "placeholder": "e.g. jellyfin/jellyfin:latest"},

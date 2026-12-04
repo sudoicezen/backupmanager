@@ -285,9 +285,13 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.03.54
+### 2026.12.02.10 – 2026.12.03.56
 
 **New**
+- **Prune and checks clear stale locks** (2026.12.03.56): Prune and Repository Check started from the app first remove
+  stale restic locks (left by a killed run; locks in use are never touched — for borg only when no other borg runs on
+  this computer). With 🔓 Unlock Repository → Always, scheduled prunes and checks do the same. Existing scripts are
+  updated automatically (Backrest plans once the app has your sudo password).
 - **🔓 Unlock Repository** (2026.12.03.54, ☰ Actions on the restic page — also for ⟵ Backrest plans — and the borg
   page): remove stale restic locks (safe), remove all locks, or break a borg lock; shows the lock count before and
   after. **Always unlock** option: removes stale restic locks (or a leftover borg lock when no other borg runs on this
@@ -440,6 +444,8 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
   IPs, and asks you to confirm it.
 
 **Fixed**
+- 2026.12.03.55: the progress window's red button said "Cancel Backup" for checks, restores, drills and
+  tests too; it now names the task (Cancel Check, Cancel Restore…).
 - 2026.12.03.54: Limits & Conditions with only speed limits (no hours / battery / metered rules) wrote a
   file with a bash syntax error, so those jobs' backups failed to start.
 - 2026.12.03.51: Check for Updates could report the previous version for a few minutes after a push

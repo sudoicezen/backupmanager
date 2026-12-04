@@ -285,9 +285,15 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.45
+### 2026.12.02.10 – 2026.12.04.46
 
 **New**
+- **One SSH entry in the menu** (2026.12.04.46): Security → **SSH: Hosts, Sessions, File Copy & Health** opens a page
+  with tabs along the top — 🔑 Hosts & Keys · 🖥 Sessions & Remote Systems · 📁 Copy Files (scp) · 📈 Health Monitor.
+- **📁 Copy Files (scp)**: upload a file or folder to a host, or download one, with 📂 browsing on both sides (the
+  host's folders are listed over SSH). Options: keep times & permissions, compress, speed limit. If the copy would
+  replace something that already exists you're asked first ("I agree"). Needs a key login, like every SSH feature.
+  The last 30 copies are listed; 🔁 Run Selected Again repeats one.
 - **Security → Firewall: ufw, iptables & nftables** (2026.12.04.45; the "SSH / Security" menu is now "Security"):
   - Shows what's active (ufw, firewalld, iptables variant, nftables tables, Docker, fail2ban,
     iptables-persistent, the SSH port) and lists every **collision** it finds: ufw + firewalld, nftables.service

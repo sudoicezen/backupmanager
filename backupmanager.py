@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.45"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.46"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -275,9 +275,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("Rclone: Global Sync Settings", "view-settings"),
     ],
     "cat-ssh": [
-        ("SSH: Keys, Hosts & Network Scan", "view-ssh"),
-        ("SSH: Open a Session", "view-ssh-connect"),
-        ("SSH: Remote Health Monitor", "view-health"),
+        ("SSH: Hosts, Sessions, File Copy & Health", "view-ssh"),
         ("WireGuard: VPN Tunnels", "view-wg"),
         ("Firewall: ufw, iptables & nftables", "view-firewall"),
     ],
@@ -338,7 +336,7 @@ PLUGINS: dict[str, dict] = {
     "tar": {"title": "Tar archive backups", "tools": ["zstd", "gpg"], "views": ["view-tar"]},
     "clonezilla": {"title": "Clonezilla disk images", "tools": ["clonezilla"], "views": ["view-clonezilla"]},
     "ssh": {"title": "SSH: keys, hosts, sessions & health monitor", "tools": ["ssh"],
-            "views": ["view-ssh", "view-ssh-connect", "view-health"]},
+            "views": ["view-ssh", "view-ssh-connect", "view-scp", "view-health"]},
     "wireguard": {"title": "WireGuard VPN tunnels", "tools": ["wireguard"], "views": ["view-wg"]},
     "firewall": {"title": "Firewall: ufw, iptables & nftables", "tools": ["ufw"], "views": ["view-firewall"]},
     "zfs": {"title": "ZFS pools, datasets & snapshots", "tools": ["zfs"], "views": ["view-zfs", "view-zfs-snap"]},
@@ -413,6 +411,12 @@ VIEW_TO_CATEGORY: dict[str, str] = {}
 for _cat_id, _items in CATEGORY_UTILITIES.items():
     for _label, _view_id in _items:
         VIEW_TO_CATEGORY.setdefault(_view_id, _cat_id)
+# The SSH page is one menu entry with tabs along its top; each tab is its own pane.
+SSH_TABS: list[tuple[str, str]] = [("🔑 Hosts & Keys", "view-ssh"), ("🖥 Sessions & Remote Systems", "view-ssh-connect"),
+                                   ("📁 Copy Files (scp)", "view-scp"), ("📈 Health Monitor", "view-health")]
+SUB_VIEW_LABELS = {v: f"SSH › {l.split(' ', 1)[1]}" for l, v in SSH_TABS}
+for _l, _v in SSH_TABS:
+    VIEW_TO_CATEGORY.setdefault(_v, "cat-ssh")
 
 # Checked once at startup: without these the TUI itself can't do its job
 # (manage user units, read journald, tail logs, take locks, run generated bash scripts).
@@ -454,6 +458,7 @@ VIEW_TO_DEPS: dict[str, list[str]] = {
     "view-disks": ["parted", "mount", "sudo"],
     "view-wg": ["wireguard", "iproute2", "sudo", "systemd"],
     "view-firewall": ["sudo"],
+    "view-scp": ["ssh"],
     "view-backrest": ["restic", "sudo", "systemd", "mount"],
     "view-health": ["ssh"],
     "view-perms": ["sudo", "coreutils"],
@@ -10149,7 +10154,7 @@ def probe_remote_batch(h: dict) -> dict:
 # A password is fine for setting SSH up (installing a key, an interactive session). Mounts, sync jobs, backups,
 # managing a remote system and WireGuard deployment only run against hosts that let you in with a key.
 _SSH_KEY_OK: dict[str, float] = {}
-SSH_KEY_SETUP_HINT = ("Set up a key first: Security → SSH: Keys, Hosts & Network Scan → 🔑 Set Up Key on a "
+SSH_KEY_SETUP_HINT = ("Set up a key first: Security → SSH → 🔑 Hosts & Keys → 🔑 Set Up Key on a "
                       "Host… (your password is used once, to install the key).")
 
 
@@ -13110,13 +13115,13 @@ Tokens and the SMTP password are kept readable only by you in `~/.config/backupm
   NAT) are **opt-in**, with a warning; nothing is changed otherwise.
 """,
     "view-health": """
-# SSH: Remote Health Monitor
+# SSH › Health Monitor
 
 CPU, load, memory, disk usage, network throughput, GPU (NVIDIA via `nvidia-smi`, AMD via sysfs) and
 temperature of the hosts you choose — refreshed automatically while this page is open.
 
 - **Choose Hosts…** — monitoring is **opt-in** per host (and for this computer). Untick a host to stop.
-- Hosts need a **key login** (set it up on SSH: Keys, Hosts & Network Scan); password-only hosts can't be
+- Hosts need a **key login** (set it up on SSH → 🔑 Hosts & Keys); password-only hosts can't be
   polled in the background. Nothing is installed on the hosts — a small read-only shell snippet runs over
   SSH (one connection is reused between refreshes).
 - Select a row for every disk, network interface and GPU of that host.
@@ -13269,7 +13274,10 @@ Defaults for every sync job (each job can override the timing ones in its editor
 **Save & Regenerate** rewrites every job's script and restarts real-time jobs.
 """,
     "view-ssh": """
-# SSH: Keys, Hosts & Network Scan
+# SSH › Hosts & Keys
+
+The SSH page has four tabs along its top: 🔑 Hosts & Keys · 🖥 Sessions & Remote Systems · 📁 Copy Files
+(scp) · 📈 Health Monitor.
 
 Sets up passwordless SSH logins (used by rclone SFTP remotes, Borg over `ssh://` and Restic `sftp:`).
 
@@ -13283,8 +13291,23 @@ Also here: generate or copy keys, **Test Connection**, **Open SSH Session**, **F
 addresses), root-login rules, allowed/blocked users and IP ranges. Changes are checked with
 `sshd -t`, rolled back automatically if a fresh login fails, and can be undone with one click.
 """,
+    "view-scp": """
+# SSH › Copy Files (scp)
+
+Copy files and folders to or from any SSH host from the lists (hosts set up here, rclone SFTP remotes,
+~/.ssh/config).
+
+- **⬆ Upload** — pick a local folder (📂) and optionally a file or folder inside it, then the destination
+  folder on the host (📂 browses the host's folders over SSH, or type a path).
+- **⬇ Download** — pick a file or folder on the host (📂), then the folder here to save it in.
+- Folders are copied with everything inside (-r). Options: keep times and permissions (-p), compress (-C) and a
+  speed limit in MB/s.
+- If the copy would replace something that already exists, you're asked first (type "I agree").
+- Like every SSH feature here, it needs a **key login** to the host.
+- **Recent copies** lists the last 30; 🔁 Run Selected Again repeats one.
+""",
     "view-ssh-connect": """
-# SSH: Open a Session
+# SSH › Sessions & Remote Systems
 
 Opens a normal interactive SSH session in this terminal.
 
@@ -15514,7 +15537,8 @@ def nav_location(view_id: str, via_cat: str | None = None) -> str:
     in_via = via_cat and any(v == view_id for _, v in CATEGORY_UTILITIES.get(via_cat, []))
     cat = via_cat if in_via else VIEW_TO_CATEGORY.get(view_id, "")
     cat_label = dict((c, l) for l, c in MENU_CATEGORIES).get(cat, "")
-    tool_label = dict((v, l) for l, v in CATEGORY_UTILITIES.get(cat, [])).get(view_id, view_id)
+    tool_label = dict((v, l) for l, v in CATEGORY_UTILITIES.get(cat, [])).get(view_id) or \
+        SUB_VIEW_LABELS.get(view_id, view_id)
     return f"{cat_label} › {short_tool_label(cat_label, tool_label)}"
 
 
@@ -19062,7 +19086,9 @@ class BackupManagerApp(App):
         height: 8;
         border: solid $primary;
     }
-    """
+        .ssh-tabs { height: auto; margin-bottom: 1; }
+    .ssh-tabs Button { margin-right: 1; min-width: 12; }
+"""
 
     BINDINGS = [
         Binding("q", "quit", "Quit"),
@@ -21452,6 +21478,7 @@ class BackupManagerApp(App):
                          "Host / Tags", "Timer", "Last Run"),
             "wg-table": ("Tunnel", "Role", "Address", "Port / Endpoint", "Peers", "Routing", "State", "At Boot"),
             "fw-table": ("#", "Managed by", "Rule"),
+            "scp-table": ("When", "Direction", "Host", "From", "To", "Result"),
             "wg-peers-table": ("Tunnel", "Peer / Device", "Allowed IPs", "Endpoint", "Public Key", "Deployed To"),
             "health-table": ("Host", "Status", "CPU", "Load", "Memory", "Fullest Disk", "Net ↓ / ↑", "GPU",
                              "Temp", "Updated"),
@@ -21492,6 +21519,8 @@ class BackupManagerApp(App):
             self.refresh_wg_page()
         elif view_id == "view-firewall":
             self.refresh_fw_page(prompt=False)
+        elif view_id == "view-scp":
+            self.refresh_scp_page()
         elif view_id == "view-health":
             self._health_opened()
         elif view_id == "view-disks":
@@ -26383,18 +26412,16 @@ class BackupManagerApp(App):
                 yield Button("🕘 Restore Rules…", id="btn-fw-restore")
                 yield Button("📜 Show All Rules", id="btn-fw-showall")
             with Horizontal(classes="toolbar"):
-                yield Label("ufw:", classes="inline-chk")
-                yield Button("✅ Turn On…", variant="success", id="btn-fw-ufw-on")
-                yield Button("⏹ Turn Off…", id="btn-fw-ufw-off")
-                yield Button("➕ Allow / Deny / Limit…", variant="primary", id="btn-fw-ufw-add")
-                yield Button("🗑 Delete a Rule…", variant="error", id="btn-fw-ufw-del")
-                yield Button("⚙ Defaults & Logging…", id="btn-fw-ufw-defaults")
-                yield Button("♻ Reset ufw…", variant="error", id="btn-fw-ufw-reset")
+                yield Button("✅ ufw: Turn On…", variant="success", id="btn-fw-ufw-on")
+                yield Button("⏹ ufw: Turn Off…", id="btn-fw-ufw-off")
+                yield Button("➕ ufw: Allow / Deny / Limit…", variant="primary", id="btn-fw-ufw-add")
+                yield Button("🗑 ufw: Delete a Rule…", variant="error", id="btn-fw-ufw-del")
+                yield Button("⚙ ufw: Defaults & Logging…", id="btn-fw-ufw-defaults")
+                yield Button("♻ ufw: Reset…", variant="error", id="btn-fw-ufw-reset")
             with Horizontal(classes="toolbar"):
-                yield Label("iptables:", classes="inline-chk")
-                yield Button("➕ Allow a Port…", id="btn-fw-ipt-add")
-                yield Button("🗑 Delete a Rule…", variant="error", id="btn-fw-ipt-del")
-                yield Button("💾 Make Permanent…", id="btn-fw-ipt-save")
+                yield Button("➕ iptables: Allow a Port…", id="btn-fw-ipt-add")
+                yield Button("🗑 iptables: Delete a Rule…", variant="error", id="btn-fw-ipt-del")
+                yield Button("💾 iptables: Make Permanent…", id="btn-fw-ipt-save")
             yield TextArea("", id="fw-status", read_only=True)
             yield DataTable(id="fw-table")
         with Vertical(id="view-wg", classes="view-pane"):
@@ -26420,7 +26447,20 @@ class BackupManagerApp(App):
             yield DataTable(id="wg-table")
             yield Label("Peers / devices (select one for Remove Device):", classes="section-header")
             yield DataTable(id="wg-peers-table")
+        with Vertical(id="view-scp", classes="view-pane"):
+            yield self._ssh_tabbar("view-scp")
+            yield Label("Copy files and folders to or from your SSH hosts with scp (key login only, like every other "
+                        "SSH feature). Folders are copied with everything inside. You'll be asked before anything "
+                        "existing is overwritten.", classes="hint")
+            with Horizontal(classes="toolbar"):
+                yield Button("⬆ Upload to a Host…", variant="success", id="btn-scp-up")
+                yield Button("⬇ Download from a Host…", variant="primary", id="btn-scp-down")
+                yield Button("🔁 Run Selected Again", id="btn-scp-again")
+                yield Button("🗑 Clear History", id="btn-scp-clear")
+            yield Label("Recent copies:", classes="section-header")
+            yield DataTable(id="scp-table")
         with Vertical(id="view-health", classes="view-pane"):
+            yield self._ssh_tabbar("view-health")
             yield Label("Live CPU, memory, disk, network and GPU use of the hosts you opt in. Refreshes while this "
                         "page is open; nothing is installed on the hosts.", classes="hint")
             with Horizontal(classes="toolbar"):
@@ -26432,6 +26472,239 @@ class BackupManagerApp(App):
                              id="health-interval")
             yield DataTable(id="health-table")
             yield TextArea("", id="health-detail", read_only=True)
+
+    # ----- SSH tabs + 📁 scp -----
+    def _ssh_tabbar(self, current: str) -> Horizontal:
+        return Horizontal(*[Button(lbl, id=f"btn-sshtab-{v}", variant="primary" if v == current else "default")
+                            for lbl, v in SSH_TABS], classes="ssh-tabs")
+
+    def _scp_hosts(self) -> list[dict]:
+        try:
+            self.refresh_ssh_connect()
+        except Exception:  # noqa: BLE001
+            pass
+        return [h for h in getattr(self, "sshc_hosts", []) if h.get("host") or h.get("alias")]
+
+    @staticmethod
+    def _scp_target(h: dict) -> str:
+        return h["alias"] if h.get("alias") else (f"{h['user']}@{h['host']}" if h.get("user") else h["host"])
+
+    @staticmethod
+    def _scp_args(h: dict) -> list[str]:
+        if h.get("alias"):
+            return ["-o", "BatchMode=yes"]
+        args = ["-P", str(h.get("port") or 22), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+        if h.get("key_file"):
+            args += ["-i", os.path.expanduser(h["key_file"])]
+        return args
+
+    @staticmethod
+    def _rq(path: str) -> str:
+        """Quote a remote path for the shell, keeping ~ (the home folder) working."""
+        if path in ("~", ""):
+            return "~"
+        if path.startswith("~/"):
+            return "~/" + shlex.quote(path[2:])
+        return shlex.quote(path)
+
+    def _scp_ssh(self, h: dict, cmd: str, timeout: int = 30) -> tuple[int, str]:
+        base = ["ssh", h["alias"], "-o", "BatchMode=yes"] if h.get("alias") else \
+            ssh_base_args(h, batch=True) + [self._scp_target(h)]
+        return _run_quiet(base + ["--", cmd], timeout=timeout)
+
+    def refresh_scp_page(self) -> None:
+        try:
+            t = self.query_one("#scp-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        self.scp_rows = list(reversed(self.state.get("scp_history", [])))
+        for e in self.scp_rows:
+            t.add_row(time.strftime("%m-%d %H:%M", time.localtime(e.get("when", 0))),
+                      "⬆ upload" if e["dir"] == "up" else "⬇ download", e["host_label"], e["src"][:60], e["dst"][:60],
+                      e.get("result", ""))
+        if not self.scp_rows:
+            t.add_row("", "", "No copies yet", "⬆ Upload or ⬇ Download to start", "", "")
+
+    def _handle_scp_button(self, bid: str) -> bool:
+        if bid.startswith("btn-sshtab-"):
+            self._switch_to_view(bid[len("btn-sshtab-"):])
+            return True
+        if not bid.startswith("btn-scp-"):
+            return False
+        if bid in ("btn-scp-up", "btn-scp-down"):
+            self._scp_start("up" if bid == "btn-scp-up" else "down")
+        elif bid == "btn-scp-clear":
+            self.state["scp_history"] = []
+            save_state(self.state)
+            self.refresh_scp_page()
+        elif bid == "btn-scp-again":
+            e = self._table_row("scp-table", getattr(self, "scp_rows", []))
+            if e:
+                h = next((x for x in self._scp_hosts() if self._scp_target(x) == e["target"]), None)
+                if not h:
+                    self._result("📁 scp", False, f"{e['host_label']} isn't in the host list any more.")
+                    return True
+                self._scp_check_and_run(h, e["dir"], e["src"], e["dst"], e.get("opts", {}))
+        return True
+
+    def _scp_start(self, direction: str) -> None:
+        hosts = self._scp_hosts()
+        if not hosts:
+            self._result("📁 scp", False, "No SSH hosts yet — set one up on 🔑 Hosts & Keys (🔑 Set Up Key on a "
+                         "Host…).")
+            return
+        opts = [(f"{h.get('alias') or h['host']}  ({self._scp_target(h)}, {h.get('from', '')})", str(i))
+                for i, h in enumerate(hosts)]
+
+        def picked(v: dict | None) -> None:
+            if not v:
+                return
+            h = hosts[int(v["h"])]
+            why = ssh_host_problem(h)
+            if why:   # same rule as every other SSH feature: key login only
+                self._result("SSH key required", False, f"Copying files needs a key login to "
+                             f"{self._scp_target(h)}. {why}")
+                return
+            self._scp_form(h, direction)
+        self.push_screen(FormModal("⬆ Upload to which host?" if direction == "up" else "⬇ Download from which host?",
+                                   [{"kind": "select", "id": "h", "label": "Host:", "options": opts,
+                                     "value": opts[0][1]}], "Next ›", "primary"), picked)
+
+    def _scp_remote_browse(self, h: dict, start: str, then) -> None:
+        """Walk folders on the host (ls over ssh) and pick one — or a file when downloading."""
+        def show(path: str) -> None:
+            rc, out = self._scp_ssh(h, f"cd {self._rq(path)} 2>/dev/null && pwd && ls -1Ap")
+            if rc != 0 or not out.strip():
+                self._result("📂 Browse", False, f"Couldn't list {path} on {self._scp_target(h)}: "
+                             f"{out.strip()[-200:]}")
+                return
+            lines = out.splitlines()
+            cwd, entries = lines[0], [x for x in lines[1:] if x]
+            dirs = [x[:-1] for x in entries if x.endswith("/")]
+            files = [x for x in entries if not x.endswith("/")]
+            items = [(f"✅ Use this folder: {cwd}", lambda: then(cwd))]
+            if cwd != "/":
+                items.append(("⬆ ..", lambda: show(os.path.dirname(cwd.rstrip("/")) or "/")))
+            items += [(f"📁 {d}/", (lambda d=d: show(os.path.join(cwd, d)))) for d in dirs[:150]]
+            items += [(f"📄 {f}", (lambda f=f: then(os.path.join(cwd, f)))) for f in files[:150]]
+            self._menu_fns(f"📂 {self._scp_target(h)}:{cwd}", items)
+        show(start or "~")
+
+    def _scp_form(self, h: dict, direction: str, prefill: dict | None = None) -> None:
+        pf = prefill or {}
+        chosen = {"local": pf.get("local", str(HOME)), "remote": pf.get("remote", "")}
+
+        def browse_local(modal) -> None:
+            def got(path: str | None) -> None:
+                if path:
+                    chosen["local"] = path
+                    modal.set_status("blocal", f"→ {path}")
+            self.push_screen(FolderBrowserModal(LOCAL_SOURCE, "Local disk", chosen["local"],
+                                                title="📂 Folder on this computer"), got)
+
+        def browse_remote(modal) -> None:
+            def got(path: str) -> None:
+                chosen["remote"] = path
+                modal.set_status("bremote", f"→ {path}")
+            self._scp_remote_browse(h, chosen["remote"] or "~", got)
+
+        if direction == "up":
+            fields = [
+                {"kind": "button", "id": "blocal", "label": "📂 Local folder…", "status": f"→ {chosen['local']}",
+                 "on_press": browse_local},
+                {"kind": "input", "id": "name", "label": "…and the file or folder inside it to send (blank = the whole "
+                                                         "folder above):", "value": pf.get("name", "")},
+                {"kind": "button", "id": "bremote", "label": f"📂 Destination folder on {self._scp_target(h)}…",
+                 "status": f"→ {chosen['remote'] or '(your home folder there)'}", "on_press": browse_remote},
+                {"kind": "input", "id": "remote", "label": "…or type the destination folder there:", "value": ""},
+            ]
+        else:
+            fields = [
+                {"kind": "button", "id": "bremote", "label": f"📂 File or folder on {self._scp_target(h)}…",
+                 "status": f"→ {chosen['remote'] or '(pick one)'}", "on_press": browse_remote},
+                {"kind": "input", "id": "remote", "label": "…or type its path there:", "value": ""},
+                {"kind": "button", "id": "blocal", "label": "📂 Save into this folder here…",
+                 "status": f"→ {chosen['local']}", "on_press": browse_local},
+            ]
+        fields += [
+            {"kind": "checkbox", "id": "preserve", "value": True, "label": "Keep modification times and permissions (-p)"},
+            {"kind": "checkbox", "id": "compress", "value": False, "label": "Compress on the way (-C) — helps on slow links"},
+            {"kind": "input", "id": "limit", "label": "Speed limit in MB/s (blank = none):", "value": ""},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if v["limit"].strip() and not re.fullmatch(r"\d+(\.\d+)?", v["limit"].strip()):
+                return "Speed limit: a number of MB/s."
+            if direction == "down" and not (v.get("remote", "").strip() or chosen["remote"]):
+                return "Pick the file or folder to download (📂) or type its path."
+            if direction == "up":
+                src = os.path.join(chosen["local"], v["name"].strip()) if v["name"].strip() else chosen["local"]
+                if not os.path.exists(os.path.expanduser(src)):
+                    return f"{src} doesn't exist here."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            o = {"preserve": v["preserve"], "compress": v["compress"], "limit": v["limit"].strip()}
+            remote = v.get("remote", "").strip() or chosen["remote"]
+            if direction == "up":
+                src = os.path.expanduser(os.path.join(chosen["local"], v["name"].strip()) if v["name"].strip()
+                                         else chosen["local"])
+                self._scp_check_and_run(h, "up", src, remote or "~", o)
+            else:
+                self._scp_check_and_run(h, "down", remote, chosen["local"], o)
+
+        self.push_screen(FormModal(("⬆ Upload to " if direction == "up" else "⬇ Download from ") + self._scp_target(h),
+                                   fields, "Copy", "success", validate), go)
+
+    def _scp_check_and_run(self, h: dict, direction: str, src: str, dst: str, o: dict) -> None:
+        """Find out whether the copy would overwrite something, ask if so, then copy."""
+        name = os.path.basename(src.rstrip("/")) or src
+        if direction == "up":
+            rc, out = self._scp_ssh(h, f"cd {self._rq(dst)} 2>/dev/null && "
+                                       f"test -e {shlex.quote(name)} && echo EXISTS || echo FREE")
+            exists = "EXISTS" in out
+            where = f"{self._scp_target(h)}:{dst.rstrip('/')}/{name}"
+        else:
+            exists = os.path.exists(os.path.join(dst, name))
+            where = os.path.join(dst, name)
+        if exists:
+            self._confirm("Overwrite?", f"{where} already exists. Copying replaces it — and for a folder, the files "
+                          "with the same names inside it.", "Overwrite", lambda: self._scp_run(h, direction, src, dst, o))
+        else:
+            self._scp_run(h, direction, src, dst, o)
+
+    def _scp_run(self, h: dict, direction: str, src: str, dst: str, o: dict) -> None:
+        t = self._scp_target(h)
+        args = ["scp"] + self._scp_args(h) + ["-r"]
+        if o.get("preserve"):
+            args.append("-p")
+        if o.get("compress"):
+            args.append("-C")
+        if o.get("limit"):
+            args += ["-l", str(int(float(o["limit"]) * 8192))]     # scp counts Kbit/s
+        rsrc = f"{t}:{src}" if direction == "down" else src
+        rdst = f"{t}:{dst}" if direction == "up" else dst
+        args += [rsrc, rdst]
+        hist = self.state.setdefault("scp_history", [])
+        entry = {"when": time.time(), "dir": direction, "target": t, "host_label": h.get("alias") or h["host"],
+                 "src": src, "dst": dst, "opts": o, "result": "⏳"}
+        hist.append(entry)
+        del hist[:-30]
+        save_state(self.state)
+        self.refresh_scp_page()
+
+        def work() -> None:
+            rc, out = _run_quiet(args, timeout=24 * 3600)
+            entry["result"] = "✅" if rc == 0 else "❌"
+            save_state(self.state)
+            self.call_from_thread(self.refresh_scp_page)
+            self.call_from_thread(self._result, "📁 " + ("Uploaded" if direction == "up" else "Downloaded"), rc == 0,
+                                  (f"{rsrc}\n→ {rdst}" if rc == 0 else f"scp failed (exit {rc}):\n{out.strip()[-1500:]}"))
+        self.set_status(f"📁 Copying {os.path.basename(src.rstrip('/'))} {'to' if direction == 'up' else 'from'} {t}…")
+        self.run_worker(work, thread=True, group="scp")
 
     # ----- 🔥 Firewall -----
     def refresh_fw_page(self, prompt: bool = True) -> None:
@@ -27362,7 +27635,7 @@ class BackupManagerApp(App):
                 pass
         hosts = [h for h in getattr(self, "sshc_hosts", []) if h.get("host")]
         if not hosts:
-            self._show_text("No SSH hosts", "Add hosts on 'SSH: Keys, Hosts & Network Scan' first.")
+            self._show_text("No SSH hosts", "Add hosts on SSH → 🔑 Hosts & Keys first.")
             return
         fields: list[dict] = [{"kind": "note", "value": f"Each ticked host gets its own key and address in "
                                                         f"[bold]{t['name']}[/bold], its config is copied to "
@@ -31112,7 +31385,8 @@ class BackupManagerApp(App):
             return True
         if self._handle_disks_button(bid) or self._handle_perms_button(bid):
             return True
-        if self._handle_fw_button(bid) or self._handle_wg_button(bid) or self._handle_health_button(bid):
+        if self._handle_scp_button(bid) or self._handle_fw_button(bid) or self._handle_wg_button(bid) or \
+                self._handle_health_button(bid):
             return True
         if self._handle_backrest_button(bid):
             return True
@@ -32564,6 +32838,7 @@ class BackupManagerApp(App):
     # =========================================================================================
     def _compose_ssh_pane(self) -> ComposeResult:
         with Vertical(id="view-ssh", classes="view-pane"):
+            yield self._ssh_tabbar("view-ssh")
             yield Label(
                 "Set up passwordless SSH logins (used by rclone SFTP remotes, Borg over ssh:// and restic sftp:). "
                 "After a key is set up on a host you'll be offered an rclone remote for it. To lock a host's SSH "
@@ -32594,6 +32869,7 @@ class BackupManagerApp(App):
 
     def _compose_ssh_connect_pane(self) -> ComposeResult:
         with Vertical(id="view-ssh-connect", classes="view-pane"):
+            yield self._ssh_tabbar("view-ssh-connect")
             yield Label("Open an interactive SSH session with any host you've set up here, any rclone SFTP remote, "
                         "or any host named in ~/.ssh/config. The app steps aside while you're connected; type "
                         "'exit' (or press Ctrl+D) to come back.", classes="hint")
@@ -32636,7 +32912,7 @@ class BackupManagerApp(App):
             t.add_row(name, h.get("host") or "-", h.get("user") or "(default)", str(h.get("port") or 22),
                       h.get("key_file") or "(default)", h["from"], remote_status_text(known.get(self._remote_key(h))))
         if not rows:
-            t.add_row("No hosts yet", "-", "-", "-", "-", "Add some on 'SSH: Keys, Hosts & Network Scan'", "")
+            t.add_row("No hosts yet", "-", "-", "-", "-", "Add some on SSH → 🔑 Hosts & Keys", "")
 
     def _ssh_open_session(self, h: dict, command: str = "") -> None:
         args = ssh_session_command(h, command)
@@ -32831,7 +33107,7 @@ class BackupManagerApp(App):
     def _deploy_dialog(self) -> None:
         hosts = [h for h in getattr(self, "sshc_hosts", []) if h.get("host")]
         if not hosts:
-            self.set_status("No hosts yet — add some on 'SSH: Keys, Hosts & Network Scan' first.")
+            self.set_status("No hosts yet — add some on SSH → 🔑 Hosts & Keys first.")
             return
         sel = self._query_selected_sshc_index()
         fields = [{"kind": "note", "value": f"Installs or updates backupmanager {APP_VERSION} at {REMOTE_SCRIPT} on each "
@@ -33200,7 +33476,7 @@ class BackupManagerApp(App):
 
         def handle(v: dict | None) -> None:
             if v is None:
-                self.set_status(f"No rclone remote created for {host}. You can do it later from SSH → Keys, Hosts & Network Scan.")
+                self.set_status(f"No rclone remote created for {host}. You can do it later from SSH → 🔑 Hosts & Keys.")
                 return
             if not self.require_dep_ids(["rclone"], "rclone remote"):
                 return

@@ -206,3 +206,14 @@ def test_backrest_real_paths_script():
     assert "bm-realpaths" in new and "mount -o bind" not in new
     assert "/home/u/docker/sonarr/logs" in new and "/mnt/pool/photos" in new
     assert BM.br_live_paths(job) == ["/home/u/docker/sonarr", "/mnt/pool/photos"]
+
+
+async def test_detached_task_runs_and_is_watchable():
+    import os
+    d = BM.task_start("t", ["bash", "-c", "echo hello $FOO; exit 3"], {**os.environ, "FOO": "bar"}, {"slug": "x"})
+    assert d
+    rc = await BM.TaskProc(d).wait()
+    assert rc == 3
+    assert "hello bar" in (BM.Path(d) / "log").read_text()
+    assert not (BM.Path(d) / "env").exists()
+    assert BM.task_start("t", ["bash", "-c", "sudo -n true"], {}, {}) is None

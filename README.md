@@ -285,7 +285,7 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.12
+### 2026.12.02.10 – 2026.12.04.13
 
 **New**
 - **Protect scheduled config backups** (2026.12.04.11): when a scheduled config backup saves to a local folder, the
@@ -494,6 +494,9 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
   IPs, and asks you to confirm it.
 
 **Fixed**
+- 2026.12.04.13: renaming or copying a remote failed with "command config needs 0 arguments maximum" — rclone has
+  no rename / copy command (only its interactive menu does), so the app now edits rclone.conf itself (a backup is
+  kept as rclone.conf.bak-backupmanager; password-protected configs are refused).
 - 2026.12.04.08: changing a remote gave little or no feedback (and a rename asked to scan for backups instead of
   confirming) — editing, renaming, copying, reconnecting, creating a remote and switching Backrest plans to your
   rclone config now show a notification and a result window (2026.12.04.09: also when there's nothing to switch).

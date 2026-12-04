@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.12"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.13"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -4433,6 +4433,43 @@ def br_confs_with_remote(state: dict, name: str) -> dict[str, list[str]]:
         if t and name in rclone_conf_sections(t):
             out.setdefault(j["rclone_conf"], []).append(j["name"])
     return out
+
+
+
+def rclone_conf_rename(path: str, old: str, new: str, copy: bool = False, sudo: bool = False) -> tuple[bool, str]:
+    """Rename (or copy) a remote by editing rclone.conf — rclone has no non-interactive rename / copy command.
+    A backup of the file is kept as <file>.bak-backupmanager."""
+    text = read_maybe_root(path) if sudo else (Path(path).read_text() if Path(path).exists() else None)
+    if text is None:
+        return False, f"couldn't read {path}"
+    if rclone_conf_encrypted(text):
+        return False, "the rclone config is password-protected — rename it with the classic 'rclone config'"
+    secs = rclone_conf_sections(text)
+    if old not in secs:
+        return False, f"there's no remote called {old} in {path}"
+    if new in secs:
+        return False, f"a remote called {new} already exists in {path}"
+    hdr = re.compile(r"^\[" + re.escape(old) + r"\]\s*$", re.M)
+    if copy:
+        body = secs[old].split("\n", 1)[1] if "\n" in secs[old] else ""
+        out = text.rstrip("\n") + f"\n\n[{new}]\n{body}"
+    else:
+        out = hdr.sub(f"[{new}]", text, count=1)
+    out = out if out.endswith("\n") else out + "\n"
+    if sudo:
+        subprocess.run(["sudo", "-n", "cp", "-p", path, path + ".bak-backupmanager"], capture_output=True)
+        st = subprocess.run(["sudo", "-n", "stat", "-c", "%a %u %g", path], capture_output=True, text=True).stdout.split()
+        ok, err = _sudo_install_file(out, Path(path), st[0] if st else "600")
+        if ok and len(st) == 3:
+            subprocess.run(["sudo", "-n", "chown", f"{st[1]}:{st[2]}", path], capture_output=True)
+        return ok, err or ("copied" if copy else "renamed")
+    p = Path(path)
+    shutil.copy2(p, str(p) + ".bak-backupmanager")
+    tmp = p.with_name(p.name + ".tmp-backupmanager")
+    tmp.write_text(out)
+    os.chmod(tmp, p.stat().st_mode & 0o777)
+    os.replace(tmp, p)
+    return True, "copied" if copy else "renamed"
 
 
 
@@ -26443,11 +26480,12 @@ class BackupManagerApp(App):
                     json.dumps(j))) and not self._prime_sudo():
                 self.set_status("Rename cancelled — the Backrest plans that use this remote need your sudo password.")
                 return
-            rc, out = _run_quiet(["rclone", "config", how, name, new], timeout=60)
+            cok, out = rclone_conf_rename(str(rclone_config_path()), name, new, copy=how == "copy")
+            rc = 0 if cok else 1
             self._rclone_after_change(names | {new}, scan=False)
             if rc != 0:
                 self._result(f"{'Rename' if how == 'rename' else 'Copy'} {name}:", False,
-                             f"rclone couldn't {how} it:\n\n{out.strip()[-1500:]}")
+                             f"Couldn't {how} it: {out}")
                 return
             also: set[str] = set()
             br_msgs: list[str] = []
@@ -26456,13 +26494,12 @@ class BackupManagerApp(App):
                     br_msgs.append("⚠️ Backrest's rclone config: no sudo password — not renamed there")
                 else:
                     for conf in br_confs:
-                        r2 = subprocess.run(["sudo", "-n", "rclone", "--config", conf, "config", "rename", name, new],
-                                            capture_output=True, text=True, timeout=60)
-                        if r2.returncode == 0:
+                        bok, bmsg = rclone_conf_rename(conf, name, new, sudo=os.geteuid() != 0)
+                        if bok:
                             also.add(conf)
                             br_msgs.append(f"✅ renamed in {conf}")
                         else:
-                            br_msgs.append(f"❌ {conf}: {(r2.stderr or r2.stdout).strip()[-150:]}")
+                            br_msgs.append(f"❌ {conf}: {bmsg}")
                 carry = True
             if not carry:
                 self._result(f"{'Renamed' if how == 'rename' else 'Copied'} {name}:", True,

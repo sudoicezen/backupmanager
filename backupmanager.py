@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.27"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.28"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -20215,7 +20215,8 @@ class BackupManagerApp(App):
     def _cfgbak_places(self) -> list[tuple[str, str]]:
         """Every place config backups are known to live: the Location / Folder at the top, the default folder,
         and every schedule's destinations."""
-        places = [(LOCAL_SOURCE, str(CFGBAK_DEFAULT_DIR))] + list(getattr(self, "cfgbak_extra_places", []))
+        places = [(LOCAL_SOURCE, str(CFGBAK_DEFAULT_DIR))] + list(getattr(self, "cfgbak_extra_places", [])) + \
+            [tuple(x) for x in self.state.get("cfgbak_places", [])]
         for j in self.state.get("cfgbak_jobs", []):
             places += [(d["source"], d["folder"]) for d in j.get("dests", [])]
         if not self.state.get("cfgbak_jobs"):   # e.g. right after a reinstall: look on every remote too
@@ -20308,14 +20309,33 @@ class BackupManagerApp(App):
         counts: dict[str, int] = {}
         for e in entries:
             counts[e["cat"]] = counts.get(e["cat"], 0) + 1
-        dest_opts = [(f"💻 This computer — {CFGBAK_DEFAULT_DIR}", f"{LOCAL_SOURCE}|{CFGBAK_DEFAULT_DIR}")] + [
-            (f"☁️ {source_location(r['name'], self._cfgbak_remote_folder(r['name']))}",
-             f"{r['name']}|{self._cfgbak_remote_folder(r['name'])}") for r in self.remotes_list] + [
-            ("💽 Another local folder (USB drive…) — type it below", "__other__")]
+        src_opts = [("💻 This computer / USB drive", LOCAL_SOURCE)] + [
+            (f"☁️ {r['name']} ({r.get('type', '')})", r["name"]) for r in self.remotes_list]
+        chosen: dict[str, str] = {}   # folder picked with 📂, per location
+
+        def default_folder(src: str) -> str:
+            return str(CFGBAK_DEFAULT_DIR) if src == LOCAL_SOURCE else self._cfgbak_remote_folder(src)
+
+        def browse(modal) -> None:
+            src = modal.collect().get("src") or LOCAL_SOURCE
+            if src != LOCAL_SOURCE and not self.require_dep_ids(["rclone"], "Browse a remote"):
+                return
+
+            def picked(path: str | None) -> None:
+                if path is None:
+                    return
+                chosen[src] = path
+                modal.set_status("browse", f"→ {source_location(src, path)}")
+
+            start = chosen.get(src, default_folder(src) if src == LOCAL_SOURCE else "")
+            self.push_screen(FolderBrowserModal(src, "Local disk" if src == LOCAL_SOURCE else src, start,
+                                                title="📂 Save the config backup in…"), picked)
+
         fields: list[dict] = [
-            {"kind": "select", "id": "dest", "label": "Save to:", "options": dest_opts, "value": dest_opts[0][1]},
-            {"kind": "input", "id": "other", "label": "Other local folder (only for 'Another local folder'):",
-             "value": "", "placeholder": "/media/you/USB/backupmanager-config-backups"},
+            {"kind": "select", "id": "src", "label": "Save to:", "options": src_opts, "value": LOCAL_SOURCE},
+            {"kind": "button", "id": "browse", "label": "📂 Browse for the folder…",
+             "status": f"→ {CFGBAK_DEFAULT_DIR} (default — on a remote: its {CFGBAK_REMOTE_FOLDER} folder)",
+             "on_press": browse},
             {"kind": "note", "value": "[bold]Include:[/bold]"},
         ]
         for cat, label in CFGBAK_CATEGORIES:
@@ -20353,12 +20373,16 @@ class BackupManagerApp(App):
             if v is None:
                 return
             cats = {c for c in counts if v.get(f"cat-{c}")}
-            if v["dest"] == "__other__":
-                src, folder = LOCAL_SOURCE, os.path.expanduser(v["other"].strip())
-            else:
-                src, folder = v["dest"].split("|", 1)
+            src = v.get("src") or LOCAL_SOURCE
+            folder = chosen.get(src) or default_folder(src)
             if src != LOCAL_SOURCE and not self.require_dep_ids(["rclone"], "Upload config backup"):
                 return
+            # remember a folder picked by hand, so the backups list keeps showing what's in it
+            if (src, folder) != (src, default_folder(src)):
+                known = self.state.setdefault("cfgbak_places", [])
+                if [src, folder] not in known:
+                    known.append([src, folder])
+                    save_state(self.state)
             pw = v["pw1"] if v["encrypt"] == "gpg" else ""
             if pw and not self.require_dep_ids(["gpg"], "Encrypt config backup"):
                 return

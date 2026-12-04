@@ -285,9 +285,12 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.27
+### 2026.12.02.10 – 2026.12.04.28
 
 **New**
+- **Back Up Config Now: pick the place and browse** (2026.12.04.28): a Save to drop-down (this computer / USB drive or
+  any remote) and 📂 Browse for the folder…; without browsing it uses the default folder there. Folders picked by hand
+  stay in the backups list.
 - **Two kinds of config backup schedule** (2026.12.04.26): 💻 *On this computer* (default folder filled in) with an
   optional "also copy every new backup to" list of remotes / other folders, or ☁️ *Straight to remotes* with an
   optional (on by default) copy on this computer. Each run saves the archive to every destination itself, so no

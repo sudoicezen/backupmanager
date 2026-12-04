@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.03.55"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.03.57"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3087,7 +3087,9 @@ fi
 
 case "$1" in
   --snapshots) exec restic {flags} snapshots --host {host} {('--tag ' + first_tag) if first_tag else ''} ;;
-  --prune) exec restic {flags} prune --max-unused {int(job.get('max_unused', 10))}% ;;
+  --prune)
+{stale_unlock_bash(str(unlock_flag_path("backrest", job)), "restic " + flags, "    ")}
+    exec restic {flags} prune --max-unused {int(job.get('max_unused', 10))}% ;;
   --restore) exec restic {flags} restore "$2" --target "$3" ${{4:+--include "$4"}} ;;
 esac
 
@@ -7207,6 +7209,7 @@ if [[ "$1" == "--prune-only" ]]; then
     for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         use_repo "$i"
         ensure_repo prune || {{ RC_ALL=1; continue; }}
+{stale_unlock_bash(str(HOOKS_DIR / f"restic-backup-{slug}.unlock"), "restic", "        ")}
         log_line "Running manual forget & prune for '{slug}' on $RESTIC_REPOSITORY..."
         restic forget --prune --tag "{slug}" --group-by host,tags --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY" >>"$RUN_LOG" 2>&1 || RC_ALL=1
     done
@@ -7716,6 +7719,9 @@ case "$1" in
         for (( i = 0; i < N_REPOS; i++ )); do
             use_repo "$i"
             repo_ready || {{ RC_ALL=1; continue; }}
+            [[ -n "${{BORG_REPO:-}}" ]] && {{
+{borg_unlock_bash('"' + _bash_dq(str(HOOKS_DIR)) + '/borg-backup-$JOB_SLUG.unlock"', "borg", "            ", raw=True)}
+            }}
             log_line "Running manual prune for '$JOB_SLUG' on $TARGET_NAME..."
             prune_current || RC_ALL=1
         done
@@ -12523,11 +12529,14 @@ def check_script(kind: str, job: dict, state: dict) -> str:
     for repo, pf in repos:
         if kind in ("restic", "backrest"):
             env = f"RESTIC_REPOSITORY={q(repo)}" + (f" RESTIC_PASSWORD_FILE={q(pf)}" if pf else "")
-            cmd = f"env {env} restic check" + (f" --read-data-subset={pct}%" if pct else "")
+            rflags = " ".join(q(f) for f in job.get("repo_flags", [])) if kind == "backrest" else ""
+            body.append(stale_unlock_bash(str(unlock_flag_path(kind, job)), f"env {env} restic {rflags}".rstrip()))
+            cmd = f"env {env} restic {rflags} check".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
         elif kind == "borg":
-            cmd = (f"env BORG_REPO={q(repo)} BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf or ''))} "
-                   f"BORG_RSH='ssh -o BatchMode=yes' BORG_RELOCATED_REPO_ACCESS_IS_OK=yes borg check"
-                   + (" --verify-data" if c.get("thorough") else ""))
+            benv = (f"env BORG_REPO={q(repo)} BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf or ''))} "
+                    f"BORG_RSH='ssh -o BatchMode=yes' BORG_RELOCATED_REPO_ACCESS_IS_OK=yes")
+            body.append(borg_unlock_bash(str(unlock_flag_path(kind, job)), f"{benv} borg"))
+            cmd = f"{benv} borg check" + (" --verify-data" if c.get("thorough") else "")
         elif kind == "kopia":
             cmd = (f"env KOPIA_CONFIG_PATH={q(str(kopia_config_path(job, repo)))} KOPIA_PASSWORD=\"$(cat {q(pf or '')})\" "
                    f"KOPIA_CHECK_FOR_UPDATES=false kopia snapshot verify --verify-files-percent={pct}")
@@ -12664,7 +12673,7 @@ def regenerate_br_scripts_for_levels(state: dict) -> int:
     n = 0
     for job in state.get("backrest_jobs", []):
         rc, t = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")], timeout=10)
-        if rc == 0 and "discord-levels" not in t:
+        if rc == 0 and ("discord-levels" not in t or "bm-stale-unlock" not in t):
             ok, _m = install_br_job(job, None)
             n += ok
     return n
@@ -12789,7 +12798,7 @@ def last_backup_results(kind: str, job: dict) -> dict:
                       key=lambda p: p.stat().st_mtime, reverse=True)[:40]
     except OSError:
         logs = []
-    res = {"last_time": None, "last_ok": None, "last_success": None}
+    res = {"last_time": None, "last_ok": None, "last_success": None, "needs_repair": False}
     for i, lp in enumerate(logs):
         try:
             with open(lp, "rb") as fh:
@@ -12802,6 +12811,8 @@ def last_backup_results(kind: str, job: dict) -> dict:
         if i == 0:
             res["last_time"] = lp.stat().st_mtime
             res["last_ok"] = True if ok and not bad else (False if bad else None)
+            res["needs_repair"] = kind in ("restic", "backrest") and not (ok and not bad) and \
+                bool(RESTIC_REPAIR_RE.search(tail))
         if ok and not bad:
             res["last_success"] = lp.stat().st_mtime
             break
@@ -12842,13 +12853,14 @@ def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dic
         rows.append({"kind": "restic (Backrest)" if kind == "backrest" else kind, "kind_raw": kind,
                      "name": j.get("plan_id") or j["name"], "job": j, "schedule": sched, "age": age, "stale": stale,
                      "last_ok": r["last_ok"], "last_time": r["last_time"], "last_success": r["last_success"],
+                     "needs_repair": r.get("needs_repair", False),
                      "check": " · ".join(x for x in (last_check_result(kind, j), last_drill_result(kind, j)) if x),
                      "size": sz.get("bytes"), "growth": size_growth(sz), "key": key})
     return rows
 
 
 def health_flag(r: dict) -> str:
-    if r["last_ok"] is False or "❌" in (r.get("check") or ""):
+    if r["last_ok"] is False or r.get("needs_repair") or "❌" in (r.get("check") or ""):
         return "❌"
     if r["stale"]:
         return "⚠️"
@@ -12859,6 +12871,8 @@ def health_cell(r: dict) -> str:
     """Short text for a jobs table: ✅ ok 5h ago / ⚠️ overdue / ❌ last run failed / ○ never run."""
     f = health_flag(r)
     if f == "❌":
+        if r.get("needs_repair"):
+            return "❌ index damaged — ☰ Actions → Repair"
         return "❌ last run failed" if r["last_ok"] is False else "❌ " + next(
             x.strip() for x in r["check"].split("·") if "❌" in x).replace("❌", "").strip()
     if f == "⚠️":
@@ -13072,6 +13086,17 @@ def limits_script(kind: str, lim: dict, job: dict | None = None) -> str:
 def install_limits(kind: str, job: dict) -> tuple[bool, str]:
     lim = job.get("limits") or {}
     path = limits_path(kind, job)
+    flag = unlock_flag_path(kind, job)
+    if kind == "backrest":
+        if lim.get("auto_unlock"):
+            _sudo_install_file("", flag, "0600")
+        else:
+            subprocess.run(["sudo", "-n", "rm", "-f", str(flag)], capture_output=True)
+    elif lim.get("auto_unlock"):
+        HOOKS_DIR.mkdir(parents=True, exist_ok=True)
+        flag.touch()
+    else:
+        flag.unlink(missing_ok=True)
     active = any(lim.get(k) for k in ("up_kib", "down_kib", "window", "battery", "metered", "auto_unlock")) or \
         lim.get("low_priority", True)
     if kind == "backrest":
@@ -13086,6 +13111,55 @@ def install_limits(kind: str, job: dict) -> tuple[bool, str]:
     HOOKS_DIR.mkdir(parents=True, exist_ok=True)
     path.write_text(limits_script(kind, lim, job))
     return True, "Saved."
+
+
+# --- stale-lock removal before prune / check (☰ Actions → Unlock Repository → Always) ---
+def unlock_flag_path(kind: str, job: dict) -> Path:
+    return Path(str(pre_hook_path(kind, job))[:-len(".pre.sh")] + ".unlock")
+
+
+def stale_unlock_bash(flag: str, restic_cmd: str = "restic", indent: str = "", raw: bool = False) -> str:
+    """Remove stale restic locks when 'always unlock' is on for the job (flag file) or the app asks (BM_UNLOCK=1).
+    Stale = the process that made the lock is gone, or it's older than 30 minutes; locks in use are never touched."""
+    flag = flag if raw else shlex.quote(flag)
+    return (f'{indent}if [[ "${{BM_UNLOCK:-0}}" == 1 || -f {flag} ]]; then   # bm-stale-unlock\n'
+            f'{indent}    echo "$(date): removing stale locks (restic unlock)…"\n'
+            f'{indent}    {restic_cmd} unlock 2>&1 | tail -n 3\n'
+            f'{indent}fi')
+
+
+def borg_unlock_bash(flag: str, borg_cmd: str = "borg", indent: str = "", raw: bool = False) -> str:
+    """borg can't tell a stale lock from a live one: break it only when no other borg runs on this computer."""
+    flag = flag if raw else shlex.quote(flag)
+    return (f'{indent}if [[ ( "${{BM_UNLOCK:-0}}" == 1 || -f {flag} ) ]] && ! pgrep -x borg >/dev/null; '
+            f'then   # bm-stale-unlock\n'
+            f'{indent}    echo "$(date): no other borg is running here — breaking any leftover lock"\n'
+            f'{indent}    {borg_cmd} break-lock 2>&1 | tail -n 3\n'
+            f'{indent}fi')
+
+
+def add_stale_unlock_to_scripts() -> int:
+    """Existing user scripts: remove stale locks before a manual / scheduled prune when asked."""
+    n = 0
+    for f in SCRIPTS_DIR.glob("*-backup-*.sh"):
+        try:
+            t = f.read_text()
+        except OSError:
+            continue
+        if "bm-stale-unlock" in t:
+            continue
+        flag = str(HOOKS_DIR / f"{f.stem}.unlock")
+        a = "        ensure_repo prune || { RC_ALL=1; continue; }\n"
+        b = "            repo_ready || { RC_ALL=1; continue; }\n"
+        if a in t:
+            t = t.replace(a, a + stale_unlock_bash(flag, "restic", "        ") + "\n", 1)
+        elif b in t and f.name.startswith("borg-"):
+            t = t.replace(b, b + borg_unlock_bash(flag, "borg", "            ") + "\n", 1)
+        else:
+            continue
+        f.write_text(t)
+        n += 1
+    return n
 
 
 # --- restore drills: restore a few random files and compare them with the live copies ---
@@ -14491,11 +14565,19 @@ class JobChecklistModal(ModalScreen[list[str] | None]):
             self.dismiss(chosen)
 
 
+# restic messages that mean the index (the repository's table of contents) needs repairing
+RESTIC_REPAIR_RE = re.compile(
+    r"repair index|rebuild-index|not referenced in any index|(unable to|error:?|failed to) load(ing)? index|"
+    r"error loading index|index .{0,40}(damaged|invalid|corrupt|broken)|not found in (the )?index|"
+    r"blob .{0,80}not found|missing pack|incomplete pack|pack .{0,80}(missing|not found)|"
+    r"repair snapshots", re.I)
+
+
 def task_word(title: str) -> str:
     """What a progress window is running, for its Cancel button: 'Check', 'Restore', 'Backup'…"""
     t = title.lower()
     for keys, word in ((("check",), "Check"), (("drill",), "Drill"), (("restor",), "Restore"), (("unlock",), "Unlock"),
-                       (("testing", "test "), "Test"), (("prune",), "Prune"), (("sync",), "Sync"),
+                       (("testing", "test "), "Test"), (("prune",), "Prune"), (("repair",), "Repair"), (("sync",), "Sync"),
                        (("backup", "backing up", "back up"), "Backup")):
         if any(k in t for k in keys):
             return word
@@ -17276,6 +17358,7 @@ class BackupManagerApp(App):
                     yield Button("🚦 Limits & Conditions…", id="btn-restic-limits")
                     yield Button("🧪 Restore Drill…", id="btn-restic-drill")
                     yield Button("🔓 Unlock Repository…", id="btn-restic-unlock")
+                    yield Button("🛠 Repair Repository…", id="btn-restic-repair")
                     yield Button("📥 Import from Backrest…", variant="success", id="btn-restic-backrest")
                     yield Button("Enable / Toggle Timer", variant="primary", id="btn-toggle-restic-timer")
                     yield Button("- Remove Job", variant="error", id="btn-del-restic")
@@ -17404,6 +17487,7 @@ class BackupManagerApp(App):
         threading.Thread(target=add_progress_to_restic_scripts, daemon=True).start()
         threading.Thread(target=add_pre_hook_to_scripts, daemon=True).start()
         threading.Thread(target=add_discord_levels_to_scripts, daemon=True).start()
+        threading.Thread(target=add_stale_unlock_to_scripts, daemon=True).start()
         self.call_after_refresh(self._home_running_tick)
         self._setup_ssh_tables()
 
@@ -18594,7 +18678,7 @@ class BackupManagerApp(App):
             self.set_status(f"❌ Error launching sync: {e}")
 
     async def _run_backup_with_progress(self, title: str, cmd: list[str], env: dict, log_dir: Path, slug: str,
-                                        restic: bool, job_key: str = "") -> tuple[int, str]:
+                                        restic: bool, job_key: str = "", repair_key: str = "") -> tuple[int, str]:
         """Run a backup script with a live progress window. (exit code, full output)."""
         run = {"title": title, "cancelled": False, "proc": None, "pct": None, "status": "Starting…", "tail": [],
                "job_key": job_key}
@@ -18685,6 +18769,8 @@ class BackupManagerApp(App):
             self.set_status(f"{title}: {final_msg}")
         if run["cancelled"] and rc == 0:
             rc = 130
+        if rc not in (0, 130) and not run["cancelled"] and (repair_key or job_key):
+            self._offer_repair_from_output("\n".join(out_lines), repair_key or job_key)
         return rc, "\n".join(out_lines)
 
     def action_show_progress_for(self, run: dict) -> None:
@@ -18742,7 +18828,7 @@ class BackupManagerApp(App):
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                env={**os.environ, "REPO_INDEX": str(repo_index)},
+                env={**os.environ, "REPO_INDEX": str(repo_index), "BM_UNLOCK": "1"},  # prune: stale locks only
             )
             stdout, _ = await proc.communicate()
             output = stdout.decode("utf-8", errors="replace").strip()
@@ -18757,6 +18843,7 @@ class BackupManagerApp(App):
             else:
                 last_line = output.splitlines()[-1] if output else f"Exit code {proc.returncode}"
                 self.set_status(f"❌ Restic {mode} failed for '{slug}': {last_line}")
+                self._offer_repair_from_output(output, f"restic:{slug}")
         except Exception as e:
             self.set_status(f"❌ Error running Restic {mode}: {e}")
 
@@ -22302,6 +22389,76 @@ class BackupManagerApp(App):
 
         self.push_screen(FormModal("🚦 Limits & Conditions", fields, "Save", "success", validate), go)
 
+    # ----- restic repository repair -----
+    def _offer_repair_from_output(self, text: str, key: str) -> None:
+        """A failed restic run whose output says the index is damaged or out of date: offer the repair."""
+        if not text or not RESTIC_REPAIR_RE.search(text) or ":" not in key:
+            return
+        kind, name = key.split(":", 1)
+        if kind == "br":
+            kind, job = "backrest", next((j for j in self.state.get("backrest_jobs", []) if j["name"] == name), None)
+        elif kind == "restic":
+            job = next((j for j in self.state.get("restic_jobs", []) if j["name"] == name), None)
+        else:
+            return
+        if not job:
+            return
+        hit = RESTIC_REPAIR_RE.search(text)
+        line = next((ln.strip() for ln in text.splitlines() if hit and hit.group(0) in ln), "")[:200]
+        self._confirm("🛠 The repository needs a repair",
+                      f"[bold]{job.get('plan_id') or job['name']}[/bold]: restic reports that the repository's index "
+                      f"(its table of contents) is damaged or out of date:\n\n[dim]{line}[/dim]\n\n"
+                      "Repairing the index rebuilds it from the data that's actually stored. Your backed-up data "
+                      "isn't changed. Open the repair options?", "🛠 Repair…",
+                      lambda: self._repair_dialog(kind, job), "warning")
+
+    def _repair_dialog(self, kind: str, job: dict) -> None:
+        new_cmds = restic_version() >= (0, 16, 0)
+        fields = [
+            {"kind": "note", "value": f"[bold]{job.get('plan_id') or job['name']}[/bold] — fix errors like 'pack … not "
+                                      "found in index', 'unable to load index' or check saying to run 'repair index'."},
+            {"kind": "select", "id": "action", "label": "What do you want to do?", "value": "index",
+             "options": [("🛠 Repair the index (recommended first step — safe, keeps all data)", "index"),
+                         ("🛠 Repair the index reading every pack — slow, downloads the whole repository; use when "
+                          "the normal repair wasn't enough", "allpacks"),
+                         ("⚠️ Repair snapshots — removes references to data that is truly missing (only after the "
+                          "index repair, when check still reports missing blobs)", "snapshots")]},
+            {"kind": "checkbox", "id": "check", "value": True,
+             "label": "Run a check afterwards to confirm the repository is healthy"},
+            {"kind": "note", "value": "[dim]Stale locks are removed first. Don't run this while a backup, prune or "
+                                      "check is using the repository from another computer.[/dim]"},
+        ]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            if kind == "backrest" and not self._prime_sudo():
+                return
+            ctxs = [self._restic_ctx_for_br(job)] if kind == "backrest" else \
+                [self._restic_ctx_for_job(job, i) for i in range(1, len(restic_repos(job)) + 1)]
+            a = v["action"]
+            if a == "snapshots":
+                args = ["repair", "snapshots", "--forget"]
+            else:
+                args = (["repair", "index"] if new_cmds else ["rebuild-index"]) + \
+                    (["--read-all-packs"] if a == "allpacks" else [])
+            q = shlex.join
+            parts = ["RC=0"]
+            for ctx in ctxs:
+                parts += [f"echo {shlex.quote('=== ' + ctx['repo'] + ' ===')}",
+                          f"{q(restic_ctx_cmd(ctx, 'unlock'))} 2>&1 | tail -n 2",
+                          f"echo '>>> restic {' '.join(args)}'",
+                          f"{q(restic_ctx_cmd(ctx, *args))} || RC=1"]
+                if v["check"]:
+                    parts += ["echo '>>> restic check'", f"{q(restic_ctx_cmd(ctx, 'check'))} || RC=1"]
+            parts += ['[ $RC = 0 ] && echo "=== Repair finished — the repository is OK. ===" || '
+                      'echo "=== Problems remain — see above. If check still lists missing blobs, run Repair snapshots, '
+                      'then back up again. ==="', "exit $RC"]
+            self._engine_restore_run(f"🛠 Repairing {job.get('plan_id') or job['name']}",
+                                     ["bash", "-c", "\n".join(parts)], dict(os.environ))
+
+        self.push_screen(FormModal("🛠 Repair Repository", fields, "Repair", "warning"), go)
+
     # ----- unlock repositories -----
     def _unlock_dialog(self, kind: str, job: dict) -> None:
         lim = job.setdefault("limits", {})
@@ -22312,16 +22469,18 @@ class BackupManagerApp(App):
                      "stays and the next backups fail with 'Failed to create/acquire the lock'. Breaking the lock is "
                      "only safe when no borg is using this repository — on this computer or any other.")
             opts = [("🔓 Break the lock now (nothing is using this repository)", "now"),
-                    (("⏸ Stop" if auto else "🔁 Always") + " breaking a leftover lock before each backup"
+                    (("⏸ Stop" if auto else "🔁 Always") + " breaking a leftover lock before each backup, prune and check"
                      + ("" if auto else " (only when no other borg runs on this computer)"), "auto")]
         else:
             about = ("restic locks a repository while it works. If a backup was killed (reboot, power loss, Cancel), "
                      "the lock can stay behind and later backups, prunes or checks fail with 'repository is already "
-                     "locked'. Removing stale locks — ones whose process is gone, or older than 30 minutes — is safe.")
+                     "locked'. Removing stale locks — ones whose process is gone, or older than 30 minutes — is safe. "
+                     "Prune and Check started from the app always do this first.")
             opts = [("🔓 Remove stale locks now (safe)", "now"),
                     ("⚠️ Remove ALL locks now — only if no backup, prune or check is running on this repository "
                      "from any computer", "all"),
-                    (("⏸ Stop" if auto else "🔁 Always") + " removing stale locks before each backup", "auto")]
+                    (("⏸ Stop" if auto else "🔁 Always") + " removing stale locks before each backup, prune and check",
+                     "auto")]
         fields = [
             {"kind": "note", "value": f"[bold]{job.get('plan_id') or job['name']}[/bold] — automatic unlocking is "
                                       f"[bold]{'on' if auto else 'off'}[/bold]."},
@@ -22345,8 +22504,8 @@ class BackupManagerApp(App):
                     generate_engine_backup_files(job, self.state)
                 save_state(self.state)
                 self.set_status(("✅ " if ok else "❌ ") + (
-                    "Stale locks are now removed before each backup." if lim["auto_unlock"] and not borg else
-                    "A leftover lock is now broken before each backup (when no other borg runs here)."
+                    "Stale locks are now removed before each backup, prune and check." if lim["auto_unlock"] and not borg else
+                    "A leftover lock is now broken before each backup, prune and check (when no other borg runs here)."
                     if lim["auto_unlock"] else "Automatic unlocking is off.") + ("" if ok else f" {msg}"))
                 return
             q = shlex.join
@@ -22482,16 +22641,20 @@ class BackupManagerApp(App):
                 self.set_status(f"❌ {msg}")
                 return
             log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
-            cmd = ["sudo", "-n", str(script)] if kind == "backrest" else [str(script)]
+            cmd = ["sudo", "-n", "env", "BM_UNLOCK=1", str(script)] if kind == "backrest" else \
+                ["env", "BM_UNLOCK=1", str(script)]
             self._check_run(f"🩺 Checking {job.get('plan_id') or job['name']}", cmd, log_dir,
-                            f"check-{job_stem(kind, job)}")
+                            f"check-{job_stem(kind, job)}", repair_key=(
+                                f"restic:{job['name']}" if kind == "restic" else
+                                f"br:{job['name']}" if kind == "backrest" else ""))
 
         self.push_screen(FormModal("🩺 Repository Check", fields, "Go", "primary", validate), go)
 
     @work(group="repo-check")
     async def _check_run(self, title: str, cmd: list[str], log_dir: Path, slug: str,
-                         ok_text: str = "all repositories OK") -> None:
-        rc, _o = await self._run_backup_with_progress(title, cmd, dict(os.environ), log_dir, slug, False)
+                         ok_text: str = "all repositories OK", repair_key: str = "") -> None:
+        rc, _o = await self._run_backup_with_progress(title, cmd, dict(os.environ), log_dir, slug, False,
+                                                      repair_key=repair_key)
         self.set_status(f"✅ {title}: {ok_text}." if rc == 0 else f"❌ {title}: problems found — see the window.")
         self._home_health_refresh()
 
@@ -22684,8 +22847,9 @@ class BackupManagerApp(App):
         script = str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")
         self.set_status(f"{title}…")
         rc, _out = await self._run_backup_with_progress(
-            title, ["sudo", "-n", "env", "RESTIC_PROGRESS_FPS=0.5", "BM_MANUAL=1", script, *args], dict(os.environ), BR_LOG_DIR,
-            br_unit_base(job), True, job_key=f"br:{job['name']}" if not args else "")
+            title, ["sudo", "-n", "env", "RESTIC_PROGRESS_FPS=0.5", "BM_MANUAL=1", "BM_UNLOCK=1", script, *args],
+            dict(os.environ), BR_LOG_DIR,
+            br_unit_base(job), True, job_key=f"br:{job['name']}" if not args else "", repair_key=f"br:{job['name']}")
         self.refresh_backrest_page()
         self.set_status(f"✅ {title} — done." if rc in (0, 3) else f"❌ {title} — failed (exit {rc}); see the window / log.")
 
@@ -22735,6 +22899,8 @@ class BackupManagerApp(App):
             self._drill_dialog("backrest", job)
         elif bid == "btn-br-unlock":
             self._unlock_dialog("backrest", job)
+        elif bid == "btn-br-repair":
+            self._repair_dialog("backrest", job)
         elif bid == "btn-br-presteps":
             self._presteps_dialog("backrest", job)
         elif bid == "btn-br-check":
@@ -26437,7 +26603,7 @@ class BackupManagerApp(App):
         try:
             proc = await asyncio.create_subprocess_exec(
                 str(script), *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-                env={**os.environ, "REPO_INDEX": str(repo_index)},
+                env={**os.environ, "REPO_INDEX": str(repo_index), "BM_UNLOCK": "1"},  # prune: stale locks only
             )
             stdout, _ = await proc.communicate()
         except Exception as e:
@@ -26500,7 +26666,7 @@ class BackupManagerApp(App):
         try:
             proc = await asyncio.create_subprocess_exec(
                 str(script), *list_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-                env={**os.environ, "REPO_INDEX": str(repo_index)},
+                env={**os.environ, "REPO_INDEX": str(repo_index), "BM_UNLOCK": "1"},  # prune: stale locks only
             )
             stdout, _ = await proc.communicate()
         except Exception as e:
@@ -28926,7 +29092,7 @@ class BackupManagerApp(App):
     ROW_PICK_RE = re.compile(r"selected|\bjob\b|remove|delete|edit|toggle|timer|snapshots|restore|prune|run now|"
                              r"backup now|start|stop|details|status|last log|last run|destinations|password|\bkey\b|"
                              r"\bmount\b|unmount|rename|test|enable|disable|show config|routing|wipe|forget|"
-                             r"connect|deploy|harden|manage|view script|pre-backup|repository check|retention preview|limits|drill|unlock", re.I)
+                             r"connect|deploy|harden|manage|view script|pre-backup|repository check|retention preview|limits|drill|unlock|repair", re.I)
     ROW_PICK_NOT_RE = re.compile(r"\ball\b|refresh|scan|find|install|\badd\b|\bnew\b|create|import|check now|"
                                  r"missing|update|setup|set up|browse", re.I)
 
@@ -29017,7 +29183,7 @@ class BackupManagerApp(App):
         "btn-edit-restic": "btn-br-edit", "btn-toggle-restic-timer": "btn-br-timer", "btn-del-restic": "btn-br-del",
         "btn-restic-key": "btn-br-key", "btn-prune-restic": "btn-br-prune", "btn-restic-dests": "",
         "btn-restic-presteps": "btn-br-presteps", "btn-restic-check": "btn-br-check",
-        "btn-restic-retprev": "btn-br-retprev", "btn-restic-limits": "btn-br-limits", "btn-restic-drill": "btn-br-drill", "btn-restic-unlock": "btn-br-unlock",
+        "btn-restic-retprev": "btn-br-retprev", "btn-restic-limits": "btn-br-limits", "btn-restic-drill": "btn-br-drill", "btn-restic-unlock": "btn-br-unlock", "btn-restic-repair": "btn-br-repair",
     }
 
     def _restic_row_backrest_job(self) -> dict | None:
@@ -29066,11 +29232,11 @@ class BackupManagerApp(App):
             if job:
                 self._retention_preview("restic", job)
             return
-        if bid in ("btn-restic-limits", "btn-restic-drill", "btn-restic-unlock"):
+        if bid in ("btn-restic-limits", "btn-restic-drill", "btn-restic-unlock", "btn-restic-repair"):
             job = self._table_row("restic-table", self.state.get("restic_jobs", []))
             if job:
-                {"limits": self._limits_dialog, "drill": self._drill_dialog,
-                 "unlock": self._unlock_dialog}[bid.rsplit("-", 1)[1]]("restic", job)
+                {"limits": self._limits_dialog, "drill": self._drill_dialog, "unlock": self._unlock_dialog,
+                 "repair": self._repair_dialog}[bid.rsplit("-", 1)[1]]("restic", job)
             return
         if bid in ("btn-restic-presteps", "btn-restic-check"):
             job = self._table_row("restic-table", self.state.get("restic_jobs", []))

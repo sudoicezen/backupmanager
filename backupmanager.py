@@ -18794,17 +18794,6 @@ class FormModal(ModalScreen[dict | None]):
 
 # --- MAIN TUI APP ---
 class BackupManagerApp(App):
-    def query_one(self, selector, expect_type=None):
-        """Widgets of the main pages are found even while a window is open on top (timers keep updating the
-        page underneath; App.query_one alone only looks at the window in front)."""
-        from textual.css.query import NoMatches
-        try:
-            return super().query_one(selector, expect_type) if expect_type else super().query_one(selector)
-        except NoMatches:
-            if len(self.screen_stack) > 1:
-                base = self.screen_stack[0]
-                return base.query_one(selector, expect_type) if expect_type else base.query_one(selector)
-            raise
 
     TITLE = "Backup Manager"
     SUB_TITLE = f"v{APP_VERSION} · rclone · restic · borg · kopia · snapshots"
@@ -20307,7 +20296,10 @@ class BackupManagerApp(App):
     def update_dependency_indicator(self, view_id: str | None = None) -> dict:
         report = self._dependency_report(view_id)
         self._dep_report = report
-        btn = self.query_one("#btn-check-current-deps", Button)
+        try:
+            btn = self.query_one("#btn-check-current-deps", Button)
+        except Exception:      # the page is being built or torn down
+            return report
         for cls in ("dep-ok", "dep-warn", "dep-flash-red", "dep-flash-yellow"):
             btn.remove_class(cls)
         n_bad = len(report["missing"]) + len(report["outdated"])
@@ -20329,7 +20321,10 @@ class BackupManagerApp(App):
     def _flash_dependency_indicator(self) -> None:
         if not self._dep_flashing:
             return
-        btn = self.query_one("#btn-check-current-deps", Button)
+        try:
+            btn = self.query_one("#btn-check-current-deps", Button)
+        except Exception:      # the page is being built or torn down
+            return
         if btn.has_class("dep-flash-red"):
             btn.remove_class("dep-flash-red")
             btn.add_class("dep-flash-yellow")

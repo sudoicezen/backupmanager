@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.43"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.44"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -5271,6 +5271,154 @@ def rename_remote_everywhere(state: dict, old: str, new: str, root_ok: bool,
                 hit = True
         if hit:
             report.append(f"✅ config backup {j.get('name')}: destination updated")
+    return report
+
+
+# --- a mount point moved (fstab edit): carry every job that uses paths under it along ---
+def _path_ref_re(old: str) -> re.Pattern:
+    """The local path 'old' (and anything below it) inside any text — not '/old2', not 'host:/old' (remote)."""
+    return re.compile(r"(?<![\w.:/-])" + re.escape(old.rstrip("/")) + r"(?=/|$|[\s\"',;\]\)])")
+
+
+def _path_in(obj, rx: re.Pattern, new: str):
+    if isinstance(obj, str):
+        return rx.sub(new.rstrip("/").replace("\\", "\\\\"), obj)
+    if isinstance(obj, list):
+        return [_path_in(x, rx, new) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _path_in(v, rx, new) for k, v in obj.items()}
+    return obj
+
+
+def path_users(state: dict, old: str) -> list[str]:
+    """What refers to the folder 'old' (or below it): mounts, sync / backup jobs, schedules, stacks, shares."""
+    rx = _path_ref_re(old)
+    out = []
+    names = {"mounts": "rclone mount", "syncs": "sync job", "restic_jobs": "Restic job", "backup_jobs": None,
+             "backrest_jobs": "Backrest plan", "cfgbak_jobs": "config backup schedule",
+             "snapshot_jobs": "snapshot schedule", "smb_shares": "SMB share", "nfs_exports": "NFS export"}
+    for key, word in names.items():
+        for j in state.get(key, []):
+            if rx.search(json.dumps(j)):
+                out.append(f"{word or (j.get('engine', 'borg').capitalize() + ' job')} "
+                           f"{j.get('label') or j.get('name') or j.get('id') or j.get('path')}")
+    for eng, stacks in (state.get("compose_stacks") or {}).items():
+        for n, st in stacks.items():
+            if rx.search(json.dumps(st)):
+                out.append(f"{eng} compose stack {n}")
+    return out
+
+
+def move_path_everywhere(state: dict, old: str, new: str, root_ok: bool) -> list[str]:
+    """Rewrite every job's settings and scripts from old/… to new/… (a mount point moved)."""
+    rx = _path_ref_re(old)
+    report: list[str] = []
+
+    def changed(item: dict) -> tuple[dict, bool]:
+        upd = _path_in(item, rx, new)
+        return upd, upd != item
+
+    for i, m in enumerate(state.get("mounts", [])):
+        upd, ch = changed(m)
+        if not ch:
+            continue
+        if upd.get("scope") == "system":
+            report.append(f"⚠️ rclone mount {m.get('name')}: a system service — change its mount point by hand")
+            continue
+        state["mounts"][i] = upd
+        try:
+            unit = generate_mount_service(upd)
+            run_systemctl_user("daemon-reload")
+            if upd.get("enable", True):
+                run_systemctl_user("restart", unit.name)
+            report.append(f"✅ rclone mount {upd['name']}: now mounts at {upd.get('mount_point')}")
+        except Exception as e:  # noqa: BLE001
+            report.append(f"❌ rclone mount {m.get('name')}: {e}")
+    for i, j in enumerate(state.get("syncs", [])):
+        upd, ch = changed(j)
+        if not ch:
+            continue
+        if upd.get("trigger") == "cron-root" and not root_ok:
+            report.append(f"⚠️ sync {j.get('label') or j['id']}: runs as root — open its Edit form and Save once")
+        state["syncs"][i] = upd
+        ok, msg = apply_sync_job(state, upd, j)
+        report.append(("✅ " if ok else "❌ ") + f"sync {upd.get('label') or upd['id']}: {msg}")
+    for i, j in enumerate(state.get("restic_jobs", [])):
+        upd, ch = changed(j)
+        if not ch:
+            continue
+        state["restic_jobs"][i] = upd
+        ok, _m = generate_restic_backup_files(upd, state)
+        if (upd.get("check") or {}).get("enabled"):
+            install_check("restic", upd, state)
+        report.append(("✅ " if ok else "❌ ") + f"Restic job {upd['name']}: script regenerated")
+    for i, j in enumerate(state.get("backup_jobs", [])):
+        upd, ch = changed(j)
+        if not ch:
+            continue
+        eng = j.get("engine", "borg")
+        if eng == "kopia":     # kopia's connection file is named after the repository path
+            for r_old, r_new in zip(restic_repos(j), restic_repos(upd)):
+                a, b = kopia_config_path(j, r_old["repo"]), kopia_config_path(upd, r_new["repo"])
+                try:
+                    if a.exists() and a != b:
+                        b.parent.mkdir(parents=True, exist_ok=True)
+                        b.write_text(rx.sub(new.rstrip("/"), a.read_text()))
+                        b.chmod(0o600)
+                        a.unlink()
+                except OSError as e:
+                    report.append(f"⚠️ kopia job {j['name']}: couldn't move its connection file ({e})")
+        state["backup_jobs"][i] = upd
+        ok, _m = generate_engine_backup_files(upd, state)
+        if (upd.get("check") or {}).get("enabled"):
+            install_check(eng, upd, state)
+        report.append(("✅ " if ok else "❌ ") + f"{eng} job {upd['name']}: script regenerated")
+    for i, j in enumerate(state.get("backrest_jobs", [])):
+        upd, ch = changed(j)
+        if not ch:
+            continue
+        if not root_ok:
+            report.append(f"⚠️ Backrest plan {j['name']}: needs sudo — Edit the plan and Save once")
+            continue
+        state["backrest_jobs"][i] = upd
+        ok, msg = install_br_job(upd, None)
+        if (upd.get("check") or {}).get("enabled"):
+            install_check("backrest", upd, state)
+        report.append(("✅ " if ok else "❌ ") + f"Backrest plan {upd['name']}: {msg}")
+    for i, j in enumerate(state.get("cfgbak_jobs", [])):
+        upd, ch = changed(j)
+        if ch:
+            state["cfgbak_jobs"][i] = upd
+            report.append(f"✅ config backup schedule {j.get('name')}: destination updated")
+    if state.get("cfgbak_places"):
+        state["cfgbak_places"] = _path_in(state["cfgbak_places"], rx, new)
+    for i, j in enumerate(state.get("snapshot_jobs", [])):
+        upd, ch = changed(j)
+        if ch:
+            report.append(f"⚠️ snapshot schedule {j.get('name')}: uses a path there — Edit it and Save once")
+    for eng, stacks in (state.get("compose_stacks") or {}).items():
+        for n, st in list(stacks.items()):
+            upd, ch = changed(st)
+            if ch:
+                stacks[n] = upd
+                report.append(f"✅ {eng} compose stack {n}: folder updated — its running containers still use the "
+                              "old paths until you ▶ Up the stack (Docker page)")
+    for eng, stacks in (state.get("compose_stacks") or {}).items():   # paths written inside compose files
+        for n, st in stacks.items():
+            for f in [x for x in (st.get("files") or "").split(",") if x] + \
+                    ([os.path.join(st["dir"], ".env")] if st.get("dir") else []):
+                try:
+                    if rx.search(Path(f).read_text(errors="replace")):
+                        report.append(f"⚠️ {eng} stack {n}: {os.path.basename(f)} mentions {old} — change it in "
+                                      "📝 Edit compose & .env (the editor's checks flag paths that don't exist)")
+                except OSError:
+                    pass
+    for key, word in (("smb_shares", "SMB share"), ("nfs_exports", "NFS export")):
+        for j in state.get(key, []):
+            if rx.search(json.dumps(j)):
+                report.append(f"⚠️ {word} {j.get('name') or j.get('path')}: shares a folder there — remove it and "
+                              "share the new path (Samba / NFS keep their own config)")
+    save_state(state)
     return report
 
 
@@ -20831,6 +20979,32 @@ class BackupManagerApp(App):
             return
         proceed()
 
+    def _save_mount_then_carry(self, old_mount: dict, res: dict) -> None:
+        """An rclone mount moved to another folder: offer to move the jobs that use the old folder with it."""
+        old, new = (old_mount.get("mount_point") or "").rstrip("/"), (res.get("mount_point") or "").rstrip("/")
+        users = [u for u in path_users(self.state, old) if not u.startswith("rclone mount ")] if old and old != new else []
+        if not users:
+            self._save_mount_entry(res)
+            return
+
+        def go(v: dict | None) -> None:
+            if v is None:
+                return
+            self._save_mount_entry(res)
+            if v.get("carry"):
+                this = [m for m in self.state["mounts"] if m["name"] == res["name"]]
+                self.state["mounts"] = [m for m in self.state["mounts"] if m["name"] != res["name"]]
+                notes = move_path_everywhere(self.state, old, new, self._prime_sudo())
+                self.state["mounts"] = self.state["mounts"] + this    # (it was already saved with its new folder)
+                save_state(self.state)
+                self.refresh_all()
+                self._result(f"Mount moved to {new}", not any(n.startswith("❌") for n in notes), "\n".join(notes))
+        self.push_screen(FormModal("📂 Mount point changed", [
+            {"kind": "note", "value": f"{res['name']} moves from [bold]{old}[/bold] to [bold]{new}[/bold]. These use "
+                                      f"folders in {old}:\n" + "\n".join(f"  • {u}" for u in users[:25])},
+            {"kind": "checkbox", "id": "carry", "value": True,
+             "label": f"Update them to {new} too (settings and scripts)"}], "Save", "primary"), go)
+
     def _save_mount_entry(self, res: dict) -> None:
         old = next((m for m in self.state["mounts"] if m["name"] == res["name"]), None)
         unit_path = generate_mount_service(res)
@@ -28439,6 +28613,9 @@ class BackupManagerApp(App):
 
     def _fs_saved(self, ok: bool, msg: str, done_msg: str, mmsg: str) -> None:
         self.refresh_fstab_page()
+        after, self._fs_after_ok = getattr(self, "_fs_after_ok", None), None
+        if ok and after:
+            after()
         if ok:
             self.set_status(f"✅ {done_msg} {mmsg}".strip())
             if mmsg.startswith("⚠️"):
@@ -28446,6 +28623,50 @@ class BackupManagerApp(App):
         else:
             self.set_status("❌ /etc/fstab was not changed.")
             self._show_text("fstab not changed", msg)
+
+    def _fs_moved(self, e: dict, entry: dict, text: str) -> None:
+        """The mount point changed: offer to move the jobs that use it, and to remount it there now."""
+        old, new = e["file"].rstrip("/"), entry["file"].rstrip("/")
+        users = path_users(self.state, old)
+        mounted_now = any(mp == old for _s, mp, _t in _proc_mounts())
+        fields = [{"kind": "note", "value": f"The mount point changes from [bold]{old}[/bold] to [bold]{new}[/bold]."}]
+        if users:
+            fields += [
+                {"kind": "note", "value": f"These use folders in {old}:\n" + "\n".join(f"  • {u}" for u in users[:25])
+                                          + (f"\n  … and {len(users) - 25} more" if len(users) > 25 else "")},
+                {"kind": "checkbox", "id": "carry", "value": True,
+                 "label": f"Update them to {new} too (settings and scripts; their .sync safety markers keep them "
+                          "from running against an empty folder in between)"}]
+        else:
+            fields.append({"kind": "note", "value": "No mounts, jobs, schedules, stacks or shares use it."})
+        if mounted_now:
+            fields.append({"kind": "checkbox", "id": "remount", "value": True,
+                           "label": f"Move it now — unmount {old} and mount it at {new} (fails safely if something "
+                                    "is using it; otherwise it moves at the next reboot)"})
+
+        def go(v: dict | None) -> None:
+            if v is None:
+                return
+
+            def after() -> None:
+                notes = []
+                if v.get("remount"):
+                    rc, out = _run_quiet(["sudo", "-n", "umount", old], timeout=60)
+                    if rc == 0:
+                        mok, mmsg = mount_entry_now(entry)
+                        notes.append(("✅ " if mok else "⚠️ ") + (f"Now mounted at {new}." if mok else mmsg))
+                    else:
+                        notes.append(f"⚠️ {old} is busy, so it stays there until a reboot or until you ⏏ Unmount and "
+                                     f"▶ Mount it: {out.strip()[-160:]}")
+                if v.get("carry") and users:
+                    notes += move_path_everywhere(self.state, old, new, True)
+                    self.refresh_all()
+                self._result(f"Mount point moved to {new}", not any(n.startswith("❌") for n in notes),
+                             "\n".join(notes) or "fstab updated.")
+            self._fs_after_ok = after
+            self._fs_save(text, f"Updated {new} (was {old}).")
+
+        self.push_screen(FormModal("📂 Mount point changed", fields, "Save", "primary"), go)
 
     def _fs_raw_editor(self, e: dict | None) -> None:
         cur = e or {"spec": "", "file": "", "type": "", "options": "defaults", "dump": "0", "pass": "0", "label": ""}
@@ -28493,8 +28714,11 @@ class BackupManagerApp(App):
             if entry["file"] in ("none", "swap"):
                 self._fs_save(text, f"{'Updated' if e else 'Added'} {entry['file']}.")
                 return
+            moved = bool(e) and e["file"] not in ("none", "swap") and \
+                e["file"].rstrip("/") != entry["file"].rstrip("/")
             self._mount_guard("fstab", entry["spec"], entry["file"], e,
-                              lambda: self._fs_save(text, f"{'Updated' if e else 'Added'} {entry['file']}."))
+                              lambda: self._fs_moved(e, entry, text) if moved else
+                              self._fs_save(text, f"{'Updated' if e else 'Added'} {entry['file']}."))
 
         self.push_screen(FormModal("✏️ Edit fstab entry" if e else "➕ New fstab entry", fields,
                                    "Save", "primary", validate), handle)
@@ -33560,7 +33784,7 @@ class BackupManagerApp(App):
                 def handle_edit_result(res: dict | None) -> None:
                     if res:
                         self._mount_guard("rclone", res["remote"], res["mount_point"], target_mount,
-                                          lambda: self._save_mount_entry(res))
+                                          lambda: self._save_mount_then_carry(target_mount, res))
 
                 self.push_screen(MountEditorModal(existing=target_mount, remotes=self.remotes_list,
                                                   validate=lambda r: self._validate_mount(r, target_mount)),

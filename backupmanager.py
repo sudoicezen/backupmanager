@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.36"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.04.37"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -319,6 +319,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("System Check: Packages & Warnings", "view-syscheck"),
         ("OS Error Alerts (Discord)", "view-osalerts"),
         ("Notifications & Backup Alerts", "view-notify"),
+        ("♻ Deleted Jobs: Restore", "view-trash"),
     ],
 }
 
@@ -3309,8 +3310,169 @@ WantedBy=timers.target
     return True, f"Installed {base}" + (" (manual runs only)." if not timer else " (timer off).")
 
 
+# --- DELETED-JOB SAFETY NET: what a removal deletes is copied here first, so it can be put back ---
+TRASH_DIR = CONFIG_DIR / "deleted"
+TRASH_KINDS = {   # kind → (state list, label, page)
+    "mount": ("mounts", "rclone mount", "view-mounts"),
+    "sync": ("syncs", "sync job", "view-syncs"),
+    "restic": ("restic_jobs", "Restic job", "view-restic"),
+    "borg": ("backup_jobs", "Borg job", "view-borg"),
+    "kopia": ("backup_jobs", "Kopia job", "view-kopia"),
+    "tar": ("backup_jobs", "Tar job", "view-tar"),
+    "br": ("backrest_jobs", "Backrest plan", "view-restic"),
+    "snapshot": ("snapshot_jobs", "snapshot schedule", "view-zfs-snap"),
+}
+_TRASH_STATE: dict = {}     # the app's state, so helpers deep inside removals can read the settings
+
+
+def _trash_key(kind: str, e: dict) -> str:
+    return str(e.get("id") if kind == "sync" else e.get("name"))
+
+
+def _trash_label(kind: str, e: dict) -> str:
+    if kind == "mount":
+        return f"{e.get('name')}  ({e.get('remote', '')} → {e.get('mount_point', '')})"
+    if kind == "sync":
+        return f"{e.get('label') or e.get('id')}  ({e.get('source', '')} → {', '.join(sync_dests(e))[:60]})"
+    if kind == "snapshot":
+        return f"{e.get('name')}  ({e.get('dataset') or e.get('target') or e.get('path') or ''})"
+    return f"{e.get('name')}  (→ {e.get('repo', '')})"
+
+
+def _unit_enabled(unit: str, scope: str) -> bool:
+    cmd = ["systemctl"] + (["--user"] if scope == "user" else []) + ["is-enabled", unit]
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.strip() in ("enabled", "linked")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def trash_save(kind: str, entry: dict, files: list, units: list[tuple[str, str]] = ()) -> str:
+    """Copy a job's settings and files before they're deleted. Returns a note for the report ('' when off)."""
+    if not _TRASH_STATE.get("trash_enabled", True):
+        return ""
+    try:
+        TRASH_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(TRASH_DIR, 0o700)
+        d = TRASH_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}-{kind}-{sanitize_slug(_trash_key(kind, entry))[:40]}"
+        n = 0
+        while d.exists():
+            n += 1
+            d = d.with_name(d.name.split("~")[0] + f"~{n}")
+        (d / "files").mkdir(parents=True)
+        saved, missed = [], []
+        for i, f in enumerate(dict.fromkeys(str(x) for x in files if x)):
+            fp = Path(f)
+            try:
+                st = fp.stat()
+            except OSError:
+                continue
+            try:
+                data = fp.read_bytes()
+            except PermissionError:
+                r = subprocess.run(["sudo", "-n", "cat", f], capture_output=True)
+                if r.returncode != 0:
+                    missed.append(f)
+                    continue
+                data = r.stdout
+            except OSError:
+                missed.append(f)
+                continue
+            stored = d / "files" / f"{i}-{fp.name}"
+            fd = os.open(stored, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            saved.append({"path": f, "stored": stored.name, "mode": st.st_mode & 0o7777, "root": st.st_uid == 0})
+        manifest = {"kind": kind, "when": time.time(), "label": _trash_label(kind, entry), "entry": entry,
+                    "files": saved, "missed": missed, "version": APP_VERSION,
+                    "units": [{"name": u, "scope": sc, "enabled": _unit_enabled(u, sc)} for u, sc in units]}
+        fd = os.open(d / "manifest.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(manifest, fh, indent=2, default=str)
+        return "💾 A copy was kept — ♻ Restore Deleted brings it back." + (
+            f" (Couldn't copy {len(missed)} root-only file(s).)" if missed else "")
+    except OSError as e:
+        return f"⚠️ Couldn't keep a copy: {e.strerror or e}"
+
+
+def trash_items() -> list[dict]:
+    out = []
+    if not TRASH_DIR.is_dir():
+        return out
+    for d in sorted(TRASH_DIR.iterdir(), reverse=True):
+        try:
+            m = json.loads((d / "manifest.json").read_text())
+        except (OSError, ValueError):
+            continue
+        m["dir"] = str(d)
+        out.append(m)
+    return out
+
+
+def trash_purge(days: int) -> int:
+    n = 0
+    for m in trash_items():
+        if days > 0 and time.time() - m.get("when", 0) > days * 86400:
+            shutil.rmtree(m["dir"], ignore_errors=True)
+            n += 1
+    return n
+
+
+def trash_restore(m: dict, state: dict) -> tuple[bool, list[str]]:
+    """Put a deleted job back: its files (with sudo for root-owned ones), its settings, and its timers / services
+    as they were (enabled ones are enabled again). Sync jobs are re-installed from their settings."""
+    kind, entry = m["kind"], m["entry"]
+    lst_key = TRASH_KINDS[kind][0]
+    key = _trash_key(kind, entry)
+    for j in state.get(lst_key, []):
+        if _trash_key(kind, j) == key and (kind not in ("borg", "kopia", "tar") or j.get("engine") == kind):
+            return False, [f"There's already a {TRASH_KINDS[kind][1]} called '{key}' — remove or rename it first."]
+    notes = []
+    for f in m.get("files", []):
+        src, dst = Path(m["dir"]) / "files" / f["stored"], Path(f["path"])
+        if f.get("root"):
+            r = subprocess.run(["sudo", "-n", "install", "-D", "-m", f"{f['mode']:o}", "-o", "root", "-g", "root",
+                                str(src), str(dst)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return False, notes + [f"❌ couldn't put back {dst}: {(r.stderr or r.stdout).strip()}"]
+            selinux_relabel(dst)
+        else:
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(src.read_bytes())
+                os.chmod(dst, f["mode"])
+            except OSError as e:
+                return False, notes + [f"❌ couldn't put back {dst}: {e.strerror}"]
+        notes.append(f"✅ put back {dst}")
+    state.setdefault(lst_key, []).append(entry)
+    if kind == "sync":
+        ok, msg = apply_sync_job(state, entry)
+        notes.append(("✅ " if ok else "⚠️ ") + (msg or "re-installed"))
+    units = m.get("units", [])
+    if any(u["scope"] == "user" for u in units):
+        run_systemctl_user("daemon-reload")
+    if any(u["scope"] == "system" for u in units):
+        subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+    for u in units:
+        if not u.get("enabled"):
+            continue
+        if u["scope"] == "user":
+            ok, out = run_systemctl_user("enable", "--now", u["name"])
+        else:
+            r = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", u["name"]], capture_output=True, text=True)
+            ok, out = r.returncode == 0, (r.stderr or r.stdout).strip()
+        notes.append(f"✅ {u['name']} enabled and started" if ok else f"⚠️ {u['name']}: {out[:200]}")
+    save_state(state)
+    shutil.rmtree(m["dir"], ignore_errors=True)
+    return True, notes
+
+
 def remove_br_job(job: dict) -> None:
     base = br_unit_base(job)
+    secret = BR_SECRET_DIR / job["name"]
+    trash_save("br", job, [f"/etc/systemd/system/{base}.timer", f"/etc/systemd/system/{base}.service",
+                           ROOT_LIB_DIR / f"{base}.sh", str(secret) + ".pass", str(secret) + ".env"],
+               [(f"{base}.timer", "system")])
     subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
     secret = BR_SECRET_DIR / job["name"]
     subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer", f"/etc/systemd/system/{base}.service",
@@ -6875,7 +7037,8 @@ WantedBy=default.target
 
 
 def remove_sync_job(job: dict) -> list[str]:
-    return teardown_sync_job(job)
+    note = trash_save("sync", job, [])        # re-installed from its settings on restore
+    return teardown_sync_job(job) + ([note] if note else [])
 
 
 def sync_last_run(job: dict) -> str:
@@ -7872,9 +8035,12 @@ WantedBy=timers.target
         return True, f"Saved {script_path.name} ({why} — timer disabled)"
 
 
-def remove_restic_job_files(slug: str) -> None:
+def remove_restic_job_files(slug: str, job: dict | None = None) -> None:
     timer_name = f"restic-backup-{slug}.timer"
     service_name = f"restic-backup-{slug}.service"
+    if job is not None:
+        trash_save("restic", job, [SYSTEMD_USER_DIR / timer_name, SYSTEMD_USER_DIR / service_name,
+                                   SCRIPTS_DIR / f"restic-backup-{slug}.sh"], [(timer_name, "user")])
     run_systemctl_user("disable", "--now", timer_name)
     run_systemctl_user("stop", service_name)
     for p in (
@@ -8086,8 +8252,11 @@ WantedBy=timers.target
     return True, f"Saved {script_path.name} ({why} — timer disabled)"
 
 
-def remove_backup_job_files(engine: str, slug: str) -> None:
+def remove_backup_job_files(engine: str, slug: str, job: dict | None = None) -> None:
     base = backup_unit_base(engine, slug)
+    if job is not None:
+        trash_save(engine, job, [SYSTEMD_USER_DIR / f"{base}.timer", SYSTEMD_USER_DIR / f"{base}.service",
+                                 backup_script_path(engine, slug)], [(f"{base}.timer", "user")])
     run_systemctl_user("disable", "--now", f"{base}.timer")
     run_systemctl_user("stop", f"{base}.service")
     for p in (
@@ -10234,6 +10403,8 @@ WantedBy=timers.target
 
 def remove_snapshot_job(job: dict) -> tuple[bool, str]:
     base = snapshot_unit_base(job)
+    trash_save("snapshot", job, [f"/etc/systemd/system/{base}.timer", f"/etc/systemd/system/{base}.service",
+                                 _snapshot_lib_dir(base) / f"{base}.sh"], [(f"{base}.timer", "system")])
     subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
     res = subprocess.run(
         ["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer",
@@ -18245,6 +18416,7 @@ class BackupManagerApp(App):
                     yield Button("- Remove Selected", variant="error", id="btn-del-mount")
                     yield Button("Start / Restart", variant="primary", id="btn-start-mount")
                     yield Button("Stop", id="btn-stop-mount")
+                    yield Button("♻ Restore Deleted…", id="btn-trash-open-mount")
                 yield DataTable(id="mounts-table")
 
             with Vertical(id="view-syncs", classes="view-pane"):
@@ -18257,6 +18429,7 @@ class BackupManagerApp(App):
                     yield Button("Rebuild Two-Way Baseline…", variant="warning", id="btn-bisync-resync")
                     yield Button("🧷 Create Missing .sync Markers", variant="warning", id="btn-sync-markers")
                     yield Button("Audit & Optimize", variant="warning", id="btn-audit-sync")
+                    yield Button("♻ Restore Deleted…", id="btn-trash-open-sync")
                 with Horizontal(classes="toolbar"):
                     yield Label("Sync jobs: checking...", id="sync-svc-status-label")
                     yield Button("🔄 Restart Selected Real-time Job", variant="primary", id="btn-restart-sync")
@@ -18325,6 +18498,7 @@ class BackupManagerApp(App):
                     yield Button("📥 Import from Backrest…", variant="success", id="btn-restic-backrest")
                     yield Button("Enable / Toggle Timer", variant="primary", id="btn-toggle-restic-timer")
                     yield Button("- Remove Job", variant="error", id="btn-del-restic")
+                    yield Button("♻ Restore Deleted…", id="btn-trash-open-restic")
                 yield DataTable(id="restic-table")
 
             with Vertical(id="view-zfs", classes="view-pane"):
@@ -18377,6 +18551,19 @@ class BackupManagerApp(App):
                 yield Label("A Kubernetes module (kubectl: contexts, namespaces, pods, deployments, logs, scale, "
                             "rollout restart) is planned. It will install from Modules like Docker and Podman.",
                             classes="hint")
+            with Vertical(id="view-trash", classes="view-pane"):
+                yield Label("[bold]♻ Deleted jobs[/bold] — when you remove a mount, sync job, backup job, Backrest plan "
+                            "or snapshot schedule, its settings and the files it needed (services, timers, scripts) "
+                            "are copied here first. ♻ Restore puts everything back the way it was, timers included.",
+                            classes="hint")
+                yield Label("", id="trash-summary", classes="hint")
+                with Horizontal(classes="toolbar"):
+                    yield Button("♻ Restore Selected", variant="success", id="btn-trash-restore")
+                    yield Button("🔍 What's Inside", id="btn-trash-show")
+                    yield Button("🗑 Delete Selected for Good", variant="error", id="btn-trash-delete")
+                    yield Button("👁 Show All Kinds", id="btn-trash-all")
+                    yield Button("⚙ Settings…", id="btn-trash-settings")
+                yield DataTable(id="trash-table")
             with Vertical(id="view-modules", classes="view-pane"):
                 yield Label("[bold]🧩 Plugins[/bold] — each one adds the app's pages for something. Only plugins "
                             "that are on appear in the menu.\n[bold]Installing a plugin does NOT install the programs "
@@ -18478,6 +18665,7 @@ class BackupManagerApp(App):
         self.set_timer(5.0, self._cfgbak_orphan_check)
         self.call_after_refresh(self._modules_startup)
         self.call_after_refresh(self._plugins_startup)
+        self.call_after_refresh(self._trash_startup)
         self.call_after_refresh(self._home_running_tick)
         self._setup_ssh_tables()
 
@@ -18991,10 +19179,12 @@ class BackupManagerApp(App):
             for m in self.state.get("mounts", []):
                 if _spec_uses_remote(m.get("remote", ""), prefix):
                     svc = m.get("unit_name") or f"rclone-mount-{m['name']}.service"
+                    if m.get("scope") == "system" and not self._prime_sudo():
+                        keep_mounts.append(m)
+                        continue
+                    trash_save("mount", m, [m.get("unit_path") or str(SYSTEMD_USER_DIR / svc)],
+                               [(svc, m.get("scope") or "user")])
                     if m.get("scope") == "system":       # a system service found on the computer: needs sudo
-                        if not self._prime_sudo():
-                            keep_mounts.append(m)
-                            continue
                         self._sudo_systemctl("disable", "--now", svc)
                         unmount_path_lazy(m["mount_point"])
                         subprocess.run(["sudo", "-n", "rm", "-f", m.get("unit_path") or str(SYSTEMD_SYSTEM_DIR / svc)],
@@ -19040,7 +19230,7 @@ class BackupManagerApp(App):
             keep_restic = []
             for rj in self.state.get("restic_jobs", []):
                 if _spec_uses_remote(rj.get("repo", ""), prefix):
-                    remove_restic_job_files(rj["name"])
+                    remove_restic_job_files(rj["name"], rj)
                     removed_restic += 1
                 else:
                     keep_restic.append(rj)
@@ -19050,7 +19240,7 @@ class BackupManagerApp(App):
             keep_backups = []
             for bj in self.state.get("backup_jobs", []):
                 if _spec_uses_remote(bj.get("repo", ""), prefix):
-                    remove_backup_job_files(bj["engine"], bj["name"])
+                    remove_backup_job_files(bj["engine"], bj["name"], bj)
                     removed_restic += 1
                 else:
                     keep_backups.append(bj)
@@ -20281,6 +20471,7 @@ class BackupManagerApp(App):
                     yield Button("🗂️ Destinations…", variant="primary", id=f"btn-{eng_id}-dests")
                     yield Button("Toggle Timer", id=f"btn-{eng_id}-timer")
                     yield Button("- Remove", variant="error", id=f"btn-{eng_id}-del")
+                    yield Button("♻ Restore Deleted…", id=f"btn-trash-open-{eng_id}")
                     yield Button("📈 Show Progress / Cancel", id=f"btn-{eng_id}-progress")
                     yield Button("🗄️ Pre-backup Steps (database dumps)…", id=f"btn-{eng_id}-presteps")
                     yield Button("🩺 Repository Check…", id=f"btn-{eng_id}-check")
@@ -20355,6 +20546,7 @@ class BackupManagerApp(App):
                     yield Button("Run Now", variant="primary", id=f"btn-{fs}sched-run")
                     yield Button("🧹 Prune Now", id=f"btn-{fs}sched-prune")
                     yield Button("- Remove Schedule", variant="error", id=f"btn-{fs}sched-del")
+                    yield Button("♻ Restore Deleted…", id=f"btn-trash-open-snapshot-{fs}")
                 yield DataTable(id=f"{fs}sched-table")
 
     def _setup_extra_tables(self) -> None:
@@ -20382,6 +20574,7 @@ class BackupManagerApp(App):
             "home-mounts": ("", "Mount", "What", "Mounted at", "Kind", "Status"),
             "home-remotes": ("", "Remote", "Type", "Status", "Checked"),
             "mods-table": ("Plugin", "Status", "Programs it uses (installed?)", "Comes from"),
+            "trash-table": ("Deleted", "What", "Name", "Files kept"),
             "br-table": ("Plan", "Repository", "Folders (snapshot ← this computer)", "Schedule", "Retention",
                          "Host / Tags", "Timer", "Last Run"),
             "wg-table": ("Tunnel", "Role", "Address", "Port / Endpoint", "Peers", "Routing", "State", "At Boot"),
@@ -21837,6 +22030,7 @@ class BackupManagerApp(App):
                 yield Button("🧪 Preview (dry run)", id="btn-rs-preview")
                 yield Button("▶ Run Now", variant="primary", id="btn-rs-run")
                 yield Button("🗑 Remove", variant="error", id="btn-rs-del")
+                yield Button("♻ Restore Deleted…", id="btn-trash-open-rsync")
                 yield Button("🔄 Refresh", id="btn-rs-refresh")
             yield DataTable(id="rs-table")
 
@@ -24168,11 +24362,14 @@ class BackupManagerApp(App):
                              "keeps running, and it won't be added back when the tool starts.")
                 return
             notes = []
+            if system and not self._prime_sudo():
+                self._result(f"Mount {mount['name']}", False, "Removing a system service needs sudo — nothing "
+                             "was changed.")
+                return
+            kept = trash_save("mount", mount, [path], [(svc, "system" if system else "user")])
+            if kept:
+                notes.append(kept)
             if system:
-                if not self._prime_sudo():
-                    self._result(f"Mount {mount['name']}", False, "Removing a system service needs sudo — nothing "
-                                 "was changed.")
-                    return
                 ok, out = self._sudo_systemctl("disable", "--now", svc)
                 notes.append("⏹ stopped and disabled" if ok else f"⚠️ disable: {out}")
                 unmount_path_lazy(mount["mount_point"])
@@ -24217,6 +24414,124 @@ class BackupManagerApp(App):
                 ("Only remove it from this list — leave the service running", "forget")]},
             {"kind": "note", "value": "[dim]Files on the remote aren't touched either way.[/dim]"}],
             "Remove", "error"), remove)
+
+    # ----- ♻ deleted jobs -----
+    def _trash_settings_sync(self) -> None:
+        _TRASH_STATE["trash_enabled"] = self.state.get("trash_enabled", True)
+
+    def _trash_startup(self) -> None:
+        self._trash_settings_sync()
+        days = int(self.state.get("trash_days", 30) or 0)
+        if days:
+            threading.Thread(target=trash_purge, args=(days,), daemon=True).start()
+
+    def _trash_open(self, kinds: set | None) -> None:
+        self._trash_filter = kinds
+        self._switch_to_view("view-trash")
+
+    def _trash_refresh(self) -> None:
+        try:
+            t = self.query_one("#trash-table", DataTable)
+        except Exception:
+            return
+        kinds = getattr(self, "_trash_filter", None)
+        items = [m for m in trash_items() if not kinds or m["kind"] in kinds]
+        self._trash_rows = items
+        t.clear()
+        for m in items:
+            what = TRASH_KINDS.get(m["kind"], ("", m["kind"]))[1]
+            if m["kind"] == "sync" and (m.get("entry") or {}).get("tool") == "rsync":
+                what = "rsync job"
+            t.add_row(time.strftime("%Y-%m-%d %H:%M", time.localtime(m.get("when", 0))), what,
+                      m.get("label", "")[:90], str(len(m.get("files", []))) + " + settings")
+        days = int(self.state.get("trash_days", 30) or 0)
+        on = self.state.get("trash_enabled", True)
+        what = ", ".join(TRASH_KINDS[k][1] + "s" for k in sorted(kinds)) if kinds else "everything"
+        self.query_one("#trash-summary", Label).update(
+            f"Showing: {what} — {len(items)} item(s). " + (
+                f"Copies are kept {days} days, in {TRASH_DIR}." if on and days else
+                f"Copies are kept until you delete them, in {TRASH_DIR}." if on else
+                "[bold]Keeping copies is turned off[/bold] (⚙ Settings).")
+            + ("" if not kinds else "  👁 Show All Kinds lists the rest."))
+
+    def _trash_selected(self) -> dict | None:
+        rows = getattr(self, "_trash_rows", [])
+        try:
+            r = self.query_one("#trash-table", DataTable).cursor_row
+        except Exception:
+            return None
+        if r is None or not (0 <= r < len(rows)):
+            self.set_status("Pick a deleted item first.")
+            return None
+        return rows[r]
+
+    def _handle_trash_button(self, bid: str) -> bool:
+        if bid.startswith("btn-trash-open-"):
+            k = bid[len("btn-trash-open-"):]
+            self._trash_open({"snapshot"} if k.startswith("snapshot") else {"sync"} if k == "rsync" else {k})
+            return True
+        if not bid.startswith("btn-trash-"):
+            return False
+        if bid == "btn-trash-all":
+            self._trash_filter = None
+            self._trash_refresh()
+        elif bid == "btn-trash-settings":
+            def save(v: dict | None) -> None:
+                if v is None:
+                    return
+                self.state["trash_enabled"] = bool(v["on"])
+                try:
+                    self.state["trash_days"] = max(0, int(v["days"] or 0))
+                except ValueError:
+                    self.state["trash_days"] = 30
+                save_state(self.state)
+                self._trash_settings_sync()
+                self._trash_refresh()
+            self.push_screen(FormModal("⚙ Deleted-job copies", [
+                {"kind": "checkbox", "id": "on", "value": self.state.get("trash_enabled", True),
+                 "label": "Keep a copy of every mount / job / schedule I remove (recommended)"},
+                {"kind": "input", "id": "days", "label": "Delete copies after this many days (0 = keep until I "
+                                                         "delete them):", "value": str(self.state.get("trash_days", 30))},
+                {"kind": "note", "value": f"[dim]They're kept in {TRASH_DIR} (only your user can read it) — not in "
+                                          "/tmp, which is emptied at every restart. Copies of Backrest plans include "
+                                          "their repository password.[/dim]"}], "Save", "primary"), save)
+        else:
+            m = self._trash_selected()
+            if not m:
+                return True
+            if bid == "btn-trash-show":
+                ent = json.dumps(m.get("entry"), indent=2, default=str)
+                files = "\n".join(f"  {'🔒 ' if f.get('root') else ''}{f['path']}" for f in m.get("files", []))
+                units = "\n".join(f"  {u['name']} ({u['scope']}, {'enabled' if u.get('enabled') else 'not enabled'})"
+                                  for u in m.get("units", []))
+                self._show_text(f"♻ {m.get('label', '')}", f"Files that will be put back:\n{files or '  (none)'}\n\n"
+                                f"Timers / services:\n{units or '  (none)'}\n\nSettings:\n{ent}")
+            elif bid == "btn-trash-delete":
+                def gone() -> None:
+                    shutil.rmtree(m["dir"], ignore_errors=True)
+                    self._trash_refresh()
+                self._confirm("Delete this copy for good?", f"{m.get('label', '')}\n\nIt can't be restored "
+                              "afterwards.", "Delete", gone)
+            elif bid == "btn-trash-restore":
+                need_root = any(f.get("root") for f in m.get("files", [])) or \
+                    any(u["scope"] == "system" for u in m.get("units", [])) or \
+                    (m["kind"] == "sync" and (m.get("entry") or {}).get("trigger") == "cron-root")
+
+                def go() -> None:
+                    if need_root and not self._prime_sudo():
+                        self._result("♻ Restore", False, "This needs sudo (it puts back root-owned files).")
+                        return
+                    ok, notes = trash_restore(m, self.state)
+                    self.refresh_all()
+                    self._trash_refresh()
+                    self._result("♻ " + TRASH_KINDS[m["kind"]][1] + (" restored" if ok else " — not restored"), ok,
+                                 "\n".join(notes) + ("\n\nIt's back on its page." if ok else ""))
+                files = "\n".join(f"  • {f['path']}" for f in m.get("files", []))
+                self._confirm(f"♻ Restore this {TRASH_KINDS[m['kind']][1]}?",
+                              f"{m.get('label', '')}\n\n" + (f"Puts back:\n{files}\n" if files else "") +
+                              ("Timers / services that were on are switched on again." if m.get("units") else "")
+                              + ("\n(Needs sudo.)" if need_root else ""), "Restore", go, "success")
+        return True
 
     # ----- plugins -----
     def _plugins_startup(self) -> None:
@@ -24409,6 +24724,8 @@ class BackupManagerApp(App):
                     self.set_status(f"❌ {info['title']}: {e}")
         if view_id == "view-modules":
             self._modules_refresh()
+        if view_id == "view-trash":
+            self._trash_refresh()
 
     def _modules_refresh(self) -> None:
         try:
@@ -28840,7 +29157,7 @@ class BackupManagerApp(App):
                 self.set_status(f"✅ {msg}" if ok else f"⚠️ {msg}")
         elif action == "del":
             def do_remove() -> None:
-                remove_backup_job_files(engine, job["name"])
+                remove_backup_job_files(engine, job["name"], job)
                 self.state["backup_jobs"] = [j for j in self.state.get("backup_jobs", []) if j is not job]
                 save_state(self.state)
                 self.refresh_all()
@@ -31602,6 +31919,8 @@ class BackupManagerApp(App):
             return
         if bid and self._handle_module_button(bid):
             return
+        if bid and self._handle_trash_button(bid):
+            return
         if bid and bid in getattr(self, "module_buttons", {}):   # buttons on a module's page
             self.module_buttons[bid]()
             return
@@ -32054,7 +32373,7 @@ class BackupManagerApp(App):
             jobs = self.state.get("restic_jobs", [])
             if rst.cursor_row is not None and 0 <= rst.cursor_row < len(jobs):
                 removed = jobs.pop(rst.cursor_row)
-                remove_restic_job_files(removed["name"])
+                remove_restic_job_files(removed["name"], removed)
                 save_state(self.state)
                 self.refresh_all()
                 if self.log_streaming:

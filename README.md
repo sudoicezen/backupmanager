@@ -285,9 +285,17 @@ scripts and password files keep working. Snapshot schedules created earlier keep
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.36
+### 2026.12.02.10 – 2026.12.04.37
 
 **New**
+- **♻ Deleted jobs can be restored** (2026.12.04.37): removing an rclone mount, sync / rsync job, Restic / Borg /
+  Kopia / Tar job, Backrest plan or snapshot schedule first copies its settings and the files it needed (services,
+  timers, scripts — root-owned ones with sudo) to `~/.config/backupmanager/deleted`. **♻ Restore Deleted…** on each
+  of those pages (or Logs & System → ♻ Deleted Jobs: Restore) puts it back the way it was: files with their original
+  owner and permissions, the job in its list, and timers / services that were on switched on again (sync jobs are
+  re-installed from their settings). Restoring refuses if a job with the same name exists. Copies are kept 30 days by
+  default; ⚙ Settings changes that or turns the copies off. Remote data and existing backups are never part of it —
+  removing a job never deleted those.
 - **Removing an rclone mount asks how** (2026.12.04.36): stop it, unmount it and delete its service — or only remove
   it from the list and leave the service running (it then isn't added back at start-up).
 

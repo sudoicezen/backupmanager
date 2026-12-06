@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.13"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.14"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -22410,7 +22410,14 @@ fi
 $VIRSH net-start bmlab >/dev/null 2>&1 || true
 build_vm() {   # name, mac/ip byte (hex), number of extra data disks
     local n=$1 mac=$2 nd=$3 disks=()
-    if $VIRSH dominfo "lab-$n" >/dev/null 2>&1; then echo "lab-$n already exists — kept."; return; fi
+    if $VIRSH dominfo "lab-$n" >/dev/null 2>&1; then
+        if [ "$($VIRSH domstate "lab-$n" 2>/dev/null)" != running ]; then
+            $VIRSH start "lab-$n" >/dev/null && echo "lab-$n started"
+        else
+            echo "lab-$n is running"
+        fi
+        return
+    fi
     echo ">>> lab-$n"
     sudo qemu-img create -q -f qcow2 -F qcow2 -b "$BASE" "$POOL/lab-$n.qcow2" @@ROOT@@G
     for i in $(seq 1 "$nd"); do
@@ -23854,6 +23861,7 @@ class BackupManagerApp(App):
                 with Horizontal(classes="toolbar"):
                     yield Button("🏗 Create the Lab…", variant="success", id="btn-lab-create")
                     yield Button("▶ Build / Start It", variant="primary", id="btn-lab-up")
+                    yield Button("🖥 Open lab-main", variant="success", id="btn-lab-open")
                     yield Button("📖 Lab Guide (also VirtualBox, Proxmox…)", id="btn-lab-guide")
                     yield Button("🔑 Connection Details", id="btn-lab-info")
                     yield Button("🧹 Remove the Lab…", variant="error", id="btn-lab-down")
@@ -32282,9 +32290,40 @@ class BackupManagerApp(App):
 
     def _lab_up_run(self) -> None:
         d = self._lab_dir()
-        self._run_terminal_steps([lab_cmd(["bash", str(d / "lab-up.sh")])], "🧪 Building the practice lab — the first time downloads a cloud image and "
+        ok = self._run_terminal_steps([lab_cmd(["bash", str(d / "lab-up.sh")])], "🧪 Building the practice lab — the first time downloads a cloud image and "
                                         "installs packages in the VMs (5–15 minutes).")
         self._lab_show()
+        if ok:
+            self._lab_open()
+
+    def _lab_open(self) -> None:
+        """Log in to lab-main and start backupmanager there (copying this version over first)."""
+        d = self._lab_dir()
+        if not (d / "id_lab").exists():
+            self._result("🖥 Open lab-main", False, "The lab hasn't been built yet — ▶ Build / Start It first.")
+            return
+        ip = f"{LAB_NET}.{LAB_VMS[0][1]}"
+        ssh = ["-i", str(d / "id_lab"), "-o", f"UserKnownHostsFile={d / 'known_hosts'}",
+               "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=8"]
+        rc, _o = _run_quiet(["ssh", *ssh, "-o", "BatchMode=yes", f"lab@{ip}", "true"], timeout=30)
+        if rc != 0:
+            self._confirm("🖥 lab-main isn't answering", "It's probably switched off (after a reboot of this "
+                          "computer, the lab VMs stay off). Start the lab now? (▶ Build / Start It — the VMs "
+                          "that exist are just started.)", "▶ Start the lab", self._lab_up, "primary")
+            return
+        steps = []
+        me = running_script_path()
+        if me.exists():
+            steps.append(["scp", "-q", *ssh, str(me), f"lab@{ip}:backupmanager.py"])
+        with self.suspend():
+            print(f"\n🧪 Connecting to lab-main ({ip}) and starting backupmanager there.\n"
+                  "   Quit it (q) or log out to come back here. The first start sets up its Python packages.\n",
+                  flush=True)
+            for c in steps:
+                subprocess.run(c)
+            subprocess.run(["ssh", "-t", *ssh, f"lab@{ip}",
+                            "chmod +x ~/backupmanager.py 2>/dev/null; ./backupmanager.py; exec bash -l"])
+        self.refresh()
 
     def _lab_down(self) -> None:
         d = self._lab_dir()
@@ -42574,7 +42613,7 @@ class BackupManagerApp(App):
                 self._show_text("🧪 Practice lab", d.read_text() if d.exists() else lab_readme(
                     (self.state.get("lab") or {}).get("distro", "ubuntu")))
             else:
-                {"create": self._lab_create, "up": self._lab_up, "info": self._lab_info,
+                {"create": self._lab_create, "up": self._lab_up, "info": self._lab_info, "open": self._lab_open,
                  "down": self._lab_down}.get(act, lambda: None)()
             return
         if bid in ("btn-sec-refresh", "btn-sec-fix"):

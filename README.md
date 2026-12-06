@@ -322,6 +322,13 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.14
+
+- **🧪 Practice lab opens itself**: when the build finishes, backupmanager logs in to lab-main (with the lab's
+  key) and starts its copy there — copying this version over first so both match. Quit it to land in a shell
+  on lab-main; log out to come back. **🖥 Open lab-main** does the same any time, and if the VMs are off (after a
+  reboot) it offers to start them — ▶ Build / Start It now starts lab VMs that already exist.
+
 ### 2026.12.06.13
 
 - **🧪 Practice lab: it gets its own tools ready.** ▶ Build / Start It first checks for libvirt, virt-install,

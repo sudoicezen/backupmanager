@@ -1013,3 +1013,26 @@ def test_merge_keeps_the_timer_on_if_any_was_on():
     assert keep_on is True
     rows = BM.hub_rows({"restic_jobs": [], "backup_jobs": [], "backrest_jobs": [a]})
     assert "⏸ timer off" in rows[0]["schedule"]
+
+
+def test_rename_keeps_the_history(tmp_path):
+    import subprocess
+    BM.RESTIC_SECRETS_DIR.mkdir(parents=True, exist_ok=True)
+    pw = BM.RESTIC_SECRETS_DIR / "oldname.pass"
+    pw.write_text("x\n")
+    job = {"name": "oldname", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": str(tmp_path / "repo"),
+           "password_file": str(pw)}
+    st = {"restic_jobs": [job], "repo_sizes": {"restic:oldname": {"bytes": 5}}}
+    BM.generate_restic_backup_files(job, st)
+    BM.RESTIC_LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    (BM.RESTIC_LOGS_DIR / "oldname-2026-12-01_02-00-00.log").write_text("Completed\n")
+    notes = BM.rename_backup_job(st, "restic", job, "newname")
+    BM.generate_restic_backup_files(job, st)
+    assert job["name"] == "newname" and job["tag"] == "oldname"
+    assert not (BM.SCRIPTS_DIR / "restic-backup-oldname.sh").exists()
+    t = (BM.SCRIPTS_DIR / "restic-backup-newname.sh").read_text()
+    assert 'REPO_TAGS=("oldname")' in t and subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    assert job["password_file"].endswith("newname.pass") and BM.Path(job["password_file"]).exists()
+    assert (BM.RESTIC_LOGS_DIR / "newname-2026-12-01_02-00-00.log").exists()
+    assert "restic:newname" in st["repo_sizes"] and notes
+    assert BM.job_tag(job) == "oldname"

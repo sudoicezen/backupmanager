@@ -322,6 +322,15 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.32
+
+- **✏️ Rename a job** — restic, borg, kopia, tar, migrated Backrest plans, Proxmox Backup Server jobs and
+  replications (Enter on the job, on its page or in 📋 All My Backups). The new name goes to its script, timer,
+  logs (the old ones move with it), password file, pre-backup steps and checks / drills. Its backups stay where
+  they are with their whole history: the snapshots / archives stay filed under the old tag or prefix, so retention
+  keeps working on all of them and nothing is uploaded again. A Backrest plan just gets a new name shown (its
+  files and tags are Backrest's). It waits if the job is running.
+
 ### 2026.12.06.31
 
 - **"Run on this schedule (timer on)" is in the add / edit forms** of restic jobs and Backrest plans — the schedule

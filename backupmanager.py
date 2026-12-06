@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.31"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.32"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -9250,7 +9250,7 @@ def restic_repos(job: dict) -> list[dict]:
     """The job's repositories: the main one first, then any extra destinations."""
     main = {"repo": job["repo"], "password_file": job.get("password_file", ""),
             "import_existing": bool(job.get("import_existing")), "append_only": bool(job.get("append_only")),
-            "disabled": bool(job.get("disabled"))}
+            "disabled": bool(job.get("disabled")), "tag": job.get("tag", "")}
     return [main] + [r for r in job.get("extra_repos", []) if r.get("repo")]
 
 
@@ -9293,7 +9293,7 @@ def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     modes = ["backup"] + [("copy" if r.get("mode") == "copy" and not repos[0].get("disabled") else "backup")
                           for r in repos[1:]]   # the first one switched off: nothing to copy from — back up instead
     rtags = [r.get("tag") or slug for r in repos]
-    ptags = [" ".join(dict.fromkeys(([slug] if m == "copy" else [t]) + list(r.get("prune_tags") or [])))
+    ptags = [" ".join(dict.fromkeys(([rtags[0]] if m == "copy" else [t]) + list(r.get("prune_tags") or [])))
              for r, m, t in zip(repos, modes, rtags)]
     keeps = [" ".join(str(int(r.get(k, d))) for k, d in (("keep_daily", keep_daily), ("keep_weekly", keep_weekly),
                                                        ("keep_monthly", keep_monthly)))
@@ -9504,7 +9504,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             continue
         fi
         log_line "Copying the new snapshots ($((i + 1))/${{#REPOS[@]}}): ${{REPOS[0]}} -> $RESTIC_REPOSITORY"
-        restic copy --from-repo "${{REPOS[0]}}" --from-password-file "${{PASS_FILES[0]}}" --tag "{slug}" >>"$RUN_LOG" 2>&1
+        restic copy --from-repo "${{REPOS[0]}}" --from-password-file "${{PASS_FILES[0]}}" --tag "${{REPO_TAGS[0]}}" >>"$RUN_LOG" 2>&1
     else
         log_line "Starting Restic backup ($((i + 1))/${{#REPOS[@]}}): $SOURCE_DIR -> $RESTIC_REPOSITORY"
         restic backup "${{SOURCE_DIRS[@]}}" \\
@@ -17919,8 +17919,8 @@ def measure_repo_size(kind: str, job: dict) -> int | None:
         if kind == "tar":
             repo = restic_repos(job)[0]["repo"]
             if repo.startswith("/"):
-                return sum(f.stat().st_size for f in Path(repo).glob(f"{job['name']}-*.tar*"))
-            out = subprocess.run(["rclone", "size", "--json", "--include", f"{job['name']}-*.tar*", repo],
+                return sum(f.stat().st_size for f in Path(repo).glob(f"{job_tag(job)}-*.tar*"))
+            out = subprocess.run(["rclone", "size", "--json", "--include", f"{job_tag(job)}-*.tar*", repo],
                                  capture_output=True, text=True, timeout=1800).stdout
             return int(json.loads(out).get("bytes"))
         if kind == "kopia":
@@ -18170,7 +18170,7 @@ def _drill_ctx(state: dict, kind: str, name: str) -> tuple[dict | None, dict | N
         r = restic_repos(job)[0]
         return job, {"kind": "restic", "repo": r["repo"], "pass_file": r["password_file"], "sudo": False,
                      "env": read_env_file(r.get("env_file", "")),
-                     "flags": [], "filter": ["--tag", job["name"]], "maps": []}
+                     "flags": [], "filter": ["--tag", job_tag(job)], "maps": []}
     job = next((j for j in state.get("backup_jobs", []) if j["name"] == name and j.get("engine") == kind), None)
     if not job:
         return None, None
@@ -22535,6 +22535,72 @@ def merge_candidates(state: dict) -> list[dict]:
                         "same_schedule": (a.get("schedule") or "") == (b.get("schedule") or ""),
                         "same_excludes": True, "double_dumps": 0})
     return out
+
+
+# --- ✏️ rename a job: new name for its files and timers, same backups ---
+def job_tag(job: dict) -> str:
+    """What a job's backups are filed under (restic tag, borg / tar archive prefix). Pinned at a rename, so
+    renaming never starts a new history or hides old backups from retention."""
+    return job.get("tag") or job["name"]
+
+
+def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
+    """Move a restic / borg / kopia / tar job to a new name: takes away its old script and units (the caller
+    writes the new ones), moves its password files, hooks, logs and Kopia configs. Returns notes."""
+    old = job["name"]
+    notes: list[str] = []
+    if kind in ("restic", "borg", "tar") and not job.get("tag"):
+        job["tag"] = old   # the snapshots / archives keep their old tag / prefix: one history, retention as before
+    # old units and script
+    base = f"restic-backup-{old}" if kind == "restic" else backup_unit_base(kind, old)
+    for u in (f"{base}.timer", f"{base}.service"):
+        run_systemctl_user("disable", "--now", u)
+        (SYSTEMD_USER_DIR / u).unlink(missing_ok=True)
+    (SCRIPTS_DIR / f"{base}.sh" if kind == "restic" else backup_script_path(kind, old)).unlink(missing_ok=True)
+    for b in (check_unit_base(kind, job), drill_unit_base(kind, job)):
+        run_systemctl_user("disable", "--now", f"{b}.timer")
+        for ext in ("timer", "service"):
+            (SYSTEMD_USER_DIR / f"{b}.{ext}").unlink(missing_ok=True)
+    old_stem = job_stem(kind, job)
+    run_systemctl_user("daemon-reload")
+    # password files named after the job (only the ones backupmanager made)
+    targets = [job] + list(job.get("extra_repos") or [])
+    for t in targets:
+        pf = t.get("password_file") or ""
+        p = Path(os.path.expanduser(pf)) if pf else None
+        if p and p.is_file() and str(p).startswith(str(CONFIG_DIR)) and p.name.startswith(old):
+            np = p.with_name(new + p.name[len(old):])
+            if not np.exists():
+                p.rename(np)
+                for t2 in targets:            # a file shared by several destinations moves once
+                    if t2.get("password_file") == pf:
+                        t2["password_file"] = str(np)
+                notes.append(f"password file → {np}")
+    job["name"] = new
+    new_stem = job_stem(kind, job)
+    # hooks (pre-backup steps, limits, unlock flags…), logs, Kopia's per-repository configs
+    for d in (HOOKS_DIR,):
+        for p in list(d.glob(f"{old_stem}.*")) if d.is_dir() else []:
+            p.rename(p.with_name(new_stem + p.name[len(old_stem):]))
+    log_dir, _s = _job_logs(kind, job)
+    moved = 0
+    for p in list(Path(log_dir).glob(f"{old}-*")) if Path(log_dir).is_dir() else []:
+        if re.match(rf"^{re.escape(old)}-\d{{4}}-\d\d-\d\d", p.name):
+            p.rename(p.with_name(new + p.name[len(old):]))
+            moved += 1
+    if moved:
+        notes.append(f"{moved} log file(s) kept with it")
+    kd = CONFIG_DIR / "kopia"
+    for p in list(kd.glob(f"{old}--*.config")) if kind == "kopia" and kd.is_dir() else []:
+        p.rename(p.with_name(new + p.name[len(old):]))
+    # what the app remembers about it
+    sizes = state.get("repo_sizes") or {}
+    if f"{kind}:{old}" in sizes:
+        sizes[f"{kind}:{new}"] = sizes.pop(f"{kind}:{old}")
+    for srv in state.get("rest_servers", []):
+        srv["jobs"] = [new if x == old else x for x in srv.get("jobs", [])]
+    return notes
+
 
 
 def merge_blockers(state: dict) -> list[str]:
@@ -32099,7 +32165,7 @@ class BackupManagerApp(App):
                                  *(["--tag", job["tags"][0]] if job.get("tags") else []), "--group-by", "", *keep)
         else:
             ctx = self._restic_ctx_for_job(job, 1)
-            cmd = restic_ctx_cmd(ctx, "forget", "--dry-run", "--tag", job["name"], "--group-by", "host,tags",
+            cmd = restic_ctx_cmd(ctx, "forget", "--dry-run", "--tag", job_tag(job), "--group-by", "host,tags",
                                  f"--keep-daily={job.get('keep_daily', 7)}", f"--keep-weekly={job.get('keep_weekly', 4)}",
                                  f"--keep-monthly={job.get('keep_monthly', 6)}")
         self.set_status("🗓 Working out what retention would remove…")
@@ -35430,6 +35496,7 @@ class BackupManagerApp(App):
                                              else tuple(f"btn-{kind}-{x}" for x in ("run", "edit", "list", "restore",
                                                                                    "dests")))
             items += [("▶ Back up now", lambda: self._hub_goto(r, run)),
+                      ("✏️ Rename…", lambda: self._rename_job(kind, job)),
                       ("✏️ Edit (folders, schedule, destinations on / off)", lambda: self._hub_goto(r, edit)),
                       ("📸 Snapshots / archives", lambda: self._hub_goto(r, snaps)),
                       ("♻️ Restore…", lambda: self._hub_goto(r, rest))]
@@ -35444,8 +35511,10 @@ class BackupManagerApp(App):
             items.append(("📄 What this made — its files & how to run it by hand", lambda: self._show_made(kind, job)))
         elif kind == "replication":
             items.append(("🔁 Run / script / remove…", lambda: self._rep_actions(job)))
+            items.append(("✏️ Rename…", lambda: self._rename_job(kind, job)))
         elif kind == "pbs":
             items.append(("📦 Run / script / remove…", self._srv_pbs_menu))
+            items.append(("✏️ Rename…", lambda: self._rename_job(kind, job)))
         items.append(("↪ Open it on its own page", lambda: self._hub_goto(r)))
         return items
 
@@ -35489,6 +35558,71 @@ class BackupManagerApp(App):
             except Exception:
                 self.set_status(f"Open {kind} and use + Add.")
         self.call_after_refresh(press)
+
+    # ----- ✏️ rename -----
+    def _rename_job(self, kind: str, job: dict) -> None:
+        old = job.get("plan_id") if kind == "backrest" else job["name"]
+        taken = {j.get("plan_id") or j["name"] for _k, j in all_jobs(self.state)} | \
+            {j["name"] for j in self.state.get("pbs_jobs", []) + self.state.get("replications", [])}
+        fields = [
+            {"kind": "note", "value": (f"[bold]{old}[/bold] — the new name is used for its script, timer, logs and "
+                                       "password file. Its backups stay exactly where they are and keep their "
+                                       "history (they stay filed under the old tag / prefix), retention keeps "
+                                       "working on all of them." if kind != "backrest" else
+                                       f"[bold]{old}[/bold] — a migrated Backrest plan: this changes the name shown "
+                                       "everywhere; its files, tags and history stay as they are.")},
+            {"kind": "input", "id": "new", "label": "New name:", "value": old}]
+
+        def validate(v: dict) -> str | None:
+            n = v["new"].strip()
+            if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$", n):
+                return "Letters, digits, - _ . only (no spaces), up to 63 characters."
+            if n != old and n in taken:
+                return f"There's already a job called {n}."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v or v["new"].strip() == old:
+                return
+            new = v["new"].strip()
+            if kind == "backrest":
+                job["plan_id"] = new
+                save_state(self.state)
+                log_activity("Rename", f"Backrest plan {old} → {new}")
+                self.refresh_all()
+                self.set_status(f"✏️ Renamed: {old} → {new}")
+                return
+            if kind == "pbs":
+                remove_pbs_job(job)
+                job["name"] = new
+                ok, msg = install_pbs_job(job)
+            elif kind == "replication":
+                if not self._prime_sudo():
+                    return
+                remove_replication(job)
+                job["name"] = new
+                ok, msg = install_replication(job)
+            else:
+                busy = repo_activity(self.state, {r["repo"] for r in restic_repos(job)})
+                if busy:
+                    self._result("✏️ Rename", False, f"It's running right now:\n{busy_text(busy)}\n\nRename it when "
+                                 "it's finished (its files are in use).")
+                    return
+                notes = rename_backup_job(self.state, kind, job, new)
+                ok, msg = self._regenerate_job(kind, job)
+                if job.get("pre_steps"):
+                    install_pre_hook(kind, job)
+                if (job.get("check") or {}).get("enabled"):
+                    install_check(kind, job, self.state)
+                if (job.get("drill") or {}).get("enabled"):
+                    install_drill_timer(kind, job)
+                msg = (msg + ("\n" + "\n".join(notes) if notes else ""))
+            save_state(self.state)
+            log_activity("Rename", f"{job_title(kind, job) if kind in ('restic', 'borg', 'kopia', 'tar') else kind} "
+                         f"{old} → {new}", msg)
+            self.refresh_all()
+            self._result("✏️ Renamed", ok or "timer" in msg, f"{old} → {new}\n\n{msg}")
+        self.push_screen(FormModal(f"✏️ Rename '{old}'", fields, "Rename", "primary", validate), go)
 
     # ----- 🧭 breadcrumbs: find moved sources / destinations -----
     def _unlock_after_kill(self, repos: set[str]) -> None:
@@ -45663,6 +45797,8 @@ class BackupManagerApp(App):
         made = self._row_job(table_id) if from_row else None
         if made:
             items.append(("", "📄 What this made — its files & how to run it by hand", "__made"))
+            if made[0] in ("restic", "borg", "kopia", "tar", "backrest"):
+                items.append(("", "✏️ Rename this job…", "__rename"))
             if made[0] in JOB_EXPORT_KINDS:
                 items.append(("", "📤 Copy this job to another computer…", "__copy"))
             if (made[0] == "restic" and len(restic_repos(made[1])) > 1) or \
@@ -45692,6 +45828,9 @@ class BackupManagerApp(App):
                 return
             if bid == "__made" and made:
                 self._show_made(*made)
+                return
+            if bid == "__rename" and made:
+                self._rename_job(*made)
                 return
             if bid == "__split" and made:
                 self._split_job(*made)

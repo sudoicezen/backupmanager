@@ -427,3 +427,52 @@ def test_stop_busy_kills_a_stuck_process():
     time.sleep(0.3)
     BM.stop_busy({}, [{"pid": p.pid}], hard=True)
     assert p.wait(timeout=10) != 0
+
+
+def test_db_restore_helpers(tmp_path):
+    import subprocess
+    sh = BM.db_load_bash(["docker"], "app-db", "postgres", "postgres", str(tmp_path / "app-db-1.sql.gz"))
+    assert "psql" in sh and "app-db" in sh and subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    sh = BM.db_load_bash(["podman"], "wiki db", "mariadb", "root", "/tmp/x y.sql.gz")
+    assert "mariadb" in sh and subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    assert BM.dump_prefix("my db/1") == "my_db_1"
+    (tmp_path / "app-db-2026.sql.gz").write_text("x")
+    assert BM.dumps_on_disk({"folder": str(tmp_path), "container": "app-db"})[0].name == "app-db-2026.sql.gz"
+
+
+def test_append_only_skips_prune(tmp_path):
+    import subprocess
+    pw = tmp_path / "p"
+    pw.write_text("x\n")
+    job = {"name": "ao", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": "rest:http://srv:8000/ao",
+           "password_file": str(pw), "append_only": True,
+           "extra_repos": [{"repo": str(tmp_path / "usb"), "password_file": str(pw)}]}
+    assert BM.restic_repos(job)[0]["append_only"] is True
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
+    sh = (BM.SCRIPTS_DIR / "restic-backup-ao.sh").read_text()
+    assert "APPEND_ONLY=(1 0)" in sh and "append-only" in sh
+    assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+
+
+def test_monthly_report(tmp_path):
+    txt, nbad = BM.monthly_report({"restic_jobs": [], "syncs": []})
+    assert "0 backup job(s)" in txt and nbad == 0
+    job = {"name": "mr", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": str(tmp_path / "r"),
+           "password_file": "/tmp/p", "schedule": "*-*-* 02:00:00"}
+    log_dir, slug = BM._job_logs("restic", job)
+    Path(log_dir).mkdir(parents=True, exist_ok=True)
+    (Path(log_dir) / f"{slug}-2026-12-01_02-00-00.log").write_text("Completed restic backup ok\n=== done\n")
+    (Path(log_dir) / f"{slug}-2026-12-02_02-00-00.log").write_text("!!! backup failed\n")
+    assert BM.month_runs("restic", job) == (2, 1)
+    txt, nbad = BM.monthly_report({"restic_jobs": [job], "syncs": []})
+    assert "mr" in txt and "1 failed" in txt and nbad == 1
+
+
+async def test_new_buttons_and_no_firstrun_popup_in_tests(bm):
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(2.0)
+        await close_popups(app, pilot)
+        for bid in ("btn-home-firstrun", "btn-notify-monthly", "btn-ransom-immutable"):
+            assert app.query(f"#{bid}"), bid
+        assert not app.state.get("firstrun_offered")

@@ -322,7 +322,31 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.06.8
+### 2026.12.06.11
+
+**New**
+- **🗄 Restore a database dump**: Enter on a running Postgres / MySQL / MariaDB container (Docker or Podman), or
+  ☰ Pre-steps on a job that dumps one, → pick a dump (from disk or from inside any backup) → optionally save a
+  safety dump of what's there now → the app containers of the same compose stack are stopped, the dump is loaded,
+  they're started again. Everything runs as a plain shell script you can see.
+- **♻ Restore a whole Docker / Podman stack**: Enter on a stack → pick a backup → it shows the exact plan (compose
+  down, restore the stack's folders, load its database dump, compose up) and runs it after you type I agree.
+- **🔒 Undeletable cloud copies** (🛡 Ransomware page → Make a Cloud Copy Undeletable…): step-by-step for
+  Backblaze B2 Object Lock, S3 Object Lock / no-delete keys, or an append-only rest-server. Mark the destination
+  append-only and its script stops pruning there (the provider's lifecycle rules clean up), so backups never fail
+  on a forbidden delete.
+- **🔍 What changed between two backups**: Enter on a restic / borg / kopia / Backrest job → pick two restore
+  points → added / removed / changed files with totals.
+- **🔑 Change a repository's password safely**: the new password is added and tested before the old one is
+  removed; the password file is updated and the old one kept as a private dated copy. If other jobs share the
+  file they keep it, and this repository gets its own.
+- **🗓 Monthly report**: Notifications → Monthly Report… previews it (runs, failures, size and growth, last
+  check / restore drill per job); turn it on in ⚙️ Configure… to get it on the 1st of every month.
+- **🚀 First backup in 3 questions**: on a computer with no jobs yet backupmanager offers it once (and the Home
+  page has the button): what (home, documents, a folder), where (a drive it found, a cloud remote, a folder), how
+  often → an encrypted restic job with a generated password, ready to run.
+
+### 2026.12.02.10 – 2026.12.06.10
 
 **New**
 - **⛔ One thing at a time per repository** (2026.12.06.8, 2026.12.06.9): before a backup, restore, check, prune or

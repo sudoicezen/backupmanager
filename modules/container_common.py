@@ -1901,6 +1901,9 @@ echo ">>> ✅ Restored {name} — start its containers again."
             if s and svc:
                 items.append(("⬆ Recreate with the newer image", lambda: self._stack_cmd(
                     s, f"⬆ Updating {n}", "up", "-d", svc)))
+        if running and re.search(r"postgres|pgvecto|mysql|mariadb", c.get("image", ""), re.I) and \
+                hasattr(self.app, "_db_restore"):
+            items.append(("🗄 Restore a database dump into it…", lambda: self.app._db_restore(n, list(self.eng.base))))
         items += [("💾 Back up its data (folders & volumes)…", lambda: self.backup_container(c)),
                   ("📋 Copy files into / out of it…", lambda: self.copy_files(c)),
                   ("🌐 Connect to / disconnect from a network…", lambda: self.net_connect(c))]
@@ -1928,11 +1931,15 @@ echo ">>> ✅ Restored {name} — start its containers again."
             return [("▶ Up (start / create everything)", lambda: self._stack_cmd(s, f"▶ {nm} up", "up", "-d")),
                     ("📝 Edit compose & .env (side by side)", lambda: self.edit_stack(s)),
                     ("💾 Back up the compose files / folder…", lambda: self.backup_stack(s)),
+                    ("♻ Restore the whole stack from a backup…", lambda: self.app._stack_restore(
+                        s, list(self.eng.base), self._compose(s) or [])),
                     ("✖ Forget (remove from this list — files aren't touched)", lambda: self._forget(s)),
                     ("🗑 Delete this stack…", lambda: self.delete_stack(s))]
         return [("▶ Up (start / create everything)", lambda: self._stack_cmd(s, f"▶ {nm} up", "up", "-d")),
                 ("📝 Edit compose & .env (side by side)", lambda: self.edit_stack(s)),
                 ("💾 Back up the compose files / folder…", lambda: self.backup_stack(s)),
+                ("♻ Restore the whole stack from a backup…", lambda: self.app._stack_restore(
+                    s, list(self.eng.base), self._compose(s) or [])),
                 ("🔁 Restart", lambda: self._stack_cmd(s, f"🔁 Restarting {nm}", "restart")),
                 ("⬆ Update: pull newer images & recreate", lambda: self._stack_update(s)),
                 ("📜 Logs (last 200 lines per service)", lambda: self._stack_text(s, "logs", "--tail", "200", "-t")),

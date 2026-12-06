@@ -321,7 +321,12 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.05.3
+### 2026.12.02.10 – 2026.12.05.4
+
+**Fixed**
+- 🔁 Switch to Real Paths refused Backrest plans that back up a folder made of several mapped folders (the plan
+  backs up `/app`, the container has `/app/core` and `/app/upload` mounted from two different places). That
+  folder now becomes the mapped folders it's made of, so everything in it is still backed up (2026.12.05.4).
 
 **New**
 - **📄 What this made** (2026.12.05.3, Enter on any restic / borg / kopia / tar job, Backrest plan, sync job, mount

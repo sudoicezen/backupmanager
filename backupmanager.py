@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.05.3"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.05.4"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3494,9 +3494,28 @@ def br_real_path(path: str, maps: list[dict]) -> str | None:
     return map_to_host(path, [{"container": m["snap"], "host": m["host"]} for m in maps or []])
 
 
+def br_expand(path: str, maps: list[dict]) -> list[str]:
+    """A plan folder → the folders on this computer it really is. A folder that is itself only a parent of mapped
+    folders (plan backs up /immich, the container has /immich/core and /immich/upload mounted from two different
+    places) becomes those mapped folders."""
+    r = br_real_path(path, maps)
+    if r:
+        return [r]
+    p = path.rstrip("/") or "/"
+    kids = sorted({m["snap"].rstrip("/") for m in maps or []
+                   if p == "/" or m["snap"].rstrip("/").startswith(p + "/")})
+    tops = [k for k in kids if not any(k != o and k.startswith(o + "/") for o in kids)]   # nested maps: the outer
+    return [br_real_path(k, maps) or k for k in tops]
+
+
 def br_live_paths(job: dict) -> list[str]:
     """The folders a migrated plan really backs up, as paths on this computer."""
-    return [br_real_path(p, job.get("maps", [])) or p for p in job.get("paths") or []]
+    out: list[str] = []
+    for p in job.get("paths") or []:
+        for r in br_expand(p, job.get("maps", [])) or [p]:
+            if r not in out:
+                out.append(r)
+    return out
 
 
 def br_script(job: dict) -> str:
@@ -30638,21 +30657,28 @@ class BackupManagerApp(App):
             self._result("🔁 Real paths", True, f"'{name}' already backs up the real folders:\n  " +
                          "\n  ".join(br_live_paths(job)))
             return
-        pairs = [(p, br_real_path(p, job.get("maps", []))) for p in job.get("paths") or []]
+        maps = job.get("maps", [])
+        pairs = [(p, br_expand(p, maps)) for p in job.get("paths") or []]
         missing = [p for p, r in pairs if not r]
         if missing:
-            self._result("🔁 Real paths", False, "These plan folders aren't on any folder mapped into the Backrest "
-                         "container, so there's no real path to switch to:\n  " + "\n  ".join(missing))
+            self._result("🔁 Real paths", False, "These plan folders aren't on — and don't contain — any folder "
+                         "mapped into the Backrest container, so there's no real path to switch to:\n  " +
+                         "\n  ".join(missing) + "\n\nAdd the mapping with ✏️ Edit… (container folder → folder on "
+                         "this computer), then try again.")
             return
         if not self._prime_sudo():
             return
-        gone = [r for _p, r in pairs if subprocess.run(["sudo", "-n", "test", "-e", r], capture_output=True).returncode]
+        gone = [r for _p, rs in pairs for r in rs
+                if subprocess.run(["sudo", "-n", "test", "-e", r], capture_output=True).returncode]
         if gone:
             self._result("🔁 Real paths", False, "These folders don't exist on this computer, so the backup would "
                          "fail:\n  " + "\n  ".join(gone) + "\n\nFix the mapping (✏️ Edit…) or create them first.")
             return
         body = ("New snapshots will hold the folders under their real names:\n" +
-                "\n".join(f"  {p}  →  {r}" for p, r in pairs) +
+                "\n".join(f"  {p}  →  {', '.join(rs)}" for p, rs in pairs) +
+                ("\n  (a folder made of several mounted folders becomes those folders — everything that was "
+                 "in it is still backed up)" if any(len(rs) > 1 or br_real_path(p, maps) is None
+                                                  for p, rs in pairs) else "") +
                 "\n\n• Nothing is uploaded again — restic keeps files by content, and all of it is already in the "
                 "repository. But the first run reads and checks every file once (there's no earlier snapshot "
                 "with these paths to compare with), so it takes about as long as reading the folders from disk."

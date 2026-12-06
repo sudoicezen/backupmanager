@@ -254,3 +254,11 @@ def test_hand_edit_guard_and_artifacts():
     txt = BM.artifacts_text(st, "restic", job)
     assert "restic-backup-hg.sh" in txt and "systemctl --user start restic-backup-hg.service" in txt
     assert isinstance(BM.doctor_checks(st), list)
+
+
+def test_backrest_parent_folder_expands_to_mapped_folders():
+    maps = [{"snap": "/app/core", "host": "/srv/app"}, {"snap": "/app/upload", "host": "/data/app"},
+            {"snap": "/other", "host": "/srv/other"}]
+    job = {"paths": ["/app", "/other/cfg"], "maps": maps}
+    assert BM.br_live_paths(job) == ["/srv/app", "/data/app", "/srv/other/cfg"]
+    assert BM.br_expand("/nowhere", maps) == []

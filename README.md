@@ -321,7 +321,12 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.05.5
+### 2026.12.02.10 – 2026.12.06.1
+
+**Changed**
+- The ⏳ running badge (and **p**) now lists **everything** that's running — jobs started in this window, ones
+  started earlier or in another backupmanager window, and backups their timers started — with how long each has
+  been running; pick one to open its live progress. With just one running it opens straight away (2026.12.06.1).
 
 **New**
 - **🔀 Merge jobs that back up the same folders to different places** (2026.12.05.5): when you create a restic

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.05.5"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.1"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -23832,15 +23832,22 @@ class BackupManagerApp(App):
         except Exception:
             return
         try:
-            mine = [r for r in getattr(self, "_running_jobs", []) if r.get("proc") is not None and
-                    r["proc"].returncode is None]
-            n = len(mine) + len(self._foreign_tasks())
+            n = len(self._all_running(getattr(self, "_badge_units", [])))
         except Exception:  # noqa: BLE001
             return
         b.label = f"⏳ {n} running — p" if n else "⏳"
         b.set_class(not n, "hidden")
+        self._badge_units_worker()
         if HAND_EDIT_EVENTS and not isinstance(self.screen, ModalScreen):
             self._hand_edit_prompt(HAND_EDIT_EVENTS.pop(0))
+
+    @work(thread=True, exclusive=True, group="badge-units")
+    def _badge_units_worker(self) -> None:
+        """Backups systemd started (their timers): counted in the badge without blocking the screen."""
+        try:
+            self._badge_units = running_backup_units(self.state)
+        except Exception:  # noqa: BLE001
+            self._badge_units = []
 
     def _tasks_notice(self) -> None:
         try:
@@ -23854,30 +23861,42 @@ class BackupManagerApp(App):
                         + (f" and {len(fl) - 1} more" if len(fl) > 1 else "") + " — still running. Press p to watch.",
                         title="⏳ Still running", timeout=20)
 
+    def _all_running(self, units: list | None = None) -> list[tuple[str, float, str, object]]:
+        """Everything running now, any window: (title, started, detail, open-its-progress function)."""
+        out = []
+        for r in getattr(self, "_running_jobs", []):
+            if r.get("proc") is None or r["proc"].returncode is not None:
+                continue
+            pct = f"{r['pct']:.0f}% · " if isinstance(r.get("pct"), (int, float)) else ""
+            out.append((r["title"], r.get("start") or time.time(), f"{pct}this window",
+                        (lambda r=r: None if r["modal"].is_attached else self.action_show_progress_for(r))))
+        for d, m in self._foreign_tasks():
+            out.append((m.get("title", "Task"), m.get("start") or 0, "started earlier / another window",
+                        (lambda d=d, m=m: self._attach_task(d, m))))
+        if units is None:
+            try:
+                units = running_backup_units(self.state)
+            except Exception:  # noqa: BLE001
+                units = []
+        for u in units:
+            out.append((u["label"], u.get("since") or 0, "started by its timer", (lambda u=u: self._watch_unit(u))))
+        return sorted(out, key=lambda x: x[1])
+
     def action_show_progress(self) -> None:
-        """Reopen the progress window of a backup that's running in the background."""
-        runs = [r for r in getattr(self, "_running_jobs", []) if r.get("proc") is not None and
-                r["proc"].returncode is None]
-        foreign = self._foreign_tasks()
-        if foreign and (not runs or runs[-1]["modal"].is_attached):
-            if len(foreign) == 1 and not runs:
-                self._attach_task(*foreign[0])
-                return
-            items = [(f"{m.get('title', '?')}  (started {time.strftime('%a %H:%M', time.localtime(m.get('start', 0)))})",
-                      (lambda d=d, m=m: self._attach_task(d, m))) for d, m in foreign]
-            items += [(f"{r['title']}  (this window)", (lambda r=r: self.action_show_progress_for(r))) for r in runs]
-            self._menu_fns("⏳ Running now — which one?", items)
+        """Pick any running backup / restore / repair and open its live progress."""
+        allr = self._all_running()
+        if not allr:
+            self.set_status("Nothing is running right now.")
             return
-        if not runs:
-            self.set_status("No backup is running right now.")
+        if len(allr) == 1:
+            allr[0][3]()
             return
-        run = runs[-1]
-        if run["modal"].is_attached:
-            return
-        modal = BackupProgressModal(run["title"], run["cancel"])
-        run["modal"] = modal
-        self.push_screen(modal)
-        self.call_after_refresh(lambda: modal.set_progress(run["pct"], run["status"], run["tail"]))
+
+        def since(t: float) -> str:
+            m = max(0, int((time.time() - t) / 60)) if t else 0
+            return f"{m // 60}h {m % 60:02d}m" if m >= 60 else f"{m} min"
+        self._menu_fns(f"⏳ {len(allr)} running now — pick one to watch", [
+            (f"{title}   ·   running {since(t)}   ·   {detail}", fn) for title, t, detail, fn in allr])
 
     @work(group="restic-action")
     async def run_restic_action_worker(self, job: dict, mode: str = "backup", repo_index: int = 1) -> None:

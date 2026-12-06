@@ -322,9 +322,21 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.06.5
+### 2026.12.02.10 – 2026.12.06.6
 
 **New**
+- **🧭 Breadcrumbs** (2026.12.06.6): every local source folder and local destination (USB drive, disk, pool) of a
+  restic / borg / kopia / tar / sync job gets a small `.backupmanager-crumb.json` — a random id, the jobs using
+  it, its original path and which disk / ZFS dataset / Btrfs subvolume / USB serial it's on (cloud destinations
+  get none). They're never backed up or synced themselves.
+  - **Backups refuse the wrong place**: a source that's missing or empty (drive not mounted) is never backed up
+    as "nothing" — the run stops and alerts you, so retention can't prune your good backups. A destination whose
+    breadcrumb is gone or different (wrong USB drive plugged in) is skipped with an alert.
+  - **🧭 Find Moved Sources & Destinations** (Setup Doctor): looks through every mounted disk, pool and USB drive
+    for the missing breadcrumbs and offers to point the jobs at where they are now.
+  - **Files gone since the previous backup**: restic jobs warn when 500+ files that were in the previous
+    snapshot have disappeared (accidental delete, failing disk, ransomware) — with the snapshot to restore from.
+  - The standalone restore script finds a backup drive that's mounted somewhere else now by its breadcrumb.
 - **🔐 Encrypted rclone folders, guided** (2026.12.06.5): after creating a cloud remote (and any time with
   Remotes › 🔐 Add Encryption to Selected Remote…) backupmanager offers an encrypted remote on top of it —
   `gdrive-crypt:` storing into `gdrive:encrypted` by default (the whole remote is possible but discouraged).

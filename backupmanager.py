@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.5"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.6"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -165,6 +165,7 @@ import socket
 import tarfile
 import threading
 import tempfile
+import uuid
 import time
 import urllib.request
 from collections import deque
@@ -7534,6 +7535,7 @@ sync_worker() {
             --exclude "*.part"
             --exclude "*~"
             --exclude ".sync"
+            --exclude ".backupmanager-crumb.json"
             --rc
             --rc-addr="127.0.0.1:${RC_PORT}"
             --stats=1m
@@ -7546,7 +7548,8 @@ sync_worker() {
             # rsync: -a keeps permissions, times, links; "one-way" mirrors (--delete), "copy" never deletes.
             # The trailing slashes copy the folder's contents rather than the folder itself.
             local ROPTS=(-a --partial --human-readable --itemize-changes --stats
-                         --exclude ".sync" --exclude "*.tmp" --exclude "*.part" --exclude "*~")
+                         --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude "*.tmp" --exclude "*.part"
+                         --exclude "*~")
             [[ "$SYNC_MODE" == "oneway" ]] && ROPTS+=(--delete)
             log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
             rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
@@ -7788,7 +7791,7 @@ if (( ${#WATCH_LOCAL[@]} == 0 )); then
     exit $?
 fi
 
-inotifywait -m -r -q -e modify,create,delete,move --exclude '/\.sync$' --format '%w%f' "${WATCH_LOCAL[@]}" |
+inotifywait -m -r -q -e modify,create,delete,move --exclude '/\.(sync|backupmanager-crumb\.json)$' --format '%w%f' "${WATCH_LOCAL[@]}" |
 while read -r FIRST_CHANGED; do
     log_msg "Change detected ($FIRST_CHANGED). Waiting ${SETTLE_SECONDS}s for it to settle..."
     START=$SECONDS
@@ -8149,6 +8152,10 @@ def teardown_sync_job(job: dict, keep_trigger: str | None = None, keep_script: P
 
 def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[bool, str]:
     """(Re)write the job's script and install its trigger; cleans up whatever the old setup used."""
+    try:
+        ensure_job_crumbs("sync", job)   # 🧭 so a moved source / destination can be found again
+    except Exception:  # noqa: BLE001
+        pass
     trigger = job.get("trigger", "manual")
     script = sync_script_path(state, job)
     notes = teardown_sync_job(old or job, keep_trigger=trigger, keep_script=script)
@@ -8828,6 +8835,219 @@ location=$P"
 """
 
 
+# --- 🧭 Breadcrumbs: who a folder / backup drive is, so a missing or moved one is noticed and found again ---
+CRUMB_NAME = ".backupmanager-crumb.json"
+CRUMB_STATE_DIR = HOOKS_DIR / "crumbs"      # <id>.seen = this crumb has been written, so it must be there
+
+
+def _is_local(loc: str) -> bool:
+    return bool(loc) and loc.startswith(("/", "~"))
+
+
+def crumb_read(folder: str) -> dict | None:
+    try:
+        d = json.loads((Path(os.path.expanduser(folder)) / CRUMB_NAME).read_text())
+        return d if isinstance(d, dict) and d.get("id") else None
+    except (OSError, ValueError):
+        return None
+
+
+def fs_identity(path: str) -> dict:
+    """Which disk / pool / subvolume a folder is on — these survive renames and remounts."""
+    out: dict = {}
+    rc, line = _run_quiet(["findmnt", "-n", "-o", "SOURCE,TARGET,FSTYPE,UUID,LABEL", "-T", path], timeout=10)
+    f = line.split() if rc == 0 else []
+    if len(f) >= 3:
+        out.update({"device": f[0], "mount_point": f[1], "fstype": f[2]})
+        if len(f) >= 4 and f[3] not in ("", "-"):
+            out["fs_uuid"] = f[3]
+        if len(f) >= 5:
+            out["label"] = " ".join(f[4:])
+        if out["fstype"] == "zfs":
+            rc2, g = _run_quiet(["zfs", "get", "-H", "-o", "value", "guid", f[0]], timeout=10)
+            out["zfs_dataset"] = f[0]
+            if rc2 == 0 and g.strip():
+                out["zfs_guid"] = g.strip()
+        elif out["fstype"] == "btrfs":
+            rc2, sv = _run_quiet(["btrfs", "subvolume", "show", path], timeout=10)
+            m = re.search(r"^\s*UUID:\s*(\S+)", sv, re.M) if rc2 == 0 else None
+            if m:
+                out["btrfs_subvol_uuid"] = m.group(1)
+        if f[0].startswith("/dev/"):
+            rc3, ser = _run_quiet(["lsblk", "-ndo", "SERIAL,TRAN", f[0]], timeout=10)
+            parts = ser.split() if rc3 == 0 else []
+            if parts:
+                out["serial"] = parts[0]
+            if len(parts) > 1:
+                out["bus"] = parts[1]
+    return out
+
+
+def crumb_write(folder: str, cid: str, role: str, jobs: list[str]) -> bool:
+    """Write / refresh the crumb (never overwrites another folder's id). True when it's there afterwards."""
+    p = Path(os.path.expanduser(folder))
+    if not p.is_dir():
+        return False
+    old = crumb_read(str(p)) or {}
+    if old and old.get("id") != cid:
+        return False
+    data = {"backupmanager_crumb": 1, "id": cid, "role": role, "path": str(p), "host": socket.gethostname(),
+            "jobs": sorted(set(old.get("jobs", [])) | set(jobs)), "fs": fs_identity(str(p)),
+            "created": old.get("created") or time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "about": "backupmanager breadcrumb: identifies this folder for its backup jobs, so a missing or "
+                     "moved one is noticed and found again. Safe to keep; delete it and the next save rewrites it."}
+    try:
+        tmp = p / (CRUMB_NAME + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp, p / CRUMB_NAME)
+        CRUMB_STATE_DIR.mkdir(parents=True, exist_ok=True)
+        (CRUMB_STATE_DIR / f"{cid}.seen").touch()
+        return True
+    except OSError:
+        return False
+
+
+def crumb_places(kind: str, job: dict) -> list[tuple[str, str]]:
+    """(role, local path) for a job: its source folders and its local destinations."""
+    out = []
+    if kind == "sync":
+        out += [("source", job.get("source", ""))] + [("destination", d) for d in sync_dests(job)]
+    else:
+        out += [("source", s) for s in job_sources(job)]
+        if kind != "kopia":   # kopia keeps its own files at the repository root — no extra file there
+            out += [("destination", r["repo"]) for r in restic_repos(job)]
+    return [(r, os.path.expanduser(p)) for r, p in out if _is_local(p)]
+
+
+def ensure_job_crumbs(kind: str, job: dict) -> dict:
+    """Give every local source / destination of a job an id and write its crumb where possible.
+    Returns {path: id}. Remote places get none (the provider can read whatever is put there)."""
+    known = {c.get("path"): c.get("id") for c in job.get("crumbs") or [] if c.get("path")}
+    name = f"{kind}:{job.get('name') or job.get('label') or job.get('id')}"
+    out, keep = {}, []
+    for role, path in crumb_places(kind, job):
+        on_disk = crumb_read(path)
+        cid = (on_disk or {}).get("id") or known.get(path) or uuid.uuid4().hex
+        try:
+            if os.path.isdir(path) and (role == "destination" or any(os.scandir(path))):
+                crumb_write(path, cid, role, [name])
+        except OSError:
+            pass
+        out[path] = cid
+        keep.append({"role": role, "path": path, "id": cid})
+    job["crumbs"] = keep
+    return out
+
+
+def crumb_bash(kind: str, job: dict, sources_var: str = "SOURCE_DIRS") -> str:
+    """Bash: crumb_guard / crumb_write and the ids of this job's sources (CRUMB_SRC_IDS) and destinations."""
+    ids = ensure_job_crumbs(kind, job)
+    srcs = [os.path.expanduser(s) for s in job_sources(job)]
+    dsts = [os.path.expanduser(r["repo"]) if _is_local(r["repo"]) and kind != "kopia" else "" for r in restic_repos(job)]
+    q = shlex.quote
+    return (CRUMB_BASH.replace("@@STATE@@", _bash_dq(str(CRUMB_STATE_DIR))).replace("@@JOB@@", _bash_dq(f"{kind}:{job.get('name')}")) +
+            "CRUMB_SRC_IDS=(" + " ".join(q(ids.get(s, "")) for s in srcs) + ")\n"
+            "CRUMB_DST_PATHS=(" + " ".join(q(d) for d in dsts) + ")\n"
+            "CRUMB_DST_IDS=(" + " ".join(q(ids.get(d, "")) for d in dsts) + ")\n")
+
+
+CRUMB_BASH = r"""# --- breadcrumbs (generated by backupmanager): is this the right folder / drive? ---
+CRUMB_NAME=".backupmanager-crumb.json"
+CRUMB_STATE="@@STATE@@"
+CRUMB_INFO=""
+crumb_write() {   # crumb_write ROLE PATH ID
+    printf '{\n  "backupmanager_crumb": 1,\n  "id": "%s",\n  "role": "%s",\n  "path": "%s",\n  "host": "%s",\n  "jobs": ["%s"],\n  "created": "%s"\n}\n' \
+        "$3" "$1" "$2" "$(hostname)" "@@JOB@@" "$(date +%Y-%m-%dT%H:%M:%S)" > "$2/$CRUMB_NAME" 2>/dev/null \
+        && mkdir -p "$CRUMB_STATE" && : > "$CRUMB_STATE/$3.seen"
+}
+crumb_guard() {   # crumb_guard ROLE PATH ID → 0 = fine; 1 = wrong / missing (CRUMB_INFO says why)
+    local ROLE="$1" P="${2%/}" ID="$3"
+    CRUMB_INFO=""
+    [[ -n "$ID" && -n "$P" ]] || return 0
+    if [[ -f "$P/$CRUMB_NAME" ]]; then
+        grep -q "\"id\": *\"$ID\"" "$P/$CRUMB_NAME" && return 0
+        CRUMB_INFO="a different folder or drive is at $P (its breadcrumb belongs to something else) - wrong drive plugged in?"
+        return 1
+    fi
+    if [[ -e "$CRUMB_STATE/$ID.seen" ]]; then
+        CRUMB_INFO="the breadcrumb at $P is gone - drive not plugged in / not mounted, or the folder was replaced or moved (Setup Doctor › 🧭 can find it)"
+        return 1
+    fi
+    if [[ "$ROLE" == source ]]; then
+        if [[ -d "$P" && -n "$(ls -A "$P" 2>/dev/null)" ]]; then crumb_write source "$P" "$ID"; return 0; fi
+        CRUMB_INFO="$P is missing or empty - drive not mounted?"
+        return 1
+    fi
+    return 0
+}
+"""
+
+
+def crumb_scan_roots() -> list[str]:
+    """Mounted filesystems worth looking through (real disks, pools, USB drives — not /proc, /sys, snaps)."""
+    keep = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "f2fs",
+            "jfs", "reiserfs", "hfsplus", "apfs", "nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "fuse.mergerfs"}
+    out = []
+    try:
+        for line in Path("/proc/mounts").read_text().splitlines():
+            f = line.split()
+            if len(f) > 2 and f[2] in keep:
+                mp = f[1].encode().decode("unicode_escape")
+                if not mp.startswith(("/proc", "/sys", "/dev", "/snap", "/boot", "/var/lib/docker", "/run/user")):
+                    out.append(mp)
+    except OSError:
+        pass
+    home = str(HOME)
+    if home not in out:
+        out.append(home)
+    return sorted(set(out), key=len)
+
+
+def crumb_scan(roots: list[str] | None = None, depth: int = 6, budget: float = 90.0) -> dict[str, list[dict]]:
+    """{crumb id: [{'path', 'crumb'}]} for every crumb found (each folder tree walked once)."""
+    found: dict[str, list[dict]] = {}
+    seen_dirs: set[str] = set()
+    deadline = time.time() + budget
+    for root in roots or crumb_scan_roots():
+        base = root.rstrip("/").count("/")
+        for dirpath, dirs, files in os.walk(root, onerror=lambda e: None):
+            if time.time() > deadline:
+                return found
+            if dirpath in seen_dirs:
+                dirs[:] = []
+                continue
+            seen_dirs.add(dirpath)
+            if CRUMB_NAME in files:
+                c = crumb_read(dirpath)
+                if c:
+                    found.setdefault(c["id"], []).append({"path": dirpath, "crumb": c})
+            inside_repo = ("config" in files and "data" in dirs and ("keys" in dirs or "README" in files))
+            if inside_repo or dirpath.rstrip("/").count("/") - base >= depth:
+                dirs[:] = []        # a restic / borg repository's insides, or deep enough
+            else:
+                dirs[:] = [d for d in dirs if d not in (".cache", "node_modules", ".git", ".Trash-1000")]
+    return found
+
+
+def crumb_problems(state: dict) -> list[dict]:
+    """Every job place whose crumb is missing or different (cheap: only looks at the recorded paths)."""
+    out = []
+    for kind, job in all_jobs(state):
+        if kind not in ("restic", "borg", "kopia", "tar", "sync"):
+            continue
+        for c in job.get("crumbs") or []:
+            if not (CRUMB_STATE_DIR / f"{c['id']}.seen").exists():
+                continue            # never written yet: nothing to miss
+            here = crumb_read(c["path"])
+            if here and here.get("id") == c["id"]:
+                continue
+            out.append({"kind": kind, "job": job, "role": c["role"], "path": c["path"], "id": c["id"],
+                        "why": "a different folder / drive is there" if here else
+                        ("it's gone" if not os.path.exists(c["path"]) else "its breadcrumb is gone")})
+    return out
+
+
 def marker_check_bash() -> str:
     return MARKER_CHECK_BASH.replace("@@PIN_DIR@@", _bash_dq(str(MARKER_PIN_DIR)))
 
@@ -8981,6 +9201,7 @@ PASS_FILES=({pass_list})
 ALLOW_INITS=({init_list})   # 0 = imported existing repository: never initialise it
 MODES=({_bash_array(modes)})   # backup = read the folders; copy = restic copy from repository 1
 REPO_TAGS=({_bash_array(rtags)})
+DELETE_ALERT={int(job.get("delete_alert", 500))}   # warn when this many files vanished since the previous backup (0 = off)
 PRUNE_TAGS=({_bash_array(ptags)})
 KEEPS=({_bash_array(keeps)})   # daily weekly monthly, per repository
 
@@ -9122,6 +9343,7 @@ if [[ "$1" == "--prune-only" ]]; then
 fi
 
 {marker_check_bash()}
+{crumb_bash("restic", job)}
 # Every source folder must exist and carry its recorded .sync marker, or nothing is backed up.
 for S in "${{SOURCE_DIRS[@]}}"; do
     if [[ ! -d "$S" ]]; then
@@ -9135,12 +9357,25 @@ for S in "${{SOURCE_DIRS[@]}}"; do
         exit 1
     fi
 done
+for (( k = 0; k < ${{#SOURCE_DIRS[@]}}; k++ )); do
+    if ! crumb_guard source "${{SOURCE_DIRS[$k]}}" "${{CRUMB_SRC_IDS[$k]:-}}"; then
+        log_line "ABORTED: nothing backed up — $CRUMB_INFO"
+        notify_discord "🛑 Restic Backup Aborted (source missing?)" 15105570 "$CRUMB_INFO"
+        exit 1
+    fi
+done
 
 {pre_hook_bash(str(HOOKS_DIR / f"restic-backup-{slug}.pre.sh"))}
 OK_REPOS=()
 FAILED_REPOS=()
 for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     use_repo "$i"
+    if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then
+        log_line "SKIPPED $RESTIC_REPOSITORY: $CRUMB_INFO"
+        notify_discord "🛑 Restic Backup: wrong or missing drive" 15105570 "$RESTIC_REPOSITORY: $CRUMB_INFO"
+        FAILED_REPOS+=("$RESTIC_REPOSITORY (wrong or missing drive)")
+        continue
+    fi
     if ! ensure_repo; then
         FAILED_REPOS+=("$RESTIC_REPOSITORY (can't open)")
         continue
@@ -9155,7 +9390,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     else
         log_line "Starting Restic backup ($((i + 1))/${{#REPOS[@]}}): $SOURCE_DIR -> $RESTIC_REPOSITORY"
         restic backup "${{SOURCE_DIRS[@]}}" \\
-            --exclude ".sync" \\
+            --exclude ".sync" --exclude "{CRUMB_NAME}" \\
 {exclude_flags}            --tag "backupmanager" \\
             --tag "${{REPO_TAGS[$i]:-{slug}}}" >>"$RUN_LOG" 2>&1
     fi
@@ -9178,6 +9413,20 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             --keep-monthly "$KM" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
     done
     (( PRUNE_RC != 0 )) && log_line "WARNING: forget/prune on $RESTIC_REPOSITORY exited $PRUNE_RC (the backup itself succeeded)."
+    [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -f "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
+        && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
+    if (( ${{#OK_REPOS[@]}} == 0 )) && [[ "${{MODES[$i]}}" != copy ]] && (( DELETE_ALERT > 0 )); then
+        # Lots of files gone since the previous backup? (accidental rm, failing disk, ransomware)
+        mapfile -t _S < <(restic snapshots --tag "${{REPO_TAGS[$i]:-{slug}}}" --host "$(hostname)" --latest 2 \
+                          --group-by '' --compact 2>/dev/null | grep -oE '^[0-9a-f]{{8}}')
+        if (( ${{#_S[@]}} == 2 )); then
+            _RM=$(restic diff "${{_S[0]}}" "${{_S[1]}}" 2>/dev/null | sed -n 's/.*Files: .*new, *\\([0-9]*\\) removed.*/\\1/p' | tail -n 1)
+            if [[ "${{_RM:-0}}" =~ ^[0-9]+$ ]] && (( _RM >= DELETE_ALERT )); then
+                log_line "WARNING: $_RM files that were in the previous backup are gone now."
+                notify_discord "🧭 $_RM files gone since the previous backup" 15105570 "Since the previous backup, $_RM files disappeared from ${{SOURCE_DIRS[*]}}. If you didn't delete them, restore them from snapshot ${{_S[0]}} (Find a File in Any Backup, or restic restore ${{_S[0]}})."
+            fi
+        fi
+    fi
     OK_REPOS+=("$RESTIC_REPOSITORY")
 done
 unset RESTIC_REPOSITORY
@@ -9600,6 +9849,14 @@ require_source() {{
             exit 1
         fi
     done
+    local k
+    for (( k = 0; k < ${{#SOURCE_DIRS[@]}}; k++ )); do
+        if ! crumb_guard source "${{SOURCE_DIRS[$k]}}" "${{CRUMB_SRC_IDS[$k]:-}}"; then
+            log_line "ABORTED: nothing backed up — $CRUMB_INFO"
+            notify_discord "🛑 {engine_label} Backup Aborted (source missing?)" 15105570 "$CRUMB_INFO"
+            exit 1
+        fi
+    done
 }}
 
 restore_args_or_die() {{
@@ -9662,6 +9919,12 @@ FAILED_REPOS=()
 NOTES=""
 for (( i = 0; i < N_REPOS; i++ )); do
     use_repo "$i"
+    if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then
+        log_line "SKIPPED $TARGET_NAME: $CRUMB_INFO"
+        notify_discord "🛑 {label} Backup: wrong or missing drive" 15105570 "$TARGET_NAME: $CRUMB_INFO"
+        FAILED_REPOS+=("$TARGET_NAME (wrong or missing drive)")
+        continue
+    fi
     if ! repo_ready create; then
         FAILED_REPOS+=("$TARGET_NAME (can't open)")
         continue
@@ -9678,6 +9941,8 @@ for (( i = 0; i < N_REPOS; i++ )); do
     fi
     [[ -n "$BACKUP_NOTE" ]] && NOTES+=$'\\n'"$TARGET_NAME: $BACKUP_NOTE"
     prune_current || log_line "WARNING: pruning old {kind_word} on $TARGET_NAME failed (the backup itself succeeded)."
+    [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -f "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
+        && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
     OK_REPOS+=("$TARGET_NAME")
 done
 
@@ -9752,7 +10017,7 @@ repo_ready() {{
 
 backup_current() {{
     borg create --stats --compression zstd,6 --exclude-caches \\
-        --exclude "*/.sync" \\
+        --exclude "*/.sync" --exclude "*/{CRUMB_NAME}" \\
 {exclude_flags}        "$BORG_REPO::$PREFIX-{{now:%Y-%m-%dT%H:%M:%S}}" "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
     local RC=$?
     # borg: 0 = ok, 1 = warning (e.g. a file changed while reading), >=2 = error
@@ -9785,7 +10050,7 @@ def kopia_config_path(job: dict, repo: str) -> Path:
 
 def _kopia_script_body(job: dict) -> str:
     slug = job["name"]
-    excludes = [".sync"] + [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
+    excludes = [".sync", CRUMB_NAME] + [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
     ignore_flags = " ".join(f'--add-ignore "{_bash_dq(ex)}"' for ex in excludes)
     repos = restic_repos(job)
     return f"""
@@ -9966,10 +10231,10 @@ restore_current() {{ fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "
 TAR_ARGS=()
 if (( ${{#SOURCE_DIRS[@]}} == 1 )); then
     ONE="${{SOURCE_DIRS[0]%/}}"
-    TAR_ARGS=(-C "$(dirname "$ONE")" --exclude="$(basename "$ONE")/.sync" "$(basename "$ONE")")
+    TAR_ARGS=(-C "$(dirname "$ONE")" --exclude="$(basename "$ONE")/.sync" --exclude="$(basename "$ONE")/{CRUMB_NAME}" "$(basename "$ONE")")
 else
     TAR_ARGS=(-C /)
-    for S in "${{SOURCE_DIRS[@]}}"; do R="${{S%/}}"; TAR_ARGS+=(--exclude="${{R#/}}/.sync"); done
+    for S in "${{SOURCE_DIRS[@]}}"; do R="${{S%/}}"; TAR_ARGS+=(--exclude="${{R#/}}/.sync" --exclude="${{R#/}}/{CRUMB_NAME}"); done
     for S in "${{SOURCE_DIRS[@]}}"; do R="${{S%/}}"; TAR_ARGS+=("${{R#/}}"); done
 fi
 
@@ -10029,7 +10294,7 @@ def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     script = _backup_script_preamble(
         label, slug, unit_base, job_sources(job), ", ".join(r["repo"] for r in restic_repos(job)),
         job_webhook(state, job), log_dir
-    ) + body
+    ) + crumb_bash(engine, job) + body
     script_path = backup_script_path(engine, slug)
     script_path.write_text(script)
     script_path.chmod(0o700)  # holds no secrets itself, but reads the password file
@@ -11884,10 +12149,33 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
         if s.startswith(("sftp:", "ssh://", "rest:")):
             return "server", True, False
         return "cloud: " + s.split(":", 1)[0], True, False
+    def find_crumb(cid):
+        """A USB drive / disk that's mounted somewhere else now: look for its breadcrumb file."""
+        for root in ("/media", "/run/media", "/mnt", "/srv", HOME):
+            for dp, ds, fs in os.walk(root):
+                if dp.count("/") - root.count("/") >= 5:
+                    ds[:] = []
+                ds[:] = [d for d in ds if d not in (".cache", "node_modules", ".git", "data", "keys", "snapshots")]
+                if ".backupmanager-crumb.json" in fs:
+                    try:
+                        if json.load(open(os.path.join(dp, ".backupmanager-crumb.json"))).get("id") == cid:
+                            return dp
+                    except Exception:
+                        pass
+        return None
     def emit(kind, j, repos, cmdf, what):
         pref = j.get("restore_pref") if isinstance(j.get("restore_pref"), int) else 0
+        crumbs = {c.get("path"): c.get("id") for c in j.get("crumbs") or []}
         for i, r in enumerate(repos, 1):
+            rp = real(r["repo"]) if r["repo"].startswith("~") else r["repo"]
+            moved = ""
+            if rp.startswith("/") and not os.path.exists(rp) and crumbs.get(rp):
+                hit = find_crumb(crumbs[rp])
+                if hit:
+                    r = dict(r, repo=hit)
+                    moved = f" — found by its breadcrumb (was {rp})"
             label, ok, local = where(r["repo"])
+            label += moved
             print("\t".join([f"{kind}:{j['name']}", kind, j.get("plan_id") or j["name"], what, str(i), r["repo"],
                              label, "1" if ok else "0", "1" if i == pref else "0", "1" if local else "0",
                              cmdf(i, r)]))
@@ -21032,6 +21320,11 @@ def artifacts_text(state: dict, kind: str, job: dict) -> str:
         mark = "❌ missing  " if not x["exists"] else ("✋ edited   " if _hand_edited(x["path"], db) else "")
         lines.append(f"  {mark}{x['path']}" + ("   (root)" if x["root"] else ""))
         lines.append(f"      {x['what']}" + ("  — keep it private (chmod 600)" if x["secret"] else ""))
+    if job.get("crumbs"):
+        lines += ["", f"Breadcrumbs ({CRUMB_NAME} — they identify each place so a missing or moved one is caught):"]
+        for c in job["crumbs"]:
+            here = crumb_read(c["path"])
+            lines.append(f"  {'✅' if here and here.get('id') == c['id'] else '❓'} {c['role']}: {c['path']}")
     if a["cron"]:
         lines += ["", "Crontab lines:"] + [f"  {c}" for c in a["cron"]]
     if a["run"]:
@@ -21423,6 +21716,18 @@ def doctor_checks(state: dict) -> list[dict]:
             "Merge into one sync with both destinations", f"msync:{c['b']['id']}")
     for k, j, note in overlap_notes(state):
         add("ℹ️", k, j, note, "Just so you know", "")
+    for c in crumb_problems(state):
+        add("🧭", c["kind"], c["job"], f"its {c['role']} {c['path']}: {c['why']}",
+            "Find where it went (🧭 scan)", "crumbfind")
+    for kind, job in all_jobs(state):
+        if kind in ("restic", "borg", "kopia", "tar"):
+            sp = SCRIPTS_DIR / f"restic-backup-{job['name']}.sh" if kind == "restic" else backup_script_path(kind, job["name"])
+            try:
+                if sp.exists() and "crumb_guard" not in sp.read_text():
+                    add("🧭", kind, job, "no breadcrumbs yet (written by this version when the job's files are "
+                        "rewritten)", "Rewrite the job's files", "regen")
+            except OSError:
+                pass
     return out
 
 
@@ -22678,6 +22983,7 @@ class BackupManagerApp(App):
                 with Horizontal(classes="toolbar"):
                     yield Button("🩺 Check Everything", variant="primary", id="btn-doctor-run")
                     yield Button("📄 Every Job's Files…", id="btn-doctor-files")
+                    yield Button("🧭 Find Moved Sources & Destinations", id="btn-doctor-crumbs")
                 yield DataTable(id="doctor-table")
             with Vertical(id="view-activity", classes="view-pane"):
                 yield Label("[bold]🕘 Activity log[/bold] — every change made with this tool: jobs added, edited or "
@@ -30085,6 +30391,55 @@ class BackupManagerApp(App):
         self.push_screen(FormModal(f"🔀 Merge syncs '{sync_name(a)}' and '{sync_name(b)}'", fields, "Next ›",
                                    "primary"), go)
 
+    # ----- 🧭 breadcrumbs: find moved sources / destinations -----
+    def _crumb_find(self) -> None:
+        self.set_status("🧭 Looking for breadcrumbs on every mounted disk (up to a minute and a half)…")
+        self.notify("Looking on every mounted disk, pool and USB drive…", title="🧭 Breadcrumbs", timeout=6)
+        self._crumb_worker()
+
+    @work(thread=True, exclusive=True, group="crumbs")
+    def _crumb_worker(self) -> None:
+        probs = crumb_problems(self.state)
+        found = crumb_scan() if probs else {}
+        self.call_from_thread(self._crumb_show, probs, found)
+
+    def _crumb_show(self, probs: list, found: dict) -> None:
+        if not probs:
+            self._result("🧭 Breadcrumbs", True, "Every source and local destination is where its jobs expect it "
+                         "(or hasn't been given a breadcrumb yet).")
+            return
+        items, lost = [], []
+        for c in probs:
+            title = job_title(c["kind"], c["job"])
+            cands = [f for f in found.get(c["id"], []) if os.path.normpath(f["path"]) != os.path.normpath(c["path"])]
+            if not cands:
+                lost.append(f"• {title}: {c['role']} {c['path']} — {c['why']}; not found on any mounted disk")
+                continue
+            for f in cands[:3]:
+                fs = f["crumb"].get("fs") or {}
+                what = fs.get("label") or fs.get("zfs_dataset") or fs.get("device") or ""
+                items.append((f"📍 {title}: {c['role']} {c['path']}  →  now at {f['path']}" + (f"  ({what})" if what
+                                                                                                else ""),
+                              (lambda c=c, new=f["path"]: self._crumb_move(c["path"], new))))
+        if lost:
+            items.append(("❓ Not found: " + str(len(lost)) + " — plug the drive in / import the pool, then scan again",
+                          lambda: self._show_text("🧭 Not found", "\n".join(lost))))
+        items.append(("Close", lambda: None))
+        self._menu_fns("🧭 Breadcrumbs: pick one to point its jobs at the new place", items)
+
+    def _crumb_move(self, old: str, new: str) -> None:
+        def go() -> None:
+            notes = move_path_everywhere(self.state, old, new, self._prime_sudo())
+            save_state(self.state)
+            log_activity("Breadcrumbs", f"{old} → {new} (found by its breadcrumb)", "\n".join(notes))
+            self.refresh_all()
+            self._result("🧭 Updated", True, f"Every job now uses {new} instead of {old}:\n\n" +
+                         ("\n".join(notes) or "(nothing referred to the old place)"))
+            self._doctor_run()
+        self._confirm(f"Point everything at {new}?",
+                      f"Jobs, mounts and syncs using {old} are changed to {new}, and their scripts rewritten. The "
+                      "breadcrumb there proves it's the same folder / drive.", "📍 Update", go, variant="primary")
+
     # ----- 📄 What each job made · ✋ hand edits · 🩺 doctor -----
     def _row_job(self, table_id: str) -> tuple[str, dict] | None:
         """The job behind the selected row of a job table (for '📄 What this made')."""
@@ -30188,7 +30543,7 @@ class BackupManagerApp(App):
         self.call_from_thread(self._doctor_show, rows)
 
     def _doctor_show(self, rows: list) -> None:
-        order = {"❌": 0, "⚠️": 1, "🔀": 2, "ℹ️": 3, "✋": 4}
+        order = {"❌": 0, "⚠️": 1, "🧭": 2, "🔀": 3, "ℹ️": 4, "✋": 5}
         rows.sort(key=lambda r: order.get(r["sev"], 3))
         self._doctor_rows = rows
         try:
@@ -30229,6 +30584,9 @@ class BackupManagerApp(App):
                           (mk == "restic" or j.get("engine") == mk)), None)
             if other:
                 self._merge_dialog(job, other, mk)
+            return
+        if act == "crumbfind":
+            self._crumb_find()
             return
         if act.startswith("msync:"):
             other = next((j for j in self.state.get("syncs", []) if j["id"] == act[6:]), None)
@@ -40195,8 +40553,9 @@ class BackupManagerApp(App):
                     ev.set()
                     self.set_status("⏹ Stopping after the current job…")
             return
-        if bid in ("btn-doctor-run", "btn-doctor-files"):
-            self._doctor_run() if bid == "btn-doctor-run" else self._doctor_files()
+        if bid in ("btn-doctor-run", "btn-doctor-files", "btn-doctor-crumbs"):
+            {"btn-doctor-run": self._doctor_run, "btn-doctor-files": self._doctor_files,
+             "btn-doctor-crumbs": self._crumb_find}[bid]()
             return
         if bid == "btn-fleet-refresh":
             self._fleet_refresh()

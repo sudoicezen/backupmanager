@@ -169,10 +169,33 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
         if s.startswith(("sftp:", "ssh://", "rest:")):
             return "server", True, False
         return "cloud: " + s.split(":", 1)[0], True, False
+    def find_crumb(cid):
+        """A USB drive / disk that's mounted somewhere else now: look for its breadcrumb file."""
+        for root in ("/media", "/run/media", "/mnt", "/srv", HOME):
+            for dp, ds, fs in os.walk(root):
+                if dp.count("/") - root.count("/") >= 5:
+                    ds[:] = []
+                ds[:] = [d for d in ds if d not in (".cache", "node_modules", ".git", "data", "keys", "snapshots")]
+                if ".backupmanager-crumb.json" in fs:
+                    try:
+                        if json.load(open(os.path.join(dp, ".backupmanager-crumb.json"))).get("id") == cid:
+                            return dp
+                    except Exception:
+                        pass
+        return None
     def emit(kind, j, repos, cmdf, what):
         pref = j.get("restore_pref") if isinstance(j.get("restore_pref"), int) else 0
+        crumbs = {c.get("path"): c.get("id") for c in j.get("crumbs") or []}
         for i, r in enumerate(repos, 1):
+            rp = real(r["repo"]) if r["repo"].startswith("~") else r["repo"]
+            moved = ""
+            if rp.startswith("/") and not os.path.exists(rp) and crumbs.get(rp):
+                hit = find_crumb(crumbs[rp])
+                if hit:
+                    r = dict(r, repo=hit)
+                    moved = f" — found by its breadcrumb (was {rp})"
             label, ok, local = where(r["repo"])
+            label += moved
             print("\t".join([f"{kind}:{j['name']}", kind, j.get("plan_id") or j["name"], what, str(i), r["repo"],
                              label, "1" if ok else "0", "1" if i == pref else "0", "1" if local else "0",
                              cmdf(i, r)]))

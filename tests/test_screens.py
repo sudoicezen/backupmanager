@@ -359,3 +359,37 @@ def test_crypt_helpers_and_restore_sources(tmp_path):
     assert BM.dest_kind_label(str(usb))[1] is True
     assert "not connected" in BM.dest_kind_label("/media/nothere/x")[0]
     assert BM.dest_kind_label("b2:bucket")[0].startswith("☁️")
+
+
+def test_breadcrumbs(tmp_path):
+    import subprocess
+    src = tmp_path / "photos"
+    src.mkdir()
+    (src / "a.jpg").write_text("x")
+    usb = tmp_path / "usb"
+    usb.mkdir()
+    job = {"name": "pics", "source": str(src), "sources": [str(src)], "repo": str(usb / "restic"),
+           "password_file": "/tmp/p"}
+    (usb / "restic").mkdir()
+    ids = BM.ensure_job_crumbs("restic", job)
+    assert BM.crumb_read(str(src))["id"] == ids[str(src)]
+    assert BM.crumb_read(str(usb / "restic"))["role"] == "destination"
+    st = {"restic_jobs": [job]}
+    BM.generate_restic_backup_files(job, st)
+    sh = (BM.SCRIPTS_DIR / "restic-backup-pics.sh").read_text()
+    assert "crumb_guard source" in sh and "CRUMB_SRC_IDS=(" in sh and "DELETE_ALERT=500" in sh
+    assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    # the guard itself: right crumb ok; drive gone → refused; different drive → refused
+    fn = BM.CRUMB_BASH.replace("@@STATE@@", str(BM.CRUMB_STATE_DIR)).replace("@@JOB@@", "restic:pics")
+    sid = ids[str(src)]
+    run = lambda p, i: subprocess.run(["bash", "-c", fn + f'crumb_guard source "{p}" "{i}"; echo "$?|$CRUMB_INFO"'],  # noqa: E731
+                                      capture_output=True, text=True).stdout.strip()
+    assert run(src, sid).startswith("0|")
+    assert run(tmp_path / "nothere", sid).startswith("1|")       # its .seen exists: the crumb must be there
+    assert run(src, "someoneelse").startswith("1|a different")
+    # moved: the scan finds it, the doctor notices
+    new = tmp_path / "moved"
+    src.rename(new)
+    probs = BM.crumb_problems(st)
+    assert probs and probs[0]["path"] == str(src)
+    assert str(new) in [f["path"] for f in BM.crumb_scan([str(tmp_path)])[sid]]

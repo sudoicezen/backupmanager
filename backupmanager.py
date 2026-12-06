@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.4"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.5"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -4002,9 +4002,15 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
          for j in state.get("cfgbak_jobs", [])] +
         ([] if state.get("cfgbak_jobs") else ["  • none scheduled — add one, this sheet is the fallback"])))
     remotes = get_rclone_remotes_detailed()
+    try:
+        wraps = crypt_wrappers()
+    except Exception:  # noqa: BLE001
+        wraps = {}
     sec.append(("2. Cloud / network remotes (rclone)", [
         "Recreate these with `rclone config` (the passwords / tokens are NOT on this sheet — keep them in your "
-        "password manager):"] + [f"  • {r['name']}  ({r['type']})" for r in remotes] +
+        "password manager):"] + [f"  • {r['name']}  ({r['type']}" + (
+            f" — encrypts into {wraps[r['name'].rstrip(':')]}; WITHOUT ITS PASSWORD (and salt) THAT DATA IS GONE"
+            if r['name'].rstrip(':') in wraps else "") + ")" for r in remotes] +
         ([] if remotes else ["  • none"])))
     pw_note = ("The PASSWORD itself is never printed here. Without it the repository can't be opened — keep a copy "
                "in a password manager or on paper, away from this computer.")
@@ -11718,6 +11724,9 @@ RESTORE_KIT_SH = r'''#!/usr/bin/env bash
 #    options:  --yes        don't ask (installs programs, restores settings, enables timers / mounts)
 #              --data       also put your DATA back from the newest backup of every job (asks "I agree" first)
 #              --dry-run    only show what would be done
+#              --from=local | --from=cloud   jobs that back up to several places: restore from a local / USB
+#                           drive, or from the cloud (default: the destination you marked as preferred in
+#                           backupmanager, else the first one that's connected; without --yes it asks)
 #
 #  What it does, in order — every step is shown before it runs and can be skipped:
 #    1. unpacks the archive (asks for the passphrase if it's encrypted)
@@ -11732,13 +11741,14 @@ RESTORE_KIT_SH = r'''#!/usr/bin/env bash
 #  every config backup, so it's there when you need it. Source: github.com/sudoicezen/backupmanager
 # =====================================================================================================
 set -o pipefail
-YES=0; DATA=0; DRY=0; ARCHIVE=""
+YES=0; DATA=0; DRY=0; ARCHIVE=""; FROM=""
 for a in "$@"; do
     case "$a" in
         --yes|-y) YES=1 ;;
         --data) DATA=1 ;;
         --dry-run|-n) DRY=1 ;;
-        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+        --from=*) FROM="${a#--from=}" ;;
+        -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
         *) ARCHIVE="$a" ;;
     esac
 done
@@ -11859,38 +11869,68 @@ elif cmd == "tools":
 elif cmd == "mountpoints":
     for m in state().get("mounts", []):
         if m.get("mount_point"): print(real(m["mount_point"]) if m["mount_point"].startswith("~") else m["mount_point"])
-elif cmd == "datajobs":   # one shell-quoted line per job: KIND NAME WHAT… (bash evals the restore commands below)
+elif cmd == "datajobs":   # one line per (job, destination): key kind name what n repo label ok pref cmd
+    import re
     st = state()
     def q(s): return shlex.quote(str(s))
+    def slug(t): return (re.sub(r"[^A-Za-z0-9_-]+", "-", t or "").strip("-_").lower()[:48].strip("-_") or "repo")
+    def where(loc):
+        s = loc[7:] if loc.startswith("rclone:") else loc
+        if s.startswith(("/", "~")):
+            p = real(s) if s.startswith("~") else s
+            ok = os.path.exists(p)
+            kind = "USB / external drive" if p.startswith(("/media/", "/run/media/", "/mnt/")) else "local disk"
+            return kind + ("" if ok else " (not connected)"), ok, True
+        if s.startswith(("sftp:", "ssh://", "rest:")):
+            return "server", True, False
+        return "cloud: " + s.split(":", 1)[0], True, False
+    def emit(kind, j, repos, cmdf, what):
+        pref = j.get("restore_pref") if isinstance(j.get("restore_pref"), int) else 0
+        for i, r in enumerate(repos, 1):
+            label, ok, local = where(r["repo"])
+            print("\t".join([f"{kind}:{j['name']}", kind, j.get("plan_id") or j["name"], what, str(i), r["repo"],
+                             label, "1" if ok else "0", "1" if i == pref else "0", "1" if local else "0",
+                             cmdf(i, r)]))
     for j in st.get("restic_jobs", []):
-        srcs = j.get("sources") or [j.get("source","")]
-        print("\t".join(["restic", j["name"], ", ".join(srcs), j["repo"],
-              f"RESTIC_PASSWORD_FILE={q(pfile(j))} restic -r {q(j['repo'])} restore latest --tag {q(j['name'])} --target /"]))
+        repos = [{"repo": j["repo"], "password_file": j.get("password_file")}] + list(j.get("extra_repos") or [])
+        srcs = j.get("sources") or [j.get("source", "")]
+        def c(i, r, j=j):
+            tag = j["name"] if r.get("mode") == "copy" or not r.get("tag") else r["tag"]
+            pf = real(r.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
+            return f"RESTIC_PASSWORD_FILE={q(pf)} restic -r {q(r['repo'])} restore latest --tag {q(tag)} --target /"
+        emit("restic", j, repos, c, ", ".join(srcs) or "-")
     for j in st.get("backup_jobs", []):
-        eng = j.get("engine","borg"); srcs = j.get("sources") or [j.get("source","")]
-        pf = pfile(j)
-        if eng == "borg":
-            c = (f"export BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf))} BORG_RELOCATED_REPO_ACCESS_IS_OK=yes; "
-                 f"A=$(borg list --short {q(j['repo'])} | grep -E {q('^' + j['name'] + '-')} | tail -n 1); "
-                 f"[ -n \"$A\" ] && cd / && borg extract --list {q(j['repo'])}::\"$A\"")
-        elif eng == "kopia":
-            cfg = os.path.join(HOME, ".config/backupmanager/kopia", j["name"] + ".config")
-            c = "; ".join(f"export KOPIA_PASSWORD=\"$(cat {q(pf)})\"; "
-                          f"ID=$(kopia --config-file {q(cfg)} snapshot list {q(s)} --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[-1][\"id\"] if d else \"\")'); "
-                          f"[ -n \"$ID\" ] && kopia --config-file {q(cfg)} snapshot restore \"$ID\" {q(s)}" for s in srcs)
-        else:
-            c = f"echo 'tar job: extract the newest {j['name']}-*.tar* from {j['repo']} with: tar -xpf FILE -C /'"
-        print("\t".join([eng, j["name"], ", ".join(srcs), j["repo"], c]))
+        eng = j.get("engine", "borg"); srcs = j.get("sources") or [j.get("source", "")]
+        repos = [{"repo": j["repo"], "password_file": j.get("password_file")}] + list(j.get("extra_repos") or [])
+        def c(i, r, j=j, eng=eng, srcs=srcs):
+            pf = real(r.get("password_file") or j.get("password_file") or
+                      f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
+            if eng == "borg":
+                pre = r.get("tag") or j["name"]
+                return (f"export BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf))} BORG_RELOCATED_REPO_ACCESS_IS_OK=yes; "
+                        f"A=$(borg list --short {q(r['repo'])} | grep -E {q('^' + pre + '-')} | tail -n 1); "
+                        f"[ -n \"$A\" ] && cd / && borg extract --list {q(r['repo'])}::\"$A\"")
+            if eng == "kopia":
+                base = os.path.join(HOME, ".config/backupmanager/kopia")
+                cfg = os.path.join(base, j["name"] + ".config") if i == 1 else \
+                    os.path.join(base, f"{j['name']}--{slug(r['repo'])}.config")
+                return "; ".join(f"export KOPIA_PASSWORD=\"$(cat {q(pf)})\"; "
+                                 f"ID=$(kopia --config-file {q(cfg)} snapshot list {q(s)} --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[-1][\"id\"] if d else \"\")'); "
+                                 f"[ -n \"$ID\" ] && kopia --config-file {q(cfg)} snapshot restore \"$ID\" {q(s)}" for s in srcs)
+            pre = r.get("tag") or j["name"]
+            return f"echo 'tar job: extract the newest {pre}-*.tar* from {r['repo']} with: tar -xpf FILE -C /'"
+        emit(eng, j, repos, c, ", ".join(srcs) or "-")
     for j in st.get("backrest_jobs", []):
         pf = f"/etc/backupmanager/backrest/{j['name']}.pass"
         tag = (j.get("tags") or [""])[0]
         base = f"sudo env RESTIC_PASSWORD_FILE={q(pf)} restic -r {q(j['uri'])}"
         if j.get("real_paths") or not j.get("maps"):
-            c = f"{base} restore latest --host {q(j.get('host',''))} --tag {q(tag)} --target /"
+            cmd = f"{base} restore latest --host {q(j.get('host', ''))} --tag {q(tag)} --target /"
         else:
-            c = "; ".join(f"{base} restore latest:{q(m['snap'])} --host {q(j.get('host',''))} --tag {q(tag)} --target {q(m['host'])}"
-                          for m in j["maps"])
-        print("\t".join(["backrest", j.get("plan_id") or j["name"], ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j.get("paths", [])), j["uri"], c]))
+            cmd = "; ".join(f"{base} restore latest:{q(m['snap'])} --host {q(j.get('host', ''))} --tag {q(tag)} --target {q(m['host'])}"
+                            for m in j["maps"])
+        emit("backrest", j, [{"repo": j["uri"]}], lambda i, r, cmd=cmd: cmd,
+             ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j.get("paths", [])))
 PY
 H() { python3 "$WORK/h.py" "$X" "$@"; }
 H info
@@ -12003,20 +12043,60 @@ else
     if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ]; then
         warn "The backups hold paths under $OLDHOME (the old home folder) — that's where restored files land; move them to $HOME afterwards."
     fi
-    while IFS=$'\t' read -r kind name what repo cmd; do say "    • $kind '$name': $what  ←  $repo"; done <<<"$JOBS"
+    KEYS=$(cut -f1 <<<"$JOBS" | awk '!seen[$0]++')
+    while IFS= read -r key; do
+        first=$(awk -F'\t' -v k="$key" '$1==k' <<<"$JOBS" | head -n 1)
+        IFS=$'\t' read -r _k kind name what _rest <<<"$first"
+        say "    • $kind '$name': $what"
+        awk -F'\t' -v k="$key" '$1==k { printf "        %s. %s  (%s)%s\n", $5, $6, $7, ($9=="1" ? "  ★ preferred" : "") }' <<<"$JOBS"
+    done <<<"$KEYS"
     if [ "$DATA" = 1 ] || { [ "$YES" = 0 ] && ask "Restore the data now?" n; }; then
         warn "This writes the backed-up files over whatever is at those paths now (newer files there are replaced)."
         if [ "$YES" = 0 ] || [ "$DATA" = 1 ]; then
             read -r -p "Type I agree to continue: " AG </dev/tty || AG=""
-            [ "$(printf '%s' "$AG" | tr 'A-Z' 'a-z' | xargs)" = "i agree" ] || { say "Skipped."; JOBS=""; }
+            [ "$(printf '%s' "$AG" | tr 'A-Z' 'a-z' | xargs)" = "i agree" ] || { say "Skipped."; KEYS=""; }
         fi
-        while IFS=$'\t' read -r kind name what repo cmd; do
-            [ -n "$name" ] || continue
-            if [ "$YES" = 1 ] || ask "Restore $kind '$name' ($what)?" y; then
-                say "--- $kind '$name' ---"
-                if [ "$DRY" = 1 ]; then say "   would run: $cmd"; else bash -c "$cmd" && ok "$name restored." || warn "$name: the restore reported a problem (see above)."; fi
+        while IFS= read -r key; do
+            [ -n "$key" ] || continue
+            mapfile -t L < <(awk -F'\t' -v k="$key" '$1==k' <<<"$JOBS")
+            IFS=$'\t' read -r _k kind name what _n _r _l _o _p _loc _c <<<"${L[0]}"
+            # which destination: --from, then the preferred one, then the first that's connected
+            DEF=""
+            for line in "${L[@]}"; do
+                IFS=$'\t' read -r _k _kd _nm _w n repo label ok pref loc cmd <<<"$line"
+                [ "$ok" = 1 ] || continue
+                if [ "$FROM" = local ] && [ "$loc" = 1 ]; then DEF=$n; break; fi
+                if [ "$FROM" = cloud ] && [ "$loc" = 0 ]; then DEF=$n; break; fi
+            done
+            if [ -z "$DEF" ]; then
+                for line in "${L[@]}"; do IFS=$'\t' read -r _k _kd _nm _w n _r _l ok pref _x _c <<<"$line"; [ "$pref" = 1 ] && [ "$ok" = 1 ] && { DEF=$n; break; }; done
             fi
-        done <<<"$JOBS"
+            if [ -z "$DEF" ]; then
+                for line in "${L[@]}"; do IFS=$'\t' read -r _k _kd _nm _w n _r _l ok _p _x _c <<<"$line"; [ "$ok" = 1 ] && { DEF=$n; break; }; done
+            fi
+            DEF=${DEF:-1}
+            CH=$DEF
+            if [ "$YES" = 0 ]; then
+                ask "Restore $kind '$name' ($what)?" y || continue
+                if (( ${#L[@]} > 1 )); then
+                    say "  From which destination?"
+                    for line in "${L[@]}"; do
+                        IFS=$'\t' read -r _k _kd _nm _w n repo label ok pref _x _c <<<"$line"
+                        say "    $n) $repo  ($label)$([ "$pref" = 1 ] && echo "  ★ preferred")$([ "$n" = "$DEF" ] && echo "  ← default")"
+                    done
+                    read -r -p "  Number [$DEF]: " CH </dev/tty || CH=""
+                    CH=${CH:-$DEF}
+                fi
+            fi
+            cmd=""
+            for line in "${L[@]}"; do
+                IFS=$'\t' read -r _k _kd _nm _w n repo label ok pref _x c <<<"$line"
+                [ "$n" = "$CH" ] && { cmd=$c; src=$repo; }
+            done
+            [ -n "$cmd" ] || { warn "No destination $CH for $name — skipped."; continue; }
+            say "--- $kind '$name' from $src ---"
+            if [ "$DRY" = 1 ]; then say "   would run: $cmd"; else bash -c "$cmd" && ok "$name restored." || warn "$name: the restore reported a problem (see above)."; fi
+        done <<<"$KEYS"
     fi
 fi
 
@@ -18456,6 +18536,73 @@ def job_overlaps(kind: str, job: dict, state: dict) -> list[str]:
     return out
 
 
+# --- 🔐 rclone crypt: an encrypted folder on top of a cloud remote ---
+CRYPT_SKIP_TYPES = {"crypt", "local", "alias", "union", "combine", "chunker", "hasher", "compress", "memory"}
+
+
+def crypt_wrappers() -> dict[str, str]:
+    """{crypt remote name: what it encrypts into ('gdrive:encrypted')}."""
+    return {n: c.get("remote", "") for n, c in rclone_config_dump().items() if c.get("type") == "crypt"}
+
+
+def crypt_for(remote: str) -> str | None:
+    """An existing crypt remote layered on this remote ('gdrive' → 'gdrive-crypt'), if there is one."""
+    r = remote.rstrip(":")
+    for n, target in crypt_wrappers().items():
+        if target.split(":", 1)[0] == r:
+            return n
+    return None
+
+
+def remote_type(remote: str) -> str:
+    return (rclone_config_dump().get(remote.rstrip(":")) or {}).get("type", "")
+
+
+def plain_cloud_remote(spec: str) -> str | None:
+    """'gdrive:Photos' → 'gdrive' when gdrive is a real cloud remote (not crypt / local / alias…)."""
+    s = spec[len("rclone:"):] if spec.startswith("rclone:") else spec
+    if not is_rclone_remote(s):
+        return None
+    name = s.split(":", 1)[0]
+    t = remote_type(name)
+    return name if t and t not in CRYPT_SKIP_TYPES else None
+
+
+def create_crypt_remote(name: str, target: str, pw: str, pw2: str) -> tuple[bool, str]:
+    """rclone config create NAME crypt remote=TARGET … (file and folder names encrypted too)."""
+    args = ["rclone", "config", "create", name, "crypt", f"remote={target}", "filename_encryption=standard",
+            "directory_name_encryption=true", f"password={pw}"] + ([f"password2={pw2}"] if pw2 else []) + \
+        ["--obscure", "--non-interactive"]
+    rc, out = _run_quiet(args, timeout=60)
+    if rc != 0 and "unknown flag" in out:
+        args = [a for a in args if a != "--non-interactive"]
+        rc, out = _run_quiet(args, timeout=60)
+    return rc == 0, ("" if rc == 0 else out.strip()[-400:])
+
+
+def crypt_switch_spec(spec: str, crypt: str) -> str:
+    """'gdrive:Photos' → 'gdrive-crypt:Photos' (same layout inside the encrypted folder); keeps an 'rclone:' prefix."""
+    pre = "rclone:" if spec.startswith("rclone:") else ""
+    s = spec[len(pre):]
+    return f"{pre}{crypt}:{s.split(':', 1)[1].lstrip('/')}"
+
+
+def dest_kind_label(loc: str) -> tuple[str, bool]:
+    """What a backup destination is, in words, and whether it can be reached right now (cheap checks only)."""
+    s = loc[len("rclone:"):] if loc.startswith("rclone:") else loc
+    if s.startswith(("/", "~")):
+        p = os.path.expanduser(s)
+        ok = os.path.exists(p)
+        ext = p.startswith(("/media/", "/run/media/", "/mnt/"))
+        return ("💽 USB / external drive" if ext else "💽 this computer's disk") + ("" if ok else " — not connected"), ok
+    if s.startswith(("sftp:", "ssh://", "rest:")) or is_ssh_location(s):
+        return "🖥 a server", True
+    if ":" in s:
+        name = s.split(":", 1)[0]
+        return f"☁️ {name}" + (" (encrypted)" if remote_type(name) == "crypt" else ""), True
+    return "📦 other", True
+
+
 def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, original: bool,
                      overwrite: str = "") -> tuple[list[str], dict]:
     """Command (and environment) to restore a whole restore point or one path from it."""
@@ -22302,6 +22449,7 @@ class BackupManagerApp(App):
                     yield Button("🗂️ Mount Selected Remote…", variant="success", id="btn-remote-mount")
                     yield Button("🔁 Sync Selected Remote…", variant="success", id="btn-remote-sync")
                     yield Button("🔎 Find Backups on Selected Remote…", variant="primary", id="btn-remote-find-backups")
+                    yield Button("🔐 Add Encryption to Selected Remote…", id="btn-remote-crypt")
                     yield Button("- Remove Selected Remote", variant="error", id="btn-del-remote")
                     yield Button("Scan Existing Mount & Sync Services", variant="success", id="btn-scan-services")
                     yield Button("Scan All Dependencies", variant="warning", id="btn-scan-deps")
@@ -23504,6 +23652,7 @@ class BackupManagerApp(App):
             job["id"] = make_sync_id(job, {j["id"] for j in self.state["syncs"]})
             self.state["syncs"].append(job)
             self.set_timer(1.5, lambda: self._offer_sync_merge(job["id"]))
+            self.set_timer(1.0, lambda: self._crypt_offer_sync(job))
         save_state(self.state)
         self.set_status(f"⏳ Saving sync job {job['id']}…")
         self._sync_save_worker(job, old, create_marker, note)
@@ -25127,6 +25276,9 @@ class BackupManagerApp(App):
             {"kind": "select", "id": "encrypt", "label": "Encryption:", "value": "gpg",
              "options": [("🔒 Encrypt with a passphrase (AES-256 via gpg) — recommended", "gpg"),
                          ("No encryption (anyone with the file can read your passwords & keys)", "none")]},
+        ] + ([{"kind": "note", "value": "[bold]Your encrypted rclone remotes' passwords are in this backup[/bold] "
+                                      "(rclone.conf only scrambles them) — encrypt it, or keep it somewhere private."}]
+             if self._has_crypt_remotes() else []) + [
             {"kind": "input", "id": "pw1", "label": "Passphrase (you'll need it to restore — don't lose it):",
              "password": True},
             {"kind": "input", "id": "pw2", "label": "Passphrase again:", "password": True},
@@ -29619,6 +29771,171 @@ class BackupManagerApp(App):
             items.append(("🛟 Open this computer's Recovery Scorecard", lambda: self._switch_to_view("view-recovery")))
         items.append(("🔄 Check again", self._fleet_refresh))
         return items
+
+    # ----- 🔐 rclone crypt: guided -----
+    def _crypt_setup(self, remote: str, then=None, intro: str = "") -> None:
+        """Create '<remote>-crypt': everything put there is encrypted (contents and names) before it leaves."""
+        r = remote.rstrip(":")
+        fields = [
+            {"kind": "note", "value": (intro + "\n" if intro else "") + (
+                f"An encrypted remote on top of [bold]{r}:[/bold]: whatever is saved through it is encrypted on this "
+                f"computer first — contents and file names — so {r} only sees scrambled files. Use the encrypted "
+                f"remote for syncs and mounts; keep the plain [bold]{r}:[/bold] for files you want to see on the "
+                "provider's website.")},
+            {"kind": "input", "id": "name", "label": "Name of the encrypted remote:", "value": f"{r}-crypt"},
+            {"kind": "select", "id": "where", "label": "Store the encrypted files in:", "value": "folder",
+             "options": [(f"A folder of its own on {r} (recommended)", "folder"),
+                         (f"The whole of {r} (not recommended: encrypted and plain files get mixed)", "root")]},
+            {"kind": "input", "id": "folder", "label": "Folder name:", "value": "encrypted"},
+            {"kind": "select", "id": "pw", "label": "Passwords:", "value": "gen",
+             "options": [("Make strong ones for me (shown once — save them)", "gen"), ("I'll type my own", "mine")]},
+            {"kind": "input", "id": "pw1", "label": "Password (if typing your own — 12+ characters):", "value": "",
+             "password": True},
+            {"kind": "input", "id": "pw2", "label": "Second password / salt (optional, adds strength):", "value": "",
+             "password": True},
+            {"kind": "note", "value": "[bold red]Lose these passwords and the encrypted files can't be read by anyone "
+                                      "— not by you either.[/bold red] Keep them in a password manager or on paper."},
+        ]
+        existing = set(rclone_config_dump())
+
+        def validate(v: dict) -> str | None:
+            n = v["name"].strip().rstrip(":")
+            if not re.match(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$", n):
+                return "Use letters, digits, - _ . for the name."
+            if n in existing:
+                return f"There's already a remote called {n}."
+            if v["where"] == "folder" and not v["folder"].strip().strip("/"):
+                return "Give the folder a name (e.g. encrypted)."
+            if v["pw"] == "mine" and len(v["pw1"]) < 12:
+                return "Use at least 12 characters (or let it make one)."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            n = v["name"].strip().rstrip(":")
+            target = f"{r}:" + (v["folder"].strip().strip("/") if v["where"] == "folder" else "")
+            pw1 = v["pw1"] if v["pw"] == "mine" else secrets.token_urlsafe(24)
+            pw2 = v["pw2"] if v["pw"] == "mine" else secrets.token_urlsafe(24)
+            ok, msg = create_crypt_remote(n, target, pw1, pw2)
+            if not ok:
+                self._result("🔐 Encrypted remote", False, f"rclone couldn't create it:\n{msg}")
+                return
+            log_activity("Remote", f"Encrypted remote '{n}:' created on {target}")
+            self.refresh_all()
+            text = (f"Created {n}:  →  encrypts into {target}\n\n"
+                    f"  Password:          {pw1}\n" + (f"  Password 2 (salt): {pw2}\n" if pw2 else "") +
+                    "\nSave both NOW (password manager or paper). rclone keeps them in rclone.conf, but only "
+                    "scrambled — anyone with that file can read them, so encrypt your config backups.\n\n"
+                    f"To read the files on another computer: rclone config → new remote → type crypt → "
+                    f"remote = {target}, filename encryption standard, encrypt directory names yes, and these "
+                    "two passwords. They're also in your config backups (and the standalone restore script puts "
+                    "them back).")
+            self.push_screen(ResticSnapshotsModal("🔐 Save these passwords now", text),
+                             lambda _r=None: then(n) if then else None)
+        self.push_screen(FormModal(f"🔐 Encrypted folder on {r}:", fields, "Create", "success", validate), go)
+
+    def _has_crypt_remotes(self) -> bool:
+        try:
+            return any(r.get("type") == "crypt" for r in getattr(self, "remotes_list", []))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _crypt_selected_remote(self) -> None:
+        name = self._rclone_selected_name()
+        if not name:
+            self.set_status("Select a remote first.")
+            return
+        t = remote_type(name)
+        if t == "crypt":
+            self._result("🔐 Already encrypted", True, f"{name}: is itself an encrypted remote (on "
+                         f"{crypt_wrappers().get(name, '?')}).")
+            return
+        if t in CRYPT_SKIP_TYPES:
+            self._result("🔐 Encryption", False, f"{name}: is a {t} remote — add encryption on the cloud remote it "
+                         "uses instead.")
+            return
+        c = crypt_for(name)
+        if c:
+            self._confirm(f"{name}: already has an encrypted folder", f"'{c}:' encrypts into "
+                          f"{crypt_wrappers().get(c)}. Make another one?", "Make another",
+                          lambda: self._crypt_setup(name), variant="primary")
+            return
+        self._crypt_setup(name)
+
+    def _crypt_offer_after_new_remote(self, name: str) -> None:
+        if remote_type(name) in CRYPT_SKIP_TYPES or crypt_for(name):
+            return
+        self._menu_fns(f"🔐 {name}: is ready. Add an encrypted folder on it too?\n"
+                       "Syncs and mounts put plain files on the provider; an encrypted remote encrypts contents "
+                       "and names first. (restic / borg / kopia backups are encrypted already.)", [
+                           (f"🔐 Yes — make '{name}-crypt:' (an encrypted folder on {name}:)…",
+                            lambda: self._crypt_setup(name)),
+                           (f"Plain {name}: only — not now (Remotes › 🔐 Add Encryption… any time)", lambda: None)])
+
+    def _crypt_offer_sync(self, job: dict) -> None:
+        """A new sync job copying to a plain cloud remote: offer to send it to an encrypted folder instead."""
+        dests = [d for d in sync_dests(job) if plain_cloud_remote(d)]
+        if not dests or job.get("mode") == "bisync" or job not in self.state.get("syncs", []):
+            return
+        remote = plain_cloud_remote(dests[0])
+
+        def switch(crypt: str) -> None:
+            old = json.loads(json.dumps(job))
+            job["dest"] = ",".join(crypt_switch_spec(d, crypt) if plain_cloud_remote(d) == remote else d
+                                   for d in sync_dests(job))
+            ok, msg = apply_sync_job(self.state, job, old)
+            for d in sync_dests(job):
+                if d.startswith(crypt + ":"):
+                    ensure_sync_marker(d, self.state.get("mounts", []), create_folder=True)
+            save_state(self.state)
+            self.refresh_all()
+            self._result("🔐 Encrypted", ok, f"'{job.get('label') or job['id']}' now copies to {job['dest']} — "
+                         f"{remote} only sees encrypted files." if ok else msg)
+
+        def yes() -> None:
+            c = crypt_for(remote)
+            if c:
+                switch(c)
+            else:
+                self._crypt_setup(remote, switch, f"For the sync job '{job.get('label') or job['id']}'.")
+        self._menu_fns(f"🔐 This sync puts your files on {remote} as they are — the provider can read them.\n"
+                       "Send them to an encrypted folder there instead? (Nothing has been copied yet.)", [
+                           (f"🔐 Yes — encrypt them on {remote}" + (f" (use '{crypt_for(remote)}:')"
+                                                                     if crypt_for(remote) else "…"), yes),
+                           ("No — plain files are fine here", lambda: None)])
+
+    def _crypt_offer_backup(self, kind: str, job: dict) -> None:
+        """A new backup to a cloud remote: restic is encrypted already (advanced option); unencrypted tar isn't."""
+        repo = job.get("repo", "")
+        remote = plain_cloud_remote(repo)
+        if not remote or (kind == "tar" and job.get("encrypt")) or kind not in ("restic", "tar"):
+            return
+
+        def switch(crypt: str) -> None:
+            job["repo"] = crypt_switch_spec(repo, crypt)
+            save_state(self.state)
+            ok, msg = self._regenerate_job(kind, job)
+            self.refresh_all()
+            self._result("🔐 Encrypted", ok, f"'{job['name']}' now backs up to {job['repo']}." if ok else msg)
+
+        def yes() -> None:
+            c = crypt_for(remote)
+            if c:
+                switch(c)
+            else:
+                self._crypt_setup(remote, switch, f"For the backup job '{job['name']}'.")
+        if kind == "restic":
+            self._menu_fns(f"🔐 '{job['name']}' goes to {remote}:. restic already encrypts everything — contents "
+                           "and file names — before it leaves, so the provider only sees scrambled data.", [
+                               ("✅ Keep it as it is (recommended)", lambda: None),
+                               (f"Advanced: also put it inside an encrypted rclone folder on {remote} "
+                                "(a second password to keep safe)…", yes)])
+        else:
+            self._menu_fns(f"🔐 '{job['name']}' writes plain .tar archives to {remote}: — the provider can read "
+                           "them. Encrypt them there?", [
+                               (f"🔐 Yes — store them in an encrypted folder on {remote}…", yes),
+                               ("No — leave them as they are", lambda: None)])
 
     # ----- 🔀 merge jobs that back up the same folders to different places -----
     def _offer_merge(self, name: str, kind: str = "restic") -> None:
@@ -36085,6 +36402,8 @@ class BackupManagerApp(App):
             return
         self.notify(f"Remote {name}: created.", title="rclone", timeout=8)
         self._rclone_after_change(before)
+        if backend.get("Name") not in CRYPT_SKIP_TYPES:
+            self.set_timer(1.5, lambda: self._crypt_offer_after_new_remote(name))
 
     def _rclone_edit(self, name: str) -> None:
         dump = rclone_config_dump()
@@ -36727,6 +37046,7 @@ class BackupManagerApp(App):
             "btn-restic-dests": self._restic_destinations_selected,
             "btn-copy-files": lambda: self.require_dep_ids(["rclone"], "Copy Files") and self._open_copy_dialog(),
             "btn-remote-find-backups": self._find_backups_on_selected_remote,
+            "btn-remote-crypt": self._crypt_selected_remote,
             "btn-disc-scan": self._discovery_scan_clicked,
             "btn-disc-import": self._discovery_import_selected,
             "btn-disc-cancel": self._discovery_cancel,
@@ -37081,16 +37401,50 @@ class BackupManagerApp(App):
                                    lambda idx: self._open_snapshot_browser(self._restic_ctx_for_job(job, idx)))
 
     def _pick_restic_repo(self, job: dict, title: str, then) -> None:
-        """Jobs with several destinations: ask which repository; otherwise use the main one."""
+        """Jobs with several destinations: restore from the preferred one (if it's set to 'always' and can be
+        reached), otherwise ask — preferred and reachable ones first, each labelled (USB drive, cloud…)."""
         repos = restic_repos(job)
         if len(repos) == 1:
             then(1)
             return
-        self.push_screen(FormModal(title, [
-            {"kind": "select", "id": "idx", "label": "Repository:",
-             "options": [(f"{i + 1}. {r['repo']}" + (" (main)" if i == 0 else ""), str(i + 1))
-                         for i, r in enumerate(repos)], "value": "1"},
-        ], "Continue", "primary"), lambda v: then(int(v["idx"])) if v else None)
+        info = [(i + 1, r["repo"], *dest_kind_label(r["repo"])) for i, r in enumerate(repos)]
+        pref = job.get("restore_pref")
+        pref = pref if isinstance(pref, int) and 1 <= pref <= len(repos) else None
+        if pref and job.get("restore_pref_always"):
+            if info[pref - 1][3]:
+                self.set_status(f"Using your preferred destination {info[pref - 1][1]} (change: the "
+                                "destination list in this window, or Destinations…).")
+                then(pref)
+                return
+            self.notify(f"Your preferred destination {info[pref - 1][1]} isn't connected — pick another.",
+                        title="Restore from", timeout=8)
+        order = sorted(info, key=lambda x: (x[0] != pref, not x[3], x[0]))
+        default = next((x[0] for x in order if x[3]), order[0][0])
+        opts = [(f"{'★ ' if n == pref else ''}{n}. {repo}   —   {label}", str(n)) for n, repo, label, _ok in order]
+        fields = [
+            {"kind": "select", "id": "idx", "label": "Restore from:", "options": opts, "value": str(default)},
+            {"kind": "select", "id": "remember", "label": "Next time:", "value": "always" if job.get(
+                "restore_pref_always") else ("pref" if pref else "ask"),
+             "options": [("Ask me each time (this one is ticked first)", "pref"),
+                         ("Always use this one, without asking (asks only if it can't be reached)", "always"),
+                         ("Ask each time, no preference", "ask")]},
+            {"kind": "note", "value": "[dim]A USB drive or local disk is usually much faster to restore from than "
+                                      "the cloud; the cloud is there for when the drive is lost too.[/dim]"},
+        ]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            n = int(v["idx"])
+            if v["remember"] == "ask":
+                job.pop("restore_pref", None)
+                job.pop("restore_pref_always", None)
+            else:
+                job["restore_pref"] = n
+                job["restore_pref_always"] = v["remember"] == "always"
+            save_state(self.state)
+            then(n)
+        self.push_screen(FormModal(title, fields, "Continue", "primary"), go)
 
     @work
     async def restore_flow_worker(self, kind: str, job: dict, repo_index: int = 1) -> None:
@@ -38084,6 +38438,9 @@ class BackupManagerApp(App):
             self._apply_draft_presteps("restic", res["name"], res)
             if existing is None:   # a new job that copies the same folders as another one, somewhere else?
                 self.set_timer(1.0, lambda: self._offer_merge(res["name"]))
+                nj = next((j for j in self.state.get("restic_jobs", []) if j["name"] == res["name"]), None)
+                if nj:
+                    self.set_timer(2.0, lambda: self._crypt_offer_backup("restic", nj))
 
         def reopen(notice: str) -> None:
             job_like = {
@@ -38126,6 +38483,11 @@ class BackupManagerApp(App):
             self._apply_draft_presteps(engine, name, v)
             if existing is None and engine in ("borg", "tar"):
                 self.set_timer(1.0, lambda: self._offer_merge(name, engine))
+            if existing is None and engine == "tar":
+                nj = next((j for j in self.state.get("backup_jobs", []) if j["name"] == name and
+                           j.get("engine") == "tar"), None)
+                if nj:
+                    self.set_timer(2.0, lambda: self._crypt_offer_backup("tar", nj))
 
         why = ssh_policy_problem([repo])
         if why:
@@ -39600,6 +39962,7 @@ class BackupManagerApp(App):
                     ("🔄 Reconnect / refresh login", "__rc:reconnect"), ("🏷 Rename it (updates your jobs)", "__rc:rename"),
                     ("📑 Copy it", "__rc:copy"), ("🗂️ Mount it…", "btn-remote-mount"), ("🔁 Sync it…", "btn-remote-sync"),
                     ("🔎 Find backups on it…", "btn-remote-find-backups"),
+                    ("🔐 Add an encrypted folder on it…", "btn-remote-crypt"),
                     ("🖥 Open the classic 'rclone config' in the terminal", "__rc:classic"),
                     ("- Remove this remote", "btn-del-remote")]
         if table_id != "syncs-table":

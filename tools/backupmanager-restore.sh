@@ -9,6 +9,9 @@
 #    options:  --yes        don't ask (installs programs, restores settings, enables timers / mounts)
 #              --data       also put your DATA back from the newest backup of every job (asks "I agree" first)
 #              --dry-run    only show what would be done
+#              --from=local | --from=cloud   jobs that back up to several places: restore from a local / USB
+#                           drive, or from the cloud (default: the destination you marked as preferred in
+#                           backupmanager, else the first one that's connected; without --yes it asks)
 #
 #  What it does, in order — every step is shown before it runs and can be skipped:
 #    1. unpacks the archive (asks for the passphrase if it's encrypted)
@@ -23,13 +26,14 @@
 #  every config backup, so it's there when you need it. Source: github.com/sudoicezen/backupmanager
 # =====================================================================================================
 set -o pipefail
-YES=0; DATA=0; DRY=0; ARCHIVE=""
+YES=0; DATA=0; DRY=0; ARCHIVE=""; FROM=""
 for a in "$@"; do
     case "$a" in
         --yes|-y) YES=1 ;;
         --data) DATA=1 ;;
         --dry-run|-n) DRY=1 ;;
-        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+        --from=*) FROM="${a#--from=}" ;;
+        -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
         *) ARCHIVE="$a" ;;
     esac
 done
@@ -150,38 +154,68 @@ elif cmd == "tools":
 elif cmd == "mountpoints":
     for m in state().get("mounts", []):
         if m.get("mount_point"): print(real(m["mount_point"]) if m["mount_point"].startswith("~") else m["mount_point"])
-elif cmd == "datajobs":   # one shell-quoted line per job: KIND NAME WHAT… (bash evals the restore commands below)
+elif cmd == "datajobs":   # one line per (job, destination): key kind name what n repo label ok pref cmd
+    import re
     st = state()
     def q(s): return shlex.quote(str(s))
+    def slug(t): return (re.sub(r"[^A-Za-z0-9_-]+", "-", t or "").strip("-_").lower()[:48].strip("-_") or "repo")
+    def where(loc):
+        s = loc[7:] if loc.startswith("rclone:") else loc
+        if s.startswith(("/", "~")):
+            p = real(s) if s.startswith("~") else s
+            ok = os.path.exists(p)
+            kind = "USB / external drive" if p.startswith(("/media/", "/run/media/", "/mnt/")) else "local disk"
+            return kind + ("" if ok else " (not connected)"), ok, True
+        if s.startswith(("sftp:", "ssh://", "rest:")):
+            return "server", True, False
+        return "cloud: " + s.split(":", 1)[0], True, False
+    def emit(kind, j, repos, cmdf, what):
+        pref = j.get("restore_pref") if isinstance(j.get("restore_pref"), int) else 0
+        for i, r in enumerate(repos, 1):
+            label, ok, local = where(r["repo"])
+            print("\t".join([f"{kind}:{j['name']}", kind, j.get("plan_id") or j["name"], what, str(i), r["repo"],
+                             label, "1" if ok else "0", "1" if i == pref else "0", "1" if local else "0",
+                             cmdf(i, r)]))
     for j in st.get("restic_jobs", []):
-        srcs = j.get("sources") or [j.get("source","")]
-        print("\t".join(["restic", j["name"], ", ".join(srcs), j["repo"],
-              f"RESTIC_PASSWORD_FILE={q(pfile(j))} restic -r {q(j['repo'])} restore latest --tag {q(j['name'])} --target /"]))
+        repos = [{"repo": j["repo"], "password_file": j.get("password_file")}] + list(j.get("extra_repos") or [])
+        srcs = j.get("sources") or [j.get("source", "")]
+        def c(i, r, j=j):
+            tag = j["name"] if r.get("mode") == "copy" or not r.get("tag") else r["tag"]
+            pf = real(r.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
+            return f"RESTIC_PASSWORD_FILE={q(pf)} restic -r {q(r['repo'])} restore latest --tag {q(tag)} --target /"
+        emit("restic", j, repos, c, ", ".join(srcs) or "-")
     for j in st.get("backup_jobs", []):
-        eng = j.get("engine","borg"); srcs = j.get("sources") or [j.get("source","")]
-        pf = pfile(j)
-        if eng == "borg":
-            c = (f"export BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf))} BORG_RELOCATED_REPO_ACCESS_IS_OK=yes; "
-                 f"A=$(borg list --short {q(j['repo'])} | grep -E {q('^' + j['name'] + '-')} | tail -n 1); "
-                 f"[ -n \"$A\" ] && cd / && borg extract --list {q(j['repo'])}::\"$A\"")
-        elif eng == "kopia":
-            cfg = os.path.join(HOME, ".config/backupmanager/kopia", j["name"] + ".config")
-            c = "; ".join(f"export KOPIA_PASSWORD=\"$(cat {q(pf)})\"; "
-                          f"ID=$(kopia --config-file {q(cfg)} snapshot list {q(s)} --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[-1][\"id\"] if d else \"\")'); "
-                          f"[ -n \"$ID\" ] && kopia --config-file {q(cfg)} snapshot restore \"$ID\" {q(s)}" for s in srcs)
-        else:
-            c = f"echo 'tar job: extract the newest {j['name']}-*.tar* from {j['repo']} with: tar -xpf FILE -C /'"
-        print("\t".join([eng, j["name"], ", ".join(srcs), j["repo"], c]))
+        eng = j.get("engine", "borg"); srcs = j.get("sources") or [j.get("source", "")]
+        repos = [{"repo": j["repo"], "password_file": j.get("password_file")}] + list(j.get("extra_repos") or [])
+        def c(i, r, j=j, eng=eng, srcs=srcs):
+            pf = real(r.get("password_file") or j.get("password_file") or
+                      f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
+            if eng == "borg":
+                pre = r.get("tag") or j["name"]
+                return (f"export BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf))} BORG_RELOCATED_REPO_ACCESS_IS_OK=yes; "
+                        f"A=$(borg list --short {q(r['repo'])} | grep -E {q('^' + pre + '-')} | tail -n 1); "
+                        f"[ -n \"$A\" ] && cd / && borg extract --list {q(r['repo'])}::\"$A\"")
+            if eng == "kopia":
+                base = os.path.join(HOME, ".config/backupmanager/kopia")
+                cfg = os.path.join(base, j["name"] + ".config") if i == 1 else \
+                    os.path.join(base, f"{j['name']}--{slug(r['repo'])}.config")
+                return "; ".join(f"export KOPIA_PASSWORD=\"$(cat {q(pf)})\"; "
+                                 f"ID=$(kopia --config-file {q(cfg)} snapshot list {q(s)} --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[-1][\"id\"] if d else \"\")'); "
+                                 f"[ -n \"$ID\" ] && kopia --config-file {q(cfg)} snapshot restore \"$ID\" {q(s)}" for s in srcs)
+            pre = r.get("tag") or j["name"]
+            return f"echo 'tar job: extract the newest {pre}-*.tar* from {r['repo']} with: tar -xpf FILE -C /'"
+        emit(eng, j, repos, c, ", ".join(srcs) or "-")
     for j in st.get("backrest_jobs", []):
         pf = f"/etc/backupmanager/backrest/{j['name']}.pass"
         tag = (j.get("tags") or [""])[0]
         base = f"sudo env RESTIC_PASSWORD_FILE={q(pf)} restic -r {q(j['uri'])}"
         if j.get("real_paths") or not j.get("maps"):
-            c = f"{base} restore latest --host {q(j.get('host',''))} --tag {q(tag)} --target /"
+            cmd = f"{base} restore latest --host {q(j.get('host', ''))} --tag {q(tag)} --target /"
         else:
-            c = "; ".join(f"{base} restore latest:{q(m['snap'])} --host {q(j.get('host',''))} --tag {q(tag)} --target {q(m['host'])}"
-                          for m in j["maps"])
-        print("\t".join(["backrest", j.get("plan_id") or j["name"], ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j.get("paths", [])), j["uri"], c]))
+            cmd = "; ".join(f"{base} restore latest:{q(m['snap'])} --host {q(j.get('host', ''))} --tag {q(tag)} --target {q(m['host'])}"
+                            for m in j["maps"])
+        emit("backrest", j, [{"repo": j["uri"]}], lambda i, r, cmd=cmd: cmd,
+             ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j.get("paths", [])))
 PY
 H() { python3 "$WORK/h.py" "$X" "$@"; }
 H info
@@ -294,20 +328,60 @@ else
     if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ]; then
         warn "The backups hold paths under $OLDHOME (the old home folder) — that's where restored files land; move them to $HOME afterwards."
     fi
-    while IFS=$'\t' read -r kind name what repo cmd; do say "    • $kind '$name': $what  ←  $repo"; done <<<"$JOBS"
+    KEYS=$(cut -f1 <<<"$JOBS" | awk '!seen[$0]++')
+    while IFS= read -r key; do
+        first=$(awk -F'\t' -v k="$key" '$1==k' <<<"$JOBS" | head -n 1)
+        IFS=$'\t' read -r _k kind name what _rest <<<"$first"
+        say "    • $kind '$name': $what"
+        awk -F'\t' -v k="$key" '$1==k { printf "        %s. %s  (%s)%s\n", $5, $6, $7, ($9=="1" ? "  ★ preferred" : "") }' <<<"$JOBS"
+    done <<<"$KEYS"
     if [ "$DATA" = 1 ] || { [ "$YES" = 0 ] && ask "Restore the data now?" n; }; then
         warn "This writes the backed-up files over whatever is at those paths now (newer files there are replaced)."
         if [ "$YES" = 0 ] || [ "$DATA" = 1 ]; then
             read -r -p "Type I agree to continue: " AG </dev/tty || AG=""
-            [ "$(printf '%s' "$AG" | tr 'A-Z' 'a-z' | xargs)" = "i agree" ] || { say "Skipped."; JOBS=""; }
+            [ "$(printf '%s' "$AG" | tr 'A-Z' 'a-z' | xargs)" = "i agree" ] || { say "Skipped."; KEYS=""; }
         fi
-        while IFS=$'\t' read -r kind name what repo cmd; do
-            [ -n "$name" ] || continue
-            if [ "$YES" = 1 ] || ask "Restore $kind '$name' ($what)?" y; then
-                say "--- $kind '$name' ---"
-                if [ "$DRY" = 1 ]; then say "   would run: $cmd"; else bash -c "$cmd" && ok "$name restored." || warn "$name: the restore reported a problem (see above)."; fi
+        while IFS= read -r key; do
+            [ -n "$key" ] || continue
+            mapfile -t L < <(awk -F'\t' -v k="$key" '$1==k' <<<"$JOBS")
+            IFS=$'\t' read -r _k kind name what _n _r _l _o _p _loc _c <<<"${L[0]}"
+            # which destination: --from, then the preferred one, then the first that's connected
+            DEF=""
+            for line in "${L[@]}"; do
+                IFS=$'\t' read -r _k _kd _nm _w n repo label ok pref loc cmd <<<"$line"
+                [ "$ok" = 1 ] || continue
+                if [ "$FROM" = local ] && [ "$loc" = 1 ]; then DEF=$n; break; fi
+                if [ "$FROM" = cloud ] && [ "$loc" = 0 ]; then DEF=$n; break; fi
+            done
+            if [ -z "$DEF" ]; then
+                for line in "${L[@]}"; do IFS=$'\t' read -r _k _kd _nm _w n _r _l ok pref _x _c <<<"$line"; [ "$pref" = 1 ] && [ "$ok" = 1 ] && { DEF=$n; break; }; done
             fi
-        done <<<"$JOBS"
+            if [ -z "$DEF" ]; then
+                for line in "${L[@]}"; do IFS=$'\t' read -r _k _kd _nm _w n _r _l ok _p _x _c <<<"$line"; [ "$ok" = 1 ] && { DEF=$n; break; }; done
+            fi
+            DEF=${DEF:-1}
+            CH=$DEF
+            if [ "$YES" = 0 ]; then
+                ask "Restore $kind '$name' ($what)?" y || continue
+                if (( ${#L[@]} > 1 )); then
+                    say "  From which destination?"
+                    for line in "${L[@]}"; do
+                        IFS=$'\t' read -r _k _kd _nm _w n repo label ok pref _x _c <<<"$line"
+                        say "    $n) $repo  ($label)$([ "$pref" = 1 ] && echo "  ★ preferred")$([ "$n" = "$DEF" ] && echo "  ← default")"
+                    done
+                    read -r -p "  Number [$DEF]: " CH </dev/tty || CH=""
+                    CH=${CH:-$DEF}
+                fi
+            fi
+            cmd=""
+            for line in "${L[@]}"; do
+                IFS=$'\t' read -r _k _kd _nm _w n repo label ok pref _x c <<<"$line"
+                [ "$n" = "$CH" ] && { cmd=$c; src=$repo; }
+            done
+            [ -n "$cmd" ] || { warn "No destination $CH for $name — skipped."; continue; }
+            say "--- $kind '$name' from $src ---"
+            if [ "$DRY" = 1 ]; then say "   would run: $cmd"; else bash -c "$cmd" && ok "$name restored." || warn "$name: the restore reported a problem (see above)."; fi
+        done <<<"$KEYS"
     fi
 fi
 

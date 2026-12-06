@@ -349,3 +349,13 @@ async def test_favorites_in_menu(bm):
         await pilot.pause(0.1)
         assert app.state["favorites"] == []
         app.pop_screen()
+
+
+def test_crypt_helpers_and_restore_sources(tmp_path):
+    assert BM.crypt_switch_spec("gdrive:Photos/2024", "gdrive-crypt") == "gdrive-crypt:Photos/2024"
+    assert BM.crypt_switch_spec("rclone:gdrive:restic", "gdrive-crypt") == "rclone:gdrive-crypt:restic"
+    usb = tmp_path / "usb"
+    usb.mkdir()
+    assert BM.dest_kind_label(str(usb))[1] is True
+    assert "not connected" in BM.dest_kind_label("/media/nothere/x")[0]
+    assert BM.dest_kind_label("b2:bucket")[0].startswith("☁️")

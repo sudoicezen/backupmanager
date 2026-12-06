@@ -198,6 +198,7 @@ bash backupmanager-restore.sh backupmanager-config-<host>-<date>.tar.gz.gpg     
 bash backupmanager-restore.sh ARCHIVE --yes            # no questions (settings only)
 bash backupmanager-restore.sh ARCHIVE --data           # …and put the data back from the newest backups
 bash backupmanager-restore.sh ARCHIVE --dry-run        # just show what it would do
+bash backupmanager-restore.sh ARCHIVE --data --from=local   # jobs with several destinations: restore from the USB / local one
 ```
 
 It unpacks the archive (asking for the passphrase), installs rclone / restic / borg / fuse with your package
@@ -321,9 +322,22 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.06.4
+### 2026.12.02.10 – 2026.12.06.5
 
 **New**
+- **🔐 Encrypted rclone folders, guided** (2026.12.06.5): after creating a cloud remote (and any time with
+  Remotes › 🔐 Add Encryption to Selected Remote…) backupmanager offers an encrypted remote on top of it —
+  `gdrive-crypt:` storing into `gdrive:encrypted` by default (the whole remote is possible but discouraged).
+  Contents and file names are encrypted; strong passwords are generated (or type your own) and shown once to
+  save. New **sync jobs** to a plain cloud remote are offered the encrypted folder instead; new **tar** jobs
+  writing unencrypted archives to the cloud too. New **restic** jobs are told they're already encrypted, with
+  the crypt layer as an advanced option. The recovery sheet lists which remotes are encrypted and what they
+  wrap; config backups (and so the standalone restore script) include them — and warn to encrypt the backup.
+- **Choose where to restore from** (2026.12.06.5): jobs that back up to several places ask which one —
+  labelled 💽 USB / external drive, local disk, ☁️ cloud, 🖥 server, with ones that aren't connected marked —
+  and can remember a ★ preferred destination ("ask each time, this one first" or "always use it, unless it
+  can't be reached"). The standalone restore script asks the same per job, starts with your ★ preferred one
+  (or the first that's connected), and takes `--from=local` / `--from=cloud` for unattended restores.
 - **⭐ Favorites** (2026.12.06.4): the first entry of the main menu lists the utilities you use most. Add one
   by clicking ☆ next to the page name at the top (or pressing `*` on the page), or by pressing `*` / `f` on a
   utility in the menu (marked ★); the same again removes it.

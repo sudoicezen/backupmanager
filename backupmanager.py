@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.16"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.17"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -32128,25 +32128,34 @@ class BackupManagerApp(App):
 
     # ----- 🔑 change a repository's password -----
     def _change_repo_password(self, kind: str, job: dict) -> None:
-        if kind not in ("restic", "borg", "kopia"):
-            self._result("🔑 Change password", False, "This works for restic, borg and kopia jobs. A Backrest plan's "
-                         "password is changed in Backrest (or with restic key add / remove as root).")
+        if kind not in ("restic", "borg", "kopia", "backrest"):
+            self._result("🔑 Change password", False, "This works for restic, borg, kopia and Backrest jobs.")
+            return
+        if kind == "backrest":
+            if self._prime_sudo():   # its repository and password file belong to root
+                self._change_repo_password_form(kind, job, 1)
             return
         self._pick_restic_repo(job, "Change the password of which repository?",
                                lambda idx: self._change_repo_password_form(kind, job, idx))
 
     def _change_repo_password_form(self, kind: str, job: dict, idx: int) -> None:
-        repo = restic_repos(job)[idx - 1]["repo"]
+        repo = job["uri"] if kind == "backrest" else restic_repos(job)[idx - 1]["repo"]
+        br_note = ("\n[yellow]Backrest itself may still use this repository with the OLD password (it's in "
+                   "Backrest's own settings). Keep the old one working unless Backrest no longer runs this plan — "
+                   "or change it in Backrest too (Repositories › edit) afterwards.[/yellow]") if kind == "backrest" else ""
         fields = [
             {"kind": "note", "value": f"[bold]{repo}[/bold]\nThe new password is added and tested first; only then is "
                                       "the old one removed and the password file updated (the old file is kept, "
-                                      "private, as a dated copy). No backup is touched."},
+                                      "private, as a dated copy). No backup is touched." + br_note},
             {"kind": "select", "id": "how", "label": "New password:", "value": "gen",
              "options": [("Make a strong one for me (shown once — save it)", "gen"), ("I'll type it", "mine")]},
             {"kind": "input", "id": "p1", "label": "New password (if typing — 12+ characters):", "password": True,
              "value": ""},
             {"kind": "input", "id": "p2", "label": "Again:", "password": True, "value": ""},
         ]
+        if kind in ("restic", "backrest"):
+            fields.append({"kind": "checkbox", "id": "drop", "value": kind != "backrest",
+                           "label": "Remove the old password from the repository (unticked: both work)"})
 
         def validate(v: dict) -> str | None:
             if v["how"] == "mine":
@@ -32160,12 +32169,16 @@ class BackupManagerApp(App):
             if not v:
                 return
             new = v["p1"] if v["how"] == "mine" else secrets.token_urlsafe(24)
-            self._change_repo_password_run(kind, job, idx, new, v["how"] == "gen")
+            self._change_repo_password_run(kind, job, idx, new, v["how"] == "gen", bool(v.get("drop", True)))
         self.push_screen(FormModal("🔑 Change the repository password", fields, "Change it", "warning", validate), go)
 
     @work(thread=True, exclusive=True, group="repo-password")
-    def _change_repo_password_run(self, kind: str, job: dict, idx: int, new: str, show: bool) -> None:
-        r = restic_repos(job)[idx - 1]
+    def _change_repo_password_run(self, kind: str, job: dict, idx: int, new: str, show: bool,
+                                  drop: bool = True) -> None:
+        if kind == "backrest":
+            r = {"repo": job["uri"], "password_file": str(BR_SECRET_DIR / job["name"]) + ".pass"}
+        else:
+            r = restic_repos(job)[idx - 1]
         pf = os.path.expanduser(r.get("password_file") or str(RESTIC_SECRETS_DIR / f"{job['name']}.pass"))
         log = []
 
@@ -32176,8 +32189,8 @@ class BackupManagerApp(App):
             with os.fdopen(fd, "w") as fh:
                 fh.write(new + "\n")
             os.chmod(tmp, 0o600)
-            if kind == "restic":
-                ctx = self._restic_ctx_for_job(job, idx)
+            if kind in ("restic", "backrest"):
+                ctx = self._restic_ctx_for_br(job) if kind == "backrest" else self._restic_ctx_for_job(job, idx)
                 rc, out = _run_quiet(restic_ctx_cmd(ctx, "key", "list", "--json"), timeout=300)
                 try:
                     old_id = next(k["id"] for k in json.loads(out[out.index("["):]) if k.get("current"))
@@ -32192,9 +32205,13 @@ class BackupManagerApp(App):
                     return done(False, "The new password was added but doesn't open the repository — the old one "
                                        f"still works and was kept:\n{out.strip()[-300:]}")
                 log.append("✅ new password opens the repository")
-                rc, out = _run_quiet(restic_ctx_cmd(ctx, "key", "remove", old_id, "--password-file", tmp), timeout=300)
-                log.append("✅ old password removed" if rc == 0 else f"⚠️ the old password couldn't be removed "
-                           f"(both work for now): {out.strip()[-200:]}")
+                if drop:
+                    rc, out = _run_quiet(restic_ctx_cmd(ctx, "key", "remove", old_id, "--password-file", tmp),
+                                         timeout=300)
+                    log.append("✅ old password removed" if rc == 0 else f"⚠️ the old password couldn't be removed "
+                               f"(both work for now): {out.strip()[-200:]}")
+                else:
+                    log.append(f"ℹ️ the old password still works too (remove it later: restic key remove {old_id})")
             elif kind == "borg":
                 ctx = self._engine_ctx("borg", job, idx)
                 env = {**os.environ, **ctx.get("envd", {}), "BORG_NEW_PASSPHRASE": new}
@@ -32214,6 +32231,22 @@ class BackupManagerApp(App):
                 if res.returncode != 0:
                     return done(False, f"kopia couldn't change it — nothing changed:\n{(res.stderr or '')[-400:]}")
                 log.append("✅ password changed")
+            if kind == "backrest":
+                stamp = time.strftime('%Y%m%d-%H%M%S')
+                plans = [j2 for j2 in self.state.get("backrest_jobs", []) if j2.get("uri") == job["uri"]]
+                for j2 in plans:
+                    f2 = Path(str(BR_SECRET_DIR / j2["name"]) + ".pass")
+                    subprocess.run(["sudo", "-n", "cp", "-p", str(f2), f"{f2}.old-{stamp}"], capture_output=True)
+                    ok2, err2 = _sudo_install_bytes((new + "\n").encode(), f2, 0o600)
+                    log.append(f"✅ password file updated: {f2}" if ok2 else f"❌ {f2}: {err2}")
+                log_activity("Security", f"Password changed for {r['repo']} ({job_title(kind, job)})")
+                return done(True, (f"New password for {r['repo']}:\n\n    {new}\n\nSave it NOW (password manager or "
+                                   "paper).\n" if show else f"{r['repo']} now uses your new password.\n") +
+                            (f"{len(plans)} migrated plan(s) on this repository use it now. " if len(plans) > 1 else "") +
+                            ("Backrest itself still has the OLD password — it keeps working, since the old one "
+                             "wasn't removed. " if not drop else
+                             "If Backrest still runs this repository, change its password there too. ") +
+                            "Make a new 🧾 Disaster-Recovery Sheet if you keep a printed one.")
             # the password file: keep the old one (private) and write the new one
             shared = [j2["name"] for k2, j2 in all_jobs(self.state) if k2 in ("restic", "borg", "kopia")
                       for r2 in restic_repos(j2) if os.path.expanduser(r2.get("password_file") or "") == pf

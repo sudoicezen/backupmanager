@@ -322,6 +322,15 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.17
+
+- **🔑 Change the password of a migrated Backrest plan's repository** too (Enter on the plan › 🔑). It asks for
+  sudo (the repository and its password file belong to root), adds and tests the new password, and updates the
+  password file of every migrated plan on that repository (old files kept as dated private copies). Because
+  Backrest itself may still use the repository with the old password, the old one is **kept working by default**
+  — untick to remove it once Backrest no longer runs the plan. For restic jobs the same choice is offered
+  (removing the old password stays the default).
+
 ### 2026.12.06.16
 
 - **💥 Failures on purpose (practice lab).** A new exercise and a 💥 button in backupmanager-lab's guide panel

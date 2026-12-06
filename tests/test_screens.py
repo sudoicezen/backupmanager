@@ -86,7 +86,10 @@ async def test_i_agree_dismisses_cleanly(bm):
         app.screen.query_one("#agree-input", bm.Input).value = "I agree"
         await pilot.pause(0.1)
         app.screen.query_one("#agree-ok", bm.Button).press()
-        await pilot.pause(0.3)
+        for _ in range(20):          # slow CI runners: give the two windows time to close
+            await pilot.pause(0.1)
+            if got:
+                break
         assert got == [{}]
         assert len(app.screen_stack) == 1
         # and the shared confirm helper

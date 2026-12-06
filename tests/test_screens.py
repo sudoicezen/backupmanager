@@ -938,3 +938,46 @@ def test_restic_destination_switch(tmp_path):
     assert "ENABLED=(0 1)" in t and "switched off" in t
     assert 'MODES=("backup" "backup")' in t   # first one off: nothing to copy from
     assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+
+
+def test_menu_regrouped_without_duplicates():
+    views = [v for items in BM.CATEGORY_UTILITIES.values() for _l, v in items]
+    assert len(views) == len(set(views))
+    cats = dict(BM.MENU_CATEGORIES)
+    assert "🛟 Backups" in cats and "🧰 Backup Tools" in cats and "💾 Storage" in cats
+    backup = [v for _l, v in BM.CATEGORY_UTILITIES["cat-backup"]]
+    assert backup[0] == "view-backups" and {"view-notify", "view-schedule", "view-cfgbak", "view-trash"} <= set(backup)
+    assert {"view-restic", "view-borg", "view-servers"} <= {v for _l, v in BM.CATEGORY_UTILITIES["cat-tools"]}
+
+
+def test_hub_rows_and_advice(tmp_path):
+    st = {"restic_jobs": [{"name": "docs", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": "/r/1",
+                           "password_file": "/p", "extra_repos": [{"repo": "/r/2", "disabled": True}]}],
+          "backup_jobs": [], "backrest_jobs": [_br_plan("plan", "/r/br")],
+          "replications": [{"name": "rep", "fs": "zfs", "source": "tank/a", "host": "nas", "target": "b/a",
+                            "schedule": "hourly"}],
+          "pbs_jobs": [], "snapshot_jobs": [{"name": "snap", "fs": "zfs", "target": "tank", "keep": 24,
+                                             "schedule": "hourly"}]}
+    rows = BM.hub_rows(st)
+    assert [r["kind"] for r in rows] == ["restic", "backrest", "replication", "snapshot"]
+    assert rows[0]["where"] == ["/r/1", "/r/2 (off)"]
+    assert BM.hub_new_backup_advice("files", "ssh")[0][0] == "borg"
+    assert BM.hub_new_backup_advice("files", "cloud")[0][0] == "restic"
+    assert BM.hub_new_backup_advice("system", "")[0][0] == "clonezilla"
+
+
+async def test_all_my_backups_page(bm, tmp_path):
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 55)) as pilot:
+        await pilot.pause(0.5)
+        await close_popups(app, pilot)
+        app.state["restic_jobs"] = [{"name": "hubjob", "source": str(tmp_path), "sources": [str(tmp_path)],
+                                     "repo": str(tmp_path / "r"), "password_file": str(tmp_path / "p")}]
+        app._switch_to_view("view-backups")
+        await pilot.pause(0.5)
+        assert app.query_one("#hub-table").row_count == 1
+        labels = [x[0] for x in app._hub_row_menu()]
+        assert labels[0].startswith("▶ Back up now") and any("Open it on its own page" in x for x in labels)
+        app._hub_goto(app.hub_items[0])
+        await pilot.pause(0.3)
+        assert app.current_view == "view-restic"

@@ -322,6 +322,34 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.29
+
+- **A tidier menu, built around your backups.**
+  - **🛟 Backups** — everything about your backups, whatever makes them: 📋 All My Backups, Restore (find a
+    file), Recovery Scorecard, Security Check, Ransomware Protection, Notifications & Alerts, Schedule, All My
+    Computers, Config Backup, Deleted Jobs.
+  - **🧰 Backup Tools** — Restic, Borg, Kopia, Tar, Clonezilla, Own Servers & Replication, Find Existing
+    Backups, Exclude Advisor.
+  - **☁️ Sync & Cloud** (rclone, rsync, Syncthing) · **💾 Storage** (ZFS, Btrfs, disks, fstab, permissions,
+    disk health, SMB / NFS shares) · **🔐 Remote & Security** (SSH, WireGuard, firewall) · Containers ·
+    **⚙️ System** (logs, activity, Setup Doctor, OS alerts, updates & uninstall).
+  - No page is listed twice any more (Config Backup and rclone Mounts were). Favorites and Ctrl+P work as before.
+- **📋 All My Backups** (first under 🛟 Backups): one table with every job of every kind — restic, Backrest plans,
+  borg, kopia, tar, Proxmox Backup Server, replication and snapshot schedules — what it protects, where it goes,
+  when it runs, health and last success. Enter on one: back up now, edit (with the destination switches), snapshots,
+  restore, destinations, split, what changed, copy to another computer, what it made — each opens on the job's own
+  page with the job selected. **➕ New Backup** asks what to protect and where to, recommends a tool and opens its
+  form; **🔀 Merge Duplicates** and **🔎 Restore a File** are one click away.
+
+### 2026.12.06.28
+
+- **Backrest plans merge even when Backrest reached the same folders by different paths** (/data in one plan,
+  /backup/data in another): each destination of a merged plan keeps its own container paths and folder mappings,
+  so every repository's history continues exactly. 🔁 Switch to Real Paths on a merged plan switches them all.
+- **Destinations in the edit form, each with an on/off switch** (restic jobs and Backrest plans with more than one
+  destination): untick one to stop backing up there for now — its backups and settings stay; at least one stays on.
+- **Why weren't they merged?** 🔀 Merge All lists jobs that back up the same folders but stay separate, and why.
+
 ### 2026.12.06.27
 
 - **🔀 Migrated Backrest plans can be merged too.** Plans that back up the same folders (read the same way) to

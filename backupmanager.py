@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.28"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.29"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -261,13 +261,13 @@ DEFAULT_STATE = {
 # --- CATEGORY & UTILITY DEFINITIONS ---
 MENU_CATEGORIES: list[tuple[str, str]] = [
     ("Home", "cat-home"),
-    ("Rclone / Rsync", "cat-cloud"),
-    ("Security", "cat-ssh"),
-    ("Backups", "cat-backup"),
+    ("🛟 Backups", "cat-backup"),
+    ("🧰 Backup Tools", "cat-tools"),
+    ("☁️ Sync & Cloud", "cat-cloud"),
+    ("💾 Storage", "cat-fs"),
+    ("🔐 Remote & Security", "cat-ssh"),
     ("Containers", "cat-containers"),
-    ("Filesystems & Volumes", "cat-fs"),
-    ("Network Shares", "cat-shares"),
-    ("Logs & System", "cat-system"),
+    ("⚙️ System", "cat-system"),
     ("🧩 Plugins", "cat-plugins"),
 ]
 
@@ -276,42 +276,37 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("Welcome & Overview", "view-home"),
         ("🧪 Practice Lab: Learn on Throw-away VMs", "view-lab"),
     ],
-    "cat-cloud": [
-        ("Rclone: Remotes & Discovery", "view-remotes"),
-        ("Rclone: Systemd Mounts", "view-mounts"),
-        ("Rclone: Real-Time Sync & Jobs", "view-syncs"),
-        ("Rsync: Sync & Copy Jobs", "view-rsync"),
-        ("Rclone: Global Sync Settings", "view-settings"),
-        ("🔄 Syncthing: Two-way Sync Between Devices", "view-syncthing"),
-    ],
-    "cat-ssh": [
-        ("SSH: Hosts, Sessions, File Copy & Health", "view-ssh"),
-        ("WireGuard: VPN Tunnels", "view-wg"),
-        ("Firewall: ufw, iptables & nftables", "view-firewall"),
-    ],
+    # everything about your backups, whatever tool makes them
     "cat-backup": [
+        ("📋 All My Backups: Every Job in One Place", "view-backups"),
+        ("🔎 Restore: Find a File in Any Backup", "view-findfile"),
         ("🛟 Recovery Scorecard: Am I Protected?", "view-recovery"),
         ("🔐 Security Check: Missing Safeguards", "view-seccheck"),
-        ("🏠 Own Servers, Providers & Replication", "view-servers"),
-        ("🌐 All My Computers: Backup Status", "view-fleet"),
-        ("🔎 Find a File in Any Backup", "view-findfile"),
-        ("🧹 Exclude Advisor: Smaller, Faster Backups", "view-exclude"),
         ("🔒 Ransomware Protection: Can My Backups Be Deleted?", "view-ransom"),
+        ("🔔 Notifications & Backup Alerts", "view-notify"),
+        ("📅 Schedule: When Everything Runs (and Clashes)", "view-schedule"),
+        ("🌐 All My Computers: Backup Status", "view-fleet"),
+        ("💾 Config Backup & Restore (reinstall / new PC)", "view-cfgbak"),
+        ("♻ Deleted Jobs: Restore", "view-trash"),
+    ],
+    # the tools that make them, and where they go
+    "cat-tools": [
         ("Restic: Backups & Schedules", "view-restic"),
         ("Borg: Backups & Schedules", "view-borg"),
         ("Kopia: Backups & Schedules", "view-kopia"),
         ("Tar: Archive Backups", "view-tar"),
         ("Clonezilla: Disk Images", "view-clonezilla"),
+        ("🏠 Own Servers, Providers & Replication", "view-servers"),
         ("Find Existing Backups (Remotes & Paths)", "view-discover"),
-        ("Config Backup & Restore (reinstall / new PC)", "view-cfgbak"),
+        ("🧹 Exclude Advisor: Smaller, Faster Backups", "view-exclude"),
     ],
-    "cat-containers": [
-        ("Docker: Containers, Stacks & Images", "view-docker"),
-        ("Podman: Containers, Stacks & Images", "view-podman"),
-        ("Kubernetes (plugin coming later)", "view-k8s"),
-    ],
-    "cat-plugins": [
-        ("Plugins: Install, Turn On / Off & Remove", "view-modules"),
+    "cat-cloud": [
+        ("Rclone: Remotes & Discovery", "view-remotes"),
+        ("Rclone: Systemd Mounts", "view-mounts"),
+        ("Rclone: Real-Time Sync & Jobs", "view-syncs"),
+        ("Rsync: Sync & Copy Jobs", "view-rsync"),
+        ("🔄 Syncthing: Two-way Sync Between Devices", "view-syncthing"),
+        ("Rclone: Global Sync Settings", "view-settings"),
     ],
     "cat-fs": [
         ("ZFS: Pools, Datasets & Volumes", "view-zfs"),
@@ -322,24 +317,30 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("fstab: Mounts & Network Drives", "view-fstab"),
         ("Ownership & Permissions", "view-perms"),
         ("🩺 Disk Health: SMART & Scrubs", "view-diskhealth"),
-        ("Rclone: Systemd Mounts", "view-mounts"),
-    ],
-    "cat-shares": [
         ("SMB: Share a Folder (Samba)", "view-smbshares"),
         ("NFS: Share a Folder (exports)", "view-nfsexports"),
+    ],
+    "cat-ssh": [
+        ("SSH: Hosts, Sessions, File Copy & Health", "view-ssh"),
+        ("WireGuard: VPN Tunnels", "view-wg"),
+        ("Firewall: ufw, iptables & nftables", "view-firewall"),
+    ],
+    "cat-containers": [
+        ("Docker: Containers, Stacks & Images", "view-docker"),
+        ("Podman: Containers, Stacks & Images", "view-podman"),
+        ("Kubernetes (plugin coming later)", "view-k8s"),
+    ],
+    "cat-plugins": [
+        ("Plugins: Install, Turn On / Off & Remove", "view-modules"),
     ],
     "cat-system": [
         ("Live Service & Sync Logs", "view-logs"),
         ("🕘 Activity Log: What Changed (and Undo)", "view-activity"),
         ("🩺 Setup Doctor: Is Everything Still Wired Up?", "view-doctor"),
-        ("Config Backup & Restore (reinstall / new PC)", "view-cfgbak"),
-        ("Check for Updates", "view-updates"),
+        ("OS Error Alerts: Disks, Pools, Services", "view-osalerts"),
+        ("Check for Updates (and Uninstall)", "view-updates"),
         ("Tool Updates (rclone, restic, ZFS…)", "view-toolupdates"),
         ("System Check: Packages & Warnings", "view-syscheck"),
-        ("OS Error Alerts: Disks, Pools, Services", "view-osalerts"),
-        ("Notifications & Backup Alerts", "view-notify"),
-        ("♻ Deleted Jobs: Restore", "view-trash"),
-        ("📅 Schedule: When Everything Runs (and Clashes)", "view-schedule"),
     ],
 }
 
@@ -4086,7 +4087,7 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
         ("cmd", f"git clone https://github.com/{UPDATE_REPO}.git ~/backupmanager && cd ~/backupmanager && "
                 "python3 backupmanager.py"),
         "On first start it offers to install the tools it needs (rclone, restic, borg …).",
-        "If you made a config backup (Logs & System › Config Backup & Restore), restore it first — that brings back "
+        "If you made a config backup (System › Config Backup & Restore), restore it first — that brings back "
         "every job, remote and setting in one go. Config backups:"] +
         [f"  • '{j.get('name', '?')}' → {j.get('dest') or j.get('remote') or j.get('target') or '?'}"
          for j in state.get("cfgbak_jobs", [])] +
@@ -14821,6 +14822,20 @@ column on Real-Time Sync & Jobs says which one a job uses.
 """
 
 VIEW_HELP: dict[str, str] = {
+    "view-backups": """
+# 📋 All My Backups
+
+Every backup job in one table — restic and Backrest plans, borg, kopia, tar, Proxmox Backup Server, ZFS / Btrfs
+replication and snapshot schedules — with what it protects, where it goes (+N more when there are several
+destinations), when it runs, its health (✅ ⚠️ ❌) and when it last succeeded.
+
+**Enter on a job**: back up now, edit (folders, schedule, switch destinations on / off), snapshots, restore,
+destinations, split a destination off, what changed between two backups, copy it to another computer, what it
+made. They open on the job's own tool page with the job selected — everything else is there too.
+
+**➕ New Backup** asks what you want to protect and where it should go, then recommends the tool (the first one
+is the one to pick if unsure) and opens its form. **🔀 Merge Duplicates** finds jobs that back up the same folders.
+""",
     "view-seccheck": """
 # 🔐 Security Check
 
@@ -17786,6 +17801,64 @@ def forecast_text(rows: list[dict]) -> str:
 
 
 
+# =========================================================================================
+# --- 📋 ALL MY BACKUPS: every job of every kind in one table ---
+# =========================================================================================
+HUB_TOOL = {"restic": "restic", "borg": "borg", "kopia": "kopia", "tar": "tar", "backrest": "restic ⟵ Backrest",
+            "pbs": "Proxmox Backup", "replication": "replication", "snapshot": "snapshots"}
+
+
+def hub_rows(state: dict) -> list[dict]:
+    """One entry per backup job, whatever made it: {kind, job, name, tool, what, where[], schedule, root}."""
+    out = []
+    for kind, j in all_jobs(state):
+        if kind in ("restic", "borg", "kopia", "tar"):
+            reps = restic_repos(j)
+            out.append({"kind": kind, "job": j, "name": j["name"], "tool": HUB_TOOL[kind], "what": sources_display(j),
+                        "where": [r["repo"] + (" (off)" if r.get("disabled") else "") for r in reps],
+                        "schedule": j.get("schedule") or "manual", "root": False})
+        elif kind == "backrest":
+            out.append({"kind": kind, "job": j, "name": j.get("plan_id") or j["name"], "tool": HUB_TOOL[kind],
+                        "what": ", ".join(br_live_paths(j)),
+                        "where": [d["uri"] + (" (off)" if d.get("disabled") else "") for d in br_dests(j)],
+                        "schedule": j.get("schedule") or "manual", "root": True})
+    for j in state.get("pbs_jobs", []):
+        out.append({"kind": "pbs", "job": j, "name": j["name"], "tool": HUB_TOOL["pbs"], "what": ", ".join(j["sources"]),
+                    "where": [j["repository"]], "schedule": j.get("schedule") or "manual", "root": False})
+    for j in state.get("replications", []):
+        out.append({"kind": "replication", "job": j, "name": j["name"], "tool": f"{j['fs']} {HUB_TOOL['replication']}",
+                    "what": j["source"], "where": [f"{j['host']}:{j['target']}"], "schedule": j.get("schedule") or
+                    "manual", "root": True})
+    for j in state.get("snapshot_jobs", []):
+        out.append({"kind": "snapshot", "job": j, "name": j["name"], "tool": f"{j.get('fs', 'zfs')} {HUB_TOOL['snapshot']}",
+                    "what": j.get("target", ""), "where": [f"on the same disk (keeps {j.get('keep', '?')})"],
+                    "schedule": j.get("schedule") or "manual", "root": True})
+    return out
+
+
+def hub_new_backup_advice(what: str, where: str) -> list[tuple[str, str, str]]:
+    """(tool id, title, why) — the recommended one first — for 'what do you want to protect, and where to'."""
+    if what == "system":
+        return [("clonezilla", "Clonezilla disk image", "a whole disk, bootable system and all, restored in one go"),
+                ("restic", "restic (files only)", "if the files are enough — reinstall the system, then restore")]
+    if what == "pool":
+        recs = [("snapshot", "ZFS / Btrfs snapshots", "instant undo on the same disk, every hour, almost no space"),
+                ("replication", "Replication to another machine", "a ready-to-use copy elsewhere, only changes sent")]
+        return recs + [("restic", "restic", "plus an encrypted copy in the cloud for a disaster")]
+    if what == "pbs":
+        return [("pbs", "Proxmox Backup Server job", "your PBS keeps, deduplicates and verifies it")]
+    base = [("restic", "restic", "encrypted, deduplicated, any cloud via rclone, a USB drive or your own server"),
+            ("borg", "borg", "the fastest over SSH (a NAS, rsync.net, BorgBase, Hetzner)"),
+            ("kopia", "kopia", "like restic, with built-in compression and policies"),
+            ("tar", "tar archives", "plain archives anyone can open — no special program needed to restore")]
+    if where == "ssh":
+        base.insert(0, base.pop(1))
+    if where == "anyone":
+        base.insert(0, base.pop(3))
+    return base
+
+
+
 def monthly_report(state: dict) -> tuple[str, int]:
     """A month in review: per job — runs, failures, last success, size and growth, last check/drill."""
     rows = backup_health(state)
@@ -18667,7 +18740,7 @@ def sync_tool_label(job: dict) -> str:
 
 
 def nav_location(view_id: str, via_cat: str | None = None) -> str:
-    """'Rclone / Rsync › Remotes & Discovery' — shown next to the Menu button."""
+    """'Sync & Cloud › Remotes & Discovery' — shown next to the Menu button."""
     in_via = via_cat and any(v == view_id for _, v in CATEGORY_UTILITIES.get(via_cat, []))
     cat = via_cat if in_via else VIEW_TO_CATEGORY.get(view_id, "")
     cat_label = dict((c, l) for l, c in MENU_CATEGORIES).get(cat, "")
@@ -23344,7 +23417,7 @@ LAB_VIEWS = {"view-home", "view-ssh", "view-remotes", "view-mounts", "view-syncs
              "view-zfs", "view-zfs-snap", "view-btrfs", "view-btrfs-snap", "view-restic", "view-borg",
              "view-docker", "view-modules", "view-recovery", "view-seccheck", "view-ransom", "view-cfgbak",
              "view-doctor", "view-notify", "view-logs", "view-activity", "view-findfile", "view-schedule",
-             "view-osalerts", "view-diskhealth", "view-servers", "view-syncthing", "view-updates"}
+             "view-osalerts", "view-diskhealth", "view-servers", "view-syncthing", "view-updates", "view-backups"}
 
 # Each task: (what to do, the page it's done on, an automatic check id — "" = you tick it yourself)
 LAB_EXERCISES: list[dict] = [
@@ -23355,7 +23428,7 @@ LAB_EXERCISES: list[dict] = [
          "Then tick this step (✔).", "view-home", "")]},
     {"id": "ssh", "title": "SSH: log in to the other machines with a key", "where": "lab-main → lab-nas, lab-cloud",
      "tasks": [
-        ("Security › SSH: generate a key (ed25519) if there's none, then 'Set Up Key on a Host': lab-nas, user lab. "
+        ("Remote & Security › SSH: generate a key (ed25519) if there's none, then 'Set Up Key on a Host': lab-nas, user lab. "
          "It asks for the password ONCE — user lab, password  @@LABPW@@  (the same on every lab VM).",
          "view-ssh", "ssh:lab-nas"),
         ("Do the same for lab-cloud (user lab, password  @@LABPW@@ ). From now on no password is ever needed — "
@@ -23395,7 +23468,7 @@ LAB_EXERCISES: list[dict] = [
          "view-syncs", "bisync:lab-local")]},
     {"id": "syncthing", "title": "Syncthing: a folder that stays the same on two machines", "where": "lab-main ↔ lab-nas",
      "tasks": [
-        ("Rclone / Rsync › 🔄 Syncthing › ▶ Install & Start. It shows lab-main's device ID.", "view-syncthing",
+        ("Sync & Cloud › 🔄 Syncthing › ▶ Install & Start. It shows lab-main's device ID.", "view-syncthing",
          "stmain"),
         ("In the lab-nas terminal (it opened on your computer), start Syncthing there and let it trust lab-main:\n"
          "  sudo loginctl enable-linger lab; systemctl --user enable --now syncthing; sleep 5\n"
@@ -23456,14 +23529,14 @@ LAB_EXERCISES: list[dict] = [
          "  sudo zpool create backup /dev/disk/by-id/virtio-lab-nas-data3\n"
          "  sudo zfs allow lab create,mount,receive,destroy,snapshot,hold,release backup",
          "view-servers", "nas:zpool list -H backup >/dev/null"),
-        ("Backups › 🏠 Own Servers › 🔁 ZFS Replication › ➕ New: tank/data → lab-nas, dataset backup/data, every "
+        ("Backup Tools › 🏠 Own Servers › 🔁 ZFS Replication › ➕ New: tank/data → lab-nas, dataset backup/data, every "
          "15 minutes. Then ▶ Run it now: the first run sends everything.", "view-servers",
          "nas:zfs list -H backup/data >/dev/null"),
         ("Change some files in /tank/data and ▶ Run it again — only the change travels (watch the snapshots appear "
          "in the lab-nas terminal). Unlike a backup, the copy is ready to use: on lab-nas, sudo zfs mount "
          "backup/data; ls /backup/data. Tick when you've looked.", "view-servers", "")]},
     {"id": "restserver", "title": "Your own append-only backup server", "where": "lab-main → lab-nas", "tasks": [
-        ("Backups › 🏠 Own Servers › 🏠 Set Up a restic Server: on lab@lab-nas, data /srv/restic, port 8000, "
+        ("Backup Tools › 🏠 Own Servers › 🏠 Set Up a restic Server: on lab@lab-nas, data /srv/restic, port 8000, "
          "append-only, and add it to your restic job.", "view-servers", "restsrv"),
         ("Backup Now — the lab-nas terminal shows the repository fill up.", "view-restic",
          "nas:sudo -n ls /srv/restic/lab-main/snapshots 2>/dev/null | grep -q ."),
@@ -23493,7 +23566,7 @@ LAB_EXERCISES: list[dict] = [
         ("🔔 Notifications › ⚙️ Configure: ntfy URL http://lab-cloud:8080/lab-alerts — the lab's alert inbox. "
          "Open http://192.168.123.12:8080/lab-alerts in a browser on your computer, then 🧪 Send Test.",
          "view-notify", "ntfy"),
-        ("Logs & System › OS Error Alerts: turn them on (every 5 min), with the ZFS and disk-full checks.",
+        ("System › OS Error Alerts: turn them on (every 5 min), with the ZFS and disk-full checks.",
          "view-osalerts", "osalerts"),
         ("💥 (in this panel) › Pull out the USB drive. Run the restic job: it refuses to back up to a missing drive "
          "and the alert lands in the inbox. Then 💥 › Undo.", "view-restic", ""),
@@ -25509,6 +25582,17 @@ class BackupManagerApp(App):
                     yield Button("🔑 Connection Details", id="btn-lab-info")
                     yield Button("🧹 Remove the Lab…", variant="error", id="btn-lab-down")
                 yield DataTable(id="lab-table")
+            with Vertical(id="view-backups", classes="view-pane"):
+                yield Label("[bold]📋 All my backups[/bold] — every job, whatever tool makes it: what it protects, "
+                            "where it goes, when it runs, and how it's doing. Enter on one for everything you can do "
+                            "with it.", classes="hint")
+                yield Label("", id="hub-summary")
+                with Horizontal(classes="toolbar"):
+                    yield Button("➕ New Backup…", variant="success", id="btn-hub-new")
+                    yield Button("🔎 Restore a File…", variant="primary", id="btn-hub-find")
+                    yield Button("🔀 Merge Duplicates…", id="btn-hub-merge")
+                    yield Button("🔄 Refresh", id="btn-hub-refresh")
+                yield DataTable(id="hub-table")
             with Vertical(id="view-syncthing", classes="view-pane"):
                 yield Label("[bold]🔄 Syncthing[/bold] keeps folders the same on several devices (computers, phones, "
                             "a NAS) all the time, directly between them — no server, no cloud. It's sync, not backup: "
@@ -25666,6 +25750,7 @@ class BackupManagerApp(App):
         self.module_row_menus["rec-missing"] = self._rec_missing_menu
         self.module_row_menus["ransom-table"] = self._ransom_row_menu
         self.module_row_menus["sec-table"] = self._sec_row_menu
+        self.module_row_menus["hub-table"] = self._hub_row_menu
         self.module_row_menus["restic-repos-table"] = self._repos_row_menu
         self.module_row_menus["lab-table"] = self._lab_row_menu
         self.module_row_menus["dh-disks"] = self._dh_disk_menu
@@ -27933,6 +28018,7 @@ class BackupManagerApp(App):
             "rec-missing": ("Folder", "What it is", "Note"),
             "ransom-table": ("", "Job", "Tool", "Stored at", "Why"),
             "sec-table": ("", "Job", "Missing", "Fix"),
+            "hub-table": ("", "Job", "Tool", "What", "Where", "When", "Last success"),
             "restic-repos-table": ("Repository", "Used by", "Runs as", "Last check (of the job)", "Notes"),
             "srv-table": ("What", "Where", "Data / folders", "Mode / schedule", "Used by"),
             "st-table": ("", "Name", "Folder / device ID", "Shared with / addresses", "Versioning"),
@@ -34520,7 +34606,7 @@ class BackupManagerApp(App):
     def _rep_new(self, fs: str) -> None:
         hosts = [h for h in self.state.get("ssh_hosts", []) if h.get("key_file")]
         if not hosts:
-            self._result("🔁 Replication", False, "Replication needs key login to the other machine (Security › SSH: "
+            self._result("🔁 Replication", False, "Replication needs key login to the other machine (Remote & Security › SSH: "
                          "Set Up Key on a Host) — then come back here.")
             return
         if fs == "zfs":
@@ -34617,7 +34703,7 @@ class BackupManagerApp(App):
         hosts = [h for h in self.state.get("ssh_hosts", []) if h.get("key_file")]
         if not hosts:
             self._result("🏠 rest-server", False, "This sets the server up over SSH with key login — add the machine "
-                         "under Security › SSH (Set Up Key on a Host) first.")
+                         "under Remote & Security › SSH (Set Up Key on a Host) first.")
             return
         jobs = self.state.get("restic_jobs", [])
         fields = [
@@ -35212,6 +35298,158 @@ class BackupManagerApp(App):
                                ("▶ Run it anyway", run), ("✖ Not now", lambda: None)])
             return
         run()
+
+    # ----- 📋 All My Backups -----
+    def _hub_refresh(self) -> None:
+        rows = hub_rows(self.state)
+        self.hub_items = rows
+        try:
+            t = self.query_one("#hub-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        for r in rows:
+            where = r["where"][0] + (f"  (+{len(r['where']) - 1} more)" if len(r["where"]) > 1 else "")
+            t.add_row("…", r["name"], r["tool"], r["what"][:40], where[:48], r["schedule"], "…")
+        if not rows:
+            t.add_row("", "No backups yet — ➕ New Backup", "", "", "", "", "")
+        try:
+            self.query_one("#hub-summary", Label).update(f"{len(rows)} backup job(s) — checking their health…")
+        except Exception:
+            pass
+
+        def w() -> None:
+            by = {id(h["job"]): h for h in backup_health(self.state)}
+            self.call_from_thread(self._hub_health, by)
+        self.run_worker(w, thread=True, group="hub", exclusive=True)
+
+    def _hub_health(self, by: dict) -> None:
+        try:
+            t = self.query_one("#hub-table", DataTable)
+        except Exception:
+            return
+        rows = getattr(self, "hub_items", [])
+        if t.row_count != len(rows):
+            return
+        bad = 0
+        for i, r in enumerate(rows):
+            h = by.get(id(r["job"]))
+            flag, last = ("—", "—") if not h else (health_flag(h), fmt_age(h["age"]))
+            bad += flag in ("❌", "⚠️")
+            try:
+                t.update_cell_at((i, 0), flag)
+                t.update_cell_at((i, 6), last)
+            except Exception:
+                pass
+        try:
+            self.query_one("#hub-summary", Label).update(
+                f"{len(rows)} backup job(s)" + (f" — {bad} need attention (Enter on one)" if bad else " — all healthy"))
+        except Exception:
+            pass
+
+    def _hub_goto(self, r: dict, bid: str = "") -> None:
+        """Open the job on its own page with its row selected, and optionally press one of that page's buttons."""
+        kind, job = r["kind"], r["job"]
+        view, table, idx = "", "", None
+        if kind in ("restic", "backrest"):
+            view, table = "view-restic", "restic-table"
+            rj = self.state.get("restic_jobs", [])
+            idx = rj.index(job) if kind == "restic" else len(rj) + self.state.get("backrest_jobs", []).index(job)
+        elif kind in ("borg", "kopia", "tar"):
+            view, table = f"view-{kind}", f"{kind}-table"
+            idx = self._engine_jobs(kind).index(job)
+        elif kind == "snapshot":
+            view = "view-zfs-snap" if job.get("fs", "zfs") == "zfs" else "view-btrfs-snap"
+        else:
+            view = "view-servers"
+        self._switch_to_view(view)
+        if table and idx is not None:
+            def sel() -> None:
+                try:
+                    self.query_one(f"#{table}", DataTable).move_cursor(row=idx)
+                except Exception:
+                    return
+                if bid:
+                    if bid == "btn-edit-restic":
+                        self._edit_picked = True
+                    try:
+                        b = self.query_one(f"#{bid}", Button)
+                        b.post_message(Button.Pressed(b))
+                    except Exception:
+                        pass
+            self.call_after_refresh(sel)
+
+    def _hub_row_menu(self) -> list:
+        r = self._table_row("hub-table", getattr(self, "hub_items", []))
+        if not r:
+            return []
+        kind, job = r["kind"], r["job"]
+        items = []
+        if kind in ("restic", "backrest", "borg", "kopia", "tar"):
+            run, edit, snaps, rest, dests = (("btn-run-restic", "btn-edit-restic", "btn-snap-restic",
+                                              "btn-restic-restore", "btn-restic-dests") if kind in ("restic", "backrest")
+                                             else tuple(f"btn-{kind}-{x}" for x in ("run", "edit", "list", "restore",
+                                                                                   "dests")))
+            items += [("▶ Back up now", lambda: self._hub_goto(r, run)),
+                      ("✏️ Edit (folders, schedule, destinations on / off)", lambda: self._hub_goto(r, edit)),
+                      ("📸 Snapshots / archives", lambda: self._hub_goto(r, snaps)),
+                      ("♻️ Restore…", lambda: self._hub_goto(r, rest))]
+            if kind != "backrest":
+                items.append(("🗂️ Destinations…", lambda: self._hub_goto(r, dests)))
+            if (kind == "restic" and len(restic_repos(job)) > 1) or (kind == "backrest" and job.get("merged_plans")):
+                items.append(("✂️ Split a destination off into its own job…", lambda: self._split_job(kind, job)))
+            if kind in ("restic", "borg", "kopia", "backrest"):
+                items.append(("🔍 What changed between two backups…", lambda: self._diff_backups(kind, job)))
+            if kind in JOB_EXPORT_KINDS:
+                items.append(("📤 Copy this job to another computer…", lambda: self._job_export(kind, job)))
+            items.append(("📄 What this made — its files & how to run it by hand", lambda: self._show_made(kind, job)))
+        elif kind == "replication":
+            items.append(("🔁 Run / script / remove…", lambda: self._rep_actions(job)))
+        elif kind == "pbs":
+            items.append(("📦 Run / script / remove…", self._srv_pbs_menu))
+        items.append(("↪ Open it on its own page", lambda: self._hub_goto(r)))
+        return items
+
+    def _hub_new(self) -> None:
+        def where_step(what: str) -> None:
+            if what in ("system", "pool", "pbs"):
+                return advise(what, "")
+            self._menu_fns("➕ New backup — where should it go?", [
+                ("💾 A USB drive or another disk", lambda: advise(what, "disk")),
+                ("☁️ A cloud account (any that rclone knows)", lambda: advise(what, "cloud")),
+                ("🖥 A NAS / server / provider over SSH", lambda: advise(what, "ssh")),
+                ("🏠 My own backup server (append-only)", lambda: self._srv_rest_new()),
+                ("📂 Somewhere anyone can open without special software", lambda: advise(what, "anyone"))])
+
+        def advise(what: str, where: str) -> None:
+            recs = hub_new_backup_advice(what, where)
+            opens = {"restic": lambda: self._hub_add("restic"), "borg": lambda: self._hub_add("borg"),
+                     "kopia": lambda: self._hub_add("kopia"), "tar": lambda: self._hub_add("tar"),
+                     "clonezilla": lambda: self._switch_to_view("view-clonezilla"),
+                     "snapshot": lambda: self._switch_to_view("view-zfs-snap"),
+                     "replication": lambda: self._rep_menu("zfs"), "pbs": self._srv_pbs_new}
+            self._menu_fns("➕ New backup — the tool for it (the first is the one to pick if unsure)", [
+                (("✅ " if i == 0 else "   ") + f"{t}: {why}", opens[tid]) for i, (tid, t, why) in enumerate(recs)])
+
+        self._menu_fns("➕ New backup — what do you want to protect?", [
+            ("📁 Folders and files (home, documents, photos, app data…)", lambda: where_step("files")),
+            ("🗄 Databases and containers (dumped first, then backed up)", lambda: where_step("files")),
+            ("💽 A whole disk / the whole system, bootable", lambda: where_step("system")),
+            ("🧊 A ZFS / Btrfs pool (snapshots, replication)", lambda: where_step("pool")),
+            ("📦 To my Proxmox Backup Server", lambda: where_step("pbs")),
+            ("🚀 Not sure — walk me through it (3 questions)", self._firstrun_guide)])
+
+    def _hub_add(self, kind: str) -> None:
+        self._switch_to_view("view-restic" if kind == "restic" else f"view-{kind}")
+        bid = "btn-add-restic" if kind == "restic" else f"btn-{kind}-add"
+
+        def press() -> None:
+            try:
+                b = self.query_one(f"#{bid}", Button)
+                b.post_message(Button.Pressed(b))
+            except Exception:
+                self.set_status(f"Open {kind} and use + Add.")
+        self.call_after_refresh(press)
 
     # ----- 🧭 breadcrumbs: find moved sources / destinations -----
     def _unlock_after_kill(self, repos: set[str]) -> None:
@@ -36164,6 +36402,8 @@ class BackupManagerApp(App):
             self._ransom_refresh()
         if view_id == "view-seccheck":
             self._sec_refresh()
+        if view_id == "view-backups":
+            self._hub_refresh()
         if view_id == "view-servers":
             self._srv_show()
         if view_id == "view-syncthing":
@@ -45507,6 +45747,13 @@ class BackupManagerApp(App):
             return
         if bid in ("btn-zrep-open", "btn-brep-open", "btn-srv-zrep", "btn-srv-brep"):
             self._rep_menu("zfs" if bid in ("btn-zrep-open", "btn-srv-zrep") else "btrfs")
+            return
+        if bid in ("btn-hub-new", "btn-hub-find", "btn-hub-merge", "btn-hub-refresh"):
+            if bid == "btn-hub-find":
+                self._switch_to_view("view-findfile")
+            else:
+                {"btn-hub-new": self._hub_new, "btn-hub-merge": self._merge_all,
+                 "btn-hub-refresh": self._hub_refresh}[bid]()
             return
         if bid.startswith("btn-tutor-"):
             self._tutor_button(bid[len("btn-tutor-"):])

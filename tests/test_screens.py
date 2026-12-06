@@ -608,3 +608,29 @@ def test_os_alerts_forward_to_other_channels():
     assert "--notify" in t and "@@" not in t
     import subprocess
     assert subprocess.run(["bash", "-n", str(p)]).returncode == 0
+
+
+def test_merge_groups_and_plan(tmp_path):
+    src = tmp_path / "docs"
+    src.mkdir()
+    mk = lambda n, repo, sched, ex: {"name": n, "source": str(src), "sources": [str(src)], "repo": repo,  # noqa: E731
+                                     "password_file": "/tmp/p", "schedule": sched, "excludes": ex}
+    a = mk("a", str(tmp_path / "usb"), "*-*-* 02:00:00", "*.tmp,.cache")
+    b = mk("b", "rclone:cloud:b", "*-*-* 00/6:00:00", "*.tmp")
+    c = mk("c", "/mnt/other/c", "weekly", "*.tmp")
+    lone = {**mk("lone", "/x", "daily", ""), "sources": [str(tmp_path)], "source": str(tmp_path)}
+    s1 = {"id": "s1", "mode": "oneway", "source": str(src), "dest": "r1:docs"}
+    s2 = {"id": "s2", "mode": "oneway", "source": str(src), "dest": "r2:docs"}
+    st = {"restic_jobs": [a, b, c, lone], "backup_jobs": [], "syncs": [s1, s2]}
+    groups = BM.merge_groups(st)
+    kinds = sorted(g["kind"] for g in groups)
+    assert kinds == ["restic", "sync"]
+    g = next(g for g in groups if g["kind"] == "restic")
+    assert [j["name"] for j in g["jobs"]] == ["a", "b", "c"]
+    keep, others, sched, notes = BM.merge_group_plan(g, "frequent", "common")
+    assert keep is a and len(others) == 2
+    assert sched == "*-*-* 00/6:00:00"                      # the most frequent of the three
+    assert notes                                            # excludes differ → note about the common rules
+    for o in others:
+        BM.merge_jobs(keep, o, sched, "common", "backup", "restic")
+    assert len(BM.restic_repos(keep)) == 3 and keep["excludes"] == "*.tmp"

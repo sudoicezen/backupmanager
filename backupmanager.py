@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.17"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.18"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -21906,6 +21906,8 @@ def merge_jobs(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind:
     a["schedule"] = schedule
     if excl_mode == "union":
         a["excludes"] = ",".join(sorted(set(_excl(a)) | set(_excl(b))))
+    elif excl_mode == "common":
+        a["excludes"] = ",".join(sorted(set(_excl(a)) & set(_excl(b))))
     have = {_step_key(x) for x in a.get("pre_steps") or []}
     for st in b.get("pre_steps") or []:
         if _step_key(st) not in have:
@@ -21947,6 +21949,108 @@ def merge_syncs(a: dict, b: dict, trigger_from: dict) -> None:
         if _step_key(st) not in have:
             a.setdefault("pre_steps", []).append(st)
             have.add(_step_key(st))
+
+
+def _sched_runs_per_week(schedule: str) -> float:
+    """Roughly how often a systemd calendar schedule runs (for picking 'the most frequent')."""
+    sc = (schedule or "daily").strip()
+    if shutil.which("systemd-analyze"):
+        rc, out = _run_quiet(["systemd-analyze", "calendar", "--iterations=400", sc], timeout=15)
+        if rc == 0:
+            times = re.findall(r"(?:Next elapse|Iter\. #\d+):\s+\w+ (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", out)
+            if len(times) >= 2:
+                try:
+                    ts = [time.mktime(time.strptime(t, "%Y-%m-%d %H:%M:%S")) for t in times]
+                    span = ts[-1] - ts[0]
+                    if span > 0:
+                        return (len(ts) - 1) / span * 7 * 86400
+                except ValueError:
+                    pass
+    return _calendar_runs_per_week(sc)
+
+
+def _calendar_runs_per_week(sc: str) -> float:
+    """Estimate without systemd-analyze: hourly / daily / weekly words, or 'DOW *-*-* HH:MM:SS' fields."""
+    words = {"minutely": 7 * 1440, "hourly": 168, "daily": 7, "weekly": 1, "monthly": 12 / 52,
+             "quarterly": 4 / 52, "yearly": 1 / 52, "annually": 1 / 52}
+    if sc.lower() in words:
+        return float(words[sc.lower()])
+
+    def count(f: str, n: int) -> float:
+        tot = 0.0
+        for part in f.split(","):
+            if part in ("*", ""):
+                tot += n
+            elif "/" in part:
+                st = part.split("/")[1]
+                tot += n / max(1, int(st)) if st.isdigit() else 1
+            elif ".." in part:
+                lo, hi = part.split("..")[:2]
+                tot += (int(hi) - int(lo) + 1) if lo.isdigit() and hi.isdigit() else 1
+            else:
+                tot += 1
+        return tot
+    toks = sc.split()
+    t = next((x for x in reversed(toks) if ":" in x), "00:00:00").split(":")
+    per_day = count(t[0], 24) * (count(t[1], 60) if len(t) > 1 else 1)
+    dow = next((x for x in toks if re.match(r"^[A-Za-z]{3}", x)), "")
+    days = count(dow.replace("-", ".."), 7) if dow and not re.match(r"^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\.\.", dow) \
+        else 7.0
+    if dow and ".." in dow.replace("-", ".."):
+        days = 5.0 if dow.lower().startswith("mon") and dow.lower().endswith("fri") else days
+    date = next((x for x in toks if re.match(r"^[\d*]+-[\d*]+-[\d*]+$", x)), "*-*-*")
+    if not date.endswith("*"):          # a day of the month: about once a month
+        days = 12 / 52 * count(date.split("-")[-1], 1)
+    return per_day * days
+
+
+def merge_groups(state: dict) -> list[dict]:
+    """Every set of jobs (same tool) backing up the same folders to different places, as one group each:
+    {kind, jobs: [...]} for restic / borg / tar, {kind: 'sync', jobs} for syncs. Built from the pairs."""
+    out = []
+    for kind, pairs in (("job", merge_candidates(state)), ("sync", [{**c, "kind": "sync"} for c in
+                                                                   sync_merge_candidates(state)])):
+        parent: dict[int, int] = {}
+        objs: dict[int, tuple[str, dict]] = {}
+
+        def find(x: int) -> int:
+            while parent.setdefault(x, x) != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+        for c in pairs:
+            ia, ib = id(c["a"]), id(c["b"])
+            objs[ia], objs[ib] = (c["kind"], c["a"]), (c["kind"], c["b"])
+            parent[find(ia)] = find(ib)
+        groups: dict[int, list] = {}
+        for i in objs:
+            groups.setdefault(find(i), []).append(objs[i])
+        for g in groups.values():
+            if len(g) >= 2:
+                out.append({"kind": g[0][0], "jobs": [j for _k, j in g]})
+    # keep the order the jobs appear in (the first one stays)
+    order = {id(j): n for n, (_k, j) in enumerate(all_jobs(state))}
+    for g in out:
+        g["jobs"].sort(key=lambda j: order.get(id(j), 0))
+    return out
+
+
+def merge_group_plan(g: dict, sched_rule: str, excl_mode: str) -> tuple[dict, list[dict], str, list[str]]:
+    """(the job that stays, the ones folded into it, the schedule, notes) for one group."""
+    jobs = g["jobs"]
+    keep = max(jobs, key=lambda j: len(sync_dests(j) if g["kind"] == "sync" else restic_repos(j)))
+    others = [j for j in jobs if j is not keep]
+    notes: list[str] = []
+    if g["kind"] == "sync":
+        return keep, others, "", notes
+    if sched_rule == "frequent":
+        sched = max((j.get("schedule") or "daily" for j in jobs), key=_sched_runs_per_week)
+    else:
+        sched = keep.get("schedule") or "daily"
+    if excl_mode == "common" and len({tuple(sorted(_excl(j))) for j in jobs}) > 1:
+        notes.append("exclude rules: only those every job had (so nothing is skipped that one of them backed up)")
+    return keep, others, sched, notes
+
 
 
 def overlap_notes(state: dict) -> list[tuple[str, dict, str]]:
@@ -24212,6 +24316,7 @@ class BackupManagerApp(App):
                     yield Button("🩺 Check Everything", variant="primary", id="btn-doctor-run")
                     yield Button("📄 All Jobs' Files (one list)", id="btn-doctor-files")
                     yield Button("🧭 Find Moved Sources & Destinations", id="btn-doctor-crumbs")
+                    yield Button("🔀 Merge All Duplicate Jobs…", id="btn-doctor-mergeall")
                 yield DataTable(id="doctor-table")
             with Vertical(id="view-activity", classes="view-pane"):
                 yield Label("[bold]🕘 Activity log[/bold] — every change made with this tool: jobs added, edited or "
@@ -31647,27 +31752,10 @@ class BackupManagerApp(App):
             plan = merge_plan_text(keep, other, schedule, excl, mode, kind)
 
             def do() -> None:
-                before = json.loads(json.dumps(keep))
-                merge_jobs(keep, other, schedule, excl, mode, kind)
-                ok, msg = self._regenerate_job(kind, keep)
+                ok, msg = self._merge_apply(kind, keep, other, schedule, excl, mode)
                 if not ok:
-                    keep.clear()
-                    keep.update(before)
-                    self._regenerate_job(kind, keep)
                     self._result("🔀 Merge", False, f"Nothing changed — couldn't write the merged job: {msg}")
                     return
-                if keep.get("pre_steps"):
-                    install_pre_hook(kind, keep)
-                pool.remove(other)
-                if kind == "restic":
-                    remove_restic_job_files(other["name"], other)
-                else:
-                    remove_backup_job_files(kind, other["name"], other)
-                for base in (check_unit_base(kind, other), drill_unit_base(kind, other)):
-                    run_systemctl_user("disable", "--now", f"{base}.timer")
-                    for ext in ("timer", "service"):
-                        (SYSTEMD_USER_DIR / f"{base}.{ext}").unlink(missing_ok=True)
-                run_systemctl_user("daemon-reload")
                 save_state(self.state)
                 self.refresh_all()
                 self._result("🔀 Merged", True,
@@ -31677,6 +31765,112 @@ class BackupManagerApp(App):
                           variant="warning")
         self.push_screen(FormModal(f"🔀 Merge {kind} jobs '{a['name']}' and '{b['name']}'", fields, "Next ›",
                                    "primary"), go)
+
+    def _merge_apply(self, kind: str, keep: dict, other: dict, schedule: str, excl: str, mode: str) -> tuple[bool, str]:
+        """Fold one backup job into another: settings, files, timers. Rolls back if the files can't be written."""
+        pool = self._jobs_of(kind)
+        before = json.loads(json.dumps(keep))
+        merge_jobs(keep, other, schedule, excl, mode, kind)
+        ok, msg = self._regenerate_job(kind, keep)
+        if not ok:
+            keep.clear()
+            keep.update(before)
+            self._regenerate_job(kind, keep)
+            return False, msg
+        if keep.get("pre_steps"):
+            install_pre_hook(kind, keep)
+        pool.remove(other)
+        if kind == "restic":
+            remove_restic_job_files(other["name"], other)
+        else:
+            remove_backup_job_files(kind, other["name"], other)
+        for base in (check_unit_base(kind, other), drill_unit_base(kind, other)):
+            run_systemctl_user("disable", "--now", f"{base}.timer")
+            for ext in ("timer", "service"):
+                (SYSTEMD_USER_DIR / f"{base}.{ext}").unlink(missing_ok=True)
+        run_systemctl_user("daemon-reload")
+        return True, msg
+
+    def _merge_all(self) -> None:
+        groups = merge_groups(self.state)
+        if not groups:
+            self._result("🔀 Merge all", True, "Nothing to merge: no two backup jobs (or one-way syncs) of the same "
+                         "kind copy the same folders to different places.")
+            return
+        has_restic = any(g["kind"] == "restic" for g in groups)
+        has_jobs = any(g["kind"] != "sync" for g in groups)
+        fields = [{"kind": "note", "value": f"Found {len(groups)} group(s) of jobs that back up the same folders to "
+                                            "different places. Each group becomes ONE job with all their "
+                                            "destinations — the one with the most destinations stays. Every "
+                                            "destination keeps its own history and retention; no backup is touched."}]
+        if has_jobs:
+            fields += [
+                {"kind": "select", "id": "sched", "label": "Schedule of each merged job:", "value": "frequent",
+                 "options": [("The most frequent one in the group (no destination gets backups less often)",
+                              "frequent"), ("The schedule of the job that stays", "keep")]},
+                {"kind": "select", "id": "excl", "label": "When exclude rules differ:", "value": "common",
+                 "options": [("Only rules all of them had — backs up a bit more, never less", "common"),
+                             ("Combine them — skips whatever any of them skipped", "union"),
+                             ("The rules of the job that stays", "keep")]}]
+        if has_restic:
+            fields.append({"kind": "select", "id": "mode", "label": "Extra restic destinations get:", "value": "backup",
+                           "options": [("Their own backup from the folders (independent)", "backup"),
+                                       ("A copy of the first destination's new snapshots (files read once)", "copy")]})
+
+        def go(v: dict | None) -> None:
+            if v is None:
+                return
+            sched_rule, excl, mode = v.get("sched", "frequent"), v.get("excl", "common"), v.get("mode", "backup")
+            plans, lines = [], []
+            for g in groups:
+                keep, others, sched, notes = merge_group_plan(g, sched_rule, excl)
+                plans.append((g, keep, others, sched))
+                name = (lambda j: sync_name(j)) if g["kind"] == "sync" else (lambda j: j["name"])
+                dests = []
+                for j in [keep, *others]:
+                    dests += sync_dests(j) if g["kind"] == "sync" else [r["repo"] for r in restic_repos(j)]
+                lines.append(f"🔀 {g['kind']}: '{name(keep)}' takes over " +
+                             ", ".join(f"'{name(o)}'" for o in others) +
+                             (f"\n     schedule {sched}" if sched else "") +
+                             "".join(f"\n     {n}" for n in notes) +
+                             "\n     → " + "\n       ".join(dests))
+            body = ("\n\n".join(lines) + "\n\nThe jobs that are folded in are removed — their timers turned off, "
+                    "a copy kept in Deleted Jobs (♻ Restore Deleted brings any back). Nothing at any destination "
+                    "is touched.")
+
+            def do() -> None:
+                res = []
+                for g, keep, others, sched in plans:
+                    for o in others:
+                        if g["kind"] == "sync":
+                            old = json.loads(json.dumps(keep))
+                            merge_syncs(keep, o, keep)
+                            ok, msg = apply_sync_job(self.state, keep, old)
+                            if ok:
+                                install_pre_hook("sync", keep)
+                                self.state["syncs"].remove(o)
+                                remove_sync_job(o)
+                            else:
+                                keep.clear()
+                                keep.update(old)
+                                apply_sync_job(self.state, keep)
+                            res.append(("✅" if ok else "❌") + f" sync '{sync_name(o)}' → '{sync_name(keep)}'"
+                                       + ("" if ok else f": {msg}"))
+                            continue
+                        dk = {_dest_key(r["repo"]) for r in restic_repos(keep)}
+                        if dk & {_dest_key(r["repo"]) for r in restic_repos(o)}:
+                            res.append(f"⏭ '{o['name']}' skipped: it shares a destination with '{keep['name']}'")
+                            continue
+                        ok, msg = self._merge_apply(g["kind"], keep, o, sched, excl, mode)
+                        res.append(("✅" if ok else "❌") + f" {g['kind']} '{o['name']}' → '{keep['name']}'"
+                                   + ("" if ok else f": nothing changed — {msg}"))
+                    save_state(self.state)
+                log_activity("Merge", f"Merged {sum(r.startswith('✅') for r in res)} job(s) into their twins",
+                             "\n".join(res))
+                self.refresh_all()
+                self._result("🔀 Merge all", all(not r.startswith("❌") for r in res), "\n".join(res))
+            self._confirm(f"🔀 Merge {len(groups)} group(s)?", body, "🔀 Merge them all", do, variant="warning")
+        self.push_screen(FormModal("🔀 Merge all duplicate jobs", fields, "Next ›", "primary"), go)
 
     def _merge_sync_dialog(self, a: dict, b: dict) -> None:
         syncs = self.state.get("syncs", [])
@@ -43098,6 +43292,9 @@ class BackupManagerApp(App):
                 if ev is not None:
                     ev.set()
                     self.set_status("⏹ Stopping after the current job…")
+            return
+        if bid == "btn-doctor-mergeall":
+            self._merge_all()
             return
         if bid in ("btn-doctor-run", "btn-doctor-files", "btn-doctor-crumbs"):
             {"btn-doctor-run": self._doctor_run, "btn-doctor-files": self._doctor_files,

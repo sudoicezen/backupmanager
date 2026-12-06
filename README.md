@@ -322,6 +322,17 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.18
+
+- **🔀 Merge All Duplicate Jobs** (🩺 Setup Doctor): finds every group of backup jobs of the same kind (restic,
+  borg, tar) — and one-way syncs — that copy the same folders to different places, however many are in a group,
+  and turns each group into one job with all their destinations. One form for all of them: schedule (the most
+  frequent in the group, so no destination gets backups less often — or the kept job's), differing exclude rules
+  (default: only the rules they all share, so nothing is skipped that one of them backed up; or combined; or the
+  kept job's), and how extra restic destinations are filled. It shows the whole plan before anything changes;
+  each destination keeps its own history and retention, the folded-in jobs go to Deleted Jobs, and a group whose
+  files can't be written is left exactly as it was. The one-pair merge from the Doctor's list still works.
+
 ### 2026.12.06.17
 
 - **🔑 Change the password of a migrated Backrest plan's repository** too (Enter on the plan › 🔑). It asks for

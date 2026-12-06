@@ -322,6 +322,18 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.33
+
+- **🚦 Uptime Monitor** (⚙️ System, first): Uptime-Kuma-style watching, built in. Containers (Docker / Podman —
+  running and not "unhealthy"), VMs (libvirt), systemd services, hosts (ping), ports (host:port) and web pages
+  (OK status codes, optionally a word that must be on the page; self-signed HTTPS allowed). Checked every minute
+  by a background timer; **you choose how long something may be down before you're alerted** (restarts and updates
+  stay quiet), get a reminder every N hours while it stays down and a 🟢 "back after 42 min" when it recovers —
+  through 🔔 Notifications (Discord, ntfy, Gotify, email, Apprise). The page shows each one's state, how long, 24-hour
+  uptime and response time; 🔍 Find Containers & VMs watches them all in one go; ⏸ Pause one during maintenance.
+- The practice lab's failure exercise now watches MinIO's web page and the lab database container, and shows the
+  alerts arrive when 💥 takes them down.
+
 ### 2026.12.06.32
 
 - **✏️ Rename a job** — restic, borg, kopia, tar, migrated Backrest plans, Proxmox Backup Server jobs and

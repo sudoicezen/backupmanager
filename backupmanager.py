@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.32"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.33"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -239,6 +239,7 @@ DEFAULT_STATE = {
     "backup_jobs": [],          # borg / kopia / tar jobs ({"engine": ..., ...})
     "snapshot_jobs": [],        # automatic ZFS / Btrfs snapshot schedules (root timers)
     "replications": [],         # ZFS / Btrfs replication to another machine (root timers)
+    "monitors": [],             # 🚦 uptime monitor: containers, VMs, services, hosts, web pages
     "rest_servers": [],         # restic rest-servers set up on your machines
     "pbs_jobs": [],             # Proxmox Backup Server jobs (user timers)
     "cfgbak_jobs": [],          # scheduled config backups (user timers)
@@ -334,6 +335,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("Plugins: Install, Turn On / Off & Remove", "view-modules"),
     ],
     "cat-system": [
+        ("🚦 Uptime Monitor: Containers, VMs, Services & Sites", "view-uptime"),
         ("Live Service & Sync Logs", "view-logs"),
         ("🕘 Activity Log: What Changed (and Undo)", "view-activity"),
         ("🩺 Setup Doctor: Is Everything Still Wired Up?", "view-doctor"),
@@ -14827,6 +14829,25 @@ column on Real-Time Sync & Jobs says which one a job uses.
 """
 
 VIEW_HELP: dict[str, str] = {
+    "view-uptime": """
+# 🚦 Uptime Monitor
+
+Like Uptime Kuma, built in. Every minute a background check (a user timer running backupmanager's
+`--watch`) looks at each monitor:
+
+- **🐳 Container** — running, and not "unhealthy" (if it has a health check). Docker or Podman.
+- **🖥 Virtual machine** — running (libvirt / virsh).
+- **⚙️ systemd service** — active.
+- **📶 Ping** — answers. **🔌 Port** — accepts connections (host:port).
+- **🌐 Web page** — answers with an OK status (200-399 by default), optionally containing a word you choose.
+
+**Grace time**: an alert goes out only when it's been down that long (a restart or update that takes 30 seconds
+stays quiet). Then a reminder every N hours while it stays down, and a 🟢 "back after …" when it recovers.
+Alerts go wherever 🔔 Notifications sends (Discord, ntfy, Gotify, email, Apprise).
+
+🔍 **Find Containers & VMs** adds them all in one go. ⏸ Pause one during maintenance (Enter on it).
+Containers are asked as you — be in the docker group (or use rootless Podman).
+""",
     "view-backups": """
 # 📋 All My Backups
 
@@ -17968,6 +17989,188 @@ def install_health_timer(state: dict) -> tuple[bool, str]:
     timer.unlink(missing_ok=True)
     run_systemctl_user("daemon-reload")
     return True, "Health alerts and digest are off."
+
+
+# =========================================================================================
+# --- 🚦 UPTIME MONITOR: containers, VMs, services, hosts and web pages — alerts when one stays down ---
+# =========================================================================================
+WATCH_UNIT = "backupmanager-watch"
+WATCH_STATE = CONFIG_DIR / "watch-state.json"
+WATCH_TYPES = {
+    "container": "🐳 Container", "vm": "🖥 Virtual machine", "service": "⚙️ systemd service",
+    "ping": "📶 Ping (IP / host)", "tcp": "🔌 Port open (host:port)", "http": "🌐 Web page (URL)",
+}
+
+
+def watch_check(m: dict) -> tuple[bool, str, float | None]:
+    """One check: (up?, detail, response ms)."""
+    t, target = m["type"], m["target"].strip()
+    t0 = time.monotonic()
+    ms = lambda: round((time.monotonic() - t0) * 1000, 1)  # noqa: E731
+    try:
+        if t == "container":
+            cli = m.get("cli") or ("docker" if shutil.which("docker") else "podman")
+            if not shutil.which(cli):
+                return False, f"{cli} isn't installed here", None
+            rc, out = _run_quiet([cli, "inspect", "-f", "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}"
+                                  "{{end}}", target], timeout=20)
+            if rc != 0:
+                return False, ("no such container" if "no such" in out.lower() else
+                               f"{cli} couldn't be asked: {out.strip()[-120:]}"), None
+            parts = out.split()
+            st, health = (parts + ["", ""])[:2]
+            if st != "running":
+                return False, st or "not running", None
+            if health == "unhealthy":
+                return False, "running, but its health check says unhealthy", None
+            return True, "running" + (f" ({health})" if health else ""), None
+        if t == "vm":
+            rc, out = _run_quiet(["virsh", "-c", m.get("uri") or "qemu:///system", "domstate", target], timeout=20)
+            st = out.strip().splitlines()[0] if out.strip() else ""
+            return (rc == 0 and st == "running"), (st or out.strip()[-120:] or "unknown"), None
+        if t == "service":
+            user = m.get("scope") == "user"
+            rc, out = _run_quiet(["systemctl"] + (["--user"] if user else []) + ["is-active", target], timeout=15)
+            return out.strip() == "active", out.strip() or "unknown", None
+        if t == "ping":
+            rc, out = _run_quiet(["ping", "-c", "2", "-W", "3", target], timeout=15)
+            mm = re.search(r"= [\d.]+/([\d.]+)/", out)
+            return rc == 0, ("answers" if rc == 0 else "no answer"), float(mm.group(1)) if mm else None
+        if t == "tcp":
+            host, _s, port = target.rpartition(":")
+            with socket.create_connection((host.strip("[]"), int(port)), timeout=float(m.get("timeout") or 10)):
+                return True, "port open", ms()
+        if t == "http":
+            import ssl
+            import urllib.error
+            import urllib.request
+            ctx = None if m.get("verify_tls", True) else ssl._create_unverified_context()   # noqa: SLF001
+            req = urllib.request.Request(target, headers={"User-Agent": "backupmanager-uptime"})
+            try:
+                with urllib.request.urlopen(req, timeout=float(m.get("timeout") or 15), context=ctx) as r:
+                    code, body = r.status, r.read(512_000).decode("utf-8", "replace")
+            except urllib.error.HTTPError as e:
+                code, body = e.code, ""
+            el = ms()
+            ok_codes = m.get("codes") or "200-399"
+            good = any((int(a) <= code <= int(b)) if "-" in part else code == int(part)
+                       for part in ok_codes.split(",") if part.strip()
+                       for a, _x, b in [part.strip().partition("-")])
+            if not good:
+                return False, f"HTTP {code}", el
+            kw = (m.get("keyword") or "").strip()
+            if kw and kw not in body:
+                return False, f"HTTP {code}, but '{kw}' isn't on the page", el
+            return True, f"HTTP {code}", el
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)[:160] or type(e).__name__, None
+    return False, f"unknown type {t}", None
+
+
+def _fmt_dur(sec: float) -> str:
+    sec = int(sec)
+    if sec < 90:
+        return f"{sec}s"
+    if sec < 5400:
+        return f"{sec // 60} min"
+    if sec < 172800:
+        return f"{sec // 3600} h {sec % 3600 // 60} min"
+    return f"{sec // 86400} days"
+
+
+def load_watch_state() -> dict:
+    try:
+        return json.loads(WATCH_STATE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def watch_step(m: dict, st: dict, up: bool, detail: str, ms: float | None, now: float) -> list[tuple[str, str, bool]]:
+    """Update one monitor's record with a check result; returns the alerts to send: (title, text, ok)."""
+    out = []
+    grace = float(m.get("grace_min", 2)) * 60
+    rep = float(m.get("repeat_h", 6)) * 3600
+    hist = (st.get("hist") or "") + ("1" if up else "0")
+    st["hist"] = hist[-1440:]
+    st["last_check"], st["detail"], st["ms"] = now, detail, ms
+    if up:
+        if "down_since" in st:
+            if st.get("alerted"):
+                out.append((f"🟢 {m['name']} is back", f"{m['name']} ({m['target']}) is up again after "
+                            f"{_fmt_dur(now - st['down_since'])}. {detail}", True))
+            st.pop("down_since", None)
+            st.pop("alerted", None)
+            st.pop("last_alert", None)
+        st.setdefault("up_since", now)
+        st["status"] = "up"
+        return out
+    st.pop("up_since", None)
+    st.setdefault("down_since", now)
+    down_for = now - st["down_since"]
+    if down_for < grace:
+        st["status"] = "pending"
+        return out
+    st["status"] = "down"
+    if not st.get("alerted"):
+        out.append((f"🔴 {m['name']} is down", f"{m['name']} ({WATCH_TYPES.get(m['type'], m['type'])}: {m['target']}) "
+                    f"has been down for {_fmt_dur(down_for)}: {detail}", False))
+        st["alerted"], st["last_alert"] = True, now
+    elif rep > 0 and now - st.get("last_alert", now) >= rep:
+        out.append((f"🔴 {m['name']} is still down", f"{m['name']} has been down for {_fmt_dur(down_for)}: {detail}",
+                    False))
+        st["last_alert"] = now
+    return out
+
+
+def run_watch() -> int:
+    """One round of checks (the timer runs this every minute)."""
+    state = load_state()
+    mons = [m for m in state.get("monitors", []) if m.get("enabled", True)]
+    ws = load_watch_state()
+    now = time.time()
+    alerts = []
+    for m in mons:
+        st = ws.setdefault(m["id"], {})
+        every = max(1, int(m.get("every_min", 1))) * 60
+        if now - st.get("last_check", 0) < every - 5:
+            continue
+        up, detail, ms = watch_check(m)
+        alerts += watch_step(m, st, up, detail, ms, now)
+    for k in [k for k in ws if k not in {m["id"] for m in state.get("monitors", [])}]:
+        ws.pop(k)
+    try:
+        tmp = WATCH_STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(ws))
+        tmp.replace(WATCH_STATE)
+    except OSError:
+        pass
+    for title, text, ok in alerts:
+        send_notifications(state, f"{title} ({socket.gethostname()})", text, ok=ok, source="Uptime Monitor")
+    return 0
+
+
+def install_watch_timer(state: dict) -> tuple[bool, str]:
+    on = any(m.get("enabled", True) for m in state.get("monitors", []))
+    if not on:
+        run_systemctl_user("disable", "--now", f"{WATCH_UNIT}.timer")
+        (SYSTEMD_USER_DIR / f"{WATCH_UNIT}.timer").unlink(missing_ok=True)
+        run_systemctl_user("daemon-reload")
+        return True, "No monitors switched on — the checks are off."
+    ok, err = install_job_script_copy()
+    if not ok:
+        return False, err
+    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    (SYSTEMD_USER_DIR / f"{WATCH_UNIT}.service").write_text(
+        "[Unit]\nDescription=backupmanager: uptime monitor (containers, VMs, services, hosts, web pages)\n\n"
+        f"[Service]\nType=oneshot\nExecStart={py} {CFGBAK_JOB_BIN} --watch\nTimeoutStartSec=50\n")
+    (SYSTEMD_USER_DIR / f"{WATCH_UNIT}.timer").write_text(
+        "[Unit]\nDescription=backupmanager uptime monitor — every minute\n\n[Timer]\nOnBootSec=1min\n"
+        "OnUnitActiveSec=1min\nAccuracySec=5s\n\n[Install]\nWantedBy=timers.target\n")
+    run_systemctl_user("daemon-reload")
+    ok, out = run_systemctl_user("enable", "--now", f"{WATCH_UNIT}.timer")
+    return ok, ("Checks run every minute." if ok else f"The timer couldn't be switched on: {out.strip()[-200:]}")
+
 
 
 def run_health_alerts() -> int:
@@ -23497,7 +23700,8 @@ LAB_VIEWS = {"view-home", "view-ssh", "view-remotes", "view-mounts", "view-syncs
              "view-zfs", "view-zfs-snap", "view-btrfs", "view-btrfs-snap", "view-restic", "view-borg",
              "view-docker", "view-modules", "view-recovery", "view-seccheck", "view-ransom", "view-cfgbak",
              "view-doctor", "view-notify", "view-logs", "view-activity", "view-findfile", "view-schedule",
-             "view-osalerts", "view-diskhealth", "view-servers", "view-syncthing", "view-updates", "view-backups"}
+             "view-osalerts", "view-diskhealth", "view-servers", "view-syncthing", "view-updates", "view-backups",
+             "view-uptime"}
 
 # Each task: (what to do, the page it's done on, an automatic check id — "" = you tick it yourself)
 LAB_EXERCISES: list[dict] = [
@@ -23664,6 +23868,12 @@ LAB_EXERCISES: list[dict] = [
         ("📈 @@MENU:view-notify@@ › ⚙️ Configure: turn on Prometheus metrics, then look at the file it writes "
          "(cat ~/.local/share/backupmanager/backupmanager.prom) — what a monitoring dashboard would read.",
          "view-notify", "prom"),
+        ("Watch things like Uptime Kuma would: @@MENU:view-uptime@@ › ➕ Add a Monitor — a web page, "
+         "http://lab-cloud:9000/minio/health/live, alert after 1 minute; and 🔍 Find Containers & VMs → watch labdb.",
+         "view-uptime", "monitor:lab-cloud"),
+        ("💥 › The cloud goes offline: about a minute later the inbox gets '🔴 … is down'. docker stop labdb does "
+         "the same for the container. Undo / docker start labdb — and '🟢 … is back after …' arrives.",
+         "view-uptime", ""),
         ("Apprise reaches 100+ services with one setting. Try it with the lab's inbox: Apprise URL  "
          "ntfy://lab-cloud:8080/lab-alerts  then 🧪 Send Test.", "view-notify", "apprise")]},
     {"id": "dr", "title": "Full disaster recovery", "where": "your computer → lab-main", "tasks": [
@@ -24095,6 +24305,8 @@ def lab_check(cid: str, state: dict) -> bool:
             return len(tank) == 1 and len(restic_repos(tank[0])) >= 3
         if kind == "prestep":
             return any(st.get("type") == arg for _k, j in all_jobs(state) for st in j.get("pre_steps") or [])
+        if kind == "monitor":
+            return any(arg in m.get("target", "") for m in state.get("monitors", []))
         if kind == "prom":
             return Path(os.path.expanduser(notify_cfg(state).get("prom_path") or str(PROM_FILE))).exists()
         if kind == "apprise":
@@ -25678,6 +25890,19 @@ class BackupManagerApp(App):
                     yield Button("🔑 Connection Details", id="btn-lab-info")
                     yield Button("🧹 Remove the Lab…", variant="error", id="btn-lab-down")
                 yield DataTable(id="lab-table")
+            with Vertical(id="view-uptime", classes="view-pane"):
+                yield Label("[bold]🚦 Uptime Monitor[/bold] — watches containers, VMs, services, hosts and web pages "
+                            "every minute, and alerts you (🔔 Notifications) when one stays down longer than you "
+                            "allow — again while it stays down, and when it's back. Enter on one for more.",
+                            classes="hint")
+                yield Label("", id="up-summary")
+                with Horizontal(classes="toolbar"):
+                    yield Button("➕ Add a Monitor…", variant="success", id="btn-up-add")
+                    yield Button("🔍 Find Containers & VMs…", variant="primary", id="btn-up-discover")
+                    yield Button("▶ Check All Now", id="btn-up-check")
+                    yield Button("▶ Start Checking", id="btn-up-start")
+                    yield Button("🔔 Where Alerts Go…", id="btn-up-notify")
+                yield DataTable(id="up-table")
             with Vertical(id="view-backups", classes="view-pane"):
                 yield Label("[bold]📋 All my backups[/bold] — every job, whatever tool makes it: what it protects, "
                             "where it goes, when it runs, and how it's doing. Enter on one for everything you can do "
@@ -25847,6 +26072,7 @@ class BackupManagerApp(App):
         self.module_row_menus["ransom-table"] = self._ransom_row_menu
         self.module_row_menus["sec-table"] = self._sec_row_menu
         self.module_row_menus["hub-table"] = self._hub_row_menu
+        self.module_row_menus["up-table"] = self._up_row_menu
         self.module_row_menus["restic-repos-table"] = self._repos_row_menu
         self.module_row_menus["lab-table"] = self._lab_row_menu
         self.module_row_menus["dh-disks"] = self._dh_disk_menu
@@ -28121,6 +28347,7 @@ class BackupManagerApp(App):
             "ransom-table": ("", "Job", "Tool", "Stored at", "Why"),
             "sec-table": ("", "Job", "Missing", "Fix"),
             "hub-table": ("", "Job", "Tool", "What", "Where", "When", "Last success"),
+            "up-table": ("", "Name", "Type", "Watching", "For", "Uptime (24 h)", "Last check"),
             "restic-repos-table": ("Repository", "Used by", "Runs as", "Last check (of the job)", "Notes"),
             "srv-table": ("What", "Where", "Data / folders", "Mode / schedule", "Used by"),
             "st-table": ("", "Name", "Folder / device ID", "Shared with / addresses", "Versioning"),
@@ -35624,6 +35851,189 @@ class BackupManagerApp(App):
             self._result("✏️ Renamed", ok or "timer" in msg, f"{old} → {new}\n\n{msg}")
         self.push_screen(FormModal(f"✏️ Rename '{old}'", fields, "Rename", "primary", validate), go)
 
+    # ----- 🚦 Uptime Monitor -----
+    def _up_refresh(self) -> None:
+        mons = self.state.get("monitors", [])
+        ws = load_watch_state()
+        self.up_items = mons
+        try:
+            t = self.query_one("#up-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        now = time.time()
+        down = 0
+        for m in mons:
+            st = ws.get(m["id"], {})
+            s = st.get("status", "")
+            icon = "⏸" if not m.get("enabled", True) else {"up": "🟢", "down": "🔴", "pending": "🟡"}.get(s, "⚪")
+            down += s == "down"
+            since = st.get("up_since") or st.get("down_since")
+            hist = st.get("hist", "")
+            upt = f"{100 * hist.count('1') / len(hist):.1f}%" if hist else "—"
+            t.add_row(icon, m["name"], WATCH_TYPES.get(m["type"], m["type"]).split(" ", 1)[1], m["target"][:48],
+                      _fmt_dur(now - since) if since else "—", upt,
+                      (f"{st['ms']:.0f} ms · " if st.get("ms") else "") + (st.get("detail") or "not checked yet")[:50])
+        if not mons:
+            t.add_row("", "Nothing watched yet — ➕ Add a Monitor or 🔍 Find Containers & VMs", "", "", "", "", "")
+        tm = run_systemctl_user("is-active", f"{WATCH_UNIT}.timer")[1].strip() == "active"
+        try:
+            self.query_one("#up-summary", Label).update(
+                f"{len(mons)} monitor(s)" + (f" — 🔴 {down} down" if down else (" — all up" if mons else "")) +
+                ("   ·   checks every minute ✅" if tm else ("   ·   ⚠️ the background checks aren't running "
+                                                            "(▶ Start Checking)" if mons else "")))
+        except Exception:
+            pass
+
+    def _up_form(self, m: dict | None = None, preset: dict | None = None) -> None:
+        cur = {**{"type": "http", "name": "", "target": "", "grace_min": 2, "repeat_h": 6, "every_min": 1,
+                  "keyword": "", "codes": "200-399", "verify_tls": True, "cli": "", "scope": "system"},
+               **(preset or {}), **(m or {})}
+        fields = [
+            {"kind": "select", "id": "type", "label": "What to watch:", "value": cur["type"],
+             "options": [(v, k) for k, v in WATCH_TYPES.items()]},
+            {"kind": "input", "id": "name", "label": "Name (shown in alerts):", "value": cur["name"]},
+            {"kind": "input", "id": "target", "label": "Container / VM / service name, IP or host, host:port, or URL:",
+             "value": cur["target"]},
+            {"kind": "input", "id": "grace", "label": "Alert when it's been down for (minutes, 0 = at once):",
+             "value": str(cur["grace_min"])},
+            {"kind": "input", "id": "repeat", "label": "Remind me every (hours) while it stays down (0 = once):",
+             "value": str(cur["repeat_h"])},
+            {"kind": "input", "id": "every", "label": "Check every (minutes):", "value": str(cur["every_min"])},
+            {"kind": "note", "value": "[dim]Web pages:[/dim]"},
+            {"kind": "input", "id": "codes", "label": "   OK status codes:", "value": cur["codes"]},
+            {"kind": "input", "id": "keyword", "label": "   …and the page must contain (optional):", "value": cur["keyword"]},
+            {"kind": "checkbox", "id": "tls", "value": bool(cur["verify_tls"]),
+             "label": "   Check the HTTPS certificate (untick for self-signed ones)"},
+            {"kind": "note", "value": "[dim]Containers use docker or podman as you (you need to be in the docker group); "
+                                      "VMs use virsh (the libvirt group). Alerts go to 🔔 Notifications.[/dim]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if not v["name"].strip() or not v["target"].strip():
+                return "Give it a name and what to watch."
+            for k in ("grace", "repeat", "every"):
+                if not re.match(r"^\d+(\.\d+)?$", v[k].strip()):
+                    return "Minutes and hours are numbers."
+            if v["type"] == "http" and not v["target"].strip().startswith(("http://", "https://")):
+                return "A web page starts with http:// or https://"
+            if v["type"] == "tcp" and not re.match(r"^.+:\d+$", v["target"].strip()):
+                return "host:port, e.g. 192.168.1.10:22"
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            new = {"id": (m or {}).get("id") or secrets.token_hex(4), "type": v["type"], "name": v["name"].strip(),
+                   "target": v["target"].strip(), "grace_min": float(v["grace"]), "repeat_h": float(v["repeat"]),
+                   "every_min": max(1, int(float(v["every"]))), "codes": v["codes"].strip() or "200-399",
+                   "keyword": v["keyword"].strip(), "verify_tls": bool(v["tls"]), "enabled": (m or {}).get("enabled", True)}
+            mons = self.state.setdefault("monitors", [])
+            if m:
+                mons[mons.index(m)] = new
+            else:
+                mons.append(new)
+            save_state(self.state)
+            ok, msg = install_watch_timer(self.state)
+            log_activity("Uptime", f"Monitor {'changed' if m else 'added'}: {new['name']} ({new['target']})", msg)
+            self._up_refresh()
+            self._up_check_now([new])
+        self.push_screen(FormModal("🚦 Watch something" if not m else f"✏️ {m['name']}", fields, "Save", "success",
+                                   validate), go)
+
+    def _up_check_now(self, mons: list[dict] | None = None) -> None:
+        mons = mons if mons is not None else [m for m in self.state.get("monitors", []) if m.get("enabled", True)]
+        self.set_status(f"🚦 Checking {len(mons)} monitor(s)…")
+
+        def w() -> None:
+            ws = load_watch_state()
+            now = time.time()
+            for m in mons:
+                up, detail, ms = watch_check(m)
+                st = ws.setdefault(m["id"], {})
+                st["last_check"], st["detail"], st["ms"] = now, detail, ms
+                if up:
+                    st.setdefault("up_since", now)
+                    if st.get("status") != "down":
+                        st["status"] = "up"
+                elif st.get("status") not in ("down",):
+                    st["status"] = "pending"
+                    st.setdefault("down_since", now)
+            try:
+                WATCH_STATE.write_text(json.dumps(ws))
+            except OSError:
+                pass
+            self.call_from_thread(self._up_refresh)
+            self.call_from_thread(self.set_status, "🚦 Checked. (Alerts come from the background checks, after the "
+                                                   "grace time.)")
+        self.run_worker(w, thread=True, group="uptime")
+
+    def _up_discover(self) -> None:
+        have = {(m["type"], m["target"]) for m in self.state.get("monitors", [])}
+        found = []
+        for cli in ("docker", "podman"):
+            if shutil.which(cli):
+                rc, out = _run_quiet([cli, "ps", "-a", "--format", "{{.Names}}"], timeout=20)
+                found += [("container", n, cli) for n in out.split() if rc == 0 and ("container", n) not in have]
+        if shutil.which("virsh"):
+            rc, out = _run_quiet(["virsh", "-c", "qemu:///system", "list", "--all", "--name"], timeout=20)
+            found += [("vm", n, "") for n in out.split() if rc == 0 and ("vm", n) not in have]
+        if not found:
+            self._result("🔍 Find containers & VMs", True, "Nothing new found (or docker / podman / virsh can't be asked "
+                         "as you — then add them by name).")
+            return
+        fields = [{"kind": "note", "value": "Tick what to watch. Alerts after the grace time below; change each one "
+                                            "later with ✏️ Edit."},
+                  {"kind": "input", "id": "grace", "label": "Alert when down for (minutes):", "value": "3"}] + \
+            [{"kind": "checkbox", "id": f"f{i}", "value": True,
+              "label": f"{'🐳' if t == 'container' else '🖥'} {n}" + (f"  ({cli})" if cli else "")}
+             for i, (t, n, cli) in enumerate(found)]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            g = float(v["grace"]) if re.match(r"^\d+(\.\d+)?$", v["grace"].strip()) else 3
+            add = [{"id": secrets.token_hex(4), "type": t, "name": n, "target": n, "cli": cli, "grace_min": g,
+                    "repeat_h": 6, "every_min": 1, "enabled": True}
+                   for i, (t, n, cli) in enumerate(found) if v.get(f"f{i}")]
+            self.state.setdefault("monitors", []).extend(add)
+            save_state(self.state)
+            ok, msg = install_watch_timer(self.state)
+            log_activity("Uptime", f"Watching {len(add)} container(s) / VM(s)", msg)
+            self._up_refresh()
+            self._up_check_now(add)
+        self.push_screen(FormModal("🔍 Watch these containers & VMs", fields, "Watch them", "success"), go)
+
+    def _up_row_menu(self) -> list:
+        m = self._table_row("up-table", getattr(self, "up_items", []))
+        if not m:
+            return []
+
+        def toggle() -> None:
+            m["enabled"] = not m.get("enabled", True)
+            save_state(self.state)
+            install_watch_timer(self.state)
+            self._up_refresh()
+
+        def remove() -> None:
+            self.state["monitors"] = [x for x in self.state.get("monitors", []) if x is not m]
+            save_state(self.state)
+            install_watch_timer(self.state)
+            log_activity("Uptime", f"Monitor removed: {m['name']}")
+            self._up_refresh()
+
+        def history() -> None:
+            st = load_watch_state().get(m["id"], {})
+            h = st.get("hist", "")
+            bars = "".join("█" if c == "1" else "▁" for c in h[-120:])
+            self._show_text(f"🚦 {m['name']}", f"{m['target']}\nLast {len(h)} checks (newest right; █ up, ▁ down):\n"
+                            f"{bars or '—'}\n\nUptime: {100 * h.count('1') / len(h):.2f}%\n" if h else "Not checked yet.")
+        return [("▶ Check it now", lambda: self._up_check_now([m])), ("✏️ Edit…", lambda: self._up_form(m)),
+                ("📈 Its last checks", history),
+                (("▶ Resume watching" if not m.get("enabled", True) else "⏸ Pause (e.g. during maintenance)"), toggle),
+                ("🗑 Remove", lambda: self._confirm(f"Stop watching {m['name']}?", "Its history goes too.", "Remove",
+                                                    remove, variant="warning"))]
+
     # ----- 🧭 breadcrumbs: find moved sources / destinations -----
     def _unlock_after_kill(self, repos: set[str]) -> None:
         """A killed restic / borg leaves its lock behind: remove the stale ones for these repositories."""
@@ -36581,6 +36991,8 @@ class BackupManagerApp(App):
             self._sec_refresh()
         if view_id == "view-backups":
             self._hub_refresh()
+        if view_id == "view-uptime":
+            self._up_refresh()
         if view_id == "view-servers":
             self._srv_show()
         if view_id == "view-syncthing":
@@ -45933,6 +46345,17 @@ class BackupManagerApp(App):
         if bid in ("btn-zrep-open", "btn-brep-open", "btn-srv-zrep", "btn-srv-brep"):
             self._rep_menu("zfs" if bid in ("btn-zrep-open", "btn-srv-zrep") else "btrfs")
             return
+        if bid in ("btn-up-add", "btn-up-discover", "btn-up-check", "btn-up-start", "btn-up-notify"):
+            if bid == "btn-up-notify":
+                self._switch_to_view("view-notify")
+            elif bid == "btn-up-start":
+                ok, msg = install_watch_timer(self.state)
+                self._result("🚦 Uptime Monitor", ok, msg)
+                self._up_refresh()
+            else:
+                {"btn-up-add": self._up_form, "btn-up-discover": self._up_discover,
+                 "btn-up-check": self._up_check_now}[bid]()
+            return
         if bid in ("btn-hub-new", "btn-hub-find", "btn-hub-merge", "btn-hub-refresh"):
             if bid == "btn-hub-find":
                 self._switch_to_view("view-findfile")
@@ -46819,6 +47242,8 @@ if __name__ == "__main__":
         refresh_hidden_views(_st)
     if "--self-test" in sys.argv[1:]:
         sys.exit(run_self_test())
+    if "--watch" in sys.argv[1:]:
+        sys.exit(run_watch())
     if "--health-alerts" in sys.argv[1:]:
         sys.exit(run_health_alerts())
     if "--restore-drill" in sys.argv[1:]:

@@ -1036,3 +1036,51 @@ def test_rename_keeps_the_history(tmp_path):
     assert (BM.RESTIC_LOGS_DIR / "newname-2026-12-01_02-00-00.log").exists()
     assert "restic:newname" in st["repo_sizes"] and notes
     assert BM.job_tag(job) == "oldname"
+
+
+def test_uptime_monitor_logic():
+    import http.server
+    import socketserver
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200 if self.path == "/ok" else 503)
+            self.end_headers()
+            self.wfile.write(b"hello immich")
+
+        def log_message(self, *a):
+            pass
+    srv = socketserver.TCPServer(("127.0.0.1", 0), H)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        assert BM.watch_check({"type": "http", "target": f"http://127.0.0.1:{port}/ok", "keyword": "immich"})[0]
+        assert not BM.watch_check({"type": "http", "target": f"http://127.0.0.1:{port}/ok", "keyword": "x"})[0]
+        assert not BM.watch_check({"type": "http", "target": f"http://127.0.0.1:{port}/bad"})[0]
+        assert BM.watch_check({"type": "tcp", "target": f"127.0.0.1:{port}"})[0]
+    finally:
+        srv.shutdown()
+    m = {"id": "x", "name": "web", "type": "http", "target": "u", "grace_min": 2, "repeat_h": 1}
+    st = {}
+    assert BM.watch_step(m, st, False, "503", None, 0) == [] and st["status"] == "pending"
+    assert BM.watch_step(m, st, False, "503", None, 130)[0][0] == "🔴 web is down"
+    assert BM.watch_step(m, st, False, "503", None, 200) == []
+    assert "still down" in BM.watch_step(m, st, False, "503", None, 3800)[0][0]
+    assert BM.watch_step(m, st, True, "200", 5, 4000)[0][2] is True                   # 🟢 back
+    blip = {}
+    BM.watch_step({**m, "grace_min": 5}, blip, False, "x", None, 0)
+    assert BM.watch_step({**m, "grace_min": 5}, blip, True, "ok", 1, 60) == []          # a short blip: silent
+
+
+async def test_uptime_page(bm):
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 55)) as pilot:
+        await pilot.pause(0.5)
+        await close_popups(app, pilot)
+        app.state["monitors"] = [{"id": "a1", "type": "tcp", "name": "nas ssh", "target": "127.0.0.1:1",
+                                  "grace_min": 1, "enabled": True}]
+        app._switch_to_view("view-uptime")
+        await pilot.pause(0.3)
+        assert app.query_one("#up-table").row_count == 1
+        assert any("Pause" in x[0] for x in app._up_row_menu())

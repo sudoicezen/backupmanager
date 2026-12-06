@@ -322,7 +322,15 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.06.7
+### 2026.12.02.10 – 2026.12.06.8
+
+**New**
+- **⛔ One thing at a time per repository** (2026.12.06.8): before a backup, restore, check, prune or repair starts,
+  backupmanager looks at what's already using that repository — tasks from any backupmanager window, backups their
+  timers started, and any restic / borg / kopia process on this computer. If something is, it says what and for how
+  long, and offers to 👀 watch that one, ⏳ start this one automatically when it's finished, start anyway, or not
+  start. **Unlocking is refused while the lock is in use** (that would break the running job); "Remove ALL locks"
+  now asks you to type "I agree" and warns about other computers.
 
 **Changed**
 - Setup Doctor's **📄 All Jobs' Files (one list)** now opens a single scrollable window with every job and the

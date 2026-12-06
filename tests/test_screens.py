@@ -394,3 +394,27 @@ def test_breadcrumbs(tmp_path):
     assert probs and probs[0]["path"] == str(src)
     assert str(new) in [f["path"] for f in BM.crumb_scan([str(tmp_path)])[sid]]
 
+
+
+def test_repository_busy_detection(tmp_path):
+    import json
+    import os
+    job = {"name": "docs", "source": "/tmp", "sources": ["/tmp"], "repo": "/tmp/repo-docs", "password_file": "/p",
+           "extra_repos": [{"repo": "b2:bucket/docs", "password_file": "/p2"}]}
+    st = {"restic_jobs": [job]}
+    script = str(BM.SCRIPTS_DIR / "restic-backup-docs.sh")
+    assert BM.repos_of_command(st, [script]) == {"/tmp/repo-docs", "b2:bucket/docs"}
+    assert BM.repos_of_command(st, ["bash", "-c", "env RESTIC_REPOSITORY=/tmp/repo-docs/ restic check"]) == \
+        {"/tmp/repo-docs"}
+    assert BM.repos_of_command(st, ["restic", "-r", "b2:bucket/docs", "check"]) == {"b2:bucket/docs"}
+    # a check started from another window is running on that repository
+    d = BM.TASKS_DIR / "20261206-000000-abcdef"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "meta.json").write_text(json.dumps({"title": "🩺 Checking docs", "start": 1, "repos": ["/tmp/repo-docs"]}))
+    (d / "pid").write_text(str(os.getpid()))
+    busy = BM.repo_activity(st, {"/tmp/repo-docs"})
+    assert busy and busy[0]["title"] == "🩺 Checking docs" and busy[0]["task"]
+    assert BM.repo_activity(st, {"b2:other"}) == []
+    assert "Checking docs" in BM.busy_text(busy)
+    (d / "rc").write_text("0")
+    assert BM.repo_activity(st, {"/tmp/repo-docs"}) == []

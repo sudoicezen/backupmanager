@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.7"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.8"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -18891,6 +18891,161 @@ def dest_kind_label(loc: str) -> tuple[str, bool]:
     return "📦 other", True
 
 
+# --- ⛔ One thing at a time per repository: what is using it right now? ---
+def _norm_repo(r: str) -> str:
+    r = (r or "").strip().strip("'\"")
+    return (os.path.expanduser(r) if r.startswith("~") else r).rstrip("/")
+
+
+def job_repo_set(state: dict, kind: str, job: dict) -> set[str]:
+    if kind == "backrest":
+        return {_norm_repo(job.get("uri", ""))} - {""}
+    return {_norm_repo(r["repo"]) for r in restic_repos(job)} - {""}
+
+
+def repos_of_command(state: dict, cmd: list[str], env: dict | None = None) -> set[str]:
+    """Which repositories a command will touch: its -r / RESTIC_REPOSITORY / BORG_REPO, or the job whose
+    script it runs."""
+    out: set[str] = set()
+    text = " ".join(cmd)
+    for m in re.finditer(r"(?:RESTIC_REPOSITORY|BORG_REPO)=('[^']*'|\"[^\"]*\"|\S+)", text):
+        out.add(_norm_repo(m.group(1)))
+    for i, a in enumerate(cmd[:-1]):
+        if a in ("-r", "--repo", "--repository"):
+            out.add(_norm_repo(cmd[i + 1]))
+    for m in re.finditer(r"(?:^|\s)(?:-r|--repo)\s+('[^']*'|\S+)", text):
+        out.add(_norm_repo(m.group(1)))
+    for k in ("RESTIC_REPOSITORY", "BORG_REPO"):
+        if env and env.get(k) and env.get(k) != os.environ.get(k):
+            out.add(_norm_repo(env[k]))
+    for kind, job in all_jobs(state):
+        if kind not in ("restic", "borg", "kopia", "tar", "backrest"):
+            continue
+        name = job.get("name", "")
+        scripts = ([str(SCRIPTS_DIR / f"restic-backup-{name}.sh")] if kind == "restic" else
+                   [str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")] if kind == "backrest" else
+                   [str(backup_script_path(kind, name))])
+        if any(sp in text for sp in scripts):
+            out |= job_repo_set(state, kind, job)
+    return out - {""}
+
+
+def _proc_start_epoch(pid: int) -> float:
+    try:
+        st = Path(f"/proc/{pid}/stat").read_text()
+        ticks = int(st.rsplit(")", 1)[1].split()[19])
+        btime = next(int(l.split()[1]) for l in Path("/proc/stat").read_text().splitlines() if l.startswith("btime"))
+        return btime + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, StopIteration, IndexError):
+        return 0.0
+
+
+def _proc_ancestors(pid: int) -> set[int]:
+    out = set()
+    for _ in range(30):
+        try:
+            ppid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        if ppid <= 1:
+            break
+        out.add(ppid)
+        pid = ppid
+    return out
+
+
+def repo_processes(repos: set[str]) -> list[dict]:
+    """restic / borg / kopia processes on this computer working on one of these repositories."""
+    out = []
+    want = {_norm_repo(r) for r in repos}
+    for d in Path("/proc").iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            argv = (d / "cmdline").read_bytes().split(b"\0")
+            argv = [a.decode("utf-8", "replace") for a in argv if a]
+        except OSError:
+            continue
+        if not argv:
+            continue
+        tool = os.path.basename(argv[0])
+        if tool.startswith("python") and len(argv) > 1 and os.path.basename(argv[1]) == "borg":
+            tool, argv = "borg", argv[1:]
+        if tool not in ("restic", "borg", "kopia"):
+            continue
+        hit = set()
+        for i, a in enumerate(argv[:-1]):
+            if a in ("-r", "--repo", "--repository"):
+                hit.add(_norm_repo(argv[i + 1]))
+        for a in argv[1:]:
+            if "::" in a:
+                hit.add(_norm_repo(a.split("::", 1)[0]))
+            elif _norm_repo(a) in want:
+                hit.add(_norm_repo(a))
+        try:
+            env = dict(x.split("=", 1) for x in (d / "environ").read_bytes().decode("utf-8", "replace").split("\0")
+                       if "=" in x)
+            for k in ("RESTIC_REPOSITORY", "BORG_REPO"):
+                if env.get(k):
+                    hit.add(_norm_repo(env[k]))
+        except OSError:
+            pass            # someone else's (root's) process: only its command line is readable
+        both = hit & want
+        if not both:
+            continue
+        sub = next((a for a in argv[1:] if not a.startswith("-") and "::" not in a and _norm_repo(a) not in want),
+                   "")
+        out.append({"pid": int(d.name), "what": f"{tool} {sub}".strip(), "repo": sorted(both)[0],
+                    "since": _proc_start_epoch(int(d.name))})
+    return out
+
+
+def repo_activity(state: dict, repos: set[str], skip_task: str = "") -> list[dict]:
+    """Everything using these repositories now: backupmanager tasks (any window), timer runs, other processes.
+    [{title, since, how, task(dir, meta)|None, pid}]"""
+    repos = {_norm_repo(r) for r in repos} - {""}
+    if not repos:
+        return []
+    out, task_pids = [], set()
+    for d, m in tasks_running():
+        if d == skip_task or not (set(m.get("repos") or []) & repos):
+            continue
+        out.append({"title": m.get("title", "a task"), "since": m.get("start") or 0, "how": "started from "
+                    "backupmanager", "task": (d, m), "pid": TaskProc(d, m.get("start")).pid})
+        if out[-1]["pid"]:
+            task_pids.add(out[-1]["pid"])
+    try:
+        for u in running_backup_units(state):
+            kind = u.get("kind")
+            job = None
+            if kind in ("restic", "borg", "kopia", "tar"):
+                pool = state.get("restic_jobs", []) if kind == "restic" else state.get("backup_jobs", [])
+                job = next((j for j in pool if j.get("name") == u.get("slug")), None)
+            elif kind == "restic (root)":
+                job, kind = next((j for j in state.get("backrest_jobs", []) if br_unit_base(j) == u.get("slug")),
+                                 None), "backrest"
+            if job and job_repo_set(state, kind, job) & repos:
+                out.append({"title": u["label"], "since": u.get("since") or 0, "how": "started by its timer",
+                            "task": None, "unit": u, "pid": None})
+    except Exception:  # noqa: BLE001
+        pass
+    for p in repo_processes(repos):
+        if p["pid"] in task_pids or _proc_ancestors(p["pid"]) & task_pids:
+            continue
+        if any(x.get("unit") for x in out) and p["what"].split()[-1:] == ["backup"]:
+            continue        # the timer run already listed
+        out.append({"title": f"{p['what']} on {p['repo']}", "since": p["since"], "how": f"process {p['pid']}",
+                    "task": None, "pid": p["pid"]})
+    return out
+
+
+def busy_text(items: list[dict]) -> str:
+    def ago(t: float) -> str:
+        m = max(0, int((time.time() - t) / 60)) if t else 0
+        return f"{m // 60}h {m % 60:02d}m" if m >= 60 else f"{m} min"
+    return "\n".join(f"• {x['title']} — running {ago(x['since'])} ({x['how']})" for x in items)
+
+
 def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, original: bool,
                      overwrite: str = "") -> tuple[list[str], dict]:
     """Command (and environment) to restore a whole restore point or one path from it."""
@@ -24357,6 +24512,42 @@ class BackupManagerApp(App):
         """Run a backup script with a live progress window. (exit code, full output).
         detach: it runs as its own task (systemd unit + log), so it keeps going when backupmanager is closed and
         any copy of backupmanager can watch it. attach_dir: watch such a task that's already running."""
+        repos: set[str] = set()
+        if not attach_dir:
+            # ⛔ Something is already using this repository? Starting would only hit its lock — and unlocking
+            # to get past it would break the running one.
+            try:
+                repos = await asyncio.to_thread(repos_of_command, self.state, cmd, env)
+                busy = await asyncio.to_thread(repo_activity, self.state, repos) if repos else []
+            except Exception:  # noqa: BLE001
+                busy = []
+            while busy:
+                watch = next((b for b in busy if b.get("task") or b.get("unit")), None)
+                opts = ([("👀 Watch the one that's running", "watch")] if watch else []) + [
+                    ("⏳ Start this automatically when it's finished", "wait"),
+                    ("▶ Start anyway (it will wait for — or fail on — the repository lock)", "anyway"),
+                    ("✖ Don't start it", "no")]
+                pick = await self.push_screen_wait(ActionMenuModal(opts, None, (
+                    f"⛔ That repository is busy right now:\n{busy_text(busy)}\n\nStarting \"{title}\" now would "
+                    "just hit its lock. Don't unlock it to get past — that breaks the one that's running.")))
+                if pick == "watch":
+                    if watch.get("task"):
+                        self._attach_task(*watch["task"])
+                    else:
+                        self._watch_unit(watch["unit"])
+                    return 1, "busy"
+                if pick == "wait":
+                    self.notify(f"\"{title}\" starts by itself as soon as the repository is free.",
+                                title="⏳ Waiting", timeout=10)
+                    while busy:
+                        self.set_status(f"⏳ Waiting for the repository to be free before: {title}")
+                        await asyncio.sleep(15)
+                        busy = await asyncio.to_thread(repo_activity, self.state, repos)
+                    self.set_status(f"▶ The repository is free — starting {title}.")
+                    break
+                if pick == "anyway":
+                    break
+                return 1, "busy"
         run = {"title": title, "cancelled": False, "proc": None, "pct": None, "status": "Starting…", "tail": [],
                "job_key": job_key, "task_dir": attach_dir}
 
@@ -24386,7 +24577,7 @@ class BackupManagerApp(App):
         if not tdir and detach:
             tdir = await asyncio.to_thread(task_start, title, cmd, env, {
                 "slug": slug, "log_dir": str(log_dir), "restic": restic, "job_key": job_key,
-                "repair_key": repair_key}) or ""
+                "repair_key": repair_key, "repos": sorted(repos)}) or ""
             run["task_dir"] = tdir
         if tdir:
             proc = TaskProc(tdir)
@@ -24408,7 +24599,7 @@ class BackupManagerApp(App):
                 return 127, str(e)
             if detach:   # listed for other windows too (watch-only; it stops if this window closes)
                 reg = task_register(title, {"slug": slug, "log_dir": str(log_dir), "restic": restic,
-                                            "job_key": job_key, "repair_key": repair_key})
+                                            "job_key": job_key, "repair_key": repair_key, "repos": sorted(repos)})
                 if reg:
                     try:
                         (Path(reg) / "pid").write_text(str(proc.pid))
@@ -31563,6 +31754,25 @@ class BackupManagerApp(App):
                 return
             if kind == "backrest" and not self._prime_sudo():
                 return
+            if v["action"] in ("all", "now"):
+                busy = repo_activity(self.state, job_repo_set(self.state, kind, job))
+                if busy and (v["action"] == "all" or borg):
+                    watch = next((b for b in busy if b.get("task") or b.get("unit")), None)
+                    self._menu_fns("⛔ Not unlocking — the lock is in use:\n" + busy_text(busy) +
+                                   "\n\nThe lock belongs to that run; removing it would break it (and can damage the "
+                                   "repository). Let it finish, or stop it first.", (
+                                       [("👀 Watch it", (lambda: self._attach_task(*watch["task"]) if watch.get("task")
+                                                         else self._watch_unit(watch["unit"])))] if watch else []) +
+                                   [("OK", lambda: None)])
+                    return
+                if v["action"] == "all" and not v.get("_agreed"):
+                    def agreed() -> None:
+                        go({**v, "_agreed": True})
+                    self._confirm("Remove ALL locks?", "Nothing on this computer is using the repository right now. "
+                                  "But a backup, prune or check running from ANOTHER computer would break if its lock "
+                                  "is removed. Only continue if you're sure nothing else is using it.", "🔓 Remove all",
+                                  agreed)
+                    return
             if v["action"] == "auto":
                 lim["auto_unlock"] = not auto
                 ok, msg = install_limits(kind, job)

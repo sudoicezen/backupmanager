@@ -23359,8 +23359,11 @@ class BackupManagerApp(App):
     def _tick_active_jobs(self) -> None:
         # The /proc walk + per-job RC HTTP calls block the UI; only do it when visible.
         if self.current_view == "view-syncs":
-            self.refresh_active_jobs_table()
-            self._refresh_last_run_column()
+            try:      # the timer can fire while the app is closing (its widgets already gone)
+                self.refresh_active_jobs_table()
+                self._refresh_last_run_column()
+            except NoMatches:
+                pass
 
     def _refresh_last_run_column(self) -> None:
         """Cheap (one small file per job): keeps 'Last Run' current even for runs shorter than a tick."""

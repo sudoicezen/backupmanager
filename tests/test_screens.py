@@ -981,3 +981,26 @@ async def test_all_my_backups_page(bm, tmp_path):
         app._hub_goto(app.hub_items[0])
         await pilot.pause(0.3)
         assert app.current_view == "view-restic"
+
+
+def test_lab_and_messages_follow_the_menu():
+    """The lab's steps point at pages through the live menu (@@MENU:view-…@@), so a menu change can't leave
+    them behind; and no text anywhere still names a menu section that no longer exists."""
+    import re
+    texts = [t for e in BM.LAB_EXERCISES for t, _v, _c in e["tasks"]]
+    tokens = {v for t in texts for v in re.findall(r"@@MENU:(view-[a-z0-9-]+)@@", t)}
+    assert len(tokens) >= 15
+    menu_views = {v for items in BM.CATEGORY_UTILITIES.values() for _l, v in items}
+    for v in tokens:
+        assert v in menu_views, f"a lab step points at {v}, which isn't in the menu"
+        assert " › " in BM.menu_path(v)
+    cats = [lbl for lbl, _c in BM.MENU_CATEGORIES]
+    for t in texts:
+        r = BM.lab_text(t)
+        assert "@@" not in r
+    assert BM.menu_path("view-restic").startswith("🧰 Backup Tools › Restic")
+    src = BM.Path(BM.__file__).read_text()
+    for old in ("Logs & System", "Rclone / Rsync", "Filesystems & Volumes →", "Network Shares →",
+                "Filesystems ›", "Rclone ›"):
+        assert old not in src, f"'{old}' — that menu section doesn't exist any more"
+    assert "@@MENU" not in BM.lab_readme()

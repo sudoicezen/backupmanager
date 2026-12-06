@@ -322,6 +322,15 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.30
+
+- **The lab follows the menu by itself.** Every lab step that points at a page now looks up where that page is
+  in today's menu (e.g. "🧰 Backup Tools › Restic"), in the pop-ups, the guide panel, the instructions window and
+  README-LAB.md — so moving things in the menu can't leave the lab's instructions behind. A test fails if a lab
+  step points at a page that isn't in the menu, or if any text still names a menu section that no longer exists.
+- Messages that still named the old sections (Logs & System, Rclone, Network Shares, Filesystems & Volumes,
+  Security) now name the new ones.
+
 ### 2026.12.06.29
 
 - **A tidier menu, built around your backups.**

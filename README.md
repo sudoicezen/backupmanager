@@ -321,7 +321,17 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.05.4
+### 2026.12.02.10 – 2026.12.05.5
+
+**New**
+- **🔀 Merge jobs that back up the same folders to different places** (2026.12.05.5): when you create a restic
+  job that backs up exactly the same folders as another one (to a different repository), backupmanager offers to
+  merge them; Setup Doctor lists existing pairs (🔀). The kept job takes over the other's repository as a second
+  destination: one schedule, one set of pre-backup steps, **one database dump per run**. Each repository keeps
+  its own history (its snapshots keep the old job's tag) and its own retention; exclude rules can be combined.
+  The other destination can either get its own backup from the folders, or a `restic copy` of the first
+  destination's new snapshots (files read only once). The absorbed job goes to Deleted Jobs; no snapshot is
+  touched.
 
 **Fixed**
 - 🔁 Switch to Real Paths refused Backrest plans that back up a folder made of several mapped folders (the plan

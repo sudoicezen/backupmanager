@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.05.4"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.05.5"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -8950,6 +8950,17 @@ def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     repo_list = _bash_array([r["repo"] for r in repos])
     pass_list = _bash_array([r["password_file"] for r in repos])
     init_list = " ".join("0" if r.get("import_existing") else "1" for r in repos)
+    # Per repository (merged jobs keep each repository's own history and retention):
+    #   tag   — what new snapshots are tagged with (a merged-in repository keeps its old job's name)
+    #   mode  — backup (read the folders) or copy (restic copy the new snapshots from repository 1)
+    #   prune — the tags retention runs for there; keep — its own daily / weekly / monthly
+    modes = ["backup"] + [("copy" if r.get("mode") == "copy" else "backup") for r in repos[1:]]
+    rtags = [r.get("tag") or slug for r in repos]
+    ptags = [" ".join(dict.fromkeys(([slug] if m == "copy" else [t]) + list(r.get("prune_tags") or [])))
+             for r, m, t in zip(repos, modes, rtags)]
+    keeps = [" ".join(str(int(r.get(k, d))) for k, d in (("keep_daily", keep_daily), ("keep_weekly", keep_weekly),
+                                                       ("keep_monthly", keep_monthly)))
+             for r in repos]
 
     script_content = f"""#!/usr/bin/env bash
 set -o pipefail
@@ -8961,6 +8972,10 @@ set -o pipefail
 REPOS=({repo_list})
 PASS_FILES=({pass_list})
 ALLOW_INITS=({init_list})   # 0 = imported existing repository: never initialise it
+MODES=({_bash_array(modes)})   # backup = read the folders; copy = restic copy from repository 1
+REPO_TAGS=({_bash_array(rtags)})
+PRUNE_TAGS=({_bash_array(ptags)})
+KEEPS=({_bash_array(keeps)})   # daily weekly monthly, per repository
 
 SOURCE_DIRS=({_bash_array(sources)})
 SOURCE_DIR="${{SOURCE_DIRS[*]}}"   # for messages
@@ -9091,7 +9106,10 @@ if [[ "$1" == "--prune-only" ]]; then
         ensure_repo prune || {{ RC_ALL=1; continue; }}
 {stale_unlock_bash(str(HOOKS_DIR / f"restic-backup-{slug}.unlock"), "restic", "        ")}
         log_line "Running manual forget & prune for '{slug}' on $RESTIC_REPOSITORY..."
-        restic forget --prune --tag "{slug}" --group-by host,tags --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY" >>"$RUN_LOG" 2>&1 || RC_ALL=1
+        read -r KD KW KM <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY}}"
+        for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do
+            restic forget --prune --tag "$T" --group-by host,tags --keep-daily "$KD" --keep-weekly "$KW" --keep-monthly "$KM" >>"$RUN_LOG" 2>&1 || RC_ALL=1
+        done
     done
     exit $RC_ALL
 fi
@@ -9120,11 +9138,20 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         FAILED_REPOS+=("$RESTIC_REPOSITORY (can't open)")
         continue
     fi
-    log_line "Starting Restic backup ($((i + 1))/${{#REPOS[@]}}): $SOURCE_DIR -> $RESTIC_REPOSITORY"
-    restic backup "${{SOURCE_DIRS[@]}}" \\
-        --exclude ".sync" \\
-{exclude_flags}        --tag "backupmanager" \\
-        --tag "{slug}" >>"$RUN_LOG" 2>&1
+    if [[ "${{MODES[$i]}}" == copy ]]; then
+        if [[ "${{OK_REPOS[0]:-}}" != "${{REPOS[0]}}" ]]; then
+            FAILED_REPOS+=("$RESTIC_REPOSITORY (nothing to copy: the backup to ${{REPOS[0]}} failed)")
+            continue
+        fi
+        log_line "Copying the new snapshots ($((i + 1))/${{#REPOS[@]}}): ${{REPOS[0]}} -> $RESTIC_REPOSITORY"
+        restic copy --from-repo "${{REPOS[0]}}" --from-password-file "${{PASS_FILES[0]}}" --tag "{slug}" >>"$RUN_LOG" 2>&1
+    else
+        log_line "Starting Restic backup ($((i + 1))/${{#REPOS[@]}}): $SOURCE_DIR -> $RESTIC_REPOSITORY"
+        restic backup "${{SOURCE_DIRS[@]}}" \\
+            --exclude ".sync" \\
+{exclude_flags}            --tag "backupmanager" \\
+            --tag "${{REPO_TAGS[$i]:-{slug}}}" >>"$RUN_LOG" 2>&1
+    fi
     BACKUP_RC=$?
     # 3 = some files couldn't be read; the snapshot was still made.
     if [[ $BACKUP_RC -ne 0 && $BACKUP_RC -ne 3 ]]; then
@@ -9133,13 +9160,16 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         FAILED_REPOS+=("$RESTIC_REPOSITORY (backup exit $BACKUP_RC)")
         continue
     fi
-    log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KEEP_DAILY, weekly=$KEEP_WEEKLY, monthly=$KEEP_MONTHLY)..."
-    restic forget --prune \\
-        --tag "{slug}" --group-by host,tags \\
-        --keep-daily "$KEEP_DAILY" \\
-        --keep-weekly "$KEEP_WEEKLY" \\
-        --keep-monthly "$KEEP_MONTHLY" >>"$RUN_LOG" 2>&1
-    PRUNE_RC=$?
+    read -r KD KW KM <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY}}"
+    log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM)..."
+    PRUNE_RC=0
+    for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do
+        restic forget --prune \\
+            --tag "$T" --group-by host,tags \\
+            --keep-daily "$KD" \\
+            --keep-weekly "$KW" \\
+            --keep-monthly "$KM" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
+    done
     (( PRUNE_RC != 0 )) && log_line "WARNING: forget/prune on $RESTIC_REPOSITORY exited $PRUNE_RC (the backup itself succeeded)."
     OK_REPOS+=("$RESTIC_REPOSITORY")
 done
@@ -20836,6 +20866,81 @@ def _guard(kind_of, fn):
     return wrapper
 
 
+# --- 🔀 Merge jobs that back up the same folders to different places ---
+def _norm_sources(job: dict) -> tuple[str, ...]:
+    return tuple(sorted({os.path.realpath(os.path.expanduser(s)).rstrip("/") or "/" for s in job_sources(job)}))
+
+
+def _excl(job: dict) -> list[str]:
+    return [e.strip() for e in (job.get("excludes") or "").split(",") if e.strip()]
+
+
+def _step_key(st: dict) -> tuple:
+    return (st.get("type"), st.get("container") or "", st.get("command") or "",
+            tuple(st.get("containers") or []))
+
+
+def merge_candidates(state: dict) -> list[dict]:
+    """Pairs of restic jobs backing up exactly the same folders to different repositories."""
+    jobs = state.get("restic_jobs", [])
+    out = []
+    for i, a in enumerate(jobs):
+        for b in jobs[i + 1:]:
+            if _norm_sources(a) != _norm_sources(b):
+                continue
+            ra = {_dest_key(r["repo"]) for r in restic_repos(a)}
+            rb = {_dest_key(r["repo"]) for r in restic_repos(b)}
+            if ra & rb:
+                continue    # same place: that's a different problem (the Exclude Advisor flags it)
+            dumps_a = {_step_key(s) for s in a.get("pre_steps") or [] if s.get("type") in ("postgres", "mysql")}
+            dumps_b = {_step_key(s) for s in b.get("pre_steps") or [] if s.get("type") in ("postgres", "mysql")}
+            out.append({"a": a, "b": b, "same_schedule": (a.get("schedule") or "daily") == (b.get("schedule") or "daily"),
+                        "same_excludes": sorted(_excl(a)) == sorted(_excl(b)),
+                        "double_dumps": len(dumps_a & dumps_b)})
+    return out
+
+
+def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str) -> str:
+    keeps = lambda j: f"{j.get('keep_daily', 7)}d / {j.get('keep_weekly', 4)}w / {j.get('keep_monthly', 6)}m"  # noqa: E731
+    lines = [f"'{a['name']}' keeps running and also takes over '{b['name']}'s destination(s):", ""]
+    for r in restic_repos(a):
+        lines.append(f"  • {r['repo']}  (as now, keeps {keeps(a)})")
+    for r in restic_repos(b):
+        how = "copy of the snapshots made in the first repository (files read once)" if mode == "copy" else \
+            "backed up from the folders"
+        lines.append(f"  • {r['repo']}  ({how}; keeps its own history and retention: {keeps(b)})")
+    ex = sorted(set(_excl(a)) | set(_excl(b))) if excl_mode == "union" else _excl(a)
+    lines += ["", f"Schedule: {schedule}",
+              f"Exclude rules: {', '.join(ex) or 'none'}" + ("  (both jobs' rules combined)" if excl_mode == "union"
+                                                              else f"  ('{a['name']}'s rules)"),
+              "Pre-backup steps: both jobs' steps, each database dumped once per run.",
+              "Notifications and limits: '" + a["name"] + "'s settings.",
+              "", f"'{b['name']}' itself is removed — its timer is turned off and a copy goes to Deleted Jobs "
+              "(♻ Restore Deleted brings it back). No snapshot in any repository is touched."]
+    return "\n".join(lines)
+
+
+def merge_jobs(a: dict, b: dict, schedule: str, excl_mode: str, mode: str) -> None:
+    """Fold restic job b into a (settings only — the caller rewrites a's files and removes b's)."""
+    for r in restic_repos(b):
+        a.setdefault("extra_repos", []).append({
+            "repo": r["repo"], "password_file": r.get("password_file") or str(RESTIC_SECRETS_DIR / f"{b['name']}.pass"),
+            "import_existing": True, "tag": r.get("tag") or b["name"], "mode": mode,
+            "prune_tags": sorted(set(r.get("prune_tags") or []) | {r.get("tag") or b["name"]}),
+            "keep_daily": int(r.get("keep_daily", b.get("keep_daily", 7))),
+            "keep_weekly": int(r.get("keep_weekly", b.get("keep_weekly", 4))),
+            "keep_monthly": int(r.get("keep_monthly", b.get("keep_monthly", 6))),
+            "merged_from": b["name"]})
+    a["schedule"] = schedule
+    if excl_mode == "union":
+        a["excludes"] = ",".join(sorted(set(_excl(a)) | set(_excl(b))))
+    have = {_step_key(s) for s in a.get("pre_steps") or []}
+    for st in b.get("pre_steps") or []:
+        if _step_key(st) not in have:
+            a.setdefault("pre_steps", []).append(st)
+            have.add(_step_key(st))
+
+
 def doctor_checks(state: dict) -> list[dict]:
     """Is everything still consistent? One item per problem: {sev, job, problem, fix, kind, job_ref, action}."""
     out: list[dict] = []
@@ -20916,6 +21021,10 @@ def doctor_checks(state: dict) -> list[dict]:
         if kind == "sync" and job.get("trigger", "").startswith("cron") and not a["cron"]:
             add("⚠️", kind, job, "it's meant to run from cron, but its crontab line is missing",
                 "Rewrite the job's files", "regen")
+    for c in merge_candidates(state):
+        add("🔀", "restic", c["a"], f"backs up the same folders as '{c['b']['name']}' (to a different place)"
+            + (f" — the same database is dumped {c['double_dumps'] + 1}× per round" if c["double_dumps"] else ""),
+            "Merge into one job with both destinations", f"merge:{c['b']['name']}")
     return out
 
 
@@ -29198,6 +29307,80 @@ class BackupManagerApp(App):
         items.append(("🔄 Check again", self._fleet_refresh))
         return items
 
+    # ----- 🔀 merge jobs that back up the same folders to different places -----
+    def _offer_merge(self, name: str) -> None:
+        for c in merge_candidates(self.state):
+            if name in (c["a"]["name"], c["b"]["name"]):
+                other = c["b"] if c["a"]["name"] == name else c["a"]
+                new = c["a"] if other is c["b"] else c["b"]
+                self._menu_fns(
+                    f"🔀 '{name}' backs up the same folders as '{other['name']}' — just to a different place.\n"
+                    "One job with both destinations runs once, on one schedule, with one database dump.", [
+                        (f"🔀 Merge: make '{name}'s repository a second destination of '{other['name']}'…",
+                         lambda: self._merge_dialog(other, new)),
+                        ("Keep them as two separate jobs", lambda: None)])
+                return
+
+    def _merge_dialog(self, a: dict, b: dict) -> None:
+        if a is b or a not in self.state.get("restic_jobs", []) or b not in self.state.get("restic_jobs", []):
+            return
+        fields = [
+            {"kind": "select", "id": "keep", "label": "Keep running:", "value": a["name"],
+             "options": [(f"'{a['name']}' (takes over '{b['name']}'s destination)", a["name"]),
+                         (f"'{b['name']}' (takes over '{a['name']}'s destination)", b["name"])]},
+            {"kind": "select", "id": "mode", "label": "The other destination gets:", "value": "backup",
+             "options": [("Its own backup from the folders (independent; files are read once per destination)",
+                          "backup"),
+                         ("A copy of the first destination's new snapshots (files read once; needs restic 0.14+)",
+                          "copy")]},
+        ]
+        sa, sb = a.get("schedule") or "daily", b.get("schedule") or "daily"
+        if sa != sb:
+            fields.append({"kind": "select", "id": "schedule", "label": "One schedule for both:", "value": sa,
+                           "options": [(f"{sa}  ('{a['name']}'s)", sa), (f"{sb}  ('{b['name']}'s)", sb)]})
+            fields.append({"kind": "note", "value": "[dim]The more often it runs, the more often both destinations "
+                                                    "get a backup (more uploads to a cloud one).[/dim]"})
+        if sorted(_excl(a)) != sorted(_excl(b)):
+            fields.append({"kind": "select", "id": "excl", "label": "Exclude rules differ:", "value": "union",
+                           "options": [("Combine them (both skip what either skipped)", "union"),
+                                       ("Use the kept job's rules", "keep")]})
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            keep, other = (a, b) if v["keep"] == a["name"] else (b, a)
+            schedule = v.get("schedule") or keep.get("schedule") or "daily"
+            excl = v.get("excl", "keep")
+            plan = merge_plan_text(keep, other, schedule, excl, v["mode"])
+
+            def do() -> None:
+                before = json.loads(json.dumps(keep))
+                merge_jobs(keep, other, schedule, excl, v["mode"])
+                ok, msg = generate_restic_backup_files(keep, self.state)
+                if not ok:
+                    keep.clear()
+                    keep.update(before)
+                    generate_restic_backup_files(keep, self.state)
+                    self._result("🔀 Merge", False, f"Nothing changed — couldn't write the merged job: {msg}")
+                    return
+                if keep.get("pre_steps"):
+                    install_pre_hook("restic", keep)
+                self.state["restic_jobs"].remove(other)
+                remove_restic_job_files(other["name"], other)
+                for base in (check_unit_base("restic", other), drill_unit_base("restic", other)):
+                    run_systemctl_user("disable", "--now", f"{base}.timer")
+                    for ext in ("timer", "service"):
+                        (SYSTEMD_USER_DIR / f"{base}.{ext}").unlink(missing_ok=True)
+                run_systemctl_user("daemon-reload")
+                save_state(self.state)
+                self.refresh_all()
+                self._result("🔀 Merged", True,
+                             f"'{keep['name']}' now backs up to {len(restic_repos(keep))} destinations; "
+                             f"'{other['name']}' is in Deleted Jobs.\n\n{plan}")
+            self._confirm(f"🔀 Merge '{other['name']}' into '{keep['name']}'?", plan, "🔀 Merge", do,
+                          variant="warning")
+        self.push_screen(FormModal(f"🔀 Merge '{a['name']}' and '{b['name']}'", fields, "Next ›", "primary"), go)
+
     # ----- 📄 What each job made · ✋ hand edits · 🩺 doctor -----
     def _row_job(self, table_id: str) -> tuple[str, dict] | None:
         """The job behind the selected row of a job table (for '📄 What this made')."""
@@ -29301,7 +29484,7 @@ class BackupManagerApp(App):
         self.call_from_thread(self._doctor_show, rows)
 
     def _doctor_show(self, rows: list) -> None:
-        order = {"❌": 0, "⚠️": 1, "✋": 2}
+        order = {"❌": 0, "⚠️": 1, "🔀": 2, "✋": 3}
         rows.sort(key=lambda r: order.get(r["sev"], 3))
         self._doctor_rows = rows
         try:
@@ -29327,7 +29510,8 @@ class BackupManagerApp(App):
         kind, job, act = r["kind"], r["ref"], r["action"]
         items = []
         if act:
-            items.append((f"🔧 {r['fix']}", lambda: self._doctor_fix(kind, job, act)))
+            items.append(((f"🔀 {r['fix']}…" if act.startswith("merge:") else f"🔧 {r['fix']}"),
+                          lambda: self._doctor_fix(kind, job, act)))
         items.append(("📄 What this job made — files & how to run it by hand", lambda: self._show_made(kind, job)))
         if act != "regen" and kind in ("restic", "borg", "kopia", "tar", "sync", "backrest", "snapshot", "cfgbak"):
             items.append(("🔄 Rewrite all of this job's files from its settings", lambda: self._doctor_fix(kind, job, "regen")))
@@ -29335,6 +29519,11 @@ class BackupManagerApp(App):
 
     def _doctor_fix(self, kind: str, job: dict, act: str) -> None:
         ok, msg = True, ""
+        if act.startswith("merge:"):
+            other = next((j for j in self.state.get("restic_jobs", []) if j["name"] == act[6:]), None)
+            if other:
+                self._merge_dialog(job, other)
+            return
         try:
             if act == "regen":
                 if kind in ("backrest", "snapshot") and not self._prime_sudo():
@@ -37442,6 +37631,8 @@ class BackupManagerApp(App):
             res["import_existing"] = False if force_new else (mark_import or bool(res.get("import_existing")))
             self._commit_restic_entry(res)
             self._apply_draft_presteps("restic", res["name"], res)
+            if existing is None:   # a new job that copies the same folders as another one, somewhere else?
+                self.set_timer(1.0, lambda: self._offer_merge(res["name"]))
 
         def reopen(notice: str) -> None:
             job_like = {

@@ -262,3 +262,25 @@ def test_backrest_parent_folder_expands_to_mapped_folders():
     job = {"paths": ["/app", "/other/cfg"], "maps": maps}
     assert BM.br_live_paths(job) == ["/srv/app", "/data/app", "/srv/other/cfg"]
     assert BM.br_expand("/nowhere", maps) == []
+
+
+def test_merge_same_folder_jobs():
+    import subprocess
+    a = {"name": "photos-nas", "source": "/tmp", "sources": ["/tmp"], "repo": "/tmp/repo-nas", "password_file":
+         "/tmp/a.pass", "schedule": "hourly", "excludes": "*.tmp", "keep_daily": 7, "keep_weekly": 4,
+         "keep_monthly": 6, "pre_steps": [{"type": "postgres", "container": "db", "folder": "/tmp/d"}]}
+    b = {"name": "photos-cloud", "source": "/tmp/", "sources": ["/tmp/"], "repo": "b2:bucket/photos",
+         "password_file": "/tmp/b.pass", "schedule": "daily", "excludes": "*.bak", "keep_daily": 30,
+         "keep_weekly": 8, "keep_monthly": 24, "pre_steps": [{"type": "postgres", "container": "db",
+                                                              "folder": "/tmp/d"}]}
+    st = {"restic_jobs": [a, b]}
+    c = BM.merge_candidates(st)
+    assert len(c) == 1 and c[0]["double_dumps"] == 1 and not c[0]["same_schedule"]
+    assert "photos-cloud" in BM.merge_plan_text(a, b, "hourly", "union", "copy")
+    BM.merge_jobs(a, b, "hourly", "union", "copy")
+    assert a["extra_repos"][0]["tag"] == "photos-cloud" and a["extra_repos"][0]["keep_daily"] == 30
+    assert len(a["pre_steps"]) == 1 and set(a["excludes"].split(",")) == {"*.tmp", "*.bak"}
+    BM.generate_restic_backup_files(a, st)
+    sh = (BM.SCRIPTS_DIR / "restic-backup-photos-nas.sh").read_text()
+    assert "MODES=(" in sh and "restic copy --from-repo" in sh and "photos-cloud" in sh
+    assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0

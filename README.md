@@ -322,6 +322,24 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.22
+
+- **🔁 ZFS / Btrfs replication to another machine** (ZFS / Btrfs Snapshots › 🔁 Replicate…, or Backups › 🏠 Own
+  Servers): every run takes a snapshot and sends only what changed since the last one both machines have
+  (`zfs send -I` / `btrfs send -p`) over SSH key login, so the other machine holds a ready-to-use copy. A root
+  timer runs a plain script; the newest N replication snapshots are kept on each side; failures are notified. It
+  shows the one-time setup for the receiving machine (ZFS delegation with `zfs allow` — no sudo needed — or a
+  narrow sudoers line for Btrfs).
+- **🏠 Your own backup server** (Backups › 🏠 Own Servers, Providers & Replication): installs restic's
+  rest-server on one of your machines over SSH — append-only by default, so this computer can add backups there
+  but never delete them; ransomware protection with no cloud account — and adds it as a destination of a restic
+  job. Its login lives in a private file (secrets/rest-HOST-PORT.env, chmod 600), never in a script. Any restic
+  destination can now have such a file.
+- **📦 Proxmox Backup Server jobs**: file-level backups with proxmox-backup-client (folders → .pxar archives), a
+  user timer, optional retention, notifications; the password in a private file.
+- **🏢 rsync.net, BorgBase, Hetzner Storage Box**: the right repository address for restic / borg, how to put
+  your SSH key there (append-only keys where the provider has them), and one click to add it to a job.
+
 ### 2026.12.06.21
 
 - **Fixed: merging jobs could leave them all in place.** When the merged job's script was written but systemd

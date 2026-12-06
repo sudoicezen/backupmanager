@@ -721,3 +721,34 @@ async def test_merge_all_removes_the_merged_jobs(bm, tmp_path):
             if app.query_one("#restic-table").row_count == 1:
                 break
         assert app.query_one("#restic-table").row_count == 1
+
+
+def test_replication_and_servers(tmp_path):
+    import subprocess
+    for fs, src, tgt in (("zfs", "tank/data", "backup/data"), ("btrfs", "/home", "/srv/replicas")):
+        j = {"name": "r1", "fs": fs, "source": src, "user": "me", "host": "nas", "port": 22, "key_file": "/k",
+             "target": tgt, "schedule": "hourly", "keep": 7, "remote_sudo": fs == "btrfs"}
+        t = BM.rep_script(j, "me")
+        assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+        assert ("zfs send -c -I" in t) if fs == "zfs" else ("btrfs send -q -p" in t)
+        assert ("zfs allow" in BM.rep_remote_prep(j)) if fs == "zfs" else ("sudoers" in BM.rep_remote_prep(j))
+    sh = BM.rest_server_setup_sh("pc", "/srv/restic", 8000, True)
+    assert "--append-only" in sh and "htpasswd -B -i" in sh and subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    env = tmp_path / "r.env"
+    env.write_text(BM.rest_server_env_text("pc", "s3cr3t", "nas", 8000))
+    assert BM.read_env_file(str(env))["RESTIC_REPOSITORY"] == "rest:http://pc:s3cr3t@nas:8000/pc/"
+    pw = tmp_path / "p"
+    pw.write_text("x\n")
+    job = {"name": "envj", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": str(tmp_path / "r"),
+           "password_file": str(pw), "extra_repos": [{"repo": "rest:http://nas:8000/pc/", "password_file": str(pw),
+                                                      "env_file": str(env), "append_only": True}]}
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
+    t = (BM.SCRIPTS_DIR / "restic-backup-envj.sh").read_text()
+    assert "ENV_FILES=(" in t and str(env) in t and "s3cr3t" not in t           # the login stays in its file
+    assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    p = {"name": "p", "repository": "b@pbs@h:s", "password_file": "/x", "fingerprint": "aa", "namespace": "ns1",
+         "sources": ["/home/me", "/etc"], "schedule": "manual", "keep": {"daily": 7}}
+    assert subprocess.run(["bash", "-n", "-c", BM.pbs_script(p)]).returncode == 0
+    assert BM.provider_repo("hetzner", "borg", "u1", "u1.your-storagebox.de", "pc") == \
+        "ssh://u1@u1.your-storagebox.de:23/./borg/pc"
+    assert BM.provider_repo("borgbase", "restic", "a", "a.repo.borgbase.com", "pc") == ""

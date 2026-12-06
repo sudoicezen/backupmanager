@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.21"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.22"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -238,6 +238,9 @@ DEFAULT_STATE = {
     "restic_jobs": [],
     "backup_jobs": [],          # borg / kopia / tar jobs ({"engine": ..., ...})
     "snapshot_jobs": [],        # automatic ZFS / Btrfs snapshot schedules (root timers)
+    "replications": [],         # ZFS / Btrfs replication to another machine (root timers)
+    "rest_servers": [],         # restic rest-servers set up on your machines
+    "pbs_jobs": [],             # Proxmox Backup Server jobs (user timers)
     "cfgbak_jobs": [],          # scheduled config backups (user timers)
     "notify": {},               # extra notification channels (ntfy, Gotify, email) and alert settings
     "repo_sizes": {},           # measured repository sizes (with history for growth)
@@ -288,6 +291,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     "cat-backup": [
         ("🛟 Recovery Scorecard: Am I Protected?", "view-recovery"),
         ("🔐 Security Check: Missing Safeguards", "view-seccheck"),
+        ("🏠 Own Servers, Providers & Replication", "view-servers"),
         ("🌐 All My Computers: Backup Status", "view-fleet"),
         ("🔎 Find a File in Any Backup", "view-findfile"),
         ("🧹 Exclude Advisor: Smaller, Faster Backups", "view-exclude"),
@@ -9163,6 +9167,19 @@ def ensure_restic_password_file(
     return pass_path
 
 
+def read_env_file(path: str) -> dict:
+    """KEY=value lines of a private per-destination env file (e.g. your rest-server's login)."""
+    out: dict[str, str] = {}
+    try:
+        for line in Path(os.path.expanduser(path)).read_text().splitlines() if path else []:
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                out[k.strip()] = shlex.split(v)[0] if v.strip() else ""
+    except (OSError, ValueError):
+        pass
+    return out
+
+
 def restic_repos(job: dict) -> list[dict]:
     """The job's repositories: the main one first, then any extra destinations."""
     main = {"repo": job["repo"], "password_file": job.get("password_file", ""),
@@ -9201,6 +9218,7 @@ def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     repo_list = _bash_array([r["repo"] for r in repos])
     pass_list = _bash_array([r["password_file"] for r in repos])
     init_list = " ".join("0" if r.get("import_existing") else "1" for r in repos)
+    env_list = _bash_array([r.get("env_file", "") for r in repos])
     # Per repository (merged jobs keep each repository's own history and retention):
     #   tag   — what new snapshots are tagged with (a merged-in repository keeps its old job's name)
     #   mode  — backup (read the folders) or copy (restic copy the new snapshots from repository 1)
@@ -9223,6 +9241,7 @@ set -o pipefail
 REPOS=({repo_list})
 PASS_FILES=({pass_list})
 ALLOW_INITS=({init_list})   # 0 = imported existing repository: never initialise it
+ENV_FILES=({env_list})   # per repository: a private file with its login (e.g. your own rest-server), or ""
 MODES=({_bash_array(modes)})   # backup = read the folders; copy = restic copy from repository 1
 REPO_TAGS=({_bash_array(rtags)})
 DELETE_ALERT={int(job.get("delete_alert", 500))}   # warn when this many files vanished since the previous backup (0 = off)
@@ -9289,6 +9308,7 @@ EOF
 use_repo() {{
     export RESTIC_REPOSITORY="${{REPOS[$1]}}"
     export RESTIC_PASSWORD_FILE="${{PASS_FILES[$1]}}"
+    if [[ -n "${{ENV_FILES[$1]:-}}" && -f "${{ENV_FILES[$1]}}" ]]; then set -a; . "${{ENV_FILES[$1]}}"; set +a; fi
     ALLOW_INIT="${{ALLOW_INITS[$1]}}"
 }}
 
@@ -11928,6 +11948,286 @@ WantedBy=timers.target
     if res.returncode != 0:
         return False, f"Installed, but enabling {base}.timer failed: {(res.stderr or res.stdout).strip()}"
     return True, f"Enabled {base}.timer ({job['schedule']}, keep {job.get('keep')})."
+
+
+# =========================================================================================
+# --- 🔁 ZFS / BTRFS REPLICATION: incremental snapshots to another machine (root timer, plain script) ---
+# =========================================================================================
+REP_PREFIX = "bmrep"
+
+
+def rep_unit_base(job: dict) -> str:
+    return f"backupmanager-replicate-{re.sub(r'[^A-Za-z0-9_.-]', '_', job['name'])}"
+
+
+def rep_script(job: dict, user: str | None = None) -> str:
+    """The replication script: snapshot, send what's new since the last snapshot both sides have, prune."""
+    q = shlex.quote
+    user = user or getpass_user()
+    home = str(Path.home())
+    ssh = ["ssh", "-i", job["key_file"], "-p", str(job.get("port") or 22), "-o", "BatchMode=yes",
+           "-o", f"UserKnownHostsFile={home}/.ssh/known_hosts", "-o", "StrictHostKeyChecking=accept-new",
+           f"{job['user']}@{job['host']}"]
+    rs = "sudo -n " if job.get("remote_sudo") else ""
+    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3"
+    head = f"""#!/usr/bin/env bash
+# backupmanager: replicate {job['fs']} {job['source']} → {job['user']}@{job['host']}:{job['target']}
+# Runs as root (zfs/btrfs send need it); talks to the other machine with {user}'s SSH key. Plain script —
+# it works without backupmanager. Snapshots it makes are named {REP_PREFIX}-DATE; it keeps the newest {job.get('keep', 7)}.
+set -uo pipefail
+R=({' '.join(q(x) for x in ssh)})
+SRC={q(job['source'])}
+DST={q(job['target'])}
+KEEP={int(job.get('keep', 7))}
+NOW={REP_PREFIX}-$(date +%Y%m%d-%H%M%S)
+fail() {{
+    echo "REPLICATION FAILED: $*"
+    [ -f {q(str(CFGBAK_JOB_BIN))} ] && sudo -u {q(user)} -H {q(py)} {q(str(CFGBAK_JOB_BIN))} --notify \\
+        "❌ Replication {job['name']} failed on $(hostname)" 15158332 "$*" "Replication" {q(job['name'])} >/dev/null 2>&1
+    exit 1
+}}
+echo "=== $(date) — replicating $SRC to {job['host']}:$DST"
+"""
+    if job["fs"] == "zfs":
+        body = f"""zfs snapshot "$SRC@$NOW" || fail "couldn't snapshot $SRC"
+LAST=$("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>/dev/null" | \\
+       sed -n "s|^$DST@\\({REP_PREFIX}-.*\\)$|\\1|p" | tail -1)
+if [ -n "$LAST" ] && zfs list -H "$SRC@$LAST" >/dev/null 2>&1; then
+    echo "incremental: $LAST → $NOW"
+    zfs send -c -I "$SRC@$LAST" "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u -F $DST" || fail "send/receive failed"
+elif "${{R[@]}}" "zfs list -H $DST" >/dev/null 2>&1; then
+    fail "$DST exists on {job['host']} but has no snapshot in common with $SRC — rename or remove it there, then run again"
+else
+    echo "first run: full copy of $SRC@$NOW"
+    zfs send -c "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u $DST" || fail "the first full send failed"
+fi
+# keep the newest $KEEP on both sides (never the one just sent)
+zfs list -H -t snapshot -o name -s creation -d 1 "$SRC" | grep "@{REP_PREFIX}-" | head -n -"$KEEP" | \\
+    while read -r s; do zfs destroy "$s"; done
+"${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST | grep '@{REP_PREFIX}-' | head -n -$KEEP | \\
+    while read -r s; do {rs}zfs destroy \\"\\$s\\"; done" || echo "(couldn't prune on {job['host']})"
+"""
+    else:
+        body = f"""SNAPDIR="$(dirname "$SRC")/.{REP_PREFIX}-$(basename "$SRC")"
+mkdir -p "$SNAPDIR"
+btrfs subvolume snapshot -r "$SRC" "$SNAPDIR/$NOW" >/dev/null || fail "couldn't snapshot $SRC"
+sync
+PREV=$(ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" | sort | grep -v "^$NOW$" | tail -1)
+if [ -n "$PREV" ] && "${{R[@]}}" "test -d $DST/$PREV"; then
+    echo "incremental: $PREV → $NOW"
+    btrfs send -q -p "$SNAPDIR/$PREV" "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $DST" || fail "send/receive failed"
+else
+    echo "full copy of $NOW"
+    btrfs send -q "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $DST" || fail "send/receive failed"
+fi
+ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" | sort | head -n -"$KEEP" | \\
+    while read -r s; do btrfs subvolume delete -c "$SNAPDIR/$s" >/dev/null; done
+"${{R[@]}}" "ls -1 $DST | grep '^{REP_PREFIX}-' | sort | head -n -$KEEP | \\
+    while read -r s; do {rs}btrfs subvolume delete $DST/\\$s >/dev/null; done" || echo "(couldn't prune on {job['host']})"
+"""
+    return head + body + 'echo "=== done: $NOW is on the other machine"\n'
+
+
+def rep_remote_prep(job: dict) -> str:
+    """What the receiving machine needs, once (shown to the user — run there)."""
+    u = job["user"]
+    if job["fs"] == "zfs":
+        parent = job["target"].rsplit("/", 1)[0] if "/" in job["target"] else job["target"]
+        return (f"On {job['host']}, once — let {u} receive into {parent} without sudo (ZFS delegation):\n"
+                f"    sudo zfs allow {u} create,mount,receive,destroy,snapshot,hold,release {parent}\n"
+                f"(The pool there must exist; {job['target']} itself is created by the first run.)")
+    return (f"On {job['host']}, once — the target folder must be on Btrfs, and {u} needs to run btrfs receive / "
+            f"delete with sudo, no password:\n    sudo mkdir -p {job['target']}\n"
+            f"    echo '{u} ALL=(root) NOPASSWD: /usr/bin/btrfs receive *, /usr/bin/btrfs subvolume delete *' | "
+            f"sudo tee /etc/sudoers.d/backupmanager-replicate\n    sudo chmod 440 /etc/sudoers.d/backupmanager-replicate")
+
+
+def install_replication(job: dict) -> tuple[bool, str]:
+    base = rep_unit_base(job)
+    script = ROOT_LIB_DIR / f"{base}.sh"
+    steps = [(rep_script(job), script, "0700"),
+             (f"[Unit]\nDescription=backupmanager: replicate {job['source']} to {job['host']}\n"
+              "After=network-online.target\nWants=network-online.target\n\n"
+              f"[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\nExecStart={script}\n",
+              Path(f"/etc/systemd/system/{base}.service"), "0644")]
+    if job.get("schedule") and job["schedule"] != "manual":
+        steps.append((f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={job['schedule']}\n"
+                      "Persistent=true\nRandomizedDelaySec=2m\n\n[Install]\nWantedBy=timers.target\n",
+                      Path(f"/etc/systemd/system/{base}.timer"), "0644"))
+    for content, dest, mode in steps:
+        ok, err = _sudo_install_file(content, dest, mode)
+        if not ok:
+            return False, f"Could not install {dest}: {err}"
+    subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+    if len(steps) == 3:
+        r = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", f"{base}.timer"], capture_output=True,
+                           text=True)
+        if r.returncode != 0:
+            return False, f"Installed, but enabling {base}.timer failed: {(r.stderr or r.stdout).strip()}"
+        return True, f"Scheduled: {job['schedule']} ({base}.timer)."
+    return True, f"Installed — runs only when you start it ({base}.service)."
+
+
+def remove_replication(job: dict) -> None:
+    base = rep_unit_base(job)
+    subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+    subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer",
+                    f"/etc/systemd/system/{base}.service", str(ROOT_LIB_DIR / f"{base}.sh")], capture_output=True)
+    subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+
+
+
+# =========================================================================================
+# --- 🏠 YOUR OWN BACKUP SERVER (rest-server), PROXMOX BACKUP SERVER, BACKUP PROVIDERS ---
+# =========================================================================================
+REST_SERVER_VERSION = "0.14.0"
+SERVER_SECRETS_DIR = CONFIG_DIR / "secrets"
+
+
+def rest_server_setup_sh(user: str, data: str, port: int, append_only: bool) -> str:
+    """Runs (as root, once) on the server: installs rest-server, a login for `user`, and a systemd service.
+    The password comes from the file next to the script (deleted afterwards), never the command line."""
+    q = shlex.quote
+    return f"""#!/usr/bin/env bash
+# backupmanager: set up restic's rest-server here — {'APPEND-ONLY (backups can be added, never deleted)' if append_only else 'normal mode'}
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+U={q(user)}; DATA={q(data)}; PORT={int(port)}
+if ! command -v rest-server >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null && apt-get install -y restic-rest-server >/dev/null 2>&1; then
+        systemctl disable --now restic-rest-server >/dev/null 2>&1 || true   # we run our own service below
+    else
+        case "$(uname -m)" in x86_64) A=amd64 ;; aarch64) A=arm64 ;; armv7l) A=armv7 ;; *) A=amd64 ;; esac
+        T=$(mktemp -d)
+        curl -fsSL "https://github.com/restic/rest-server/releases/download/v{REST_SERVER_VERSION}/rest-server_{REST_SERVER_VERSION}_linux_$A.tar.gz" | tar -xz -C "$T"
+        install -m 755 "$(find "$T" -type f -name rest-server | head -1)" /usr/local/bin/rest-server
+    fi
+fi
+if ! command -v htpasswd >/dev/null 2>&1; then
+    apt-get install -y apache2-utils >/dev/null 2>&1 || dnf install -y httpd-tools >/dev/null 2>&1 || \\
+        pacman -S --noconfirm apache >/dev/null 2>&1 || zypper -n install apache2-utils >/dev/null 2>&1 || true
+fi
+command -v htpasswd >/dev/null || {{ echo "htpasswd (apache2-utils / httpd-tools) is needed — install it and run again."; exit 1; }}
+id restic-rest >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin -d "$DATA" restic-rest
+mkdir -p "$DATA"; chown restic-rest: "$DATA"; chmod 700 "$DATA"
+touch "$DATA/.htpasswd"
+htpasswd -B -i "$DATA/.htpasswd" "$U" < "$HERE/pw"
+chown restic-rest: "$DATA/.htpasswd"; chmod 600 "$DATA/.htpasswd"
+cat > /etc/systemd/system/backupmanager-rest-server.service <<EOF
+[Unit]
+Description=restic rest-server (set up by backupmanager){' — append-only' if append_only else ''}
+After=network-online.target
+
+[Service]
+User=restic-rest
+ExecStart=$(command -v rest-server) --path $DATA --listen :$PORT --private-repos{' --append-only' if append_only else ''}
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=$DATA
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable backupmanager-rest-server >/dev/null
+systemctl restart backupmanager-rest-server
+sleep 1
+systemctl is-active --quiet backupmanager-rest-server && echo "✅ rest-server runs on port $PORT (data in $DATA)" || \\
+    {{ journalctl -u backupmanager-rest-server -n 20 --no-pager; exit 1; }}
+"""
+
+
+def rest_server_env_text(user: str, pw: str, host: str, port: int) -> str:
+    return (f"# Login for your rest-server on {host} (written by backupmanager). Private: chmod 600.\n"
+            f"RESTIC_REPOSITORY={shlex.quote(f'rest:http://{user}:{pw}@{host}:{port}/{user}/')}\n")
+
+
+# --- Proxmox Backup Server (file-level backups with proxmox-backup-client) ---
+def pbs_unit_base(job: dict) -> str:
+    return f"backupmanager-pbs-{re.sub(r'[^A-Za-z0-9_.-]', '_', job['name'])}"
+
+
+def pbs_script(job: dict) -> str:
+    q = shlex.quote
+    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3"
+    archives = " ".join(q(f"{re.sub(r'[^A-Za-z0-9_-]', '_', Path(p).name or 'root')}.pxar:{p}") for p in job["sources"])
+    k = job.get("keep", {})
+    keep = " ".join(f"--keep-{n} {int(k[n])}" for n in ("daily", "weekly", "monthly") if k.get(n))
+    return f"""#!/usr/bin/env bash
+# backupmanager: Proxmox Backup Server job '{job['name']}' — plain script, works without backupmanager.
+set -uo pipefail
+export PBS_REPOSITORY={q(job['repository'])}
+export PBS_PASSWORD_FILE={q(job['password_file'])}
+export PBS_FINGERPRINT={q(job.get('fingerprint', ''))}
+fail() {{ echo "FAILED: $*"; [ -f {q(str(CFGBAK_JOB_BIN))} ] && {q(py)} {q(str(CFGBAK_JOB_BIN))} --notify \\
+    "❌ PBS backup {job['name']} failed on $(hostname)" 15158332 "$*" "Proxmox Backup Server" {q(job['name'])} >/dev/null 2>&1; exit 1; }}
+echo "=== $(date) — backing up to $PBS_REPOSITORY"
+proxmox-backup-client backup {archives} --backup-id "$(hostname)"{(' --ns ' + q(job['namespace'])) if job.get('namespace') else ''} || fail "backup failed"
+{f'proxmox-backup-client prune "host/$(hostname)" {keep}' + ((' --ns ' + q(job['namespace'])) if job.get('namespace') else '') + ' || echo "(prune failed — check the datastore permissions)"' if keep else '# no retention set: the datastore\'s own prune job decides'}
+[ -f {q(str(CFGBAK_JOB_BIN))} ] && {q(py)} {q(str(CFGBAK_JOB_BIN))} --notify "✅ PBS backup {job['name']} done on $(hostname)" {COLOR_OK} "" "Proxmox Backup Server" {q(job['name'])} >/dev/null 2>&1
+echo "=== done"
+"""
+
+
+def install_pbs_job(job: dict) -> tuple[bool, str]:
+    base = pbs_unit_base(job)
+    SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    sp = SCRIPTS_DIR / f"{base}.sh"
+    sp.write_text(pbs_script(job))
+    sp.chmod(0o700)
+    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    (SYSTEMD_USER_DIR / f"{base}.service").write_text(
+        f"[Unit]\nDescription=backupmanager: Proxmox Backup Server job {job['name']}\nAfter=network-online.target\n\n"
+        f"[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\nExecStart={sp}\n")
+    tm = SYSTEMD_USER_DIR / f"{base}.timer"
+    run_systemctl_user("daemon-reload")
+    if job.get("schedule") and job["schedule"] != "manual":
+        tm.write_text(f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={job['schedule']}\n"
+                      "Persistent=true\nRandomizedDelaySec=5m\n\n[Install]\nWantedBy=timers.target\n")
+        run_systemctl_user("daemon-reload")
+        ok, out = run_systemctl_user("enable", "--now", tm.name)
+        return (True, f"Scheduled ({job['schedule']}).") if ok else (True, f"⚠️ Saved, but the timer couldn't be "
+                                                                         f"switched on: {out.strip()[:200]}")
+    return True, "Saved — runs when you start it."
+
+
+def remove_pbs_job(job: dict) -> None:
+    base = pbs_unit_base(job)
+    run_systemctl_user("disable", "--now", f"{base}.timer")
+    for f in (SYSTEMD_USER_DIR / f"{base}.timer", SYSTEMD_USER_DIR / f"{base}.service", SCRIPTS_DIR / f"{base}.sh"):
+        f.unlink(missing_ok=True)
+    run_systemctl_user("daemon-reload")
+
+
+# --- backup providers that speak SSH (no cloud API): the right repository address, and how to put your key there ---
+BACKUP_PROVIDERS = {
+    "rsyncnet": {
+        "title": "rsync.net", "port": 22, "user_hint": "zh1234", "host_hint": "zh1234.rsync.net",
+        "restic": "sftp:{user}@{host}:restic/{name}", "borg": "ssh://{user}@{host}/./borg/{name}",
+        "key": "ssh-copy-id -i {key}.pub {user}@{host}   (or: cat {key}.pub | ssh {user}@{host} 'dd of=.ssh/authorized_keys oflag=append conv=notrunc')",
+        "note": "Borg there: set the job's remote path to borg14 (rsync.net runs several borg versions). Ask rsync.net "
+                "to make snapshots (their ZFS snapshots are your undeletable copy)."},
+    "borgbase": {
+        "title": "BorgBase", "port": 22, "user_hint": "abcd1234", "host_hint": "abcd1234.repo.borgbase.com",
+        "restic": "", "borg": "ssh://{user}@{host}/./repo",
+        "key": "Paste {key}.pub into BorgBase › Account › SSH Keys, and pick it for this repository "
+               "(choose it as an APPEND-ONLY key: backups can be added, never deleted from here).",
+        "note": "The repository address is on the repository's page (Copy repo URL) — the user and host are the "
+                "repository ID. Pruning: BorgBase does it with a full-access key you keep elsewhere, or 'compaction'."},
+    "hetzner": {
+        "title": "Hetzner Storage Box", "port": 23, "user_hint": "u123456", "host_hint": "u123456.your-storagebox.de",
+        "restic": "sftp://{user}@{host}:23//home/restic/{name}", "borg": "ssh://{user}@{host}:23/./borg/{name}",
+        "key": "ssh-copy-id -p 23 -s -i {key}.pub {user}@{host}   (-s: the box only speaks SFTP for this)",
+        "note": "Turn on 'SSH support' (and for borg 'External reachability') in Hetzner's Robot / console. Their "
+                "automatic snapshots of the box are your undeletable copy."},
+}
+
+
+def provider_repo(pid: str, tool: str, user: str, host: str, name: str) -> str:
+    t = BACKUP_PROVIDERS[pid].get(tool) or ""
+    return t.format(user=user, host=host, name=name) if t else ""
+
 
 
 def remove_snapshot_job(job: dict) -> tuple[bool, str]:
@@ -16060,9 +16360,13 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         repos = [(job["uri"], None)]
     else:
         repos = [(r["repo"], r.get("password_file")) for r in restic_repos(job)]
+    envf = {r["repo"]: r.get("env_file", "") for r in restic_repos(job)} if kind != "backrest" else {}
     for repo, pf in repos:
+        if envf.get(repo):
+            body.append(f"set -a; [ -f {q(envf[repo])} ] && . {q(envf[repo])}; set +a")
         if kind in ("restic", "backrest"):
-            env = f"RESTIC_REPOSITORY={q(repo)}" + (f" RESTIC_PASSWORD_FILE={q(pf)}" if pf else "")
+            env = (f"RESTIC_REPOSITORY={q(repo)}" if not envf.get(repo) else 'RESTIC_REPOSITORY="$RESTIC_REPOSITORY"') \
+                + (f" RESTIC_PASSWORD_FILE={q(pf)}" if pf else "")
             rflags = " ".join(q(f) for f in job.get("repo_flags", [])) if kind == "backrest" else ""
             body.append(stale_unlock_bash(str(unlock_flag_path(kind, job)), f"env {env} restic {rflags}".rstrip()))
             cmd = f"env {env} restic {rflags} check".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
@@ -17504,7 +17808,8 @@ def _drill_ctx(state: dict, kind: str, name: str) -> tuple[dict | None, dict | N
         if not job:
             return None, None
         r = restic_repos(job)[0]
-        return job, {"kind": "restic", "repo": r["repo"], "pass_file": r["password_file"], "sudo": False, "env": {},
+        return job, {"kind": "restic", "repo": r["repo"], "pass_file": r["password_file"], "sudo": False,
+                     "env": read_env_file(r.get("env_file", "")),
                      "flags": [], "filter": ["--tag", job["name"]], "maps": []}
     job = next((j for j in state.get("backup_jobs", []) if j["name"] == name and j.get("engine") == kind), None)
     if not job:
@@ -24502,6 +24807,17 @@ class BackupManagerApp(App):
                     yield Button("🔑 Connection Details", id="btn-lab-info")
                     yield Button("🧹 Remove the Lab…", variant="error", id="btn-lab-down")
                 yield DataTable(id="lab-table")
+            with Vertical(id="view-servers", classes="view-pane"):
+                yield Label("[bold]🏠 Destinations you run yourself[/bold] — your own restic server (append-only: "
+                            "undeletable without any cloud account), a Proxmox Backup Server, a backup provider that "
+                            "speaks SSH, and ZFS / Btrfs replication to another machine.", classes="hint")
+                with Horizontal(classes="toolbar"):
+                    yield Button("🏠 Set Up a restic Server…", variant="success", id="btn-srv-rest")
+                    yield Button("📦 Proxmox Backup Server…", id="btn-srv-pbs")
+                    yield Button("🏢 rsync.net / BorgBase / Hetzner…", id="btn-srv-provider")
+                    yield Button("🔁 ZFS Replication…", id="btn-srv-zrep")
+                    yield Button("🔁 Btrfs Replication…", id="btn-srv-brep")
+                yield DataTable(id="srv-table")
             with Vertical(id="view-seccheck", classes="view-pane"):
                 yield Label("[bold]🔐 Is anything missing?[/bold] Every backup checked for the safeguards that are "
                             "recommended: an off-site copy, a separate disk, a private password kept apart from the "
@@ -26847,6 +27163,7 @@ class BackupManagerApp(App):
                     else:
                         yield Button("Restore as Writable Copy", variant="primary", id="btn-bsnap-copy")
                     yield Button("Send to File / Remote", variant="primary", id=f"btn-{fs}snap-send")
+                    yield Button("🔁 Replicate to Another Machine…", variant="success", id=f"btn-{fs}rep-open")
                     yield Button("- Delete Selected", variant="error", id=f"btn-{fs}snap-destroy")
                     yield Button("Refresh", id=f"btn-{fs}snap-refresh")
                 yield Label(f"{label} Snapshots:", classes="section-header")
@@ -26901,6 +27218,7 @@ class BackupManagerApp(App):
             "rec-missing": ("Folder", "What it is", "Note"),
             "ransom-table": ("", "Job", "Tool", "Stored at", "Why"),
             "sec-table": ("", "Job", "Missing", "Fix"),
+            "srv-table": ("What", "Where", "Data / folders", "Mode / schedule", "Used by"),
             "lab-table": ("", "#", "Exercise", "Where"),
             "sched-table": ("", "Next run", "What", "Kind", "Schedule", "Usually takes", "Clash"),
             "dh-disks": ("", "Disk", "Model", "Temp", "Age (power-on)", "Last self-test", "Problems"),
@@ -30135,7 +30453,8 @@ class BackupManagerApp(App):
     def _restic_ctx_for_job(self, job: dict, idx: int = 1) -> dict:
         r = restic_repos(job)[idx - 1]
         return {"label": f"{job['name']} → {r['repo']}", "repo": r["repo"], "pass_file": r["password_file"],
-                "sudo": False, "env": {}, "flags": [], "filter": [], "maps": [], "name": job["name"]}
+                "sudo": False, "env": read_env_file(r.get("env_file", "")), "flags": [], "filter": [], "maps": [],
+                "name": job["name"]}
 
     def _restic_ctx_for_br(self, job: dict) -> dict:
         env = dict(job.get("env", {}))
@@ -32435,10 +32754,8 @@ class BackupManagerApp(App):
                     continue
                 items.append((f"{'🔒 ' if r.get('append_only') else ''}{j['name']}: {r['repo']}",
                               (lambda j=j, i=i: self._immutable_guide(j, i))))
-        if not items:
-            self._result("🔒 Undeletable cloud copy", False, "None of your restic jobs backs up to a cloud or server "
-                         "destination yet — add one (Destinations…) first.")
-            return
+        items.append(("🏠 Or: your own append-only server on one of your machines (no cloud account)…",
+                      self._srv_rest_new))
         self._menu_fns("🔒 Which cloud / server copy should become undeletable?", items)
 
     def _immutable_guide(self, job: dict, i: int) -> None:
@@ -33324,6 +33641,355 @@ class BackupManagerApp(App):
                 p.display = not p.display
             except Exception:
                 pass
+
+    # ----- 🔁 replication -----
+    def _rep_menu(self, fs: str) -> None:
+        reps = [j for j in self.state.get("replications", []) if j["fs"] == fs]
+        items = [("➕ New replication to another machine…", lambda: self._rep_new(fs))]
+        for j in reps:
+            items.append((f"🔁 {j['name']}: {j['source']} → {j['host']}:{j['target']}  ({j.get('schedule')})",
+                          (lambda j=j: self._rep_actions(j))))
+        self._menu_fns(f"🔁 {'ZFS' if fs == 'zfs' else 'Btrfs'} replication — a ready-to-use copy on another "
+                       "machine, sent incrementally (only what changed)", items)
+
+    def _rep_actions(self, j: dict) -> None:
+        base = rep_unit_base(j)
+
+        def run() -> None:
+            if self._prime_sudo():
+                self._run_terminal_steps([["sudo", "systemctl", "start", f"{base}.service"],
+                                          ["sudo", "journalctl", "-u", f"{base}.service", "-n", "25", "--no-pager"]],
+                                         f"🔁 Replicating {j['source']} → {j['host']}:{j['target']}")
+
+        def remove() -> None:
+            if not self._prime_sudo():
+                return
+            remove_replication(j)
+            self.state["replications"] = [x for x in self.state.get("replications", []) if x is not j]
+            save_state(self.state)
+            log_activity("Replication", f"Removed replication {j['name']}")
+            self._result("🔁 Removed", True, f"{j['name']} won't run again. The snapshots already sent stay on "
+                         f"{j['host']} (and the {REP_PREFIX}-… ones here); delete them yourself if you don't want them.")
+        self._menu_fns(f"🔁 {j['name']}", [
+            ("▶ Run it now (shows the output)", run),
+            ("📄 Show the script", lambda: self._show_text(f"🔁 {base}.sh", rep_script(j))),
+            ("🖥 What the other machine needs (once)", lambda: self._show_text("🔁 Prepare " + j["host"],
+                                                                              rep_remote_prep(j))),
+            ("🗑 Remove this replication…", lambda: self._confirm(
+                f"Remove replication {j['name']}?", "Its timer and script are removed. Nothing that was already "
+                "sent is deleted.", "Remove", remove, variant="warning"))])
+
+    def _rep_new(self, fs: str) -> None:
+        hosts = [h for h in self.state.get("ssh_hosts", []) if h.get("key_file")]
+        if not hosts:
+            self._result("🔁 Replication", False, "Replication needs key login to the other machine (Security › SSH: "
+                         "Set Up Key on a Host) — then come back here.")
+            return
+        if fs == "zfs":
+            names = [x for x in _run_quiet(["zfs", "list", "-H", "-o", "name", "-t", "filesystem,volume"],
+                                           timeout=20)[1].split() if x]
+            src_field = {"kind": "select", "id": "source", "label": "Dataset to replicate:",
+                         "options": [(n, n) for n in names] or [("(no datasets found)", "")],
+                         "value": names[0] if names else ""}
+            tgt_hint = "backup/" + (names[0].split("/")[-1] if names else "data")
+        else:
+            src_field = {"kind": "input", "id": "source", "label": "Btrfs subvolume to replicate (path):",
+                         "value": "/home"}
+            tgt_hint = "/srv/backup/replicas"
+        fields = [
+            {"kind": "note", "value": "Every run takes a snapshot here and sends only what changed since the last "
+                                      "one to the other machine, which keeps a ready-to-use copy (not an archive "
+                                      "to restore). Uses SSH key login; the other machine needs a one-time setup "
+                                      "(shown after saving)."},
+            {"kind": "input", "id": "name", "label": "Name:", "value": ""},
+            src_field,
+            {"kind": "select", "id": "host", "label": "To:", "value": "0",
+             "options": [(f"{h['user']}@{h['host']}:{h.get('port', 22)}", str(i)) for i, h in enumerate(hosts)]},
+            {"kind": "input", "id": "target", "label": ("Dataset there (created on the first run):" if fs == "zfs"
+                                                         else "Folder there (on Btrfs):"), "value": tgt_hint},
+            {"kind": "select", "id": "schedule", "label": "How often:", "value": "hourly",
+             "options": [("Every hour", "hourly"), ("Every 15 minutes", "*:0/15"), ("Every night 01:30",
+                                                                                   "*-*-* 01:30:00"),
+                         ("Only when I start it", "manual")]},
+            {"kind": "input", "id": "keep", "label": "Replication snapshots to keep on each side:", "value": "7"},
+            {"kind": "checkbox", "id": "sudo", "value": fs == "btrfs",
+             "label": "Use sudo on the other machine (Btrfs needs it; for ZFS, delegation is shown instead)"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if not re.match(r"^[A-Za-z0-9_.-]+$", v["name"].strip()):
+                return "Name: letters, digits, - _ . only."
+            if any(x["name"] == v["name"].strip() for x in self.state.get("replications", [])):
+                return "There's already a replication with that name."
+            if not v["source"].strip() or not v["target"].strip():
+                return "Fill in what to replicate and where."
+            if not v["keep"].strip().isdigit() or int(v["keep"]) < 2:
+                return "Keep at least 2 (the last one is what the next run builds on)."
+            if re.search(r"[\s'\"$`;|&]", v["source"] + v["target"]):
+                return "No spaces or quotes in the names, please."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            h = hosts[int(v["host"])]
+            job = {"name": v["name"].strip(), "fs": fs, "source": v["source"].strip().rstrip("/"),
+                   "user": h["user"], "host": h["host"], "port": int(h.get("port") or 22),
+                   "key_file": os.path.expanduser(h["key_file"]), "target": v["target"].strip().rstrip("/"),
+                   "schedule": v["schedule"], "keep": int(v["keep"]), "remote_sudo": bool(v["sudo"])}
+            if not self._prime_sudo():
+                return
+
+            def install() -> None:
+                ok, msg = install_replication(job)
+                if ok:
+                    self.state.setdefault("replications", []).append(job)
+                    save_state(self.state)
+                    log_activity("Replication", f"Replication {job['name']}: {job['source']} → "
+                                 f"{job['host']}:{job['target']}", msg)
+                self._result("🔁 Replication", ok, msg + ("\n\n▶ Run it now from 🔁 Replicate… to send the first "
+                                                          "(full) copy." if ok else ""))
+            self._confirm(f"Install replication {job['name']}?", f"{job['source']} → {job['user']}@{job['host']}:"
+                          f"{job['target']}\nSchedule: {job['schedule']} · keeps {job['keep']} snapshots each side\n\n"
+                          f"A root timer runs {ROOT_LIB_DIR}/{rep_unit_base(job)}.sh (readable — 📄 Show the "
+                          "script).\n\n" + rep_remote_prep(job) + "\n(Also under 🔁 Replicate… › this replication.)",
+                          "Install", install, variant="primary")
+        self.push_screen(FormModal(f"🔁 New {'ZFS' if fs == 'zfs' else 'Btrfs'} replication", fields, "Next ›",
+                                   "primary", validate), go)
+
+    # ----- 🏠 own servers & providers -----
+    def _srv_show(self) -> None:
+        try:
+            t = self.query_one("#srv-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        for s in self.state.get("rest_servers", []):
+            t.add_row("🏠 rest-server", f"{s['host']}:{s['port']}", s["data"],
+                      "append-only" if s.get("append_only") else "normal", ", ".join(s.get("jobs", [])) or "—")
+        for j in self.state.get("pbs_jobs", []):
+            t.add_row("📦 Proxmox Backup", j["repository"], ", ".join(j["sources"]), j.get("schedule", ""), j["name"])
+        for j in self.state.get("replications", []):
+            t.add_row(f"🔁 {j['fs']} replication", f"{j['host']}:{j['target']}", j["source"], j.get("schedule", ""),
+                      j["name"])
+        if not t.row_count:
+            t.add_row("", "Nothing yet — use the buttons above.", "", "", "")
+
+    def _srv_rest_new(self) -> None:
+        hosts = [h for h in self.state.get("ssh_hosts", []) if h.get("key_file")]
+        if not hosts:
+            self._result("🏠 rest-server", False, "This sets the server up over SSH with key login — add the machine "
+                         "under Security › SSH (Set Up Key on a Host) first.")
+            return
+        jobs = self.state.get("restic_jobs", [])
+        fields = [
+            {"kind": "note", "value": "Installs restic's rest-server on one of your machines (a NAS, a Raspberry Pi, "
+                                      "an old PC) and makes it a destination. In APPEND-ONLY mode this computer can "
+                                      "add backups there but never delete or change them — ransomware protection "
+                                      "without any cloud account. (The machine's firewall isn't touched — open the "
+                                      "port yourself if it has one.)"},
+            {"kind": "select", "id": "host", "label": "On:", "value": "0",
+             "options": [(f"{h['user']}@{h['host']}", str(i)) for i, h in enumerate(hosts)]},
+            {"kind": "input", "id": "data", "label": "Data folder there:", "value": "/srv/restic"},
+            {"kind": "input", "id": "port", "label": "Port:", "value": "8000"},
+            {"kind": "input", "id": "user", "label": "Login name (one per computer):",
+             "value": socket.gethostname().split(".")[0]},
+            {"kind": "checkbox", "id": "ao", "value": True, "label": "Append-only (recommended)"},
+            {"kind": "select", "id": "job", "label": "Add it as a destination of:", "value": "",
+             "options": [("(no job — just set up the server)", "")] + [(j["name"], j["name"]) for j in jobs]},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if not v["port"].strip().isdigit():
+                return "The port is a number."
+            if not re.match(r"^[A-Za-z0-9_.-]+$", v["user"].strip()):
+                return "Login name: letters, digits, - _ . only."
+            if not v["data"].startswith("/") or re.search(r"[\s'\"$`]", v["data"]):
+                return "Data folder: a full path without spaces."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            h = hosts[int(v["host"])]
+            user, port, data, ao = v["user"].strip(), int(v["port"]), v["data"].strip().rstrip("/"), bool(v["ao"])
+            pw = secrets.token_urlsafe(24)
+            ssh = ["-i", os.path.expanduser(h["key_file"]), "-o", "StrictHostKeyChecking=accept-new"]
+            tmpd = tempfile.mkdtemp(prefix="bm-rest-")
+            (Path(tmpd) / "setup.sh").write_text(rest_server_setup_sh(user, data, port, ao))
+            pwf = Path(tmpd) / "pw"
+            pwf.write_text(pw + "\n")
+            pwf.chmod(0o600)
+            rdir = f"/tmp/bm-rest-{secrets.token_hex(4)}"
+            dest = f"{h['user']}@{h['host']}"
+            P = str(h.get("port") or 22)
+            ok = self._run_terminal_steps([
+                ["ssh", *ssh, "-p", P, dest, f"mkdir -m 700 {rdir}"],
+                ["scp", "-q", *ssh, "-P", P, str(Path(tmpd) / "setup.sh"), str(pwf), f"{dest}:{rdir}/"],
+                ["ssh", "-t", *ssh, "-p", P, dest, f"sudo bash {rdir}/setup.sh; rc=$?; rm -rf {rdir}; exit $rc"]],
+                f"🏠 Setting up rest-server on {h['host']} (asks for sudo there)")
+            shutil.rmtree(tmpd, ignore_errors=True)
+            if not ok:
+                self._result("🏠 rest-server", False, "The setup on the server didn't finish — see the output above. "
+                             "Nothing was changed here.")
+                return
+            SERVER_SECRETS_DIR.mkdir(parents=True, exist_ok=True)
+            os.chmod(SERVER_SECRETS_DIR, 0o700)
+            envf = SERVER_SECRETS_DIR / f"rest-{h['host']}-{port}.env"
+            fd = os.open(envf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(rest_server_env_text(user, pw, h["host"], port))
+            srv = {"host": h["host"], "port": port, "data": data, "user": user, "append_only": ao,
+                   "env_file": str(envf), "jobs": []}
+            msg = f"rest-server runs on {h['host']}:{port}{' (append-only)' if ao else ''}.\nIts login is in {envf}."
+            if v["job"]:
+                job = next(j for j in jobs if j["name"] == v["job"])
+                job.setdefault("extra_repos", []).append({
+                    "repo": f"rest:http://{h['host']}:{port}/{user}/", "password_file": job["password_file"],
+                    "env_file": str(envf), "append_only": ao, "import_existing": False, "tag": job["name"],
+                    "keep_daily": job.get("keep_daily", 7), "keep_weekly": job.get("keep_weekly", 4),
+                    "keep_monthly": job.get("keep_monthly", 6)})
+                okg, m2 = generate_restic_backup_files(job, self.state)
+                srv["jobs"].append(job["name"])
+                msg += (f"\n\n'{job['name']}' backs up there too from its next run (the repository is created "
+                        "then)." if okg or "timer" in m2 else f"\n\n⚠️ Couldn't rewrite '{job['name']}': {m2}")
+                if ao:
+                    msg += ("\nBecause it's append-only, nothing is pruned there from here — the space grows. To "
+                            "clean up once in a while, prune on the server itself (or switch append-only off for a "
+                            "moment).")
+            self.state.setdefault("rest_servers", []).append(srv)
+            save_state(self.state)
+            log_activity("Servers", f"rest-server on {h['host']}:{port}" + (" (append-only)" if ao else ""), msg)
+            self._srv_show()
+            self.refresh_all()
+            self._result("🏠 Your own backup server", True, msg)
+        self.push_screen(FormModal("🏠 Set up your own backup server (restic rest-server)", fields, "Set it up",
+                                   "success", validate), go)
+
+    def _srv_pbs_menu(self) -> None:
+        items = [("➕ New Proxmox Backup Server job…", self._srv_pbs_new)]
+        for j in self.state.get("pbs_jobs", []):
+            base = pbs_unit_base(j)
+            items.append((f"📦 {j['name']}: {', '.join(j['sources'])} → {j['repository']}", (lambda j=j, base=base:
+                self._menu_fns(f"📦 {j['name']}", [
+                    ("▶ Run it now", lambda: self._run_terminal_steps(
+                        [["bash", str(SCRIPTS_DIR / f"{base}.sh")]], f"📦 {j['name']}")),
+                    ("📄 Show the script", lambda: self._show_text(base, pbs_script(j))),
+                    ("🗑 Remove it…", lambda: self._confirm(f"Remove {j['name']}?", "Its script and timer go; the "
+                                                         "backups on the server stay.", "Remove",
+                                                         lambda: (remove_pbs_job(j), self.state.__setitem__(
+                                                             "pbs_jobs", [x for x in self.state.get("pbs_jobs", [])
+                                                                          if x is not j]),
+                                                                  save_state(self.state), self._srv_show()),
+                                                         variant="warning"))]))))
+        self._menu_fns("📦 Proxmox Backup Server", items)
+
+    def _srv_pbs_new(self) -> None:
+        if not shutil.which("proxmox-backup-client"):
+            self._result("📦 Proxmox Backup Server", False, "proxmox-backup-client isn't installed. Debian/Ubuntu: add "
+                         "Proxmox's client repository (pbs-client) — see pbs.proxmox.com › Documentation › Backup "
+                         "Client Installation — then: sudo apt install proxmox-backup-client.")
+            return
+        fields = [
+            {"kind": "input", "id": "name", "label": "Name:", "value": "pbs-home"},
+            {"kind": "input", "id": "repo", "label": "Repository (user@realm@server:datastore):",
+             "value": "backup@pbs@pbs.lan:store1"},
+            {"kind": "input", "id": "pw", "label": "Password or API token secret:", "password": True, "value": ""},
+            {"kind": "input", "id": "fp", "label": "Server fingerprint (Dashboard › Show Fingerprint):", "value": ""},
+            {"kind": "input", "id": "ns", "label": "Namespace (optional):", "value": ""},
+            {"kind": "input", "id": "src", "label": "Folders (comma-separated):", "value": str(Path.home())},
+            {"kind": "select", "id": "schedule", "label": "When:", "value": "*-*-* 02:30:00",
+             "options": [("Every night 02:30", "*-*-* 02:30:00"), ("Every 6 hours", "*-*-* 00/6:00:00"),
+                         ("Only when I start it", "manual")]},
+            {"kind": "input", "id": "keep", "label": "Keep daily/weekly/monthly (empty = the server prunes):",
+             "value": "7/4/6"}]
+
+        def validate(v: dict) -> str | None:
+            if not re.match(r"^[A-Za-z0-9_.-]+$", v["name"].strip()):
+                return "Name: letters, digits, - _ . only."
+            if "@" not in v["repo"] or ":" not in v["repo"]:
+                return "Repository looks like user@pbs@server:datastore."
+            if not v["pw"]:
+                return "The password (or token secret) is needed."
+            if v["keep"].strip() and not re.match(r"^\d+/\d+/\d+$", v["keep"].strip()):
+                return "Keep: three numbers like 7/4/6, or empty."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            SERVER_SECRETS_DIR.mkdir(parents=True, exist_ok=True)
+            os.chmod(SERVER_SECRETS_DIR, 0o700)
+            pf = SERVER_SECRETS_DIR / f"pbs-{v['name'].strip()}.pass"
+            fd = os.open(pf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(v["pw"])
+            kd = [int(x) for x in v["keep"].split("/")] if v["keep"].strip() else []
+            job = {"name": v["name"].strip(), "repository": v["repo"].strip(), "password_file": str(pf),
+                   "fingerprint": v["fp"].strip(), "namespace": v["ns"].strip(),
+                   "sources": [os.path.expanduser(x.strip()) for x in v["src"].split(",") if x.strip()],
+                   "schedule": v["schedule"],
+                   "keep": dict(zip(("daily", "weekly", "monthly"), kd)) if kd else {}}
+            ok, msg = install_pbs_job(job)
+            self.state.setdefault("pbs_jobs", []).append(job)
+            save_state(self.state)
+            log_activity("Servers", f"Proxmox Backup Server job {job['name']}", msg)
+            self._srv_show()
+            self._result("📦 Proxmox Backup Server", ok, msg + f"\n\nScript: {SCRIPTS_DIR / (pbs_unit_base(job) + '.sh')}"
+                         f"\nPassword: {pf} (private)")
+        self.push_screen(FormModal("📦 New Proxmox Backup Server job", fields, "Save", "success", validate), go)
+
+    def _srv_provider(self) -> None:
+        keys = sorted(str(p)[:-4] for p in (Path.home() / ".ssh").glob("id_*.pub"))
+        jobs = [("restic", j) for j in self.state.get("restic_jobs", [])] + \
+            [("borg", j) for j in self.state.get("backup_jobs", []) if j.get("engine") == "borg"]
+        fields = [
+            {"kind": "select", "id": "pid", "label": "Provider:", "value": "hetzner",
+             "options": [(p["title"], k) for k, p in BACKUP_PROVIDERS.items()]},
+            {"kind": "input", "id": "user", "label": "Account / repository user:", "value": ""},
+            {"kind": "input", "id": "host", "label": "Host (blank = <user>.<provider's domain>):", "value": ""},
+            {"kind": "select", "id": "job", "label": "Add as a destination of:", "value": "",
+             "options": [("(none — just show me the address)", "")] + [(f"{k}: {j['name']}", f"{k}:{j['name']}")
+                                                                        for k, j in jobs]},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if not re.match(r"^[A-Za-z0-9_.-]+$", v["user"].strip()):
+                return "The account name from your provider (letters, digits, - _ .)."
+            if v["job"] and v["job"].startswith("restic:") and not BACKUP_PROVIDERS[v["pid"]]["restic"]:
+                return f"{BACKUP_PROVIDERS[v['pid']]['title']} is for borg — pick a borg job (or none)."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            p = BACKUP_PROVIDERS[v["pid"]]
+            user = v["user"].strip()
+            host = v["host"].strip() or p["host_hint"].replace(p["user_hint"], user)
+            name = socket.gethostname().split(".")[0]
+            lines = [f"{p['title']} — {user}@{host}", ""]
+            for tool in ("restic", "borg"):
+                r = provider_repo(v["pid"], tool, user, host, name)
+                if r:
+                    lines.append(f"{tool:6} destination:  {r}")
+            key = keys[0] if keys else "~/.ssh/id_ed25519"
+            lines += ["", "Put your SSH key there (once):", "  " + p["key"].format(key=key, user=user, host=host),
+                      "", p["note"]]
+            if v["job"]:
+                kind, jn = v["job"].split(":", 1)
+                job = next(j for k, j in jobs if k == kind and j["name"] == jn)
+                repo = provider_repo(v["pid"], kind, user, host, name)
+                job.setdefault("extra_repos", []).append({
+                    "repo": repo, "password_file": job.get("password_file", ""), "import_existing": False,
+                    "tag": job["name"], "keep_daily": job.get("keep_daily", 7), "keep_weekly": job.get("keep_weekly", 4),
+                    "keep_monthly": job.get("keep_monthly", 6)})
+                ok, m2 = self._regenerate_job(kind, job)
+                save_state(self.state)
+                lines += ["", (f"✅ Added to '{jn}' — after the key is in place, its next run creates the repository "
+                               "there." if ok or "timer" in m2 else f"⚠️ Couldn't rewrite '{jn}': {m2}")]
+                log_activity("Servers", f"{p['title']} added to {jn}", repo)
+            self._show_text(f"🏢 {p['title']}", "\n".join(lines))
+        self.push_screen(FormModal("🏢 Backup provider (over SSH)", fields, "Next ›", "primary", validate), go)
 
     # ----- 🧭 breadcrumbs: find moved sources / destinations -----
     def _unlock_after_kill(self, repos: set[str]) -> None:
@@ -34276,6 +34942,8 @@ class BackupManagerApp(App):
             self._ransom_refresh()
         if view_id == "view-seccheck":
             self._sec_refresh()
+        if view_id == "view-servers":
+            self._srv_show()
         if view_id == "view-lab":
             self._lab_show()
         if view_id == "view-schedule":
@@ -43563,6 +44231,13 @@ class BackupManagerApp(App):
             return
         if bid == "btn-dh-alerts":
             self._dh_alerts()
+            return
+        if bid in ("btn-srv-rest", "btn-srv-pbs", "btn-srv-provider"):
+            {"btn-srv-rest": self._srv_rest_new, "btn-srv-pbs": self._srv_pbs_menu,
+             "btn-srv-provider": self._srv_provider}[bid]()
+            return
+        if bid in ("btn-zrep-open", "btn-brep-open", "btn-srv-zrep", "btn-srv-brep"):
+            self._rep_menu("zfs" if bid in ("btn-zrep-open", "btn-srv-zrep") else "btrfs")
             return
         if bid.startswith("btn-tutor-"):
             self._tutor_button(bid[len("btn-tutor-"):])

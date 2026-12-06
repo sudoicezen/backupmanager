@@ -1110,3 +1110,57 @@ def test_debug_report_hides_personal_details(tmp_path):
         assert "rc=0 true" in BM.DEBUG_LOG.read_text()
     finally:
         BM.DEBUG_FLAG.unlink()
+
+
+def test_health_switches_report_and_status_page(tmp_path):
+    import base64
+    import json as _j
+    import threading
+    import urllib.error
+    import urllib.request
+    st = {"restic_jobs": [{"name": "photos", "source": "/srv", "sources": ["/srv"], "repo": "/b", "password_file": "/x",
+                           "schedule": "daily"}, {"name": "quiet", "source": "/srv", "sources": ["/srv"], "repo": "/c",
+                           "password_file": "/x", "schedule": "daily", "health_off": True}],
+          "backup_jobs": [], "backrest_jobs": [],
+          "monitors": [{"id": "a1", "type": "http", "name": "site", "target": "https://example.invalid/", "enabled": True},
+                       {"id": "a2", "type": "container", "name": "db", "target": "db", "enabled": False}]}
+    rows = {r["name"]: r for r in BM.backup_health(st)}
+    assert rows["photos"]["stale"] and not rows["quiet"]["stale"] and BM.health_flag(rows["quiet"]) == "⏸"
+    text, bad = BM.everything_report(st)
+    assert "🚦 Monitors" in text and "paused" in text and "not checked" in text and bad >= 1
+    d = BM.status_data(st)
+    assert "target" not in d["monitors"][0] and d["backups_need_attention"] == 1
+    assert "<table>" in BM.status_html(d)
+    srv = BM.make_status_server("127.0.0.1", 0, "s3cret", state_fn=lambda: st)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        assert urllib.request.urlopen(url + "/healthz").read() == b"ok\n"
+        try:
+            urllib.request.urlopen(url + "/api/status")
+            raise AssertionError("no password should be refused")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+        req = urllib.request.Request(url + "/api/status", headers={
+            "Authorization": "Basic " + base64.b64encode(b"status:s3cret").decode()})
+        assert _j.loads(urllib.request.urlopen(req).read())["monitors_down"] == 0
+        req = urllib.request.Request(url + "/", headers={"Authorization": "Bearer s3cret"})
+        assert b"Monitors" in urllib.request.urlopen(req).read()
+    finally:
+        srv.shutdown()
+    assert BM.status_cfg({})["enabled"] is False          # opt-in: off unless switched on
+
+
+def test_webhook_channel_posts_json(monkeypatch):
+    import urllib.request
+    sent = []
+
+    class R:
+        def read(self):
+            return b""
+    monkeypatch.setattr(BM, "notify_secrets", lambda: {"webhook_url": "https://n8n.example.invalid/webhook/x"})
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: sent.append(req) or R())
+    errs = BM.send_notifications({}, "🔴 db is down", "details", ok=False, source="Uptime Monitor")
+    assert not errs and sent
+    body = BM.json.loads(sent[-1].data)
+    assert body["title"] == "🔴 db is down" and body["status"] == "problem" and body["source"] == "Uptime Monitor"

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.34"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.35"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -14858,6 +14858,20 @@ Alerts go wherever 🔔 Notifications sends (Discord, ntfy, Gotify, email, Appri
 
 🔍 **Find Containers & VMs** adds them all in one go. ⏸ Pause one during maintenance (Enter on it).
 Containers are asked as you — be in the docker group (or use rootless Podman).
+
+**✅ What's Checked** — one list of everything: every container, VM, service, host and page (and the containers /
+VMs found here that aren't watched yet — tick to watch), and every backup job. Untick to pause a monitor or to
+leave a backup job out of overdue alerts, the health report and the status page. "Pause every monitor" for
+maintenance in one go.
+
+**📄 Health Report** — monitors (status, how long, uptime), backups (last success, overdue, size) and space at the
+destinations, in one text: show it, save it, send it now — or weekly (🔔 Notifications › Weekly summary).
+
+**🌐 Status Web Page** — opt-in, off by default. A read-only page like Uptime Kuma's status page, plus JSON at
+`/api/status` for n8n, Home Assistant, Homepage… Password-protected; "only this computer" by default (reach it
+with `ssh -L 8787:localhost:8787 server`). Your firewall isn't changed.
+
+**n8n & co**: 🔔 Notifications › Webhook sends every alert as JSON to an n8n (Home Assistant, Node-RED…) webhook.
 """,
     "view-backups": """
 # 📋 All My Backups
@@ -16817,6 +16831,14 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
             srv.quit()
         except Exception as e:
             errors.append(f"email: {e}")
+    if sec.get("webhook_url"):      # n8n, Home Assistant, Node-RED, Zapier, Make…: plain JSON
+        try:
+            post(sec["webhook_url"], json.dumps({
+                "title": title, "text": text, "ok": ok, "status": "ok" if ok else "problem", "source": source,
+                "detail": detail, "host": socket.gethostname(), "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "app": "backupmanager", "version": APP_VERSION}).encode(), {"Content-Type": "application/json"})
+        except Exception as e:
+            errors.append(f"Webhook: {e}")
     if sec.get("apprise_urls"):
         if not shutil.which("apprise"):
             errors.append("Apprise: not installed (pip install apprise, or your package manager)")
@@ -17074,13 +17096,14 @@ def backup_health(state: dict, kinds: tuple[str, ...] | None = None) -> list[dic
         interval = expected_interval_days(sched)
         age = (now - r["last_success"]) / 86400 if r["last_success"] else None
         limit = None if interval is None else max(interval, 1) + max(0, int(cfg.get("stale_days", 2)) - 1)
-        stale = limit is not None and (age is None or age > limit)
+        off = bool(j.get("health_off"))      # ✅ What's Checked: left out of overdue alerts and reports
+        stale = not off and limit is not None and (age is None or age > limit)
         key = f"{kind}:{j['name']}"
         sz = sizes.get(key) or {}
         rows.append({"kind": "restic (Backrest)" if kind == "backrest" else kind, "kind_raw": kind,
                      "name": j.get("plan_id") or j["name"], "job": j, "schedule": sched, "age": age, "stale": stale,
                      "last_ok": r["last_ok"], "last_time": r["last_time"], "last_success": r["last_success"],
-                     "needs_repair": r.get("needs_repair", False),
+                     "needs_repair": r.get("needs_repair", False), "off": off,
                      "check": " · ".join(x for x in (last_check_result(kind, j), last_drill_result(kind, j)) if x),
                      "size": sz.get("bytes"), "growth": size_growth(sz), "key": key})
     return rows
@@ -17681,6 +17704,8 @@ def schedule_clashes(items: list[dict]) -> list[dict]:
 
 
 def health_flag(r: dict) -> str:
+    if r.get("off"):
+        return "⏸"
     if r["last_ok"] is False or r.get("needs_repair") or "❌" in (r.get("check") or ""):
         return "❌"
     if r["stale"]:
@@ -17691,6 +17716,8 @@ def health_flag(r: dict) -> str:
 def health_cell(r: dict) -> str:
     """Short text for a jobs table: ✅ ok 5h ago / ⚠️ overdue / ❌ last run failed / ○ never run."""
     f = health_flag(r)
+    if f == "⏸":
+        return "⏸ not checked (✅ What's Checked)"
     if f == "❌":
         if r.get("needs_repair"):
             return "❌ index damaged — ☰ Actions → Repair"
@@ -17740,6 +17767,9 @@ def health_report(state: dict) -> tuple[str, int]:
     lines = []
     for r in rows:
         flag = health_flag(r)
+        if flag == "⏸":
+            lines.append(f"⏸ {r['name']} ({r['kind']}): not checked (switched off)")
+            continue
         lines.append(f"{flag} {r['name']} ({r['kind']}): last success {fmt_age(r['age'])}"
                      + (f", size {human_size(r['size'])}" if r["size"] else "")
                      + (f" ({r['growth']})" if r["growth"] else "") + (f" — check {r['check']}" if r["check"] else ""))
@@ -18184,6 +18214,252 @@ def install_watch_timer(state: dict) -> tuple[bool, str]:
 
 
 
+def discover_watchables(have: set) -> list[tuple[str, str, str]]:
+    """Containers and VMs on this computer that aren't watched yet: (type, name, cli)."""
+    found = []
+    for cli in ("docker", "podman"):
+        if shutil.which(cli):
+            rc, out = _run_quiet([cli, "ps", "-a", "--format", "{{.Names}}"], timeout=20)
+            found += [("container", n, cli) for n in out.split() if rc == 0 and ("container", n) not in have]
+    if shutil.which("virsh"):
+        rc, out = _run_quiet(["virsh", "-c", "qemu:///system", "list", "--all", "--name"], timeout=20)
+        found += [("vm", n, "") for n in out.split() if rc == 0 and ("vm", n) not in have]
+    return found
+
+
+def health_jobs(state: dict) -> list[tuple[str, dict]]:
+    """The backup jobs the health checks look at."""
+    return [("restic", j) for j in state.get("restic_jobs", [])] + \
+        [(j.get("engine", "borg"), j) for j in state.get("backup_jobs", [])] + \
+        [("backrest", j) for j in state.get("backrest_jobs", [])]
+
+
+MON_ICON = {"up": "🟢", "down": "🔴", "pending": "🟡", "paused": "⏸", "unknown": "⚪"}
+
+
+def monitor_rows(state: dict, ws: dict | None = None) -> list[dict]:
+    ws = load_watch_state() if ws is None else ws
+    now, out = time.time(), []
+    for m in state.get("monitors", []):
+        st = ws.get(m["id"], {})
+        on = m.get("enabled", True)
+        hist = st.get("hist", "")
+        since = st.get("up_since") or st.get("down_since")
+        out.append({"name": m["name"], "type": m["type"],
+                    "type_label": WATCH_TYPES.get(m["type"], m["type"]).split(" ", 1)[-1], "target": m["target"],
+                    "status": (st.get("status") or "unknown") if on else "paused", "enabled": on,
+                    "detail": st.get("detail") or "", "ms": st.get("ms"),
+                    "uptime": round(100 * hist.count("1") / len(hist), 2) if hist else None,
+                    "for_s": round(now - since) if since and on else None, "last_check": st.get("last_check")})
+    return out
+
+
+def everything_report(state: dict) -> tuple[str, int]:
+    """📄 Health report of everything: monitors, backups, space. (text, how many need attention)"""
+    lines = [f"Health report — {socket.gethostname()}, {time.strftime('%Y-%m-%d %H:%M')}", ""]
+    bad = 0
+    mons = monitor_rows(state)
+    if mons:
+        down = [m for m in mons if m["status"] == "down"]
+        bad += len(down)
+        lines.append(f"🚦 Monitors — {len(mons)}" + (f", 🔴 {len(down)} down" if down else ", none down"))
+        for m in mons:
+            how = ("paused — not checked" if not m["enabled"] else
+                   f"{m['status']} for {_fmt_dur(m['for_s'])}" if m["for_s"] is not None else m["status"])
+            lines.append(f"  {MON_ICON.get(m['status'], '⚪')} {m['name']} ({m['type_label']}) — {how}"
+                         + (f", {m['uptime']}% up over its last checks" if m["uptime"] is not None and m["enabled"] else "")
+                         + (f": {m['detail']}" if m["detail"] and m["status"] in ("down", "pending") else ""))
+        lines.append("")
+    text, nb = health_report(state)
+    bad += nb
+    lines += ["🛟 Backups" + (f" — {nb} need attention" if nb else ""), *("  " + x for x in text.splitlines()), ""]
+    try:
+        fc = [r for r in disk_forecast(state) if r["days"] is not None or r["free"] is not None]
+    except Exception:  # noqa: BLE001
+        fc = []
+    if fc:
+        lines += ["💾 Space at the destinations", *("  " + x for x in forecast_text(fc).splitlines()), ""]
+    return "\n".join(lines).rstrip() + "\n", bad
+
+
+# --- 🌐 status web page: opt-in, read-only, password-protected ---
+STATUS_UNIT = "backupmanager-status"
+STATUS_KEY = CONFIG_DIR / "status-web.key"
+STATUS_DEFAULTS = {"enabled": False, "bind": "127.0.0.1", "port": 8787, "show_targets": False}
+
+
+def status_cfg(state: dict) -> dict:
+    return {**STATUS_DEFAULTS, **(state.get("status_web") or {})}
+
+
+def status_password(new: bool = False) -> str:
+    if not new:
+        try:
+            k = STATUS_KEY.read_text().strip()
+            if k:
+                return k
+        except OSError:
+            pass
+    k = secrets.token_urlsafe(15)
+    STATUS_KEY.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(STATUS_KEY, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(k + "\n")
+    return k
+
+
+def status_data(state: dict, show_targets: bool | None = None) -> dict:
+    show = status_cfg(state)["show_targets"] if show_targets is None else show_targets
+    mons = monitor_rows(state)
+    if not show:
+        for m in mons:
+            m.pop("target", None)
+            m["detail"] = "" if m["type"] in ("http", "tcp", "ping") else m["detail"]
+    backups = [{"name": r["name"], "kind": r["kind"], "flag": health_flag(r), "schedule": r["schedule"],
+                "last_success": r["last_success"], "last_ok": r["last_ok"], "checked": not r.get("off"),
+                "overdue": r["stale"]} for r in backup_health(state)]
+    down = sum(m["status"] == "down" for m in mons)
+    bbad = sum(b["flag"] in ("❌", "⚠️") for b in backups)
+    return {"app": "backupmanager", "version": APP_VERSION, "host": socket.gethostname(), "time": int(time.time()),
+            "ok": not down and not bbad, "monitors_down": down, "backups_need_attention": bbad,
+            "monitors": mons, "backups": backups}
+
+
+def status_html(d: dict) -> str:
+    import html as _h
+    e = _h.escape
+    col = {"up": "#2e9e5b", "down": "#d64545", "pending": "#d6a645"}
+    when = lambda t: fmt_age((time.time() - t) / 86400) if t else "never"  # noqa: E731
+    mrows = "".join(
+        f"<tr><td><span class=dot style='background:{col.get(m['status'], '#888')}'></span>{e(m['status'])}</td>"
+        f"<td>{e(m['name'])}</td><td>{e(m['type_label'])}</td>"
+        f"<td>{'' if m['uptime'] is None else str(m['uptime']) + '%'}</td>"
+        f"<td>{_fmt_dur(m['for_s']) if m['for_s'] is not None else ''}</td>"
+        f"<td>{'' if not m.get('ms') else str(round(m['ms'])) + ' ms'}</td><td class=dim>{e(m['detail'])}</td></tr>"
+        for m in d["monitors"]) or "<tr><td colspan=7 class=dim>No monitors.</td></tr>"
+    brows = "".join(
+        f"<tr><td>{e(b['flag'])}</td><td>{e(b['name'])}</td><td>{e(b['kind'])}</td><td>{e(b['schedule'])}</td>"
+        f"<td>{e(when(b['last_success'])) if b['checked'] else 'not checked'}</td></tr>"
+        for b in d["backups"]) or "<tr><td colspan=5 class=dim>No backup jobs.</td></tr>"
+    head = ("✅ All good" if d["ok"] else
+            f"⚠️ {d['monitors_down']} down · {d['backups_need_attention']} backup(s) need attention")
+    return f"""<!DOCTYPE html><html lang=en><head><meta charset=utf-8><meta http-equiv=refresh content=30>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>{e(d['host'])} — status</title><style>
+body{{font:15px system-ui,sans-serif;margin:2rem auto;max-width:60rem;padding:0 1rem;color:#222;background:#fafafa}}
+@media(prefers-color-scheme:dark){{body{{color:#ddd;background:#16181c}}td,th{{border-color:#333!important}}}}
+table{{border-collapse:collapse;width:100%;margin:.5rem 0 2rem}}td,th{{text-align:left;padding:.4rem .6rem;
+border-bottom:1px solid #ddd}}th{{font-size:.8rem;text-transform:uppercase;opacity:.6}}.dim{{opacity:.6}}
+.dot{{display:inline-block;width:.7rem;height:.7rem;border-radius:50%;margin-right:.4rem}}h1{{margin-bottom:.2rem}}
+</style></head><body><h1>{e(d['host'])}</h1><p>{e(head)} <span class=dim>· updated
+{time.strftime('%H:%M:%S', time.localtime(d['time']))} · refreshes every 30 s · read-only</span></p>
+<h2>🚦 Monitors</h2><table><tr><th>Status</th><th>Name</th><th>Type</th><th>Uptime</th><th>For</th><th>Response</th>
+<th>Detail</th></tr>{mrows}</table><h2>🛟 Backups</h2><table><tr><th></th><th>Job</th><th>Tool</th><th>Schedule</th>
+<th>Last success</th></tr>{brows}</table><p class=dim>backupmanager {e(d['version'])} · JSON: /api/status</p>
+</body></html>"""
+
+
+def make_status_server(bind: str, port: int, key: str, state_fn=None):
+    """The read-only status server (not started). / = the page, /api/status = JSON, /healthz = 'ok' (no password)."""
+    import base64
+    import hmac
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    state_fn = state_fn or load_state
+    cache: dict = {"t": 0.0, "d": None}
+    lock = threading.Lock()
+
+    def data() -> dict:
+        with lock:
+            if cache["d"] is None or time.time() - cache["t"] > 15:
+                cache["d"], cache["t"] = status_data(state_fn()), time.time()
+            return cache["d"]
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version, sys_version = "backupmanager-status", ""
+
+        def log_message(self, *_a) -> None:
+            pass
+
+        def _send(self, code: int, body: str, ctype: str, extra: dict | None = None) -> None:
+            b = body.encode()
+            self.send_response(code)
+            for k, v in {"Content-Type": ctype, "Content-Length": str(len(b)), "Cache-Control": "no-store",
+                         "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
+                         "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+                         **(extra or {})}.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(b)
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path == "/healthz":
+                return self._send(200, "ok\n", "text/plain")
+            auth, given = self.headers.get("Authorization", ""), ""
+            try:
+                if auth.startswith("Basic "):
+                    given = base64.b64decode(auth[6:]).decode().partition(":")[2]
+                elif auth.startswith("Bearer "):
+                    given = auth[7:].strip()
+            except Exception:  # noqa: BLE001
+                given = ""
+            if not given or not hmac.compare_digest(given.encode(), key.encode()):
+                time.sleep(0.5)
+                return self._send(401, "Password needed\n", "text/plain",
+                                  {"WWW-Authenticate": 'Basic realm="backupmanager status"'})
+            if path in ("/api/status", "/api/status.json"):
+                return self._send(200, json.dumps(data(), indent=1), "application/json")
+            if path in ("/", "/index.html"):
+                return self._send(200, status_html(data()), "text/html; charset=utf-8")
+            return self._send(404, "Not found\n", "text/plain")
+
+    return ThreadingHTTPServer((bind, int(port)), Handler)
+
+
+def run_status_web() -> int:
+    cfg = status_cfg(load_state())
+    try:
+        srv = make_status_server(cfg["bind"], cfg["port"], status_password())
+    except OSError as e:
+        print(f"The status page can't listen on {cfg['bind']}:{cfg['port']}: {e}", file=sys.stderr)
+        return 1
+    print(f"Status page: http://{cfg['bind']}:{cfg['port']}/", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def install_status_web(state: dict, wait: float = 1.5) -> tuple[bool, str]:
+    cfg = status_cfg(state)
+    svc = SYSTEMD_USER_DIR / f"{STATUS_UNIT}.service"
+    if not cfg["enabled"]:
+        if svc.exists():
+            run_systemctl_user("disable", "--now", f"{STATUS_UNIT}.service")
+            svc.unlink(missing_ok=True)
+            run_systemctl_user("daemon-reload")
+        return True, "The status web page is off."
+    ok, err = install_job_script_copy()
+    if not ok:
+        return False, err
+    status_password()
+    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    svc.write_text("[Unit]\nDescription=backupmanager: status web page (read-only)\n\n"
+                   f"[Service]\nExecStart={py} {CFGBAK_JOB_BIN} --status-web\nRestart=on-failure\nRestartSec=15\n"
+                   "NoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n")
+    run_systemctl_user("daemon-reload")
+    run_systemctl_user("enable", f"{STATUS_UNIT}.service")
+    ok, out = run_systemctl_user("restart", f"{STATUS_UNIT}.service")
+    time.sleep(wait)
+    active = run_systemctl_user("is-active", f"{STATUS_UNIT}.service")[1].strip() == "active"
+    if not (ok and active):
+        why = _run_quiet(["journalctl", "--user", "-u", f"{STATUS_UNIT}.service", "-n", "3", "--no-pager", "-o", "cat"],
+                         timeout=10)[1].strip()
+        return False, f"It didn't start: {(why or out).strip()[-300:]}"
+    return True, f"Running on {cfg['bind']}:{cfg['port']}."
+
+
 def run_health_alerts() -> int:
     state = load_state()
     write_prom_metrics(state)
@@ -18202,7 +18478,7 @@ def run_health_alerts() -> int:
             send_notifications(state, f"💾 A backup destination fills up soon on {host}", forecast_text(soon),
                                source="Space forecast")
     if cfg.get("digest") and time.strftime("%a") == cfg.get("digest_day", "Mon"):
-        text, nbad = health_report(state)
+        text, nbad = everything_report(state)
         send_notifications(state, f"📰 Weekly backup summary — {host}" + (f" ({nbad} need attention)" if nbad else ""),
                            text, ok=not nbad, source="Weekly summary")
     if cfg.get("monthly") and time.strftime("%d") == "01":
@@ -18826,7 +19102,7 @@ def apply_os_alerts(state: dict) -> tuple[bool, str]:
         return True, "OS error alerts are off."
     nc = notify_cfg(state)
     if not ((cfg["webhook"] or state.get("discord_webhook", "")).strip() or nc.get("ntfy_url") or
-            nc.get("gotify_url") or nc.get("email_to")):
+            nc.get("gotify_url") or nc.get("email_to") or notify_secrets().get("webhook_url")):
         return False, ("Set up somewhere to send them first: a Discord webhook (here, or the global one), or ntfy / "
                        "Gotify / email under 🔔 Notifications.")
     write_os_alerts_script(state)
@@ -23593,7 +23869,7 @@ def sec_checks(state: dict) -> list[dict]:
                 break
     # everything-wide
     has_channel = bool(state.get("discord_webhook") or cfg.get("ntfy_url") or cfg.get("gotify_url") or
-                       cfg.get("email_to") or any(j.get("webhook") for _k, j in all_jobs(state)))
+                       cfg.get("email_to") or notify_secrets().get("webhook_url") or any(j.get("webhook") for _k, j in all_jobs(state)))
     if all_jobs(state) and not has_channel:
         add("⚠️", "", None, "Nobody is told when a backup fails",
             "Backups often stop silently (full disk, expired cloud login) and it's noticed months later.",
@@ -24119,6 +24395,11 @@ LAB_EXERCISES: list[dict] = [
         ("💥 › The cloud goes offline: about a minute later the inbox gets '🔴 … is down'. docker stop labdb does "
          "the same for the container. Undo / docker start labdb — and '🟢 … is back after …' arrives.",
          "view-uptime", ""),
+        ("@@MENU:view-uptime@@ › ✅ What's Checked: untick labdb (paused, no alerts), then 📄 Health Report › Show "
+         "it — monitors, backups and space in one text. Tick labdb again.", "view-uptime", ""),
+        ("@@MENU:view-uptime@@ › 🌐 Status Web Page: switch it on (only this computer), then in a terminal: "
+         "curl -u status:PASSWORD http://localhost:8787/api/status — the JSON n8n or Home Assistant would read.",
+         "view-uptime", "statusweb"),
         ("Apprise reaches 100+ services with one setting. Try it with the lab's inbox: Apprise URL  "
          "ntfy://lab-cloud:8080/lab-alerts  then 🧪 Send Test.", "view-notify", "apprise")]},
     {"id": "dr", "title": "Full disaster recovery", "where": "your computer → lab-main", "tasks": [
@@ -24556,6 +24837,8 @@ def lab_check(cid: str, state: dict) -> bool:
             return Path(os.path.expanduser(notify_cfg(state).get("prom_path") or str(PROM_FILE))).exists()
         if kind == "apprise":
             return bool(notify_secrets().get("apprise_urls"))
+        if kind == "statusweb":
+            return bool(status_cfg(state)["enabled"])
         if kind == "pwpage":
             return bool(state.get("pw_page_made"))
         if kind == "uninstalled":
@@ -26147,6 +26430,10 @@ class BackupManagerApp(App):
                     yield Button("▶ Check All Now", id="btn-up-check")
                     yield Button("▶ Start Checking", id="btn-up-start")
                     yield Button("🔔 Where Alerts Go…", id="btn-up-notify")
+                with Horizontal(classes="toolbar"):
+                    yield Button("✅ What's Checked…", id="btn-up-switches")
+                    yield Button("📄 Health Report…", id="btn-up-report")
+                    yield Button("🌐 Status Web Page (opt-in)…", id="btn-up-web")
                 yield DataTable(id="up-table")
             with Vertical(id="view-backups", classes="view-pane"):
                 yield Label("[bold]📋 All my backups[/bold] — every job, whatever tool makes it: what it protects, "
@@ -31375,6 +31662,7 @@ class BackupManagerApp(App):
             f"Email:                {cfg['email_to'] or '—'}" + (f" via {cfg['smtp_host']}:{cfg['smtp_port']}" if cfg['smtp_host'] else ""),
             f"Apprise:              {len(sec.get('apprise_urls', '').split())} service(s)" + (
                 "" if not sec.get("apprise_urls") or shutil.which("apprise") else " — ⚠️ apprise isn't installed"),
+            f"Webhook (n8n…):       {'set' if sec.get('webhook_url') else '—'}",
             f"Prometheus metrics:   {PROM_FILE if cfg.get('prometheus') else 'off'}",
             "",
             f"Successful backups:   {'notify' if cfg['on_success'] else 'only failures are sent'} (ntfy / Gotify / email)",
@@ -31496,6 +31784,10 @@ class BackupManagerApp(App):
                                       "URL of each). Needs the apprise program."},
             {"kind": "input", "id": "apprise_urls", "label": "Apprise URLs (blank = keep; 'off' = remove):",
              "value": "", "password": True},
+            {"kind": "note", "value": "[bold]Webhook[/bold] — n8n, Home Assistant, Node-RED, Zapier, Make…: every "
+                                      "alert is sent as JSON (title, text, ok, source, host, time) to this address."},
+            {"kind": "input", "id": "webhook_url", "label": "Webhook URL (blank = keep; 'off' = remove):", "value": "",
+             "password": True},
             {"kind": "checkbox", "id": "prometheus", "value": bool(cfg.get("prometheus")),
              "label": "📈 Write Prometheus metrics (for node_exporter's textfile collector) after every backup"},
             {"kind": "input", "id": "prom_path", "label": "   metrics file:", "value": cfg.get("prom_path") or str(PROM_FILE)},
@@ -31552,6 +31844,9 @@ class BackupManagerApp(App):
                 return wp
             if v.get("force_global") and not v.get("discord_webhook", "").strip():
                 return "The override needs a universal webhook to send to."
+            wu = v.get("webhook_url", "").strip()
+            if wu and wu.lower() != "off" and not wu.startswith(("https://", "http://")):
+                return "The webhook URL must start with https:// or http://"
             for k in ("ntfy_url", "gotify_url"):
                 if v[k].strip() and not v[k].strip().startswith(("https://", "http://")):
                     return f"{k.split('_')[0]} URL must start with https:// or http://"
@@ -31579,6 +31874,10 @@ class BackupManagerApp(App):
             for k in ("ntfy_token", "gotify_token", "smtp_pass"):
                 if v[k]:
                     sec2[k] = v[k]
+            if v.get("webhook_url", "").strip().lower() == "off":
+                sec2.pop("webhook_url", None)
+            elif v.get("webhook_url", "").strip():
+                sec2["webhook_url"] = v["webhook_url"].strip()
             if v.get("apprise_urls", "").strip().lower() == "off":
                 sec2.pop("apprise_urls", None)
             elif v.get("apprise_urls", "").strip():
@@ -36216,14 +36515,7 @@ class BackupManagerApp(App):
 
     def _up_discover(self) -> None:
         have = {(m["type"], m["target"]) for m in self.state.get("monitors", [])}
-        found = []
-        for cli in ("docker", "podman"):
-            if shutil.which(cli):
-                rc, out = _run_quiet([cli, "ps", "-a", "--format", "{{.Names}}"], timeout=20)
-                found += [("container", n, cli) for n in out.split() if rc == 0 and ("container", n) not in have]
-        if shutil.which("virsh"):
-            rc, out = _run_quiet(["virsh", "-c", "qemu:///system", "list", "--all", "--name"], timeout=20)
-            found += [("vm", n, "") for n in out.split() if rc == 0 and ("vm", n) not in have]
+        found = discover_watchables(have)
         if not found:
             self._result("🔍 Find containers & VMs", True, "Nothing new found (or docker / podman / virsh can't be asked "
                          "as you — then add them by name).")
@@ -36279,6 +36571,174 @@ class BackupManagerApp(App):
                 (("▶ Resume watching" if not m.get("enabled", True) else "⏸ Pause (e.g. during maintenance)"), toggle),
                 ("🗑 Remove", lambda: self._confirm(f"Stop watching {m['name']}?", "Its history goes too.", "Remove",
                                                     remove, variant="warning"))]
+
+    def _up_switches(self) -> None:
+        """✅ Switch the health checks of every monitor and backup job on or off — and watch new containers / VMs."""
+        mons = self.state.get("monitors", [])
+        jobs = health_jobs(self.state)
+        found = discover_watchables({(m["type"], m["target"]) for m in mons})
+        groups = [("container", "🐳 Containers"), ("vm", "🖥 Virtual machines"), ("service", "⚙️ Services"),
+                  ("ping", "📶 Hosts"), ("tcp", "🔌 Ports"), ("http", "🌐 Web pages")]
+        fields = [{"kind": "note", "value": "Ticked = checked. Unticked monitors are paused (no checks, no alerts — "
+                                            "e.g. during maintenance); unticked backup jobs are left out of the "
+                                            "overdue alerts, the health report and the status page (a job's own "
+                                            "failure message still comes)."},
+                  {"kind": "select", "id": "all", "label": "Quick:", "value": "ticks",
+                   "options": [("Use the ticks below", "ticks"), ("Switch everything on", "on"),
+                               ("Pause every monitor (maintenance)", "pause"), ("Switch everything off", "off")]}]
+        for t, label in groups:
+            ms = [(i, m) for i, m in enumerate(mons) if m["type"] == t]
+            fs = [(i, f) for i, f in enumerate(found) if f[0] == t]
+            if not ms and not fs:
+                continue
+            fields.append({"kind": "note", "value": f"[bold]{label}[/bold]"})
+            fields += [{"kind": "checkbox", "id": f"m{i}", "value": m.get("enabled", True),
+                        "label": f"{m['name']}" + (f"  ({m['target']})" if m["target"] != m["name"] else "")}
+                       for i, m in ms]
+            fields += [{"kind": "checkbox", "id": f"n{i}", "value": False,
+                        "label": f"{n}  [dim](not watched yet — tick to watch)[/dim]"} for i, (_t, n, _c) in fs]
+        if jobs:
+            fields.append({"kind": "note", "value": "[bold]🛟 Backup jobs[/bold]"})
+            fields += [{"kind": "checkbox", "id": f"j{i}", "value": not j.get("health_off"),
+                        "label": f"{j.get('plan_id') or j['name']}  [dim]({'restic (Backrest)' if k == 'backrest' else k})[/dim]"}
+                       for i, (k, j) in enumerate(jobs)]
+        if len(fields) == 2:
+            self._result("✅ What's checked", True, "Nothing to check yet — add a monitor or a backup job first.")
+            return
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            mode = v.get("all", "ticks")
+            for i, m in enumerate(mons):
+                m["enabled"] = {"on": True, "pause": False, "off": False}.get(mode, bool(v.get(f"m{i}")))
+            for i, (_k, j) in enumerate(jobs):
+                if {"on": True, "pause": not j.get("health_off"), "off": False}.get(mode, bool(v.get(f"j{i}"))):
+                    j.pop("health_off", None)
+                else:
+                    j["health_off"] = True
+            add = [{"id": secrets.token_hex(4), "type": t, "name": n, "target": n, "cli": cli, "grace_min": 3,
+                    "repeat_h": 6, "every_min": 1, "enabled": True}
+                   for i, (t, n, cli) in enumerate(found) if v.get(f"n{i}") or mode == "on"]
+            mons.extend(add)
+            self.state["monitors"] = mons
+            save_state(self.state)
+            ok, msg = install_watch_timer(self.state)
+            on_m = sum(m.get("enabled", True) for m in mons)
+            on_j = sum(not j.get("health_off") for _k, j in jobs)
+            log_activity("Uptime", f"Health checks: {on_m}/{len(mons)} monitors, {on_j}/{len(jobs)} backup jobs", msg)
+            self._up_refresh()
+            if add:
+                self._up_check_now(add)
+            self.set_status(f"✅ Checking {on_m} of {len(mons)} monitor(s) and {on_j} of {len(jobs)} backup job(s). "
+                            + msg)
+        self.push_screen(FormModal("✅ What's checked", fields, "Save", "success"), go)
+
+    def _up_report(self) -> None:
+        """📄 One health report of everything — read it, save it or send it."""
+        def make(then) -> None:
+            self.set_status("📄 Putting the health report together…")
+
+            def w() -> None:
+                text, bad = everything_report(self.state)
+                self.call_from_thread(then, text, bad)
+            self.run_worker(w, thread=True, group="report")
+
+        def show(text: str, bad: int) -> None:
+            self.set_status("")
+            self._show_text("📄 Health report" + (f" — {bad} need attention" if bad else " — all good"), text)
+
+        def save(text: str, _bad: int) -> None:
+            p = HOME / f"backupmanager-health-{time.strftime('%Y-%m-%d-%H%M')}.txt"
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(text)
+            self._result("📄 Health report", True, f"Saved: {p}\n\n{text[:1500]}")
+
+        def send(text: str, bad: int) -> None:
+            def w() -> None:
+                errs = send_notifications(self.state, f"📄 Health report — {socket.gethostname()}" +
+                                          (f" ({bad} need attention)" if bad else ""), text, ok=not bad,
+                                          source="Health report")
+                self.call_from_thread(self._result, "📄 Health report", not errs,
+                                      "Sent." if not errs else "Not everywhere:\n" + "\n".join(errs))
+            self.run_worker(w, thread=True, group="report-send")
+        self._menu_fns("📄 Health report — monitors, backups, space", [
+            ("👀 Show it", lambda: make(show)), ("💾 Save it to a file in your home folder", lambda: make(save)),
+            ("📨 Send it now (🔔 Notifications)", lambda: make(send)),
+            ("🗓 Send it every week… (🔔 Notifications › Weekly summary)", lambda: self._switch_to_view("view-notify"))])
+
+    def _up_web(self) -> None:
+        """🌐 The opt-in status web page."""
+        cfg = status_cfg(self.state)
+        fields = [
+            {"kind": "note", "value": "A read-only page with every monitor and backup and how it's doing — like Uptime "
+                                      "Kuma's status page — plus the same as JSON at /api/status (for n8n, Home "
+                                      "Assistant, Homepage, Grafana…). Nothing can be changed from it. It's off "
+                                      "unless you switch it on here."},
+            {"kind": "checkbox", "id": "enabled", "value": cfg["enabled"], "label": "🌐 Switch the status web page on"},
+            {"kind": "select", "id": "bind", "label": "Who can open it:", "value": cfg["bind"],
+             "options": [("Only this computer (127.0.0.1) — from elsewhere: ssh -L 8787:localhost:8787 this-computer",
+                          "127.0.0.1"), ("Every device on my network (0.0.0.0)", "0.0.0.0")]},
+            {"kind": "input", "id": "port", "label": "Port:", "value": str(cfg["port"])},
+            {"kind": "checkbox", "id": "show_targets", "value": cfg["show_targets"],
+             "label": "Show what each monitor points at (addresses, URLs) — off: names and status only"},
+            {"kind": "checkbox", "id": "new_pw", "value": False,
+             "label": "🔑 Make a new password (the old one stops working)"},
+            {"kind": "note", "value": "[dim]It always asks for a password (shown after you save). It's plain http: "
+                                      "keep it on your own network, never forward it to the internet — put it behind "
+                                      "a reverse proxy with HTTPS if you need that. Your firewall isn't touched: if "
+                                      "one blocks the port, opening it is up to you.[/dim]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if not v["port"].strip().isdigit() or not 1024 <= int(v["port"]) <= 65535:
+                return "The port is a number from 1024 to 65535."
+            return None
+
+        def apply(v: dict) -> None:
+            self.state["status_web"] = {"enabled": bool(v["enabled"]), "bind": v["bind"], "port": int(v["port"]),
+                                        "show_targets": bool(v["show_targets"])}
+            save_state(self.state)
+            pw = status_password(new=bool(v.get("new_pw"))) if v["enabled"] or v.get("new_pw") else ""
+            self.set_status("🌐 Starting the status page…" if v["enabled"] else "🌐 Switching the status page off…")
+
+            def w() -> None:
+                ok, msg = install_status_web(self.state)
+                log_activity("Status page", "on" if v["enabled"] else "off", msg)
+                if not v["enabled"]:
+                    self.call_from_thread(self._result, "🌐 Status web page", ok, msg)
+                    return
+                port = int(v["port"])
+                hosts = ["localhost"]
+                if v["bind"] == "0.0.0.0":
+                    hosts += [a for a in _run_quiet(["hostname", "-I"], timeout=5)[1].split() if ":" not in a][:3]
+                urls = "\n".join(f"   http://{h}:{port}/" for h in hosts)
+                linger = "" if linger_enabled() else (
+                    "\n\nℹ️ Like the uptime checks, it runs while you're logged in. On a server, keep it running "
+                    "with:  sudo loginctl enable-linger $USER")
+                self.call_from_thread(
+                    self._result, "🌐 Status web page", ok,
+                    (f"{msg}\n\nOpen:\n{urls}\nUser: anything (e.g. status)   Password: {pw}\n\n"
+                     f"JSON for n8n & co:\n   curl -u status:{pw} http://localhost:{port}/api/status\n"
+                     f"   (or the header  Authorization: Bearer {pw})\n"
+                     f"The password is kept in {STATUS_KEY} (only you can read it)." + linger) if ok else msg)
+            self.run_worker(w, thread=True, group="status-web")
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            if v["enabled"] and v["bind"] == "0.0.0.0" and cfg["bind"] != "0.0.0.0":
+                self._confirm("🌐 Open it to your whole network?",
+                              "Every device on your network can then reach the page and try the password, and it "
+                              "names your containers, VMs and backups. The connection isn't encrypted (http), so "
+                              "someone on the same network could read the password on its way. Fine on a home "
+                              "network you trust; on a shared one choose 'Only this computer' and use ssh -L.\n\n"
+                              "Your firewall isn't changed.", "Open it to my network", lambda: apply(v),
+                              variant="warning")
+            else:
+                apply(v)
+        self.push_screen(FormModal("🌐 Status web page", fields, "Save", "success", validate), go)
 
     # ----- 🐞 debug mode & report -----
     def _debug_menu(self) -> None:
@@ -46642,6 +47102,9 @@ class BackupManagerApp(App):
         if bid in ("btn-zrep-open", "btn-brep-open", "btn-srv-zrep", "btn-srv-brep"):
             self._rep_menu("zfs" if bid in ("btn-zrep-open", "btn-srv-zrep") else "btrfs")
             return
+        if bid in ("btn-up-switches", "btn-up-report", "btn-up-web"):
+            {"btn-up-switches": self._up_switches, "btn-up-report": self._up_report, "btn-up-web": self._up_web}[bid]()
+            return
         if bid in ("btn-up-add", "btn-up-discover", "btn-up-check", "btn-up-start", "btn-up-notify"):
             if bid == "btn-up-notify":
                 self._switch_to_view("view-notify")
@@ -47544,6 +48007,8 @@ if __name__ == "__main__":
         sys.exit(run_self_test())
     if "--watch" in sys.argv[1:]:
         sys.exit(run_watch())
+    if "--status-web" in sys.argv[1:]:
+        sys.exit(run_status_web())
     if "--health-alerts" in sys.argv[1:]:
         sys.exit(run_health_alerts())
     if "--restore-drill" in sys.argv[1:]:

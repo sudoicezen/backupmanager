@@ -322,6 +322,23 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.35
+
+- **✅ What's Checked** (🚦 Uptime Monitor): one list of everything the health checks look at — every container,
+  VM, service, host and web page (plus containers / VMs found here that aren't watched yet: tick to watch), and
+  every backup job. Untick to pause a monitor, or to leave a backup job out of overdue alerts, the health report and
+  the status page. Quick choices: everything on, pause every monitor (maintenance), everything off.
+- **📄 Health Report**: monitors (status, for how long, uptime), backups (last success, overdue, size) and space at
+  the destinations in one text — show it, save it, send it now. The weekly summary now covers the monitors too.
+- **🌐 Status Web Page — opt-in, off by default**: a read-only page like Uptime Kuma's status page, refreshing
+  itself, plus JSON at `/api/status` for n8n, Home Assistant, Homepage, Grafana. Always password-protected
+  (Basic or Bearer); "only this computer" by default (`ssh -L 8787:localhost:8787 server` to see it from your
+  desktop); opening it to the network asks first and explains the risk. Addresses and URLs hidden unless you choose
+  to show them. Your firewall isn't changed. Runs as a user service (`backupmanager-status`).
+- **🪝 Webhook channel** (🔔 Notifications): every alert — failed backups, monitors down / back, overdue jobs,
+  reports — is POSTed as JSON (title, text, ok, status, source, host, time) to an n8n / Home Assistant / Node-RED /
+  Zapier / Make webhook.
+
 ### 2026.12.06.34
 
 - **🐞 Debug report** (🩺 Setup Doctor › 🐞 Debug Report / Debug Mode…): one text file to send when something goes

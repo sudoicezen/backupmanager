@@ -459,6 +459,7 @@ def test_monthly_report(tmp_path):
     assert "0 backup job(s)" in txt and nbad == 0
     job = {"name": "mr", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": str(tmp_path / "r"),
            "password_file": "/tmp/p", "schedule": "*-*-* 02:00:00"}
+    from pathlib import Path
     log_dir, slug = BM._job_logs("restic", job)
     Path(log_dir).mkdir(parents=True, exist_ok=True)
     (Path(log_dir) / f"{slug}-2026-12-01_02-00-00.log").write_text("Completed restic backup ok\n=== done\n")

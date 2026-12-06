@@ -531,3 +531,11 @@ async def test_seccheck_and_lab_pages(bm):
             if app.query_one("#sec-table").row_count:
                 break
         assert app.query_one("#sec-table").row_count >= 1
+
+
+def test_lab_dependencies_registered():
+    for d in ("libvirt", "virtinst", "qemu-img"):
+        dep = BM.DEPENDENCY_BY_ID[d]
+        assert {"apt", "dnf", "pacman"} <= set(dep["packages"])
+    assert set(BM.VIEW_TO_DEPS["view-lab"]) >= {"libvirt", "virtinst", "qemu-img"}
+    assert BM.lab_cmd(["true"])[-1].endswith("true")

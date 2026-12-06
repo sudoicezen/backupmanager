@@ -322,6 +322,14 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.13
+
+- **🧪 Practice lab: it gets its own tools ready.** ▶ Build / Start It first checks for libvirt, virt-install,
+  qemu-img, curl and ssh and offers to install what's missing (with your package manager, like every other
+  dependency); then, if needed, explains and offers to start the libvirt service and add you to the 'libvirt'
+  group (the build runs with the group straight away — no logging out first), and warns when hardware
+  virtualization (/dev/kvm) is off. The lab page's dependency button shows the same tools.
+
 ### 2026.12.06.12
 
 **New**

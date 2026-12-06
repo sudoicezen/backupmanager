@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.12"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.13"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -442,6 +442,7 @@ STARTUP_DEPS: list[str] = ["bash", "systemd", "coreutils", "flock"]
 
 VIEW_TO_DEPS: dict[str, list[str]] = {
     "view-home": [],
+    "view-lab": ["libvirt", "virtinst", "qemu-img", "curl", "ssh"],
     "view-remotes": ["rclone"],
     "view-docker": ["docker"],
     "view-podman": ["podman"],
@@ -720,6 +721,20 @@ DEPENDENCIES.append({
                  if os.environ.get("WAYLAND_DISPLAY") else
                  {"apt": "xclip", "dnf": "xclip", "pacman": "xclip", "zypper": "xclip", "apk": "xclip"}),
 })
+DEPENDENCIES.extend([
+    {"id": "libvirt", "bins": ["virsh"], "purpose": "Practice lab: KVM virtual machines (QEMU + libvirt)",
+     "packages": {"apt": "qemu-system-x86 qemu-utils libvirt-daemon-system libvirt-clients",
+                  "dnf": "qemu-kvm qemu-img libvirt", "pacman": "qemu-full libvirt dnsmasq",
+                  "zypper": "qemu-kvm qemu-tools libvirt", "apk": "qemu-system-x86_64 qemu-img libvirt-daemon"},
+     "pm_note": {"*": "After installing, the lab check starts the libvirt service and adds you to the 'libvirt' "
+                      "group (it asks first)."}},
+    {"id": "virtinst", "bins": ["virt-install"], "purpose": "Practice lab: creates the VMs from a cloud image",
+     "packages": {"apt": "virtinst", "dnf": "virt-install", "pacman": "virt-install", "zypper": "virt-install",
+                  "apk": "virt-install"}},
+    {"id": "qemu-img", "bins": ["qemu-img"], "purpose": "Practice lab: the VMs' disk files",
+     "packages": {"apt": "qemu-utils", "dnf": "qemu-img", "pacman": "qemu-img", "zypper": "qemu-tools",
+                  "apk": "qemu-img"}},
+])
 DEPENDENCIES.append({
     "id": "cron",
     "bins": ["crontab"],
@@ -22337,6 +22352,19 @@ def lab_user_data(vm: str, distro: str) -> str:
     return "\n".join(out + run) + "\n"
 
 
+def lab_cmd(cmd: list[str]) -> list[str]:
+    """You were just added to the 'libvirt' group, but this login doesn't have it yet: run with it (sg)."""
+    try:
+        import grp
+        gid = grp.getgrnam("libvirt").gr_gid
+        member = getpass_user() in grp.getgrnam("libvirt").gr_mem
+    except (KeyError, ImportError):
+        return cmd
+    if member and gid not in os.getgroups() and os.geteuid() != 0 and shutil.which("sg"):
+        return ["sg", "libvirt", "-c", shlex.join(cmd)]
+    return cmd
+
+
 def lab_network_xml() -> str:
     hosts = "".join(f"      <host mac='52:54:00:b4:7a:{ip:02x}' name='lab-{n}' ip='{LAB_NET}.{ip}'/>\n"
                     for n, ip, _d in LAB_VMS)
@@ -32192,14 +32220,70 @@ class BackupManagerApp(App):
                 ("Later — I'll run ./lab-up.sh myself", lambda: None)])
         self.push_screen(FormModal("🏗 Create the practice lab", fields, "Write the scripts", "success", validate), go)
 
+    def _lab_preflight(self, then) -> None:
+        """Before building: tools installed (offers to install them), libvirt running, you allowed to use it, KVM."""
+        if not self.require_dep_ids(["libvirt", "virtinst", "qemu-img", "curl", "ssh"],
+                                    "Building the practice lab"):
+            return
+        self._lab_preflight_check(then)
+
+    @work(thread=True, exclusive=True, group="lab")
+    def _lab_preflight_check(self, then) -> None:
+        rc, out = _run_quiet(lab_cmd(["virsh", "-c", "qemu:///system", "list", "--all"]), timeout=30)
+        kvm = os.path.exists("/dev/kvm")
+        if rc == 0:
+            if not kvm:
+                self.call_from_thread(self._confirm, "🐢 No hardware virtualization",
+                                      "/dev/kvm doesn't exist: virtualization is off in the BIOS/UEFI (Intel VT-x / "
+                                      "AMD-V), or this is itself a VM without nested virtualization. The lab still "
+                                      "works, but very slowly (software emulation).", "Build it anyway", then, "warning")
+            else:
+                self.call_from_thread(then)
+            return
+        user = getpass_user()
+        groups = _run_quiet(["id", "-nG", user], timeout=10)[1].split()
+        in_group = "libvirt" in groups or os.geteuid() == 0 or lab_cmd(["x"]) != ["x"]
+        has_group = _run_quiet(["getent", "group", "libvirt"], timeout=10)[0] == 0
+        svc = next((u for u in ("libvirtd", "virtqemud") if _run_quiet(
+            ["systemctl", "list-unit-files", f"{u}.service"], timeout=10)[1].count(f"{u}.service")), "libvirtd")
+        active = _run_quiet(["systemctl", "is-active", f"{svc}.service"], timeout=10)[1].strip() == "active" or \
+            _run_quiet(["systemctl", "is-active", f"{svc}.socket"], timeout=10)[1].strip() == "active"
+        steps: list[list[str]] = []
+        why = []
+        if not active:
+            steps.append(["sudo", "systemctl", "enable", "--now", f"{svc}.socket" if svc == "virtqemud"
+                          else f"{svc}.service"])
+            why.append(f"• start the libvirt service ({svc}) and start it at boot")
+        if has_group and not in_group:
+            steps.append(["sudo", "usermod", "-aG", "libvirt", user])
+            why.append(f"• add you ({user}) to the 'libvirt' group, so the lab runs without root — this applies "
+                       "to new logins; this time the lab is started with it already (sg libvirt)")
+        if not steps:
+            self.call_from_thread(self._result, "🧪 Practice lab", False,
+                                  f"libvirt is installed but doesn't answer:\n{out.strip()[-600:]}\n\nTry: "
+                                  f"sudo systemctl restart {svc} — then build again.")
+            return
+
+        def go() -> None:
+            self._run_terminal_steps(steps, "🧪 Getting libvirt ready for the practice lab")
+            self._lab_preflight_check(then)   # check again (and build) once it answers
+        self.call_from_thread(
+            self._confirm, "🧪 libvirt needs two settings", "To run the lab's VMs, these system settings change:\n"
+            + "\n".join(why) + "\n\nCommands:\n" + "\n".join("  " + shlex.join(c) for c in steps) +
+            "\n\nUndo later: sudo gpasswd -d " + user + " libvirt ; sudo systemctl disable --now " + svc,
+            "Do it", go, "warning")
+
     def _lab_up(self) -> None:
         d = self._lab_dir()
         if not (d / "lab-up.sh").exists():
             self._lab_create()
             return
-        self._run_terminal_steps([["bash", str(d / "lab-up.sh")]],
-                                 "🧪 Building the practice lab — the first time downloads a cloud image and installs "
-                                 "packages in the VMs (5–15 minutes).")
+        self._lab_preflight(self._lab_up_run)
+
+    def _lab_up_run(self) -> None:
+        d = self._lab_dir()
+        self._run_terminal_steps([lab_cmd(["bash", str(d / "lab-up.sh")])], "🧪 Building the practice lab — the first time downloads a cloud image and "
+                                        "installs packages in the VMs (5–15 minutes).")
         self._lab_show()
 
     def _lab_down(self) -> None:
@@ -32210,7 +32294,7 @@ class BackupManagerApp(App):
         self._confirm("🧹 Remove the practice lab?",
                       "Deletes the VMs lab-main, lab-nas and lab-cloud, their disks and snapshots, and the bmlab "
                       f"network. Only the lab — nothing else on this computer. The scripts in {d} stay.",
-                      "🧹 Remove it", lambda: (self._run_terminal_steps([["bash", str(d / "lab-down.sh")]]),
+                      "🧹 Remove it", lambda: (self._run_terminal_steps([lab_cmd(["bash", str(d / "lab-down.sh")])]),
                                                self._lab_show()), variant="error")
 
     def _lab_info(self) -> None:

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.15"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.16"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -331,7 +331,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("Check for Updates", "view-updates"),
         ("Tool Updates (rclone, restic, ZFS…)", "view-toolupdates"),
         ("System Check: Packages & Warnings", "view-syscheck"),
-        ("OS Error Alerts (Discord)", "view-osalerts"),
+        ("OS Error Alerts: Disks, Pools, Services", "view-osalerts"),
         ("Notifications & Backup Alerts", "view-notify"),
         ("♻ Deleted Jobs: Restore", "view-trash"),
         ("📅 Schedule: When Everything Runs (and Clashes)", "view-schedule"),
@@ -14562,7 +14562,8 @@ run. Modules come from the same GitHub repository and release as backupmanager; 
 step. A modules/ folder next to backupmanager.py (e.g. a git clone) is used without downloading, after the same check.
 """,
     "view-osalerts": """
-**OS Error Alerts** send a Discord message when the operating system reports a problem.
+**OS Error Alerts** send a message (Discord, and ntfy / Gotify / email if set up under 🔔 Notifications) when
+the operating system reports a problem.
 
 - **System log errors:** new journal entries with priority *err* or worse since the last check (the first
   check starts from "now", so old history isn't sent). Add words to *Ignore* for noisy, harmless messages.
@@ -17885,10 +17886,15 @@ if [[ "$1" == "--dry-run" ]]; then
     printf '%s\n' "${MSG[@]:-Nothing to report.}"
     exit 0
 fi
-[[ ${#MSG[@]} -eq 0 || -z "$WEBHOOK" ]] && exit 0
+[[ ${#MSG[@]} -eq 0 ]] && exit 0
 TEXT=$(printf '%s\n' "${MSG[@]}" | head -c 1800)
-PAYLOAD=$(python3 -c 'import json,sys; t=sys.stdin.read(); print(json.dumps({"embeds":[{"title":"🚨 OS alert on '"$HOST"'","description":t,"color":15158332}]}))' <<< "$TEXT")
-curl -fsS -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" "$WEBHOOK" >/dev/null
+if [[ -n "$WEBHOOK" ]]; then
+    PAYLOAD=$(python3 -c 'import json,sys; t=sys.stdin.read(); print(json.dumps({"embeds":[{"title":"🚨 OS alert on '"$HOST"'","description":t,"color":15158332}]}))' <<< "$TEXT")
+    curl -fsS -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" "$WEBHOOK" >/dev/null
+fi
+# ntfy / Gotify / email too (whatever is set up under Notifications)
+[[ -f "@@BMBIN@@" ]] && "@@BMPY@@" "@@BMBIN@@" --notify "🚨 OS alert on $HOST" 15158332 "$TEXT" "OS error alerts" "$HOST" >/dev/null 2>&1
+exit 0
 """
 
 
@@ -17914,7 +17920,11 @@ def write_os_alerts_script(state: dict) -> Path:
               .replace("@@UNITS@@", "1" if cfg["failed_units"] else "0")
               .replace("@@DISK@@", str(int(cfg["disk_pct"] or 0)))
               .replace("@@ZFS@@", "1" if cfg["zfs"] else "0")
-              .replace("@@IGNORE@@", _bash_dq(ignore)))
+              .replace("@@IGNORE@@", _bash_dq(ignore))
+              .replace("@@BMBIN@@", _bash_dq(str(CFGBAK_JOB_BIN)))
+              .replace("@@BMPY@@", _bash_dq(str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3")))
+    install_job_script_copy()
+    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
     OS_ALERTS_SCRIPT.write_text(script)
     OS_ALERTS_SCRIPT.chmod(0o755)
@@ -17931,12 +17941,15 @@ def apply_os_alerts(state: dict) -> tuple[bool, str]:
             f.unlink(missing_ok=True)
         run_systemctl_user("daemon-reload")
         return True, "OS error alerts are off."
-    if not (cfg["webhook"] or state.get("discord_webhook", "")).strip():
-        return False, "Set a Discord webhook first (here, or the global one in Global Sync Settings)."
+    nc = notify_cfg(state)
+    if not ((cfg["webhook"] or state.get("discord_webhook", "")).strip() or nc.get("ntfy_url") or
+            nc.get("gotify_url") or nc.get("email_to")):
+        return False, ("Set up somewhere to send them first: a Discord webhook (here, or the global one), or ntfy / "
+                       "Gotify / email under 🔔 Notifications.")
     write_os_alerts_script(state)
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     service.write_text(f"""[Unit]
-Description=backupmanager: OS error alerts to Discord
+Description=backupmanager: OS error alerts
 
 [Service]
 Type=oneshot
@@ -22311,9 +22324,9 @@ LAB_IMAGES = {
 }
 LAB_PACKAGES = {
     "ubuntu": ["zfsutils-linux", "btrfs-progs", "rclone", "restic", "borgbackup", "fuse3", "sshfs", "python3-venv",
-               "sqlite3", "tree", "docker.io", "docker-compose-v2"],
+               "sqlite3", "tree", "docker.io", "docker-compose-v2", "iptables"],
     "debian": ["btrfs-progs", "rclone", "restic", "borgbackup", "fuse3", "sshfs", "python3-venv", "sqlite3", "tree",
-               "docker.io", "docker-compose"],
+               "docker.io", "docker-compose", "iptables"],
 }
 
 
@@ -22344,7 +22357,19 @@ def lab_user_data(vm: str, distro: str) -> str:
                 "      Description=MinIO (the lab's pretend cloud)", "      After=network-online.target",
                 "      [Service]", "      EnvironmentFile=/etc/default/minio",
                 "      ExecStart=/usr/local/bin/minio server $MINIO_OPTS $MINIO_VOLUMES", "      Restart=always",
-                "      [Install]", "      WantedBy=multi-user.target"]
+                "      [Install]", "      WantedBy=multi-user.target",
+                "  - path: /etc/systemd/system/ntfy-lab.service", "    content: |", "      [Unit]",
+                "      Description=ntfy (the lab's alert inbox: open http://192.168.123.12:8080/lab-alerts)",
+                "      After=network-online.target", "      [Service]",
+                "      ExecStart=/usr/local/bin/ntfy serve --listen-http :8080 --base-url http://192.168.123.12:8080 "
+                "--cache-file /var/cache/ntfy-lab.db", "      Restart=always", "      [Install]",
+                "      WantedBy=multi-user.target"]
+        v = LAB_NTFY_VERSION
+        run += [f"  - curl -fsSL https://github.com/binwiederhier/ntfy/releases/download/v{v}/ntfy_{v}_linux_amd64.tar.gz"
+                " | tar -xz -C /tmp",
+                f"  - install -m 755 /tmp/ntfy_{v}_linux_amd64/ntfy /usr/local/bin/ntfy",
+                "  - systemctl daemon-reload",
+                "  - systemctl enable --now ntfy-lab"]
         run += ["  - curl -fsSL -o /usr/local/bin/minio https://dl.min.io/server/minio/release/linux-amd64/minio",
                 "  - curl -fsSL -o /usr/local/bin/mc https://dl.min.io/client/mc/release/linux-amd64/mc",
                 "  - chmod +x /usr/local/bin/minio /usr/local/bin/mc",
@@ -22463,6 +22488,7 @@ The lab is up.
   Pretend cloud: MinIO (S3) at http://$(ip_of cloud):9000 — access key labadmin, secret = the same password
                  buckets: backups (normal), locked (Object Lock: nothing can be deleted for a day)
                  web console: http://$(ip_of cloud):9001
+  Alert inbox:   http://$(ip_of cloud):8080/lab-alerts   (ntfy — open it in your browser)
   Exercises:     README-LAB.md, or 🧪 Practice Lab in backupmanager
   Before the disaster test:  ./lab-snapshot.sh before-dr     Undo:  ./lab-snapshot.sh --revert before-dr
   Remove it all: ./lab-down.sh
@@ -22524,7 +22550,8 @@ LAB_MODE = False          # set by --lab (backupmanager-lab) after lab_env_ok() 
 LAB_VIEWS = {"view-home", "view-ssh", "view-remotes", "view-mounts", "view-syncs", "view-disks", "view-fstab",
              "view-zfs", "view-zfs-snap", "view-btrfs", "view-btrfs-snap", "view-restic", "view-borg",
              "view-docker", "view-modules", "view-recovery", "view-seccheck", "view-ransom", "view-cfgbak",
-             "view-doctor", "view-notify", "view-logs", "view-activity", "view-findfile", "view-schedule"}
+             "view-doctor", "view-notify", "view-logs", "view-activity", "view-findfile", "view-schedule",
+             "view-osalerts", "view-diskhealth"}
 
 # Each task: (what to do, the page it's done on, an automatic check id — "" = you tick it yourself)
 LAB_EXERCISES: list[dict] = [
@@ -22607,6 +22634,23 @@ LAB_EXERCISES: list[dict] = [
         ("Config Backup: schedule one to lab-sftp: — somewhere that isn't lab-main.", "view-cfgbak", "cfgbak"),
         ("🛟 Recovery Scorecard › 🧾 make the disaster-recovery sheet. Copy the repository passwords to your own "
          "computer (they're under ~/.config/backupmanager).", "view-recovery", "drsheet")]},
+    {"id": "faults", "title": "When things break: failures and the alerts they send", "where": "lab-main",
+     "tasks": [
+        ("🔔 Notifications › ⚙️ Configure: ntfy URL http://lab-cloud:8080/lab-alerts — the lab's alert inbox. "
+         "Open http://192.168.123.12:8080/lab-alerts in a browser on your computer, then 🧪 Send Test.",
+         "view-notify", "ntfy"),
+        ("Logs & System › OS Error Alerts: turn them on (every 5 min), with the ZFS and disk-full checks.",
+         "view-osalerts", "osalerts"),
+        ("💥 (in this panel) › Pull out the USB drive. Run the restic job: it refuses to back up to a missing drive "
+         "and the alert lands in the inbox. Then 💥 › Undo.", "view-restic", ""),
+        ("💥 › A disk of the ZFS mirror dies. Within 5 minutes the inbox gets 'ZFS pool problem'; Disk Health shows "
+         "tank DEGRADED — and the data is all still there. Undo, and watch the pool resilver.", "view-diskhealth", ""),
+        ("💥 › Silent corruption — nothing notices. Disk Health › scrub tank: ZFS finds the damaged blocks and "
+         "repairs them from the other half. (This is what a monthly scrub is for.)", "view-diskhealth", ""),
+        ("💥 › The cloud goes offline, then Backup Now: the USB copy succeeds, lab-s3 fails, and the alert says "
+         "which. Look at the Mounts page too. Undo.", "view-restic", ""),
+        ("💥 › The USB drive fills up. Back up: 'no space left', and OS Error Alerts warn about the full disk. "
+         "Undo.", "view-restic", "")]},
     {"id": "dr", "title": "Full disaster recovery", "where": "your computer → lab-main", "tasks": [
         ("On YOUR computer, in the lab folder: ./lab-snapshot.sh before-dr", "view-home", ""),
         ("./lab-rebuild.sh main — lab-main is wiped, its disks too: a dead computer. (This window closes.)",
@@ -22619,6 +22663,101 @@ LAB_EXERCISES: list[dict] = [
 ]
 for _e in LAB_EXERCISES:
     _e["steps"] = "\n".join(f"• {t[0]}" for t in _e["tasks"])
+
+
+LAB_NTFY_VERSION = "2.11.0"
+LAB_NTFY_URL = "http://192.168.123.12:8080/lab-alerts"
+
+# Simulated failures on lab-main (backupmanager-lab only). Every one is undone by "heal".
+LAB_FAULTS = [
+    ("usb-pull", "🔌 Pull out the USB drive", "lab-main-data3 disappears from the system, as if unplugged "
+     "(the virtio device is unbound). Backups to /mnt/usb should refuse — the breadcrumbs notice."),
+    ("disk-fail", "💀 A disk of the ZFS mirror dies", "lab-main-data2 vanishes: the pool 'tank' goes DEGRADED but "
+     "keeps working on the other half. OS Error Alerts and Disk Health report it."),
+    ("corrupt", "☢️ Silent corruption on a mirror disk", "64 MB of random data is written into the middle of "
+     "lab-main-data2 (bit rot). Nothing notices — until a scrub finds and repairs it from the other half."),
+    ("cloud-down", "☁️ The cloud goes offline", "lab-main can't reach MinIO (port 9000 on lab-cloud is blocked). "
+     "Mounts hang or fail, the lab-s3 destination fails, overdue alerts follow. (Alerts on lab-cloud still work.)"),
+    ("nas-down", "🖥 lab-nas goes offline", "Everything to lab-nas is blocked: SFTP syncs, borg over SSH and the "
+     "config backup fail."),
+    ("disk-full", "🧱 The USB drive fills up", "/mnt/usb is filled to the last megabyte. The next backup there fails "
+     "with 'no space left'; OS Error Alerts warn about the full disk."),
+    ("heal", "🩹 Undo every simulated failure", "Plugs the disks back in, unblocks lab-cloud and lab-nas, deletes the "
+     "fill file, brings the pool back (zpool online + clear) and mounts everything in fstab again."),
+]
+
+LAB_FAULT_SH = r'''#!/usr/bin/env bash
+# backupmanager-lab: simulated failures on lab-main. Usage: lab-fault ACTION  (see LAB_FAULTS)
+set -uo pipefail
+[[ -f /etc/backupmanager-lab && "$(hostname)" == lab-main ]] || { echo "Only on the practice lab's lab-main."; exit 2; }
+STATE=/run/bmlab-faults; mkdir -p "$STATE"
+devof() {   # virtio device + block name of a lab disk, by serial
+    for b in /sys/block/vd*; do
+        [[ "$(cat "$b/serial" 2>/dev/null)" == "$1" ]] || continue
+        echo "$(basename "$(readlink -f "$b/device")") $(basename "$b")"; return 0
+    done; return 1
+}
+pull() {
+    local s=$1 dv blk; read -r dv blk < <(devof "$s") || { echo "$s is already gone."; return 0; }
+    { echo "$dv"; lsblk -nro MOUNTPOINT "/dev/$blk" | grep -v '^$'; } > "$STATE/unbound-$s"
+    sync; echo "$dv" > /sys/bus/virtio/drivers/virtio_blk/unbind && echo "$s (/dev/$blk) pulled out."
+}
+block() { iptables -I OUTPUT -d "$1" $2 -m comment --comment bmlab -j REJECT && echo "$1 ${2:-} blocked."; }
+case "${1:-}" in
+    usb-pull)  pull lab-main-data3 ;;
+    disk-fail) pull lab-main-data2 ;;
+    corrupt)
+        d=/dev/disk/by-id/virtio-lab-main-data2
+        [[ -e $d ]] || { echo "lab-main-data2 isn't there (heal first)."; exit 1; }
+        dd if=/dev/urandom of="$d" bs=1M seek=256 count=64 conv=notrunc,fsync status=none && \
+            echo "64 MB of garbage written into lab-main-data2. Run a scrub to see ZFS find and fix it." ;;
+    cloud-down) block 192.168.123.12 "-p tcp --dport 9000" ;;
+    nas-down)   block 192.168.123.11 "" ;;
+    disk-full)
+        mountpoint -q /mnt/usb || { echo "/mnt/usb isn't mounted."; exit 1; }
+        fallocate -l "$(( $(df -B1 --output=avail /mnt/usb | tail -1) - 1048576 ))" /mnt/usb/.bmlab-fill 2>/dev/null || \
+            dd if=/dev/zero of=/mnt/usb/.bmlab-fill bs=1M status=none
+        df -h /mnt/usb | tail -1 ;;
+    heal)
+        for f in "$STATE"/unbound-*; do
+            [[ -f $f ]] || continue
+            tail -n +2 "$f" | while read -r m; do umount -l "$m" 2>/dev/null; done   # the stale mount of the 'yanked' drive
+            head -1 "$f" > /sys/bus/virtio/drivers/virtio_blk/bind 2>/dev/null; rm -f "$f"
+            echo "${f##*/unbound-} plugged back in."
+        done
+        while iptables -S OUTPUT | grep -q 'bmlab'; do
+            iptables -S OUTPUT | grep bmlab | head -1 | sed 's/^-A/-D/' | xargs iptables
+        done; echo "lab-cloud and lab-nas reachable again."
+        rm -f /mnt/usb/.bmlab-fill
+        sleep 2; udevadm settle
+        if command -v zpool >/dev/null && zpool list tank >/dev/null 2>&1; then
+            zpool online tank /dev/disk/by-id/virtio-lab-main-data2 2>/dev/null
+            zpool clear tank; zpool status -x tank
+        fi
+        mount -a 2>/dev/null; echo "Done." ;;
+    status)
+        ls "$STATE" 2>/dev/null | sed 's/^unbound-/pulled out: /'
+        iptables -S OUTPUT | grep bmlab | sed 's/^/blocked: /'
+        [[ -f /mnt/usb/.bmlab-fill ]] && echo "USB drive filled up" ;;
+    *) echo "usage: lab-fault usb-pull|disk-fail|corrupt|cloud-down|nas-down|disk-full|heal|status"; exit 1 ;;
+esac
+'''
+
+
+def lab_fault_run(action: str) -> tuple[bool, str]:
+    """Run a simulated failure on lab-main. Refuses anywhere else (lab mode, VM + marker, host name)."""
+    ok, why = lab_env_ok()
+    if not (LAB_MODE and ok and socket.gethostname().split(".")[0] == "lab-main"):
+        return False, f"Simulated failures only run in backupmanager-lab on lab-main ({why})."
+    if action not in {a for a, _t, _d in LAB_FAULTS} | {"status"}:
+        return False, f"Unknown failure: {action}"
+    try:
+        r = subprocess.run(["sudo", "-n", "bash", "-c", LAB_FAULT_SH, "lab-fault", action], capture_output=True,
+                           text=True, timeout=120)
+        return r.returncode == 0, (r.stdout + r.stderr).strip() or "Done."
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+
 
 
 def lab_env_ok() -> tuple[bool, str]:
@@ -22700,6 +22839,10 @@ def lab_check(cid: str, state: dict) -> bool:
             return any(r.get("append_only") for j in state.get("restic_jobs", []) for r in restic_repos(j))
         if kind == "cfgbak":
             return bool(state.get("cfgbak_jobs"))
+        if kind == "ntfy":
+            return any(h in notify_cfg(state).get("ntfy_url", "") for h in ("lab-cloud", "192.168.123.12"))
+        if kind == "osalerts":
+            return bool(os_alerts_settings(state).get("enabled"))
         if kind == "drsheet":
             return bool(list(Path.home().glob("backupmanager-recovery-sheet-*.html")))
     except Exception:  # noqa: BLE001
@@ -22720,7 +22863,7 @@ accounts or backups.
 |---|---|---|---|
 | lab-main | {LAB_NET}.10 | 3 | the 'new computer' you set up from scratch (ZFS mirror + a pretend USB drive) |
 | lab-nas | {LAB_NET}.11 | 2 | a second computer: SSH, Btrfs RAID1, borg and SFTP target |
-| lab-cloud | {LAB_NET}.12 | 1 | the pretend cloud: MinIO (S3), buckets `backups` and `locked` (Object Lock) |
+| lab-cloud | {LAB_NET}.12 | 1 | the pretend cloud: MinIO (S3), buckets `backups` and `locked` (Object Lock); and the alert inbox (ntfy, http://{LAB_NET}.12:8080/lab-alerts) |
 
 User `lab` on every VM; its password is in `lab-password`, the SSH key in `id_lab`.
 
@@ -23782,6 +23925,7 @@ class BackupManagerApp(App):
                     yield Button("◀", id="btn-tutor-prev")
                     yield Button("▶ Take me there", variant="primary", id="btn-tutor-go")
                     yield Button("✔", variant="success", id="btn-tutor-tick")
+                    yield Button("💥", variant="error", id="btn-tutor-break")
                     yield Button("▶▶", id="btn-tutor-next")
         with ContentSwitcher(initial="view-home", id="content-switcher"):
             with Vertical(id="view-home", classes="view-pane"):
@@ -28109,8 +28253,13 @@ class BackupManagerApp(App):
         cfg = os_alerts_settings(self.state)
         active = run_systemctl_user("is-active", f"{OS_ALERTS_UNIT}.timer")[1].strip() == "active"
         parts = [f"Timer: {'[green]running[/green]' if active else '[yellow]off[/yellow]'}"]
+        nc = notify_cfg(self.state)
+        others = [n for n, k in (("ntfy", "ntfy_url"), ("Gotify", "gotify_url"), ("email", "email_to")) if nc.get(k)]
         if not (cfg["webhook"] or self.state.get("discord_webhook")):
-            parts.append("[yellow]no Discord webhook set yet[/yellow]")
+            parts.append(f"sent to: {', '.join(others)}" if others else
+                         "[yellow]nowhere to send them yet — a Discord webhook here, or 🔔 Notifications[/yellow]")
+        elif others:
+            parts.append(f"also sent to: {', '.join(others)}")
         if cfg["journal"] and not journal_readable():
             parts.append("[yellow]your user can't read the system log — run "
                          "`sudo usermod -aG systemd-journal $USER`, then log out and back in[/yellow]")
@@ -32537,6 +32686,24 @@ class BackupManagerApp(App):
                 (("⬜ Mark as not done" if e["id"] in done else "✅ Mark as done"), toggle)]
 
     # ----- 🧪 lab guide panel (backupmanager-lab only) -----
+    def _tutor_break(self) -> None:
+        def pick(a: str, title: str, desc: str) -> None:
+            def run() -> None:
+                def w() -> None:
+                    ok, out = lab_fault_run(a)
+                    log_activity("Lab", f"Simulated failure: {title}", out)
+                    self.call_from_thread(self._result, f"💥 {title}", ok, out + (
+                        "" if a == "heal" or not ok else "\n\n💥 › 🩹 Undo every simulated failure puts it right."))
+                self.run_worker(w, thread=True, group="lab-fault")
+            self._confirm(title, desc + "\n\nOnly lab-main's lab disks and its connections to the other lab VMs are "
+                          "touched.", "Do it" if a != "heal" else "Undo them", run, "warning")
+        self._menu_fns("💥 Simulate a failure on lab-main", [
+            (f"{t}", (lambda a=a, t=t, d=d: pick(a, t, d))) for a, t, d in LAB_FAULTS] +
+            [("📋 What's broken right now?", lambda: self.run_worker(
+                lambda: self.call_from_thread(self._result, "💥 Simulated failures", True,
+                                              lab_fault_run("status")[1] or "Nothing is broken."),
+                thread=True, group="lab-fault"))])
+
     def action_toggle_tutor(self) -> None:
         if LAB_MODE:
             self._tutor_button("hide")
@@ -32615,6 +32782,8 @@ class BackupManagerApp(App):
             self.state["lab_ticks"] = sorted(ticks)
             save_state(self.state)
             self._tutor_check()
+        elif act == "break":
+            self._tutor_break()
         elif act == "hide":
             try:
                 p = self.query_one("#lab-tutor")

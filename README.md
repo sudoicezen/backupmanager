@@ -322,6 +322,18 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.16
+
+- **💥 Failures on purpose (practice lab).** A new exercise and a 💥 button in backupmanager-lab's guide panel
+  break lab-main in realistic ways — and 🩹 Undo puts everything back: pull out the USB drive, a disk of the ZFS
+  mirror dies (DEGRADED), silent corruption that only a scrub finds (and repairs), the cloud goes offline, lab-nas
+  goes offline, the USB drive fills up. You watch what each one does to the jobs, pages and alerts.
+- **An alert inbox in the lab**: lab-cloud also runs ntfy (http://192.168.123.12:8080/lab-alerts), so every
+  failure alert can be seen without a Discord or email account.
+- **OS Error Alerts go everywhere now**: besides Discord they're sent to ntfy / Gotify / email (whatever is set up
+  under 🔔 Notifications), and they can be turned on without a Discord webhook. ZFS pool problems, failed
+  services and full disks reach you the same way failed backups do.
+
 ### 2026.12.06.15
 
 - **🧪 backupmanager-lab — the guided lab version.** On lab-main the lab now starts `backupmanager-lab`: the

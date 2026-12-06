@@ -585,3 +585,26 @@ async def test_lab_guide_panel(bm):
     finally:
         bm.LAB_MODE = False
         bm.refresh_hidden_views({"plugins_enabled": sorted(bm.PLUGINS)})
+
+
+def test_lab_faults():
+    import subprocess
+    assert subprocess.run(["bash", "-n", "-c", BM.LAB_FAULT_SH]).returncode == 0
+    ok, why = BM.lab_fault_run("usb-pull")
+    assert not ok and "only run" in why                       # never outside lab-main in lab mode
+    assert {a for a, _t, _d in BM.LAB_FAULTS} >= {"usb-pull", "disk-fail", "corrupt", "cloud-down", "nas-down",
+                                                  "disk-full", "heal"}
+    y = BM.lab_user_data("cloud", "ubuntu")
+    assert "ntfy-lab" in y and BM.LAB_NTFY_VERSION in y
+    assert "iptables" in BM.LAB_PACKAGES["ubuntu"]
+    st = {"notify": {"ntfy_url": "http://lab-cloud:8080/lab-alerts"}}
+    assert BM.lab_check("ntfy", st) and not BM.lab_check("ntfy", {})
+
+
+def test_os_alerts_forward_to_other_channels():
+    st = {"notify": {"ntfy_url": "http://x/y"}, "os_alerts": {"enabled": True}}
+    p = BM.write_os_alerts_script(st)
+    t = p.read_text()
+    assert "--notify" in t and "@@" not in t
+    import subprocess
+    assert subprocess.run(["bash", "-n", str(p)]).returncode == 0

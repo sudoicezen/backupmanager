@@ -322,6 +322,19 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.24
+
+- **⏰ Wake-on-LAN before a backup** (☰ Actions › Pre-backup Steps › ⏰ Wake…): if the NAS / server doesn't
+  answer, the job sends it a magic packet and waits until it's up; optionally runs a command afterwards to put it
+  back to sleep — only when it was asleep before.
+- **More databases dumped before a backup**: SQLite files (a consistent copy while the program keeps using it —
+  Home Assistant, Vaultwarden, Jellyfin…), MongoDB containers (mongodump) and Redis containers (dump.rdb).
+- **Apprise** (🔔 Notifications): one line of URLs reaches Telegram, Pushover, Slack, Matrix, Signal, Teams and
+  100+ more. The URLs are kept with the other notification secrets, never on a command line.
+- **📈 Prometheus metrics** (🔔 Notifications): a node_exporter textfile with each job's last success, last
+  result, overdue flag, repository size and days until its destination is full — rewritten after every backup
+  and daily.
+
 ### 2026.12.06.23
 
 - **🧹 Clean uninstall** (Updates › 🧹 Uninstall…): removes everything backupmanager set up — its timers and

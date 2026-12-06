@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.23"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.24"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -728,6 +728,12 @@ DEPENDENCIES.append({
                  {"apt": "xclip", "dnf": "xclip", "pacman": "xclip", "zypper": "xclip", "apk": "xclip"}),
 })
 DEPENDENCIES.extend([
+    {"id": "apprise", "bins": ["apprise"], "purpose": "Notifications to 100+ services (Telegram, Pushover, Slack…)",
+     "packages": {"apt": "apprise", "dnf": "apprise", "pacman": "apprise", "zypper": "python3-apprise",
+                  "apk": "py3-apprise"}},
+    {"id": "syncthing", "bins": ["syncthing"], "purpose": "Continuous two-way sync between your devices",
+     "packages": {"apt": "syncthing", "dnf": "syncthing", "pacman": "syncthing", "zypper": "syncthing",
+                  "apk": "syncthing"}},
     {"id": "libvirt", "bins": ["virsh"], "purpose": "Practice lab: KVM virtual machines (QEMU + libvirt)",
      "packages": {"apt": "qemu-system-x86 qemu-utils libvirt-daemon-system libvirt-clients",
                   "dnf": "qemu-kvm qemu-img libvirt", "pacman": "qemu-full libvirt dnsmasq",
@@ -15983,7 +15989,7 @@ PRE_HOOK="{hook}"
 # Containers a step stopped for a consistent copy are started again when this script ends, however it ends.
 {resume}_bm_prev_exit() {{ _BM_PREV_EXIT=$1; }}
 _BM_PREV_EXIT=""; _BM_T="$(trap -p EXIT)"; [[ -n "$_BM_T" ]] && eval "_bm_prev_exit ${{_BM_T#trap -- }}"
-trap 'bm_resume_containers "${{PRE_HOOK%.pre.sh}}.resume"; [[ -n "$_BM_PREV_EXIT" ]] && eval "$_BM_PREV_EXIT"' EXIT
+trap 'bm_resume_containers "${{PRE_HOOK%.pre.sh}}.resume"; if [[ -s "${{PRE_HOOK%.pre.sh}}.after" ]]; then bash "${{PRE_HOOK%.pre.sh}}.after" >>"${{RUN_LOG:-/dev/null}}" 2>&1; rm -f "${{PRE_HOOK%.pre.sh}}.after"; fi; [[ -n "$_BM_PREV_EXIT" ]] && eval "$_BM_PREV_EXIT"' EXIT
 [[ -z "$(trap -p TERM)" ]] && trap 'exit 143' TERM
 [[ -z "$(trap -p INT)" ]] && trap 'exit 130' INT
 if [[ -x "$PRE_HOOK" ]]; then
@@ -16177,7 +16183,11 @@ def presteps_summary(steps: list[dict], strict: bool = False) -> str:
     dbs = [st["container"] for st in steps if st["type"] in ("postgres", "mysql")]
     held = [c for st in steps if st["type"] == "quiesce" for c in st.get("containers") or []]
     cmds = len([st for st in steps if st["type"] == "command"])
-    parts = ([f"dumps {', '.join(dbs)}"] if dbs else []) + ([f"{cmds} command(s)"] if cmds else []) + \
+    dbs += [st.get("container") or Path(st.get("path", "")).name for st in steps
+            if st["type"] in ("sqlite", "mongodb", "redis")]
+    wake = [st["host"] for st in steps if st["type"] == "wake"]
+    parts = ([f"wakes {', '.join(wake)}"] if wake else []) + \
+        ([f"dumps {', '.join(dbs)}"] if dbs else []) + ([f"{cmds} command(s)"] if cmds else []) + \
         ([f"stops {', '.join(held)} until it's done"] if held else [])
     return "✅ Before each backup: " + "; ".join(parts) + (" (skips the backup if one fails)" if strict else "")
 
@@ -16192,7 +16202,9 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
     if quiesce:   # the backup script starts them again when it ends (bm_resume_containers)
         lines += ['RESUME="${BM_RESUME_FILE:-${0%.pre.sh}.resume}"', RESUME_BASH]
     # containers are stopped last, so database dumps still find them running
-    for i, st in enumerate([x for x in steps if x["type"] != "quiesce"] + quiesce, 1):
+    ordered = [x for x in steps if x["type"] == "wake"] + \
+        [x for x in steps if x["type"] not in ("quiesce", "wake")] + quiesce
+    for i, st in enumerate(ordered, 1):
         lines.append(f"# step {i}: {st.get('label', st['type'])}")
         if st["type"] in ("postgres", "mysql"):
             c = st["container"]
@@ -16235,6 +16247,51 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                     f"    echo \"$(date): container {c} isn't running — left as it is\"",
                     "fi"]
             lines.append("")
+        elif st["type"] in ("sqlite", "mongodb", "redis"):
+            keep = max(1, int(st.get("keep", 3)))
+            out = st["folder"]
+            name = re.sub(r"[^A-Za-z0-9_.-]", "_", st.get("container") or Path(st.get("path", "db")).stem)
+            ext = {"sqlite": "sqlite.gz", "mongodb": "mongo.archive.gz", "redis": "rdb.gz"}[st["type"]]
+            c_cli = cli or "docker"
+            if st["type"] == "sqlite":   # a consistent copy while the program keeps using the database
+                make = (f"python3 -c 'import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); d=sqlite3.connect(sys.argv[2]); "
+                        f"s.backup(d); d.close()' {q(st['path'])} \"$F.db\" && gzip -c \"$F.db\" > \"$F.part\"; "
+                        f"R=$?; rm -f \"$F.db\"; [ $R = 0 ]")
+            elif st["type"] == "mongodb":
+                make = (f"{c_cli} exec {q(st['container'])} sh -c " + q(
+                    'exec mongodump --archive --gzip ${MONGO_INITDB_ROOT_USERNAME:+--username="$MONGO_INITDB_ROOT_USERNAME" '
+                    '--password="$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase=admin}') + " > \"$F.part\"")
+            else:
+                make = (f"{c_cli} exec {q(st['container'])} redis-cli SAVE >/dev/null && "
+                        f"{c_cli} cp {q(st['container'] + ':' + st.get('rdb', '/data/dump.rdb'))} \"$F.rdb\" && "
+                        f"gzip -c \"$F.rdb\" > \"$F.part\"; R=$?; rm -f \"$F.rdb\"; [ $R = 0 ]")
+            lines += [
+                f"OUT={q(out)}; mkdir -p \"$OUT\"",
+                f"F=\"$OUT/{name}-$(date +%Y-%m-%d_%H%M%S).{ext}\"",
+                f"echo \"$(date): dumping {st['type']} {name} → $F\"",
+                f"if {make} && [ -s \"$F.part\" ]; then",
+                "    mv \"$F.part\" \"$F\"; echo \"    ok ($(du -h \"$F\" | cut -f1))\"",
+                f"    ls -1t \"$OUT\"/{name}-*.{ext} 2>/dev/null | tail -n +{keep + 1} | xargs -r rm -f --",
+                "else",
+                f"    rm -f \"$F.part\"; echo \"    FAILED: {st['type']} dump of {name}\"; FAIL=1",
+                "fi", ""]
+        elif st["type"] == "wake":
+            host, port, wait = st["host"], int(st.get("port") or 22), int(st.get("wait") or 180)
+            after = st.get("sleep_after") or ""
+            lines += [
+                f"if timeout 3 bash -c {q(f'</dev/tcp/{host}/{port}')} 2>/dev/null; then",
+                f"    echo \"$(date): {host} is awake\"",
+                "else",
+                f"    echo \"$(date): waking {host} (Wake-on-LAN {st['mac']})\"",
+                "    python3 -c 'import socket,sys; m=bytes.fromhex(sys.argv[1].replace(\":\",\"\").replace(\"-\",\"\")); "
+                "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); "
+                f"[s.sendto(b\"\\xff\"*6+m*16,(sys.argv[2],9)) for _ in range(3)]' {q(st['mac'])} {q(st.get('broadcast') or '255.255.255.255')}",
+                f"    for _i in $(seq 1 {max(1, wait // 5)}); do sleep 5; timeout 3 bash -c {q(f'</dev/tcp/{host}/{port}')} 2>/dev/null && break; done",
+                f"    if timeout 3 bash -c {q(f'</dev/tcp/{host}/{port}')} 2>/dev/null; then",
+                f"        echo \"    {host} is up\"; sleep 10"]
+            if after:   # it was asleep: put it back to sleep when the backup is over (the backup script runs this)
+                lines += [f"        echo {q(after)} > \"${{BM_AFTER_FILE:-${{0%.pre.sh}}.after}}\""]
+            lines += [f"    else echo \"    FAILED: {host} didn't wake up within {wait}s\"; FAIL=1; fi", "fi", ""]
         else:
             lines += [f"echo \"$(date): running: {st['command'][:80]}\"",
                       f"bash -c {q(st['command'])} || {{ echo \"    FAILED (exit $?)\"; FAIL=1; }}", ""]
@@ -16627,7 +16684,74 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
             srv.quit()
         except Exception as e:
             errors.append(f"email: {e}")
+    if sec.get("apprise_urls"):
+        if not shutil.which("apprise"):
+            errors.append("Apprise: not installed (pip install apprise, or your package manager)")
+        else:
+            fd, cf = tempfile.mkstemp(prefix="bm-apprise-", suffix=".txt")   # the URLs hold tokens: not on argv
+            try:
+                with os.fdopen(fd, "w") as fh:
+                    fh.write("\n".join(u.strip() for u in sec["apprise_urls"].split() if u.strip()) + "\n")
+                r = subprocess.run(["apprise", "-t", tagged, "-b", f"{source} · {detail}\n\n{text}"[:3800],
+                                    "-n", "success" if ok else "failure", "--config", cf],
+                                   capture_output=True, text=True, timeout=60)
+                if r.returncode != 0:
+                    errors.append(f"Apprise: {(r.stderr or r.stdout).strip()[-200:]}")
+            except (OSError, subprocess.TimeoutExpired) as e:
+                errors.append(f"Apprise: {e}")
+            finally:
+                os.unlink(cf)
     return errors
+
+
+# --- 📈 Prometheus: a node_exporter textfile with each job's state ---
+PROM_FILE = HOME / ".local" / "share" / "backupmanager" / "backupmanager.prom"
+
+
+def prom_metrics(state: dict) -> str:
+    def lab(**kw) -> str:
+        return "{" + ",".join(f'{k}="{str(v).replace(chr(92), chr(92) * 2).replace(chr(34), chr(92) + chr(34))}"'
+                              for k, v in kw.items()) + "}"
+    L = ["# HELP bm_backup_last_success_timestamp_seconds When the job last finished without errors.",
+         "# TYPE bm_backup_last_success_timestamp_seconds gauge",
+         "# HELP bm_backup_last_run_ok 1 if the newest run succeeded, 0 if it failed, -1 if unknown.",
+         "# TYPE bm_backup_last_run_ok gauge",
+         "# HELP bm_backup_overdue 1 if the job hasn't succeeded within its schedule (plus slack).",
+         "# TYPE bm_backup_overdue gauge",
+         "# HELP bm_repository_size_bytes Size of the job's first destination, as last measured.",
+         "# TYPE bm_repository_size_bytes gauge",
+         "# HELP bm_destination_days_until_full Days until the destination is full at the current growth.",
+         "# TYPE bm_destination_days_until_full gauge"]
+    for r in backup_health(state):
+        lb = lab(job=r["name"], kind=r["kind_raw"])
+        if r["last_success"]:
+            L.append(f"bm_backup_last_success_timestamp_seconds{lb} {int(r['last_success'])}")
+        L.append(f"bm_backup_last_run_ok{lb} {1 if r['last_ok'] else 0 if r['last_ok'] is False else -1}")
+        L.append(f"bm_backup_overdue{lb} {1 if r['stale'] else 0}")
+        if r["size"]:
+            L.append(f"bm_repository_size_bytes{lb} {int(r['size'])}")
+    for f in disk_forecast(state):
+        if f["days"] is not None:
+            L.append(f"bm_destination_days_until_full{lab(job=f['name'], kind=f['kind'], dest=f['dest'])} "
+                     f"{round(f['days'], 1)}")
+    L.append(f"bm_info{lab(version=APP_VERSION, host=socket.gethostname())} 1")
+    return "\n".join(L) + "\n"
+
+
+def write_prom_metrics(state: dict) -> None:
+    """Writes the metrics file if it's switched on (Notifications). Never raises."""
+    cfg = notify_cfg(state)
+    if not cfg.get("prometheus"):
+        return
+    try:
+        p = Path(os.path.expanduser(cfg.get("prom_path") or str(PROM_FILE)))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(prom_metrics(state))
+        tmp.chmod(0o644)
+        tmp.replace(p)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # --- 📡 Check-ins (dead-man's switch): an outside service notices when backups — or the whole computer — go quiet ---
@@ -17673,7 +17797,7 @@ def install_health_timer(state: dict) -> tuple[bool, str]:
         f"[Unit]\nDescription=backupmanager: overdue-backup alerts and weekly digest\n\n"
         f"[Service]\nType=oneshot\nExecStart={py} {CFGBAK_JOB_BIN} --health-alerts\n")
     timer = SYSTEMD_USER_DIR / f"{HEALTH_UNIT}.timer"
-    if cfg.get("stale_alerts") or cfg.get("digest") or cfg.get("monthly"):
+    if cfg.get("stale_alerts") or cfg.get("digest") or cfg.get("monthly") or cfg.get("prometheus"):
         timer.write_text("[Unit]\nDescription=Daily backupmanager health check\n\n[Timer]\nOnCalendar=*-*-* 09:07:00\n"
                          "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
         run_systemctl_user("daemon-reload")
@@ -17687,6 +17811,7 @@ def install_health_timer(state: dict) -> tuple[bool, str]:
 
 def run_health_alerts() -> int:
     state = load_state()
+    write_prom_metrics(state)
     cfg = notify_cfg(state)
     rows = backup_health(state)
     host = socket.gethostname()
@@ -30158,6 +30283,9 @@ class BackupManagerApp(App):
             f"ntfy:                 {cfg['ntfy_url'] or '—'}" + (" (token set)" if sec.get("ntfy_token") else ""),
             f"Gotify:               {cfg['gotify_url'] or '—'}" + (" (token set)" if sec.get("gotify_token") else ""),
             f"Email:                {cfg['email_to'] or '—'}" + (f" via {cfg['smtp_host']}:{cfg['smtp_port']}" if cfg['smtp_host'] else ""),
+            f"Apprise:              {len(sec.get('apprise_urls', '').split())} service(s)" + (
+                "" if not sec.get("apprise_urls") or shutil.which("apprise") else " — ⚠️ apprise isn't installed"),
+            f"Prometheus metrics:   {PROM_FILE if cfg.get('prometheus') else 'off'}",
             "",
             f"Successful backups:   {'notify' if cfg['on_success'] else 'only failures are sent'} (ntfy / Gotify / email)",
             f"Overdue alerts:       {'on — daily at 09:07' if cfg['stale_alerts'] else 'off'} (allowed slack: {cfg['stale_days']} day(s))",
@@ -30273,6 +30401,14 @@ class BackupManagerApp(App):
             {"kind": "input", "id": "ntfy_url", "label": "ntfy topic URL:", "value": cfg["ntfy_url"]},
             {"kind": "input", "id": "ntfy_token", "label": "ntfy access token (optional; blank = keep):", "value": "",
              "password": True},
+            {"kind": "note", "value": "[bold]Apprise[/bold] — one URL per service, separated by spaces: Telegram, "
+                                      "Pushover, Slack, Matrix, Signal, Teams… (100+; see the Apprise wiki for the "
+                                      "URL of each). Needs the apprise program."},
+            {"kind": "input", "id": "apprise_urls", "label": "Apprise URLs (blank = keep; 'off' = remove):",
+             "value": "", "password": True},
+            {"kind": "checkbox", "id": "prometheus", "value": bool(cfg.get("prometheus")),
+             "label": "📈 Write Prometheus metrics (for node_exporter's textfile collector) after every backup"},
+            {"kind": "input", "id": "prom_path", "label": "   metrics file:", "value": cfg.get("prom_path") or str(PROM_FILE)},
             {"kind": "note", "value": "[bold]Gotify[/bold]"},
             {"kind": "input", "id": "gotify_url", "label": "Gotify server URL:", "value": cfg["gotify_url"]},
             {"kind": "input", "id": "gotify_token", "label": "Gotify app token (blank = keep):", "value": "",
@@ -30340,6 +30476,7 @@ class BackupManagerApp(App):
             new.update(smtp_port=int(v["smtp_port"]), smtp_security=v["smtp_security"], on_success=bool(v["on_success"]),
                        stale_alerts=bool(v["stale_alerts"]), stale_days=int(v["stale_days"]), digest=bool(v["digest"]),
                        digest_day=v["digest_day"], monthly=bool(v.get("monthly")),
+                       prometheus=bool(v.get("prometheus")), prom_path=v.get("prom_path", "").strip(),
                        discord_levels=[x for x in DISCORD_LEVELS if v.get(f"dl_{x}")],
                        force_global=bool(v.get("force_global")))
             old_route = (self.state.get("discord_webhook", ""), bool(cfg.get("force_global")))
@@ -30352,8 +30489,13 @@ class BackupManagerApp(App):
             for k in ("ntfy_token", "gotify_token", "smtp_pass"):
                 if v[k]:
                     sec2[k] = v[k]
+            if v.get("apprise_urls", "").strip().lower() == "off":
+                sec2.pop("apprise_urls", None)
+            elif v.get("apprise_urls", "").strip():
+                sec2["apprise_urls"] = v["apprise_urls"].strip()
             save_notify_secrets(sec2)
             save_state(self.state)
+            write_prom_metrics(self.state)
             ok, msg = install_health_timer(self.state)
             threading.Thread(target=add_notify_hook_to_scripts, daemon=True).start()
             threading.Thread(target=add_discord_levels_to_scripts, daemon=True).start()
@@ -31008,6 +31150,78 @@ class BackupManagerApp(App):
         return {"kind": "button", "id": "presteps", "label": "🗄️ Pre-backup Steps / Detect Databases…",
                 "status": presteps_summary(draft["pre_steps"], draft["pre_strict"]), "on_press": press}
 
+    def _presteps_add_dbmore(self, kind: str, job: dict, saved) -> None:
+        cli = container_cli_plain() or "docker"
+        names = [x for x in _run_quiet([cli, "ps", "--format", "{{.Names}}"], timeout=15)[1].split() if x]
+        srcs = job_sources(job) if kind != "backrest" else []
+        fields = [
+            {"kind": "select", "id": "type", "label": "Kind:", "value": "sqlite",
+             "options": [("SQLite file (e.g. Home Assistant, Vaultwarden, Jellyfin)", "sqlite"),
+                         ("MongoDB container (mongodump)", "mongodb"), ("Redis container (its dump.rdb)", "redis")]},
+            {"kind": "input", "id": "path", "label": "SQLite: the database file:", "value": ""},
+            {"kind": "select", "id": "container", "label": "MongoDB / Redis: container:",
+             "value": names[0] if names else "", "options": [(n, n) for n in names] or [("(none running)", "")]},
+            {"kind": "input", "id": "folder", "label": "Put the dumps in (inside what's backed up):",
+             "value": os.path.join(srcs[0], "db-dumps") if srcs else str(Path.home() / "db-dumps")},
+            {"kind": "input", "id": "keep", "label": "Keep the newest:", "value": "3"}]
+
+        def validate(v: dict) -> str | None:
+            if v["type"] == "sqlite" and not Path(os.path.expanduser(v["path"].strip())).is_file():
+                return "That SQLite file doesn't exist."
+            if v["type"] != "sqlite" and not v["container"]:
+                return "Pick the container."
+            return None if v["keep"].strip().isdigit() else "Keep: a number."
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            st = {"type": v["type"], "folder": os.path.expanduser(v["folder"].strip()), "keep": int(v["keep"])}
+            if v["type"] == "sqlite":
+                st["path"] = os.path.expanduser(v["path"].strip())
+                st["label"] = f"SQLite copy of {st['path']}"
+            else:
+                st["container"] = v["container"]
+                st["label"] = f"{v['type']} dump of {v['container']}"
+            job.setdefault("pre_steps", []).append(st)
+            saved(f"Added: {st['label']}.")
+        self.push_screen(FormModal("➕ Another kind of database", fields, "Add", "success", validate), go)
+
+    def _presteps_add_wake(self, kind: str, job: dict, saved) -> None:
+        fields = [
+            {"kind": "note", "value": "Before the backup: if the machine doesn't answer, send it a Wake-on-LAN packet "
+                                      "and wait until it does. (Wake-on-LAN must be on in its BIOS / network settings; "
+                                      "it works inside your own network.)"},
+            {"kind": "input", "id": "host", "label": "Machine (name or IP):", "value": ""},
+            {"kind": "input", "id": "mac", "label": "Its network card's MAC address:", "value": ""},
+            {"kind": "input", "id": "port", "label": "Port that answers when it's up:", "value": "22"},
+            {"kind": "input", "id": "wait", "label": "Wait up to (seconds):", "value": "180"},
+            {"kind": "input", "id": "bcast", "label": "Broadcast address:", "value": "255.255.255.255"},
+            {"kind": "input", "id": "after", "label": "Afterwards, if it was asleep, run (empty = leave it on):",
+             "value": ""},
+            {"kind": "note", "value": "[dim]e.g.  ssh -o BatchMode=yes admin@nas sudo systemctl suspend  — key login, "
+                                      "and allow that one command in sudoers there.[/dim]"}]
+
+        def validate(v: dict) -> str | None:
+            if not re.match(r"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$", v["mac"].strip()):
+                return "The MAC address looks like aa:bb:cc:dd:ee:ff."
+            if not re.match(r"^[A-Za-z0-9_.-]+$", v["host"].strip()):
+                return "The machine's name or IP."
+            if not (v["port"].strip().isdigit() and v["wait"].strip().isdigit()):
+                return "Port and wait are numbers."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            st = {"type": "wake", "host": v["host"].strip(), "mac": v["mac"].strip(), "port": int(v["port"]),
+                  "wait": int(v["wait"]), "broadcast": v["bcast"].strip(), "sleep_after": v["after"].strip(),
+                  "label": f"wake {v['host'].strip()} (Wake-on-LAN)"}
+            job.setdefault("pre_steps", []).append(st)
+            if kind in ("restic", "borg", "kopia", "tar") and job in self._jobs_of(kind):
+                self._regenerate_job(kind, job)   # its script runs the 'afterwards' command
+            saved(f"Added: {st['label']}.")
+        self.push_screen(FormModal("⏰ Wake a machine before the backup", fields, "Add", "success", validate), go)
+
     def _apply_draft_presteps(self, kind: str, name: str, src: dict) -> None:
         """After Save in the add / edit form: store the steps drafted there and write the job's hook."""
         if "pre_steps" not in src:
@@ -31036,6 +31250,8 @@ class BackupManagerApp(App):
             items.append(("▶ Test the steps now", "test"))
         items += [("🔍 Detect databases in this job's folders", "detect"),
                   ("➕ Add a database dump by hand", "db"),
+                  ("➕ Dump SQLite, MongoDB or Redis…", "dbmore"),
+                  ("⏰ Wake a sleeping NAS / server first (Wake-on-LAN)…", "wake"),
                   ("⏸ Stop containers while it runs (consistent copy)…", "quiesce"),
                   ("🗄 Restore one of its database dumps…", "dbrestore"),
                   ("➕ Add a command", "cmd")]
@@ -31078,6 +31294,10 @@ class BackupManagerApp(App):
                 self._presteps_add_quiesce(kind, job, saved)
             elif a == "dbrestore":
                 self._db_restore()
+            elif a == "dbmore":
+                self._presteps_add_dbmore(kind, job, saved)
+            elif a == "wake":
+                self._presteps_add_wake(kind, job, saved)
             elif a == "remove":
                 self.push_screen(ActionMenuModal([(st.get("label", st["type"]), str(i)) for i, st in enumerate(steps)],
                                                  None, "🗑 Remove which step?"),
@@ -45327,6 +45547,7 @@ if __name__ == "__main__":
                            detail=_a[4])
         checkin_send("ok" if _ok else "fail" if _a[1] == "15158332" else "", _a[3],
                      re.sub(r" on \S+$", "", _a[4]))
+        write_prom_metrics(_st)
         sys.exit(0)
     if "--run-config-backup" in sys.argv[1:]:
         _i = sys.argv.index("--run-config-backup")

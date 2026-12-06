@@ -778,3 +778,30 @@ def test_uninstall_plan_and_forecast(tmp_path):
     rows = BM.disk_forecast(st)
     assert rows and rows[0]["days"] is not None and rows[0]["days"] > 0
     assert "full in about" in BM.forecast_text(rows)
+
+
+def test_more_presteps_and_metrics(tmp_path):
+    import gzip
+    import sqlite3
+    import subprocess
+    db = tmp_path / "app.db"
+    c = sqlite3.connect(db)
+    c.execute("create table x(a)")
+    c.execute("insert into x values (42)")
+    c.commit()
+    steps = [{"type": "sqlite", "path": str(db), "folder": str(tmp_path / "dumps"), "keep": 2},
+             {"type": "wake", "host": "127.0.0.1", "mac": "aa:bb:cc:dd:ee:ff", "port": 1, "wait": 5,
+              "broadcast": "127.255.255.255", "sleep_after": "echo bye"},
+             {"type": "mongodb", "container": "m", "folder": str(tmp_path / "d2"), "keep": 2},
+             {"type": "redis", "container": "r", "folder": str(tmp_path / "d3"), "keep": 2}]
+    hook = tmp_path / "j.pre.sh"
+    hook.write_text(BM.pre_hook_script(steps, "docker"))
+    assert subprocess.run(["bash", "-n", str(hook)]).returncode == 0
+    assert BM.pre_hook_script(steps, "docker").index("waking") < BM.pre_hook_script(steps, "docker").index("sqlite")
+    subprocess.run(["bash", str(hook)], capture_output=True, timeout=60)
+    dump = next((tmp_path / "dumps").iterdir())
+    (tmp_path / "chk.db").write_bytes(gzip.open(dump).read())
+    assert sqlite3.connect(tmp_path / "chk.db").execute("select a from x").fetchall() == [(42,)]
+    assert "wakes 127.0.0.1" in BM.presteps_summary(steps)
+    m = BM.prom_metrics({"restic_jobs": []})
+    assert "bm_info{" in m and "# TYPE bm_backup_overdue gauge" in m

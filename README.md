@@ -321,7 +321,21 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.06.1
+### 2026.12.02.10 – 2026.12.06.2
+
+**New**
+- **🔀 Merging now covers borg, tar and sync jobs too** (2026.12.06.2), offered when you save a new one and listed
+  in Setup Doctor:
+  - **Borg**: one run backs up to both repositories; each keeps its old archive names (and so its history) and
+    its own retention.
+  - **tar**: the archive is packed, compressed (and encrypted) **once** and copied to the other destination —
+    this also applies to any tar job with several destinations. Each destination keeps its old file names and
+    its own "keep the last N". Encrypted and unencrypted jobs are never merged.
+  - **One-way and copy syncs** of the same folder with the same tool become one sync with both destinations
+    (one schedule / real-time watcher, one set of steps, one status). Two-way syncs are left alone.
+- **ℹ️ Heads-ups in Setup Doctor** (never merged): the same folders backed up by two different tools (fine if
+  deliberate), a folder mirrored *and* backed up to the same cloud provider (stored twice there), and the same
+  remote mounted twice.
 
 **Changed**
 - The ⏳ running badge (and **p**) now lists **everything** that's running — jobs started in this window, ones

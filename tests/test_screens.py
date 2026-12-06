@@ -284,3 +284,36 @@ def test_merge_same_folder_jobs():
     sh = (BM.SCRIPTS_DIR / "restic-backup-photos-nas.sh").read_text()
     assert "MODES=(" in sh and "restic copy --from-repo" in sh and "photos-cloud" in sh
     assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+
+
+def test_merge_borg_tar_sync_and_notes():
+    import subprocess
+    mk = lambda eng, name, repo, **kw: {"engine": eng, "name": name, "source": "/tmp", "sources": ["/tmp"],  # noqa: E731
+                                        "repo": repo, "password_file": "/tmp/p", "schedule": "daily", **kw}
+    a, b = mk("borg", "b1", "/tmp/borg1"), mk("borg", "b2", "ssh://nas/borg2", keep_daily=30)
+    t1, t2 = mk("tar", "t1", "/tmp/tar1"), mk("tar", "t2", "gd:tars", keep_last=9)
+    t3 = mk("tar", "t3", "/tmp/tar3", encrypt=True)
+    r = {"name": "r1", "source": "/tmp", "sources": ["/tmp"], "repo": "gd:restic", "password_file": "/tmp/p"}
+    st = {"backup_jobs": [a, b, t1, t2, t3], "restic_jobs": [r],
+          "syncs": [{"id": "s1", "source": "/tmp", "dest": "gd:mirror", "mode": "oneway"},
+                    {"id": "s2", "source": "/tmp/", "dest": "/mnt/x", "mode": "oneway"},
+                    {"id": "s3", "source": "/tmp", "dest": "/mnt/y", "mode": "bisync"}],
+          "mounts": [{"name": "m1", "remote": "gd:"}, {"name": "m2", "remote": "gd:"}]}
+    kinds = sorted((c["kind"], c["a"]["name"], c["b"]["name"]) for c in BM.merge_candidates(st))
+    assert ("borg", "b1", "b2") in kinds and ("tar", "t1", "t2") in kinds
+    assert not any("t3" in k for k in kinds)          # encrypted vs not: never merged
+    assert [(c["a"]["id"], c["b"]["id"]) for c in BM.sync_merge_candidates(st)] == [("s1", "s2")]
+    notes = " ".join(n for _k, _j, n in BM.overlap_notes(st))
+    assert "also backed up by" in notes and "stores it twice" in notes and "same remote" in notes
+    BM.merge_jobs(a, b, "daily", "keep", "backup", "borg")
+    BM.merge_jobs(t1, t2, "daily", "keep", "backup", "tar")
+    for job in (a, t1):
+        BM.generate_engine_backup_files(job, st)
+        sh = BM.backup_script_path(job["engine"], job["name"]).read_text()
+        assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    borg = BM.backup_script_path("borg", "b1").read_text()
+    assert 'PREFIXES=("b1" "b2")' in borg and '--glob-archives "$PREFIX-*"' in borg and '"30 4 6"' in borg
+    tar = BM.backup_script_path("tar", "t1").read_text()
+    assert "BUILT_TARGET" in tar and 'KEEP_LASTS=(5 9)' in tar
+    BM.merge_syncs(st["syncs"][0], st["syncs"][1], st["syncs"][0])
+    assert BM.sync_dests(st["syncs"][0]) == ["gd:mirror", "/mnt/x"]

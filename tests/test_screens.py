@@ -675,3 +675,42 @@ def test_lab_steps_show_the_password():
     assert "@@LABPW@@" not in ssh["steps"]
     y = BM.lab_user_data("main", "ubuntu")
     assert str(BM.LAB_PW_FILE) in y and "@@PW@@" in y                # filled in by lab-up.sh
+
+
+async def test_merge_all_removes_the_merged_jobs(bm, tmp_path):
+    src = tmp_path / "docs"
+    src.mkdir()
+    pw = tmp_path / "p"
+    pw.write_text("x\n")
+    jobs = [{"name": f"m{i}", "source": str(src), "sources": [str(src)], "repo": str(tmp_path / f"repo{i}"),
+             "password_file": str(pw), "schedule": "*-*-* 02:00:00", "keep_daily": 7, "keep_weekly": 4,
+             "keep_monthly": 6, "excludes": "*.tmp"} for i in range(3)]
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 55)) as pilot:
+        await pilot.pause(0.5)
+        await close_popups(app, pilot)
+        app.state["restic_jobs"] = jobs
+        for j in jobs:
+            bm.generate_restic_backup_files(j, app.state)
+        app._switch_to_view("view-restic")
+        app.refresh_all()
+        await pilot.pause(0.5)
+        assert app.query_one("#restic-table").row_count == 3
+        app._merge_all()
+        await pilot.pause(0.3)
+        app.screen.query_one("#form-ok", bm.Button).press()            # the options form
+        await pilot.pause(0.3)
+        app.screen.query_one("#form-ok", bm.Button).press()            # the plan: Merge them all
+        for _ in range(40):
+            await pilot.pause(0.2)
+            if len(app.state["restic_jobs"]) == 1:
+                break
+        assert [j["name"] for j in app.state["restic_jobs"]] == ["m0"]
+        assert len(bm.restic_repos(app.state["restic_jobs"][0])) == 3
+        assert [j["name"] for j in bm.load_state()["restic_jobs"]] == ["m0"]     # saved
+        await close_popups(app, pilot)
+        for _ in range(20):
+            await pilot.pause(0.2)
+            if app.query_one("#restic-table").row_count == 1:
+                break
+        assert app.query_one("#restic-table").row_count == 1

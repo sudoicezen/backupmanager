@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.20"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.21"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -31987,6 +31987,8 @@ class BackupManagerApp(App):
                     return
                 save_state(self.state)
                 self.refresh_all()
+                if msg:
+                    self.notify(msg, severity="warning", timeout=20)
                 self._result("🔀 Merged", True,
                              f"'{keep['name']}' now backs up to {len(restic_repos(keep))} destinations; "
                              f"'{other['name']}' is in Deleted Jobs.\n\n{plan}")
@@ -32001,6 +32003,11 @@ class BackupManagerApp(App):
         before = json.loads(json.dumps(keep))
         merge_jobs(keep, other, schedule, excl, mode, kind)
         ok, msg = self._regenerate_job(kind, keep)
+        timer_only = not ok and "but timer enable failed" in msg   # the script is written; only systemd said no
+        if timer_only:
+            ok, msg = True, ("⚠️ its timer couldn't be switched on (" + msg.split("failed:", 1)[-1].strip()[:120] +
+                             ") — turn it on from the job's row (Toggle Timer) or with "
+                             f"systemctl --user enable --now {'restic-backup-' + keep['name'] if kind == 'restic' else 'its'}.timer")
         if not ok:
             keep.clear()
             keep.update(before)
@@ -32018,7 +32025,7 @@ class BackupManagerApp(App):
             for ext in ("timer", "service"):
                 (SYSTEMD_USER_DIR / f"{base}.{ext}").unlink(missing_ok=True)
         run_systemctl_user("daemon-reload")
-        return True, msg
+        return True, msg if timer_only else ""
 
     def _merge_all(self) -> None:
         groups = merge_groups(self.state)
@@ -32092,7 +32099,8 @@ class BackupManagerApp(App):
                             continue
                         ok, msg = self._merge_apply(g["kind"], keep, o, sched, excl, mode)
                         res.append(("✅" if ok else "❌") + f" {g['kind']} '{o['name']}' → '{keep['name']}'"
-                                   + ("" if ok else f": nothing changed — {msg}"))
+                                   + ((f"\n     {msg}" if msg else "") if ok else
+                                      f": nothing changed — couldn't write the merged job's files: {msg}"))
                     save_state(self.state)
                 log_activity("Merge", f"Merged {sum(r.startswith('✅') for r in res)} job(s) into their twins",
                              "\n".join(res))

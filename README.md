@@ -322,6 +322,15 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.21
+
+- **Fixed: merging jobs could leave them all in place.** When the merged job's script was written but systemd
+  wouldn't switch its timer on (typical when backupmanager runs over SSH without a user session bus), the merge
+  was rolled back completely and only a ❌ line said so. Now the merge goes through, the folded-in jobs are
+  removed, and you're told the timer still needs switching on (Toggle Timer on the job's row, or the
+  `systemctl --user enable --now …` line shown). A real failure to write the files still changes nothing — and
+  now says that's what happened.
+
 ### 2026.12.06.20
 
 - **🧪 The lab's steps show the lab password** wherever it's needed (SSH key setup to lab-nas and lab-cloud, the

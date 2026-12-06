@@ -322,6 +322,19 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.15
+
+- **🧪 backupmanager-lab — the guided lab version.** On lab-main the lab now starts `backupmanager-lab`: the
+  same program in a guided mode (`--lab`). A panel on the right (F2 hides it) walks through 16 exercises
+  step by step — starting with SSH keys and the three remote connections (SFTP, S3/MinIO, a local folder, an
+  encrypted folder), then mounts, ZFS, snapshots, a pretend USB drive, syncs, backups, a database restore,
+  deploying to lab-nas, moved drives, the security check, config backup and a full disaster recovery.
+  ▶ Take me there opens the right page; steps tick themselves when they're really done (it checks — read-only),
+  the rest you tick with ✔. The menu shows only the pages the exercises use.
+- **It can't run on a real computer.** backupmanager-lab refuses to start unless it's inside a virtual machine
+  (not real hardware, not a container) that carries the lab marker `/etc/backupmanager-lab` — which the lab's
+  VMs get when they're built. There's no override. Plain `backupmanager.py` is unchanged.
+
 ### 2026.12.06.14
 
 - **🧪 Practice lab opens itself**: when the build finishes, backupmanager logs in to lab-main (with the lab's

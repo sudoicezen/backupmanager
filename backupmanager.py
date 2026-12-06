@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.14"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.15"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -422,6 +422,8 @@ def refresh_hidden_views(state: dict) -> None:
     for pid, p in PLUGINS.items():
         if pid not in on:
             HIDDEN_VIEWS.update(p["views"])
+    if LAB_MODE:   # backupmanager-lab: only the pages the exercises use
+        HIDDEN_VIEWS.update(v for items in CATEGORY_UTILITIES.values() for _l, v in items if v not in LAB_VIEWS)
 
 
 VIEW_TO_CATEGORY: dict[str, str] = {}
@@ -22325,7 +22327,12 @@ def lab_user_data(vm: str, distro: str) -> str:
            "ssh_pwauth: true    # lab only: so you can practise the first key setup with a password",
            "chpasswd:", "  expire: false", "  users:", "    - {name: lab, password: '@@PW@@', type: text}",
            "package_update: true", "packages:"] + [f"  - {p}" for p in pk] + [
-           "write_files:", "  - path: /etc/hosts.lab", "    content: |", hosts]
+           "write_files:", "  - path: /etc/hosts.lab", "    content: |", hosts,
+           f"  - path: {LAB_MARKER}", "    content: |", f"      lab-{vm}   # marks this VM as a practice-lab "
+           "VM: backupmanager-lab only starts where this file exists AND it's a virtual machine",
+           "  - path: /usr/local/bin/backupmanager-lab", "    permissions: '0755'", "    content: |",
+           "      #!/bin/sh", "      # the guided practice-lab version of backupmanager (same program, --lab)",
+           "      exec \"$HOME/backupmanager.py\" --lab \"$@\""]
     run = ["runcmd:", "  - cat /etc/hosts.lab >> /etc/hosts"]
     if vm != "cloud":
         run += ["  - usermod -aG docker lab || true"]
@@ -22512,70 +22519,192 @@ exec ssh -t -i id_lab -o UserKnownHostsFile=known_hosts "lab@$(ip_of "$n")" "$@"
     return files
 
 
+LAB_MARKER = Path("/etc/backupmanager-lab")
+LAB_MODE = False          # set by --lab (backupmanager-lab) after lab_env_ok() passed
+LAB_VIEWS = {"view-home", "view-ssh", "view-remotes", "view-mounts", "view-syncs", "view-disks", "view-fstab",
+             "view-zfs", "view-zfs-snap", "view-btrfs", "view-btrfs-snap", "view-restic", "view-borg",
+             "view-docker", "view-modules", "view-recovery", "view-seccheck", "view-ransom", "view-cfgbak",
+             "view-doctor", "view-notify", "view-logs", "view-activity", "view-findfile", "view-schedule"}
+
+# Each task: (what to do, the page it's done on, an automatic check id — "" = you tick it yourself)
 LAB_EXERCISES: list[dict] = [
-    {"id": "start", "title": "Start backupmanager on a fresh system", "where": "lab-main",
-     "steps": "On your computer: ./lab-ssh.sh main ./backupmanager.py\nIt sets itself up (Python packages) the first "
-              "time. Look around: Home, the ☰ menu, Ctrl+P. It offers the 🚀 first-backup guide — say Not now for "
-              "the moment."},
-    {"id": "sshkey", "title": "SSH: reach another computer with a key", "where": "lab-main → lab-nas",
-     "steps": "Security › SSH: add host lab-nas (192.168.123.11, user lab). Set up key login — the only step that "
-              "uses the password (in lab-password on your computer). Afterwards connect again: no password."},
-    {"id": "zfs", "title": "ZFS: a mirrored pool from two blank disks", "where": "lab-main",
-     "steps": "Filesystems & Volumes › Disks: find the three blank disks (serial lab-main-data1..3). ZFS: create a "
-              "mirror pool 'tank' from data1 + data2 (by-id paths). Add datasets tank/data and tank/photos with "
-              "compression. Put some files in /tank/data (cp -r /usr/share/doc /tank/data/)."},
-    {"id": "snap", "title": "Snapshots: undo a deleted file", "where": "lab-main",
-     "steps": "ZFS Snapshots: schedule hourly snapshots of tank/data (keep 24). Take one now. Delete a folder in "
-              "/tank/data, then get it back from the snapshot (browse it, or roll back). Compare: Btrfs on lab-nas "
-              "in the next exercise."},
+    {"id": "start", "title": "Find your way around", "where": "lab-main", "tasks": [
+        ("You're running backupmanager-lab on lab-main. This panel follows you: it shows what to do next, "
+         "▶ Take me there opens the right page, and finished steps tick themselves.", "view-home", "started"),
+        ("Open the ☰ menu (top left) and look through the categories; Ctrl+P finds any page or button by name. "
+         "Then tick this step (✔).", "view-home", "")]},
+    {"id": "ssh", "title": "SSH: log in to the other machines with a key", "where": "lab-main → lab-nas, lab-cloud",
+     "tasks": [
+        ("Security › SSH: generate a key (ed25519) if there's none, then 'Set Up Key on a Host': lab-nas, user lab. "
+         "It asks for the password ONCE (the lab password — shown on your computer: 🔑 Connection Details).",
+         "view-ssh", "ssh:lab-nas"),
+        ("Do the same for lab-cloud. From now on no password is ever needed — that's what every remote feature "
+         "relies on.", "view-ssh", "ssh:lab-cloud")]},
+    {"id": "rclone", "title": "rclone: three kinds of 'cloud'", "where": "lab-main", "tasks": [
+        ("Rclone › Remote Setup: new remote 'lab-sftp', type SFTP, host lab-nas, user lab, key file "
+         "~/.ssh/id_ed25519 (the key from the last exercise).", "view-remotes", "remote:lab-sftp"),
+        ("New remote 'lab-s3': type S3, provider Minio, endpoint http://lab-cloud:9000, access key labadmin, "
+         "secret = the lab password. Buckets there: backups and locked.", "view-remotes", "remote:lab-s3"),
+        ("New remote 'lab-local': type Alias, pointing at /home/lab/cloud-sim — a 'cloud' that's just a folder "
+         "(create the folder first: mkdir ~/cloud-sim).", "view-remotes", "remote:lab-local"),
+        ("Accept the offer to add an encrypted folder on lab-s3 (or select lab-s3 › 🔐 Add Encryption): "
+         "'lab-s3-crypt:' on lab-s3:backups/crypt.", "view-remotes", "crypt:lab-s3")]},
+    {"id": "mount", "title": "Mounts, and moving a mount point", "where": "lab-main", "tasks": [
+        ("Mounts: mount lab-s3-crypt: at ~/cloud. Copy a file in, then look at the bucket in the MinIO console "
+         "(http://192.168.123.12:9001 from your computer): only scrambled names.", "view-mounts", "mount:lab-s3"),
+        ("Edit the mount and change its folder to ~/mnt/cloud. When asked, let it carry along anything that "
+         "used the old folder.", "view-mounts", "mount:mnt/cloud")]},
+    {"id": "zfs", "title": "ZFS: a mirrored pool from two blank disks", "where": "lab-main", "tasks": [
+        ("Filesystems › Disks: find the three blank disks (serial lab-main-data1..3). Nothing to do yet — note "
+         "their /dev/disk/by-id names. Tick this step.", "view-disks", ""),
+        ("ZFS: create a mirror pool 'tank' from data1 + data2 (by-id paths).", "view-zfs", "zpool:tank"),
+        ("Add datasets tank/data and tank/photos (compression on), and put files in: "
+         "sudo cp -r /usr/share/doc /tank/data/", "view-zfs", "zfs:tank/data")]},
+    {"id": "snap", "title": "Snapshots: undo a deletion", "where": "lab-main", "tasks": [
+        ("ZFS Snapshots: schedule snapshots of tank/data (hourly, keep 24) and take one now.", "view-zfs-snap",
+         "snapsched"),
+        ("Delete a folder in /tank/data, then get it back from the snapshot (browse it or roll back). Tick when "
+         "it's back.", "view-zfs-snap", "")]},
+    {"id": "usb", "title": "A pretend USB drive", "where": "lab-main", "tasks": [
+        ("Disks: format lab-main-data3 as ext4, label LABUSB, and mount it at /mnt/usb (by UUID, nofail — "
+         "the app suggests both).", "view-disks", "ismount:/mnt/usb")]},
+    {"id": "sync", "title": "Syncs: one-way and two-way", "where": "lab-main", "tasks": [
+        ("Syncs: a one-way sync ~/Documents → lab-sftp:sync/docs (mkdir ~/Documents first).", "view-syncs",
+         "sync:lab-sftp"),
+        ("A two-way sync (bisync) ~/shared ↔ lab-local:shared. Change a file on each side and run it.",
+         "view-syncs", "bisync:lab-local")]},
+    {"id": "backup", "title": "Backups: restic to two places, borg over SSH", "where": "lab-main", "tasks": [
+        ("Restic: back up /tank/data to /mnt/usb/restic.", "view-restic", "restic:/mnt/usb"),
+        ("Add a second destination to it: lab-s3:backups/restic (🗂️ Destinations).", "view-restic",
+         "restic:lab-s3"),
+        ("Backup Now, then browse a snapshot and restore one file into a new folder.", "view-restic",
+         "restic-ran"),
+        ("Borg: back up /etc to ssh://lab@lab-nas/home/lab/borg.", "view-borg", "borg:lab-nas")]},
+    {"id": "db", "title": "A database container with dumps", "where": "lab-main", "tasks": [
+        ("Containers › Docker (install the module when it offers). Then in a shell: docker run -d --name labdb "
+         "-e POSTGRES_PASSWORD=lab postgres:16", "view-docker", "docker:labdb"),
+        ("Give the restic job a pre-step that dumps labdb (☰ Actions › Pre-steps). Back up.", "view-restic",
+         "dbdump"),
+        ("Drop something (docker exec labdb psql -U postgres -c 'create table t(x int)' … then drop it) and "
+         "restore it: Enter on labdb › 🗄 Restore a database dump. Tick when it's back.", "view-docker", "")]},
     {"id": "deploy", "title": "Deploy to a remote system: Btrfs on lab-nas", "where": "lab-main → lab-nas",
-     "steps": "SSH › File Copy: upload ~/backupmanager.py to lab-nas. Open an interactive session to lab-nas and run "
-              "it there. Btrfs: make a RAID1 filesystem from lab-nas-data1 + data2, mount it at /srv/backup "
-              "(the fstab line it writes is plain text — have a look), add a subvolume and a snapshot schedule."},
-    {"id": "usb", "title": "A pretend USB drive", "where": "lab-main",
-     "steps": "Disks: format lab-main-data3 as ext4 with the label LABUSB and mount it at /mnt/usb (by UUID, "
-              "nofail — the app suggests both)."},
-    {"id": "rclone", "title": "rclone: three kinds of 'cloud'", "where": "lab-main",
-     "steps": "Rclone › Remote Setup:\n  • lab-s3: S3, provider Minio, endpoint http://192.168.123.12:9000, access "
-              "key labadmin, secret = the lab password\n  • lab-sftp: SFTP to lab-nas (key file ~/.ssh/id_ed25519 from "
-              "the SSH exercise)\n  • lab-local: Alias to /tank/cloud-sim (a 'cloud' that is just a folder)\nAccept "
-              "the offer to add an encrypted folder on lab-s3 (lab-s3-crypt:)."},
-    {"id": "mount", "title": "Mounts, and moving a mount point", "where": "lab-main",
-     "steps": "Mount lab-s3-crypt:backups at ~/cloud. Copy a file in, look at the bucket in the MinIO console "
-              "(http://192.168.123.12:9001): only scrambled names. Then edit the mount and change it to "
-              "~/mnt/cloud — when asked, let it carry along the jobs that use the old folder."},
-    {"id": "sync", "title": "Syncs: one-way and two-way", "where": "lab-main",
-     "steps": "A one-way sync ~/Documents → lab-sftp:sync/docs (every 15 min), and a two-way bisync ~/shared ↔ "
-              "lab-local:shared. Change a file on each side and run them; see what the .sync markers protect "
-              "against by unmounting and running again."},
-    {"id": "backup", "title": "Backups: restic to two places, borg over SSH", "where": "lab-main",
-     "steps": "Restic: back up /tank/data to /mnt/usb/restic and add a second destination lab-s3:backups/restic. "
-              "Borg: back up /etc to ssh://lab@lab-nas/srv/backup/borg. Run both, browse a snapshot, restore one "
-              "file into a new folder, then 🔍 compare two backups after changing some files."},
-    {"id": "db", "title": "A database container with dumps", "where": "lab-main",
-     "steps": "Docker: start a postgres container (docker run -d --name labdb -e POSTGRES_PASSWORD=lab postgres:16). "
-              "Give the restic job a pre-step that dumps it. Back up, drop a table (docker exec labdb psql -U "
-              "postgres -c 'drop table ...'), and 🗄 restore the dump."},
-    {"id": "move", "title": "Things move: changed paths and drives", "where": "lab-main",
-     "steps": "Unmount /mnt/usb and mount it at /mnt/usb2 instead; run the restic job — the breadcrumbs notice. "
-              "Rename /tank/photos (zfs rename tank/photos tank/pictures) and let 🧭 Setup Doctor find it."},
-    {"id": "secure", "title": "Security check and an undeletable copy", "where": "lab-main",
-     "steps": "Backups › 🔐 Security Check: fix the simple ones. Then try what's too strict for everyday use, "
-              "safely: add lab-s3:locked/restic as a destination, mark it append-only (🔒 Ransomware page) and try "
-              "to delete a snapshot there — MinIO refuses for a day."},
-    {"id": "cfgbak", "title": "Back up backupmanager itself", "where": "lab-main",
-     "steps": "Config Backup: schedule one to lab-sftp: (lab-nas) — not to lab-main. Make the 🧾 disaster-recovery "
-              "sheet and the standalone restore kit. Copy the repository passwords somewhere off lab-main (your "
-              "computer)."},
-    {"id": "dr", "title": "Full disaster recovery", "where": "your computer → lab-main",
-     "steps": "1. On your computer: ./lab-snapshot.sh before-dr\n2. ./lab-rebuild.sh main  — lab-main is wiped, "
-              "data disks too: a dead computer.\n3. On the fresh lab-main, using only the recovery sheet and the "
-              "passwords: restore the config backup (or run the restore kit), recreate the pool, restore the data, "
-              "check the jobs run again.\n4. How long did it take? What was missing from the sheet?\n"
-              "(./lab-snapshot.sh --revert before-dr undoes it all, if you need another go.)"},
-    {"id": "down", "title": "Clean up", "where": "your computer",
-     "steps": "./lab-down.sh removes the VMs, their disks and the lab network (--all also the downloaded image)."},
+     "tasks": [
+        ("SSH › File Copy: upload ~/backupmanager.py to lab-nas.", "view-ssh", "nasfile"),
+        ("Open an interactive session to lab-nas and run ./backupmanager.py there: Btrfs › make a RAID1 "
+         "filesystem from lab-nas-data1 + data2, mounted at /srv/backup (read the fstab line it writes).",
+         "view-ssh", "nasbtrfs")]},
+    {"id": "move", "title": "Things move: drives and folders", "where": "lab-main", "tasks": [
+        ("Unmount /mnt/usb and mount it at /mnt/usb2 instead, then run the restic job: the breadcrumbs notice "
+         "and offer to follow it. Tick when the job works again.", "view-restic", ""),
+        ("sudo zfs rename tank/photos tank/pictures, then 🩺 Setup Doctor: let it find where it went. Tick "
+         "when done.", "view-doctor", "")]},
+    {"id": "secure", "title": "Security check and an undeletable copy", "where": "lab-main", "tasks": [
+        ("Backups › 🔐 Security Check: 🔧 Fix the Simple Ones.", "view-seccheck", "secsimple"),
+        ("Try what's too strict for everyday use — safely, here: add lab-s3:locked/restic as a destination and "
+         "mark it append-only (🔒 Ransomware page › Make a Cloud Copy Undeletable).", "view-ransom",
+         "appendonly")]},
+    {"id": "cfgbak", "title": "Back up backupmanager itself", "where": "lab-main", "tasks": [
+        ("Config Backup: schedule one to lab-sftp: — somewhere that isn't lab-main.", "view-cfgbak", "cfgbak"),
+        ("🛟 Recovery Scorecard › 🧾 make the disaster-recovery sheet. Copy the repository passwords to your own "
+         "computer (they're under ~/.config/backupmanager).", "view-recovery", "drsheet")]},
+    {"id": "dr", "title": "Full disaster recovery", "where": "your computer → lab-main", "tasks": [
+        ("On YOUR computer, in the lab folder: ./lab-snapshot.sh before-dr", "view-home", ""),
+        ("./lab-rebuild.sh main — lab-main is wiped, its disks too: a dead computer. (This window closes.)",
+         "view-home", ""),
+        ("On the fresh lab-main (🖥 Open lab-main), with only the recovery sheet and the passwords: restore the "
+         "config backup, recreate the pool, restore the data, check that the jobs run. How long did it take — "
+         "and what was missing from the sheet?", "view-cfgbak", "")]},
+    {"id": "down", "title": "Clean up", "where": "your computer", "tasks": [
+        ("On your computer: 🧪 Practice Lab › 🧹 Remove the Lab (or ./lab-down.sh).", "view-home", "")]},
 ]
+for _e in LAB_EXERCISES:
+    _e["steps"] = "\n".join(f"• {t[0]}" for t in _e["tasks"])
+
+
+def lab_env_ok() -> tuple[bool, str]:
+    """backupmanager-lab only runs inside a practice-lab VM: a virtual machine (not a container, not real
+    hardware) that carries the lab marker. Both must be true; there's no override."""
+    virt = ""
+    if shutil.which("systemd-detect-virt"):
+        try:
+            r = subprocess.run(["systemd-detect-virt", "--vm"], capture_output=True, text=True, timeout=10)
+            virt = r.stdout.strip() if r.returncode == 0 else ""
+        except (OSError, subprocess.TimeoutExpired):
+            virt = ""
+    if not virt:
+        try:
+            flags = "hypervisor" in Path("/proc/cpuinfo").read_text()
+        except OSError:
+            flags = False
+        try:
+            vendor = (Path("/sys/class/dmi/id/sys_vendor").read_text() + " " +
+                      Path("/sys/class/dmi/id/product_name").read_text()).lower()
+        except OSError:
+            vendor = ""
+        if flags and any(v in vendor for v in ("qemu", "kvm", "innotek", "virtualbox", "vmware", "microsoft",
+                                                "xen", "parallels", "bochs", "red hat", "proxmox")):
+            virt = vendor.split()[0]
+    if not virt or virt == "none":
+        return False, "this isn't a virtual machine (real hardware, or a container)"
+    if not LAB_MARKER.exists():
+        return False, (f"this virtual machine isn't a practice-lab VM ({LAB_MARKER} is missing — the lab's own "
+                       "VMs have it; for a VM you made by hand see README-LAB.md)")
+    return True, f"practice-lab VM ({virt}, {(LAB_MARKER.read_text().split() or ['lab'])[0]})"
+
+
+def lab_check(cid: str, state: dict) -> bool:
+    """Has this lab step been done? (Only reads — never changes anything.)"""
+    def ssh_ok(host: str, cmd: str = "true") -> bool:
+        return _run_quiet(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o",
+                           "StrictHostKeyChecking=accept-new", f"lab@{host}", cmd], timeout=15)[0] == 0
+    kind, _s, arg = cid.partition(":")
+    try:
+        if kind == "started":
+            return True
+        if kind == "ssh":
+            return ssh_ok(arg)
+        if kind == "remote":
+            return arg in {r["name"] for r in get_rclone_remotes_detailed()}
+        if kind == "crypt":
+            return any(t.startswith(arg + ":") for t in crypt_wrappers().values())
+        if kind == "mount":
+            return any(arg in (m.get("remote", "") + " " + m.get("mount_point", "")) for m in state.get("mounts", []))
+        if kind == "zpool":
+            return arg in _run_quiet(["zpool", "list", "-H", "-o", "name"], timeout=15)[1].split()
+        if kind == "zfs":
+            return _run_quiet(["zfs", "list", "-H", arg], timeout=15)[0] == 0
+        if kind == "snapsched":
+            return bool(state.get("snapshot_jobs"))
+        if kind == "ismount":
+            return os.path.ismount(arg)
+        if kind in ("sync", "bisync"):
+            return any(any(arg in d for d in sync_dests(j)) and (kind == "sync" or j.get("mode") == "bisync")
+                       for j in state.get("syncs", []))
+        if kind == "restic":
+            return any(any(arg in r["repo"] for r in restic_repos(j)) for j in state.get("restic_jobs", []))
+        if kind == "restic-ran":
+            return any(last_backup_results("restic", j)["last_success"] for j in state.get("restic_jobs", []))
+        if kind == "borg":
+            return any(j.get("engine") == "borg" and arg in j.get("repo", "") for j in state.get("backup_jobs", []))
+        if kind == "docker":
+            return arg in _run_quiet(["docker", "ps", "--format", "{{.Names}}"], timeout=15)[1].split()
+        if kind == "dbdump":
+            return bool(db_dump_steps(state))
+        if kind == "nasfile":
+            return ssh_ok("lab-nas", "test -f ~/backupmanager.py")
+        if kind == "nasbtrfs":
+            return ssh_ok("lab-nas", "findmnt -n -t btrfs /srv/backup >/dev/null")
+        if kind == "secsimple":
+            return not any(r["action"].split(":")[0] in SEC_SAFE_ACTIONS for r in sec_checks(state))
+        if kind == "appendonly":
+            return any(r.get("append_only") for j in state.get("restic_jobs", []) for r in restic_repos(j))
+        if kind == "cfgbak":
+            return bool(state.get("cfgbak_jobs"))
+        if kind == "drsheet":
+            return bool(list(Path.home().glob("backupmanager-recovery-sheet-*.html")))
+    except Exception:  # noqa: BLE001
+        return False
+    return False
 
 
 def lab_readme(distro: str = "ubuntu") -> str:
@@ -22620,11 +22749,23 @@ User `lab` on every VM; its password is in `lab-password`, the SSH key in `id_la
 3. On lab-main and lab-nas: `sudo apt install {pk}` and add the three addresses to /etc/hosts.
 4. On lab-cloud, install MinIO — the steps are in `user-data-cloud.yaml` (the `runcmd` part, run them with
    sudo; put the `write_files` contents in place first).
-5. Copy backupmanager.py to lab-main. Take a VM snapshot of all three before the disaster-recovery exercise.
+5. Copy backupmanager.py to lab-main, and mark the three VMs as lab VMs — the guided version refuses to start
+   anywhere else:
+       echo lab-main | sudo tee /etc/backupmanager-lab      (lab-nas / lab-cloud on the others)
+       printf '#!/bin/sh\nexec "$HOME/backupmanager.py" --lab "$@"\n' | sudo tee /usr/local/bin/backupmanager-lab
+       sudo chmod 755 /usr/local/bin/backupmanager-lab
+   Then start it on lab-main with `backupmanager-lab`. Take a VM snapshot of all three before the
+   disaster-recovery exercise.
 
 The cloud-init files (`user-data-*.yaml`) are the exact recipe — they're readable on their own.
 
 ## Exercises
+
+On lab-main, run **`backupmanager-lab`** — the guided version of backupmanager (the same program, started
+with `--lab`). A panel on the right walks you through these steps one by one, takes you to the right page,
+and ticks steps off by checking that they're really done. It shows only the pages the exercises use, and it
+refuses to start anywhere but a practice-lab VM (a virtual machine with /etc/backupmanager-lab), so nothing
+it teaches — formatting disks, building pools, wiping a machine — can reach a real computer.
 
 {ex}
 """
@@ -23104,6 +23245,15 @@ class BackupManagerApp(App):
     .hidden {
         display: none;
     }
+    #lab-tutor {
+        dock: right;
+        width: 50;
+        border-left: thick $warning;
+        background: $boost;
+        padding: 0 1;
+    }
+    #lab-tutor-bar { height: auto; }
+    #lab-tutor-bar Button { min-width: 5; margin-right: 1; }
     #status-bar {
         dock: bottom;
         height: 1;
@@ -23480,6 +23630,7 @@ class BackupManagerApp(App):
         Binding("q", "quit", "Quit"),
         Binding("m", "open_menu", "Menu"),
         Binding("f1", "show_help", "Help"),
+        Binding("f2", "toggle_tutor", "Lab guide", show=False),
         Binding("r", "refresh_all", "Refresh"),
         Binding("p", "show_progress", "Progress", show=False),
         Binding("asterisk", "toggle_fav_page", "★ Favorite", show=False),
@@ -23624,6 +23775,14 @@ class BackupManagerApp(App):
             yield Button("❓ Help", id="btn-help")
             yield Button("ℹ️ About", id="btn-about")
 
+        if LAB_MODE:
+            with VerticalScroll(id="lab-tutor"):
+                yield Static("", id="lab-tutor-text")
+                with Horizontal(id="lab-tutor-bar"):
+                    yield Button("◀", id="btn-tutor-prev")
+                    yield Button("▶ Take me there", variant="primary", id="btn-tutor-go")
+                    yield Button("✔", variant="success", id="btn-tutor-tick")
+                    yield Button("▶▶", id="btn-tutor-next")
         with ContentSwitcher(initial="view-home", id="content-switcher"):
             with Vertical(id="view-home", classes="view-pane"):
                 with Vertical(id="help-scroll"):
@@ -24046,7 +24205,14 @@ class BackupManagerApp(App):
         self.set_interval(4.0, self._tasks_badge)
         self.set_interval(60.0, lambda: self._home_health_refresh() if getattr(self, "current_view", "") == "view-home" else None)
         self.call_after_refresh(self._home_health_refresh)
-        self.set_timer(1.5, self._firstrun_maybe_offer)
+        if LAB_MODE:
+            self.title = "Backup Manager — 🧪 PRACTICE LAB"
+            self.sub_title = "backupmanager-lab · a throw-away VM · F2 shows / hides the guide"
+            self._tutor_render()
+            self._tutor_check()
+            self.set_interval(15.0, self._tutor_check)
+        else:
+            self.set_timer(1.5, self._firstrun_maybe_offer)
         threading.Thread(target=add_notify_hook_to_scripts, daemon=True).start()
         self.set_interval(2.0, self._restic_live_tick)
         self.set_interval(2.0, self._engine_live_tick)
@@ -32316,13 +32482,16 @@ class BackupManagerApp(App):
         if me.exists():
             steps.append(["scp", "-q", *ssh, str(me), f"lab@{ip}:backupmanager.py"])
         with self.suspend():
-            print(f"\n🧪 Connecting to lab-main ({ip}) and starting backupmanager there.\n"
+            print(f"\n🧪 Connecting to lab-main ({ip}) and starting backupmanager-lab (the guided version) there.\n"
                   "   Quit it (q) or log out to come back here. The first start sets up its Python packages.\n",
                   flush=True)
             for c in steps:
                 subprocess.run(c)
-            subprocess.run(["ssh", "-t", *ssh, f"lab@{ip}",
-                            "chmod +x ~/backupmanager.py 2>/dev/null; ./backupmanager.py; exec bash -l"])
+            prep = (f"chmod +x ~/backupmanager.py; [ -f {LAB_MARKER} ] || echo lab-main | sudo tee {LAB_MARKER} "
+                    ">/dev/null; [ -x /usr/local/bin/backupmanager-lab ] || printf '#!/bin/sh\\nexec \"$HOME/"
+                    "backupmanager.py\" --lab \"$@\"\\n' | sudo tee /usr/local/bin/backupmanager-lab >/dev/null; "
+                    "sudo chmod 755 /usr/local/bin/backupmanager-lab; backupmanager-lab; exec bash -l")
+            subprocess.run(["ssh", "-t", *ssh, f"lab@{ip}", prep])
         self.refresh()
 
     def _lab_down(self) -> None:
@@ -32366,6 +32535,92 @@ class BackupManagerApp(App):
         return [("📖 Show the steps", lambda: self._show_text(f"🧪 {i + 1}. {e['title']}",
                                                              f"Where: {e['where']}\n\n{e['steps']}")),
                 (("⬜ Mark as not done" if e["id"] in done else "✅ Mark as done"), toggle)]
+
+    # ----- 🧪 lab guide panel (backupmanager-lab only) -----
+    def action_toggle_tutor(self) -> None:
+        if LAB_MODE:
+            self._tutor_button("hide")
+
+    def _tutor_pos(self) -> int:
+        return max(0, min(int(self.state.get("lab_pos") or 0), len(LAB_EXERCISES) - 1))
+
+    def _tutor_done(self, ex: dict, i: int) -> bool:
+        cid = ex["tasks"][i][2]
+        key = f"{ex['id']}:{i}"
+        return key in (self.state.get("lab_ticks") or []) or (bool(cid) and key in getattr(self, "_tutor_auto", set()))
+
+    def _tutor_current(self) -> tuple[dict, int | None]:
+        ex = LAB_EXERCISES[self._tutor_pos()]
+        return ex, next((i for i in range(len(ex["tasks"])) if not self._tutor_done(ex, i)), None)
+
+    def _tutor_render(self) -> None:
+        if not LAB_MODE:
+            return
+        ex, cur = self._tutor_current()
+        pos = self._tutor_pos()
+        lines = [f"[bold]🧪 Lab {pos + 1}/{len(LAB_EXERCISES)}: {ex['title']}[/bold]", f"[dim]{ex['where']}[/dim]", ""]
+        for i, (text, _v, cid) in enumerate(ex["tasks"]):
+            mark = "✅" if self._tutor_done(ex, i) else ("👉" if i == cur else "⬜")
+            body = text if i == cur else (text[:70] + ("…" if len(text) > 70 else ""))
+            lines.append(f"{mark} {body}" + ("" if cid or i != cur else "  [dim](tick ✔ when done)[/dim]"))
+            lines.append("")
+        if cur is None:
+            lines.append("[green]All done here — ▶▶ for the next exercise.[/green]")
+        done = sum(e["id"] in (self.state.get("lab_done") or []) for e in LAB_EXERCISES)
+        lines.append(f"[dim]{done} of {len(LAB_EXERCISES)} exercises finished · checks refresh by themselves[/dim]")
+        try:
+            self.query_one("#lab-tutor-text", Static).update("\n".join(lines))
+        except Exception:
+            pass
+
+    @work(thread=True, exclusive=True, group="lab-tutor")
+    def _tutor_check(self) -> None:
+        ex = LAB_EXERCISES[self._tutor_pos()]
+        auto = set(getattr(self, "_tutor_auto", set()))
+        for i, (_t, _v, cid) in enumerate(ex["tasks"]):
+            if cid and f"{ex['id']}:{i}" not in auto and lab_check(cid, self.state):
+                auto.add(f"{ex['id']}:{i}")
+        self._tutor_auto = auto
+
+        def after() -> None:
+            if all(self._tutor_done(ex, i) for i in range(len(ex["tasks"]))) and \
+                    ex["id"] not in (self.state.get("lab_done") or []):
+                self.state["lab_done"] = sorted(set(self.state.get("lab_done") or []) | {ex["id"]})
+                save_state(self.state)
+                self.notify(f"🧪 Exercise finished: {ex['title']}", timeout=8)
+            self._tutor_render()
+        self.call_from_thread(after)
+
+    def _tutor_button(self, act: str) -> None:
+        ex, cur = self._tutor_current()
+        if act in ("prev", "next"):
+            self.state["lab_pos"] = max(0, min(self._tutor_pos() + (1 if act == "next" else -1), len(LAB_EXERCISES) - 1))
+            save_state(self.state)
+            self._tutor_render()
+            self._tutor_check()
+        elif act == "go":
+            if cur is None:
+                self.set_status("This exercise is finished — ▶▶ for the next one.")
+            else:
+                self._switch_to_view(ex["tasks"][cur][1])
+        elif act == "tick":
+            if cur is None:
+                return
+            if ex["tasks"][cur][2]:
+                self.set_status("Checking… (this step ticks itself when it's really done)")
+                self._tutor_check()
+                return
+            ticks = set(self.state.get("lab_ticks") or [])
+            ticks.add(f"{ex['id']}:{cur}")
+            self.state["lab_ticks"] = sorted(ticks)
+            save_state(self.state)
+            self._tutor_check()
+        elif act == "hide":
+            try:
+                p = self.query_one("#lab-tutor")
+                p.display = not p.display
+            except Exception:
+                pass
 
     # ----- 🧭 breadcrumbs: find moved sources / destinations -----
     def _unlock_after_kill(self, repos: set[str]) -> None:
@@ -42606,6 +42861,9 @@ class BackupManagerApp(App):
         if bid == "btn-dh-alerts":
             self._dh_alerts()
             return
+        if bid.startswith("btn-tutor-"):
+            self._tutor_button(bid[len("btn-tutor-"):])
+            return
         if bid.startswith("btn-lab-"):
             act = bid[len("btn-lab-"):]
             if act == "guide":
@@ -43435,6 +43693,20 @@ def run_self_test() -> int:
 
 
 if __name__ == "__main__":
+    if "--lab" in sys.argv[1:] or Path(sys.argv[0]).name.startswith("backupmanager-lab"):
+        _ok, _why = lab_env_ok()
+        if not _ok:
+            print(f"🧪 backupmanager-lab refuses to start: {_why}.\n\nThe practice-lab version only runs inside the "
+                  "lab's throw-away virtual machines, so its exercises (formatting disks, making pools, wiping "
+                  "machines) can never reach a real computer.\nTo build the lab: run backupmanager normally and "
+                  "open 🧪 Practice Lab.", file=sys.stderr)
+            sys.exit(2)
+        LAB_MODE = True
+        _st = load_state()
+        _st["plugins_enabled"] = sorted(set(_st.get("plugins_enabled") or []) | {
+            "rclone", "restic", "borg", "ssh", "zfs", "btrfs", "disks", "docker"})
+        save_state(_st)
+        refresh_hidden_views(_st)
     if "--self-test" in sys.argv[1:]:
         sys.exit(run_self_test())
     if "--health-alerts" in sys.argv[1:]:

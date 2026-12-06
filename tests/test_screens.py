@@ -539,3 +539,49 @@ def test_lab_dependencies_registered():
         assert {"apt", "dnf", "pacman"} <= set(dep["packages"])
     assert set(BM.VIEW_TO_DEPS["view-lab"]) >= {"libvirt", "virtinst", "qemu-img"}
     assert BM.lab_cmd(["true"])[-1].endswith("true")
+
+
+def test_lab_version_refuses_outside_a_lab_vm():
+    import subprocess
+    import sys
+    ok, why = BM.lab_env_ok()
+    assert not ok and why                      # CI: real hardware or a VM without the lab marker
+    r = subprocess.run([sys.executable, str(BM.Path(BM.__file__)), "--lab"], capture_output=True, text=True,
+                       timeout=120)
+    assert r.returncode == 2 and "refuses to start" in r.stderr
+    assert all(len(e["tasks"]) >= 1 and all(len(t) == 3 for t in e["tasks"]) for e in BM.LAB_EXERCISES)
+    assert BM.LAB_EXERCISES[1]["id"] == "ssh" and BM.LAB_EXERCISES[2]["id"] == "rclone"
+    assert all(t[1] in BM.LAB_VIEWS for e in BM.LAB_EXERCISES for t in e["tasks"])
+    assert BM.lab_check("started", {}) is True and BM.lab_check("remote:nope", {}) is False
+
+
+async def test_lab_guide_panel(bm):
+    bm.LAB_MODE = True
+    try:
+        bm.refresh_hidden_views({})
+        assert "view-wg" in bm.HIDDEN_VIEWS and "view-ssh" not in bm.HIDDEN_VIEWS
+        app = bm.BackupManagerApp()
+        async with app.run_test(size=(200, 55)) as pilot:
+            await pilot.pause(0.5)
+            await close_popups(app, pilot)
+            app.state["lab_pos"], app.state["lab_ticks"], app.state["lab_done"] = 0, [], []
+            assert app.query_one("#lab-tutor")
+            app._tutor_check()
+            for _ in range(20):
+                await pilot.pause(0.1)
+                if app._tutor_current()[1] == 1:
+                    break
+            assert app._tutor_current()[1] == 1          # step 1 ticked itself, step 2 is manual
+            app._tutor_button("tick")
+            for _ in range(20):
+                await pilot.pause(0.1)
+                if "start" in (app.state.get("lab_done") or []):
+                    break
+            assert "start" in app.state["lab_done"]
+            app._tutor_button("next")
+            app._tutor_button("go")
+            await pilot.pause(0.2)
+            assert app.current_view == "view-ssh"
+    finally:
+        bm.LAB_MODE = False
+        bm.refresh_hidden_views({})

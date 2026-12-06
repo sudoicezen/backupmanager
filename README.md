@@ -322,6 +322,18 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.26
+
+- **🧪 The practice lab covers the new features** — 22 exercises now. New ones: **Syncthing** between lab-main
+  and lab-nas (and how versioning saves a file deleted on the other side), **ZFS replication** to a pool on
+  lab-nas (a ready-to-use copy, sent incrementally), **your own append-only rest-server** on lab-nas (then play
+  ransomware and watch it refuse to delete), and a **clean uninstall** that leaves the backups in place. Added to
+  existing exercises: merging duplicate jobs, a SQLite dump, copying a job to lab-nas and importing it there,
+  Wake-on-LAN (and what happens when the NAS doesn't wake), Prometheus metrics, Apprise through the lab's ntfy
+  inbox, the space forecast, and the printable password page. lab-nas gets a third blank disk (the replication
+  pool), and the lab VMs get Syncthing and Apprise. The lab-nas terminal opens for each of these phases.
+  Existing labs: 🏗 Create the Lab again (same folder), then on your computer `./lab-rebuild.sh nas`.
+
 ### 2026.12.06.25
 
 - **🔄 Syncthing** (Rclone / Rsync › Syncthing): installs and starts it as your user, shows this device's ID, and

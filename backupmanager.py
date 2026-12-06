@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.25"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.26"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -22935,7 +22935,7 @@ To undo: rclone config → s → u (remove the password)."""
 # =========================================================================================
 LAB_DIR_DEFAULT = Path.home() / "backupmanager-lab"
 LAB_NET = "192.168.123"
-LAB_VMS = [("main", 10, 3), ("nas", 11, 2), ("cloud", 12, 1)]    # name, last IP octet, extra data disks
+LAB_VMS = [("main", 10, 3), ("nas", 11, 3), ("cloud", 12, 1)]    # name, last IP octet, extra data disks
 LAB_DESKTOP = ("desktop", 13, 0)                                   # optional: a graphical client computer
 LAB_ALL_VMS = LAB_VMS + [LAB_DESKTOP]
 LAB_DESKTOP_PACKAGES = ["xfce4", "xfce4-terminal", "lightdm", "lightdm-gtk-greeter", "thunar", "mousepad",
@@ -22949,9 +22949,9 @@ LAB_IMAGES = {
 }
 LAB_PACKAGES = {
     "ubuntu": ["zfsutils-linux", "btrfs-progs", "rclone", "restic", "borgbackup", "fuse3", "sshfs", "python3-venv",
-               "sqlite3", "tree", "docker.io", "docker-compose-v2", "iptables"],
+               "sqlite3", "tree", "docker.io", "docker-compose-v2", "iptables", "syncthing", "apprise"],
     "debian": ["btrfs-progs", "rclone", "restic", "borgbackup", "fuse3", "sshfs", "python3-venv", "sqlite3", "tree",
-               "docker.io", "docker-compose", "iptables"],
+               "docker.io", "docker-compose", "iptables", "syncthing", "apprise"],
 }
 
 
@@ -23190,7 +23190,7 @@ LAB_VIEWS = {"view-home", "view-ssh", "view-remotes", "view-mounts", "view-syncs
              "view-zfs", "view-zfs-snap", "view-btrfs", "view-btrfs-snap", "view-restic", "view-borg",
              "view-docker", "view-modules", "view-recovery", "view-seccheck", "view-ransom", "view-cfgbak",
              "view-doctor", "view-notify", "view-logs", "view-activity", "view-findfile", "view-schedule",
-             "view-osalerts", "view-diskhealth"}
+             "view-osalerts", "view-diskhealth", "view-servers", "view-syncthing", "view-updates"}
 
 # Each task: (what to do, the page it's done on, an automatic check id — "" = you tick it yourself)
 LAB_EXERCISES: list[dict] = [
@@ -23239,6 +23239,22 @@ LAB_EXERCISES: list[dict] = [
          "sync:lab-sftp"),
         ("A two-way sync (bisync) ~/shared ↔ lab-local:shared. Change a file on each side and run it.",
          "view-syncs", "bisync:lab-local")]},
+    {"id": "syncthing", "title": "Syncthing: a folder that stays the same on two machines", "where": "lab-main ↔ lab-nas",
+     "tasks": [
+        ("Rclone / Rsync › 🔄 Syncthing › ▶ Install & Start. It shows lab-main's device ID.", "view-syncthing",
+         "stmain"),
+        ("In the lab-nas terminal (it opened on your computer), start Syncthing there and let it trust lab-main:\n"
+         "  sudo loginctl enable-linger lab; systemctl --user enable --now syncthing; sleep 5\n"
+         "  syncthing cli config devices add --device-id @@STID@@ --name lab-main\n"
+         "  syncthing cli config devices @@STID@@ auto-accept-folders set true\n"
+         "  syncthing cli show system | grep myID      ← lab-nas's ID, for the next step", "view-syncthing",
+         "nas:syncthing cli show system >/dev/null"),
+        ("➕ Share a Folder: ~/Sync with a new device — paste lab-nas's ID, name it lab-nas, keep versioning on.",
+         "view-syncthing", "stshared"),
+        ("Put a file in ~/Sync on lab-main — in a few seconds it's in ~/Sync on lab-nas (the terminal shows it).",
+         "view-syncthing", "nas:test -n \"$(ls -A ~/Sync 2>/dev/null | grep -v '^\\.st')\""),
+        ("Delete it on lab-nas (rm ~/Sync/…): it disappears on lab-main too — sync isn't backup. But versioning "
+         "kept it: it's in ~/Sync/.stversions on lab-main. Tick when you've found it.", "view-syncthing", "")]},
     {"id": "desktop", "title": "A desktop computer joins (graphical)", "where": "lab-desktop — its screen opens by itself",
      "tasks": [
         ("The lab-desktop window opened on your computer: an Xfce desktop, logged in as lab. Open the file manager, "
@@ -23255,20 +23271,53 @@ LAB_EXERCISES: list[dict] = [
          "restic:lab-s3"),
         ("Backup Now, then browse a snapshot and restore one file into a new folder.", "view-restic",
          "restic-ran"),
-        ("Borg: back up /etc to ssh://lab@lab-nas/home/lab/borg.", "view-borg", "borg:lab-nas")]},
+        ("Borg: back up /etc to ssh://lab@lab-nas/home/lab/borg.", "view-borg", "borg:lab-nas"),
+        ("Oops, a duplicate: make a second restic job of /tank/data to lab-sftp:restic-dup. Then 🩺 Setup Doctor › "
+         "🔀 Merge All Duplicate Jobs — one job with all three destinations.", "view-doctor", "merged")]},
     {"id": "db", "title": "A database container with dumps", "where": "lab-main", "tasks": [
         ("Containers › Docker (install the module when it offers). Then in a shell: docker run -d --name labdb "
          "-e POSTGRES_PASSWORD=lab postgres:16", "view-docker", "docker:labdb"),
         ("Give the restic job a pre-step that dumps labdb (☰ Actions › Pre-steps). Back up.", "view-restic",
          "dbdump"),
         ("Drop something (docker exec labdb psql -U postgres -c 'create table t(x int)' … then drop it) and "
-         "restore it: Enter on labdb › 🗄 Restore a database dump. Tick when it's back.", "view-docker", "")]},
+         "restore it: Enter on labdb › 🗄 Restore a database dump. Tick when it's back.", "view-docker", ""),
+        ("Many programs keep a SQLite file instead (Home Assistant, Vaultwarden…). Make one: sqlite3 "
+         "/tank/data/app.db \"create table notes(t); insert into notes values('hi')\" — then Pre-steps › ➕ Dump "
+         "SQLite… on /tank/data/app.db: a consistent copy even while a program writes to it.", "view-restic",
+         "prestep:sqlite")]},
     {"id": "deploy", "title": "Deploy to a remote system: Btrfs on lab-nas", "where": "lab-main → lab-nas",
      "tasks": [
         ("SSH › File Copy: upload ~/backupmanager.py to lab-nas.", "view-ssh", "nasfile"),
         ("Open an interactive session to lab-nas and run ./backupmanager.py there: Btrfs › make a RAID1 "
          "filesystem from lab-nas-data1 + data2, mounted at /srv/backup (read the fstab line it writes).",
-         "view-ssh", "nasbtrfs")]},
+         "view-ssh", "nasbtrfs"),
+        ("Copy a job to another computer: Enter on the restic job › 📤 Copy this job… → send it to lab-nas.",
+         "view-restic", "nas:ls ~/backupmanager-job-*.json >/dev/null 2>&1"),
+        ("On lab-nas (its backupmanager): Config Backup › 📥 Import a Job. It uses the same repositories — "
+         "nothing new is created. Tick when it's there.", "view-cfgbak", "")]},
+    {"id": "replicate", "title": "Replication: a ready-to-use ZFS copy on lab-nas", "where": "lab-main → lab-nas",
+     "tasks": [
+        ("In the lab-nas terminal: a pool from its third blank disk, and permission for user lab to receive "
+         "into it (no sudo needed for replication then):\n"
+         "  sudo zpool create backup /dev/disk/by-id/virtio-lab-nas-data3\n"
+         "  sudo zfs allow lab create,mount,receive,destroy,snapshot,hold,release backup",
+         "view-servers", "nas:zpool list -H backup >/dev/null"),
+        ("Backups › 🏠 Own Servers › 🔁 ZFS Replication › ➕ New: tank/data → lab-nas, dataset backup/data, every "
+         "15 minutes. Then ▶ Run it now: the first run sends everything.", "view-servers",
+         "nas:zfs list -H backup/data >/dev/null"),
+        ("Change some files in /tank/data and ▶ Run it again — only the change travels (watch the snapshots appear "
+         "in the lab-nas terminal). Unlike a backup, the copy is ready to use: on lab-nas, sudo zfs mount "
+         "backup/data; ls /backup/data. Tick when you've looked.", "view-servers", "")]},
+    {"id": "restserver", "title": "Your own append-only backup server", "where": "lab-main → lab-nas", "tasks": [
+        ("Backups › 🏠 Own Servers › 🏠 Set Up a restic Server: on lab@lab-nas, data /srv/restic, port 8000, "
+         "append-only, and add it to your restic job.", "view-servers", "restsrv"),
+        ("Backup Now — the lab-nas terminal shows the repository fill up.", "view-restic",
+         "nas:sudo -n ls /srv/restic/lab-main/snapshots 2>/dev/null | grep -q ."),
+        ("Now be the ransomware: in a shell on lab-main, try to delete there —\n"
+         "  set -a; . ~/.config/backupmanager/secrets/rest-lab-nas-8000.env; set +a\n"
+         "  restic --password-file <the job's password file> forget --keep-last 1 --prune\n"
+         "The server refuses. (The password file is listed under Enter on the job › 📄 What this made.) Tick when "
+         "you've seen it refuse.", "view-restic", "")]},
     {"id": "move", "title": "Things move: drives and folders", "where": "lab-main", "tasks": [
         ("Unmount /mnt/usb and mount it at /mnt/usb2 instead, then run the restic job: the breadcrumbs notice "
          "and offer to follow it. Tick when the job works again.", "view-restic", ""),
@@ -23282,7 +23331,9 @@ LAB_EXERCISES: list[dict] = [
     {"id": "cfgbak", "title": "Back up backupmanager itself", "where": "lab-main", "tasks": [
         ("Config Backup: schedule one to lab-sftp: — somewhere that isn't lab-main.", "view-cfgbak", "cfgbak"),
         ("🛟 Recovery Scorecard › 🧾 make the disaster-recovery sheet. Copy the repository passwords to your own "
-         "computer (they're under ~/.config/backupmanager).", "view-recovery", "drsheet")]},
+         "computer (they're under ~/.config/backupmanager).", "view-recovery", "drsheet"),
+        ("🔑 Recovery Scorecard › Printable Password Page — the other half of the sheet. Look at it, then let it "
+         "delete the file.", "view-recovery", "pwpage")]},
     {"id": "faults", "title": "When things break: failures and the alerts they send", "where": "lab-main",
      "tasks": [
         ("🔔 Notifications › ⚙️ Configure: ntfy URL http://lab-cloud:8080/lab-alerts — the lab's alert inbox. "
@@ -23299,7 +23350,15 @@ LAB_EXERCISES: list[dict] = [
         ("💥 › The cloud goes offline, then Backup Now: the USB copy succeeds, lab-s3 fails, and the alert says "
          "which. Look at the Mounts page too. Undo.", "view-restic", ""),
         ("💥 › The USB drive fills up. Back up: 'no space left', and OS Error Alerts warn about the full disk. "
-         "Undo.", "view-restic", "")]},
+         "Recovery Scorecard › 💾 When Do the Destinations Fill Up? shows it too. Undo.", "view-restic", ""),
+        ("A NAS that sleeps: Pre-steps › ⏰ Wake a sleeping NAS first: lab-nas, MAC 52:54:00:b4:7a:0b. Then 💥 › "
+         "lab-nas goes offline and Backup Now: it sends the wake-up, waits, and reports that lab-nas didn't come "
+         "up. Undo.", "view-restic", "prestep:wake"),
+        ("📈 Notifications › ⚙️ Configure: turn on Prometheus metrics, then look at the file it writes "
+         "(cat ~/.local/share/backupmanager/backupmanager.prom) — what a monitoring dashboard would read.",
+         "view-notify", "prom"),
+        ("Apprise reaches 100+ services with one setting. Try it with the lab's inbox: Apprise URL  "
+         "ntfy://lab-cloud:8080/lab-alerts  then 🧪 Send Test.", "view-notify", "apprise")]},
     {"id": "dr", "title": "Full disaster recovery", "where": "your computer → lab-main", "tasks": [
         ("On YOUR computer, in the lab folder: ./lab-snapshot.sh before-dr", "view-home", ""),
         ("./lab-rebuild.sh main — lab-main is wiped, its disks too: a dead computer. (This window closes.)",
@@ -23307,11 +23366,19 @@ LAB_EXERCISES: list[dict] = [
         ("On the fresh lab-main (🖥 Open lab-main), with only the recovery sheet and the passwords: restore the "
          "config backup, recreate the pool, restore the data, check that the jobs run. How long did it take — "
          "and what was missing from the sheet?", "view-cfgbak", "")]},
+    {"id": "uninstall", "title": "Leave no trace: a clean uninstall", "where": "lab-main", "tasks": [
+        ("Updates › 🧹 Uninstall…: read the script it shows, then run it (keep the settings). Every timer, script "
+         "and cron line it made is gone; systemctl --user list-timers shows nothing of it.", "view-updates",
+         "uninstalled"),
+        ("Check that nothing you need went with it: the backups in lab-s3 and on lab-nas are all there (rclone ls "
+         "lab-s3:backups | head). Start backupmanager-lab again — your jobs are still listed; saving one brings its "
+         "files back. Tick when you've checked.", "view-home", "")]},
     {"id": "down", "title": "Clean up", "where": "your computer", "tasks": [
         ("On your computer: 🧪 Practice Lab › 🧹 Remove the Lab (or ./lab-down.sh).", "view-home", "")]},
 ]
 for _e in LAB_EXERCISES:
-    _e["steps"] = "\n".join(f"• {t[0]}" for t in _e["tasks"]).replace("@@LABPW@@", "(see lab-password)")
+    _e["steps"] = "\n".join(f"• {t[0]}" for t in _e["tasks"]).replace("@@LABPW@@", "(see lab-password)") \
+        .replace("@@STID@@", "<lab-main's Syncthing ID>")
 
 
 LAB_NTFY_VERSION = "2.11.0"
@@ -23423,6 +23490,14 @@ LAB_PHASE_WINDOWS: dict[str, dict] = {
                                                    "echo waiting for the desktop backup…'")]},
     "backup": {"terminals": [("nas", "watch -n5 'du -sh ~/borg 2>/dev/null || echo no borg repository yet'")]},
     "deploy": {"terminals": [("nas", "echo 'lab-nas — its blank disks:'; lsblk -o NAME,SIZE,SERIAL,FSTYPE,MOUNTPOINT")]},
+    "syncthing": {"terminals": [("nas", "echo 'lab-nas — type the Syncthing commands from the instructions here "
+                                        "(Ctrl+C stops the file watch below first).'; watch -n3 'ls -la ~/Sync 2>/dev/null "
+                                        "|| echo no ~/Sync here yet'")]},
+    "replicate": {"terminals": [("nas", "echo 'lab-nas — make the pool here first (Ctrl+C, then the commands), "
+                                        "then watch the replicas arrive:'; watch -n3 'zfs list -t all -r backup "
+                                        "2>/dev/null || echo no pool named backup yet'")]},
+    "restserver": {"terminals": [("nas", "watch -n3 'sudo du -sh /srv/restic/* 2>/dev/null || "
+                                         "echo waiting for the first backup to the rest-server…'")]},
     "faults": {"terminals": [("main", "echo 'lab-main — pool and drives, live:'; "
                                       "watch -n3 'zpool status -x; echo; lsblk -o NAME,SIZE,SERIAL,MOUNTPOINT'")]},
 }
@@ -23586,9 +23661,14 @@ def lab_password() -> str:
         return ""
 
 
+_LAB_STID = {"id": ""}   # lab-main's Syncthing device ID, once it's running (filled in by the guide's checks)
+
+
 def lab_text(text: str) -> str:
-    """A step's text with the lab password filled in (it's a throw-away lab password, shown on purpose)."""
-    return text.replace("@@LABPW@@", lab_password() or "(in the lab folder on your computer: lab-password)")
+    """A step's text with the lab password (a throw-away lab password, shown on purpose) and lab-main's
+    Syncthing ID filled in."""
+    return (text.replace("@@LABPW@@", lab_password() or "(in the lab folder on your computer: lab-password)")
+            .replace("@@STID@@", _LAB_STID["id"] or "<lab-main's ID — ▶ Install & Start Syncthing first>"))
 
 
 def lab_has_desktop() -> bool:
@@ -23678,6 +23758,28 @@ def lab_check(cid: str, state: dict) -> bool:
             return any(r.get("append_only") for j in state.get("restic_jobs", []) for r in restic_repos(j))
         if kind == "cfgbak":
             return bool(state.get("cfgbak_jobs"))
+        if kind == "nas":
+            return ssh_ok("lab-nas", arg)
+        if kind == "stmain":
+            return bool(syncthing_status().get("id"))
+        if kind == "stshared":
+            st = syncthing_status()
+            return any(any(d.get("deviceID") != st["id"] for d in f.get("devices") or []) for f in st["folders"])
+        if kind == "restsrv":
+            return bool(state.get("rest_servers"))
+        if kind == "merged":
+            tank = [j for j in state.get("restic_jobs", []) if any("/tank/data" in x for x in job_sources(j))]
+            return len(tank) == 1 and len(restic_repos(tank[0])) >= 3
+        if kind == "prestep":
+            return any(st.get("type") == arg for _k, j in all_jobs(state) for st in j.get("pre_steps") or [])
+        if kind == "prom":
+            return Path(os.path.expanduser(notify_cfg(state).get("prom_path") or str(PROM_FILE))).exists()
+        if kind == "apprise":
+            return bool(notify_secrets().get("apprise_urls"))
+        if kind == "pwpage":
+            return bool(state.get("pw_page_made"))
+        if kind == "uninstalled":
+            return not uninstall_plan(state)["user_units"]
         if kind == "ntfy":
             return any(h in notify_cfg(state).get("ntfy_url", "") for h in ("lab-cloud", "192.168.123.12"))
         if kind == "osalerts":
@@ -34120,6 +34222,8 @@ class BackupManagerApp(App):
     @work(thread=True, exclusive=True, group="lab-tutor")
     def _tutor_check(self) -> None:
         ex = LAB_EXERCISES[self._tutor_pos()]
+        if any("@@STID@@" in t[0] for t in ex["tasks"]) and not _LAB_STID["id"] and shutil.which("syncthing"):
+            _LAB_STID["id"] = syncthing_status().get("id", "")
         auto = set(getattr(self, "_tutor_auto", set()))
         for i, (_t, _v, cid) in enumerate(ex["tasks"]):
             if cid and f"{ex['id']}:{i}" not in auto and lab_check(cid, self.state):
@@ -34751,6 +34855,8 @@ class BackupManagerApp(App):
             with os.fdopen(fd, "w") as fh:
                 fh.write(password_sheet_html(rows))
             log_activity("Recovery", "Password page made (for printing)", str(f))
+            self.state["pw_page_made"] = time.time()
+            save_state(self.state)
             opened = False
             if graphical_session() and shutil.which("xdg-open"):
                 try:

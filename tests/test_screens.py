@@ -827,3 +827,18 @@ def test_job_copy_password_page_syncthing(tmp_path):
     assert "&lt;b&gt;" in h and "p&amp;w" in h
     s = BM.syncthing_status()
     assert set(s) >= {"installed", "running", "id", "folders", "devices"}
+
+
+def test_lab_covers_new_features():
+    ids = [e["id"] for e in BM.LAB_EXERCISES]
+    for x in ("syncthing", "replicate", "restserver", "uninstall"):
+        assert x in ids
+    assert ids.index("deploy") < ids.index("replicate") < ids.index("dr") < ids.index("uninstall")
+    assert dict((n, d) for n, _i, d in BM.LAB_VMS)["nas"] == 3          # the replication pool's disk
+    assert "syncthing" in BM.LAB_PACKAGES["ubuntu"]
+    for e in BM.LAB_EXERCISES:                                              # every automatic check runs
+        for _t, view, cid in e["tasks"]:
+            assert view in BM.LAB_VIEWS
+            if cid and not cid.startswith(("ssh:", "nas")):
+                assert BM.lab_check(cid, {}) in (True, False)
+    assert "@@" not in BM.lab_readme()

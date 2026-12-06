@@ -329,3 +329,23 @@ def test_autostart_block_roundtrip(tmp_path, monkeypatch):
     assert t.startswith("alias ll") and subprocess.run(["bash", "-n", "-c", t]).returncode == 0
     BM.autostart_apply("off", False, "/opt/bm/backupmanager.py")
     assert BM.autostart_status()["mode"] == "off" and (tmp_path / ".bashrc").read_text() == "alias ll='ls -l'\n"
+
+
+async def test_favorites_in_menu(bm):
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.state["favorites"] = []
+        assert app.toggle_favorite("view-doctor") is True
+        app.push_screen(bm.NavMenuModal("view-home"))
+        await pilot.pause(0.3)
+        favs = list(app.screen.query_one("#navtools-cat-fav").query(bm.NavToolItem))
+        assert [f.view_id for f in favs] == ["view-doctor"]
+        app.screen.show_cat("cat-fav")
+        await pilot.pause(0.1)
+        favs[0].focus()
+        app.screen.action_fav()
+        await pilot.pause(0.1)
+        assert app.state["favorites"] == []
+        app.pop_screen()

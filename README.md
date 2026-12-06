@@ -321,9 +321,12 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.06.3
+### 2026.12.02.10 – 2026.12.06.4
 
 **New**
+- **⭐ Favorites** (2026.12.06.4): the first entry of the main menu lists the utilities you use most. Add one
+  by clicking ☆ next to the page name at the top (or pressing `*` on the page), or by pressing `*` / `f` on a
+  utility in the menu (marked ★); the same again removes it.
 - **🚀 Open backupmanager automatically** (2026.12.06.3, Check for Updates › 🚀 Open Automatically…, offered
   once on first start): when you open a terminal, log in over SSH, or both — optionally asking first
   ("Open backupmanager? [Y/n]", opens after 5 s). Quit it and you're at your normal prompt. It's a short,

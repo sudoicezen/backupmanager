@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.3"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.4"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -148,6 +148,7 @@ sys.argv = [arg for arg in sys.argv if arg != "--bootstrapped"]
 import asyncio
 import concurrent.futures
 import copy
+import contextlib
 import errno
 import fnmatch
 import faulthandler
@@ -17719,8 +17720,9 @@ class NavCategoryItem(Button):
 class NavToolItem(Button):
     """A utility in a category's list; choosing it opens that page."""
 
-    def __init__(self, label: str, view_id: str, cat_id: str, current: bool):
-        super().__init__(("● " if current else "  ") + label, classes="nav-tool")
+    def __init__(self, label: str, view_id: str, cat_id: str, current: bool, fav: bool = False):
+        self.base_label = label
+        super().__init__(("● " if current else "  ") + label + ("  ★" if fav else ""), classes="nav-tool")
         self.view_id = view_id
         self.cat_id = cat_id
 
@@ -17744,6 +17746,8 @@ class NavMenuModal(ModalScreen[str | None]):
         Binding("right", "enter_cat", "Open", show=False),
         Binding("left", "back", "Back", show=False),
         Binding("backspace", "back", "Back", show=False),
+        Binding("asterisk", "fav", "★ Favorite", show=False),
+        Binding("f", "fav", "★ Favorite", show=False),
     ]
 
     def __init__(self, current_view: str, current_cat: str | None = None):
@@ -17757,22 +17761,40 @@ class NavMenuModal(ModalScreen[str | None]):
     def compose(self) -> ComposeResult:
         utils = {c: [(lbl, v) for lbl, v in CATEGORY_UTILITIES[c] if v not in HIDDEN_VIEWS] for _l, c in MENU_CATEGORIES}
         cats = [(lbl, c) for lbl, c in MENU_CATEGORIES if utils[c]]
+        favs = [v for v in (getattr(self.app, "state", {}) or {}).get("favorites", []) if v not in HIDDEN_VIEWS]
+        self.favs = set(favs)
+        fav_items = []
+        for v in favs:
+            for cl, c in cats:
+                lbl = next((l for l, vv in utils[c] if vv == v), None)
+                if lbl:
+                    fav_items.append((short_tool_label(cl, lbl) if c != "cat-home" else lbl, v, c))
+                    break
         # Wide enough for the longest entry, so nothing gets cut off.
-        longest = max([len(lbl) + 6 for lbl, _ in cats] + [22] +
-                      [len(short_tool_label(cl, lbl)) + 4 for cl, c in cats for lbl, _ in utils[c]])
+        longest = max([len(lbl) + 6 for lbl, _ in cats] + [26] +
+                      [len(short_tool_label(cl, lbl)) + 7 for cl, c in cats for lbl, _ in utils[c]])
         with VerticalScroll(id="nav-menu-box") as box:
             box.styles.width = longest + 4
             with Vertical(id="nav-main", classes="nav-level"):
                 yield Label("Main Menu", classes="nav-title")
+                yield NavCategoryItem(f"⭐ Favorites ({len(fav_items)})", "cat-fav", False)
                 for cat_label, cat_id in cats:
                     yield NavCategoryItem(cat_label, cat_id, cat_id == self.current_cat)
+            with Vertical(id="navtools-cat-fav", classes="nav-level hidden"):
+                yield NavBackItem("cat-fav")
+                yield Label("⭐ Favorites", classes="nav-title")
+                for label, view_id, cat_id in fav_items:
+                    yield NavToolItem(label, view_id, cat_id, view_id == self.current_view, True)
+                yield Label("[dim]Add one: press * (or f) on any utility in this menu, or click ☆ at the top of a "
+                            "page. Press * again to remove it.[/dim]", classes="nav-hint")
             for cat_label, cat_id in cats:
                 with Vertical(id=f"navtools-{cat_id}", classes="nav-level hidden"):
                     yield NavBackItem(cat_id)
                     yield Label(cat_label, classes="nav-title")
                     for label, view_id in utils[cat_id]:
                         yield NavToolItem(short_tool_label(cat_label, label), view_id, cat_id,
-                                          view_id == self.current_view and cat_id == self.current_cat)
+                                          view_id == self.current_view and cat_id == self.current_cat,
+                                          view_id in self.favs)
 
     def on_mount(self) -> None:
         self.show_main(self.current_cat)
@@ -17801,6 +17823,23 @@ class NavMenuModal(ModalScreen[str | None]):
     def action_enter_cat(self) -> None:
         if isinstance(self.focused, NavCategoryItem):
             self.show_cat(self.focused.cat_id)
+
+    def action_fav(self) -> None:
+        """★ / ☆ the highlighted utility (it's listed under ⭐ Favorites at the top of the menu)."""
+        b = self.focused
+        if not isinstance(b, NavToolItem):
+            self.app.notify("Highlight a utility (not a category) and press * to make it a favorite.", timeout=4)
+            return
+        now = self.app.toggle_favorite(b.view_id)
+        for item in self.query(NavToolItem):
+            if item.view_id == b.view_id:
+                cur = str(item.label)[:2]
+                item.label = cur + item.base_label + ("  ★" if now else "")
+        try:
+            self.query_one("#navcat-cat-fav", NavCategoryItem).label = \
+                f"  ⭐ Favorites ({len(self.app.state.get('favorites', []))})  ›"
+        except Exception:  # noqa: BLE001
+            pass
 
     def action_back(self) -> None:
         if self.open_cat:
@@ -21932,6 +21971,14 @@ class BackupManagerApp(App):
     #btn-update-available {
         margin-left: 1;
     }
+    #btn-fav-toggle {
+        min-width: 5;
+        width: 5;
+        margin-left: 1;
+    }
+    .nav-hint {
+        padding: 1 1 0 1;
+    }
     .form-paths {
         height: 6;
         border: solid $accent;
@@ -22085,6 +22132,7 @@ class BackupManagerApp(App):
         Binding("f1", "show_help", "Help"),
         Binding("r", "refresh_all", "Refresh"),
         Binding("p", "show_progress", "Progress", show=False),
+        Binding("asterisk", "toggle_fav_page", "★ Favorite", show=False),
         # Work everywhere, even while typing in a text box or with a dialog open.
         Binding("ctrl+q", "quit", "Quit", show=False, priority=True),
         Binding("ctrl+r", "refresh_all", "Refresh", show=False, priority=True),
@@ -22218,6 +22266,7 @@ class BackupManagerApp(App):
             yield Label(session_badge_text(sess), id="session-badge", classes="-remote" if sess["remote"] else "-local")
             with Horizontal(id="nav-location-wrap"):
                 yield Label(nav_location("view-home"), id="nav-location")
+            yield Button("☆", id="btn-fav-toggle")
             yield Button("Checking dependencies…", id="btn-check-current-deps")
             yield Button("⬆ Update", variant="success", id="btn-update-available", classes="hidden")
             yield Button("⏳ Running", variant="warning", id="btn-tasks-running", classes="hidden")
@@ -22703,6 +22752,7 @@ class BackupManagerApp(App):
         self.query_one("#content-switcher", ContentSwitcher).current = view_id
 
         self.query_one("#nav-location", Label).update(nav_location(view_id, getattr(self, "nav_cat", None)))
+        self._fav_button_refresh(view_id)
 
         if view_id == "view-zfs":
             self.refresh_zfs_tables()
@@ -24073,6 +24123,35 @@ class BackupManagerApp(App):
             self.notify(f"{fl[0][1].get('title', 'A task')} (started {when})"
                         + (f" and {len(fl) - 1} more" if len(fl) > 1 else "") + " — still running. Press p to watch.",
                         title="⏳ Still running", timeout=20)
+
+    def toggle_favorite(self, view_id: str) -> bool:
+        """Add / remove a page from ⭐ Favorites. Returns True when it's now a favorite."""
+        favs = self.state.setdefault("favorites", [])
+        if view_id in favs:
+            favs.remove(view_id)
+            now = False
+        else:
+            favs.append(view_id)
+            now = True
+        save_state(self.state)
+        self._fav_button_refresh(self.current_view)
+        return now
+
+    def _fav_button_refresh(self, view_id: str) -> None:
+        try:
+            b = self.screen_stack[0].query_one("#btn-fav-toggle", Button)
+        except Exception:  # noqa: BLE001
+            return
+        fav = view_id in self.state.get("favorites", [])
+        b.label = "★" if fav else "☆"
+        with contextlib.suppress(Exception):
+                b.tooltip = ("★ In Favorites — click to remove" if fav else
+                         "☆ Add this page to ⭐ Favorites (top of the menu)")
+
+    def action_toggle_fav_page(self) -> None:
+        v = self.current_view or "view-home"
+        now = self.toggle_favorite(v)
+        self.set_status(("⭐ Added to Favorites (top of the menu)." if now else "Removed from Favorites."))
 
     def _all_running(self, units: list | None = None) -> list[tuple[str, float, str, object]]:
         """Everything running now, any window: (title, started, detail, open-its-progress function)."""
@@ -39719,6 +39798,9 @@ class BackupManagerApp(App):
             return
         if bid == "btn-tasks-running":
             self.action_show_progress()
+            return
+        if bid == "btn-fav-toggle":
+            self.action_toggle_fav_page()
             return
         if bid and self._handle_module_button(bid):
             return

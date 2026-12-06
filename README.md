@@ -322,6 +322,13 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.20
+
+- **🧪 The lab's steps show the lab password** wherever it's needed (SSH key setup to lab-nas and lab-cloud, the
+  MinIO secret key, the desktop's SFTP login) — in the pop-ups, the guide panel and the instructions window. It's
+  the lab's own throw-away password (kept on the lab VMs in /etc/backupmanager-lab-password); the lab is for
+  practice, never for real data.
+
 ### 2026.12.06.19
 
 - **🧪 A more guided lab.**

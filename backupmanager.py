@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.19"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.20"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -22454,6 +22454,7 @@ def lab_user_data(vm: str, distro: str, desktop: bool = False) -> str:
            "chpasswd:", "  expire: false", "  users:", "    - {name: lab, password: '@@PW@@', type: text}",
            "package_update: true", "packages:"] + [f"  - {p}" for p in pk] + [
            "write_files:", "  - path: /etc/hosts.lab", "    content: |", hosts,
+           f"  - path: {LAB_PW_FILE}", "    permissions: '0644'", "    content: |", "      @@PW@@",
            f"  - path: {LAB_MARKER}", "    content: |", f"      lab-{vm}{' desktop=1' if desktop else ''}   "
            "# marks this VM as a practice-lab "
            "VM: backupmanager-lab only starts where this file exists AND it's a virtual machine",
@@ -22689,15 +22690,15 @@ LAB_EXERCISES: list[dict] = [
     {"id": "ssh", "title": "SSH: log in to the other machines with a key", "where": "lab-main → lab-nas, lab-cloud",
      "tasks": [
         ("Security › SSH: generate a key (ed25519) if there's none, then 'Set Up Key on a Host': lab-nas, user lab. "
-         "It asks for the password ONCE (the lab password — shown on your computer: 🔑 Connection Details).",
+         "It asks for the password ONCE — user lab, password  @@LABPW@@  (the same on every lab VM).",
          "view-ssh", "ssh:lab-nas"),
-        ("Do the same for lab-cloud. From now on no password is ever needed — that's what every remote feature "
-         "relies on.", "view-ssh", "ssh:lab-cloud")]},
+        ("Do the same for lab-cloud (user lab, password  @@LABPW@@ ). From now on no password is ever needed — "
+         "that's what every remote feature relies on.", "view-ssh", "ssh:lab-cloud")]},
     {"id": "rclone", "title": "rclone: three kinds of 'cloud'", "where": "lab-main", "tasks": [
         ("Rclone › Remote Setup: new remote 'lab-sftp', type SFTP, host lab-nas, user lab, key file "
          "~/.ssh/id_ed25519 (the key from the last exercise).", "view-remotes", "remote:lab-sftp"),
         ("New remote 'lab-s3': type S3, provider Minio, endpoint http://lab-cloud:9000, access key labadmin, "
-         "secret = the lab password. Buckets there: backups and locked.", "view-remotes", "remote:lab-s3"),
+         "secret key  @@LABPW@@ . Buckets there: backups and locked.", "view-remotes", "remote:lab-s3"),
         ("New remote 'lab-local': type Alias, pointing at /home/lab/cloud-sim — a 'cloud' that's just a folder "
          "(create the folder first: mkdir ~/cloud-sim).", "view-remotes", "remote:lab-local"),
         ("Accept the offer to add an encrypted folder on lab-s3 (or select lab-s3 › 🔐 Add Encryption): "
@@ -22729,7 +22730,7 @@ LAB_EXERCISES: list[dict] = [
     {"id": "desktop", "title": "A desktop computer joins (graphical)", "where": "lab-desktop — its screen opens by itself",
      "tasks": [
         ("The lab-desktop window opened on your computer: an Xfce desktop, logged in as lab. Open the file manager, "
-         "press Ctrl+L and type  sftp://lab@lab-nas/  — the NAS seen from a desktop (password: the lab password). "
+         "press Ctrl+L and type  sftp://lab@lab-nas/  — the NAS seen from a desktop (password  @@LABPW@@ ). "
          "Tick when you see its files.", "view-home", ""),
         ("On lab-desktop open a Terminal and run  ./backupmanager.py  (the normal version). Rclone › Remote Setup: "
          "an SFTP remote 'lab-sftp' to lab-nas. Then Home › 🚀 Set Up My First Backup: Documents → ☁️ lab-sftp. "
@@ -22798,7 +22799,7 @@ LAB_EXERCISES: list[dict] = [
         ("On your computer: 🧪 Practice Lab › 🧹 Remove the Lab (or ./lab-down.sh).", "view-home", "")]},
 ]
 for _e in LAB_EXERCISES:
-    _e["steps"] = "\n".join(f"• {t[0]}" for t in _e["tasks"])
+    _e["steps"] = "\n".join(f"• {t[0]}" for t in _e["tasks"]).replace("@@LABPW@@", "(see lab-password)")
 
 
 LAB_NTFY_VERSION = "2.11.0"
@@ -23061,6 +23062,21 @@ def main():
 if __name__ == "__main__":
     main()
 ''')
+
+
+LAB_PW_FILE = Path("/etc/backupmanager-lab-password")   # lab VMs only: the throw-away lab password, for the steps
+
+
+def lab_password() -> str:
+    try:
+        return LAB_PW_FILE.read_text().strip() if LAB_MARKER.exists() else ""
+    except OSError:
+        return ""
+
+
+def lab_text(text: str) -> str:
+    """A step's text with the lab password filled in (it's a throw-away lab password, shown on purpose)."""
+    return text.replace("@@LABPW@@", lab_password() or "(in the lab folder on your computer: lab-password)")
 
 
 def lab_has_desktop() -> bool:
@@ -33095,7 +33111,13 @@ class BackupManagerApp(App):
                   flush=True)
             for c in steps:
                 subprocess.run(c)
-            prep = (f"chmod +x ~/backupmanager.py; [ -f {LAB_MARKER} ] || echo lab-main | sudo tee {LAB_MARKER} "
+            pw = ""
+            try:
+                pw = (d / "lab-password").read_text().strip()
+            except OSError:
+                pass
+            prep = ((f"[ -f {LAB_PW_FILE} ] || echo {shlex.quote(pw)} | sudo tee {LAB_PW_FILE} >/dev/null; "
+                     if pw else "") + f"chmod +x ~/backupmanager.py; [ -f {LAB_MARKER} ] || echo lab-main | sudo tee {LAB_MARKER} "
                     ">/dev/null; [ -x /usr/local/bin/backupmanager-lab ] || printf '#!/bin/sh\\nexec \"$HOME/"
                     "backupmanager.py\" --lab \"$@\"\\n' | sudo tee /usr/local/bin/backupmanager-lab >/dev/null; "
                     "sudo chmod 755 /usr/local/bin/backupmanager-lab; backupmanager-lab; exec bash -l")
@@ -33187,6 +33209,7 @@ class BackupManagerApp(App):
         pos = self._tutor_pos()
         lines = [f"[bold]🧪 Lab {pos + 1}/{len(LAB_EXERCISES)}: {ex['title']}[/bold]", f"[dim]{ex['where']}[/dim]", ""]
         for i, (text, _v, cid) in enumerate(ex["tasks"]):
+            text = lab_text(text)
             mark = "✅" if self._tutor_done(ex, i) else ("👉" if i == cur else "⬜")
             body = text if i == cur else (text[:70] + ("…" if len(text) > 70 else ""))
             lines.append(f"{mark} {body}" + ("" if cid or i != cur else "  [dim](tick ✔ when done)[/dim]"))
@@ -33201,7 +33224,7 @@ class BackupManagerApp(App):
         prog = {"pos": pos, "total": len(LAB_EXERCISES), "title": ex["title"], "where": ex["where"],
                 "finished": cur is None, "terminals": [list(t) for t in win.get("terminals", [])],
                 "gui": bool(win.get("gui")), "updated": time.time(),
-                "steps": [{"text": t, "done": self._tutor_done(ex, i), "current": i == cur}
+                "steps": [{"text": lab_text(t), "done": self._tutor_done(ex, i), "current": i == cur}
                           for i, (t, _v, _c) in enumerate(ex["tasks"])]}
         try:
             LAB_PROGRESS.parent.mkdir(parents=True, exist_ok=True)
@@ -33252,6 +33275,7 @@ class BackupManagerApp(App):
                                        "success"), lambda v: v is not None and self._tutor_button("next"))
             return
         text, view, cid = ex["tasks"][cur]
+        text = lab_text(text)
         first = cur == 0
         body = ((f"[bold]Exercise {pos + 1}: {ex['title']}[/bold]\n[dim]{ex['where']}[/dim]\n\n" if first else "") +
                 f"[bold]Step {cur + 1} of {len(ex['tasks'])}[/bold]\n\n{text}\n\n" +

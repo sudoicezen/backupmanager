@@ -666,3 +666,12 @@ def test_lab_guide_window_and_desktop(tmp_path):
     finally:
         os.environ.clear()
         os.environ.update(old)
+
+
+def test_lab_steps_show_the_password():
+    ssh = next(e for e in BM.LAB_EXERCISES if e["id"] == "ssh")
+    assert "@@LABPW@@" in ssh["tasks"][0][0]
+    assert "lab-password" in BM.lab_text(ssh["tasks"][0][0])        # outside a lab VM: where to find it
+    assert "@@LABPW@@" not in ssh["steps"]
+    y = BM.lab_user_data("main", "ubuntu")
+    assert str(BM.LAB_PW_FILE) in y and "@@PW@@" in y                # filled in by lab-up.sh

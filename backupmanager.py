@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.26"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.27"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3556,48 +3556,67 @@ def br_live_paths(job: dict) -> list[str]:
     return out
 
 
+def br_dests(job: dict) -> list[dict]:
+    """A migrated plan's destinations: itself, plus the plans merged into it (each keeps its own repository,
+    password, host name, tags, excludes and retention, so every repository's history continues unchanged)."""
+    return [job] + list(job.get("merged_plans") or [])
+
+
 def br_script(job: dict) -> str:
-    """The root backup script for a migrated plan. It re-runs itself inside a private mount namespace
-    (--inner) where the real folders appear at Backrest's container paths."""
+    """The root backup script for a migrated plan (and the plans merged into it). It re-runs itself inside a
+    private mount namespace (--inner) where the real folders appear at Backrest's container paths."""
     q = shlex.quote
     base = br_unit_base(job)
-    secret = BR_SECRET_DIR / job["name"]
     real = bool(job.get("real_paths"))   # 🔁 switched to the real folders: no private mount namespace any more
     mounts = "" if real else \
         "\n".join(f"        mount -o bind,ro {q(m['host'])} {q(m['snap'])} || exit 21" for m in job["maps"])
     mkdirs = "" if real else " ".join(q(m["snap"]) for m in job["maps"])
-    tags = " ".join(f"--tag {q(t)}" for t in job["tags"])
 
     def ex(e: str) -> str:   # absolute excludes follow the folders to their real paths
         return (br_real_path(e, job["maps"]) or e) if real and e.startswith("/") else e
-    excl = " ".join([f"--exclude {q(ex(e))}" for e in job["excludes"]] +
-                    [f"--iexclude {q(ex(e))}" for e in job["iexcludes"]])
-    keep = " ".join(f"--{k} {int(v)}" for k, v in job["retention"].items())
-    flags = " ".join(q(f) for f in job["repo_flags"])
-    bflags = " ".join(q(f) for f in job["flags"])
     paths = " ".join(q(x) for x in (br_live_paths(job) if real else job["paths"]))
-    host = q(job["host"])
-    first_tag = q(job["tags"][0]) if job["tags"] else ""
+    dests = br_dests(job)
+    cases = []
+    for i, d in enumerate(dests):
+        secret = BR_SECRET_DIR / d["name"]
+        keep = " ".join(f"--{k} {int(v)}" for k, v in (d.get("retention") or {}).items())
+        cases.append(f"""    {i}) export RESTIC_REPOSITORY={q(d['uri'])}
+       export RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')}
+       unset RCLONE_CONFIG
+       if [ -f {q(str(secret) + '.env')} ]; then set -a; . {q(str(secret) + '.env')}; set +a; fi
+       {('export RCLONE_CONFIG=' + q(d['rclone_conf'])) if d.get('rclone_conf') else ':'}
+       PLAN={q(d['plan_id'])}; HOST={q(d['host'])}
+       FLAGS=({' '.join(q(f) for f in d.get('repo_flags') or [])})
+       TAGS=({' '.join('--tag ' + q(t) for t in d.get('tags') or [])})
+       FIRST_TAG={q(d['tags'][0]) if d.get('tags') else '""'}
+       EXCL=({' '.join([f"--exclude {q(ex(e))}" for e in d.get('excludes') or []] + [f"--iexclude {q(ex(e))}" for e in d.get('iexcludes') or []])})
+       BFLAGS=({' '.join(q(f) for f in d.get('flags') or [])})
+       KEEP=({keep})
+       MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
+    rconf = [d.get("rclone_conf", "") for d in dests if d.get("rclone_conf", "").startswith(str(HOME) + "/")]
     webhook = q(_NOTIFY_STATE.get("discord_webhook", "") if notify_forced() else (job.get("webhook") or ""))
-    retention = (f'echo "--- retention: {keep} ---"\n'
-                 f"restic {flags} forget --host {host} --tag {first_tag} --group-by '' {keep} "
-                 f'|| notify "⚠️ Retention failed" 15105570') if keep and first_tag else \
-        'echo "Retention: keep everything (as in Backrest)."'
+    backup_cmd = ('restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
+                  f'"${{BFLAGS[@]}}" {paths}   # real folders (bm-realpaths)') if real else \
+        'unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY" "$D"'
+    where = ", ".join(br_live_paths(job) if real else job["paths"])
     return f"""#!/usr/bin/env bash
 # backupmanager: migrated Backrest plan '{job['plan_id']}' -> plain restic (runs as root).
 # Same repository, password, host name and tags as Backrest, and the same snapshot paths: the real
 # folders are shown at Backrest's container paths in a private mount namespace that exists only for
 # the backup, so restic continues Backrest's history incrementally (nothing is uploaded twice).
+# Destinations: {len(dests)} — {'; '.join(d['uri'] for d in dests)}
 # Usage: {base}.sh [--dry-run | --snapshots | --prune | --restore SNAPSHOT TARGET [INCLUDE]]
+#        (BM_DEST=N picks destination N, counted from 0, for --snapshots / --prune / --restore)
 set -o pipefail
-export RESTIC_REPOSITORY={q(job['uri'])}
-export RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')}
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
 export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log for the app
-if [ -f {q(str(secret) + '.env')} ]; then set -a; . {q(str(secret) + '.env')}; set +a; fi
-{('export RCLONE_CONFIG=' + q(job['rclone_conf'])) if job.get('rclone_conf') else ':'}
-{(f"trap 'chown {os.getuid()}:{os.getgid()} \"$RCLONE_CONFIG\" 2>/dev/null' EXIT   # token refreshes rewrite it as root"
-  ) if job.get('rclone_conf', '').startswith(str(HOME) + '/') else ':'}
+NDEST={len(dests)}
+use_dest() {{   # the repository, password and settings of destination N
+  case "$1" in
+{chr(10).join(cases)}
+  esac
+}}
+{(f"trap 'chown {os.getuid()}:{os.getgid()} " + " ".join(q(r) for r in sorted(set(rconf))) + " 2>/dev/null' EXIT   # token refreshes rewrite it as root") if rconf else ':'}
 WEBHOOK={webhook}
 {bm_tag_bash("Backrest plan (restic)", job['name'])}
 {checkin_bash("Backrest plan", job['name'])}
@@ -3620,15 +3639,17 @@ summary() {{ grep -E "^(Files:|Dirs:|Added to the repository|processed|snapshot 
 if [ "$1" = "--inner" ]; then
     # Inside the private namespace: nothing here is visible to the rest of the system.
 {mounts}
-    exec restic {flags} $BM_RESTIC_FLAGS backup $2 --host {host} {tags} {excl} {bflags} {paths}
+    use_dest "${{3:-0}}"
+    exec restic "${{FLAGS[@]}}" $BM_RESTIC_FLAGS backup $2 --host "$HOST" "${{TAGS[@]}}" "${{EXCL[@]}}" "${{BFLAGS[@]}}" {paths}
 fi
 
+use_dest "${{BM_DEST:-0}}"
 case "$1" in
-  --snapshots) exec restic {flags} snapshots --host {host} {('--tag ' + first_tag) if first_tag else ''} ;;
+  --snapshots) exec restic "${{FLAGS[@]}}" snapshots --host "$HOST" ${{FIRST_TAG:+--tag "$FIRST_TAG"}} ;;
   --prune)
-{stale_unlock_bash(str(unlock_flag_path("backrest", job)), "restic " + flags, "    ")}
-    exec restic {flags} prune --max-unused {int(job.get('max_unused', 10))}% ;;
-  --restore) exec restic {flags} restore "$2" --target "$3" ${{4:+--include "$4"}} ;;
+{stale_unlock_bash(str(unlock_flag_path("backrest", job)), 'restic "${FLAGS[@]}"', "    ")}
+    exec restic "${{FLAGS[@]}}" prune --max-unused "$MAXUNUSED%" ;;
+  --restore) exec restic "${{FLAGS[@]}}" restore "$2" --target "$3" ${{4:+--include "$4"}} ;;
 esac
 
 mkdir -p {q(str(BR_LOG_DIR))} {q(BR_CACHE_DIR)}
@@ -3636,28 +3657,46 @@ LOG={q(str(BR_LOG_DIR))}/{base}-$(date +%Y-%m-%d_%H-%M-%S).log
 RUN_LOG="$LOG"
 exec > >(tee -a "$LOG") 2>&1
 DRY=""; [ "$1" = "--dry-run" ] && DRY="--dry-run"
-echo "=== $(date) - backing up {', '.join(br_live_paths(job) if real else job['paths'])} (Backrest plan {job['plan_id']}) ==="
+echo "=== $(date) - backing up {where} (Backrest plan {job['plan_id']}) ==="
 {pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh'))).replace('log_line "', 'echo "$(date): ')}
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
-{f'restic {flags} $BM_RESTIC_FLAGS backup $DRY --host {host} {tags} {excl} {bflags} {paths}   # real folders (bm-realpaths)'
- if real else 'unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY"'}
-RC=$?
-WARN=0
-if [ $RC -eq 3 ]; then
-    echo "Some files couldn't be read - the snapshot was still saved."
-    WARN=1
-elif [ $RC -ne 0 ]; then
-    echo "!!! backup failed (exit $RC)"
-    notify "❌ Backup failed" 15158332 "$(tail -n 8 "$LOG")"
-    exit $RC
-fi
+FAILED=0; WARNED=0
+for D in $(seq 0 $((NDEST - 1))); do
+  (   # each destination in its own subshell: one repository's settings never leak into the next
+    use_dest "$D"
+    [ "$NDEST" -gt 1 ] && echo "--- destination $((D + 1))/$NDEST: $PLAN → ${{RESTIC_REPOSITORY%%@*}}"
+    {backup_cmd}
+    RC=$?
+    if [ $RC -eq 3 ]; then
+        echo "Some files couldn't be read - the snapshot was still saved."
+        exit 3
+    elif [ $RC -ne 0 ]; then
+        echo "!!! backup failed (exit $RC)"
+        notify "❌ Backup failed ($PLAN)" 15158332 "$(tail -n 8 "$LOG")"
+        exit 1
+    fi
+    [ -n "$DRY" ] && exit 0
+    if [ ${{#KEEP[@]}} -gt 0 ] && [ -n "$FIRST_TAG" ]; then
+        echo "--- retention: ${{KEEP[*]}} ---"
+        restic "${{FLAGS[@]}}" forget --host "$HOST" --tag "$FIRST_TAG" --group-by '' "${{KEEP[@]}}" || \\
+            notify "⚠️ Retention failed ($PLAN)" 15105570
+    else
+        echo "Retention: keep everything (as in Backrest)."
+    fi
+    if [ "$PRUNE_WEEKLY" = 1 ] && [ "$(date +%u)" = 7 ]; then
+        echo "--- weekly prune ---"
+        restic "${{FLAGS[@]}}" prune --max-unused "$MAXUNUSED%" || notify "⚠️ Prune failed ($PLAN)" 15105570
+    fi
+    exit 0
+  )
+  case $? in 1) FAILED=$((FAILED + 1)) ;; 3) WARNED=1 ;; esac
+done
 [ -n "$DRY" ] && exit 0
-{retention}
-if [ "{1 if job.get('prune_weekly', True) else 0}" = 1 ] && [ "$(date +%u)" = 7 ]; then
-    echo "--- weekly prune ---"
-    restic {flags} prune --max-unused {int(job.get('max_unused', 10))}% || notify "⚠️ Prune failed" 15105570
+if [ $FAILED -gt 0 ]; then
+    echo "!!! $FAILED of $NDEST destination(s) failed"
+    exit 1
 fi
-if [ $WARN = 1 ]; then
+if [ $WARNED = 1 ]; then
     notify "⚠️ Backup finished with warnings (some files couldn't be read)" 15105570 "$(grep -iE 'error|denied|cannot' "$LOG" | tail -n 5)
 $(summary)"
 else
@@ -4423,6 +4462,8 @@ def restic_key_op(repo: str, pass_file: str, action: str, new_password: str = ""
             return False, log + ["!!! The new password doesn't open the repository — the old one still works; "
                                  "nothing was removed."], keys
         log.append("Checked: the new password opens the repository.")
+        if action == "add":
+            log.append("The old password still works too (restic key list shows both).")
         if action == "rotate" and current:
             rc, out = run(str(nf), "key", "remove", current["id"])
             if rc != 0:
@@ -15273,7 +15314,7 @@ snapshots as one series. The empty mount-point folders (e.g. `/sonarr`) stay beh
   `<folder>/sonarr/…`).
 
 Migrated plans appear in the table after your own jobs, marked **⟵ Backrest**. Backup Now, View
-Snapshots, Prune, Restore, Edit, Toggle Timer, Password / Key and Remove all work on them (they run as root).
+Snapshots, Prune, Restore, Edit, Toggle Timer, Password & Keys and Remove all work on them (they run as root).
 """,
     "view-borg": """
 # Borg: Backups & Schedules
@@ -22365,7 +22406,54 @@ def merge_candidates(state: dict) -> list[dict]:
                             "same_schedule": (a.get("schedule") or "daily") == (b.get("schedule") or "daily"),
                             "same_excludes": sorted(_excl(a)) == sorted(_excl(b)),
                             "double_dumps": len(dumps_a & dumps_b)})
+    brj = state.get("backrest_jobs", [])
+    for i, a in enumerate(brj):     # migrated Backrest plans: same folders, read the same way, other repositories
+        for b in brj[i + 1:]:
+            if sorted(br_live_paths(a)) != sorted(br_live_paths(b)) or sorted(a.get("paths") or []) != \
+                    sorted(b.get("paths") or []) or bool(a.get("real_paths")) != bool(b.get("real_paths")):
+                continue
+            if sorted((m["host"], m["snap"]) for m in a.get("maps") or []) != \
+                    sorted((m["host"], m["snap"]) for m in b.get("maps") or []):
+                continue
+            if {_dest_key(d["uri"]) for d in br_dests(a)} & {_dest_key(d["uri"]) for d in br_dests(b)}:
+                continue
+            out.append({"kind": "backrest", "a": a, "b": b,
+                        "same_schedule": (a.get("schedule") or "") == (b.get("schedule") or ""),
+                        "same_excludes": True, "double_dumps": 0})
     return out
+
+
+def job_dest_uris(kind: str, job: dict) -> list[str]:
+    return [d["uri"] for d in br_dests(job)] if kind == "backrest" else [r["repo"] for r in restic_repos(job)]
+
+
+def br_unschedule(job: dict) -> None:
+    """Take a plan's own timer, service and script away — but keep its password and settings files (a merged
+    plan still uses them, and splitting it off again needs them)."""
+    base = br_unit_base(job)
+    subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+    subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer", f"/etc/systemd/system/{base}.service",
+                    str(ROOT_LIB_DIR / f"{base}.sh")], capture_output=True)
+    subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+
+
+def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
+    """Take destination idx (1-based, >1) out of a restic job as its own job again. Returns the new job."""
+    r = job["extra_repos"].pop(idx - 2)
+    names = {j["name"] for _k, j in all_jobs(state)}
+    name = r.get("merged_from") or f"{job['name']}-{idx}"
+    base, n = name, 2
+    while name in names:
+        name, n = f"{base}-{n}", n + 1
+    new = {k: v for k, v in json.loads(json.dumps(job)).items()
+           if k not in ("extra_repos", "check", "drill", "restore_pref", "pre_steps")}
+    new.update({"name": name, "repo": r["repo"], "password_file": r.get("password_file") or job.get("password_file", ""),
+                "import_existing": True, "extra_repos": []})
+    for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_last", "append_only", "env_file"):
+        if k in r:
+            new[k] = r[k]
+    state.setdefault("restic_jobs", []).append(new)
+    return new
 
 
 def _keeps_text(kind: str, j: dict) -> str:
@@ -22548,16 +22636,21 @@ def merge_groups(state: dict) -> list[dict]:
 def merge_group_plan(g: dict, sched_rule: str, excl_mode: str) -> tuple[dict, list[dict], str, list[str]]:
     """(the job that stays, the ones folded into it, the schedule, notes) for one group."""
     jobs = g["jobs"]
-    keep = max(jobs, key=lambda j: len(sync_dests(j) if g["kind"] == "sync" else restic_repos(j)))
+    keep = max(jobs, key=lambda j: len(sync_dests(j) if g["kind"] == "sync" else job_dest_uris(g["kind"], j)))
     others = [j for j in jobs if j is not keep]
     notes: list[str] = []
     if g["kind"] == "sync":
         return keep, others, "", notes
-    if sched_rule == "frequent":
-        sched = max((j.get("schedule") or "daily" for j in jobs), key=_sched_runs_per_week)
+    if g["kind"] == "backrest" and not any(j.get("schedule") for j in jobs):
+        sched = ""     # all of them only ran when started by hand
+    elif sched_rule == "frequent":
+        sched = max((j.get("schedule") or "daily" for j in jobs if j.get("schedule") or g["kind"] != "backrest"),
+                    key=_sched_runs_per_week)
     else:
         sched = keep.get("schedule") or "daily"
-    if excl_mode == "common" and len({tuple(sorted(_excl(j))) for j in jobs}) > 1:
+    if g["kind"] == "backrest":
+        notes.append("each destination keeps its own repository, password, tags, excludes and retention")
+    elif excl_mode == "common" and len({tuple(sorted(_excl(j))) for j in jobs}) > 1:
         notes.append("exclude rules: only those every job had (so nothing is skipped that one of them backed up)")
     return keep, others, sched, notes
 
@@ -25223,7 +25316,7 @@ class BackupManagerApp(App):
                     yield Button("Prune Now", variant="warning", id="btn-prune-restic")
                     yield Button("Restore…", variant="warning", id="btn-restic-restore")
                     yield Button("🗂️ Destinations…", variant="primary", id="btn-restic-dests")
-                    yield Button("🔑 Password / Key…", id="btn-restic-key")
+                    yield Button("🔑 Password & Keys…", id="btn-restic-key")
                     yield Button("📈 Show Progress / Cancel", id="btn-restic-progress")
                     yield Button("🗄️ Pre-backup Steps (database dumps)…", id="btn-restic-presteps")
                     yield Button("🩺 Repository Check…", id="btn-restic-check")
@@ -25240,6 +25333,10 @@ class BackupManagerApp(App):
                     yield Button("- Remove Job", variant="error", id="btn-del-restic")
                     yield Button("♻ Restore Deleted…", id="btn-trash-open-restic")
                 yield DataTable(id="restic-table")
+                yield Label("[bold]🗄 Repositories[/bold] — every place the jobs above back up to. Enter on one: "
+                            "check it, read its data back, see its size and locks, prune, repair, password & keys.",
+                            id="restic-repos-label")
+                yield DataTable(id="restic-repos-table")
 
             with Vertical(id="view-zfs", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
@@ -25508,6 +25605,7 @@ class BackupManagerApp(App):
         self.module_row_menus["rec-missing"] = self._rec_missing_menu
         self.module_row_menus["ransom-table"] = self._ransom_row_menu
         self.module_row_menus["sec-table"] = self._sec_row_menu
+        self.module_row_menus["restic-repos-table"] = self._repos_row_menu
         self.module_row_menus["lab-table"] = self._lab_row_menu
         self.module_row_menus["dh-disks"] = self._dh_disk_menu
         self.module_row_menus["dh-scrubs"] = self._dh_scrub_menu
@@ -27774,6 +27872,7 @@ class BackupManagerApp(App):
             "rec-missing": ("Folder", "What it is", "Note"),
             "ransom-table": ("", "Job", "Tool", "Stored at", "Why"),
             "sec-table": ("", "Job", "Missing", "Fix"),
+            "restic-repos-table": ("Repository", "Used by", "Runs as", "Last check (of the job)", "Notes"),
             "srv-table": ("What", "Where", "Data / folders", "Mode / schedule", "Used by"),
             "st-table": ("", "Name", "Folder / device ID", "Shared with / addresses", "Versioning"),
             "lab-table": ("", "#", "Exercise", "Where"),
@@ -29820,7 +29919,7 @@ class BackupManagerApp(App):
                 yield Button("⏯ Timer On / Off", id="btn-br-timer")
                 yield Button("📄 Last Log", id="btn-br-log")
                 yield Button("🔁 Switch to Real Paths…", id="btn-br-realpaths")
-                yield Button("🔑 Password / Key…", id="btn-br-key")
+                yield Button("🔑 Password & Keys…", id="btn-br-key")
                 yield Button("🗑 Remove…", variant="error", id="btn-br-del")
                 yield Button("🔄 Refresh", id="btn-br-refresh")
             yield DataTable(id="br-table")
@@ -29874,6 +29973,7 @@ class BackupManagerApp(App):
         rst = self.query_one("#restic-table", DataTable)
         cur = rst.cursor_row
         rst.clear()
+        self._repos_show()
         status = self._restic_status_rows()
         health = getattr(self, "_restic_health_cache", {})
         i = 0
@@ -29894,7 +29994,9 @@ class BackupManagerApp(App):
         for j in self.state.get("backrest_jobs", []):
             ret = " ".join(f"{k.replace('keep-', '')[0]}{v}" for k, v in j.get("retention", {}).items()) or "keep all"
             src = ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j["paths"])
-            rst.add_row(f"{j['name']} ⟵ Backrest", src[:60] + ("…" if len(src) > 60 else ""), j["uri"],
+            nd = len(br_dests(j))
+            rst.add_row(f"{j['name']} ⟵ Backrest", src[:60] + ("…" if len(src) > 60 else ""),
+                        j["uri"] + (f"  (+{nd - 1} more)" if nd > 1 else ""),
                         j.get("schedule") or "manual", ret, status[i], *health.get(f"backrest:{j['name']}", ("…", "…")))
             i += 1
         if cur is not None and rst.row_count:
@@ -32971,6 +33073,22 @@ class BackupManagerApp(App):
 
     def _merge_apply(self, kind: str, keep: dict, other: dict, schedule: str, excl: str, mode: str) -> tuple[bool, str]:
         """Fold one backup job into another: settings, files, timers. Rolls back if the files can't be written."""
+        if kind == "backrest":
+            if not self._prime_sudo():
+                return False, "sudo is needed (the plans run as root)"
+            before = json.loads(json.dumps(keep))
+            keep.setdefault("merged_plans", []).append({k: v for k, v in other.items() if k != "merged_plans"})
+            keep["merged_plans"] += other.get("merged_plans") or []
+            keep["schedule"] = schedule or keep.get("schedule", "")
+            ok, msg = install_br_job(keep, None)
+            if not ok:
+                keep.clear()
+                keep.update(before)
+                install_br_job(keep, None)
+                return False, msg
+            br_unschedule(other)
+            self.state["backrest_jobs"].remove(other)
+            return True, ""
         pool = self._jobs_of(kind)
         before = json.loads(json.dumps(keep))
         merge_jobs(keep, other, schedule, excl, mode, kind)
@@ -33033,10 +33151,10 @@ class BackupManagerApp(App):
             for g in groups:
                 keep, others, sched, notes = merge_group_plan(g, sched_rule, excl)
                 plans.append((g, keep, others, sched))
-                name = (lambda j: sync_name(j)) if g["kind"] == "sync" else (lambda j: j["name"])
+                name = (lambda j: sync_name(j)) if g["kind"] == "sync" else (lambda j: j.get("plan_id") or j["name"])
                 dests = []
                 for j in [keep, *others]:
-                    dests += sync_dests(j) if g["kind"] == "sync" else [r["repo"] for r in restic_repos(j)]
+                    dests += sync_dests(j) if g["kind"] == "sync" else job_dest_uris(g["kind"], j)
                 lines.append(f"🔀 {g['kind']}: '{name(keep)}' takes over " +
                              ", ".join(f"'{name(o)}'" for o in others) +
                              (f"\n     schedule {sched}" if sched else "") +
@@ -33065,8 +33183,8 @@ class BackupManagerApp(App):
                             res.append(("✅" if ok else "❌") + f" sync '{sync_name(o)}' → '{sync_name(keep)}'"
                                        + ("" if ok else f": {msg}"))
                             continue
-                        dk = {_dest_key(r["repo"]) for r in restic_repos(keep)}
-                        if dk & {_dest_key(r["repo"]) for r in restic_repos(o)}:
+                        dk = {_dest_key(u) for u in job_dest_uris(g["kind"], keep)}
+                        if dk & {_dest_key(u) for u in job_dest_uris(g["kind"], o)}:
                             res.append(f"⏭ '{o['name']}' skipped: it shares a destination with '{keep['name']}'")
                             continue
                         ok, msg = self._merge_apply(g["kind"], keep, o, sched, excl, mode)
@@ -34881,6 +34999,155 @@ class BackupManagerApp(App):
                       "of the disaster-recovery sheet. Keep the printout away from the computer; the file is "
                       "deleted when you say so.", "Make the page", make, variant="warning")
 
+    # ----- ✂️ split a merged job apart again -----
+    def _split_job(self, kind: str, job: dict) -> None:
+        if kind == "backrest":
+            members = job.get("merged_plans") or []
+            opts = [(f"{m['plan_id']} → {m['uri']}", (lambda m=m: self._split_br([m]))) for m in members]
+            if len(members) > 1:
+                opts.append(("All of them — every plan on its own again", lambda: self._split_br(list(members))))
+            self._menu_fns(f"✂️ Split '{job['plan_id']}' — which destination becomes its own plan again?", opts)
+            return
+        reps = restic_repos(job)
+        opts = [(f"{r['repo']}" + (f"  (was '{r['merged_from']}')" if r.get("merged_from") else ""),
+                 (lambda i=i: self._split_restic(job, [i]))) for i, r in enumerate(reps[1:], 2)]
+        if len(reps) > 2:
+            opts.append(("All of them — one job per destination", lambda: self._split_restic(
+                job, list(range(2, len(reps) + 1)))))
+        self._menu_fns(f"✂️ Split '{job['name']}' — which destination becomes its own job again?", opts)
+
+    def _split_restic(self, job: dict, idxs: list[int]) -> None:
+        def go() -> None:
+            made = []
+            for i in sorted(idxs, reverse=True):      # from the back, so the numbers stay right
+                new = split_restic_dest(job, i, self.state)
+                ok, msg = generate_restic_backup_files(new, self.state)
+                made.append(("✅ " if ok or "timer" in msg else "⚠️ ") + f"'{new['name']}' → {new['repo']}" +
+                            ("" if ok else f" ({msg[:120]})"))
+            ok, msg = generate_restic_backup_files(job, self.state)
+            save_state(self.state)
+            log_activity("Merge", f"Split {len(idxs)} destination(s) off '{job['name']}'", "\n".join(made))
+            self.refresh_all()
+            self._result("✂️ Split", True, "\n".join(made) + f"\n\n'{job['name']}' keeps {restic_repos(job)[0]['repo']}"
+                         + ("" if ok or "timer" in msg else f"\n⚠️ {msg}") + "\n\nEach job has the same folders, "
+                         "schedule and excludes; every repository keeps its history.")
+        self._confirm("✂️ Split it?", f"{len(idxs)} destination(s) of '{job['name']}' become separate jobs again "
+                      "(same folders, schedule and excludes, their own retention and password). No backup is "
+                      "touched.", "✂️ Split", go, variant="primary")
+
+    def _split_br(self, members: list[dict]) -> None:
+        def go() -> None:
+            if not self._prime_sudo():
+                return
+            leader = next((j for j in self.state.get("backrest_jobs", []) if any(
+                m is x for x in j.get("merged_plans") or [] for m in members)), None)
+            if not leader:
+                return
+            res = []
+            for m in members:
+                leader["merged_plans"] = [x for x in leader["merged_plans"] if x is not m]
+                self.state["backrest_jobs"].append(m)
+                ok, msg = install_br_job(m, None)
+                res.append(("✅ " if ok else "❌ ") + f"{m['plan_id']} → {m['uri']}" + ("" if ok else f": {msg}"))
+            ok, msg = install_br_job(leader, None)
+            res.append(("✅ " if ok else "❌ ") + f"{leader['plan_id']} keeps {leader['uri']}" + ("" if ok else f": {msg}"))
+            save_state(self.state)
+            log_activity("Merge", f"Split {len(members)} plan(s) off '{leader['plan_id']}'", "\n".join(res))
+            self.refresh_all()
+            self._result("✂️ Split", all(r.startswith("✅") for r in res), "\n".join(res) + "\n\nEach plan runs on "
+                         "its own schedule again, exactly as before the merge.")
+        self._confirm("✂️ Split it?", f"{len(members)} plan(s) become separate again — with their own schedule, "
+                      "timer and script, exactly as before they were merged. No backup is touched.", "✂️ Split", go,
+                      variant="primary")
+
+    # ----- 🗄 repositories: one row each, with what keeps it healthy -----
+    def _repo_list(self) -> list[dict]:
+        rows: dict[str, dict] = {}
+        for j in self.state.get("restic_jobs", []):
+            for i, r in enumerate(restic_repos(j), 1):
+                e = rows.setdefault(r["repo"], {"repo": r["repo"], "used": [], "root": False, "notes": set(),
+                                                "ctx": self._restic_ctx_for_job(j, i), "job": ("restic", j)})
+                e["used"].append(j["name"] + (f" (destination {i})" if i > 1 else ""))
+                if r.get("append_only"):
+                    e["notes"].add("append-only")
+                if r.get("env_file"):
+                    e["notes"].add("login file")
+        for j in self.state.get("backrest_jobs", []):
+            for n, d in enumerate(br_dests(j), 1):
+                e = rows.setdefault(d["uri"], {"repo": d["uri"], "used": [], "root": True, "notes": set(),
+                                               "ctx": self._restic_ctx_for_br(d), "job": ("backrest", j)})
+                e["used"].append(f"{d['plan_id']} ⟵ Backrest" + (f" (merged into {j['plan_id']})" if n > 1 else ""))
+                e["root"] = True
+        return list(rows.values())
+
+    def _repos_show(self) -> None:
+        self.repo_rows = self._repo_list()
+        try:
+            t = self.query_one("#restic-repos-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        for e in self.repo_rows:
+            kind, j = e["job"]
+            last = last_check_result(kind, j) or "never"
+            t.add_row(e["repo"], ", ".join(e["used"])[:70], "root" if e["root"] else "you", last[:40],
+                      ", ".join(sorted(e["notes"])) or "")
+        if not self.repo_rows:
+            t.add_row("No repositories yet", "", "", "", "")
+
+    def _repos_row_menu(self) -> list:
+        e = self._table_row("restic-repos-table", getattr(self, "repo_rows", []))
+        if not e:
+            return []
+        ctx = e["ctx"]
+        safe = [
+            ("📸 Browse its snapshots", lambda: self._open_snapshot_browser(ctx)),
+            ("🩺 Check the structure (quick)", lambda: self._repo_act(e, "check", ["check"])),
+            ("🔬 Check + read 5% of the data", lambda: self._repo_act(e, "check", ["check", "--read-data-subset=5%"])),
+            ("🔬 Check + read ALL the data (slow, downloads everything)",
+             lambda: self._repo_act(e, "check", ["check", "--read-data"])),
+            ("📊 Statistics (size, files, compression)", lambda: self._repo_act(
+                e, "stats", ["stats", "--mode", "raw-data"], ["stats"])),
+            ("🔒 Show its locks", lambda: self._repo_act(e, "locks", ["list", "locks"])),
+            ("🔓 Remove stale locks (safe: only ones whose process is gone)",
+             lambda: self._repo_act(e, "unlock", ["unlock"], write=True)),
+            ("🧹 Prune now (frees space of snapshots already forgotten)",
+             lambda: self._repo_act(e, "prune", ["prune"], write=True)),
+            ("🔧 Rebuild the index (fixes 'pack not found in index')",
+             lambda: self._repo_act(e, "repair", ["repair", "index"], ["check"], write=True)),
+            ("🩹 Repair damaged snapshots (removes what can't be read)…", lambda: self._confirm(
+                "🩹 Repair damaged snapshots?", "restic rewrites snapshots that reference missing data and FORGETS the "
+                "ones that can't be repaired — that data is gone for good. Only do this after a check reports missing "
+                "or damaged data and rebuilding the index didn't help.", "Repair them",
+                lambda: self._repo_act(e, "repair", ["repair", "snapshots", "--forget"], ["check"], write=True),
+                variant="error")),
+            ("🔑 Password & keys…", lambda: self._restic_key_dialog(
+                e["repo"], [{"label": e["repo"], "repo": e["repo"], "pass_file": ctx["pass_file"], "sudo": ctx["sudo"],
+                             "env": ctx.get("env", {})}]))]
+        return safe
+
+    def _repo_act(self, e: dict, what: str, args: list[str], then: list[str] | None = None, write: bool = False) -> None:
+        ctx = e["ctx"]
+        if ctx["sudo"] and not self._prime_sudo():
+            return
+
+        def run() -> None:
+            steps = [restic_ctx_cmd(ctx, *args)] + ([restic_ctx_cmd(ctx, *then)] if then else [])
+            ok = self._run_terminal_steps(steps, f"🗄 {e['repo']} — restic {' '.join(args)}")
+            log_activity("Repository", f"{' '.join(args)} on {e['repo']}", "ok" if ok else "failed")
+            self.set_status(("✅ " if ok else "❌ ") + f"restic {' '.join(args)} on {e['repo']}")
+            self._repos_show()
+        if not write:
+            run()
+            return
+        busy = repo_activity(self.state, {e["repo"]})
+        if busy:
+            self._menu_fns(f"⛔ {e['repo']} is in use right now:\n{busy_text(busy)}\n\nRunning '{' '.join(args)}' now "
+                           "would only wait for — or fail on — its lock.", [
+                               ("▶ Run it anyway", run), ("✖ Not now", lambda: None)])
+            return
+        run()
+
     # ----- 🧭 breadcrumbs: find moved sources / destinations -----
     def _unlock_after_kill(self, repos: set[str]) -> None:
         """A killed restic / borg leaves its lock behind: remove the stale ones for these repositories."""
@@ -36300,8 +36567,9 @@ class BackupManagerApp(App):
                 if r["repo"] == repo and r.get("password_file"):
                     out.append((f"restic job '{j['name']}'", r["password_file"], False))
         for j in self.state.get("backrest_jobs", []):
-            if j["uri"] == repo:
-                out.append((f"migrated plan '{j['plan_id']}'", str(BR_SECRET_DIR / j["name"]) + ".pass", True))
+            for d in br_dests(j):
+                if d["uri"] == repo:
+                    out.append((f"migrated plan '{d['plan_id']}'", str(BR_SECRET_DIR / d["name"]) + ".pass", True))
         seen, uniq = set(), []
         for d in out:
             if d[1] not in seen:
@@ -36318,10 +36586,14 @@ class BackupManagerApp(App):
         fields = [
             {"kind": "select", "id": "place", "label": "Repository:", "value": "0",
              "options": [(p["label"], str(i)) for i, p in enumerate(places)]},
-            {"kind": "select", "id": "action", "label": "What do you want to do?", "value": "passwd",
-             "options": [("🔑 Change the password (same key, new password — restic key passwd)", "passwd"),
-                         ("♻️ Replace the key: add a new key with a new password, then remove the old key", "rotate"),
-                         ("📋 Just list the repository's keys", "list")]},
+            {"kind": "select", "id": "action", "label": "What do you want to change?", "value": "passwd",
+             "options": [("🔑 The password only (same key, new password)", "passwd"),
+                         ("♻️ Both: a new key with a new password, and the old key removed", "rotate"),
+                         ("➕ Add a second key with its own password (the old one keeps working too)", "add"),
+                         ("📋 Nothing — just list the repository's keys", "list")]},
+            {"kind": "note", "value": "[dim]The password opens a key; the key unlocks the data. Changing only the "
+                                      "password keeps the key; 'both' also retires the old key — use it if the old "
+                                      "password or a copy of the key may have leaked.[/dim]"},
             {"kind": "select", "id": "how", "label": "New password:", "value": "generate",
              "options": [("Generate a strong random one (shown once so you can save it)", "generate"),
                          ("I'll type it", "type")]},
@@ -36601,13 +36873,12 @@ class BackupManagerApp(App):
         elif bid == "btn-br-check":
             self._check_dialog("backrest", job)
         elif bid == "btn-br-key":
-            env = dict(job.get("env", {}))
-            if job.get("rclone_conf"):
-                env["RCLONE_CONFIG"] = job["rclone_conf"]
-            env["RESTIC_CACHE_DIR"] = BR_CACHE_DIR
-            self._restic_key_dialog(f"migrated plan '{job['plan_id']}'", [{
-                "label": job["uri"], "repo": job["uri"], "pass_file": str(BR_SECRET_DIR / job["name"]) + ".pass",
-                "sudo": True, "env": env}])
+            places = []
+            for d in br_dests(job):     # a merged plan: every destination
+                ctx = self._restic_ctx_for_br(d)
+                places.append({"label": d["uri"], "repo": d["uri"], "pass_file": ctx["pass_file"], "sudo": True,
+                               "env": ctx["env"]})
+            self._restic_key_dialog(f"migrated plan '{job['plan_id']}'", places)
         elif bid == "btn-br-edit":
             self._br_edit(job)
         elif bid == "btn-br-timer":
@@ -45031,9 +45302,13 @@ class BackupManagerApp(App):
             items.append(("", "📄 What this made — its files & how to run it by hand", "__made"))
             if made[0] in JOB_EXPORT_KINDS:
                 items.append(("", "📤 Copy this job to another computer…", "__copy"))
+            if (made[0] == "restic" and len(restic_repos(made[1])) > 1) or \
+                    (made[0] == "backrest" and made[1].get("merged_plans")):
+                items.append(("", "✂️ Split a destination off into its own job…", "__split"))
             if made[0] in ("restic", "borg", "kopia", "backrest"):
                 items.append(("", "🔍 What changed between two backups…", "__diff"))
-                items.append(("", "🔑 Change a repository's password…", "__pw"))
+            if made[0] in ("borg", "kopia"):     # restic / Backrest: 🔑 Password & Keys… (above) does it
+                items.append(("", "🔑 Password & keys…", "__pw"))
         if not items:
             self.set_status("No more actions on this page.")
             return
@@ -45054,6 +45329,9 @@ class BackupManagerApp(App):
                 return
             if bid == "__made" and made:
                 self._show_made(*made)
+                return
+            if bid == "__split" and made:
+                self._split_job(*made)
                 return
             if bid == "__copy" and made:
                 self._job_export(*made)
@@ -45648,7 +45926,8 @@ class BackupManagerApp(App):
             job = self._table_row("restic-table", self.state.get("restic_jobs", []))
             if job:
                 places = [{"label": f"{r['repo']}", "repo": r["repo"], "pass_file": r["password_file"], "sudo": False,
-                           "env": {}} for r in restic_repos(job) if r.get("password_file")]
+                           "env": read_env_file(r.get("env_file", ""))} for r in restic_repos(job)
+                          if r.get("password_file")]
                 self._restic_key_dialog(f"restic job '{job['name']}'", places)
         elif bid == "btn-prune-restic":
             rst = self.query_one("#restic-table", DataTable)

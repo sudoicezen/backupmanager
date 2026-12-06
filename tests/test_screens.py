@@ -842,3 +842,67 @@ def test_lab_covers_new_features():
             if cid and not cid.startswith(("ssh:", "nas")):
                 assert BM.lab_check(cid, {}) in (True, False)
     assert "@@" not in BM.lab_readme()
+
+
+def _br_plan(name, uri, sched="*-*-* 02:00:00"):
+    return {"name": name, "plan_id": name, "uri": uri, "env": {}, "rclone_conf": "", "paths": ["/data"],
+            "maps": [{"host": "/srv/data", "snap": "/data"}], "tags": [f"plan:{name}"], "excludes": ["*.tmp"],
+            "iexcludes": [], "flags": [], "repo_flags": [], "retention": {"keep-daily": 7}, "host": "box",
+            "webhook": "", "schedule": sched}
+
+
+def test_backrest_plans_merge_and_split():
+    import subprocess
+    plans = [_br_plan(f"p{i}", f"/repos/r{i}", s) for i, s in enumerate(("*-*-* 02:00:00", "hourly", "", "daily"))]
+    st = {"restic_jobs": [], "backup_jobs": [], "syncs": [], "backrest_jobs": plans}
+    groups = BM.merge_groups(st)
+    assert len(groups) == 1 and groups[0]["kind"] == "backrest" and len(groups[0]["jobs"]) == 4
+    keep, others, sched, notes = BM.merge_group_plan(groups[0], "frequent", "common")
+    assert sched == "hourly" and "own repository" in notes[0]
+    keep["merged_plans"] = [dict(o) for o in others]
+    t = BM.br_script(keep)
+    assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    assert "NDEST=4" in t and all(f"/repos/r{i}" in t for i in range(4))
+    assert "--tag plan:p3" in t and t.count("export RESTIC_PASSWORD_FILE=") == 4
+    assert BM.job_dest_uris("backrest", keep) == [f"/repos/r{i}" for i in range(4)] or \
+        sorted(BM.job_dest_uris("backrest", keep)) == [f"/repos/r{i}" for i in range(4)]
+    single = BM.br_script(_br_plan("solo", "/repos/solo"))
+    assert "NDEST=1" in single and subprocess.run(["bash", "-n", "-c", single]).returncode == 0
+
+
+def test_split_restic_destination(tmp_path):
+    pw = tmp_path / "p"
+    pw.write_text("x\n")
+    a = {"name": "a", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": "/r/a", "password_file": str(pw),
+         "schedule": "daily", "keep_daily": 7}
+    b = {**a, "name": "b", "repo": "/r/b", "keep_daily": 30}
+    BM.merge_jobs(a, b, "daily", "keep", "backup", "restic")
+    st = {"restic_jobs": [a]}
+    assert len(BM.restic_repos(a)) == 2
+    new = BM.split_restic_dest(a, 2, st)
+    assert len(BM.restic_repos(a)) == 1 and new["repo"] == "/r/b" and new["import_existing"] is True
+    assert new["name"] in ("b", "a-2") and new.get("keep_daily") == 30
+    assert [j["name"] for j in st["restic_jobs"]] == ["a", new["name"]]
+
+
+async def test_repositories_table(bm, tmp_path):
+    pw = tmp_path / "p"
+    pw.write_text("x\n")
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.5)
+        await close_popups(app, pilot)
+        app.state["restic_jobs"] = [{"name": "rj", "source": str(tmp_path), "sources": [str(tmp_path)],
+                                     "repo": str(tmp_path / "r1"), "password_file": str(pw),
+                                     "extra_repos": [{"repo": "rest:http://nas:8000/x/", "password_file": str(pw),
+                                                      "append_only": True}]}]
+        app._switch_to_view("view-restic")
+        app.refresh_all()
+        await pilot.pause(0.5)
+        t = app.query_one("#restic-repos-table")
+        assert t.row_count == 2
+        app.query_one("#restic-repos-table").move_cursor(row=1)
+        items = app._repos_row_menu()
+        labels = [x[0] for x in items]
+        assert any("read 5%" in x for x in labels) and any("Rebuild the index" in x for x in labels)
+        assert any("Password & keys" in x for x in labels)

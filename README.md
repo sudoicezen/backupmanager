@@ -322,6 +322,25 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.27
+
+- **🔀 Migrated Backrest plans can be merged too.** Plans that back up the same folders (read the same way) to
+  different repositories become one plan: one timer, one row, and each run backs up to every destination in turn.
+  Every destination keeps its own repository, password, host name, tags, excludes and retention, so each
+  repository's history simply continues; one failing destination doesn't stop the others. 🩺 Setup Doctor › 🔀 Merge
+  All Duplicate Jobs finds them (it asks for sudo — the plans run as root). The row shows "(+N more)".
+- **✂️ Split a destination off again** (Enter on a merged restic job or Backrest plan): one destination — or all
+  of them — becomes its own job / plan again, with its own retention and password; a Backrest plan comes back
+  exactly as it was before the merge (its own schedule, timer and script).
+- **🗄 Repositories** on the restic page: one row per repository (your jobs' and Backrest plans', merged ones
+  included), who uses it, whether it runs as root, the last check. Enter on one: browse its snapshots, check the
+  structure, check and read 5% or all of the data, statistics, show locks, remove stale locks, prune, rebuild the
+  index, repair damaged snapshots (with a clear warning), password & keys. Anything that writes to it first checks
+  whether something is using it.
+- **🔑 One Password & Keys entry** instead of two: it asks what to change — only the password, both (a new key
+  with a new password, the old key removed), or a second key that leaves the old password working — and covers
+  every destination of a merged job or plan.
+
 ### 2026.12.06.26
 
 - **🧪 The practice lab covers the new features** — 22 exercises now. New ones: **Syncthing** between lab-main

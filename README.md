@@ -322,6 +322,19 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.31
+
+- **"Run on this schedule (timer on)" is in the add / edit forms** of restic jobs and Backrest plans — the schedule
+  is when a job should run; the timer is the systemd unit that actually starts it then. Untick it to pause a job
+  (it runs only when started by hand) without losing its schedule. 📋 All My Backups shows "⏸ timer off".
+- **Fixed: merging could leave the merged job's timer off** — it kept the timer setting of the job that stayed, so
+  if that one had been paused (e.g. one of the duplicates), the merged job stopped running on schedule. Now the
+  merged job runs on schedule if any of the merged ones did.
+- **🩺 Setup Doctor tells the two cases apart**: a timer you switched off is ℹ️ "runs only when started by hand";
+  a job that's scheduled but whose timer isn't on is ⚠️ "scheduled, but it won't actually run then". Its fix
+  ("Turn the timer on") is now remembered, so saving the job later keeps it on. A Backrest plan's timer that's
+  switched off is now really off after saving, too.
+
 ### 2026.12.06.30
 
 - **The lab follows the menu by itself.** Every lab step that points at a page now looks up where that page is

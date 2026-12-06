@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.30"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.31"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3771,6 +3771,8 @@ WantedBy=timers.target
         if res.returncode != 0:
             return False, f"Installed, but the timer didn't start: {(res.stderr or res.stdout).strip()}"
         return True, f"Installed {base} (schedule {timer})."
+    if timer:   # timer switched off on purpose: make sure it really is
+        subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
     if not timer:
         subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer"], capture_output=True)
     return True, f"Installed {base}" + (" (manual runs only)." if not timer else " (timer off).")
@@ -14608,6 +14610,8 @@ class ResticJobModal(ModalScreen[dict | None]):
 
             yield Label("Systemd OnCalendar Expression (or 'manual'):")
             yield Input(value=cur_sched, placeholder="*-*-* 02:00:00", id="r-sched-custom")
+            yield Checkbox("▶ Run on this schedule (timer on) — untick to run it only by hand for now",
+                           value=bool(j.get("timer_enabled", True)), id="r-timer")
 
             with Horizontal(classes="form-row"):
                 with Vertical(classes="form-col"):
@@ -14726,6 +14730,7 @@ class ResticJobModal(ModalScreen[dict | None]):
         if name and source and repo:
             self.dismiss({
                 "dest_on": dest_on,
+                "timer_enabled": self.query_one("#r-timer", Checkbox).value,
                 "name": name,
                 "source": source,
                 "sources": sources,
@@ -17816,12 +17821,14 @@ def hub_rows(state: dict) -> list[dict]:
             reps = restic_repos(j)
             out.append({"kind": kind, "job": j, "name": j["name"], "tool": HUB_TOOL[kind], "what": sources_display(j),
                         "where": [r["repo"] + (" (off)" if r.get("disabled") else "") for r in reps],
-                        "schedule": j.get("schedule") or "manual", "root": False})
+                        "schedule": (j.get("schedule") or "manual") + (" ⏸ timer off" if j.get("timer_enabled")
+                                                                       is False else ""), "root": False})
         elif kind == "backrest":
             out.append({"kind": kind, "job": j, "name": j.get("plan_id") or j["name"], "tool": HUB_TOOL[kind],
                         "what": ", ".join(br_live_paths(j)),
                         "where": [d["uri"] + (" (off)" if d.get("disabled") else "") for d in br_dests(j)],
-                        "schedule": j.get("schedule") or "manual", "root": True})
+                        "schedule": (j.get("schedule") or "manual") + (" ⏸ timer off" if j.get("timer_enabled")
+                                                                       is False else ""), "root": True})
     for j in state.get("pbs_jobs", []):
         out.append({"kind": "pbs", "job": j, "name": j["name"], "tool": HUB_TOOL["pbs"], "what": ", ".join(j["sources"]),
                     "where": [j["repository"]], "schedule": j.get("schedule") or "manual", "root": False})
@@ -22874,9 +22881,16 @@ def doctor_checks(state: dict) -> list[dict]:
                     "Fine — it's kept; saving the job asks what to do", "")
             if x["unit"].endswith(".timer") and kind not in ("mount",):
                 en, ac = unit_state(x["unit"], x["scope"])
-                if en not in ("enabled", "static") and not job.get("timer_disabled") and job.get("enabled", True):
-                    add("⚠️", kind, job, f"its timer {x['unit']} is {en or 'not installed'} — it won't run on "
-                        "schedule", "Turn the timer on", f"enable:{x['scope']}:{x['unit']}")
+                off_on_purpose = job.get("timer_disabled") or job.get("timer_enabled") is False or \
+                    not job.get("enabled", True)
+                if en not in ("enabled", "static") and off_on_purpose:
+                    add("ℹ️", kind, job, f"its timer is switched off — it runs only when started by hand "
+                        f"(schedule: {job.get('schedule') or 'none'})", "Turn it on: ✏️ Edit › 'Run on this "
+                        "schedule', or here", f"enable:{x['scope']}:{x['unit']}")
+                elif en not in ("enabled", "static"):
+                    add("⚠️", kind, job, f"it's scheduled ({job.get('schedule') or '?'}), but its timer "
+                        f"{x['unit']} is {en or 'not installed'} — so it won't actually run then", "Turn the timer on",
+                        f"enable:{x['scope']}:{x['unit']}")
                 elif ac == "failed":
                     add("❌", kind, job, f"{x['unit']} failed", "Restart it", f"enable:{x['scope']}:{x['unit']}")
             if x["unit"].endswith(".service"):
@@ -33243,6 +33257,8 @@ class BackupManagerApp(App):
             keep.setdefault("merged_plans", []).append({k: v for k, v in other.items() if k != "merged_plans"})
             keep["merged_plans"] += other.get("merged_plans") or []
             keep["schedule"] = schedule or keep.get("schedule", "")
+            # one of them ran on its schedule: the merged plan does too (a paused duplicate mustn't pause all)
+            keep["timer_enabled"] = bool(keep.get("timer_enabled", True) or other.get("timer_enabled", True))
             ok, msg = install_br_job(keep, None)
             if not ok:
                 keep.clear()
@@ -33255,6 +33271,7 @@ class BackupManagerApp(App):
         pool = self._jobs_of(kind)
         before = json.loads(json.dumps(keep))
         merge_jobs(keep, other, schedule, excl, mode, kind)
+        keep["timer_enabled"] = bool(before.get("timer_enabled", True) or other.get("timer_enabled", True))
         ok, msg = self._regenerate_job(kind, keep)
         timer_only = not ok and "but timer enable failed" in msg   # the script is written; only systemd said no
         if timer_only:
@@ -35729,6 +35746,10 @@ class BackupManagerApp(App):
                 else:
                     rc, out = _run_quiet(pre + ["start", unit], timeout=60)
                 ok, msg = rc == 0, (f"{unit} is on." if rc == 0 else out.strip()[-300:])
+                if ok and verb == "enable" and unit.endswith(".timer") and isinstance(job, dict):
+                    job["timer_enabled"] = True       # remembered: saving the job keeps it on
+                    job.pop("timer_disabled", None)
+                    save_state(self.state)
         except Exception as e:  # noqa: BLE001
             ok, msg = False, str(e)
         self._result("🔧 Fix", ok, msg or "Done.")
@@ -36990,6 +37011,8 @@ class BackupManagerApp(App):
              "options": SCHEDULE_PRESETS},
             {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar (manual = no timer):",
              "value": job.get("schedule") or "manual"},
+            {"kind": "checkbox", "id": "timer_on", "value": bool(job.get("timer_enabled", True)),
+             "label": "▶ Run on this schedule (timer on) — untick to run it only by hand for now"},
             *[{"kind": "input", "id": k, "label": f"{k.replace('-', ' ').capitalize()} (0 = not used):",
                "value": str(r.get(k, 0))} for k in ("keep-last", "keep-hourly", "keep-daily", "keep-weekly",
                                                      "keep-monthly", "keep-yearly")],
@@ -37032,6 +37055,7 @@ class BackupManagerApp(App):
                 return
             sched = v["sched-custom"].strip()
             job["schedule"] = "" if sched.lower() in ("", "manual") else sched
+            job["timer_enabled"] = bool(v.get("timer_on", True))
             job["retention"] = {k: int(v[k]) for k in ("keep-last", "keep-hourly", "keep-daily", "keep-weekly",
                                                        "keep-monthly", "keep-yearly") if int(v.get(k) or 0)}
             maps, _ = parse_mappings(v["maps"])
@@ -46236,8 +46260,15 @@ class BackupManagerApp(App):
                 def handle_edit_restic(res: dict | None) -> None:
                     if res:
                         on = res.pop("dest_on", None)
+                        timer_on = res.pop("timer_enabled", True)
                         self._save_restic_entry(res)
                         j = next((x for x in self.state.get("restic_jobs", []) if x["name"] == res["name"]), None)
+                        if j and bool(j.get("timer_enabled", True)) != bool(timer_on):
+                            j["timer_enabled"] = bool(timer_on)
+                            generate_restic_backup_files(j, self.state)
+                            save_state(self.state)
+                            self.set_status(("▶ It runs on its schedule again: " if timer_on else
+                                             "⏸ Timer off — runs only by hand: ") + j["name"])
                         if on is not None and j:
                             j["disabled"] = not on[0]
                             for r, flag in zip(j.get("extra_repos", []), on[1:]):

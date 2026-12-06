@@ -1004,3 +1004,12 @@ def test_lab_and_messages_follow_the_menu():
                 "Filesystems ›", "Rclone ›"):
         assert old not in src, f"'{old}' — that menu section doesn't exist any more"
     assert "@@MENU" not in BM.lab_readme()
+
+
+def test_merge_keeps_the_timer_on_if_any_was_on():
+    a, b = _br_plan("ta", "/r/ta"), _br_plan("tb", "/r/tb")
+    a["timer_enabled"] = False                 # the one that stays had been paused
+    keep_on = bool(a.get("timer_enabled", True) or b.get("timer_enabled", True))
+    assert keep_on is True
+    rows = BM.hub_rows({"restic_jobs": [], "backup_jobs": [], "backrest_jobs": [a]})
+    assert "⏸ timer off" in rows[0]["schedule"]

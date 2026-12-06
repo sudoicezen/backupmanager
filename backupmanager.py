@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.27"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.28"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3568,16 +3568,25 @@ def br_script(job: dict) -> str:
     q = shlex.quote
     base = br_unit_base(job)
     real = bool(job.get("real_paths"))   # 🔁 switched to the real folders: no private mount namespace any more
-    mounts = "" if real else \
-        "\n".join(f"        mount -o bind,ro {q(m['host'])} {q(m['snap'])} || exit 21" for m in job["maps"])
-    mkdirs = "" if real else " ".join(q(m["snap"]) for m in job["maps"])
-
-    def ex(e: str) -> str:   # absolute excludes follow the folders to their real paths
-        return (br_real_path(e, job["maps"]) or e) if real and e.startswith("/") else e
-    paths = " ".join(q(x) for x in (br_live_paths(job) if real else job["paths"]))
     dests = br_dests(job)
+    # every destination reads the folders its own way: its container paths and mappings (or the real folders)
+    inner_cases, snapdirs = [], []
+    for i, d in enumerate(dests):
+        if not d.get("real_paths"):
+            inner_cases.append(f"      {i})\n" + "\n".join(
+                f"        mount -o bind,ro {q(m['host'])} {q(m['snap'])} || exit 21" for m in d.get("maps") or []) +
+                " ;;")
+            snapdirs += [m["snap"] for m in d.get("maps") or [] if m["snap"] not in snapdirs]
+    mounts = ("    case \"${3:-0}\" in\n" + "\n".join(inner_cases) + "\n    esac") if inner_cases else ""
+    mkdirs = " ".join(q(x) for x in snapdirs)
     cases = []
     for i, d in enumerate(dests):
+        d_real = bool(d.get("real_paths"))
+        d_maps = d.get("maps") or []
+
+        def ex(e: str, d_real=d_real, d_maps=d_maps) -> str:   # absolute excludes follow the folders
+            return (br_real_path(e, d_maps) or e) if d_real and e.startswith("/") else e
+        d_paths = " ".join(q(x) for x in (br_live_paths(d) if d_real else d.get("paths") or []))
         secret = BR_SECRET_DIR / d["name"]
         keep = " ".join(f"--{k} {int(v)}" for k, v in (d.get("retention") or {}).items())
         cases.append(f"""    {i}) export RESTIC_REPOSITORY={q(d['uri'])}
@@ -3592,12 +3601,16 @@ def br_script(job: dict) -> str:
        EXCL=({' '.join([f"--exclude {q(ex(e))}" for e in d.get('excludes') or []] + [f"--iexclude {q(ex(e))}" for e in d.get('iexcludes') or []])})
        BFLAGS=({' '.join(q(f) for f in d.get('flags') or [])})
        KEEP=({keep})
+       PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
     rconf = [d.get("rclone_conf", "") for d in dests if d.get("rclone_conf", "").startswith(str(HOME) + "/")]
     webhook = q(_NOTIFY_STATE.get("discord_webhook", "") if notify_forced() else (job.get("webhook") or ""))
-    backup_cmd = ('restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
-                  f'"${{BFLAGS[@]}}" {paths}   # real folders (bm-realpaths)') if real else \
-        'unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY" "$D"'
+    backup_cmd = ('if [ "$REAL" = 1 ]; then\n'
+                  '        restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
+                  '"${BFLAGS[@]}" "${PATHS[@]}"   # real folders (bm-realpaths)\n'
+                  '    else\n'
+                  '        unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY" "$D"\n'
+                  '    fi')
     where = ", ".join(br_live_paths(job) if real else job["paths"])
     return f"""#!/usr/bin/env bash
 # backupmanager: migrated Backrest plan '{job['plan_id']}' -> plain restic (runs as root).
@@ -3640,7 +3653,7 @@ if [ "$1" = "--inner" ]; then
     # Inside the private namespace: nothing here is visible to the rest of the system.
 {mounts}
     use_dest "${{3:-0}}"
-    exec restic "${{FLAGS[@]}}" $BM_RESTIC_FLAGS backup $2 --host "$HOST" "${{TAGS[@]}}" "${{EXCL[@]}}" "${{BFLAGS[@]}}" {paths}
+    exec restic "${{FLAGS[@]}}" $BM_RESTIC_FLAGS backup $2 --host "$HOST" "${{TAGS[@]}}" "${{EXCL[@]}}" "${{BFLAGS[@]}}" "${{PATHS[@]}}"
 fi
 
 use_dest "${{BM_DEST:-0}}"
@@ -3665,6 +3678,7 @@ for D in $(seq 0 $((NDEST - 1))); do
   (   # each destination in its own subshell: one repository's settings never leak into the next
     use_dest "$D"
     [ "$NDEST" -gt 1 ] && echo "--- destination $((D + 1))/$NDEST: $PLAN → ${{RESTIC_REPOSITORY%%@*}}"
+    if [ "$ON" != 1 ]; then echo "    switched off in backupmanager (✏️ Edit) — skipped"; exit 0; fi
     {backup_cmd}
     RC=$?
     if [ $RC -eq 3 ]; then
@@ -9232,7 +9246,8 @@ def read_env_file(path: str) -> dict:
 def restic_repos(job: dict) -> list[dict]:
     """The job's repositories: the main one first, then any extra destinations."""
     main = {"repo": job["repo"], "password_file": job.get("password_file", ""),
-            "import_existing": bool(job.get("import_existing")), "append_only": bool(job.get("append_only"))}
+            "import_existing": bool(job.get("import_existing")), "append_only": bool(job.get("append_only")),
+            "disabled": bool(job.get("disabled"))}
     return [main] + [r for r in job.get("extra_repos", []) if r.get("repo")]
 
 
@@ -9272,7 +9287,8 @@ def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     #   tag   — what new snapshots are tagged with (a merged-in repository keeps its old job's name)
     #   mode  — backup (read the folders) or copy (restic copy the new snapshots from repository 1)
     #   prune — the tags retention runs for there; keep — its own daily / weekly / monthly
-    modes = ["backup"] + [("copy" if r.get("mode") == "copy" else "backup") for r in repos[1:]]
+    modes = ["backup"] + [("copy" if r.get("mode") == "copy" and not repos[0].get("disabled") else "backup")
+                          for r in repos[1:]]   # the first one switched off: nothing to copy from — back up instead
     rtags = [r.get("tag") or slug for r in repos]
     ptags = [" ".join(dict.fromkeys(([slug] if m == "copy" else [t]) + list(r.get("prune_tags") or [])))
              for r, m, t in zip(repos, modes, rtags)]
@@ -9292,6 +9308,7 @@ PASS_FILES=({pass_list})
 ALLOW_INITS=({init_list})   # 0 = imported existing repository: never initialise it
 ENV_FILES=({env_list})   # per repository: a private file with its login (e.g. your own rest-server), or ""
 MODES=({_bash_array(modes)})   # backup = read the folders; copy = restic copy from repository 1
+ENABLED=({" ".join("0" if r.get("disabled") else "1" for r in repos)})   # 0 = switched off in backupmanager (✏️ Edit)
 REPO_TAGS=({_bash_array(rtags)})
 DELETE_ALERT={int(job.get("delete_alert", 500))}   # warn when this many files vanished since the previous backup (0 = off)
 PRUNE_TAGS=({_bash_array(ptags)})
@@ -9463,6 +9480,10 @@ done
 OK_REPOS=()
 FAILED_REPOS=()
 for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
+    if [[ "${{ENABLED[$i]:-1}}" != 1 ]]; then
+        log_line "Skipping ${{REPOS[$i]}} — switched off (backupmanager › ✏️ Edit)"
+        continue
+    fi
     use_repo "$i"
     if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then
         log_line "SKIPPED $RESTIC_REPOSITORY: $CRUMB_INFO"
@@ -14616,6 +14637,15 @@ class ResticJobModal(ModalScreen[dict | None]):
             yield Label("[dim]   Never initialises a new repository; enter the repository's existing password above.[/dim]")
             yield Checkbox("Ensure a .sync safety marker exists in every source folder", value=True, id="r-marker")
 
+            if self.existing and len(restic_repos(self.existing)) > 1:
+                yield Label("[bold]Destinations[/bold] — untick one to stop backing up there for now (its backups and "
+                            "settings stay; tick it again any time). ✂️ Split (Enter on the job) makes one its own job.")
+                for i, r in enumerate(restic_repos(self.existing)):
+                    yield Checkbox(f"{i + 1}. {r['repo']}" + (f"   (was '{r['merged_from']}')" if r.get("merged_from")
+                                                             else "") + ("   — append-only" if r.get("append_only")
+                                                                         else ""),
+                                   value=not r.get("disabled"), id=f"r-dest-{i}")
+
             yield Label("Before each backup (database dumps, commands):")
             with Horizontal(classes="toolbar"):
                 yield Button("🗄️ Pre-backup Steps / Detect Databases…", variant="primary", id="r-presteps")
@@ -14685,8 +14715,16 @@ class ResticJobModal(ModalScreen[dict | None]):
         except ValueError:
             keep_daily, keep_weekly, keep_monthly = 7, 4, 6
 
+        dest_on = None
+        if self.existing and len(restic_repos(self.existing)) > 1:
+            dest_on = [self.query_one(f"#r-dest-{i}", Checkbox).value for i in range(len(restic_repos(self.existing)))]
+            if not any(dest_on):
+                self.app.notify("Keep at least one destination switched on (or turn the job's timer off instead).",
+                                severity="error", timeout=8)
+                return
         if name and source and repo:
             self.dismiss({
+                "dest_on": dest_on,
                 "name": name,
                 "source": source,
                 "sources": sources,
@@ -22409,17 +22447,40 @@ def merge_candidates(state: dict) -> list[dict]:
     brj = state.get("backrest_jobs", [])
     for i, a in enumerate(brj):     # migrated Backrest plans: same folders, read the same way, other repositories
         for b in brj[i + 1:]:
-            if sorted(br_live_paths(a)) != sorted(br_live_paths(b)) or sorted(a.get("paths") or []) != \
-                    sorted(b.get("paths") or []) or bool(a.get("real_paths")) != bool(b.get("real_paths")):
-                continue
-            if sorted((m["host"], m["snap"]) for m in a.get("maps") or []) != \
-                    sorted((m["host"], m["snap"]) for m in b.get("maps") or []):
-                continue
+            if sorted(br_live_paths(a)) != sorted(br_live_paths(b)):   # the same real folders — each destination
+                continue                                                # keeps its own container paths / mappings
             if {_dest_key(d["uri"]) for d in br_dests(a)} & {_dest_key(d["uri"]) for d in br_dests(b)}:
                 continue
             out.append({"kind": "backrest", "a": a, "b": b,
                         "same_schedule": (a.get("schedule") or "") == (b.get("schedule") or ""),
                         "same_excludes": True, "double_dumps": 0})
+    return out
+
+
+def merge_blockers(state: dict) -> list[str]:
+    """Jobs that back up the same folders but can't be merged — and why."""
+    items = [("restic", j, sorted(_norm_sources(j))) for j in state.get("restic_jobs", [])] + \
+        [(j.get("engine"), j, sorted(_norm_sources(j))) for j in state.get("backup_jobs", [])
+         if j.get("engine") in ("borg", "tar")] + \
+        [("backrest", j, sorted(br_live_paths(j))) for j in state.get("backrest_jobs", [])]
+    cand = {(id(c["a"]), id(c["b"])) for c in merge_candidates(state)}
+    out = []
+    for i, (ka, a, sa) in enumerate(items):
+        for kb, b, sb in items[i + 1:]:
+            if sa != sb or (id(a), id(b)) in cand or (id(b), id(a)) in cand:
+                continue
+            na, nb = a.get("plan_id") or a["name"], b.get("plan_id") or b["name"]
+            if ka != kb:
+                why = ("a migrated Backrest plan runs as root and a restic job as you, so they can't share one "
+                       "script — they keep running side by side" if "backrest" in (ka, kb) else
+                       f"different tools ({ka} and {kb})")
+            elif {_dest_key(u) for u in job_dest_uris(ka, a)} & {_dest_key(u) for u in job_dest_uris(kb, b)}:
+                why = "they back up to the same repository — that's the same backup twice; remove one of them"
+            elif ka == "tar":
+                why = "one is encrypted and the other isn't (or they use different passphrases)"
+            else:
+                why = "not sure — please report it"
+            out.append(f"• '{na}' ({ka}) and '{nb}' ({kb}): {why}.")
     return out
 
 
@@ -33120,8 +33181,10 @@ class BackupManagerApp(App):
     def _merge_all(self) -> None:
         groups = merge_groups(self.state)
         if not groups:
+            bl = merge_blockers(self.state)
             self._result("🔀 Merge all", True, "Nothing to merge: no two backup jobs (or one-way syncs) of the same "
-                         "kind copy the same folders to different places.")
+                         "kind copy the same folders to different places." +
+                         ("\n\nThese back up the same folders but stay separate:\n" + "\n".join(bl) if bl else ""))
             return
         has_restic = any(g["kind"] == "restic" for g in groups)
         has_jobs = any(g["kind"] != "sync" for g in groups)
@@ -33195,7 +33258,9 @@ class BackupManagerApp(App):
                 log_activity("Merge", f"Merged {sum(r.startswith('✅') for r in res)} job(s) into their twins",
                              "\n".join(res))
                 self.refresh_all()
-                self._result("🔀 Merge all", all(not r.startswith("❌") for r in res), "\n".join(res))
+                bl = merge_blockers(self.state)
+                self._result("🔀 Merge all", all(not r.startswith("❌") for r in res), "\n".join(res) + (
+                    "\n\nStill separate, though they back up the same folders:\n" + "\n".join(bl) if bl else ""))
             self._confirm(f"🔀 Merge {len(groups)} group(s)?", body, "🔀 Merge them all", do, variant="warning")
         self.push_screen(FormModal("🔀 Merge all duplicate jobs", fields, "Next ›", "primary"), go)
 
@@ -36681,11 +36746,19 @@ class BackupManagerApp(App):
              "value": job.get("webhook", "")},
             {"kind": "checkbox", "id": "prune", "value": job.get("prune_weekly", True), "label": "Prune weekly (Sunday)"},
         ]
+        if len(br_dests(job)) > 1:
+            fields.append({"kind": "note", "value": "[bold]Destinations[/bold] — untick one to stop backing up there for "
+                                                    "now (its backups and settings stay). ✂️ Split (Enter on the plan) "
+                                                    "makes one its own plan again."})
+            fields += [{"kind": "checkbox", "id": f"dest{i}", "value": not d.get("disabled"),
+                        "label": f"{i + 1}. {d['uri']}   ({d['plan_id']})"} for i, d in enumerate(br_dests(job))]
         draft = {"pre_steps": [dict(x) for x in job.get("pre_steps") or []], "pre_strict": bool(job.get("pre_strict"))}
         fields.append(self._presteps_field("backrest", draft, lambda m: {
             **job, "maps": [{"host": x["host"], "snap": x["container"]} for x in parse_mappings(m.collect()["maps"])[0]]}))
 
         def validate(v: dict) -> str | None:
+            if len(br_dests(job)) > 1 and not any(v.get(f"dest{i}") for i in range(len(br_dests(job)))):
+                return "Keep at least one destination switched on (or turn the plan's timer off instead)."
             for k in ("keep-last", "keep-hourly", "keep-daily", "keep-weekly", "keep-monthly", "keep-yearly"):
                 if not (v.get(k) or "0").isdigit():
                     return "Retention values must be whole numbers."
@@ -36710,6 +36783,9 @@ class BackupManagerApp(App):
             job["excludes"] = [e.strip() for e in v["excludes"].split(",") if e.strip()]
             job["webhook"] = v.get("webhook", "").strip()
             job["prune_weekly"] = bool(v["prune"])
+            if len(br_dests(job)) > 1:
+                for i, d in enumerate(br_dests(job)):
+                    d["disabled"] = not v.get(f"dest{i}")
             job["pre_steps"], job["pre_strict"] = draft["pre_steps"], draft["pre_strict"]
             install_pre_hook("backrest", job)
             ok, msg = install_br_job(job, None)
@@ -36798,7 +36874,8 @@ class BackupManagerApp(App):
 
         def go() -> None:
             prev = json.loads(json.dumps(job))
-            job["real_paths"] = True
+            for d in br_dests(job):     # a merged plan: every destination switches
+                d["real_paths"] = True
             ok, msg = install_br_job(job, None)
             if not ok:
                 job.clear()
@@ -45895,7 +45972,18 @@ class BackupManagerApp(App):
 
                 def handle_edit_restic(res: dict | None) -> None:
                     if res:
+                        on = res.pop("dest_on", None)
                         self._save_restic_entry(res)
+                        j = next((x for x in self.state.get("restic_jobs", []) if x["name"] == res["name"]), None)
+                        if on is not None and j:
+                            j["disabled"] = not on[0]
+                            for r, flag in zip(j.get("extra_repos", []), on[1:]):
+                                r["disabled"] = not flag
+                            generate_restic_backup_files(j, self.state)
+                            save_state(self.state)
+                            off = [r["repo"] for r, f in zip(restic_repos(j), on) if not f]
+                            if off:
+                                self.set_status("⏸ Switched off for now: " + ", ".join(off))
 
                 self.push_screen(ResticJobModal(existing=target_job), handle_edit_restic)
             else:

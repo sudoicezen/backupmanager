@@ -906,3 +906,35 @@ async def test_repositories_table(bm, tmp_path):
         labels = [x[0] for x in items]
         assert any("read 5%" in x for x in labels) and any("Rebuild the index" in x for x in labels)
         assert any("Password & keys" in x for x in labels)
+
+
+def test_backrest_merge_with_different_container_paths_and_switches():
+    import subprocess
+    a = _br_plan("pa", "/repos/a")
+    b = {**_br_plan("pb", "/repos/b"), "paths": ["/backup/data"], "maps": [{"host": "/srv/data", "snap": "/backup/data"}]}
+    st = {"restic_jobs": [], "backup_jobs": [], "syncs": [], "backrest_jobs": [a, b]}
+    assert len(BM.merge_groups(st)) == 1                       # same real folder, different container paths
+    a["merged_plans"] = [b]
+    b["disabled"] = True
+    t = BM.br_script(a)
+    assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    assert "mount -o bind,ro /srv/data /data" in t and "mount -o bind,ro /srv/data /backup/data" in t
+    assert "PATHS=(/data)" in t and "PATHS=(/backup/data)" in t and "ON=0" in t and "switched off" in t
+    st2 = {"restic_jobs": [], "backup_jobs": [], "syncs": [], "backrest_jobs": [_br_plan("x", "/r/1"),
+                                                                                _br_plan("y", "/r/1")]}
+    bl = BM.merge_blockers(st2)
+    assert bl and "same repository" in bl[0]
+
+
+def test_restic_destination_switch(tmp_path):
+    import subprocess
+    pw = tmp_path / "p"
+    pw.write_text("x\n")
+    job = {"name": "sw", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": str(tmp_path / "r1"),
+           "password_file": str(pw), "disabled": True,
+           "extra_repos": [{"repo": str(tmp_path / "r2"), "password_file": str(pw), "mode": "copy"}]}
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
+    t = (BM.SCRIPTS_DIR / "restic-backup-sw.sh").read_text()
+    assert "ENABLED=(0 1)" in t and "switched off" in t
+    assert 'MODES=("backup" "backup")' in t   # first one off: nothing to copy from
+    assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0

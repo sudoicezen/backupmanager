@@ -558,7 +558,7 @@ def test_lab_version_refuses_outside_a_lab_vm():
 async def test_lab_guide_panel(bm):
     bm.LAB_MODE = True
     try:
-        bm.refresh_hidden_views({})
+        bm.refresh_hidden_views({"plugins_enabled": sorted(bm.PLUGINS)})
         assert "view-wg" in bm.HIDDEN_VIEWS and "view-ssh" not in bm.HIDDEN_VIEWS
         app = bm.BackupManagerApp()
         async with app.run_test(size=(200, 55)) as pilot:
@@ -584,4 +584,4 @@ async def test_lab_guide_panel(bm):
             assert app.current_view == "view-ssh"
     finally:
         bm.LAB_MODE = False
-        bm.refresh_hidden_views({})
+        bm.refresh_hidden_views({"plugins_enabled": sorted(bm.PLUGINS)})

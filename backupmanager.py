@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.11"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.12"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -271,6 +271,7 @@ MENU_CATEGORIES: list[tuple[str, str]] = [
 CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     "cat-home": [
         ("Welcome & Overview", "view-home"),
+        ("🧪 Practice Lab: Learn on Throw-away VMs", "view-lab"),
     ],
     "cat-cloud": [
         ("Rclone: Remotes & Discovery", "view-remotes"),
@@ -286,6 +287,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     ],
     "cat-backup": [
         ("🛟 Recovery Scorecard: Am I Protected?", "view-recovery"),
+        ("🔐 Security Check: Missing Safeguards", "view-seccheck"),
         ("🌐 All My Computers: Backup Status", "view-fleet"),
         ("🔎 Find a File in Any Backup", "view-findfile"),
         ("🧹 Exclude Advisor: Smaller, Faster Backups", "view-exclude"),
@@ -14411,6 +14413,38 @@ column on Real-Time Sync & Jobs says which one a job uses.
 """
 
 VIEW_HELP: dict[str, str] = {
+    "view-seccheck": """
+# 🔐 Security Check
+
+Every backup job, sync and the program's own settings checked for the safeguards that are usually recommended:
+
+- **3-2-1**: an off-site copy, and not just one copy; never on the same disk as the data it protects.
+- **The password**: private (chmod 600), not stored on or inside the backup drive.
+- **Encryption** wherever files leave in readable form (tar archives, syncs to a cloud).
+- **Proof**: a scheduled repository check and a restore drill.
+- **Being told**: failure notifications, overdue-backup alerts.
+- **Starting over**: a backup of backupmanager's settings and a printed recovery sheet.
+
+🔧 marks fixes made right here — they only change things on this computer (permissions, timers, scripts) and
+can be switched off again on the job's page. **🔧 Fix the Simple Ones** applies all of them after showing the
+list. The rest open the right place (Destinations, Notifications, Config Backup…).
+
+An **undeletable (append-only) copy** is listed only as 💡 optional: nothing can be pruned there, so it suits an
+extra copy, not everyday backups — and it needs a change in the cloud account.
+""",
+    "view-lab": """
+# 🧪 Practice Lab
+
+Learn the whole tool on throw-away machines instead of your real ones.
+
+**🏗 Create the Lab** writes a folder of plain scripts (default `~/backupmanager-lab`): `lab-up.sh` builds three
+VMs with libvirt/KVM — **lab-main** (3 blank disks), **lab-nas** (2) and **lab-cloud** (MinIO, a pretend S3
+cloud with a normal and an Object-Lock bucket) — on a private network 192.168.123.0/24. `lab-ssh.sh`,
+`lab-snapshot.sh`, `lab-rebuild.sh` (wipe one VM: the disaster) and `lab-down.sh` (remove it all) come with it.
+The folder's README-LAB.md has the same exercises and steps for VirtualBox, Proxmox and other hypervisors.
+
+The exercises go from a fresh system to a full disaster recovery. Enter on one for its steps and to tick it off.
+""",
     "view-findfile": """
 # Find a File in Any Backup
 
@@ -22028,6 +22062,539 @@ def doctor_checks(state: dict) -> list[dict]:
 
 
 
+# =========================================================================================
+# --- 🔐 BACKUP SECURITY CHECK: recommended safeguards, fixed from here where possible ---
+# =========================================================================================
+SEC_HOW = {
+    "local": "on this computer's own drives",
+}
+
+
+def _dev_of(path: str) -> int | None:
+    """st_dev of the nearest existing folder of a local path."""
+    p = Path(os.path.expanduser(path))
+    for q in [p, *p.parents]:
+        try:
+            return q.stat().st_dev
+        except OSError:
+            continue
+    return None
+
+
+def _is_local_dest(d: str) -> bool:
+    return (d or "").startswith(("/", "~"))
+
+
+def sec_checks(state: dict) -> list[dict]:
+    """Recommended safeguards that are missing. Each: {sev, job, kind, ref, what, why, fix, action}.
+    action: something this program can do by itself (no cloud-account changes) — or "" for advice only."""
+    out: list[dict] = []
+    cfg = notify_cfg(state)
+
+    def add(sev, kind, job, what, why, fix, action=""):
+        out.append({"sev": sev, "kind": kind, "ref": job, "job": job_title(kind, job) if job else "Everything",
+                    "what": what, "why": why, "fix": fix, "action": action})
+
+    root_dev = _dev_of("/")
+    for kind, job in all_jobs(state):
+        if kind not in ("restic", "borg", "kopia", "tar", "backrest"):
+            continue
+        if kind == "backrest":
+            dests = [job.get("uri") or job.get("repo", "")]
+            pfs = []
+        else:
+            reps = restic_repos(job)
+            dests = [r["repo"] for r in reps]
+            pfs = [os.path.expanduser(r.get("password_file") or "") for r in reps if r.get("password_file")]
+        srcs = [os.path.expanduser(s) for s in (job_sources(job) if kind != "backrest" else job.get("paths", []))]
+        local = [d for d in dests if _is_local_dest(d)]
+        remote = [d for d in dests if not _is_local_dest(d)]
+        # 3-2-1: an off-site copy, and more than one copy
+        if dests and not remote:
+            add("⚠️", kind, job, "No off-site copy — every copy is in this building",
+                "A fire, theft or flood takes the computer and the backup drive together.",
+                "Add a cloud or other-computer destination (🗂️ Destinations)", "dests")
+        elif len(dests) == 1 and remote:
+            add("ℹ️", kind, job, "Only one copy, in the cloud",
+                "Restoring everything over the internet is slow, and a lost account means no backup.",
+                "Add a local drive as a second destination (🗂️ Destinations)", "dests")
+        # destination on the same disk as what it protects
+        local = [d for d in local if os.path.exists(os.path.expanduser(d))]   # a drive that isn't plugged in: can't tell
+        for d in local:
+            dd = _dev_of(d)
+            if dd is not None and any(_dev_of(s) == dd for s in srcs):
+                add("❌", kind, job, f"{d} is on the same disk as the folders it backs up",
+                    "When that disk dies, the files and their backup die together.",
+                    "Point it at another disk or a USB drive (Edit, or 🗂️ Destinations)", "dests")
+        # password stored next to the backup
+        for pf in pfs:
+            for d in local:
+                ld = os.path.realpath(os.path.expanduser(d))
+                if os.path.realpath(pf).startswith(ld.rstrip("/") + "/"):
+                    add("❌", kind, job, f"its password file is inside the backup ({pf})",
+                        "Whoever has the backup drive also has the key to open it.",
+                        "Keep the password file on this computer (the default) and the password in a password "
+                        "manager", "")
+                elif _dev_of(pf) == _dev_of(d) and _dev_of(d) != root_dev:
+                    add("⚠️", kind, job, f"its password file is on the backup drive ({pf})",
+                        "A lost or stolen drive carries both the backup and its key.",
+                        "Move the password file to this computer's own disk", "")
+            try:
+                if os.path.exists(pf) and os.stat(pf).st_mode & 0o077:
+                    add("❌", kind, job, f"password file {pf} can be read by other users",
+                        "Any account on this computer could open your backups.", "Make it private (chmod 600)",
+                        f"chmod:{pf}")
+            except OSError:
+                pass
+        # encryption
+        if kind == "tar" and not job.get("encrypt"):
+            for d in dests:
+                if not _is_local_dest(d) and plain_cloud_remote(d):
+                    add("❌", kind, job, f"plain, unencrypted archives go to {d}",
+                        "The cloud provider (and anyone who gets into that account) can read every file.",
+                        "Send them to an encrypted rclone folder (no change at the provider)", "crypt-tar")
+                elif _is_local_dest(d):
+                    add("ℹ️", kind, job, f"archives on {d} aren't encrypted",
+                        "Anyone who picks up that drive can read them.",
+                        "Turn on encryption in the job (Edit › Encrypt), or keep the drive locked away", "edit")
+        # proof that it can be restored
+        if kind in ("restic", "borg", "kopia", "backrest"):
+            if not (job.get("check") or {}).get("enabled"):
+                add("⚠️", kind, job, "No scheduled repository check",
+                    "Damage inside a repository goes unnoticed until the day you need it.",
+                    "Check it monthly (reads 5% of the data each time) — one click", "check")
+            if not (job.get("drill") or {}).get("enabled"):
+                add("⚠️", kind, job, "No scheduled restore drill",
+                    "A backup that has never been restored is a hope, not a backup.",
+                    "Restore a few random files every month and compare them — one click", "drill")
+        # deletion guard (breadcrumbs, mass-delete alert)
+        if kind in ("restic", "borg", "kopia", "tar"):
+            sp = SCRIPTS_DIR / f"restic-backup-{job['name']}.sh" if kind == "restic" else \
+                backup_script_path(kind, job["name"])
+            try:
+                if sp.exists() and "crumb_guard" not in sp.read_text():
+                    add("⚠️", kind, job, "Older script without the drive / mass-deletion guards",
+                        "It could back up an empty mount point or a folder after ransomware emptied it.",
+                        "Rewrite the job's files with this version", "regen")
+            except OSError:
+                pass
+    # syncs: plain files in the cloud, and mirrors
+    for j in state.get("syncs", []):
+        for d in sync_dests(j):
+            if plain_cloud_remote(d) and j.get("mode") != "bisync":
+                add("⚠️", "sync", j, f"copies plain files to {d}",
+                    "The provider can read them (fine for things you'd share anyway).",
+                    "Send them to an encrypted rclone folder instead (no change at the provider)", "crypt-sync")
+                break
+    # everything-wide
+    has_channel = bool(state.get("discord_webhook") or cfg.get("ntfy_url") or cfg.get("gotify_url") or
+                       cfg.get("email_to") or any(j.get("webhook") for _k, j in all_jobs(state)))
+    if all_jobs(state) and not has_channel:
+        add("⚠️", "", None, "Nobody is told when a backup fails",
+            "Backups often stop silently (full disk, expired cloud login) and it's noticed months later.",
+            "Set up a notification (Discord, ntfy, Gotify or email)", "notify")
+    if all_jobs(state) and not cfg.get("stale_alerts"):
+        add("⚠️", "", None, "No alert when a backup hasn't run for days",
+            "A job that never starts sends no failure message either.", "Turn on overdue-backup alerts", "stale")
+    elif all_jobs(state) and has_channel and not (SYSTEMD_USER_DIR / f"{HEALTH_UNIT}.timer").exists():
+        add("⚠️", "", None, "Overdue alerts are on, but their daily timer isn't installed",
+            "Nothing actually checks.", "Install the daily check", "stale")
+    if all_jobs(state) and not state.get("cfgbak_jobs"):
+        add("⚠️", "", None, "backupmanager's own settings aren't backed up",
+            "After a reinstall you'd rebuild every job, remote and password path by hand.",
+            "Schedule a config backup (to a different place than this computer)", "cfgbak")
+    if all_jobs(state) and not list(Path.home().glob("backupmanager-recovery-sheet-*.html")):
+        add("ℹ️", "", None, "No disaster-recovery sheet made yet",
+            "If this computer is gone, you need to know where the backups are and how to open them.",
+            "Make one and print it (no passwords are written on it)", "sheet")
+    rc = Path(os.environ.get("RCLONE_CONFIG") or Path.home() / ".config" / "rclone" / "rclone.conf")
+    try:
+        if rc.exists():
+            if rc.stat().st_mode & 0o077:
+                add("❌", "", None, f"{rc} can be read by other users",
+                    "It holds the logins to your cloud accounts.", "Make it private (chmod 600)", f"chmod:{rc}")
+            if not rc.read_text(errors="replace").startswith("# Encrypted rclone configuration"):
+                add("ℹ️", "", None, "rclone.conf is stored unencrypted",
+                    "Malware that copies it gets your cloud logins. Encrypting it means scheduled jobs need the "
+                    "password from somewhere (RCLONE_PASSWORD_COMMAND), so weigh it up.",
+                    "How to encrypt it (optional)", "guide-rclone")
+    except OSError:
+        pass
+    if any(k in ("restic", "borg") for k, _j in all_jobs(state)) and not any(
+            r.get("append_only") for _k, j in all_jobs(state) if _k in ("restic", "borg", "kopia", "tar")
+            for r in restic_repos(j)):
+        add("💡", "", None, "Optional: an undeletable copy",
+            "Strongest ransomware protection, but nothing can be pruned there — best as an extra copy, not for "
+            "everyday backups. Needs a change in the cloud account.", "Read about it (🔒 Ransomware page)", "immutable")
+    order = {"❌": 0, "⚠️": 1, "ℹ️": 2, "💡": 3}
+    return sorted(out, key=lambda x: order.get(x["sev"], 9))
+
+
+SEC_SAFE_ACTIONS = ("chmod", "check", "drill", "stale", "regen")
+
+
+def sec_apply(state: dict, item: dict) -> tuple[bool, str]:
+    """Apply a fix that needs no questions. Returns (ok, message)."""
+    act, kind, job = item["action"], item["kind"], item["ref"]
+    if act.startswith("chmod:"):
+        p = act.split(":", 1)[1]
+        try:
+            os.chmod(p, 0o600)
+            return True, f"{p} is private now (600)."
+        except OSError as e:
+            return False, f"{p}: {e.strerror or e}"
+    if act == "check":
+        job["check"] = {**(job.get("check") or {}), "enabled": True,
+                        "schedule": (job.get("check") or {}).get("schedule") or CHECK_DEFAULT_SCHEDULE,
+                        "percent": (job.get("check") or {}).get("percent", 5)}
+        save_state(state)
+        ok, msg, _p = install_check(kind, job, state)
+        return ok, f"{job['name']}: {msg}"
+    if act == "drill":
+        job["drill"] = {**(job.get("drill") or {}), "enabled": True,
+                        "schedule": (job.get("drill") or {}).get("schedule") or "*-*-15 04:10:00"}
+        save_state(state)
+        ok, msg = install_drill_timer(kind, job)
+        return ok, f"{job['name']}: {msg}"
+    if act == "stale":
+        state.setdefault("notify", {})["stale_alerts"] = True
+        save_state(state)
+        return install_health_timer(state)
+    if act == "regen":
+        ok, msg = (generate_restic_backup_files(job, state) if kind == "restic" else
+                   generate_engine_backup_files(job, state))
+        return ok, f"{job['name']}: {msg}"
+    return False, "This one needs you — open it for the steps."
+
+
+RCLONE_ENCRYPT_GUIDE = """Encrypting rclone.conf (optional)
+
+1. Run:  rclone config   →  s  (Set configuration password)  →  a  (add a password)
+2. From then on rclone asks for that password — including your scheduled syncs, mounts and backups. Give them
+   the password without typing it, e.g. with a password manager or the system keyring:
+     export RCLONE_PASSWORD_COMMAND="secret-tool lookup rclone config"
+   (store it once with:  secret-tool store --label=rclone rclone config)
+   and put that line in each job's environment (systemd: Environment=… in the unit, or a drop-in).
+3. If the keyring is locked (nobody logged in), scheduled jobs can't start — that's the trade-off.
+
+To undo: rclone config → s → u (remove the password)."""
+
+
+# =========================================================================================
+# --- 🧪 PRACTICE LAB: throw-away VMs to learn on (libvirt script + manual guide + exercises) ---
+# =========================================================================================
+LAB_DIR_DEFAULT = Path.home() / "backupmanager-lab"
+LAB_NET = "192.168.123"
+LAB_VMS = [("main", 10, 3), ("nas", 11, 2), ("cloud", 12, 1)]    # name, last IP octet, extra data disks
+LAB_IMAGES = {
+    "ubuntu": ("Ubuntu 24.04 LTS (has ZFS and Btrfs)", "https://cloud-images.ubuntu.com/noble/current/"
+               "noble-server-cloudimg-amd64.img", "ubuntu24.04"),
+    "debian": ("Debian 12 (Btrfs; ZFS needs the contrib repository)", "https://cloud.debian.org/images/cloud/"
+               "bookworm/latest/debian-12-generic-amd64.qcow2", "debian12"),
+}
+LAB_PACKAGES = {
+    "ubuntu": ["zfsutils-linux", "btrfs-progs", "rclone", "restic", "borgbackup", "fuse3", "sshfs", "python3-venv",
+               "sqlite3", "tree", "docker.io", "docker-compose-v2"],
+    "debian": ["btrfs-progs", "rclone", "restic", "borgbackup", "fuse3", "sshfs", "python3-venv", "sqlite3", "tree",
+               "docker.io", "docker-compose"],
+}
+
+
+def lab_user_data(vm: str, distro: str) -> str:
+    """cloud-init for one lab VM. @@PUBKEY@@ and @@PW@@ are filled in by lab-up.sh (generated at build time)."""
+    hosts = "\n".join(f"      {LAB_NET}.{ip} lab-{n}" for n, ip, _d in LAB_VMS)
+    pk = LAB_PACKAGES[distro] if vm != "cloud" else ["curl", "ca-certificates"]
+    out = ["#cloud-config", f"hostname: lab-{vm}", "manage_etc_hosts: false", "users:", "  - name: lab",
+           "    sudo: ALL=(ALL) NOPASSWD:ALL", "    shell: /bin/bash", "    lock_passwd: false",
+           "    ssh_authorized_keys:", "      - @@PUBKEY@@",
+           "ssh_pwauth: true    # lab only: so you can practise the first key setup with a password",
+           "chpasswd:", "  expire: false", "  users:", "    - {name: lab, password: '@@PW@@', type: text}",
+           "package_update: true", "packages:"] + [f"  - {p}" for p in pk] + [
+           "write_files:", "  - path: /etc/hosts.lab", "    content: |", hosts]
+    run = ["runcmd:", "  - cat /etc/hosts.lab >> /etc/hosts"]
+    if vm != "cloud":
+        run += ["  - usermod -aG docker lab || true"]
+    if vm == "cloud":
+        out += ["  - path: /etc/default/minio", "    permissions: '0600'", "    content: |",
+                "      MINIO_ROOT_USER=labadmin", "      MINIO_ROOT_PASSWORD=@@PW@@", "      MINIO_VOLUMES=/srv/minio",
+                "      MINIO_OPTS=\"--console-address :9001\"",
+                "  - path: /etc/systemd/system/minio.service", "    content: |", "      [Unit]",
+                "      Description=MinIO (the lab's pretend cloud)", "      After=network-online.target",
+                "      [Service]", "      EnvironmentFile=/etc/default/minio",
+                "      ExecStart=/usr/local/bin/minio server $MINIO_OPTS $MINIO_VOLUMES", "      Restart=always",
+                "      [Install]", "      WantedBy=multi-user.target"]
+        run += ["  - curl -fsSL -o /usr/local/bin/minio https://dl.min.io/server/minio/release/linux-amd64/minio",
+                "  - curl -fsSL -o /usr/local/bin/mc https://dl.min.io/client/mc/release/linux-amd64/mc",
+                "  - chmod +x /usr/local/bin/minio /usr/local/bin/mc",
+                "  - mkdir -p /srv/minio",
+                "  - systemctl daemon-reload",
+                "  - systemctl enable --now minio",
+                "  - sleep 8",
+                "  - mc alias set lab http://127.0.0.1:9000 labadmin '@@PW@@'",
+                "  - mc mb -p lab/backups",
+                "  - mc mb -p --with-lock lab/locked",
+                "  - mc retention set --default GOVERNANCE 1d lab/locked"]
+    return "\n".join(out + run) + "\n"
+
+
+def lab_network_xml() -> str:
+    hosts = "".join(f"      <host mac='52:54:00:b4:7a:{ip:02x}' name='lab-{n}' ip='{LAB_NET}.{ip}'/>\n"
+                    for n, ip, _d in LAB_VMS)
+    return (f"<network>\n  <name>bmlab</name>\n  <forward mode='nat'/>\n  <bridge name='virbr-bmlab' stp='on'/>\n"
+            f"  <ip address='{LAB_NET}.1' netmask='255.255.255.0'>\n    <dhcp>\n"
+            f"      <range start='{LAB_NET}.100' end='{LAB_NET}.200'/>\n{hosts}    </dhcp>\n  </ip>\n</network>\n")
+
+
+LAB_COMMON_SH = r'''set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+VIRSH="virsh -c qemu:///system"
+POOL=/var/lib/libvirt/images/bmlab
+VMS="@@VMS@@"
+ip_of() { case "$1" in @@IPCASE@@ esac; }
+'''
+
+
+def lab_files(distro: str = "ubuntu", ram_mb: int = 2048, root_gb: int = 20, data_gb: int = 5,
+              bm_script: str = "") -> dict[str, str]:
+    """Every file of the lab folder: plain scripts you can read, run and delete without backupmanager."""
+    name, url, osinfo = LAB_IMAGES[distro]
+    ipcase = " ".join(f"{n}) echo {LAB_NET}.{ip} ;;" for n, ip, _d in LAB_VMS)
+    common = LAB_COMMON_SH.replace("@@VMS@@", " ".join(n for n, _i, _d in LAB_VMS)).replace("@@IPCASE@@", ipcase)
+    vm_lines = "\n".join(f"build_vm {n} {ip:02x} {d}" for n, ip, d in LAB_VMS)
+    up = "#!/usr/bin/env bash\n# backupmanager practice lab — builds 3 throw-away VMs (libvirt/KVM).\n" + common + r'''
+for t in virsh virt-install qemu-img curl ssh-keygen ssh; do
+    command -v "$t" >/dev/null || { echo "Missing: $t — see README-LAB.md (Prerequisites)."; exit 1; }
+done
+$VIRSH list >/dev/null 2>&1 || { echo "Can't talk to libvirt (qemu:///system). Add yourself to the 'libvirt' group"
+    echo "(sudo usermod -aG libvirt $USER), log out and in, and make sure libvirtd is running."; exit 1; }
+[ -f id_lab ] || ssh-keygen -q -t ed25519 -N "" -C "backupmanager-lab" -f id_lab
+[ -f lab-password ] || { (umask 077; head -c 18 /dev/urandom | base64 | tr -d '/+=' > lab-password); }
+PUB=$(cat id_lab.pub); PW=$(cat lab-password)
+sudo mkdir -p "$POOL"
+BASE="$POOL/base-@@DISTRO@@.img"
+if ! sudo test -f "$BASE"; then
+    echo ">>> Downloading @@NAME@@ (once)..."
+    sudo curl -fL -o "$BASE.part" "@@URL@@" && sudo mv "$BASE.part" "$BASE"
+fi
+if ! $VIRSH net-info bmlab >/dev/null 2>&1; then
+    $VIRSH net-define network.xml && $VIRSH net-autostart bmlab
+fi
+$VIRSH net-start bmlab >/dev/null 2>&1 || true
+build_vm() {   # name, mac/ip byte (hex), number of extra data disks
+    local n=$1 mac=$2 nd=$3 disks=()
+    if $VIRSH dominfo "lab-$n" >/dev/null 2>&1; then echo "lab-$n already exists — kept."; return; fi
+    echo ">>> lab-$n"
+    sudo qemu-img create -q -f qcow2 -F qcow2 -b "$BASE" "$POOL/lab-$n.qcow2" @@ROOT@@G
+    for i in $(seq 1 "$nd"); do
+        sudo qemu-img create -q -f qcow2 "$POOL/lab-$n-data$i.qcow2" @@DATA@@G
+        disks+=(--disk "path=$POOL/lab-$n-data$i.qcow2,bus=virtio,serial=lab-$n-data$i")
+    done
+    sed -e "s|@@PUBKEY@@|$PUB|" -e "s|@@PW@@|$PW|g" "user-data-$n.yaml" > "/tmp/bmlab-$n.yaml"
+    virt-install --connect qemu:///system --name "lab-$n" --memory @@RAM@@ --vcpus 2 --import \
+        --disk "path=$POOL/lab-$n.qcow2,bus=virtio" "${disks[@]}" \
+        --network "network=bmlab,mac=52:54:00:b4:7a:$mac" --osinfo @@OSINFO@@ \
+        --cloud-init "user-data=/tmp/bmlab-$n.yaml" --graphics none --noautoconsole
+    rm -f "/tmp/bmlab-$n.yaml"
+}
+''' + vm_lines + r'''
+echo ">>> Waiting for the VMs to finish their first boot (installing packages takes a few minutes)..."
+for n in $VMS; do
+    for i in $(seq 1 120); do
+        ssh -i id_lab -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=known_hosts \
+            -o ConnectTimeout=5 "lab@$(ip_of "$n")" "cloud-init status --wait >/dev/null 2>&1; true" 2>/dev/null && break
+        sleep 5
+    done
+    echo "    lab-$n ready at $(ip_of "$n")"
+done
+BM="${BM_SCRIPT:-@@BM@@}"
+if [ -n "$BM" ] && [ -f "$BM" ]; then
+    scp -q -i id_lab -o UserKnownHostsFile=known_hosts "$BM" "lab@$(ip_of main):backupmanager.py"
+    ssh -i id_lab -o UserKnownHostsFile=known_hosts "lab@$(ip_of main)" chmod +x backupmanager.py
+    echo "    backupmanager copied to lab-main (~/backupmanager.py)"
+fi
+cat <<EOF
+
+The lab is up.
+  Log in:        ./lab-ssh.sh main      (or nas, cloud)
+  Start the app: ./lab-ssh.sh main ./backupmanager.py
+  Password of user 'lab' on every VM:  $(cat lab-password)   (also in ./lab-password)
+  Pretend cloud: MinIO (S3) at http://$(ip_of cloud):9000 — access key labadmin, secret = the same password
+                 buckets: backups (normal), locked (Object Lock: nothing can be deleted for a day)
+                 web console: http://$(ip_of cloud):9001
+  Exercises:     README-LAB.md, or 🧪 Practice Lab in backupmanager
+  Before the disaster test:  ./lab-snapshot.sh before-dr     Undo:  ./lab-snapshot.sh --revert before-dr
+  Remove it all: ./lab-down.sh
+EOF
+'''
+    up = (up.replace("@@DISTRO@@", distro).replace("@@NAME@@", name).replace("@@URL@@", url)
+          .replace("@@ROOT@@", str(int(root_gb))).replace("@@DATA@@", str(int(data_gb)))
+          .replace("@@RAM@@", str(int(ram_mb))).replace("@@OSINFO@@", osinfo).replace("@@BM@@", bm_script))
+    down = "#!/usr/bin/env bash\n# Removes the practice lab: its VMs, their disks and the bmlab network. Nothing else.\n" \
+        + common + r'''
+ALL=0; [ "${1:-}" = "--all" ] && ALL=1     # --all: also the downloaded base image
+for n in $VMS; do
+    $VIRSH destroy "lab-$n" >/dev/null 2>&1 || true
+    $VIRSH undefine "lab-$n" --snapshots-metadata --nvram >/dev/null 2>&1 || \
+        $VIRSH undefine "lab-$n" >/dev/null 2>&1 || true
+    sudo rm -f "$POOL/lab-$n.qcow2" "$POOL"/lab-"$n"-data*.qcow2
+    echo "removed lab-$n"
+done
+$VIRSH net-destroy bmlab >/dev/null 2>&1 || true
+$VIRSH net-undefine bmlab >/dev/null 2>&1 || true
+[ "$ALL" = 1 ] && sudo rm -rf "$POOL"
+rm -f known_hosts
+echo "The lab is gone.$([ "$ALL" = 1 ] || echo ' (The downloaded image is kept for next time — ./lab-down.sh --all removes it.)')"
+'''
+    rebuild = "#!/usr/bin/env bash\n# Disaster drill: wipe ONE lab VM back to a blank install (its data disks too, unless --keep-data).\n" \
+        + common + r'''
+n=${1:?usage: ./lab-rebuild.sh main|nas|cloud [--keep-data]}
+KEEP=0; [ "${2:-}" = "--keep-data" ] && KEEP=1
+$VIRSH destroy "lab-$n" >/dev/null 2>&1 || true
+$VIRSH undefine "lab-$n" --snapshots-metadata >/dev/null 2>&1 || $VIRSH undefine "lab-$n" >/dev/null 2>&1 || true
+sudo rm -f "$POOL/lab-$n.qcow2"
+[ "$KEEP" = 1 ] || sudo rm -f "$POOL"/lab-"$n"-data*.qcow2
+ssh-keygen -q -R "$(ip_of "$n")" -f known_hosts 2>/dev/null || true
+echo "lab-$n is gone — building a fresh one..."
+exec ./lab-up.sh
+'''
+    snap = "#!/usr/bin/env bash\n# Snapshot every lab VM (or revert to a snapshot): ./lab-snapshot.sh NAME | --revert NAME | --list\n" \
+        + common + r'''
+case "${1:-}" in
+    --list) for n in $VMS; do echo "lab-$n:"; $VIRSH snapshot-list "lab-$n" --name; done ;;
+    --revert) for n in $VMS; do $VIRSH snapshot-revert "lab-$n" "${2:?name}" --running && echo "lab-$n reverted"; done ;;
+    "") echo "usage: ./lab-snapshot.sh NAME | --revert NAME | --list"; exit 1 ;;
+    *) for n in $VMS; do $VIRSH snapshot-create-as "lab-$n" "$1" >/dev/null && echo "lab-$n: snapshot $1"; done ;;
+esac
+'''
+    sshs = "#!/usr/bin/env bash\n# ./lab-ssh.sh main|nas|cloud [command]\n" + common + r'''
+n=${1:?usage: ./lab-ssh.sh main|nas|cloud [command]}; shift
+exec ssh -t -i id_lab -o UserKnownHostsFile=known_hosts "lab@$(ip_of "$n")" "$@"
+'''
+    files = {"lab-up.sh": up, "lab-down.sh": down, "lab-rebuild.sh": rebuild, "lab-snapshot.sh": snap,
+             "lab-ssh.sh": sshs, "network.xml": lab_network_xml(), "README-LAB.md": lab_readme(distro)}
+    for n, _ip, _d in LAB_VMS:
+        files[f"user-data-{n}.yaml"] = lab_user_data(n, distro)
+    return files
+
+
+LAB_EXERCISES: list[dict] = [
+    {"id": "start", "title": "Start backupmanager on a fresh system", "where": "lab-main",
+     "steps": "On your computer: ./lab-ssh.sh main ./backupmanager.py\nIt sets itself up (Python packages) the first "
+              "time. Look around: Home, the ☰ menu, Ctrl+P. It offers the 🚀 first-backup guide — say Not now for "
+              "the moment."},
+    {"id": "sshkey", "title": "SSH: reach another computer with a key", "where": "lab-main → lab-nas",
+     "steps": "Security › SSH: add host lab-nas (192.168.123.11, user lab). Set up key login — the only step that "
+              "uses the password (in lab-password on your computer). Afterwards connect again: no password."},
+    {"id": "zfs", "title": "ZFS: a mirrored pool from two blank disks", "where": "lab-main",
+     "steps": "Filesystems & Volumes › Disks: find the three blank disks (serial lab-main-data1..3). ZFS: create a "
+              "mirror pool 'tank' from data1 + data2 (by-id paths). Add datasets tank/data and tank/photos with "
+              "compression. Put some files in /tank/data (cp -r /usr/share/doc /tank/data/)."},
+    {"id": "snap", "title": "Snapshots: undo a deleted file", "where": "lab-main",
+     "steps": "ZFS Snapshots: schedule hourly snapshots of tank/data (keep 24). Take one now. Delete a folder in "
+              "/tank/data, then get it back from the snapshot (browse it, or roll back). Compare: Btrfs on lab-nas "
+              "in the next exercise."},
+    {"id": "deploy", "title": "Deploy to a remote system: Btrfs on lab-nas", "where": "lab-main → lab-nas",
+     "steps": "SSH › File Copy: upload ~/backupmanager.py to lab-nas. Open an interactive session to lab-nas and run "
+              "it there. Btrfs: make a RAID1 filesystem from lab-nas-data1 + data2, mount it at /srv/backup "
+              "(the fstab line it writes is plain text — have a look), add a subvolume and a snapshot schedule."},
+    {"id": "usb", "title": "A pretend USB drive", "where": "lab-main",
+     "steps": "Disks: format lab-main-data3 as ext4 with the label LABUSB and mount it at /mnt/usb (by UUID, "
+              "nofail — the app suggests both)."},
+    {"id": "rclone", "title": "rclone: three kinds of 'cloud'", "where": "lab-main",
+     "steps": "Rclone › Remote Setup:\n  • lab-s3: S3, provider Minio, endpoint http://192.168.123.12:9000, access "
+              "key labadmin, secret = the lab password\n  • lab-sftp: SFTP to lab-nas (key file ~/.ssh/id_ed25519 from "
+              "the SSH exercise)\n  • lab-local: Alias to /tank/cloud-sim (a 'cloud' that is just a folder)\nAccept "
+              "the offer to add an encrypted folder on lab-s3 (lab-s3-crypt:)."},
+    {"id": "mount", "title": "Mounts, and moving a mount point", "where": "lab-main",
+     "steps": "Mount lab-s3-crypt:backups at ~/cloud. Copy a file in, look at the bucket in the MinIO console "
+              "(http://192.168.123.12:9001): only scrambled names. Then edit the mount and change it to "
+              "~/mnt/cloud — when asked, let it carry along the jobs that use the old folder."},
+    {"id": "sync", "title": "Syncs: one-way and two-way", "where": "lab-main",
+     "steps": "A one-way sync ~/Documents → lab-sftp:sync/docs (every 15 min), and a two-way bisync ~/shared ↔ "
+              "lab-local:shared. Change a file on each side and run them; see what the .sync markers protect "
+              "against by unmounting and running again."},
+    {"id": "backup", "title": "Backups: restic to two places, borg over SSH", "where": "lab-main",
+     "steps": "Restic: back up /tank/data to /mnt/usb/restic and add a second destination lab-s3:backups/restic. "
+              "Borg: back up /etc to ssh://lab@lab-nas/srv/backup/borg. Run both, browse a snapshot, restore one "
+              "file into a new folder, then 🔍 compare two backups after changing some files."},
+    {"id": "db", "title": "A database container with dumps", "where": "lab-main",
+     "steps": "Docker: start a postgres container (docker run -d --name labdb -e POSTGRES_PASSWORD=lab postgres:16). "
+              "Give the restic job a pre-step that dumps it. Back up, drop a table (docker exec labdb psql -U "
+              "postgres -c 'drop table ...'), and 🗄 restore the dump."},
+    {"id": "move", "title": "Things move: changed paths and drives", "where": "lab-main",
+     "steps": "Unmount /mnt/usb and mount it at /mnt/usb2 instead; run the restic job — the breadcrumbs notice. "
+              "Rename /tank/photos (zfs rename tank/photos tank/pictures) and let 🧭 Setup Doctor find it."},
+    {"id": "secure", "title": "Security check and an undeletable copy", "where": "lab-main",
+     "steps": "Backups › 🔐 Security Check: fix the simple ones. Then try what's too strict for everyday use, "
+              "safely: add lab-s3:locked/restic as a destination, mark it append-only (🔒 Ransomware page) and try "
+              "to delete a snapshot there — MinIO refuses for a day."},
+    {"id": "cfgbak", "title": "Back up backupmanager itself", "where": "lab-main",
+     "steps": "Config Backup: schedule one to lab-sftp: (lab-nas) — not to lab-main. Make the 🧾 disaster-recovery "
+              "sheet and the standalone restore kit. Copy the repository passwords somewhere off lab-main (your "
+              "computer)."},
+    {"id": "dr", "title": "Full disaster recovery", "where": "your computer → lab-main",
+     "steps": "1. On your computer: ./lab-snapshot.sh before-dr\n2. ./lab-rebuild.sh main  — lab-main is wiped, "
+              "data disks too: a dead computer.\n3. On the fresh lab-main, using only the recovery sheet and the "
+              "passwords: restore the config backup (or run the restore kit), recreate the pool, restore the data, "
+              "check the jobs run again.\n4. How long did it take? What was missing from the sheet?\n"
+              "(./lab-snapshot.sh --revert before-dr undoes it all, if you need another go.)"},
+    {"id": "down", "title": "Clean up", "where": "your computer",
+     "steps": "./lab-down.sh removes the VMs, their disks and the lab network (--all also the downloaded image)."},
+]
+
+
+def lab_readme(distro: str = "ubuntu") -> str:
+    pk = " ".join(LAB_PACKAGES[distro])
+    ex = "\n\n".join(f"### {i + 1}. {e['title']}  _( {e['where']} )_\n\n" + e["steps"]
+                     for i, e in enumerate(LAB_EXERCISES))
+    return f"""# backupmanager practice lab
+
+Three throw-away virtual machines to learn on — nothing here touches your real computer's disks, cloud
+accounts or backups.
+
+| VM | address | extra blank disks | for |
+|---|---|---|---|
+| lab-main | {LAB_NET}.10 | 3 | the 'new computer' you set up from scratch (ZFS mirror + a pretend USB drive) |
+| lab-nas | {LAB_NET}.11 | 2 | a second computer: SSH, Btrfs RAID1, borg and SFTP target |
+| lab-cloud | {LAB_NET}.12 | 1 | the pretend cloud: MinIO (S3), buckets `backups` and `locked` (Object Lock) |
+
+User `lab` on every VM; its password is in `lab-password`, the SSH key in `id_lab`.
+
+## Prerequisites (libvirt / KVM)
+
+- Debian / Ubuntu: `sudo apt install qemu-system-x86 qemu-utils libvirt-daemon-system virtinst`
+- Fedora: `sudo dnf install @virtualization`
+- Arch: `sudo pacman -S qemu-full libvirt virt-install dnsmasq` then `sudo systemctl enable --now libvirtd`
+- Then: `sudo usermod -aG libvirt $USER`, log out and back in.
+- About 8 GB RAM free (3 × 2 GB) and 40 GB disk (the disks are thin — they grow as used).
+
+## Build, use, remove
+
+    ./lab-up.sh            # builds the lab (downloads the image once); safe to run again
+    ./lab-ssh.sh main      # log in (also: nas, cloud)
+    ./lab-snapshot.sh NAME # snapshot all three; --revert NAME, --list
+    ./lab-rebuild.sh main  # wipe one VM back to blank (the disaster drill)
+    ./lab-down.sh          # remove everything (--all: also the downloaded image)
+
+## Without libvirt (VirtualBox, Proxmox, VMware, Hyper-V, UTM…)
+
+1. Make a private network (VirtualBox: NAT Network; Proxmox: a Linux bridge with NAT) and give the VMs the
+   addresses above (static, or DHCP reservations).
+2. Create three VMs from the {LAB_IMAGES[distro][0]} server installer: 2 vCPU, 2 GB RAM, a 20 GB system disk,
+   plus 3 / 2 / 1 extra 5 GB blank disks as in the table. Create the user `lab` with sudo and SSH enabled.
+3. On lab-main and lab-nas: `sudo apt install {pk}` and add the three addresses to /etc/hosts.
+4. On lab-cloud, install MinIO — the steps are in `user-data-cloud.yaml` (the `runcmd` part, run them with
+   sudo; put the `write_files` contents in place first).
+5. Copy backupmanager.py to lab-main. Take a VM snapshot of all three before the disaster-recovery exercise.
+
+The cloud-init files (`user-data-*.yaml`) are the exact recipe — they're readable on their own.
+
+## Exercises
+
+{ex}
+"""
+
+
 # ✋ Hand-edit protection around every generator that writes a job's script / units
 generate_restic_backup_files = _guard(lambda job, state, *a, **k: ("restic", job, state), generate_restic_backup_files)
 generate_engine_backup_files = _guard(lambda job, state, *a, **k: (job.get("engine", "borg"), job, state),
@@ -23250,6 +23817,30 @@ class BackupManagerApp(App):
                     yield Button("🔍 Scan All Jobs", variant="primary", id="btn-ex-scan")
                     yield Button("⏹ Stop", id="btn-ex-stop")
                 yield DataTable(id="ex-table")
+            with Vertical(id="view-lab", classes="view-pane"):
+                yield Label("[bold]🧪 Practice lab[/bold] — three throw-away virtual machines with blank disks and a "
+                            "pretend cloud (MinIO), to set up a system from scratch: ZFS / Btrfs, snapshots, SSH and "
+                            "remote systems, rclone remotes, mounts, syncs, backups — then move things around and "
+                            "do a full disaster recovery. Enter on an exercise for its steps.", classes="hint")
+                yield Label("", id="lab-summary")
+                with Horizontal(classes="toolbar"):
+                    yield Button("🏗 Create the Lab…", variant="success", id="btn-lab-create")
+                    yield Button("▶ Build / Start It", variant="primary", id="btn-lab-up")
+                    yield Button("📖 Lab Guide (also VirtualBox, Proxmox…)", id="btn-lab-guide")
+                    yield Button("🔑 Connection Details", id="btn-lab-info")
+                    yield Button("🧹 Remove the Lab…", variant="error", id="btn-lab-down")
+                yield DataTable(id="lab-table")
+            with Vertical(id="view-seccheck", classes="view-pane"):
+                yield Label("[bold]🔐 Is anything missing?[/bold] Every backup checked for the safeguards that are "
+                            "recommended: an off-site copy, a separate disk, a private password kept apart from the "
+                            "backup, encryption in the cloud, regular checks and restore drills, failure alerts and a "
+                            "backup of these settings. 🔧 marks the ones fixed from here without touching your cloud "
+                            "accounts; Enter on any row for why and how.", classes="hint")
+                yield Label("", id="sec-summary")
+                with Horizontal(classes="toolbar"):
+                    yield Button("🔄 Check Again", variant="primary", id="btn-sec-refresh")
+                    yield Button("🔧 Fix the Simple Ones…", variant="success", id="btn-sec-fix")
+                yield DataTable(id="sec-table")
             with Vertical(id="view-ransom", classes="view-pane"):
                 yield Label("[bold]🔒 Could ransomware delete your backups?[/bold] Anything that takes over this "
                             "computer can delete the backups it's allowed to delete. Each destination is checked "
@@ -23371,6 +23962,8 @@ class BackupManagerApp(App):
         self.module_row_menus["ex-table"] = self._ex_row_menu
         self.module_row_menus["rec-missing"] = self._rec_missing_menu
         self.module_row_menus["ransom-table"] = self._ransom_row_menu
+        self.module_row_menus["sec-table"] = self._sec_row_menu
+        self.module_row_menus["lab-table"] = self._lab_row_menu
         self.module_row_menus["dh-disks"] = self._dh_disk_menu
         self.module_row_menus["dh-scrubs"] = self._dh_scrub_menu
         rt = self.query_one("#remotes-table", DataTable)
@@ -25627,6 +26220,8 @@ class BackupManagerApp(App):
             "rec-table": ("", "Folder", "Copies", "Storage", "Off-site", "Newest backup", "Proven", "Protected by"),
             "rec-missing": ("Folder", "What it is", "Note"),
             "ransom-table": ("", "Job", "Tool", "Stored at", "Why"),
+            "sec-table": ("", "Job", "Missing", "Fix"),
+            "lab-table": ("", "#", "Exercise", "Where"),
             "sched-table": ("", "Next run", "What", "Kind", "Schedule", "Usually takes", "Clash"),
             "dh-disks": ("", "Disk", "Model", "Temp", "Age (power-on)", "Last self-test", "Problems"),
             "dh-scrubs": ("", "Kind", "Pool / filesystem", "Last scrub", "Scheduled"),
@@ -31424,6 +32019,231 @@ class BackupManagerApp(App):
         self.notify(f"⚠️ Your backup password is in {pw}. Without it the backup can't be opened — copy it "
                     "somewhere safe (password manager or the 🧾 DR sheet).", severity="warning", timeout=20)
 
+    # ----- 🔐 backup security check -----
+    def _sec_refresh(self) -> None:
+        try:
+            self.query_one("#sec-summary", Label).update("⏳ Checking every backup…")
+        except Exception:
+            return
+        self._sec_worker()
+
+    @work(thread=True, exclusive=True, group="seccheck")
+    def _sec_worker(self) -> None:
+        rows = sec_checks(self.state)
+        self.call_from_thread(self._sec_show, rows)
+
+    def _sec_show(self, rows: list[dict]) -> None:
+        self.sec_rows = rows
+        try:
+            t = self.query_one("#sec-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        for r in rows:
+            mark = "  🔧" if r["action"].split(":")[0] in SEC_SAFE_ACTIONS else ""
+            t.add_row(r["sev"], r["job"][:34], r["what"][:80], r["fix"][:70] + mark)
+        if not rows:
+            t.add_row("✅", "", "Nothing missing — every recommended safeguard is in place.", "")
+        n = {k: sum(r["sev"] == k for r in rows) for k in ("❌", "⚠️", "ℹ️", "💡")}
+        safe = sum(r["action"].split(":")[0] in SEC_SAFE_ACTIONS for r in rows)
+        self.query_one("#sec-summary", Label).update(
+            f"❌ {n['❌']} serious · ⚠️ {n['⚠️']} recommended · ℹ️ {n['ℹ️']} worth knowing · 💡 {n['💡']} optional"
+            + (f"   —   🔧 {safe} can be fixed from here in one go (🔧 Fix the Simple Ones)" if safe else ""))
+
+    def _sec_row_menu(self) -> list:
+        r = self._table_row("sec-table", getattr(self, "sec_rows", []))
+        if not r:
+            return []
+        items = [("📖 Why this matters", lambda: self._show_text(
+            f"{r['sev']} {r['what']}", f"{r['job']}\n\n{r['what']}\n\nWhy: {r['why']}\n\nFix: {r['fix']}"))]
+        if r["action"]:
+            items.insert(0, (f"🔧 {r['fix']}", lambda: self._sec_do(r)))
+        return items
+
+    def _sec_do(self, r: dict) -> None:
+        act, kind, job = r["action"], r["kind"], r["ref"]
+        if act.split(":")[0] in SEC_SAFE_ACTIONS:
+            def w() -> None:
+                ok, msg = sec_apply(self.state, r)
+                log_activity("Security", f"Security check fix: {r['what']}", msg)
+                self.call_from_thread(self._result, "🔐 Security check", ok, msg)
+                self.call_from_thread(self._sec_refresh)
+            if act.startswith(("check", "drill")) and kind == "backrest" and not self._prime_sudo():
+                return
+            self.run_worker(w, thread=True, group="seccheck-fix")
+            return
+        if act == "dests":
+            self._open_destinations(kind, job)
+        elif act == "crypt-tar":
+            self._crypt_offer_backup("tar", job)
+        elif act == "crypt-sync":
+            self._crypt_offer_sync(job)
+        elif act == "edit":
+            self._switch_to_view("view-tar")
+            self.set_status(f"Select '{job['name']}' and press ✏️ Edit — tick Encrypt.")
+        elif act == "notify":
+            self._switch_to_view("view-notify")
+            self._notify_config()
+        elif act == "cfgbak":
+            self._switch_to_view("view-cfgbak")
+        elif act == "sheet":
+            self._recovery_sheet_make()
+        elif act == "guide-rclone":
+            self._show_text("🔐 Encrypting rclone.conf", RCLONE_ENCRYPT_GUIDE)
+        elif act == "immutable":
+            self._switch_to_view("view-ransom")
+
+    def _sec_fix_simple(self) -> None:
+        rows = [r for r in getattr(self, "sec_rows", []) if r["action"].split(":")[0] in SEC_SAFE_ACTIONS]
+        if not rows:
+            self._result("🔐 Security check", True, "Nothing left that can be fixed in one go — open the others "
+                         "(Enter) for their steps.")
+            return
+        if any(r["kind"] == "backrest" for r in rows) and not self._prime_sudo():
+            rows = [r for r in rows if r["kind"] != "backrest"]
+
+        def go() -> None:
+            def w() -> None:
+                res = []
+                for r in rows:
+                    ok, msg = sec_apply(self.state, r)
+                    res.append(("✅ " if ok else "❌ ") + msg)
+                log_activity("Security", f"Security check: {len(rows)} fix(es) applied", "\n".join(res))
+                self.call_from_thread(self._result, "🔧 Fixed", all(x.startswith("✅") for x in res), "\n".join(res))
+                self.call_from_thread(self._sec_refresh)
+            self.run_worker(w, thread=True, group="seccheck-fix")
+        self._confirm("🔧 Fix the simple ones?", "These change only things on this computer (file permissions, "
+                      "scheduled checks and drills, the overdue-alert timer, rewriting job scripts):\n\n" +
+                      "\n".join(f"• {r['job']}: {r['fix']}" for r in rows) +
+                      "\n\nNothing is deleted and no cloud settings change. Each one can be switched off again on "
+                      "its job's page.", "🔧 Fix them", go, variant="primary")
+
+    # ----- 🧪 practice lab -----
+    def _lab_dir(self) -> Path:
+        return Path(os.path.expanduser((self.state.get("lab") or {}).get("dir") or str(LAB_DIR_DEFAULT)))
+
+    def _lab_show(self) -> None:
+        done = set(self.state.get("lab_done") or [])
+        try:
+            t = self.query_one("#lab-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        for i, e in enumerate(LAB_EXERCISES):
+            t.add_row("✅" if e["id"] in done else "⬜", str(i + 1), e["title"], e["where"])
+        d = self._lab_dir()
+        built = (d / "lab-up.sh").exists()
+        try:
+            self.query_one("#lab-summary", Label).update(
+                (f"Lab folder: {d}" if built else "No lab folder yet — 🏗 Create the Lab first.") +
+                f"   ·   {len(done & {e['id'] for e in LAB_EXERCISES})} of {len(LAB_EXERCISES)} exercises done")
+        except Exception:
+            pass
+
+    def _lab_create(self) -> None:
+        virt = all(shutil.which(t) for t in ("virsh", "virt-install", "qemu-img"))
+        cur = self.state.get("lab") or {}
+        fields = [
+            {"kind": "note", "value": "Writes plain scripts into a folder: they build 3 throw-away VMs with libvirt/KVM "
+                                      "(lab-main, lab-nas, lab-cloud with MinIO as a pretend S3 cloud), each with "
+                                      "blank extra disks. Nothing on this computer's disks or cloud accounts is used. "
+                                      + ("" if virt else "\n[yellow]libvirt isn't installed here — the folder's "
+                                                         "README-LAB.md has the install line, and steps for "
+                                                         "VirtualBox / Proxmox / others.[/yellow]")},
+            {"kind": "input", "id": "dir", "label": "Lab folder:", "value": cur.get("dir") or str(LAB_DIR_DEFAULT)},
+            {"kind": "select", "id": "distro", "label": "System in the VMs:", "value": cur.get("distro", "ubuntu"),
+             "options": [(v[0], k) for k, v in LAB_IMAGES.items()]},
+            {"kind": "select", "id": "ram", "label": "Memory per VM:", "value": str(cur.get("ram", 2048)),
+             "options": [("1 GB (tight; no Docker exercise)", "1024"), ("2 GB", "2048"), ("4 GB", "4096")]},
+            {"kind": "select", "id": "data", "label": "Size of each blank disk:", "value": str(cur.get("data", 5)),
+             "options": [("2 GB", "2"), ("5 GB", "5"), ("10 GB", "10")]},
+            {"kind": "checkbox", "id": "copy", "value": True, "label": "Copy this backupmanager into lab-main"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            d = os.path.expanduser(v["dir"].strip())
+            if not d.startswith("/"):
+                return "Use a full path."
+            if os.path.isdir(d) and os.listdir(d) and not os.path.exists(os.path.join(d, "lab-up.sh")):
+                return "That folder has other things in it — pick an empty or new folder."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            d = Path(os.path.expanduser(v["dir"].strip()))
+            files = lab_files(v["distro"], int(v["ram"]), 20, int(v["data"]),
+                              str(running_script_path()) if v["copy"] else "")
+            try:
+                d.mkdir(parents=True, exist_ok=True)
+                for name, text in files.items():
+                    (d / name).write_text(text)
+                    (d / name).chmod(0o755 if name.endswith(".sh") else 0o644)
+            except OSError as e:
+                self._result("🧪 Practice lab", False, f"Couldn't write {d}: {e.strerror or e}")
+                return
+            self.state["lab"] = {"dir": str(d), "distro": v["distro"], "ram": int(v["ram"]), "data": int(v["data"])}
+            save_state(self.state)
+            log_activity("Lab", f"Practice lab folder written: {d}")
+            self._lab_show()
+            self._menu_fns(f"🧪 The lab's scripts are in {d}", [
+                ("▶ Build the lab now (runs ./lab-up.sh here — asks for sudo)", self._lab_up),
+                ("📖 Read the guide first", lambda: self._show_text("🧪 Practice lab", (d / "README-LAB.md").read_text())),
+                ("Later — I'll run ./lab-up.sh myself", lambda: None)])
+        self.push_screen(FormModal("🏗 Create the practice lab", fields, "Write the scripts", "success", validate), go)
+
+    def _lab_up(self) -> None:
+        d = self._lab_dir()
+        if not (d / "lab-up.sh").exists():
+            self._lab_create()
+            return
+        self._run_terminal_steps([["bash", str(d / "lab-up.sh")]],
+                                 "🧪 Building the practice lab — the first time downloads a cloud image and installs "
+                                 "packages in the VMs (5–15 minutes).")
+        self._lab_show()
+
+    def _lab_down(self) -> None:
+        d = self._lab_dir()
+        if not (d / "lab-down.sh").exists():
+            self._result("🧪 Practice lab", False, "There's no lab folder to remove.")
+            return
+        self._confirm("🧹 Remove the practice lab?",
+                      "Deletes the VMs lab-main, lab-nas and lab-cloud, their disks and snapshots, and the bmlab "
+                      f"network. Only the lab — nothing else on this computer. The scripts in {d} stay.",
+                      "🧹 Remove it", lambda: (self._run_terminal_steps([["bash", str(d / "lab-down.sh")]]),
+                                               self._lab_show()), variant="error")
+
+    def _lab_info(self) -> None:
+        d = self._lab_dir()
+        pw = ""
+        try:
+            pw = (d / "lab-password").read_text().strip()
+        except OSError:
+            pass
+        rows = "\n".join(f"  lab-{n:6} {LAB_NET}.{ip:<4}  ssh: {d}/lab-ssh.sh {n}" for n, ip, _x in LAB_VMS)
+        self._show_text("🔑 Lab connection details", f"{rows}\n\nUser: lab    Password: {pw or '(made by lab-up.sh)'}\n"
+                        f"SSH key: {d}/id_lab\n\nPretend cloud (MinIO, S3):\n  endpoint  http://{LAB_NET}.12:9000\n"
+                        f"  access key labadmin   secret: the password above\n  buckets   backups, locked "
+                        f"(Object Lock — nothing can be deleted for 1 day)\n  console   http://{LAB_NET}.12:9001\n\n"
+                        "These are lab-only throw-away credentials.")
+
+    def _lab_row_menu(self) -> list:
+        e = self._table_row("lab-table", LAB_EXERCISES)
+        if not e:
+            return []
+        i = LAB_EXERCISES.index(e)
+        done = set(self.state.get("lab_done") or [])
+
+        def toggle() -> None:
+            s = set(self.state.get("lab_done") or [])
+            s ^= {e["id"]}
+            self.state["lab_done"] = sorted(s)
+            save_state(self.state)
+            self._lab_show()
+        return [("📖 Show the steps", lambda: self._show_text(f"🧪 {i + 1}. {e['title']}",
+                                                             f"Where: {e['where']}\n\n{e['steps']}")),
+                (("⬜ Mark as not done" if e["id"] in done else "✅ Mark as done"), toggle)]
+
     # ----- 🧭 breadcrumbs: find moved sources / destinations -----
     def _unlock_after_kill(self, repos: set[str]) -> None:
         """A killed restic / borg leaves its lock behind: remove the stale ones for these repositories."""
@@ -32373,6 +33193,10 @@ class BackupManagerApp(App):
             self._fleet_refresh()
         if view_id == "view-ransom":
             self._ransom_refresh()
+        if view_id == "view-seccheck":
+            self._sec_refresh()
+        if view_id == "view-lab":
+            self._lab_show()
         if view_id == "view-schedule":
             self._sched_refresh()
         if view_id == "view-diskhealth":
@@ -41658,6 +42482,19 @@ class BackupManagerApp(App):
             return
         if bid == "btn-dh-alerts":
             self._dh_alerts()
+            return
+        if bid.startswith("btn-lab-"):
+            act = bid[len("btn-lab-"):]
+            if act == "guide":
+                d = self._lab_dir() / "README-LAB.md"
+                self._show_text("🧪 Practice lab", d.read_text() if d.exists() else lab_readme(
+                    (self.state.get("lab") or {}).get("distro", "ubuntu")))
+            else:
+                {"create": self._lab_create, "up": self._lab_up, "info": self._lab_info,
+                 "down": self._lab_down}.get(act, lambda: None)()
+            return
+        if bid in ("btn-sec-refresh", "btn-sec-fix"):
+            self._sec_refresh() if bid == "btn-sec-refresh" else self._sec_fix_simple()
             return
         if bid == "btn-ransom-immutable":
             self._immutable_pick()

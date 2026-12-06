@@ -477,3 +477,57 @@ async def test_new_buttons_and_no_firstrun_popup_in_tests(bm):
         for bid in ("btn-home-firstrun", "btn-notify-monthly", "btn-ransom-immutable"):
             assert app.query(f"#{bid}"), bid
         assert not app.state.get("firstrun_offered")
+
+
+def test_security_check_and_simple_fixes(tmp_path):
+    import os
+    src = tmp_path / "src"
+    src.mkdir()
+    pw = tmp_path / "p"
+    pw.write_text("x\n")
+    os.chmod(pw, 0o644)
+    job = {"name": "sc", "source": str(src), "sources": [str(src)], "repo": str(tmp_path / "repo"),
+           "password_file": str(pw)}
+    (tmp_path / "repo").mkdir()
+    st = {"restic_jobs": [job], "syncs": [], "backup_jobs": []}
+    rows = BM.sec_checks(st)
+    acts = {r["action"].split(":")[0] for r in rows}
+    assert {"chmod", "dests", "check", "drill", "notify", "cfgbak"} <= acts
+    assert rows[0]["sev"] == "❌"
+    assert any(r["sev"] == "💡" and r["action"] == "immutable" for r in rows)   # optional, never 'recommended'
+    ok, _m = BM.sec_apply(st, next(r for r in rows if r["action"].startswith("chmod")))
+    assert ok and (os.stat(pw).st_mode & 0o777) == 0o600
+    gone = BM.sec_checks({**st, "restic_jobs": [{**job, "repo": "/media/not-plugged-in/x"}]})
+    assert not any("same disk" in r["what"] for r in gone)
+
+
+def test_lab_files():
+    import subprocess
+    for distro in BM.LAB_IMAGES:
+        f = BM.lab_files(distro, 2048, 20, 5, "/somewhere/backupmanager.py")
+        assert {"lab-up.sh", "lab-down.sh", "lab-rebuild.sh", "lab-snapshot.sh", "lab-ssh.sh", "network.xml",
+                "README-LAB.md", "user-data-main.yaml", "user-data-nas.yaml", "user-data-cloud.yaml"} <= set(f)
+        for n, t in f.items():
+            if n.endswith(".sh"):
+                assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0, n
+        up = f["lab-up.sh"]
+        assert "@@" not in up.replace("@@PUBKEY@@", "").replace("@@PW@@", "")
+        assert "minio" in f["user-data-cloud.yaml"] and "--with-lock" in f["user-data-cloud.yaml"]
+        assert "192.168.123.12" in f["network.xml"]
+    assert len(BM.LAB_EXERCISES) == len({e["id"] for e in BM.LAB_EXERCISES})
+
+
+async def test_seccheck_and_lab_pages(bm):
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.5)
+        await close_popups(app, pilot)
+        app._switch_to_view("view-lab")
+        await pilot.pause(0.3)
+        assert app.query_one("#lab-table").row_count == len(bm.LAB_EXERCISES)
+        app._switch_to_view("view-seccheck")
+        for _ in range(30):
+            await pilot.pause(0.2)
+            if app.query_one("#sec-table").row_count:
+                break
+        assert app.query_one("#sec-table").row_count >= 1

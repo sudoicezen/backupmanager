@@ -322,6 +322,27 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.12
+
+**New**
+- **🔐 Security Check** (Backups menu): every job, sync and the program's own settings checked for the usually
+  recommended safeguards: an off-site copy and more than one copy, the backup not on the same disk as the data,
+  a private password file that isn't stored on the backup drive, encryption where files leave readable (tar
+  archives, syncs to a cloud), a scheduled repository check and restore drill, failure and overdue alerts, a
+  backup of backupmanager's settings, a printed recovery sheet, a private (optionally encrypted) rclone.conf.
+  🔧 marks what's fixed right here without touching any cloud account (permissions, check / drill timers, the
+  overdue-alert timer, rewriting old scripts) — **Fix the Simple Ones** does them all after showing the list.
+  The undeletable copy is only suggested as 💡 optional: nothing can be pruned there, so it's an extra copy,
+  not for everyday backups.
+- **🧪 Practice Lab** (Home menu): writes a folder of plain scripts that build three throw-away VMs with
+  libvirt/KVM — lab-main (3 blank disks), lab-nas (2) and lab-cloud (MinIO as a pretend S3 cloud, with a normal
+  and an Object-Lock bucket) — on a private network, plus `lab-ssh.sh`, `lab-snapshot.sh`, `lab-rebuild.sh` (wipe
+  one VM: the disaster) and `lab-down.sh`. 16 exercises take you from a fresh system through SSH keys, ZFS and
+  Btrfs, snapshots, deploying to another machine, rclone (S3, SFTP and a local-folder 'cloud'), mounts and moving
+  a mount point, syncs, restic / borg backups, a database restore, moved drives, the security check and an
+  undeletable copy, to a full disaster recovery — tick them off as you go. README-LAB.md in the folder has the
+  same exercises and the steps for VirtualBox, Proxmox and other hypervisors.
+
 ### 2026.12.06.11
 
 **New**

@@ -8837,7 +8837,7 @@ location=$P"
 
 # --- 🧭 Breadcrumbs: who a folder / backup drive is, so a missing or moved one is noticed and found again ---
 CRUMB_NAME = ".backupmanager-crumb.json"
-CRUMB_STATE_DIR = HOOKS_DIR / "crumbs"      # <id>.seen = this crumb has been written, so it must be there
+CRUMB_STATE_DIR = CONFIG_DIR / "hooks" / "crumbs"   # (= HOOKS_DIR / "crumbs") <id>.seen = this crumb has been written, so it must be there
 
 
 def _is_local(loc: str) -> bool:

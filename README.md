@@ -326,6 +326,9 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
 **Changed**
 - Every menu — the main menu, ☰ Actions drop-downs and Enter-on-a-row menus — is now left-aligned instead of
   centred (2026.12.05.1).
+- Docker / Podman: ☰ Actions and its sub-menus drop down under the button instead of opening mid-screen; only
+  Enter on a container, stack, image, volume or network opens a centred menu — with just that item's actions
+  (2026.12.05.2).
 
 **New**
 - **⏳ Running badge in the top bar** (2026.12.04.63): on every page, how many backups / restores / repairs are

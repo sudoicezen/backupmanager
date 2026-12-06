@@ -1206,7 +1206,14 @@ class Page:
         if back:
             items = items + [("‹ Back", self.actions_menu)]
         fns = [f for _l, f in items]
-        self.app.push_screen(bm.ActionMenuModal([(l, str(i)) for i, (l, _f) in enumerate(items)], title=title),
+        anchor = None   # ☰ Actions and its sub-menus drop down under the button (only row menus are centred)
+        try:
+            r = self.app.screen_stack[0].query_one(f"#{self.p}-actions").region
+            if r.width:
+                anchor = (max(0, r.x), r.y + r.height)
+        except Exception:  # noqa: BLE001
+            pass
+        self.app.push_screen(bm.ActionMenuModal([(l, str(i)) for i, (l, _f) in enumerate(items)], anchor, title),
                              lambda v: fns[int(v)]() if v is not None else None)
 
     def actions_menu(self) -> None:

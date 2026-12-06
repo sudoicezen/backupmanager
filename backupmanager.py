@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.2"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.3"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -13226,6 +13226,85 @@ def verify_release(data: bytes, name: str, signers: list[str]) -> tuple[str, str
     return "bad", "The signature isn't from a key you trust" + (f" ({err[-1][:120]})" if err else "") + "."
 
 
+# --- 🚀 Open backupmanager when a terminal starts or someone logs in over SSH (opt-in) ---
+AUTOSTART_BEGIN = "# >>> backupmanager autostart >>>"
+AUTOSTART_END = "# <<< backupmanager autostart <<<"
+AUTOSTART_MODES = {"all": "every new terminal and every SSH login", "ssh": "SSH logins only",
+                   "local": "terminals on this computer only (not SSH)"}
+
+
+def autostart_rc_files() -> list[Path]:
+    """The shell start-up files of the shells this user has (bash always; zsh if it's used)."""
+    out = [HOME / ".bashrc"]
+    if (HOME / ".zshrc").exists() or os.path.basename(os.environ.get("SHELL", "")) == "zsh":
+        out.append(HOME / ".zshrc")
+    return out
+
+
+def autostart_block(mode: str, ask: bool, script: str) -> str:
+    q = shlex.quote
+    where = {"all": "true", "ssh": '[ -n "${SSH_CONNECTION:-}" ]', "local": '[ -z "${SSH_CONNECTION:-}" ]'}[mode]
+    run = f"python3 {q(script)}"
+    launch = (f'printf "Open backupmanager? [Y/n] (5 s) "; _bm_a=""; read -t 5 _bm_a; echo\n'
+              f'        case "$_bm_a" in [Nn]*) ;; *) {run} ;; esac; unset _bm_a') if ask else run
+    return (f"{AUTOSTART_BEGIN}  ({AUTOSTART_MODES[mode]}; turn off in backupmanager › Check for Updates, or delete "
+            "this block. Skip once with: BM_NOAUTO=1)\n"
+            '# Only for a person at an interactive shell: never for scripts, scp / rsync / sftp, tmux / screen panes,\n'
+            '# or shells started from inside backupmanager itself.\n'
+            'if [[ $- == *i* ]] && [ -t 0 ] && [ -t 1 ] && [ -z "${BM_AUTOSTARTED:-}${BM_NOAUTO:-}${BM_INSIDE:-}" ] \\\n'
+            f'        && [ -z "${{TMUX:-}}${{STY:-}}" ] && {where} && [ -f {q(script)} ]; then\n'
+            "    export BM_AUTOSTARTED=1\n"
+            f"    {launch}\n"
+            "fi\n"
+            f"{AUTOSTART_END}\n")
+
+
+def autostart_status() -> dict:
+    """{'mode': off|all|ssh|local, 'ask': bool, 'files': [...]} from the start-up files."""
+    found = {"mode": "off", "ask": False, "files": []}
+    for f in autostart_rc_files():
+        try:
+            t = f.read_text()
+        except OSError:
+            continue
+        if AUTOSTART_BEGIN in t:
+            blk = t[t.index(AUTOSTART_BEGIN):]
+            found["files"].append(str(f))
+            found["ask"] = "Open backupmanager?" in blk
+            found["mode"] = next((m for m, d in AUTOSTART_MODES.items() if f"({d};" in blk), "all")
+    return found
+
+
+def autostart_apply(mode: str, ask: bool, script: str) -> tuple[bool, str]:
+    """Write (or remove, mode='off') the block in ~/.bashrc / ~/.zshrc. The old file is kept as *.bak-backupmanager."""
+    done = []
+    for f in autostart_rc_files():
+        try:
+            t = f.read_text() if f.exists() else ""
+        except OSError as e:
+            return False, f"Couldn't read {f}: {e.strerror}"
+        if AUTOSTART_BEGIN in t:
+            i = t.index(AUTOSTART_BEGIN)
+            j = t.find(AUTOSTART_END, i)
+            j = len(t) if j < 0 else j + len(AUTOSTART_END)
+            t = (t[:i].rstrip("\n") + "\n" + t[j:].lstrip("\n")) if t[:i].strip() else t[j:].lstrip("\n")
+        elif mode == "off":
+            continue
+        if mode != "off":
+            t = t.rstrip("\n") + ("\n\n" if t.strip() else "") + autostart_block(mode, ask, script)
+        try:
+            if f.exists():
+                shutil.copy2(f, f.with_name(f.name + ".bak-backupmanager"))
+            f.write_text(t)
+        except OSError as e:
+            return False, f"Couldn't write {f}: {e.strerror}"
+        done.append(str(f))
+    if mode == "off":
+        return True, "Turned off" + (f" (removed from {', '.join(done)})." if done else ".")
+    return True, f"backupmanager now opens for {AUTOSTART_MODES[mode]}" + (", after asking" if ask else "") + \
+        f". Added to {', '.join(done)}."
+
+
 def running_script_path() -> Path:
     return Path(os.path.abspath(sys.argv[0] if sys.argv and sys.argv[0].endswith(".py") else __file__))
 
@@ -24616,6 +24695,8 @@ class BackupManagerApp(App):
                 yield DataTable(id=f"{fs}sched-table")
 
     def _setup_extra_tables(self) -> None:
+        os.environ["BM_INSIDE"] = "1"   # shells started from here don't auto-open another backupmanager
+        self.set_timer(6, self._autostart_offer)
         self.run_worker(lambda: gen_seed(self.state), thread=True, group="gen-seed")
         self.set_timer(3, self._tasks_notice)   # a restore / repair from earlier (or another window) still going?
         if self.state.get("cfgbak_jobs") or CHECKIN_BIN.exists():
@@ -36172,6 +36253,7 @@ class BackupManagerApp(App):
                 yield Button("⬇ Download & Install", variant="success", id="btn-upd-install", disabled=True)
                 yield Button("Skip This Version", id="btn-upd-skip", disabled=True)
                 yield Button("🔏 Signed Updates…", id="btn-upd-signing")
+                yield Button("🚀 Open Automatically…", id="btn-upd-autostart")
             yield Checkbox("Check for updates when backupmanager starts (at most once a day)",
                            value=bool(self.state.get("update_check", True)), id="upd-auto")
             yield Label("What's new:", classes="section-header")
@@ -36308,6 +36390,8 @@ class BackupManagerApp(App):
             self.set_status(f"Skipping {info.get('latest')} — you'll be told about the next version after it.")
         elif bid == "btn-upd-signing":
             self._update_signing()
+        elif bid == "btn-upd-autostart":
+            self._autostart_config()
         elif bid == "btn-upd-install":
             info = getattr(self, "update_info", None) or {}
             if not info.get("newer"):
@@ -36324,6 +36408,60 @@ class BackupManagerApp(App):
         else:
             return False
         return True
+
+    def _autostart_config(self) -> None:
+        cur = autostart_status()
+        script = str(running_script_path())
+        fields = [
+            {"kind": "note", "value": (
+                "backupmanager can open by itself when you open a terminal or log in over SSH — quit it (q) and "
+                "you're at your normal prompt. It's a short block added to [bold]~/.bashrc[/bold]"
+                + (" and [bold]~/.zshrc[/bold]" if len(autostart_rc_files()) > 1 else "") +
+                ", so it works without backupmanager running and you can read or delete it any time.\n"
+                "It never opens for scripts, scp / rsync / sftp, tmux / screen panes, or shells backupmanager "
+                "starts itself. Skip it once with [bold]BM_NOAUTO=1[/bold].")
+                + (f"\nNow: [bold]{AUTOSTART_MODES.get(cur['mode'], 'off')}[/bold]" + (" (asks first)" if cur["ask"]
+                                                                                         else "")
+                   if cur["mode"] != "off" else "\nNow: [bold]off[/bold]")},
+            {"kind": "select", "id": "mode", "label": "Open backupmanager for:", "value": cur["mode"],
+             "options": [("Off", "off"), ("Every new terminal and every SSH login", "all"),
+                         ("SSH logins only (handy on a server)", "ssh"),
+                         ("Terminals on this computer only", "local")]},
+            {"kind": "checkbox", "id": "ask", "value": cur["ask"] or cur["mode"] == "off",
+             "label": "Ask first (\"Open backupmanager? [Y/n]\" — opens after 5 s, or press n for the prompt)"},
+            {"kind": "note", "value": f"[dim]Runs: python3 {script}[/dim]"},
+        ]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            ok, msg = autostart_apply(v["mode"], bool(v["ask"]), script)
+            if ok:
+                self.state["autostart_offered"] = True
+                save_state(self.state)
+                log_activity("Settings", "Open automatically: " + (AUTOSTART_MODES.get(v["mode"]) or "off"), msg)
+            self._result("🚀 Open automatically", ok, msg + ("\n\nThe previous file is kept as "
+                                                           "~/.bashrc.bak-backupmanager." if ok and v["mode"] != "off"
+                                                           else ""))
+        self.push_screen(FormModal("🚀 Open backupmanager automatically", fields, "Save", "primary"), go)
+
+    def _autostart_offer(self) -> None:
+        """Asked once, the first time this version starts at an interactive terminal."""
+        if self.state.get("autostart_offered") or os.environ.get("CI") or not sys.stdin.isatty():
+            return
+        if isinstance(self.screen, ModalScreen):   # something else is on screen: ask a bit later
+            self.set_timer(20, self._autostart_offer)
+            return
+        if autostart_status()["mode"] != "off":
+            return
+        self.state["autostart_offered"] = True
+        save_state(self.state)
+        remote = bool(os.environ.get("SSH_CONNECTION"))
+        self._menu_fns("🚀 Open backupmanager automatically?\nIt can start by itself whenever you open a terminal"
+                       + (" or log in over SSH" if not remote else " or log in over SSH (like now)") +
+                       ". Quit it (q) and you're at your normal prompt.", [
+                           ("🚀 Yes — choose when…", self._autostart_config),
+                           ("Not now (it's under Check for Updates › 🚀 Open Automatically… any time)", lambda: None)])
 
     def _update_signing(self) -> None:
         cur = (self.state.get("update_signer") or "").strip()

@@ -317,3 +317,15 @@ def test_merge_borg_tar_sync_and_notes():
     assert "BUILT_TARGET" in tar and 'KEEP_LASTS=(5 9)' in tar
     BM.merge_syncs(st["syncs"][0], st["syncs"][1], st["syncs"][0])
     assert BM.sync_dests(st["syncs"][0]) == ["gd:mirror", "/mnt/x"]
+
+
+def test_autostart_block_roundtrip(tmp_path, monkeypatch):
+    import subprocess
+    monkeypatch.setattr(BM, "HOME", tmp_path)
+    (tmp_path / ".bashrc").write_text("alias ll='ls -l'\n")
+    ok, _m = BM.autostart_apply("ssh", True, "/opt/bm/backupmanager.py")
+    assert ok and BM.autostart_status()["mode"] == "ssh" and BM.autostart_status()["ask"]
+    t = (tmp_path / ".bashrc").read_text()
+    assert t.startswith("alias ll") and subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    BM.autostart_apply("off", False, "/opt/bm/backupmanager.py")
+    assert BM.autostart_status()["mode"] == "off" and (tmp_path / ".bashrc").read_text() == "alias ll='ls -l'\n"

@@ -321,9 +321,15 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.06.2
+### 2026.12.02.10 – 2026.12.06.3
 
 **New**
+- **🚀 Open backupmanager automatically** (2026.12.06.3, Check for Updates › 🚀 Open Automatically…, offered
+  once on first start): when you open a terminal, log in over SSH, or both — optionally asking first
+  ("Open backupmanager? [Y/n]", opens after 5 s). Quit it and you're at your normal prompt. It's a short,
+  marked block in `~/.bashrc` (and `~/.zshrc` if you use zsh), so it works on its own and can be read or deleted;
+  it never runs for scripts, scp / rsync / sftp, tmux / screen panes or shells backupmanager starts. Skip it
+  once with `BM_NOAUTO=1`.
 - **🔀 Merging now covers borg, tar and sync jobs too** (2026.12.06.2), offered when you save a new one and listed
   in Setup Doctor:
   - **Borg**: one run backs up to both repositories; each keeps its old archive names (and so its history) and

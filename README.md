@@ -322,6 +322,17 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.23
+
+- **🧹 Clean uninstall** (Updates › 🧹 Uninstall…): removes everything backupmanager set up — its timers and
+  services (yours and the system ones), scripts, unit files, cron lines and the terminal autostart — after showing
+  you the exact script it runs. Every backup, rclone remote, SSH key and fstab line stays. Optionally also the
+  settings folder (with a clear warning: it holds your repository password files) and the program itself.
+- **💾 When do the destinations fill up?** From the size history it already keeps, backupmanager works out how
+  fast each destination grows and when it'll be full (local disks, and cloud remotes that report their free
+  space). It's in the monthly report, the 🔐 Security Check (under 60 days), the Recovery Scorecard
+  (💾 button), and the daily overdue-backup check sends an alert three weeks before a disk is full.
+
 ### 2026.12.06.22
 
 - **🔁 ZFS / Btrfs replication to another machine** (ZFS / Btrfs Snapshots › 🔁 Replicate…, or Backups › 🏠 Own

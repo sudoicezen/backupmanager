@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.22"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.23"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -17514,6 +17514,73 @@ def month_runs(kind: str, job: dict, days: int = 31) -> tuple[int, int]:
     return n, bad
 
 
+def _growth_per_day(history: list) -> float | None:
+    """Bytes per day from [time, size] points (least squares); None without at least a day of history."""
+    pts = [(float(t), float(s)) for t, s in history or [] if s is not None]
+    if len(pts) < 2 or pts[-1][0] - pts[0][0] < 86400:
+        return None
+    n = len(pts)
+    mt, ms = sum(t for t, _ in pts) / n, sum(s for _, s in pts) / n
+    den = sum((t - mt) ** 2 for t, _ in pts)
+    return (sum((t - mt) * (s - ms) for t, s in pts) / den) * 86400 if den else None
+
+
+def _free_bytes(dest: str) -> int | None:
+    """Free space where a destination lives: local folders directly; rclone remotes when the provider says."""
+    d = os.path.expanduser(dest or "")
+    if d.startswith("/"):
+        p = Path(d)
+        for q in [p, *p.parents]:
+            if q.exists():
+                try:
+                    return shutil.disk_usage(q).free
+                except OSError:
+                    return None
+        return None
+    m = re.match(r"^(?:rclone:)?([A-Za-z0-9_.@ -]+):", d)
+    if m and shutil.which("rclone") and not d.startswith(("sftp:", "rest:", "s3:", "b2:", "ssh://")):
+        rc, out = _run_quiet(["rclone", "about", "--json", f"{m.group(1)}:"], timeout=40)
+        try:
+            return int(json.loads(out).get("free")) if rc == 0 else None
+        except (ValueError, TypeError):
+            return None
+    return None
+
+
+def disk_forecast(state: dict, remote: bool = False) -> list[dict]:
+    """When does each job's (first) destination run out of space at the current growth? Soonest first."""
+    out = []
+    sizes = state.get("repo_sizes") or {}
+    for kind, job in all_jobs(state):
+        if kind not in ("restic", "borg", "kopia", "tar", "backrest"):
+            continue
+        key = f"{kind}:{job['name']}"
+        e = sizes.get(key) or {}
+        rate = _growth_per_day(e.get("history"))
+        dest = job.get("uri") if kind == "backrest" else restic_repos(job)[0]["repo"]
+        if not remote and not os.path.expanduser(dest or "").startswith("/"):
+            continue
+        free = _free_bytes(dest)
+        days = (free / rate) if (free is not None and rate and rate > 0) else None
+        out.append({"kind": kind, "job": job, "name": job.get("plan_id") or job["name"], "dest": dest,
+                    "free": free, "rate": rate, "days": days, "size": e.get("bytes")})
+    return sorted(out, key=lambda r: (r["days"] is None, r["days"] or 0))
+
+
+def forecast_text(rows: list[dict]) -> str:
+    lines = []
+    for r in rows:
+        if r["days"] is not None:
+            lines.append(f"{'❌' if r['days'] < 14 else '⚠️' if r['days'] < 60 else '✅'} {r['name']} → {r['dest']}: "
+                         f"full in about {int(r['days'])} days ({human_size(r['free'])} free, growing "
+                         f"{human_size(r['rate'])}/day)")
+        elif r["free"] is not None:
+            lines.append(f"✅ {r['name']} → {r['dest']}: {human_size(r['free'])} free (not growing, or not measured "
+                         "long enough yet)")
+    return "\n".join(lines) or "No destination with enough size history yet (sizes are measured after backups)."
+
+
+
 def monthly_report(state: dict) -> tuple[str, int]:
     """A month in review: per job — runs, failures, last success, size and growth, last check/drill."""
     rows = backup_health(state)
@@ -17537,7 +17604,9 @@ def monthly_report(state: dict) -> tuple[str, int]:
     tips = []
     if rows and not any("drill" in (r["check"] or "") for r in rows):
         tips.append("💡 No restore drill this month — a drill proves the backups can actually be restored.")
-    return head + ("\n".join(lines) or "No backup jobs.") + ("\n\n" + "\n".join(tips) if tips else ""), nbad
+    fc = [r for r in disk_forecast(state, remote=True) if r["days"] is not None or r["free"] is not None]
+    fct = ("\n\n💾 Space at the destinations:\n" + forecast_text(fc)) if fc else ""
+    return head + ("\n".join(lines) or "No backup jobs.") + fct + ("\n\n" + "\n".join(tips) if tips else ""), nbad
 
 
 # --- repository sizes ---
@@ -17627,6 +17696,11 @@ def run_health_alerts() -> int:
             send_notifications(state, f"⚠️ Overdue backups on {host}",
                                "\n".join(f"{r['name']} ({r['kind']}): last success {fmt_age(r['age'])}, schedule "
                                          f"{r['schedule']}" for r in bad), source="Overdue-backup check")
+    if cfg.get("stale_alerts"):
+        soon = [r for r in disk_forecast(state) if r["days"] is not None and r["days"] < 21]
+        if soon:
+            send_notifications(state, f"💾 A backup destination fills up soon on {host}", forecast_text(soon),
+                               source="Space forecast")
     if cfg.get("digest") and time.strftime("%a") == cfg.get("digest_day", "Mon"):
         text, nbad = health_report(state)
         send_notifications(state, f"📰 Weekly backup summary — {host}" + (f" ({nbad} need attention)" if nbad else ""),
@@ -22621,6 +22695,12 @@ def sec_checks(state: dict) -> list[dict]:
                         "Rewrite the job's files with this version", "regen")
             except OSError:
                 pass
+    for r in disk_forecast(state):
+        if r["days"] is not None and r["days"] < 60:
+            add("❌" if r["days"] < 14 else "⚠️", r["kind"], r["job"],
+                f"{r['dest']} is full in about {int(r['days'])} days",
+                f"{human_size(r['free'])} free, growing {human_size(r['rate'])}/day — then backups stop.",
+                "Keep fewer old backups (retention), exclude more, or move to a bigger disk", "")
     # syncs: plain files in the cloud, and mirrors
     for j in state.get("syncs", []):
         for d in sync_dests(j):
@@ -23551,6 +23631,92 @@ it teaches — formatting disks, building pools, wiping a machine — can reach 
 {ex}
 """
 
+
+# =========================================================================================
+# --- 🧹 CLEAN UNINSTALL: remove everything backupmanager set up — never your backups ---
+# =========================================================================================
+_OUR_UNIT_GLOBS = ("restic-backup-*", "borg-backup-*", "kopia-backup-*", "tar-backup-*", "backupmanager-*",
+                   "rclone-mount-*", "rclone-sync-*", "rclone-bisync-*", "rsync-sync-*")
+_OUR_SCRIPT_GLOBS = ("restic-backup-*.sh", "borg-backup-*.sh", "kopia-backup-*.sh", "tar-backup-*.sh",
+                     "backupmanager-*.sh", "*.pre.sh", "*.limits.sh")
+
+
+def uninstall_plan(state: dict) -> dict:
+    """What a clean uninstall removes, and what it leaves alone. Reads only."""
+    user_units, root_units, files, root_files = set(), set(), set(), set()
+    for kind, job in all_jobs(state):
+        try:
+            a = job_artifacts(state, kind, job)
+        except Exception:  # noqa: BLE001
+            continue
+        for x in a["files"]:
+            if x["secret"]:
+                continue
+            (root_files if x["root"] else files).add(x["path"])
+            if x["unit"]:
+                (root_units if x["scope"] == "system" or x["root"] else user_units).add(x["unit"])
+    for g in _OUR_UNIT_GLOBS:
+        for p in list(SYSTEMD_USER_DIR.glob(g)) if SYSTEMD_USER_DIR.is_dir() else []:
+            if p.suffix in (".service", ".timer", ".path"):
+                user_units.add(p.name)
+                files.add(str(p))
+        for p in Path("/etc/systemd/system").glob(g):
+            if p.suffix in (".service", ".timer", ".path"):
+                root_units.add(p.name)
+                root_files.add(str(p))
+    for j in state.get("replications", []):
+        b = rep_unit_base(j)
+        root_units.update({f"{b}.timer", f"{b}.service"})
+    for j in state.get("pbs_jobs", []):
+        b = pbs_unit_base(j)
+        user_units.update({f"{b}.timer", f"{b}.service"})
+        files.add(str(SCRIPTS_DIR / f"{b}.sh"))
+    for g in _OUR_SCRIPT_GLOBS:
+        files.update(str(p) for p in SCRIPTS_DIR.glob(g)) if SCRIPTS_DIR.is_dir() else None
+    cron_user = [ln for ln in (crontab_read(False)[1] if shutil.which("crontab") else "").splitlines()
+                 if CRON_MARK in ln]
+    autostart = [str(f) for f in autostart_rc_files() if f.exists() and AUTOSTART_BEGIN in f.read_text(errors="replace")]
+    keep = ["Every backup, repository, archive and snapshot — wherever they are",
+            "rclone's remotes (~/.config/rclone/rclone.conf) and your SSH keys",
+            "Lines in /etc/fstab (your disk / share mounts) — they're ordinary system settings",
+            f"Logs in {SCRIPTS_DIR / 'logs'}", "Anything on other machines (rest-server, replicas, the lab)"]
+    return {"user_units": sorted(user_units), "root_units": sorted(root_units),
+            "files": sorted(f for f in files if os.path.exists(f) or f.endswith((".timer", ".service"))),
+            "root_files": sorted(root_files | ({str(ROOT_LIB_DIR)} if ROOT_LIB_DIR.exists() else set())),
+            "cron_user": cron_user, "autostart": autostart, "keep": keep}
+
+
+def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path: str = "") -> str:
+    q = shlex.quote
+    L = ["#!/usr/bin/env bash", "# backupmanager: clean uninstall — removes what backupmanager set up. Your backups "
+         "are NOT touched.", "set -u"]
+    if plan["user_units"]:
+        L += ["# timers and services of your user", "for u in " + " ".join(q(u) for u in plan["user_units"]) + "; do",
+              '    systemctl --user disable --now "$u" >/dev/null 2>&1; done']
+    if plan["files"]:
+        L += ["rm -f " + " ".join(q(f) for f in plan["files"])]
+    L += ["systemctl --user daemon-reload"]
+    if plan["cron_user"]:
+        L += [f"crontab -l 2>/dev/null | grep -vF {q(CRON_MARK)} | crontab -"]
+    for f in plan["autostart"]:
+        L += [f"sed -i.bak-backupmanager {q('/' + re.escape(AUTOSTART_BEGIN).replace('/', chr(92) + '/') + '/,/' + re.escape(AUTOSTART_END).replace('/', chr(92) + '/') + '/d')} {q(f)}"]
+    if plan["root_units"] or plan["root_files"]:
+        L += ["# system-wide parts (sudo)"]
+        if plan["root_units"]:
+            L += ["for u in " + " ".join(q(u) for u in plan["root_units"]) + "; do",
+                  '    sudo systemctl disable --now "$u" >/dev/null 2>&1; done']
+        L += ["sudo rm -rf " + " ".join(q(f) for f in plan["root_files"] +
+                                        [f"/etc/systemd/system/{u}" for u in plan["root_units"]]),
+              "sudo systemctl daemon-reload",
+              f"sudo crontab -u root -l 2>/dev/null | grep -qF {q(CRON_MARK)} && "
+              f"sudo crontab -u root -l | grep -vF {q(CRON_MARK)} | sudo crontab -u root -"]
+    if remove_config:
+        L += ["# settings, password files and the program's own Python packages",
+              f"rm -rf {q(str(CONFIG_DIR))}"]
+    if remove_app and app_path:
+        L += [f"rm -f {q(app_path)}"]
+    L += ['echo "backupmanager is removed. Your backups are untouched."']
+    return "\n".join(L) + "\n"
 
 # ✋ Hand-edit protection around every generator that writes a job's script / units
 generate_restic_backup_files = _guard(lambda job, state, *a, **k: ("restic", job, state), generate_restic_backup_files)
@@ -24759,6 +24925,7 @@ class BackupManagerApp(App):
                     yield Button("🔄 Refresh", variant="primary", id="btn-rec-refresh")
                     yield Button("📖 What's 3-2-1?", id="btn-rec-rule")
                     yield Button("🧾 Disaster-Recovery Sheet (print)", id="btn-rec-sheet")
+                    yield Button("💾 When Do the Destinations Fill Up?", id="btn-rec-forecast")
                 yield DataTable(id="rec-table")
                 yield Label("🔍 Not backed up — places that usually matter that no job covers (Enter on one to back "
                             "it up):", classes="section-header")
@@ -33991,6 +34158,48 @@ class BackupManagerApp(App):
             self._show_text(f"🏢 {p['title']}", "\n".join(lines))
         self.push_screen(FormModal("🏢 Backup provider (over SSH)", fields, "Next ›", "primary", validate), go)
 
+    # ----- 🧹 clean uninstall -----
+    def _uninstall(self) -> None:
+        plan = uninstall_plan(self.state)
+        n = len(plan["user_units"]) + len(plan["root_units"])
+        fields = [
+            {"kind": "note", "value": (f"Removes what backupmanager set up: {n} timers / services, "
+                                       f"{len(plan['files']) + len(plan['root_files'])} scripts and unit files, "
+                                       f"{len(plan['cron_user'])} cron line(s)"
+                                       + (", the terminal autostart" if plan["autostart"] else "") +
+                                       ".\n\n[bold]Left alone:[/bold]\n" + "\n".join(f"  • {k}" for k in plan["keep"]))},
+            {"kind": "checkbox", "id": "cfg", "value": False,
+             "label": f"Also delete the settings folder {CONFIG_DIR} — it holds the PASSWORD FILES of your "
+                      "repositories (save them first, or your backups can't be opened)"},
+            {"kind": "checkbox", "id": "app", "value": False, "label": f"Also delete the program ({running_script_path()})"},
+        ]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            sh = uninstall_script(plan, bool(v["cfg"]), bool(v["app"]), str(running_script_path()))
+            path = Path(tempfile.gettempdir()) / f"backupmanager-uninstall-{os.getpid()}.sh"
+            path.write_text(sh)
+            path.chmod(0o700)
+
+            def run() -> None:
+                if v["cfg"]:
+                    self.state["_uninstalled"] = True
+                ok = self._run_terminal_steps([["bash", str(path)]], "🧹 Uninstalling backupmanager")
+                if ok and (v["cfg"] or v["app"]):
+                    self.exit()
+                elif ok:
+                    self._result("🧹 Uninstalled", True, "Everything backupmanager set up is removed; the settings "
+                                 "are kept, so starting it again shows your jobs — saving one re-creates its files.")
+
+            self.push_screen(ResticSnapshotsModal("🧹 The uninstall script (read it first)", sh),
+                             lambda _r=None: self._confirm(
+                                 "🧹 Uninstall backupmanager?", "Runs the script you just read. Timers stop, scripts "
+                                 "and units are deleted. Your backups are not touched." +
+                                 ("\n\n⚠️ The settings folder with your repository PASSWORD FILES is deleted too."
+                                  if v["cfg"] else ""), "🧹 Uninstall", run, variant="error"))
+        self.push_screen(FormModal("🧹 Clean uninstall", fields, "Show the script ›", "warning"), go)
+
     # ----- 🧭 breadcrumbs: find moved sources / destinations -----
     def _unlock_after_kill(self, repos: set[str]) -> None:
         """A killed restic / borg leaves its lock behind: remove the stale ones for these repositories."""
@@ -40697,6 +40906,7 @@ class BackupManagerApp(App):
                 yield Button("Skip This Version", id="btn-upd-skip", disabled=True)
                 yield Button("🔏 Signed Updates…", id="btn-upd-signing")
                 yield Button("🚀 Open Automatically…", id="btn-upd-autostart")
+                yield Button("🧹 Uninstall…", variant="error", id="btn-upd-uninstall")
             yield Checkbox("Check for updates when backupmanager starts (at most once a day)",
                            value=bool(self.state.get("update_check", True)), id="upd-auto")
             yield Label("What's new:", classes="section-header")
@@ -40833,6 +41043,8 @@ class BackupManagerApp(App):
             self.set_status(f"Skipping {info.get('latest')} — you'll be told about the next version after it.")
         elif bid == "btn-upd-signing":
             self._update_signing()
+        elif bid == "btn-upd-uninstall":
+            self._uninstall()
         elif bid == "btn-upd-autostart":
             self._autostart_config()
         elif bid == "btn-upd-install":
@@ -44284,6 +44496,15 @@ class BackupManagerApp(App):
             return
         if bid == "btn-fleet-refresh":
             self._fleet_refresh()
+            return
+        if bid == "btn-rec-forecast":
+            def w() -> None:
+                t = forecast_text(disk_forecast(self.state, remote=True))
+                self.call_from_thread(self._show_text, "💾 Space at the destinations", t + "\n\nSizes are measured "
+                                      "after backups (📏 Measure Sizes on a job page); the forecast needs a day or "
+                                      "more of history. Overdue-backup alerts also warn 3 weeks before one is full.")
+            self.set_status("💾 Checking free space (cloud remotes can take a moment)…")
+            self.run_worker(w, thread=True, group="forecast")
             return
         if bid in ("btn-rec-sheet", "btn-act-sheet"):
             self._recovery_sheet_make()

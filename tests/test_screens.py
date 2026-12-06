@@ -752,3 +752,29 @@ def test_replication_and_servers(tmp_path):
     assert BM.provider_repo("hetzner", "borg", "u1", "u1.your-storagebox.de", "pc") == \
         "ssh://u1@u1.your-storagebox.de:23/./borg/pc"
     assert BM.provider_repo("borgbase", "restic", "a", "a.repo.borgbase.com", "pc") == ""
+
+
+def test_uninstall_plan_and_forecast(tmp_path):
+    import subprocess
+    import time as _t
+    pw = tmp_path / "p"
+    pw.write_text("x\n")
+    job = {"name": "un", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": str(tmp_path / "repo"),
+           "password_file": str(pw)}
+    st = {"restic_jobs": [job]}
+    BM.generate_restic_backup_files(job, st)
+    plan = BM.uninstall_plan(st)
+    assert "restic-backup-un.timer" in plan["user_units"]
+    assert any(f.endswith("restic-backup-un.sh") for f in plan["files"])
+    assert not any(str(pw) == f for f in plan["files"])                 # never the password files
+    sh = BM.uninstall_script(plan, False, False)
+    assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    assert str(BM.CONFIG_DIR) not in sh.split("rm -rf")[-1] if "rm -rf" in sh else True
+    assert "rm -rf " + str(BM.CONFIG_DIR) in BM.uninstall_script(plan, True, False).replace("'", "")
+    now = _t.time()
+    hist = [[now - 10 * 86400, 1e9], [now - 5 * 86400, 1.5e9], [now, 2e9]]
+    assert abs(BM._growth_per_day(hist) - 1e8) < 1e6
+    st["repo_sizes"] = {"restic:un": {"bytes": 2e9, "history": hist}}
+    rows = BM.disk_forecast(st)
+    assert rows and rows[0]["days"] is not None and rows[0]["days"] > 0
+    assert "full in about" in BM.forecast_text(rows)

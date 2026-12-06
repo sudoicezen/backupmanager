@@ -696,16 +696,23 @@ async def test_merge_all_removes_the_merged_jobs(bm, tmp_path):
         app.refresh_all()
         await pilot.pause(0.5)
         assert app.query_one("#restic-table").row_count == 3
+        assert len(bm.merge_groups(app.state)) == 1
         app._merge_all()
         await pilot.pause(0.3)
-        app.screen.query_one("#form-ok", bm.Button).press()            # the options form
-        await pilot.pause(0.3)
+        first = app.screen
+        first.query_one("#form-ok", bm.Button).press()                 # the options form
+        for _ in range(20):
+            await pilot.pause(0.1)
+            if app.screen is not first and app.screen.query("#form-ok"):
+                break
+        assert app.screen is not first
         app.screen.query_one("#form-ok", bm.Button).press()            # the plan: Merge them all
         for _ in range(40):
             await pilot.pause(0.2)
             if len(app.state["restic_jobs"]) == 1:
                 break
-        assert [j["name"] for j in app.state["restic_jobs"]] == ["m0"]
+        texts = " | ".join(str(w.render()) for w in app.screen.query("Static, Label, TextArea, Markdown"))[:3000]
+        assert [j["name"] for j in app.state["restic_jobs"]] == ["m0"], texts
         assert len(bm.restic_repos(app.state["restic_jobs"][0])) == 3
         assert [j["name"] for j in bm.load_state()["restic_jobs"]] == ["m0"]     # saved
         await close_popups(app, pilot)

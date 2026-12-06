@@ -322,6 +322,19 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.25
+
+- **🔄 Syncthing** (Rclone / Rsync › Syncthing): installs and starts it as your user, shows this device's ID, and
+  shares a folder with another device in one form — with staggered versioning on by default, so a file deleted
+  or overwritten on one device can be brought back. Lists your shared folders and devices; ▶ opens its own web page.
+- **📤 Copy a job to another computer** (Enter on a backup or sync job): writes its settings to a small file —
+  optionally with the repository passwords — and can send it straight to one of your SSH hosts. **📥 Import a Job**
+  (Config Backup page) adds it there, renamed if the name is taken; it uses the existing repository (never creates
+  a new one) and tells you which folders don't exist on that computer.
+- **🔑 Printable password page** (Recovery Scorecard): every repository password, server login, Backrest
+  plan password and rclone encrypted-remote password backupmanager knows, on one page to print — the other half
+  of the disaster-recovery sheet. The file is readable only by you and deleted (shredded) when you say so.
+
 ### 2026.12.06.24
 
 - **⏰ Wake-on-LAN before a backup** (☰ Actions › Pre-backup Steps › ⏰ Wake…): if the NAS / server doesn't

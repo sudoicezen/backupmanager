@@ -1,5 +1,6 @@
 """Open every page, press every button, open every row menu and close what pops up — headless."""
 import asyncio
+import json
 
 import pytest
 
@@ -805,3 +806,24 @@ def test_more_presteps_and_metrics(tmp_path):
     assert "wakes 127.0.0.1" in BM.presteps_summary(steps)
     m = BM.prom_metrics({"restic_jobs": []})
     assert "bm_info{" in m and "# TYPE bm_backup_overdue gauge" in m
+
+
+def test_job_copy_password_page_syncthing(tmp_path):
+    pw = tmp_path / "p"
+    pw.write_text("hunter2-long-password\n")
+    job = {"name": "cp", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": str(tmp_path / "repo"),
+           "password_file": str(pw)}
+    b = BM.export_job_bundle("restic", job, True)
+    assert b["passwords"][str(tmp_path / "repo")] == "hunter2-long-password"
+    assert "passwords" not in BM.export_job_bundle("restic", job, False)
+    st = {"restic_jobs": [dict(job)]}
+    kind, new, notes = BM.import_job_bundle(st, json.loads(json.dumps(b)))
+    assert kind == "restic" and new["name"] == "cp-2" and new["import_existing"] is True
+    assert BM.Path(new["password_file"]).read_text().strip() == "hunter2-long-password"
+    assert (BM.Path(new["password_file"]).stat().st_mode & 0o777) == 0o600
+    rows = BM.password_sheet({"restic_jobs": [job]})
+    assert rows and rows[0][2] == "hunter2-long-password"
+    h = BM.password_sheet_html([("x", "<b>", "p&w")])
+    assert "&lt;b&gt;" in h and "p&amp;w" in h
+    s = BM.syncthing_status()
+    assert set(s) >= {"installed", "running", "id", "folders", "devices"}

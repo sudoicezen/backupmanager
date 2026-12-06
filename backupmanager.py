@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.24"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.25"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -282,6 +282,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("Rclone: Real-Time Sync & Jobs", "view-syncs"),
         ("Rsync: Sync & Copy Jobs", "view-rsync"),
         ("Rclone: Global Sync Settings", "view-settings"),
+        ("🔄 Syncthing: Two-way Sync Between Devices", "view-syncthing"),
     ],
     "cat-ssh": [
         ("SSH: Hosts, Sessions, File Copy & Health", "view-ssh"),
@@ -449,6 +450,7 @@ STARTUP_DEPS: list[str] = ["bash", "systemd", "coreutils", "flock"]
 VIEW_TO_DEPS: dict[str, list[str]] = {
     "view-home": [],
     "view-lab": ["libvirt", "virtinst", "qemu-img", "curl", "ssh"],
+    "view-syncthing": ["syncthing"],
     "view-remotes": ["rclone"],
     "view-docker": ["docker"],
     "view-podman": ["podman"],
@@ -23843,6 +23845,153 @@ def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path
     L += ['echo "backupmanager is removed. Your backups are untouched."']
     return "\n".join(L) + "\n"
 
+# --- 📤 copy one job to another computer (a small JSON file) ---
+JOB_EXPORT_KINDS = ("restic", "borg", "kopia", "tar", "sync")
+
+
+def export_job_bundle(kind: str, job: dict, with_password: bool) -> dict:
+    b = {"backupmanager_job": 1, "version": APP_VERSION, "kind": kind, "from": socket.gethostname(),
+         "job": json.loads(json.dumps(job))}
+    if with_password and kind != "sync":
+        pws = {}
+        for r in restic_repos(job):
+            pf = os.path.expanduser(r.get("password_file") or "")
+            if pf and os.path.isfile(pf):
+                try:
+                    pws[r["repo"]] = Path(pf).read_text().rstrip("\n")
+                except OSError:
+                    pass
+        b["passwords"] = pws
+    return b
+
+
+def import_job_bundle(state: dict, bundle: dict) -> tuple[str, dict, list[str]]:
+    """Adds the job to state (renamed if the name is taken); returns (kind, job, notes). Doesn't write files."""
+    if bundle.get("backupmanager_job") != 1 or bundle.get("kind") not in JOB_EXPORT_KINDS:
+        raise ValueError("This isn't a backupmanager job file.")
+    kind, job, notes = bundle["kind"], bundle["job"], []
+    if kind == "sync":
+        ids = {j.get("id") for j in state.get("syncs", [])}
+        while job.get("id") in ids:
+            job["id"] = f"{job['id']}-2"
+        state.setdefault("syncs", []).append(job)
+    else:
+        names = {j["name"] for k, j in all_jobs(state) if k in ("restic", "borg", "kopia", "tar")}
+        base, n = job["name"], 2
+        while job["name"] in names:
+            job["name"], n = f"{base}-{n}", n + 1
+        if job["name"] != base:
+            notes.append(f"Renamed to {job['name']} ({base} exists here).")
+        pws = bundle.get("passwords") or {}
+        for i, r in enumerate(restic_repos(job)):
+            target = job if i == 0 else job["extra_repos"][i - 1]
+            if r["repo"] in pws:
+                RESTIC_SECRETS_DIR.mkdir(parents=True, exist_ok=True)
+                pf = RESTIC_SECRETS_DIR / f"{job['name']}{'' if i == 0 else '-' + str(i + 1)}.pass"
+                fd = os.open(pf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(pws[r["repo"]] + "\n")
+                target["password_file"] = str(pf)
+            elif r.get("password_file") and not os.path.isfile(os.path.expanduser(r["password_file"])):
+                notes.append(f"⚠️ No password for {r['repo']} — put it in {r['password_file']} before the first run.")
+            target["import_existing"] = True       # the repository exists already: never initialise a new one
+        (state.setdefault("restic_jobs", []) if kind == "restic" else state.setdefault("backup_jobs", [])).append(job)
+    missing = [s for s in (job_sources(job) if kind != "sync" else [job.get("source", "")])
+               if s and s.startswith("/") and not os.path.exists(s)]
+    if missing:
+        notes.append("⚠️ Not on this computer: " + ", ".join(missing) + " — edit the job if the folders are elsewhere.")
+    return kind, job, notes
+
+
+# --- 🔑 the printable password page (the recovery sheet's other half) ---
+def password_sheet(state: dict) -> list[tuple[str, str, str]]:
+    """(what, where it's used, the secret) for every password backupmanager knows. Reads only."""
+    rows: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for kind, job in all_jobs(state):
+        if kind not in ("restic", "borg", "kopia", "tar"):
+            continue
+        for r in restic_repos(job):
+            pf = os.path.expanduser(r.get("password_file") or "")
+            if not pf or (pf, r["repo"]) in seen:
+                continue
+            seen.add((pf, r["repo"]))
+            try:
+                pw = Path(pf).read_text().strip()
+            except OSError:
+                pw = f"(couldn't read {pf})"
+            rows.append((f"{kind} repository", f"{job['name']} → {r['repo']}", pw))
+            if r.get("env_file"):
+                env = read_env_file(r["env_file"])
+                if env.get("RESTIC_REPOSITORY"):
+                    rows.append(("server login", r["repo"], env["RESTIC_REPOSITORY"]))
+    for j in state.get("backrest_jobs", []):
+        rc, out = _run_quiet(["sudo", "-n", "cat", f"{BR_SECRET_DIR / j['name']}.pass"], timeout=10)
+        rows.append(("restic repository (Backrest plan)", f"{j.get('plan_id') or j['name']} → {j.get('uri')}",
+                     out.strip() if rc == 0 else "(needs sudo — unlock it first)"))
+    for j in state.get("pbs_jobs", []):
+        try:
+            rows.append(("Proxmox Backup Server", j["repository"], Path(j["password_file"]).read_text().strip()))
+        except OSError:
+            pass
+    if shutil.which("rclone"):
+        for name, cfg in rclone_config_dump().items():
+            if cfg.get("type") != "crypt":
+                continue
+            for k, what in (("password", "password"), ("password2", "salt (password2)")):
+                if cfg.get(k):
+                    rc, out = _run_quiet(["rclone", "reveal", cfg[k]], timeout=10)
+                    rows.append((f"rclone encrypted remote — {what}", f"{name}: on {cfg.get('remote', '')}",
+                                 out.strip() if rc == 0 else "(rclone reveal failed)"))
+    return rows
+
+
+def password_sheet_html(rows: list[tuple[str, str, str]]) -> str:
+    import html as _h
+    tr = "".join(f"<tr><td>{_h.escape(a)}</td><td>{_h.escape(b)}</td><td class='pw'>{_h.escape(c)}</td></tr>"
+                 for a, b, c in rows)
+    return (f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>backupmanager passwords — "
+            f"{_h.escape(socket.gethostname())}</title><style>body{{font-family:sans-serif;margin:2em}}"
+            "table{border-collapse:collapse;width:100%}td,th{border:1px solid #999;padding:.4em;vertical-align:top}"
+            ".pw{font-family:monospace;font-size:1.1em;word-break:break-all}.warn{border:2px solid #c00;padding:.6em}"
+            "</style></head><body>"
+            f"<h1>🔑 Backup passwords — {_h.escape(socket.gethostname())}</h1>"
+            f"<p>Printed {time.strftime('%Y-%m-%d %H:%M')}. With the disaster-recovery sheet this is everything "
+            "needed to open your backups without this computer.</p>"
+            "<p class='warn'><b>Keep this page somewhere safe and away from the computer</b> (a safe, a sealed "
+            "envelope with someone you trust). Anyone holding it, plus your backups, can read your files. "
+            "Delete the file after printing.</p>"
+            f"<table><tr><th>What</th><th>Used for</th><th>Password / key</th></tr>{tr}</table>"
+            "</body></html>")
+
+
+# --- 🔄 Syncthing: continuous two-way sync between your devices, set up with its own command line ---
+def syncthing_cli(*args: str, timeout: int = 20) -> tuple[int, str]:
+    return _run_quiet(["syncthing", "cli", *args], timeout=timeout)
+
+
+def syncthing_status() -> dict:
+    st = {"installed": bool(shutil.which("syncthing")), "running": False, "id": "", "folders": [], "devices": []}
+    if not st["installed"]:
+        return st
+    st["running"] = run_systemctl_user("is-active", "syncthing.service")[1].strip() == "active"
+    rc, out = syncthing_cli("show", "system")
+    if rc == 0:
+        try:
+            st["id"] = json.loads(out).get("myID", "")
+            st["running"] = True
+        except ValueError:
+            pass
+    if st["running"]:
+        rc, out = syncthing_cli("config", "dump-json", timeout=30)
+        try:
+            cfg = json.loads(out) if rc == 0 else {}
+        except ValueError:
+            cfg = {}
+        st["folders"] = cfg.get("folders") or []
+        st["devices"] = [d for d in cfg.get("devices") or [] if d.get("deviceID") != st["id"]]
+    return st
+
 # ✋ Hand-edit protection around every generator that writes a job's script / units
 generate_restic_backup_files = _guard(lambda job, state, *a, **k: ("restic", job, state), generate_restic_backup_files)
 generate_engine_backup_files = _guard(lambda job, state, *a, **k: (job.get("engine", "borg"), job, state),
@@ -25051,6 +25200,7 @@ class BackupManagerApp(App):
                     yield Button("📖 What's 3-2-1?", id="btn-rec-rule")
                     yield Button("🧾 Disaster-Recovery Sheet (print)", id="btn-rec-sheet")
                     yield Button("💾 When Do the Destinations Fill Up?", id="btn-rec-forecast")
+                    yield Button("🔑 Printable Password Page…", id="btn-rec-passwords")
                 yield DataTable(id="rec-table")
                 yield Label("🔍 Not backed up — places that usually matter that no job covers (Enter on one to back "
                             "it up):", classes="section-header")
@@ -25099,6 +25249,18 @@ class BackupManagerApp(App):
                     yield Button("🔑 Connection Details", id="btn-lab-info")
                     yield Button("🧹 Remove the Lab…", variant="error", id="btn-lab-down")
                 yield DataTable(id="lab-table")
+            with Vertical(id="view-syncthing", classes="view-pane"):
+                yield Label("[bold]🔄 Syncthing[/bold] keeps folders the same on several devices (computers, phones, "
+                            "a NAS) all the time, directly between them — no server, no cloud. It's sync, not backup: "
+                            "keep backing the folder up, and keep versioning on so a deletion can be undone.",
+                            classes="hint")
+                yield Label("", id="st-summary")
+                with Horizontal(classes="toolbar"):
+                    yield Button("▶ Install & Start", variant="success", id="btn-st-start")
+                    yield Button("➕ Share a Folder with a Device…", variant="primary", id="btn-st-share")
+                    yield Button("🌐 Its Web Page", id="btn-st-web")
+                    yield Button("🔄 Refresh", id="btn-st-refresh")
+                yield DataTable(id="st-table")
             with Vertical(id="view-servers", classes="view-pane"):
                 yield Label("[bold]🏠 Destinations you run yourself[/bold] — your own restic server (append-only: "
                             "undeletable without any cloud account), a Proxmox Backup Server, a backup provider that "
@@ -27511,6 +27673,7 @@ class BackupManagerApp(App):
             "ransom-table": ("", "Job", "Tool", "Stored at", "Why"),
             "sec-table": ("", "Job", "Missing", "Fix"),
             "srv-table": ("What", "Where", "Data / folders", "Mode / schedule", "Used by"),
+            "st-table": ("", "Name", "Folder / device ID", "Shared with / addresses", "Versioning"),
             "lab-table": ("", "#", "Exercise", "Where"),
             "sched-table": ("", "Next run", "What", "Kind", "Schedule", "Usually takes", "Clash"),
             "dh-disks": ("", "Disk", "Model", "Temp", "Age (power-on)", "Last self-test", "Problems"),
@@ -27626,6 +27789,7 @@ class BackupManagerApp(App):
                 yield Button("♻️ Restore Selected Backup…", variant="warning", id="btn-cfgbak-restore")
                 yield Button("🗑 Delete Selected Backup…", variant="error", id="btn-cfgbak-delete")
                 yield Button("🔍 Refresh the Backups List", variant="primary", id="btn-cfgbak-list")
+                yield Button("📥 Import a Job…", id="btn-cfgbak-import-job")
                 yield Button("🧹 Prune Old Backups…", id="btn-cfgbak-prune")
                 yield Button("🔄 Rescan Files", id="btn-cfgbak-rescan")
                 yield Button("📂 Look for Backups Elsewhere…", id="btn-cfgbak-browse")
@@ -34420,6 +34584,197 @@ class BackupManagerApp(App):
                                   if v["cfg"] else ""), "🧹 Uninstall", run, variant="error"))
         self.push_screen(FormModal("🧹 Clean uninstall", fields, "Show the script ›", "warning"), go)
 
+    # ----- 🔄 Syncthing -----
+    def _st_refresh(self) -> None:
+        def w() -> None:
+            st = syncthing_status()
+            self.call_from_thread(self._st_show, st)
+        self.run_worker(w, thread=True, group="syncthing", exclusive=True)
+
+    def _st_show(self, st: dict) -> None:
+        self.st_status = st
+        try:
+            lab = self.query_one("#st-summary", Label)
+            t = self.query_one("#st-table", DataTable)
+        except Exception:
+            return
+        lab.update(("❌ Syncthing isn't installed — ▶ Install & Start" if not st["installed"] else
+                    "⏸ Syncthing isn't running — ▶ Install & Start" if not st["running"] else
+                    f"✅ Running · this device's ID: {st['id']}"))
+        t.clear()
+        names = {d["deviceID"]: d.get("name") or d["deviceID"][:7] for d in st["devices"]}
+        for f in st["folders"]:
+            shared = [names.get(d.get("deviceID"), d.get("deviceID", "")[:7]) for d in f.get("devices") or []
+                      if d.get("deviceID") != st["id"]]
+            ver = (f.get("versioning") or {}).get("type") or "—"
+            t.add_row("📁", f.get("label") or f["id"], f.get("path", ""), ", ".join(shared) or "(not shared yet)", ver)
+        for d in st["devices"]:
+            t.add_row("💻", d.get("name") or "", d["deviceID"], ", ".join(d.get("addresses") or []), "")
+        if not t.row_count:
+            t.add_row("", "Nothing shared yet", "", "", "")
+
+    def _st_start(self) -> None:
+        if not self.require_dep_ids(["syncthing"], "Syncthing"):
+            return
+        ok, out = run_systemctl_user("enable", "--now", "syncthing.service")
+        self._result("🔄 Syncthing", ok, ("Syncthing runs now (and at every login) as your user. Its web page: "
+                                         "http://127.0.0.1:8384 — from another computer: ssh -L 8384:127.0.0.1:8384 "
+                                         "this-computer, then open that address." if ok else
+                                         f"Couldn't start it: {out.strip()[-300:]}"))
+        log_activity("Syncthing", "Syncthing started (user service)" if ok else "Syncthing failed to start", out)
+        self._st_refresh()
+
+    def _st_share(self) -> None:
+        st = getattr(self, "st_status", None) or syncthing_status()
+        if not st.get("running"):
+            self._result("🔄 Syncthing", False, "Start Syncthing first (▶ Install & Start).")
+            return
+        devs = [("(a new device — paste its ID below)", "")] + [(d.get("name") or d["deviceID"][:7], d["deviceID"])
+                                                                for d in st["devices"]]
+        fields = [
+            {"kind": "note", "value": f"This device's ID (give it to the other device):\n[bold]{st['id']}[/bold]"},
+            {"kind": "input", "id": "path", "label": "Folder to keep in sync:", "value": str(Path.home() / "Sync")},
+            {"kind": "input", "id": "label", "label": "Its name:", "value": "Sync"},
+            {"kind": "select", "id": "dev", "label": "Share it with:", "value": devs[1][1] if len(devs) > 1 else "",
+             "options": devs},
+            {"kind": "input", "id": "newid", "label": "New device's ID (Actions › Show ID on that device):", "value": ""},
+            {"kind": "input", "id": "newname", "label": "New device's name:", "value": ""},
+            {"kind": "checkbox", "id": "ver", "value": True,
+             "label": "Keep old versions of changed / deleted files (staggered versioning, .stversions) — a deletion "
+                      "on one device can be undone"}]
+
+        def validate(v: dict) -> str | None:
+            if not v["path"].strip().startswith(("/", "~")):
+                return "A full path, please."
+            if not v["dev"] and not re.match(r"^[A-Z0-9]{7}(-[A-Z0-9]{7}){7}$", v["newid"].strip().upper()):
+                return "Pick a device, or paste the new device's ID (8 groups of 7 characters)."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            path = os.path.expanduser(v["path"].strip())
+            os.makedirs(path, exist_ok=True)
+            fid = re.sub(r"[^a-z0-9-]", "-", (v["label"].strip() or Path(path).name).lower())[:40] + "-" + \
+                secrets.token_hex(2)
+            dev = v["dev"] or v["newid"].strip().upper()
+            cmds = []
+            if not v["dev"]:
+                cmds.append(["config", "devices", "add", "--device-id", dev, "--name",
+                             v["newname"].strip() or dev[:7]])
+            cmds += [["config", "folders", "add", "--id", fid, "--label", v["label"].strip() or fid, "--path", path],
+                     ["config", "folders", fid, "devices", "add", "--device-id", dev]]
+            if v["ver"]:
+                cmds.append(["config", "folders", fid, "versioning", "type", "set", "staggered"])
+            errs = []
+            for c in cmds:
+                rc, out = syncthing_cli(*c)
+                if rc != 0:
+                    errs.append(f"syncthing cli {' '.join(c[:4])}…: {out.strip()[-200:]}")
+            log_activity("Syncthing", f"Shared {path} with {dev[:7]}", "\n".join(errs))
+            self._result("🔄 Syncthing", not errs, ("\n".join(errs) if errs else
+                         f"{path} is shared. On the other device accept this device and the folder (its web page "
+                         "shows a prompt). Nothing is copied until it does."))
+            self._st_refresh()
+        self.push_screen(FormModal("🔄 Share a folder", fields, "Share", "success", validate), go)
+
+    # ----- 📤 copy a job to another computer -----
+    def _job_export(self, kind: str, job: dict) -> None:
+        hosts = [h for h in self.state.get("ssh_hosts", []) if h.get("key_file")]
+        fields = [
+            {"kind": "note", "value": "Writes this job's settings to a small file you import on the other computer "
+                                      "(📥 Import a Job, on the Config Backup page). The repository there is used as "
+                                      "it is — nothing new is created."},
+            {"kind": "checkbox", "id": "pw", "value": False,
+             "label": "Include the repository password(s) — the file is then as secret as the passwords"},
+            {"kind": "select", "id": "to", "label": "Send it:", "value": "",
+             "options": [("Just save it here (in my home folder)", "")] +
+                        [(f"To {h['user']}@{h['host']} (its home folder, over SSH)", str(i)) for i, h in enumerate(hosts)]}]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            b = export_job_bundle(kind, job, bool(v["pw"]))
+            name = job.get("name") or job.get("id")
+            f = Path.home() / f"backupmanager-job-{name}.json"
+            fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                json.dump(b, fh, indent=2)
+            msg = f"Saved: {f}"
+            if v["to"]:
+                h = hosts[int(v["to"])]
+                rc, out = _run_quiet(["scp", "-q", "-i", os.path.expanduser(h["key_file"]), "-P",
+                                      str(h.get("port") or 22), str(f), f"{h['user']}@{h['host']}:"], timeout=60)
+                msg += (f"\nCopied to {h['host']}: ~/{f.name}" if rc == 0 else f"\n⚠️ Copying failed: {out.strip()[-200:]}")
+            log_activity("Copy job", f"Exported {job_title(kind, job)}", msg)
+            self._result("📤 Copy a job", True, msg + "\n\nOn the other computer: backupmanager › Config Backup › 📥 "
+                         "Import a Job." + ("\n\nThe file holds passwords: delete it once imported." if v["pw"] else ""))
+        self.push_screen(FormModal(f"📤 Copy '{job.get('name') or job.get('id')}' to another computer", fields,
+                                   "Export", "primary"), go)
+
+    def _job_import(self) -> None:
+        found = sorted(Path.home().glob("backupmanager-job-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        fields = [{"kind": "input", "id": "file", "label": "The job file:",
+                   "value": str(found[0]) if found else str(Path.home() / "backupmanager-job-NAME.json")}]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            try:
+                bundle = json.loads(Path(os.path.expanduser(v["file"].strip())).read_text())
+                kind, job, notes = import_job_bundle(self.state, bundle)
+            except (OSError, ValueError, KeyError) as e:
+                self._result("📥 Import a job", False, f"Couldn't import it: {e}")
+                return
+            if kind == "sync":
+                ok, msg = apply_sync_job(self.state, job)
+            else:
+                ok, msg = self._regenerate_job(kind, job)
+            save_state(self.state)
+            self.refresh_all()
+            log_activity("Copy job", f"Imported {job_title(kind, job)} from {bundle.get('from', '?')}", msg)
+            self._result("📥 Imported", ok or "timer" in msg, f"{job_title(kind, job)} '{job.get('name') or job.get('id')}'"
+                         f" from {bundle.get('from', 'another computer')}.\n{msg}\n" + "\n".join(notes))
+        self.push_screen(FormModal("📥 Import a job from another computer", fields, "Import", "success"), go)
+
+    # ----- 🔑 printable password page -----
+    def _password_page(self) -> None:
+        def make() -> None:
+            if self.state.get("backrest_jobs"):
+                self._prime_sudo()
+            rows = password_sheet(self.state)
+            if not rows:
+                self._result("🔑 Password page", False, "No passwords to put on it — no backup jobs yet.")
+                return
+            f = Path.home() / f"backupmanager-passwords-{time.strftime('%Y-%m-%d')}.html"
+            fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(password_sheet_html(rows))
+            log_activity("Recovery", "Password page made (for printing)", str(f))
+            opened = False
+            if graphical_session() and shutil.which("xdg-open"):
+                try:
+                    subprocess.Popen(["xdg-open", str(f)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     start_new_session=True)
+                    opened = True
+                except OSError:
+                    pass
+
+            def shred() -> None:
+                subprocess.run(["shred", "-u", str(f)], capture_output=True) if shutil.which("shred") else f.unlink()
+                if f.exists():
+                    f.unlink()
+                self.set_status(f"🗑 {f.name} is deleted.")
+            self._menu_fns(f"🔑 {len(rows)} password(s) are in {f} (only you can read it)." +
+                           ("\nIt's open in your browser — print it (Ctrl+P)." if opened else
+                            "\nOpen it in a browser and print it."), [
+                               ("🗑 I've printed it — delete the file now", shred),
+                               ("Keep it for now (delete it yourself later)", lambda: None)])
+        self._confirm("🔑 Print your backup passwords?", "Writes every repository password, server login and "
+                      "encrypted-remote password backupmanager knows into one page for printing — the other half "
+                      "of the disaster-recovery sheet. Keep the printout away from the computer; the file is "
+                      "deleted when you say so.", "Make the page", make, variant="warning")
+
     # ----- 🧭 breadcrumbs: find moved sources / destinations -----
     def _unlock_after_kill(self, repos: set[str]) -> None:
         """A killed restic / borg leaves its lock behind: remove the stale ones for these repositories."""
@@ -35373,6 +35728,8 @@ class BackupManagerApp(App):
             self._sec_refresh()
         if view_id == "view-servers":
             self._srv_show()
+        if view_id == "view-syncthing":
+            self._st_refresh()
         if view_id == "view-lab":
             self._lab_show()
         if view_id == "view-schedule":
@@ -44566,6 +44923,8 @@ class BackupManagerApp(App):
         made = self._row_job(table_id) if from_row else None
         if made:
             items.append(("", "📄 What this made — its files & how to run it by hand", "__made"))
+            if made[0] in JOB_EXPORT_KINDS:
+                items.append(("", "📤 Copy this job to another computer…", "__copy"))
             if made[0] in ("restic", "borg", "kopia", "backrest"):
                 items.append(("", "🔍 What changed between two backups…", "__diff"))
                 items.append(("", "🔑 Change a repository's password…", "__pw"))
@@ -44589,6 +44948,9 @@ class BackupManagerApp(App):
                 return
             if bid == "__made" and made:
                 self._show_made(*made)
+                return
+            if bid == "__copy" and made:
+                self._job_export(*made)
                 return
             if bid == "__diff" and made:
                 self._diff_backups(*made)
@@ -44663,6 +45025,20 @@ class BackupManagerApp(App):
             return
         if bid == "btn-dh-alerts":
             self._dh_alerts()
+            return
+        if bid in ("btn-st-start", "btn-st-share", "btn-st-web", "btn-st-refresh"):
+            if bid == "btn-st-web":
+                if graphical_session() and shutil.which("xdg-open"):
+                    subprocess.Popen(["xdg-open", "http://127.0.0.1:8384"], stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, start_new_session=True)
+                self.set_status("Syncthing's page: http://127.0.0.1:8384 (from another computer: "
+                                "ssh -L 8384:127.0.0.1:8384 this-computer)")
+            else:
+                {"btn-st-start": self._st_start, "btn-st-share": self._st_share,
+                 "btn-st-refresh": self._st_refresh}[bid]()
+            return
+        if bid in ("btn-cfgbak-import-job", "btn-rec-passwords"):
+            self._job_import() if bid == "btn-cfgbak-import-job" else self._password_page()
             return
         if bid in ("btn-srv-rest", "btn-srv-pbs", "btn-srv-provider"):
             {"btn-srv-rest": self._srv_rest_new, "btn-srv-pbs": self._srv_pbs_menu,

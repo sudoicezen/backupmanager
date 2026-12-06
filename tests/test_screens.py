@@ -418,3 +418,12 @@ def test_repository_busy_detection(tmp_path):
     assert "Checking docs" in BM.busy_text(busy)
     (d / "rc").write_text("0")
     assert BM.repo_activity(st, {"/tmp/repo-docs"}) == []
+
+
+def test_stop_busy_kills_a_stuck_process():
+    import subprocess
+    import time
+    p = subprocess.Popen(["bash", "-c", "trap '' INT TERM; sleep 60"])
+    time.sleep(0.3)
+    BM.stop_busy({}, [{"pid": p.pid}], hard=True)
+    assert p.wait(timeout=10) != 0

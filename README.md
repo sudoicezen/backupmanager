@@ -325,12 +325,13 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
 ### 2026.12.02.10 – 2026.12.06.8
 
 **New**
-- **⛔ One thing at a time per repository** (2026.12.06.8): before a backup, restore, check, prune or repair starts,
-  backupmanager looks at what's already using that repository — tasks from any backupmanager window, backups their
-  timers started, and any restic / borg / kopia process on this computer. If something is, it says what and for how
-  long, and offers to 👀 watch that one, ⏳ start this one automatically when it's finished, start anyway, or not
-  start. **Unlocking is refused while the lock is in use** (that would break the running job); "Remove ALL locks"
-  now asks you to type "I agree" and warns about other computers.
+- **⛔ One thing at a time per repository** (2026.12.06.8, 2026.12.06.9): before a backup, restore, check, prune or
+  repair starts, backupmanager looks at what's already using that repository — tasks from any backupmanager window,
+  backups their timers started, and any restic / borg / kopia process on this computer — says what and for how
+  long, and offers: 👀 watch it, ⏳ start this when it's finished, ⏹ stop it cleanly and start this (💥 kill it
+  if it's stuck), start anyway, or don't. **Breaking a lock that's in use** first tells you what holds it, then
+  lets you watch it, ⏹ stop it cleanly and break the lock, 💥 kill a stuck job and break the lock, or break the
+  lock anyway (with "I agree") — so stuck jobs can always be cleared.
 
 **Changed**
 - Setup Doctor's **📄 All Jobs' Files (one list)** now opens a single scrollable window with every job and the

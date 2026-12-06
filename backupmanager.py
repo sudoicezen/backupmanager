@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.8"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.9"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -19039,6 +19039,33 @@ def repo_activity(state: dict, repos: set[str], skip_task: str = "") -> list[dic
     return out
 
 
+def stop_busy(state: dict, items: list[dict], hard: bool = False) -> None:
+    """Stop what's using a repository: cleanly (SIGINT, then SIGTERM — restic / borg remove their own lock), or
+    hard (SIGKILL — for a job that's stuck and won't stop; its lock stays and has to be broken)."""
+    for b in items:
+        pid = b.get("pid")
+        if not pid and b.get("task"):
+            pid = TaskProc(*b["task"][:1], b["task"][1].get("start")).pid
+        if b.get("unit") and not pid:
+            u = b["unit"]
+            _run_quiet((["sudo", "-n", "systemctl"] if u.get("system") else ["systemctl", "--user"]) +
+                       (["kill", "-s", "KILL", u["unit"]] if hard else ["stop", u["unit"]]), timeout=60)
+            continue
+        if not pid:
+            continue
+        if hard:
+            pids = [str(p) for p in process_tree(pid)]
+            for p in pids:
+                try:
+                    os.kill(int(p), signal.SIGKILL)
+                except PermissionError:
+                    subprocess.run(["sudo", "-n", "kill", "-KILL", p], capture_output=True)
+                except ProcessLookupError:
+                    pass
+        else:
+            cancel_process_tree(pid)
+
+
 def busy_text(items: list[dict]) -> str:
     def ago(t: float) -> str:
         m = max(0, int((time.time() - t) / 60)) if t else 0
@@ -24525,6 +24552,7 @@ class BackupManagerApp(App):
                 watch = next((b for b in busy if b.get("task") or b.get("unit")), None)
                 opts = ([("👀 Watch the one that's running", "watch")] if watch else []) + [
                     ("⏳ Start this automatically when it's finished", "wait"),
+                    ("⏹ Stop the running one (cleanly), then start this", "stop"),
                     ("▶ Start anyway (it will wait for — or fail on — the repository lock)", "anyway"),
                     ("✖ Don't start it", "no")]
                 pick = await self.push_screen_wait(ActionMenuModal(opts, None, (
@@ -24544,6 +24572,26 @@ class BackupManagerApp(App):
                         await asyncio.sleep(15)
                         busy = await asyncio.to_thread(repo_activity, self.state, repos)
                     self.set_status(f"▶ The repository is free — starting {title}.")
+                    break
+                if pick == "stop":
+                    self.set_status("⏹ Stopping the running job…")
+                    await asyncio.to_thread(stop_busy, self.state, busy)
+                    for _ in range(12):
+                        busy = await asyncio.to_thread(repo_activity, self.state, repos)
+                        if not busy:
+                            break
+                        await asyncio.sleep(5)
+                    if busy:
+                        hard = await self.push_screen_wait(ActionMenuModal([
+                            ("💥 Kill it (it's stuck) — its lock is then broken for you", "kill"),
+                            ("✖ Leave it running and don't start this", "no")], None,
+                            "It didn't stop within a minute:\n" + busy_text(busy)))
+                        if hard != "kill":
+                            return 1, "busy"
+                        await asyncio.to_thread(stop_busy, self.state, busy, True)
+                        await asyncio.sleep(2)
+                        await asyncio.to_thread(self._unlock_after_kill, repos)
+                    busy = []
                     break
                 if pick == "anyway":
                     break
@@ -30583,6 +30631,26 @@ class BackupManagerApp(App):
                                    "primary"), go)
 
     # ----- 🧭 breadcrumbs: find moved sources / destinations -----
+    def _unlock_after_kill(self, repos: set[str]) -> None:
+        """A killed restic / borg leaves its lock behind: remove the stale ones for these repositories."""
+        for kind, job in all_jobs(self.state):
+            if kind in ("restic", "borg", "backrest") and job_repo_set(self.state, kind, job) & repos:
+                try:
+                    if kind == "borg":
+                        for i in range(1, len(restic_repos(job)) + 1):
+                            ctx = self._engine_ctx("borg", job, i)
+                            if _norm_repo(ctx["repo"]) in repos:
+                                _run_quiet(["env"] + [f"{k}={v}" for k, v in ctx["envd"].items()] +
+                                           ["borg", "break-lock"], timeout=120)
+                    else:
+                        ctxs = [self._restic_ctx_for_br(job)] if kind == "backrest" else \
+                            [self._restic_ctx_for_job(job, i) for i in range(1, len(restic_repos(job)) + 1)]
+                        for c in ctxs:
+                            if _norm_repo(c["repo"]) in repos:
+                                _run_quiet(restic_ctx_cmd(c, "unlock"), timeout=120)
+                except Exception:  # noqa: BLE001
+                    continue
+
     def _crumb_find(self) -> None:
         self.set_status("🧭 Looking for breadcrumbs on every mounted disk (up to a minute and a half)…")
         self.notify("Looking on every mounted disk, pool and USB drive…", title="🧭 Breadcrumbs", timeout=6)
@@ -31754,16 +31822,42 @@ class BackupManagerApp(App):
                 return
             if kind == "backrest" and not self._prime_sudo():
                 return
-            if v["action"] in ("all", "now"):
+            if v["action"] in ("all", "now") and not v.get("_force"):
                 busy = repo_activity(self.state, job_repo_set(self.state, kind, job))
                 if busy and (v["action"] == "all" or borg):
                     watch = next((b for b in busy if b.get("task") or b.get("unit")), None)
-                    self._menu_fns("⛔ Not unlocking — the lock is in use:\n" + busy_text(busy) +
-                                   "\n\nThe lock belongs to that run; removing it would break it (and can damage the "
-                                   "repository). Let it finish, or stop it first.", (
-                                       [("👀 Watch it", (lambda: self._attach_task(*watch["task"]) if watch.get("task")
-                                                         else self._watch_unit(watch["unit"])))] if watch else []) +
-                                   [("OK", lambda: None)])
+
+                    def stop_then_unlock(hard: bool) -> None:
+                        def work_() -> None:
+                            stop_busy(self.state, busy, hard)
+                            for _ in range(12):
+                                if not repo_activity(self.state, job_repo_set(self.state, kind, job)):
+                                    break
+                                time.sleep(5)
+                            self.call_from_thread(go, {**v, "_force": True, "_agreed": True})
+                        self.set_status("⏹ Stopping it, then breaking the lock…" if not hard else
+                                        "💥 Killing it, then breaking the lock…")
+                        threading.Thread(target=work_, daemon=True).start()
+
+                    def anyway() -> None:
+                        self._confirm("Break the lock while it's running?",
+                                      "The job above keeps running without its lock. If it writes to the repository "
+                                      "(backup, prune, repair) at the same time as something else, the repository can "
+                                      "be damaged; a check just fails. Usually stopping it first is better.",
+                                      "🔓 Break it anyway", lambda: go({**v, "_force": True, "_agreed": True}))
+                    self._menu_fns("🔒 Stopped first — the lock is in use right now:\n" + busy_text(busy) +
+                                   "\n\nBreaking it would pull it out from under that job. What do you want to do?", (
+                                       [("👀 Watch it first", (lambda: self._attach_task(*watch["task"])
+                                                              if watch.get("task") else self._watch_unit(watch["unit"])))]
+                                       if watch else []) + [
+                                       ("⏹ Stop that job cleanly, then break the lock", lambda: stop_then_unlock(False)),
+                                       ("💥 It's stuck — kill it, then break the lock", lambda: self._confirm(
+                                           "Kill it?", "Killed instantly, with no chance to clean up: whatever it was "
+                                           "doing is lost (a backup just hasn't happened; the repository itself is "
+                                           "fine — restic and borg only commit finished work). Then the lock is "
+                                           "broken.", "💥 Kill it", lambda: stop_then_unlock(True))),
+                                       ("🔓 Break the lock anyway, leave it running", anyway),
+                                       ("✖ Cancel", lambda: None)])
                     return
                 if v["action"] == "all" and not v.get("_agreed"):
                     def agreed() -> None:

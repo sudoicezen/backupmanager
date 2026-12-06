@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.04.63"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.05.1"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -20717,6 +20717,7 @@ class BackupManagerApp(App):
         border: none;
         background: $panel;
         content-align: left middle;
+        text-align: left;
         text-style: italic;
         padding: 0 1;
         margin-bottom: 1;
@@ -20735,6 +20736,7 @@ class BackupManagerApp(App):
         border: none;
         background: $panel;
         content-align: left middle;
+        text-align: left;   /* Button centres its label by default; menus read better left-aligned */
         text-style: none;
         padding: 0 1;
     }

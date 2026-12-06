@@ -321,7 +321,11 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.04.63
+### 2026.12.02.10 – 2026.12.05.1
+
+**Changed**
+- Every menu — the main menu, ☰ Actions drop-downs and Enter-on-a-row menus — is now left-aligned instead of
+  centred (2026.12.05.1).
 
 **New**
 - **⏳ Running badge in the top bar** (2026.12.04.63): on every page, how many backups / restores / repairs are

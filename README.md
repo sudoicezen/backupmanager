@@ -322,7 +322,11 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.06.6
+### 2026.12.02.10 – 2026.12.06.7
+
+**Changed**
+- Setup Doctor's **📄 All Jobs' Files (one list)** now opens a single scrollable window with every job and the
+  files it's made of, instead of a list of jobs to pick from first (2026.12.06.7).
 
 **New**
 - **🧭 Breadcrumbs** (2026.12.06.6): every local source folder and local destination (USB drive, disk, pool) of a

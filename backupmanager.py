@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.6"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.7"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -22982,7 +22982,7 @@ class BackupManagerApp(App):
                 yield Label("", id="doctor-summary")
                 with Horizontal(classes="toolbar"):
                     yield Button("🩺 Check Everything", variant="primary", id="btn-doctor-run")
-                    yield Button("📄 Every Job's Files…", id="btn-doctor-files")
+                    yield Button("📄 All Jobs' Files (one list)", id="btn-doctor-files")
                     yield Button("🧭 Find Moved Sources & Destinations", id="btn-doctor-crumbs")
                 yield DataTable(id="doctor-table")
             with Vertical(id="view-activity", classes="view-pane"):
@@ -30639,12 +30639,28 @@ class BackupManagerApp(App):
         self._doctor_run()
 
     def _doctor_files(self) -> None:
+        """One window: every job, and every plain file each one is made of (no list to pick from first)."""
         jobs = all_jobs(self.state)
         if not jobs:
             self._result("📄 Files", True, "No jobs yet.")
             return
-        self._menu_fns("📄 Whose files?", [(job_title(k, j), (lambda k=k, j=j: self._show_made(k, j)))
-                                          for k, j in jobs])
+        self.set_status("📄 Collecting every job's files…")
+        self._doctor_files_worker()
+
+    @work(thread=True, exclusive=True, group="doctor-files")
+    def _doctor_files_worker(self) -> None:
+        parts = []
+        for k, j in all_jobs(self.state):
+            try:
+                body = artifacts_text(self.state, k, j).split("\n\nEdit any of these by hand")[0]
+            except Exception as e:  # noqa: BLE001
+                body = f"{job_title(k, j)}: couldn't list its files ({e})"
+            parts.append("━" * 70 + "\n" + body)
+        text = (f"{len(parts)} job(s). Each one is made of plain files that keep working without backupmanager. "
+                "Scroll for every job; Enter on a job on its own page shows just that one. Edit any of "
+                "these by hand if you like — backupmanager keeps a copy of your version before rewriting one.\n\n"
+                + "\n\n".join(parts))
+        self.call_from_thread(self._show_text, "📄 Every job's files", text)
 
     # ----- 🕘 Activity Log -----
     def _act_refresh(self) -> None:

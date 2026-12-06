@@ -394,26 +394,3 @@ def test_breadcrumbs(tmp_path):
     assert probs and probs[0]["path"] == str(src)
     assert str(new) in [f["path"] for f in BM.crumb_scan([str(tmp_path)])[sid]]
 
-
-async def test_diag_every_jobs_files(bm):
-    app = bm.BackupManagerApp()
-    async with app.run_test(size=(160, 50)) as pilot:
-        await pilot.pause(0.3)
-        await close_popups(app, pilot)
-        app.state["restic_jobs"] = [{"name": "docs", "source": "/tmp", "sources": ["/tmp"], "repo": "/tmp/r",
-                                     "password_file": "/tmp/p"}]
-        app._switch_to_view("view-doctor")
-        await pilot.pause(0.5)
-        await close_popups(app, pilot)
-        app._doctor_files()
-        await pilot.pause(0.3)
-        print("STACK1", [type(s).__name__ for s in app.screen_stack])
-        await pilot.press("enter")
-        await pilot.pause(0.5)
-        print("STACK2", [type(s).__name__ for s in app.screen_stack])
-        top = app.screen
-        try:
-            print("TEXT", top.query_one("#snap-text").text[:300])
-        except Exception as e:
-            print("NOTEXT", e, [str(getattr(w, "label", "")) for w in top.query("Button")][:12])
-        assert False, "diagnostic"

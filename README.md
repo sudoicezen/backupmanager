@@ -322,6 +322,20 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.34
+
+- **🐞 Debug report** (🩺 Setup Doctor › 🐞 Debug Report / Debug Mode…): one text file to send when something goes
+  wrong — versions, every job with its destinations, switches, merged plans, tags and folder mappings, the state
+  of each timer, the settings part of each job's script (e.g. which destinations a merged plan's script really
+  knows), the end of each job's last log (Backrest plans' too, with sudo), Setup Doctor's findings, why jobs
+  weren't merged, recent activity and the debug log. **Personal details are replaced before it's written**: your
+  user name, home folder and host name, IP addresses, domains, bucket and rclone remote names, e-mail addresses,
+  logins in addresses, webhooks and anything that looks like a password, token or key — with consistent
+  placeholders (<ip-1>, <bucket-1>…), so it still shows what's the same and what's different. Add your own words to
+  hide. Password and key files are never read; you see the report before you send it; only you can read the file.
+- **🐞 Debug mode**: while it's on, every command the app runs is noted (with its result) in debug.log, which the
+  report includes — turn it on, do what goes wrong, make the report.
+
 ### 2026.12.06.33
 
 - **🚦 Uptime Monitor** (⚙️ System, first): Uptime-Kuma-style watching, built in. Containers (Docker / Podman —

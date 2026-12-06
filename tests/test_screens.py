@@ -1084,3 +1084,29 @@ async def test_uptime_page(bm):
         await pilot.pause(0.3)
         assert app.query_one("#up-table").row_count == 1
         assert any("Pause" in x[0] for x in app._up_row_menu())
+
+
+def test_debug_report_hides_personal_details(tmp_path):
+    import os
+    import socket
+    home = os.path.expanduser("~")
+    r = BM.Redactor(["nas"])
+    out = r(f"{BM.getpass_user()} {socket.gethostname()} {home}/x b2:my-family-photos:restic 192.168.1.20 "
+            "rest:http://pc:hunter2@nas.lan:8000/pc/ sftp:jdoe@10.0.0.5:/b https://discord.com/api/webhooks/1/abc "
+            "B2_ACCOUNT_KEY=K004abc password=Sup3r me@gmail.com nas-box github.com")
+    for leak in ("my-family-photos", "192.168.1.20", "hunter2", "jdoe", "K004abc", "Sup3r", "me@gmail.com", "nas",
+                 "nas.lan", "webhooks/1"):
+        assert leak not in out, leak
+    assert "~/x" in out and "github.com" in out and "<bucket-1>" in out
+    assert r("b2:my-family-photos:x") == "b2:<bucket-1>:x"          # the same thing, the same placeholder
+    st = {"restic_jobs": [{"name": "dbg", "source": home, "sources": [home], "repo": "b2:secretbucket:r",
+                           "password_file": "/x"}], "backup_jobs": [], "backrest_jobs": []}
+    rep = BM.debug_report(st, [], False)
+    assert "== jobs" in rep and "secretbucket" not in rep and "<bucket-1>" in rep
+    BM.DEBUG_FLAG.parent.mkdir(parents=True, exist_ok=True)
+    BM.DEBUG_FLAG.write_text("x")
+    try:
+        BM._run_quiet(["true"])
+        assert "rc=0 true" in BM.DEBUG_LOG.read_text()
+    finally:
+        BM.DEBUG_FLAG.unlink()

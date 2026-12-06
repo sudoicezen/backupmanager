@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.33"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.34"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -1122,9 +1122,17 @@ def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None) -> 
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
                              env={**os.environ, "LC_ALL": "C", **(env or {})})
-        return res.returncode, res.stdout + ("\n" + res.stderr if res.returncode else "")
+        out = res.stdout + ("\n" + res.stderr if res.returncode else "")
+        if _DEBUG_HOOK:
+            _DEBUG_HOOK(cmd, res.returncode, out if res.returncode else "")
+        return res.returncode, out
     except (OSError, subprocess.TimeoutExpired) as e:
+        if _DEBUG_HOOK:
+            _DEBUG_HOOK(cmd, 127, str(e))
         return 127, str(e)
+
+
+_DEBUG_HOOK = None   # set once debug_note exists (debug mode: every command is noted)
 
 
 def _vt(text: str | None) -> tuple[int, ...] | None:
@@ -5148,6 +5156,9 @@ def run_systemctl_user(*args: str) -> tuple[bool, str]:
         res = subprocess.run(
             ["systemctl", "--user", *args], capture_output=True, text=True
         )
+        if _DEBUG_HOOK and args and args[0] not in ("is-active", "is-enabled", "show", "status", "list-timers",
+                                                    "list-units", "list-unit-files", "cat"):
+            _DEBUG_HOOK(["systemctl", "--user", *args], res.returncode, (res.stdout + res.stderr) if res.returncode else "")
         return res.returncode == 0, (res.stdout + res.stderr).strip()
     except Exception as e:
         return False, str(e)
@@ -22806,6 +22817,240 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
 
 
 
+# =========================================================================================
+# --- 🐞 DEBUG MODE & REPORT: what was done, as one text file — with everything personal taken out ---
+# =========================================================================================
+DEBUG_LOG = CONFIG_DIR / "debug.log"
+DEBUG_FLAG = CONFIG_DIR / "debug.on"
+
+
+def debug_on() -> bool:
+    return DEBUG_FLAG.exists()
+
+
+def debug_note(cmd, rc: int, out: str = "") -> None:
+    """Debug mode: one line per command the app runs (rotated at 2 MB). Never raises."""
+    try:
+        if not DEBUG_FLAG.exists():
+            return
+        if DEBUG_LOG.exists() and DEBUG_LOG.stat().st_size > 2_000_000:
+            DEBUG_LOG.replace(DEBUG_LOG.with_suffix(".log.1"))
+        c = " ".join(str(x) for x in cmd) if isinstance(cmd, (list, tuple)) else str(cmd)
+        tail = " | ".join((out or "").strip().splitlines()[-3:])[:300]
+        with open(DEBUG_LOG, "a") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} rc={rc} {c[:600]}" + (f"  → {tail}" if tail else "") + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class Redactor:
+    """Takes everything personal out of text, replacing it with consistent placeholders (the same bucket is
+    'bucket-1' everywhere), so the report still shows what's the same and what's different."""
+    KEEP_DOMAINS = {"github.com", "githubusercontent.com", "rclone.org", "restic.net", "backblazeb2.com",
+                    "amazonaws.com", "localhost", "example.com", "hc-ping.com", "ntfy.sh", "debian.org", "ubuntu.com"}
+
+    def __init__(self, extra: list[str] | None = None):
+        self.map: dict[str, str] = {}
+        self.n: dict[str, int] = {}
+        user = getpass_user()
+        self.fixed = [(str(Path.home()), "~"), (f"/home/{user}", "/home/<user>"), (f"/Users/{user}", "/Users/<user>")]
+        self.words = [w for w in ([socket.gethostname(), socket.gethostname().split(".")[0], user] + (extra or []))
+                      if w and len(w) >= 2]
+        self.remotes: set[str] = set()
+        try:
+            self.remotes = {r["name"] for r in get_rclone_remotes_detailed()}
+        except Exception:  # noqa: BLE001
+            pass
+
+    def ph(self, kind: str, value: str) -> str:
+        key = f"{kind}:{value}"
+        if key not in self.map:
+            self.n[kind] = self.n.get(kind, 0) + 1
+            self.map[key] = f"<{kind}-{self.n[kind]}>"
+        return self.map[key]
+
+    def __call__(self, text: str) -> str:
+        if not text:
+            return text
+        t = text
+        for a, b in self.fixed:
+            t = t.replace(a, b)
+        # secrets first
+        t = re.sub(r"https://(?:\w+\.)?discord(?:app)?\.com/api/webhooks/\S+", "<discord-webhook>", t)
+        t = re.sub(r"(?i)(https?|rest|s3|ftp|sftp|smb|webdav)://([^/\s:@]+):([^@\s/]+)@", r"\1://<login>@", t)
+        t = re.sub(r"(?i)\b(password|passwd|pass|secret|token|api[_-]?key|access[_-]?key|account[_-]?(?:id|key)|key)"
+                   r"(\s*[=:]\s*)(['\"]?)[^\s'\"]{3,}", r"\1\2\3<hidden>", t)
+        t = re.sub(r"(?i)\b(AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|B2_ACCOUNT_KEY|B2_ACCOUNT_ID|RESTIC_PASSWORD|"
+                   r"BORG_PASSPHRASE|KOPIA_PASSWORD|RCLONE_CONFIG_PASS|AZURE_ACCOUNT_KEY)=\S+", r"\1=<hidden>", t)
+        t = re.sub(r"\b[A-Za-z0-9+/_=-]{32,}\b", "<secret>", t)
+        t = re.sub(r"\bssh-(?:ed25519|rsa|ecdsa)[^\n]*", "<ssh-public-key>", t)
+        t = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b", lambda m: self.ph("email", m.group(0)), t)
+        t = re.sub(r"(?<![<\w])([A-Za-z_][\w.-]{0,31})@(?=[\w<\[])", "<login>@", t)   # user@host in addresses
+        # where things are: addresses, names, buckets
+        t = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
+                   lambda m: m.group(0) if m.group(0).startswith(("127.", "0.")) else self.ph("ip", m.group(0)), t)
+        t = re.sub(r"\b([a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|de|uk|us|ca|eu|cloud|dev|app|me|"
+                   r"info|biz|lan|local|home|internal|tech|xyz|online|site|nl|fr|au|ch|se|no|fi|it|es|pl|be))\b",
+                   lambda m: m.group(0) if any(m.group(0) == d or m.group(0).endswith("." + d)
+                                               for d in self.KEEP_DOMAINS) else self.ph("domain", m.group(0)), t)
+        t = re.sub(r"\b(b2|s3|gs|azure|swift):([A-Za-z0-9._-]+)", lambda m: f"{m.group(1)}:{self.ph('bucket', m.group(2))}", t)
+        t = re.sub(r"(s3:<(?:domain|bucket)-\d+>)/([A-Za-z0-9._-]+)", lambda m: f"{m.group(1)}/{self.ph('bucket', m.group(2))}", t)
+        for r in sorted(self.remotes, key=len, reverse=True):
+            if len(r) >= 2:
+                t = re.sub(rf"(?<![\w/-]){re.escape(r)}(?=:)", self.ph("remote", r), t)
+        for w in sorted(self.words, key=len, reverse=True):
+            t = re.sub(re.escape(w), self.ph("name", w) if w not in (getpass_user(),) else "<user>", t,
+                       flags=re.IGNORECASE)
+        return t
+
+
+def _script_settings(text: str) -> str:
+    """The parts of a generated script that say what it does: its comments, its settings arrays, and (Backrest
+    plans) each destination's settings — not the long boilerplate."""
+    keep, in_case = [], False
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith("use_dest() {"):
+            in_case = True
+        if in_case:
+            keep.append(ln)
+            if s == "}":
+                in_case = False
+            continue
+        if s.startswith("#") or re.match(r"^[A-Z][A-Z0-9_]*=", s) or s.startswith(("export RESTIC_REPOSITORY",
+                                                                                      "OnCalendar=", "ExecStart=")):
+            keep.append(ln)
+    return "\n".join(keep[:160])
+
+
+def debug_report(state: dict, extra_words: list[str] | None = None, root_ok: bool = False) -> str:
+    red = Redactor(extra_words)
+    L: list[str] = []
+
+    def sec(title: str) -> None:
+        L.extend(["", "=" * 78, f"== {title}", "=" * 78])
+
+    def add(text: str) -> None:
+        L.append(red(text))
+
+    def root_read(p: Path) -> str:
+        try:
+            return p.read_text(errors="replace")
+        except OSError:
+            if not root_ok:
+                return "(root only — not read: no sudo)"
+            rc, out = _run_quiet(["sudo", "-n", "cat", str(p)], timeout=15)
+            return out if rc == 0 else "(couldn't read)"
+    sec("backupmanager debug report")
+    osr = ""
+    try:
+        osr = next((ln.split("=", 1)[1].strip('"') for ln in Path("/etc/os-release").read_text().splitlines()
+                    if ln.startswith("PRETTY_NAME=")), "")
+    except OSError:
+        pass
+    add(f"made: {time.strftime('%Y-%m-%d %H:%M %Z')}   version: {APP_VERSION}   debug mode: {'on' if debug_on() else 'off'}")
+    add(f"system: {osr} · kernel {os.uname().release} · python {sys.version.split()[0]}")
+    for tool in ("restic", "rclone", "borg", "kopia", "zfs", "docker", "podman", "systemctl"):
+        if shutil.which(tool):
+            rc, out = _run_quiet([tool, "--version"] if tool not in ("zfs",) else ["zfs", "version"], timeout=10)
+            add(f"  {tool}: {(out.strip().splitlines() or ['?'])[0][:90]}")
+    sec("jobs")
+    for kind, j in all_jobs(state):
+        if kind in ("restic", "borg", "kopia", "tar"):
+            add(f"[{kind}] {j['name']}  schedule={j.get('schedule')}  timer_enabled={j.get('timer_enabled', True)}"
+                f"  tag={j.get('tag', '')}")
+            add(f"    folders: {', '.join(job_sources(j))}")
+            for i, r in enumerate(restic_repos(j), 1):
+                add(f"    dest {i}: {r['repo']}" + "".join(f"  {k}={r[k]}" for k in
+                    ("mode", "disabled", "append_only", "import_existing", "merged_from", "tag") if r.get(k)) +
+                    ("  login-file" if r.get("env_file") else ""))
+        elif kind == "backrest":
+            add(f"[backrest] {j.get('plan_id')} (file name {j['name']})  schedule={j.get('schedule')}  "
+                f"timer_enabled={j.get('timer_enabled', True)}  real_paths={bool(j.get('real_paths'))}")
+            for i, d in enumerate(br_dests(j), 1):
+                add(f"    dest {i}: {d['uri']}  plan={d.get('plan_id')}  tags={d.get('tags')}  paths={d.get('paths')}"
+                    f"  disabled={bool(d.get('disabled'))}  rclone_conf={'yes' if d.get('rclone_conf') else 'no'}"
+                    f"  env_keys={sorted((d.get('env') or {}).keys())}")
+            add(f"    maps: {[(m['host'], m['snap']) for m in j.get('maps') or []]}")
+        elif kind in ("sync", "mount"):
+            add(f"[{kind}] {j.get('name') or j.get('id')}: {j.get('source', j.get('remote', ''))} → "
+                f"{j.get('dest', j.get('mount_point', ''))}  mode={j.get('mode', '')}")
+    for k in ("pbs_jobs", "replications", "snapshot_jobs", "monitors", "rest_servers"):
+        for j in state.get(k, []):
+            add(f"[{k}] " + ", ".join(f"{a}={b}" for a, b in j.items() if a not in ("password", "env") and
+                                      not isinstance(b, (dict, list))))
+    sec("timers")
+    for scope in ("user", "system"):
+        rc, out = _run_quiet(["systemctl"] + (["--user"] if scope == "user" else []) +
+                             ["list-timers", "--all", "--no-pager"], timeout=20)
+        for ln in out.splitlines():
+            if any(x in ln for x in ("backupmanager", "restic-backup", "borg-backup", "kopia-backup", "tar-backup",
+                                     "rclone-")) or ln.startswith("NEXT"):
+                add(f"  [{scope}] {ln.rstrip()}")
+    sec("what the job scripts are set to (settings part)")
+    for kind, j in all_jobs(state):
+        if kind == "restic":
+            p = SCRIPTS_DIR / f"restic-backup-{j['name']}.sh"
+        elif kind in ("borg", "kopia", "tar"):
+            p = backup_script_path(kind, j["name"])
+        elif kind == "backrest":
+            p = ROOT_LIB_DIR / f"{br_unit_base(j)}.sh"
+        else:
+            continue
+        add(f"--- {p}")
+        txt = root_read(p) if kind == "backrest" else (p.read_text(errors="replace") if p.exists() else "(missing)")
+        add(_script_settings(txt))
+    sec("last run of each job (end of its log)")
+    for kind, j in all_jobs(state):
+        if kind not in ("restic", "borg", "kopia", "tar", "backrest"):
+            continue
+        log_dir, slug = _job_logs(kind, j)
+        logs = []
+        try:
+            if kind == "backrest" and root_ok:
+                rc, out = _run_quiet(["sudo", "-n", "sh", "-c", f"ls -1t {shlex.quote(str(log_dir))}/{slug}-*.log "
+                                      "2>/dev/null | head -1"], timeout=10)
+                logs = [Path(out.strip())] if out.strip() else []
+            else:
+                logs = sorted(Path(log_dir).glob(f"{slug}-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)[:1]
+        except OSError:
+            logs = []
+        add(f"--- {j.get('plan_id') or j['name']} ({kind}): {logs[0] if logs else 'no log'}")
+        if logs:
+            txt = root_read(logs[0]) if kind == "backrest" else logs[0].read_text(errors="replace")
+            add("\n".join(txt.splitlines()[-60:]))
+    sec("setup doctor")
+    try:
+        for d in doctor_checks(state):
+            add(f"  {d.get('sev', '')} {d.get('job', '')}: {d.get('what', d.get('problem', ''))}")
+    except Exception as e:  # noqa: BLE001
+        add(f"  (couldn't run: {e})")
+    try:
+        for b in merge_blockers(state):
+            add("  merge: " + b)
+    except Exception:  # noqa: BLE001
+        pass
+    sec("activity (last 40)")
+    try:
+        for ln in ACTIVITY_LOG.read_text(errors="replace").splitlines()[-40:]:
+            add("  " + ln[:400])
+    except OSError:
+        add("  (none)")
+    sec("debug log (last 200 commands)" if debug_on() or DEBUG_LOG.exists() else "debug log: debug mode is off")
+    try:
+        for ln in DEBUG_LOG.read_text(errors="replace").splitlines()[-200:]:
+            add("  " + ln)
+    except OSError:
+        pass
+    L += ["", f"(personal details replaced: {len(red.map)} placeholder(s) like <ip-1>, <bucket-1>, <name-1>; "
+          "password and key files were never read)"]
+    return "\n".join(L) + "\n"
+
+
+
+_DEBUG_HOOK = debug_note
+
+
 def merge_blockers(state: dict) -> list[str]:
     """Jobs that back up the same folders but can't be merged — and why."""
     items = [("restic", j, sorted(_norm_sources(j))) for j in state.get("restic_jobs", [])] + \
@@ -25981,6 +26226,7 @@ class BackupManagerApp(App):
                     yield Button("📄 All Jobs' Files (one list)", id="btn-doctor-files")
                     yield Button("🧭 Find Moved Sources & Destinations", id="btn-doctor-crumbs")
                     yield Button("🔀 Merge All Duplicate Jobs…", id="btn-doctor-mergeall")
+                    yield Button("🐞 Debug Report / Debug Mode…", id="btn-doctor-debug")
                 yield DataTable(id="doctor-table")
             with Vertical(id="view-activity", classes="view-pane"):
                 yield Label("[bold]🕘 Activity log[/bold] — every change made with this tool: jobs added, edited or "
@@ -36033,6 +36279,57 @@ class BackupManagerApp(App):
                 (("▶ Resume watching" if not m.get("enabled", True) else "⏸ Pause (e.g. during maintenance)"), toggle),
                 ("🗑 Remove", lambda: self._confirm(f"Stop watching {m['name']}?", "Its history goes too.", "Remove",
                                                     remove, variant="warning"))]
+
+    # ----- 🐞 debug mode & report -----
+    def _debug_menu(self) -> None:
+        on = debug_on()
+
+        def toggle() -> None:
+            if on:
+                DEBUG_FLAG.unlink(missing_ok=True)
+            else:
+                DEBUG_FLAG.parent.mkdir(parents=True, exist_ok=True)
+                DEBUG_FLAG.write_text(time.strftime("%Y-%m-%d %H:%M"))
+            log_activity("Debug", "Debug mode " + ("off" if on else "on"))
+            self.set_status("🐞 Debug mode is " + ("off." if on else "on — commands the app runs are noted in "
+                                                    f"{DEBUG_LOG}. Do what goes wrong, then 🐞 Make a Debug Report."))
+        self._menu_fns("🐞 Debug" + (" — debug mode is ON" if on else ""), [
+            ("📄 Make a debug report (personal details taken out)…", self._debug_report),
+            (("⏹ Turn debug mode off" if on else "▶ Turn debug mode on — note every command the app runs"), toggle),
+            ("🗑 Clear the debug log", lambda: (DEBUG_LOG.unlink(missing_ok=True), self.set_status("🐞 Cleared.")))])
+
+    def _debug_report(self) -> None:
+        fields = [
+            {"kind": "note", "value": "Writes one text file with what's useful for finding a problem: versions, your "
+                                      "jobs and their destinations, timers, the settings part of each job's script, "
+                                      "the end of each job's last log, Setup Doctor, recent activity and the debug "
+                                      "log. Your user name, home folder, host name, IP addresses, domains, bucket "
+                                      "and remote names, e-mail addresses, webhooks and anything that looks like a "
+                                      "password, token or key are replaced by placeholders (<ip-1>, <bucket-1>…). "
+                                      "Password and key files are never read. You see it before you send it."},
+            {"kind": "input", "id": "extra", "label": "Also hide these words (comma separated, e.g. a domain or a "
+                                                      "server name):", "value": ""},
+            {"kind": "checkbox", "id": "root", "value": True,
+             "label": "Include migrated Backrest plans' scripts and logs (they belong to root — asks for sudo)"}]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            root = bool(v["root"]) and bool(self.state.get("backrest_jobs")) and self._prime_sudo()
+            extra = [w.strip() for w in v["extra"].split(",") if w.strip()]
+            self.set_status("🐞 Writing the debug report…")
+
+            def w() -> None:
+                txt = debug_report(self.state, extra, root)
+                f = Path.home() / f"backupmanager-debug-{time.strftime('%Y-%m-%d_%H%M')}.txt"
+                fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(txt)
+                self.call_from_thread(self._show_text, f"🐞 {f} — read it before sharing", txt)
+                self.call_from_thread(self.set_status, f"🐞 Saved: {f} (only you can read it). Look it over, then "
+                                                       "send it.")
+            self.run_worker(w, thread=True, group="debug")
+        self.push_screen(FormModal("🐞 Debug report", fields, "Make it", "primary"), go)
 
     # ----- 🧭 breadcrumbs: find moved sources / destinations -----
     def _unlock_after_kill(self, repos: set[str]) -> None:
@@ -46398,6 +46695,9 @@ class BackupManagerApp(App):
                 if ev is not None:
                     ev.set()
                     self.set_status("⏹ Stopping after the current job…")
+            return
+        if bid == "btn-doctor-debug":
+            self._debug_menu()
             return
         if bid == "btn-doctor-mergeall":
             self._merge_all()

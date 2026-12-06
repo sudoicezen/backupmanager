@@ -322,6 +322,21 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.19
+
+- **🧪 A more guided lab.**
+  - **Every new step pops up** in backupmanager-lab: what to do, with ▶ Take me there (and a "well done" when an
+    exercise is finished). The side panel stays as the running checklist.
+  - **An instructions window on your own computer** (`lab-guide.py`, started by 🖥 Open lab-main in a new terminal
+    window): it follows your progress on lab-main and always shows the current step in full.
+  - **Windows that come and go with the phases**: it opens a terminal on lab-nas while you set up SSH keys, the
+    SFTP remote, syncs, backups and the Btrfs deployment — each one already watching where your files arrive —
+    and a lab-main terminal watching the pool and drives during the failure exercise; they close when you move on.
+  - **An optional desktop client VM** (lab-desktop, Xfce, logged in automatically): tick it when creating the lab.
+    Its own exercise opens its screen by itself (virt-viewer — offered for install), has you reach the NAS from a
+    file manager, back the desktop up to lab-nas with the normal backupmanager, and restore a deleted file; the
+    screen closes again afterwards.
+
 ### 2026.12.06.18
 
 - **🔀 Merge All Duplicate Jobs** (🩺 Setup Doctor): finds every group of backup jobs of the same kind (restic,

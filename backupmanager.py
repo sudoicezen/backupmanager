@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.18"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.19"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -733,6 +733,10 @@ DEPENDENCIES.extend([
     {"id": "virtinst", "bins": ["virt-install"], "purpose": "Practice lab: creates the VMs from a cloud image",
      "packages": {"apt": "virtinst", "dnf": "virt-install", "pacman": "virt-install", "zypper": "virt-install",
                   "apk": "virt-install"}},
+    {"id": "virt-viewer", "bins": ["virt-viewer", "remote-viewer"],
+     "purpose": "Practice lab: shows the desktop VM's screen",
+     "packages": {"apt": "virt-viewer", "dnf": "virt-viewer", "pacman": "virt-viewer", "zypper": "virt-viewer",
+                  "apk": "virt-viewer"}},
     {"id": "qemu-img", "bins": ["qemu-img"], "purpose": "Practice lab: the VMs' disk files",
      "packages": {"apt": "qemu-utils", "dnf": "qemu-img", "pacman": "qemu-img", "zypper": "qemu-tools",
                   "apk": "qemu-img"}},
@@ -22420,6 +22424,11 @@ To undo: rclone config → s → u (remove the password)."""
 LAB_DIR_DEFAULT = Path.home() / "backupmanager-lab"
 LAB_NET = "192.168.123"
 LAB_VMS = [("main", 10, 3), ("nas", 11, 2), ("cloud", 12, 1)]    # name, last IP octet, extra data disks
+LAB_DESKTOP = ("desktop", 13, 0)                                   # optional: a graphical client computer
+LAB_ALL_VMS = LAB_VMS + [LAB_DESKTOP]
+LAB_DESKTOP_PACKAGES = ["xfce4", "xfce4-terminal", "lightdm", "lightdm-gtk-greeter", "thunar", "mousepad",
+                        "gvfs-backends", "gvfs-fuse", "spice-vdagent", "rclone", "restic", "fuse3", "python3-venv",
+                        "sqlite3", "tree"]
 LAB_IMAGES = {
     "ubuntu": ("Ubuntu 24.04 LTS (has ZFS and Btrfs)", "https://cloud-images.ubuntu.com/noble/current/"
                "noble-server-cloudimg-amd64.img", "ubuntu24.04"),
@@ -22434,10 +22443,10 @@ LAB_PACKAGES = {
 }
 
 
-def lab_user_data(vm: str, distro: str) -> str:
+def lab_user_data(vm: str, distro: str, desktop: bool = False) -> str:
     """cloud-init for one lab VM. @@PUBKEY@@ and @@PW@@ are filled in by lab-up.sh (generated at build time)."""
-    hosts = "\n".join(f"      {LAB_NET}.{ip} lab-{n}" for n, ip, _d in LAB_VMS)
-    pk = LAB_PACKAGES[distro] if vm != "cloud" else ["curl", "ca-certificates"]
+    hosts = "\n".join(f"      {LAB_NET}.{ip} lab-{n}" for n, ip, _d in LAB_ALL_VMS)
+    pk = {"cloud": ["curl", "ca-certificates"], "desktop": LAB_DESKTOP_PACKAGES}.get(vm, LAB_PACKAGES[distro])
     out = ["#cloud-config", f"hostname: lab-{vm}", "manage_etc_hosts: false", "users:", "  - name: lab",
            "    sudo: ALL=(ALL) NOPASSWD:ALL", "    shell: /bin/bash", "    lock_passwd: false",
            "    ssh_authorized_keys:", "      - @@PUBKEY@@",
@@ -22445,14 +22454,20 @@ def lab_user_data(vm: str, distro: str) -> str:
            "chpasswd:", "  expire: false", "  users:", "    - {name: lab, password: '@@PW@@', type: text}",
            "package_update: true", "packages:"] + [f"  - {p}" for p in pk] + [
            "write_files:", "  - path: /etc/hosts.lab", "    content: |", hosts,
-           f"  - path: {LAB_MARKER}", "    content: |", f"      lab-{vm}   # marks this VM as a practice-lab "
+           f"  - path: {LAB_MARKER}", "    content: |", f"      lab-{vm}{' desktop=1' if desktop else ''}   "
+           "# marks this VM as a practice-lab "
            "VM: backupmanager-lab only starts where this file exists AND it's a virtual machine",
            "  - path: /usr/local/bin/backupmanager-lab", "    permissions: '0755'", "    content: |",
            "      #!/bin/sh", "      # the guided practice-lab version of backupmanager (same program, --lab)",
            "      exec \"$HOME/backupmanager.py\" --lab \"$@\""]
     run = ["runcmd:", "  - cat /etc/hosts.lab >> /etc/hosts"]
-    if vm != "cloud":
+    if vm in ("main", "nas"):
         run += ["  - usermod -aG docker lab || true"]
+    if vm == "desktop":   # log straight in to an Xfce desktop as 'lab'
+        out += ["  - path: /etc/lightdm/lightdm.conf.d/50-lab.conf", "    content: |", "      [Seat:*]",
+                "      autologin-user=lab", "      autologin-session=xfce"]
+        run += ["  - groupadd -f autologin", "  - usermod -aG autologin lab",
+                "  - systemctl set-default graphical.target", "  - systemctl restart lightdm || true"]
     if vm == "cloud":
         out += ["  - path: /etc/default/minio", "    permissions: '0600'", "    content: |",
                 "      MINIO_ROOT_USER=labadmin", "      MINIO_ROOT_PASSWORD=@@PW@@", "      MINIO_VOLUMES=/srv/minio",
@@ -22503,7 +22518,7 @@ def lab_cmd(cmd: list[str]) -> list[str]:
 
 def lab_network_xml() -> str:
     hosts = "".join(f"      <host mac='52:54:00:b4:7a:{ip:02x}' name='lab-{n}' ip='{LAB_NET}.{ip}'/>\n"
-                    for n, ip, _d in LAB_VMS)
+                    for n, ip, _d in LAB_ALL_VMS)
     return (f"<network>\n  <name>bmlab</name>\n  <forward mode='nat'/>\n  <bridge name='virbr-bmlab' stp='on'/>\n"
             f"  <ip address='{LAB_NET}.1' netmask='255.255.255.0'>\n    <dhcp>\n"
             f"      <range start='{LAB_NET}.100' end='{LAB_NET}.200'/>\n{hosts}    </dhcp>\n  </ip>\n</network>\n")
@@ -22519,12 +22534,13 @@ ip_of() { case "$1" in @@IPCASE@@ esac; }
 
 
 def lab_files(distro: str = "ubuntu", ram_mb: int = 2048, root_gb: int = 20, data_gb: int = 5,
-              bm_script: str = "") -> dict[str, str]:
+              bm_script: str = "", desktop: bool = False) -> dict[str, str]:
     """Every file of the lab folder: plain scripts you can read, run and delete without backupmanager."""
     name, url, osinfo = LAB_IMAGES[distro]
-    ipcase = " ".join(f"{n}) echo {LAB_NET}.{ip} ;;" for n, ip, _d in LAB_VMS)
-    common = LAB_COMMON_SH.replace("@@VMS@@", " ".join(n for n, _i, _d in LAB_VMS)).replace("@@IPCASE@@", ipcase)
-    vm_lines = "\n".join(f"build_vm {n} {ip:02x} {d}" for n, ip, d in LAB_VMS)
+    vms = LAB_VMS + ([LAB_DESKTOP] if desktop else [])
+    ipcase = " ".join(f"{n}) echo {LAB_NET}.{ip} ;;" for n, ip, _d in LAB_ALL_VMS)
+    common = LAB_COMMON_SH.replace("@@VMS@@", " ".join(n for n, _i, _d in vms)).replace("@@IPCASE@@", ipcase)
+    vm_lines = "\n".join(f"build_vm {n} {ip:02x} {d}" + (" gui" if n == "desktop" else "") for n, ip, d in vms)
     up = "#!/usr/bin/env bash\n# backupmanager practice lab — builds 3 throw-away VMs (libvirt/KVM).\n" + common + r'''
 for t in virsh virt-install qemu-img curl ssh-keygen ssh; do
     command -v "$t" >/dev/null || { echo "Missing: $t — see README-LAB.md (Prerequisites)."; exit 1; }
@@ -22544,8 +22560,9 @@ if ! $VIRSH net-info bmlab >/dev/null 2>&1; then
     $VIRSH net-define network.xml && $VIRSH net-autostart bmlab
 fi
 $VIRSH net-start bmlab >/dev/null 2>&1 || true
-build_vm() {   # name, mac/ip byte (hex), number of extra data disks
-    local n=$1 mac=$2 nd=$3 disks=()
+build_vm() {   # name, mac/ip byte (hex), number of extra data disks, [gui]
+    local n=$1 mac=$2 nd=$3 gui=${4:-} disks=() look=(--graphics none) mem=@@RAM@@
+    if [ "$gui" = gui ]; then look=(--graphics spice --video virtio --channel spicevmc); mem=$(( mem < 3072 ? 3072 : mem )); fi
     if $VIRSH dominfo "lab-$n" >/dev/null 2>&1; then
         if [ "$($VIRSH domstate "lab-$n" 2>/dev/null)" != running ]; then
             $VIRSH start "lab-$n" >/dev/null && echo "lab-$n started"
@@ -22561,10 +22578,10 @@ build_vm() {   # name, mac/ip byte (hex), number of extra data disks
         disks+=(--disk "path=$POOL/lab-$n-data$i.qcow2,bus=virtio,serial=lab-$n-data$i")
     done
     sed -e "s|@@PUBKEY@@|$PUB|" -e "s|@@PW@@|$PW|g" "user-data-$n.yaml" > "/tmp/bmlab-$n.yaml"
-    virt-install --connect qemu:///system --name "lab-$n" --memory @@RAM@@ --vcpus 2 --import \
+    virt-install --connect qemu:///system --name "lab-$n" --memory "$mem" --vcpus 2 --import \
         --disk "path=$POOL/lab-$n.qcow2,bus=virtio" "${disks[@]}" \
         --network "network=bmlab,mac=52:54:00:b4:7a:$mac" --osinfo @@OSINFO@@ \
-        --cloud-init "user-data=/tmp/bmlab-$n.yaml" --graphics none --noautoconsole
+        --cloud-init "user-data=/tmp/bmlab-$n.yaml" "${look[@]}" --noautoconsole
     rm -f "/tmp/bmlab-$n.yaml"
 }
 ''' + vm_lines + r'''
@@ -22579,9 +22596,12 @@ for n in $VMS; do
 done
 BM="${BM_SCRIPT:-@@BM@@}"
 if [ -n "$BM" ] && [ -f "$BM" ]; then
-    scp -q -i id_lab -o UserKnownHostsFile=known_hosts "$BM" "lab@$(ip_of main):backupmanager.py"
-    ssh -i id_lab -o UserKnownHostsFile=known_hosts "lab@$(ip_of main)" chmod +x backupmanager.py
-    echo "    backupmanager copied to lab-main (~/backupmanager.py)"
+    for n in $VMS; do
+        [ "$n" = main ] || [ "$n" = desktop ] || continue
+        scp -q -i id_lab -o UserKnownHostsFile=known_hosts "$BM" "lab@$(ip_of "$n"):backupmanager.py"
+        ssh -i id_lab -o UserKnownHostsFile=known_hosts "lab@$(ip_of "$n")" chmod +x backupmanager.py
+        echo "    backupmanager copied to lab-$n (~/backupmanager.py)"
+    done
 fi
 cat <<EOF
 
@@ -22635,7 +22655,8 @@ case "${1:-}" in
     --list) for n in $VMS; do echo "lab-$n:"; $VIRSH snapshot-list "lab-$n" --name; done ;;
     --revert) for n in $VMS; do $VIRSH snapshot-revert "lab-$n" "${2:?name}" --running && echo "lab-$n reverted"; done ;;
     "") echo "usage: ./lab-snapshot.sh NAME | --revert NAME | --list"; exit 1 ;;
-    *) for n in $VMS; do $VIRSH snapshot-create-as "lab-$n" "$1" >/dev/null && echo "lab-$n: snapshot $1"; done ;;
+    *) for n in $VMS; do $VIRSH dominfo "lab-$n" >/dev/null 2>&1 || continue
+           $VIRSH snapshot-create-as "lab-$n" "$1" >/dev/null && echo "lab-$n: snapshot $1"; done ;;
 esac
 '''
     sshs = "#!/usr/bin/env bash\n# ./lab-ssh.sh main|nas|cloud [command]\n" + common + r'''
@@ -22644,8 +22665,9 @@ exec ssh -t -i id_lab -o UserKnownHostsFile=known_hosts "lab@$(ip_of "$n")" "$@"
 '''
     files = {"lab-up.sh": up, "lab-down.sh": down, "lab-rebuild.sh": rebuild, "lab-snapshot.sh": snap,
              "lab-ssh.sh": sshs, "network.xml": lab_network_xml(), "README-LAB.md": lab_readme(distro)}
-    for n, _ip, _d in LAB_VMS:
-        files[f"user-data-{n}.yaml"] = lab_user_data(n, distro)
+    for n, _ip, _d in vms:
+        files[f"user-data-{n}.yaml"] = lab_user_data(n, distro, desktop)
+    files["lab-guide.py"] = lab_guide_py()
     return files
 
 
@@ -22704,6 +22726,16 @@ LAB_EXERCISES: list[dict] = [
          "sync:lab-sftp"),
         ("A two-way sync (bisync) ~/shared ↔ lab-local:shared. Change a file on each side and run it.",
          "view-syncs", "bisync:lab-local")]},
+    {"id": "desktop", "title": "A desktop computer joins (graphical)", "where": "lab-desktop — its screen opens by itself",
+     "tasks": [
+        ("The lab-desktop window opened on your computer: an Xfce desktop, logged in as lab. Open the file manager, "
+         "press Ctrl+L and type  sftp://lab@lab-nas/  — the NAS seen from a desktop (password: the lab password). "
+         "Tick when you see its files.", "view-home", ""),
+        ("On lab-desktop open a Terminal and run  ./backupmanager.py  (the normal version). Rclone › Remote Setup: "
+         "an SFTP remote 'lab-sftp' to lab-nas. Then Home › 🚀 Set Up My First Backup: Documents → ☁️ lab-sftp. "
+         "Run it — the lab-nas terminal shows it arrive in ~/backups.", "view-home", ""),
+        ("Delete a file in ~/Documents on lab-desktop and get it back with 🔎 Find a File in Any Backup. Tick when "
+         "it's back.", "view-home", "")]},
     {"id": "backup", "title": "Backups: restic to two places, borg over SSH", "where": "lab-main", "tasks": [
         ("Restic: back up /tank/data to /mnt/usb/restic.", "view-restic", "restic:/mnt/usb"),
         ("Add a second destination to it: lab-s3:backups/restic (🗂️ Destinations).", "view-restic",
@@ -22864,6 +22896,181 @@ def lab_fault_run(action: str) -> tuple[bool, str]:
 
 
 
+LAB_PROGRESS = CONFIG_DIR / "lab-progress.json"    # written by backupmanager-lab on lab-main, read by lab-guide.py
+
+# Extra windows per exercise, opened on YOUR computer by lab-guide.py and closed when you move on:
+# terminals: (lab VM, command shown in it — Ctrl+C gives a normal shell), gui: the desktop VM's screen
+LAB_PHASE_WINDOWS: dict[str, dict] = {
+    "ssh": {"terminals": [("nas", "echo 'This is lab-nas. Your key from lab-main appears here when you set it up:'; "
+                                  "watch -n2 cat ~/.ssh/authorized_keys")]},
+    "rclone": {"terminals": [("nas", "echo 'lab-nas: files written through the lab-sftp remote show up here'; "
+                                     "watch -n3 'ls -la ~'")]},
+    "sync": {"terminals": [("nas", "watch -n2 'tree -a -L 3 ~/sync 2>/dev/null || echo waiting for the first sync…'")]},
+    "desktop": {"gui": True, "terminals": [("nas", "watch -n3 'tree -L 2 ~/backups 2>/dev/null || "
+                                                   "echo waiting for the desktop backup…'")]},
+    "backup": {"terminals": [("nas", "watch -n5 'du -sh ~/borg 2>/dev/null || echo no borg repository yet'")]},
+    "deploy": {"terminals": [("nas", "echo 'lab-nas — its blank disks:'; lsblk -o NAME,SIZE,SERIAL,FSTYPE,MOUNTPOINT")]},
+    "faults": {"terminals": [("main", "echo 'lab-main — pool and drives, live:'; "
+                                      "watch -n3 'zpool status -x; echo; lsblk -o NAME,SIZE,SERIAL,MOUNTPOINT'")]},
+}
+
+LAB_TERM_SRC = r'''
+def term_cmd(title, argv):
+    """A new terminal window running argv (None if there's no graphical session or no terminal program)."""
+    import os, shutil
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return None
+    de = (os.environ.get("XDG_CURRENT_DESKTOP") or "").lower()
+    order = ["kitty", "alacritty", "foot", "wezterm", "konsole", "xfce4-terminal", "mate-terminal",
+             "gnome-terminal", "xterm", "x-terminal-emulator"]
+    for want, first in (("gnome", "gnome-terminal"), ("kde", "konsole"), ("xfce", "xfce4-terminal"),
+                        ("mate", "mate-terminal")):
+        if want in de:
+            order.remove(first)
+            order.insert(0, first)
+    t = {"kitty": ["kitty", "--title", title], "alacritty": ["alacritty", "--title", title, "-e"],
+         "foot": ["foot", "--title", title], "wezterm": ["wezterm", "start", "--"],
+         "konsole": ["konsole", "-p", "tabtitle=" + title, "-e"],
+         "xfce4-terminal": ["xfce4-terminal", "--disable-server", "--title=" + title, "-x"],
+         "mate-terminal": ["mate-terminal", "--disable-factory", "--title=" + title, "-x"],
+         "gnome-terminal": ["gnome-terminal", "--wait", "--title=" + title, "--"],
+         "xterm": ["xterm", "-T", title, "-e"], "x-terminal-emulator": ["x-terminal-emulator", "-T", title, "-e"]}
+    for name in order:
+        if shutil.which(name):
+            return t[name] + list(argv)
+    return None
+'''
+exec(LAB_TERM_SRC)   # defines term_cmd() here too (the same code goes into lab-guide.py)
+
+
+def lab_guide_py() -> str:
+    ips = {n: f"{LAB_NET}.{ip}" for n, ip, _d in LAB_ALL_VMS}
+    return ('#!/usr/bin/env python3\n'
+            '"""backupmanager practice lab — the instructions window.\n\n'
+            'Runs on YOUR computer next to the lab. It follows backupmanager-lab on lab-main, shows the current step,\n'
+            'and opens (and closes again) the extra windows a phase needs: SSH terminals to the other lab VMs and the\n'
+            'desktop VM\'s screen. Ctrl+C closes it and every window it opened."""\n'
+            'import json, os, shutil, signal, subprocess, sys, textwrap, time\n'
+            + LAB_TERM_SRC + '\n'
+            f'IPS = {json.dumps(ips)}\n'
+            f'PROGRESS = "~/.config/backupmanager/{LAB_PROGRESS.name}"\n' + r'''
+HERE = os.path.dirname(os.path.abspath(__file__))
+SSH = ["ssh", "-i", os.path.join(HERE, "id_lab"), "-o", "UserKnownHostsFile=" + os.path.join(HERE, "known_hosts"),
+       "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=5"]
+windows = {}     # key -> Popen
+
+
+def fetch():
+    try:
+        r = subprocess.run(SSH + ["-o", "BatchMode=yes", "lab@" + IPS["main"], "cat " + PROGRESS],
+                           capture_output=True, text=True, timeout=20)
+        return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+
+
+def close(key):
+    p = windows.pop(key, None)
+    if p and p.poll() is None:
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def open_window(key, argv):
+    try:
+        windows[key] = subprocess.Popen(argv, start_new_session=True, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def sync_windows(p, notes):
+    want = {}
+    for host, cmd in p.get("terminals") or []:
+        if host not in IPS:
+            continue
+        argv = term_cmd("lab-" + host + " (lab guide)", SSH + ["-t", "lab@" + IPS[host],
+                                                                (cmd + "; " if cmd else "") + "exec bash -l"])
+        if argv is None:
+            notes.append("In another terminal:  " + os.path.join(HERE, "lab-ssh.sh") + " " + host)
+            continue
+        want["ssh:" + host + ":" + cmd] = argv
+    if p.get("gui"):
+        if shutil.which("virt-viewer") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            subprocess.run(["virsh", "-c", "qemu:///system", "start", "lab-desktop"], capture_output=True)
+            want["gui"] = ["virt-viewer", "-c", "qemu:///system", "--wait", "--reconnect", "lab-desktop"]
+        else:
+            notes.append("The desktop VM: open it with  virt-viewer -c qemu:///system lab-desktop  "
+                         "(or virt-manager)")
+    for key in list(windows):          # this phase is over: close what it opened
+        if key not in want:
+            close(key)
+    for key, argv in want.items():     # (a window you closed yourself stays closed until the next phase)
+        if key not in windows:
+            open_window(key, argv)
+
+
+def draw(p, notes):
+    w = max(40, shutil.get_terminal_size().columns - 2)
+    out = ["\033[2J\033[H"]
+    if not p:
+        out.append("🧪 backupmanager practice lab\n\nWaiting for backupmanager-lab on lab-main…\n"
+                   "(start it with 🖥 Open lab-main, or ./lab-ssh.sh main backupmanager-lab)")
+    else:
+        out.append("\033[1m🧪 Lab %d/%d: %s\033[0m\n" % (p["pos"] + 1, p["total"], p["title"]))
+        out.append("\033[2m%s\033[0m\n\n" % p.get("where", ""))
+        for st in p.get("steps", []):
+            mark = "✅" if st["done"] else ("👉" if st["current"] else "⬜")
+            body = textwrap.fill(st["text"], w - 4, subsequent_indent="    ")
+            out.append(("\033[1m" if st["current"] else "") + mark + " " + body + "\033[0m\n\n")
+        if p.get("finished"):
+            out.append("\033[32mThis exercise is finished — ▶▶ in backupmanager-lab for the next one.\033[0m\n\n")
+        opened = [k.split(":")[1] for k in windows if k.startswith("ssh:")] + (["desktop screen"] if "gui" in windows else [])
+        if opened:
+            out.append("\033[2mOpen for this exercise: " + ", ".join("lab-" + o if o != "desktop screen" else o
+                                                                     for o in opened) + " — closed when you move on.\033[0m\n")
+    for n in notes:
+        out.append("\n" + textwrap.fill(n, w) + "\n")
+    out.append("\n\033[2mCtrl+C closes this window and the ones it opened.\033[0m")
+    sys.stdout.write("".join(out))
+    sys.stdout.flush()
+
+
+def main():
+    last = None
+    try:
+        while True:
+            p = fetch()
+            notes = []
+            if p:
+                sync_windows(p, notes)
+            key = json.dumps(p, sort_keys=True) + "|".join(notes) + str(sorted(windows))
+            if key != last:
+                draw(p, notes)
+                last = key
+            time.sleep(2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for k in list(windows):
+            close(k)
+
+
+if __name__ == "__main__":
+    main()
+''')
+
+
+def lab_has_desktop() -> bool:
+    try:
+        return "desktop=1" in LAB_MARKER.read_text()
+    except OSError:
+        return False
+
+
+
 def lab_env_ok() -> tuple[bool, str]:
     """backupmanager-lab only runs inside a practice-lab VM: a virtual machine (not a container, not real
     hardware) that carries the lab marker. Both must be true; there's no override."""
@@ -22967,6 +23174,7 @@ accounts or backups.
 |---|---|---|---|
 | lab-main | {LAB_NET}.10 | 3 | the 'new computer' you set up from scratch (ZFS mirror + a pretend USB drive) |
 | lab-nas | {LAB_NET}.11 | 2 | a second computer: SSH, Btrfs RAID1, borg and SFTP target |
+| lab-desktop (optional) | {LAB_NET}.13 | – | a graphical client computer (Xfce); its screen opens in its exercise |
 | lab-cloud | {LAB_NET}.12 | 1 | the pretend cloud: MinIO (S3), buckets `backups` and `locked` (Object Lock); and the alert inbox (ntfy, http://{LAB_NET}.12:8080/lab-alerts) |
 
 User `lab` on every VM; its password is in `lab-password`, the SSH key in `id_lab`.
@@ -22986,6 +23194,11 @@ User `lab` on every VM; its password is in `lab-password`, the SSH key in `id_la
     ./lab-snapshot.sh NAME # snapshot all three; --revert NAME, --list
     ./lab-rebuild.sh main  # wipe one VM back to blank (the disaster drill)
     ./lab-down.sh          # remove everything (--all: also the downloaded image)
+    python3 lab-guide.py   # the instructions window (🖥 Open lab-main starts it for you)
+
+`lab-guide.py` runs on your computer next to the lab: it shows the step you're on in backupmanager-lab, and opens
+the windows each phase needs — a terminal on lab-nas while you set up SSH, SFTP, syncs and backups to it, the
+desktop VM's screen for the desktop exercise — and closes them again when you move on.
 
 ## Without libvirt (VirtualBox, Proxmox, VMware, Hyper-V, UTM…)
 
@@ -32736,6 +32949,9 @@ class BackupManagerApp(App):
             {"kind": "select", "id": "data", "label": "Size of each blank disk:", "value": str(cur.get("data", 5)),
              "options": [("2 GB", "2"), ("5 GB", "5"), ("10 GB", "10")]},
             {"kind": "checkbox", "id": "copy", "value": True, "label": "Copy this backupmanager into lab-main"},
+            {"kind": "checkbox", "id": "desktop", "value": bool(cur.get("desktop")),
+             "label": "Also a desktop client VM (lab-desktop: Xfce, its screen opens in its exercise — 3 GB more "
+                      "memory, ~1 GB download inside it)"},
         ]
 
         def validate(v: dict) -> str | None:
@@ -32751,7 +32967,7 @@ class BackupManagerApp(App):
                 return
             d = Path(os.path.expanduser(v["dir"].strip()))
             files = lab_files(v["distro"], int(v["ram"]), 20, int(v["data"]),
-                              str(running_script_path()) if v["copy"] else "")
+                              str(running_script_path()) if v["copy"] else "", bool(v.get("desktop")))
             try:
                 d.mkdir(parents=True, exist_ok=True)
                 for name, text in files.items():
@@ -32760,7 +32976,8 @@ class BackupManagerApp(App):
             except OSError as e:
                 self._result("🧪 Practice lab", False, f"Couldn't write {d}: {e.strerror or e}")
                 return
-            self.state["lab"] = {"dir": str(d), "distro": v["distro"], "ram": int(v["ram"]), "data": int(v["data"])}
+            self.state["lab"] = {"dir": str(d), "distro": v["distro"], "ram": int(v["ram"]), "data": int(v["data"]),
+                                 "desktop": bool(v.get("desktop"))}
             save_state(self.state)
             log_activity("Lab", f"Practice lab folder written: {d}")
             self._lab_show()
@@ -32772,8 +32989,9 @@ class BackupManagerApp(App):
 
     def _lab_preflight(self, then) -> None:
         """Before building: tools installed (offers to install them), libvirt running, you allowed to use it, KVM."""
-        if not self.require_dep_ids(["libvirt", "virtinst", "qemu-img", "curl", "ssh"],
-                                    "Building the practice lab"):
+        deps = ["libvirt", "virtinst", "qemu-img", "curl", "ssh"] + \
+            (["virt-viewer"] if (self.state.get("lab") or {}).get("desktop") and graphical_session() else [])
+        if not self.require_dep_ids(deps, "Building the practice lab"):
             return
         self._lab_preflight_check(then)
 
@@ -32853,11 +33071,25 @@ class BackupManagerApp(App):
                           "computer, the lab VMs stay off). Start the lab now? (▶ Build / Start It — the VMs "
                           "that exist are just started.)", "▶ Start the lab", self._lab_up, "primary")
             return
+        guide = d / "lab-guide.py"
+        if not guide.exists():   # labs made before the guide window existed
+            guide.write_text(lab_guide_py())
+            guide.chmod(0o755)
+        win = term_cmd("🧪 Lab instructions", lab_cmd([sys.executable, str(guide)]))
+        if win and not (getattr(self, "_lab_guide_proc", None) and self._lab_guide_proc.poll() is None):
+            try:
+                self._lab_guide_proc = subprocess.Popen(win, start_new_session=True, stdout=subprocess.DEVNULL,
+                                                        stderr=subprocess.DEVNULL, cwd=str(d))
+            except OSError:
+                win = None
         steps = []
         me = running_script_path()
         if me.exists():
             steps.append(["scp", "-q", *ssh, str(me), f"lab@{ip}:backupmanager.py"])
         with self.suspend():
+            if not win:
+                print(f"\n📋 For the instructions window, open another terminal and run:\n     python3 {guide}\n",
+                      flush=True)
             print(f"\n🧪 Connecting to lab-main ({ip}) and starting backupmanager-lab (the guided version) there.\n"
                   "   Quit it (q) or log out to come back here. The first start sets up its Python packages.\n",
                   flush=True)
@@ -32888,7 +33120,8 @@ class BackupManagerApp(App):
             pw = (d / "lab-password").read_text().strip()
         except OSError:
             pass
-        rows = "\n".join(f"  lab-{n:6} {LAB_NET}.{ip:<4}  ssh: {d}/lab-ssh.sh {n}" for n, ip, _x in LAB_VMS)
+        vms = LAB_VMS + ([LAB_DESKTOP] if (self.state.get("lab") or {}).get("desktop") else [])
+        rows = "\n".join(f"  lab-{n:8} {LAB_NET}.{ip:<4}  ssh: {d}/lab-ssh.sh {n}" for n, ip, _x in vms)
         self._show_text("🔑 Lab connection details", f"{rows}\n\nUser: lab    Password: {pw or '(made by lab-up.sh)'}\n"
                         f"SSH key: {d}/id_lab\n\nPretend cloud (MinIO, S3):\n  endpoint  http://{LAB_NET}.12:9000\n"
                         f"  access key labadmin   secret: the password above\n  buckets   backups, locked "
@@ -32958,8 +33191,26 @@ class BackupManagerApp(App):
             body = text if i == cur else (text[:70] + ("…" if len(text) > 70 else ""))
             lines.append(f"{mark} {body}" + ("" if cid or i != cur else "  [dim](tick ✔ when done)[/dim]"))
             lines.append("")
+        no_desk = ex["id"] == "desktop" and not lab_has_desktop()
+        if no_desk:
+            lines.insert(2, "[yellow]This lab has no desktop VM (tick 'desktop client' when creating the lab). "
+                            "▶▶ skips it.[/yellow]")
         if cur is None:
             lines.append("[green]All done here — ▶▶ for the next exercise.[/green]")
+        win = {} if no_desk else LAB_PHASE_WINDOWS.get(ex["id"], {})
+        prog = {"pos": pos, "total": len(LAB_EXERCISES), "title": ex["title"], "where": ex["where"],
+                "finished": cur is None, "terminals": [list(t) for t in win.get("terminals", [])],
+                "gui": bool(win.get("gui")), "updated": time.time(),
+                "steps": [{"text": t, "done": self._tutor_done(ex, i), "current": i == cur}
+                          for i, (t, _v, _c) in enumerate(ex["tasks"])]}
+        try:
+            LAB_PROGRESS.parent.mkdir(parents=True, exist_ok=True)
+            tmp = LAB_PROGRESS.with_suffix(".tmp")
+            tmp.write_text(json.dumps(prog))
+            tmp.replace(LAB_PROGRESS)
+        except OSError:
+            pass
+        self._tutor_popup(ex, cur)
         done = sum(e["id"] in (self.state.get("lab_done") or []) for e in LAB_EXERCISES)
         lines.append(f"[dim]{done} of {len(LAB_EXERCISES)} exercises finished · checks refresh by themselves[/dim]")
         try:
@@ -32982,8 +33233,32 @@ class BackupManagerApp(App):
                 self.state["lab_done"] = sorted(set(self.state.get("lab_done") or []) | {ex["id"]})
                 save_state(self.state)
                 self.notify(f"🧪 Exercise finished: {ex['title']}", timeout=8)
-            self._tutor_render()
+            self._tutor_render()      # (also shows a waiting step pop-up, once no dialog is open)
         self.call_from_thread(after)
+
+    def _tutor_popup(self, ex: dict, cur: int | None) -> None:
+        """A new step: show it in the middle of the screen (once), with a button to the right page."""
+        key = (ex["id"], cur)
+        if key == getattr(self, "_tutor_shown", None) or "PYTEST_CURRENT_TEST" in os.environ and \
+                not getattr(self, "_tutor_popups_in_tests", False):
+            return
+        if len(self.screen_stack) > 1:      # a dialog is open: show it when that's closed
+            return
+        self._tutor_shown = key
+        pos = LAB_EXERCISES.index(ex)
+        if cur is None:
+            body = f"✅ Exercise {pos + 1} — {ex['title']} — is finished.\n\n▶▶ in the guide panel for the next one."
+            self.push_screen(FormModal("🧪 Well done", [{"kind": "note", "value": body}], "▶▶ Next exercise",
+                                       "success"), lambda v: v is not None and self._tutor_button("next"))
+            return
+        text, view, cid = ex["tasks"][cur]
+        first = cur == 0
+        body = ((f"[bold]Exercise {pos + 1}: {ex['title']}[/bold]\n[dim]{ex['where']}[/dim]\n\n" if first else "") +
+                f"[bold]Step {cur + 1} of {len(ex['tasks'])}[/bold]\n\n{text}\n\n" +
+                ("[dim]This step ticks itself once it's done.[/dim]" if cid else
+                 "[dim]Tick ✔ in the guide panel when it's done.[/dim]"))
+        self.push_screen(FormModal("🧪 Your next step", [{"kind": "note", "value": body}], "▶ Take me there",
+                                   "primary"), lambda v: v is not None and self._switch_to_view(view))
 
     def _tutor_button(self, act: str) -> None:
         ex, cur = self._tutor_current()

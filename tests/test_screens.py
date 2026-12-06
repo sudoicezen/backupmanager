@@ -578,10 +578,16 @@ async def test_lab_guide_panel(bm):
                 if "start" in (app.state.get("lab_done") or []):
                     break
             assert "start" in app.state["lab_done"]
+            import json
+            prog = json.loads(bm.LAB_PROGRESS.read_text())
+            assert prog["title"] and prog["steps"]
             app._tutor_button("next")
             app._tutor_button("go")
             await pilot.pause(0.2)
             assert app.current_view == "view-ssh"
+            app._tutor_render()
+            prog = json.loads(bm.LAB_PROGRESS.read_text())
+            assert prog["terminals"] and prog["terminals"][0][0] == "nas"     # the SSH phase opens lab-nas
     finally:
         bm.LAB_MODE = False
         bm.refresh_hidden_views({"plugins_enabled": sorted(bm.PLUGINS)})
@@ -634,3 +640,29 @@ def test_merge_groups_and_plan(tmp_path):
     for o in others:
         BM.merge_jobs(keep, o, sched, "common", "backup", "restic")
     assert len(BM.restic_repos(keep)) == 3 and keep["excludes"] == "*.tmp"
+
+
+def test_lab_guide_window_and_desktop(tmp_path):
+    import subprocess
+    import sys
+    f = BM.lab_files("ubuntu", 2048, 20, 5, "", desktop=True)
+    assert "user-data-desktop.yaml" in f and "build_vm desktop 0d 0 gui" in f["lab-up.sh"]
+    assert "autologin-user=lab" in f["user-data-desktop.yaml"] and "desktop=1" in f["user-data-main.yaml"]
+    assert subprocess.run(["bash", "-n", "-c", f["lab-up.sh"]]).returncode == 0
+    g = tmp_path / "lab-guide.py"
+    g.write_text(f["lab-guide.py"])
+    assert subprocess.run([sys.executable, "-m", "py_compile", str(g)]).returncode == 0
+    assert "user-data-desktop.yaml" not in BM.lab_files("ubuntu")          # only when asked for
+    ids = [e["id"] for e in BM.LAB_EXERCISES]
+    assert all(k in ids for k in BM.LAB_PHASE_WINDOWS)
+    assert BM.LAB_PHASE_WINDOWS["ssh"]["terminals"][0][0] == "nas" and BM.LAB_PHASE_WINDOWS["desktop"]["gui"]
+    import os
+    env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+    old = dict(os.environ)
+    os.environ.clear()
+    os.environ.update(env)
+    try:
+        assert BM.term_cmd("x", ["true"]) is None                          # no screen: no windows
+    finally:
+        os.environ.clear()
+        os.environ.update(old)

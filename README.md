@@ -334,6 +334,7 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
   a job that's scheduled but whose timer isn't on is ⚠️ "scheduled, but it won't actually run then". Its fix
   ("Turn the timer on") is now remembered, so saving the job later keeps it on. A Backrest plan's timer that's
   switched off is now really off after saving, too.
+- Fixed: the live log could crash the app when a dialog was open the moment new log lines arrived.
 
 ### 2026.12.06.30
 

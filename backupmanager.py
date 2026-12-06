@@ -25976,7 +25976,10 @@ class BackupManagerApp(App):
             pending = pending[-self.LOG_FLUSH_MAX_LINES:]
             pending.insert(0, f"[dim]… {skipped} earlier line(s) skipped in this burst "
                               "(the last 2,500 lines are kept for Copy / Select mode) …[/dim]")
-        self.query_one("#log-viewer", RichLog).write("\n".join(pending))
+        try:   # a dialog in front: the log isn't on the active screen — keep the lines for the next flush
+            self.screen_stack[0].query_one("#log-viewer", RichLog).write("\n".join(pending))
+        except (NoMatches, IndexError):
+            self._log_pending[:0] = pending
 
     def _sync_selectable_log_view(self) -> None:
         ta = self.query_one("#log-selectable", TextArea)
@@ -27611,7 +27614,10 @@ class BackupManagerApp(App):
 
         self.raw_log_buffer.clear()
         self._log_pending.clear()
-        self.query_one("#log-viewer", RichLog).clear()
+        try:
+            self.screen_stack[0].query_one("#log-viewer", RichLog).clear()
+        except (NoMatches, IndexError):
+            pass
         if self.select_mode:
             self.query_one("#log-selectable", TextArea).load_text("")
 

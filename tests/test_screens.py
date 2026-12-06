@@ -224,3 +224,30 @@ def test_restore_kit_embedded_matches_tools_copy():
     assert BM.RESTORE_KIT_SH == kit, "run /tmp/work/embed_kit.py: the embedded restore script is out of date"
     import subprocess
     assert subprocess.run(["bash", "-n", "-c", kit]).returncode == 0
+
+
+def test_hand_edit_guard_and_artifacts():
+    job = {"name": "hg", "repo": "/tmp/hg-repo", "password_file": "", "sources": ["/tmp"]}
+    st = {"restic_jobs": [job]}
+    script = BM.SCRIPTS_DIR / "restic-backup-hg.sh"
+
+    def gen(job, state):
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("#!/bin/bash\necho generated\n")
+        return True, "ok"
+    g = BM._guard(lambda job, state, *a, **k: ("restic", job, state), gen)
+    g(job, st)
+    script.write_text("#!/bin/bash\necho my edit\n")          # the user edits it
+    BM.HAND_EDIT_EVENTS.clear()
+    g(job, st)                                                 # saving the job again
+    assert BM.HAND_EDIT_EVENTS and "my edit" in BM.Path(BM.HAND_EDIT_EVENTS[0]["copy"]).read_text()
+    assert "generated" in script.read_text()
+    db = BM._gen_db()
+    db.setdefault("pinned", {})[str(script)] = True
+    BM._gen_save(db)
+    script.write_text("#!/bin/bash\necho my edit 2\n")
+    g(job, st)
+    assert "my edit 2" in script.read_text()                   # pinned: kept
+    txt = BM.artifacts_text(st, "restic", job)
+    assert "restic-backup-hg.sh" in txt and "systemctl --user start restic-backup-hg.service" in txt
+    assert isinstance(BM.doctor_checks(st), list)

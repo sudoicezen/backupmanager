@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.05.2"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.05.3"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -321,6 +321,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     "cat-system": [
         ("Live Service & Sync Logs", "view-logs"),
         ("🕘 Activity Log: What Changed (and Undo)", "view-activity"),
+        ("🩺 Setup Doctor: Is Everything Still Wired Up?", "view-doctor"),
         ("Config Backup & Restore (reinstall / new PC)", "view-cfgbak"),
         ("Check for Updates", "view-updates"),
         ("Tool Updates (rclone, restic, ZFS…)", "view-toolupdates"),
@@ -13912,6 +13913,23 @@ backupmanager version it has.
 
 Hosts with password logins can't be checked — set up a key on the SSH page first.
 """,
+    "view-doctor": """
+# Setup Doctor
+
+Checks that everything backupmanager set up still fits together — the plain files it wrote are the real
+setup, so this is what keeps it trustworthy:
+
+* every job's script and systemd unit files exist (❌ → 🔄 rewrite them from the job's settings)
+* timers are on, nothing has failed, mounts are running (🔧 turn on / start / show the log)
+* the rclone remotes a job uses still exist
+* password files exist, aren't empty and are private (🔧 chmod 600)
+* cron-run syncs still have their crontab line; mount points exist
+* ✋ files you've edited by hand — that's fine: when a job is saved, backupmanager keeps a copy of your version
+  first and asks whether to put it back (or to always keep it)
+
+**Enter** on a line to fix it, or to see **📄 what that job is made of** — every file, and how to run it by hand
+without backupmanager. The same 📄 is in every job's own menu (Enter on a job).
+""",
     "view-activity": """
 # Activity Log
 
@@ -15023,6 +15041,7 @@ def add_progress_to_restic_scripts(sudo: bool = False) -> int:
                 i = t.index("\nLOCK_FILE=")
                 j = t.index("\n", i + 1) + 1
                 f.write_text(t[:j] + line + t[j:])
+                gen_rehash(f, t)
                 n += 1
             except (OSError, ValueError):
                 continue
@@ -15380,11 +15399,13 @@ def add_pre_hook_to_scripts(sudo: bool = False) -> int:
                     i = t.index("# Steps that run before the backup")
                     lim = str(HOOKS_DIR / f"{f.stem}.limits.sh")
                     f.write_text(t[:i] + f'LIMITS="{lim}"\nif [[ -f "$LIMITS" ]]; then . "$LIMITS"; fi\n' + t[i:])
+                    gen_rehash(f, t)
                     n += 1
                     continue
                 snippet = pre_hook_bash(str(HOOKS_DIR / f"{f.stem}.pre.sh"))
                 i = t.index("\nOK_REPOS=()\n") + 1
                 f.write_text(t[:i] + snippet + "\n" + t[i:])
+                gen_rehash(f, t)
                 n += 1
             except (OSError, ValueError):
                 continue
@@ -15587,6 +15608,7 @@ def add_discord_levels_to_scripts() -> int:
         i = t.index("notify_discord() {")
         j = t.index(old, i) + len(old)
         f.write_text(t[:j] + "    " + discord_levels_bash("$COLOR") + "\n" + t[j:])
+        gen_rehash(f, t)
         n += 1
     return n
 
@@ -15829,6 +15851,7 @@ def add_notify_hook_to_scripts() -> int:
         if old not in t or "--notify" in t:
             continue
         f.write_text(t.replace(old, old + "    " + notify_hook_line() + "\n"))
+        gen_rehash(f, t)
         n += 1
     return n
 
@@ -16801,6 +16824,7 @@ def add_stale_unlock_to_scripts() -> int:
             continue
         if "bm-stale-unlock" in t:
             continue
+        t0 = t
         flag = str(HOOKS_DIR / f"{f.stem}.unlock")
         a = "        ensure_repo prune || { RC_ALL=1; continue; }\n"
         b = "            repo_ready || { RC_ALL=1; continue; }\n"
@@ -16811,6 +16835,7 @@ def add_stale_unlock_to_scripts() -> int:
         else:
             continue
         f.write_text(t)
+        gen_rehash(f, t0)
         n += 1
     return n
 
@@ -20545,6 +20570,348 @@ class FormModal(ModalScreen[dict | None]):
 
 
 # --- MAIN TUI APP ---
+# --- 📄 What each job made · ✋ hand-edit protection · 🩺 setup doctor ---
+GENERATED_DB = CONFIG_DIR / "generated.json"     # sha256 of every script / unit as backupmanager last wrote it
+HAND_EDIT_EVENTS: list[dict] = []                # for the app to tell you about (and offer to undo)
+
+
+def all_jobs(state: dict) -> list[tuple[str, dict]]:
+    return ([("restic", j) for j in state.get("restic_jobs", [])] +
+            [(j.get("engine", "borg"), j) for j in state.get("backup_jobs", [])] +
+            [("backrest", j) for j in state.get("backrest_jobs", [])] +
+            [("sync", j) for j in state.get("syncs", [])] +
+            [("mount", m) for m in state.get("mounts", [])] +
+            [("snapshot", j) for j in state.get("snapshot_jobs", [])] +
+            [("cfgbak", j) for j in state.get("cfgbak_jobs", [])])
+
+
+def job_title(kind: str, job: dict) -> str:
+    name = job.get("plan_id") or job.get("label") or job.get("name") or job.get("id") or "?"
+    return {"restic": "Restic job", "borg": "Borg job", "kopia": "Kopia job", "tar": "tar job",
+            "backrest": "Backrest plan", "sync": "Sync job", "mount": "Mount", "snapshot": "Snapshot schedule",
+            "cfgbak": "Config backup schedule"}.get(kind, kind) + f" '{name}'"
+
+
+def job_artifacts(state: dict, kind: str, job: dict) -> dict:
+    """Every plain file a job is made of, the cron lines it uses, and how to run it without backupmanager."""
+    files: list[dict] = []
+
+    def f(path, what, root=False, unit="", scope="", secret=False, main=True):
+        files.append({"path": str(path), "what": what, "root": root, "unit": unit, "scope": scope,
+                      "secret": secret, "main": main and not secret})
+    run, cron, logs = [], [], ""
+    sysd = Path("/etc/systemd/system")
+    if kind in ("restic", "borg", "kopia", "tar"):
+        name = job["name"]
+        base = f"restic-backup-{name}" if kind == "restic" else backup_unit_base(kind, name)
+        script = SCRIPTS_DIR / f"{base}.sh" if kind == "restic" else backup_script_path(kind, name)
+        f(script, "the backup script (does everything: backup, retention, notifications)")
+        f(SYSTEMD_USER_DIR / f"{base}.service", "systemd user service (runs the script)", unit=f"{base}.service",
+          scope="user")
+        f(SYSTEMD_USER_DIR / f"{base}.timer", "systemd user timer (the schedule)", unit=f"{base}.timer", scope="user")
+        for r in restic_repos(job):
+            f(r.get("password_file") or RESTIC_SECRETS_DIR / f"{name}.pass",
+              f"repository password for {r['repo']}", secret=True)
+        run = [f"systemctl --user start {base}.service      # run it now, like the timer does",
+               f"bash {shlex.quote(str(script))}               # or run the script directly",
+               f"systemctl --user list-timers {base}.timer     # when it runs next"]
+        logs = f"journalctl --user -u {base}.service   ·   {RESTIC_LOGS_DIR if kind == 'restic' else SCRIPTS_DIR / 'logs'}"
+    elif kind == "backrest":
+        base = br_unit_base(job)
+        f(ROOT_LIB_DIR / f"{base}.sh", "the backup script (runs as root)", root=True)
+        f(sysd / f"{base}.service", "systemd system service", root=True, unit=f"{base}.service", scope="system")
+        f(sysd / f"{base}.timer", "systemd system timer (the schedule)", root=True, unit=f"{base}.timer",
+          scope="system")
+        f(BR_SECRET_DIR / f"{job['name']}.pass", "repository password (root only)", root=True, secret=True)
+        run = [f"sudo systemctl start {base}.service", f"sudo bash {ROOT_LIB_DIR / (base + '.sh')}"]
+        logs = f"sudo journalctl -u {base}.service"
+    elif kind == "sync":
+        script = sync_script_path(state, job)
+        trig = job.get("trigger", "manual")
+        f(script, "the sync script", root=trig == "cron-root")
+        if trig == "realtime":
+            u = sync_unit_name(job)
+            f(SYSTEMD_USER_DIR / u, "systemd user service (watches for changes)", unit=u, scope="user")
+        for root in ((False, True) if trig.startswith("cron") else ()):
+            rc, out = _run_quiet((["sudo", "-n"] if root else []) + ["crontab", "-l"], timeout=10)
+            lines = out.splitlines() if rc == 0 else []
+            for i, l in enumerate(lines):
+                if job["id"] in l or (i and CRON_MARK + job["id"] in lines[i - 1]):
+                    cron.append(("root: " if root else "") + l)
+        run = [("sudo " if trig == "cron-root" else "") + f"bash {shlex.quote(str(script))}"]
+        logs = f"{SCRIPTS_DIR / 'logs'}   ·   journalctl --user -u {sync_unit_name(job)}"
+    elif kind == "mount":
+        svc = job.get("unit_name") or f"rclone-mount-{job['name']}.service"
+        system = job.get("scope") == "system"
+        path = job.get("unit_path") or str((sysd if system else SYSTEMD_USER_DIR) / svc)
+        f(path, "systemd service that keeps the mount up", root=system, unit=svc, scope="system" if system else "user")
+        sc = "sudo systemctl" if system else "systemctl --user"
+        run = [f"{sc} start {svc}", f"{sc} status {svc}"]
+        logs = f"{'sudo journalctl' if system else 'journalctl --user'} -u {svc}"
+    elif kind == "snapshot":
+        base = snapshot_unit_base(job)
+        f(_snapshot_lib_dir(base) / f"{base}.sh", "the snapshot script (runs as root)", root=True)
+        f(sysd / f"{base}.service", "systemd system service", root=True, unit=f"{base}.service", scope="system")
+        f(sysd / f"{base}.timer", "systemd system timer (the schedule)", root=True, unit=f"{base}.timer",
+          scope="system")
+        run = [f"sudo systemctl start {base}.service"]
+        logs = f"sudo journalctl -u {base}.service"
+    elif kind == "cfgbak":
+        base = cfgbak_unit_base(job)
+        f(SYSTEMD_USER_DIR / f"{base}.service", "systemd user service", unit=f"{base}.service", scope="user")
+        f(SYSTEMD_USER_DIR / f"{base}.timer", "systemd user timer (the schedule)", unit=f"{base}.timer", scope="user")
+        f(CFGBAK_JOB_BIN, "the program it runs (a copy of backupmanager kept for scheduled config backups)",
+          main=False)
+        run = [f"systemctl --user start {base}.service"]
+        logs = f"journalctl --user -u {base}.service"
+    if kind in ("restic", "borg", "kopia", "tar", "backrest", "sync"):
+        hook = pre_hook_path(kind, job)
+        f(hook, "pre-backup steps (database dumps, stop containers, commands)", root=kind == "backrest", main=False)
+        for b, what in ((check_unit_base(kind, job), "repository check"), (drill_unit_base(kind, job), "restore drill")):
+            for d, root in ((SYSTEMD_USER_DIR, False), (sysd, True)):
+                for ext in ("service", "timer"):
+                    if (d / f"{b}.{ext}").exists():
+                        f(d / f"{b}.{ext}", f"{what} {ext}", root=root, unit=f"{b}.{ext}",
+                          scope="system" if root else "user", main=False)
+    for x in files:
+        x["exists"] = os.path.exists(x["path"]) if not x["root"] else (
+            os.path.exists(x["path"]) or _run_quiet(["sudo", "-n", "test", "-e", x["path"]], timeout=5)[0] == 0)
+    return {"files": files, "cron": cron, "run": run, "logs": logs}
+
+
+def artifacts_text(state: dict, kind: str, job: dict) -> str:
+    a = job_artifacts(state, kind, job)
+    db = _gen_db().get("hashes", {})
+    lines = [f"{job_title(kind, job)} is made of these plain files — they keep working without backupmanager:", ""]
+    for x in a["files"]:
+        if not x["exists"] and "pre-backup" in x["what"]:
+            continue
+        mark = "❌ missing  " if not x["exists"] else ("✋ edited   " if _hand_edited(x["path"], db) else "")
+        lines.append(f"  {mark}{x['path']}" + ("   (root)" if x["root"] else ""))
+        lines.append(f"      {x['what']}" + ("  — keep it private (chmod 600)" if x["secret"] else ""))
+    if a["cron"]:
+        lines += ["", "Crontab lines:"] + [f"  {c}" for c in a["cron"]]
+    if a["run"]:
+        lines += ["", "Run it by hand:"] + [f"  {r}" for r in a["run"]]
+    if a["logs"]:
+        lines += ["", f"Logs: {a['logs']}"]
+    lines += ["", "Edit any of these by hand if you like — backupmanager notices, keeps a copy of your version "
+              "before it rewrites the file, and asks whether to put yours back."]
+    return "\n".join(lines)
+
+
+def _gen_db() -> dict:
+    try:
+        return json.loads(GENERATED_DB.read_text())
+    except (OSError, ValueError):
+        return {"hashes": {}, "pinned": {}}
+
+
+def _gen_save(db: dict) -> None:
+    try:
+        tmp = GENERATED_DB.with_suffix(".tmp")
+        tmp.write_text(json.dumps(db, indent=1))
+        os.replace(tmp, GENERATED_DB)
+    except OSError:
+        pass
+
+
+def _file_sha(path: str) -> str:
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _hand_edited(path: str, db_hashes: dict) -> bool:
+    h = db_hashes.get(path)
+    cur = _file_sha(path)
+    return bool(h and cur and cur != h)
+
+
+def _guarded_paths(state: dict, kind: str, job: dict) -> list[str]:
+    """Scripts and units only (never password files); root-owned ones count when they're readable."""
+    try:
+        return [x["path"] for x in job_artifacts(state, kind, job)["files"]
+                if x["main"] and os.access(x["path"], os.R_OK)]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def gen_record(paths: list[str]) -> None:
+    db = _gen_db()
+    for p in paths:
+        h = _file_sha(p)
+        if h:
+            db.setdefault("hashes", {})[p] = h
+    _gen_save(db)
+
+
+def gen_rehash(path, old_text: str) -> None:
+    """A small in-place upgrade of a generated file: if it was untouched before, it still counts as ours."""
+    p = str(path)
+    db = _gen_db()
+    if db.get("hashes", {}).get(p) == hashlib.sha256(old_text.encode()).hexdigest():
+        db["hashes"][p] = _file_sha(p)
+        _gen_save(db)
+
+
+def gen_seed(state: dict) -> None:
+    """First run: remember every generated file as it is now."""
+    db = _gen_db()
+    hs = db.setdefault("hashes", {})
+    for kind, job in all_jobs(state):
+        for p in _guarded_paths(state, kind, job):
+            if p not in hs:
+                h = _file_sha(p)
+                if h:
+                    hs[p] = h
+    _gen_save(db)
+
+
+def _guard(kind_of, fn):
+    """Wrap a generator: files you edited by hand since backupmanager wrote them are kept as a copy (or, if you
+    said to keep yours, put straight back), and you're told."""
+    def wrapper(*a, **kw):
+        try:
+            kind, job, state = kind_of(*a, **kw)
+            paths = _guarded_paths(state, kind, job)
+            db = _gen_db()
+            edited = {p: Path(p).read_bytes() for p in paths if _hand_edited(p, db["hashes"])}
+        except Exception:  # noqa: BLE001
+            return fn(*a, **kw)
+        res = fn(*a, **kw)
+        try:
+            paths = _guarded_paths(state, kind, job) or paths
+            gen_record(paths)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            db = _gen_db()
+            for p, data in edited.items():
+                new = _file_sha(p)
+                if new == hashlib.sha256(data).hexdigest():
+                    continue    # nothing changed in it after all
+                copy = f"{p}.hand-edited-{stamp}"
+                root = not os.access(os.path.dirname(p), os.W_OK)
+                if root:
+                    _sudo_install_bytes(data, Path(copy), 0o644)
+                else:
+                    Path(copy).write_bytes(data)
+                pinned = db.get("pinned", {}).get(p)
+                if pinned:     # "always keep my version": put it straight back
+                    mode = os.stat(p).st_mode & 0o777
+                    if root:
+                        _sudo_install_bytes(data, Path(p), mode)
+                    else:
+                        tmp = Path(p + ".tmp")
+                        tmp.write_bytes(data)
+                        tmp.chmod(mode)
+                        os.replace(tmp, p)
+                HAND_EDIT_EVENTS.append({"path": p, "copy": copy, "job": job_title(kind, job), "pinned": bool(pinned),
+                                         "root": root})
+                log_activity("Hand edit", f"{'Kept' if pinned else 'Saved a copy of'} your edited "
+                             f"{os.path.basename(p)} ({job_title(kind, job)})", copy, [{"type": "file", "path": copy}])
+        except Exception:  # noqa: BLE001
+            pass
+        return res
+    wrapper.__wrapped__ = fn  # type: ignore[attr-defined]
+    return wrapper
+
+
+def doctor_checks(state: dict) -> list[dict]:
+    """Is everything still consistent? One item per problem: {sev, job, problem, fix, kind, job_ref, action}."""
+    out: list[dict] = []
+    try:
+        remotes = {r["name"] for r in get_rclone_remotes_detailed()} if shutil.which("rclone") else set()
+    except Exception:  # noqa: BLE001
+        remotes = set()
+    db = _gen_db().get("hashes", {})
+    user_on: dict[str, tuple[str, str]] = {}
+
+    def unit_state(u: str, scope: str) -> tuple[str, str]:
+        key = scope + u
+        if key not in user_on:
+            pre = ["systemctl", "--user"] if scope == "user" else ["systemctl"]
+            en = _run_quiet(pre + ["is-enabled", u], timeout=10)[1].strip().splitlines()
+            ac = _run_quiet(pre + ["is-active", u], timeout=10)[1].strip().splitlines()
+            user_on[key] = (en[-1] if en else "", ac[-1] if ac else "")
+        return user_on[key]
+
+    def add(sev, kind, job, problem, fix, action=""):
+        out.append({"sev": sev, "job": job_title(kind, job), "problem": problem, "fix": fix, "kind": kind,
+                    "ref": job, "action": action})
+    for kind, job in all_jobs(state):
+        a = job_artifacts(state, kind, job)
+        for x in a["files"]:
+            if "pre-backup" in x["what"] and not x["exists"]:
+                continue
+            if not x["exists"]:
+                add("❌", kind, job, f"{os.path.basename(x['path'])} is missing", "Rewrite the job's files", "regen")
+                continue
+            if x["secret"] and not x["root"]:
+                try:
+                    st = os.stat(x["path"])
+                    if st.st_mode & 0o077:
+                        add("⚠️", kind, job, f"password file {x['path']} can be read by others "
+                            f"({oct(st.st_mode & 0o777)[2:]})", "chmod 600", f"chmod:{x['path']}")
+                    if os.path.getsize(x["path"]) == 0:
+                        add("❌", kind, job, f"password file {x['path']} is empty", "Put the password back "
+                            "(it's on your recovery sheet / in your password manager)")
+                except OSError:
+                    pass
+            if _hand_edited(x["path"], db):
+                add("✋", kind, job, f"{os.path.basename(x['path'])} was edited by hand",
+                    "Fine — it's kept; saving the job asks what to do", "")
+            if x["unit"].endswith(".timer") and kind not in ("mount",):
+                en, ac = unit_state(x["unit"], x["scope"])
+                if en not in ("enabled", "static") and not job.get("timer_disabled") and job.get("enabled", True):
+                    add("⚠️", kind, job, f"its timer {x['unit']} is {en or 'not installed'} — it won't run on "
+                        "schedule", "Turn the timer on", f"enable:{x['scope']}:{x['unit']}")
+                elif ac == "failed":
+                    add("❌", kind, job, f"{x['unit']} failed", "Restart it", f"enable:{x['scope']}:{x['unit']}")
+            if x["unit"].endswith(".service"):
+                en, ac = unit_state(x["unit"], x["scope"])
+                if ac == "failed":
+                    add("❌", kind, job, f"its last run failed ({x['unit']})", "Show the log",
+                        f"log:{x['scope']}:{x['unit']}")
+                if kind == "mount" and ac != "active" and job.get("enabled", True):
+                    add("⚠️", kind, job, f"the mount isn't running ({ac or 'stopped'})", "Start it",
+                        f"start:{x['scope']}:{x['unit']}")
+        # remotes the job uses
+        locs = []
+        if kind in ("restic", "borg", "kopia", "tar"):
+            locs = [r["repo"] for r in restic_repos(job)]
+        elif kind == "sync":
+            locs = [job.get("source", "")] + list(sync_dests(job))
+        elif kind == "mount":
+            locs = [job.get("remote", "")]
+        for loc in locs:
+            m = re.match(r"^(?:rclone:)?([A-Za-z0-9_.@ -]+):", loc or "")
+            if m and not loc.startswith(("/", "~", "sftp:", "s3:", "b2:", "rest:", "azure:", "gs:", "swift:")) \
+                    and remotes and m.group(1) not in remotes:
+                add("❌", kind, job, f"uses the rclone remote '{m.group(1)}:', which doesn't exist any more",
+                    "Recreate the remote, or edit the job")
+        if kind == "mount":
+            mp = os.path.expanduser(job.get("mount_point", ""))
+            if mp and not os.path.isdir(mp):
+                add("⚠️", kind, job, f"its mount point {mp} doesn't exist", "Create the folder", f"mkdir:{mp}")
+        if kind == "sync" and job.get("trigger", "").startswith("cron") and not a["cron"]:
+            add("⚠️", kind, job, "it's meant to run from cron, but its crontab line is missing",
+                "Rewrite the job's files", "regen")
+    return out
+
+
+
+# ✋ Hand-edit protection around every generator that writes a job's script / units
+generate_restic_backup_files = _guard(lambda job, state, *a, **k: ("restic", job, state), generate_restic_backup_files)
+generate_engine_backup_files = _guard(lambda job, state, *a, **k: (job.get("engine", "borg"), job, state),
+                                      generate_engine_backup_files)
+apply_sync_job = _guard(lambda state, job, *a, **k: ("sync", job, state), apply_sync_job)
+install_br_job = _guard(lambda job, *a, **k: ("backrest", job, {}), install_br_job)
+generate_snapshot_job = _guard(lambda job, *a, **k: ("snapshot", job, {}), generate_snapshot_job)
+write_cfgbak_job_units = _guard(lambda job, *a, **k: ("cfgbak", job, {}), write_cfgbak_job_units)
+generate_mount_service = _guard(lambda mount, *a, **k: ("mount", mount, {}), generate_mount_service)
+
+
 try:
     from textual.command import Hit, Provider
 except ImportError:   # very old Textual: no command palette
@@ -21764,6 +22131,17 @@ class BackupManagerApp(App):
                 yield DataTable(id="sched-table")
                 yield Label("The week:", classes="section-header")
                 yield TextArea("", id="sched-week", read_only=True)
+            with Vertical(id="view-doctor", classes="view-pane"):
+                yield Label("[bold]🩺 Setup doctor[/bold] — checks that everything backupmanager set up still fits "
+                            "together: every script and unit file exists, timers are on, mounts are up, the rclone "
+                            "remotes jobs use still exist, password files are there and private, cron lines are in "
+                            "place — and which files you've edited by hand. Enter on a problem to fix it.",
+                            classes="hint")
+                yield Label("", id="doctor-summary")
+                with Horizontal(classes="toolbar"):
+                    yield Button("🩺 Check Everything", variant="primary", id="btn-doctor-run")
+                    yield Button("📄 Every Job's Files…", id="btn-doctor-files")
+                yield DataTable(id="doctor-table")
             with Vertical(id="view-activity", classes="view-pane"):
                 yield Label("[bold]🕘 Activity log[/bold] — every change made with this tool: jobs added, edited or "
                             "removed, settings, firewall changes, compose edits, commands run as admin. Where a copy "
@@ -21845,6 +22223,7 @@ class BackupManagerApp(App):
         self.module_row_menus["scp-table"] = self._scp_row_menu
         self.module_row_menus["rec-table"] = self._rec_row_menu
         self.module_row_menus["act-table"] = self._act_row_menu
+        self.module_row_menus["doctor-table"] = self._doctor_row_menu
         self.module_row_menus["fleet-table"] = self._fleet_row_menu
         self.module_row_menus["ff-table"] = self._ff_row_menu
         self.module_row_menus["ex-table"] = self._ex_row_menu
@@ -23332,6 +23711,8 @@ class BackupManagerApp(App):
             return
         b.label = f"⏳ {n} running — p" if n else "⏳"
         b.set_class(not n, "hidden")
+        if HAND_EDIT_EVENTS and not isinstance(self.screen, ModalScreen):
+            self._hand_edit_prompt(HAND_EDIT_EVENTS.pop(0))
 
     def _tasks_notice(self) -> None:
         try:
@@ -23954,6 +24335,7 @@ class BackupManagerApp(App):
                 yield DataTable(id=f"{fs}sched-table")
 
     def _setup_extra_tables(self) -> None:
+        self.run_worker(lambda: gen_seed(self.state), thread=True, group="gen-seed")
         self.set_timer(3, self._tasks_notice)   # a restore / repair from earlier (or another window) still going?
         if self.state.get("cfgbak_jobs") or CHECKIN_BIN.exists():
             install_job_script_copy()   # the timers run this copy; keep it current with the running version
@@ -23981,6 +24363,7 @@ class BackupManagerApp(App):
             "mods-table": ("Plugin", "Status", "Programs it uses (installed?)", "Comes from"),
             "trash-table": ("Deleted", "What", "Name", "Files kept"),
             "act-table": ("When", "Area", "What changed", "Saved copy"),
+            "doctor-table": ("", "Job", "Problem", "Fix"),
             "ff-table": ("Name", "Backed up", "Size", "Modified", "Job", "Folder"),
             "ex-table": ("Job", "Tool", "Backs up", "Could save", "Suggestions", "Also copied by"),
             "fleet-table": ("", "Computer", "Status", "backupmanager", "Jobs", "Failed", "Newest run", "Oldest run",
@@ -28796,6 +29179,196 @@ class BackupManagerApp(App):
         items.append(("🔄 Check again", self._fleet_refresh))
         return items
 
+    # ----- 📄 What each job made · ✋ hand edits · 🩺 doctor -----
+    def _row_job(self, table_id: str) -> tuple[str, dict] | None:
+        """The job behind the selected row of a job table (for '📄 What this made')."""
+        try:
+            if table_id == "restic-table":
+                row = self.query_one("#restic-table", DataTable).cursor_row
+                rj = self.state.get("restic_jobs", [])
+                if row is not None and 0 <= row < len(rj):
+                    return "restic", rj[row]
+                br = self._restic_row_backrest_job()
+                return ("backrest", br) if br else None
+            for e in ("borg", "kopia", "tar"):
+                if table_id == f"{e}-table":
+                    row = self.query_one(f"#{e}-table", DataTable).cursor_row
+                    jobs = self._engine_jobs(e)
+                    return (e, jobs[row]) if row is not None and 0 <= row < len(jobs) else None
+            if table_id == "syncs-table":
+                j = self._selected_sync_job(quiet=True)
+                return ("sync", j) if j else None
+            if table_id == "mounts-table":
+                row = self.query_one("#mounts-table", DataTable).cursor_row
+                ms = self.state.get("mounts", [])
+                return ("mount", ms[row]) if row is not None and 0 <= row < len(ms) else None
+            if table_id == "cfgbak-sched-table":
+                j = self._cfgbak_sched_selected()
+                return ("cfgbak", j) if j else None
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    def _show_made(self, kind: str, job: dict) -> None:
+        self._show_text(f"📄 {job_title(kind, job)}", artifacts_text(self.state, kind, job))
+
+    def _hand_edit_prompt(self, ev: dict) -> None:
+        p, copy, name = ev["path"], ev["copy"], os.path.basename(ev["path"])
+
+        def diff() -> None:
+            rc, out = _run_quiet(["diff", "-u", copy, p], timeout=20)
+            self._show_text(f"🔍 {name}: your version (−) → backupmanager's (+)", out or "No differences.")
+
+        def mine(pin: bool = True) -> None:
+            try:
+                data = Path(copy).read_bytes()
+                mode = os.stat(p).st_mode & 0o777
+                if ev.get("root"):
+                    if not self._prime_sudo():
+                        return
+                    ok, err = _sudo_install_bytes(data, Path(p), mode)
+                    if not ok:
+                        raise OSError(err)
+                else:
+                    tmp = Path(p + ".tmp")
+                    tmp.write_bytes(data)
+                    tmp.chmod(mode)
+                    os.replace(tmp, p)
+            except OSError as e:
+                self._result("✋ Your version", False, f"Couldn't put it back: {e}")
+                return
+            db = _gen_db()
+            db.setdefault("pinned", {})[p] = True if pin else db.get("pinned", {}).get(p, False)
+            _gen_save(db)
+            if p.endswith((".service", ".timer")):
+                _run_quiet(["sudo", "-n", "systemctl", "daemon-reload"] if ev.get("root") else
+                           ["systemctl", "--user", "daemon-reload"], timeout=20)
+            self._result("✋ Your version", True, f"{p} is your version again" + (
+                ", and backupmanager will keep it from now on (it still saves the job's settings — just not into "
+                "this file; Setup Doctor shows it as ✋)." if pin else "."))
+
+        def unpin() -> None:
+            db = _gen_db()
+            db.get("pinned", {}).pop(p, None)
+            _gen_save(db)
+            self.set_status(f"🔓 {name}: backupmanager writes it again next time the job is saved.")
+        if ev.get("pinned"):
+            self._menu_fns(f"✋ {ev['job']}: kept your edited {name}\n(you asked to always keep it — the job's new "
+                           "settings weren't written into it)", [
+                               ("👍 Fine", lambda: None),
+                               ("🔓 Stop keeping my version (let backupmanager write it next time)", unpin)])
+            return
+        self._menu_fns(f"✋ You had edited {name} by hand ({ev['job']}).\nSaving the job rewrote it; your version is "
+                       f"kept as {copy}.", [
+                           ("🔍 Show the differences", diff),
+                           ("↩ Put my version back — and always keep it", lambda: mine(True)),
+                           ("↩ Put my version back this once", lambda: mine(False)),
+                           ("✅ Use the new one (my copy stays where it is)", lambda: None)])
+
+    def _doctor_run(self) -> None:
+        try:
+            self.query_one("#doctor-summary", Label).update("🩺 Checking…")
+        except Exception:
+            return
+        self._doctor_worker()
+
+    @work(thread=True, exclusive=True, group="doctor")
+    def _doctor_worker(self) -> None:
+        try:
+            rows = doctor_checks(self.state)
+        except Exception as e:  # noqa: BLE001
+            rows = [{"sev": "❌", "job": "Setup doctor", "problem": f"the check itself failed: {e}", "fix": "",
+                     "kind": "", "ref": {}, "action": ""}]
+        self.call_from_thread(self._doctor_show, rows)
+
+    def _doctor_show(self, rows: list) -> None:
+        order = {"❌": 0, "⚠️": 1, "✋": 2}
+        rows.sort(key=lambda r: order.get(r["sev"], 3))
+        self._doctor_rows = rows
+        try:
+            t = self.query_one("#doctor-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        for r in rows:
+            t.add_row(r["sev"], r["job"][:40], r["problem"][:90], r["fix"][:40])
+        n_jobs = len(all_jobs(self.state))
+        bad = sum(1 for r in rows if r["sev"] in ("❌", "⚠️"))
+        if not rows:
+            t.add_row("✅", "", f"All {n_jobs} job(s) check out.", "")
+        self.query_one("#doctor-summary", Label).update(
+            (f"✅ All {n_jobs} job(s) check out" if not bad else f"{bad} problem(s) across {n_jobs} job(s)")
+            + (f" · ✋ {sum(1 for r in rows if r['sev'] == '✋')} file(s) edited by hand" if any(
+                r["sev"] == "✋" for r in rows) else "") + f" — checked {time.strftime('%H:%M')}.")
+
+    def _doctor_row_menu(self) -> list:
+        r = self._table_row("doctor-table", getattr(self, "_doctor_rows", []) or [])
+        if not r or not r.get("kind"):
+            return []
+        kind, job, act = r["kind"], r["ref"], r["action"]
+        items = []
+        if act:
+            items.append((f"🔧 {r['fix']}", lambda: self._doctor_fix(kind, job, act)))
+        items.append(("📄 What this job made — files & how to run it by hand", lambda: self._show_made(kind, job)))
+        if act != "regen" and kind in ("restic", "borg", "kopia", "tar", "sync", "backrest", "snapshot", "cfgbak"):
+            items.append(("🔄 Rewrite all of this job's files from its settings", lambda: self._doctor_fix(kind, job, "regen")))
+        return items
+
+    def _doctor_fix(self, kind: str, job: dict, act: str) -> None:
+        ok, msg = True, ""
+        try:
+            if act == "regen":
+                if kind in ("backrest", "snapshot") and not self._prime_sudo():
+                    return
+                if kind in ("restic", "borg", "kopia", "tar"):
+                    ok, msg = self._regenerate_job(kind, job)
+                elif kind == "sync":
+                    ok, msg = apply_sync_job(self.state, job)
+                elif kind == "backrest":
+                    ok, msg = install_br_job(job, None)
+                elif kind == "snapshot":
+                    ok, msg = generate_snapshot_job(job)
+                elif kind == "cfgbak":
+                    ok, msg = write_cfgbak_job_units(job)
+                elif kind == "mount":
+                    generate_mount_service(job)
+                    run_systemctl_user("daemon-reload")
+                    msg = "Mount service rewritten."
+            elif act.startswith("chmod:"):
+                os.chmod(act[6:], 0o600)
+                msg = f"{act[6:]} is private again (600)."
+            elif act.startswith("mkdir:"):
+                os.makedirs(act[6:], exist_ok=True)
+                msg = f"Created {act[6:]}."
+            elif act.startswith(("enable:", "start:", "log:")):
+                verb, scope, unit = act.split(":", 2)
+                pre = ["systemctl", "--user"] if scope == "user" else ["sudo", "-n", "systemctl"]
+                if scope != "user" and not self._prime_sudo():
+                    return
+                if verb == "log":
+                    jp = ["journalctl", "--user"] if scope == "user" else ["sudo", "-n", "journalctl"]
+                    rc, out = _run_quiet(jp + ["-u", unit, "-n", "80", "--no-pager"], timeout=30)
+                    self._show_text(f"📜 {unit}", out)
+                    return
+                if verb == "enable":
+                    _run_quiet(pre + ["reset-failed", unit], timeout=20)
+                    rc, out = _run_quiet(pre + ["enable", "--now", unit], timeout=60)
+                else:
+                    rc, out = _run_quiet(pre + ["start", unit], timeout=60)
+                ok, msg = rc == 0, (f"{unit} is on." if rc == 0 else out.strip()[-300:])
+        except Exception as e:  # noqa: BLE001
+            ok, msg = False, str(e)
+        self._result("🔧 Fix", ok, msg or "Done.")
+        self._doctor_run()
+
+    def _doctor_files(self) -> None:
+        jobs = all_jobs(self.state)
+        if not jobs:
+            self._result("📄 Files", True, "No jobs yet.")
+            return
+        self._menu_fns("📄 Whose files?", [(job_title(k, j), (lambda k=k, j=j: self._show_made(k, j)))
+                                          for k, j in jobs])
+
     # ----- 🕘 Activity Log -----
     def _act_refresh(self) -> None:
         try:
@@ -29444,6 +30017,8 @@ class BackupManagerApp(App):
             self._rec_refresh()
         if view_id == "view-activity":
             self._act_refresh()
+        if view_id == "view-doctor" and getattr(self, "_doctor_rows", None) is None:
+            self._doctor_run()
         if view_id == "view-findfile":
             self._ff_show()
         if view_id == "view-exclude":
@@ -38478,6 +39053,9 @@ class BackupManagerApp(App):
         order = [k for k, _h in ACTION_GROUPS]
         if custom is None:
             items.sort(key=lambda it: order.index(it[0]))
+        made = self._row_job(table_id) if from_row else None
+        if made:
+            items.append(("", "📄 What this made — its files & how to run it by hand", "__made"))
         if not items:
             self.set_status("No more actions on this page.")
             return
@@ -38495,6 +39073,9 @@ class BackupManagerApp(App):
                 return
             if bid == "__copyrow__":
                 self._copy_text_with_feedback(row_text, "selected table row")
+                return
+            if bid == "__made" and made:
+                self._show_made(*made)
                 return
             if bid.startswith("__rc:"):
                 self._rclone_row_action(bid[5:])
@@ -38577,6 +39158,9 @@ class BackupManagerApp(App):
                 if ev is not None:
                     ev.set()
                     self.set_status("⏹ Stopping after the current job…")
+            return
+        if bid in ("btn-doctor-run", "btn-doctor-files"):
+            self._doctor_run() if bid == "btn-doctor-run" else self._doctor_files()
             return
         if bid == "btn-fleet-refresh":
             self._fleet_refresh()

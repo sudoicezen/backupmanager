@@ -321,7 +321,21 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.02.10 – 2026.12.05.1
+### 2026.12.02.10 – 2026.12.05.3
+
+**New**
+- **📄 What this made** (2026.12.05.3, Enter on any restic / borg / kopia / tar job, Backrest plan, sync job, mount
+  or config-backup schedule): every plain file the job is made of — script, systemd service and timer, password
+  files, pre-backup steps, check / drill units, crontab lines — with ❌ missing / ✋ edited marks, the commands
+  to run it by hand and where its logs are.
+- **✋ Hand edits are protected** (2026.12.05.3): backupmanager remembers every script and unit file as it wrote
+  it. Edit one yourself, then save that job again: your version is kept as `<file>.hand-edited-<date>` before the
+  file is rewritten, and you're asked — show the differences, put yours back once, **put yours back and always
+  keep it**, or use the new one. Logged in the Activity Log.
+- **🩺 Setup Doctor** (2026.12.05.3, Logs & System): checks every job's files exist, timers are on, nothing
+  failed, mounts are up, the rclone remotes jobs use still exist, password files are there, non-empty and
+  private, cron-run syncs still have their crontab line, mount points exist — and lists hand-edited files. Enter
+  on a problem to fix it (rewrite the job's files, turn a timer on, start a mount, chmod 600, show the log).
 
 **Changed**
 - Every menu — the main menu, ☰ Actions drop-downs and Enter-on-a-row menus — is now left-aligned instead of

@@ -1336,3 +1336,61 @@ def test_vm_storage_zvol_btrfs_and_full_restore(tmp_path):
     assert "def place_full" in files["dr-inside.py"]
     plan["mode"] = "light"
     assert "FULL=0" in BM.dr_files(plan, "/usr/bin/python3", "/x")["rehearse.sh"]
+
+
+def test_restore_from_scratch_gateway(tmp_path):
+    import subprocess
+    import threading
+    import urllib.error
+    import urllib.request
+    t = BM.dr_rclone_target
+    assert t("rclone:gdrive:backups/pc", {})[0] == "gdrive:backups/pc"
+    tgt, env, _u = t("b2:my-bucket:restic/pc", {"B2_ACCOUNT_ID": "id", "B2_ACCOUNT_KEY": "k"})
+    assert tgt == ":b2:my-bucket/restic/pc" and env == {"RCLONE_B2_ACCOUNT": "id", "RCLONE_B2_KEY": "k"}
+    tgt, env, _u = t("s3:s3.us-west-002.backblazeb2.com/bucket/pc", {"AWS_ACCESS_KEY_ID": "a", "AWS_SECRET_ACCESS_KEY": "b"})
+    assert tgt.startswith(":s3,provider=Other,endpoint='https://s3.us-west-002.backblazeb2.com'") and \
+        tgt.endswith(":bucket/pc") and env["RCLONE_S3_SECRET_ACCESS_KEY"] == "b"
+    assert t("sftp:me@nas:/backup/restic", {})[0] == ":sftp,ssh='ssh -o BatchMode=yes me@nas':/backup/restic"
+    assert "-p 23" in t("sftp://u@host:23//data", {})[0]
+    assert t("rest:http://u:p@srv:8000/pc/", {})[2] == "http://u:p@srv:8000/pc/"
+    assert t("/mnt/usb/restic", {})[0] == "/mnt/usb/restic"
+
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Up(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            body = b"config"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    up = ThreadingHTTPServer(("127.0.0.1", 0), Up)
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    st = {}
+    px = BM.dr_readonly_proxy(0, f"http://127.0.0.1:{up.server_address[1]}/", st)
+    threading.Thread(target=px.serve_forever, daemon=True).start()
+    u = f"http://127.0.0.1:{px.server_address[1]}"
+    try:
+        assert urllib.request.urlopen(u + "/config").read() == b"config"
+        for method in ("DELETE", "POST", "PUT"):
+            try:
+                urllib.request.urlopen(urllib.request.Request(u + "/keys/x", data=b"" if method != "DELETE" else None,
+                                                              method=method))
+                raise AssertionError("a change got through")
+            except urllib.error.HTTPError as e:
+                assert e.code == 403
+        assert st["refused"] == 3 and st["bytes"] == 6
+    finally:
+        px.shutdown()
+        up.shutdown()
+    plan = {"name": "scratch", "stage": "/var/tmp/bmdr-scratch", "mode": "scratch", "items": [
+        {"path": "/srv", "size": 10, "action": "scratch", "src": 0, "target": "/srv"}], "syncs": [], "stacks": [],
+        "sources": [{"kind": "restic", "label": "pc", "snap_id": "abc", "short_id": "abc"}]}
+    files = BM.dr_files(plan, "/usr/bin/python3", "/x/bm.py")
+    (tmp_path / "r.sh").write_text(files["rehearse.sh"])
+    assert subprocess.run(["bash", "-n", str(tmp_path / "r.sh")]).returncode == 0
+    assert "SCRATCH=1" in files["rehearse.sh"] and "gateway_start" in files["rehearse.sh"]
+    assert "def cmd_restore" in files["dr-inside.py"] and "getpass" in files["dr-inside.py"]

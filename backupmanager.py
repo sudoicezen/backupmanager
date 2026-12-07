@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.38"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.39"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -14899,6 +14899,16 @@ libvirt's own user — checked).
 repository passwords or cloud logins (no rclone settings passed in), so nothing in the sandbox can change or delete a
 backup.
 
+**🔑 From scratch**: the real test of a disaster — you restore, inside the VM, with only your repository passwords
+(from your password sheet). The VM never gets your cloud or ssh logins: this computer opens a **read-only gateway**
+to your real repositories (rclone serves each one, append-only, on localhost; a proxy in front lets only reads
+through) and an ssh tunnel brings it into the VM as `rest:http://127.0.0.1:8900/`. You get logged in with a guide;
+`sudo dr-restore` asks for each password and restores (or do it by hand with restic). Log out and everything is
+started and checked; the report says whether the password worked, how long it took, how much was read — and how
+many attempts to change a repository were refused. restic (and Backrest plans) only; borg and kopia jobs are
+restored by this computer as in Light. No firewall change is needed: the tunnel rides on this computer's own ssh
+connection to the VM.
+
 **🖥 Log In** to look around; **🧹 End It** removes the VM and the restored copies (they hold your passwords).
 **🗓 Every month** (Enter on one): runs unattended and sends the report — needs sudo without a password.
 
@@ -24940,8 +24950,11 @@ DR_INSIDE_PY = r'''#!/usr/bin/env python3
 Plain Python 3, nothing to install. Reads /dr/plan.json and /dr/shares.json.
   place   put the restored files where they were (system folders are kept aside in /dr/from-backup)
   images  list the container images the stacks need
+  prepare (from scratch) cut off the network, mount the shared folders, write the restore guide, add dr-restore
+  restore (from scratch) YOU restore: asks for each repository's password and restores through the read-only gateway
   run     cut off the network, mount the shared folders, switch restored jobs off, start the stacks, load the
           databases, check everything — and write /dr/report.json"""
+import getpass
 import glob
 import json
 import os
@@ -25090,8 +25103,11 @@ def place_full():
 
 
 # ---------------------------------------------------------------- compose helpers
+ROOT = os.environ.get("DR_ROOT", "").rstrip("/")     # images: the compose files are under /dr/hint for now
+
+
 def compose_cmd(st):
-    return ["docker", "compose", "--project-directory", st["dir"], "-f", st["file"]]
+    return ["docker", "compose", "--project-directory", ROOT + st["dir"], "-f", ROOT + st["file"]]
 
 
 def stack_config(st):
@@ -25509,6 +25525,8 @@ def isolate():
 
 def mount_shares():
     for s in SHARES:
+        if os.path.ismount(s["target"]):
+            continue
         ro = f"{DR}/ro/{s['tag']}"
         os.makedirs(ro, exist_ok=True)
         rec = {"target": s["target"], "kind": s.get("kind", ""), "source": s.get("label", ""), "ok": False,
@@ -25578,7 +25596,7 @@ def disable_restored():
 def cmd_images():
     imgs = []
     for st in PLAN.get("stacks", []):
-        if not st.get("start", True) or not os.path.exists(st["file"]):
+        if not st.get("start", True) or not os.path.exists(ROOT + st["file"]):
             continue
         cfg, err = stack_config(st)
         if cfg is None:
@@ -25594,6 +25612,134 @@ def cmd_images():
     return 0
 
 
+SCRATCH_RESULT = DR + "/restore-result.json"
+GUIDE = DR + "/RESTORE-GUIDE.txt"
+
+
+def scratch_sources():
+    return [(si, src) for si, src in enumerate(PLAN.get("sources") or [])
+            if any(it.get("src") == si and it["action"] == "scratch" for it in PLAN.get("items") or [])]
+
+
+def cmd_prepare():
+    log("cutting the VM off and checking that it is")
+    if not isolate():
+        print("STOPPED: the VM can still reach " + ", ".join(REPORT["isolation"]["leaks"]))
+        write_report(2)
+        return 2
+    mount_shares()
+    with open(DR + "/prepare.json", "w") as fh:
+        json.dump({"isolation": REPORT["isolation"], "shares": REPORT["shares"]}, fh)
+    lines = ["RESTORE FROM SCRATCH — as if this were a new computer after a disaster", "",
+             "This VM has none of your backup logins. Your backups are reachable through a READ-ONLY gateway on this VM's",
+             "own localhost (through the ssh connection from your real computer): it serves your real repositories,",
+             "but refuses anything that would change or delete something.", "",
+             "What you need: each repository's password (from your password sheet / password manager).", "",
+             "The easy way:    sudo dr-restore", "", "By hand (what dr-restore does):"]
+    for si, src in scratch_sources():
+        items = [it for it in PLAN["items"] if it.get("src") == si and it["action"] == "scratch"]
+        lines += ["", f"  {src['label']} — restore point {src.get('short_id', '')} from {src.get('time', '')[:16]}",
+                  f"    export RESTIC_REPOSITORY=rest:http://127.0.0.1:{8900 + si}/",
+                  "    restic --no-lock snapshots                 # asks for the password",
+                  f"    sudo -E restic --no-lock restore {src.get('short_id', 'latest')} --target /dr/scratch/{si} "
+                  + " ".join("--include " + q(p) for it in items[:6] for p in (it.get("files_only") or [it["path"]])[:3])
+                  + (" …" if len(items) > 6 else "")]
+    lines += ["", "When you're done, log out (exit): everything is then started and checked, and the report says how it",
+              "went. Big folders marked 'share' are already here, read-only.", ""]
+    with open(GUIDE, "w") as fh:
+        fh.write("\n".join(lines))
+    os.chmod(GUIDE, 0o644)
+    with open("/usr/local/bin/dr-restore", "w") as fh:
+        fh.write("#!/bin/sh\nexec python3 /dr/dr-inside.py restore\n")
+    os.chmod("/usr/local/bin/dr-restore", 0o755)
+    print("\n".join(lines))
+    return 0
+
+
+def restic_ver():
+    _rc, out, _e = run(["restic", "version"])
+    m = re.search(r"restic (\d+)\.(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+def cmd_restore():
+    """You restore, with only the repository passwords — like on a new computer."""
+    try:
+        with open(SCRATCH_RESULT) as fh:
+            result = json.load(fh)
+    except (OSError, ValueError):
+        result = {}
+    for si, src in scratch_sources():
+        key = str(si)
+        if result.get(key, {}).get("ok"):
+            print(f"✅ {src['label']} is already restored.")
+            continue
+        items = [it for it in PLAN["items"] if it.get("src") == si and it["action"] == "scratch"]
+        env = {**os.environ, "RESTIC_REPOSITORY": f"rest:http://127.0.0.1:{8900 + si}/"}
+        rec = {"label": src["label"], "ok": False, "tries": 0}
+        print(f"\n🔑 {src['label']} — {len(items)} folder(s) from {src.get('time', '')[:16]}")
+        while rec["tries"] < 3:
+            pw = getpass.getpass("   Its repository password: ")
+            rec["tries"] += 1
+            env["RESTIC_PASSWORD"] = pw
+            rc, _o, err = run_env(["restic", "--no-lock", "cat", "config"], env, 120)
+            if rc == 0:
+                rec["password_ok"] = True
+                break
+            print("   ❌ " + (err.strip().splitlines() or ["that didn't open it"])[-1][:160])
+        if not rec.get("password_ok"):
+            rec["error"] = "the repository couldn't be opened with the password given"
+            result[key] = rec
+            continue
+        incl = [p for it in items for p in (it.get("files_only") or [it["path"]])]
+        tgt = f"{DR}/scratch/{si}"
+        os.makedirs(tgt, exist_ok=True)
+        t0 = time.time()
+        if restic_ver() >= (0, 17):
+            with open(DR + "/incl.txt", "w") as fh:
+                fh.write("\n".join(incl) + "\n")
+            cmd = ["restic", "--no-lock", "restore", src["snap_id"], "--target", tgt, "--include-file", DR + "/incl.txt"]
+        else:
+            cmd = ["restic", "--no-lock", "restore", src["snap_id"], "--target", tgt] + \
+                [a for p in incl for a in ("--include", p)]
+        print("   restoring… (restic's own progress below)", flush=True)
+        r = subprocess.run(cmd, env=env)
+        rec["secs"] = round(time.time() - t0)
+        rec["rc"] = r.returncode
+        rec["ok"] = r.returncode in (0, 3)
+        maps = {it["path"]: it["target"] for it in items}
+        for it in items:
+            for p in it.get("files_only") or [it["path"]]:
+                got = tgt + p
+                if not os.path.lexists(got):
+                    continue
+                t = it["target"] + p[len(it["path"]):] if p.startswith(it["path"]) else p
+                dest = t if is_safe(t) else DR + "/from-backup" + t
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                isdir = os.path.isdir(got) and not os.path.islink(got)
+                run(["rsync", "-a", "--numeric-ids", got + ("/" if isdir else ""), dest + ("/" if isdir else "")],
+                    timeout=86400)
+        run(["rm", "-rf", tgt], timeout=3600)
+        _rc, du, _e = run(f"du -sb {' '.join(q(i['target']) for i in items if os.path.exists(i['target']))} "
+                          "2>/dev/null | awk '{s+=$1} END {print s+0}'", timeout=3600)
+        rec["bytes"] = int((du.strip() or "0").split()[0]) if du.strip() else 0
+        result[key] = rec
+        print(f"   {'✅' if rec['ok'] else '⚠️'} done in {rec['secs']} s (restic exit code {r.returncode})")
+        del maps
+    with open(SCRATCH_RESULT, "w") as fh:
+        json.dump(result, fh, indent=1)
+    print("\nLog out (exit) when you're ready: everything is then started and checked.")
+    return 0
+
+
+def run_env(cmd, env, timeout=900):
+    try:
+        r = subprocess.run(cmd, env=env, capture_output=True, timeout=timeout)
+        return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return 1, "", str(e)
+
+
 def cmd_run():
     log("cutting the VM off and checking that it is")
     if not isolate():
@@ -25605,6 +25751,12 @@ def cmd_run():
         place_full()
     log("mounting the shared folders (read-only)")
     mount_shares()
+    try:
+        with open(SCRATCH_RESULT) as fh:
+            REPORT["scratch"] = json.load(fh)
+    except (OSError, ValueError):
+        if scratch_sources():
+            REPORT["scratch"] = {}
     log("switching off the restored backup jobs, syncs and timers")
     disable_restored()
     for st in PLAN.get("stacks", []):
@@ -25629,7 +25781,8 @@ def write_report(rc):
 
 if __name__ == "__main__":
     cmd = (sys.argv[1:] or ["run"])[0]
-    sys.exit({"place": cmd_place, "images": cmd_images, "run": cmd_run}.get(cmd, cmd_run)())
+    sys.exit({"place": cmd_place, "images": cmd_images, "run": cmd_run, "prepare": cmd_prepare,
+              "restore": cmd_restore}.get(cmd, cmd_run)())
 '''
 
 
@@ -25871,7 +26024,8 @@ def dr_disk_gb(plan: dict) -> int:
     """The VM's system disk (thin): the system, the images — and, in a light rehearsal, the restored files."""
     if plan.get("mode") == "full":
         return 60
-    return int(max(40, min(400, dr_restore_bytes(plan) * 1.6 / 1024 ** 3 + 30)))
+    b = dr_restore_bytes(plan) + sum(it["size"] for it in plan.get("items", []) if it["action"] == "scratch")
+    return int(max(40, min(2000, b * 1.6 / 1024 ** 3 + 30)))
 
 
 def dr_data_gb(plan: dict) -> int:
@@ -25890,6 +26044,9 @@ def dr_space(plan: dict) -> tuple[int, int | None, int, int | None]:
         free = _free_at(where)
     if plan.get("mode") == "full":
         return int(rb * 1.1) + 25 * 1024 ** 3, free, 0, _free_at("/var/tmp")
+    if plan.get("mode") == "scratch":
+        sb = sum(it["size"] for it in plan.get("items", []) if it["action"] == "scratch")
+        return int((rb + sb) * 1.1) + 25 * 1024 ** 3, free, int(rb * 1.05), _free_at("/var/tmp")
     return int(rb * 1.1) + 25 * 1024 ** 3, free, int(rb * 1.05), _free_at("/var/tmp")
 
 
@@ -25931,6 +26088,7 @@ MAC=@@MAC@@; IP_BUILD=@@NETB@@.10; IP=@@NETI@@.10
 STAGE=@@STAGE@@
 BM_PY=@@PY@@; BM=@@BM@@
 FULL=@@FULL@@     # 1: everything is really restored, onto a data disk of its own
+SCRATCH=@@SCRATCH@@  # 1: YOU restore inside the VM, through a read-only gateway (only the repository passwords)
 SUDO=sudo; [ "${BM_UNATTENDED:-0}" = 1 ] && SUDO="sudo -n"
 @@STORE@@
 SSHO=(-i id_dr -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -o BatchMode=yes)
@@ -25947,6 +26105,7 @@ wait_off() {
 down() {
     $VIRSH destroy "$VM" >/dev/null 2>&1 || true
     $VIRSH undefine "$VM" --nvram >/dev/null 2>&1 || $VIRSH undefine "$VM" >/dev/null 2>&1 || true
+    gateway_stop
     mountpoint -q "$STAGE/full" 2>/dev/null && $SUDO umount -l "$STAGE/full"
     disk_rm "$VM"; disk_rm "$VM-data"
     "$BM_PY" "$BM" --dr-unstage "$PWD" || true
@@ -26005,12 +26164,19 @@ copyin() {
         "${R[@]}" -a --numeric-ids --rsync-path="sudo rsync" -e "ssh ${SSHO[*]}" "$STAGE/tree/" "dr@$IP_BUILD:/dr/restore/" \
             || die "copying the restored files into the VM failed"
     fi
+    if [ "$SCRATCH" = 1 ]; then   # only to know the container images — removed again before your turn
+        [ -d "$STAGE/hint" ] && "${R[@]}" -a --rsync-path="sudo rsync" -e "ssh ${SSHO[*]}" "$STAGE/hint/" "dr@$IP_BUILD:/dr/hint/"
+        RB=$(command -v restic) || die "restic isn't installed here (the VM gets the same restic as this computer)"
+        scp -q "${SSHO[@]}" "$RB" "dr@$IP_BUILD:/tmp/restic" && vm "$IP_BUILD" "sudo install -m 755 /tmp/restic /usr/local/bin/restic" \
+            || die "couldn't put restic into the VM"
+    fi
     scp -q "${SSHO[@]}" plan.json dr-inside.py "$STAGE/shares.json" "dr@$IP_BUILD:/dr/" || die "copying the plan failed"
     vm "$IP_BUILD" "sudo python3 /dr/dr-inside.py place" || die "placing the files failed"
 }
 
 images() {
-    IMGS=$(vm "$IP_BUILD" "sudo python3 /dr/dr-inside.py images") || die "reading the compose files failed"
+    ROOTV=""; [ "$SCRATCH" = 1 ] && ROOTV="DR_ROOT=/dr/hint"
+    IMGS=$(vm "$IP_BUILD" "sudo env $ROOTV python3 /dr/dr-inside.py images") || die "reading the compose files failed"
     : > images.txt
     for i in $IMGS; do
         if docker image inspect "$i" >/dev/null 2>&1 && docker save "$i" | vm "$IP_BUILD" "sudo docker load -q" >/dev/null; then
@@ -26022,6 +26188,43 @@ images() {
             echo "  $i — MISSING"; echo "missing $i" >> images.txt
         fi
     done
+    [ "$SCRATCH" = 1 ] && vm "$IP_BUILD" "sudo rm -rf /dr/hint"
+    return 0
+}
+
+gateway_start() {   # read-only gateway to your real repositories + an ssh tunnel that brings it into the VM
+    rm -f gateway.json gateway-stats.json
+    G=("$BM_PY" "$BM" --dr-gateway "$PWD")
+    if grep -q '"kind": "backrest"' plan.json; then $SUDO -v || die "sudo is needed for Backrest plans"; G=($SUDO "${G[@]}"); fi
+    "${G[@]}" > gateway.log 2>&1 & echo $! > gateway.pid
+    for _ in $(seq 1 30); do [ -s gateway.json ] && break; sleep 1; done
+    [ -s gateway.json ] || die "the read-only gateway didn't start (see gateway.log)"
+    FW=$(python3 -c 'import json,sys; print(" ".join("-R %d:127.0.0.1:%d" % (v["vm_port"], v["host_port"]) for v in json.load(open(sys.argv[1])).values()))' gateway.json)
+    # shellcheck disable=SC2086
+    ssh "${SSHO[@]}" -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 $FW "dr@$IP" & echo $! > tunnel.pid
+    sleep 2
+}
+
+gateway_stop() {
+    for f in tunnel.pid gateway.pid; do
+        [ -f "$f" ] && { kill "$(cat "$f")" 2>/dev/null || $SUDO kill "$(cat "$f")" 2>/dev/null; rm -f "$f"; }
+    done
+    return 0
+}
+
+your_turn() {
+    vm "$IP" "sudo python3 /dr/dr-inside.py prepare" || die "the VM isn't cut off — stopped before your turn"
+    if [ -t 0 ] && [ "${BM_UNATTENDED:-0}" != 1 ]; then
+        echo
+        echo "=================================================================================================="
+        echo " YOUR TURN: you're logged in to the rehearsal VM. Restore with:   sudo dr-restore"
+        echo " (it asks for each repository's password). The guide: cat /dr/RESTORE-GUIDE.txt"
+        echo " Log out (exit) when you're done — then everything is started and checked."
+        echo "=================================================================================================="
+        ssh -t "${SSHO[@]}" "dr@$IP"
+    else
+        echo "Unattended: the from-scratch restore needs you — skipped."
+    fi
 }
 
 isolate() {
@@ -26059,19 +26262,26 @@ case "${1:-all}" in
         step "container images"; images
         if [ "$FULL" = 1 ]; then datadisk_down; fi
         step "cut the VM off from every network but this computer; share the big folders read-only"; isolate
+        if [ "$SCRATCH" = 1 ]; then
+            step "open the read-only gateway to your repositories"; gateway_start
+            step "your turn: restore from scratch in the VM"; your_turn
+        fi
         step "start everything, load the databases, check"; run_inside
         step "done"
         "$BM_PY" "$BM" --dr-report "$PWD" ;;
     down) down ;;
-    ssh) exec ssh -t "${SSHO[@]}" "dr@$IP" ;;
+    ssh) [ "$SCRATCH" = 1 ] && [ ! -f tunnel.pid ] && gateway_start
+         ssh -t "${SSHO[@]}" "dr@$IP" ;;
+    check) step "start everything, load the databases, check (again)"; run_inside; "$BM_PY" "$BM" --dr-report "$PWD" ;;
     report) "$BM_PY" "$BM" --dr-report "$PWD" ;;
-    *) echo "usage: ./rehearse.sh all|ssh|report|down"; exit 1 ;;
+    *) echo "usage: ./rehearse.sh all|ssh|check|report|down"; exit 1 ;;
 esac
 '''
     q = shlex.quote
     sh = (sh.replace("@@STORE@@", vm_store_sh(plan.get("store_kind") or "dir",
                                                 plan.get("store") or "/var/lib/libvirt/images/bmdr"))
           .replace("@@FULL@@", "1" if plan.get("mode") == "full" else "0")
+          .replace("@@SCRATCH@@", "1" if plan.get("mode") == "scratch" else "0")
           .replace("@@DATAGB@@", str(dr_data_gb(plan)))
           .replace("@@NAME@@", plan["name"].replace('"', "'")).replace("@@VM@@", vm).replace("@@MAC@@", DR_MAC)
           .replace("@@NETB@@", DR_NET_BUILD).replace("@@NETI@@", DR_NET_ISO).replace("@@STAGE@@", q(stage))
@@ -26105,6 +26315,201 @@ The VM and {stage} hold copies of your data and passwords: ./rehearse.sh down wh
             "dr-inside.py": DR_INSIDE_PY, "README.md": readme, "plan.json": json.dumps(plan, indent=1)}
 
 
+# --- 🔑 restore from scratch: a READ-ONLY gateway to your real repositories (your logins stay on this computer) ---
+DR_VM_PORT = 8900      # in the VM: rest:http://127.0.0.1:8900+N/ (an ssh tunnel from this computer)
+
+
+def dr_rclone_target(repo: str, env: dict) -> tuple[str | None, dict, str | None]:
+    """A restic repository → (what `rclone serve restic` should serve, rclone's environment, or a REST URL).
+    The cloud keys come from the job's own settings and only ever go to rclone on this computer."""
+    e: dict[str, str] = {}
+    if repo.startswith("rclone:"):
+        return repo[7:], e, None
+    if repo.startswith("/"):
+        return repo, e, None
+    if repo.startswith("rest:"):
+        return None, e, repo[5:]
+    if repo.startswith("sftp:"):
+        m = re.match(r"^sftp://(?:([^@/]+)@)?([^:/]+)(?::(\d+))?/(.*)$", repo) or \
+            re.match(r"^sftp:(?:([^@:]+)@)?([^:]+):()(.*)$", repo)
+        if not m:
+            return None, e, None
+        user, host, port, path = m.groups()
+        ssh = "ssh -o BatchMode=yes" + (f" -p {port}" if port else "") + f" {(user + '@') if user else ''}{host}"
+        return f":sftp,ssh='{ssh}':{path}", e, None
+    if repo.startswith("s3:"):
+        rest = repo[3:]
+        m = re.match(r"^(https?://[^/]+)/(.+)$", rest) or re.match(r"^([^/]+)/(.+)$", rest)
+        if not m:
+            return None, e, None
+        ep, path = m.groups()
+        if not ep.startswith("http"):
+            ep = "https://" + ep
+        e.update({"RCLONE_S3_ACCESS_KEY_ID": env.get("AWS_ACCESS_KEY_ID", ""),
+                  "RCLONE_S3_SECRET_ACCESS_KEY": env.get("AWS_SECRET_ACCESS_KEY", "")})
+        if env.get("AWS_DEFAULT_REGION"):
+            e["RCLONE_S3_REGION"] = env["AWS_DEFAULT_REGION"]
+        prov = "AWS" if "amazonaws.com" in ep else "Other"
+        return f":s3,provider={prov},endpoint='{ep}':{path}", e, None
+    if repo.startswith("b2:"):
+        bucket, _x, path = repo[3:].partition(":")
+        e.update({"RCLONE_B2_ACCOUNT": env.get("B2_ACCOUNT_ID", ""), "RCLONE_B2_KEY": env.get("B2_ACCOUNT_KEY", "")})
+        return f":b2:{bucket}/{path.lstrip('/')}", e, None
+    if repo.startswith("azure:"):
+        cont, _x, path = repo[6:].partition(":")
+        e.update({"RCLONE_AZUREBLOB_ACCOUNT": env.get("AZURE_ACCOUNT_NAME", ""),
+                  "RCLONE_AZUREBLOB_KEY": env.get("AZURE_ACCOUNT_KEY", "")})
+        return f":azureblob:{cont}/{path.lstrip('/')}", e, None
+    if repo.startswith("gs:"):
+        bucket, _x, path = repo[3:].partition(":")
+        e.update({"RCLONE_GCS_SERVICE_ACCOUNT_FILE": env.get("GOOGLE_APPLICATION_CREDENTIALS", ""),
+                  "RCLONE_GCS_PROJECT_NUMBER": env.get("GOOGLE_PROJECT_ID", "")})
+        return f":gcs:{bucket}/{path.lstrip('/')}", e, None
+    return None, e, None
+
+
+def dr_readonly_proxy(listen_port: int, upstream: str, stats: dict, auth: str = ""):
+    """An HTTP proxy that only lets reads through (GET / HEAD): anything that would add, change or delete is refused."""
+    import http.client
+    import urllib.parse
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    u = urllib.parse.urlparse(upstream)
+    base = u.path.rstrip("/")
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_a) -> None:
+            pass
+
+        def _refuse(self) -> None:
+            stats["refused"] = stats.get("refused", 0) + 1
+            n = self.headers.get("Content-Length")
+            if n and n.isdigit():
+                self.rfile.read(min(int(n), 1 << 20))
+            body = b"read-only gateway: changing the repository isn't allowed in a rehearsal\n"
+            self.send_response(403)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_POST = do_PUT = do_DELETE = do_PATCH = _refuse  # noqa: N815
+
+        def _pass(self) -> None:
+            conn = (http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection)(
+                u.hostname, u.port, timeout=600)
+            hdr = {k: v for k, v in self.headers.items() if k.lower() in ("accept", "range", "if-none-match")}
+            if auth:
+                hdr["Authorization"] = auth
+            try:
+                conn.request(self.command, base + self.path, headers=hdr)
+                r = conn.getresponse()
+            except OSError as e:
+                body = f"upstream: {e}\n".encode()
+                self.send_response(502)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            stats["requests"] = stats.get("requests", 0) + 1
+            whole = None
+            if r.getheader("Content-Length") is None and self.command == "GET":
+                whole = r.read()          # e.g. a chunked listing: pass it on with its length
+            self.send_response(r.status)
+            for k, v in r.getheaders():
+                if k.lower() in ("content-type", "content-length", "content-range", "accept-ranges", "etag"):
+                    self.send_header(k, v)
+            if whole is not None:
+                self.send_header("Content-Length", str(len(whole)))
+            self.end_headers()
+            if self.command == "HEAD":
+                r.read()
+                return
+            if whole is not None:
+                self.wfile.write(whole)
+                stats["bytes"] = stats.get("bytes", 0) + len(whole)
+                return
+            while True:
+                chunk = r.read(1 << 16)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                stats["bytes"] = stats.get("bytes", 0) + len(chunk)
+
+        do_GET = do_HEAD = _pass  # noqa: N815
+
+    return ThreadingHTTPServer(("127.0.0.1", listen_port), H)
+
+
+def dr_free_port(start: int, used: set) -> int:
+    lp = listening_ports()
+    p = start
+    while p in lp or p in used:
+        p += 1
+    used.add(p)
+    return p
+
+
+def run_dr_gateway(folder: Path) -> int:
+    """For the rehearsal's from-scratch sources: rclone serves each repository (append-only) on this computer's
+    localhost, and a read-only proxy in front of it is what the VM reaches (through an ssh tunnel)."""
+    plan = json.loads((folder / "plan.json").read_text())
+    state = load_state()
+    procs, servers, out, used = [], [], {}, set()
+    stats: dict[str, dict] = {}
+    for si, src in enumerate(plan["sources"]):
+        if not any(it.get("src") == si and it["action"] == "scratch" for it in plan["items"]):
+            continue
+        ctx = dr_ctx(state, src)
+        st = stats.setdefault(str(si), {"label": src["label"]})
+        if not ctx or ctx["kind"] != "restic":
+            st["error"] = "only restic repositories can be reached from the VM"
+            continue
+        target, renv, url = dr_rclone_target(ctx["repo"], {**os.environ, **(ctx.get("env") or {})})
+        auth = ""
+        if url:
+            pu = __import__("urllib.parse").parse.urlparse(url)
+            if pu.username:
+                import base64
+                auth = "Basic " + base64.b64encode(f"{pu.username}:{pu.password or ''}".encode()).decode()
+                url = url.replace(f"{pu.username}:{pu.password}@" if pu.password else f"{pu.username}@", "", 1)
+            upstream = url
+        elif target:
+            if not shutil.which("rclone"):
+                st["error"] = "rclone isn't installed here (it serves the repository to the gateway)"
+                continue
+            rp = dr_free_port(19000 + si, used)
+            env = {**os.environ, **(ctx.get("env") or {}), **renv}
+            procs.append(subprocess.Popen(["rclone", "serve", "restic", target, "--addr", f"127.0.0.1:{rp}",
+                                           "--append-only", "--log-level", "ERROR"], env=env,
+                                          stdout=subprocess.DEVNULL, stderr=open(folder / f"gateway-rclone{si}.log", "w")))
+            upstream = f"http://127.0.0.1:{rp}/"
+        else:
+            st["error"] = f"this kind of repository can't be served to the VM ({ctx['repo'].split(':')[0]}:)"
+            continue
+        gp = dr_free_port(18900 + si, used)
+        srv = dr_readonly_proxy(gp, upstream, st, auth)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        servers.append(srv)
+        out[str(si)] = {"host_port": gp, "vm_port": DR_VM_PORT + si}
+        st["served"] = True
+    (folder / "gateway.json").write_text(json.dumps(out))
+    print(f"read-only gateway: {len(out)} repositor{'y' if len(out) == 1 else 'ies'}", flush=True)
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_a: stop.set())
+    signal.signal(signal.SIGINT, lambda *_a: stop.set())
+    while not stop.wait(5):
+        with contextlib.suppress(OSError):
+            (folder / "gateway-stats.json").write_text(json.dumps(stats))
+    with contextlib.suppress(OSError):
+        (folder / "gateway-stats.json").write_text(json.dumps(stats))
+    for srv in servers:
+        srv.shutdown()
+    for pr in procs:
+        pr.terminate()
+    return 0
+
+
 def _dr_sudo() -> list[str]:
     return ["sudo", "-n"] if os.environ.get("BM_UNATTENDED") == "1" else ["sudo"]
 
@@ -26133,6 +26538,20 @@ def dr_stage(folder: Path) -> int:
             continue
         items = [it for it in plan["items"] if it.get("src") == si]
         rest = [it for it in items if it["action"] == "restore"]
+        if plan.get("mode") == "scratch" and ctx["kind"] == "restic":
+            hints = []
+            for st in plan.get("stacks") or []:
+                for f in (st["file"], st["dir"] + "/.env"):
+                    sp = dr_unmap(f, ctx.get("maps") or [])
+                    if any(it["action"] == "scratch" and (sp == it["path"] or sp.startswith(it["path"].rstrip("/") + "/"))
+                           for it in items):
+                        hints.append((sp, f))
+            for sp, real in hints:
+                txt = dr_read(ctx, {"id": src["snap_id"]}, sp)
+                if txt is not None:
+                    hp = stage / "hint" / real.lstrip("/")
+                    hp.parent.mkdir(parents=True, exist_ok=True)
+                    hp.write_text(txt)
         print(f"\n— {src['label']}: restoring {len(rest)} folder(s) from {src.get('time', '')[:16]}", flush=True)
         incl = []
         for it in rest:
@@ -26314,7 +26733,8 @@ def dr_report_text(folder: Path) -> tuple[str, bool]:
         return "\n".join(L), False
     stacks = rep.get("stacks") or []
     iso = rep.get("isolation") or {}
-    ok = bool(iso.get("ok")) and all(s.get("ok") for s in stacks) and all(sh.get("ok") for sh in rep.get("shares") or [])
+    ok = bool(iso.get("ok")) and all(s.get("ok") for s in stacks) and all(sh.get("ok") for sh in rep.get("shares") or []) \
+        and all(r.get("ok") for r in (rep.get("scratch") or {}).values())
     L.append(("✅ Everything came back." if ok else "⚠️ It came back with problems — details below.") +
              (f"  Time to recover: {_fmt_dur(timings[-1][0])}" if timings else ""))
     if len(timings) > 1:
@@ -26375,6 +26795,31 @@ def dr_report_text(folder: Path) -> tuple[str, bool]:
         for svc, lg in (s.get("logs") or {}).items():
             L.append(f"     ── last log lines of {svc}:")
             L += ["        " + x for x in lg.strip().splitlines()[-8:]]
+    if "scratch" in rep:
+        try:
+            gst = json.loads((folder / "gateway-stats.json").read_text())
+        except (OSError, ValueError):
+            gst = {}
+        L += ["", "🔑 Restored from scratch, in the VM, with only the repository passwords:"]
+        for si, src in enumerate(plan["sources"]):
+            if not any(it.get("src") == si and it["action"] == "scratch" for it in plan["items"]):
+                continue
+            r = (rep.get("scratch") or {}).get(str(si))
+            g = gst.get(str(si), {})
+            if g.get("error"):
+                L.append(f"   ❌ {src['label']}: {g['error']}")
+            elif not r:
+                L.append(f"   ○ {src['label']}: not restored (dr-restore wasn't run for it)")
+            elif not r.get("password_ok"):
+                L.append(f"   ❌ {src['label']}: the password didn't open it ({r.get('tries')} tries) — check your "
+                         "password sheet: in a real disaster this backup would be locked.")
+            else:
+                L.append(f"   {'✅' if r.get('ok') else '⚠️'} {src['label']}: {human_size(r.get('bytes') or 0)} in "
+                         f"{_fmt_dur(r.get('secs') or 0)}" + (f" (restic exit code {r.get('rc')})" if not r.get("ok") else ""))
+            if g:
+                L.append(f"      through the read-only gateway: {human_size(g.get('bytes') or 0)} read, "
+                         f"{g.get('requests', 0)} requests, {g.get('refused', 0)} attempt(s) to change the repository "
+                         "refused")
     if rep.get("disabled"):
         L += ["", "⏸ Switched off in the sandbox:"] + [f"   • {x}" for x in rep["disabled"]]
     syncs = [s for s in plan.get("syncs") or [] if s.get("share")]
@@ -39276,7 +39721,9 @@ class BackupManagerApp(App):
              "options": [("💡 Light — configs & app data copied; big folders read-only straight from the backup",
                           "light"),
                          ("📦 Full — really restore everything, onto a disk of its own (needs the space; downloads "
-                          "the whole restore point)", "full")]},
+                          "the whole restore point)", "full"),
+                         ("🔑 From scratch — YOU restore inside the VM with only the repository passwords, through a "
+                          "read-only gateway (restic)", "scratch")]},
             {"kind": "select", "id": "threshold", "label": "Light: folders bigger than this are shared read-only:",
              "value": "2", "options": [("1 GB", "1"), ("2 GB", "2"), ("5 GB", "5"), ("20 GB", "20")]},
             {"kind": "select", "id": "ram", "label": "Memory for the VM:", "value": "4096",
@@ -39356,6 +39803,8 @@ class BackupManagerApp(App):
                 it.update(src=si, target=dr_target(it["path"], maps), overlay=True)
                 if plan["mode"] == "full" and it["action"] == "share":
                     it["action"] = "restore"
+                if plan["mode"] == "scratch" and kind in ("restic", "backrest") and it["action"] == "restore":
+                    it["action"] = "scratch"
             plan["items"] += items
         dumps = [{"container": st_["container"], "type": st_["type"], "user": st_.get("user") or "",
                   "globs": [os.path.expanduser(st_["folder"]).rstrip("/") + f"/{dump_prefix(st_['container'])}-*.sql.gz"]}
@@ -39393,6 +39842,13 @@ class BackupManagerApp(App):
         rsz = sum(it["size"] for it in plan["items"] if it["action"] == "restore")
         ssz = sum(it["size"] for it in plan["items"] if it["action"] == "share")
         full = plan["mode"] == "full"
+        if plan["mode"] == "scratch":
+            scz = sum(it["size"] for it in plan["items"] if it["action"] == "scratch")
+            problems.append(f"🔑 From scratch: you'll restore {human_size(scz)} yourself in the VM, with only the "
+                            "repository passwords (have your password sheet ready). The VM reaches your real "
+                            "repositories through a read-only gateway on this computer — it never gets your cloud or "
+                            "ssh logins, and anything that would change a repository is refused. Borg and kopia jobs "
+                            "are restored by this computer as in Light.")
         fields = [{"kind": "note", "value": (("\n".join(problems) + "\n\n") if problems else "") + (
                    f"📦 Full restore: {human_size(rsz)} is really restored, onto a disk of its own. You can still mark "
                    "folders 'share read-only' or 'leave out' to make it smaller." if full else
@@ -39403,7 +39859,9 @@ class BackupManagerApp(App):
             fields.append({"kind": "select", "id": f"i{k}", "value": it["action"],
                            "label": f"{it['target']}{' (its own files)' if it.get('files_only') else ''}  "
                                     f"{human_size(it['size'])}" + (f" — {it['why']}" if it.get("why") else ""),
-                           "options": [("📥 copy into the VM", "restore"), ("👁 share read-only", "share"),
+                           "options": ([("🔑 you restore it in the VM", "scratch")] if plan["mode"] == "scratch" and
+                                       plan["sources"][it["src"]]["kind"] in ("restic", "backrest") else []) +
+                                      [("📥 copy into the VM", "restore"), ("👁 share read-only", "share"),
                                        ("✖ leave out", "skip")]})
         if len(plan["items"]) > len(items):
             fields.append({"kind": "note", "value": f"[dim]…and {len(plan['items']) - len(items)} more, as suggested.[/dim]"})
@@ -39600,6 +40058,14 @@ class BackupManagerApp(App):
 
         def monthly() -> None:
             on = not r.get("monthly")
+            try:
+                if on and json.loads((Path(r["dir"]) / "plan.json").read_text()).get("mode") == "scratch":
+                    self._result("🗓 Monthly rehearsal", False, "A from-scratch rehearsal needs you (you type the "
+                                 "passwords and restore) — it can't run on its own. Plan a Light or Full one for the "
+                                 "monthly check.")
+                    return
+            except (OSError, ValueError):
+                pass
 
             def apply() -> None:
                 ok, msg = install_dr_timer(r, on)
@@ -50932,7 +51398,7 @@ if __name__ == "__main__":
     if "--status-web" in sys.argv[1:]:
         sys.exit(run_status_web())
     for _flag, _fn in (("--dr-stage", dr_stage), ("--dr-unstage", dr_unstage), ("--dr-report", run_dr_report),
-                       ("--dr-auto", run_dr_auto)):
+                       ("--dr-auto", run_dr_auto), ("--dr-gateway", run_dr_gateway)):
         if _flag in sys.argv[1:]:
             _i = sys.argv.index(_flag)
             sys.exit(_fn(Path(os.path.abspath((sys.argv[_i + 1:] + ["."])[0]))))

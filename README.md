@@ -322,6 +322,21 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.39
+
+- **🔑 Restore from scratch** (🚑 Recovery Rehearsal, a third choice next to Light and Full): the real disaster test —
+  **you** restore, inside the VM, with nothing but your repository passwords (from your password sheet), as you would
+  on a new computer. The VM still never gets your cloud or ssh logins: this computer opens a **read-only gateway** to
+  your real repositories — rclone serves each one (`--append-only`) on localhost with the job's own settings, and a
+  proxy in front of it lets only reads through (anything that would add, change or delete is refused and counted).
+  An ssh tunnel on this computer's own connection to the VM brings it in as `rest:http://127.0.0.1:8900/` — no
+  firewall change. You're logged in with a guide; `sudo dr-restore` asks for each password and restores (or do it by
+  hand with restic — the guide shows the commands). Log out, and everything is started and checked. The report adds:
+  did the password open it, how long it took, how much was read, and how many attempts to change a repository were
+  refused. Works for restic repositories on rclone remotes, B2, S3, Azure, Google Cloud, SFTP, REST servers and local
+  disks, and Backrest plans; borg and kopia jobs are restored by this computer as in Light. `./rehearse.sh check`
+  re-runs the checks after you've done more by hand.
+
 ### 2026.12.06.38
 
 - **💽 You choose where VMs' disks go** (🚑 Recovery Rehearsal and 🧪 Practice Lab): a **ZFS pool** — a zvol per

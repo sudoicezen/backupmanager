@@ -19468,8 +19468,9 @@ def demo_answer(cmd) -> tuple[int, str]:
     if p == "zfs":
         if "snapshot" in j:
             now = int(time.time())
+            when = (lambda t: str(t)) if "-p" in rest else (lambda t: time.strftime("%a %b %d %H:%M %Y", time.localtime(t)))
             return 0, "".join(f"tank/data@auto-{time.strftime('%Y-%m-%d_%H00', time.localtime(now - h * 3600))}\t"
-                              f"{h * 3}M\t412G\t{now - h * 3600}\n" for h in range(1, 13))
+                              f"{h * 3}M\t412G\t{when(now - h * 3600)}\n" for h in range(1, 13))
         if "avail" in j:
             return 0, "tank\t4540000000000\nbackup\t2440000000000\n"
         return 0, "tank\t3.12T\t4.13T\t/tank\ntank/data\t2.90T\t4.13T\t/tank/data\n"
@@ -19567,6 +19568,15 @@ def install_demo_fakes() -> None:
     _gp.getuser = lambda: "alex"
     real_ismount = os.path.ismount
     os.path.ismount = lambda p: str(p).startswith("/home/alex/mounts/") or real_ismount(p)
+    # nothing about the real computer shows: its mounts, its home folders
+    g = globals()
+    g["_proc_mounts"] = lambda: [("/dev/nvme0n1p2", "/", "ext4"), ("tank", "/tank", "zfs"), ("tank/data", "/tank/data", "zfs"),
+                                 ("/dev/sdc1", "/mnt/usb-backup", "ext4"), ("nas-sftp:", "/home/alex/mounts/nas", "fuse.rclone"),
+                                 ("gdrive:", "/home/alex/mounts/gdrive", "fuse.rclone")]
+    g["find_unprotected"] = lambda state, protected, repo_dirs: [
+        {"path": "/etc", "why": "system settings (/etc)", "partly": [], "holds_backups": False},
+        {"path": "/var/lib/docker/volumes", "why": "Docker volumes", "partly": [], "holds_backups": False},
+        {"path": "/home/alex/Pictures", "why": "a pictures folder", "partly": [], "holds_backups": False}]
 
 
 def demo_seed() -> None:
@@ -19627,7 +19637,8 @@ def demo_seed() -> None:
           "mounts": [{"name": "nas", "remote": "nas-sftp:", "mount_point": f"{home}/mounts/nas", "enabled": True},
                      {"name": "gdrive", "remote": "gdrive:", "mount_point": f"{home}/mounts/gdrive", "enabled": True}],
           "snapshot_jobs": [{"name": "tank-data-hourly", "fs": "zfs", "kind": "zfs", "target": "tank/data",
-                             "schedule": "hourly"}],
+                             "dataset": "tank/data", "schedule": "hourly", "keep": 48, "max_days": 14}],
+          "plugins_enabled": sorted(PLUGINS),
           "monitors": [{"id": f"m{i}", "type": t, "name": n, "target": x, "enabled": True, "grace_min": 3,
                         "repeat_h": 6, "every_min": 1}
                        for i, (t, n, x) in enumerate([("container", "immich_server", "immich_server"),

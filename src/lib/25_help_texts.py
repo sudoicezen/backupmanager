@@ -290,6 +290,29 @@ SHA-256 fingerprint that this version of backupmanager expects — a file that d
 run. Modules come from the same GitHub repository and release as backupmanager; ⟳ Check for Updates keeps them in
 step. A modules/ folder next to backupmanager.py (e.g. a git clone) is used without downloading, after the same check.
 """,
+    "view-vms": """
+# 🖥 Virtual machines
+
+Every libvirt / KVM virtual machine on this computer (the ones virt-manager shows), and whether a backup really
+protects it.
+
+- **✅ protected**: a backup job makes it still before the backup, saves its definition (XML), and copies its disks.
+- **⚠️ half**: frozen, but the disk files aren't in the job's folders; or the job runs as you and only root can read
+  the disks; or a disk is a block device (zvol / LVM), which a file backup can't read — use ZFS snapshots +
+  replication for those.
+- **❗ not backed up**: no job touches it. It's also listed on the 🛟 Recovery Scorecard.
+
+**🛡 Back Up Selected VM…** picks a job (or a new Restic job just for VMs), how to keep the VM still during the
+backup — a live snapshot (it keeps running), a pause, or a shutdown — and where to save its definition. It adds the
+disk folders, the definition folder and the step to the job, and opens the job's editor to check and Save. If only
+root can read the disks, it offers to add a read-only permission for you (an ACL, shown before it runs), or you can
+skip that and use a job that runs as root.
+
+**♻️ Restore Selected VM…** writes a plain script (in the scripts folder) that gets the disks and definition out of
+the backup (Restic jobs do this step themselves), keeps the current disks as `.before-restore`, copies the restored
+ones into place, re-creates the VM with `virsh define` and starts it — asking before every step. Read it, then run
+it in a terminal; it doesn't need backupmanager.
+""",
     "view-osalerts": """
 **OS Error Alerts** send a message (Discord, and ntfy / Gotify / email if set up under 🔔 Notifications) when
 the operating system reports a problem.

@@ -354,6 +354,22 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.07.48
+
+- **🖥 Virtual Machines page** (a plugin; 🐳 Containers & VMs in the menu, and in 🚀 Guided Setup when libvirt is
+  installed). Every libvirt / KVM VM with its state, disks and size, and whether a backup really protects it:
+  ✅ protected · ⚠️ half (frozen but the disks aren't in the job, the job can't read root-only disks, or a disk is a
+  zvol / LVM volume) · ❗ not backed up.
+  - **🛡 Back it up**: pick a job or a new Restic job just for VMs, and how to keep the VM still (live snapshot,
+    pause or shutdown). The disk folders, the definition folder and the step are added together, and the job's
+    editor opens to check and Save. Root-only disks: it offers a read-only permission for you (an ACL, shown first)
+    — or skip it. zvol / LVM disks get pointed to ZFS snapshots + replication instead.
+  - **♻️ Restore it**: writes a plain script that gets the disks and definition out of the backup (Restic jobs do
+    this themselves), keeps the current disks as `.before-restore`, puts the restored ones in place, re-creates the
+    VM and starts it — asking before every step. It never deletes anything and doesn't need backupmanager.
+  - Unprotected VMs show on the 🛟 Recovery Scorecard (with 🛡 Back up this VM), and the recovery runbook points to
+    the restore script. Demo mode has three VMs (one protected, one not, one on a zvol), and a screenshot.
+
 ### 2026.12.07.47
 
 - **🧪 A lab for beginners.**

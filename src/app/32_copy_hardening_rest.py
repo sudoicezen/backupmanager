@@ -935,6 +935,8 @@
             return
         if bid and self._handle_trash_button(bid):
             return
+        if bid and self._handle_vm_button(bid):
+            return
         if bid == "btn-sched-refresh":
             self._sched_refresh()
             return

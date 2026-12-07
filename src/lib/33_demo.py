@@ -56,6 +56,19 @@ def demo_answer(cmd) -> tuple[int, str]:
         if "stats" in rest:
             return 0, json.dumps({"total_size": 43_400_000_000, "total_file_count": 18220})
         return 0, ""
+    if p == "virsh":
+        vms = {"homeassistant": ("running", "file", "/var/lib/libvirt/images/homeassistant.qcow2"),
+               "win11": ("shut off", "file", "/var/lib/libvirt/images/win11.qcow2"),
+               "opnsense": ("running", "block", "/dev/zvol/tank/vm/opnsense")}
+        if "list" in rest:
+            return 0, "\n".join(vms) + "\n"
+        name = next((x for x in rest if x in vms), "")
+        if "domstate" in rest and name:
+            return 0, vms[name][0] + "\n"
+        if "domblklist" in rest and name:
+            return 0, (" Type   Device   Target   Source\n" + "-" * 60 + "\n" +
+                       f" {vms[name][1]}   disk     vda      {vms[name][2]}\n file   cdrom    sda      -\n")
+        return 0, ""
     if p == "systemctl":
         if "is-active" in rest:
             return 0, "active\n"
@@ -229,7 +242,7 @@ def demo_seed() -> None:
     def log(path: Path, when: float, body: str) -> None:
         path.write_text(body)
         os.utime(path, (when, when))
-    for name in ("documents", "photos"):
+    for name in ("documents", "photos", "vms"):
         for day in range(0, 9):
             t = now - day * 86400 - 3600 * 5
             log(RESTIC_LOGS_DIR / f"{name}-{time.strftime('%Y-%m-%d_%H-%M-%S', time.localtime(t))}.log", t,
@@ -261,7 +274,14 @@ def demo_seed() -> None:
              "check": {"enabled": True}, "drill": {"enabled": True}},
             {"name": "photos", "source": "/srv/photos", "sources": ["/srv/photos"], "repo": "rclone:b2-offsite:alex-photos",
              "password_file": str(RESTIC_SECRETS_DIR / "photos.pass"), "schedule": "*-*-* 02:00:00",
-             "timer_enabled": True}]
+             "timer_enabled": True},
+            {"name": "vms", "source": "/var/lib/libvirt/images", "sources": ["/var/lib/libvirt/images",
+                                                                            f"{home}/vm-definitions"],
+             "repo": "sftp:backup@nas.local:/backups/vms", "password_file": str(RESTIC_SECRETS_DIR / "vms.pass"),
+             "schedule": "Sun *-*-* 03:00:00", "timer_enabled": True,
+             "pre_steps": [{"type": "vm", "vm": "homeassistant", "mode": "snapshot", "uri": "qemu:///system",
+                            "folder": f"{home}/vm-definitions",
+                            "label": "VM homeassistant: live snapshot during the backup"}]}]
     st = {**DEFAULT_STATE, "restic_jobs": jobs, "first_run_done": True, "welcome_done": True,
           "backup_jobs": [{"name": "home-to-nas", "engine": "borg", "source": home, "sources": [home],
                            "repo": "ssh://backup@nas.local/./borg/home", "password_file": str(RESTIC_SECRETS_DIR / "borg.pass"),
@@ -365,7 +385,7 @@ SCREENSHOTS = [
     ("snapshot-browser", "view-restic", "snapshots"), ("rclone-remotes", "view-remotes", None),
     ("sync-jobs", "view-syncs", None), ("zfs-snapshots", "view-zfs-snap", None), ("docker", "view-docker", None),
     ("practice-lab", "view-lab", None), ("setup-doctor", "view-doctor", None), ("notifications", "view-notify", None),
-    ("home-windows95", "view-home", "win95"),
+    ("home-windows95", "view-home", "win95"), ("virtual-machines", "view-vms", None),
 ]
 
 

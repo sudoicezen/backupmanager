@@ -506,6 +506,8 @@
     def _rec_worker(self) -> None:
         rows, repo_dirs = recovery_scorecard(self.state)
         missing = find_unprotected(self.state, [r["path"] for r in rows], repo_dirs)
+        ign = set(self.state.get("recovery_ignore", []))
+        missing += [m for m in vm_unprotected(self.state) if m["path"] not in ign]
         self.call_from_thread(self._rec_show, rows, missing)
 
     def _rec_show(self, rows: list[dict], missing: list[dict]) -> None:
@@ -572,6 +574,13 @@
         x = self._table_row("rec-missing", getattr(self, "rec_missing", []))
         if not x:
             return []
+        if x.get("vm"):
+            def vm_go() -> None:
+                self._switch_to_view("view-vms")
+                r = next((v for v in vm_rows(self.state) if v["name"] == x["vm"]), None)
+                if r:
+                    self._vm_protect(r)
+            return [("🛡 Back up this VM…", vm_go), ("🙈 Don't suggest it again", lambda: self._rec_ignore(x["path"]))]
         return [("➕ Back it up…", lambda: self._offer_backup_for([x["path"]], os.path.basename(x["path"]) or "data",
                                                                     x["holds_backups"])),
                 ("🙈 Don't suggest this folder again", lambda: self._rec_ignore(x["path"]))]

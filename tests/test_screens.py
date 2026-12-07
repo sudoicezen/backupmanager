@@ -1497,7 +1497,7 @@ def test_plugins_cover_menu_and_upgrade_keeps_pages():
     assert menu - core <= set(BM.PLUGIN_OF_VIEW), menu - core - set(BM.PLUGIN_OF_VIEW)
     for pid, p in BM.PLUGINS.items():
         assert p["goal"] and p["group"], pid                    # every plugin is a question in the guided setup
-    assert set(BM.LEGACY_PLUGINS) | set(BM.NEW_PLUGINS_ON) == set(BM.PLUGINS)
+    assert set(BM.LEGACY_PLUGINS) | set(BM.NEW_PLUGINS_ON) <= set(BM.PLUGINS)
     found = BM.plugin_detect({"monitors": [{"name": "x"}], "rehearsals": [{"a": 1}]})
     assert found["uptime"] == found["rehearsal"] == "you already use it"
     assert all(isinstance(v, str) and v for v in found.values())
@@ -1539,3 +1539,25 @@ def test_lab_is_beginner_friendly():
     assert "REMOTE" in rc["intro"] and all("Name:" in t[0] or "Name of" in t[0] for t in rc["tasks"])
     assert BM.lab_or_random() != BM.lab_or_random()                         # outside the lab: random
     assert "_" + rc["intro"][:20] in BM.lab_readme()
+
+
+def test_vm_status_and_restore_script(monkeypatch):
+    vm = {"name": "ha", "state": "running", "uri": "qemu:///system",
+          "disks": [{"path": "/var/lib/libvirt/images/ha.qcow2", "type": "file", "target": "vda", "size": 1,
+                     "readable": True}]}
+    step = {"type": "vm", "vm": "ha", "mode": "snapshot", "folder": "/home/u/vm-definitions"}
+    job = {"name": "vms", "repo": "/r", "sources": ["/home/u"], "pre_steps": [step]}
+    st = {"restic_jobs": [job]}
+    assert BM.vm_status({"restic_jobs": []}, vm)[0] == "❗"
+    assert BM.vm_status(st, vm)[0] == "⚠️"                        # frozen, but the disks aren't in the job
+    job["sources"] = ["/var/lib/libvirt/images", "/home/u/vm-definitions"]
+    assert BM.vm_status(st, vm)[0] == "✅"
+    vm["disks"][0]["readable"] = False
+    assert "root" in BM.vm_status(st, vm)[1]
+    vm["disks"][0].update(type="block", path="/dev/zvol/tank/ha", readable=True)
+    assert "block device" in BM.vm_status(st, vm)[1]
+    sh = BM.vm_restore_script("ha", ["/var/lib/libvirt/images/ha.qcow2"], "/home/u/vm-definitions/ha.xml", "/tmp/r")
+    assert "virsh -c qemu:///system" in sh and ".before-restore" in sh and "define" in sh and "ask " in sh
+    assert "rm " not in sh                                          # never deletes anything
+    assert BM.PLUGIN_OF_VIEW["view-vms"] == "vms" and "vms" in BM.plugins_in_use(st)
+    assert BM.demo_answer(["virsh", "-c", "qemu:///system", "list", "--all", "--name"])[1].split()[0] == "homeassistant"

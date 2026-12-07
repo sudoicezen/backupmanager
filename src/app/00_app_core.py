@@ -1231,6 +1231,16 @@ class BackupManagerApp(App):
                     yield Button("📄 Health Report…", id="btn-up-report")
                     yield Button("🌐 Status Web Page (opt-in)…", id="btn-up-web")
                 yield DataTable(id="up-table")
+            with Vertical(id="view-vms", classes="view-pane"):
+                yield Label("[bold]🖥 Virtual machines[/bold] — every libvirt / KVM VM on this computer, and whether a "
+                            "backup really protects it: made still during the backup (so the copy boots), its disks "
+                            "and definition copied. Enter on one to back it up or restore it.", classes="hint")
+                yield Label("", id="vm-summary")
+                with Horizontal(classes="toolbar"):
+                    yield Button("🛡 Back Up Selected VM…", variant="success", id="btn-vm-protect")
+                    yield Button("♻️ Restore Selected VM…", variant="primary", id="btn-vm-restore")
+                    yield Button("🔄 Refresh", id="btn-vm-refresh")
+                yield DataTable(id="vm-table")
             with Vertical(id="view-backups", classes="view-pane"):
                 yield Label("[bold]📋 All my backups[/bold] — every job, whatever tool makes it: what it protects, "
                             "where it goes, when it runs, and how it's doing. Enter on one for everything you can do "
@@ -1404,6 +1414,7 @@ class BackupManagerApp(App):
         self.module_row_menus["sec-table"] = self._sec_row_menu
         self.module_row_menus["hub-table"] = self._hub_row_menu
         self.module_row_menus["up-table"] = self._up_row_menu
+        self.module_row_menus["vm-table"] = self._vm_row_menu
         self.module_row_menus["dr-table"] = self._dr_row_menu
         self.module_row_menus["restic-repos-table"] = self._repos_row_menu
         self.module_row_menus["lab-table"] = self._lab_row_menu

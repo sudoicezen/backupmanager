@@ -1,0 +1,122 @@
+# =========================================================================================
+# --- 🖥 VIRTUAL MACHINES: which VMs there are, which job protects each, and how to get one back ---
+# =========================================================================================
+VM_URI = "qemu:///system"
+
+
+def vm_inventory(uri: str = VM_URI) -> list[dict]:
+    """Every libvirt VM: name, state and disks ({path, type file|block, target, size, readable})."""
+    if not shutil.which("virsh"):
+        return []
+    rc, out = _run_quiet(["virsh", "-c", uri, "list", "--all", "--name"], timeout=20)
+    if rc != 0:
+        return []
+    vms = []
+    for name in [x for x in out.split() if x]:
+        _rc, state = _run_quiet(["virsh", "-c", uri, "domstate", name], timeout=15)
+        rc2, bl = _run_quiet(["virsh", "-c", uri, "domblklist", name, "--details"], timeout=20)
+        disks = []
+        for line in bl.splitlines()[2:] if rc2 == 0 else []:
+            f = line.split()
+            if len(f) >= 4 and f[1] == "disk" and f[0] in ("file", "block"):
+                try:
+                    size = os.stat(f[3]).st_size
+                except OSError:
+                    size = 34_359_738_368 if DEMO else None
+                disks.append({"path": f[3], "type": f[0], "target": f[2], "size": size,
+                              "readable": DEMO or os.access(f[3], os.R_OK)})
+        vms.append({"name": name, "state": state.strip() or "?", "disks": disks, "uri": uri})
+    return vms
+
+
+def _vm_inside(p: str, folders: list[str]) -> bool:
+    return any(p == f or p.startswith(f.rstrip("/") + "/") for f in folders if f)
+
+
+def vm_job_folders(kind: str, job: dict) -> list[str]:
+    if kind == "backrest":
+        return [m["host"].rstrip("/") for m in job.get("maps", [])] or list(br_live_paths(job))
+    return [x.rstrip("/") for x in job_sources(job)]
+
+
+def vm_protection(state: dict, name: str) -> list[dict]:
+    """The jobs that freeze this VM before their backup: {kind, job, step, folders}."""
+    return [{"kind": k, "job": j, "step": st, "folders": vm_job_folders(k, j)}
+            for k, j in all_jobs(state) if k in ("restic", "borg", "kopia", "tar", "backrest")
+            for st in j.get("pre_steps") or [] if st.get("type") == "vm" and st.get("vm") == name]
+
+
+def vm_status(state: dict, vm: dict) -> tuple[str, str, list[dict]]:
+    """(mark, what's wrong or who protects it, the protecting jobs) — ❗ not backed up, ⚠️ half, ✅ protected."""
+    prot = vm_protection(state, vm["name"])
+    if not prot:
+        return "❗", "not backed up", prot
+    disks = vm["disks"]
+    if any(d["type"] == "block" for d in disks):
+        return "⚠️", "a disk is a block device (zvol / LVM) — files-based backups can't read it; use ZFS " \
+                     "snapshots + replication", prot
+    full = [p for p in prot if all(_vm_inside(d["path"], p["folders"]) for d in disks)]
+    if not full:
+        return "⚠️", "frozen during the backup, but its disk files aren't in the job's folders", prot
+    if not any(p["kind"] == "backrest" for p in full) and any(not d["readable"] for d in disks):
+        return "⚠️", "the job runs as you and can't read the disk files (only root can)", prot
+    return "✅", ", ".join(job_title(p["kind"], p["job"]) for p in full), prot
+
+
+def vm_rows(state: dict) -> list[dict]:
+    out = []
+    for vm in vm_inventory():
+        mark, why, prot = vm_status(state, vm)
+        last = None
+        for p in prot:
+            if p["kind"] in ("restic", "borg", "kopia", "tar"):
+                t = last_backup_results(p["kind"], p["job"]).get("last_success")
+                last = max(last or 0, t or 0) or last
+        out.append({**vm, "mark": mark, "why": why, "prot": prot, "last": last})
+    return out
+
+
+def vm_unprotected(state: dict) -> list[dict]:
+    """For the Recovery Scorecard: VMs no job protects properly."""
+    return [{"path": f"🖥 VM {r['name']}", "why": "a virtual machine — " + r["why"], "partly": [],
+             "holds_backups": [], "vm": r["name"]} for r in vm_rows(state) if r["mark"] != "✅"]
+
+
+def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: str = VM_URI,
+                      fetch: list[str] | None = None) -> str:
+    """A plain script that puts a VM back from restored files: it keeps the current disks (renamed .before-restore),
+    copies the restored ones into place, re-creates the VM from its saved definition and starts it. It asks before
+    every step that changes something."""
+    q = shlex.quote
+    L = ["#!/usr/bin/env bash", f"# backupmanager: put the virtual machine '{vm}' back from a backup.",
+         "# Read it first. It asks before each step that changes something; nothing is deleted — the disks it",
+         "# replaces are kept next to them as <disk>.before-restore.", "set -euo pipefail",
+         f'V="virsh -c {uri}"', f"VM={q(vm)}", f"R={q(restored.rstrip('/'))}   # where the backup's files were restored to",
+         'ask() { read -r -p "$1 [y/N] " a; [[ "$a" == [yY]* ]]; }', ""]
+    if fetch:
+        L += ["# 1. Get the files out of the backup", *fetch, ""]
+    else:
+        L += ["# 1. The files must already be restored into $R (keeping their full paths), e.g. with",
+              "#    the job's ♻️ Restore, into that folder.", ""]
+    L += ["# 2. Check they're all there"]
+    for d in disks:
+        L.append(f'[[ -f "$R"{q(d)} ]] || {{ echo "Missing: $R{d} — restore it first."; exit 1; }}')
+    L.append(f'[[ -f "$R"{q(xml)} ]] || {{ echo "Missing: $R{xml} (the VM definition) — restore it first."; exit 1; }}')
+    L += ["", "# 3. The VM must be off",
+          'if [[ "$($V domstate "$VM" 2>/dev/null || true)" == running ]]; then',
+          '    ask "$VM is running. Shut it down now?" || exit 1',
+          '    $V shutdown "$VM"; for i in $(seq 1 60); do [[ "$($V domstate "$VM")" == "shut off" ]] && break; sleep 3; done',
+          '    [[ "$($V domstate "$VM")" == "shut off" ]] || { echo "It did not shut down — stop it yourself, then run this again."; exit 1; }',
+          "fi", "", "# 4. Put the disks back (the current ones are kept as .before-restore)"]
+    for d in disks:
+        L += [f'if ask "Replace {d} with the restored copy?"; then',
+              f"    sudo mkdir -p {q(os.path.dirname(d))}",
+              f"    [[ -e {q(d)} ]] && sudo mv {q(d)} {q(d + '.before-restore')}",
+              f'    sudo cp --sparse=always "$R"{q(d)} {q(d)}', "fi"]
+    L += ["", "# 5. Re-create the VM from its saved definition, and start it",
+          f'ask "Define $VM from the saved definition?" && $V define "$R"{q(xml)}',
+          'ask "Start $VM now?" && $V start "$VM"',
+          'echo "Done. When it works, delete the .before-restore files to free the space."', ""]
+    return "\n".join(L)
+
+

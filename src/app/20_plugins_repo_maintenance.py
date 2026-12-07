@@ -279,6 +279,8 @@
             self._hub_refresh()
         if view_id == "view-uptime":
             self._up_refresh()
+        if view_id == "view-vms":
+            self._vm_refresh()
         if view_id == "view-rehearsal":
             self._dr_show()
         if view_id == "view-debug":

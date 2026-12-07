@@ -48,6 +48,7 @@ lib/45_vm_storage.py	# --- 💽 where VMs' disks live (practice lab, recovery re
 lib/46_rehearsal.py	# --- 🚑 DISASTER-RECOVERY REHEARSAL: a throw-away VM rebuilt from your backups, cut off from your network ---
 lib/47_rehearsal_gateway.py	# --- 🔑 restore from scratch: a READ-ONLY gateway to your real repositories (your logins stay on this computer) ---
 lib/48_uninstall_share_syncthing.py	# --- 🧹 CLEAN UNINSTALL: remove everything backupmanager set up — never your backups ---
+lib/49_virtual_machines.py	# --- 🖥 VIRTUAL MACHINES: which VMs there are, which job protects each, and how to get one back ---
 app/00_app_core.py	class BackupManagerApp(App):
 app/01_topbar_dependencies.py	    # --- dependency indicator (top bar) ---
 app/02_sync_jobs.py	    # --- SYNC JOBS (app side) ---
@@ -81,4 +82,5 @@ app/29_engine_jobs_restore_discovery.py	    # --- Borg / Kopia / Tar jobs ---
 app/30_clonezilla_snapshot_jobs.py	    # --- Clonezilla ---
 app/31_ssh_remote_systems.py	    # --- SSH: KEYS & REMOTE HOSTS PAGE ---
 app/32_copy_hardening_rest.py	    # --- One-off "Copy Files" (rclone copy) ---
+app/33_virtual_machines.py	    # ----- 🖥 virtual machines -----
 main.py	def run_self_test() -> int:

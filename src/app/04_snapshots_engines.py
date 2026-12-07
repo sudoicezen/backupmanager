@@ -191,6 +191,7 @@
             "ransom-table": ("", "Job", "Tool", "Stored at", "Why"),
             "sec-table": ("", "Job", "Missing", "Fix"),
             "hub-table": ("", "Job", "Tool", "What", "Where", "When", "Last success"),
+            "vm-table": ("", "VM", "State", "Disks", "Size", "Protected by / what's missing", "Last backup"),
             "up-table": ("", "Name", "Type", "Watching", "For", "Uptime (24 h)", "Last check"),
             "dr-table": ("", "Rehearsal", "From", "Last run", "Runs", "Folder"),
             "restic-repos-table": ("Repository", "Used by", "Runs as", "Last check (of the job)", "Notes"),

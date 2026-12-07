@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.07.47"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.07.48"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -275,7 +275,7 @@ MENU_CATEGORIES: list[tuple[str, str]] = [
     ("☁️ Sync & Cloud", "cat-cloud"),
     ("💾 Storage", "cat-fs"),
     ("🔐 Remote & Security", "cat-ssh"),
-    ("Containers", "cat-containers"),
+    ("🐳 Containers & VMs", "cat-containers"),
     ("⚙️ System", "cat-system"),
     ("🧩 Plugins", "cat-plugins"),
 ]
@@ -338,6 +338,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     "cat-containers": [
         ("Docker: Containers, Stacks & Images", "view-docker"),
         ("Podman: Containers, Stacks & Images", "view-podman"),
+        ("🖥 Virtual Machines: Backup & Restore", "view-vms"),
         ("Kubernetes (plugin coming later)", "view-k8s"),
     ],
     "cat-plugins": [
@@ -402,9 +403,12 @@ PLUGINS: dict[str, dict] = {
     "firewall": {"title": "Firewall: ufw, iptables & nftables", "tools": ["ufw"], "views": ["view-firewall"],
                  "group": "🌐 Network & remote", "goal": "See and change the firewall (always with a backup first)"},
     "docker": {"title": "Docker containers", "tools": ["docker"], "views": ["view-docker"], "module": "docker",
-               "group": "🐳 Containers", "goal": "Docker containers and compose stacks"},
+               "group": "🐳 Containers & VMs", "goal": "Docker containers and compose stacks"},
     "podman": {"title": "Podman containers", "tools": ["podman"], "views": ["view-podman"], "module": "podman",
-               "group": "🐳 Containers", "goal": "Podman containers and stacks"},
+               "group": "🐳 Containers & VMs", "goal": "Podman containers and stacks"},
+    "vms": {"title": "Virtual machines: backup & restore (libvirt / KVM)", "tools": ["libvirt"], "views": ["view-vms"],
+            "group": "🐳 Containers & VMs", "goal": "Back up my virtual machines (libvirt / KVM): which are protected, "
+                                                   "back them up consistently, restore one"},
     "uptime": {"title": "Uptime monitor, status page & AI explanations", "tools": [], "views": ["view-uptime"],
                "group": "🚦 Monitoring", "goal": "Watch containers, VMs, services and websites — alerts when one stays "
                                                 "down, optional status web page"},
@@ -472,6 +476,8 @@ def plugins_in_use(state: dict) -> set[str]:
         used.add("rehearsal")
     if state.get("lab"):
         used.add("lab")
+    if any(st.get("type") == "vm" for _k, j in all_jobs(state) for st in j.get("pre_steps") or []):
+        used.add("vms")
     return used
 
 
@@ -547,6 +553,7 @@ STARTUP_DEPS: list[str] = ["bash", "systemd", "coreutils", "flock"]
 VIEW_TO_DEPS: dict[str, list[str]] = {
     "view-home": [],
     "view-lab": ["libvirt", "virtinst", "qemu-img", "curl", "ssh"],
+    "view-vms": ["libvirt"],
     "view-rehearsal": ["libvirt", "virtinst", "qemu-img", "curl", "ssh", "rsync"],
     "view-syncthing": ["syncthing"],
     "view-remotes": ["rclone"],
@@ -4284,7 +4291,10 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
             "Restore their disk files to the same place, then re-create each VM from its saved definition:",
             ("table", ("VM", "Backed up by", "Definition"), [(st["vm"], jn, f"{st.get('folder')}/{st['vm']}.xml")
                                                             for jn, st in vms]),
-            ("cmd", "virsh -c qemu:///system define <folder>/<vm>.xml && virsh -c qemu:///system start <vm>")]))
+            ("cmd", "virsh -c qemu:///system define <folder>/<vm>.xml && virsh -c qemu:///system start <vm>"),
+            "Or let backupmanager write the steps as a script: 🖥 Virtual Machines › Enter on the VM › ♻️ Restore it. "
+            "It restores the disks and definition into a folder, keeps the current disks as .before-restore, puts "
+            "the restored ones in place and re-creates the VM, asking before each step."]))
     rh = [r for r in state.get("rehearsals") or [] if r.get("last_run")]
     if rh:
         sec.append(("Last recovery rehearsals", [(r["name"], time.strftime("%Y-%m-%d", time.localtime(r["last_run"])) +
@@ -15247,6 +15257,29 @@ SHA-256 fingerprint that this version of backupmanager expects — a file that d
 run. Modules come from the same GitHub repository and release as backupmanager; ⟳ Check for Updates keeps them in
 step. A modules/ folder next to backupmanager.py (e.g. a git clone) is used without downloading, after the same check.
 """,
+    "view-vms": """
+# 🖥 Virtual machines
+
+Every libvirt / KVM virtual machine on this computer (the ones virt-manager shows), and whether a backup really
+protects it.
+
+- **✅ protected**: a backup job makes it still before the backup, saves its definition (XML), and copies its disks.
+- **⚠️ half**: frozen, but the disk files aren't in the job's folders; or the job runs as you and only root can read
+  the disks; or a disk is a block device (zvol / LVM), which a file backup can't read — use ZFS snapshots +
+  replication for those.
+- **❗ not backed up**: no job touches it. It's also listed on the 🛟 Recovery Scorecard.
+
+**🛡 Back Up Selected VM…** picks a job (or a new Restic job just for VMs), how to keep the VM still during the
+backup — a live snapshot (it keeps running), a pause, or a shutdown — and where to save its definition. It adds the
+disk folders, the definition folder and the step to the job, and opens the job's editor to check and Save. If only
+root can read the disks, it offers to add a read-only permission for you (an ACL, shown before it runs), or you can
+skip that and use a job that runs as root.
+
+**♻️ Restore Selected VM…** writes a plain script (in the scripts folder) that gets the disks and definition out of
+the backup (Restic jobs do this step themselves), keeps the current disks as `.before-restore`, copies the restored
+ones into place, re-creates the VM with `virsh define` and starts it — asking before every step. Read it, then run
+it in a terminal; it doesn't need backupmanager.
+""",
     "view-osalerts": """
 **OS Error Alerts** send a message (Discord, and ntfy / Gotify / email if set up under 🔔 Notifications) when
 the operating system reports a problem.
@@ -19543,6 +19576,19 @@ def demo_answer(cmd) -> tuple[int, str]:
         if "stats" in rest:
             return 0, json.dumps({"total_size": 43_400_000_000, "total_file_count": 18220})
         return 0, ""
+    if p == "virsh":
+        vms = {"homeassistant": ("running", "file", "/var/lib/libvirt/images/homeassistant.qcow2"),
+               "win11": ("shut off", "file", "/var/lib/libvirt/images/win11.qcow2"),
+               "opnsense": ("running", "block", "/dev/zvol/tank/vm/opnsense")}
+        if "list" in rest:
+            return 0, "\n".join(vms) + "\n"
+        name = next((x for x in rest if x in vms), "")
+        if "domstate" in rest and name:
+            return 0, vms[name][0] + "\n"
+        if "domblklist" in rest and name:
+            return 0, (" Type   Device   Target   Source\n" + "-" * 60 + "\n" +
+                       f" {vms[name][1]}   disk     vda      {vms[name][2]}\n file   cdrom    sda      -\n")
+        return 0, ""
     if p == "systemctl":
         if "is-active" in rest:
             return 0, "active\n"
@@ -19716,7 +19762,7 @@ def demo_seed() -> None:
     def log(path: Path, when: float, body: str) -> None:
         path.write_text(body)
         os.utime(path, (when, when))
-    for name in ("documents", "photos"):
+    for name in ("documents", "photos", "vms"):
         for day in range(0, 9):
             t = now - day * 86400 - 3600 * 5
             log(RESTIC_LOGS_DIR / f"{name}-{time.strftime('%Y-%m-%d_%H-%M-%S', time.localtime(t))}.log", t,
@@ -19748,7 +19794,14 @@ def demo_seed() -> None:
              "check": {"enabled": True}, "drill": {"enabled": True}},
             {"name": "photos", "source": "/srv/photos", "sources": ["/srv/photos"], "repo": "rclone:b2-offsite:alex-photos",
              "password_file": str(RESTIC_SECRETS_DIR / "photos.pass"), "schedule": "*-*-* 02:00:00",
-             "timer_enabled": True}]
+             "timer_enabled": True},
+            {"name": "vms", "source": "/var/lib/libvirt/images", "sources": ["/var/lib/libvirt/images",
+                                                                            f"{home}/vm-definitions"],
+             "repo": "sftp:backup@nas.local:/backups/vms", "password_file": str(RESTIC_SECRETS_DIR / "vms.pass"),
+             "schedule": "Sun *-*-* 03:00:00", "timer_enabled": True,
+             "pre_steps": [{"type": "vm", "vm": "homeassistant", "mode": "snapshot", "uri": "qemu:///system",
+                            "folder": f"{home}/vm-definitions",
+                            "label": "VM homeassistant: live snapshot during the backup"}]}]
     st = {**DEFAULT_STATE, "restic_jobs": jobs, "first_run_done": True, "welcome_done": True,
           "backup_jobs": [{"name": "home-to-nas", "engine": "borg", "source": home, "sources": [home],
                            "repo": "ssh://backup@nas.local/./borg/home", "password_file": str(RESTIC_SECRETS_DIR / "borg.pass"),
@@ -19852,7 +19905,7 @@ SCREENSHOTS = [
     ("snapshot-browser", "view-restic", "snapshots"), ("rclone-remotes", "view-remotes", None),
     ("sync-jobs", "view-syncs", None), ("zfs-snapshots", "view-zfs-snap", None), ("docker", "view-docker", None),
     ("practice-lab", "view-lab", None), ("setup-doctor", "view-doctor", None), ("notifications", "view-notify", None),
-    ("home-windows95", "view-home", "win95"),
+    ("home-windows95", "view-home", "win95"), ("virtual-machines", "view-vms", None),
 ]
 
 
@@ -28932,6 +28985,128 @@ if Provider is not None:
                         yield DiscoveryHit(text, fn, help="open this page")
 
 
+# =========================================================================================
+# --- 🖥 VIRTUAL MACHINES: which VMs there are, which job protects each, and how to get one back ---
+# =========================================================================================
+VM_URI = "qemu:///system"
+
+
+def vm_inventory(uri: str = VM_URI) -> list[dict]:
+    """Every libvirt VM: name, state and disks ({path, type file|block, target, size, readable})."""
+    if not shutil.which("virsh"):
+        return []
+    rc, out = _run_quiet(["virsh", "-c", uri, "list", "--all", "--name"], timeout=20)
+    if rc != 0:
+        return []
+    vms = []
+    for name in [x for x in out.split() if x]:
+        _rc, state = _run_quiet(["virsh", "-c", uri, "domstate", name], timeout=15)
+        rc2, bl = _run_quiet(["virsh", "-c", uri, "domblklist", name, "--details"], timeout=20)
+        disks = []
+        for line in bl.splitlines()[2:] if rc2 == 0 else []:
+            f = line.split()
+            if len(f) >= 4 and f[1] == "disk" and f[0] in ("file", "block"):
+                try:
+                    size = os.stat(f[3]).st_size
+                except OSError:
+                    size = 34_359_738_368 if DEMO else None
+                disks.append({"path": f[3], "type": f[0], "target": f[2], "size": size,
+                              "readable": DEMO or os.access(f[3], os.R_OK)})
+        vms.append({"name": name, "state": state.strip() or "?", "disks": disks, "uri": uri})
+    return vms
+
+
+def _vm_inside(p: str, folders: list[str]) -> bool:
+    return any(p == f or p.startswith(f.rstrip("/") + "/") for f in folders if f)
+
+
+def vm_job_folders(kind: str, job: dict) -> list[str]:
+    if kind == "backrest":
+        return [m["host"].rstrip("/") for m in job.get("maps", [])] or list(br_live_paths(job))
+    return [x.rstrip("/") for x in job_sources(job)]
+
+
+def vm_protection(state: dict, name: str) -> list[dict]:
+    """The jobs that freeze this VM before their backup: {kind, job, step, folders}."""
+    return [{"kind": k, "job": j, "step": st, "folders": vm_job_folders(k, j)}
+            for k, j in all_jobs(state) if k in ("restic", "borg", "kopia", "tar", "backrest")
+            for st in j.get("pre_steps") or [] if st.get("type") == "vm" and st.get("vm") == name]
+
+
+def vm_status(state: dict, vm: dict) -> tuple[str, str, list[dict]]:
+    """(mark, what's wrong or who protects it, the protecting jobs) — ❗ not backed up, ⚠️ half, ✅ protected."""
+    prot = vm_protection(state, vm["name"])
+    if not prot:
+        return "❗", "not backed up", prot
+    disks = vm["disks"]
+    if any(d["type"] == "block" for d in disks):
+        return "⚠️", "a disk is a block device (zvol / LVM) — files-based backups can't read it; use ZFS " \
+                     "snapshots + replication", prot
+    full = [p for p in prot if all(_vm_inside(d["path"], p["folders"]) for d in disks)]
+    if not full:
+        return "⚠️", "frozen during the backup, but its disk files aren't in the job's folders", prot
+    if not any(p["kind"] == "backrest" for p in full) and any(not d["readable"] for d in disks):
+        return "⚠️", "the job runs as you and can't read the disk files (only root can)", prot
+    return "✅", ", ".join(job_title(p["kind"], p["job"]) for p in full), prot
+
+
+def vm_rows(state: dict) -> list[dict]:
+    out = []
+    for vm in vm_inventory():
+        mark, why, prot = vm_status(state, vm)
+        last = None
+        for p in prot:
+            if p["kind"] in ("restic", "borg", "kopia", "tar"):
+                t = last_backup_results(p["kind"], p["job"]).get("last_success")
+                last = max(last or 0, t or 0) or last
+        out.append({**vm, "mark": mark, "why": why, "prot": prot, "last": last})
+    return out
+
+
+def vm_unprotected(state: dict) -> list[dict]:
+    """For the Recovery Scorecard: VMs no job protects properly."""
+    return [{"path": f"🖥 VM {r['name']}", "why": "a virtual machine — " + r["why"], "partly": [],
+             "holds_backups": [], "vm": r["name"]} for r in vm_rows(state) if r["mark"] != "✅"]
+
+
+def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: str = VM_URI,
+                      fetch: list[str] | None = None) -> str:
+    """A plain script that puts a VM back from restored files: it keeps the current disks (renamed .before-restore),
+    copies the restored ones into place, re-creates the VM from its saved definition and starts it. It asks before
+    every step that changes something."""
+    q = shlex.quote
+    L = ["#!/usr/bin/env bash", f"# backupmanager: put the virtual machine '{vm}' back from a backup.",
+         "# Read it first. It asks before each step that changes something; nothing is deleted — the disks it",
+         "# replaces are kept next to them as <disk>.before-restore.", "set -euo pipefail",
+         f'V="virsh -c {uri}"', f"VM={q(vm)}", f"R={q(restored.rstrip('/'))}   # where the backup's files were restored to",
+         'ask() { read -r -p "$1 [y/N] " a; [[ "$a" == [yY]* ]]; }', ""]
+    if fetch:
+        L += ["# 1. Get the files out of the backup", *fetch, ""]
+    else:
+        L += ["# 1. The files must already be restored into $R (keeping their full paths), e.g. with",
+              "#    the job's ♻️ Restore, into that folder.", ""]
+    L += ["# 2. Check they're all there"]
+    for d in disks:
+        L.append(f'[[ -f "$R"{q(d)} ]] || {{ echo "Missing: $R{d} — restore it first."; exit 1; }}')
+    L.append(f'[[ -f "$R"{q(xml)} ]] || {{ echo "Missing: $R{xml} (the VM definition) — restore it first."; exit 1; }}')
+    L += ["", "# 3. The VM must be off",
+          'if [[ "$($V domstate "$VM" 2>/dev/null || true)" == running ]]; then',
+          '    ask "$VM is running. Shut it down now?" || exit 1',
+          '    $V shutdown "$VM"; for i in $(seq 1 60); do [[ "$($V domstate "$VM")" == "shut off" ]] && break; sleep 3; done',
+          '    [[ "$($V domstate "$VM")" == "shut off" ]] || { echo "It did not shut down — stop it yourself, then run this again."; exit 1; }',
+          "fi", "", "# 4. Put the disks back (the current ones are kept as .before-restore)"]
+    for d in disks:
+        L += [f'if ask "Replace {d} with the restored copy?"; then',
+              f"    sudo mkdir -p {q(os.path.dirname(d))}",
+              f"    [[ -e {q(d)} ]] && sudo mv {q(d)} {q(d + '.before-restore')}",
+              f'    sudo cp --sparse=always "$R"{q(d)} {q(d)}', "fi"]
+    L += ["", "# 5. Re-create the VM from its saved definition, and start it",
+          f'ask "Define $VM from the saved definition?" && $V define "$R"{q(xml)}',
+          'ask "Start $VM now?" && $V start "$VM"',
+          'echo "Done. When it works, delete the .before-restore files to free the space."', ""]
+    return "\n".join(L)
+
+
 class BackupManagerApp(App):
 
     TITLE = "Backup Manager"
@@ -30165,6 +30340,16 @@ class BackupManagerApp(App):
                     yield Button("📄 Health Report…", id="btn-up-report")
                     yield Button("🌐 Status Web Page (opt-in)…", id="btn-up-web")
                 yield DataTable(id="up-table")
+            with Vertical(id="view-vms", classes="view-pane"):
+                yield Label("[bold]🖥 Virtual machines[/bold] — every libvirt / KVM VM on this computer, and whether a "
+                            "backup really protects it: made still during the backup (so the copy boots), its disks "
+                            "and definition copied. Enter on one to back it up or restore it.", classes="hint")
+                yield Label("", id="vm-summary")
+                with Horizontal(classes="toolbar"):
+                    yield Button("🛡 Back Up Selected VM…", variant="success", id="btn-vm-protect")
+                    yield Button("♻️ Restore Selected VM…", variant="primary", id="btn-vm-restore")
+                    yield Button("🔄 Refresh", id="btn-vm-refresh")
+                yield DataTable(id="vm-table")
             with Vertical(id="view-backups", classes="view-pane"):
                 yield Label("[bold]📋 All my backups[/bold] — every job, whatever tool makes it: what it protects, "
                             "where it goes, when it runs, and how it's doing. Enter on one for everything you can do "
@@ -30338,6 +30523,7 @@ class BackupManagerApp(App):
         self.module_row_menus["sec-table"] = self._sec_row_menu
         self.module_row_menus["hub-table"] = self._hub_row_menu
         self.module_row_menus["up-table"] = self._up_row_menu
+        self.module_row_menus["vm-table"] = self._vm_row_menu
         self.module_row_menus["dr-table"] = self._dr_row_menu
         self.module_row_menus["restic-repos-table"] = self._repos_row_menu
         self.module_row_menus["lab-table"] = self._lab_row_menu
@@ -32613,6 +32799,7 @@ class BackupManagerApp(App):
             "ransom-table": ("", "Job", "Tool", "Stored at", "Why"),
             "sec-table": ("", "Job", "Missing", "Fix"),
             "hub-table": ("", "Job", "Tool", "What", "Where", "When", "Last success"),
+            "vm-table": ("", "VM", "State", "Disks", "Size", "Protected by / what's missing", "Last backup"),
             "up-table": ("", "Name", "Type", "Watching", "For", "Uptime (24 h)", "Last check"),
             "dr-table": ("", "Rehearsal", "From", "Last run", "Runs", "Folder"),
             "restic-repos-table": ("Repository", "Used by", "Runs as", "Last check (of the job)", "Notes"),
@@ -41814,6 +42001,8 @@ class BackupManagerApp(App):
     def _rec_worker(self) -> None:
         rows, repo_dirs = recovery_scorecard(self.state)
         missing = find_unprotected(self.state, [r["path"] for r in rows], repo_dirs)
+        ign = set(self.state.get("recovery_ignore", []))
+        missing += [m for m in vm_unprotected(self.state) if m["path"] not in ign]
         self.call_from_thread(self._rec_show, rows, missing)
 
     def _rec_show(self, rows: list[dict], missing: list[dict]) -> None:
@@ -41880,6 +42069,13 @@ class BackupManagerApp(App):
         x = self._table_row("rec-missing", getattr(self, "rec_missing", []))
         if not x:
             return []
+        if x.get("vm"):
+            def vm_go() -> None:
+                self._switch_to_view("view-vms")
+                r = next((v for v in vm_rows(self.state) if v["name"] == x["vm"]), None)
+                if r:
+                    self._vm_protect(r)
+            return [("🛡 Back up this VM…", vm_go), ("🙈 Don't suggest it again", lambda: self._rec_ignore(x["path"]))]
         return [("➕ Back it up…", lambda: self._offer_backup_for([x["path"]], os.path.basename(x["path"]) or "data",
                                                                     x["holds_backups"])),
                 ("🙈 Don't suggest this folder again", lambda: self._rec_ignore(x["path"]))]
@@ -42359,6 +42555,8 @@ class BackupManagerApp(App):
             self._hub_refresh()
         if view_id == "view-uptime":
             self._up_refresh()
+        if view_id == "view-vms":
+            self._vm_refresh()
         if view_id == "view-rehearsal":
             self._dr_show()
         if view_id == "view-debug":
@@ -51704,6 +51902,8 @@ class BackupManagerApp(App):
             return
         if bid and self._handle_trash_button(bid):
             return
+        if bid and self._handle_vm_button(bid):
+            return
         if bid == "btn-sched-refresh":
             self._sched_refresh()
             return
@@ -52587,6 +52787,234 @@ class BackupManagerApp(App):
                 jobs = [j for j in jobs if j.get("trigger") != "cron-root"]
             self._apply_sync_jobs_worker([(j, dict(j)) for j in jobs], "Settings saved; regenerated")
 
+
+    # ----- 🖥 virtual machines -----
+    def _vm_refresh(self) -> None:
+        try:
+            self.query_one("#vm-summary", Label).update("⏳ Looking for virtual machines…")
+        except Exception:
+            return
+        self._vm_worker()
+
+    @work(thread=True, exclusive=True, group="vms")
+    def _vm_worker(self) -> None:
+        rows = vm_rows(self.state)
+        self.call_from_thread(self._vm_show, rows)
+
+    def _vm_show(self, rows: list[dict]) -> None:
+        self.vm_items = rows
+        try:
+            t = self.query_one("#vm-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        for r in rows:
+            size = sum(d["size"] or 0 for d in r["disks"])
+            kinds = {d["type"] for d in r["disks"]}
+            t.add_row(r["mark"], r["name"], r["state"], f"{len(r['disks'])} " + ("zvol/LVM" if kinds == {"block"} else
+                                                                              "file" if kinds == {"file"} else "mixed"),
+                      human_size(size) if size else "?", r["why"][:70],
+                      fmt_age((time.time() - r["last"]) / 86400) if r["last"] else "—")
+        if not shutil.which("virsh"):
+            msg = "libvirt (virsh) isn't installed here — this page is for VMs run with libvirt / KVM (virt-manager)."
+        elif not rows:
+            msg = ("No virtual machines found in qemu:///system — or you can't ask libvirt as yourself (add yourself "
+                   "to the libvirt group: sudo usermod -aG libvirt $USER, then log out and in).")
+        else:
+            n = {m: sum(r["mark"] == m for r in rows) for m in ("✅", "⚠️", "❗")}
+            msg = f"✅ {n['✅']} protected · ⚠️ {n['⚠️']} half · ❗ {n['❗']} not backed up — Enter on one for what to do."
+        self.query_one("#vm-summary", Label).update(msg)
+
+    def _vm_selected(self) -> dict | None:
+        return self._table_row("vm-table", getattr(self, "vm_items", []))
+
+    def _vm_row_menu(self) -> list:
+        r = self._vm_selected()
+        if not r:
+            return []
+        return [("🛡 Back it up / fix its backup…", lambda: self._vm_protect(r)),
+                ("♻️ Restore it from a backup…", lambda: self._vm_restore(r)),
+                ("🔍 Details: disks and protecting jobs", lambda: self._vm_details(r))]
+
+    def _vm_details(self, r: dict) -> None:
+        lines = [f"{r['mark']} {r['name']}  ({r['state']})", "", "Disks:"]
+        for d in r["disks"]:
+            lines.append(f"  • {d['target']}: {d['path']}  ({d['type']}, {human_size(d['size']) if d['size'] else 'size ?'}"
+                         + ("" if d["readable"] else ", only root can read it") + ")")
+        lines += ["", "Backed up by:" if r["prot"] else "No backup job freezes and copies it."]
+        for p in r["prot"]:
+            covered = all(_vm_inside(d["path"], p["folders"]) for d in r["disks"])
+            lines.append(f"  • {job_title(p['kind'], p['job'])} — {p['step'].get('label', '')}"
+                         + ("" if covered else "  ⚠️ its disk files aren't in this job's folders"))
+        lines += ["", f"Status: {r['why']}"]
+        self._show_text(f"🖥 {r['name']}", "\n".join(lines))
+
+    def _vm_protect(self, r: dict | None = None) -> None:
+        r = r or self._vm_selected()
+        if not r:
+            self.set_status("Select a virtual machine first (or there are none — see the line above the table).")
+            return
+        if any(d["type"] == "block" for d in r["disks"]):
+            self._result(f"🖥 {r['name']}", False,
+                         "A disk of this VM is a block device (a ZFS zvol or an LVM volume), not a file — a file "
+                         "backup can't read it. The right tools for that:\n\n"
+                         "  • ZFS zvol: 💾 Storage › ZFS: Snapshots & Schedules (instant, on the same pool), plus\n"
+                         "    🧰 Backup Tools › 🏠 Own Servers, Providers & Replication › ZFS Replication (a copy on\n"
+                         "    another machine)\n"
+                         "  • LVM: shut the VM down and image the volume with Clonezilla, or back up from inside the VM.")
+            return
+        jobs = [(f"🛡 {job_title(k, j)} → {j.get('repo', '')}", f"{k}:{j['name']}") for k, j in all_jobs(self.state)
+                if k in ("restic", "borg", "kopia", "tar")]
+        opts = [("🆕 A new Restic job just for VMs (recommended)", "new:restic")] + jobs
+        disks = [d["path"] for d in r["disks"]]
+        unread = [d for d in disks if not os.access(d, os.R_OK)]
+        defs = str(HOME / "vm-definitions")
+        fields = [
+            {"kind": "note", "value": f"[bold]{r['name']}[/bold] — disks: " + ", ".join(disks) + "\n\nBefore each "
+                                      "backup the VM is made still (so the copy boots), its definition is saved, and "
+                                      "the disks are added to the job. The job's editor opens to check and Save."},
+            {"kind": "select", "id": "job", "label": "Back it up with:", "value": opts[0][1], "options": opts},
+            {"kind": "select", "id": "mode", "label": "How to keep it still:", "value": "snapshot", "options": [
+                ("📸 Live snapshot — keeps running; the backup reads the frozen disks", "snapshot"),
+                ("⏸ Pause it during the backup (seconds to minutes of standstill)", "pause"),
+                ("⏹ Shut it down during the backup (the safest copy; started again after)", "shutdown")]},
+            {"kind": "input", "id": "folder", "label": "Save its definition (XML) in:", "value": defs},
+        ]
+        if unread:
+            fields.append({"kind": "note", "value": "[yellow]⚠️ Only root can read its disk files. Next you can "
+                                                    "let your user read them (shown first), or skip that.[/yellow]"})
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            folder = os.path.expanduser(v["folder"].strip()).rstrip("/") or defs
+            step = {"type": "vm", "vm": r["name"], "mode": v["mode"], "uri": r.get("uri") or VM_URI, "folder": folder,
+                    "label": f"VM {r['name']}: " + dict(snapshot="live snapshot", pause="paused",
+                                                         shutdown="shut down")[v["mode"]] + " during the backup"}
+            dirs = sorted({os.path.dirname(d) for d in disks})
+            add = dirs + [folder]
+            kind, name = v["job"].split(":", 1)
+
+            def open_editor() -> None:
+                if kind == "new":
+                    pf = {"name": sanitize_slug(f"vm-{r['name']}") or "vms", "source": add[0], "sources": add,
+                          "pre_steps": [step], "pre_strict": False, "_new": True}
+                    self.push_screen(ResticJobModal(prefill=pf, notice=f"Prefilled for {r['name']} — pick where the "
+                                                                       "backup goes, then Save."),
+                                     lambda x: x and self._save_restic_entry(x))
+                    return
+                lst = self.state.get("restic_jobs", []) if kind == "restic" else self.state.get("backup_jobs", [])
+                job = next((j for j in lst if j["name"] == name and (kind == "restic" or
+                                                                    j.get("engine", "borg") == kind)), None)
+                if not job:
+                    return
+                srcs = job_sources(job)
+                new = srcs + [p for p in add if not _vm_inside(p, srcs)]
+                steps = [s for s in job.get("pre_steps") or [] if not (s.get("type") == "vm" and s.get("vm") == r["name"])]
+                pf = dict(job, sources=new, source=new[0], pre_steps=steps + [step])
+                note = f"Added {r['name']}: its disk folder(s) and the step that keeps it still — check and Save."
+                if kind == "restic":
+                    self.push_screen(ResticJobModal(existing=job, prefill=pf, notice=note),
+                                     lambda x: x and self._save_restic_entry(x))
+                else:
+                    self._open_backup_job_modal(kind, existing=job, prefill=pf, notice=note)
+            Path(folder).mkdir(parents=True, exist_ok=True) if folder.startswith(str(HOME)) else None
+            if unread:
+                self._vm_offer_read_access(r, dirs, open_editor)
+            else:
+                open_editor()
+        self.push_screen(FormModal(f"🛡 Back up {r['name']}", fields, "Next ›", "success"), go)
+
+    def _vm_offer_read_access(self, r: dict, dirs: list[str], then) -> None:
+        user = getpass.getuser()
+        cmds = [["sudo", "setfacl", "-m", f"u:{user}:rx", d] for d in dirs] + \
+               [["sudo", "setfacl", "-d", "-m", f"u:{user}:r", d] for d in dirs] + \
+               [["sudo", "setfacl", "-m", f"u:{user}:r", x["path"]] for x in r["disks"]]
+        body = (f"Your backup job runs as [bold]{user}[/bold], but only root can read {r['name']}'s disk files. This "
+                "adds a read-only permission for you (an ACL) — it changes nothing else, and the VM keeps "
+                "working:\n\n" + "\n".join("  " + shlex.join(c) for c in cmds) +
+                "\n\nUndo any time: sudo setfacl -x u:" + user + " <file>.\n\nSkip it if you'd rather back the VM up "
+                "with a job that runs as root (a Backrest plan) — the job is set up either way, and this page "
+                "shows ⚠️ until the disks can be read.")
+
+        def yes() -> None:
+            if not shutil.which("setfacl"):
+                self._result("🔓 Read access", False, "setfacl isn't installed (package: acl). Install it, then use "
+                             "🛡 Back it up again — or skip this step.")
+                then()
+                return
+            self._run_terminal_steps(cmds, f"Letting {user} read {r['name']}'s disk files:")
+            then()
+        self.push_screen(ActionMenuModal([("✅ Yes, add the read permission (uses sudo)", "yes"),
+                                          ("⏭ Skip — set up the job anyway", "skip")], None,
+                                         "🔓 Let your backup read the VM's disks?\n\n" + body),
+                         lambda a: yes() if a == "yes" else (then() if a == "skip" else None))
+
+    def _vm_restore(self, r: dict | None = None) -> None:
+        r = r or self._vm_selected()
+        if not r:
+            self.set_status("Select a virtual machine first.")
+            return
+        prot = [p for p in r["prot"] if p["kind"] in ("restic", "borg", "kopia", "tar")] or r["prot"]
+        if not prot:
+            self._result(f"♻️ {r['name']}", False, "No backup job backs this VM up yet — nothing to restore from. "
+                         "🛡 Back it up first.")
+            return
+        disks = [d["path"] for d in r["disks"]]
+        opts = [(job_title(p["kind"], p["job"]), str(i)) for i, p in enumerate(prot)]
+        fields = [
+            {"kind": "note", "value": "This writes a plain script that puts the VM back: it gets the disks and "
+                                      "definition out of the backup into a folder, keeps the current disks (renamed "
+                                      ".before-restore), copies the restored ones into place, re-creates the VM and "
+                                      "starts it. It asks before every step that changes something. Read it, then "
+                                      "run it in a terminal."},
+            {"kind": "select", "id": "job", "label": "From:", "value": "0", "options": opts},
+            {"kind": "input", "id": "snap", "label": "Which backup (restic: latest, or a snapshot ID):",
+             "value": "latest"},
+            {"kind": "input", "id": "into", "label": "Restore the files into (needs room for the disks):",
+             "value": str(HOME / f"vm-restore-{r['name']}")},
+        ]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            p = prot[int(v["job"])]
+            st, into = p["step"], os.path.expanduser(v["into"].strip()).rstrip("/")
+            xml = f"{st.get('folder') or HOME / 'vm-definitions'}/{r['name']}.xml"
+            fetch = None
+            if p["kind"] == "restic":
+                rep = next((x for x in restic_repos(p["job"]) if not x.get("disabled")), restic_repos(p["job"])[0])
+                q = shlex.quote
+                fetch = [f"mkdir -p \"$R\""]
+                if rep.get("env_file"):
+                    fetch.append(f"set -a; . {q(os.path.expanduser(rep['env_file']))}; set +a")
+                fetch += [f"export RESTIC_REPOSITORY={q(rep['repo'])} RESTIC_PASSWORD_FILE="
+                          f"{q(rep.get('password_file') or p['job'].get('password_file', ''))}",
+                          f"sudo -E restic restore {q(v['snap'].strip() or 'latest')} --target \"$R\" " +
+                          " ".join(f"--include {q(x)}" for x in disks + [xml])]
+            text = vm_restore_script(r["name"], disks, xml, into, r.get("uri") or VM_URI, fetch)
+            SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+            path = SCRIPTS_DIR / f"restore-vm-{sanitize_slug(r['name']) or 'vm'}.sh"
+            path.write_text(text)
+            path.chmod(0o700)
+            log_activity("VM restore script", f"{r['name']} from {job_title(p['kind'], p['job'])}", str(path))
+            how = "" if fetch else ("\n\nFirst restore these from the job into " + into + " (keep full paths — "
+                                    "♻️ Restore on the job, into that folder):\n" + "\n".join(
+                                        "  " + x for x in disks + [xml]))
+            self._show_text(f"♻️ Restore {r['name']}", f"Saved: {path}\nRun it in a terminal:  bash {path}{how}"
+                                                       f"\n\n{text}")
+        self.push_screen(FormModal(f"♻️ Restore {r['name']}", fields, "Write the Script", "primary"), go)
+
+    def _handle_vm_button(self, bid: str) -> bool:
+        if bid == "btn-vm-refresh":
+            self._vm_refresh()
+        elif bid == "btn-vm-protect":
+            self._vm_protect()
+        elif bid == "btn-vm-restore":
+            self._vm_restore()
+        else:
+            return False
+        return True
 
 def run_self_test() -> int:
     """Start the app invisibly, open every page, menu and Actions list, and report anything that breaks.

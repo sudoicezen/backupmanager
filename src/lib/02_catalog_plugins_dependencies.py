@@ -6,7 +6,7 @@ MENU_CATEGORIES: list[tuple[str, str]] = [
     ("☁️ Sync & Cloud", "cat-cloud"),
     ("💾 Storage", "cat-fs"),
     ("🔐 Remote & Security", "cat-ssh"),
-    ("Containers", "cat-containers"),
+    ("🐳 Containers & VMs", "cat-containers"),
     ("⚙️ System", "cat-system"),
     ("🧩 Plugins", "cat-plugins"),
 ]
@@ -69,6 +69,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     "cat-containers": [
         ("Docker: Containers, Stacks & Images", "view-docker"),
         ("Podman: Containers, Stacks & Images", "view-podman"),
+        ("🖥 Virtual Machines: Backup & Restore", "view-vms"),
         ("Kubernetes (plugin coming later)", "view-k8s"),
     ],
     "cat-plugins": [
@@ -133,9 +134,12 @@ PLUGINS: dict[str, dict] = {
     "firewall": {"title": "Firewall: ufw, iptables & nftables", "tools": ["ufw"], "views": ["view-firewall"],
                  "group": "🌐 Network & remote", "goal": "See and change the firewall (always with a backup first)"},
     "docker": {"title": "Docker containers", "tools": ["docker"], "views": ["view-docker"], "module": "docker",
-               "group": "🐳 Containers", "goal": "Docker containers and compose stacks"},
+               "group": "🐳 Containers & VMs", "goal": "Docker containers and compose stacks"},
     "podman": {"title": "Podman containers", "tools": ["podman"], "views": ["view-podman"], "module": "podman",
-               "group": "🐳 Containers", "goal": "Podman containers and stacks"},
+               "group": "🐳 Containers & VMs", "goal": "Podman containers and stacks"},
+    "vms": {"title": "Virtual machines: backup & restore (libvirt / KVM)", "tools": ["libvirt"], "views": ["view-vms"],
+            "group": "🐳 Containers & VMs", "goal": "Back up my virtual machines (libvirt / KVM): which are protected, "
+                                                   "back them up consistently, restore one"},
     "uptime": {"title": "Uptime monitor, status page & AI explanations", "tools": [], "views": ["view-uptime"],
                "group": "🚦 Monitoring", "goal": "Watch containers, VMs, services and websites — alerts when one stays "
                                                 "down, optional status web page"},
@@ -203,6 +207,8 @@ def plugins_in_use(state: dict) -> set[str]:
         used.add("rehearsal")
     if state.get("lab"):
         used.add("lab")
+    if any(st.get("type") == "vm" for _k, j in all_jobs(state) for st in j.get("pre_steps") or []):
+        used.add("vms")
     return used
 
 
@@ -278,6 +284,7 @@ STARTUP_DEPS: list[str] = ["bash", "systemd", "coreutils", "flock"]
 VIEW_TO_DEPS: dict[str, list[str]] = {
     "view-home": [],
     "view-lab": ["libvirt", "virtinst", "qemu-img", "curl", "ssh"],
+    "view-vms": ["libvirt"],
     "view-rehearsal": ["libvirt", "virtinst", "qemu-img", "curl", "ssh", "rsync"],
     "view-syncthing": ["syncthing"],
     "view-remotes": ["rclone"],

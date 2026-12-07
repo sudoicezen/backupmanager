@@ -935,7 +935,10 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
             "Restore their disk files to the same place, then re-create each VM from its saved definition:",
             ("table", ("VM", "Backed up by", "Definition"), [(st["vm"], jn, f"{st.get('folder')}/{st['vm']}.xml")
                                                             for jn, st in vms]),
-            ("cmd", "virsh -c qemu:///system define <folder>/<vm>.xml && virsh -c qemu:///system start <vm>")]))
+            ("cmd", "virsh -c qemu:///system define <folder>/<vm>.xml && virsh -c qemu:///system start <vm>"),
+            "Or let backupmanager write the steps as a script: 🖥 Virtual Machines › Enter on the VM › ♻️ Restore it. "
+            "It restores the disks and definition into a folder, keeps the current disks as .before-restore, puts "
+            "the restored ones in place and re-creates the VM, asking before each step."]))
     rh = [r for r in state.get("rehearsals") or [] if r.get("last_run")]
     if rh:
         sec.append(("Last recovery rehearsals", [(r["name"], time.strftime("%Y-%m-%d", time.localtime(r["last_run"])) +

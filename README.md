@@ -318,6 +318,20 @@ To make your computers accept only updates you signed:
 From then on an update that isn't signed by that key — or doesn't match `SHA256SUMS` — is refused and nothing
 changes. Plugins are already pinned by checksum inside the script, so they're covered too.
 
+
+## Screenshots
+
+Made by the demo mode (`./backupmanager.py --screenshots`) — a made-up home server, refreshed on every push.
+
+| | |
+|---|---|
+| ![Home](https://raw.githubusercontent.com/sudoicezen/backupmanager/screenshots/01-home.svg) | ![Menu](https://raw.githubusercontent.com/sudoicezen/backupmanager/screenshots/02-menu.svg) |
+| ![All my backups](https://raw.githubusercontent.com/sudoicezen/backupmanager/screenshots/04-all-my-backups-job-menu.svg) | ![Recovery scorecard](https://raw.githubusercontent.com/sudoicezen/backupmanager/screenshots/05-recovery-scorecard.svg) |
+| ![Recovery rehearsal report](https://raw.githubusercontent.com/sudoicezen/backupmanager/screenshots/06-recovery-rehearsal-report.svg) | ![Uptime monitor](https://raw.githubusercontent.com/sudoicezen/backupmanager/screenshots/08-uptime-monitor.svg) |
+| ![Restic](https://raw.githubusercontent.com/sudoicezen/backupmanager/screenshots/09-restic.svg) | ![Snapshot browser](https://raw.githubusercontent.com/sudoicezen/backupmanager/screenshots/10-snapshot-browser.svg) |
+
+More: [every page on the screenshots branch](https://github.com/sudoicezen/backupmanager/tree/screenshots).
+
 ## Changelog
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.

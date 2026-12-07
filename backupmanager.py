@@ -19599,6 +19599,14 @@ def demo_seed() -> None:
                 f"Added to the repository: {120 + day * 7}.4 MiB (88.1 MiB stored)\nsnapshot {day:02x}a1b2c3 saved\n"
                 f"Completed restic backup ({name})\n=== done ===\n")
         (RESTIC_SECRETS_DIR / f"{name}.pass").write_text("demo-password-not-real\n")
+        os.chmod(RESTIC_SECRETS_DIR / f"{name}.pass", 0o600)
+    (RESTIC_SECRETS_DIR / "borg.pass").write_text("demo-password-not-real\n")
+    os.chmod(RESTIC_SECRETS_DIR / "borg.pass", 0o600)
+    src_mod = Path(__file__).resolve().parent / "modules"      # the optional Docker / Podman pages
+    if src_mod.is_dir():
+        MODULES_DIR.mkdir(parents=True, exist_ok=True)
+        for f in src_mod.glob("*.py"):
+            shutil.copy2(f, MODULES_DIR / f.name)
     for day in range(0, 5):
         t = now - day * 86400 - 3600 * 3
         log(backup_logs_dir("borg") / f"home-to-nas-{time.strftime('%Y-%m-%d_%H-%M-%S', time.localtime(t))}.log", t,
@@ -19639,6 +19647,7 @@ def demo_seed() -> None:
           "snapshot_jobs": [{"name": "tank-data-hourly", "fs": "zfs", "kind": "zfs", "target": "tank/data",
                              "dataset": "tank/data", "schedule": "hourly", "keep": 48, "max_days": 14}],
           "plugins_enabled": sorted(PLUGINS),
+          "modules_enabled": ["docker", "podman"],
           "monitors": [{"id": f"m{i}", "type": t, "name": n, "target": x, "enabled": True, "grace_min": 3,
                         "repeat_h": 6, "every_min": 1}
                        for i, (t, n, x) in enumerate([("container", "immich_server", "immich_server"),
@@ -19696,7 +19705,7 @@ def demo_seed() -> None:
                     "dbs": [{"service": "db", "tables": {"nextcloud": 187}, "check": True}],
                     "ports": [{"service": "app", "port": 8080, "http": 200}], "notes": []}]}))
     for u in ("restic-backup-documents", "restic-backup-photos", "borg-backup-home-to-nas", "rclone-mount-nas",
-              "rclone-mount-gdrive", "backupmanager-watch"):
+              "rclone-mount-gdrive", "backupmanager-watch", "backupmanager-health"):
         (SYSTEMD_USER_DIR / f"{u}.service").write_text("[Service]\nExecStart=/bin/true\n")
         if not u.startswith("rclone-mount"):
             (SYSTEMD_USER_DIR / f"{u}.timer").write_text("[Timer]\nOnCalendar=daily\n")

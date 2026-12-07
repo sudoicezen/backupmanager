@@ -1260,3 +1260,48 @@ def test_status_actions_need_their_own_token(monkeypatch):
         assert post("acttoken", {"action": "rm -rf"})[0] == 403
     finally:
         srv.shutdown()
+
+
+def test_recovery_rehearsal_plan_and_scripts(tmp_path):
+    import subprocess
+    import sys
+    GB = 1024 ** 3
+    entries = [("/home/u/docker/immich/docker-compose.yml", "file", 2000), ("/home/u/docker/immich/.env", "file", 300),
+               ("/home/u/docker/immich/postgres/base/1", "file", 3 * GB),
+               ("/home/u/docker/immich/library/a.jpg", "file", 50 * GB),
+               ("/home/u/docker/immich/library/backups/immich-db-backup-1.sql.gz", "file", 100),
+               ("/home/u/docker/paperless/compose.yml", "file", 10), ("/home/u/notes.txt", "file", 5),
+               ("/home/u/Movies/a.mkv", "file", 30 * GB)]
+    items = {it["path"]: it for it in BM.dr_plan_items(entries, ["/home/u"], {"/home/u/docker/immich/postgres"}, 2 * GB,
+                                                       {"/home/u/docker/immich", "/home/u/docker/paperless"})}
+    assert items["/home/u/docker/immich/library"]["action"] == "share"           # big: read-only from the backup
+    assert items["/home/u/Movies"]["action"] == "share"
+    assert items["/home/u/docker/immich/postgres"]["action"] == "skip"           # loaded from the dump instead
+    assert items["/home/u/docker/immich"]["action"] == "restore" and \
+        "/home/u/docker/immich/docker-compose.yml" in items["/home/u/docker/immich"]["files_only"]
+    assert items["/home/u/docker/paperless"]["action"] == "restore"
+    st = BM.dr_stack("/c/photos/docker-compose.yml", "image: ghcr.io/immich-app/immich-server:release",
+                     "UPLOAD_LOCATION=/srv/photos\nDB_DATA_LOCATION=./pg", [{"snap": "/c", "host": "/opt/stack"}])
+    assert st["immich"] and st["dir"] == "/opt/stack/photos" and st["dbdata"] == "/opt/stack/photos/pg"
+    assert st["dbdata_snap"] == "/c/photos/pg" and st["upload"] == "/srv/photos"
+    plan = {"name": "home server", "stage": "/var/tmp/bmdr-home-server", "items": list(items.values()), "syncs": [],
+            "sources": [], "stacks": [st]}
+    files = BM.dr_files(plan, "/usr/bin/python3", "/opt/bm/backupmanager.py")
+    (tmp_path / "r.sh").write_text(files["rehearse.sh"])
+    assert subprocess.run(["bash", "-n", str(tmp_path / "r.sh")]).returncode == 0
+    assert "<forward" not in files["bmdr-iso.xml"] and "<forward mode='nat'/>" in files["bmdr-build.xml"]
+    (tmp_path / "in.py").write_text(files["dr-inside.py"])
+    assert subprocess.run([sys.executable, "-m", "py_compile", str(tmp_path / "in.py")]).returncode == 0
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("drin", tmp_path / "in.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    cfg = {"services": {"server": {"image": "ghcr.io/immich-app/immich-server:v1"},
+                        "ml": {"image": "ghcr.io/immich-app/immich-machine-learning:v1"},
+                        "db": {"image": "tensorchord/pgvecto-rs:pg14", "container_name": "immich_postgres"},
+                        "sync": {"image": "rclone/rclone"}, "upd": {"image": "containrrr/watchtower"}}}
+    assert m.wanted({}, cfg) == ["server", "db"]                    # no ML by default, no sync / update tools
+    assert m.match_service(cfg, "immich_postgres") == "db" and m.match_service(cfg, "proj-server-1") == "server"
+    assert m.is_safe("/home/u/x") and not m.is_safe("/etc/fstab") and not m.is_safe("/homer")
+    text, ok = BM.dr_report_text(tmp_path)                                 # no plan here → says so
+    assert not ok

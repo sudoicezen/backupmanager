@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.36"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.37"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -282,6 +282,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("📋 All My Backups: Every Job in One Place", "view-backups"),
         ("🔎 Restore: Find a File in Any Backup", "view-findfile"),
         ("🛟 Recovery Scorecard: Am I Protected?", "view-recovery"),
+        ("🚑 Disaster Recovery Rehearsal (sandbox VM)", "view-rehearsal"),
         ("🔐 Security Check: Missing Safeguards", "view-seccheck"),
         ("🔒 Ransomware Protection: Can My Backups Be Deleted?", "view-ransom"),
         ("🔔 Notifications & Backup Alerts", "view-notify"),
@@ -453,6 +454,7 @@ STARTUP_DEPS: list[str] = ["bash", "systemd", "coreutils", "flock"]
 VIEW_TO_DEPS: dict[str, list[str]] = {
     "view-home": [],
     "view-lab": ["libvirt", "virtinst", "qemu-img", "curl", "ssh"],
+    "view-rehearsal": ["libvirt", "virtinst", "qemu-img", "curl", "ssh", "rsync"],
     "view-syncthing": ["syncthing"],
     "view-remotes": ["rclone"],
     "view-docker": ["docker"],
@@ -14840,6 +14842,36 @@ column on Real-Time Sync & Jobs says which one a job uses.
 """
 
 VIEW_HELP: dict[str, str] = {
+    "view-rehearsal": """
+# 🚑 Disaster Recovery Rehearsal
+
+Proves you could get running again — not just that the files exist. A throw-away VM is rebuilt from your backups:
+
+1. **➕ Plan a Rehearsal**: pick the backups (restic, Backrest plans, borg, kopia — the newest restore point of
+   each). It lists what's in them and suggests what to do with each folder: **copy** it into the VM (configs,
+   compose files, app data), **share it read-only** straight from the backup (big folders: movies, photos — nothing
+   is copied; it also proves those files really are in the backup), or **leave it out**. Sync jobs: their copy can
+   stand in for the source, read-only — the report reminds you a sync isn't a backup (it mirrors deletions).
+2. **Container stacks** found in the backup are started; **database dumps** (🗄️ pre-backup steps, Immich's own) are
+   loaded into fresh databases. Stacks this computer runs whose compose file isn't in any backup are listed too — a
+   finding in itself.
+3. **Immich**: the database is restored with Immich's documented steps, **OAuth is switched off and password login
+   on** (its login server can't be reached from the sandbox), the admin password is reset for you, and every photo
+   and video in its database is checked for its file.
+4. **Cut off**: the VM reaches the internet only while Docker is installed, before anything of yours is in it. Then it
+   moves to a network with no route anywhere; only this computer can reach it — and that's checked before anything
+   starts. Every restored backup job, sync and timer is switched off; backup / sync / update containers aren't
+   started; rclone's settings are renamed.
+5. The **recovery report**: what came back, time to recover, databases and their tables, web pages answering, files
+   missing, and how to open each app from your desktop (`ssh -L PORT:192.168.124.10:PORT you@this-computer`).
+
+**🖥 Log In** to look around; **🧹 End It** removes the VM and the restored copies (they hold your passwords).
+**🗓 Every month** (Enter on one): runs unattended and sends the report — needs sudo without a password.
+
+Everything is a plain script in the rehearsal's folder (`rehearse.sh all | ssh | report | down`). Needs libvirt /
+KVM, virtiofsd (shared folders) and rsync. Shares from restic / borg / kopia need `user_allow_other` in
+/etc/fuse.conf (asked first).
+""",
     "view-uptime": """
 # 🚦 Uptime Monitor
 
@@ -24705,6 +24737,1402 @@ exec ssh -t -i id_lab -o UserKnownHostsFile=known_hosts "lab@$(ip_of "$n")" "$@"
     return files
 
 
+# =========================================================================================
+# --- 🚑 DISASTER-RECOVERY REHEARSAL: a throw-away VM rebuilt from your backups, cut off from your network ---
+# =========================================================================================
+DR_DIR_DEFAULT = HOME / "backupmanager-rehearsal"
+DR_NET_ISO, DR_NET_BUILD = "192.168.124", "192.168.125"
+DR_MAC = "52:54:00:b4:7c:0a"
+DR_IMAGE_URL = LAB_IMAGES["ubuntu"][1]
+DR_COMPOSE_NAMES = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
+DR_INSIDE_PY = r'''#!/usr/bin/env python3
+"""backupmanager — disaster-recovery rehearsal: the part that runs INSIDE the throw-away VM (as root).
+Plain Python 3, nothing to install. Reads /dr/plan.json and /dr/shares.json.
+  place   put the restored files where they were (system folders are kept aside in /dr/from-backup)
+  images  list the container images the stacks need
+  run     cut off the network, mount the shared folders, switch restored jobs off, start the stacks, load the
+          databases, check everything — and write /dr/report.json"""
+import glob
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+DR = "/dr"
+HOST_IP = "192.168.124.1"
+SAFE_TOP = ("/home", "/srv", "/opt", "/mnt", "/media", "/data", "/root", "/var/www", "/storage", "/docker", "/appdata",
+            "/tank", "/pool", "/volume1")
+TOOL_RE = re.compile(r"(rclone|syncthing|duplicati|restic|borgmatic|/borg|kopia|resilio|rsync|backrest|urbackup|"
+                     r"duplicacy|rsnapshot|watchtower|diun|ouroboros)", re.I)
+DB_RE = re.compile(r"(^|/)(postgres|postgis|pgvecto|mysql|mariadb|mongo)", re.I)
+SEARCH_PATH_FIX = ("s/SELECT pg_catalog.set_config('search_path', '', false);/"
+                   "SELECT pg_catalog.set_config('search_path', 'public, pg_catalog', true);/g")
+
+
+def load(name, default):
+    try:
+        with open(os.path.join(DR, name)) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+PLAN = load("plan.json", {})
+SHARES = load("shares.json", [])
+REPORT = {"stacks": [], "notes": [], "disabled": [], "shares": [], "isolation": {}, "started": time.time()}
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S"), msg, file=sys.stderr, flush=True)
+
+
+def run(cmd, timeout=900, inp=None):
+    """(rc, stdout, stderr)"""
+    try:
+        r = subprocess.run(cmd, shell=isinstance(cmd, str), capture_output=True, timeout=timeout, input=inp,
+                           executable="/bin/bash" if isinstance(cmd, str) else None)
+        return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        return 124, "", "timed out"
+    except OSError as e:
+        return 127, "", str(e)
+
+
+def q(s):
+    return shlex.quote(str(s))
+
+
+def is_safe(p):
+    return any(p == t or p.startswith(t + "/") for t in SAFE_TOP)
+
+
+# ---------------------------------------------------------------- place
+def cmd_place():
+    src = DR + "/restore"
+    placed, aside = [], []
+
+    def place(rel):
+        p = "/" + rel
+        full = os.path.join(src, rel)
+        isdir = os.path.isdir(full) and not os.path.islink(full)
+        if is_safe(p):
+            os.makedirs(os.path.dirname(p) or "/", exist_ok=True)
+            rc, _o, err = run(["rsync", "-a", "--numeric-ids", full + ("/" if isdir else ""), p + ("/" if isdir else "")])
+            (placed if rc == 0 else aside).append(p)
+            if rc:
+                log(f"couldn't place {p}: {err.strip()[-200:]}")
+            return
+        if isdir and any(t.startswith(p + "/") for t in SAFE_TOP):
+            for c in sorted(os.listdir(full)):
+                place(rel + "/" + c)
+            return
+        dest = DR + "/from-backup" + p
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        run(["rsync", "-a", "--numeric-ids", full + ("/" if isdir else ""), dest + ("/" if isdir else "")])
+        aside.append(p)
+
+    if os.path.isdir(src):
+        for c in sorted(os.listdir(src)):
+            place(c)
+    with open(DR + "/placed.json", "w") as fh:
+        json.dump({"placed": placed, "aside": aside}, fh)
+    log(f"placed {len(placed)} folder(s); kept {len(aside)} system folder(s) aside in {DR}/from-backup")
+    return 0
+
+
+# ---------------------------------------------------------------- compose helpers
+def compose_cmd(st):
+    return ["docker", "compose", "--project-directory", st["dir"], "-f", st["file"]]
+
+
+def stack_config(st):
+    rc, out, err = run(compose_cmd(st) + ["config", "--format", "json"], timeout=180)
+    if rc != 0:
+        return None, (err or out).strip()[-400:]
+    try:
+        return json.loads(out[out.index("{"):]), ""
+    except ValueError as e:
+        return None, str(e)
+
+
+def wanted(st, cfg):
+    out = []
+    for name, svc in (cfg.get("services") or {}).items():
+        img = svc.get("image") or ""
+        if TOOL_RE.search(img) and not st.get("start_tools"):
+            continue
+        if "immich-machine-learning" in img and not PLAN.get("immich_ml"):
+            continue
+        out.append(name)
+    return out
+
+
+def compose_ps(st):
+    rc, out, _e = run(compose_cmd(st) + ["ps", "-a", "--format", "json"], timeout=60)
+    out = out.strip()
+    if rc != 0 or not out:
+        return []
+    try:
+        v = json.loads(out)
+        return v if isinstance(v, list) else [v]
+    except ValueError:
+        rows = []
+        for line in out.splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                pass
+        return rows
+
+
+def container_of(st, svc):
+    rc, out, _e = run(compose_cmd(st) + ["ps", "-a", "-q", svc], timeout=60)
+    return out.split()[0] if rc == 0 and out.split() else ""
+
+
+def match_service(cfg, container):
+    for n, s in (cfg.get("services") or {}).items():
+        if s.get("container_name") == container:
+            return n
+    for n in cfg.get("services") or {}:
+        if container.endswith((f"-{n}-1", f"_{n}_1")) or container == n:
+            return n
+    return None
+
+
+def db_kind(image):
+    i = image.lower()
+    if "mysql" in i or "mariadb" in i:
+        return "mysql"
+    if "mongo" in i:
+        return "mongo"
+    return "postgres"
+
+
+def read_env(path):
+    env = {}
+    try:
+        for line in open(path, encoding="utf-8", errors="replace"):
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            v = v.strip()
+            if len(v) > 1 and v[0] == v[-1] and v[0] in "\"'":
+                v = v[1:-1]
+            env[k.strip().removeprefix("export ").strip()] = v
+    except OSError:
+        pass
+    return env
+
+
+def resolve(p, base):
+    p = os.path.expanduser(p or "")
+    return os.path.normpath(p if p.startswith("/") else os.path.join(base, p))
+
+
+# ---------------------------------------------------------------- databases
+def wait_db(cid, kind, user, secs=180):
+    end = time.time() + secs
+    while time.time() < end:
+        if kind == "postgres":
+            rc, _o, _e = run(["docker", "exec", cid, "pg_isready", "-U", user or "postgres"], timeout=20)
+        elif kind == "mysql":
+            rc, _o, _e = run(["docker", "exec", cid, "sh", "-c", 'A=$(command -v mariadb-admin || command -v mysqladmin);'
+                              ' "$A" ping -uroot -p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" --silent'], timeout=20)
+        else:
+            rc, _o, _e = run(["docker", "exec", cid, "sh", "-c", "mongosh --quiet --eval 1 || mongo --quiet --eval 1"],
+                             timeout=20)
+        if rc == 0:
+            time.sleep(3)
+            return True
+        time.sleep(4)
+    return False
+
+
+def load_dump(cid, kind, user, path, immich=False):
+    cat = f"gunzip -c {q(path)}" if path.endswith(".gz") else f"cat {q(path)}"
+    if kind == "postgres":
+        fix = f" | sed {q(SEARCH_PATH_FIX)}" if immich else ""
+        cmd = (f"set -o pipefail; {cat}{fix} | docker exec -i {q(cid)} psql --username={q(user or 'postgres')} "
+               "--dbname=postgres --quiet --set ON_ERROR_STOP=0")
+    elif kind == "mysql":
+        inner = 'M=$(command -v mariadb || command -v mysql); exec "$M" -uroot -p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"'
+        cmd = f"set -o pipefail; {cat} | docker exec -i {q(cid)} sh -c {q(inner)}"
+    else:
+        inner = ('exec mongorestore --archive --gzip ${MONGO_INITDB_ROOT_USERNAME:+--username="$MONGO_INITDB_ROOT_USERNAME" '
+                 '--password="$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase=admin}')
+        cmd = f"set -o pipefail; cat {q(path)} | docker exec -i {q(cid)} sh -c {q(inner)}"
+    rc, out, err = run(cmd, timeout=7200)
+    errors = [x for x in (out + err).splitlines() if "ERROR" in x]
+    return rc, (f"{len(errors)} error line(s), e.g. {errors[0][:160]}" if errors else "no errors"), len(errors)
+
+
+def db_tables(cid, kind, user, dbname=""):
+    """{database: number of tables}"""
+    out = {}
+    if kind == "postgres":
+        rc, dbs, _e = run(["docker", "exec", cid, "psql", "-U", user or "postgres", "-d", dbname or "postgres", "-Atc",
+                           "select datname from pg_database where not datistemplate and datname <> 'postgres'"],
+                          timeout=60)
+        for d in dbs.split() if rc == 0 else []:
+            rc2, n, _e = run(["docker", "exec", cid, "psql", "-U", user or "postgres", "-d", d, "-Atc",
+                              "select count(*) from information_schema.tables where table_schema not in "
+                              "('pg_catalog','information_schema')"], timeout=60)
+            if rc2 == 0 and n.strip().isdigit():
+                out[d] = int(n.strip())
+    elif kind == "mysql":
+        inner = 'M=$(command -v mariadb || command -v mysql); exec "$M" -uroot -p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" -N'
+        sql = (b"select table_schema, count(*) from information_schema.tables where table_schema not in "
+               b"('mysql','information_schema','performance_schema','sys') group by table_schema;\n")
+        rc, txt, _e = run(["docker", "exec", "-i", cid, "sh", "-c", inner], timeout=60, inp=sql)
+        for line in txt.splitlines() if rc == 0 else []:
+            p = line.split()
+            if len(p) == 2 and p[1].isdigit():
+                out[p[0]] = int(p[1])
+    return out
+
+
+def fresh_data(svc_cfg, notes):
+    """A database service with a dump starts empty: its restored data folder is moved aside."""
+    for v in svc_cfg.get("volumes") or []:
+        if not isinstance(v, dict) or v.get("type") != "bind":
+            continue
+        tgt, src = v.get("target", ""), v.get("source", "")
+        if tgt.rstrip("/") in ("/var/lib/postgresql/data", "/var/lib/postgresql", "/var/lib/mysql", "/data/db") \
+                and os.path.isdir(src) and os.listdir(src):
+            os.rename(src, src.rstrip("/") + ".from-backup")
+            os.makedirs(src, exist_ok=True)
+            notes.append(f"its database files from the backup were moved aside ({src}.from-backup) — the dump is "
+                         "loaded into a fresh one")
+
+
+def newest_dump(d):
+    files = []
+    for pat in d.get("globs") or []:
+        files += glob.glob(pat)
+    files = [f for f in files if os.path.isfile(f) and ".part" not in f]
+    return max(files, key=os.path.getmtime) if files else ""
+
+
+# ---------------------------------------------------------------- checks
+def wait_up(st, secs=300):
+    end = time.time() + secs
+    rows = []
+    while True:
+        rows = compose_ps(st)
+        busy = [r for r in rows if r.get("State") not in ("running", "exited") or r.get("Health") == "starting"]
+        if not busy or time.time() > end:
+            return rows
+        time.sleep(5)
+
+
+def probe(port, path="/"):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=10) as r:
+            return r.status, r.read(2000).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, ""
+    except Exception as e:  # noqa: BLE001
+        return 0, str(e)[:120]
+
+
+def summarize(st, res):
+    rows = wait_up(st)
+    res["containers"] = [{"name": r.get("Name", ""), "service": r.get("Service", ""), "state": r.get("State", ""),
+                          "health": r.get("Health", "")} for r in rows]
+    for r in rows:
+        for p in r.get("Publishers") or []:
+            if p.get("PublishedPort") and p.get("Protocol", "tcp") == "tcp" and \
+                    {"service": r.get("Service"), "port": p["PublishedPort"]} not in res["ports"]:
+                res["ports"].append({"service": r.get("Service"), "port": p["PublishedPort"]})
+    for p in res["ports"]:
+        code, _b = probe(p["port"])
+        p["http"] = code
+    bad = [c for c in res["containers"] if c["state"] != "running" or c["health"] == "unhealthy"]
+    res["ok"] = bool(res["containers"]) and not bad and all(d.get("loaded", True) for d in res["dbs"])
+    if bad:
+        res["notes"].append("not running / unhealthy: " + ", ".join(f"{c['service']} ({c['state']}"
+                                                                    f"{', ' + c['health'] if c['health'] else ''})"
+                                                                    for c in bad))
+        for c in bad[:3]:
+            _rc, o, e = run(["docker", "logs", "--tail", "15", c["name"]], timeout=30)
+            res.setdefault("logs", {})[c["service"]] = (o + e)[-1500:]
+
+
+# ---------------------------------------------------------------- stacks
+def run_stack(st):
+    t0 = time.time()
+    res = {"name": st["name"], "dir": st["dir"], "ok": False, "containers": [], "dbs": [], "notes": [], "ports": [],
+           "immich": None, "from_host": bool(st.get("from_host"))}
+    if not os.path.exists(st["file"]):
+        res["notes"].append("its compose file isn't here — it wasn't in the backup")
+        return res
+    cfg, err = stack_config(st)
+    if cfg is None:
+        res["notes"].append("docker compose can't read it: " + err)
+        return res
+    svcs = wanted(st, cfg)
+    skipped = [n for n in cfg.get("services") or {} if n not in svcs]
+    if skipped:
+        res["notes"].append("not started on purpose (backup / sync / update tools, or switched off): " + ", ".join(skipped))
+    run(compose_cmd(st) + ["down", "-v", "--remove-orphans"], timeout=300)
+    if st.get("immich"):
+        run_immich(st, cfg, svcs, res)
+    else:
+        for d in st.get("dumps") or []:
+            svc = match_service(cfg, d.get("container", "")) or d.get("service")
+            if not svc or svc not in svcs:
+                continue
+            dump = newest_dump(d)
+            if not dump:
+                res["dbs"].append({"service": svc, "loaded": False, "detail": "no dump found in the restored files"})
+                continue
+            fresh_data(cfg["services"][svc], res["notes"])
+            run(compose_cmd(st) + ["up", "-d", svc], timeout=600)
+            cid = container_of(st, svc)
+            kind = d.get("type") or db_kind(cfg["services"][svc].get("image", ""))
+            if not wait_db(cid, kind, d.get("user")):
+                res["dbs"].append({"service": svc, "dump": dump, "loaded": False, "detail": "the database didn't start"})
+                continue
+            log(f"loading {os.path.basename(dump)} into {svc}")
+            rc, detail, nerr = load_dump(cid, kind, d.get("user"), dump)
+            res["dbs"].append({"service": svc, "dump": dump, "loaded": rc == 0, "detail": detail, "errors": nerr})
+        rc, out, err = run(compose_cmd(st) + ["up", "-d", *svcs], timeout=1800)
+        if rc:
+            res["notes"].append("starting it reported: " + (err or out).strip()[-400:])
+    summarize(st, res)
+    for n in svcs:
+        img = (cfg["services"][n].get("image") or "")
+        if DB_RE.search(img):
+            cid = container_of(st, n)
+            env = (cfg["services"][n].get("environment") or {})
+            user = env.get("POSTGRES_USER") or "postgres" if isinstance(env, dict) else "postgres"
+            if cid:
+                t = db_tables(cid, db_kind(img), user)
+                if t:
+                    res["dbs"].append({"service": n, "tables": t, "check": True})
+    res["secs"] = round(time.time() - t0)
+    return res
+
+
+def immich_oauth_off(st, cfg, srv, cid_db, user, dbname):
+    """Rehearsal only: OAuth can't reach its login server from the sandbox — switch it off, password login on."""
+    env = (cfg["services"].get(srv) or {}).get("environment") or {}
+    cfile = env.get("IMMICH_CONFIG_FILE") if isinstance(env, dict) else None
+    if cfile:
+        for v in (cfg["services"][srv].get("volumes") or []):
+            t = v.get("target", "") if isinstance(v, dict) else ""
+            if t and (cfile == t or cfile.startswith(t.rstrip("/") + "/")):
+                host = v.get("source", "") + cfile[len(t.rstrip("/")):]
+                try:
+                    with open(host) as fh:
+                        c = json.load(fh)
+                    was = bool((c.get("oauth") or {}).get("enabled"))
+                    c.setdefault("oauth", {})["enabled"] = False
+                    c.setdefault("passwordLogin", {})["enabled"] = True
+                    with open(host, "w") as fh:
+                        json.dump(c, fh, indent=2)
+                    return f"OAuth {'was on — switched off' if was else 'was off'}, password login on (its config file)"
+                except (OSError, ValueError) as e:
+                    return f"its config file couldn't be changed: {e}"
+    sql = ("UPDATE system_metadata SET value = jsonb_set(jsonb_set(value::jsonb, '{oauth,enabled}', 'false'::jsonb, "
+           "true), '{passwordLogin,enabled}', 'true'::jsonb, true) WHERE key = 'system-config' "
+           "RETURNING 1")
+    _rc, before, _e = run(["docker", "exec", cid_db, "psql", "-U", user, "-d", dbname, "-Atc",
+                           "select value->'oauth'->>'enabled' from system_metadata where key = 'system-config'"],
+                          timeout=60)
+    rc, out, err = run(["docker", "exec", cid_db, "psql", "-U", user, "-d", dbname, "-Atc", sql], timeout=60)
+    if rc:
+        return "OAuth setting couldn't be changed: " + (err or out).strip()[-200:]
+    return ("OAuth was on — switched off for the rehearsal, password login on" if before.strip() == "true"
+            else "OAuth was off (password login works as usual)")
+
+
+def run_immich(st, cfg, svcs, res):
+    env = read_env(os.path.join(st["dir"], ".env"))
+    services = cfg.get("services") or {}
+    svc_db = next((n for n, s in services.items() if DB_RE.search(s.get("image") or "")), None)
+    svc_srv = next((n for n, s in services.items() if "immich-server" in (s.get("image") or "")), None)
+    user = env.get("DB_USERNAME") or "postgres"
+    dbname = env.get("DB_DATABASE_NAME") or "immich"
+    upload = resolve(env.get("UPLOAD_LOCATION") or "./library", st["dir"])
+    dbdata = resolve(env.get("DB_DATA_LOCATION") or "./postgres", st["dir"])
+    im = {"oauth": "", "ping": False, "assets": None, "missing": None, "missing_examples": [], "admin_password": "",
+          "dump": ""}
+    res["immich"] = im
+    dumps = glob.glob(upload + "/backups/immich-db-backup-*.sql.gz") + glob.glob(upload + "/backups/*.sql.gz")
+    for d in st.get("dumps") or []:
+        x = newest_dump(d)
+        if x:
+            dumps.append(x)
+    dumps = sorted(set(dumps), key=os.path.getmtime)
+    if not svc_db or not svc_srv:
+        res["notes"].append("this doesn't look like a standard Immich stack (no database or server service)")
+    run(compose_cmd(st) + ["create", *svcs], timeout=900)
+    if dumps and svc_db:
+        if os.path.isdir(dbdata) and os.listdir(dbdata):
+            os.rename(dbdata, dbdata.rstrip("/") + ".from-backup")
+            res["notes"].append(f"Immich's database files from the backup were moved aside ({dbdata}.from-backup)")
+        os.makedirs(dbdata, exist_ok=True)
+        run(compose_cmd(st) + ["up", "-d", svc_db], timeout=600)
+        cid = container_of(st, svc_db)
+        if wait_db(cid, "postgres", user):
+            im["dump"] = dumps[-1]
+            log(f"loading Immich's database from {os.path.basename(dumps[-1])} (Immich's documented restore steps)")
+            rc, detail, nerr = load_dump(cid, "postgres", user, dumps[-1], immich=True)
+            res["dbs"].append({"service": svc_db, "dump": dumps[-1], "loaded": rc == 0, "detail": detail,
+                               "errors": nerr})
+        else:
+            res["dbs"].append({"service": svc_db, "loaded": False, "detail": "the database didn't start"})
+    elif svc_db:
+        res["notes"].append("no database dump found (Immich keeps them in UPLOAD_LOCATION/backups) — starting from the "
+                            "database files in the backup, which may be inconsistent")
+        run(compose_cmd(st) + ["up", "-d", svc_db], timeout=600)
+    cid_db = container_of(st, svc_db) if svc_db else ""
+    if cid_db and wait_db(cid_db, "postgres", user, 120):
+        im["oauth"] = immich_oauth_off(st, cfg, svc_srv, cid_db, user, dbname)
+    rc, out, err = run(compose_cmd(st) + ["up", "-d", *svcs], timeout=1800)
+    if rc:
+        res["notes"].append("starting it reported: " + (err or out).strip()[-400:])
+    summarize(st, res)
+    port = next((p["port"] for p in res["ports"] if p["service"] == svc_srv), 2283)
+    im["port"] = port
+    end = time.time() + 420
+    while time.time() < end:
+        code, body = probe(port, "/api/server/ping")
+        if code == 200 and "pong" in body:
+            im["ping"] = True
+            break
+        time.sleep(6)
+    cid_srv = container_of(st, svc_srv) if svc_srv else ""
+    if cid_srv and im["ping"]:
+        _rc, o, e = run(["docker", "exec", "-i", cid_srv, "immich-admin", "reset-admin-password"], timeout=120,
+                        inp=b"\n\n")
+        m = re.search(r"(?:updated to|password is|new password)[^:]*:\s*(\S+)", o + e, re.I)
+        im["admin_password"] = m.group(1) if m else ""
+        if not m:
+            im["admin_note"] = (o + e).strip()[-200:]
+    if cid_db:
+        paths = ""
+        for table in ("asset", "assets"):
+            rc, paths, _e = run(["docker", "exec", cid_db, "psql", "-U", user, "-d", dbname, "-At", "-c",
+                                 f'select "originalPath" from "{table}"'], timeout=600)
+            if rc == 0:
+                break
+        if rc == 0 and cid_srv:
+            check = ('n=0; m=0; while IFS= read -r p; do [ -n "$p" ] || continue; n=$((n+1)); '
+                     'if [ ! -e "$p" ]; then m=$((m+1)); [ $m -le 15 ] && echo "MISSING $p"; fi; done; '
+                     'echo "TOTAL $n MISSING $m"')
+            _rc, o, _e = run(["docker", "exec", "-i", cid_srv, "sh", "-c", check], timeout=3600, inp=paths.encode())
+            mm = re.search(r"TOTAL (\d+) MISSING (\d+)", o)
+            if mm:
+                im["assets"], im["missing"] = int(mm.group(1)), int(mm.group(2))
+                im["missing_examples"] = [x[8:] for x in o.splitlines() if x.startswith("MISSING ")]
+    if im["missing"]:
+        res["ok"] = False
+    if not im["ping"]:
+        res["ok"] = False
+        res["notes"].append("Immich's web server didn't answer /api/server/ping")
+
+
+# ---------------------------------------------------------------- run
+def isolate():
+    iso = REPORT["isolation"]
+    _rc, routes, _e = run(["ip", "route", "show", "default"])
+    if routes.strip():
+        run("ip route del default")
+        iso["default_route_removed"] = True
+    run(f"iptables -A OUTPUT -d {HOST_IP} -m conntrack --ctstate NEW -j REJECT")
+    run(f"iptables -I OUTPUT 1 -d {HOST_IP} -p udp --dport 67 -j ACCEPT")
+    run(f"iptables -I DOCKER-USER -d {HOST_IP} -m conntrack --ctstate NEW -j REJECT")
+    leaks = []
+    for name, cmd in (("internet (1.1.1.1)", "curl -s -m 5 -o /dev/null https://1.1.1.1"),
+                      ("internet by name", "curl -s -m 5 -o /dev/null https://example.com"),
+                      ("this computer's ssh", f"timeout 4 bash -c '</dev/tcp/{HOST_IP}/22'")):
+        rc, _o, _e = run(cmd, timeout=15)
+        if rc == 0:
+            leaks.append(name)
+    iso["leaks"] = leaks
+    iso["ok"] = not leaks
+    return not leaks
+
+
+def mount_shares():
+    for s in SHARES:
+        ro = f"{DR}/ro/{s['tag']}"
+        os.makedirs(ro, exist_ok=True)
+        rec = {"target": s["target"], "kind": s.get("kind", ""), "source": s.get("label", ""), "ok": False,
+               "overlay": bool(s.get("overlay", True))}
+        rc, _o, err = run(["mount", "-t", "virtiofs", "-o", "ro", s["tag"], ro])
+        if rc:
+            rec["error"] = err.strip()[-200:]
+            REPORT["shares"].append(rec)
+            continue
+        tgt = s["target"]
+        os.makedirs(tgt, exist_ok=True)
+        if s.get("overlay", True):
+            up = f"{DR}/rw/{s['tag']}"
+            os.makedirs(up + "/upper", exist_ok=True)
+            os.makedirs(up + "/work", exist_ok=True)
+            rc, _o, err = run(["mount", "-t", "overlay", "overlay", "-o",
+                               f"lowerdir={ro},upperdir={up}/upper,workdir={up}/work", tgt])
+        else:
+            rc, _o, err = run(["mount", "--bind", ro, tgt])
+            if rc == 0:
+                run(["mount", "-o", "remount,bind,ro", tgt])
+        rec["ok"] = rc == 0
+        if rc:
+            rec["error"] = err.strip()[-200:]
+        else:
+            _r, n, _e = run(f"find {q(ro)} -maxdepth 3 | head -2000 | wc -l", timeout=120)
+            rec["entries_seen"] = int(n.strip() or 0)
+        REPORT["shares"].append(rec)
+
+
+def disable_restored():
+    """Every backup job, sync and schedule that came back with the restored files is switched off."""
+    for f in glob.glob("/home/*/.config/backupmanager/state.json") + glob.glob("/root/.config/backupmanager/state.json"):
+        try:
+            with open(f) as fh:
+                st = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        n = 0
+        for key in ("restic_jobs", "backup_jobs", "backrest_jobs", "syncs", "snapshot_jobs", "replications", "pbs_jobs",
+                    "monitors", "cfgbak_jobs", "rsync_jobs"):
+            for j in st.get(key) or []:
+                if isinstance(j, dict):
+                    j["timer_enabled"] = False
+                    j["enabled"] = False
+                    n += 1
+        st["status_web"] = {**(st.get("status_web") or {}), "enabled": False}
+        with open(f, "w") as fh:
+            json.dump(st, fh, indent=1)
+        REPORT["disabled"].append(f"{n} backup job(s), sync(s) and schedule(s) in the restored backupmanager settings "
+                                  f"({f}) — all switched off")
+    timers = glob.glob("/home/*/.config/systemd/user/*.timer") + glob.glob("/root/.config/systemd/user/*.timer") + \
+        glob.glob("/home/*/.config/systemd/user/*.service")
+    for u in timers:
+        os.rename(u, u + ".off-in-rehearsal")
+    if timers:
+        REPORT["disabled"].append(f"{len(timers)} restored systemd unit(s) and timer(s) in home folders renamed "
+                                  "(*.off-in-rehearsal) so they can't start")
+    for f in glob.glob("/home/*/.config/rclone/rclone.conf") + glob.glob("/root/.config/rclone/rclone.conf"):
+        os.rename(f, f + ".off-in-rehearsal")
+        REPORT["disabled"].append(f"rclone's settings ({f}) renamed, so nothing in the sandbox can use your remotes")
+    if os.path.isdir(DR + "/from-backup"):
+        REPORT["notes"].append(f"system folders from the backup (e.g. /etc, crontabs) are in {DR}/from-backup to compare "
+                               "— not active")
+
+
+def cmd_images():
+    imgs = []
+    for st in PLAN.get("stacks", []):
+        if not st.get("start", True) or not os.path.exists(st["file"]):
+            continue
+        cfg, err = stack_config(st)
+        if cfg is None:
+            log(f"{st['name']}: {err}")
+            continue
+        for n in wanted(st, cfg):
+            i = (cfg["services"][n].get("image") or "").strip()
+            if i and i not in imgs:
+                imgs.append(i)
+            if not i:
+                log(f"{st['name']}: service {n} is built from source (build:) — not supported in the rehearsal")
+    print("\n".join(imgs))
+    return 0
+
+
+def cmd_run():
+    log("cutting the VM off and checking that it is")
+    if not isolate():
+        REPORT["notes"].append("STOPPED: the VM could still reach " + ", ".join(REPORT["isolation"]["leaks"]) +
+                               " — nothing of yours was started")
+        return write_report(2)
+    log("mounting the shared folders (read-only)")
+    mount_shares()
+    log("switching off the restored backup jobs, syncs and timers")
+    disable_restored()
+    for st in PLAN.get("stacks", []):
+        if not st.get("start", True):
+            continue
+        log(f"stack {st['name']}")
+        try:
+            REPORT["stacks"].append(run_stack(st))
+        except Exception as e:  # noqa: BLE001
+            REPORT["stacks"].append({"name": st["name"], "ok": False, "notes": [f"the rehearsal failed here: {e}"],
+                                     "containers": [], "dbs": [], "ports": []})
+    return write_report(0)
+
+
+def write_report(rc):
+    REPORT["finished"] = time.time()
+    with open(DR + "/report.json", "w") as fh:
+        json.dump(REPORT, fh, indent=1)
+    os.chmod(DR + "/report.json", 0o644)
+    return rc
+
+
+if __name__ == "__main__":
+    cmd = (sys.argv[1:] or ["run"])[0]
+    sys.exit({"place": cmd_place, "images": cmd_images, "run": cmd_run}.get(cmd, cmd_run)())
+'''
+
+
+def dr_slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")[:24] or "rehearsal"
+
+
+def dr_ctx(state: dict, src: dict) -> dict | None:
+    """The repository context of a plan's source (no secrets written anywhere — built when it runs)."""
+    kind, name, idx = src["kind"], src["job"], int(src.get("idx", 1))
+    if kind == "backrest":
+        job = next((j for j in state.get("backrest_jobs", []) if j["name"] == name), None)
+        if not job:
+            return None
+        d = br_dests(job)[min(idx, len(br_dests(job))) - 1]
+        env = dict(d.get("env") or {})
+        if d.get("rclone_conf"):
+            env["RCLONE_CONFIG"] = d["rclone_conf"]
+        env["RESTIC_CACHE_DIR"] = str(BR_CACHE_DIR)
+        return {"kind": "restic", "repo": d["uri"], "pass_file": str(BR_SECRET_DIR / d["name"]) + ".pass", "sudo": True,
+                "env": env, "flags": list(d.get("repo_flags") or []),
+                "filter": (["--host", d["host"]] if d.get("host") else []) + (["--tag", d["tags"][0]] if d.get("tags") else []),
+                "maps": d.get("maps") or job.get("maps") or [], "name": d["name"], "label": f"{job['plan_id']} (Backrest)"}
+    if kind == "restic":
+        job = next((j for j in state.get("restic_jobs", []) if j["name"] == name), None)
+        if not job:
+            return None
+        r = restic_repos(job)[min(idx, len(restic_repos(job))) - 1]
+        return {"kind": "restic", "repo": r["repo"], "pass_file": r["password_file"], "sudo": False,
+                "env": read_env_file(r.get("env_file", "")), "flags": [], "filter": [], "maps": [], "name": name,
+                "label": name}
+    job = next((j for j in state.get("backup_jobs", []) if j["name"] == name and j.get("engine", "borg") == kind), None)
+    if not job or kind not in ("borg", "kopia"):
+        return None
+    r = restic_repos(job)[min(idx, len(restic_repos(job))) - 1]
+    if kind == "borg":
+        envd = {"BORG_REPO": r["repo"], "BORG_RSH": "ssh -o BatchMode=yes", "BORG_RELOCATED_REPO_ACCESS_IS_OK": "yes",
+                "BORG_PASSCOMMAND": f"cat {shlex.quote(r['password_file'])}"}
+    else:
+        try:
+            pw = Path(r["password_file"]).read_text().strip()
+        except OSError:
+            pw = ""
+        envd = {"KOPIA_CONFIG_PATH": str(kopia_config_path(job, r["repo"])), "KOPIA_PASSWORD": pw,
+                "KOPIA_CHECK_FOR_UPDATES": "false"}
+    return {"kind": kind, "repo": r["repo"], "pass_file": r.get("password_file", ""), "sudo": False, "env": {},
+            "envd": envd, "flags": [], "filter": [], "maps": [], "name": name, "label": f"{name} ({kind})",
+            "script": str(backup_script_path(kind, name)), "repo_index": idx, "sources": job_sources(job)}
+
+
+def dr_sources(state: dict) -> list[tuple[str, dict, list[str]]]:
+    """(kind, job, destination labels) of every job a rehearsal can restore from."""
+    out = [("restic", j, [r["repo"] for r in restic_repos(j)]) for j in state.get("restic_jobs", [])]
+    out += [("backrest", j, [d.get("uri", "") for d in br_dests(j)]) for j in state.get("backrest_jobs", [])]
+    out += [(j.get("engine", "borg"), j, [r["repo"] for r in restic_repos(j)]) for j in state.get("backup_jobs", [])
+            if j.get("engine", "borg") in ("borg", "kopia")]
+    return out
+
+
+def dr_walk(ctx: dict, snap: dict) -> tuple[list[tuple[str, str, int]], str]:
+    """Every file and folder in a snapshot: (path, 'dir'|'file', size)."""
+    kind = ctx.get("kind", "restic")
+    out: list[tuple[str, str, int]] = []
+    if kind == "restic":
+        rc, txt = _run_quiet(restic_ctx_cmd(ctx, "ls", "--json", snap["id"]), timeout=7200)
+        for n in restic_json_lines(txt):
+            if n.get("struct_type", "node") == "node" and "path" in n:
+                out.append((n["path"], "dir" if n.get("type") == "dir" else "file", int(n.get("size") or 0)))
+        return out, "" if rc == 0 else txt[-400:]
+    if kind == "borg":
+        r = subprocess.run(["borg", "list", "--json-lines", f"::{snap['id']}"], capture_output=True, text=True,
+                           env=_ctx_env(ctx), timeout=7200)
+        for line in r.stdout.splitlines():
+            try:
+                it = json.loads(line)
+            except ValueError:
+                continue
+            out.append(("/" + it.get("path", "").lstrip("/"), "dir" if it.get("type") == "d" else "file",
+                        int(it.get("size") or 0)))
+        return out, "" if r.returncode == 0 else (r.stderr or "")[-400:]
+    src = (snap.get("paths") or ["/"])[0].rstrip("/") or "/"
+    r = subprocess.run(["kopia", "ls", "-l", "-r", snap["root"]], capture_output=True, text=True, env=_ctx_env(ctx),
+                       timeout=7200)
+    for line in r.stdout.splitlines():
+        m = re.match(r"^(\S+)\s+(\d+)\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+\S+\s+\S+\s+(.+)$", line)
+        if m:
+            name = m.group(4).rstrip("/")
+            out.append((src.rstrip("/") + "/" + name, "dir" if m.group(1).startswith("d") else "file", int(m.group(2))))
+    return out, "" if r.returncode == 0 else (r.stderr or "")[-400:]
+
+
+def dr_read(ctx: dict, snap: dict, path: str) -> str | None:
+    """A small file's text from a snapshot (compose files, .env)."""
+    kind = ctx.get("kind", "restic")
+    try:
+        if kind == "restic":
+            rc, txt = _run_quiet(restic_ctx_cmd(ctx, "dump", snap["id"], path), timeout=300)
+        elif kind == "borg":
+            r = subprocess.run(["borg", "extract", "--stdout", f"::{snap['id']}", path.lstrip("/")], capture_output=True,
+                               text=True, env=_ctx_env(ctx), timeout=300)
+            rc, txt = r.returncode, r.stdout
+        else:
+            src = (snap.get("paths") or ["/"])[0].rstrip("/")
+            r = subprocess.run(["kopia", "show", snap["root"] + path[len(src):]], capture_output=True, text=True,
+                               env=_ctx_env(ctx), timeout=300)
+            rc, txt = r.returncode, r.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return txt if rc == 0 else None
+
+
+def dr_sizes(entries: list[tuple[str, str, int]]) -> tuple[dict[str, int], dict[str, list[str]]]:
+    """Folder → total size below it; folder → its sub-folders."""
+    sizes: dict[str, int] = {}
+    kids: dict[str, set] = {}
+    for path, typ, size in entries:
+        p = "/" + path.strip("/")
+        parts = p.split("/")
+        for i in range(1, len(parts) if typ == "file" else len(parts) + 1):
+            d = "/".join(parts[:i]) or "/"
+            sizes[d] = sizes.get(d, 0) + (size if typ == "file" else 0)
+            if i > 1:
+                parent = "/".join(parts[:i - 1]) or "/"
+                kids.setdefault(parent, set()).add(d)
+    return sizes, {k: sorted(v) for k, v in kids.items()}
+
+
+def dr_plan_items(entries: list[tuple[str, str, int]], roots: list[str], skip: set[str], threshold: int,
+                  stack_dirs: set[str] = frozenset()) -> list[dict]:
+    """What to do with each folder: 'restore' (copied into the VM), 'share' (read-only, too big) or 'skip'.
+    A big folder is shared whole — unless a container stack or database files are inside: then it's looked into, its
+    small parts restored and its big parts shared."""
+    sizes, kids = dr_sizes(entries)
+    files_in: dict[str, list[tuple[str, int]]] = {}
+    for path, typ, size in entries:
+        if typ == "file":
+            p = "/" + path.strip("/")
+            files_in.setdefault(os.path.dirname(p), []).append((p, size))
+    out: list[dict] = []
+
+    def inside(d: str, ps) -> bool:
+        return any(s == d or s.startswith(d.rstrip("/") + "/") for s in ps)
+
+    def visit(d: str, depth: int) -> None:
+        sz = sizes.get(d, 0)
+        if d in skip:
+            out.append({"path": d, "size": sz, "action": "skip", "why": "database files — loaded from a dump instead"})
+            return
+        if sz < threshold and not inside(d, skip):
+            out.append({"path": d, "size": sz, "action": "restore"})
+            return
+        sub = kids.get(d, [])
+        if not sub or depth >= 6 or not (inside(d, skip) or inside(d, stack_dirs)):
+            out.append({"path": d, "size": sz, "action": "share"})
+            return
+        loose = files_in.get(d, [])
+        if loose:
+            out.append({"path": d, "size": sum(s for _p, s in loose), "action": "restore",
+                        "files_only": [p for p, _s in loose][:2000]})
+        for k in sub:
+            visit(k, depth + 1)
+
+    for r in roots:
+        r = "/" + r.strip("/")
+        if r in sizes:
+            visit(r, 0)
+    return out
+
+
+def parse_env_text(text: str) -> dict[str, str]:
+    env = {}
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        v = v.strip()
+        if len(v) > 1 and v[0] == v[-1] and v[0] in "\"'":
+            v = v[1:-1]
+        env[k.strip().removeprefix("export ").strip()] = v
+    return env
+
+
+def dr_unmap(real: str, maps: list[dict]) -> str:
+    """A folder on this computer → where it is in a Backrest snapshot (identity without mappings)."""
+    for m in maps or []:
+        h = m["host"].rstrip("/")
+        if real == h or real.startswith(h + "/"):
+            return m["snap"].rstrip("/") + real[len(h):]
+    return real
+
+
+def dr_target(path: str, maps: list[dict]) -> str:
+    """A snapshot path → where it lives on the real computer (and in the VM)."""
+    return (br_real_path(path, maps) or path) if maps else path
+
+
+def dr_stack(compose_snap: str, text: str, env_text: str, maps: list[dict]) -> dict:
+    real_file = dr_target(compose_snap, maps)
+    real_dir = os.path.dirname(real_file)
+    env = parse_env_text(env_text)
+    st = {"name": os.path.basename(real_dir) or "stack", "dir": real_dir, "file": real_file, "start": True,
+          "immich": "immich-server" in (text or ""), "dumps": [], "tools": []}
+    if st["immich"]:
+        def res(p: str) -> str:
+            p = os.path.expanduser(p)
+            return os.path.normpath(p if p.startswith("/") else os.path.join(real_dir, p))
+        st["upload"] = res(env.get("UPLOAD_LOCATION") or "./library")
+        st["dbdata"] = res(env.get("DB_DATA_LOCATION") or "./postgres")
+        st["upload_snap"] = dr_unmap(st["upload"], maps)
+        st["dbdata_snap"] = dr_unmap(st["dbdata"], maps)
+    return st
+
+
+def dr_host_stacks() -> list[dict]:
+    """Compose stacks this computer runs now (for the ones whose compose file isn't in any backup)."""
+    for cli in ("docker", "podman"):
+        if not shutil.which(cli):
+            continue
+        rc, out = _run_quiet([cli, "compose", "ls", "-a", "--format", "json"], timeout=30)
+        try:
+            rows = json.loads(out[out.index("["):]) if rc == 0 and "[" in out else []
+        except ValueError:
+            rows = []
+        res = []
+        for r in rows:
+            f = (r.get("ConfigFiles") or "").split(",")[0].strip()
+            if f:
+                res.append({"name": r.get("Name", ""), "file": f, "dir": os.path.dirname(f)})
+        return res
+    return []
+
+
+def dr_disk_gb(plan: dict) -> int:
+    restore = sum(it["size"] for it in plan.get("items", []) if it["action"] == "restore")
+    return int(max(40, min(400, restore * 1.6 / 1024 ** 3 + 30)))
+
+
+def dr_files(plan: dict, py: str, bm: str) -> dict[str, str]:
+    """Every file of a rehearsal folder: plain scripts to read, run and delete without backupmanager."""
+    vm = "bmdr-" + dr_slug(plan["name"])
+    stage = plan["stage"]
+    nshares = sum(1 for it in plan.get("items", []) if it["action"] == "share") + \
+        sum(1 for s in plan.get("syncs", []) if s.get("share"))
+    ram = int(plan.get("ram", 4096))
+    user_data = "\n".join([
+        "#cloud-config", f"hostname: {vm}", "users:", "  - name: dr", "    sudo: ALL=(ALL) NOPASSWD:ALL",
+        "    shell: /bin/bash", "    ssh_authorized_keys:", "      - __PUBKEY__", "ssh_pwauth: false",
+        "package_update: true", "packages:"] + [f"  - {p}" for p in (
+            "docker.io", "docker-compose-v2", "rsync", "python3", "curl", "iptables")] + [
+        "write_files:", "  - path: /etc/backupmanager-rehearsal", "    content: |",
+        "      Throw-away disaster-recovery rehearsal VM made by backupmanager. Removed by ./rehearse.sh down.",
+        "runcmd:", "  - usermod -aG docker dr", "  - systemctl enable --now docker", ""])
+    net_build = (f"<network>\n  <name>bmdr-build</name>\n  <forward mode='nat'/>\n  <bridge name='virbr-bmdrb' stp='on'/>\n"
+                 f"  <ip address='{DR_NET_BUILD}.1' netmask='255.255.255.0'>\n    <dhcp>\n"
+                 f"      <range start='{DR_NET_BUILD}.100' end='{DR_NET_BUILD}.200'/>\n"
+                 f"      <host mac='{DR_MAC}' ip='{DR_NET_BUILD}.10'/>\n    </dhcp>\n  </ip>\n</network>\n")
+    net_iso = (f"<network>\n  <!-- no <forward>: only this computer and the VM, no route anywhere else -->\n"
+               f"  <name>bmdr-iso</name>\n  <bridge name='virbr-bmdr' stp='on'/>\n  <dns enable='no'/>\n"
+               f"  <ip address='{DR_NET_ISO}.1' netmask='255.255.255.0'>\n    <dhcp>\n"
+               f"      <range start='{DR_NET_ISO}.100' end='{DR_NET_ISO}.200'/>\n"
+               f"      <host mac='{DR_MAC}' ip='{DR_NET_ISO}.10'/>\n    </dhcp>\n  </ip>\n</network>\n")
+    sh = r'''#!/usr/bin/env bash
+# backupmanager — disaster-recovery rehearsal "@@NAME@@"
+# A throw-away VM rebuilt from your backups and cut off from every network except this computer.
+#   ./rehearse.sh all      build the VM, restore, start everything, check it, write report.txt
+#   ./rehearse.sh ssh      log in to the VM                 ./rehearse.sh report   show the last report
+#   ./rehearse.sh down     remove the VM, its disk and the restored files (they hold copies of your passwords)
+set -uo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+VIRSH="virsh -c qemu:///system"; VXML="virt-xml --connect qemu:///system"
+VM=@@VM@@; POOL=/var/lib/libvirt/images/bmdr
+MAC=@@MAC@@; IP_BUILD=@@NETB@@.10; IP=@@NETI@@.10
+STAGE=@@STAGE@@
+BM_PY=@@PY@@; BM=@@BM@@
+SUDO=sudo; [ "${BM_UNATTENDED:-0}" = 1 ] && SUDO="sudo -n"
+SSHO=(-i id_dr -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -o BatchMode=yes)
+T0=$(date +%s)
+step() { echo "$(( $(date +%s) - T0 )) $*" >> timings.txt; echo; echo ">>> [$(date +%T)] $*"; }
+die() { echo "!!! $*"; echo "$(( $(date +%s) - T0 )) FAILED: $*" >> timings.txt; exit 1; }
+vm() { local ip=$1; shift; ssh "${SSHO[@]}" "dr@$ip" "$@"; }
+wait_ssh() { for _ in $(seq 1 "${2:-120}"); do vm "$1" true 2>/dev/null && return 0; sleep 5; done; return 1; }
+wait_off() {
+    for _ in $(seq 1 60); do [ "$($VIRSH domstate "$VM" 2>/dev/null)" = "shut off" ] && return 0; sleep 3; done
+    $VIRSH destroy "$VM" >/dev/null 2>&1 || true
+}
+
+down() {
+    $VIRSH destroy "$VM" >/dev/null 2>&1 || true
+    $VIRSH undefine "$VM" --nvram >/dev/null 2>&1 || $VIRSH undefine "$VM" >/dev/null 2>&1 || true
+    $SUDO rm -f "$POOL/$VM.qcow2"
+    "$BM_PY" "$BM" --dr-unstage "$PWD" || true
+    rm -f known_hosts
+    echo "The rehearsal VM, its disk and the restored files are gone."
+}
+
+build() {
+    for t in virsh virt-install virt-xml qemu-img curl ssh scp rsync; do
+        command -v "$t" >/dev/null || die "missing: $t (see README.md)"
+    done
+    VFS=$(command -v virtiofsd || ls /usr/libexec/virtiofsd /usr/lib/qemu/virtiofsd 2>/dev/null | head -1)
+    [ -n "$VFS" ] || [ @@NSHARES@@ = 0 ] || die "virtiofsd is missing (sudo apt install virtiofsd / sudo dnf install virtiofsd) — it shares the big folders read-only"
+    [ -f id_dr ] || ssh-keygen -q -t ed25519 -N "" -C "backupmanager-rehearsal" -f id_dr
+    for n in bmdr-build bmdr-iso; do
+        $VIRSH net-info "$n" >/dev/null 2>&1 || { $VIRSH net-define "$n.xml" >/dev/null && $VIRSH net-autostart "$n" >/dev/null; }
+        $VIRSH net-start "$n" >/dev/null 2>&1 || true
+    done
+    $SUDO mkdir -p "$POOL" || die "can't create $POOL"
+    BASE="$POOL/base-ubuntu.img"
+    if ! $SUDO test -f "$BASE"; then
+        echo "Downloading Ubuntu 24.04 (once)..."
+        $SUDO curl -fL -o "$BASE.part" "@@IMGURL@@" && $SUDO mv "$BASE.part" "$BASE" || die "the download failed"
+    fi
+    $SUDO qemu-img create -q -f qcow2 -F qcow2 -b "$BASE" "$POOL/$VM.qcow2" @@DISK@@G || die "couldn't make the VM's disk"
+    sed "s|__PUBKEY__|$(cat id_dr.pub)|" user-data.yaml > "/tmp/$VM.yaml"
+    virt-install --connect qemu:///system --name "$VM" --memory @@RAM@@ --vcpus @@CPUS@@ --import \
+        --disk "path=$POOL/$VM.qcow2,bus=virtio" --network "network=bmdr-build,mac=$MAC" --osinfo ubuntu24.04 \
+        --memorybacking source.type=memfd,access.mode=shared \
+        --cloud-init "user-data=/tmp/$VM.yaml" --graphics none --noautoconsole >/dev/null || die "virt-install failed"
+    rm -f "/tmp/$VM.yaml"
+    wait_ssh "$IP_BUILD" 180 || die "the VM didn't come up"
+    vm "$IP_BUILD" "cloud-init status --wait >/dev/null 2>&1; docker compose version" >/dev/null || die "Docker didn't install in the VM"
+}
+
+copyin() {
+    vm "$IP_BUILD" "sudo mkdir -p /dr/restore && sudo chown dr /dr" || die "the VM can't be reached"
+    R=(rsync); [ -f "$STAGE/.root" ] && R=($SUDO rsync)
+    if [ -d "$STAGE/tree" ]; then
+        "${R[@]}" -a --numeric-ids --rsync-path="sudo rsync" -e "ssh ${SSHO[*]}" "$STAGE/tree/" "dr@$IP_BUILD:/dr/restore/" \
+            || die "copying the restored files into the VM failed"
+    fi
+    scp -q "${SSHO[@]}" plan.json dr-inside.py "$STAGE/shares.json" "dr@$IP_BUILD:/dr/" || die "copying the plan failed"
+    vm "$IP_BUILD" "sudo python3 /dr/dr-inside.py place" || die "placing the files failed"
+}
+
+images() {
+    IMGS=$(vm "$IP_BUILD" "sudo python3 /dr/dr-inside.py images") || die "reading the compose files failed"
+    : > images.txt
+    for i in $IMGS; do
+        if docker image inspect "$i" >/dev/null 2>&1 && docker save "$i" | vm "$IP_BUILD" "sudo docker load -q" >/dev/null; then
+            echo "  $i — copied from this computer (the version you run)"; echo "host $i" >> images.txt; continue
+        fi
+        if vm "$IP_BUILD" "sudo docker pull -q $(printf %q "$i")" >/dev/null; then
+            echo "  $i — downloaded (this computer doesn't have it)"; echo "pulled $i" >> images.txt
+        else
+            echo "  $i — MISSING"; echo "missing $i" >> images.txt
+        fi
+    done
+}
+
+isolate() {
+    vm "$IP_BUILD" "sudo poweroff" >/dev/null 2>&1; wait_off
+    $VXML "$VM" --edit --network "network=bmdr-iso,mac=$MAC" >/dev/null || die "couldn't move the VM to the cut-off network"
+    $VXML "$VM" --remove-device --filesystem all >/dev/null 2>&1 || true
+    while read -r tag dir; do
+        [ -n "$tag" ] || continue
+        $VXML "$VM" --add-device --filesystem "type=mount,accessmode=passthrough,driver.type=virtiofs,source.dir=$dir,target.dir=$tag" \
+            >/dev/null || echo "  couldn't share $dir"
+    done < <(python3 -c 'import json,sys; [print(s["tag"], s["dir"]) for s in json.load(open(sys.argv[1]))]' "$STAGE/shares.json")
+    $VIRSH start "$VM" >/dev/null || die "the VM didn't start on the cut-off network"
+    wait_ssh "$IP" 120 || die "the VM doesn't answer on the cut-off network"
+}
+
+run_inside() {
+    vm "$IP" "sudo python3 /dr/dr-inside.py run"; local rc=$?
+    scp -q "${SSHO[@]}" "dr@$IP:/dr/report.json" report.json || die "no report came back from the VM"
+    return $rc
+}
+
+case "${1:-all}" in
+    all)
+        rm -f timings.txt report.json report.txt images.txt
+        if $VIRSH dominfo "$VM" >/dev/null 2>&1; then echo "An earlier rehearsal VM is still there — removing it first."; down; fi
+        step "build the VM (Ubuntu + Docker — it reaches the internet only now, before anything of yours is in it)"; build
+        step "restore from your backups on this computer"
+        "$BM_PY" "$BM" --dr-stage "$PWD" || die "restoring from the backup failed"
+        step "copy the restored files into the VM"; copyin
+        step "container images"; images
+        step "cut the VM off from every network but this computer; share the big folders read-only"; isolate
+        step "start everything, load the databases, check"; run_inside
+        step "done"
+        "$BM_PY" "$BM" --dr-report "$PWD" ;;
+    down) down ;;
+    ssh) exec ssh -t "${SSHO[@]}" "dr@$IP" ;;
+    report) "$BM_PY" "$BM" --dr-report "$PWD" ;;
+    *) echo "usage: ./rehearse.sh all|ssh|report|down"; exit 1 ;;
+esac
+'''
+    q = shlex.quote
+    sh = (sh.replace("@@NAME@@", plan["name"].replace('"', "'")).replace("@@VM@@", vm).replace("@@MAC@@", DR_MAC)
+          .replace("@@NETB@@", DR_NET_BUILD).replace("@@NETI@@", DR_NET_ISO).replace("@@STAGE@@", q(stage))
+          .replace("@@PY@@", q(py)).replace("@@BM@@", q(bm)).replace("@@NSHARES@@", str(nshares))
+          .replace("@@IMGURL@@", DR_IMAGE_URL).replace("@@DISK@@", str(dr_disk_gb(plan)))
+          .replace("@@RAM@@", str(ram)).replace("@@CPUS@@", str(int(plan.get("cpus", 2)))))
+    readme = f"""# Disaster-recovery rehearsal: {plan['name']}
+
+Made by backupmanager. Everything here is a plain script you can read, run and delete.
+
+    ./rehearse.sh all      build the VM, restore, start everything, check it → report.txt
+    ./rehearse.sh ssh      log in to the VM (user dr)
+    ./rehearse.sh down     remove the VM, its disk and the restored files
+
+What happens:
+1. A throw-away Ubuntu VM ({vm}) with Docker is built. Only now, before anything of yours is in it, can it reach
+   the internet (to install Docker).
+2. On this computer, the chosen folders are restored from your backups into {stage}; the big ones are opened
+   read-only straight from the backup (restic / borg / kopia mount), or from a sync job's copy.
+3. The restored files go into the VM; container images are copied from this computer (the versions you run).
+4. The VM is moved to a network with no route anywhere (bmdr-iso: only this computer can reach it) and the big
+   folders appear in it read-only (virtiofs). Apps that write next to them write into a throw-away layer.
+5. Inside: the network is checked to be cut off, every restored backup job / sync / timer is switched off, the
+   stacks start, database dumps are loaded into fresh databases, and everything is checked.
+
+Needs: libvirt / KVM (virsh, virt-install, virt-xml), qemu-img, virtiofsd (for shared folders), rsync, sudo.
+Open an app from your desktop: ssh -L PORT:{DR_NET_ISO}.10:PORT you@this-computer  →  http://localhost:PORT
+The VM and {stage} hold copies of your data and passwords: ./rehearse.sh down when you're done.
+"""
+    return {"rehearse.sh": sh, "user-data.yaml": user_data, "bmdr-build.xml": net_build, "bmdr-iso.xml": net_iso,
+            "dr-inside.py": DR_INSIDE_PY, "README.md": readme, "plan.json": json.dumps(plan, indent=1)}
+
+
+def _dr_sudo() -> list[str]:
+    return ["sudo", "-n"] if os.environ.get("BM_UNATTENDED") == "1" else ["sudo"]
+
+
+def dr_stage(folder: Path) -> int:
+    """On this computer: restore the chosen folders, open the big ones read-only, list what the VM shares."""
+    plan = json.loads((folder / "plan.json").read_text())
+    state = load_state()
+    stage = Path(plan["stage"])
+    restore, tree, mnt = stage / "restore", stage / "tree", stage / "mnt"
+    for d in (restore, tree, mnt):
+        d.mkdir(parents=True, exist_ok=True)
+    os.chmod(stage, 0o700)
+    shares, notes, rc_all, tagn = [], [], 0, 0
+    for si, src in enumerate(plan["sources"]):
+        ctx = dr_ctx(state, src)
+        if not ctx:
+            notes.append(f"❌ {src['label']}: that job doesn't exist any more")
+            rc_all = 1
+            continue
+        items = [it for it in plan["items"] if it.get("src") == si]
+        rest = [it for it in items if it["action"] == "restore"]
+        print(f"\n— {src['label']}: restoring {len(rest)} folder(s) from {src.get('time', '')[:16]}", flush=True)
+        incl = []
+        for it in rest:
+            incl += it.get("files_only") or [it["path"]]
+        if incl and ctx["kind"] == "restic":
+            if ctx.get("sudo"):
+                (stage / ".root").write_text("1")
+            fd, lst = tempfile.mkstemp(prefix="bmdr-incl-")
+            with os.fdopen(fd, "w") as fh:
+                fh.write("\n".join(incl) + "\n")
+            os.chmod(lst, 0o644)
+            cmd = restic_ctx_cmd(ctx, "restore", src["snap_id"], "--target", str(restore), "--include-file", lst) \
+                if restic_version() >= (0, 17, 0) else \
+                restic_ctx_cmd(ctx, "restore", src["snap_id"], "--target", str(restore),
+                               *[a for p in incl for a in ("--include", p)])
+            if ctx.get("sudo"):
+                cmd = _dr_sudo() + cmd[2:]      # interactive: sudo may ask for your password
+            r = subprocess.run(cmd)
+            os.unlink(lst)
+            if r.returncode:
+                notes.append(f"⚠️ {src['label']}: restic restore ended with code {r.returncode}")
+                rc_all = rc_all or (0 if r.returncode == 3 else 1)
+        elif incl and ctx["kind"] == "borg":
+            r = subprocess.run(["borg", "extract", f"::{src['snap_id']}", *[p.lstrip("/") for p in incl]],
+                               cwd=restore, env=_ctx_env(ctx))
+            if r.returncode:
+                notes.append(f"⚠️ {src['label']}: borg extract ended with code {r.returncode}")
+                rc_all = 1
+        elif incl:
+            base = (src.get("paths") or ["/"])[0].rstrip("/")
+            for p in incl:
+                dst = restore / p.lstrip("/")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                r = subprocess.run(["kopia", "restore", src["snap_id"] + p[len(base):], str(dst)], env=_ctx_env(ctx))
+                if r.returncode:
+                    notes.append(f"⚠️ {src['label']}: kopia couldn't restore {p}")
+        maps = ctx.get("maps") or []
+        for it in rest:
+            for p in it.get("files_only") or [it["path"]]:
+                got = restore / p.lstrip("/")
+                dest = tree / dr_target(p, maps).lstrip("/")
+                if got.exists() or got.is_symlink():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        os.replace(got, dest)
+                    except OSError:
+                        subprocess.run((["sudo", "-n"] if (stage / ".root").exists() else []) + ["mv", str(got), str(dest)])
+        big = [it for it in items if it["action"] == "share"]
+        if big:
+            mp = mnt / f"src{si}"
+            mp.mkdir(exist_ok=True)
+            base = None
+            if ctx["kind"] == "restic":
+                cmd = restic_ctx_cmd(ctx, "--no-lock", "mount", "--allow-other", str(mp))
+                if ctx.get("sudo"):
+                    cmd = _dr_sudo() + cmd[2:]
+                p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=open(stage / f"mount{si}.log", "w"),
+                                     start_new_session=True)
+                (stage / f"mount{si}.pid").write_text(str(p.pid))
+                base = mp / "ids" / src["short_id"]
+            elif ctx["kind"] == "borg":
+                subprocess.run(["borg", "mount", "-o", "allow_other,ro", f"::{src['snap_id']}", str(mp)], env=_ctx_env(ctx))
+                base = mp
+            else:
+                p = subprocess.Popen(["kopia", "mount", src["snap_id"], str(mp), "--fuse-allow-other"], env=_ctx_env(ctx),
+                                     stdout=subprocess.DEVNULL, stderr=open(stage / f"mount{si}.log", "w"),
+                                     start_new_session=True)
+                (stage / f"mount{si}.pid").write_text(str(p.pid))
+                base = mp
+            for _ in range(60):
+                if base.exists() if not ctx.get("sudo") else subprocess.run(["sudo", "-n", "test", "-d", str(base)]).returncode == 0:
+                    break
+                time.sleep(1)
+            kbase = (src.get("paths") or ["/"])[0].rstrip("/") if ctx["kind"] == "kopia" else ""
+            for it in big:
+                d = str(base) + (it["path"][len(kbase):] if kbase else it["path"])
+                shares.append({"tag": f"bmdr{tagn}", "dir": d, "target": dr_target(it["path"], maps),
+                               "overlay": it.get("overlay", True), "kind": "backup", "label": src["label"]})
+                tagn += 1
+    for sy in plan.get("syncs") or []:
+        if not sy.get("share"):
+            continue
+        mp = mnt / f"sync{tagn}"
+        mp.mkdir(exist_ok=True)
+        dest = sy["dest"]
+        if dest.startswith("/") or dest.startswith("~"):
+            dest = os.path.expanduser(dest)
+            ok = subprocess.run(_dr_sudo() + ["mount", "--bind", dest, str(mp)]).returncode == 0 and \
+                subprocess.run(_dr_sudo() + ["mount", "-o", "remount,bind,ro", str(mp)]).returncode == 0
+        else:
+            ok = subprocess.run(["rclone", "mount", dest, str(mp), "--read-only", "--allow-other", "--daemon",
+                                 "--vfs-cache-mode", "off"]).returncode == 0
+        if not ok:
+            notes.append(f"⚠️ {sy['name']}: its copy ({sy['dest']}) couldn't be opened read-only")
+            continue
+        shares.append({"tag": f"bmdr{tagn}", "dir": str(mp), "target": sy["source"], "overlay": True, "kind": "sync",
+                       "label": sy["name"]})
+        tagn += 1
+    for hf in plan.get("host_files") or []:
+        for f in hf["files"]:
+            if os.path.exists(f):
+                dest = tree / f.lstrip("/")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f, dest)
+        notes.append(f"⚠️ {hf['name']}: its compose file isn't in your backups — taken from this computer for the "
+                     "rehearsal (in a real disaster it would be gone)")
+    (stage / "shares.json").write_text(json.dumps(shares, indent=1))
+    (folder / "stage-notes.json").write_text(json.dumps(notes))
+    for n in notes:
+        print(n)
+    print(f"\nRestored into {tree}; {len(shares)} folder(s) to share read-only.", flush=True)
+    return rc_all
+
+
+def dr_unstage(folder: Path) -> int:
+    """Close the read-only views and delete the restored files."""
+    try:
+        plan = json.loads((folder / "plan.json").read_text())
+    except (OSError, ValueError):
+        return 1
+    stage = Path(plan["stage"])
+    if not str(stage).startswith(("/var/tmp/bmdr-", "/tmp/bmdr-")):
+        print(f"Refusing to delete {stage} (not a rehearsal folder).")
+        return 1
+    mnt = stage / "mnt"
+    if mnt.is_dir():
+        for mp in sorted(mnt.iterdir()):
+            for cmd in (["fusermount3", "-u", str(mp)], ["fusermount", "-u", str(mp)], _dr_sudo() + ["umount", "-l", str(mp)]):
+                if shutil.which(cmd[0]) or cmd[0] == "sudo":
+                    if subprocess.run(cmd, stderr=subprocess.DEVNULL).returncode == 0:
+                        break
+    for pidf in stage.glob("mount*.pid"):
+        with contextlib.suppress(OSError, ValueError, ProcessLookupError):
+            os.kill(int(pidf.read_text()), signal.SIGTERM)
+    time.sleep(1)
+    root = (stage / ".root").exists()
+    if root:
+        subprocess.run(_dr_sudo() + ["rm", "-rf", "--one-file-system", str(stage)])
+    else:
+        shutil.rmtree(stage, ignore_errors=True)
+        if stage.exists():
+            subprocess.run(_dr_sudo() + ["rm", "-rf", "--one-file-system", str(stage)])
+    return 0
+
+
+def dr_report_text(folder: Path) -> tuple[str, bool]:
+    """report.json (from the VM) + timings + images + stage notes → the recovery report."""
+    try:
+        plan = json.loads((folder / "plan.json").read_text())
+    except (OSError, ValueError):
+        return "No rehearsal here.", False
+    try:
+        rep = json.loads((folder / "report.json").read_text())
+    except (OSError, ValueError):
+        rep = None
+    try:
+        notes = json.loads((folder / "stage-notes.json").read_text())
+    except (OSError, ValueError):
+        notes = []
+    timings = []
+    try:
+        for line in (folder / "timings.txt").read_text().splitlines():
+            s, _x, what = line.partition(" ")
+            timings.append((int(s), what))
+    except (OSError, ValueError):
+        pass
+    failed = next((w for _s, w in timings if w.startswith("FAILED")), "")
+    L = [f"🚑 Recovery rehearsal “{plan['name']}” — {time.strftime('%Y-%m-%d %H:%M')}", ""]
+    if rep is None:
+        L.append("❌ It didn't get to the end" + (f": {failed[8:]}" if failed else " (no report from the VM)."))
+        L += [""] + notes
+        return "\n".join(L), False
+    stacks = rep.get("stacks") or []
+    iso = rep.get("isolation") or {}
+    ok = bool(iso.get("ok")) and all(s.get("ok") for s in stacks) and all(sh.get("ok") for sh in rep.get("shares") or [])
+    L.append(("✅ Everything came back." if ok else "⚠️ It came back with problems — details below.") +
+             (f"  Time to recover: {_fmt_dur(timings[-1][0])}" if timings else ""))
+    if len(timings) > 1:
+        short = lambda w: w.split(" (")[0].split(";")[0].split(" — ")[0]  # noqa: E731
+        L.append("   " + " · ".join(f"{_fmt_dur(timings[i + 1][0] - s)} {short(w)}"
+                                   for i, (s, w) in enumerate(timings[:-1]) if not w.startswith("FAILED")))
+    L.append("")
+    L.append("🔌 Network: " + ("cut off ✅ — no internet, no LAN; only this computer reaches the VM" if iso.get("ok")
+                              else "❌ NOT cut off (" + ", ".join(iso.get("leaks") or []) + ") — nothing was started"))
+    L.append("📦 From: " + "; ".join(f"{s['label']} ({s.get('time', '')[:16].replace('T', ' ')})" for s in plan["sources"]))
+    rsz = sum(it["size"] for it in plan["items"] if it["action"] == "restore")
+    ssz = sum(it["size"] for it in plan["items"] if it["action"] == "share")
+    L.append(f"   copied into the VM: {human_size(rsz)} · read-only from the backup: {human_size(ssz)}")
+    for sh in rep.get("shares") or []:
+        L.append(f"   {'✅' if sh.get('ok') else '❌'} {sh['target']} ← {'sync copy' if sh.get('kind') == 'sync' else 'backup'}"
+                 f" ({sh.get('source', '')})" + ("" if sh.get("ok") else f": {sh.get('error', '')}"))
+    try:
+        imgs = (folder / "images.txt").read_text().split("\n")
+        host = sum(1 for x in imgs if x.startswith("host ")); pulled = [x[7:] for x in imgs if x.startswith("pulled ")]
+        miss = [x[8:] for x in imgs if x.startswith("missing ")]
+        L.append(f"🐳 Images: {host} copied from this computer" + (f", {len(pulled)} downloaded (may be newer than "
+                                                                   f"what you run: {', '.join(pulled)})" if pulled else "")
+                 + (f", ❌ missing: {', '.join(miss)}" if miss else ""))
+    except OSError:
+        pass
+    L.append("")
+    for s in stacks:
+        L.append(f"{'✅' if s.get('ok') else '⚠️'} {s['name']}" + (f" — {_fmt_dur(s['secs'])}" if s.get("secs") else "")
+                 + ("   (compose file NOT in your backups)" if s.get("from_host") else ""))
+        cs = s.get("containers") or []
+        if cs:
+            run_n = sum(1 for c in cs if c["state"] == "running" and c["health"] != "unhealthy")
+            L.append(f"     containers: {run_n} of {len(cs)} running")
+        for d in s.get("dbs") or []:
+            if d.get("check"):
+                L.append(f"     🗄 {d['service']}: " + ", ".join(f"{k} {v} tables" for k, v in d["tables"].items()))
+            else:
+                L.append(f"     🗄 {d['service']}: " + (f"loaded {os.path.basename(d.get('dump', ''))} ({d.get('detail')})"
+                                                      if d.get("loaded") else f"❌ {d.get('detail')}"))
+        im = s.get("immich")
+        if im:
+            L.append(f"     📷 Immich: web server {'answers ✅' if im.get('ping') else '❌ does not answer'}")
+            if im.get("assets") is not None:
+                L.append(f"     📷 {im['assets']:,} photos & videos in its database — " +
+                         ("all files present ✅" if not im.get("missing") else f"❌ {im['missing']:,} files missing, e.g.:"))
+                L += [f"          {x}" for x in im.get("missing_examples") or []]
+            if im.get("oauth"):
+                L.append(f"     🔑 {im['oauth']}")
+            if im.get("admin_password"):
+                L.append(f"     🔑 admin password for the rehearsal: {im['admin_password']}")
+            elif im.get("admin_note"):
+                L.append(f"     🔑 admin password couldn't be reset: {im['admin_note']}")
+        for p in s.get("ports") or []:
+            L.append(f"     🌐 {p['service']}: port {p['port']} → HTTP {p.get('http') or '—'}   "
+                     f"(from your desktop: ssh -L {p['port']}:{DR_NET_ISO}.10:{p['port']} {getpass_user()}@"
+                     f"{socket.gethostname()}  →  http://localhost:{p['port']})")
+        L += [f"     • {n}" for n in s.get("notes") or []]
+        for svc, lg in (s.get("logs") or {}).items():
+            L.append(f"     ── last log lines of {svc}:")
+            L += ["        " + x for x in lg.strip().splitlines()[-8:]]
+    if rep.get("disabled"):
+        L += ["", "⏸ Switched off in the sandbox:"] + [f"   • {x}" for x in rep["disabled"]]
+    syncs = [s for s in plan.get("syncs") or [] if s.get("share")]
+    if syncs or notes or rep.get("notes"):
+        L += ["", "📝 Notes:"]
+        L += [f"   • {s['name']} is a sync, not a backup: its copy mirrors deletions and damage, so files deleted or "
+              "encrypted on the source can't be brought back from it." for s in syncs]
+        L += [f"   • {n}" for n in notes + (rep.get("notes") or [])]
+    L += ["", f"Log in: {folder}/rehearse.sh ssh    ·    End it: {folder}/rehearse.sh down (the VM and the restored "
+              "files hold copies of your passwords)"]
+    return "\n".join(L), ok
+
+
+def run_dr_report(folder: Path) -> int:
+    text, ok = dr_report_text(folder)
+    p = folder / "report.txt"
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text + "\n")
+    print("\n" + text)
+    with contextlib.suppress(Exception):
+        st = load_state()
+        for r in st.get("rehearsals") or []:
+            if r.get("dir") == str(folder):
+                r.update(last_run=time.time(), last_ok=ok)
+        save_state(st)
+    return 0 if ok else 1
+
+
+def run_dr_auto(folder: Path) -> int:
+    """The monthly rehearsal: all the way, then removed again; the report goes to 🔔 Notifications."""
+    env = {**os.environ, "BM_UNATTENDED": "1"}
+    subprocess.run(["bash", str(folder / "rehearse.sh"), "all"], env=env, cwd=folder,
+                   stdout=open(folder / "last-run.log", "w"), stderr=subprocess.STDOUT)
+    text, ok = dr_report_text(folder)
+    subprocess.run(["bash", str(folder / "rehearse.sh"), "down"], env=env, cwd=folder, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL)
+    state = load_state()
+    send_notifications(state, f"🚑 Recovery rehearsal — {socket.gethostname()}" + ("" if ok else " (problems)"),
+                       text[:3800], ok=ok, source="Recovery rehearsal")
+    return 0 if ok else 1
+
+
+def dr_timer_unit(slug: str) -> str:
+    return f"backupmanager-rehearsal-{slug}"
+
+
+def install_dr_timer(r: dict, on: bool) -> tuple[bool, str]:
+    base = dr_timer_unit(dr_slug(r["name"]))
+    timer = SYSTEMD_USER_DIR / f"{base}.timer"
+    if not on:
+        run_systemctl_user("disable", "--now", timer.name)
+        timer.unlink(missing_ok=True)
+        (SYSTEMD_USER_DIR / f"{base}.service").unlink(missing_ok=True)
+        run_systemctl_user("daemon-reload")
+        return True, "The monthly rehearsal is off."
+    ok, err = install_job_script_copy()
+    if not ok:
+        return False, err
+    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    (SYSTEMD_USER_DIR / f"{base}.service").write_text(
+        f"[Unit]\nDescription=backupmanager: monthly recovery rehearsal {r['name']}\n\n"
+        f"[Service]\nType=oneshot\nExecStart={py} {CFGBAK_JOB_BIN} --dr-auto {shlex.quote(r['dir'])}\n"
+        "TimeoutStartSec=6h\n")
+    timer.write_text("[Unit]\nDescription=Monthly recovery rehearsal\n\n[Timer]\nOnCalendar=Sun *-*-01..07 03:23\n"
+                     "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
+    run_systemctl_user("daemon-reload")
+    ok, out = run_systemctl_user("enable", "--now", timer.name)
+    return ok, ("Every first Sunday of the month at 03:23." if ok else out)
+
+
 LAB_MARKER = Path("/etc/backupmanager-lab")
 LAB_MODE = False          # set by --lab (backupmanager-lab) after lab_env_ok() passed
 LAB_VIEWS = {"view-home", "view-ssh", "view-remotes", "view-mounts", "view-syncs", "view-disks", "view-fstab",
@@ -24900,6 +26328,9 @@ LAB_EXERCISES: list[dict] = [
          "ntfy://lab-cloud:8080/lab-alerts  then 🧪 Send Test.", "view-notify", "apprise")]},
     {"id": "dr", "title": "Full disaster recovery", "where": "your computer → lab-main", "tasks": [
         ("On YOUR computer, in the lab folder: ./lab-snapshot.sh before-dr", "view-home", ""),
+        ("Good to know (on YOUR computer, not in the lab): @@MENU:view-rehearsal@@ does this for real — it rebuilds "
+         "your own setup from your own backups in a sandbox VM cut off from your network, and checks that it works.",
+         "view-home", ""),
         ("./lab-rebuild.sh main — lab-main is wiped, its disks too: a dead computer. (This window closes.)",
          "view-home", ""),
         ("On the fresh lab-main (🖥 Open lab-main), with only the recovery sheet and the passwords: restore the "
@@ -26925,6 +28356,20 @@ class BackupManagerApp(App):
                     yield Button("🔑 Connection Details", id="btn-lab-info")
                     yield Button("🧹 Remove the Lab…", variant="error", id="btn-lab-down")
                 yield DataTable(id="lab-table")
+            with Vertical(id="view-rehearsal", classes="view-pane"):
+                yield Label("[bold]🚑 Disaster Recovery Rehearsal[/bold] — rebuild your setup from your backups in a "
+                            "throw-away VM that can't reach your network: configs and containers restored, databases "
+                            "loaded from their dumps, big folders (movies, photos) read-only straight from the backup or "
+                            "a sync's copy. Then everything is checked and you get a recovery report — and you can log "
+                            "in and try your apps. Enter on one for more.", classes="hint")
+                yield Label("", id="dr-summary")
+                with Horizontal(classes="toolbar"):
+                    yield Button("➕ Plan a Rehearsal…", variant="success", id="btn-dr-new")
+                    yield Button("▶ Run It", variant="primary", id="btn-dr-run")
+                    yield Button("📄 Last Report", id="btn-dr-report")
+                    yield Button("🖥 Log In to the VM", id="btn-dr-ssh")
+                    yield Button("🧹 End It", variant="error", id="btn-dr-down")
+                yield DataTable(id="dr-table")
             with Vertical(id="view-uptime", classes="view-pane"):
                 yield Label("[bold]🚦 Uptime Monitor[/bold] — watches containers, VMs, services, hosts and web pages "
                             "every minute, and alerts you (🔔 Notifications) when one stays down longer than you "
@@ -27114,6 +28559,7 @@ class BackupManagerApp(App):
         self.module_row_menus["sec-table"] = self._sec_row_menu
         self.module_row_menus["hub-table"] = self._hub_row_menu
         self.module_row_menus["up-table"] = self._up_row_menu
+        self.module_row_menus["dr-table"] = self._dr_row_menu
         self.module_row_menus["restic-repos-table"] = self._repos_row_menu
         self.module_row_menus["lab-table"] = self._lab_row_menu
         self.module_row_menus["dh-disks"] = self._dh_disk_menu
@@ -29389,6 +30835,7 @@ class BackupManagerApp(App):
             "sec-table": ("", "Job", "Missing", "Fix"),
             "hub-table": ("", "Job", "Tool", "What", "Where", "When", "Last success"),
             "up-table": ("", "Name", "Type", "Watching", "For", "Uptime (24 h)", "Last check"),
+            "dr-table": ("", "Rehearsal", "From", "Last run", "Runs", "Folder"),
             "restic-repos-table": ("Repository", "Used by", "Runs as", "Last check (of the job)", "Notes"),
             "srv-table": ("What", "Where", "Data / folders", "Mode / schedule", "Used by"),
             "st-table": ("", "Name", "Folder / device ID", "Shared with / addresses", "Versioning"),
@@ -37422,6 +38869,366 @@ class BackupManagerApp(App):
             self.call_from_thread(gathered, ai_prepare(raw))
         self.run_worker(w0, thread=True, group="ai-gather")
 
+    # ----- 🚑 disaster-recovery rehearsal -----
+    def _dr_show(self) -> None:
+        rs = self.state.get("rehearsals") or []
+        self.dr_items = rs
+        try:
+            t = self.query_one("#dr-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        for r in rs:
+            icon = ("✅" if r.get("last_ok") else "⚠️") if r.get("last_run") else "○"
+            t.add_row(icon, r["name"], ", ".join(r.get("from") or [])[:70],
+                      time.strftime("%Y-%m-%d %H:%M", time.localtime(r["last_run"])) if r.get("last_run") else "never",
+                      "monthly" if r.get("monthly") else "when you ask", r["dir"])
+        if not rs:
+            t.add_row("", "No rehearsal planned yet — ➕ Plan a Rehearsal", "", "", "", "")
+        try:
+            self.query_one("#dr-summary", Label).update(
+                f"{len(rs)} rehearsal(s)" + ("" if os.path.exists("/dev/kvm") else
+                                            "   ·   ⚠️ no /dev/kvm here: VMs would be very slow (virtualization off, or "
+                                            "this is itself a VM without nested virtualization)"))
+        except Exception:
+            pass
+
+    def _dr_pick(self) -> dict | None:
+        r = self._table_row("dr-table", getattr(self, "dr_items", []))
+        if not r:
+            rs = self.state.get("rehearsals") or []
+            r = rs[0] if len(rs) == 1 else None
+        if not r:
+            self.set_status("Pick a rehearsal in the table first (or ➕ Plan one).")
+        return r
+
+    def _dr_new(self) -> None:
+        srcs = dr_sources(self.state)
+        if not srcs:
+            self._result("🚑 Recovery rehearsal", False, "There's nothing to restore from yet: it uses your restic, "
+                         "Backrest, borg or kopia backups. (A sync job's copy can be added in the next step.)")
+            return
+        fields = [
+            {"kind": "note", "value": "Rebuilds your setup from your backups in a throw-away VM that can't reach your "
+                                      "network: configs and containers restored, databases loaded from their dumps, "
+                                      "big folders read-only straight from the backup. Nothing on this computer or in "
+                                      "your backups is changed. First: which backups? The newest restore point of each "
+                                      "is used."},
+            {"kind": "input", "id": "name", "label": "Name:", "value": "my-server"},
+            {"kind": "input", "id": "dir", "label": "Folder for its scripts:", "value": str(DR_DIR_DEFAULT / "my-server")},
+        ]
+        for i, (kind, j, dests) in enumerate(srcs):
+            fields.append({"kind": "select", "id": f"s{i}",
+                           "label": f"{'restic (Backrest)' if kind == 'backrest' else kind}: {j.get('plan_id') or j['name']}",
+                           "value": "-", "options": [("— not used", "-")] + [
+                               (f"from {d[:60]}", str(k + 1)) for k, d in enumerate(dests)]})
+        fields += [
+            {"kind": "select", "id": "threshold", "label": "Folders bigger than this are shared read-only, not copied:",
+             "value": "2", "options": [("1 GB", "1"), ("2 GB", "2"), ("5 GB", "5"), ("20 GB", "20")]},
+            {"kind": "select", "id": "ram", "label": "Memory for the VM:", "value": "4096",
+             "options": [("2 GB", "2048"), ("4 GB", "4096"), ("8 GB (Immich with face recognition & search)", "8192"),
+                         ("16 GB", "16384")]},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if not v["name"].strip():
+                return "Give it a name."
+            if not os.path.expanduser(v["dir"].strip()).startswith("/"):
+                return "Use a full path for the folder."
+            if all(v.get(f"s{i}") in ("-", None) for i in range(len(srcs))):
+                return "Pick at least one backup to restore from."
+            d = os.path.expanduser(v["dir"].strip())
+            if os.path.isdir(d) and os.listdir(d) and not os.path.exists(os.path.join(d, "rehearse.sh")):
+                return "That folder has other things in it — pick an empty or new one."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            chosen = [(kind, j, int(v[f"s{i}"])) for i, (kind, j, _d) in enumerate(srcs) if v.get(f"s{i}") not in ("-", None)]
+            if any(k == "backrest" for k, _j, _i in chosen) and not self._prime_sudo():
+                return
+            self.set_status("🚑 Looking through the backups (every file is listed once — big backups take a while)…")
+            self._dr_scan(v, chosen)
+        self.push_screen(FormModal("🚑 Plan a recovery rehearsal", fields, "Look through them", "success", validate), go)
+
+    @work(thread=True, exclusive=True, group="dr-scan")
+    def _dr_scan(self, v: dict, chosen: list) -> None:
+        threshold = int(float(v["threshold"]) * 1024 ** 3)
+        plan = {"name": v["name"].strip(), "sources": [], "items": [], "stacks": [], "syncs": [], "host_files": [],
+                "ram": int(v["ram"]), "cpus": 2, "immich_ml": False,
+                "stage": f"/var/tmp/bmdr-{dr_slug(v['name'])}", "created": time.time()}
+        problems, roots_real = [], []
+        dump_steps = db_dump_steps(self.state)
+        for kind, j, idx in chosen:
+            src = {"kind": kind, "job": j["name"], "idx": idx,
+                   "label": (j.get("plan_id") or j["name"]) + (" (Backrest)" if kind == "backrest" else f" ({kind})")}
+            ctx = dr_ctx(self.state, src)
+            snaps, err = snap_list(ctx) if ctx else (None, "job not found")
+            if not snaps:
+                problems.append(f"❌ {src['label']}: no restore point found ({(err or '').strip()[-200:]})")
+                continue
+            snap = snaps[0]
+            src.update(snap_id=snap["id"], short_id=snap.get("short_id") or snap["id"][:8], time=snap.get("time", ""),
+                       paths=snap.get("paths") or ctx.get("sources") or ["/"])
+            self.call_from_thread(self.set_status, f"🚑 Listing {src['label']} ({src['time'][:16]})…")
+            entries, err = dr_walk(ctx, snap)
+            if not entries:
+                problems.append(f"❌ {src['label']}: couldn't list its files ({err.strip()[-200:]})")
+                continue
+            si = len(plan["sources"])
+            plan["sources"].append(src)
+            maps = ctx.get("maps") or []
+            roots_real += [dr_target(p, maps) for p in src["paths"]]
+            have = {p for p, _t, _s in entries}
+            skip = set()
+            for cp in sorted(p for p, t, _s in entries if t == "file" and os.path.basename(p) in DR_COMPOSE_NAMES)[:12]:
+                text = dr_read(ctx, snap, cp) or ""
+                envp = os.path.dirname(cp) + "/.env"
+                st = dr_stack(cp, text, (dr_read(ctx, snap, envp) or "") if envp in have else "", maps)
+                if st["immich"]:
+                    has_dump = any(p.startswith(st["upload_snap"] + "/backups/") and p.endswith(".sql.gz") for p in have)
+                    if has_dump or dump_steps:
+                        skip.add(st["dbdata_snap"])
+                plan["stacks"].append(st)
+            items = dr_plan_items(entries, src["paths"], skip, threshold,
+                                  {os.path.dirname(dr_unmap(st["file"], maps)) for st in plan["stacks"]})
+            for it in items:
+                it.update(src=si, target=dr_target(it["path"], maps), overlay=True)
+            plan["items"] += items
+        dumps = [{"container": st_["container"], "type": st_["type"], "user": st_.get("user") or "",
+                  "globs": [os.path.expanduser(st_["folder"]).rstrip("/") + f"/{dump_prefix(st_['container'])}-*.sql.gz"]}
+                 for _k, _j, st_ in dump_steps]
+        for st in plan["stacks"]:
+            st["dumps"] = dumps
+        have_files = {st["file"] for st in plan["stacks"]}
+        for hs in dr_host_stacks():
+            if hs["file"] in have_files:
+                continue
+            try:
+                text = Path(hs["file"]).read_text(errors="replace")
+            except OSError:
+                continue
+            files = [hs["file"]] + ([hs["dir"] + "/.env"] if os.path.exists(hs["dir"] + "/.env") else [])
+            st = dr_stack(hs["file"], text, Path(files[1]).read_text(errors="replace") if len(files) > 1 else "", [])
+            st.update(name=hs["name"] or st["name"], from_host=True, start=False, dumps=dumps)
+            plan["stacks"].append(st)
+            plan["host_files"].append({"name": st["name"], "files": files})
+        for sj in self.state.get("syncs", []):
+            dests = sync_dests(sj)
+            srcp = str(sj.get("source", ""))
+            if not dests or not srcp.startswith("/"):
+                continue
+            covered = any(srcp == r or srcp.startswith(r.rstrip("/") + "/") for r in roots_real)
+            plan["syncs"].append({"name": sync_name(sj), "source": srcp, "dest": dests[0], "share": not covered})
+        self.call_from_thread(self._dr_review, v, plan, problems)
+
+    def _dr_review(self, v: dict, plan: dict, problems: list[str]) -> None:
+        self.set_status("")
+        if not plan["sources"]:
+            self._result("🚑 Recovery rehearsal", False, "\n".join(problems) or "Nothing to restore from.")
+            return
+        items = sorted(plan["items"], key=lambda it: it["target"])[:90]
+        rsz = sum(it["size"] for it in plan["items"] if it["action"] == "restore")
+        ssz = sum(it["size"] for it in plan["items"] if it["action"] == "share")
+        fields = [{"kind": "note", "value": (("\n".join(problems) + "\n\n") if problems else "") +
+                   f"Suggested: copy {human_size(rsz)} into the VM, share {human_size(ssz)} read-only straight from the "
+                   "backup. Shared folders get a throw-away writable layer, so apps that write next to them still work "
+                   "and nothing of yours changes."}]
+        for k, it in enumerate(items):
+            fields.append({"kind": "select", "id": f"i{k}", "value": it["action"],
+                           "label": f"{it['target']}{' (its own files)' if it.get('files_only') else ''}  "
+                                    f"{human_size(it['size'])}" + (f" — {it['why']}" if it.get("why") else ""),
+                           "options": [("📥 copy into the VM", "restore"), ("👁 share read-only", "share"),
+                                       ("✖ leave out", "skip")]})
+        if len(plan["items"]) > len(items):
+            fields.append({"kind": "note", "value": f"[dim]…and {len(plan['items']) - len(items)} more, as suggested.[/dim]"})
+        if plan["stacks"]:
+            fields.append({"kind": "note", "value": "[bold]Container stacks to start[/bold]"})
+        for k, st in enumerate(plan["stacks"]):
+            extra = (" — Immich: database from its dump, OAuth switched off, admin password reset, every photo's file "
+                     "checked" if st["immich"] else "") + \
+                ("  ⚠️ compose file NOT in your backups (would come from this computer)" if st.get("from_host") else "")
+            fields.append({"kind": "checkbox", "id": f"st{k}", "value": st["start"], "label": f"▶ {st['name']}  "
+                                                                                            f"({st['dir']}){extra}"})
+        if any(st["immich"] for st in plan["stacks"]):
+            fields.append({"kind": "checkbox", "id": "ml", "value": False,
+                           "label": "   Also Immich's machine learning (face recognition, smart search) — big, needs 8 GB"})
+        if plan["syncs"]:
+            fields.append({"kind": "note", "value": "[bold]Sync jobs[/bold] — their copy can stand in for the source, "
+                                                    "read-only (a sync isn't a backup: the report says what that means)"})
+        for k, sy in enumerate(plan["syncs"]):
+            fields.append({"kind": "checkbox", "id": f"sy{k}", "value": sy["share"],
+                           "label": f"👁 {sy['name']}: share its copy {sy['dest']} as {sy['source']}"})
+        fields.append({"kind": "note", "value": "[dim]Every backup job, sync and timer that comes back with the files is "
+                                                "switched off in the VM; backup / sync / update containers aren't started.[/dim]"})
+
+        def go(r: dict | None) -> None:
+            if not r:
+                return
+            for k, it in enumerate(items):
+                it["action"] = r.get(f"i{k}", it["action"])
+            for k, st in enumerate(plan["stacks"]):
+                st["start"] = bool(r.get(f"st{k}"))
+            plan["host_files"] = [h for h in plan["host_files"]
+                                  if any(s["name"] == h["name"] and s["start"] for s in plan["stacks"])]
+            for k, sy in enumerate(plan["syncs"]):
+                sy["share"] = bool(r.get(f"sy{k}"))
+            plan["immich_ml"] = bool(r.get("ml"))
+            if plan["immich_ml"]:
+                plan["ram"] = max(plan["ram"], 8192)
+            d = Path(os.path.expanduser(v["dir"].strip()))
+            py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+            try:
+                d.mkdir(parents=True, exist_ok=True)
+                os.chmod(d, 0o700)
+                for name, text in dr_files(plan, py, str(running_script_path())).items():
+                    (d / name).write_text(text)
+                    (d / name).chmod(0o755 if name.endswith((".sh", ".py")) else 0o600)
+            except OSError as e:
+                self._result("🚑 Recovery rehearsal", False, f"Couldn't write {d}: {e.strerror or e}")
+                return
+            rs = [x for x in self.state.get("rehearsals") or [] if x.get("dir") != str(d)]
+            rec = {"name": plan["name"], "dir": str(d), "from": [s["label"] for s in plan["sources"]],
+                   "created": time.time()}
+            rs.append(rec)
+            self.state["rehearsals"] = rs
+            save_state(self.state)
+            log_activity("Rehearsal", f"Recovery rehearsal planned: {plan['name']} ({d})")
+            self._dr_show()
+            self._menu_fns(f"🚑 {plan['name']} is planned — its scripts are in {d}", [
+                ("▶ Run it now (builds the VM, restores, starts, checks — asks for sudo)", lambda: self._dr_run(rec)),
+                ("📖 What it will do", lambda: self._show_text("🚑 " + plan["name"], (d / "README.md").read_text())),
+                ("Later", lambda: None)])
+        self.push_screen(FormModal(f"🚑 {plan['name']}: what comes back, and how", fields, "Write the plan", "success"), go)
+
+    def _dr_run(self, r: dict | None = None) -> None:
+        r = r or self._dr_pick()
+        if not r:
+            return
+        d = Path(r["dir"])
+        try:
+            plan = json.loads((d / "plan.json").read_text())
+        except (OSError, ValueError):
+            self._result("🚑 Recovery rehearsal", False, f"Its plan is missing ({d}/plan.json).")
+            return
+        user_mounts = any(it["action"] == "share" and plan["sources"][it["src"]]["kind"] != "backrest"
+                          for it in plan["items"]) or any(s.get("share") and not s["dest"].startswith(("/", "~"))
+                                                           for s in plan.get("syncs") or [])
+        try:
+            fuse_ok = bool(re.search(r"^\s*user_allow_other", Path("/etc/fuse.conf").read_text(), re.M))
+        except OSError:
+            fuse_ok = False
+
+        def start() -> None:
+            self._lab_preflight(lambda: go())
+
+        def go() -> None:
+            ok = self._run_terminal_steps([lab_cmd(["bash", str(d / "rehearse.sh"), "all"])],
+                                          f"🚑 Recovery rehearsal '{r['name']}' — build the VM, restore, start, check "
+                                          "(the first time downloads Ubuntu; big restores take a while).")
+            text, good = dr_report_text(d)
+            if (d / "report.json").exists() or not ok:
+                r.update(last_run=time.time(), last_ok=bool(good))
+                save_state(self.state)
+            self._dr_show()
+            log_activity("Rehearsal", f"{r['name']}: " + ("everything came back" if good else "problems"))
+            self._dr_after(r, ok)
+
+        if user_mounts and not fuse_ok:
+            self._confirm("🚑 Let the VM read the backup's read-only view?",
+                          "The big folders are opened read-only straight from the backup (restic / borg / kopia / rclone "
+                          "mount, as you). The program that hands them to the VM runs as root, and FUSE only lets it see "
+                          "your mount when /etc/fuse.conf allows it — one line:\n\n    user_allow_other\n\n"
+                          "It lets programs you start share their mounts with other users when they ask for it "
+                          "(--allow-other); nothing else changes. Undo: delete the line.\n\n"
+                          "Command: sudo sh -c \"grep -q '^user_allow_other' /etc/fuse.conf || echo user_allow_other >> "
+                          "/etc/fuse.conf\"\n\nOr cancel, and choose 'copy' or 'leave out' for the big folders instead.",
+                          "Add the line and run",
+                          lambda: (self._run_terminal_steps([["sudo", "sh", "-c", "grep -q '^user_allow_other' "
+                                                              "/etc/fuse.conf 2>/dev/null || echo user_allow_other >> "
+                                                              "/etc/fuse.conf"]]), start()), variant="warning")
+        else:
+            start()
+
+    def _dr_after(self, r: dict, ran: bool) -> None:
+        d = Path(r["dir"])
+        text, good = dr_report_text(d)
+        self._menu_fns(("✅ " if good else "⚠️ ") + f"Rehearsal '{r['name']}' " +
+                       ("finished" if ran else "stopped early") + " — the VM keeps running until you end it", [
+                           ("📄 The recovery report", lambda: self._show_text("🚑 " + r["name"], text)),
+                           ("🖥 Log in to the VM", lambda: self._dr_ssh(r)),
+                           ("🧹 End it now (removes the VM and the restored files)", lambda: self._dr_down(r)),
+                           ("Keep it running to try things", lambda: None)])
+
+    def _dr_report(self, r: dict | None = None) -> None:
+        r = r or self._dr_pick()
+        if r:
+            self._show_text("🚑 " + r["name"], dr_report_text(Path(r["dir"]))[0])
+
+    def _dr_ssh(self, r: dict | None = None) -> None:
+        r = r or self._dr_pick()
+        if not r:
+            return
+        with self.suspend():
+            print("\n🚑 Logging in to the rehearsal VM (user dr; sudo works). Leave with exit.\n", flush=True)
+            subprocess.run(lab_cmd(["bash", str(Path(r["dir"]) / "rehearse.sh"), "ssh"]), cwd=r["dir"])
+        self.refresh()
+
+    def _dr_down(self, r: dict | None = None) -> None:
+        r = r or self._dr_pick()
+        if not r:
+            return
+        self._confirm(f"🧹 End the rehearsal '{r['name']}'?",
+                      "Removes the rehearsal VM and its disk, closes the read-only views of your backups and deletes the "
+                      "restored copies on this computer (they hold copies of your passwords). Your backups, your real "
+                      "folders and the plan stay — run it again any time.", "🧹 End it",
+                      lambda: (self._run_terminal_steps([lab_cmd(["bash", str(Path(r["dir"]) / "rehearse.sh"), "down"])]),
+                               self._dr_show()), variant="warning")
+
+    def _dr_row_menu(self) -> list:
+        r = self._table_row("dr-table", getattr(self, "dr_items", []))
+        if not r:
+            return []
+
+        def monthly() -> None:
+            on = not r.get("monthly")
+
+            def apply() -> None:
+                ok, msg = install_dr_timer(r, on)
+                if ok:
+                    r["monthly"] = on
+                    save_state(self.state)
+                self._dr_show()
+                self._result("🗓 Monthly rehearsal", ok, msg)
+            if on:
+                self._confirm("🗓 Rehearse every month?",
+                              "On the first Sunday of each month at 03:23 it builds the VM, restores, starts and checks "
+                              "everything, removes it all again, and sends the recovery report to 🔔 Notifications.\n\n"
+                              "Unattended, it can't type a sudo password: it needs sudo without a password for the steps "
+                              "that use it (the VM's disk, Backrest plans, read-only views of sync copies) — or it "
+                              "stops and the report says where. Your user must be in the libvirt group.",
+                              "Turn it on", apply, variant="primary")
+            else:
+                apply()
+
+        def remove() -> None:
+            self._run_terminal_steps([lab_cmd(["bash", str(Path(r["dir"]) / "rehearse.sh"), "down"])])
+            install_dr_timer(r, False)
+            shutil.rmtree(r["dir"], ignore_errors=True)
+            self.state["rehearsals"] = [x for x in self.state.get("rehearsals") or [] if x is not r]
+            save_state(self.state)
+            self._dr_show()
+        return [("▶ Run it now", lambda: self._dr_run(r)), ("📄 The last recovery report", lambda: self._dr_report(r)),
+                ("🖥 Log in to the VM", lambda: self._dr_ssh(r)),
+                ("🧹 End it (remove the VM and the restored files)", lambda: self._dr_down(r)),
+                (("🗓 Stop the monthly rehearsal" if r.get("monthly") else "🗓 Rehearse every month…"), monthly),
+                ("📖 What it does / its scripts", lambda: self._show_text("🚑 " + r["name"], (
+                    Path(r["dir"]) / "README.md").read_text() if (Path(r["dir"]) / "README.md").exists() else "—")),
+                ("🗑 Remove this rehearsal (VM, restored files and its folder)", lambda: self._confirm(
+                    f"🗑 Remove '{r['name']}'?", f"Ends it if it's running and deletes {r['dir']}. Your backups aren't "
+                    "touched.", "Remove", remove, variant="warning"))]
+
     # ----- 🐞 debug mode & report -----
     def _debug_menu(self) -> None:
         on = debug_on()
@@ -38432,6 +40239,8 @@ class BackupManagerApp(App):
             self._hub_refresh()
         if view_id == "view-uptime":
             self._up_refresh()
+        if view_id == "view-rehearsal":
+            self._dr_show()
         if view_id == "view-servers":
             self._srv_show()
         if view_id == "view-syncthing":
@@ -47808,6 +49617,10 @@ class BackupManagerApp(App):
         if bid.startswith("btn-tutor-"):
             self._tutor_button(bid[len("btn-tutor-"):])
             return
+        if bid.startswith("btn-dr-"):
+            {"new": self._dr_new, "run": self._dr_run, "report": self._dr_report, "ssh": self._dr_ssh,
+             "down": self._dr_down}.get(bid[len("btn-dr-"):], lambda: None)()
+            return
         if bid.startswith("btn-lab-"):
             act = bid[len("btn-lab-"):]
             if act == "guide":
@@ -48694,6 +50507,11 @@ if __name__ == "__main__":
         sys.exit(run_watch())
     if "--status-web" in sys.argv[1:]:
         sys.exit(run_status_web())
+    for _flag, _fn in (("--dr-stage", dr_stage), ("--dr-unstage", dr_unstage), ("--dr-report", run_dr_report),
+                       ("--dr-auto", run_dr_auto)):
+        if _flag in sys.argv[1:]:
+            _i = sys.argv.index(_flag)
+            sys.exit(_fn(Path(os.path.abspath((sys.argv[_i + 1:] + ["."])[0]))))
     if "--ai-explain-monitor" in sys.argv[1:]:
         _st = load_state()
         _m = next((x for x in _st.get("monitors", []) if x["id"] == (sys.argv[sys.argv.index("--ai-explain-monitor") + 1:]

@@ -322,6 +322,34 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.37
+
+- **🚑 Disaster Recovery Rehearsal** (🛟 Backups): proves you could get running again from your backups, in a
+  throw-away VM that can't reach your network.
+  - **Plan**: pick backups (restic, Backrest plans, borg, kopia — the newest restore point of each). Every folder gets
+    a suggestion: **copy** into the VM (configs, compose files, app data), **share read-only** straight from the
+    backup (big folders like movies and photos — nothing copied, and it proves they're really in the backup), or
+    **leave out**. A big folder is shared whole unless a container stack or database files are inside it.
+    **Sync jobs**: their copy (a local folder or an rclone remote) can stand in for the source, read-only; the report
+    says plainly that a sync isn't a backup. Stacks this computer runs whose compose file isn't in any backup are
+    flagged (and can be started from this computer's file, marked as such).
+  - **Run**: Ubuntu + Docker is installed while the VM can still reach the internet — before anything of yours is in
+    it. The chosen folders are restored on this computer, copied in, container images copied from this computer (the
+    versions you run). Then the VM moves to a network with no route anywhere (only this computer reaches it), which
+    is checked before anything starts; big folders appear read-only (virtiofs) with a throw-away writable layer.
+  - **Inside**: every restored backup job, sync and timer is switched off (backupmanager settings, systemd user
+    units, rclone's settings renamed); backup / sync / update containers (rclone, Syncthing, Duplicati, watchtower…)
+    aren't started; database dumps (🗄️ pre-steps) are loaded into fresh databases; every stack is started and checked
+    (containers running / healthy, tables per database, web pages answering).
+  - **Immich**: database restored from Immich's own dump with its documented steps; **OAuth switched off and password
+    login on** (its login server is out of reach); the admin password reset for you; every photo and video in its
+    database checked for its file. Machine learning optional (off: small).
+  - **Recovery report**: what came back, time to recover per step, network check, images, databases, missing files,
+    and the `ssh -L` line to open each app from your desktop. **🖥 Log in** to look around, **🧹 End it** to remove
+    the VM and the restored copies. **🗓 Monthly** (unattended, needs password-less sudo): runs, removes, reports.
+  - Plain scripts in its folder (`rehearse.sh all | ssh | report | down`). Needs libvirt/KVM, virtiofsd, rsync;
+    shares from restic / borg / kopia need `user_allow_other` in /etc/fuse.conf (asked first, with what it means).
+
 ### 2026.12.06.36
 
 - **🔌 The status page never steps on another service**: its settings list every TCP port in use on this computer

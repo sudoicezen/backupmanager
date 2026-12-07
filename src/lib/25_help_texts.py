@@ -273,7 +273,17 @@ The same pages as Docker, for Podman (rootless or rootful), from the optional **
 A Kubernetes module (kubectl: contexts, namespaces, pods, deployments, logs, scale, rollout restart) is planned.
 """,
     "view-modules": """
-# Modules
+# Plugins
+
+Every feature area is a plugin; only the ones that are on are in the menu. The core (All My Backups, Restore,
+Scorecard, Notifications, Logs, Doctor, Debug, Updates…) is always there.
+
+- **🚀 Guided Setup…** asks what this computer is for, in plain words, with what it finds here (programs installed,
+  pools, containers, jobs you already have) ✔ ticked. Untick to hide pages — nothing they set up is changed.
+- When a program shows up later (say you install Docker), the next start offers its pages once.
+- A plugin only adds pages. The programs it works with are installed only when you say so on its page.
+
+## Downloaded plugins
 
 Optional parts of backupmanager that you download only if you need them. Each download is checked against the
 SHA-256 fingerprint that this version of backupmanager expects — a file that doesn't match is refused and never

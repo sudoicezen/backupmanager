@@ -92,28 +92,67 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
 # A plugin is only the app's pages for something. Installing it never installs the programs it works with
 # (rclone, restic, Docker, ZFS…) — each page offers that when you open it, and only does it if you say so.
 PLUGINS: dict[str, dict] = {
+    "restic": {"title": "Restic backups (+ Backrest import)", "tools": ["restic"], "views": ["view-restic"],
+               "group": "📦 Back up", "goal": "Back up my files — encrypted and versioned, to a drive, a server or the "
+                                            "cloud (restic, recommended)"},
+    "borg": {"title": "Borg backups", "tools": ["borg"], "views": ["view-borg"],
+             "group": "📦 Back up", "goal": "Borg backups"},
+    "kopia": {"title": "Kopia backups", "tools": ["kopia"], "views": ["view-kopia"],
+              "group": "📦 Back up", "goal": "Kopia backups"},
+    "tar": {"title": "Tar archive backups", "tools": ["zstd", "gpg"], "views": ["view-tar"], "sense": False,
+            "group": "📦 Back up", "goal": "Simple archive backups (tar, optionally encrypted)"},
+    "clonezilla": {"title": "Clonezilla disk images", "tools": ["clonezilla"], "views": ["view-clonezilla"],
+                   "group": "📦 Back up", "goal": "Whole-disk images (Clonezilla)"},
+    "servers": {"title": "Own backup servers, providers & ZFS/Btrfs replication", "tools": ["restserver"],
+                "views": ["view-servers"], "group": "📦 Back up",
+                "goal": "Run my own backup server, use Proxmox Backup Server, or copy ZFS/Btrfs snapshots to another "
+                        "machine"},
     "rclone": {"title": "rclone: remotes, mounts & sync jobs", "tools": ["rclone", "fuse", "inotifywait"],
-               "views": ["view-remotes", "view-mounts", "view-syncs", "view-settings"]},
-    "rsync": {"title": "rsync: sync & copy jobs", "tools": ["rsync"], "views": ["view-rsync"]},
-    "restic": {"title": "Restic backups (+ Backrest import)", "tools": ["restic"], "views": ["view-restic"]},
-    "borg": {"title": "Borg backups", "tools": ["borg"], "views": ["view-borg"]},
-    "kopia": {"title": "Kopia backups", "tools": ["kopia"], "views": ["view-kopia"]},
-    "tar": {"title": "Tar archive backups", "tools": ["zstd", "gpg"], "views": ["view-tar"]},
-    "clonezilla": {"title": "Clonezilla disk images", "tools": ["clonezilla"], "views": ["view-clonezilla"]},
-    "ssh": {"title": "SSH: keys, hosts, sessions & health monitor", "tools": ["ssh"],
-            "views": ["view-ssh", "view-ssh-connect", "view-scp", "view-health"]},
-    "wireguard": {"title": "WireGuard VPN tunnels", "tools": ["wireguard"], "views": ["view-wg"]},
-    "firewall": {"title": "Firewall: ufw, iptables & nftables", "tools": ["ufw"], "views": ["view-firewall"]},
-    "zfs": {"title": "ZFS pools, datasets & snapshots", "tools": ["zfs"], "views": ["view-zfs", "view-zfs-snap"]},
-    "btrfs": {"title": "Btrfs subvolumes & snapshots", "tools": ["btrfs"], "views": ["view-btrfs", "view-btrfs-snap"]},
+               "views": ["view-remotes", "view-mounts", "view-syncs", "view-settings"],
+               "group": "☁️ Cloud & sync", "goal": "Connect cloud storage, mount it as a folder, keep folders in sync "
+                                                   "(rclone)"},
+    "rsync": {"title": "rsync: sync & copy jobs", "tools": ["rsync"], "views": ["view-rsync"], "sense": False,
+              "group": "☁️ Cloud & sync", "goal": "Copy or mirror folders to a drive or another machine (rsync)"},
+    "syncthing": {"title": "Syncthing: two-way sync between devices", "tools": ["syncthing"],
+                  "views": ["view-syncthing"], "group": "☁️ Cloud & sync",
+                  "goal": "Keep folders the same on several devices (Syncthing)"},
+    "zfs": {"title": "ZFS pools, datasets & snapshots", "tools": ["zfs"], "views": ["view-zfs", "view-zfs-snap"],
+            "group": "💽 Storage", "goal": "ZFS pools, datasets and automatic snapshots"},
+    "btrfs": {"title": "Btrfs subvolumes & snapshots", "tools": ["btrfs"], "views": ["view-btrfs", "view-btrfs-snap"],
+              "sense": False, "group": "💽 Storage", "goal": "Btrfs subvolumes and automatic snapshots"},
     "disks": {"title": "Disks, fstab mounts, permissions & disk health", "tools": [],
-              "views": ["view-disks", "view-fstab", "view-perms", "view-diskhealth"]},
-    "shares": {"title": "SMB & NFS shares", "tools": ["samba", "nfs-server"], "views": ["view-smbshares", "view-nfsexports"]},
-    "docker": {"title": "Docker containers", "tools": ["docker"], "views": ["view-docker"], "module": "docker"},
-    "podman": {"title": "Podman containers", "tools": ["podman"], "views": ["view-podman"], "module": "podman"},
+              "views": ["view-disks", "view-fstab", "view-perms", "view-diskhealth"],
+              "group": "💽 Storage", "goal": "Disks: new drives, partitions, mounts, permissions and disk health (SMART)"},
+    "shares": {"title": "SMB & NFS shares", "tools": ["samba", "nfs-server"], "views": ["view-smbshares", "view-nfsexports"],
+               "group": "💽 Storage", "goal": "Share folders on my network (Samba / NFS)"},
+    "ssh": {"title": "SSH: keys, hosts, sessions & health monitor", "tools": ["ssh"],
+            "views": ["view-ssh", "view-ssh-connect", "view-scp", "view-health"], "sense": False,
+            "group": "🌐 Network & remote", "goal": "Other machines over SSH: keys, sessions, file copies, health"},
+    "wireguard": {"title": "WireGuard VPN tunnels", "tools": ["wireguard"], "views": ["view-wg"],
+                  "group": "🌐 Network & remote", "goal": "WireGuard VPN tunnels"},
+    "firewall": {"title": "Firewall: ufw, iptables & nftables", "tools": ["ufw"], "views": ["view-firewall"],
+                 "group": "🌐 Network & remote", "goal": "See and change the firewall (always with a backup first)"},
+    "docker": {"title": "Docker containers", "tools": ["docker"], "views": ["view-docker"], "module": "docker",
+               "group": "🐳 Containers", "goal": "Docker containers and compose stacks"},
+    "podman": {"title": "Podman containers", "tools": ["podman"], "views": ["view-podman"], "module": "podman",
+               "group": "🐳 Containers", "goal": "Podman containers and stacks"},
+    "uptime": {"title": "Uptime monitor, status page & AI explanations", "tools": [], "views": ["view-uptime"],
+               "group": "🚦 Monitoring", "goal": "Watch containers, VMs, services and websites — alerts when one stays "
+                                                "down, optional status web page"},
+    "osalerts": {"title": "OS error alerts (disks, pools, services)", "tools": [], "views": ["view-osalerts"],
+                 "group": "🚦 Monitoring", "goal": "Alerts for system trouble: failing disks, degraded pools, crashed "
+                                                  "services"},
+    "rehearsal": {"title": "Disaster-recovery rehearsal (sandbox VM)", "tools": ["libvirt"], "views": ["view-rehearsal"],
+                  "group": "🧪 Learn & test", "goal": "Prove my backups really restore — rebuilt in a sandbox VM"},
+    "lab": {"title": "Practice lab (throw-away VMs)", "tools": ["libvirt"], "views": ["view-lab"],
+            "group": "🧪 Learn & test", "goal": "Practice lab: learn backups, ZFS and disks on throw-away VMs"},
 }
 PLUGIN_OF_VIEW = {v: pid for pid, p in PLUGINS.items() for v in p["views"]}
-NEW_PLUGINS_ON = ("firewall",)      # added later; switched on once (they can be turned off under 🧩 Plugins)
+# Plugins that existed before "plugins_known" was kept; anything newer is switched on ONCE for setups that
+# had it as a built-in page, so an update never makes a page disappear (they can be turned off under 🧩 Plugins).
+LEGACY_PLUGINS = ("rclone", "rsync", "restic", "borg", "kopia", "tar", "clonezilla", "ssh", "wireguard", "zfs",
+                  "btrfs", "disks", "shares", "docker", "podman")
+NEW_PLUGINS_ON = ("firewall", "servers", "syncthing", "uptime", "osalerts", "rehearsal", "lab")
 HIDDEN_VIEWS: set[str] = {"view-k8s"}      # pages of plugins that are off (kept up to date by the app)
 
 
@@ -154,7 +193,52 @@ def plugins_in_use(state: dict) -> set[str]:
     for mid in state.get("modules_enabled", []):
         if mid in PLUGINS:
             used.add(mid)
+    if state.get("rest_servers") or state.get("pbs_jobs") or state.get("replications"):
+        used.add("servers")
+    if state.get("monitors"):
+        used.add("uptime")
+    if (state.get("os_alerts") or {}).get("enabled"):
+        used.add("osalerts")
+    if state.get("rehearsals"):
+        used.add("rehearsal")
+    if state.get("lab"):
+        used.add("lab")
     return used
+
+
+def _tool_present(dep_id: str) -> bool:
+    """Is this program installed? (False for a name the dependency list doesn't know.)"""
+    try:
+        return any(d["id"] == dep_id for d in DEPENDENCIES) and dep_installed(dep_id)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def plugin_detect(state: dict) -> dict[str, str]:
+    """Which plugins fit this computer, and why — used to pre-tick them in the guided setup and to offer them
+    when a program shows up later. Only looks (which / a quick list), never changes anything."""
+    found = {pid: "you already use it" for pid in plugins_in_use(state)}
+    for pid, p in PLUGINS.items():
+        if pid in found or p.get("sense") is False:
+            continue
+        t = next((t for t in p["tools"][:1] if _tool_present(t)), "")
+        if t:
+            found[pid] = f"{t} is installed here"
+    try:
+        mounts = Path("/proc/mounts").read_text()
+    except OSError:
+        mounts = ""
+    if "btrfs" not in found and any(len(f) > 2 and f[2] == "btrfs" for f in (l.split() for l in mounts.splitlines())):
+        found["btrfs"] = "a Btrfs filesystem is mounted here"
+    if "ssh" not in found:
+        try:
+            if (Path.home() / ".ssh" / "known_hosts").stat().st_size > 0:
+                found["ssh"] = "you've connected to other machines over SSH"
+        except OSError:
+            pass
+    if "uptime" not in found and any(x in found for x in ("docker", "podman", "lab", "rehearsal")):
+        found["uptime"] = "there are containers or VMs here to watch"
+    return found
 
 
 def fstab_backupmanager_entries() -> list[str]:

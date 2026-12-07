@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.45"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.46"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -361,28 +361,67 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
 # A plugin is only the app's pages for something. Installing it never installs the programs it works with
 # (rclone, restic, Docker, ZFS…) — each page offers that when you open it, and only does it if you say so.
 PLUGINS: dict[str, dict] = {
+    "restic": {"title": "Restic backups (+ Backrest import)", "tools": ["restic"], "views": ["view-restic"],
+               "group": "📦 Back up", "goal": "Back up my files — encrypted and versioned, to a drive, a server or the "
+                                            "cloud (restic, recommended)"},
+    "borg": {"title": "Borg backups", "tools": ["borg"], "views": ["view-borg"],
+             "group": "📦 Back up", "goal": "Borg backups"},
+    "kopia": {"title": "Kopia backups", "tools": ["kopia"], "views": ["view-kopia"],
+              "group": "📦 Back up", "goal": "Kopia backups"},
+    "tar": {"title": "Tar archive backups", "tools": ["zstd", "gpg"], "views": ["view-tar"], "sense": False,
+            "group": "📦 Back up", "goal": "Simple archive backups (tar, optionally encrypted)"},
+    "clonezilla": {"title": "Clonezilla disk images", "tools": ["clonezilla"], "views": ["view-clonezilla"],
+                   "group": "📦 Back up", "goal": "Whole-disk images (Clonezilla)"},
+    "servers": {"title": "Own backup servers, providers & ZFS/Btrfs replication", "tools": ["restserver"],
+                "views": ["view-servers"], "group": "📦 Back up",
+                "goal": "Run my own backup server, use Proxmox Backup Server, or copy ZFS/Btrfs snapshots to another "
+                        "machine"},
     "rclone": {"title": "rclone: remotes, mounts & sync jobs", "tools": ["rclone", "fuse", "inotifywait"],
-               "views": ["view-remotes", "view-mounts", "view-syncs", "view-settings"]},
-    "rsync": {"title": "rsync: sync & copy jobs", "tools": ["rsync"], "views": ["view-rsync"]},
-    "restic": {"title": "Restic backups (+ Backrest import)", "tools": ["restic"], "views": ["view-restic"]},
-    "borg": {"title": "Borg backups", "tools": ["borg"], "views": ["view-borg"]},
-    "kopia": {"title": "Kopia backups", "tools": ["kopia"], "views": ["view-kopia"]},
-    "tar": {"title": "Tar archive backups", "tools": ["zstd", "gpg"], "views": ["view-tar"]},
-    "clonezilla": {"title": "Clonezilla disk images", "tools": ["clonezilla"], "views": ["view-clonezilla"]},
-    "ssh": {"title": "SSH: keys, hosts, sessions & health monitor", "tools": ["ssh"],
-            "views": ["view-ssh", "view-ssh-connect", "view-scp", "view-health"]},
-    "wireguard": {"title": "WireGuard VPN tunnels", "tools": ["wireguard"], "views": ["view-wg"]},
-    "firewall": {"title": "Firewall: ufw, iptables & nftables", "tools": ["ufw"], "views": ["view-firewall"]},
-    "zfs": {"title": "ZFS pools, datasets & snapshots", "tools": ["zfs"], "views": ["view-zfs", "view-zfs-snap"]},
-    "btrfs": {"title": "Btrfs subvolumes & snapshots", "tools": ["btrfs"], "views": ["view-btrfs", "view-btrfs-snap"]},
+               "views": ["view-remotes", "view-mounts", "view-syncs", "view-settings"],
+               "group": "☁️ Cloud & sync", "goal": "Connect cloud storage, mount it as a folder, keep folders in sync "
+                                                   "(rclone)"},
+    "rsync": {"title": "rsync: sync & copy jobs", "tools": ["rsync"], "views": ["view-rsync"], "sense": False,
+              "group": "☁️ Cloud & sync", "goal": "Copy or mirror folders to a drive or another machine (rsync)"},
+    "syncthing": {"title": "Syncthing: two-way sync between devices", "tools": ["syncthing"],
+                  "views": ["view-syncthing"], "group": "☁️ Cloud & sync",
+                  "goal": "Keep folders the same on several devices (Syncthing)"},
+    "zfs": {"title": "ZFS pools, datasets & snapshots", "tools": ["zfs"], "views": ["view-zfs", "view-zfs-snap"],
+            "group": "💽 Storage", "goal": "ZFS pools, datasets and automatic snapshots"},
+    "btrfs": {"title": "Btrfs subvolumes & snapshots", "tools": ["btrfs"], "views": ["view-btrfs", "view-btrfs-snap"],
+              "sense": False, "group": "💽 Storage", "goal": "Btrfs subvolumes and automatic snapshots"},
     "disks": {"title": "Disks, fstab mounts, permissions & disk health", "tools": [],
-              "views": ["view-disks", "view-fstab", "view-perms", "view-diskhealth"]},
-    "shares": {"title": "SMB & NFS shares", "tools": ["samba", "nfs-server"], "views": ["view-smbshares", "view-nfsexports"]},
-    "docker": {"title": "Docker containers", "tools": ["docker"], "views": ["view-docker"], "module": "docker"},
-    "podman": {"title": "Podman containers", "tools": ["podman"], "views": ["view-podman"], "module": "podman"},
+              "views": ["view-disks", "view-fstab", "view-perms", "view-diskhealth"],
+              "group": "💽 Storage", "goal": "Disks: new drives, partitions, mounts, permissions and disk health (SMART)"},
+    "shares": {"title": "SMB & NFS shares", "tools": ["samba", "nfs-server"], "views": ["view-smbshares", "view-nfsexports"],
+               "group": "💽 Storage", "goal": "Share folders on my network (Samba / NFS)"},
+    "ssh": {"title": "SSH: keys, hosts, sessions & health monitor", "tools": ["ssh"],
+            "views": ["view-ssh", "view-ssh-connect", "view-scp", "view-health"], "sense": False,
+            "group": "🌐 Network & remote", "goal": "Other machines over SSH: keys, sessions, file copies, health"},
+    "wireguard": {"title": "WireGuard VPN tunnels", "tools": ["wireguard"], "views": ["view-wg"],
+                  "group": "🌐 Network & remote", "goal": "WireGuard VPN tunnels"},
+    "firewall": {"title": "Firewall: ufw, iptables & nftables", "tools": ["ufw"], "views": ["view-firewall"],
+                 "group": "🌐 Network & remote", "goal": "See and change the firewall (always with a backup first)"},
+    "docker": {"title": "Docker containers", "tools": ["docker"], "views": ["view-docker"], "module": "docker",
+               "group": "🐳 Containers", "goal": "Docker containers and compose stacks"},
+    "podman": {"title": "Podman containers", "tools": ["podman"], "views": ["view-podman"], "module": "podman",
+               "group": "🐳 Containers", "goal": "Podman containers and stacks"},
+    "uptime": {"title": "Uptime monitor, status page & AI explanations", "tools": [], "views": ["view-uptime"],
+               "group": "🚦 Monitoring", "goal": "Watch containers, VMs, services and websites — alerts when one stays "
+                                                "down, optional status web page"},
+    "osalerts": {"title": "OS error alerts (disks, pools, services)", "tools": [], "views": ["view-osalerts"],
+                 "group": "🚦 Monitoring", "goal": "Alerts for system trouble: failing disks, degraded pools, crashed "
+                                                  "services"},
+    "rehearsal": {"title": "Disaster-recovery rehearsal (sandbox VM)", "tools": ["libvirt"], "views": ["view-rehearsal"],
+                  "group": "🧪 Learn & test", "goal": "Prove my backups really restore — rebuilt in a sandbox VM"},
+    "lab": {"title": "Practice lab (throw-away VMs)", "tools": ["libvirt"], "views": ["view-lab"],
+            "group": "🧪 Learn & test", "goal": "Practice lab: learn backups, ZFS and disks on throw-away VMs"},
 }
 PLUGIN_OF_VIEW = {v: pid for pid, p in PLUGINS.items() for v in p["views"]}
-NEW_PLUGINS_ON = ("firewall",)      # added later; switched on once (they can be turned off under 🧩 Plugins)
+# Plugins that existed before "plugins_known" was kept; anything newer is switched on ONCE for setups that
+# had it as a built-in page, so an update never makes a page disappear (they can be turned off under 🧩 Plugins).
+LEGACY_PLUGINS = ("rclone", "rsync", "restic", "borg", "kopia", "tar", "clonezilla", "ssh", "wireguard", "zfs",
+                  "btrfs", "disks", "shares", "docker", "podman")
+NEW_PLUGINS_ON = ("firewall", "servers", "syncthing", "uptime", "osalerts", "rehearsal", "lab")
 HIDDEN_VIEWS: set[str] = {"view-k8s"}      # pages of plugins that are off (kept up to date by the app)
 
 
@@ -423,7 +462,52 @@ def plugins_in_use(state: dict) -> set[str]:
     for mid in state.get("modules_enabled", []):
         if mid in PLUGINS:
             used.add(mid)
+    if state.get("rest_servers") or state.get("pbs_jobs") or state.get("replications"):
+        used.add("servers")
+    if state.get("monitors"):
+        used.add("uptime")
+    if (state.get("os_alerts") or {}).get("enabled"):
+        used.add("osalerts")
+    if state.get("rehearsals"):
+        used.add("rehearsal")
+    if state.get("lab"):
+        used.add("lab")
     return used
+
+
+def _tool_present(dep_id: str) -> bool:
+    """Is this program installed? (False for a name the dependency list doesn't know.)"""
+    try:
+        return any(d["id"] == dep_id for d in DEPENDENCIES) and dep_installed(dep_id)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def plugin_detect(state: dict) -> dict[str, str]:
+    """Which plugins fit this computer, and why — used to pre-tick them in the guided setup and to offer them
+    when a program shows up later. Only looks (which / a quick list), never changes anything."""
+    found = {pid: "you already use it" for pid in plugins_in_use(state)}
+    for pid, p in PLUGINS.items():
+        if pid in found or p.get("sense") is False:
+            continue
+        t = next((t for t in p["tools"][:1] if _tool_present(t)), "")
+        if t:
+            found[pid] = f"{t} is installed here"
+    try:
+        mounts = Path("/proc/mounts").read_text()
+    except OSError:
+        mounts = ""
+    if "btrfs" not in found and any(len(f) > 2 and f[2] == "btrfs" for f in (l.split() for l in mounts.splitlines())):
+        found["btrfs"] = "a Btrfs filesystem is mounted here"
+    if "ssh" not in found:
+        try:
+            if (Path.home() / ".ssh" / "known_hosts").stat().st_size > 0:
+                found["ssh"] = "you've connected to other machines over SSH"
+        except OSError:
+            pass
+    if "uptime" not in found and any(x in found for x in ("docker", "podman", "lab", "rehearsal")):
+        found["uptime"] = "there are containers or VMs here to watch"
+    return found
 
 
 def fstab_backupmanager_entries() -> list[str]:
@@ -15146,7 +15230,17 @@ The same pages as Docker, for Podman (rootless or rootful), from the optional **
 A Kubernetes module (kubectl: contexts, namespaces, pods, deployments, logs, scale, rollout restart) is planned.
 """,
     "view-modules": """
-# Modules
+# Plugins
+
+Every feature area is a plugin; only the ones that are on are in the menu. The core (All My Backups, Restore,
+Scorecard, Notifications, Logs, Doctor, Debug, Updates…) is always there.
+
+- **🚀 Guided Setup…** asks what this computer is for, in plain words, with what it finds here (programs installed,
+  pools, containers, jobs you already have) ✔ ticked. Untick to hide pages — nothing they set up is changed.
+- When a program shows up later (say you install Docker), the next start offers its pages once.
+- A plugin only adds pages. The programs it works with are installed only when you say so on its page.
+
+## Downloaded plugins
 
 Optional parts of backupmanager that you download only if you need them. Each download is checked against the
 SHA-256 fingerprint that this version of backupmanager expects — a file that doesn't match is refused and never
@@ -30110,6 +30204,7 @@ class BackupManagerApp(App):
                             "it and offers to install them — only if you say yes. Downloaded plugins (Docker, Podman) "
                             "are checked against this version's SHA-256 fingerprints before they run.", classes="hint")
                 with Horizontal(classes="toolbar"):
+                    yield Button("🚀 Guided Setup…", variant="primary", id="btn-mod-guided")
                     yield Button("✅ Install / Turn On Selected", variant="success", id="btn-mod-install")
                     yield Button("⏸ Turn Off Selected", id="btn-mod-disable")
                     yield Button("🗑 Remove Selected (downloaded ones)", variant="error", id="btn-mod-remove")
@@ -38477,7 +38572,8 @@ class BackupManagerApp(App):
 
     # ----- 🚀 first-run guide -----
     def _firstrun_maybe_offer(self) -> None:
-        if "PYTEST_CURRENT_TEST" in os.environ or self.state.get("firstrun_offered"):
+        if "PYTEST_CURRENT_TEST" in os.environ or self.state.get("firstrun_offered") or \
+                getattr(self, "_welcome_pending", False) or "restic" not in (self.state.get("plugins_enabled") or []):
             return
         if any(j for _k, j in all_jobs(self.state)) or self.state.get("syncs"):
             return
@@ -41907,53 +42003,112 @@ class BackupManagerApp(App):
 
     # ----- plugins -----
     def _plugins_startup(self) -> None:
-        """First start with plugins: switch on what this setup already uses (older versions had everything),
-        and offer the ones whose programs are already installed here."""
+        """First start: the guided setup asks what this computer is for (things it finds here are pre-ticked).
+        Later starts: older setups keep every page they had, and programs installed since are offered once."""
         if "plugins_enabled" not in self.state:
-            used = plugins_in_use(self.state)
-            self.state["plugins_enabled"] = sorted(used)
+            self.state["plugins_enabled"] = sorted(plugins_in_use(self.state))
+            self.state["plugins_known"] = list(PLUGINS)
             save_state(self.state)
             refresh_hidden_views(self.state)
-            spare = [pid for pid, p in PLUGINS.items() if pid not in used and p["tools"]
-                     and all(dep_installed(t) for t in p["tools"][:1])]
-            if not used:
-                self._plugin_picker(first=True, preselect=set(spare))
-            elif spare:
-                hint = ("This version splits the app into plugins — only the ones that are on appear in the menu. "
-                        "Already switched on, because you use them:\n"
-                        + "\n".join(f"  ✅ {PLUGINS[p]['title']}" for p in sorted(used))
-                        + "\n\nThe programs for the ones below are installed on this computer — add their pages too? "
-                          "(A plugin only adds pages; it never installs programs unless you ask on its page.)")
-                self.push_screen(JobChecklistModal("🧩 Plugins", [(PLUGINS[p]["title"], p) for p in spare], set(),
-                                                   hint, "✅ Turn On Selected", None),
-                                 lambda chosen: [self._plugin_on(pid, quiet=True) for pid in (chosen or [])])
-            else:
-                self._result("🧩 Plugins", True,
-                             "This version splits the app into plugins — only the ones that are on appear in the "
-                             "menu. Switched on for what you already use:\n"
-                             + "\n".join(f"  • {PLUGINS[p]['title']}" for p in sorted(used))
-                             + "\n\nThe rest are under 🧩 Plugins in the menu. A plugin only adds pages: the programs "
-                               "it works with are installed only when you say so on its page.")
+            if not LAB_MODE and not DEMO:
+                self._welcome_pending = True
+                self._guided_setup(first=True)
+            return
         known = self.state.setdefault("plugins_known", [])
         if not known:
-            known += [p for p in PLUGINS if p != "firewall"]   # what existed before plugins were tracked
+            known += list(LEGACY_PLUGINS)       # what existed before plugins were tracked
         for pid in NEW_PLUGINS_ON:
             if pid not in known:
                 known.append(pid)
                 if pid not in self.state.setdefault("plugins_enabled", []):
                     self.state["plugins_enabled"].append(pid)
+        for pid in PLUGINS:
+            if pid not in known:
+                known.append(pid)
         save_state(self.state)
         refresh_hidden_views(self.state)
+        if not LAB_MODE and not DEMO and "PYTEST_CURRENT_TEST" not in os.environ:
+            self._plugins_offer_found()
+
+    @work(thread=True, exclusive=True, group="plugin-detect")
+    def _plugins_offer_found(self) -> None:
+        """A program installed since last time (Docker, ZFS, Syncthing…) — offer its pages, once."""
+        found = plugin_detect(self.state)
+        on = set(self.state.get("plugins_enabled") or [])
+        offered = set(self.state.get("plugins_offered") or [])
+        new = [pid for pid in PLUGINS if pid in found and pid not in on and pid not in offered]
+        if not new:
+            return
+
+        def ask() -> None:
+            self.state["plugins_offered"] = sorted(offered | set(new))
+            save_state(self.state)
+            self.push_screen(JobChecklistModal(
+                "🧩 Found on this computer", [(f"{PLUGINS[p]['goal']}  — {found[p]}", p) for p in new], set(),
+                "These programs are installed here, but their pages are off. Add them to the menu? (Asked once — "
+                "🧩 Plugins in the menu any time. A plugin only adds pages; it never installs programs.)",
+                "✅ Add Selected", None), lambda chosen: self._plugin_picked(chosen))
+        self.call_from_thread(ask)
+
+    def _guided_setup(self, first: bool = False) -> None:
+        """🚀 Guided setup: what do you want this program for? Only what you pick goes in the menu."""
+        def work_() -> None:
+            found = plugin_detect(self.state)
+            self.call_from_thread(show, found)
+
+        def show(found: dict[str, str]) -> None:
+            on = set(self.state.get("plugins_enabled") or [])
+            items = [(f"{p['group']} · {p['goal']}" + (f"  — ✔ {found[pid]}" if pid in found else ""), pid)
+                     for pid, p in sorted(PLUGINS.items(), key=lambda kv: list(dict.fromkeys(
+                         x["group"] for x in PLUGINS.values())).index(kv[1]["group"]))]
+            pre = on | set(found)
+            if first and not pre & {"restic", "borg", "kopia", "tar", "rclone", "rsync"}:
+                pre.add("restic")      # everybody needs a backup: the recommended one is pre-ticked
+            if first:
+                self.state["plugins_offered"] = sorted(set(found))
+                save_state(self.state)
+            hint = ("👋 Welcome! Tick what you want to use backupmanager for — only those pages go in the menu, so it "
+                    "stays simple. ✔ marks what was found on this computer (pre-ticked). Change it any time: "
+                    "🧩 Plugins › 🚀 Guided Setup.\n"
+                    "Nothing is installed now: each page checks for its programs when you open it and asks first. "
+                    "Docker and Podman pages are a small download, checked against this version's fingerprints.") \
+                if first else ("Tick what you want in the menu. ✔ marks what was found on this computer. Unticking "
+                               "only hides pages — nothing they set up (jobs, timers, mounts) is changed.")
+            self.push_screen(JobChecklistModal("🚀 Guided Setup — what's this computer for?", items, pre, hint,
+                                               "✅ Set Up My Menu", None),
+                             lambda chosen: self._guided_done(chosen, first))
+        threading.Thread(target=work_, daemon=True).start()
+
+    def _guided_done(self, chosen: list[str] | None, first: bool) -> None:
+        self._welcome_pending = False
+        if chosen is None:
+            if first:
+                self._result("🚀 Guided Setup", True, "Skipped — the menu has the core pages (All My Backups, "
+                             "Restore, Scorecard, Logs…). Add more any time: 🧩 Plugins › 🚀 Guided Setup.")
+            return
+        was = set(self.state.get("plugins_enabled") or [])
+        for pid in [p for p in was if p not in chosen and not first]:
+            self.state["plugins_enabled"] = [x for x in self.state["plugins_enabled"] if x != pid]
+            if PLUGINS[pid].get("module"):
+                self.state["modules_enabled"] = [m for m in self.state.get("modules_enabled", [])
+                                                 if m != PLUGINS[pid]["module"]]
+        if first:
+            self.state["plugins_enabled"] = []
+        save_state(self.state)
+        for pid in chosen:
+            self._plugin_on(pid, quiet=True)
+        refresh_hidden_views(self.state)
+        self._modules_refresh()
+        if self.current_view in HIDDEN_VIEWS:
+            self._switch_to_view("view-home")
+        if first and "restic" in chosen:
+            self._firstrun_maybe_offer()
+        elif not first:
+            self._result("🚀 Guided Setup", True, "Your menu now has:\n" + "\n".join(
+                f"  • {PLUGINS[p]['title']}" for p in chosen) + "\n\nHidden pages keep everything they set up.")
 
     def _plugin_picker(self, first: bool = False, preselect: set | None = None) -> None:
-        items = [(f"{p['title']}", pid) for pid, p in PLUGINS.items()]
-        hint = ("Pick what you want in the menu (you can change it any time under 🧩 Plugins). This only adds the "
-                "app's pages — rclone, restic, Docker… are installed later, only if you ask on their page.")
-        self.push_screen(JobChecklistModal("🧩 Welcome — which plugins?" if first else "🧩 Turn on plugins",
-                                           items, set(self.state.get("plugins_enabled") or []) | (preselect or set()),
-                                           hint,
-                                           "✅ Turn On Selected", None),
-                         self._plugin_picked)
+        self._guided_setup(first)
 
     def _plugin_picked(self, chosen: list[str] | None) -> None:
         if not chosen:
@@ -42175,6 +42330,9 @@ class BackupManagerApp(App):
         if bid.startswith("btn-mod-install-"):
             mid = bid[len("btn-mod-install-"):]
             self._plugin_on(mid)
+            return True
+        if bid == "btn-mod-guided":
+            self._guided_setup()
             return True
         if bid not in ("btn-mod-install", "btn-mod-disable", "btn-mod-remove", "btn-mod-refresh"):
             return False

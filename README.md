@@ -244,6 +244,10 @@ Check which version you have with `./backupmanager.py --version` (it's also show
 On first run the script creates a private virtual environment in `~/.config/backupmanager/venv` and
 installs Textual there. It asks before running anything with `sudo`.
 
+Then **🚀 Guided Setup** asks what the computer is for — backups, cloud & sync, storage, network, containers,
+monitoring, the practice lab and recovery rehearsal — with whatever it finds installed already ticked. Only what you
+pick goes in the menu; change it any time under *🧩 Plugins › 🚀 Guided Setup*.
+
 ### Keys
 
 | Key | Action |
@@ -349,6 +353,19 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 ## Changelog
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
+
+### 2026.12.06.46
+
+- **🚀 Guided setup**: the first start asks what this computer is for, in plain words and grouped (📦 Back up,
+  ☁️ Cloud & sync, 💽 Storage, 🌐 Network & remote, 🐳 Containers, 🚦 Monitoring, 🧪 Learn & test). Things it finds
+  here are ✔ ticked with the reason — restic or Docker installed, a ZFS pool, a mounted Btrfs, SSH hosts you've used,
+  jobs you already have. Only what you pick goes in the menu. Run it again any time: *🧩 Plugins › 🚀 Guided Setup…*.
+  If nothing backup-related is found, Restic is pre-ticked, and picking it leads into the 3-question first backup.
+- **Found later, offered once**: when a program appears after setup (you install Docker, Syncthing, libvirt…), the
+  next start offers its pages — once, never nagging.
+- **More plugins**: the practice lab, recovery rehearsal, uptime monitor (with status page and AI), OS error alerts,
+  Syncthing and own servers / replication can now be switched off too. The core (All My Backups, Restore,
+  Scorecard, Notifications, Logs, Doctor, Debug, Updates) always stays. Existing setups keep every page they had.
 
 ### 2026.12.06.45
 

@@ -1,52 +1,111 @@
     # ----- plugins -----
     def _plugins_startup(self) -> None:
-        """First start with plugins: switch on what this setup already uses (older versions had everything),
-        and offer the ones whose programs are already installed here."""
+        """First start: the guided setup asks what this computer is for (things it finds here are pre-ticked).
+        Later starts: older setups keep every page they had, and programs installed since are offered once."""
         if "plugins_enabled" not in self.state:
-            used = plugins_in_use(self.state)
-            self.state["plugins_enabled"] = sorted(used)
+            self.state["plugins_enabled"] = sorted(plugins_in_use(self.state))
+            self.state["plugins_known"] = list(PLUGINS)
             save_state(self.state)
             refresh_hidden_views(self.state)
-            spare = [pid for pid, p in PLUGINS.items() if pid not in used and p["tools"]
-                     and all(dep_installed(t) for t in p["tools"][:1])]
-            if not used:
-                self._plugin_picker(first=True, preselect=set(spare))
-            elif spare:
-                hint = ("This version splits the app into plugins — only the ones that are on appear in the menu. "
-                        "Already switched on, because you use them:\n"
-                        + "\n".join(f"  ✅ {PLUGINS[p]['title']}" for p in sorted(used))
-                        + "\n\nThe programs for the ones below are installed on this computer — add their pages too? "
-                          "(A plugin only adds pages; it never installs programs unless you ask on its page.)")
-                self.push_screen(JobChecklistModal("🧩 Plugins", [(PLUGINS[p]["title"], p) for p in spare], set(),
-                                                   hint, "✅ Turn On Selected", None),
-                                 lambda chosen: [self._plugin_on(pid, quiet=True) for pid in (chosen or [])])
-            else:
-                self._result("🧩 Plugins", True,
-                             "This version splits the app into plugins — only the ones that are on appear in the "
-                             "menu. Switched on for what you already use:\n"
-                             + "\n".join(f"  • {PLUGINS[p]['title']}" for p in sorted(used))
-                             + "\n\nThe rest are under 🧩 Plugins in the menu. A plugin only adds pages: the programs "
-                               "it works with are installed only when you say so on its page.")
+            if not LAB_MODE and not DEMO:
+                self._welcome_pending = True
+                self._guided_setup(first=True)
+            return
         known = self.state.setdefault("plugins_known", [])
         if not known:
-            known += [p for p in PLUGINS if p != "firewall"]   # what existed before plugins were tracked
+            known += list(LEGACY_PLUGINS)       # what existed before plugins were tracked
         for pid in NEW_PLUGINS_ON:
             if pid not in known:
                 known.append(pid)
                 if pid not in self.state.setdefault("plugins_enabled", []):
                     self.state["plugins_enabled"].append(pid)
+        for pid in PLUGINS:
+            if pid not in known:
+                known.append(pid)
         save_state(self.state)
         refresh_hidden_views(self.state)
+        if not LAB_MODE and not DEMO and "PYTEST_CURRENT_TEST" not in os.environ:
+            self._plugins_offer_found()
+
+    @work(thread=True, exclusive=True, group="plugin-detect")
+    def _plugins_offer_found(self) -> None:
+        """A program installed since last time (Docker, ZFS, Syncthing…) — offer its pages, once."""
+        found = plugin_detect(self.state)
+        on = set(self.state.get("plugins_enabled") or [])
+        offered = set(self.state.get("plugins_offered") or [])
+        new = [pid for pid in PLUGINS if pid in found and pid not in on and pid not in offered]
+        if not new:
+            return
+
+        def ask() -> None:
+            self.state["plugins_offered"] = sorted(offered | set(new))
+            save_state(self.state)
+            self.push_screen(JobChecklistModal(
+                "🧩 Found on this computer", [(f"{PLUGINS[p]['goal']}  — {found[p]}", p) for p in new], set(),
+                "These programs are installed here, but their pages are off. Add them to the menu? (Asked once — "
+                "🧩 Plugins in the menu any time. A plugin only adds pages; it never installs programs.)",
+                "✅ Add Selected", None), lambda chosen: self._plugin_picked(chosen))
+        self.call_from_thread(ask)
+
+    def _guided_setup(self, first: bool = False) -> None:
+        """🚀 Guided setup: what do you want this program for? Only what you pick goes in the menu."""
+        def work_() -> None:
+            found = plugin_detect(self.state)
+            self.call_from_thread(show, found)
+
+        def show(found: dict[str, str]) -> None:
+            on = set(self.state.get("plugins_enabled") or [])
+            items = [(f"{p['group']} · {p['goal']}" + (f"  — ✔ {found[pid]}" if pid in found else ""), pid)
+                     for pid, p in sorted(PLUGINS.items(), key=lambda kv: list(dict.fromkeys(
+                         x["group"] for x in PLUGINS.values())).index(kv[1]["group"]))]
+            pre = on | set(found)
+            if first and not pre & {"restic", "borg", "kopia", "tar", "rclone", "rsync"}:
+                pre.add("restic")      # everybody needs a backup: the recommended one is pre-ticked
+            if first:
+                self.state["plugins_offered"] = sorted(set(found))
+                save_state(self.state)
+            hint = ("👋 Welcome! Tick what you want to use backupmanager for — only those pages go in the menu, so it "
+                    "stays simple. ✔ marks what was found on this computer (pre-ticked). Change it any time: "
+                    "🧩 Plugins › 🚀 Guided Setup.\n"
+                    "Nothing is installed now: each page checks for its programs when you open it and asks first. "
+                    "Docker and Podman pages are a small download, checked against this version's fingerprints.") \
+                if first else ("Tick what you want in the menu. ✔ marks what was found on this computer. Unticking "
+                               "only hides pages — nothing they set up (jobs, timers, mounts) is changed.")
+            self.push_screen(JobChecklistModal("🚀 Guided Setup — what's this computer for?", items, pre, hint,
+                                               "✅ Set Up My Menu", None),
+                             lambda chosen: self._guided_done(chosen, first))
+        threading.Thread(target=work_, daemon=True).start()
+
+    def _guided_done(self, chosen: list[str] | None, first: bool) -> None:
+        self._welcome_pending = False
+        if chosen is None:
+            if first:
+                self._result("🚀 Guided Setup", True, "Skipped — the menu has the core pages (All My Backups, "
+                             "Restore, Scorecard, Logs…). Add more any time: 🧩 Plugins › 🚀 Guided Setup.")
+            return
+        was = set(self.state.get("plugins_enabled") or [])
+        for pid in [p for p in was if p not in chosen and not first]:
+            self.state["plugins_enabled"] = [x for x in self.state["plugins_enabled"] if x != pid]
+            if PLUGINS[pid].get("module"):
+                self.state["modules_enabled"] = [m for m in self.state.get("modules_enabled", [])
+                                                 if m != PLUGINS[pid]["module"]]
+        if first:
+            self.state["plugins_enabled"] = []
+        save_state(self.state)
+        for pid in chosen:
+            self._plugin_on(pid, quiet=True)
+        refresh_hidden_views(self.state)
+        self._modules_refresh()
+        if self.current_view in HIDDEN_VIEWS:
+            self._switch_to_view("view-home")
+        if first and "restic" in chosen:
+            self._firstrun_maybe_offer()
+        elif not first:
+            self._result("🚀 Guided Setup", True, "Your menu now has:\n" + "\n".join(
+                f"  • {PLUGINS[p]['title']}" for p in chosen) + "\n\nHidden pages keep everything they set up.")
 
     def _plugin_picker(self, first: bool = False, preselect: set | None = None) -> None:
-        items = [(f"{p['title']}", pid) for pid, p in PLUGINS.items()]
-        hint = ("Pick what you want in the menu (you can change it any time under 🧩 Plugins). This only adds the "
-                "app's pages — rclone, restic, Docker… are installed later, only if you ask on their page.")
-        self.push_screen(JobChecklistModal("🧩 Welcome — which plugins?" if first else "🧩 Turn on plugins",
-                                           items, set(self.state.get("plugins_enabled") or []) | (preselect or set()),
-                                           hint,
-                                           "✅ Turn On Selected", None),
-                         self._plugin_picked)
+        self._guided_setup(first)
 
     def _plugin_picked(self, chosen: list[str] | None) -> None:
         if not chosen:
@@ -268,6 +327,9 @@
         if bid.startswith("btn-mod-install-"):
             mid = bid[len("btn-mod-install-"):]
             self._plugin_on(mid)
+            return True
+        if bid == "btn-mod-guided":
+            self._guided_setup()
             return True
         if bid not in ("btn-mod-install", "btn-mod-disable", "btn-mod-remove", "btn-mod-refresh"):
             return False

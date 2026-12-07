@@ -1486,3 +1486,45 @@ def test_demo_answers():
     assert BM.demo_answer(["systemctl", "--user", "is-active", "x"])[1].strip() == "active"
     assert BM.demo_answer(["rm", "-rf", "/"]) == (0, "")             # anything else: nothing happens
     assert [s[0] for s in BM.SCREENSHOTS][:3] == ["home", "menu", "all-my-backups"]
+
+
+def test_plugins_cover_menu_and_upgrade_keeps_pages():
+    core = {"view-home", "view-backups", "view-findfile", "view-recovery", "view-seccheck", "view-ransom",
+            "view-notify", "view-schedule", "view-fleet", "view-cfgbak", "view-trash", "view-discover",
+            "view-exclude", "view-modules", "view-logs", "view-activity", "view-doctor", "view-debug",
+            "view-updates", "view-toolupdates", "view-syscheck", "view-k8s"}
+    menu = {v for items in BM.CATEGORY_UTILITIES.values() for _l, v in items}
+    assert menu - core <= set(BM.PLUGIN_OF_VIEW), menu - core - set(BM.PLUGIN_OF_VIEW)
+    for pid, p in BM.PLUGINS.items():
+        assert p["goal"] and p["group"], pid                    # every plugin is a question in the guided setup
+    assert set(BM.LEGACY_PLUGINS) | set(BM.NEW_PLUGINS_ON) == set(BM.PLUGINS)
+    found = BM.plugin_detect({"monitors": [{"name": "x"}], "rehearsals": [{"a": 1}]})
+    assert found["uptime"] == found["rehearsal"] == "you already use it"
+    assert all(isinstance(v, str) and v for v in found.values())
+
+
+async def test_guided_setup_on_first_start(bm):
+    st = bm.load_state()
+    st.pop("plugins_enabled"); st.pop("plugins_known")
+    bm.save_state(st)
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(220, 70)) as pilot:
+        for _ in range(30):
+            await pilot.pause(0.2)
+            if isinstance(app.screen, bm.JobChecklistModal):
+                break
+        assert isinstance(app.screen, bm.JobChecklistModal), type(app.screen)
+        assert app.state["plugins_known"] == list(bm.PLUGINS)
+        app.pop_screen()
+        app._guided_done(["restic", "uptime"], first=True)
+        await pilot.pause(0.3)
+        assert set(app.state["plugins_enabled"]) == {"restic", "uptime"}
+        assert "view-lab" in bm.HIDDEN_VIEWS and "view-uptime" not in bm.HIDDEN_VIEWS
+    st = bm.load_state()
+    st["plugins_known"] = list(bm.LEGACY_PLUGINS); st["plugins_enabled"] = ["restic"]
+    bm.save_state(st)
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(220, 70)) as pilot:
+        await pilot.pause(0.5)
+        assert {"lab", "rehearsal", "uptime", "restic"} <= set(app.state["plugins_enabled"])   # upgrade: pages stay
+    bm.refresh_hidden_views({"plugins_enabled": sorted(bm.PLUGINS)})

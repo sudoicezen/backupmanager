@@ -1343,6 +1343,7 @@ class BackupManagerApp(App):
                             "it and offers to install them — only if you say yes. Downloaded plugins (Docker, Podman) "
                             "are checked against this version's SHA-256 fingerprints before they run.", classes="hint")
                 with Horizontal(classes="toolbar"):
+                    yield Button("🚀 Guided Setup…", variant="primary", id="btn-mod-guided")
                     yield Button("✅ Install / Turn On Selected", variant="success", id="btn-mod-install")
                     yield Button("⏸ Turn Off Selected", id="btn-mod-disable")
                     yield Button("🗑 Remove Selected (downloaded ones)", variant="error", id="btn-mod-remove")

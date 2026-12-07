@@ -553,7 +553,8 @@
 
     # ----- 🚀 first-run guide -----
     def _firstrun_maybe_offer(self) -> None:
-        if "PYTEST_CURRENT_TEST" in os.environ or self.state.get("firstrun_offered"):
+        if "PYTEST_CURRENT_TEST" in os.environ or self.state.get("firstrun_offered") or \
+                getattr(self, "_welcome_pending", False) or "restic" not in (self.state.get("plugins_enabled") or []):
             return
         if any(j for _k, j in all_jobs(self.state)) or self.state.get("syncs"):
             return

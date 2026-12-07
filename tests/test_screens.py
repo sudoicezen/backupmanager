@@ -1164,3 +1164,99 @@ def test_webhook_channel_posts_json(monkeypatch):
     assert not errs and sent
     body = BM.json.loads(sent[-1].data)
     assert body["title"] == "🔴 db is down" and body["status"] == "problem" and body["source"] == "Uptime Monitor"
+
+
+def test_ports_are_never_stepped_on(monkeypatch):
+    ss = ("LISTEN 0 4096 127.0.0.1:631 0.0.0.0:* users:((\"cupsd\",pid=1,fd=7))\n"
+          "LISTEN 0 4096 *:8787 *:*\nLISTEN 0 128 [::]:22 [::]:* users:((\"sshd\",pid=2,fd=3))\n")
+    used = BM.parse_ss_listen(ss)
+    assert used[631] == "cupsd" and used[22] == "sshd" and 8787 in used
+    used[8788] = "container n8n (exited — it takes this port when it starts)"
+    monkeypatch.setattr(BM, "status_web_running", lambda st: False)
+    assert "taken" in BM.port_problem({}, 8787, "127.0.0.1", used)
+    assert "n8n" in BM.port_problem({}, 8788, "127.0.0.1", used)
+    p = BM.suggest_port({}, used=used)
+    assert p not in used and p not in BM.POPULAR_PORTS and BM.port_problem({}, p, "127.0.0.1", used) is None
+    assert BM.port_problem({}, 80, "127.0.0.1", used)                      # below 1024
+
+
+def test_unusual_backup_detection():
+    log = lambda n, ch, add: (f"Files:        {n} new,   {ch} changed, {5000 - n - ch} unmodified\n"  # noqa: E731
+                              f"Added to the repository: {add} MiB (1 MiB stored)\n")
+    prev = [BM.parse_run_stats(log(3, 10, 12)) for _ in range(6)]
+    assert prev[0] == {"changed": 13, "total": 5000, "added": 12 * 1024 ** 2}
+    assert BM.run_anomaly(BM.parse_run_stats(log(2, 9, 11)), prev) == []
+    why = BM.run_anomaly(BM.parse_run_stats(log(4000, 900, 9000)), prev)
+    assert any("files new or changed" in w for w in why) and any("added" in w for w in why)
+    few = BM.parse_run_stats("Files: 1 new, 0 changed, 999 unmodified\n")
+    assert any("only 1000 files" in w for w in BM.run_anomaly(few, prev))
+
+
+def test_ai_assistant_providers(monkeypatch, tmp_path):
+    import urllib.request
+    sent = []
+
+    class R:
+        def __init__(self, body):
+            self.body = body
+
+        def read(self):
+            return BM.json.dumps(self.body).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+    answers = {"/api/chat": {"message": {"content": "disk full"}},
+               "/v1/messages": {"content": [{"type": "text", "text": "disk full"}]},
+               "/chat/completions": {"choices": [{"message": {"content": "disk full"}}]}}
+
+    def fake(req, timeout=0):
+        sent.append(req)
+        return R(next(v for k, v in answers.items() if req.full_url.endswith(k)))
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+    monkeypatch.setattr(BM, "AI_KEY_FILE", tmp_path / "k")
+    (tmp_path / "k").write_text("sk-test\n")
+    data = BM.ai_prepare("restic failed for /home/" + BM.getpass_user() + " at 192.168.1.9")
+    assert "192.168.1.9" not in data
+    for prov in ("ollama", "anthropic", "openai"):
+        ok, ans = BM.ai_ask({"ai": {"provider": prov, "model": "m"}}, "why?", data)
+        assert ok and ans == "disk full", (prov, ans)
+        body = BM.json.loads(sent[-1].data)
+        assert "192.168.1.9" not in BM.json.dumps(body)
+    assert sent[1].headers.get("X-api-key") == "sk-test"
+    assert BM.ai_ask({}, "x", "y")[0] is False                             # off unless chosen
+    assert BM.ai_is_local({"url": "http://localhost:11434"}) and not BM.ai_is_local({"url": "https://api.anthropic.com"})
+
+
+def test_status_actions_need_their_own_token(monkeypatch):
+    import threading
+    import urllib.error
+    import urllib.request
+    st = {"restic_jobs": [{"name": "docs", "source": "/srv", "sources": ["/srv"], "repo": "/b", "password_file": "/x"}],
+          "backup_jobs": [], "backrest_jobs": [], "monitors": [],
+          "status_web": {"enabled": True, "actions": True, "act_report": True, "act_backup": ["restic:docs"]}}
+    started = []
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a: started.append(a) or (True, ""))
+    srv = BM.make_status_server("127.0.0.1", 0, "viewpw", state_fn=lambda: st, action_key="acttoken")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/api/action"
+
+    def post(tok, body):
+        req = urllib.request.Request(url, BM.json.dumps(body).encode(), {"Authorization": f"Bearer {tok}"})
+        try:
+            r = urllib.request.urlopen(req)
+            return r.status, BM.json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, BM.json.loads(e.read() or b"{}")
+    try:
+        assert post("viewpw", {"action": "report"})[0] == 401            # the page password isn't enough
+        assert post("acttoken", {"action": "report"})[0] == 200
+        assert post("acttoken", {"action": "backup", "job": "docs"})[0] == 202
+        assert started and "restic-backup-docs.service" in started[-1]
+        assert post("acttoken", {"action": "backup", "job": "docs"})[0] == 429   # not again right away
+        assert post("acttoken", {"action": "backup", "job": "other"})[0] == 403
+        assert post("acttoken", {"action": "rm -rf"})[0] == 403
+    finally:
+        srv.shutdown()

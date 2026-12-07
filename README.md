@@ -322,6 +322,29 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.36
+
+- **🔌 The status page never steps on another service**: its settings list every TCP port in use on this computer
+  (with the program, from `ss`) and every port a container publishes — stopped containers too, since they take the
+  port when they start. It suggests a free port that also isn't the usual port of a popular app (n8n 5678, Uptime
+  Kuma 3001, Home Assistant 8123, Portainer, Grafana, Ollama, Backrest…). You can type your own; a taken one is
+  refused with what holds it and a free alternative.
+- **🧐 Unusual-backup alerts** (on by default; 🔔 Notifications): each restic run (borg best effort) is compared with
+  that job's earlier runs — far more changed files, far more data added, or far fewer files than usual (ransomware,
+  mass deletion, a missing drive) sends an alert right after the run, and shows in the health report and status page.
+  "Far more" = 5× the usual by default, adjustable. Lab: 💥 › 🔒 Ransomware strikes /tank/data.
+- **🤖 AI assistant — opt-in** (🩺 Setup Doctor › 🤖 AI Assistant): Ollama on your own hardware (nothing leaves your
+  network), Claude (API key), or anything OpenAI-compatible (OpenAI, OpenRouter, LM Studio, llama.cpp, vLLM). It reads a
+  job's newest log, a monitor's state and logs, or the health report — with personal details replaced, as in the
+  debug report — and explains what's wrong and what to check. **It never runs or changes anything.** Before anything
+  goes to a cloud AI you see exactly what's sent (can be switched off). Ask from: 📋 All My Backups › Enter on a job ›
+  🤖 Explain its last run · 🚦 Uptime Monitor › Enter on a monitor · 📄 Health Report. Optional: an AI explanation as a
+  second alert when a backup fails or a monitor goes down, and an AI "what needs attention first" on top of the
+  weekly summary.
+- **🔧 Actions for n8n & co — opt-in** (🌐 Status Web Page): `POST /api/action` with its own token (the page password
+  can't do it): make / send the health report, check a monitor, start one of the backups you ticked. Nothing else —
+  no commands, settings or deleting. A backup at most every 2 minutes; every action goes to 📜 Activity.
+
 ### 2026.12.06.35
 
 - **✅ What's Checked** (🚦 Uptime Monitor): one list of everything the health checks look at — every container,

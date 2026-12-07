@@ -142,7 +142,7 @@ async def test_activity_log_records_and_undoes(bm):
     ok, _msg = bm.activity_undo_entry(st, link)
     assert ok and st["mounts"] == []
     sheet = bm.recovery_sheet_markdown(bm.recovery_sheet(st))
-    assert "Disaster-recovery sheet" in sheet
+    assert "Recovery runbook" in sheet
 
 
 def test_signed_release_verification(tmp_path, monkeypatch):

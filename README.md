@@ -354,6 +354,13 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.07.52
+
+- **🧪 Lab VMs have a screen in virt-manager.** They used to have only a serial console, so virt-manager showed a
+  blank window ("no graphical console"). New labs get a small local-only display (VNC on 127.0.0.1): double-click a
+  VM to see its text login (user lab). The serial console (`virsh console lab-main`) still works. A lab built
+  earlier keeps working as it is.
+
 ### 2026.12.07.51
 
 - **🧪 Lab & 🚑 rehearsal: where the VMs' disks go is asked every time.** Nothing is pre-picked — not the last

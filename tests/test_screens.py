@@ -1535,6 +1535,7 @@ def test_lab_is_beginner_friendly():
     up = next(v for k, v in files.items() if k.startswith("lab-up"))
     assert BM.LAB_PASSWORD in up and "urandom" not in up                  # one simple lab password
     assert "-C -" in up and "--speed-limit" in up and "LAB_IMAGE" in up    # a slow download resumes / restarts
+    assert "--graphics none" not in up and "listen=127.0.0.1" in up        # a screen in virt-manager, local only
     assert all(e.get("intro") for e in BM.LAB_EXERCISES)                   # every exercise says what it's about
     rc = next(e for e in BM.LAB_EXERCISES if e["id"] == "rclone")
     assert "REMOTE" in rc["intro"] and all("Name:" in t[0] or "Name of" in t[0] for t in rc["tasks"])

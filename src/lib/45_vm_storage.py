@@ -193,7 +193,7 @@ if ! $VIRSH net-info bmlab >/dev/null 2>&1; then
 fi
 $VIRSH net-start bmlab >/dev/null 2>&1 || true
 build_vm() {   # name, mac/ip byte (hex), number of extra data disks, [gui]
-    local n=$1 mac=$2 nd=$3 gui=${4:-} disks=() look=(--graphics none) mem=@@RAM@@
+    local n=$1 mac=$2 nd=$3 gui=${4:-} disks=() look=(--graphics vnc,listen=127.0.0.1 --video virtio) mem=@@RAM@@
     if [ "$gui" = gui ]; then look=(--graphics spice --video virtio --channel spicevmc); mem=$(( mem < 3072 ? 3072 : mem )); fi
     if $VIRSH dominfo "lab-$n" >/dev/null 2>&1; then
         if [ "$($VIRSH domstate "lab-$n" 2>/dev/null)" != running ]; then
@@ -273,6 +273,7 @@ cat <<EOF
 
 The lab is up.
   Log in:        ./lab-ssh.sh main      (or nas, cloud)
+  A VM's screen: virt-manager › double-click it (a text login: user lab), or  virsh -c qemu:///system console lab-main
   Start the app: ./lab-ssh.sh main ./backupmanager.py
   Password for everything in the lab:  $(cat lab-password)   (user lab on every VM, MinIO, encryption…)
   Pretend cloud: MinIO (S3) at http://$(ip_of cloud):9000 — access key labadmin, secret = the same password

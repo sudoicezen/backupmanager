@@ -354,6 +354,13 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.07.49
+
+- **🧪 Lab: a slow image download no longer takes forever.** The ~600 MB base image download now resumes where it
+  stopped (Ctrl+C is safe — run lab-up.sh again), drops a transfer that crawls below 50 KB/s for a minute and
+  starts it again, and falls back to IPv4 (a broken IPv6 route is the usual cause of "days remaining"). If it still
+  stalls, it prints the link to download it yourself and `LAB_IMAGE=/path/to/file ./lab-up.sh` uses that file.
+
 ### 2026.12.07.48
 
 - **🖥 Virtual Machines page** (a plugin; 🐳 Containers & VMs in the menu, and in 🚀 Guided Setup when libvirt is

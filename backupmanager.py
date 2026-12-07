@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.07.48"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.07.49"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -25791,8 +25791,27 @@ PUB=$(cat id_lab.pub); PW=$(cat lab-password)
 store_prep || { echo "Couldn't prepare $STORE for the VMs' disks."; exit 1; }
 BASE="$IMGDIR/base-@@DISTRO@@.img"
 if ! sudo test -f "$BASE"; then
-    echo ">>> Downloading @@NAME@@ (once)..."
-    sudo curl -fL -o "$BASE.part" "@@URL@@" && sudo mv "$BASE.part" "$BASE"
+    if [ -n "${LAB_IMAGE:-}" ]; then          # an image you downloaded yourself (e.g. in a browser)
+        echo ">>> Using $LAB_IMAGE as the @@NAME@@ image"
+        sudo cp "$LAB_IMAGE" "$BASE" || { echo "Couldn't copy $LAB_IMAGE."; exit 1; }
+    else
+        echo ">>> Downloading @@NAME@@ (once, about 600 MB). Ctrl+C is safe: running this again resumes."
+        # resume a broken download (-C -); a transfer slower than 50 KB/s for a minute is dropped and restarted
+        # (often a slow mirror or a broken IPv6 route); after IPv6 fails it tries IPv4.
+        got=""
+        for ipv in "" -4 -4; do
+            if sudo curl -fL $ipv -C - --retry 3 --retry-delay 5 --connect-timeout 20 \
+                    --speed-limit 51200 --speed-time 60 -o "$BASE.part" "@@URL@@"; then got=1; break; fi
+            echo "    slow or interrupted — trying again${ipv:+ (IPv4)}…"; sleep 3
+        done
+        if [ -z "$got" ]; then
+            echo "The download keeps stalling. Download it yourself (browser, another network…):"
+            echo "    @@URL@@"
+            echo "then run:  LAB_IMAGE=/path/to/that/file ./lab-up.sh"
+            exit 1
+        fi
+        sudo mv "$BASE.part" "$BASE"
+    fi
 fi
 if ! $VIRSH net-info bmlab >/dev/null 2>&1; then
     $VIRSH net-define network.xml && $VIRSH net-autostart bmlab

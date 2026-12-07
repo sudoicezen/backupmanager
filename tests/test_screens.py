@@ -1394,3 +1394,12 @@ def test_restore_from_scratch_gateway(tmp_path):
     assert subprocess.run(["bash", "-n", str(tmp_path / "r.sh")]).returncode == 0
     assert "SCRATCH=1" in files["rehearse.sh"] and "gateway_start" in files["rehearse.sh"]
     assert "def cmd_restore" in files["dr-inside.py"] and "getpass" in files["dr-inside.py"]
+
+
+def test_top_bar_has_no_width_ambiguous_characters():
+    """One mis-measured character shifts the rest of the top bar's line and notches the boxes."""
+    texts = [BM.NAV_MENU_BUTTON, BM.session_badge_text({"remote": False, "host": "h", "ip": ""}),
+             BM.session_badge_text({"remote": True, "host": "h", "ip": "1.2.3.4"})]
+    texts += [BM.nav_location(v) for _l, items in BM.CATEGORY_UTILITIES.items() for _x, v in items]
+    for t in texts:
+        assert "️" not in t and "☰" not in t, t

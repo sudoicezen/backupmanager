@@ -322,6 +322,15 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.40
+
+- **No more notched buttons in the top bar.** The cause: the top bar's boxes share the same terminal lines, and a
+  few characters are measured differently by this program and by many terminals — ☰ (a newer Unicode made it wide)
+  and symbols turned into emoji by U+FE0F (🖥️ ℹ️ ⚠️ ⚙️ ☁️). Each one shifted the rest of its line by a cell, so the
+  boxes' middle rows stuck out on one side and left a notch on the other. The top bar now only uses characters
+  that measure the same everywhere: ≡ Menu, 💻 LOCAL / 📡 REMOTE, ❗ warnings, 📘 About, and page names without
+  U+FE0F (a test keeps it that way). ☰ Actions buttons are ≡ Actions too.
+
 ### 2026.12.06.39
 
 - **🔑 Restore from scratch** (🚑 Recovery Rehearsal, a third choice next to Light and Full): the real disaster test —

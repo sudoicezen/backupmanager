@@ -1437,3 +1437,41 @@ def test_merged_backrest_excludes_follow_real_folders_and_log_digest():
                      "Fatal: unable to open config file", "!!! backup failed (exit 1)", "=== done ==="])
     d = BM.log_digest(log)
     assert "destination 2/2" in d and "Fatal" in d and "packs processed" not in d
+
+
+def test_vm_step_costs_cli_kit_and_plain_symbols(tmp_path, capsys):
+    import subprocess
+    from rich.cells import cell_len
+    for mode in ("snapshot", "pause", "shutdown"):
+        sh = BM.pre_hook_script([{"type": "vm", "vm": "win11", "mode": mode, "folder": "/srv/vm defs"}], "docker")
+        assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0, mode
+        assert "RESUME=" in sh and "bm_resume_containers" in sh
+    assert "blockcommit" in BM.VM_COMMIT_SH and "--disk-only" in "\n".join(BM.vm_step_bash({"vm": "a"}))
+    assert BM.dest_provider("rclone:bb:x", {"bb": "b2"}) == "b2"
+    assert BM.dest_provider("rclone:gd:x", {"gd": "drive"}) == "plan"
+    assert BM.dest_provider("s3:s3.wasabisys.com/b/x", {}) == "wasabi" and BM.dest_provider("/mnt/usb", {}) == "own"
+    st = {"restic_jobs": [{"name": "pics", "source": "/srv", "sources": ["/srv"], "repo": "b2:bk:pics",
+                           "password_file": "/x"}], "backup_jobs": [], "backrest_jobs": [],
+          "repo_sizes": {"restic:pics": {"bytes": 2 * 10 ** 12}}, "dl_mbps": 100}
+    row = BM.cost_rows(st)[0]
+    assert abs(row["month"] - 13.9) < 0.01 and row["restore"] == 0 and 44 < row["hours"] < 45
+    assert "pics" in BM.costs_text(st)
+    page = BM.emergency_kit_html(st, [("restic", st["restic_jobs"][0])], "Sam", "Alex", False, "in the safe", "")
+    assert "For Sam" in page and "b2:bk:pics" in page and "in the safe" in page and "restore latest" in page
+    assert BM.run_cli(["help"]) == 0 and "backupmanager.py status" in capsys.readouterr().out
+    for t in ("✅ ok", "⚠️ warn", "🖥️ vm", "plain ascii", "📸 a ⏸ b", "│ box ─"):
+        p = BM.plain_text(t)
+        assert cell_len(p) == cell_len(t.replace("️", "")) and "️" not in p, (t, p)
+    assert BM.plain_text("│ box ─") == "│ box ─"                   # line drawing stays
+    BM.install_plain_symbols()
+    from rich.segment import Segment
+    from textual.strip import Strip
+    BM.PLAIN_SYMBOLS = True
+    try:
+        assert "ok" in "".join(s.text for s in Strip([Segment("✅ fine")]))
+    finally:
+        BM.PLAIN_SYMBOLS = False
+    sec = BM.recovery_sheet({"backrest_jobs": [{"name": "a", "plan_id": "a", "uri": "rclone:x:1", "paths": ["/d"],
+                                                "merged_plans": [{"name": "b", "plan_id": "b", "uri": "rclone:y:2"}]}],
+                             "restic_jobs": [], "backup_jobs": [], "syncs": []})
+    assert "rclone:y:2" in BM.recovery_sheet_markdown(sec)        # every destination of a merged plan

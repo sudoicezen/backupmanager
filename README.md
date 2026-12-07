@@ -322,6 +322,29 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.43
+
+- **🖥 Virtual machines, backed up consistently** (≡ Actions › Pre-backup Steps › 🖥 Back up a virtual machine): a
+  running VM's disk changes while it's copied, and the copy may not boot. Before the backup the VM is made still —
+  📸 **live snapshot** (keeps running on an overlay while the backup reads the frozen disks; file systems quiesced
+  when the guest agent runs; merged back afterwards with `virsh blockcommit`), ⏸ **paused**, or ⏹ **shut down** — and
+  the backup script undoes it when it ends, also after a failure. Its definition (XML) is saved too. The form says if
+  the disks aren't in the job's folders yet, or can only be read by root.
+- **🧾 Recovery Runbook** (🛟 Recovery Scorecard; was the disaster-recovery sheet): the steps to get everything back
+  on a new computer, in order — now with every destination of merged Backrest plans, container stacks and how to
+  load their database dumps, VMs and how to re-create them, your last rehearsals, and what a full restore costs and
+  takes. Still no passwords.
+- **✉️ Emergency Access Kit**: a page for someone you trust — the program to install, where each copy is, and the
+  exact commands to get your files back. Passwords only if you choose (with a clear warning: print, seal, delete
+  the file); otherwise it says where they are.
+- **💰 Costs & Restore Times**: per destination, what storing it costs a month, what downloading all of it would
+  cost, and how long a full restore takes at your download speed — approximate list prices (B2, S3, Wasabi, Azure,
+  Google Cloud; fixed plans and your own disks are free), all adjustable.
+- **Command line**: `backupmanager.py status | list | run NAME [--wait] | doctor | runbook | costs` (`--json` where it
+  makes sense; `doctor` and `status` exit 1 when something's wrong) — for scripts, cron and quick checks over ssh.
+- **🔤 Plain symbols** (🎨 Theme): every emoji drawn with plain characters of exactly the same width — for terminals
+  that draw emoji crooked, shifted or notched, and for screen readers. Also: `BM_PLAIN=1`.
+
 ### 2026.12.06.42
 
 - **Merged Backrest plans: 📜 Snapshots, ♻️ Restore, 🔍 Compare and 🔎 Find a File now ask which destination** —

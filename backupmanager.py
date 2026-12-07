@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.42"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.43"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -4143,9 +4143,12 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
                    eng, "")
         rows.append((eng, j["name"], repo, ", ".join(job_sources(j)), pf, cmd))
     for j in state.get("backrest_jobs", []):
-        rows.append(("restic (Backrest)", j.get("plan_id") or j.get("name", "?"), j.get("uri") or j.get("repo", ""),
-                     ", ".join(br_live_paths(j)), j.get("password_file", "") or "(in Backrest's config)",
-                     "restic -r <repo> restore latest --target /restore"))
+        for d in br_dests(j):      # a merged plan: every destination
+            rows.append(("restic (Backrest, runs as root)", d.get("plan_id") or j.get("plan_id") or j.get("name", "?"),
+                         d.get("uri") or j.get("uri", ""), ", ".join(br_live_paths(j)),
+                         f"{BR_SECRET_DIR / d['name']}.pass",
+                         f"sudo restic -r {shlex.quote(d.get('uri') or '')} --password-file <file> restore latest "
+                         "--target /restore"))
     sec.append(("3. Backups — where every copy lives", [pw_note, ("table", ("Tool", "Job", "Repository", "Backs up",
                                                                             "Password file (path only)",
                                                                             "Restore example"), rows)]
@@ -4170,6 +4173,37 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
     if wgs:
         sec.append(("8. WireGuard tunnels (keys live in /etc/wireguard — back that folder up separately)",
                     [("table", ("Tunnel", "Endpoint", "Config folder"), wgs)]))
+    stacks = dr_host_stacks()
+    dumps = db_dump_steps(state)
+    if stacks or dumps:
+        items = []
+        if stacks:
+            items.append(("table", ("Stack", "Compose file"), [(x["name"], x["file"]) for x in stacks]))
+            items.append("After their folders are restored: cd into each folder, then  docker compose up -d")
+        for _k, j, st in dumps:
+            items.append(f"Database {st['container']} ({st['type']}): dumps in {st['folder']} — load the newest:")
+            items.append(("cmd", "docker compose up -d <its database service>; sleep 15\n" + db_load_bash(
+                ["docker"], st["container"], st["type"], st.get("user") or "", f"{st['folder']}/<newest>.sql.gz")))
+        sec.append(("Containers & databases", items))
+    vms = [(j.get("plan_id") or j["name"], st) for _k, j in all_jobs(state) for st in j.get("pre_steps") or []
+           if st.get("type") == "vm"]
+    if vms:
+        sec.append(("Virtual machines", [
+            "Restore their disk files to the same place, then re-create each VM from its saved definition:",
+            ("table", ("VM", "Backed up by", "Definition"), [(st["vm"], jn, f"{st.get('folder')}/{st['vm']}.xml")
+                                                            for jn, st in vms]),
+            ("cmd", "virsh -c qemu:///system define <folder>/<vm>.xml && virsh -c qemu:///system start <vm>")]))
+    rh = [r for r in state.get("rehearsals") or [] if r.get("last_run")]
+    if rh:
+        sec.append(("Last recovery rehearsals", [(r["name"], time.strftime("%Y-%m-%d", time.localtime(r["last_run"])) +
+                                                  (" — everything came back" if r.get("last_ok") else
+                                                   " — came back with problems (see its report)")) for r in rh]))
+    try:
+        sec.append(("What a full restore costs and takes (estimates)", [costs_text(state)]))
+    except Exception:  # noqa: BLE001
+        pass
+    if (state.get("runbook_note") or "").strip():
+        sec.append(("Notes", [state["runbook_note"].strip()]))
     sec.append(("If this computer is gone — in order", [
         "1. Install Linux, then backupmanager (section 1).",
         "2. Put the password files back (from your password manager) at the paths in section 3.",
@@ -4177,12 +4211,14 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
         "4. Restore the config backup if you have one — otherwise re-add each job with ‘Import Existing’, "
         "pointing at the repositories in section 3.",
         "5. Restore your data (examples in section 3), newest first: documents, then photos, then the rest.",
-        "6. Run a 🧪 Restore Drill on each job, then let the timers run again."]))
+        "6. Containers: their folders come back with step 5 — start each stack, then load its newest database dump "
+        "(section 'Containers & databases'). VMs: define them from their saved XML.",
+        "7. Run a 🧪 Restore Drill on each job, then let the timers run again."]))
     return sec
 
 
 def recovery_sheet_markdown(sec: list[tuple[str, list]]) -> str:
-    out = [f"# 🛟 Disaster-recovery sheet — {socket.gethostname()}", "",
+    out = [f"# 🛟 Recovery runbook — {socket.gethostname()}", "",
            "_Print this and keep it away from the computer. It holds no passwords._", ""]
     for title, items in sec:
         out += [f"## {title}", ""]
@@ -4233,7 +4269,7 @@ def recovery_sheet_html(sec: list[tuple[str, list]]) -> str:
             "table{border-collapse:collapse;width:100%;font-size:.85rem}td,th{border:1px solid #bbb;padding:.3rem;"
             "text-align:left;vertical-align:top;word-break:break-all}th{background:#eee}"
             "pre{background:#f4f4f4;padding:.5rem;white-space:pre-wrap}@media print{body{margin:0}}"
-            f"</style></head><body><h1>🛟 Disaster-recovery sheet — {esc(socket.gethostname())}</h1>"
+            f"</style></head><body><h1>🛟 Recovery runbook — {esc(socket.gethostname())}</h1>"
             "<p><i>Print this and keep it away from the computer. It holds no passwords.</i></p>"
             + "\n".join(body) + "</body></html>")
 
@@ -16216,7 +16252,7 @@ def pre_hook_path(kind: str, job: dict) -> Path:
     return (BR_SECRET_DIR / f"{job['name']}.pre.sh") if kind == "backrest" else HOOKS_DIR / f"{job_stem(kind, job)}.pre.sh"
 
 
-RESUME_BASH = 'bm_resume_containers() {   # start / unpause the containers the pre-steps stopped — also after a failure\n    local f="$1" how cli c\n    [[ -n "$f" && -s "$f" ]] || return 0\n    while read -r how cli c; do\n        [[ -n "$c" ]] || continue\n        echo "$(date): ${how/unpause/resum}ing container $c again"\n        "$cli" "$how" "$c" >/dev/null 2>&1 || echo "$(date): WARNING: couldn\'t $how container $c — start it by hand"\n    done < "$f"\n    rm -f "$f"\n}\n'
+RESUME_BASH = 'bm_resume_containers() {   # start / unpause the containers the pre-steps stopped — also after a failure\n    local f="$1" how cli c\n    [[ -n "$f" && -s "$f" ]] || return 0\n    while read -r how cli c; do\n        [[ -n "$c" ]] || continue\n        if [[ "$how" == -c ]]; then echo "$(date): undoing: $c"; else echo "$(date): ${how/unpause/resum}ing container $c again"; fi\n        "$cli" "$how" "$c" >/dev/null 2>&1 || echo "$(date): WARNING: couldn\'t $how container $c — start it by hand"\n    done < "$f"\n    rm -f "$f"\n}\n'
 
 
 def pre_hook_bash(hook: str) -> str:
@@ -16440,12 +16476,13 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
     q = shlex.quote
     lines = ["#!/usr/bin/env bash", "# Pre-backup steps — generated by backupmanager; edit them there.",
              "set -o pipefail", "FAIL=0", ""]
-    quiesce = [st for st in steps if st["type"] == "quiesce"]
+    quiesce = [st for st in steps if st["type"] in ("quiesce", "vm")]
     if quiesce:   # the backup script starts them again when it ends (bm_resume_containers)
         lines += ['RESUME="${BM_RESUME_FILE:-${0%.pre.sh}.resume}"', RESUME_BASH]
-    # containers are stopped last, so database dumps still find them running
+    # containers and VMs are stopped / frozen last, so database dumps still find them running
     ordered = [x for x in steps if x["type"] == "wake"] + \
-        [x for x in steps if x["type"] not in ("quiesce", "wake")] + quiesce
+        [x for x in steps if x["type"] not in ("quiesce", "wake", "vm")] + \
+        [x for x in steps if x["type"] == "quiesce"] + [x for x in steps if x["type"] == "vm"]
     for i, st in enumerate(ordered, 1):
         lines.append(f"# step {i}: {st.get('label', st['type'])}")
         if st["type"] in ("postgres", "mysql"):
@@ -16534,6 +16571,8 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
             if after:   # it was asleep: put it back to sleep when the backup is over (the backup script runs this)
                 lines += [f"        echo {q(after)} > \"${{BM_AFTER_FILE:-${{0%.pre.sh}}.after}}\""]
             lines += [f"    else echo \"    FAILED: {host} didn't wake up within {wait}s\"; FAIL=1; fi", "fi", ""]
+        elif st["type"] == "vm":
+            lines += vm_step_bash(st) + [""]
         else:
             lines += [f"echo \"$(date): running: {st['command'][:80]}\"",
                       f"bash -c {q(st['command'])} || {{ echo \"    FAILED (exit $?)\"; FAIL=1; }}", ""]
@@ -16541,6 +16580,65 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
         lines += ['if [[ -n "${BM_PRESTEP_TEST:-}" ]]; then sleep 2; bm_resume_containers "$RESUME"; fi', ""]
     lines.append("exit $FAIL")
     return "\n".join(lines) + "\n"
+
+
+VM_COMMIT_SH = r"""#!/usr/bin/env bash
+# backupmanager: merge a VM's live-backup snapshot back into its disks (blockcommit), then remove the overlay files.
+V="virsh -c $1"; vm=$2
+for t in $($V domblklist "$vm" --details | awk '$1=="file" && $2=="disk" {print $3}'); do
+    ov=$($V domblklist "$vm" | awk -v t="$t" '$1==t {print $2}')
+    case "$ov" in *.bm-backup) ;; *) continue ;; esac
+    if $V blockcommit "$vm" "$t" --active --pivot --wait >/dev/null; then
+        rm -f "$ov" 2>/dev/null || sudo -n rm -f "$ov" 2>/dev/null || echo "$(date): remove $ov by hand"
+    else
+        echo "$(date): WARNING: couldn't merge $vm's disk $t back — run: virsh blockcommit $vm $t --active --pivot"
+    fi
+done
+"""
+
+
+def vm_step_bash(st: dict) -> list[str]:
+    """A VM made consistent for the backup: its definition saved, then paused, shut down, or its disks frozen by a
+    live disk-only snapshot (the backup reads the frozen disks while the VM keeps running on an overlay). The backup
+    script undoes it when it ends — however it ends."""
+    q = shlex.quote
+    vm, uri, mode = st["vm"], st.get("uri") or "qemu:///system", st.get("mode", "snapshot")
+    V = f"virsh -c {q(uri)}"
+    out = st.get("folder") or ""
+    L = [f'echo "$(date): VM {vm}: making a consistent copy ({mode})"']
+    if out:
+        L += [f"mkdir -p {q(out)} && {V} dumpxml {q(vm)} > {q(out + '/' + vm + '.xml')} || "
+              f"echo \"    WARNING: couldn't save {vm}'s definition\""]
+    L += [f'if [[ "$({V} domstate {q(vm)} 2>/dev/null)" != running ]]; then',
+          f'    echo "    {vm} isn\'t running — its disks are already still"']
+    if mode == "pause":
+        L += [f"elif {V} suspend {q(vm)} >/dev/null; then",
+              f"    printf '%s\\n' {q('-c bash ' + V + ' resume ' + q(vm))} >> \"$RESUME\"; echo \"    paused\"",
+              f'else echo "    FAILED: couldn\'t pause {vm}"; FAIL=1; fi']
+    elif mode == "shutdown":
+        L += [f"elif {V} shutdown {q(vm)} >/dev/null; then",
+              f'    for _i in $(seq 1 60); do [[ "$({V} domstate {q(vm)})" == "shut off" ]] && break; sleep 3; done',
+              f'    if [[ "$({V} domstate {q(vm)})" == "shut off" ]]; then',
+              f"        printf '%s\\n' {q('-c bash ' + V + ' start ' + q(vm))} >> \"$RESUME\"; echo \"    shut down\"",
+              f'    else echo "    FAILED: {vm} didn\'t shut down within 3 minutes"; FAIL=1; fi',
+              f'else echo "    FAILED: couldn\'t shut {vm} down"; FAIL=1; fi']
+    else:
+        L += ["else",
+              '    VMC="${RESUME%.resume}.vm-commit.sh"',
+              f"    printf '%s' {q(VM_COMMIT_SH)} > \"$VMC\"",
+              f'    AG=""; {V} qemu-agent-command {q(vm)} \'{{"execute":"guest-ping"}}\' >/dev/null 2>&1 && AG=--quiesce',
+              f"    if {V} snapshot-create-as {q(vm)} bm-backup --disk-only --atomic --no-metadata $AG >/dev/null; then",
+              f"        printf '%s\\n' \"-c bash bash $VMC {q(uri)} {q(vm)}\" >> \"$RESUME\"",
+              '        echo "    disks frozen (live snapshot${AG:+, file systems quiesced by the guest agent})"',
+              f'    else echo "    FAILED: couldn\'t snapshot {vm} (qcow2 / raw file disks only)"; FAIL=1; fi',
+              "fi"]
+    return L
+
+
+def vm_disks(name: str, uri: str = "qemu:///system") -> list[str]:
+    rc, out = _run_quiet(["virsh", "-c", uri, "domblklist", name, "--details"], timeout=20)
+    return [p.split()[3] for p in out.splitlines()[2:] if rc == 0 and len(p.split()) >= 4 and p.split()[1] == "disk"
+            and p.split()[0] in ("file", "block")]
 
 
 def install_pre_hook(kind: str, job: dict) -> tuple[bool, str]:
@@ -19026,6 +19124,263 @@ def status_action(state: dict, body: dict, recent: dict) -> tuple[int, dict]:
         log_activity("Status page", f"n8n / API started {target}", "ok" if ok else out.strip()[-200:])
         return (202, {"started": unit}) if ok else (500, {"error": out.strip()[-300:]})
     return 403, {"error": "that action isn't allowed"}
+
+
+# --- 💰 what the cloud copies cost, and what a full restore costs and takes ---
+PRICES = {   # USD, approximate list prices — they change: check your provider, and set yours (💰 window)
+    "b2": {"name": "Backblaze B2", "store_tb": 6.95, "egress_gb": 0.0,
+           "note": "downloads free up to 3× what you store each month"},
+    "s3": {"name": "Amazon S3 Standard", "store_tb": 23.0, "egress_gb": 0.09},
+    "s3other": {"name": "S3-compatible (set its prices)", "store_tb": None, "egress_gb": None},
+    "wasabi": {"name": "Wasabi", "store_tb": 6.99, "egress_gb": 0.0, "note": "90-day minimum per object"},
+    "azureblob": {"name": "Azure Blob (hot)", "store_tb": 18.4, "egress_gb": 0.087},
+    "gcs": {"name": "Google Cloud Storage", "store_tb": 20.0, "egress_gb": 0.12},
+    "plan": {"name": "a storage plan (Drive, OneDrive, Dropbox, pCloud…)", "store_tb": None, "egress_gb": 0.0,
+             "note": "a fixed monthly plan"},
+    "own": {"name": "your own disk / server", "store_tb": 0.0, "egress_gb": 0.0},
+}
+_PLAN_TYPES = {"drive", "onedrive", "dropbox", "pcloud", "box", "mega", "koofr", "jottacloud", "icloud", "protondrive",
+               "yandex", "pikpak", "filen", "putio", "sharefile", "hidrive"}
+_OWN_TYPES = {"sftp", "local", "seafile", "smb", "webdav", "ftp", "nfs", "alias", "union", "combine", "hasher",
+              "chunker", "crypt", "compress", "http"}
+
+
+def dest_provider(repo: str, rtypes: dict[str, str]) -> str:
+    r = repo.strip()
+    if r.startswith("rclone:"):
+        t = rtypes.get(r[7:].split(":", 1)[0], "")
+        return "b2" if t == "b2" else "s3other" if t == "s3" else "azureblob" if t == "azureblob" else \
+            "gcs" if t == "google cloud storage" or t == "gcs" else "plan" if t in _PLAN_TYPES else "own"
+    if r.startswith("b2:"):
+        return "b2"
+    if r.startswith("s3:"):
+        return "b2" if "backblazeb2" in r else "wasabi" if "wasabisys" in r else "s3" if "amazonaws" in r else "s3other"
+    if r.startswith("azure:"):
+        return "azureblob"
+    if r.startswith("gs:"):
+        return "gcs"
+    return "own"
+
+
+def cost_rows(state: dict) -> list[dict]:
+    rtypes = {x["name"].rstrip(":"): x["type"].lower() for x in get_rclone_remotes_detailed()}
+    mbps = float(state.get("dl_mbps") or 100)
+    sizes = state.get("repo_sizes") or {}
+    out = []
+    for kind, j in health_jobs(state):
+        size = (sizes.get(f"{kind}:{j['name']}") or {}).get("bytes")
+        repos = [d.get("uri", "") for d in br_dests(j)] if kind == "backrest" else [r["repo"] for r in restic_repos(j)]
+        for repo in repos:
+            prov = dest_provider(repo, rtypes)
+            pr = {**PRICES.get(prov, PRICES["own"]), **((state.get("prices") or {}).get(prov) or {})}
+            row = {"job": j.get("plan_id") or j["name"], "repo": repo, "provider": prov, "pname": pr["name"],
+                   "size": size, "note": pr.get("note", ""), "month": None, "restore": None, "hours": None}
+            if size:
+                if pr.get("store_tb") is not None:
+                    row["month"] = size / 1e12 * float(pr["store_tb"])
+                if pr.get("egress_gb") is not None:
+                    row["restore"] = size / 1e9 * float(pr["egress_gb"])
+                if prov != "own" or not repo.startswith(("/", "~")):
+                    row["hours"] = size * 8 / (mbps * 1e6) / 3600
+            out.append(row)
+    return out
+
+
+def costs_text(state: dict) -> str:
+    rows = cost_rows(state)
+    if not rows:
+        return "No backup jobs."
+    mbps = float(state.get("dl_mbps") or 100)
+    money = lambda x: "?" if x is None else f"${x:,.2f}"  # noqa: E731
+    lines = [f"(approximate list prices, a download speed of {mbps:g} Mbit/s; sizes as last measured)"]
+    tot = 0.0
+    for r in rows:
+        if not r["size"]:
+            lines.append(f"• {r['job']} → {r['repo']}: size not measured yet (≡ Actions › Measure Repository Size)")
+            continue
+        tot += r["month"] or 0
+        t = r["hours"]
+        lines.append(f"• {r['job']} → {r['repo']} ({r['pname']}): {human_size(r['size'])} — "
+                     f"{'your plan' if r['provider'] == 'plan' else money(r['month']) + '/month'}; a full restore: "
+                     f"{money(r['restore'])} to download" + (f", about {t:.1f} h" if t is not None else
+                                                              ", local — as fast as the disk")
+                     + (f" ({r['note']})" if r["note"] else ""))
+    lines.append(f"Storage, all destinations together: about ${tot:,.2f} a month (fixed plans not counted).")
+    return "\n".join(lines)
+
+
+# --- ✉️ emergency access: what someone you trust needs to get your files back if you can't ---
+def emergency_kit_html(state: dict, picks: list[tuple[str, dict]], person: str, owner: str, include_pw: bool,
+                       where_pw: str, message: str) -> str:
+    esc = html.escape
+    pws = {}
+    if include_pw:
+        for _what, where, secret in password_sheet(state):
+            pws[where.split(" → ", 1)[-1]] = secret
+    rtypes = {x["name"].rstrip(":"): x["type"] for x in get_rclone_remotes_detailed()}
+    parts = []
+    for kind, j in picks:
+        name = j.get("plan_id") or j["name"]
+        what = ", ".join(br_live_paths(j) if kind == "backrest" else job_sources(j))
+        repos = [d.get("uri", "") for d in br_dests(j)] if kind == "backrest" else [r["repo"] for r in restic_repos(j)]
+        tool = "restic" if kind in ("restic", "backrest") else kind
+        rows = []
+        for repo in repos:
+            reach = ("an rclone cloud account '" + repo[7:].split(":")[0] + "' (" +
+                     rtypes.get(repo[7:].split(":")[0], "cloud") + ") — you need its login" if repo.startswith("rclone:")
+                     else "a disk: plug it in" if repo.startswith(("/", "~")) else "a server / cloud — you need its login")
+            pw = pws.get(repo) if include_pw else None
+            cmd = (f"{tool} -r {repo} snapshots\n{tool} -r {repo} restore latest --target ~/Recovered"
+                   if tool == "restic" else f"borg list {repo}\nborg extract {repo}::NAME-FROM-THE-LIST"
+                   if tool == "borg" else f"kopia repository connect … {repo}\nkopia snapshot restore …")
+            rows.append(f"<li><b>{esc(repo)}</b> — {esc(reach)}<br>Password: " +
+                        (f"<code class=pw>{esc(pw)}</code>" if pw else esc(where_pw or "ask — it isn't on this page")) +
+                        f"<pre>{esc(cmd)}</pre></li>")
+        parts.append(f"<h2>{esc(name)}</h2><p>What's in it: {esc(what)}</p><p>Copies (any one is enough):</p>"
+                     f"<ol>{''.join(rows)}</ol>")
+    warn = ("<p class=warn><b>This page contains passwords.</b> Anyone holding it can read these backups. Keep it "
+            "sealed, in a safe place — not on this computer.</p>" if include_pw else
+            "<p>This page holds no passwords — they're kept where it says below.</p>")
+    return (f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>For {esc(person)}: getting {esc(owner)}'s files "
+            "back</title><style>body{font-family:system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem;"
+            "line-height:1.5}pre{background:#f4f4f4;padding:.5rem;white-space:pre-wrap}.pw{font-size:1.1rem;"
+            "background:#ffe;padding:.1rem .3rem}.warn{border:2px solid #c33;padding:.6rem}h2{border-bottom:1px solid "
+            "#999}</style></head><body>"
+            f"<h1>For {esc(person)}: how to get {esc(owner)}'s files back</h1>{warn}"
+            + (f"<p><i>{esc(message)}</i></p>" if message else "") +
+            "<h2>1. Get the program</h2><p>Install <b>restic</b> (restic.net — Windows, Mac and Linux; it's free). For "
+            "copies in a cloud account through rclone, also install <b>rclone</b> (rclone.org) and run "
+            "<code>rclone config</code> once to add that account with its login.</p>"
+            "<h2>2. Look, then restore</h2><p>Open a terminal (Windows: PowerShell) and use the commands under each "
+            "backup below. The first shows the saved copies by date; the second brings the newest back into a folder "
+            "called Recovered. It asks for the password.</p>" + "".join(parts) +
+            f"<p style='margin-top:2rem;color:#666'>Made {time.strftime('%Y-%m-%d')} by backupmanager. Copies kept: "
+            "make a new page after big changes.</p></body></html>")
+
+
+# --- 🧾 command line: for scripts, cron and quick checks over ssh ---
+CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
+
+  backupmanager.py status [--json]     health of everything: monitors, backups, space
+  backupmanager.py list [--json]       every backup job, its schedule and last success
+  backupmanager.py run NAME [--wait]   start a backup job now (as its timer would)
+  backupmanager.py doctor [--json]     Setup Doctor's findings (exit code 1 if anything is broken)
+  backupmanager.py runbook             the recovery runbook as text (markdown)
+  backupmanager.py costs               what the cloud copies cost, and a full restore costs and takes
+"""
+CLI_CMDS = ("status", "list", "run", "doctor", "runbook", "costs", "help")
+
+
+def run_cli(args: list[str]) -> int:
+    args = [a for a in args if a != "--bootstrapped"]
+    cmd, rest = args[0], args[1:]
+    js = "--json" in rest
+    state = load_state()
+    if cmd == "help":
+        print(CLI_HELP)
+        return 0
+    if cmd == "status":
+        if js:
+            print(json.dumps(status_data(state, show_targets=True), indent=1))
+            return 0
+        text, bad = everything_report(state)
+        print(text)
+        return 1 if bad else 0
+    if cmd == "list":
+        rows = [{"name": r["name"], "tool": r["kind"], "schedule": r["schedule"], "last_success": r["last_success"],
+                 "flag": health_flag(r)} for r in backup_health(state)]
+        rows += [{"name": sync_name(j), "tool": "sync", "schedule": j.get("schedule", ""), "last_success": None,
+                  "flag": ""} for j in state.get("syncs", [])]
+        if js:
+            print(json.dumps(rows, indent=1))
+        else:
+            for r in rows:
+                print(f"{r['flag'] or '·'} {r['name']:<34} {r['tool']:<20} {r['schedule'] or '—':<22} "
+                      f"{fmt_age((time.time() - r['last_success']) / 86400) if r['last_success'] else ''}")
+        return 0
+    if cmd == "run":
+        names = [a for a in rest if not a.startswith("--")]
+        if not names:
+            print("usage: backupmanager.py run NAME [--wait]")
+            return 2
+        hit = next(((k, j) for k, j in health_jobs(state) if (j.get("plan_id") or j["name"]) == names[0]), None)
+        sj = next((j for j in state.get("syncs", []) if sync_name(j) == names[0]), None)
+        wait = [] if "--wait" in rest else ["--no-block"]
+        if hit and hit[0] == "backrest":
+            cmd_ = ["sudo", "systemctl", "start", *wait, f"{br_unit_base(hit[1])}.service"]
+        elif hit:
+            cmd_ = ["systemctl", "--user", "start", *wait, f"{backup_unit_base(hit[0], hit[1]['name'])}.service"]
+        elif sj:
+            cmd_ = ["systemctl", "--user", "start", *wait, f"{sync_unit_name(sj)}.service"]
+        else:
+            print(f"No job called {names[0]!r} — see: backupmanager.py list")
+            return 2
+        print("starting: " + " ".join(cmd_))
+        return subprocess.run(cmd_).returncode
+    if cmd == "doctor":
+        rows = doctor_checks(state)
+        if js:
+            print(json.dumps(rows, indent=1, default=str))
+        else:
+            for r in rows:
+                print(f"{r['sev']} {r['job']}: {r['problem']}  → {r['fix']}")
+            if not rows:
+                print("✅ Everything is still wired up.")
+        return 1 if any(r["sev"] == "❌" for r in rows) else 0
+    if cmd == "runbook":
+        print(recovery_sheet_markdown(recovery_sheet(state)))
+        return 0
+    if cmd == "costs":
+        print(costs_text(state))
+        return 0
+    print(CLI_HELP)
+    return 2
+
+
+# --- 🔤 plain symbols: every emoji drawn with plain characters of the same width (no crooked lines) ---
+PLAIN_SYMBOLS = False
+PLAIN_MAP = {"✅": "ok", "❌": "XX", "⚠": "!", "❗": "!!", "🔴": "()", "🟢": "()", "🟡": "()", "⚪": "()",
+             "✓": "v", "✗": "x", "✔": "v", "✖": "x", "⏸": "||", "▶": ">", "⭐": "**", "☆": "*", "★": "*",
+             "🔑": "k-", "📁": "[]", "🗑": "x-", "🔄": "<>", "➕": "+ ", "🔍": "?-", "❓": "? "}
+
+
+def plain_text(t: str) -> str:
+    """Emoji → plain characters taking exactly the same width, U+FE0F dropped (the width is measured without it)."""
+    if t.isascii():
+        return t
+    from rich.cells import cell_len
+    out = []
+    for ch in t:
+        if ch in ("\ufe0f", "\u200d"):
+            continue
+        o = ord(ch)
+        if o >= 0x1F000 or 0x2600 <= o <= 0x27BF or 0x2B00 <= o <= 0x2BFF or 0x23E9 <= o <= 0x23FA or ch in "⌚⌛":
+            w = cell_len(ch)
+            m = PLAIN_MAP.get(ch, "* " if w == 2 else "*")
+            out.append((m + " " * w)[:w] if w else "")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def install_plain_symbols() -> None:
+    """Every line Textual draws passes through Strip: replace emoji there (when switched on)."""
+    try:
+        from rich.segment import Segment as _Seg
+        from textual.strip import Strip
+    except ImportError:
+        return
+    if getattr(Strip, "_bm_plain", False):
+        return
+    orig = Strip.__init__
+
+    def init(self, segments, cell_length=None):
+        if PLAIN_SYMBOLS:
+            segments = [_Seg(plain_text(sg.text), sg.style, sg.control)
+                        if not sg.control and not sg.text.isascii() else sg for sg in segments]
+        orig(self, segments, cell_length)
+    Strip.__init__ = init
+    Strip._bm_plain = True
 
 
 def run_health_alerts() -> int:
@@ -27845,9 +28200,10 @@ def password_sheet(state: dict) -> list[tuple[str, str, str]]:
                 if env.get("RESTIC_REPOSITORY"):
                     rows.append(("server login", r["repo"], env["RESTIC_REPOSITORY"]))
     for j in state.get("backrest_jobs", []):
-        rc, out = _run_quiet(["sudo", "-n", "cat", f"{BR_SECRET_DIR / j['name']}.pass"], timeout=10)
-        rows.append(("restic repository (Backrest plan)", f"{j.get('plan_id') or j['name']} → {j.get('uri')}",
-                     out.strip() if rc == 0 else "(needs sudo — unlock it first)"))
+        for d in br_dests(j):     # a merged plan: every destination has its own password
+            rc, out = _run_quiet(["sudo", "-n", "cat", f"{BR_SECRET_DIR / d['name']}.pass"], timeout=10)
+            rows.append(("restic repository (Backrest plan)", f"{d.get('plan_id') or j['name']} → {d.get('uri')}",
+                         out.strip() if rc == 0 else "(needs sudo — unlock it first)"))
     for j in state.get("pbs_jobs", []):
         try:
             rows.append(("Proxmox Backup Server", j["repository"], Path(j["password_file"]).read_text().strip()))
@@ -29121,7 +29477,9 @@ class BackupManagerApp(App):
                 with Horizontal(classes="toolbar"):
                     yield Button("🔄 Refresh", variant="primary", id="btn-rec-refresh")
                     yield Button("📖 What's 3-2-1?", id="btn-rec-rule")
-                    yield Button("🧾 Disaster-Recovery Sheet (print)", id="btn-rec-sheet")
+                    yield Button("🧾 Recovery Runbook (print)", id="btn-rec-sheet")
+                    yield Button("✉️ Emergency Access Kit…", id="btn-rec-kit")
+                    yield Button("💰 Costs & Restore Times…", id="btn-rec-costs")
                     yield Button("💾 When Do the Destinations Fill Up?", id="btn-rec-forecast")
                     yield Button("🔑 Printable Password Page…", id="btn-rec-passwords")
                 yield DataTable(id="rec-table")
@@ -35378,6 +35736,62 @@ class BackupManagerApp(App):
             saved(f"Added: {st['label']}.")
         self.push_screen(FormModal("➕ Another kind of database", fields, "Add", "success", validate), go)
 
+    def _presteps_add_vm(self, kind: str, job: dict, saved) -> None:
+        if not shutil.which("virsh"):
+            self._result("🖥 Virtual machines", False, "virsh (libvirt) isn't installed here.")
+            return
+        rc, out = _run_quiet(["virsh", "-c", "qemu:///system", "list", "--all", "--name"], timeout=20)
+        vms = [x for x in out.split() if x] if rc == 0 else []
+        if not vms:
+            self._result("🖥 Virtual machines", False, "No virtual machines found (qemu:///system) — or you can't ask "
+                         "libvirt as yourself (the libvirt group).")
+            return
+        folders = [os.path.realpath(os.path.expanduser(f)) for f in self._job_folders(kind, job)]
+        fields = [
+            {"kind": "note", "value": "A running VM's disk changes while it's copied — the copy may not boot. Before "
+                                      "the backup this makes it still, and the backup script undoes it when it ends "
+                                      "(also after a failure). The VM's definition (XML) is saved too, so it can be "
+                                      "re-created with virsh define."},
+            {"kind": "select", "id": "vm", "label": "Virtual machine:", "value": vms[0],
+             "options": [(x, x) for x in vms]},
+            {"kind": "select", "id": "mode", "label": "How:", "value": "snapshot", "options": [
+                ("📸 Live snapshot — keeps running; the backup reads the frozen disks (qcow2 / raw files)", "snapshot"),
+                ("⏸ Pause it during the backup (seconds to minutes of standstill)", "pause"),
+                ("⏹ Shut it down during the backup (the safest copy; it's started again after)", "shutdown")]},
+            {"kind": "input", "id": "folder", "label": "Save its definition (XML) in:",
+             "value": (folders[0] + "/vm-definitions") if folders else str(HOME / "vm-definitions")},
+        ]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            disks = vm_disks(v["vm"])
+            covered = [d for d in disks if any(d == f or d.startswith(f.rstrip("/") + "/") for f in folders)]
+            unread = [d for d in disks if kind != "backrest" and not os.access(d, os.R_OK)]
+            st = {"type": "vm", "vm": v["vm"], "mode": v["mode"], "uri": "qemu:///system",
+                  "folder": os.path.expanduser(v["folder"].strip()),
+                  "label": f"VM {v['vm']}: {dict(snapshot='live snapshot', pause='paused', shutdown='shut down')[v['mode']]}"
+                           " during the backup"}
+            job.setdefault("pre_steps", []).append(st)
+            notes = []
+            if disks and len(covered) < len(disks):
+                notes.append("⚠️ Not in this job's folders yet — add them, or the disks aren't backed up:\n" +
+                             "\n".join("     " + d for d in disks if d not in covered))
+            if unread:
+                notes.append("⚠️ This job runs as you, and these can only be read by root (libvirt's folder): back "
+                             "them up with a job that runs as root, or keep VM disks where you can read them:\n" +
+                             "\n".join("     " + d for d in unread))
+            if not any(st["folder"] == f or st["folder"].startswith(f.rstrip("/") + "/") for f in folders):
+                notes.append(f"⚠️ {st['folder']} (the definition) isn't in this job's folders either.")
+            if v["mode"] == "snapshot" and any(d.startswith("/dev/") for d in disks):
+                notes.append("⚠️ A disk is a block device (e.g. a zvol): live snapshots need disk files — use ZFS "
+                             "snapshots / replication for those, or pause / shut down instead.")
+            saved(f"Added: {st['label']}." + ((" " + " ".join(n.splitlines()[0] for n in notes)) if notes else ""),
+                  reopen=not notes)
+            if notes:
+                self._result("🖥 " + st["label"], True, "Added.\n\n" + "\n\n".join(notes))
+        self.push_screen(FormModal("🖥 Back up a virtual machine consistently", fields, "Add", "success"), go)
+
     def _presteps_add_wake(self, kind: str, job: dict, saved) -> None:
         fields = [
             {"kind": "note", "value": "Before the backup: if the machine doesn't answer, send it a Wake-on-LAN packet "
@@ -35445,6 +35859,7 @@ class BackupManagerApp(App):
                   ("➕ Dump SQLite, MongoDB or Redis…", "dbmore"),
                   ("⏰ Wake a sleeping NAS / server first (Wake-on-LAN)…", "wake"),
                   ("⏸ Stop containers while it runs (consistent copy)…", "quiesce"),
+                  ("🖥 Back up a virtual machine consistently (pause / shut down / live snapshot)…", "vm"),
                   ("🗄 Restore one of its database dumps…", "dbrestore"),
                   ("➕ Add a command", "cmd")]
         if steps:
@@ -35490,6 +35905,8 @@ class BackupManagerApp(App):
                 self._presteps_add_dbmore(kind, job, saved)
             elif a == "wake":
                 self._presteps_add_wake(kind, job, saved)
+            elif a == "vm":
+                self._presteps_add_vm(kind, job, saved)
             elif a == "remove":
                 self.push_screen(ActionMenuModal([(st.get("label", st["type"]), str(i)) for i, st in enumerate(steps)],
                                                  None, "🗑 Remove which step?"),
@@ -40678,12 +41095,116 @@ class BackupManagerApp(App):
                 opened = "\nIt's open in your browser — print it from there (Ctrl+P)."
             except OSError:
                 pass
-        self._result("🧾 Recovery sheet", True,
-                     f"Saved:\n  {ht}  (print this one)\n  {md}\n\nIt lists every repository, source, password-file "
-                     "PATH, remote name, SSH host and mount, plus restore commands — but no passwords, keys or tokens."
+        self._result("🧾 Recovery runbook", True,
+                     f"Saved:\n  {ht}  (print this one)\n  {md}\n\nThe steps to get everything back on a new "
+                     "computer, in order: every repository (all destinations of merged plans), source, password-file "
+                     "PATH, remote, SSH host and mount; container stacks and how to load their database dumps; VMs "
+                     "and their definitions; your last rehearsals; what a full restore costs and takes — but no "
+                     "passwords, keys or tokens."
                      f"{opened}\n\nPrint it and keep it away from this computer; make a new one after big changes.")
         if not opened:
             self._show_text("🧾 Disaster-recovery sheet", recovery_sheet_markdown(sec))
+
+    def _costs_show(self) -> None:
+        def show() -> None:
+            self.set_status("💰 Working it out…")
+
+            def w() -> None:
+                t = costs_text(self.state)
+                self.call_from_thread(self.set_status, "")
+                self.call_from_thread(self._menu_fns, "💰 Costs & restore times\n\n" + t, [
+                    ("⚙️ My download speed / my prices…", settings), ("✅ Done", lambda: None)])
+            self.run_worker(w, thread=True, group="costs")
+
+        def settings() -> None:
+            pr = self.state.get("prices") or {}
+            fields = [{"kind": "input", "id": "mbps", "label": "Your download speed (Mbit/s):",
+                       "value": str(self.state.get("dl_mbps") or 100)},
+                      {"kind": "note", "value": "Prices per provider, in your currency — storage per TB per month, "
+                                                "download per GB (blank = the built-in estimate):"}]
+            for k, v in PRICES.items():
+                if k in ("own", "plan"):
+                    continue
+                cur = {**v, **(pr.get(k) or {})}
+                fields += [{"kind": "input", "id": f"s_{k}", "label": f"{v['name']}: storage / TB-month",
+                            "value": "" if cur.get("store_tb") is None else str(cur["store_tb"])},
+                           {"kind": "input", "id": f"e_{k}", "label": "   download / GB",
+                            "value": "" if cur.get("egress_gb") is None else str(cur["egress_gb"])}]
+
+            def go(v: dict | None) -> None:
+                if not v:
+                    return
+                num = lambda x: float(x) if re.match(r"^\d+(\.\d+)?$", x.strip()) else None  # noqa: E731
+                self.state["dl_mbps"] = num(v["mbps"]) or 100
+                self.state["prices"] = {k: {"store_tb": num(v[f"s_{k}"]), "egress_gb": num(v[f"e_{k}"])}
+                                        for k in PRICES if f"s_{k}" in v}
+                save_state(self.state)
+                show()
+            self.push_screen(FormModal("💰 Download speed & prices", fields, "Save", "success"), go)
+        show()
+
+    def _emergency_kit(self) -> None:
+        jobs = health_jobs(self.state)
+        if not jobs:
+            self._result("✉️ Emergency access kit", False, "There are no backups to describe yet.")
+            return
+        fields = [
+            {"kind": "note", "value": "A page for someone you trust — if you can't do it yourself, it tells them how "
+                                      "to get your files back from your backups: the program to install, where each "
+                                      "copy is, and the commands. Nothing is sent anywhere; you print it or keep it."},
+            {"kind": "input", "id": "person", "label": "For (their name):", "value": ""},
+            {"kind": "input", "id": "owner", "label": "Your name, as they know you:", "value": ""},
+        ] + [{"kind": "checkbox", "id": f"j{i}", "value": True,
+              "label": f"{j.get('plan_id') or j['name']}  ({', '.join(br_live_paths(j) if k == 'backrest' else job_sources(j))[:70]})"}
+             for i, (k, j) in enumerate(jobs)] + [
+            {"kind": "checkbox", "id": "pw", "value": False,
+             "label": "Put the repository passwords on the page (a separate, sealed copy — see the warning)"},
+            {"kind": "input", "id": "where", "label": "Otherwise: where they'll find the passwords:",
+             "value": "in my password manager's emergency access"},
+            {"kind": "input", "id": "msg", "label": "A note for them (optional):", "value": ""}]
+
+        def validate(v: dict) -> str | None:
+            if not v["person"].strip() or not v["owner"].strip():
+                return "Both names, please — the page speaks to them."
+            return None
+
+        def write(v: dict) -> None:
+            picks = [jobs[i] for i in range(len(jobs)) if v.get(f"j{i}")]
+            try:
+                page = emergency_kit_html(self.state, picks, v["person"].strip(), v["owner"].strip(), bool(v["pw"]),
+                                          v["where"].strip(), v["msg"].strip())
+                f = HOME / f"backupmanager-emergency-kit-{re.sub(r'[^A-Za-z0-9]+', '-', v['person'].strip())}.html"
+                fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(page)
+            except Exception as e:  # noqa: BLE001
+                self._result("✉️ Emergency access kit", False, f"Couldn't write it: {e}")
+                return
+            log_activity("Recovery", f"Emergency access kit made for {v['person'].strip()}",
+                         "with passwords" if v["pw"] else "without passwords")
+            if graphical_session() and shutil.which("xdg-open"):
+                with contextlib.suppress(OSError):
+                    subprocess.Popen(["xdg-open", str(f)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     start_new_session=True)
+            self._result("✉️ Emergency access kit", True, f"Saved: {f}  (only you can read the file)\n\nPrint it "
+                         "(open it in a browser, Ctrl+P), give it to them sealed — and delete the file if it holds "
+                         "passwords. Make a new one after big changes.")
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            if v["pw"]:
+                if any(k == "backrest" for i, (k, _j) in enumerate(jobs) if v.get(f"j{i}")) and not self._prime_sudo():
+                    return
+                self._confirm("✉️ A page with your passwords?",
+                              "Anyone who holds it can open these backups — everything in them. Print it, seal it, "
+                              "keep it somewhere safe (a safe, with your will, with the person), and delete the file "
+                              "afterwards. Cloud logins are NOT on it: they'll still need those (or keep them with it).",
+                              "Make it", lambda: write(v), variant="error",
+                              footer="The file is saved only on this computer, readable only by you.")
+            else:
+                write(v)
+        self.push_screen(FormModal("✉️ Emergency access kit", fields, "Make the page", "success", validate), go)
 
     def _rec_refresh(self) -> None:
         try:
@@ -47297,7 +47818,22 @@ class BackupManagerApp(App):
                 label = dict(self.bm_theme_choices()).get(name, name)
                 self.set_status(f"🎨 Theme: {label}")
 
-        self.push_screen(ThemePickerModal(self.bm_theme_choices(), self.theme), chosen)
+        def pick() -> None:
+            self.push_screen(ThemePickerModal(self.bm_theme_choices(), self.theme), chosen)
+
+        def plain() -> None:
+            global PLAIN_SYMBOLS
+            PLAIN_SYMBOLS = not PLAIN_SYMBOLS
+            self.state["plain_symbols"] = PLAIN_SYMBOLS
+            save_state(self.state)
+            self.refresh(layout=True)
+            for scr in self.screen_stack:
+                scr.refresh(layout=True)
+            self.set_status("🔤 Plain symbols " + ("on — emoji drawn with plain characters." if PLAIN_SYMBOLS else "off."))
+        self._menu_fns("🎨 How it looks", [
+            ("🎨 Colour theme…", pick),
+            (("🔤 Plain symbols: ON — switch off (show emoji)" if PLAIN_SYMBOLS else
+              "🔤 Plain symbols: switch on (for terminals that draw emoji crooked or notched)"), plain)])
 
     def action_show_help(self) -> None:
         if len(self.screen_stack) > 1:
@@ -50643,6 +51179,12 @@ class BackupManagerApp(App):
         if bid in ("btn-rec-sheet", "btn-act-sheet"):
             self._recovery_sheet_make()
             return
+        if bid == "btn-rec-kit":
+            self._emergency_kit()
+            return
+        if bid == "btn-rec-costs":
+            self._costs_show()
+            return
         if bid and bid.startswith("btn-act-"):
             {"btn-act-refresh": self._act_refresh, "btn-act-filter": self._act_filter_ask,
              "btn-act-clear": self._act_clear}.get(bid, lambda: None)()
@@ -51464,6 +52006,11 @@ if __name__ == "__main__":
         refresh_hidden_views(_st)
     if "--self-test" in sys.argv[1:]:
         sys.exit(run_self_test())
+    _cli = [a for a in sys.argv[1:] if a != "--bootstrapped"]
+    if _cli and _cli[0] in CLI_CMDS:
+        sys.exit(run_cli(_cli))
+    install_plain_symbols()
+    PLAIN_SYMBOLS = bool(load_state().get("plain_symbols")) or os.environ.get("BM_PLAIN") == "1"
     if "--watch" in sys.argv[1:]:
         sys.exit(run_watch())
     if "--status-web" in sys.argv[1:]:

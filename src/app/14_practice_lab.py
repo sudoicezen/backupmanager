@@ -20,7 +20,7 @@
         except Exception:
             pass
 
-    def _lab_create(self) -> None:
+    def _lab_create(self, build_after: bool = False) -> None:
         virt = all(shutil.which(t) for t in ("virsh", "virt-install", "qemu-img"))
         cur = self.state.get("lab") or {}
         fields = [
@@ -94,8 +94,11 @@
             save_state(self.state)
             log_activity("Lab", f"Practice lab folder written: {d}")
             self._lab_show()
+            if build_after:
+                self._lab_build_now()
+                return
             self._menu_fns(f"🧪 The lab's scripts are in {d}", [
-                ("▶ Build the lab now (runs ./lab-up.sh here — asks for sudo)", self._lab_up),
+                ("▶ Build the lab now (runs ./lab-up.sh here — asks for sudo)", self._lab_build_now),
                 ("📖 Read the guide first", lambda: self._show_text("🧪 Practice lab", (d / "README-LAB.md").read_text())),
                 ("Later — I'll run ./lab-up.sh myself", lambda: None)])
         self.push_screen(FormModal("🏗 Create the practice lab", fields, "Write the scripts", "success", validate), go)
@@ -154,20 +157,34 @@
             "\n\nUndo later: sudo gpasswd -d " + user + " libvirt ; sudo systemctl disable --now " + svc,
             "Do it", go, "warning")
 
+    def _lab_built(self) -> bool:
+        return _run_quiet(lab_cmd(["virsh", "-c", "qemu:///system", "dominfo", "lab-main"]), timeout=20)[0] == 0
+
     def _lab_up(self) -> None:
+        """▶ Build / Start It: a lab that exists is just started; a new one first asks how and where (every time)."""
         d = self._lab_dir()
-        if not (d / "lab-up.sh").exists():
-            self._lab_create()
+        if (d / "lab-up.sh").exists() and self._lab_built():
+            self._lab_preflight(lambda: self._lab_up_run(start_only=True))
             return
+        self._lab_create(build_after=True)
+
+    def _lab_build_now(self) -> None:
         self._lab_preflight(self._lab_up_run)
 
-    def _lab_up_run(self) -> None:
+    def _lab_up_run(self, start_only: bool = False) -> None:
         d = self._lab_dir()
-        ok = self._run_terminal_steps([lab_cmd(["bash", str(d / "lab-up.sh")])], "🧪 Building the practice lab — the first time downloads a cloud image and "
-                                        "installs packages in the VMs (5–15 minutes).")
+        intro = ("🧪 Starting the practice lab's VMs (they were switched off)." if start_only else
+                 "🧪 Building the practice lab — the first time downloads a cloud image and installs packages in "
+                 "the VMs (5–15 minutes).")
+        ok = self._run_terminal_steps([lab_cmd(["bash", str(d / "lab-up.sh")])], intro)
         self._lab_show()
-        if ok:
-            self._lab_open()
+        if not ok:
+            self._result("🧪 Practice lab", False, "lab-up.sh stopped with an error — its output is in the terminal "
+                         "above it. Fix that and press ▶ Build / Start It again: it carries on where it stopped.")
+            return
+        self._menu_fns("🧪 The lab is " + ("running" if start_only else "built and running"), [
+            ("🖥 Open lab-main and the exercises", self._lab_open),
+            ("Not now — 🖥 Open lab-main when you're ready", lambda: None)])
 
     def _lab_open(self) -> None:
         """Log in to lab-main and start backupmanager there (copying this version over first)."""

@@ -354,6 +354,15 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.07.53
+
+- **🧪 ▶ Build / Start It does what it says.**
+  - A lab that's already built is just started.
+  - A lab that isn't built yet first opens the lab form, so you choose where the VMs' disks go every time; then it
+    builds straight away. Before, it rebuilt from the scripts made last time, so it reused that place without asking.
+  - Afterwards it asks whether to open lab-main and the exercises, instead of opening the instructions window by
+    itself.
+
 ### 2026.12.07.52
 
 - **🧪 Lab VMs have a screen in virt-manager.** They used to have only a serial console, so virt-manager showed a

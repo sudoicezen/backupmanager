@@ -19480,6 +19480,37 @@ def demo_answer(cmd) -> tuple[int, str]:
         if "compose" in rest and "ls" in rest:
             return 0, json.dumps([{"Name": "immich", "Status": "running(3)", "ConfigFiles": "/srv/stacks/immich/docker-compose.yml"},
                                   {"Name": "nextcloud", "Status": "running(2)", "ConfigFiles": "/srv/stacks/nextcloud/compose.yml"}])
+        stacks = {"immich_server": "immich", "immich_postgres": "immich", "immich_redis": "immich", "nextcloud": "nextcloud",
+                  "nextcloud-db": "nextcloud"}
+        imgs = {"immich_server": "ghcr.io/immich-app/immich-server:v1.122.0", "immich_postgres": "tensorchord/pgvecto-rs:pg14",
+                "immich_redis": "redis:7", "nextcloud": "nextcloud:30", "nextcloud-db": "mariadb:11",
+                "jellyfin": "jellyfin/jellyfin:10.10", "homeassistant": "ghcr.io/home-assistant/home-assistant:stable",
+                "uptime-kuma": "louislam/uptime-kuma:1"}
+        ports = {"immich_server": "0.0.0.0:2283->2283/tcp", "nextcloud": "0.0.0.0:8080->80/tcp",
+                 "jellyfin": "", "homeassistant": "", "uptime-kuma": "0.0.0.0:3001->3001/tcp"}
+        if "{{json .}}" in rest or "json" in rest:
+            if "ps" in rest:
+                return 0, "\n".join(json.dumps({"ID": f"{i:064x}", "Names": n, "Image": imgs[n], "Ports": ports.get(n, ""),
+                                                "State": "exited" if n == "jellyfin" else "running",
+                                                "Status": "Exited (137) 14 minutes ago" if n == "jellyfin" else "Up 3 days",
+                                                "Labels": (f"com.docker.compose.project={stacks[n]}," +
+                                                           f"com.docker.compose.project.working_dir=/srv/stacks/{stacks[n]}")
+                                                if n in stacks else "", "Networks": stacks.get(n, "bridge")})
+                                     for i, n in enumerate(names)) + "\n"
+            if "stats" in rest:
+                return 0, "\n".join(json.dumps({"Name": n, "CPUPerc": f"{(i * 7) % 23 / 10:.2f}%",
+                                                "MemUsage": f"{80 + i * 61}MiB / 31.2GiB"}) for i, n in enumerate(names)
+                                     if n != "jellyfin") + "\n"
+            if "images" in rest:
+                return 0, "\n".join(json.dumps({"Repository": v.rsplit(":", 1)[0], "Tag": v.rsplit(":", 1)[1],
+                                                "ID": f"{i:012x}", "Size": f"{180 + i * 97}MB", "CreatedSince": f"{i + 1} weeks ago"})
+                                     for i, v in enumerate(sorted(set(imgs.values())))) + "\n"
+            if "volume" in rest:
+                return 0, "\n".join(json.dumps({"Name": v, "Driver": "local"}) for v in
+                                     ("immich_model-cache", "nextcloud_html", "homeassistant_config")) + "\n"
+            if "network" in rest:
+                return 0, "\n".join(json.dumps({"Name": v, "Driver": "bridge"}) for v in
+                                     ("bridge", "immich_default", "nextcloud_default")) + "\n"
         if "ps" in rest:
             if "{{.Names}}\t{{.Image}}\t{{.State}}" in j:
                 return 0, "".join(f"{n}\tdemo/{n}:latest\t{'exited' if n == 'jellyfin' else 'running'}\n" for n in names)

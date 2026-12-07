@@ -13,7 +13,7 @@ def ensure_restic_password_file(
         if raw_password or (not p.exists() and generate_if_missing):
             # A custom path that doesn't exist yet would make every restic call fail.
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text((raw_password or secrets.token_urlsafe(32)) + "\n")
+            p.write_text((raw_password or lab_or_random(32)) + "\n")
             p.chmod(0o600)
         return p
 
@@ -22,7 +22,7 @@ def ensure_restic_password_file(
         pass_path.write_text(raw_password + "\n")
         pass_path.chmod(0o600)
     elif not pass_path.exists() and generate_if_missing:
-        pass_path.write_text(secrets.token_urlsafe(32) + "\n")
+        pass_path.write_text(lab_or_random(32) + "\n")
         pass_path.chmod(0o600)
     return pass_path
 

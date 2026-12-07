@@ -354,6 +354,22 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.07.47
+
+- **🧪 A lab for beginners.**
+  - **Every exercise starts with a short "what is this and why"** in plain words — what a remote, a key, a pool, a
+    snapshot, a dump or an append-only server is — in the pop-up, the guide panel, the instructions window and
+    README-LAB.md.
+  - **Exercise 3 (rclone) rewritten**: what a remote is, then each of the three remotes as numbered steps with the
+    exact name, type and the only fields to fill in (everything else stays empty), what the encryption step makes,
+    and how to check it worked.
+  - **One simple password for the whole lab**: `backuplab123` — user lab on every VM, MinIO, and everything the app
+    would otherwise generate inside the lab (repository passwords, encryption, the restic server, the status page).
+    The VMs are reachable only from your computer, and the lab is never for real data. Outside the lab, passwords
+    are still strong and random. A lab you built earlier keeps its password (in `lab-password`).
+  - The folders the exercises use (~/cloud-sim, ~/Documents, ~/shared) are made when the lab is built, so no step
+    needs a shell just for `mkdir`.
+
 ### 2026.12.06.46
 
 - **🚀 Guided setup**: the first start asks what this computer is for, in plain words and grouped (📦 Back up,

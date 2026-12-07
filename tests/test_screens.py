@@ -1528,3 +1528,14 @@ async def test_guided_setup_on_first_start(bm):
         await pilot.pause(0.5)
         assert {"lab", "rehearsal", "uptime", "restic"} <= set(app.state["plugins_enabled"])   # upgrade: pages stay
     bm.refresh_hidden_views({"plugins_enabled": sorted(bm.PLUGINS)})
+
+
+def test_lab_is_beginner_friendly():
+    files = BM.lab_files()
+    up = next(v for k, v in files.items() if k.startswith("lab-up"))
+    assert BM.LAB_PASSWORD in up and "urandom" not in up                  # one simple lab password
+    assert all(e.get("intro") for e in BM.LAB_EXERCISES)                   # every exercise says what it's about
+    rc = next(e for e in BM.LAB_EXERCISES if e["id"] == "rclone")
+    assert "REMOTE" in rc["intro"] and all("Name:" in t[0] or "Name of" in t[0] for t in rc["tasks"])
+    assert BM.lab_or_random() != BM.lab_or_random()                         # outside the lab: random
+    assert "_" + rc["intro"][:20] in BM.lab_readme()

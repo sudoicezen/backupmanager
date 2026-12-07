@@ -290,6 +290,8 @@
         ex, cur = self._tutor_current()
         pos = self._tutor_pos()
         lines = [f"[bold]🧪 Lab {pos + 1}/{len(LAB_EXERCISES)}: {ex['title']}[/bold]", f"[dim]{ex['where']}[/dim]", ""]
+        if ex.get("intro"):
+            lines += [f"[italic]{ex['intro']}[/italic]", ""]
         for i, (text, _v, cid) in enumerate(ex["tasks"]):
             text = lab_text(text)
             mark = "✅" if self._tutor_done(ex, i) else ("👉" if i == cur else "⬜")
@@ -304,6 +306,7 @@
             lines.append("[green]All done here — ▶▶ for the next exercise.[/green]")
         win = {} if no_desk else LAB_PHASE_WINDOWS.get(ex["id"], {})
         prog = {"pos": pos, "total": len(LAB_EXERCISES), "title": ex["title"], "where": ex["where"],
+                "intro": ex.get("intro", ""),
                 "finished": cur is None, "terminals": [list(t) for t in win.get("terminals", [])],
                 "gui": bool(win.get("gui")), "updated": time.time(),
                 "steps": [{"text": lab_text(t), "done": self._tutor_done(ex, i), "current": i == cur}
@@ -361,7 +364,8 @@
         text, view, cid = ex["tasks"][cur]
         text = lab_text(text)
         first = cur == 0
-        body = ((f"[bold]Exercise {pos + 1}: {ex['title']}[/bold]\n[dim]{ex['where']}[/dim]\n\n" if first else "") +
+        body = ((f"[bold]Exercise {pos + 1}: {ex['title']}[/bold]\n[dim]{ex['where']}[/dim]\n\n"
+                 + (f"{ex['intro']}\n\n" if ex.get("intro") else "") if first else "") +
                 f"[bold]Step {cur + 1} of {len(ex['tasks'])}[/bold]\n\n{text}\n\n" +
                 ("[dim]This step ticks itself once it's done.[/dim]" if cid else
                  "[dim]Tick ✔ in the guide panel when it's done.[/dim]"))

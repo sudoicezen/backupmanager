@@ -586,52 +586,100 @@ LAB_VIEWS = {"view-home", "view-ssh", "view-remotes", "view-mounts", "view-syncs
 
 # Each task: (what to do, the page it's done on, an automatic check id — "" = you tick it yourself)
 LAB_EXERCISES: list[dict] = [
-    {"id": "start", "title": "Find your way around", "where": "lab-main", "tasks": [
+    {"id": "start", "title": "Find your way around", "where": "lab-main", "intro": 'This lab is a small pretend network of throw-away virtual machines: lab-main (where you are now), lab-nas (a file server), lab-cloud (a pretend cloud) and maybe lab-desktop. Nothing here can hurt your real computer, so try things — break them, even. Every exercise is a few steps; finished steps tick themselves.',
+     "tasks": [
         ("You're running backupmanager-lab on lab-main. This panel follows you: it shows what to do next, "
          "▶ Take me there opens the right page, and finished steps tick themselves.", "view-home", "started"),
         ("Open the ≡ menu (top left) and look through the categories; Ctrl+P finds any page or button by name. "
          "Then tick this step (✔).", "view-home", "")]},
     {"id": "ssh", "title": "SSH: log in to the other machines with a key", "where": "lab-main → lab-nas, lab-cloud",
+     "intro": 'SSH is how one Linux computer logs in to another. A KEY is a pair of files: a private one that stays on lab-main and a public one you put on the other machine once. After that, lab-main logs in without a password — which is what backups, copies and remote checks need, because nobody is there to type it.',
      "tasks": [
         ("@@MENU:view-ssh@@: generate a key (ed25519) if there's none, then 'Set Up Key on a Host': lab-nas, user lab. "
          "It asks for the password ONCE — user lab, password  @@LABPW@@  (the same on every lab VM).",
          "view-ssh", "ssh:lab-nas"),
         ("Do the same for lab-cloud (user lab, password  @@LABPW@@ ). From now on no password is ever needed — "
          "that's what every remote feature relies on.", "view-ssh", "ssh:lab-cloud")]},
-    {"id": "rclone", "title": "rclone: three kinds of 'cloud'", "where": "lab-main", "tasks": [
-        ("@@MENU:view-remotes@@ › Remote Setup: new remote 'lab-sftp', type SFTP, host lab-nas, user lab, key file "
-         "~/.ssh/id_ed25519 (the key from the last exercise).", "view-remotes", "remote:lab-sftp"),
-        ("New remote 'lab-s3': type S3, provider Minio, endpoint http://lab-cloud:9000, access key labadmin, "
-         "secret key  @@LABPW@@ . Buckets there: backups and locked.", "view-remotes", "remote:lab-s3"),
-        ("New remote 'lab-local': type Alias, pointing at /home/lab/cloud-sim — a 'cloud' that's just a folder "
-         "(create the folder first: mkdir ~/cloud-sim).", "view-remotes", "remote:lab-local"),
-        ("Accept the offer to add an encrypted folder on lab-s3 (or select lab-s3 › 🔐 Add Encryption): "
-         "'lab-s3-crypt:' on lab-s3:backups/crypt.", "view-remotes", "crypt:lab-s3")]},
-    {"id": "mount", "title": "Mounts, and moving a mount point", "where": "lab-main", "tasks": [
+    {"id": "rclone", "title": "rclone: connect three kinds of 'cloud'", "where": "lab-main",
+     "intro": "rclone is the program that talks to storage somewhere else: a cloud service (Google Drive, Backblaze, "
+              "Amazon S3…), another computer, or just a folder. Each place you set up is called a REMOTE — a short "
+              "name, like lab-s3, that stands for 'this storage, with these login details'. Once a remote exists, "
+              "every backup, sync and mount can use it by name, e.g. lab-s3:backups. The lab has pretend clouds, so "
+              "you can try the three most common kinds without an account anywhere. Every remote is made the same "
+              "way: ⚙️ Remote Setup › ➕ Add a NEW remote, a name and a type, then the few details that type needs.",
+     "tasks": [
+        ("Remote 1 — another computer, over SSH (rclone calls this SFTP). It's how you'd back up to a NAS or a "
+         "friend's server.\n"
+         "  1. @@MENU:view-remotes@@ › ⚙️ Remote Setup › ➕ Add a NEW remote.\n"
+         "  2. Name: lab-sftp    Storage type: sftp    › Next\n"
+         "  3. Fill in only these three, leave everything else empty:\n"
+         "       host: lab-nas\n"
+         "       user: lab\n"
+         "       key_file: ~/.ssh/id_ed25519   (the key from exercise 2 — so no password is stored)\n"
+         "  4. Create. A terminal shows rclone's answer — press Enter to come back.\n"
+         "  5. It offers to add encryption: choose No for this one.\n"
+         "Check: lab-sftp is in the list; select it, ⚙️ Remote Setup › 🧪 Test it.", "view-remotes",
+         "remote:lab-sftp"),
+        ("Remote 2 — S3 object storage, the kind Amazon S3, Backblaze B2 and Wasabi sell. The lab-cloud machine "
+         "runs MinIO, a small S3 server, so this one is a real S3 remote.\n"
+         "  1. ⚙️ Remote Setup › ➕ Add a NEW remote.\n"
+         "  2. Name: lab-s3    Storage type: s3    › Next\n"
+         "  3. Provider: Minio    › Next\n"
+         "  4. Fill in only these, leave everything else empty:\n"
+         "       access_key_id: labadmin\n"
+         "       secret_access_key: @@LABPW@@\n"
+         "       endpoint: http://lab-cloud:9000\n"
+         "  5. Create, then Enter to come back. Don't answer the encryption question yet — that's the next step.\n"
+         "MinIO already has two buckets (an S3 word for top-level folders): backups and locked.",
+         "view-remotes", "remote:lab-s3"),
+        ("Encrypt it. Right after lab-s3 was made, the app asks 'Add encryption?' — say yes. (Missed it? Select "
+         "lab-s3 in the list › 🔐 Add Encryption to Selected Remote…)\n"
+         "       Name of the encrypted remote: lab-s3-crypt\n"
+         "       Store the encrypted files in: a folder of its own\n"
+         "       Folder name: backups/crypt\n"
+         "       Passwords: Make strong ones for me   (in the lab they're simply @@LABPW@@)\n"
+         "What you get: a SECOND remote, lab-s3-crypt, that sits on top of lab-s3. Anything saved through it is "
+         "scrambled — file contents and names — before it leaves this computer, so the cloud only ever sees "
+         "gibberish. You'll see that with your own eyes in the next exercise.", "view-remotes", "crypt:lab-s3"),
+        ("Remote 3 — a 'cloud' that is just a folder on this computer (type alias). Useful for trying things out, "
+         "and the same idea as pointing a backup at a USB drive.\n"
+         "  1. ⚙️ Remote Setup › ➕ Add a NEW remote.\n"
+         "  2. Name: lab-local    Storage type: alias    › Next\n"
+         "  3. remote: /home/lab/cloud-sim   (the lab made this folder; on a lab built before Dec 2026: mkdir ~/cloud-sim in a lab-main shell first)\n"
+         "  4. Create — and No to encryption.\n"
+         "Done: the Remotes page lists lab-sftp, lab-s3, lab-s3-crypt and lab-local. Four names you'll use from now "
+         "on.", "view-remotes", "remote:lab-local")]},
+    {"id": "mount", "title": "Mounts, and moving a mount point", "where": "lab-main", "intro": "Mounting makes storage look like a normal folder: open ~/cloud and you're really looking at lab-s3. Programs that only know folders can then use the cloud too.",
+     "tasks": [
         ("@@MENU:view-mounts@@: mount lab-s3-crypt: at ~/cloud. Copy a file in, then look at the bucket in the MinIO console "
          "(http://192.168.123.12:9001 from your computer): only scrambled names.", "view-mounts", "mount:lab-s3"),
         ("Edit the mount and change its folder to ~/mnt/cloud. When asked, let it carry along anything that "
          "used the old folder.", "view-mounts", "mount:mnt/cloud")]},
-    {"id": "zfs", "title": "ZFS: a mirrored pool from two blank disks", "where": "lab-main", "tasks": [
+    {"id": "zfs", "title": "ZFS: a mirrored pool from two blank disks", "where": "lab-main", "intro": 'ZFS is a way to store data that checks every block for damage and can keep two copies on two disks (a MIRROR) — if one disk dies, nothing is lost. A POOL is the set of disks; DATASETS are folders inside it with their own settings.',
+     "tasks": [
         ("@@MENU:view-disks@@: find the three blank disks (serial lab-main-data1..3). Nothing to do yet — note "
          "their /dev/disk/by-id names. Tick this step.", "view-disks", ""),
         ("@@MENU:view-zfs@@: create a mirror pool 'tank' from data1 + data2 (by-id paths).", "view-zfs", "zpool:tank"),
         ("Add datasets tank/data and tank/photos (compression on), and put files in: "
          "sudo cp -r /usr/share/doc /tank/data/", "view-zfs", "zfs:tank/data")]},
-    {"id": "snap", "title": "Snapshots: undo a deletion", "where": "lab-main", "tasks": [
+    {"id": "snap", "title": "Snapshots: undo a deletion", "where": "lab-main", "intro": "A SNAPSHOT is a picture of a dataset at one moment. It takes no time and almost no space, and you can go back to it. It's not a backup (it's on the same disks), but it's the fastest undo there is.",
+     "tasks": [
         ("@@MENU:view-zfs-snap@@: schedule snapshots of tank/data (hourly, keep 24) and take one now.", "view-zfs-snap",
          "snapsched"),
         ("Delete a folder in /tank/data, then get it back from the snapshot (browse it or roll back). Tick when "
          "it's back.", "view-zfs-snap", "")]},
-    {"id": "usb", "title": "A pretend USB drive", "where": "lab-main", "tasks": [
+    {"id": "usb", "title": "A pretend USB drive", "where": "lab-main", "intro": "A blank disk needs a FILESYSTEM (here ext4) before it can hold files, and a MOUNT POINT (a folder) where it appears. This is what you'd do with a real USB backup drive.",
+     "tasks": [
         ("@@MENU:view-disks@@: format lab-main-data3 as ext4, label LABUSB, and mount it at /mnt/usb (by UUID, nofail — "
          "the app suggests both).", "view-disks", "ismount:/mnt/usb")]},
-    {"id": "sync", "title": "Syncs: one-way and two-way", "where": "lab-main", "tasks": [
-        ("@@MENU:view-syncs@@: a one-way sync ~/Documents → lab-sftp:sync/docs (mkdir ~/Documents first).", "view-syncs",
+    {"id": "sync", "title": "Syncs: one-way and two-way", "where": "lab-main", "intro": "A SYNC makes one place look like another. One-way: changes go from A to B only. Two-way: changes on either side are copied to the other. Note that a sync copies deletions too — that's why it isn't a backup.",
+     "tasks": [
+        ("@@MENU:view-syncs@@: a one-way sync ~/Documents → lab-sftp:sync/docs (the lab made ~/Documents for you — put a file or two in it).", "view-syncs",
          "sync:lab-sftp"),
         ("A two-way sync (bisync) ~/shared ↔ lab-local:shared. Change a file on each side and run it.",
          "view-syncs", "bisync:lab-local")]},
     {"id": "syncthing", "title": "Syncthing: a folder that stays the same on two machines", "where": "lab-main ↔ lab-nas",
+     "intro": "Syncthing keeps a folder the same on several devices, directly between them — no cloud in the middle. Each device has an ID; two devices trust each other once they know each other's ID.",
      "tasks": [
         ("@@MENU:view-syncthing@@ › ▶ Install & Start. It shows lab-main's device ID.", "view-syncthing",
          "stmain"),
@@ -648,6 +696,7 @@ LAB_EXERCISES: list[dict] = [
         ("Delete it on lab-nas (rm ~/Sync/…): it disappears on lab-main too — sync isn't backup. But versioning "
          "kept it: it's in ~/Sync/.stversions on lab-main. Tick when you've found it.", "view-syncthing", "")]},
     {"id": "desktop", "title": "A desktop computer joins (graphical)", "where": "lab-desktop — its screen opens by itself",
+     "intro": 'Everything so far was done on a server. Here a normal desktop computer backs itself up to the NAS — what most people at home would do.',
      "tasks": [
         ("The lab-desktop window opened on your computer: an Xfce desktop, logged in as lab. Open the file manager, "
          "press Ctrl+L and type  sftp://lab@lab-nas/  — the NAS seen from a desktop (password  @@LABPW@@ ). "
@@ -657,7 +706,8 @@ LAB_EXERCISES: list[dict] = [
          "Run it — the lab-nas terminal shows it arrive in ~/backups.", "view-home", ""),
         ("Delete a file in ~/Documents on lab-desktop and get it back with 🔎 Find a File in Any Backup. Tick when "
          "it's back.", "view-home", "")]},
-    {"id": "backup", "title": "Backups: restic to two places, borg over SSH", "where": "lab-main", "tasks": [
+    {"id": "backup", "title": "Backups: restic to two places, borg over SSH", "where": "lab-main", "intro": 'A BACKUP keeps old versions: you can go back to how things were last week. restic and borg are two backup programs; a REPOSITORY is where one keeps its backups. Good practice: more than one place.',
+     "tasks": [
         ("@@MENU:view-restic@@: back up /tank/data to /mnt/usb/restic.", "view-restic", "restic:/mnt/usb"),
         ("Add a second destination to it: lab-s3:backups/restic (🗂️ Destinations).", "view-restic",
          "restic:lab-s3"),
@@ -666,7 +716,8 @@ LAB_EXERCISES: list[dict] = [
         ("@@MENU:view-borg@@: back up /etc to ssh://lab@lab-nas/home/lab/borg.", "view-borg", "borg:lab-nas"),
         ("Oops, a duplicate: make a second restic job of /tank/data to lab-sftp:restic-dup. Then @@MENU:view-doctor@@ › "
          "🔀 Merge All Duplicate Jobs — one job with all three destinations.", "view-doctor", "merged")]},
-    {"id": "db", "title": "A database container with dumps", "where": "lab-main", "tasks": [
+    {"id": "db", "title": "A database container with dumps", "where": "lab-main", "intro": "A database that's running can't simply be copied — the copy may be broken. A DUMP asks the database to write out a clean copy first; the backup then saves that.",
+     "tasks": [
         ("@@MENU:view-docker@@ (install the module when it offers). Then in a shell: docker run -d --name labdb "
          "-e POSTGRES_PASSWORD=lab postgres:16", "view-docker", "docker:labdb"),
         ("Give the restic job a pre-step that dumps labdb (≡ Actions › Pre-steps). Back up.", "view-restic",
@@ -678,6 +729,7 @@ LAB_EXERCISES: list[dict] = [
          "SQLite… on /tank/data/app.db: a consistent copy even while a program writes to it.", "view-restic",
          "prestep:sqlite")]},
     {"id": "deploy", "title": "Deploy to a remote system: Btrfs on lab-nas", "where": "lab-main → lab-nas",
+     "intro": 'backupmanager is one file: you can copy it to another machine and run it there. A job can be copied too, so the other machine backs up to the same places.',
      "tasks": [
         ("@@MENU:view-ssh@@ › 📁 File Copy: upload ~/backupmanager.py to lab-nas.", "view-ssh", "nasfile"),
         ("Open an interactive session to lab-nas and run ./backupmanager.py there: Btrfs › make a RAID1 "
@@ -688,6 +740,7 @@ LAB_EXERCISES: list[dict] = [
         ("On lab-nas (its backupmanager): @@MENU:view-cfgbak@@ › 📥 Import a Job. It uses the same repositories — "
          "nothing new is created. Tick when it's there.", "view-cfgbak", "")]},
     {"id": "replicate", "title": "Replication: a ready-to-use ZFS copy on lab-nas", "where": "lab-main → lab-nas",
+     "intro": 'REPLICATION sends a ZFS dataset to another machine and keeps it up to date, sending only what changed. The copy there is ready to use straight away.',
      "tasks": [
         ("In the lab-nas terminal: a pool from its third blank disk, and permission for user lab to receive "
          "into it (no sudo needed for replication then):\n"
@@ -700,7 +753,8 @@ LAB_EXERCISES: list[dict] = [
         ("Change some files in /tank/data and ▶ Run it again — only the change travels (watch the snapshots appear "
          "in the lab-nas terminal). Unlike a backup, the copy is ready to use: on lab-nas, sudo zfs mount "
          "backup/data; ls /backup/data. Tick when you've looked.", "view-servers", "")]},
-    {"id": "restserver", "title": "Your own append-only backup server", "where": "lab-main → lab-nas", "tasks": [
+    {"id": "restserver", "title": "Your own append-only backup server", "where": "lab-main → lab-nas", "intro": "An APPEND-ONLY backup server accepts new backups but refuses to delete old ones — so ransomware on lab-main, which has the password, still can't destroy them.",
+     "tasks": [
         ("@@MENU:view-servers@@ › 🏠 Set Up a restic Server: on lab@lab-nas, data /srv/restic, port 8000, "
          "append-only, and add it to your restic job.", "view-servers", "restsrv"),
         ("Backup Now — the lab-nas terminal shows the repository fill up.", "view-restic",
@@ -710,23 +764,27 @@ LAB_EXERCISES: list[dict] = [
          "  restic --password-file <the job's password file> forget --keep-last 1 --prune\n"
          "The server refuses. (The password file is listed under Enter on the job › 📄 What this made.) Tick when "
          "you've seen it refuse.", "view-restic", "")]},
-    {"id": "move", "title": "Things move: drives and folders", "where": "lab-main", "tasks": [
+    {"id": "move", "title": "Things move: drives and folders", "where": "lab-main", "intro": 'Drives get new mount points and folders get renamed. Here you see how backupmanager notices and follows them instead of quietly backing up nothing.',
+     "tasks": [
         ("Unmount /mnt/usb and mount it at /mnt/usb2 instead, then run the restic job: the breadcrumbs notice "
          "and offer to follow it. Tick when the job works again.", "view-restic", ""),
         ("sudo zfs rename tank/photos tank/pictures, then @@MENU:view-doctor@@: let it find where it went. Tick "
          "when done.", "view-doctor", "")]},
-    {"id": "secure", "title": "Security check and an undeletable copy", "where": "lab-main", "tasks": [
+    {"id": "secure", "title": "Security check and an undeletable copy", "where": "lab-main", "intro": "A quick check of the usual weak spots (file permissions, passwords lying around), and a cloud copy that can't be deleted for a set time — not even by you.",
+     "tasks": [
         ("@@MENU:view-seccheck@@: 🔧 Fix the Simple Ones.", "view-seccheck", "secsimple"),
         ("Try what's too strict for everyday use — safely, here: add lab-s3:locked/restic as a destination and "
          "mark it append-only (@@MENU:view-ransom@@ › Make a Cloud Copy Undeletable).", "view-ransom",
          "appendonly")]},
-    {"id": "cfgbak", "title": "Back up backupmanager itself", "where": "lab-main", "tasks": [
+    {"id": "cfgbak", "title": "Back up backupmanager itself", "where": "lab-main", "intro": 'If lab-main dies, you need its settings back too — the jobs, the remotes, the passwords. Back them up somewhere else, and keep the passwords on paper.',
+     "tasks": [
         ("@@MENU:view-cfgbak@@: schedule one to lab-sftp: — somewhere that isn't lab-main.", "view-cfgbak", "cfgbak"),
         ("@@MENU:view-recovery@@ › 🧾 make the disaster-recovery sheet. Copy the repository passwords to your own "
          "computer (they're under ~/.config/backupmanager).", "view-recovery", "drsheet"),
         ("🔑 @@MENU:view-recovery@@ › Printable Password Page — the other half of the sheet. Look at it, then let it "
          "delete the file.", "view-recovery", "pwpage")]},
     {"id": "faults", "title": "When things break: failures and the alerts they send", "where": "lab-main",
+     "intro": 'Here you break things on purpose (💥 in the guide panel) and see what notices: the alerts, the health checks, ZFS repairing itself. Every 💥 has an Undo.',
      "tasks": [
         ("@@MENU:view-notify@@ › ⚙️ Configure: ntfy URL http://lab-cloud:8080/lab-alerts — the lab's alert inbox. "
          "Open http://192.168.123.12:8080/lab-alerts in a browser on your computer, then 🧪 Send Test.",
@@ -764,11 +822,12 @@ LAB_EXERCISES: list[dict] = [
          "(sshd listens there) and Save: it's refused, with the reason and a free port to use instead.",
          "view-uptime", ""),
         ("@@MENU:view-uptime@@ › 🌐 Status Web Page: switch it on (only this computer), then in a terminal: "
-         "curl -u status:PASSWORD http://localhost:8787/api/status — the JSON n8n or Home Assistant would read.",
+         "curl -u status:@@LABPW@@ http://localhost:8787/api/status — the JSON n8n or Home Assistant would read.",
          "view-uptime", "statusweb"),
         ("Apprise reaches 100+ services with one setting. Try it with the lab's inbox: Apprise URL  "
          "ntfy://lab-cloud:8080/lab-alerts  then 🧪 Send Test.", "view-notify", "apprise")]},
-    {"id": "dr", "title": "Full disaster recovery", "where": "your computer → lab-main", "tasks": [
+    {"id": "dr", "title": "Full disaster recovery", "where": "your computer → lab-main", "intro": 'The real test: lab-main is wiped, as if the disk died or it was stolen. You rebuild it from the backups, with only the recovery sheet and the passwords.',
+     "tasks": [
         ("On YOUR computer, in the lab folder: ./lab-snapshot.sh before-dr", "view-home", ""),
         ("Good to know (on YOUR computer, not in the lab): @@MENU:view-rehearsal@@ does this for real — it rebuilds "
          "your own setup from your own backups in a sandbox VM cut off from your network, and checks that it works.",
@@ -778,18 +837,20 @@ LAB_EXERCISES: list[dict] = [
         ("On the fresh lab-main (🖥 Open lab-main), with only the recovery sheet and the passwords: restore the "
          "config backup, recreate the pool, restore the data, check that the jobs run. How long did it take — "
          "and what was missing from the sheet?", "view-cfgbak", "")]},
-    {"id": "uninstall", "title": "Leave no trace: a clean uninstall", "where": "lab-main", "tasks": [
+    {"id": "uninstall", "title": "Leave no trace: a clean uninstall", "where": "lab-main", "intro": 'backupmanager writes plain scripts, timers and cron lines. Removing it removes those — but never your backups.',
+     "tasks": [
         ("@@MENU:view-updates@@ › 🧹 Uninstall…: read the script it shows, then run it (keep the settings). Every timer, script "
          "and cron line it made is gone; systemctl --user list-timers shows nothing of it.", "view-updates",
          "uninstalled"),
         ("Check that nothing you need went with it: the backups in lab-s3 and on lab-nas are all there (rclone ls "
          "lab-s3:backups | head). Start backupmanager-lab again — your jobs are still listed; saving one brings its "
          "files back. Tick when you've checked.", "view-home", "")]},
-    {"id": "down", "title": "Clean up", "where": "your computer", "tasks": [
+    {"id": "down", "title": "Clean up", "where": "your computer", "intro": 'Remove the lab VMs and their disks from your computer.',
+     "tasks": [
         ("On your computer: 🧪 Practice Lab › 🧹 Remove the Lab (or ./lab-down.sh).", "view-home", "")]},
 ]
 for _e in LAB_EXERCISES:
-    _e["steps"] = "\n".join(f"• {t[0]}" for t in _e["tasks"]).replace("@@LABPW@@", "(see lab-password)") \
+    _e["steps"] = "\n".join(f"• {t[0]}" for t in _e["tasks"]).replace("@@LABPW@@", LAB_PASSWORD) \
         .replace("@@STID@@", "<lab-main's Syncthing ID>")
 
 
@@ -1032,6 +1093,8 @@ def draw(p, notes):
     else:
         out.append("\033[1m🧪 Lab %d/%d: %s\033[0m\n" % (p["pos"] + 1, p["total"], p["title"]))
         out.append("\033[2m%s\033[0m\n\n" % p.get("where", ""))
+        if p.get("intro"):
+            out.append("%s\n\n" % p["intro"])
         for st in p.get("steps", []):
             mark = "✅" if st["done"] else ("👉" if st["current"] else "⬜")
             body = textwrap.fill(st["text"], w - 4, subsequent_indent="    ")
@@ -1082,6 +1145,12 @@ def lab_password() -> str:
         return LAB_PW_FILE.read_text().strip() if LAB_MARKER.exists() else ""
     except OSError:
         return ""
+
+
+def lab_or_random(n: int = 24) -> str:
+    """A new password: inside the practice lab, simply the lab password (easy to type, nothing real to protect);
+    everywhere else a strong random one."""
+    return (lab_password() if LAB_MODE else "") or secrets.token_urlsafe(n)
 
 
 _LAB_STID = {"id": ""}   # lab-main's Syncthing device ID, once it's running (filled in by the guide's checks)
@@ -1236,7 +1305,8 @@ def lab_check(cid: str, state: dict) -> bool:
 
 def lab_readme(distro: str = "ubuntu") -> str:
     pk = " ".join(LAB_PACKAGES[distro])
-    ex = "\n\n".join(f"### {i + 1}. {e['title']}  _( {e['where']} )_\n\n" + menu_paths_in(e["steps"])
+    ex = "\n\n".join(f"### {i + 1}. {e['title']}  _( {e['where']} )_\n\n" +
+                     (f"_{e['intro']}_\n\n" if e.get("intro") else "") + menu_paths_in(e["steps"])
                      for i, e in enumerate(LAB_EXERCISES))
     return f"""# backupmanager practice lab
 
@@ -1250,7 +1320,7 @@ accounts or backups.
 | lab-desktop (optional) | {LAB_NET}.13 | – | a graphical client computer (Xfce); its screen opens in its exercise |
 | lab-cloud | {LAB_NET}.12 | 1 | the pretend cloud: MinIO (S3), buckets `backups` and `locked` (Object Lock); and the alert inbox (ntfy, http://{LAB_NET}.12:8080/lab-alerts) |
 
-User `lab` on every VM; its password is in `lab-password`, the SSH key in `id_lab`.
+User `lab` on every VM. One simple password for everything in the lab: the one in `lab-password` (`backuplab123` for labs built from 2026.12.07 on). The SSH key is in `id_lab`.
 
 ## Prerequisites (libvirt / KVM)
 

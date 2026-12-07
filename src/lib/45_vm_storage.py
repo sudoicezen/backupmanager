@@ -155,7 +155,7 @@ done
 $VIRSH list >/dev/null 2>&1 || { echo "Can't talk to libvirt (qemu:///system). Add yourself to the 'libvirt' group"
     echo "(sudo usermod -aG libvirt $USER), log out and in, and make sure libvirtd is running."; exit 1; }
 [ -f id_lab ] || ssh-keygen -q -t ed25519 -N "" -C "backupmanager-lab" -f id_lab
-[ -f lab-password ] || { (umask 077; head -c 18 /dev/urandom | base64 | tr -d '/+=' > lab-password); }
+[ -f lab-password ] || { (umask 077; echo '@@LABPW@@' > lab-password); }   # simple on purpose: a lab only your computer can reach
 PUB=$(cat id_lab.pub); PW=$(cat lab-password)
 store_prep || { echo "Couldn't prepare $STORE for the VMs' disks."; exit 1; }
 BASE="$IMGDIR/base-@@DISTRO@@.img"
@@ -215,7 +215,7 @@ cat <<EOF
 The lab is up.
   Log in:        ./lab-ssh.sh main      (or nas, cloud)
   Start the app: ./lab-ssh.sh main ./backupmanager.py
-  Password of user 'lab' on every VM:  $(cat lab-password)   (also in ./lab-password)
+  Password for everything in the lab:  $(cat lab-password)   (user lab on every VM, MinIO, encryption…)
   Pretend cloud: MinIO (S3) at http://$(ip_of cloud):9000 — access key labadmin, secret = the same password
                  buckets: backups (normal), locked (Object Lock: nothing can be deleted for a day)
                  web console: http://$(ip_of cloud):9001
@@ -227,7 +227,7 @@ EOF
 '''
     up = (up.replace("@@DISTRO@@", distro).replace("@@NAME@@", name).replace("@@URL@@", url)
           .replace("@@ROOT@@", str(int(root_gb))).replace("@@DATA@@", str(int(data_gb)))
-          .replace("@@RAM@@", str(int(ram_mb))).replace("@@OSINFO@@", osinfo).replace("@@BM@@", bm_script))
+          .replace("@@RAM@@", str(int(ram_mb))).replace("@@LABPW@@", LAB_PASSWORD).replace("@@OSINFO@@", osinfo).replace("@@BM@@", bm_script))
     down = "#!/usr/bin/env bash\n# Removes the practice lab: its VMs, their disks and the bmlab network. Nothing else.\n" \
         + common + r'''
 ALL=0; [ "${1:-}" = "--all" ] && ALL=1     # --all: also the downloaded base image

@@ -3,6 +3,7 @@
 # =========================================================================================
 LAB_DIR_DEFAULT = Path.home() / "backupmanager-lab"
 LAB_NET = "192.168.123"
+LAB_PASSWORD = "backuplab123"   # one simple password for the whole lab: the VMs are reachable only from your computer
 LAB_VMS = [("main", 10, 3), ("nas", 11, 3), ("cloud", 12, 1)]    # name, last IP octet, extra data disks
 LAB_DESKTOP = ("desktop", 13, 0)                                   # optional: a graphical client computer
 LAB_ALL_VMS = LAB_VMS + [LAB_DESKTOP]
@@ -44,6 +45,8 @@ def lab_user_data(vm: str, distro: str, desktop: bool = False) -> str:
     run = ["runcmd:", "  - cat /etc/hosts.lab >> /etc/hosts"]
     if vm in ("main", "nas"):
         run += ["  - usermod -aG docker lab || true"]
+    if vm in ("main", "desktop"):   # folders the exercises use, so nobody has to open a shell just to make them
+        run += ["  - install -d -o lab -g lab /home/lab/cloud-sim /home/lab/cloud-sim/shared /home/lab/Documents /home/lab/shared"]
     if vm == "desktop":   # log straight in to an Xfce desktop as 'lab'
         out += ["  - path: /etc/lightdm/lightdm.conf.d/50-lab.conf", "    content: |", "      [Seat:*]",
                 "      autologin-user=lab", "      autologin-session=xfce"]

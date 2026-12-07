@@ -1,0 +1,992 @@
+# =====================================================================================
+# --- SNAPSHOTS, EXTRA BACKUP ENGINES (BORG / KOPIA / TAR), CLONEZILLA & DISCOVERY ---
+# =====================================================================================
+SCHEDULE_PRESETS: list[tuple[str, str]] = [
+    ("Daily at 2:00 AM (*-*-* 02:00:00)", "*-*-* 02:00:00"),
+    ("Hourly (hourly)", "hourly"),
+    ("Every 6 Hours (*-*-* 00/6:00:00)", "*-*-* 00/6:00:00"),
+    ("Weekly — Sunday 3:00 AM (Sun *-*-* 03:00:00)", "Sun *-*-* 03:00:00"),
+    ("Manual Only (no systemd timer)", "manual"),
+    ("Custom OnCalendar expression (edit below)", "CUSTOM"),
+]
+
+
+def sanitize_slug(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", (name or "").strip()).strip("-.")
+
+
+def is_ssh_location(spec: str) -> bool:
+    """'user@host:/path' — an rsync-over-SSH location (needs the user@ part and an absolute path)."""
+    return bool(spec) and re.match(r"^[^/:@\s]+@[^/:\s]+:/", spec) is not None
+
+
+def ssh_location_parts(spec: str) -> tuple[str, str]:
+    host, _, path = spec.partition(":")
+    return host, path
+
+
+def is_rclone_remote(spec: str) -> bool:
+    """True for 'remote:' / 'remote:path' (not local paths, not ssh:// or rclone:remote: specs, not
+    user@host:/path rsync locations)."""
+    if not spec or spec.startswith(("/", "~", ".")) or "://" in spec or spec.startswith("rclone:"):
+        return False
+    if is_ssh_location(spec):
+        return False
+    return re.match(r"^[^/:]+:", spec) is not None
+
+
+def is_remote_location(spec: str) -> bool:
+    return is_rclone_remote(spec) or is_ssh_location(spec)
+
+
+def ssh_loc_run(spec: str, command: str, input_text: str | None = None, timeout: int = 30) -> tuple[int, str, str]:
+    """Run a command on an rsync/SSH location's host (key-based, never prompts)."""
+    host, _ = ssh_location_parts(spec)
+    try:
+        res = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, command],
+                             input=input_text, capture_output=True, text=True, timeout=timeout)
+        return res.returncode, res.stdout, res.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "no answer"
+    except OSError as e:
+        return 127, "", str(e)
+
+
+def join_location(base: str, rel: str) -> str:
+    rel = rel.strip("/")
+    if not rel:
+        return base
+    if base.endswith((":", "/")):
+        return base + rel
+    return f"{base}/{rel}"
+
+
+def parent_location(loc: str) -> str:
+    if is_rclone_remote(loc):
+        remote, _, path = loc.partition(":")
+        path = path.rstrip("/")
+        return f"{remote}:{path.rpartition('/')[0]}" if "/" in path else f"{remote}:"
+    return str(Path(loc).parent)
+
+
+BACKUP_ENGINES: dict[str, dict] = {
+    "borg": {
+        "label": "Borg",
+        "view": "view-borg",
+        "dwm": True,
+        "password": True,
+        "repo_label": "Borg repository (local path, a path inside one of your rclone Mounts, or ssh://user@host:port/path):",
+        "repo_placeholder": "/mnt/backup/borg-repo   or   ssh://user@nas:22/~/borg-repo",
+        "list_label": "List Archives",
+        "id_label": "Archive name to restore (first column):",
+        "blurb": "Deduplicated, compressed, encrypted archives (Borg 1.x). Borg can't talk to rclone remotes "
+                 "directly: use a mounted remote's path, or an SSH server that has borg installed.",
+    },
+    "kopia": {
+        "label": "Kopia",
+        "view": "view-kopia",
+        "dwm": True,
+        "password": True,
+        "repo_label": "Kopia repository (local path, or rclone:remote:path via Kopia's rclone backend):",
+        "repo_placeholder": "rclone:gdrive:kopia-repo   or   /mnt/backup/kopia",
+        "list_label": "List Snapshots",
+        "id_label": "Snapshot root object ID to restore (first column):",
+        "blurb": "Deduplicated, encrypted snapshots with Kopia. Each job keeps its own connection config "
+                 "under ~/.config/backupmanager/kopia/.",
+    },
+    "tar": {
+        "label": "Tar",
+        "view": "view-tar",
+        "dwm": False,
+        "password": False,
+        "repo_label": "Archive destination folder (local path or rclone remote:path):",
+        "repo_placeholder": "/mnt/backup/archives   or   gdrive:archives",
+        "list_label": "List Archives",
+        "id_label": "Archive file name to restore:",
+        "blurb": "Plain .tar archives, optionally compressed and GPG-encrypted. Portable and simple, but every "
+                 "run is a full copy, so keep the retention count modest.",
+    },
+}
+
+TAR_COMPRESSION: dict[str, tuple[str, str, str | None]] = {
+    # name: (extension, compress command, dependency id)
+    "zstd": (".zst", "zstd -T0 -q -c", "zstd"),
+    "gzip": (".gz", "gzip -c", "gzip"),
+    "xz": (".xz", "xz -T0 -c", "xz"),
+    "none": ("", "cat", None),
+}
+
+
+def backup_unit_base(engine: str, slug: str) -> str:
+    return f"{engine}-backup-{slug}"
+
+
+def backup_script_path(engine: str, slug: str) -> Path:
+    return SCRIPTS_DIR / f"{backup_unit_base(engine, slug)}.sh"
+
+
+def backup_logs_dir(engine: str) -> Path:
+    return SCRIPTS_DIR / "logs" / f"{engine}-backup"
+
+
+def get_unit_timer_status(unit_base: str) -> dict:
+    timer_name = f"{unit_base}.timer"
+    service_name = f"{unit_base}.service"
+    _, timer_active = run_systemctl_user("is-active", timer_name)
+    _, timer_enabled = run_systemctl_user("is-enabled", timer_name)
+    _, svc_active = run_systemctl_user("is-active", service_name)
+    return {
+        "installed": (SYSTEMD_USER_DIR / timer_name).exists(),
+        "timer_name": timer_name,
+        "service_name": service_name,
+        "timer_active": timer_active or "inactive",
+        "timer_enabled": timer_enabled or "disabled",
+        "svc_active": svc_active or "inactive",
+    }
+
+
+def timer_status_label(tstat: dict, schedule: str) -> str:
+    if tstat["svc_active"] == "activating":
+        return "⚡ running..."
+    if (schedule or "manual").lower() == "manual" or not tstat["installed"]:
+        return "○ Manual only"
+    if tstat["timer_active"] == "active":
+        return f"● {tstat['timer_active']} ({tstat['timer_enabled']})"
+    return f"○ {tstat['timer_active']}"
+
+
+def _write_user_backup_units(
+    unit_base: str, description: str, script_path: Path, schedule: str, timer_wanted: bool
+) -> tuple[bool, str]:
+    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    service_path = SYSTEMD_USER_DIR / f"{unit_base}.service"
+    timer_path = SYSTEMD_USER_DIR / f"{unit_base}.timer"
+    service_path.write_text(f"""[Unit]
+Description={description}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={script_path}
+StandardOutput=journal
+StandardError=journal
+""")
+    if schedule and schedule.lower() != "manual" and timer_wanted:
+        timer_path.write_text(f"""[Unit]
+Description=Schedule for {description}
+
+[Timer]
+OnCalendar={schedule}
+Persistent=true
+RandomizedDelaySec=2m
+
+[Install]
+WantedBy=timers.target
+""")
+        run_systemctl_user("daemon-reload")
+        ok, out = run_systemctl_user("enable", "--now", timer_path.name)
+        if not ok:
+            return False, f"Saved {script_path.name}, but timer enable failed: {out}"
+        return True, f"Saved {script_path.name} & enabled timer ({schedule})"
+    run_systemctl_user("disable", "--now", timer_path.name)
+    if timer_path.exists():
+        timer_path.unlink()
+    run_systemctl_user("daemon-reload")
+    why = "timer paused" if (schedule or "manual").lower() != "manual" else "manual schedule"
+    return True, f"Saved {script_path.name} ({why} — timer disabled)"
+
+
+def remove_backup_job_files(engine: str, slug: str, job: dict | None = None) -> None:
+    base = backup_unit_base(engine, slug)
+    if job is not None:
+        trash_save(engine, job, [SYSTEMD_USER_DIR / f"{base}.timer", SYSTEMD_USER_DIR / f"{base}.service",
+                                 backup_script_path(engine, slug)], [(f"{base}.timer", "user")])
+    run_systemctl_user("disable", "--now", f"{base}.timer")
+    run_systemctl_user("stop", f"{base}.service")
+    for p in (
+        SYSTEMD_USER_DIR / f"{base}.timer",
+        SYSTEMD_USER_DIR / f"{base}.service",
+        backup_script_path(engine, slug),
+    ):
+        if p.exists():
+            p.unlink()
+    run_systemctl_user("daemon-reload")
+
+
+def job_sources(job: dict) -> list[str]:
+    """All folders a backup job saves (older jobs only have 'source')."""
+    srcs = [x for x in (job.get("sources") or []) if x]
+    return srcs or ([job["source"]] if job.get("source") else [])
+
+
+def sources_display(job: dict) -> str:
+    srcs = job_sources(job)
+    return srcs[0] + (f"  (+{len(srcs) - 1} more)" if len(srcs) > 1 else "") if srcs else "-"
+
+
+def parse_source_lines(text: str) -> list[str]:
+    """One folder per line → clean absolute paths, duplicates dropped (order kept)."""
+    out: list[str] = []
+    for line in (text or "").splitlines():
+        p = line.strip().strip('"').strip("'")
+        if not p:
+            continue
+        p = os.path.expanduser(p)
+        p = p.rstrip("/") or "/"
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def sources_problem(paths: list[str]) -> str | None:
+    if not paths:
+        return "Add at least one folder to back up."
+    for p in paths:
+        if not os.path.isabs(p):
+            return f"'{p}' isn't a full path — use one starting with / (or ~)."
+        if is_rclone_remote(p):
+            return f"'{p}' is a remote; back-up sources must be local folders (mount the remote first)."
+    for a in paths:
+        for b in paths:
+            if a != b and (b.rstrip("/") + "/").startswith(a.rstrip("/") + "/"):
+                return f"{b} is inside {a}, so it would be saved twice — remove one of them."
+    return None
+
+
+def _bash_array(paths: list[str]) -> str:
+    return " ".join(f'"{_bash_dq(p)}"' for p in paths)
+
+
+def _backup_script_preamble(engine_label: str, slug: str, unit_base: str, sources: list[str],
+                            target_display: str, discord_webhook: str, log_dir: Path) -> str:
+    bm_tag_src = bm_tag_bash(f"{engine_label} backup", slug)
+    return f"""#!/usr/bin/env bash
+set -o pipefail
+
+# --- {engine_label.upper()} BACKUP JOB: {slug} (Auto-generated by backupmanager) ---
+# Modes: (none)=backup+prune | --list | --restore ID TARGET_DIR | --prune-only
+SOURCE_DIRS=({_bash_array(sources)})
+SOURCE_DIR="${{SOURCE_DIRS[*]}}"   # for messages
+TARGET_DISPLAY="{_bash_dq(target_display)}"
+LOG_DIR="{log_dir}"
+LOCK_FILE="${{XDG_RUNTIME_DIR:-/tmp}}/{unit_base}.lock"
+DISCORD_WEBHOOK="{_bash_dq(discord_webhook)}"
+
+mkdir -p "$LOG_DIR"
+RUN_LOG="$LOG_DIR/{slug}-$(date +%Y-%m-%d_%H-%M-%S).log"
+
+log_line() {{
+    echo "$(date): $1" | tee -a "$RUN_LOG"
+}}
+
+json_escape() {{
+    if command -v python3 >/dev/null 2>&1; then
+        printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read())[1:-1])'
+    else
+        printf '%s' "$1" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' | awk '{{printf "%s\\\\n", $0}}' | sed 's/\\\\n$//'
+    fi
+}}
+
+{bm_tag_src}
+notify_discord() {{
+    local TITLE="$1" COLOR="$2" DETAIL="$3"
+    {notify_hook_line()}
+    [[ -z "$DISCORD_WEBHOOK" ]] && return
+    {discord_levels_bash("$COLOR")}
+    local SAFE_DETAIL=$(json_escape "$DETAIL")
+    local SAFE_SRC=$(json_escape "$SOURCE_DIR")
+    local SAFE_TGT=$(json_escape "$TARGET_DISPLAY")
+    local HOST=$(hostname)
+    local PAYLOAD
+    PAYLOAD=$(cat <<EOF
+{{
+  "username": "{engine_label} Backup Bot",
+  "embeds": [{{
+    "title": "$TITLE on $HOST",
+    "color": $COLOR,
+    "fields": [
+      {{ "name": "Job", "value": "\\`{slug}\\`", "inline": true }},
+      {{ "name": "Source", "value": "\\`$SAFE_SRC\\`", "inline": false }},
+      {{ "name": "Target", "value": "\\`$SAFE_TGT\\`", "inline": false }},
+      {{ "name": "Details", "value": "\\`\\`\\`$SAFE_DETAIL\\`\\`\\`", "inline": false }}
+    ],
+    "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  }}]
+}}
+EOF
+)
+    curl -s -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" "$DISCORD_WEBHOOK" >/dev/null 2>&1
+}}
+
+exec 200>"$LOCK_FILE"
+if ! flock -n 200; then
+    log_line "SKIPPED: Another run of '{slug}' is already in progress."
+    exit 0
+fi
+
+find "$LOG_DIR" -name "{slug}-*.log" -type f -mtime +60 -delete
+
+{marker_check_bash()}
+require_source() {{
+    # Every source folder must exist and carry its recorded .sync marker, or nothing is backed up.
+    local S
+    for S in "${{SOURCE_DIRS[@]}}"; do
+        if [[ ! -d "$S" ]]; then
+            log_line "ERROR: Source directory $S does not exist."
+            notify_discord "⚠️ {engine_label} Backup Failed" 15158332 "Source directory $S does not exist."
+            exit 1
+        fi
+        if ! check_marker "$S"; then
+            log_line "ABORTED: $S: $MARKER_INFO"
+            notify_discord "🛑 {engine_label} Backup Aborted (.sync marker)" 15105570 "$S: $MARKER_INFO"
+            exit 1
+        fi
+    done
+    local k
+    for (( k = 0; k < ${{#SOURCE_DIRS[@]}}; k++ )); do
+        if ! crumb_guard source "${{SOURCE_DIRS[$k]}}" "${{CRUMB_SRC_IDS[$k]:-}}"; then
+            log_line "ABORTED: nothing backed up — $CRUMB_INFO"
+            notify_discord "🛑 {engine_label} Backup Aborted (source missing?)" 15105570 "$CRUMB_INFO"
+            exit 1
+        fi
+    done
+}}
+
+restore_args_or_die() {{
+    if [[ -z "$1" || -z "$2" ]]; then
+        echo "usage: $0 --restore ID TARGET_DIR"
+        exit 2
+    fi
+    mkdir -p "$2" || exit 1
+}}
+"""
+
+
+def _engine_driver(label: str, kind_word: str) -> str:
+    """Shared run logic for Borg / Kopia / Tar: every destination in turn, like Restic.
+
+    Each engine body defines use_repo N, repo_ready [create], backup_current, prune_current,
+    list_current and restore_current ID DIR, and sets TARGET_NAME in use_repo.
+    """
+    return f"""
+IDX=$(( ${{REPO_INDEX:-1}} - 1 ))
+if (( IDX < 0 || IDX >= N_REPOS )); then
+    echo "REPO_INDEX must be between 1 and $N_REPOS"
+    exit 2
+fi
+
+case "$1" in
+    --list)
+        use_repo "$IDX"
+        repo_ready || exit 1
+        list_current
+        exit $?
+        ;;
+    --restore)
+        restore_args_or_die "$2" "$3"
+        use_repo "$IDX"
+        repo_ready || exit 1
+        restore_current "$2" "$3"
+        exit $?
+        ;;
+    --prune-only)
+        RC_ALL=0
+        for (( i = 0; i < N_REPOS; i++ )); do
+            use_repo "$i"
+            repo_ready || {{ RC_ALL=1; continue; }}
+            [[ -n "${{BORG_REPO:-}}" ]] && {{
+{borg_unlock_bash('"' + _bash_dq(str(HOOKS_DIR)) + '/borg-backup-$JOB_SLUG.unlock"', "borg", "            ", raw=True)}
+            }}
+            log_line "Running manual prune for '$JOB_SLUG' on $TARGET_NAME..."
+            prune_current || RC_ALL=1
+        done
+        exit $RC_ALL
+        ;;
+esac
+
+require_source
+
+{pre_hook_bash(str(HOOKS_DIR) + '/$(basename "$0" .sh).pre.sh')}
+OK_REPOS=()
+FAILED_REPOS=()
+NOTES=""
+for (( i = 0; i < N_REPOS; i++ )); do
+    use_repo "$i"
+    if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then
+        log_line "SKIPPED $TARGET_NAME: $CRUMB_INFO"
+        notify_discord "🛑 {label} Backup: wrong or missing drive" 15105570 "$TARGET_NAME: $CRUMB_INFO"
+        FAILED_REPOS+=("$TARGET_NAME (wrong or missing drive)")
+        continue
+    fi
+    if ! repo_ready create; then
+        FAILED_REPOS+=("$TARGET_NAME (can't open)")
+        continue
+    fi
+    log_line "Starting {label} backup ($((i + 1))/$N_REPOS): $SOURCE_DIR -> $TARGET_NAME"
+    BACKUP_NOTE=""
+    backup_current
+    RC=$?
+    if (( RC != 0 )); then
+        log_line "ERROR: {label} backup to $TARGET_NAME failed (exit code $RC)."
+        notify_discord "⚠️ {label} Backup Failed" 15158332 "$(tail -n 8 "$RUN_LOG")"
+        FAILED_REPOS+=("$TARGET_NAME (exit $RC)")
+        continue
+    fi
+    [[ -n "$BACKUP_NOTE" ]] && NOTES+=$'\\n'"$TARGET_NAME: $BACKUP_NOTE"
+    prune_current || log_line "WARNING: pruning old {kind_word} on $TARGET_NAME failed (the backup itself succeeded)."
+    [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -f "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
+        && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
+    OK_REPOS+=("$TARGET_NAME")
+done
+
+SUMMARY="Backed up to ${{#OK_REPOS[@]}} of $N_REPOS destination(s)."
+for R in "${{OK_REPOS[@]}}"; do SUMMARY+=$'\\n'"✓ $R"; done
+for R in "${{FAILED_REPOS[@]}}"; do SUMMARY+=$'\\n'"✗ $R"; done
+SUMMARY+="$NOTES"
+if (( ${{#FAILED_REPOS[@]}} > 0 )); then
+    log_line "{label} backup '$JOB_SLUG' finished with errors: $SUMMARY"
+    notify_discord "⚠️ {label} Backup Partly Failed" 15158332 "$SUMMARY"
+    exit 1
+fi
+log_line "Completed {label} backup '$JOB_SLUG': $SUMMARY"
+notify_discord "✅ {label} Backup Completed" 3066993 "$SUMMARY"
+exit 0
+"""
+
+
+def _borg_script_body(job: dict) -> str:
+    slug = job["name"]
+    excludes = [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
+    exclude_flags = "".join(f'        --exclude "{_bash_dq(ex)}" \\\n' for ex in excludes)
+    repos = restic_repos(job)
+    prefixes = [r.get("tag") or slug for r in repos]   # a merged-in repository keeps its old job's archive names
+    keeps = [" ".join(str(int(r.get(k, job.get(k, d)))) for k, d in (("keep_daily", 7), ("keep_weekly", 4),
+                                                                     ("keep_monthly", 6))) for r in repos]
+    return f"""
+JOB_SLUG="{slug}"
+REPOS=({_bash_array([r['repo'] for r in repos])})
+PASS_FILES=({_bash_array([r['password_file'] for r in repos])})
+ALLOW_INITS=({" ".join("0" if r.get("import_existing") else "1" for r in repos)})   # 0 = existing: never init
+PREFIXES=({_bash_array(prefixes)})   # archive names per repository: <prefix>-<date>
+KEEPS=({_bash_array(keeps)})   # daily weekly monthly, per repository
+N_REPOS=${{#REPOS[@]}}
+# Never block on interactive questions inside a timer.
+export BORG_RSH="ssh -o BatchMode=yes"
+export BORG_RELOCATED_REPO_ACCESS_IS_OK=yes
+KEEP_DAILY={int(job.get('keep_daily', 7))}
+KEEP_WEEKLY={int(job.get('keep_weekly', 4))}
+KEEP_MONTHLY={int(job.get('keep_monthly', 6))}
+
+use_repo() {{
+    export BORG_REPO="${{REPOS[$1]}}"
+    export BORG_PASSPHRASE="$(cat "${{PASS_FILES[$1]}}" 2>/dev/null)"
+    ALLOW_INIT="${{ALLOW_INITS[$1]}}"
+    TARGET_NAME="$BORG_REPO"
+    PREFIX="${{PREFIXES[$1]:-{slug}}}"
+    read -r KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY <<<"${{KEEPS[$1]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY}}"
+}}
+
+repo_ready() {{
+    local OUT RC
+    OUT=$(borg info "$BORG_REPO" 2>&1 >/dev/null)
+    RC=$?
+    [[ $RC -eq 0 ]] && return 0
+    if grep -qi "does not exist" <<< "$OUT"; then
+        if [[ "$1" == "create" && "$ALLOW_INIT" == "1" ]]; then
+            log_line "Initializing new Borg repository at $BORG_REPO (repokey-blake2)..."
+            if borg init --encryption=repokey-blake2 "$BORG_REPO" >>"$RUN_LOG" 2>&1; then
+                return 0
+            fi
+            notify_discord "⚠️ Borg Init Failed" 15158332 "$(tail -n 5 "$RUN_LOG")"
+            return 1
+        fi
+        log_line "Borg repository $BORG_REPO does not exist (yet)."
+        return 1
+    fi
+    log_line "ERROR: cannot open Borg repository $BORG_REPO (exit $RC): $OUT"
+    notify_discord "⚠️ Borg Repository Unreachable" 15158332 "$OUT"
+    return 1
+}}
+
+backup_current() {{
+    borg create --stats --compression zstd,6 --exclude-caches \\
+        --exclude "*/.sync" --exclude "*/{CRUMB_NAME}" \\
+{exclude_flags}        "$BORG_REPO::$PREFIX-{{now:%Y-%m-%dT%H:%M:%S}}" "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
+    local RC=$?
+    # borg: 0 = ok, 1 = warning (e.g. a file changed while reading), >=2 = error
+    (( RC == 1 )) && BACKUP_NOTE="finished with warnings — see log"
+    (( RC >= 2 )) && return $RC
+    return 0
+}}
+
+prune_current() {{
+    # Only this job's archives (prefix match) are pruned; others in a shared repo are untouched.
+    log_line "Applying retention on $BORG_REPO (daily=$KEEP_DAILY, weekly=$KEEP_WEEKLY, monthly=$KEEP_MONTHLY)..."
+    borg prune --list --glob-archives "$PREFIX-*" \\
+        --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY" >>"$RUN_LOG" 2>&1
+    local RC=$?
+    borg compact "$BORG_REPO" >>"$RUN_LOG" 2>&1
+    return $RC
+}}
+
+list_current() {{ borg list "$BORG_REPO"; }}
+restore_current() {{ cd "$2" && borg extract --list "$BORG_REPO::$1"; }}
+""" + _engine_driver("Borg", "archives")
+
+
+def kopia_config_path(job: dict, repo: str) -> Path:
+    """Kopia keeps one connection file per repository; the main one keeps its original name."""
+    if repo == job.get("repo"):
+        return CONFIG_DIR / "kopia" / f"{job['name']}.config"
+    return CONFIG_DIR / "kopia" / f"{job['name']}--{slugify(repo, 'repo')}.config"
+
+
+def _kopia_script_body(job: dict) -> str:
+    slug = job["name"]
+    excludes = [".sync", CRUMB_NAME] + [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
+    ignore_flags = " ".join(f'--add-ignore "{_bash_dq(ex)}"' for ex in excludes)
+    repos = restic_repos(job)
+    return f"""
+JOB_SLUG="{slug}"
+REPOS=({_bash_array([r['repo'] for r in repos])})
+PASS_FILES=({_bash_array([r['password_file'] for r in repos])})
+CONFIGS=({_bash_array([str(kopia_config_path(job, r['repo'])) for r in repos])})
+ALLOW_CREATES=({" ".join("0" if r.get("import_existing") else "1" for r in repos)})   # 0 = existing: never create
+N_REPOS=${{#REPOS[@]}}
+export KOPIA_CHECK_FOR_UPDATES=false
+
+use_repo() {{
+    export KOPIA_CONFIG_PATH="${{CONFIGS[$1]}}"
+    export KOPIA_PASSWORD="$(cat "${{PASS_FILES[$1]}}" 2>/dev/null)"
+    REPO_SPEC="${{REPOS[$1]}}"
+    ALLOW_CREATE="${{ALLOW_CREATES[$1]}}"
+    TARGET_NAME="$REPO_SPEC"
+    mkdir -p "$(dirname "$KOPIA_CONFIG_PATH")"
+    if [[ "$REPO_SPEC" == rclone:* ]]; then
+        REPO_ARGS=(rclone --remote-path="${{REPO_SPEC#rclone:}}")
+    else
+        REPO_ARGS=(filesystem --path="$REPO_SPEC")
+    fi
+}}
+
+repo_ready() {{
+    kopia repository status >/dev/null 2>&1 && return 0
+    local OUT
+    OUT=$(kopia repository connect "${{REPO_ARGS[@]}}" 2>&1) && return 0
+    if grep -qi "not initialized" <<< "$OUT"; then
+        if [[ "$1" == "create" && "$ALLOW_CREATE" == "1" ]]; then
+            log_line "Creating new Kopia repository at $REPO_SPEC..."
+            [[ "$REPO_SPEC" != rclone:* ]] && mkdir -p "$REPO_SPEC"
+            if kopia repository create "${{REPO_ARGS[@]}}" >>"$RUN_LOG" 2>&1; then
+                return 0
+            fi
+            notify_discord "⚠️ Kopia Repository Create Failed" 15158332 "$(tail -n 5 "$RUN_LOG")"
+            return 1
+        fi
+        log_line "Kopia repository at $REPO_SPEC is not initialised."
+        return 1
+    fi
+    log_line "ERROR: cannot connect to Kopia repository $REPO_SPEC: $OUT"
+    notify_discord "⚠️ Kopia Repository Unreachable" 15158332 "$OUT"
+    return 1
+}}
+
+backup_current() {{
+    local S
+    for S in "${{SOURCE_DIRS[@]}}"; do   # Kopia keeps a policy and snapshot history per folder
+        kopia policy set "$S" --keep-latest 1 --keep-hourly 0 \\
+            --keep-daily {int(job.get('keep_daily', 7))} --keep-weekly {int(job.get('keep_weekly', 4))} \\
+            --keep-monthly {int(job.get('keep_monthly', 6))} --keep-annual 0 --clear-ignore >>"$RUN_LOG" 2>&1
+        kopia policy set "$S" {ignore_flags} >>"$RUN_LOG" 2>&1
+    done
+    kopia snapshot create "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
+}}
+
+prune_current() {{
+    local S RC=0
+    for S in "${{SOURCE_DIRS[@]}}"; do
+        kopia snapshot expire "$S" --delete >>"$RUN_LOG" 2>&1 || RC=$?
+    done
+    kopia maintenance run >>"$RUN_LOG" 2>&1
+    return $RC
+}}
+
+list_current() {{ kopia snapshot list --all --json; }}
+restore_current() {{ kopia snapshot restore "$1" "$2"; }}
+""" + _engine_driver("Kopia", "snapshots")
+
+
+def _tar_script_body(job: dict) -> str:
+    slug = job["name"]
+    comp = job.get("compression", "zstd")
+    ext, comp_cmd, _ = TAR_COMPRESSION.get(comp, TAR_COMPRESSION["zstd"])
+    encrypt = bool(job.get("encrypt"))
+    full_ext = f".tar{ext}{'.gpg' if encrypt else ''}"
+    excludes = [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
+    exclude_flags = " ".join(f'--exclude="{_bash_dq(ex)}"' for ex in excludes)
+    repos = restic_repos(job)
+    dests = [r["repo"] for r in repos]
+    prefixes = [r.get("tag") or slug for r in repos]   # a merged-in destination keeps its old job's file names
+    pats = ["^" + re.sub(r"([.\[\]()*+?^$|{}\\])", r"\\\1", p) +
+            "-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}[.](tar|tgz)" for p in prefixes]
+    keeps = [str(max(1, int(r.get("keep_last", job.get("keep_last", 5))))) for r in repos]
+    return f"""
+JOB_SLUG="{slug}"
+DESTS=({_bash_array(dests)})
+PREFIXES=({_bash_array(prefixes)})
+PATTERNS=({" ".join(shlex.quote(x) for x in pats)})
+KEEP_LASTS=({" ".join(keeps)})
+N_REPOS=${{#DESTS[@]}}
+KEEP_LAST={max(1, int(job.get('keep_last', 5)))}
+EXT="{full_ext}"
+COMPRESS_CMD="{comp_cmd}"
+ENCRYPT={1 if encrypt else 0}
+PASS_FILE="{_bash_dq(job.get('password_file', ''))}"
+BUILT_TARGET=""   # the archive made for the first destination this run; the others get a copy of it
+
+use_repo() {{
+    DEST="${{DESTS[$1]}}"
+    TARGET_NAME="$DEST"
+    PREFIX="${{PREFIXES[$1]:-$JOB_SLUG}}"
+    NAME_PATTERN="${{PATTERNS[$1]}}"
+    KEEP_LAST="${{KEEP_LASTS[$1]:-$KEEP_LAST}}"
+}}
+is_remote() {{ [[ "$DEST" != /* && "$DEST" == *:* ]]; }}
+dest_path() {{
+    if [[ "$DEST" == *: ]]; then echo "$DEST$1"; else echo "${{DEST%/}}/$1"; fi
+}}
+repo_ready() {{
+    if is_remote; then
+        [[ "$1" == "create" ]] && rclone mkdir "$DEST" >>"$RUN_LOG" 2>&1
+        if ! rclone lsf --max-depth 1 "$DEST" >/dev/null 2>>"$RUN_LOG"; then
+            log_line "ERROR: can't reach $DEST"
+            notify_discord "⚠️ Tar Destination Unreachable" 15158332 "Can't reach $DEST"
+            return 1
+        fi
+    elif [[ "$1" == "create" ]]; then
+        mkdir -p "$DEST" || return 1
+    elif [[ ! -d "$DEST" ]]; then
+        log_line "$DEST does not exist."
+        return 1
+    fi
+    return 0
+}}
+list_archives() {{
+    if is_remote; then
+        rclone lsf --files-only "$DEST" 2>/dev/null
+    else
+        ls -1 "$DEST" 2>/dev/null
+    fi | grep -E "$NAME_PATTERN" | sort
+}}
+decompressor() {{
+    case "${{1%.gpg}}" in
+        *.zst) echo "zstd -dc" ;;
+        *.gz|*.tgz) echo "gzip -dc" ;;
+        *.xz) echo "xz -dc" ;;
+        *.bz2) echo "bzip2 -dc" ;;
+        *) echo "cat" ;;
+    esac
+}}
+encrypt_stream() {{
+    if [[ "$ENCRYPT" == "1" ]]; then
+        gpg --batch --yes --pinentry-mode loopback --passphrase-file "$PASS_FILE" --symmetric --cipher-algo AES256 -o -
+    else
+        cat
+    fi
+}}
+decrypt_stream() {{
+    if [[ "$1" == *.gpg ]]; then
+        gpg --batch --yes --pinentry-mode loopback --passphrase-file "$PASS_FILE" -d
+    else
+        cat
+    fi
+}}
+fetch_archive() {{
+    if is_remote; then rclone cat "$(dest_path "$1")"; else cat "$(dest_path "$1")"; fi
+}}
+prune_current() {{
+    local ALL N A
+    mapfile -t ALL < <(list_archives)
+    N=${{#ALL[@]}}
+    if (( N > KEEP_LAST )); then
+        for A in "${{ALL[@]:0:N-KEEP_LAST}}"; do
+            log_line "Removing old archive $A from $DEST"
+            if is_remote; then rclone deletefile "$(dest_path "$A")" >>"$RUN_LOG" 2>&1; else rm -f "$(dest_path "$A")"; fi
+        done
+    fi
+    return 0
+}}
+list_current() {{ list_archives; }}
+restore_current() {{ fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -x -C "$2"; }}
+
+# One folder: stored as <name>/... (as before). Several: stored by full path (home/you/Photos/...),
+# so folders with the same name can't collide and a restore shows where each came from.
+TAR_ARGS=()
+if (( ${{#SOURCE_DIRS[@]}} == 1 )); then
+    ONE="${{SOURCE_DIRS[0]%/}}"
+    TAR_ARGS=(-C "$(dirname "$ONE")" --exclude="$(basename "$ONE")/.sync" --exclude="$(basename "$ONE")/{CRUMB_NAME}" "$(basename "$ONE")")
+else
+    TAR_ARGS=(-C /)
+    for S in "${{SOURCE_DIRS[@]}}"; do R="${{S%/}}"; TAR_ARGS+=(--exclude="${{R#/}}/.sync" --exclude="${{R#/}}/{CRUMB_NAME}"); done
+    for S in "${{SOURCE_DIRS[@]}}"; do R="${{S%/}}"; TAR_ARGS+=("${{R#/}}"); done
+fi
+
+# The first destination gets the archive written straight there (no big local temp copy); every other
+# destination gets a copy of that file — the folders are packed, compressed and encrypted only once.
+STAMP=$(date +%Y-%m-%d_%H-%M-%S)
+backup_current() {{
+    local NAME TARGET TAR_ERR RCS TAR_RC PIPE_FAIL R
+    NAME="$PREFIX-$STAMP$EXT"
+    TARGET=$(dest_path "$NAME")
+    if [[ -n "$BUILT_TARGET" ]]; then
+        log_line "Copying the archive made for the first destination → $TARGET"
+        if [[ "$BUILT_TARGET" == /* ]] && ! is_remote; then
+            cp -- "$BUILT_TARGET" "$TARGET.partial" && mv -- "$TARGET.partial" "$TARGET" && {{ BACKUP_NOTE="copied $NAME"; return 0; }}
+        elif command -v rclone >/dev/null 2>&1; then
+            rclone copyto "$BUILT_TARGET" "$TARGET" >>"$RUN_LOG" 2>&1 && {{ BACKUP_NOTE="copied $NAME"; return 0; }}
+        fi
+        log_line "Copying failed — making the archive for $DEST from the folders instead."
+    fi
+    TAR_ERR=$(mktemp)
+    if is_remote; then
+        tar {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
+            | $COMPRESS_CMD | encrypt_stream | rclone rcat "$TARGET" 2>>"$RUN_LOG"
+        RCS=("${{PIPESTATUS[@]}}")
+    else
+        tar {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
+            | $COMPRESS_CMD | encrypt_stream > "$TARGET.partial"
+        RCS=("${{PIPESTATUS[@]}}")
+    fi
+    cat "$TAR_ERR" >> "$RUN_LOG"; rm -f "$TAR_ERR"
+    TAR_RC=${{RCS[0]}}
+    PIPE_FAIL=0
+    for R in "${{RCS[@]:1}}"; do (( R != 0 )) && PIPE_FAIL=1; done
+    # GNU tar: 1 = some files changed while being archived (archive still usable), 2 = fatal
+    if (( TAR_RC > 1 || PIPE_FAIL )); then
+        if is_remote; then rclone deletefile "$TARGET" >/dev/null 2>&1; else rm -f "$TARGET.partial"; fi
+        return 1
+    fi
+    is_remote || mv "$TARGET.partial" "$TARGET"
+    [[ -z "$BUILT_TARGET" ]] && BUILT_TARGET="$TARGET"
+    BACKUP_NOTE="created $NAME"
+    (( TAR_RC == 1 )) && BACKUP_NOTE="$BACKUP_NOTE (some files changed while archiving)"
+    return 0
+}}
+""" + _engine_driver("Tar", "archives")
+
+
+def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
+    engine = job["engine"]
+    slug = job["name"]
+    SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    log_dir = backup_logs_dir(engine)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    unit_base = backup_unit_base(engine, slug)
+    body = {"borg": _borg_script_body, "kopia": _kopia_script_body, "tar": _tar_script_body}[engine](job)
+    label = BACKUP_ENGINES[engine]["label"]
+    script = _backup_script_preamble(
+        label, slug, unit_base, job_sources(job), ", ".join(r["repo"] for r in restic_repos(job)),
+        job_webhook(state, job), log_dir
+    ) + crumb_bash(engine, job) + body
+    script_path = backup_script_path(engine, slug)
+    script_path.write_text(script)
+    script_path.chmod(0o700)  # holds no secrets itself, but reads the password file
+    return _write_user_backup_units(
+        unit_base, f"{label} Backup ({slug})", script_path,
+        job.get("schedule", "manual"), bool(job.get("timer_enabled", True)),
+    )
+
+
+def format_kopia_listing(raw: str) -> tuple[str, str]:
+    try:
+        items = json.loads(raw)
+    except json.JSONDecodeError:
+        return raw, ""
+    lines = []
+    newest = ""
+    for it in sorted(items, key=lambda x: x.get("startTime", "")):
+        obj = (it.get("rootEntry") or {}).get("obj", "?")
+        src = it.get("source") or {}
+        size = ((it.get("rootEntry") or {}).get("summ") or {}).get("size")
+        size_s = _format_bytes(float(size)) if isinstance(size, (int, float)) else "-"
+        lines.append(f"{obj}  {it.get('startTime', '')[:19]}  {src.get('userName', '')}@{src.get('host', '')}:{src.get('path', '')}  {size_s}")
+        newest = obj
+    return "\n".join(lines) or "No snapshots in this repository yet.", newest
+
+
+def format_restore_listing(kind: str, raw: str) -> tuple[str, str]:
+    if kind == "restic":
+        return raw or "No snapshots found.", "latest"
+    if kind == "kopia":
+        return format_kopia_listing(raw)
+    lines = [ln for ln in raw.splitlines() if ln.strip()]
+    if not lines:
+        return "Nothing found.", ""
+    default = lines[-1].split()[0] if kind == "borg" else lines[-1].strip()
+    return raw, default
+
+
+# --- EXISTING-REPOSITORY CHECK (run before saving a job) ---
+# Without a password a probe still learns whether a repository is there: it tries a dummy
+# password, and "wrong password" then means "something exists here".
+PROBE_DUMMY_PASSWORD = "backupmanager-probe-not-the-real-password"
+PROBE_TIMEOUT = 90
+
+
+def read_password_file(path: str) -> str | None:
+    p = Path(os.path.expanduser(path)) if path else None
+    if not p or not p.is_file():
+        return None
+    try:
+        lines = p.read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    return lines[0].rstrip("\r") if lines else ""
+
+
+def _probe_run(cmd: list[str], env: dict, data: bytes | None = None) -> tuple[int, str]:
+    try:
+        res = subprocess.run(
+            cmd, env=env, input=data, stdin=None if data is not None else subprocess.DEVNULL,
+            capture_output=True, timeout=PROBE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return -1, "timed out"
+    except OSError as e:
+        return -1, str(e)
+    out = (res.stderr or b"").decode("utf-8", "replace") + (res.stdout or b"").decode("utf-8", "replace")
+    return res.returncode, out
+
+
+def _last_line(text: str) -> str:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return lines[-1][:200] if lines else "unknown error"
+
+
+def probe_repository(kind: str, repo: str, password: str | None, encrypt: bool = False) -> tuple[str, str]:
+    """Look at a backup location before a job is saved.
+
+    Returns (state, detail) where state is one of:
+      ok       repository exists and the password unlocks it
+      exists   repository exists (no password was available to test)
+      badpass  repository exists and the password is wrong
+      missing  nothing there yet (a new repository will be created)
+      error    couldn't tell (unreachable, tool error) — detail says why
+      skipped  nothing to check (tool not installed, unencrypted tar)
+    """
+    pw = password if password else PROBE_DUMMY_PASSWORD
+    tested = bool(password)
+
+    if kind == "restic":
+        if not shutil.which("restic"):
+            return "skipped", "restic is not installed"
+        env = {k: v for k, v in os.environ.items() if k not in ("RESTIC_PASSWORD_FILE", "RESTIC_PASSWORD_COMMAND")}
+        env.update(RESTIC_REPOSITORY=repo, RESTIC_PASSWORD=pw)
+        rc, out = _probe_run(["restic", "cat", "config"], env)
+        low = out.lower()
+        if rc == 0:
+            return "ok", ""
+        if rc == 10 or "does not exist" in low or "is there a repository" in low:
+            return "missing", ""
+        if rc == 12 or "wrong password" in low or "no key found" in low:
+            return ("badpass" if tested else "exists"), ""
+        return "error", _last_line(out)
+
+    if kind == "borg":
+        if not shutil.which("borg"):
+            return "skipped", "borg is not installed"
+        env = {k: v for k, v in os.environ.items() if k not in ("BORG_PASSCOMMAND", "BORG_PASSPHRASE_FD")}
+        env.update(
+            BORG_PASSPHRASE=pw,
+            BORG_RSH="ssh -o BatchMode=yes",
+            BORG_RELOCATED_REPO_ACCESS_IS_OK="yes",
+            BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK="yes",
+            BORG_DISPLAY_PASSPHRASE="no",
+        )
+        rc, out = _probe_run(["borg", "info", repo], env)
+        low = out.lower()
+        if rc == 0:
+            return "ok", ""
+        if "does not exist" in low:
+            return "missing", ""
+        if "incorrect" in low and "passphrase" in low:
+            return ("badpass" if tested else "exists"), ""
+        return "error", _last_line(out)
+
+    if kind == "kopia":
+        if not shutil.which("kopia"):
+            return "skipped", "kopia is not installed"
+        if repo.startswith("rclone:"):
+            args = ["rclone", f"--remote-path={repo[len('rclone:'):]}"]
+        else:
+            if not Path(os.path.expanduser(repo)).exists():
+                return "missing", ""
+            args = ["filesystem", f"--path={os.path.expanduser(repo)}"]
+        with tempfile.TemporaryDirectory(prefix="backupmanager-kopia-probe-") as td:
+            cfg = os.path.join(td, "probe.config")
+            env = dict(os.environ, KOPIA_PASSWORD=pw, KOPIA_CHECK_FOR_UPDATES="false")
+            rc, out = _probe_run(
+                ["kopia", "repository", "connect", *args, "--config-file", cfg,
+                 "--cache-directory", os.path.join(td, "cache")], env,
+            )
+            if rc == 0:
+                _probe_run(["kopia", "repository", "disconnect", "--config-file", cfg], env)
+                return "ok", ""
+        low = out.lower()
+        if "not initialized" in low:
+            return "missing", ""
+        if "password" in low and ("invalid" in low or "incorrect" in low):
+            return ("badpass" if tested else "exists"), ""
+        return "error", _last_line(out)
+
+    if kind == "tar":
+        if not encrypt:
+            return "skipped", ""
+        if is_rclone_remote(repo):
+            if not shutil.which("rclone"):
+                return "skipped", "rclone is not installed"
+            rc, out = _probe_run(["rclone", "lsf", "--files-only", repo], dict(os.environ))
+            if rc != 0:
+                low = out.lower()
+                return ("missing", "") if "not found" in low else ("error", _last_line(out))
+            names = out.splitlines()
+        else:
+            d = Path(os.path.expanduser(repo))
+            names = [p.name for p in d.iterdir()] if d.is_dir() else []
+        encrypted = sorted(n.strip() for n in names if re.search(r"\.tar(\.[a-z0-9]+)?\.gpg$", n.strip()))
+        if not encrypted:
+            return "missing", ""
+        if not tested:
+            return "exists", f"{len(encrypted)} encrypted archive(s)"
+        if not shutil.which("gpg"):
+            return "skipped", "gpg is not installed, so the password couldn't be tested"
+        newest = encrypted[-1]
+        if is_rclone_remote(repo):
+            try:
+                head = subprocess.run(["rclone", "cat", "--head", "65536", join_location(repo, newest)],
+                                      capture_output=True, timeout=PROBE_TIMEOUT).stdout
+            except Exception as e:
+                return "error", str(e)
+        else:
+            with open(Path(os.path.expanduser(repo)) / newest, "rb") as fh:
+                head = fh.read(65536)
+        with tempfile.NamedTemporaryFile("w", delete=False) as pf:
+            pf.write(pw)
+            pass_path = pf.name
+        try:
+            os.chmod(pass_path, 0o600)
+            # Only the start of the archive is fed in: a wrong passphrase fails immediately with
+            # "bad session key"; the right one gets past that and then just hits the truncation.
+            _, out = _probe_run(["gpg", "--batch", "--no-symkey-cache", "--pinentry-mode", "loopback",
+                                 "--passphrase-file", pass_path, "-d", "-o", "/dev/null"], dict(os.environ), head)
+        finally:
+            os.unlink(pass_path)
+        low = out.lower()
+        if "bad session key" in low or "bad passphrase" in low:
+            return "badpass", ""
+        return "ok", ""
+
+    return "skipped", ""
+
+

@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+APP_VERSION = "2026.12.06.45"  # shown in the title bar and by --version; bump on every release
+if "--version" in sys.argv[1:]:
+    print(f"backupmanager {APP_VERSION}")
+    sys.exit(0)
+
+# --- STARTUP BOOTSTRAPPER (ONLY ENSURES PYTHON/TEXTUAL CAN RUN THE TUI) ---
+# The rest of this file uses PEP 604 annotations (`str | None`) that are evaluated at
+# definition time, so anything older than 3.10 crashes with a TypeError after bootstrap.
+MIN_PYTHON = (3, 10)
+if sys.version_info < MIN_PYTHON:
+    print(
+        f"ERROR: backupmanager needs Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+ "
+        f"(found {sys.version_info.major}.{sys.version_info.minor}).",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+# The project was renamed from "rclone-tui"/"rclone-manager" to "backupmanager". Move an existing
+# config folder once and leave a link at the old name: generated scripts and the venv contain
+# absolute paths into it (password files, kopia configs), and those must keep working.
+_LEGACY_CONFIG_DIR = Path.home() / ".config" / "rclone-tui"
+APP_CONFIG_DIR = Path.home() / ".config" / "backupmanager"
+if _LEGACY_CONFIG_DIR.is_dir() and not _LEGACY_CONFIG_DIR.is_symlink() and not APP_CONFIG_DIR.exists():
+    try:
+        _LEGACY_CONFIG_DIR.rename(APP_CONFIG_DIR)
+        _LEGACY_CONFIG_DIR.symlink_to(APP_CONFIG_DIR)
+    except OSError:
+        APP_CONFIG_DIR = _LEGACY_CONFIG_DIR  # couldn't move it: keep using the old folder
+VENV_DIR = APP_CONFIG_DIR / "venv"
+VENV_PYTHON = VENV_DIR / "bin" / "python3"
+
+
+def _confirm(prompt: str) -> bool:
+    if not sys.stdin.isatty():
+        return False
+    try:
+        return input(f"{prompt} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def _has_modern_textual(python_bin: str) -> bool:
+    res = subprocess.run(
+        [
+            python_bin,
+            "-c",
+            "from textual import work; from textual.widgets import Select, TextArea",
+        ],
+        capture_output=True,
+    )
+    return res.returncode == 0
+
+
+def _try_build_venv() -> bool:
+    shutil.rmtree(VENV_DIR, ignore_errors=True)
+    VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(
+        [sys.executable, "-m", "venv", str(VENV_DIR)],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        shutil.rmtree(VENV_DIR, ignore_errors=True)
+        return False
+    pip_res = subprocess.run(
+        [str(VENV_PYTHON), "-m", "pip", "install", "--quiet", "--upgrade", "textual"],
+    )
+    if pip_res.returncode != 0 or not _has_modern_textual(str(VENV_PYTHON)):
+        shutil.rmtree(VENV_DIR, ignore_errors=True)
+        return False
+    return True
+
+
+def _bootstrap_textual() -> None:
+    try:
+        from textual import work  # noqa: F401
+        from textual.widgets import Select, TextArea  # noqa: F401
+        return
+    except Exception:
+        pass
+
+    if "--bootstrapped" in sys.argv:
+        print(
+            "ERROR: Could not load 'textual' after automatic setup.\n"
+            "Install Python's venv + pip (Debian/Ubuntu: python3-venv, Fedora/RHEL: python3-pip, "
+            "Arch: python-pip), then: rm -rf ~/.config/backupmanager/venv",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if VENV_PYTHON.exists() and _has_modern_textual(str(VENV_PYTHON)):
+        os.execv(str(VENV_PYTHON), [str(VENV_PYTHON), sys.argv[0], "--bootstrapped", *sys.argv[1:]])
+
+    print("First-run setup: installing 'textual' TUI library...", flush=True)
+
+    if _try_build_venv():
+        os.execv(str(VENV_PYTHON), [str(VENV_PYTHON), sys.argv[0], "--bootstrapped", *sys.argv[1:]])
+
+    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}-venv"
+    venv_install: list[list[str]] = []
+    if shutil.which("apt-get"):
+        venv_install = [
+            ["sudo", "apt-get", "update"],
+            ["sudo", "apt-get", "install", "-y", py_ver, "python3-venv"],
+        ]
+    elif shutil.which("dnf"):
+        # Fedora/RHEL ship venv in python3 itself; ensurepip needs the pip wheel package.
+        venv_install = [["sudo", "dnf", "install", "-y", "python3-pip"]]
+    elif shutil.which("pacman"):
+        venv_install = [["sudo", "pacman", "-S", "--needed", "--noconfirm", "python-pip"]]
+    elif shutil.which("zypper"):
+        venv_install = [["sudo", "zypper", "install", "-y", "python3-virtualenv"]]
+    elif shutil.which("apk"):
+        venv_install = [["sudo", "apk", "add", "py3-virtualenv", "py3-pip"]]
+
+    if venv_install:
+        print("Python's venv module is missing. The following will be run:")
+        for cmd in venv_install:
+            print("  " + " ".join(cmd))
+        if _confirm("Install it now?"):
+            for cmd in venv_install:
+                subprocess.run(cmd, check=False)
+            if _try_build_venv():
+                os.execv(str(VENV_PYTHON), [str(VENV_PYTHON), sys.argv[0], "--bootstrapped", *sys.argv[1:]])
+
+    pip_cmd = [sys.executable, "-m", "pip", "install", "--user", "--upgrade", "textual"]
+    print("Fallback: install 'textual' into your user site-packages:\n  " + " ".join(pip_cmd))
+    if not _confirm("Run it?"):
+        print("Aborted: 'textual' is required to run the TUI.", file=sys.stderr)
+        sys.exit(1)
+    res = subprocess.run(pip_cmd, check=False)
+    if res.returncode != 0:
+        # Newer distros mark the system Python as externally managed (PEP 668).
+        subprocess.run([*pip_cmd, "--break-system-packages"], check=False)
+    os.execv(sys.executable, [sys.executable, sys.argv[0], "--bootstrapped", *sys.argv[1:]])
+
+
+_bootstrap_textual()
+sys.argv = [arg for arg in sys.argv if arg != "--bootstrapped"]
+
+# 🎬 Demo mode: made-up data in a throw-away home folder; every outside command is answered with canned text, so
+# nothing on this computer is read or changed. (--screenshots also saves a picture of the main pages.)
+DEMO = "--demo" in sys.argv[1:] or "--screenshots" in sys.argv[1:] or os.environ.get("BM_DEMO") == "1"
+if DEMO:
+    import tempfile as _tf
+    _demo_home = os.environ.get("BM_DEMO_HOME") or _tf.mkdtemp(prefix="backupmanager-demo-")
+    os.environ.update(HOME=_demo_home, USER="alex", LOGNAME="alex", BM_DEMO="1", BM_DEMO_HOME=_demo_home)
+
+import asyncio
+import concurrent.futures
+import copy
+import contextlib
+import errno
+import fnmatch
+import faulthandler
+import hashlib
+import html
+import io
+import ipaddress
+import json
+import re
+import secrets
+import shlex
+import signal
+import socket
+import tarfile
+import threading
+import tempfile
+import uuid
+import time
+import urllib.request
+from collections import deque
+from contextlib import contextmanager
+from datetime import datetime
+
+from textual import events, work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.coordinate import Coordinate
+from textual.css.query import NoMatches
+from textual.screen import ModalScreen
+
+try:  # Themes arrived in Textual 0.86; older installs still run, just without the picker.
+    from textual.theme import Theme
+except Exception:  # pragma: no cover
+    Theme = None
+from textual.widgets import (
+    Button,
+    Checkbox,
+    ContentSwitcher,
+    DataTable,
+    Footer,
+    Header,
+    Input,
+    Label,
+    Markdown,
+    RichLog,
+    Select,
+    ProgressBar,
+    Static,
+    TextArea,
+)
+
+# Debian/Ubuntu give non-root users a PATH without the sbin dirs, where zfs, zpool and
+# clonezilla live — without this they'd be reported "missing" even when installed.
+for _sbin in ("/usr/local/sbin", "/usr/sbin", "/sbin"):
+    if _sbin not in os.environ.get("PATH", "").split(":") and Path(_sbin).is_dir():
+        os.environ["PATH"] = os.environ.get("PATH", "") + ":" + _sbin
+

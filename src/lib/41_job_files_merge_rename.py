@@ -1,0 +1,374 @@
+# --- MAIN TUI APP ---
+# --- 📄 What each job made · ✋ hand-edit protection · 🩺 setup doctor ---
+GENERATED_DB = CONFIG_DIR / "generated.json"     # sha256 of every script / unit as backupmanager last wrote it
+HAND_EDIT_EVENTS: list[dict] = []                # for the app to tell you about (and offer to undo)
+
+
+def all_jobs(state: dict) -> list[tuple[str, dict]]:
+    return ([("restic", j) for j in state.get("restic_jobs", [])] +
+            [(j.get("engine", "borg"), j) for j in state.get("backup_jobs", [])] +
+            [("backrest", j) for j in state.get("backrest_jobs", [])] +
+            [("sync", j) for j in state.get("syncs", [])] +
+            [("mount", m) for m in state.get("mounts", [])] +
+            [("snapshot", j) for j in state.get("snapshot_jobs", [])] +
+            [("cfgbak", j) for j in state.get("cfgbak_jobs", [])])
+
+
+def job_title(kind: str, job: dict) -> str:
+    name = job.get("plan_id") or job.get("label") or job.get("name") or job.get("id") or "?"
+    return {"restic": "Restic job", "borg": "Borg job", "kopia": "Kopia job", "tar": "tar job",
+            "backrest": "Backrest plan", "sync": "Sync job", "mount": "Mount", "snapshot": "Snapshot schedule",
+            "cfgbak": "Config backup schedule"}.get(kind, kind) + f" '{name}'"
+
+
+def job_artifacts(state: dict, kind: str, job: dict) -> dict:
+    """Every plain file a job is made of, the cron lines it uses, and how to run it without backupmanager."""
+    files: list[dict] = []
+
+    def f(path, what, root=False, unit="", scope="", secret=False, main=True):
+        files.append({"path": str(path), "what": what, "root": root, "unit": unit, "scope": scope,
+                      "secret": secret, "main": main and not secret})
+    run, cron, logs = [], [], ""
+    sysd = Path("/etc/systemd/system")
+    if kind in ("restic", "borg", "kopia", "tar"):
+        name = job["name"]
+        base = f"restic-backup-{name}" if kind == "restic" else backup_unit_base(kind, name)
+        script = SCRIPTS_DIR / f"{base}.sh" if kind == "restic" else backup_script_path(kind, name)
+        f(script, "the backup script (does everything: backup, retention, notifications)")
+        f(SYSTEMD_USER_DIR / f"{base}.service", "systemd user service (runs the script)", unit=f"{base}.service",
+          scope="user")
+        f(SYSTEMD_USER_DIR / f"{base}.timer", "systemd user timer (the schedule)", unit=f"{base}.timer", scope="user")
+        for r in restic_repos(job):
+            f(r.get("password_file") or RESTIC_SECRETS_DIR / f"{name}.pass",
+              f"repository password for {r['repo']}", secret=True)
+        run = [f"systemctl --user start {base}.service      # run it now, like the timer does",
+               f"bash {shlex.quote(str(script))}               # or run the script directly",
+               f"systemctl --user list-timers {base}.timer     # when it runs next"]
+        logs = f"journalctl --user -u {base}.service   ·   {RESTIC_LOGS_DIR if kind == 'restic' else SCRIPTS_DIR / 'logs'}"
+    elif kind == "backrest":
+        base = br_unit_base(job)
+        f(ROOT_LIB_DIR / f"{base}.sh", "the backup script (runs as root)", root=True)
+        f(sysd / f"{base}.service", "systemd system service", root=True, unit=f"{base}.service", scope="system")
+        f(sysd / f"{base}.timer", "systemd system timer (the schedule)", root=True, unit=f"{base}.timer",
+          scope="system")
+        f(BR_SECRET_DIR / f"{job['name']}.pass", "repository password (root only)", root=True, secret=True)
+        run = [f"sudo systemctl start {base}.service", f"sudo bash {ROOT_LIB_DIR / (base + '.sh')}"]
+        logs = f"sudo journalctl -u {base}.service"
+    elif kind == "sync":
+        script = sync_script_path(state, job)
+        trig = job.get("trigger", "manual")
+        f(script, "the sync script", root=trig == "cron-root")
+        if trig == "realtime":
+            u = sync_unit_name(job)
+            f(SYSTEMD_USER_DIR / u, "systemd user service (watches for changes)", unit=u, scope="user")
+        for root in ((False, True) if trig.startswith("cron") else ()):
+            rc, out = _run_quiet((["sudo", "-n"] if root else []) + ["crontab", "-l"], timeout=10)
+            lines = out.splitlines() if rc == 0 else []
+            for i, l in enumerate(lines):
+                if job["id"] in l or (i and CRON_MARK + job["id"] in lines[i - 1]):
+                    cron.append(("root: " if root else "") + l)
+        run = [("sudo " if trig == "cron-root" else "") + f"bash {shlex.quote(str(script))}"]
+        logs = f"{SCRIPTS_DIR / 'logs'}   ·   journalctl --user -u {sync_unit_name(job)}"
+    elif kind == "mount":
+        svc = job.get("unit_name") or f"rclone-mount-{job['name']}.service"
+        system = job.get("scope") == "system"
+        path = job.get("unit_path") or str((sysd if system else SYSTEMD_USER_DIR) / svc)
+        f(path, "systemd service that keeps the mount up", root=system, unit=svc, scope="system" if system else "user")
+        sc = "sudo systemctl" if system else "systemctl --user"
+        run = [f"{sc} start {svc}", f"{sc} status {svc}"]
+        logs = f"{'sudo journalctl' if system else 'journalctl --user'} -u {svc}"
+    elif kind == "snapshot":
+        base = snapshot_unit_base(job)
+        f(_snapshot_lib_dir(base) / f"{base}.sh", "the snapshot script (runs as root)", root=True)
+        f(sysd / f"{base}.service", "systemd system service", root=True, unit=f"{base}.service", scope="system")
+        f(sysd / f"{base}.timer", "systemd system timer (the schedule)", root=True, unit=f"{base}.timer",
+          scope="system")
+        run = [f"sudo systemctl start {base}.service"]
+        logs = f"sudo journalctl -u {base}.service"
+    elif kind == "cfgbak":
+        base = cfgbak_unit_base(job)
+        f(SYSTEMD_USER_DIR / f"{base}.service", "systemd user service", unit=f"{base}.service", scope="user")
+        f(SYSTEMD_USER_DIR / f"{base}.timer", "systemd user timer (the schedule)", unit=f"{base}.timer", scope="user")
+        f(CFGBAK_JOB_BIN, "the program it runs (a copy of backupmanager kept for scheduled config backups)",
+          main=False)
+        run = [f"systemctl --user start {base}.service"]
+        logs = f"journalctl --user -u {base}.service"
+    if kind in ("restic", "borg", "kopia", "tar", "backrest", "sync"):
+        hook = pre_hook_path(kind, job)
+        f(hook, "pre-backup steps (database dumps, stop containers, commands)", root=kind == "backrest", main=False)
+        for b, what in ((check_unit_base(kind, job), "repository check"), (drill_unit_base(kind, job), "restore drill")):
+            for d, root in ((SYSTEMD_USER_DIR, False), (sysd, True)):
+                for ext in ("service", "timer"):
+                    if (d / f"{b}.{ext}").exists():
+                        f(d / f"{b}.{ext}", f"{what} {ext}", root=root, unit=f"{b}.{ext}",
+                          scope="system" if root else "user", main=False)
+    for x in files:
+        x["exists"] = os.path.exists(x["path"]) if not x["root"] else (
+            os.path.exists(x["path"]) or _run_quiet(["sudo", "-n", "test", "-e", x["path"]], timeout=5)[0] == 0)
+    return {"files": files, "cron": cron, "run": run, "logs": logs}
+
+
+def artifacts_text(state: dict, kind: str, job: dict) -> str:
+    a = job_artifacts(state, kind, job)
+    db = _gen_db().get("hashes", {})
+    lines = [f"{job_title(kind, job)} is made of these plain files — they keep working without backupmanager:", ""]
+    for x in a["files"]:
+        if not x["exists"] and "pre-backup" in x["what"]:
+            continue
+        mark = "❌ missing  " if not x["exists"] else ("✋ edited   " if _hand_edited(x["path"], db) else "")
+        lines.append(f"  {mark}{x['path']}" + ("   (root)" if x["root"] else ""))
+        lines.append(f"      {x['what']}" + ("  — keep it private (chmod 600)" if x["secret"] else ""))
+    if job.get("crumbs"):
+        lines += ["", f"Breadcrumbs ({CRUMB_NAME} — they identify each place so a missing or moved one is caught):"]
+        for c in job["crumbs"]:
+            here = crumb_read(c["path"])
+            lines.append(f"  {'✅' if here and here.get('id') == c['id'] else '❓'} {c['role']}: {c['path']}")
+    if a["cron"]:
+        lines += ["", "Crontab lines:"] + [f"  {c}" for c in a["cron"]]
+    if a["run"]:
+        lines += ["", "Run it by hand:"] + [f"  {r}" for r in a["run"]]
+    if a["logs"]:
+        lines += ["", f"Logs: {a['logs']}"]
+    lines += ["", "Edit any of these by hand if you like — backupmanager notices, keeps a copy of your version "
+              "before it rewrites the file, and asks whether to put yours back."]
+    return "\n".join(lines)
+
+
+def _gen_db() -> dict:
+    try:
+        return json.loads(GENERATED_DB.read_text())
+    except (OSError, ValueError):
+        return {"hashes": {}, "pinned": {}}
+
+
+def _gen_save(db: dict) -> None:
+    try:
+        tmp = GENERATED_DB.with_suffix(".tmp")
+        tmp.write_text(json.dumps(db, indent=1))
+        os.replace(tmp, GENERATED_DB)
+    except OSError:
+        pass
+
+
+def _file_sha(path: str) -> str:
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _hand_edited(path: str, db_hashes: dict) -> bool:
+    h = db_hashes.get(path)
+    cur = _file_sha(path)
+    return bool(h and cur and cur != h)
+
+
+def _guarded_paths(state: dict, kind: str, job: dict) -> list[str]:
+    """Scripts and units only (never password files); root-owned ones count when they're readable."""
+    try:
+        return [x["path"] for x in job_artifacts(state, kind, job)["files"]
+                if x["main"] and os.access(x["path"], os.R_OK)]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def gen_record(paths: list[str]) -> None:
+    db = _gen_db()
+    for p in paths:
+        h = _file_sha(p)
+        if h:
+            db.setdefault("hashes", {})[p] = h
+    _gen_save(db)
+
+
+def gen_rehash(path, old_text: str) -> None:
+    """A small in-place upgrade of a generated file: if it was untouched before, it still counts as ours."""
+    p = str(path)
+    db = _gen_db()
+    if db.get("hashes", {}).get(p) == hashlib.sha256(old_text.encode()).hexdigest():
+        db["hashes"][p] = _file_sha(p)
+        _gen_save(db)
+
+
+def gen_seed(state: dict) -> None:
+    """First run: remember every generated file as it is now."""
+    db = _gen_db()
+    hs = db.setdefault("hashes", {})
+    for kind, job in all_jobs(state):
+        for p in _guarded_paths(state, kind, job):
+            if p not in hs:
+                h = _file_sha(p)
+                if h:
+                    hs[p] = h
+    _gen_save(db)
+
+
+def _guard(kind_of, fn):
+    """Wrap a generator: files you edited by hand since backupmanager wrote them are kept as a copy (or, if you
+    said to keep yours, put straight back), and you're told."""
+    def wrapper(*a, **kw):
+        try:
+            kind, job, state = kind_of(*a, **kw)
+            paths = _guarded_paths(state, kind, job)
+            db = _gen_db()
+            edited = {p: Path(p).read_bytes() for p in paths if _hand_edited(p, db["hashes"])}
+        except Exception:  # noqa: BLE001
+            return fn(*a, **kw)
+        res = fn(*a, **kw)
+        try:
+            paths = _guarded_paths(state, kind, job) or paths
+            gen_record(paths)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            db = _gen_db()
+            for p, data in edited.items():
+                new = _file_sha(p)
+                if new == hashlib.sha256(data).hexdigest():
+                    continue    # nothing changed in it after all
+                copy = f"{p}.hand-edited-{stamp}"
+                root = not os.access(os.path.dirname(p), os.W_OK)
+                if root:
+                    _sudo_install_bytes(data, Path(copy), 0o644)
+                else:
+                    Path(copy).write_bytes(data)
+                pinned = db.get("pinned", {}).get(p)
+                if pinned:     # "always keep my version": put it straight back
+                    mode = os.stat(p).st_mode & 0o777
+                    if root:
+                        _sudo_install_bytes(data, Path(p), mode)
+                    else:
+                        tmp = Path(p + ".tmp")
+                        tmp.write_bytes(data)
+                        tmp.chmod(mode)
+                        os.replace(tmp, p)
+                HAND_EDIT_EVENTS.append({"path": p, "copy": copy, "job": job_title(kind, job), "pinned": bool(pinned),
+                                         "root": root})
+                log_activity("Hand edit", f"{'Kept' if pinned else 'Saved a copy of'} your edited "
+                             f"{os.path.basename(p)} ({job_title(kind, job)})", copy, [{"type": "file", "path": copy}])
+        except Exception:  # noqa: BLE001
+            pass
+        return res
+    wrapper.__wrapped__ = fn  # type: ignore[attr-defined]
+    return wrapper
+
+
+# --- 🔀 Merge jobs that back up the same folders to different places ---
+def _norm_sources(job: dict) -> tuple[str, ...]:
+    return tuple(sorted({os.path.realpath(os.path.expanduser(s)).rstrip("/") or "/" for s in job_sources(job)}))
+
+
+def _excl(job: dict) -> list[str]:
+    return [e.strip() for e in (job.get("excludes") or "").split(",") if e.strip()]
+
+
+def _step_key(st: dict) -> tuple:
+    return (st.get("type"), st.get("container") or "", st.get("command") or "",
+            tuple(st.get("containers") or []))
+
+
+def _norm_loc(x: str) -> str:
+    x = (x or "").strip()
+    if x.startswith(("/", "~")):
+        return os.path.realpath(os.path.expanduser(x)).rstrip("/") or "/"
+    return x.rstrip("/")
+
+
+def merge_candidates(state: dict) -> list[dict]:
+    """Pairs of jobs (same tool) backing up exactly the same folders to different places: restic, borg, tar."""
+    out = []
+    groups = [("restic", state.get("restic_jobs", []))] + \
+        [(e, [j for j in state.get("backup_jobs", []) if j.get("engine") == e]) for e in ("borg", "tar")]
+    for kind, jobs in groups:
+        for i, a in enumerate(jobs):
+            for b in jobs[i + 1:]:
+                if _norm_sources(a) != _norm_sources(b):
+                    continue
+                if {_dest_key(r["repo"]) for r in restic_repos(a)} & {_dest_key(r["repo"]) for r in restic_repos(b)}:
+                    continue    # same place: the Exclude Advisor flags that
+                if kind == "tar" and (bool(a.get("encrypt")) != bool(b.get("encrypt")) or (
+                        a.get("encrypt") and a.get("password_file") != b.get("password_file"))):
+                    continue    # one passphrase per tar job: an encrypted destination must stay with its own
+                dumps_a = {_step_key(x) for x in a.get("pre_steps") or [] if x.get("type") in ("postgres", "mysql")}
+                dumps_b = {_step_key(x) for x in b.get("pre_steps") or [] if x.get("type") in ("postgres", "mysql")}
+                out.append({"kind": kind, "a": a, "b": b,
+                            "same_schedule": (a.get("schedule") or "daily") == (b.get("schedule") or "daily"),
+                            "same_excludes": sorted(_excl(a)) == sorted(_excl(b)),
+                            "double_dumps": len(dumps_a & dumps_b)})
+    brj = state.get("backrest_jobs", [])
+    for i, a in enumerate(brj):     # migrated Backrest plans: same folders, read the same way, other repositories
+        for b in brj[i + 1:]:
+            if sorted(br_live_paths(a)) != sorted(br_live_paths(b)):   # the same real folders — each destination
+                continue                                                # keeps its own container paths / mappings
+            if {_dest_key(d["uri"]) for d in br_dests(a)} & {_dest_key(d["uri"]) for d in br_dests(b)}:
+                continue
+            out.append({"kind": "backrest", "a": a, "b": b,
+                        "same_schedule": (a.get("schedule") or "") == (b.get("schedule") or ""),
+                        "same_excludes": True, "double_dumps": 0})
+    return out
+
+
+# --- ✏️ rename a job: new name for its files and timers, same backups ---
+def job_tag(job: dict) -> str:
+    """What a job's backups are filed under (restic tag, borg / tar archive prefix). Pinned at a rename, so
+    renaming never starts a new history or hides old backups from retention."""
+    return job.get("tag") or job["name"]
+
+
+def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
+    """Move a restic / borg / kopia / tar job to a new name: takes away its old script and units (the caller
+    writes the new ones), moves its password files, hooks, logs and Kopia configs. Returns notes."""
+    old = job["name"]
+    notes: list[str] = []
+    if kind in ("restic", "borg", "tar") and not job.get("tag"):
+        job["tag"] = old   # the snapshots / archives keep their old tag / prefix: one history, retention as before
+    # old units and script
+    base = f"restic-backup-{old}" if kind == "restic" else backup_unit_base(kind, old)
+    for u in (f"{base}.timer", f"{base}.service"):
+        run_systemctl_user("disable", "--now", u)
+        (SYSTEMD_USER_DIR / u).unlink(missing_ok=True)
+    (SCRIPTS_DIR / f"{base}.sh" if kind == "restic" else backup_script_path(kind, old)).unlink(missing_ok=True)
+    for b in (check_unit_base(kind, job), drill_unit_base(kind, job)):
+        run_systemctl_user("disable", "--now", f"{b}.timer")
+        for ext in ("timer", "service"):
+            (SYSTEMD_USER_DIR / f"{b}.{ext}").unlink(missing_ok=True)
+    old_stem = job_stem(kind, job)
+    run_systemctl_user("daemon-reload")
+    # password files named after the job (only the ones backupmanager made)
+    targets = [job] + list(job.get("extra_repos") or [])
+    for t in targets:
+        pf = t.get("password_file") or ""
+        p = Path(os.path.expanduser(pf)) if pf else None
+        if p and p.is_file() and str(p).startswith(str(CONFIG_DIR)) and p.name.startswith(old):
+            np = p.with_name(new + p.name[len(old):])
+            if not np.exists():
+                p.rename(np)
+                for t2 in targets:            # a file shared by several destinations moves once
+                    if t2.get("password_file") == pf:
+                        t2["password_file"] = str(np)
+                notes.append(f"password file → {np}")
+    job["name"] = new
+    new_stem = job_stem(kind, job)
+    # hooks (pre-backup steps, limits, unlock flags…), logs, Kopia's per-repository configs
+    for d in (HOOKS_DIR,):
+        for p in list(d.glob(f"{old_stem}.*")) if d.is_dir() else []:
+            p.rename(p.with_name(new_stem + p.name[len(old_stem):]))
+    log_dir, _s = _job_logs(kind, job)
+    moved = 0
+    for p in list(Path(log_dir).glob(f"{old}-*")) if Path(log_dir).is_dir() else []:
+        if re.match(rf"^{re.escape(old)}-\d{{4}}-\d\d-\d\d", p.name):
+            p.rename(p.with_name(new + p.name[len(old):]))
+            moved += 1
+    if moved:
+        notes.append(f"{moved} log file(s) kept with it")
+    kd = CONFIG_DIR / "kopia"
+    for p in list(kd.glob(f"{old}--*.config")) if kind == "kopia" and kd.is_dir() else []:
+        p.rename(p.with_name(new + p.name[len(old):]))
+    # what the app remembers about it
+    sizes = state.get("repo_sizes") or {}
+    if f"{kind}:{old}" in sizes:
+        sizes[f"{kind}:{new}"] = sizes.pop(f"{kind}:{old}")
+    for srv in state.get("rest_servers", []):
+        srv["jobs"] = [new if x == old else x for x in srv.get("jobs", [])]
+    return notes
+
+
+

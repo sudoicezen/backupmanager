@@ -1,0 +1,458 @@
+# =========================================================================================
+# --- 🩺 DISK HEALTH: SMART, scrubs and a daily check with alerts ---
+# =========================================================================================
+DISK_HEALTH_UNIT = "backupmanager-disk-health"
+SMART_WATCH = {5: "reallocated sectors", 187: "uncorrectable errors", 197: "pending sectors",
+               198: "offline-uncorrectable sectors", 199: "cable (CRC) errors"}
+
+
+def smart_disk(dev: str) -> dict:
+    """SMART summary of one disk (needs cached sudo)."""
+    rc, out = _run_quiet(["sudo", "-n", "smartctl", "-j", "-a", dev], timeout=60)
+    try:
+        d = json.loads(out)
+    except ValueError:
+        return {"dev": dev, "ok": None, "note": "SMART not readable (no sudo, or not supported)"}
+    r = {"dev": dev, "model": d.get("model_name") or d.get("model_family") or "", "ok": None, "temp": "",
+         "hours": "", "issues": [], "note": ""}
+    st = d.get("smart_status") or {}
+    if "passed" in st:
+        r["ok"] = bool(st["passed"])
+        if not st["passed"]:
+            r["issues"].append("SMART says it's FAILING — back it up and replace it")
+    elif "smart_support" in d and not (d["smart_support"] or {}).get("enabled", True):
+        r["note"] = "SMART is switched off on this disk"
+    t = (d.get("temperature") or {}).get("current")
+    if t is not None:
+        r["temp"] = f"{t}°C"
+        if t >= 60:
+            r["issues"].append(f"hot ({t}°C)")
+    h = (d.get("power_on_time") or {}).get("hours")
+    if h is not None:
+        r["hours"] = f"{h / 8766:.1f} y" if h > 8766 else f"{h} h"
+    for a in (d.get("ata_smart_attributes") or {}).get("table", []):
+        raw = (a.get("raw") or {}).get("value", 0) or 0
+        if a.get("id") in SMART_WATCH and raw > 0:
+            r["issues"].append(f"{raw} {SMART_WATCH[a['id']]}")
+    nv = d.get("nvme_smart_health_information_log") or {}
+    if nv:
+        if nv.get("critical_warning"):
+            r["issues"].append(f"NVMe critical warning {nv['critical_warning']:#x}")
+        if (nv.get("media_errors") or 0) > 0:
+            r["issues"].append(f"{nv['media_errors']} media errors")
+        if (nv.get("percentage_used") or 0) >= 90:
+            r["issues"].append(f"{nv['percentage_used']}% of its rated writes used")
+        if nv.get("available_spare") is not None and nv.get("available_spare_threshold") is not None and \
+                nv["available_spare"] <= nv["available_spare_threshold"]:
+            r["issues"].append("spare blocks used up")
+    tests = ((d.get("ata_smart_self_test_log") or {}).get("standard") or {}).get("table") or \
+        ((d.get("nvme_self_test_log") or {}).get("table") or [])
+    if tests:
+        last = tests[0]
+        r["last_test"] = (last.get("type") or {}).get("string", "") + ": " + \
+            ((last.get("status") or {}).get("string", "") or str(last.get("self_test_result", {}).get("string", "")))
+    return r
+
+
+def scrub_targets() -> list[dict]:
+    """ZFS pools and mounted Btrfs filesystems, with their last scrub and whether one is scheduled."""
+    out = []
+    if shutil.which("zpool"):
+        rc, pools = _run_quiet(["zpool", "list", "-H", "-o", "name"], timeout=15)
+        for p in pools.split() if rc == 0 else []:
+            rc, st = _run_quiet(["zpool", "status", p], timeout=20)
+            m = re.search(r"scan: (.*)", st)
+            sched = run_systemctl_system_enabled(f"zfs-scrub-monthly@{p}.timer") and "monthly (zfs-scrub-monthly)" or \
+                run_systemctl_system_enabled(f"zfs-scrub-weekly@{p}.timer") and "weekly (zfs-scrub-weekly)" or \
+                run_systemctl_system_enabled(f"{DISK_HEALTH_UNIT}-scrub-zfs-{p}.timer") and "monthly (backupmanager)" or \
+                (Path("/etc/cron.d/zfsutils-linux").exists() and "monthly (zfsutils cron)") or ""
+            errs = "errors: No known data errors" not in st
+            out.append({"kind": "zfs", "name": p, "target": p, "last": (m.group(1).strip() if m else "never"),
+                        "schedule": sched, "problem": errs})
+    rc, mnts = _run_quiet(["findmnt", "-rn", "-t", "btrfs", "-o", "TARGET,SOURCE"], timeout=10)
+    seen = set()
+    for line in mnts.splitlines() if rc == 0 else []:
+        mp, src = (line.split() + [""])[:2]
+        dev = src.split("[")[0]
+        if dev in seen:
+            continue
+        seen.add(dev)
+        rc, st = _run_quiet(["btrfs", "scrub", "status", mp], timeout=20) if shutil.which("btrfs") else (1, "")
+        m = re.search(r"Scrub (?:started|resumed):\s+(.*)", st)
+        esc = _run_quiet(["systemd-escape", "-p", mp], timeout=5)[1].strip()
+        sched = run_systemctl_system_enabled(f"btrfs-scrub@{esc}.timer") and "monthly (btrfs-scrub)" or \
+            run_systemctl_system_enabled(f"{DISK_HEALTH_UNIT}-scrub-btrfs-{esc}.timer") and "monthly (backupmanager)" or ""
+        out.append({"kind": "btrfs", "name": mp, "target": mp, "last": m.group(1).strip() if m else "never",
+                    "schedule": sched, "problem": "Error summary:" in st and "no errors found" not in st})
+    return out
+
+
+def disk_health_script(state: dict) -> str:
+    webhook = state.get("discord_webhook", "")
+    return f"""#!/usr/bin/env bash
+# backupmanager: daily disk health check (SMART, ZFS, Btrfs) — alerts when something changes
+WEBHOOK={shlex.quote(webhook)}
+{bm_tag_bash("Disk health", "SMART, ZFS & Btrfs")}
+STATE=/var/lib/backupmanager; mkdir -p "$STATE"
+MSG=()
+for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{{print $1}}'); do
+    command -v smartctl >/dev/null || break
+    H=$(smartctl -H "$d" 2>/dev/null)
+    grep -qiE "FAILED|FAILING" <<< "$H" && MSG+=("❌ $d: SMART says the disk is failing — back it up and replace it")
+    A=$(smartctl -A "$d" 2>/dev/null)
+    for pair in "5:reallocated sectors" "187:uncorrectable errors" "197:pending sectors" "198:offline-uncorrectable sectors" "199:cable (CRC) errors"; do
+        id=${{pair%%:*}}; what=${{pair#*:}}
+        v=$(awk -v id="$id" '$1==id{{print $10}}' <<< "$A" | head -1)
+        [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -gt 0 ] && MSG+=("⚠️ $d: $v $what")
+    done
+    me=$(awk -F: '/Media and Data Integrity Errors/{{gsub(/[ ,]/,"",$2); print $2}}' <<< "$A")
+    [[ "$me" =~ ^[0-9]+$ ]] && [ "$me" -gt 0 ] && MSG+=("⚠️ $d: $me NVMe media errors")
+    cw=$(awk -F: '/Critical Warning/{{gsub(/ /,"",$2); print $2}}' <<< "$A")
+    [ -n "$cw" ] && [ "$cw" != "0x00" ] && MSG+=("❌ $d: NVMe critical warning $cw")
+done
+if command -v zpool >/dev/null; then
+    Z=$(zpool status -x 2>/dev/null)
+    [ -n "$Z" ] && ! grep -q "all pools are healthy\\|no pools available" <<< "$Z" && MSG+=("❌ ZFS: $(head -n 6 <<< "$Z")")
+fi
+if command -v btrfs >/dev/null; then
+    for m in $(findmnt -rn -t btrfs -o TARGET | sort -u); do
+        E=$(btrfs device stats "$m" 2>/dev/null | awk '$2!=0')
+        [ -n "$E" ] && MSG+=("⚠️ Btrfs $m has errors: $(head -n 4 <<< "$E")")
+    done
+fi
+SIG=$(printf '%s\\n' "${{MSG[@]}}" | md5sum | cut -c1-12)
+[ "$1" = "--test" ] && MSG=("This is a test from backupmanager's disk health check on $(hostname).") && SIG=test
+[ "$1" = "--dry-run" ] && {{ printf '%s\\n' "${{MSG[@]:-All disks look healthy.}}"; exit 0; }}
+[ ${{#MSG[@]}} -eq 0 ] && {{ rm -f "$STATE/disk-health.sig"; exit 0; }}
+[ "$SIG" = "$(cat "$STATE/disk-health.sig" 2>/dev/null)" ] && exit 0      # already reported
+echo "$SIG" > "$STATE/disk-health.sig"
+[ -z "$WEBHOOK" ] && {{ printf '%s\\n' "${{MSG[@]}}"; exit 1; }}
+TEXT=$(printf '%s\\n' "${{MSG[@]}}" | head -c 1800)
+P=$(python3 -c 'import json,sys; print(json.dumps({{"embeds":[{{"title":"🩺 Disk health problem on '"$(hostname)"'","description":sys.stdin.read(),"color":15158332}}]}}))' <<< "$TEXT")
+curl -fsS -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$P")" "$WEBHOOK" >/dev/null
+"""
+
+
+# =========================================================================================
+# --- 📅 SCHEDULE OVERVIEW: every timer and cron job over the next week, and what collides ---
+# =========================================================================================
+SCHED_DEFAULT_MIN = {"backup": 30, "prune": 20, "check": 60, "drill": 15, "sync": 10, "snapshot": 2, "config": 2,
+                     "scrub": 180, "health": 2}
+
+
+def _systemctl_show(unit: str, scope: str, props: list[str]) -> dict:
+    cmd = ["systemctl"] + (["--user"] if scope == "user" else []) + ["show", unit] + [f"-p{p}" for p in props]
+    rc, out = _run_quiet(cmd, timeout=10)
+    return dict(l.split("=", 1) for l in out.splitlines() if "=" in l) if rc == 0 else {}
+
+
+def _calendar_runs(expr: str, days: int = 7) -> list[float]:
+    """Start times of an OnCalendar expression over the next 'days' days."""
+    rc, out = _run_quiet(["systemd-analyze", "calendar", "--iterations=400", expr], timeout=15)
+    runs, limit = [], time.time() + days * 86400
+    for m in re.finditer(r"(?:Next elapse|Iteration #\d+): \w{3} (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", out or ""):
+        t = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+        if t > limit:
+            break
+        runs.append(t)
+    return runs
+
+
+def _cron_runs(expr: str, days: int = 7) -> list[float]:
+    f = expr.split()
+    if len(f) != 5:
+        return []
+    mins, hrs = _cron_field_values(f[0], 0, 59), _cron_field_values(f[1], 0, 23)
+    doms, mons, dows = _cron_field_values(f[2], 1, 31), _cron_field_values(f[3], 1, 12), _cron_field_values(f[4], 0, 7)
+    if None in (mins, hrs, doms, mons, dows):
+        return []
+    dows = {d % 7 for d in dows}
+    out, t0 = [], int(time.time() // 60 + 1) * 60
+    for k in range(days * 1440):
+        tm = time.localtime(t0 + k * 60)
+        dow = (tm.tm_wday + 1) % 7
+        dom_any, dow_any = f[2] == "*", f[4] == "*"
+        day_ok = (tm.tm_mday in doms or dow in dows) if not (dom_any or dow_any) else \
+            (tm.tm_mday in doms and dow in dows)
+        if tm.tm_min in mins and tm.tm_hour in hrs and tm.tm_mon in mons and day_ok:
+            out.append(t0 + k * 60)
+            if len(out) > 500:
+                break
+    return out
+
+
+def _last_duration_min(unit: str, scope: str) -> float | None:
+    d = _systemctl_show(unit, scope, ["ExecMainStartTimestampMonotonic", "ExecMainExitTimestampMonotonic"])
+    try:
+        a, b = int(d.get("ExecMainStartTimestampMonotonic", 0)), int(d.get("ExecMainExitTimestampMonotonic", 0))
+        return (b - a) / 60e6 if b > a > 0 else None
+    except ValueError:
+        return None
+
+
+def schedule_items(state: dict) -> list[dict]:
+    """Everything that runs by itself: which unit, what it touches, when it runs next week, how long it takes."""
+    items: list[dict] = []
+
+    def timer(unit: str, scope: str, what: str, kind: str, repos=(), reads=(), writes=()) -> None:
+        d = _systemctl_show(f"{unit}.timer", scope, ["TimersCalendar", "ActiveState", "UnitFileState"])
+        if not d or d.get("ActiveState") != "active":
+            return
+        m = re.search(r"OnCalendar=([^;]+?)\s*;", d.get("TimersCalendar", ""))
+        if not m:
+            return
+        expr = m.group(1).strip()
+        dur = _last_duration_min(f"{unit}.service", scope)
+        items.append({"what": what, "kind": kind, "unit": unit, "scope": scope, "schedule": expr,
+                      "runs": _calendar_runs(expr), "minutes": dur or SCHED_DEFAULT_MIN.get(kind, 15),
+                      "measured": dur is not None, "repos": [r for r in repos if r], "reads": list(reads),
+                      "writes": list(writes)})
+    for j in state.get("restic_jobs", []):
+        repos = [r["repo"] for r in restic_repos(j)]
+        timer(f"restic-backup-{j['name']}", "user", f"Restic backup {j['name']}", "backup", repos, job_sources(j))
+        timer(check_unit_base("restic", j), "user", f"Check of {j['name']}", "check", repos)
+        timer(drill_unit_base("restic", j), "user", f"Restore drill of {j['name']}", "drill", repos)
+    for j in state.get("backup_jobs", []):
+        eng = j.get("engine", "borg")
+        repos = [r["repo"] for r in restic_repos(j)]
+        timer(backup_unit_base(eng, j["name"]), "user", f"{eng.capitalize()} backup {j['name']}", "backup", repos,
+              job_sources(j))
+        timer(check_unit_base(eng, j), "user", f"Check of {j['name']}", "check", repos)
+        timer(drill_unit_base(eng, j), "user", f"Restore drill of {j['name']}", "drill", repos)
+    for j in state.get("backrest_jobs", []):
+        repos = [j.get("uri") or j.get("repo", "")]
+        timer(br_unit_base(j), "system", f"Backrest plan {j.get('plan_id') or j['name']}", "backup", repos,
+              j.get("paths") or [])
+        timer(check_unit_base("backrest", j), "system", f"Check of {j['name']}", "check", repos)
+    for j in state.get("snapshot_jobs", []):
+        timer(snapshot_unit_base(j), "system", f"Snapshots {j['name']}", "snapshot")
+    for j in state.get("cfgbak_jobs", []):
+        timer(cfgbak_unit_base(j), "user", f"Config backup {j['name']}", "config")
+    timer(DISK_HEALTH_UNIT, "system", "Disk health check", "health")
+    rc, tl = _run_quiet(["systemctl", "list-timers", "--all", "--no-legend", "--plain"], timeout=10)
+    for line in tl.splitlines() if rc == 0 else []:
+        mm = re.search(r"((?:zfs-scrub-(?:monthly|weekly)@|btrfs-scrub@|" + re.escape(DISK_HEALTH_UNIT) +
+                       r"-scrub-)\S+)\.timer", line)
+        if mm:
+            timer(mm.group(1), "system", f"Scrub ({mm.group(1).split('@')[-1].split('-scrub-')[-1]})", "scrub")
+    for j in state.get("syncs", []):
+        name = f"{'rsync' if j.get('tool') == 'rsync' else 'Sync'} {j.get('label') or j['id']}"
+        rw = ([j["source"]] + sync_dests(j)) if j.get("mode") == "bisync" else sync_dests(j)
+        if j.get("trigger") in ("cron-user", "cron-root") and j.get("schedule"):
+            items.append({"what": name, "kind": "sync", "unit": f"cron ({j['id']})", "scope": "cron",
+                          "schedule": j["schedule"], "runs": _cron_runs(j["schedule"]), "minutes": 10, "measured": False,
+                          "repos": [], "reads": [j["source"]], "writes": rw})
+        elif j.get("trigger") == "realtime":
+            items.append({"what": name, "kind": "sync", "unit": sync_unit_name(j), "scope": "user",
+                          "schedule": "real time (on every change)", "runs": [], "minutes": 0, "measured": False,
+                          "repos": [], "reads": [j["source"]], "writes": rw, "continuous": True})
+    return items
+
+
+def schedule_clashes(items: list[dict]) -> list[dict]:
+    """Pairs (and crowds) of runs that overlap in time and get in each other's way."""
+    runs = [(t, t + max(i["minutes"], 1) * 60, i) for i in items for t in i["runs"]]
+    runs.sort(key=lambda x: x[0])
+    clashes, seen = [], set()
+
+    def touches(a: list[str], b: list[str]) -> bool:
+        na, nb = [_norm(x) if x.startswith(("/", "~")) else x.rstrip("/") for x in a], \
+            [_norm(x) if x.startswith(("/", "~")) else x.rstrip("/") for x in b]
+        return any(x == y or _inside(x, y) or _inside(y, x) for x in na for y in nb)
+    for i, (s1, e1, a) in enumerate(runs):
+        crowd = [a]
+        for s2, e2, b in runs[i + 1:]:
+            if s2 >= e1:
+                break
+            crowd.append(b)
+            if a is b:
+                continue
+            key = tuple(sorted((a["unit"], b["unit"])))
+            why = ""
+            if a["repos"] and b["repos"] and touches(a["repos"], b["repos"]):
+                why = "both use the same repository — one waits for (or fails on) the other's lock"
+            elif touches(a["reads"], b["writes"]) or touches(b["reads"], a["writes"]):
+                why = "one backs up / syncs files while the other is changing them"
+            elif {a["kind"], b["kind"]} & {"scrub"} and {a["kind"], b["kind"]} & {"backup", "check"}:
+                why = "a scrub keeps the disks busy — the other runs much slower"
+            if why and key not in seen:
+                seen.add(key)
+                clashes.append({"when": max(s1, s2), "a": a, "b": b, "why": why})
+        heavy = [c for c in crowd if c["kind"] in ("backup", "check", "scrub", "drill")]
+        names = tuple(sorted({c["unit"] for c in heavy}))
+        if len(names) >= 3 and names not in seen:
+            seen.add(names)
+            clashes.append({"when": s1, "a": heavy[0], "b": None, "crowd": heavy,
+                            "why": f"{len(names)} heavy jobs at once — they compete for disk, CPU and network"})
+    for it in items:
+        for c in clashes:
+            if c["a"] is it or c.get("b") is it or it in c.get("crowd", []):
+                it.setdefault("clash", c["why"])
+    return clashes
+
+
+def health_flag(r: dict) -> str:
+    if r.get("off"):
+        return "⏸"
+    if r["last_ok"] is False or r.get("needs_repair") or "❌" in (r.get("check") or ""):
+        return "❌"
+    if r["stale"]:
+        return "⚠️"
+    return "○" if r["last_time"] is None else "✅"
+
+
+def health_cell(r: dict) -> str:
+    """Short text for a jobs table: ✅ ok 5h ago / ⚠️ overdue / ❌ last run failed / ○ never run."""
+    f = health_flag(r)
+    if f == "⏸":
+        return "⏸ not checked (✅ What's Checked)"
+    if f == "❌":
+        if r.get("needs_repair"):
+            return "❌ index damaged — ≡ Actions → Repair"
+        return "❌ last run failed" if r["last_ok"] is False else "❌ " + next(
+            x.strip() for x in r["check"].split("·") if "❌" in x).replace("❌", "").strip()
+    if f == "⚠️":
+        return "⚠️ overdue — never succeeded" if r["age"] is None else f"⚠️ overdue — last ok {fmt_age(r['age'])}"
+    if f == "○":
+        return "○ never run"
+    return f"✅ ok {fmt_age(r['age'])}"
+
+
+def size_cell(r: dict) -> str:
+    if not r.get("size"):
+        return "— (≡ Actions → Measure)"
+    return human_size(r["size"]) + (f" ({r['growth']})" if r.get("growth") else "")
+
+
+def health_cells(state: dict, kinds: tuple[str, ...]) -> dict[str, tuple[str, str]]:
+    """{'kind:name': (health cell, size cell)} for the jobs of these kinds."""
+    return {r["key"]: (health_cell(r), size_cell(r)) for r in backup_health(state, kinds)}
+
+
+def size_growth(sz: dict) -> str:
+    hist = sz.get("history") or []
+    if len(hist) < 2:
+        return ""
+    (t0, b0), (t1, b1) = hist[0], hist[-1]
+    days = max(1, round((t1 - t0) / 86400))
+    d = b1 - b0
+    return f"{'+' if d >= 0 else '−'}{human_size(abs(d))} in {days}d"
+
+
+def fmt_age(days: float | None) -> str:
+    if days is None:
+        return "never"
+    if days < 1 / 24:
+        return "just now"
+    if days < 1:
+        return f"{int(days * 24)}h ago"
+    return f"{days:.0f}d ago" if days >= 2 else "1d ago"
+
+
+def health_report(state: dict) -> tuple[str, int]:
+    rows = backup_health(state)
+    bad = [r for r in rows if health_flag(r) in ("❌", "⚠️")]
+    lines = []
+    for r in rows:
+        flag = health_flag(r)
+        if flag == "⏸":
+            lines.append(f"⏸ {r['name']} ({r['kind']}): not checked (switched off)")
+            continue
+        lines.append(f"{flag} {r['name']} ({r['kind']}): last success {fmt_age(r['age'])}"
+                     + (f", size {human_size(r['size'])}" if r["size"] else "")
+                     + (f" ({r['growth']})" if r["growth"] else "") + (f" — check {r['check']}" if r["check"] else ""))
+    return "\n".join(lines) or "No backup jobs.", len(bad)
+
+
+def month_runs(kind: str, job: dict, days: int = 31) -> tuple[int, int]:
+    """(runs, failed runs) in the last `days` days, from the job's logs."""
+    log_dir, slug = _job_logs(kind, job)
+    cut = time.time() - days * 86400
+    n = bad = 0
+    try:
+        pat = re.compile(rf"^{re.escape(slug)}-\d{{4}}-\d\d-\d\d")
+        logs = [p for p in Path(log_dir).glob(f"{slug}-*.log") if pat.match(p.name) and p.stat().st_mtime >= cut]
+    except OSError:
+        return 0, 0
+    for lp in logs:
+        try:
+            with open(lp, "rb") as fh:
+                fh.seek(max(0, lp.stat().st_size - 6000))
+                tail = fh.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        if "SKIPPED:" in tail and "Completed" not in tail:
+            continue
+        n += 1
+        if "finished with errors" in tail or "backup failed" in tail or "!!!" in tail:
+            bad += 1
+    return n, bad
+
+
+def _growth_per_day(history: list) -> float | None:
+    """Bytes per day from [time, size] points (least squares); None without at least a day of history."""
+    pts = [(float(t), float(s)) for t, s in history or [] if s is not None]
+    if len(pts) < 2 or pts[-1][0] - pts[0][0] < 86400:
+        return None
+    n = len(pts)
+    mt, ms = sum(t for t, _ in pts) / n, sum(s for _, s in pts) / n
+    den = sum((t - mt) ** 2 for t, _ in pts)
+    return (sum((t - mt) * (s - ms) for t, s in pts) / den) * 86400 if den else None
+
+
+def _free_bytes(dest: str) -> int | None:
+    """Free space where a destination lives: local folders directly; rclone remotes when the provider says."""
+    d = os.path.expanduser(dest or "")
+    if d.startswith("/"):
+        p = Path(d)
+        for q in [p, *p.parents]:
+            if q.exists():
+                try:
+                    return shutil.disk_usage(q).free
+                except OSError:
+                    return None
+        return None
+    m = re.match(r"^(?:rclone:)?([A-Za-z0-9_.@ -]+):", d)
+    if m and shutil.which("rclone") and not d.startswith(("sftp:", "rest:", "s3:", "b2:", "ssh://")):
+        rc, out = _run_quiet(["rclone", "about", "--json", f"{m.group(1)}:"], timeout=40)
+        try:
+            return int(json.loads(out).get("free")) if rc == 0 else None
+        except (ValueError, TypeError):
+            return None
+    return None
+
+
+def disk_forecast(state: dict, remote: bool = False) -> list[dict]:
+    """When does each job's (first) destination run out of space at the current growth? Soonest first."""
+    out = []
+    sizes = state.get("repo_sizes") or {}
+    for kind, job in all_jobs(state):
+        if kind not in ("restic", "borg", "kopia", "tar", "backrest"):
+            continue
+        key = f"{kind}:{job['name']}"
+        e = sizes.get(key) or {}
+        rate = _growth_per_day(e.get("history"))
+        dest = job.get("uri") if kind == "backrest" else restic_repos(job)[0]["repo"]
+        if not remote and not os.path.expanduser(dest or "").startswith("/"):
+            continue
+        free = _free_bytes(dest)
+        days = (free / rate) if (free is not None and rate and rate > 0) else None
+        out.append({"kind": kind, "job": job, "name": job.get("plan_id") or job["name"], "dest": dest,
+                    "free": free, "rate": rate, "days": days, "size": e.get("bytes")})
+    return sorted(out, key=lambda r: (r["days"] is None, r["days"] or 0))
+
+
+def forecast_text(rows: list[dict]) -> str:
+    lines = []
+    for r in rows:
+        if r["days"] is not None:
+            lines.append(f"{'❌' if r['days'] < 14 else '⚠️' if r['days'] < 60 else '✅'} {r['name']} → {r['dest']}: "
+                         f"full in about {int(r['days'])} days ({human_size(r['free'])} free, growing "
+                         f"{human_size(r['rate'])}/day)")
+        elif r["free"] is not None:
+            lines.append(f"✅ {r['name']} → {r['dest']}: {human_size(r['free'])} free (not growing, or not measured "
+                         "long enough yet)")
+    return "\n".join(lines) or "No destination with enough size history yet (sizes are measured after backups)."
+
+
+

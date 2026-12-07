@@ -1,0 +1,1168 @@
+# --- 🗄 Put a database dump back (the other half of the pre-backup dump steps) ---
+def db_dump_steps(state: dict) -> list[tuple[str, dict, dict]]:
+    """(kind, job, step) for every database dump step of every job."""
+    out = []
+    for kind, job in all_jobs(state):
+        for st in job.get("pre_steps") or []:
+            if st.get("type") in ("postgres", "mysql"):
+                out.append((kind, job, st))
+    return out
+
+
+def dump_prefix(container: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", container)
+
+
+def dumps_on_disk(step: dict) -> list[Path]:
+    d = Path(os.path.expanduser(step.get("folder", "")))
+    try:
+        return sorted(d.glob(f"{dump_prefix(step['container'])}-*.sql.gz"), key=lambda p: p.stat().st_mtime,
+                      reverse=True)
+    except OSError:
+        return []
+
+
+def db_load_bash(cli: list[str], container: str, dbtype: str, user: str, dump: str) -> str:
+    """Bash that loads a .sql.gz dump into a running database container."""
+    q = shlex.quote
+    c = " ".join(q(x) for x in cli)
+    if dbtype == "postgres":
+        return (f"gunzip -c {q(dump)} | {c} exec -i {q(container)} psql --username={q(user or 'postgres')} "
+                "--dbname=postgres --quiet --set ON_ERROR_STOP=0")
+    if (user or "root") == "root":
+        inner = 'M=$(command -v mariadb || command -v mysql); exec "$M" -uroot -p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"'
+    else:
+        inner = (f'M=$(command -v mariadb || command -v mysql); exec "$M" -u{shlex.quote(user)} '
+                 '-p"${MYSQL_PASSWORD:-$MARIADB_PASSWORD}"')
+    return f"gunzip -c {q(dump)} | {c} exec -i {q(container)} sh -c {q(inner)}"
+
+
+def compose_siblings(cli: list[str], container: str) -> list[str]:
+    """The other running containers of the same compose project (the app that uses the database)."""
+    rc, proj = _run_quiet(cli + ["inspect", "-f", '{{index .Config.Labels "com.docker.compose.project"}}', container],
+                          timeout=20)
+    proj = proj.strip()
+    if rc != 0 or not proj or proj == "<no value>":
+        return []
+    rc, out = _run_quiet(cli + ["ps", "--filter", f"label=com.docker.compose.project={proj}", "--format",
+                                "{{.Names}}"], timeout=20)
+    return [n for n in out.split() if n and n != container] if rc == 0 else []
+
+
+def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, original: bool,
+                     overwrite: str = "") -> tuple[list[str], dict]:
+    """Command (and environment) to restore a whole restore point or one path from it."""
+    kind = ctx.get("kind")
+    q = shlex.quote
+    env = _ctx_env(ctx)
+    if kind == "borg":
+        rel = path.lstrip("/") if path else ""
+        dest = "/" if original else target
+        os.makedirs(dest, exist_ok=True) if not original else None
+        return ["sh", "-c", f"cd {q(dest)} && borg extract --list ::{q(snap['id'])}" + (f" {q(rel)}" if rel else "")], env
+    if kind == "kopia":
+        src = (snap.get("paths") or ["/"])[0].rstrip("/") or "/"
+        p = path or src
+        rel = p[len(src):] if p.startswith(src) else ""
+        dest = p if original else os.path.join(target, p.lstrip("/"))
+        flags = ["--no-overwrite-files"] if overwrite == "never" else []
+        return ["kopia", "snapshot", "restore", *flags, snap["root"] + rel, dest], env
+    if kind == "tar":
+        base = ctx.get("tar_base", "/")
+        member = os.path.relpath(path, base) if path else ""
+        dest = base if original else os.path.join(target, base.lstrip("/"))
+        keep = " --keep-old-files" if overwrite == "never" else ""
+        return ["sh", "-c", f"mkdir -p {q(dest)} && " + _tar_pipeline(ctx, snap["id"]) +
+                f" | tar -x{keep} -C {q(dest)} -f -" + (f" {q(member)}" if member else "")], env
+    raise ValueError(kind)
+
+
+def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
+    """A restic command for a repository context (user job or root-run migrated plan)."""
+    env = [f"RESTIC_REPOSITORY={ctx['repo']}", f"RESTIC_PASSWORD_FILE={ctx['pass_file']}"] + \
+        [f"{k}={v}" for k, v in (ctx.get("env") or {}).items()]
+    return (["sudo", "-n", "env"] if ctx.get("sudo") else ["env"]) + env + ["restic", *ctx.get("flags", []), *args]
+
+
+_RESTIC_VER: tuple | None = None
+
+
+def restic_version() -> tuple:
+    global _RESTIC_VER
+    if _RESTIC_VER is None:
+        rc, out = _run_quiet(["restic", "version"], timeout=15)
+        m = re.search(r"restic (\d+)\.(\d+)\.(\d+)", out)
+        _RESTIC_VER = tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+    return _RESTIC_VER
+
+
+def restic_json_lines(out: str) -> list[dict]:
+    rows = []
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+    return rows
+
+
+class SnapshotBrowserModal(ModalScreen[None]):
+    """Browse a restic repository's snapshots and their files; restore a whole snapshot, a folder or a file."""
+
+    BINDINGS = [Binding("escape", "close", "Close"), Binding("backspace", "up", "Up a folder", show=False)]
+
+    def __init__(self, ctx: dict):
+        super().__init__()
+        self.ctx = ctx
+        self.snaps: list[dict] = []
+        self.snap: dict | None = None
+        self.cwd = "/"
+        self.entries: list[dict] = []
+        self.loading = False
+
+    def compose(self) -> ComposeResult:
+        with Container(id="snap-box"):
+            yield Label(f"📜 Snapshots — {self.ctx['label']}", classes="modal-title")
+            with Horizontal(id="snap-panes"):
+                with Vertical(id="snap-left"):
+                    yield Label("1. Pick a snapshot (newest first):", classes="section-header")
+                    yield DataTable(id="snap-list")
+                with Vertical(id="snap-right"):
+                    yield Label("", id="snap-path", classes="section-header")
+                    yield DataTable(id="snap-files")
+            yield Label("⏳ Reading the snapshots…", id="snap-status")
+            with Horizontal(classes="modal-buttons"):
+                yield Button("📂 Open Folder", variant="primary", id="snap-open")
+                yield Button("⬆ Up", id="snap-up")
+                yield Button("♻️ Restore Selected…", variant="warning", id="snap-restore-sel")
+                yield Button("♻️ Restore Whole Snapshot…", variant="warning", id="snap-restore-all")
+                yield Button("🔎 Find a File…", id="snap-find")
+                yield Button("⚖️ Compare…", id="snap-compare")
+                yield Button("🔄 Refresh", id="snap-refresh")
+                yield Button("Close", variant="primary", id="snap-close")
+
+    def on_mount(self) -> None:
+        sl = self.query_one("#snap-list", DataTable)
+        sl.add_columns("ID", "Date", "Host", "Paths", "Tags", "Size")
+        sl.cursor_type = "row"
+        sf = self.query_one("#snap-files", DataTable)
+        sf.add_columns("Name", "Type", "Size", "Modified")
+        sf.cursor_type = "row"
+        self.load_snapshots()
+
+    def status(self, text: str) -> None:
+        try:
+            self.query_one("#snap-status", Label).update(text)
+        except Exception:
+            pass
+
+    def load_snapshots(self) -> None:
+        self.status("⏳ Reading the snapshots…")
+
+        def work_() -> None:
+            try:
+                snaps, err = snap_list(self.ctx)
+            except Exception as e:  # missing tool, timeout…
+                snaps, err = None, str(e)
+            self.app.call_from_thread(self._snaps_loaded, snaps, err)
+
+        self.run_worker(work_, thread=True, group="snap-list", exclusive=True)
+
+    def _snaps_loaded(self, snaps: list | None, err: str) -> None:
+        if snaps is None:
+            self.status("❌ " + ("Wrong password." if "wrong password" in err.lower() else
+                                 (err.strip().splitlines() or ["restic failed"])[-1][:200]))
+            return
+        self.snaps = sorted(snaps, key=lambda x: x.get("time", ""), reverse=True)
+        sl = self.query_one("#snap-list", DataTable)
+        sl.clear()
+        for sn in self.snaps:
+            size = sn.get("size")
+            sl.add_row(sn.get("short_id", sn.get("id", "")[:8]), sn.get("time", "")[:16].replace("T", " "),
+                       sn.get("hostname", ""), ", ".join(sn.get("paths", []))[:50], ", ".join(sn.get("tags") or [])[:30],
+                       human_size(size) if size else "")
+        if not self.snaps:
+            self.status("This repository has no snapshots yet.")
+            return
+        self.status(f"{len(self.snaps)} snapshot(s). Open one to see its files.")
+        self.open_snapshot(self.snaps[0])
+
+    def open_snapshot(self, sn: dict) -> None:
+        self.snap = sn
+        paths = sn.get("paths") or ["/"]
+        start = paths[0] if len(paths) == 1 else os.path.commonpath(paths) or "/"
+        self.list_dir(start)
+
+    def list_dir(self, path: str) -> None:
+        if not self.snap:
+            return
+        self.cwd = path
+        self.query_one("#snap-path", Label).update(
+            f"2. Files in {self.snap.get('short_id', '')} ({self.snap.get('time', '')[:16].replace('T', ' ')}): {path}")
+        slow = self.ctx.get("kind") in ("borg", "tar") and \
+            f"{self.ctx.get('kind')}|{self.ctx.get('repo')}|{self.snap['id']}" not in _SNAP_TREE_CACHE
+        self.status(f"⏳ Listing {path}…" + (" (reading the whole archive once — this can take a while)" if slow else ""))
+        self.loading = True
+        snap = self.snap
+
+        def work_() -> None:
+            try:
+                nodes, err = snap_ls(self.ctx, snap, path)
+            except Exception as e:
+                nodes, err = [], str(e)
+            self.app.call_from_thread(self._dir_loaded, path, nodes, err)
+
+        self.run_worker(work_, thread=True, group="snap-ls", exclusive=True)
+
+    def _dir_loaded(self, path: str, nodes: list[dict], err: str) -> None:
+        self.loading = False
+        if path != self.cwd:
+            return
+        base = path.rstrip("/") or "/"
+        kids = [n for n in nodes if (n["path"].rstrip("/") or "/") != base and
+                os.path.dirname(n["path"].rstrip("/")) == base]
+        kids.sort(key=lambda n: (n.get("type") != "dir", n.get("name", "").lower()))
+        self.entries = kids
+        sf = self.query_one("#snap-files", DataTable)
+        sf.clear()
+        for n in kids:
+            t = n.get("type", "")
+            sf.add_row(("📁 " if t == "dir" else "📄 " if t == "file" else "🔗 ") + n.get("name", ""), t,
+                       human_size(n.get("size", 0)) if t == "file" else "", str(n.get("mtime", ""))[:16].replace("T", " "))
+        if err and not kids:
+            self.status("❌ " + (err.strip().splitlines() or ["restic ls failed"])[-1][:200])
+        else:
+            want = getattr(self, "_select_after_load", None)
+            if want:
+                self._select_after_load = None
+                idx = next((i for i, n in enumerate(kids) if n.get("name") == want), None)
+                if idx is not None:
+                    sf.move_cursor(row=idx)
+                    sf.focus()
+            nd = sum(1 for n in kids if n.get("type") == "dir")
+            self.status(f"{nd} folder(s), {len(kids) - nd} file(s). Click a 📁 folder twice (or Enter / 📂 Open Folder) "
+                        "to go in, ⬆ Up to go back. Select any file or folder and press ♻️ Restore Selected.")
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        # Moving through the snapshot list opens the highlighted snapshot after a short pause.
+        if event.data_table.id != "snap-list":
+            return
+        i = event.cursor_row
+        if not (0 <= i < len(self.snaps)) or (self.snap is not None and self.snaps[i] is self.snap):
+            return
+        if getattr(self, "_hl_timer", None):
+            self._hl_timer.stop()
+        self._hl_timer = self.set_timer(0.5, lambda: self.open_snapshot(self.snaps[i]))
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.data_table.id == "snap-list":
+            i = event.cursor_row
+            if 0 <= i < len(self.snaps):
+                self.open_snapshot(self.snaps[i])
+        elif event.data_table.id == "snap-files":
+            i = event.cursor_row
+            if 0 <= i < len(self.entries) and self.entries[i].get("type") == "dir":
+                self.list_dir(self.entries[i]["path"])
+
+    # --- find a file across all snapshots (restic) ---
+    def find_dialog(self) -> None:
+        if self.ctx.get("kind", "restic") != "restic":
+            self.status("Searching across snapshots is available for restic; browse the folders instead.")
+            return
+        fields = [{"kind": "input", "id": "pat", "label": "File or folder name (wildcards allowed, e.g. *.jpg, "
+                                                        "invoice-2024*, config.xml):", "value": ""},
+                  {"kind": "checkbox", "id": "icase", "value": True, "label": "Ignore upper / lower case"}]
+
+        def go(v: dict | None) -> None:
+            if not v or not v["pat"].strip():
+                return
+            self.status(f"🔎 Searching every snapshot for {v['pat'].strip()}…")
+            args = ["find", "--json", *self.ctx.get("filter", [])] + (["--ignore-case"] if v["icase"] else []) +                 [v["pat"].strip()]
+
+            def work_() -> None:
+                rc, out = _run_quiet(restic_ctx_cmd(self.ctx, *args), timeout=3600)
+                try:
+                    res = json.loads(out[out.index("["):]) if "[" in out else []
+                except ValueError:
+                    res = []
+                self.app.call_from_thread(self._find_done, res, out if rc != 0 else "")
+
+            self.run_worker(work_, thread=True, group="snap-find", exclusive=True)
+
+        self.app.push_screen(FormModal("🔎 Find in all snapshots", fields, "Search", "primary"), go)
+
+    def _find_done(self, res: list, err: str) -> None:
+        by_id = {sn["id"]: sn for sn in self.snaps}
+        items = []
+        for block in res if isinstance(res, list) else []:
+            sid = block.get("snapshot", "")
+            sn = by_id.get(sid) or next((x for x in self.snaps if x["id"].startswith(sid)), None)
+            when = (sn or {}).get("time", "")[:16].replace("T", " ")
+            for m in block.get("matches", [])[:200]:
+                items.append((f"{when}  {sid[:8]}  {m.get('path', '')}"[:150], f"{sid}|{m.get('path', '')}"))
+        if not items:
+            self.status("Nothing found." if not err else "❌ " + (err.strip().splitlines() or ["search failed"])[-1][:160])
+            return
+        self.status(f"Found {len(items)} match(es).")
+
+        def chosen(v: str | None) -> None:
+            if not v:
+                return
+            sid, path = v.split("|", 1)
+            sn = by_id.get(sid) or next((x for x in self.snaps if x["id"].startswith(sid)), None)
+            if not sn:
+                return
+            self.snap = sn
+            self._select_after_load = os.path.basename(path.rstrip("/"))
+            self.list_dir(os.path.dirname(path.rstrip("/")) or "/")
+
+        self.app.push_screen(ActionMenuModal(items[:300], None, "🔎 Matches — pick one to open its folder"), chosen)
+
+    # --- compare two snapshots ---
+    def compare_dialog(self) -> None:
+        kind = self.ctx.get("kind", "restic")
+        if kind not in ("restic", "borg"):
+            self.status("Comparing is available for restic and borg.")
+            return
+        if not self.snap:
+            self.status("Open a snapshot first.")
+            return
+        others = [(f"{x.get('time', '')[:16].replace('T', ' ')}  {x.get('short_id', '')}", x["id"])
+                  for x in self.snaps if x is not self.snap]
+        if not others:
+            self.status("There's only one snapshot.")
+            return
+
+        def chosen(other: str | None) -> None:
+            if not other:
+                return
+            a = next(x for x in self.snaps if x["id"] == other)
+            older, newer = sorted([a, self.snap], key=lambda x: x.get("time", ""))
+            self.status("⚖️ Comparing…")
+
+            def work_() -> None:
+                if kind == "restic":
+                    rc, out = _run_quiet(restic_ctx_cmd(self.ctx, "diff", older["id"], newer["id"]), timeout=3600)
+                else:
+                    r = subprocess.run(["borg", "diff", f"::{older['id']}", newer["id"]], capture_output=True, text=True,
+                                       env=_ctx_env(self.ctx), timeout=3600)
+                    rc, out = r.returncode, r.stdout + r.stderr
+                title = f"⚖️ {older.get('short_id', '')} ({older.get('time', '')[:16]}) → {newer.get('short_id', '')} ({newer.get('time', '')[:16]})"
+                self.app.call_from_thread(self.app._show_text, title, out.strip() or "No differences.")
+                self.app.call_from_thread(self.status, "" if rc == 0 else "⚠️ The comparison reported a problem.")
+
+            self.run_worker(work_, thread=True, group="snap-diff", exclusive=True)
+
+        self.app.push_screen(ActionMenuModal(others, None, f"⚖️ Compare {self.snap.get('short_id', '')} with…"), chosen)
+
+    def action_up(self) -> None:
+        if self.cwd != "/":
+            self.list_dir(os.path.dirname(self.cwd.rstrip("/")) or "/")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    def selected_entry(self) -> dict | None:
+        sf = self.query_one("#snap-files", DataTable)
+        if sf.cursor_row is not None and 0 <= sf.cursor_row < len(self.entries):
+            return self.entries[sf.cursor_row]
+        return None
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        bid = event.button.id
+        if bid == "snap-close":
+            self.dismiss(None)
+        elif bid == "snap-up":
+            self.action_up()
+        elif bid == "snap-open":
+            e = self.selected_entry()
+            if e and e.get("type") == "dir":
+                self.list_dir(e["path"])
+            else:
+                self.status("Select a folder (📁) in the right-hand list first.")
+        elif bid == "snap-refresh":
+            self.load_snapshots()
+        elif bid == "snap-find":
+            self.find_dialog()
+        elif bid == "snap-compare":
+            self.compare_dialog()
+        elif bid in ("snap-restore-sel", "snap-restore-all"):
+            if not self.snap:
+                self.status("Open a snapshot first.")
+                return
+            if bid == "snap-restore-all":
+                self.app._snapshot_restore(self.ctx, self.snap, None, True)
+                return
+            e = self.selected_entry()
+            if not e:
+                self.status("Select a file or folder in the right-hand list first.")
+                return
+            self.app._snapshot_restore(self.ctx, self.snap, e["path"], e.get("type") == "dir")
+
+
+class JobChecklistModal(ModalScreen[list[str] | None]):
+    """Tick the jobs to run (or run them all). Returns the chosen keys."""
+
+    BINDINGS = [Binding("escape", "close", "Close")]
+
+    def __init__(self, title: str, items: list[tuple[str, str]], preselected: set[str] | None = None,
+                 hint: str = "Tick the jobs to run — they run one after another, each in the progress window.",
+                 ok_label: str = "▶ Run Selected", all_label: str | None = "▶▶ Run All"):
+        super().__init__()
+        self.title_text = title
+        self.items = items
+        self.pre = preselected or set()
+        self.hint, self.ok_label, self.all_label = hint, ok_label, all_label
+
+    def compose(self) -> ComposeResult:
+        with Container(id="modal-box-wide"):
+            yield Label(self.title_text, classes="modal-title")
+            yield Label(f"[dim]{self.hint}[/dim]")
+            with VerticalScroll(id="jobcheck-list"):
+                for i, (lbl, key) in enumerate(self.items):
+                    yield Checkbox(lbl, value=key in self.pre, id=f"jc-{i}")
+            with Horizontal(classes="modal-buttons"):
+                yield Button(self.ok_label, variant="success", id="jc-run")
+                if self.all_label:
+                    yield Button(self.all_label, variant="primary", id="jc-all")
+                yield Button("Cancel", id="jc-cancel")
+
+    def on_mount(self) -> None:
+        boxes = list(self.query(Checkbox))
+        if boxes:
+            boxes[0].focus()
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id == "jc-cancel":
+            self.dismiss(None)
+        elif event.button.id == "jc-all":
+            self.dismiss([k for _l, k in self.items])
+        else:
+            chosen = [self.items[i][1] for i, cb in enumerate(self.query(Checkbox)) if cb.value]
+            if not chosen:
+                self.app.notify("Tick at least one.", severity="warning")
+                return
+            self.dismiss(chosen)
+
+
+# restic messages that mean the index (the repository's table of contents) needs repairing
+RESTIC_REPAIR_RE = re.compile(
+    r"repair index|rebuild-index|not referenced in any index|(unable to|error:?|failed to) load(ing)? index|"
+    r"error loading index|index .{0,40}(damaged|invalid|corrupt|broken)|not found in (the )?index|"
+    r"blob .{0,80}not found|missing pack|incomplete pack|pack .{0,80}(missing|not found)|"
+    r"repair snapshots", re.I)
+
+
+def task_word(title: str) -> str:
+    """What a progress window is running, for its Cancel button: 'Check', 'Restore', 'Backup'…"""
+    t = title.lower()
+    for keys, word in ((("check",), "Check"), (("drill",), "Drill"), (("restor",), "Restore"), (("unlock",), "Unlock"),
+                       (("testing", "test "), "Test"), (("prune",), "Prune"), (("repair",), "Repair"), (("sync",), "Sync"),
+                       (("backup", "backing up", "back up"), "Backup"),
+                       (("uploading", "downloading", "copying"), "Transfer")):
+        if any(k in t for k in keys):
+            return word
+    return ""
+
+
+class BackupProgressModal(ModalScreen[None]):
+    """Live progress of a backup started from the app. Hiding it doesn't stop the backup."""
+
+    BINDINGS = [Binding("escape", "hide", "Hide")]
+
+    def __init__(self, title: str, on_cancel=None):
+        super().__init__()
+        self.title_text = title
+        self.done = False
+        self.on_cancel = on_cancel
+
+    def compose(self) -> ComposeResult:
+        with Container(id="modal-box-wide"):
+            yield Label(self.title_text, classes="modal-title")
+            yield ProgressBar(total=None, show_eta=True, show_percentage=True, id="bp-bar")
+            yield Label("Starting…", id="bp-status")
+            yield TextArea("", read_only=True, show_line_numbers=False, soft_wrap=True, id="bp-tail")
+            with Horizontal(classes="modal-buttons"):
+                yield Button("Hide (keeps running — press p to reopen)", id="bp-hide")
+                yield Button(f"⏹ Cancel {task_word(self.title_text)}".rstrip(), variant="error", id="bp-cancel")
+
+    def set_progress(self, percent: float | None, status: str, tail: list[str]) -> None:
+        bar = self.query_one("#bp-bar", ProgressBar)
+        if percent is not None:
+            bar.update(total=100, progress=max(0.0, min(100.0, percent)))
+        self.query_one("#bp-status", Label).update(status)
+        ta = self.query_one("#bp-tail", TextArea)
+        text = "\n".join(tail[-14:])
+        if ta.text != text:
+            ta.load_text(text)
+            ta.scroll_end(animate=False)
+
+    def finish(self, ok: bool, message: str) -> None:
+        self.done = True
+        bar = self.query_one("#bp-bar", ProgressBar)
+        if ok:
+            bar.update(total=100, progress=100)
+        self.query_one("#bp-status", Label).update(message)
+        btn = self.query_one("#bp-hide", Button)
+        btn.label = "Close"
+        btn.variant = "success" if ok else "error"
+        try:
+            self.query_one("#bp-cancel", Button).display = False
+        except Exception:
+            pass
+
+    def action_hide(self) -> None:
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id == "bp-cancel":
+            if self.done or not self.on_cancel:
+                return
+            btn = event.button
+            if str(btn.label).startswith("⏹ Cancel"):
+                btn.label = "Click again to stop it"
+                self.query_one("#bp-status", Label).update("Stop the running job? Click the red button again.")
+                return
+            btn.label = "Stopping…"
+            btn.disabled = True
+            self.on_cancel()
+            return
+        self.dismiss(None)
+
+
+class ResticSnapshotsModal(ModalScreen[None]):
+    def __init__(self, job_name: str, output_text: str):
+        super().__init__()
+        self.job_name = job_name
+        self.output_text = output_text
+
+    def compose(self) -> ComposeResult:
+        with Container(id="modal-box-wide"):
+            yield Label(f"📦 {self.job_name}", classes="modal-title")
+            yield TextArea(self.output_text, read_only=True, id="snap-text")
+            with Horizontal(classes="modal-buttons"):
+                yield Button("Close", variant="primary", id="close")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(None)
+
+
+class MountCrashDiagnosisModal(ModalScreen[None]):
+    def __init__(self, diag: dict):
+        super().__init__()
+        self.diag = diag
+        self.causes = diag.get("causes", [])
+        self.evidence = diag.get("evidence", [])
+
+    def compose(self) -> ComposeResult:
+        with Container(id="modal-box-wide"):
+            yield Label("🔬 Mount Crash & Stale Endpoint Root-Cause Analysis", classes="modal-title")
+
+            if self.causes:
+                for c in self.causes:
+                    yield Label(f"[bold yellow]• {c['title']}[/bold yellow]")
+                    yield Label(f"  [white]Why it happened:[/white] {c['detail']}")
+                    yield Label(f"  [green]How it's prevented:[/green] {c['prevention']}\n")
+            else:
+                yield Label(
+                    "[bold green]No recent crash signatures found in journald or dmesg.[/bold green]\n"
+                    "[dim]Common causes of stale FUSE mounts include ungraceful restarts while files are open, "
+                    "duplicate system vs. user mount units, or network drops during active transfers.[/dim]\n"
+                )
+
+            if self.evidence:
+                yield Label("[bold cyan]Recent Error / Kernel Evidence:[/bold cyan]")
+                for line in self.evidence:
+                    safe = line.replace("[", "\\[")
+                    yield Label(f"  [dim]{safe}[/dim]")
+
+            with Horizontal(classes="modal-buttons"):
+                yield Button("Close", variant="primary", id="close")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(None)
+
+
+class StaleMountsModal(ModalScreen[str | None]):
+    def __init__(self, report: dict):
+        super().__init__()
+        self.report = report
+        self.issues = report.get("issues", [])
+        self.sys_units = report.get("conflicting_system_units", [])
+        self.active_fuse = report.get("active_fuse", [])
+
+    def compose(self) -> ComposeResult:
+        with Container(id="modal-box-wide"):
+            yield Label("🩺 Stale & Conflicting Mount Diagnostics", classes="modal-title")
+
+            if self.active_fuse:
+                yield Label(f"[bold]Active /proc/mounts Rclone Entries ({len(self.active_fuse)}):[/bold]")
+                for item in self.active_fuse:
+                    health, detail = check_mount_point_health(item["mount_point"])
+                    badge = "[green]OK[/green]" if health == "healthy" else f"[bold red]{detail}[/bold red]"
+                    yield Label(f"  • {item['source']} → {item['mount_point']} ({badge})")
+            else:
+                yield Label("[dim]No active fuse.rclone entries found in /proc/mounts.[/dim]")
+
+            yield Label("")
+            if self.sys_units:
+                yield Label(
+                    f"[bold yellow]⚠️ Conflicting System-Level Units ({len(self.sys_units)}):[/bold yellow]"
+                )
+                for su in self.sys_units:
+                    yield Label(f"  • /etc/systemd/system/{su} (active — blocks user mount services)")
+
+            if self.issues:
+                yield Label(
+                    f"\n[bold red]🔍 Found {len(self.issues)} Stale / Blocking Mount Issue(s):[/bold red]"
+                )
+                for iss in self.issues:
+                    yield Label(
+                        f"  • [bold]{iss['mount_point']}[/bold] [{iss['category']}]: {iss['detail']}"
+                    )
+            elif not self.sys_units:
+                yield Label(
+                    "[bold green]✅ All mount endpoints are healthy with zero stale or duplicate mounts.[/bold green]"
+                )
+
+            with Horizontal(classes="modal-buttons"):
+                if self.issues or self.sys_units:
+                    yield Button(
+                        "✨ Clean Stale Mounts & Restart Services",
+                        variant="success",
+                        id="fix-mounts",
+                    )
+                yield Button("Close", id="close")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "fix-mounts":
+            self.dismiss("fix")
+        else:
+            self.dismiss(None)
+
+
+class DependencyModal(ModalScreen[list[list[str]] | None]):
+    def __init__(
+        self,
+        missing: list[dict],
+        pm_name: str | None,
+        install_prefix: list[str],
+        context_label: str = "",
+        outdated: list[dict] | None = None,
+        env_problems: list[str] | None = None,
+    ):
+        super().__init__()
+        self.missing = missing
+        self.pm_name = pm_name
+        self.install_prefix = install_prefix
+        self.context_label = context_label
+        self.outdated = outdated or []
+        self.env_problems = env_problems or []
+        self.packages = list(dict.fromkeys(m["package"] for m in missing))
+        self.steps, self.plan_notes = install_plan(missing) if (missing and pm_name) else ([], [])
+
+    def compose(self) -> ComposeResult:
+        title = (
+            f"⚠️ Dependency Check: {self.context_label}"
+            if self.context_label
+            else "⚠️ Missing System Dependencies Detected"
+        )
+        with Container(id="modal-box-wide"):
+            yield Label(title, classes="modal-title")
+
+            if not (self.missing or self.outdated or self.env_problems):
+                yield Label("[bold green]✅ Everything this page needs is installed.[/bold green]")
+
+            if self.missing:
+                yield Label("[bold]Missing tools:[/bold]")
+                for item in self.missing:
+                    bins = ", ".join(item.get("missing_bins") or []) or item["id"]
+                    yield Label(
+                        f"  • [bold]{item['id']}[/bold] (missing: {bins}; pkg: [cyan]{item['package']}[/cyan]) — {item['purpose']}"
+                    )
+                    if item.get("pm_note"):
+                        yield Label(f"      [yellow]Note:[/yellow] {item['pm_note']}")
+
+            if self.outdated:
+                yield Label("\n[bold]Installed, but an unsupported version:[/bold]")
+                for item in self.outdated:
+                    yield Label(
+                        f"  • [bold]{item['id']}[/bold] {item['version']} (need {item['min_version']}) — {item['purpose']}"
+                    )
+                    if item.get("upgrade_hint"):
+                        yield Label(f"      Distro packages are often older. Upgrade with: [yellow]{item['upgrade_hint']}[/yellow]")
+
+            if self.env_problems:
+                yield Label("\n[bold]System checks:[/bold]")
+                for prob in self.env_problems:
+                    yield Label(f"  • {prob}")
+
+            if self.missing and self.pm_name:
+                yield Label(f"\nDetected: [bold green]{distro_name()}[/bold green] "
+                            f"({DISTRO_FAMILY_LABELS[distro_family()]}, {self.pm_name})")
+                for note in self.plan_notes:
+                    yield Label(f"  [yellow]•[/yellow] {note}", classes="check-hint")
+                if self.steps:
+                    yield Label("Commands that 'Install Missing Packages' will run, in order:")
+                    # A wrapping, selectable box: long commands were clipped when shown in a Label.
+                    yield TextArea(self._command_text(), read_only=True, soft_wrap=True,
+                                   show_line_numbers=False, id="dep-cmd")
+            elif self.missing:
+                yield Label(
+                    "\n[bold red]No supported package manager detected (apt/dnf/pacman/zypper/apk).[/bold red]\n"
+                    "Please install the packages above manually."
+                )
+
+            with Horizontal(classes="modal-buttons"):
+                if self.missing and self.pm_name and self.steps:
+                    yield Button("Install Missing Packages", variant="success", id="install")
+                if self._copyable_text():
+                    yield Button("📋 Copy Command(s)", id="copy-cmd")
+                    yield Button("🖥️ Show in Terminal", id="show-cmd")
+                yield Button("Skip for Now" if self.missing else "OK", id="skip")
+
+    def _command_text(self) -> str:
+        return describe_install_plan(self.steps)
+
+    def _copyable_text(self) -> str:
+        lines = []
+        if self.missing and self.pm_name and self.steps:
+            lines.append(self._command_text())
+        lines += [o["upgrade_hint"] for o in self.outdated if o.get("upgrade_hint")]
+        return "\n".join(lines)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id == "copy-cmd":
+            text = self._copyable_text()
+            self.app.copy_to_clipboard(text)  # OSC 52 as well, for terminals that support it
+            backend, verified = write_system_clipboard(text)
+            msg, severity = clipboard_result_message("the command", backend, verified)
+            self.app.notify(msg, severity=severity, timeout=6 if verified else 15)
+        elif event.button.id == "show-cmd":
+            # Leave the TUI so the terminal's own mouse selection / Ctrl+Shift+C works everywhere.
+            with self.app.suspend():
+                print("\033[2J\033[H", end="")
+                print("Select the command below with your mouse and copy it (usually Ctrl+Shift+C),")
+                print("or just run it in another terminal:\n")
+                print(self._copyable_text())
+                try:
+                    input("\nPress Enter to return to backupmanager… ")
+                except EOFError:
+                    pass
+        elif event.button.id == "install":
+            self.dismiss(self.steps)
+        else:
+            self.dismiss(None)
+
+
+class LostMarkersModal(ModalScreen[list[tuple[str, bool]] | None]):
+    """Lost / replaced .sync markers: what was recorded, what's there now, and an explicit choice."""
+
+    def __init__(self, items: list[dict], overview: list[dict] | None = None):
+        super().__init__()
+        self.items = items
+        self.overview = overview or []
+
+    def compose(self) -> ComposeResult:
+        if not self.items:
+            with Container(id="modal-box-wide"):
+                yield Label("🛟 .sync Markers: nothing lost", classes="modal-title")
+                yield Label("Every recorded marker is where it was. Status of each location:", classes="check-hint")
+                with VerticalScroll(id="lost-markers-list"):
+                    for o in self.overview:
+                        word = MARKER_WORDS.get(o["state"], o["state"])
+                        yield Label(f"{MARKER_ICONS.get(o['state'], '?')} {word:<14} [cyan]{o['location']}[/cyan]")
+                        yield Label(f"      {', '.join(o['uses'])}" + (f" — {o['note']}" if o["note"] else ""),
+                                    classes="check-hint")
+                yield Label("❌ = never set up (use 🧷 Create Missing .sync Markers). ⚠️ = couldn't be reached, "
+                            "so its jobs are skipped until it can.", classes="check-hint")
+                with Horizontal(classes="modal-buttons"):
+                    yield Button("Close", variant="primary", id="lm-cancel")
+            return
+        with Container(id="modal-box-wide"):
+            yield Label("🛟 Lost or Replaced .sync Markers", classes="modal-title")
+            yield Label("These folders had a .sync marker that's now gone (🚫 LOST) or swapped for a different "
+                        "one (⛔ REPLACED), so every job using them is blocked. The usual cause is an unplugged "
+                        "drive or a dropped rclone mount — reconnect it and press Re-check Markers instead.",
+                        classes="check-hint")
+            yield Label("Only re-establish a marker when you've checked the folder below is the real one with "
+                        "its files.", classes="check-hint")
+            with VerticalScroll(id="lost-markers-list"):
+                for i, it in enumerate(self.items):
+                    badge = "🚫 LOST" if it["state"] == "lost" else "⛔ REPLACED"
+                    yield Label(f"\n[bold]{badge}[/bold]  [cyan]{it['location']}[/cyan]")
+                    yield Label(f"  Used by: {', '.join(it['uses'])}", classes="check-hint")
+                    yield Label(f"  {it['why']}.", classes="check-hint")
+                    for line in it["diag"]:
+                        yield Label(f"  • {line}", classes="check-hint")
+                    if it["problem"]:
+                        yield Label(f"  [bold red]Blocked:[/bold red] {it['problem']}", classes="check-hint")
+                        yield Checkbox("I moved this folder to another drive or mount on purpose",
+                                       value=False, id=f"lm-moved-{i}")
+                    if it["oneway"]:
+                        yield Label(f"  [bold yellow]Careful:[/bold yellow] one-way job(s) {', '.join(it['oneway'])} "
+                                    "mirror this folder: whatever isn't in it will be DELETED from their Path 2 "
+                                    "on the next run.", classes="check-hint")
+                    yield Checkbox("Re-establish: I've checked this is the real folder", value=False,
+                                   id=f"lm-ok-{i}")
+            yield Label("Two-way jobs using a re-established folder rebuild their baseline on the next run, which "
+                        "copies in both directions and deletes nothing.", classes="check-hint")
+            with Horizontal(classes="modal-buttons"):
+                yield Button("Re-establish Ticked Markers", variant="error", id="lm-apply")
+                yield Button("Cancel", id="lm-cancel")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id != "lm-apply":
+            self.dismiss(None)
+            return
+        chosen = []
+        for i, it in enumerate(self.items):
+            if not self.query_one(f"#lm-ok-{i}", Checkbox).value:
+                continue
+            moved = False
+            if it["problem"]:
+                moved = self.query_one(f"#lm-moved-{i}", Checkbox).value
+                if not moved:
+                    self.app.notify(f"{it['location']}: its drive or mount looks offline. Reconnect it, or tick "
+                                    "'I moved this folder…' if that's intended.", severity="error", timeout=12)
+                    return
+            chosen.append((it["location"], moved))
+        if not chosen:
+            self.app.notify("Tick 'Re-establish' for at least one folder (or Cancel).", severity="warning")
+            return
+        self.dismiss(chosen)
+
+
+class MountEditorModal(ModalScreen[dict | None]):
+    FIELD_IDS = {  # mount dict key -> Input id
+        "cache_size": "m-cache", "cache_age": "m-cacheage", "dir_cache_time": "m-dircache",
+        "poll_interval": "m-poll", "buffer_size": "m-buffer", "read_ahead": "m-readahead",
+        "read_chunk_size": "m-chunk", "read_chunk_limit": "m-chunklimit", "transfers": "m-transfers",
+        "attr_timeout": "m-attr",
+    }
+    DEFAULTS = {**MOUNT_PRESETS["general"]["values"], "cache_size": "10G"}
+
+    def __init__(self, existing: dict | None = None, remotes: list[dict] | None = None,
+                 preset_remote: str = "", validate=None):
+        super().__init__()
+        self.existing = existing
+        self.preset_remote = preset_remote
+        self.validate = validate
+        self.findings = audit_mount_config(existing) if existing else []
+        self.remotes = remotes if remotes is not None else get_rclone_remotes_detailed()
+        self._auto_name = ""
+        self._auto_path = ""
+        self._preset_cache = ""
+
+    def _remote_options(self, current: str) -> list[tuple[str, str]]:
+        opts = [(f"☁️ {r['name']}  ({r['type']})", r["name"]) for r in self.remotes]
+        if current and current not in [v for _, v in opts]:
+            opts.insert(0, (f"⚠️ {current}  (not in your rclone config)", current))
+        return opts
+
+    def compose(self) -> ComposeResult:
+        m = self.existing or {}
+        title = (
+            f"Edit & Optimize Mount: {m.get('unit_name', m.get('name'))}"
+            if self.existing
+            else "Create Rclone Mount Service"
+        )
+        cur_remote, cur_sub = split_remote_spec(m.get("remote", "") or self.preset_remote)
+        # An existing unit without a flag runs on rclone's own default for it — show that, not a preset value.
+        base = {**self.DEFAULTS, **RCLONE_MOUNT_FLAG_DEFAULTS} if self.existing else self.DEFAULTS
+        vals = {**base, **{k: str(v) for k, v in m.items() if k in MOUNT_TUNABLES and v not in ("", None)}}
+        preset = detect_mount_preset(vals) if self.existing else "general"
+        if not self.existing:
+            self._preset_cache = vals["cache_size"] = suggest_cache_size(MOUNT_PRESETS["general"]["cache_gb"])
+
+        with Container(id="modal-box-wide"):
+            yield Label(title, classes="modal-title")
+
+            if self.existing:
+                if self.findings:
+                    yield Label(
+                        f"[bold yellow]🔍 Audit Found {len(self.findings)} Suggested Fix(es) / Enhancement(s):[/bold yellow]"
+                    )
+                    for f in self.findings:
+                        color = {"HIGH": "red", "MED": "yellow", "LOW": "cyan"}.get(f["severity"], "white")
+                        yield Label(f"  [{color}][{f['severity']}][/{color}] {f['issue']}")
+                        yield Label(f"      [green]→ Suggestion:[/green] {f['fix']}")
+                    yield Button(
+                        "✨ Apply All Recommended Fixes & Enhancements",
+                        variant="success",
+                        id="apply-fixes",
+                    )
+                else:
+                    yield Label("[bold green]✅ Health Check Passed: All recommended VFS & systemd flags are active.[/bold green]")
+
+            yield Label("\nRclone remote to mount:")
+            opts = self._remote_options(cur_remote)
+            if opts:
+                yield Select(opts, value=cur_remote if cur_remote else opts[0][1], allow_blank=False, id="m-remote")
+            else:
+                yield Select([], prompt="No rclone remotes configured", allow_blank=True, id="m-remote")
+                yield Label("[yellow]No rclone remotes found. Create one on Rclone: Remotes & Discovery "
+                            "(➕ / rclone config), then come back.[/yellow]")
+            yield Label("Full path inside the remote to mount (blank = the whole remote):")
+            with Horizontal(classes="form-row"):
+                yield Input(value=cur_sub, placeholder="e.g. Media/Movies", id="m-subpath")
+                yield Button("📂 Browse…", id="m-browse")
+            with Horizontal(classes="form-row"):
+                with Vertical(classes="form-col"):
+                    yield Label("Service name — unique; letters, digits, - _ (unit: rclone-mount-<name>.service):")
+                    yield Input(value=m.get("name", ""), placeholder="myremote", id="m-name",
+                                disabled=bool(self.existing))
+                with Vertical(classes="form-col"):
+                    yield Label("Local mount point:")
+                    yield Input(value=m.get("mount_point", str(HOME / "mounts" / "remote")), id="m-path")
+
+            yield Label("\n[bold]Performance preset[/bold] — what kind of files does this remote hold?")
+            yield Select([(p["label"], pid) for pid, p in MOUNT_PRESETS.items()]
+                         + [("✏️ Custom — keep the values below as I set them", MOUNT_CUSTOM)],
+                         value=preset, allow_blank=False, id="m-preset")
+            yield Label(self._preset_desc(preset), id="m-preset-desc", classes="hint")
+
+            yield Label("VFS cache mode:")
+            yield Select(VFS_CACHE_MODES, value=vals["vfs_cache_mode"] if vals["vfs_cache_mode"] in
+                         [v for _, v in VFS_CACHE_MODES] else "full", allow_blank=False, id="m-vfsmode")
+            rows = [
+                (("cache_size", "Max cache size on disk (e.g. 10G):"), ("cache_age", "Keep cached files for (e.g. 48h):")),
+                (("dir_cache_time", "Folder listing cache (e.g. 5m):"), ("poll_interval", "Check remote for changes every:")),
+                (("buffer_size", "Memory buffer per open file (e.g. 32M):"), ("read_ahead", "Read ahead on disk (e.g. 64M):")),
+                (("read_chunk_size", "First read chunk (e.g. 16M):"), ("read_chunk_limit", "Chunk grows up to (e.g. 256M, off):")),
+                (("transfers", "Parallel uploads:"), ("attr_timeout", "File info cache (e.g. 1s):")),
+            ]
+            for row in rows:
+                with Horizontal(classes="form-row"):
+                    for key, label in row:
+                        with Vertical(classes="form-col"):
+                            yield Label(label)
+                            yield Input(value=vals.get(key, ""), id=self.FIELD_IDS[key])
+
+            yield Checkbox("Enable & Start/Restart systemd user service immediately", value=True, id="m-enable")
+
+            with Horizontal(classes="modal-buttons"):
+                yield Button("Save Mount Service", variant="primary", id="save")
+                yield Button("Cancel", id="cancel")
+
+    def on_mount(self) -> None:
+        if not self.existing:
+            self._autofill_from_remote()
+
+    @staticmethod
+    def _preset_desc(pid: str) -> str:
+        if pid == MOUNT_CUSTOM:
+            return "Your own values. Pick a preset above to load recommended settings."
+        p = MOUNT_PRESETS[pid]
+        return f"{p['desc']} Cache size is capped at a quarter of your free disk space."
+
+    def _remote_value(self) -> str:
+        v = self.query_one("#m-remote", Select).value
+        return "" if v == Select.BLANK else str(v)
+
+    def _autofill_from_remote(self) -> None:
+        """New mounts: name the service and mount point after the remote until the user types their own."""
+        remote = self._remote_value()
+        if not remote:
+            return
+        sub = self.query_one("#m-subpath", Input).value.strip().strip("/")
+        base = default_mount_name(remote + sub)
+        name_in = self.query_one("#m-name", Input)
+        path_in = self.query_one("#m-path", Input)
+        if name_in.value.strip() in ("", self._auto_name):
+            name_in.value = self._auto_name = base
+        default_path = str(HOME / "mounts" / "remote")
+        if path_in.value.strip() in ("", default_path, self._auto_path):
+            path_in.value = self._auto_path = str(HOME / "mounts" / base)
+
+    def _apply_preset(self, pid: str) -> None:
+        p = MOUNT_PRESETS[pid]
+        for key, val in p["values"].items():
+            if key == "vfs_cache_mode":
+                self.query_one("#m-vfsmode", Select).value = val
+            else:
+                self.query_one(f"#{self.FIELD_IDS[key]}", Input).value = val
+        self._preset_cache = suggest_cache_size(p["cache_gb"])
+        self.query_one("#m-cache", Input).value = self._preset_cache
+
+    def _matches_preset(self, pid: str) -> bool:
+        p = MOUNT_PRESETS[pid]
+        for key, val in p["values"].items():
+            if key == "vfs_cache_mode":
+                if str(self.query_one("#m-vfsmode", Select).value) != val:
+                    return False
+            elif self.query_one(f"#{self.FIELD_IDS[key]}", Input).value.strip() != val:
+                return False
+        return True
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        event.stop()
+        sid = event.select.id
+        if sid == "m-preset" and event.value != Select.BLANK:
+            pid = str(event.value)
+            self.query_one("#m-preset-desc", Label).update(self._preset_desc(pid))
+            if pid != MOUNT_CUSTOM and not self._matches_preset(pid):
+                self._apply_preset(pid)
+        elif sid == "m-remote":
+            if not self.existing:
+                self._autofill_from_remote()
+        elif sid == "m-vfsmode":
+            self._maybe_mark_custom()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        event.stop()
+        if event.input.id == "m-subpath" and not self.existing:
+            self._autofill_from_remote()
+        elif event.input.id in self.FIELD_IDS.values() and event.input.id != "m-cache":
+            self._maybe_mark_custom()
+
+    def _maybe_mark_custom(self) -> None:
+        """Typing your own value switches the preset dropdown to Custom so it never lies."""
+        sel = self.query_one("#m-preset", Select)
+        pid = "" if sel.value == Select.BLANK else str(sel.value)
+        if pid in MOUNT_PRESETS and not self._matches_preset(pid):
+            with self.prevent(Select.Changed):
+                sel.value = MOUNT_CUSTOM
+            self.query_one("#m-preset-desc", Label).update(self._preset_desc(MOUNT_CUSTOM))
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id == "cancel":
+            self.dismiss(None)
+            return
+
+        if event.button.id == "m-browse":
+            remote = self._remote_value()
+            if not remote:
+                self.app.notify("Pick a remote first.", severity="warning")
+                return
+            sub_in = self.query_one("#m-subpath", Input)
+
+            def chosen(path: str | None) -> None:
+                if path is not None:
+                    sub_in.value = path
+
+            self.app.push_screen(FolderBrowserModal(remote, remote, sub_in.value.strip(),
+                                                    title="📂 Choose the Folder to Mount"), chosen)
+            return
+
+        if event.button.id == "apply-fixes":
+            self.query_one("#m-vfsmode", Select).value = "full"
+            for key, default in (("cache_size", "10G"), ("dir_cache_time", "60s"), ("poll_interval", "30s")):
+                inp = self.query_one(f"#{self.FIELD_IDS[key]}", Input)
+                if not inp.value.strip():
+                    inp.value = default
+            if (self.existing or {}).get("preset") != "small" and \
+                    self.query_one("#m-buffer", Input).value.strip() in ("", "16M", "0"):
+                self.query_one("#m-buffer", Input).value = "64M"
+            if self.query_one("#m-readahead", Input).value.strip() in ("", "0"):
+                self.query_one("#m-readahead", Input).value = "128M"
+            self.query_one("#m-enable", Checkbox).value = True
+            event.button.label = "✔ Fixes Populated — Click 'Save Mount Service'"
+            event.button.disabled = True
+            return
+
+        if event.button.id != "save":
+            return
+        name = re.sub(r"[^A-Za-z0-9_-]+", "-", self.query_one("#m-name", Input).value.strip()).strip("-")
+        remote_name = self._remote_value()
+        sub = self.query_one("#m-subpath", Input).value.strip().strip("/")
+        if is_rclone_remote(sub):  # a full remote:path was typed into the folder box
+            remote_name, sub = split_remote_spec(sub)
+        path = os.path.expanduser(self.query_one("#m-path", Input).value.strip())
+        if not remote_name:
+            self.app.notify("Choose an rclone remote to mount.", severity="error")
+            return
+        if not name or not path:
+            self.app.notify("Fill in the service name and mount point.", severity="error")
+            return
+        vals = {k: self.query_one(f"#{fid}", Input).value.strip() or self.DEFAULTS.get(k, "")
+                for k, fid in self.FIELD_IDS.items()}
+        vals["cache_size"] = vals["cache_size"] or "10G"
+        vfs = self.query_one("#m-vfsmode", Select).value
+        vals["vfs_cache_mode"] = "full" if vfs == Select.BLANK else str(vfs)
+        if not vals["transfers"].isdigit():
+            self.app.notify("Parallel uploads must be a number.", severity="error")
+            return
+        preset_sel = self.query_one("#m-preset", Select).value
+        result = {
+            "name": name,
+            "remote": remote_name + sub,
+            "mount_point": path,
+            **vals,
+            "preset": MOUNT_CUSTOM if preset_sel == Select.BLANK else str(preset_sel),
+            "fast_list": False,
+            "unit_type": "notify",
+            "has_lazy_unmount": True,
+            "has_pre_unmount": True,
+            "has_mkdir_pre": True,
+            "restart_policy": "on-failure",
+            "scope": "user",
+            "enable": self.query_one("#m-enable", Checkbox).value,
+        }
+        if self.validate:
+            err = self.validate(result)
+            if err:
+                self.app.notify(err, severity="error", timeout=15)
+                return
+        self.dismiss(result)
+
+
+class SyncAuditModal(ModalScreen[str | None]):
+    def __init__(self, state: dict):
+        super().__init__()
+        self.state = state
+        self.findings = audit_sync_setup(state)
+
+    def compose(self) -> ComposeResult:
+        with Container(id="modal-box-wide"):
+            yield Label("🔍 Sync Services & Script Health Audit", classes="modal-title")
+
+            units = self.state.get("discovered_sync_units", [])
+            if units:
+                yield Label("[bold]Detected Sync Systemd Units:[/bold]")
+                for u in units:
+                    yield Label(f"  • {u['unit_name']} ({u['scope']}) → {u['exec_start']}")
+            else:
+                yield Label("[yellow]No active sync systemd units detected yet.[/yellow]")
+
+            yield Label("")
+            if self.findings:
+                yield Label(f"[bold yellow]Found {len(self.findings)} Suggested Fix(es) / Enhancement(s):[/bold yellow]")
+                for f in self.findings:
+                    color = {"HIGH": "red", "MED": "yellow", "LOW": "cyan"}.get(f["severity"], "white")
+                    yield Label(f"  [{color}][{f['severity']}][/{color}] {f['issue']}")
+                    yield Label(f"      [green]→ Suggestion:[/green] {f['fix']}")
+            else:
+                yield Label("[bold green]✅ All sync services, scripts, and .sync markers are healthy and optimized![/bold green]")
+
+            with Horizontal(classes="modal-buttons"):
+                if self.findings:
+                    yield Button("✨ Apply Recommended Fixes & Regenerate", variant="success", id="fix-all")
+                yield Button("Create Missing .sync Markers Only", variant="warning", id="fix-markers")
+                yield Button("Close", id="close")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "fix-all":
+            self.dismiss("fix_all")
+        elif event.button.id == "fix-markers":
+            self.dismiss("fix_markers")
+        else:
+            self.dismiss(None)
+
+
+SSH_KIND = "__ssh__"
+SYNC_TOOLS = [("rclone — cloud remotes, two-way sync", "rclone"),
+              ("rsync — local disks & SSH hosts (user@host:/path)", "rsync")]
+
+

@@ -1,0 +1,797 @@
+# --- .sync MARKER IDENTITY ---
+# Every .sync marker carries a random id, and backupmanager records ("pins") that id per location
+# in CONFIG_DIR/sync-markers/. Syncs and backups only run when the marker that's there is the one
+# that was recorded. When a drive or rclone mount drops off, the folder left behind has no marker
+# (LOST); a fresh `touch .sync` or a copied marker has the wrong id (REPLACED). Neither is
+# recreated automatically: the Lost .sync Markers dialog shows what changed and asks first.
+MARKER_PIN_DIR = CONFIG_DIR / "sync-markers"
+MARKER_HEADER = ("# backupmanager .sync safety marker: syncs and backups only run while this file is here.\n"
+                 "# Don't copy it into other folders. If it's lost, use 'Lost .sync Markers…' in backupmanager.\n")
+MARKER_ICONS = {"ok": "✅", "missing": "❌", "lost": "🚫", "replaced": "⛔", "unknown": "⚠️"}
+MARKER_WORDS = {"ok": "OK", "missing": "no marker yet", "lost": "LOST", "replaced": "REPLACED",
+                "unknown": "couldn't check"}
+
+
+def _marker_loc(location: str) -> str:
+    # Same as bash "${P%/}": one trailing slash removed, so both sides hash the same string.
+    return location[:-1] if location.endswith("/") else location
+
+
+def marker_key(location: str) -> str:
+    return hashlib.sha256(_marker_loc(location).encode()).hexdigest()[:16]
+
+
+def marker_pin_path(location: str) -> Path:
+    return MARKER_PIN_DIR / marker_key(location)
+
+
+def parse_marker_text(text: str) -> dict:
+    out: dict = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, _, v = line.partition("=")
+            out.setdefault(k.strip(), v.strip())
+    return out
+
+
+def read_pin(location: str) -> dict | None:
+    try:
+        pin = parse_marker_text(marker_pin_path(location).read_text(errors="replace"))
+    except OSError:
+        return None
+    return pin if pin.get("id") else None
+
+
+def write_pin(location: str, info: dict) -> None:
+    MARKER_PIN_DIR.mkdir(parents=True, exist_ok=True)
+    keys = ("id", "created", "generation", "host", "mount", "filesystem", "replaces")
+    body = "".join(f"{k}={info[k]}\n" for k in keys if info.get(k))
+    body += f"location={_marker_loc(location) or '/'}\npinned={datetime.now().astimezone().isoformat(timespec='seconds')}\n"
+    marker_pin_path(location).write_text(body)
+
+
+def forget_pin(location: str) -> None:
+    marker_pin_path(location).unlink(missing_ok=True)
+
+
+def _marker_file(location: str) -> str:
+    return join_location(location, ".sync") if is_rclone_remote(location) else \
+        str(Path(os.path.expanduser(location)) / ".sync")
+
+
+def read_marker(location: str) -> tuple[str, dict]:
+    """('present', fields) / ('absent', {}) / ('unknown', {'error': …}) — never creates anything."""
+    if is_ssh_location(location):
+        _, path = ssh_location_parts(location)
+        rc, out, err = ssh_loc_run(location, f"cat -- {shlex.quote(path.rstrip('/') + '/.sync')}")
+        if rc == 0:
+            return "present", parse_marker_text(out[:4096])
+        if rc in (255, 124, 127):
+            return "unknown", {"error": (err.strip().splitlines() or ["ssh failed"])[-1]}
+        return "absent", {}
+    if is_rclone_remote(location):
+        if not shutil.which("rclone"):
+            return "unknown", {"error": "rclone is not installed"}
+        try:
+            res = subprocess.run(["rclone", "cat", _marker_file(location)], capture_output=True, text=True,
+                                 timeout=60)
+        except subprocess.TimeoutExpired:
+            return "unknown", {"error": "the remote didn't answer within 60 s"}
+        if res.returncode == 0:
+            return "present", parse_marker_text(res.stdout[:4096])
+        err = res.stderr.strip()
+        if re.search(r"not found|doesn't exist|does not exist|no such file", err, re.I):
+            return "absent", {}
+        return "unknown", {"error": (err.splitlines() or ["rclone cat failed"])[-1]}
+    f = Path(_marker_file(location))
+    try:
+        if f.is_file():
+            with open(f, errors="replace") as fh:
+                return "present", parse_marker_text(fh.read(4096))
+    except OSError as e:
+        return "unknown", {"error": e.strerror or str(e)}
+    return "absent", {}
+
+
+def local_mount_info(location: str) -> tuple[str, str]:
+    """(mount point, 'device (fstype)') of the filesystem holding the folder, or the nearest parent
+    that exists. A folder on an unplugged drive shows up here as being on / (or /home)."""
+    p = Path(os.path.expanduser(location))
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    try:
+        p = p.resolve()
+    except OSError:
+        pass
+    mp = p
+    while not os.path.ismount(mp) and mp != mp.parent:
+        mp = mp.parent
+    src = ""
+    try:
+        for line in Path("/proc/self/mountinfo").read_text().splitlines():
+            parts = line.split()
+            if len(parts) > 6 and parts[4].replace("\\040", " ") == str(mp) and "-" in parts:
+                i = parts.index("-")
+                src = f"{parts[i + 2]} ({parts[i + 1]})"
+    except (OSError, IndexError):
+        pass
+    return str(mp), src
+
+
+def fstab_mount_points() -> list[str]:
+    out = []
+    try:
+        for line in Path("/etc/fstab").read_text().splitlines():
+            f = line.split()
+            if len(f) >= 3 and not f[0].startswith("#") and f[1].startswith("/") and f[2] != "swap":
+                out.append(f[1].replace("\\040", " ").rstrip("/") or "/")
+    except OSError:
+        pass
+    return out
+
+
+def _is_under(path: str, root: str) -> bool:
+    root = root.rstrip("/") or "/"
+    return root != "/" and (path == root or path.startswith(root + "/"))
+
+
+def unmounted_drive_problem(location: str, mounts: list[dict] | None = None,
+                            pin: dict | None = None) -> str | None:
+    """Why this local folder looks like it's sitting where a drive or mount should be, or None."""
+    if is_remote_location(location):
+        return None
+    path = os.path.abspath(os.path.expanduser(location))
+    for m in mounts or []:
+        mp = (m.get("mount_point") or "").rstrip("/")
+        if mp and _is_under(path, mp) and not os.path.ismount(mp):
+            return (f"{path} is inside the rclone mount {mp} ({m.get('remote', 'remote')}), which isn't "
+                    "mounted right now.")
+    for mp in fstab_mount_points():
+        if _is_under(path, mp) and not os.path.ismount(mp):
+            return f"{path} is on {mp} (from /etc/fstab), which isn't mounted right now."
+    parts = Path(path).parts
+    drive = None
+    if len(parts) >= 3 and parts[1] == "media":
+        drive = Path(*parts[:3]) if os.path.ismount(Path(*parts[:3])) or len(parts) < 4 else Path(*parts[:4])
+    elif len(parts) >= 5 and parts[1] == "run" and parts[2] == "media":
+        drive = Path(*parts[:5])
+    elif len(parts) >= 3 and parts[1] == "mnt":
+        drive = Path(*parts[:3])
+    if drive and not os.path.ismount(drive):
+        try:
+            empty = not drive.is_dir() or not any(drive.iterdir())
+        except OSError:
+            empty = True
+        if empty:
+            return f"Nothing is mounted at {drive} (it's {'empty' if drive.is_dir() else 'missing'})."
+    if pin and pin.get("mount"):
+        mp, src = local_mount_info(path)
+        if mp != pin["mount"]:
+            was = pin.get("filesystem") or "a filesystem"
+            return (f"When its marker was made, {path} was on {was} mounted at {pin['mount']}; now it's on "
+                    f"{src or 'the filesystem'} at {mp}. The drive or mount that holds it is probably offline.")
+    return None
+
+
+def new_marker_info(location: str, generation: int = 1) -> dict:
+    info = {"id": secrets.token_hex(8), "created": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "generation": str(generation), "host": socket.gethostname(),
+            "location": _marker_loc(location) or "/"}
+    if not is_remote_location(location):
+        info["mount"], info["filesystem"] = local_mount_info(location)
+    return info
+
+
+def write_marker(location: str, info: dict) -> tuple[bool, str]:
+    text = MARKER_HEADER + "".join(f"{k}={info[k]}\n" for k in ("id", "created", "generation", "host", "location")
+                                   if info.get(k))
+    if is_ssh_location(location):
+        _, path = ssh_location_parts(location)
+        rc, out, err = ssh_loc_run(location, f"cat > {shlex.quote(path.rstrip('/') + '/.sync')}", input_text=text)
+        return rc == 0, (err.strip().splitlines() or [""])[-1]
+    if is_rclone_remote(location):
+        if not shutil.which("rclone"):
+            return False, "rclone is not installed"
+        try:
+            res = subprocess.run(["rclone", "rcat", _marker_file(location)], input=text, capture_output=True,
+                                 text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            return False, "the remote didn't answer"
+        if res.returncode != 0:
+            return False, ((res.stderr or res.stdout).strip().splitlines() or ["rclone rcat failed"])[-1]
+        return True, ""
+    try:
+        Path(_marker_file(location)).write_text(text)  # never creates the folder itself
+        return True, ""
+    except OSError as e:
+        return False, e.strerror or str(e)
+
+
+def marker_status(location: str, upgrade: bool = False) -> dict:
+    """state: ok / missing (never set up) / lost (recorded marker gone) / replaced (different marker)
+    / unknown. With upgrade=True a marker that's present but not recorded yet is recorded, and an
+    empty .sync from an older version gets an id first — its being there shows the folder is real."""
+    pin = read_pin(location)
+    present, marker = read_marker(location)
+    res = {"location": location, "pin": pin, "marker": marker, "upgraded": False}
+    if present == "unknown":
+        res["state"] = "unknown"
+    elif present == "absent":
+        res["state"] = "lost" if pin else "missing"
+    elif pin:
+        res["state"] = "ok" if marker.get("id") == pin["id"] else "replaced"
+    else:
+        res["state"] = "ok"
+        if upgrade:
+            if marker.get("id"):
+                write_pin(location, marker)
+            else:
+                info = new_marker_info(location)
+                ok, _ = write_marker(location, info)
+                if ok:
+                    write_pin(location, info)
+                    res["upgraded"] = True
+    return res
+
+
+def check_markers(locations: list[str], upgrade: bool = False, timeout: float = 25.0,
+                  progress=None) -> dict[str, dict]:
+    """marker_status for many locations at once. A location that doesn't answer in time (a hung
+    rclone mount, a slow remote) is reported as 'unknown' instead of holding up the rest. Daemon
+    threads, so a check stuck on a frozen mount can't stop the app from quitting."""
+    import queue
+    locs = list(dict.fromkeys(locations))
+    out: dict[str, dict] = {}
+    results: "queue.Queue[tuple[str, dict]]" = queue.Queue()
+
+    def one(loc: str) -> None:
+        try:
+            results.put((loc, marker_status(loc, upgrade)))
+        except Exception as e:  # noqa: BLE001 — one bad location mustn't hide the others
+            results.put((loc, {"location": loc, "state": "unknown", "pin": read_pin(loc),
+                               "marker": {"error": str(e)}, "upgraded": False}))
+
+    for loc in locs:
+        threading.Thread(target=one, args=(loc,), daemon=True, name="marker-check").start()
+    deadline = time.monotonic() + timeout
+    while len(out) < len(locs):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        try:
+            loc, st = results.get(timeout=left)
+        except queue.Empty:
+            break
+        out[loc] = st
+        if progress:
+            progress(len(out), len(locs), loc)
+    for loc in locs:
+        if loc not in out:
+            out[loc] = {"location": loc, "state": "unknown", "pin": read_pin(loc), "upgraded": False,
+                        "marker": {"error": f"no answer within {int(timeout)} s (hung mount or slow remote?)"}}
+    return out
+
+
+def marker_problem_text(st: dict) -> str:
+    pin = st.get("pin") or {}
+    if st["state"] == "lost":
+        return (f"the .sync marker recorded here (made {pin.get('created', '?')}) is gone: the drive or "
+                "mount may be offline, or the folder was replaced")
+    if st["state"] == "replaced":
+        found = st["marker"].get("id") or "a plain .sync with no id"
+        return f"the .sync here ({found}) isn't the one recorded ({pin.get('id', '?')})"
+    if st["state"] == "unknown":
+        return "couldn't check: " + st["marker"].get("error", "unreachable")
+    return "no .sync marker"
+
+
+def ensure_sync_marker(location: str, mounts: list[dict] | None = None,
+                       create_folder: bool = True) -> tuple[bool, str]:
+    """Put a new .sync marker in a folder that has never had one. Refuses when a recorded marker
+    went missing or was replaced, or when the folder looks like an unmounted drive's mount point."""
+    st = marker_status(location, upgrade=True)
+    if st["state"] == "ok":
+        return True, ""
+    if st["state"] in ("lost", "replaced", "unknown"):
+        extra = "" if st["state"] == "unknown" else \
+            " Not recreating it: check the drive/mount, then use 🛟 Lost .sync Markers… on the Sync page."
+        return False, marker_problem_text(st) + "." + extra
+    problem = unmounted_drive_problem(location, mounts)
+    if problem:
+        return False, problem + " Mount it first."
+    if is_ssh_location(location):
+        _, path = ssh_location_parts(location)
+        cmd = f"mkdir -p {shlex.quote(path)}" if create_folder else f"test -d {shlex.quote(path)}"
+        if ssh_loc_run(location, cmd)[0] != 0:
+            return False, "the folder doesn't exist on that host (or it can't be reached with your SSH key)"
+    elif is_rclone_remote(location):
+        if create_folder:
+            subprocess.run(["rclone", "mkdir", location], capture_output=True, text=True, timeout=120)
+        elif subprocess.run(["rclone", "lsf", "--max-depth", "1", location], capture_output=True,
+                            timeout=120).returncode != 0:
+            return False, "the folder doesn't exist on the remote"
+    else:
+        p = Path(os.path.expanduser(location))
+        if not p.is_dir():
+            if not create_folder:
+                return False, "the folder doesn't exist"
+            try:
+                p.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                return False, e.strerror or str(e)
+    info = new_marker_info(location)
+    ok, err = write_marker(location, info)
+    if ok:
+        write_pin(location, info)
+    return ok, err
+
+
+def reestablish_marker(location: str, mounts: list[dict] | None = None,
+                       allow_moved: bool = False) -> tuple[bool, str]:
+    """Replace a LOST/REPLACED marker with a new one (next generation). Never creates the folder."""
+    pin = read_pin(location) or {}
+    if not allow_moved:
+        problem = unmounted_drive_problem(location, mounts, pin)
+        if problem:
+            return False, problem
+    if is_ssh_location(location):
+        if ssh_loc_run(location, f"test -d {shlex.quote(ssh_location_parts(location)[1])}")[0] != 0:
+            return False, "the folder doesn't exist on that host (or it's unreachable)"
+    elif is_rclone_remote(location):
+        if subprocess.run(["rclone", "lsf", "--max-depth", "1", location], capture_output=True,
+                          timeout=120).returncode != 0:
+            return False, "the folder doesn't exist on the remote (or it's unreachable)"
+    elif not Path(os.path.expanduser(location)).is_dir():
+        return False, "the folder doesn't exist"
+    try:
+        gen = int(pin.get("generation", "1")) + 1 if pin else 1
+    except ValueError:
+        gen = 2
+    info = new_marker_info(location, gen)
+    if pin.get("id"):
+        info["replaces"] = pin["id"]
+    ok, err = write_marker(location, info)
+    if ok:
+        write_pin(location, info)
+    return ok, err
+
+
+def marker_diagnostics(location: str, mounts: list[dict] | None = None, st: dict | None = None) -> list[str]:
+    st = st or marker_status(location)
+    pin = st.get("pin") or {}
+    lines = []
+    if pin:
+        where = f" on {pin['filesystem']} at {pin['mount']}" if pin.get("mount") else ""
+        lines.append(f"Recorded marker: made {pin.get('created', '?')} by host '{pin.get('host', '?')}'{where} "
+                     f"(generation {pin.get('generation', '1')}).")
+    if st["state"] == "lost":
+        lines.append("Now: there's no .sync file here.")
+    elif st["state"] == "replaced":
+        m = st["marker"]
+        lines.append(f"Now: a different .sync — " + (f"made {m.get('created', '?')} on {m.get('host', '?')}"
+                                                     if m.get("id") else "an empty one (someone ran touch .sync?)"))
+    if is_ssh_location(location):
+        rc, out, _ = ssh_loc_run(location, f"ls -A {shlex.quote(ssh_location_parts(location)[1])}")
+        n = len([x for x in out.splitlines() if x.strip() and x.strip() != ".sync"])
+        lines.append(f"Folder on host: {n} item(s) at the top level." if rc == 0 else "Folder on host: not found or unreachable.")
+    elif is_rclone_remote(location):
+        try:
+            res = subprocess.run(["rclone", "lsf", "--max-depth", "1", location], capture_output=True, text=True,
+                                 timeout=60)
+            n = len([x for x in res.stdout.splitlines() if x.strip() and x.strip() != ".sync"])
+            lines.append(f"Remote folder: {n} item(s) at the top level." if res.returncode == 0
+                         else "Remote folder: not found or unreachable.")
+        except subprocess.TimeoutExpired:
+            lines.append("Remote folder: didn't answer.")
+    else:
+        p = Path(os.path.expanduser(location))
+        try:
+            if p.is_dir():
+                n = len([x for x in p.iterdir() if x.name != ".sync"])
+                lines.append(f"Folder: {n} item(s) at the top level." + (" ⚠️ It's EMPTY." if n == 0 else ""))
+            else:
+                lines.append("Folder: doesn't exist.")
+        except OSError as e:
+            lines.append(f"Folder: can't be read ({e.strerror or e}).")
+        mp, src = local_mount_info(location)
+        lines.append(f"Filesystem now: {src or '?'} mounted at {mp}.")
+    return lines
+
+
+def marker_locations(state: dict) -> dict[str, list[str]]:
+    """Every location that needs a .sync marker → what uses it."""
+    uses: dict[str, list[str]] = {}
+    for j in state.get("syncs", []):
+        name = j.get("label") or j["id"]
+        uses.setdefault(j["source"], []).append(f"sync '{name}' (Path 1)")
+        for d in sync_dests(j):
+            uses.setdefault(d, []).append(f"sync '{name}' (Path 2)")
+    for j in state.get("restic_jobs", []):
+        for src in job_sources(j):
+            uses.setdefault(src, []).append(f"Restic backup '{j.get('name')}'")
+    for j in state.get("backup_jobs", []):
+        label = BACKUP_ENGINES.get(j.get("engine"), {}).get("label", j.get("engine", "backup"))
+        for src in job_sources(j):
+            uses.setdefault(src, []).append(f"{label} backup '{j.get('name')}'")
+    return uses
+
+
+def oneway_jobs_from(state: dict, location: str) -> list[str]:
+    """One-way sync jobs that would mirror this location over their Path 2."""
+    return [j.get("label") or j["id"] for j in state.get("syncs", [])
+            if j.get("mode", "oneway") == "oneway" and j["source"] == location]
+
+
+def reset_bisync_baselines(state: dict, location: str) -> int:
+    """Two-way jobs touching a re-established location rebuild their baseline (--resync never deletes)
+    instead of treating every file missing from it as deleted."""
+    n = 0
+    for j in state.get("syncs", []):
+        if j.get("mode") != "bisync":
+            continue
+        for d in sync_dests(j):
+            if location in (j["source"], d):
+                h = hashlib.md5(f"{j['source']}|{d}".encode()).hexdigest()
+                for suffix in (".init", ".root.init"):
+                    f = BISYNC_STATE_DIR / f"bisync_{h}{suffix}"
+                    if f.exists():
+                        f.unlink(missing_ok=True)
+                        n += 1
+    return n
+
+
+MARKER_CHECK_BASH = r"""# --- .sync safety markers (generated by backupmanager) ---
+# check_marker PATH: 0 = the marker recorded for this folder is there; 1 = no marker; 2 = LOST (a
+# recorded marker is gone: unplugged drive, dropped rclone mount, wrong folder); 3 = REPLACED (a
+# different .sync than the one recorded, e.g. a fresh `touch .sync`). MARKER_INFO explains 2 and 3.
+MARKER_PIN_DIR="@@PIN_DIR@@"
+MARKER_INFO=""
+marker_field() { sed -n "s/^$1=//p" | head -n 1 | tr -d '\r[:space:]'; }
+marker_pin_file() { printf '%s/%s' "$MARKER_PIN_DIR" "$(printf '%s' "$1" | sha256sum | cut -c1-16)"; }
+check_marker() {
+    local P="${1%/}" PINF PIN="" TEXT="" MID MF PRESENT=0
+    PINF=$(marker_pin_file "$P")
+    [[ -f "$PINF" ]] && PIN=$(marker_field id < "$PINF")
+    MARKER_INFO=""
+    if [[ "$P" =~ ^[^/:@]+@[^/:]+:/ ]]; then
+        # rsync over SSH: user@host:/path
+        MF="$P/.sync"
+        if TEXT=$(ssh -o BatchMode=yes -o ConnectTimeout=15 "${P%%:*}" "cat -- $(printf '%q' "${P#*:}/.sync")" 2>/dev/null); then PRESENT=1; fi
+    elif [[ "$P" =~ ^[^/:]+: ]]; then
+        if [[ "$P" == *: ]]; then MF="$P.sync"; else MF="$P/.sync"; fi
+        if TEXT=$(rclone cat "$MF" 2>/dev/null); then PRESENT=1; fi
+        declare -F give_back >/dev/null && give_back "$RCLONE_CONFIG"
+    else
+        MF="$P/.sync"
+        if [[ -f "$MF" ]]; then PRESENT=1; TEXT=$(head -c 4096 "$MF" 2>/dev/null); fi
+    fi
+    MID=$(marker_field id <<< "$TEXT")
+    if [[ $PRESENT -eq 0 ]]; then
+        if [[ -n "$PIN" ]]; then
+            MARKER_INFO="the .sync marker recorded for it ($(marker_field created < "$PINF")) is gone - drive unplugged, mount dropped or folder replaced?"
+            return 2
+        fi
+        MARKER_INFO="no .sync marker"
+        return 1
+    fi
+    if [[ -n "$PIN" ]]; then
+        [[ "$MID" == "$PIN" ]] && return 0
+        MARKER_INFO="its .sync (${MID:-plain, no id}) isn't the one recorded for it ($PIN) - a new or different folder?"
+        return 3
+    fi
+    [[ "${MARKER_CAN_PIN:-0}" == 1 ]] && pin_marker "$P" "$MF" "$MID" "$TEXT"
+    return 0
+}
+# First sighting of a marker that isn't recorded yet: record it (an empty .sync from an older version
+# gets an id first, so a later `touch .sync` in an empty folder can be told apart from it).
+pin_marker() {
+    local P="$1" MF="$2" MID="$3" TEXT="$4" PINF NOW CREATED
+    PINF=$(marker_pin_file "$P")
+    NOW=$(date -Iseconds)
+    CREATED=$(marker_field created <<< "$TEXT")
+    if [[ -z "$MID" ]]; then
+        MID=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+        CREATED="$NOW"
+        TEXT="# backupmanager .sync safety marker: syncs and backups only run while this file is here.
+# Don't copy it into other folders. If it's lost, use 'Lost .sync Markers…' in backupmanager.
+id=$MID
+created=$NOW
+generation=1
+host=$(hostname)
+location=$P"
+        if [[ "$P" =~ ^[^/:@]+@[^/:]+:/ ]]; then
+            printf '%s\n' "$TEXT" | ssh -o BatchMode=yes -o ConnectTimeout=15 "${P%%:*}" \
+                "cat > $(printf '%q' "${P#*:}/.sync")" 2>/dev/null || return 0
+        elif [[ "$P" =~ ^[^/:]+: ]]; then
+            printf '%s\n' "$TEXT" | rclone rcat "$MF" 2>/dev/null || return 0
+            declare -F give_back >/dev/null && give_back "$RCLONE_CONFIG"
+        else
+            { printf '%s\n' "$TEXT" > "$MF"; } 2>/dev/null || return 0
+            declare -F give_back >/dev/null && give_back "$MF"
+        fi
+    fi
+    mkdir -p "$MARKER_PIN_DIR" 2>/dev/null || return 0
+    { printf 'id=%s\ncreated=%s\ngeneration=1\nhost=%s\nlocation=%s\npinned=%s\n' \
+        "$MID" "${CREATED:-$NOW}" "$(hostname)" "$P" "$NOW" > "$PINF"; } 2>/dev/null
+    declare -F give_back >/dev/null && give_back "$MARKER_PIN_DIR" "$PINF"
+    return 0
+}
+"""
+
+
+# --- 🧭 Breadcrumbs: who a folder / backup drive is, so a missing or moved one is noticed and found again ---
+CRUMB_NAME = ".backupmanager-crumb.json"
+CRUMB_STATE_DIR = CONFIG_DIR / "hooks" / "crumbs"   # (= HOOKS_DIR / "crumbs") <id>.seen = this crumb has been written, so it must be there
+
+
+def _is_local(loc: str) -> bool:
+    return bool(loc) and loc.startswith(("/", "~"))
+
+
+def crumb_read(folder: str) -> dict | None:
+    try:
+        d = json.loads((Path(os.path.expanduser(folder)) / CRUMB_NAME).read_text())
+        return d if isinstance(d, dict) and d.get("id") else None
+    except (OSError, ValueError):
+        return None
+
+
+def fs_identity(path: str) -> dict:
+    """Which disk / pool / subvolume a folder is on — these survive renames and remounts."""
+    out: dict = {}
+    rc, line = _run_quiet(["findmnt", "-n", "-o", "SOURCE,TARGET,FSTYPE,UUID,LABEL", "-T", path], timeout=10)
+    f = line.split() if rc == 0 else []
+    if len(f) >= 3:
+        out.update({"device": f[0], "mount_point": f[1], "fstype": f[2]})
+        if len(f) >= 4 and f[3] not in ("", "-"):
+            out["fs_uuid"] = f[3]
+        if len(f) >= 5:
+            out["label"] = " ".join(f[4:])
+        if out["fstype"] == "zfs":
+            rc2, g = _run_quiet(["zfs", "get", "-H", "-o", "value", "guid", f[0]], timeout=10)
+            out["zfs_dataset"] = f[0]
+            if rc2 == 0 and g.strip():
+                out["zfs_guid"] = g.strip()
+        elif out["fstype"] == "btrfs":
+            rc2, sv = _run_quiet(["btrfs", "subvolume", "show", path], timeout=10)
+            m = re.search(r"^\s*UUID:\s*(\S+)", sv, re.M) if rc2 == 0 else None
+            if m:
+                out["btrfs_subvol_uuid"] = m.group(1)
+        if f[0].startswith("/dev/"):
+            rc3, ser = _run_quiet(["lsblk", "-ndo", "SERIAL,TRAN", f[0]], timeout=10)
+            parts = ser.split() if rc3 == 0 else []
+            if parts:
+                out["serial"] = parts[0]
+            if len(parts) > 1:
+                out["bus"] = parts[1]
+    return out
+
+
+def crumb_write(folder: str, cid: str, role: str, jobs: list[str]) -> bool:
+    """Write / refresh the crumb (never overwrites another folder's id). True when it's there afterwards."""
+    p = Path(os.path.expanduser(folder))
+    if not p.is_dir():
+        return False
+    old = crumb_read(str(p)) or {}
+    if old and old.get("id") != cid:
+        return False
+    data = {"backupmanager_crumb": 1, "id": cid, "role": role, "path": str(p), "host": socket.gethostname(),
+            "jobs": sorted(set(old.get("jobs", [])) | set(jobs)), "fs": fs_identity(str(p)),
+            "created": old.get("created") or time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "about": "backupmanager breadcrumb: identifies this folder for its backup jobs, so a missing or "
+                     "moved one is noticed and found again. Safe to keep; delete it and the next save rewrites it."}
+    try:
+        tmp = p / (CRUMB_NAME + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp, p / CRUMB_NAME)
+        CRUMB_STATE_DIR.mkdir(parents=True, exist_ok=True)
+        (CRUMB_STATE_DIR / f"{cid}.seen").touch()
+        return True
+    except OSError:
+        return False
+
+
+def crumb_places(kind: str, job: dict) -> list[tuple[str, str]]:
+    """(role, local path) for a job: its source folders and its local destinations."""
+    out = []
+    if kind == "sync":
+        out += [("source", job.get("source", ""))] + [("destination", d) for d in sync_dests(job)]
+    else:
+        out += [("source", s) for s in job_sources(job)]
+        if kind != "kopia":   # kopia keeps its own files at the repository root — no extra file there
+            out += [("destination", r["repo"]) for r in restic_repos(job)]
+    return [(r, os.path.expanduser(p)) for r, p in out if _is_local(p)]
+
+
+def ensure_job_crumbs(kind: str, job: dict) -> dict:
+    """Give every local source / destination of a job an id and write its crumb where possible.
+    Returns {path: id}. Remote places get none (the provider can read whatever is put there)."""
+    known = {c.get("path"): c.get("id") for c in job.get("crumbs") or [] if c.get("path")}
+    name = f"{kind}:{job.get('name') or job.get('label') or job.get('id')}"
+    out, keep = {}, []
+    for role, path in crumb_places(kind, job):
+        on_disk = crumb_read(path)
+        cid = (on_disk or {}).get("id") or known.get(path) or uuid.uuid4().hex
+        try:
+            if os.path.isdir(path) and (role == "destination" or any(os.scandir(path))):
+                crumb_write(path, cid, role, [name])
+        except OSError:
+            pass
+        out[path] = cid
+        keep.append({"role": role, "path": path, "id": cid})
+    job["crumbs"] = keep
+    return out
+
+
+def crumb_bash(kind: str, job: dict, sources_var: str = "SOURCE_DIRS") -> str:
+    """Bash: crumb_guard / crumb_write and the ids of this job's sources (CRUMB_SRC_IDS) and destinations."""
+    ids = ensure_job_crumbs(kind, job)
+    srcs = [os.path.expanduser(s) for s in job_sources(job)]
+    dsts = [os.path.expanduser(r["repo"]) if _is_local(r["repo"]) and kind != "kopia" else "" for r in restic_repos(job)]
+    q = shlex.quote
+    return (CRUMB_BASH.replace("@@STATE@@", _bash_dq(str(CRUMB_STATE_DIR))).replace("@@JOB@@", _bash_dq(f"{kind}:{job.get('name')}")) +
+            "CRUMB_SRC_IDS=(" + " ".join(q(ids.get(s, "")) for s in srcs) + ")\n"
+            "CRUMB_DST_PATHS=(" + " ".join(q(d) for d in dsts) + ")\n"
+            "CRUMB_DST_IDS=(" + " ".join(q(ids.get(d, "")) for d in dsts) + ")\n")
+
+
+CRUMB_BASH = r"""# --- breadcrumbs (generated by backupmanager): is this the right folder / drive? ---
+CRUMB_NAME=".backupmanager-crumb.json"
+CRUMB_STATE="@@STATE@@"
+CRUMB_INFO=""
+crumb_write() {   # crumb_write ROLE PATH ID
+    printf '{\n  "backupmanager_crumb": 1,\n  "id": "%s",\n  "role": "%s",\n  "path": "%s",\n  "host": "%s",\n  "jobs": ["%s"],\n  "created": "%s"\n}\n' \
+        "$3" "$1" "$2" "$(hostname)" "@@JOB@@" "$(date +%Y-%m-%dT%H:%M:%S)" > "$2/$CRUMB_NAME" 2>/dev/null \
+        && mkdir -p "$CRUMB_STATE" && : > "$CRUMB_STATE/$3.seen"
+}
+crumb_guard() {   # crumb_guard ROLE PATH ID → 0 = fine; 1 = wrong / missing (CRUMB_INFO says why)
+    local ROLE="$1" P="${2%/}" ID="$3"
+    CRUMB_INFO=""
+    [[ -n "$ID" && -n "$P" ]] || return 0
+    if [[ -f "$P/$CRUMB_NAME" ]]; then
+        grep -q "\"id\": *\"$ID\"" "$P/$CRUMB_NAME" && return 0
+        CRUMB_INFO="a different folder or drive is at $P (its breadcrumb belongs to something else) - wrong drive plugged in?"
+        return 1
+    fi
+    if [[ -e "$CRUMB_STATE/$ID.seen" ]]; then
+        CRUMB_INFO="the breadcrumb at $P is gone - drive not plugged in / not mounted, or the folder was replaced or moved (Setup Doctor › 🧭 can find it)"
+        return 1
+    fi
+    if [[ "$ROLE" == source ]]; then
+        if [[ -d "$P" && -n "$(ls -A "$P" 2>/dev/null)" ]]; then crumb_write source "$P" "$ID"; return 0; fi
+        CRUMB_INFO="$P is missing or empty - drive not mounted?"
+        return 1
+    fi
+    return 0
+}
+"""
+
+
+def crumb_scan_roots() -> list[str]:
+    """Mounted filesystems worth looking through (real disks, pools, USB drives — not /proc, /sys, snaps)."""
+    keep = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "f2fs",
+            "jfs", "reiserfs", "hfsplus", "apfs", "nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "fuse.mergerfs"}
+    out = []
+    try:
+        for line in Path("/proc/mounts").read_text().splitlines():
+            f = line.split()
+            if len(f) > 2 and f[2] in keep:
+                mp = f[1].encode().decode("unicode_escape")
+                if not mp.startswith(("/proc", "/sys", "/dev", "/snap", "/boot", "/var/lib/docker", "/run/user")):
+                    out.append(mp)
+    except OSError:
+        pass
+    home = str(HOME)
+    if home not in out:
+        out.append(home)
+    return sorted(set(out), key=len)
+
+
+def crumb_scan(roots: list[str] | None = None, depth: int = 6, budget: float = 90.0) -> dict[str, list[dict]]:
+    """{crumb id: [{'path', 'crumb'}]} for every crumb found (each folder tree walked once)."""
+    found: dict[str, list[dict]] = {}
+    seen_dirs: set[str] = set()
+    deadline = time.time() + budget
+    for root in roots or crumb_scan_roots():
+        base = root.rstrip("/").count("/")
+        for dirpath, dirs, files in os.walk(root, onerror=lambda e: None):
+            if time.time() > deadline:
+                return found
+            if dirpath in seen_dirs:
+                dirs[:] = []
+                continue
+            seen_dirs.add(dirpath)
+            if CRUMB_NAME in files:
+                c = crumb_read(dirpath)
+                if c:
+                    found.setdefault(c["id"], []).append({"path": dirpath, "crumb": c})
+            inside_repo = ("config" in files and "data" in dirs and ("keys" in dirs or "README" in files))
+            if inside_repo or dirpath.rstrip("/").count("/") - base >= depth:
+                dirs[:] = []        # a restic / borg repository's insides, or deep enough
+            else:
+                dirs[:] = [d for d in dirs if d not in (".cache", "node_modules", ".git", ".Trash-1000")]
+    return found
+
+
+def crumb_problems(state: dict) -> list[dict]:
+    """Every job place whose crumb is missing or different (cheap: only looks at the recorded paths)."""
+    out = []
+    for kind, job in all_jobs(state):
+        if kind not in ("restic", "borg", "kopia", "tar", "sync"):
+            continue
+        for c in job.get("crumbs") or []:
+            if not (CRUMB_STATE_DIR / f"{c['id']}.seen").exists():
+                continue            # never written yet: nothing to miss
+            here = crumb_read(c["path"])
+            if here and here.get("id") == c["id"]:
+                continue
+            out.append({"kind": kind, "job": job, "role": c["role"], "path": c["path"], "id": c["id"],
+                        "why": "a different folder / drive is there" if here else
+                        ("it's gone" if not os.path.exists(c["path"]) else "its breadcrumb is gone")})
+    return out
+
+
+def marker_check_bash() -> str:
+    return MARKER_CHECK_BASH.replace("@@PIN_DIR@@", _bash_dq(str(MARKER_PIN_DIR)))
+
+
+# --- MARKERS & SYNC-LOOP GUARD ---
+def sync_marker_present(location: str) -> bool | None:
+    """True when the recorded marker is there, False when missing/lost/replaced, None if unreachable."""
+    st = marker_status(location)["state"]
+    return None if st == "unknown" else st == "ok"
+
+
+def _norm_rel(p: str) -> str:
+    return "/".join(x for x in p.strip().split("/") if x and x != ".")
+
+
+def resolve_sync_endpoint(location: str, mounts: list[dict]) -> tuple[str, str, dict | None]:
+    """(namespace, path, mount): a local folder inside an rclone mount *is* that remote path."""
+    if is_rclone_remote(location):
+        name, sub = split_remote_spec(location)
+        return name, _norm_rel(sub), None
+    p = os.path.normpath(os.path.abspath(os.path.expanduser(location)))
+    best = None
+    for m in mounts:
+        mp = os.path.normpath(os.path.abspath(os.path.expanduser(m.get("mount_point", ""))))
+        if mp and (p == mp or p.startswith(mp.rstrip("/") + "/")):
+            if best is None or len(mp) > len(best[0]):
+                best = (mp, m)
+    if best:
+        mp, m = best
+        name, sub = split_remote_spec(m.get("remote", ""))
+        rel = p[len(mp):].strip("/")
+        return name, _norm_rel("/".join(x for x in (sub, rel) if x)), m
+    return "local", p, None
+
+
+def _paths_overlap(a: str, b: str) -> bool:
+    if a == b or not a or not b:
+        return True
+    a2, b2 = a.rstrip("/") + "/", b.rstrip("/") + "/"
+    return a2.startswith(b2) or b2.startswith(a2)
+
+
+def sync_loop_problem(source: str, dests: list[str], mounts: list[dict]) -> str | None:
+    """Block syncs whose two sides are really the same place (e.g. a mount of the very remote path)."""
+    src = resolve_sync_endpoint(source, mounts)
+    for d in dests:
+        dst = resolve_sync_endpoint(d, mounts)
+        if src[0] != dst[0] or not _paths_overlap(src[1], dst[1]):
+            continue
+        via = [(loc, r) for loc, r in ((source, src), (d, dst)) if r[2]]
+        if not via:
+            return (f"Path 1 ({source}) and Path 2 ({d}) are the same folder or one is inside the other. "
+                    "Syncing them would copy the folder into itself.")
+        loc, r = via[0]
+        unit = r[2].get("unit_name") or f"rclone-mount-{r[2].get('name')}.service"
+        other = d if loc == source else source
+        return (f"Sync loop blocked: {loc} is inside the rclone mount {unit}, so it really is "
+                f"{r[0]}{r[1]}, which overlaps {other}. rclone would be syncing the remote onto itself "
+                "through the mount. Pick a folder outside the mount, or sync remote-to-remote instead.")
+    return None
+
+

@@ -1,0 +1,1105 @@
+    # ----- 📅 schedule overview -----
+    def _sched_refresh(self) -> None:
+        try:
+            self.query_one("#sched-summary", Label).update("⏳ Reading every timer…")
+        except Exception:
+            return
+        self._sched_worker()
+
+    @work(thread=True, exclusive=True, group="schedule")
+    def _sched_worker(self) -> None:
+        items = schedule_items(self.state)
+        clashes = schedule_clashes(items)
+        self.call_from_thread(self._sched_show, items, clashes)
+
+    def _sched_show(self, items: list[dict], clashes: list[dict]) -> None:
+        try:
+            t = self.query_one("#sched-table", DataTable)
+            wk = self.query_one("#sched-week", TextArea)
+        except Exception:
+            return
+        t.clear()
+        items.sort(key=lambda i: (i["runs"][0] if i["runs"] else (0 if i.get("continuous") else 9e12)))
+        for i in items:
+            nxt = time.strftime("%a %d %b %H:%M", time.localtime(i["runs"][0])) if i["runs"] else \
+                ("always" if i.get("continuous") else "not in the next 7 days")
+            took = "—" if i.get("continuous") else (f"{i['minutes']:.0f} min" + ("" if i["measured"] else " (guess)"))
+            t.add_row("⚠️" if i.get("clash") else "✅", nxt, i["what"], i["kind"], i["schedule"][:34], took,
+                      (i.get("clash") or "")[:70])
+        if not items:
+            t.add_row("", "", "Nothing runs by itself yet", "", "", "", "")
+        lines = []
+        for day in range(7):
+            d0 = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1)) + day * 86400
+            todays = sorted((r, i) for i in items for r in i["runs"] if d0 <= r < d0 + 86400)
+            lines.append(time.strftime("%A %d %B", time.localtime(d0)) + ("" if todays else " — nothing scheduled"))
+            for r, i in todays:
+                end = r + i["minutes"] * 60
+                lines.append(f"   {time.strftime('%H:%M', time.localtime(r))}–{time.strftime('%H:%M', time.localtime(end))}"
+                             f"  {i['what']}" + (f"   ⚠️ {i['clash']}" if i.get("clash") else ""))
+        if clashes:
+            lines += ["", "Clashes:"]
+            for c in clashes[:30]:
+                who = (f"{c['a']['what']} + {c['b']['what']}" if c.get("b") else
+                       " + ".join(x["what"] for x in c.get("crowd", [])))
+                lines.append(f"  ⚠️ {time.strftime('%a %H:%M', time.localtime(c['when']))}: {who} — {c['why']}")
+            lines.append("  → move one of them: Edit the job and pick another time (an hour apart is usually enough).")
+        wk.load_text("\n".join(lines))
+        cont = sum(1 for i in items if i.get("continuous"))
+        self.query_one("#sched-summary", Label).update(
+            f"{len(items)} scheduled item(s){f' ({cont} running continuously)' if cont else ''} · "
+            + (f"[bold]⚠️ {len(clashes)} clash(es)[/bold]" if clashes else "✅ no clashes in the next 7 days"))
+
+    # ----- 🩺 disk health -----
+    def _dh_refresh(self, prompt: bool = True) -> None:
+        root = (prompt and self._prime_sudo()) or \
+            subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+        try:
+            self.query_one("#dh-summary", Label).update("⏳ Reading the disks…" if root else
+                                                        "🔒 SMART needs sudo — press 🔄 Refresh.")
+        except Exception:
+            return
+        self._dh_worker(root)
+
+    @work(thread=True, exclusive=True, group="diskhealth")
+    def _dh_worker(self, root: bool) -> None:
+        devs, _e = list_block_devices()
+        disks = [d for d in devs if d["type"] == "disk" and not d["path"].startswith(("/dev/loop", "/dev/zram"))]
+        rows = [{**smart_disk(d["path"]), "model": d["model"]} if root and shutil.which("smartctl") else
+                {"dev": d["path"], "model": d["model"], "ok": None, "issues": [], "temp": "", "hours": "",
+                 "note": "needs sudo" if shutil.which("smartctl") else "smartmontools isn't installed"}
+                for d in disks]
+        self.call_from_thread(self._dh_show, rows, scrub_targets())
+
+    def _dh_show(self, rows: list[dict], scrubs: list[dict]) -> None:
+        self.dh_rows, self.dh_scrubs = rows, scrubs
+        try:
+            t, sc = self.query_one("#dh-disks", DataTable), self.query_one("#dh-scrubs", DataTable)
+        except Exception:
+            return
+        t.clear()
+        for r in rows:
+            flag = "❌" if r["ok"] is False or any("FAILING" in i or "critical" in i for i in r["issues"]) else \
+                ("⚠️" if r["issues"] else ("✅" if r["ok"] else "○"))
+            r["flag"] = flag
+            t.add_row(flag, r["dev"], (r.get("model") or "")[:30], r.get("temp", ""), r.get("hours", ""),
+                      (r.get("last_test") or "—")[:40], ", ".join(r["issues"]) or r.get("note") or "—")
+        sc.clear()
+        for x in scrubs:
+            sc.add_row("❌" if x["problem"] else ("✅" if x["schedule"] else "⚠️"), x["kind"], x["name"],
+                       x["last"][:60], x["schedule"] or "not scheduled")
+        if not scrubs:
+            sc.add_row("", "", "No ZFS pools or Btrfs filesystems", "", "")
+        bad = sum(r.get("flag") in ("❌", "⚠️") for r in rows)
+        unsched = sum(not x["schedule"] for x in scrubs)
+        alert = run_systemctl_system_enabled(f"{DISK_HEALTH_UNIT}.timer")
+        self.query_one("#dh-summary", Label).update(
+            f"{len(rows)} disk(s){', ' + str(bad) + ' need attention' if bad else ', all healthy as far as SMART can tell'}"
+            f" · {len(scrubs)} pool(s) / filesystem(s){', ' + str(unsched) + ' without a scrub schedule' if unsched else ''}"
+            f" · daily check & alerts: {'on' if alert else 'off'}")
+
+    def _dh_disk_menu(self) -> list:
+        r = self._table_row("dh-disks", getattr(self, "dh_rows", []))
+        if not r:
+            return []
+
+        def full() -> None:
+            if self._prime_sudo():
+                self._show_text(f"🩺 {r['dev']}", _run_quiet(["sudo", "-n", "smartctl", "-x", r["dev"]], timeout=60)[1])
+
+        def test(kind: str) -> None:
+            def go() -> None:
+                if not self._prime_sudo():
+                    return
+                rc, out = _run_quiet(["sudo", "-n", "smartctl", "-t", kind, r["dev"]], timeout=60)
+                m = re.search(r"Please wait (\d+) minutes", out)
+                self._result(f"🧪 {r['dev']}", rc == 0, (f"The {kind} self-test is running inside the disk"
+                             + (f" (about {m.group(1)} minutes)" if m else "") + ". The disk stays usable; the result "
+                             "appears under 'Last self-test' afterwards.") if rc == 0 else out[-800:])
+            self._confirm(f"Start a {kind} self-test?", f"{r['dev']} tests itself in the background "
+                          + ("(a few minutes)." if kind == "short" else "(hours on a big disk — it reads every sector)."),
+                          "Start Test", go, "primary")
+        return [("📄 Full SMART report", full), ("🧪 Run a short self-test (minutes)", lambda: test("short")),
+                ("🧪 Run a long self-test (reads the whole disk)", lambda: test("long"))]
+
+    def _dh_scrub_menu(self) -> list:
+        x = self._table_row("dh-scrubs", getattr(self, "dh_scrubs", []))
+        if not x or not x.get("kind"):
+            return []
+
+        def now() -> None:
+            def go() -> None:
+                if not self._prime_sudo():
+                    return
+                cmd = ["zpool", "scrub", x["target"]] if x["kind"] == "zfs" else ["btrfs", "scrub", "start", x["target"]]
+                rc, out = _run_quiet(["sudo", "-n", *cmd], timeout=60)
+                self._result("🧽 Scrub", rc == 0, "Started — it runs in the background (hours on big pools); "
+                             "everything stays usable, a bit slower." if rc == 0 else out[-800:])
+                self._dh_refresh(prompt=False)
+            self._confirm(f"Scrub {x['name']} now?", "Reads every block back and repairs what it can from "
+                          "redundant copies. Safe to run while in use, but it keeps the disks busy for a while.",
+                          "Start Scrub", go, "primary")
+
+        def schedule() -> None:
+            if not self._prime_sudo():
+                return
+            esc = _run_quiet(["systemd-escape", "-p", x["target"]], timeout=5)[1].strip() if x["kind"] == "btrfs" \
+                else x["target"]
+            base = f"{DISK_HEALTH_UNIT}-scrub-{x['kind']}-{esc}"
+            cmd = f"/sbin/zpool scrub {shlex.quote(x['target'])}" if x["kind"] == "zfs" else \
+                f"{shutil.which('btrfs') or '/usr/bin/btrfs'} scrub start -B {shlex.quote(x['target'])}"
+            svc = f"[Unit]\nDescription=backupmanager: scrub {x['name']}\n\n[Service]\nType=oneshot\nNice=19\n" \
+                  f"IOSchedulingClass=idle\nExecStart={cmd}\n"
+            tmr = f"[Unit]\nDescription=Monthly scrub of {x['name']}\n\n[Timer]\nOnCalendar=*-*-01 03:00:00\n" \
+                  "RandomizedDelaySec=2h\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
+            ok1, e1 = _sudo_install_file(svc, Path(f"/etc/systemd/system/{base}.service"), "0644")
+            ok2, e2 = _sudo_install_file(tmr, Path(f"/etc/systemd/system/{base}.timer"), "0644")
+            _run_quiet(["sudo", "-n", "systemctl", "daemon-reload"], timeout=30)
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "enable", "--now", f"{base}.timer"], timeout=30)
+            ok = ok1 and ok2 and rc == 0
+            self._result("🗓 Monthly scrub", ok, f"{x['name']} is scrubbed on the 1st of every month (03:00–05:00)."
+                         if ok else (e1 or e2 or out)[-600:])
+            self._dh_refresh(prompt=False)
+
+        items = [("🧽 Scrub now", now), ("📄 Status", lambda: self._show_text(
+            f"🧽 {x['name']}", _run_quiet(["zpool", "status", "-v", x["target"]] if x["kind"] == "zfs" else
+                                          ["sudo", "-n", "btrfs", "scrub", "status", x["target"]], timeout=30)[1]))]
+        if not x["schedule"]:
+            items.insert(1, ("🗓 Scrub it every month", schedule))
+        return items
+
+    def _dh_alerts(self) -> None:
+        on = run_systemctl_system_enabled(f"{DISK_HEALTH_UNIT}.timer")
+        fields = [
+            {"kind": "note", "value": "Once a day (as root), every disk's SMART health and key warning counters, "
+                                      "ZFS pool status and Btrfs error counters are checked. A Discord alert goes out "
+                                      "when something new turns up (not again every day for the same problem)."},
+            {"kind": "checkbox", "id": "on", "value": True, "label": "Daily check & alerts on"
+                                                                   + (" (it's on now — untick to turn it off)" if on else "")},
+        ]
+        if not self.state.get("discord_webhook"):
+            fields.append({"kind": "note", "value": "[yellow]No universal Discord webhook is set (Notifications → "
+                                                    "⚙️ Configure) — problems are only written to the journal.[/yellow]"})
+
+        def go(v: dict | None) -> None:
+            if v is None or not self._prime_sudo():
+                return
+            script = ROOT_LIB_DIR / f"{DISK_HEALTH_UNIT}.sh"
+            if not v["on"]:
+                _run_quiet(["sudo", "-n", "systemctl", "disable", "--now", f"{DISK_HEALTH_UNIT}.timer"], timeout=30)
+                self._result("🔔 Disk health alerts", True, "The daily check is off.")
+                self._dh_refresh(prompt=False)
+                return
+            ok, err = _sudo_install_file(disk_health_script(self.state), script, "0700")
+            svc = f"[Unit]\nDescription=backupmanager: daily disk health check\n\n[Service]\nType=oneshot\n" \
+                  f"ExecStart={script}\n"
+            tmr = "[Unit]\nDescription=Daily disk health check\n\n[Timer]\nOnCalendar=daily\nRandomizedDelaySec=1h\n" \
+                  "Persistent=true\n\n[Install]\nWantedBy=timers.target\n"
+            ok2, _ = _sudo_install_file(svc, Path(f"/etc/systemd/system/{DISK_HEALTH_UNIT}.service"), "0644")
+            ok3, _ = _sudo_install_file(tmr, Path(f"/etc/systemd/system/{DISK_HEALTH_UNIT}.timer"), "0644")
+            _run_quiet(["sudo", "-n", "systemctl", "daemon-reload"], timeout=30)
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "enable", "--now", f"{DISK_HEALTH_UNIT}.timer"], timeout=30)
+            _rc, now = _run_quiet(["sudo", "-n", str(script), "--dry-run"], timeout=120)
+            self._result("🔔 Disk health alerts", ok and ok2 and ok3 and rc == 0,
+                         ("Daily check on. Right now:\n\n" + now.strip()) if ok and rc == 0 else (err or out)[-600:])
+            self._dh_refresh(prompt=False)
+        self.push_screen(FormModal("🔔 Daily disk health check", fields, "Save", "primary"), go)
+
+    # ----- 🔒 ransomware protection -----
+    def _ransom_refresh(self) -> None:
+        try:
+            self.query_one("#ransom-summary", Label).update("⏳ Checking every backup destination…")
+        except Exception:
+            return
+        self._ransom_worker()
+
+    @work(thread=True, exclusive=True, group="ransom")
+    def _ransom_worker(self) -> None:
+        rows = ransom_report(self.state)
+        self.call_from_thread(self._ransom_show, rows)
+
+    def _ransom_show(self, rows: list[dict]) -> None:
+        self.ransom_rows = rows
+        try:
+            t = self.query_one("#ransom-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        for r in rows:
+            t.add_row(r["grade"], r["job"], r["engine"], r["repo"][:60], r["why"][:110])
+        if not rows:
+            t.add_row("", "No backup jobs yet", "", "", "")
+        good = sum(r["grade"] == "✅" for r in rows)
+        maybe = sum(r["grade"] == "🟡" for r in rows)
+        bad = sum(r["grade"] == "❌" for r in rows)
+        self.query_one("#ransom-summary", Label).update(
+            f"✅ {good} protected · 🟡 {maybe} depend on the server or the key · ❌ {bad} deletable from here"
+            + ("   —   aim for at least one ✅ (or an offline USB copy) per important folder" if bad or maybe else ""))
+
+    def _ransom_row_menu(self) -> list:
+        r = self._table_row("ransom-table", getattr(self, "ransom_rows", []))
+        if not r:
+            return []
+        items = [("📖 How to protect this kind of storage", lambda: self._show_text(
+            "📖 Protecting backups from ransomware", RANSOM_GUIDE))]
+        if r["engine"] == "borg" and r["grade"] != "✅":
+            items.insert(0, ("🔒 Make this Borg repository append-only…", lambda: self._borg_append_only(r)))
+        if r["engine"] == "borg" and (r["repo"].startswith("ssh://") or is_ssh_location(r["repo"])):
+            items.insert(1, ("📋 The authorized_keys line that forces append-only on the server",
+                             lambda: self._borg_ssh_line(r)))
+        if r["grade"] == "✅" and r["engine"] == "borg":
+            items.insert(0, ("🔓 Allow deletions again (prune)…", lambda: self._borg_append_only(r, off=True)))
+        return items
+
+    def _borg_append_only(self, r: dict, off: bool = False) -> None:
+        j = r["jobref"]
+        pf = next((x.get("password_file", "") for x in restic_repos(j) if x["repo"] == r["repo"]), "")
+
+        def go() -> None:
+            env = {**os.environ, "BORG_PASSCOMMAND": f"cat {shlex.quote(pf)}", "BORG_RSH": "ssh -o BatchMode=yes"}
+            try:
+                p = subprocess.run(["borg", "config", r["repo"], "append_only", "0" if off else "1"],
+                                   capture_output=True, text=True, env=env, timeout=120)
+                ok, out = p.returncode == 0, (p.stderr or p.stdout).strip()
+            except (OSError, subprocess.TimeoutExpired) as e:
+                ok, out = False, str(e)
+            if ok and not off and j.get("prune_weekly", True):
+                note = ("\n\n⚠️ This job still prunes — pruning an append-only repository doesn't free space (it's "
+                        "only recorded). Turn pruning off in the job, or prune from a trusted machine.")
+            else:
+                note = ""
+            self._result("🔒 Borg append-only", ok, (("Deletions are allowed again." if off else
+                                                     "The repository is append-only now: backups can be added, not "
+                                                     "deleted.") + note) if ok else f"borg config failed: {out[-800:]}")
+            self._ransom_refresh()
+        if off:
+            self._confirm("🔓 Allow deletions again?", f"{r['repo']} stops being append-only: this computer (and "
+                          "anything that takes it over) can delete and prune its backups again.", "Allow Deletions", go)
+        else:
+            self._confirm("🔒 Make it append-only?", f"{r['repo']}: from now on backups can be added but not deleted "
+                          "from here. Pruning no longer frees space (prune from a trusted machine instead).",
+                          "Make Append-only", go, "warning")
+
+    def _borg_ssh_line(self, r: dict) -> None:
+        repo = r["repo"]
+        m = re.match(r"^(?:ssh://)?([^@/]+@)?([^:/]+)(?::\d+)?[:/](.*)$", repo)
+        path = ("/" + m.group(3).lstrip("/")) if m and repo.startswith("ssh://") else (m.group(3) if m else "/path/to/repo")
+        line = (f'command="borg serve --append-only --restrict-to-path {path}",restrict '
+                "ssh-ed25519 AAAA…your-backup-key… backup-key")
+        self._show_text("📋 Force append-only on the server", "Put this line (with this computer's public key) in "
+                        "~/.ssh/authorized_keys of the backup account on the server — replacing the plain line for "
+                        "that key. The key can then only add Borg backups to that repository: no shell, no deleting.\n\n"
+                        f"{line}\n\nUse a key that's only for backups (it can't log in normally any more). This "
+                        "computer's keys are listed on SSH → 🔑 Hosts & Keys (📋 Copy Public Key).")
+
+    # ----- 🛟 recovery scorecard -----
+    def _palette_press(self, vid: str, bid: str) -> None:
+        """A button picked in the Ctrl+P palette: open its page, then press it (even if it's in ≡ Actions)."""
+        self._switch_to_view(vid)
+
+        def press() -> None:
+            try:
+                b = self.screen_stack[0].query_one(f"#{bid}", Button)
+            except Exception:
+                return
+            b.post_message(Button.Pressed(b))
+        self.call_after_refresh(press)
+
+    # ----- 🔎 Find a File in Any Backup -----
+    def _ff_jobs(self, which: str) -> list[dict]:
+        """Search contexts for every backup job (restic, Backrest, Borg, Kopia, tar)."""
+        out = []
+        if which in ("all", "restic"):
+            for j in self.state.get("restic_jobs", []):
+                for i in range(1, len(restic_repos(j)) + 1):
+                    out.append({**self._restic_ctx_for_job(j, i), "kind": "restic"})
+            for j in self.state.get("backrest_jobs", []):
+                for d in br_dests(j):      # a merged plan: every destination
+                    out.append({**self._restic_ctx_for_br({**j, **d, "maps": d.get("maps") or j.get("maps") or []}),
+                                "kind": "restic"})
+        for j in self.state.get("backup_jobs", []):
+            eng = j.get("engine", "borg")
+            if which in ("all", eng) and shutil.which(eng if eng != "tar" else "tar"):
+                try:
+                    out.append(self._engine_ctx(eng, j))
+                except Exception:  # noqa: BLE001
+                    continue
+        return out
+
+    def _ff_search_ask(self) -> None:
+        last = getattr(self, "_ff_last", {})
+        fields = [
+            {"kind": "input", "id": "pat", "label": "File or folder name (part of it, or wildcards: *.jpg, "
+                                                    "invoice-2024*, Documents/taxes*):", "value": last.get("pat", "")},
+            {"kind": "checkbox", "id": "icase", "value": last.get("icase", True), "label": "Ignore upper / lower case"},
+            {"kind": "select", "id": "which", "label": "Look in:", "value": last.get("which", "all"),
+             "options": [("Every backup job and snapshot", "all"), ("Restic jobs and Backrest plans", "restic"),
+                         ("Borg jobs", "borg"), ("Kopia jobs", "kopia"), ("tar jobs", "tar"),
+                         ("ZFS / Btrfs snapshots only", "fs")]},
+            {"kind": "input", "id": "n", "label": "Borg, Kopia and tar: search the newest N backups of each job "
+                                                  "(each one is read whole):", "value": str(last.get("n", 10))},
+            {"kind": "note", "value": "[dim]Restic searches every snapshot at once and is quick. Remote Borg / tar "
+                                      "backups are downloaded to be read — keep N small for those.[/dim]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if not v["pat"].strip():
+                return "Type what to look for."
+            if not v["n"].strip().isdigit() or int(v["n"]) < 1:
+                return "N must be 1 or more."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            self._ff_last = {"pat": v["pat"].strip(), "icase": bool(v["icase"]), "which": v["which"], "n": int(v["n"])}
+            ctxs = [] if v["which"] == "fs" else self._ff_jobs(v["which"])
+            if any(c.get("sudo") for c in ctxs) and not self._prime_sudo():
+                ctxs = [c for c in ctxs if not c.get("sudo")]
+            self._ff_cancel = threading.Event()
+            self._ff_rows, self._ff_filter = [], ""
+            self._ff_show()
+            self._ff_worker(ctxs, dict(self._ff_last), v["which"] in ("all", "fs"))
+        self.push_screen(FormModal("🔎 Find a file in any backup", fields, "Search", "primary", validate), go)
+
+    @work(thread=True, exclusive=True, group="findfile")
+    def _ff_worker(self, ctxs: list[dict], q: dict, fs: bool) -> None:
+        rows, errs = [], []
+        cancel = self._ff_cancel
+        total = len(ctxs) + (1 if fs else 0)
+        for i, ctx in enumerate(ctxs, 1):
+            if cancel.is_set():
+                break
+            self.call_from_thread(self._ff_status, f"🔎 {i}/{total}: {ctx.get('label', ctx.get('name'))}… "
+                                                   f"({len(rows)} found so far)")
+            try:
+                found, err = search_backup(ctx, q["pat"], q["icase"], q["n"], cancel)
+            except Exception as e:  # noqa: BLE001
+                found, err = [], str(e)
+            rows += [(ctx, m) for m in found]
+            if err:
+                errs.append(f"{ctx.get('label', ctx.get('name'))}: {err}")
+            self.call_from_thread(self._ff_set_rows, list(rows))
+        if fs and not cancel.is_set():
+            self.call_from_thread(self._ff_status, f"🔎 {total}/{total}: ZFS / Btrfs snapshots…")
+            try:
+                rows += [({"kind": "fs", "label": m["snap"]["short_id"], "name": "snapshot"}, m)
+                         for m in search_fs_snapshots(q["pat"], q["icase"], cancel, deadline=time.time() + 300)]
+            except Exception as e:  # noqa: BLE001
+                errs.append(f"snapshots: {e}")
+        self.call_from_thread(self._ff_done, rows, errs, cancel.is_set())
+
+    def _ff_status(self, text: str) -> None:
+        try:
+            self.query_one("#ff-summary", Label).update(text)
+        except Exception:
+            pass
+
+    def _ff_set_rows(self, rows: list) -> None:
+        self._ff_rows = rows
+        self._ff_show()
+
+    def _ff_done(self, rows: list, errs: list, stopped: bool) -> None:
+        self._ff_rows = rows
+        self._ff_show()
+        files = len({m["path"] for _c, m in rows})
+        self._ff_status((f"⏹ Stopped. " if stopped else "") +
+                        (f"Found {files} file(s) / folder(s) in {len(rows)} version(s). Enter on one to restore it "
+                         "or see its other versions." if rows else "Nothing found.") +
+                        (f"  ⚠️ {len(errs)} job(s) couldn't be searched (Enter on a result › 🔍 Problems)." if errs else ""))
+        self._ff_errs = errs
+        if errs and not rows:
+            self._show_text("🔎 Couldn't search everywhere", "\n".join(errs))
+
+    def _ff_show(self) -> None:
+        try:
+            t = self.query_one("#ff-table", DataTable)
+        except Exception:
+            return
+        flt = getattr(self, "_ff_filter", "")
+        rows = [r for r in getattr(self, "_ff_rows", []) if not flt or r[1]["path"] == flt]
+        rows.sort(key=lambda r: (r[1]["path"], r[1]["snap"].get("time", "")), reverse=False)
+        # newest version first within each path
+        grouped: dict[str, list] = {}
+        for r in rows:
+            grouped.setdefault(r[1]["path"], []).append(r)
+        ordered = [x for p in sorted(grouped) for x in sorted(grouped[p], key=lambda r: r[1]["snap"].get("time", ""),
+                                                                 reverse=True)]
+        self._ff_view = ordered
+        t.clear()
+        for ctx, m in ordered[:3000]:
+            t.add_row(("📁 " if m["type"] == "dir" else "📄 ") + os.path.basename(m["path"].rstrip("/"))[:50],
+                      m["snap"].get("time", "")[:16].replace("T", " "), human_size(m["size"]) if m["size"] else "",
+                      m.get("mtime", ""), (ctx.get("name") or ctx.get("label", ""))[:28] + f" ({ctx.get('kind')})",
+                      os.path.dirname(m["path"].rstrip("/"))[:80])
+        if not ordered:
+            t.add_row("", "", "", "", "", "🔎 Search… finds every version of a file in all your backups")
+
+    def _ff_row_menu(self) -> list:
+        r = self._table_row("ff-table", getattr(self, "_ff_view", []))
+        if not r:
+            return []
+        ctx, m = r
+        is_dir = m["type"] == "dir"
+        n = sum(1 for _c, x in getattr(self, "_ff_rows", []) if x["path"] == m["path"])
+        items = [("↩ Restore this version…", lambda: self._ff_restore(ctx, m))]
+        if getattr(self, "_ff_filter", ""):
+            items.append(("📋 Show every result again", lambda: (setattr(self, "_ff_filter", ""), self._ff_show())))
+        elif n > 1:
+            items.append((f"🕘 Show only this {'folder' if is_dir else 'file'}'s {n} versions",
+                          lambda: (setattr(self, "_ff_filter", m["path"]), self._ff_show())))
+        if getattr(self, "_ff_errs", []):
+            items.append(("🔍 Problems while searching", lambda: self._show_text("🔎 Problems", "\n".join(self._ff_errs))))
+        return items
+
+    def _ff_restore(self, ctx: dict, m: dict) -> None:
+        if ctx.get("kind") != "fs":
+            if ctx.get("sudo") and not self._prime_sudo():
+                return
+            self._snapshot_restore(ctx, m["snap"], m["path"], m["type"] == "dir")
+            return
+        stamp = m["snap"].get("time", "").replace(":", "").replace("T", "-")[:15]
+        fields = [
+            {"kind": "note", "value": f"Copy [bold]{m['path']}[/bold] back from {m['snap']['short_id']} "
+                                      f"({m['snap'].get('time', '').replace('T', ' ')})."},
+            {"kind": "select", "id": "where", "label": "Restore to:", "value": "folder",
+             "options": [("📁 A separate folder (safe — nothing existing is touched)", "folder"),
+                         ("↩️ The original location (replaces what's there now)", "original")]},
+            {"kind": "input", "id": "target", "label": "Folder:", "value": str(HOME / f"restore-snapshot-{stamp}")},
+        ]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            dest = m["path"] if v["where"] == "original" else \
+                os.path.join(os.path.expanduser(v["target"].strip()), os.path.basename(m["path"].rstrip("/")))
+
+            def copy() -> None:
+                os.makedirs(os.path.dirname(dest), exist_ok=True) if v["where"] != "original" else None
+                cmd = ["cp", "-a", "--", m["src"], dest] if m["type"] != "dir" else \
+                    ["cp", "-a", "-T", "--", m["src"], dest]
+                rc, out = _run_quiet(cmd, timeout=3600)
+                if rc != 0 and ("denied" in out.lower() or "not permitted" in out.lower()) and self._prime_sudo():
+                    rc, out = _run_quiet(["sudo", "-n"] + cmd, timeout=3600)
+                log_activity("Restore", f"Restored {m['path']} from {m['snap']['short_id']}" + ("" if rc == 0 else
+                                                                                               " (failed)"), dest)
+                self._result("↩ Restore", rc == 0, f"Copied to {dest}." if rc == 0 else out.strip()[-400:])
+            if os.path.lexists(dest):
+                self._confirm("Replace what's there now?",
+                              f"{dest} already exists. The copy from the snapshot replaces it"
+                              + (" (files in it that aren't in the snapshot are kept)." if m["type"] == "dir" else "."),
+                              "Replace", copy, footer="Snapshots aren't changed, so you can restore again later.")
+            else:
+                copy()
+        self.push_screen(FormModal("↩ Restore from a snapshot", fields, "Restore", "success"), go)
+
+    # ----- 🧹 Exclude Advisor -----
+    def _ex_jobs(self) -> list[tuple[str, dict]]:
+        return [("restic", j) for j in self.state.get("restic_jobs", [])] + \
+            [(j.get("engine", "borg"), j) for j in self.state.get("backup_jobs", [])]
+
+    def _ex_scan(self, only: str = "") -> None:
+        self._ex_cancel = threading.Event()
+        jobs = [x for x in self._ex_jobs() if not only or f"{x[0]}:{x[1]['name']}" == only]
+        if not hasattr(self, "_ex_res"):
+            self._ex_res = {}
+        self._ex_worker(jobs)
+
+    @work(thread=True, exclusive=True, group="exclude-advisor")
+    def _ex_worker(self, jobs: list) -> None:
+        for i, (kind, job) in enumerate(jobs, 1):
+            if self._ex_cancel.is_set():
+                break
+            self.call_from_thread(self._ex_status, f"🔍 {i}/{len(jobs)}: looking through {kind} job "
+                                                   f"'{job['name']}' (up to a minute)…")
+            try:
+                res = exclude_advice(kind, job, self.state, 60, self._ex_cancel)
+            except Exception as e:  # noqa: BLE001
+                res = {"items": [], "overlaps": [], "partial": True, "error": str(e)}
+            self._ex_res[f"{kind}:{job['name']}"] = res
+            self.call_from_thread(self._ex_show)
+        self.call_from_thread(self._ex_show, True)
+
+    def _ex_status(self, text: str) -> None:
+        try:
+            self.query_one("#ex-summary", Label).update(text)
+        except Exception:
+            pass
+
+    def _ex_show(self, done: bool = False) -> None:
+        try:
+            t = self.query_one("#ex-table", DataTable)
+        except Exception:
+            return
+        res = getattr(self, "_ex_res", {})
+        self._ex_rows = []
+        t.clear()
+        total = 0
+        for kind, job in self._ex_jobs():
+            r = res.get(f"{kind}:{job['name']}")
+            self._ex_rows.append((kind, job, r))
+            if r is None:
+                t.add_row(job["name"], kind, ", ".join(job_sources(job))[:50], "not scanned", "", "")
+                continue
+            save = sum(x["size"] for x in r["items"])
+            total += save
+            t.add_row(job["name"], kind, ", ".join(job_sources(job))[:50],
+                      (human_size(save) if save else "—") + (" +" if r.get("partial") else ""),
+                      str(len(r["items"])) if r["items"] else "✅ none",
+                      ("⚠️ " + "; ".join(r["overlaps"])[:70]) if r["overlaps"] else "—")
+        if not self._ex_rows:
+            t.add_row("No backup jobs yet", "", "", "", "", "")
+        if done or res:
+            self._ex_status(f"Could save about {human_size(total)} across all jobs (+ = the scan ran out of time; "
+                            "there may be more). Enter on a job to review its suggestions." if res else "")
+
+    def _ex_row_menu(self) -> list:
+        r = self._table_row("ex-table", getattr(self, "_ex_rows", []))
+        if not r:
+            return []
+        kind, job, res = r
+        items = []
+        if res and res["items"]:
+            items.append((f"🧹 Review {len(res['items'])} suggestion(s) and exclude…", lambda: self._ex_review(kind, job, res)))
+        if res and res["overlaps"]:
+            items.append(("🔁 Other jobs copying the same folders to the same place", lambda: self._show_text(
+                "🔁 Overlapping jobs", "\n".join(res["overlaps"]) + "\n\nTwo jobs sending the same files to the same "
+                "place usually just doubles the time and space. Keep one, or point the other somewhere else "
+                "(that makes it a real second copy).")))
+        items.append(("🔍 Scan this job again", lambda: self._ex_scan(f"{kind}:{job['name']}")))
+        return items
+
+    def _ex_review(self, kind: str, job: dict, res: dict) -> None:
+        rows = [(f"{human_size(x['size']) + ('+' if not x['done'] else ''):>9}  {x['path']}\n"
+                 f"           {x['why']}  →  exclude: {x['pattern']}", str(i)) for i, x in enumerate(res["items"])]
+        pre = {str(i) for i, x in enumerate(res["items"]) if x["safe"]}
+        hint = ("Ticked = safe to leave out (it comes back by itself). Unticked ones are your call. Excluding only "
+                "affects new backups — older ones keep what they have.")
+
+        def go(chosen: list[str] | None) -> None:
+            if not chosen:
+                return
+            pats = [res["items"][int(c)]["pattern"] for c in chosen]
+            cur = [e.strip() for e in (job.get("excludes") or "").split(",") if e.strip()]
+            job["excludes"] = ",".join(cur + [p for p in pats if p not in cur])
+            save_state(self.state)
+            ok, msg = self._regenerate_job(kind, job)
+            saved = sum(res["items"][int(c)]["size"] for c in chosen)
+            res["items"] = [x for i, x in enumerate(res["items"]) if str(i) not in chosen]
+            self._ex_show()
+            self._result("🧹 Excluded", ok, (f"'{job['name']}' now leaves out {len(pats)} more thing(s) — about "
+                                             f"{human_size(saved)} less to back up:\n  " + "\n  ".join(pats))
+                         if ok else msg)
+        self.push_screen(JobChecklistModal(f"🧹 {job['name']} — leave these out?", rows, pre, hint,
+                                           "🧹 Exclude Selected", None), go)
+
+    # ----- 🌐 All My Computers -----
+    def _fleet_refresh(self) -> None:
+        try:
+            self.query_one("#fleet-summary", Label).update("⏳ Asking every computer (key logins only)…")
+        except Exception:
+            return
+        self._fleet_worker()
+
+    @work(thread=True, exclusive=True, group="fleet")
+    def _fleet_worker(self) -> None:
+        hosts = self.call_from_thread(self._health_all_hosts)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            res = list(ex.map(lambda x: (x[0], x[1], x[2], fetch_fleet(x[2])), hosts))
+        self.call_from_thread(self._fleet_show, res)
+
+    def _fleet_show(self, res: list) -> None:
+        self._fleet_rows = res
+        try:
+            t = self.query_one("#fleet-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        mine = APP_VERSION
+        n_ok = n_warn = n_bad = 0
+        for _key, label, _h, d in res:
+            if d.get("error"):
+                n_bad += 1
+                t.add_row("❌", label, d["error"], "", "", "", "", "", "")
+                continue
+            s = fleet_summary(d)
+            n_ok += s["grade"] == "✅"
+            n_warn += s["grade"] == "🟡"
+            n_bad += s["grade"] == "❌"
+            ver = d["version"] or ("—" if not d["configured"] else "?")
+            if d["version"] and d["version"] != mine:
+                vt = lambda v: tuple(int(x) for x in re.findall(r"\d+", v))  # noqa: E731
+                ver += " (older)" if vt(d["version"]) < vt(mine) else " (newer)"
+            age = lambda ts: fmt_age((s["now"] - ts) / 86400) if ts else "never"  # noqa: E731
+            t.add_row(s["grade"], label, s["why"][:70], ver, str(s["jobs"]), str(len(s["bad"])), age(s["newest"]),
+                      age(s["oldest"]), f"{s['disk']}%", )
+        self.query_one("#fleet-summary", Label).update(
+            f"✅ {n_ok} fine · 🟡 {n_warn} need a look · ❌ {n_bad} failing or unreachable — "
+            f"checked {time.strftime('%H:%M')}. Hosts come from the SSH page; Enter on one for its jobs.")
+
+    def _fleet_row_menu(self) -> list:
+        r = self._table_row("fleet-table", getattr(self, "_fleet_rows", []))
+        if not r:
+            return []
+        _key, label, h, d = r
+
+        def details() -> None:
+            if d.get("error"):
+                self._show_text(f"🌐 {label}", d["error"])
+                return
+            s = fleet_summary(d)
+            lines = [f"{label}  —  {s['why']}", f"backupmanager: {d['version'] or 'not found'}", ""]
+            for u in sorted(d["units"], key=lambda u: (u["kind"], u["unit"])):
+                when = fmt_age((s["now"] - u["end"]) / 86400) if u["end"] else "never finished"
+                flag = "❌" if u in s["bad"] else ("🟡" if u in s["stale"] else "✅")
+                lines.append(f"{flag} {u['unit']}  ({u['scope']}, {u['kind']})  last ended {when}, "
+                             f"{u['active']}, result {u['result'] or '—'}")
+            lines += ["", "Disks: " + ", ".join(f"{m} {p}%" for m, p in d["disks"])]
+            self._show_text(f"🌐 {label}", "\n".join(lines))
+        items = [("🔍 Its jobs and what's wrong", details)]
+        if h is not None:
+            items.append(("🖥 Open an SSH session", lambda: self._ssh_open_session(h, "")))
+            bad = [] if d.get("error") else fleet_summary(d)["bad"]
+            if bad:
+                u = bad[0]
+                sc = "--user " if u["scope"] == "user" else ""
+                items.append((f"📜 Show the log of {u['unit']}", lambda: self._ssh_open_session(
+                    h, f"journalctl {sc}-u {u['unit']} -n 80 --no-pager; read -r -p 'Enter to close' _")))
+        else:
+            items.append(("🛟 Open this computer's Recovery Scorecard", lambda: self._switch_to_view("view-recovery")))
+        items.append(("🔄 Check again", self._fleet_refresh))
+        return items
+
+    # ----- 🔐 rclone crypt: guided -----
+    def _crypt_setup(self, remote: str, then=None, intro: str = "") -> None:
+        """Create '<remote>-crypt': everything put there is encrypted (contents and names) before it leaves."""
+        r = remote.rstrip(":")
+        fields = [
+            {"kind": "note", "value": (intro + "\n" if intro else "") + (
+                f"An encrypted remote on top of [bold]{r}:[/bold]: whatever is saved through it is encrypted on this "
+                f"computer first — contents and file names — so {r} only sees scrambled files. Use the encrypted "
+                f"remote for syncs and mounts; keep the plain [bold]{r}:[/bold] for files you want to see on the "
+                "provider's website.")},
+            {"kind": "input", "id": "name", "label": "Name of the encrypted remote:", "value": f"{r}-crypt"},
+            {"kind": "select", "id": "where", "label": "Store the encrypted files in:", "value": "folder",
+             "options": [(f"A folder of its own on {r} (recommended)", "folder"),
+                         (f"The whole of {r} (not recommended: encrypted and plain files get mixed)", "root")]},
+            {"kind": "input", "id": "folder", "label": "Folder name:", "value": "encrypted"},
+            {"kind": "select", "id": "pw", "label": "Passwords:", "value": "gen",
+             "options": [("Make strong ones for me (shown once — save them)", "gen"), ("I'll type my own", "mine")]},
+            {"kind": "input", "id": "pw1", "label": "Password (if typing your own — 12+ characters):", "value": "",
+             "password": True},
+            {"kind": "input", "id": "pw2", "label": "Second password / salt (optional, adds strength):", "value": "",
+             "password": True},
+            {"kind": "note", "value": "[bold red]Lose these passwords and the encrypted files can't be read by anyone "
+                                      "— not by you either.[/bold red] Keep them in a password manager or on paper."},
+        ]
+        existing = set(rclone_config_dump())
+
+        def validate(v: dict) -> str | None:
+            n = v["name"].strip().rstrip(":")
+            if not re.match(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$", n):
+                return "Use letters, digits, - _ . for the name."
+            if n in existing:
+                return f"There's already a remote called {n}."
+            if v["where"] == "folder" and not v["folder"].strip().strip("/"):
+                return "Give the folder a name (e.g. encrypted)."
+            if v["pw"] == "mine" and len(v["pw1"]) < 12:
+                return "Use at least 12 characters (or let it make one)."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            n = v["name"].strip().rstrip(":")
+            target = f"{r}:" + (v["folder"].strip().strip("/") if v["where"] == "folder" else "")
+            pw1 = v["pw1"] if v["pw"] == "mine" else secrets.token_urlsafe(24)
+            pw2 = v["pw2"] if v["pw"] == "mine" else secrets.token_urlsafe(24)
+            ok, msg = create_crypt_remote(n, target, pw1, pw2)
+            if not ok:
+                self._result("🔐 Encrypted remote", False, f"rclone couldn't create it:\n{msg}")
+                return
+            log_activity("Remote", f"Encrypted remote '{n}:' created on {target}")
+            self.refresh_all()
+            text = (f"Created {n}:  →  encrypts into {target}\n\n"
+                    f"  Password:          {pw1}\n" + (f"  Password 2 (salt): {pw2}\n" if pw2 else "") +
+                    "\nSave both NOW (password manager or paper). rclone keeps them in rclone.conf, but only "
+                    "scrambled — anyone with that file can read them, so encrypt your config backups.\n\n"
+                    f"To read the files on another computer: rclone config → new remote → type crypt → "
+                    f"remote = {target}, filename encryption standard, encrypt directory names yes, and these "
+                    "two passwords. They're also in your config backups (and the standalone restore script puts "
+                    "them back).")
+            self.push_screen(ResticSnapshotsModal("🔐 Save these passwords now", text),
+                             lambda _r=None: then(n) if then else None)
+        self.push_screen(FormModal(f"🔐 Encrypted folder on {r}:", fields, "Create", "success", validate), go)
+
+    def _has_crypt_remotes(self) -> bool:
+        try:
+            return any(r.get("type") == "crypt" for r in getattr(self, "remotes_list", []))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _crypt_selected_remote(self) -> None:
+        name = self._rclone_selected_name()
+        if not name:
+            self.set_status("Select a remote first.")
+            return
+        t = remote_type(name)
+        if t == "crypt":
+            self._result("🔐 Already encrypted", True, f"{name}: is itself an encrypted remote (on "
+                         f"{crypt_wrappers().get(name, '?')}).")
+            return
+        if t in CRYPT_SKIP_TYPES:
+            self._result("🔐 Encryption", False, f"{name}: is a {t} remote — add encryption on the cloud remote it "
+                         "uses instead.")
+            return
+        c = crypt_for(name)
+        if c:
+            self._confirm(f"{name}: already has an encrypted folder", f"'{c}:' encrypts into "
+                          f"{crypt_wrappers().get(c)}. Make another one?", "Make another",
+                          lambda: self._crypt_setup(name), variant="primary")
+            return
+        self._crypt_setup(name)
+
+    def _crypt_offer_after_new_remote(self, name: str) -> None:
+        if remote_type(name) in CRYPT_SKIP_TYPES or crypt_for(name):
+            return
+        self._menu_fns(f"🔐 {name}: is ready. Add an encrypted folder on it too?\n"
+                       "Syncs and mounts put plain files on the provider; an encrypted remote encrypts contents "
+                       "and names first. (restic / borg / kopia backups are encrypted already.)", [
+                           (f"🔐 Yes — make '{name}-crypt:' (an encrypted folder on {name}:)…",
+                            lambda: self._crypt_setup(name)),
+                           (f"Plain {name}: only — not now (Remotes › 🔐 Add Encryption… any time)", lambda: None)])
+
+    def _crypt_offer_sync(self, job: dict) -> None:
+        """A new sync job copying to a plain cloud remote: offer to send it to an encrypted folder instead."""
+        dests = [d for d in sync_dests(job) if plain_cloud_remote(d)]
+        if not dests or job.get("mode") == "bisync" or job not in self.state.get("syncs", []):
+            return
+        remote = plain_cloud_remote(dests[0])
+
+        def switch(crypt: str) -> None:
+            old = json.loads(json.dumps(job))
+            job["dest"] = ",".join(crypt_switch_spec(d, crypt) if plain_cloud_remote(d) == remote else d
+                                   for d in sync_dests(job))
+            ok, msg = apply_sync_job(self.state, job, old)
+            for d in sync_dests(job):
+                if d.startswith(crypt + ":"):
+                    ensure_sync_marker(d, self.state.get("mounts", []), create_folder=True)
+            save_state(self.state)
+            self.refresh_all()
+            self._result("🔐 Encrypted", ok, f"'{job.get('label') or job['id']}' now copies to {job['dest']} — "
+                         f"{remote} only sees encrypted files." if ok else msg)
+
+        def yes() -> None:
+            c = crypt_for(remote)
+            if c:
+                switch(c)
+            else:
+                self._crypt_setup(remote, switch, f"For the sync job '{job.get('label') or job['id']}'.")
+        self._menu_fns(f"🔐 This sync puts your files on {remote} as they are — the provider can read them.\n"
+                       "Send them to an encrypted folder there instead? (Nothing has been copied yet.)", [
+                           (f"🔐 Yes — encrypt them on {remote}" + (f" (use '{crypt_for(remote)}:')"
+                                                                     if crypt_for(remote) else "…"), yes),
+                           ("No — plain files are fine here", lambda: None)])
+
+    def _crypt_offer_backup(self, kind: str, job: dict) -> None:
+        """A new backup to a cloud remote: restic is encrypted already (advanced option); unencrypted tar isn't."""
+        repo = job.get("repo", "")
+        remote = plain_cloud_remote(repo)
+        if not remote or (kind == "tar" and job.get("encrypt")) or kind not in ("restic", "tar"):
+            return
+
+        def switch(crypt: str) -> None:
+            job["repo"] = crypt_switch_spec(repo, crypt)
+            save_state(self.state)
+            ok, msg = self._regenerate_job(kind, job)
+            self.refresh_all()
+            self._result("🔐 Encrypted", ok, f"'{job['name']}' now backs up to {job['repo']}." if ok else msg)
+
+        def yes() -> None:
+            c = crypt_for(remote)
+            if c:
+                switch(c)
+            else:
+                self._crypt_setup(remote, switch, f"For the backup job '{job['name']}'.")
+        if kind == "restic":
+            self._menu_fns(f"🔐 '{job['name']}' goes to {remote}:. restic already encrypts everything — contents "
+                           "and file names — before it leaves, so the provider only sees scrambled data.", [
+                               ("✅ Keep it as it is (recommended)", lambda: None),
+                               (f"Advanced: also put it inside an encrypted rclone folder on {remote} "
+                                "(a second password to keep safe)…", yes)])
+        else:
+            self._menu_fns(f"🔐 '{job['name']}' writes plain .tar archives to {remote}: — the provider can read "
+                           "them. Encrypt them there?", [
+                               (f"🔐 Yes — store them in an encrypted folder on {remote}…", yes),
+                               ("No — leave them as they are", lambda: None)])
+
+    # ----- 🔀 merge jobs that back up the same folders to different places -----
+    def _offer_merge(self, name: str, kind: str = "restic") -> None:
+        for c in merge_candidates(self.state):
+            if c["kind"] == kind and name in (c["a"]["name"], c["b"]["name"]):
+                other = c["b"] if c["a"]["name"] == name else c["a"]
+                new = c["a"] if other is c["b"] else c["b"]
+                self._menu_fns(
+                    f"🔀 '{name}' backs up the same folders as {kind} job '{other['name']}' — just to a different "
+                    "place.\nOne job with both destinations runs once, on one schedule, with one database dump.", [
+                        (f"🔀 Merge: make '{name}'s destination a second destination of '{other['name']}'…",
+                         lambda: self._merge_dialog(other, new, kind)),
+                        ("Keep them as two separate jobs", lambda: None)])
+                return
+
+    def _offer_sync_merge(self, job_id: str) -> None:
+        for c in sync_merge_candidates(self.state):
+            if job_id in (c["a"]["id"], c["b"]["id"]):
+                other = c["b"] if c["a"]["id"] == job_id else c["a"]
+                new = c["a"] if other is c["b"] else c["b"]
+                self._menu_fns(
+                    f"🔀 Sync '{sync_name(new)}' copies the same folder as '{sync_name(other)}' — just to a "
+                    "different place.\nOne sync with both destinations: one schedule or watcher, one status.", [
+                        (f"🔀 Merge into '{sync_name(other)}'…", lambda: self._merge_sync_dialog(other, new)),
+                        ("Keep them as two separate syncs", lambda: None)])
+                return
+
+    def _jobs_of(self, kind: str) -> list:
+        return self.state.get("restic_jobs", []) if kind == "restic" else self.state.get("backup_jobs", [])
+
+    def _merge_dialog(self, a: dict, b: dict, kind: str = "restic") -> None:
+        pool = self._jobs_of(kind)
+        if a is b or a not in pool or b not in pool:
+            return
+        fields = [
+            {"kind": "select", "id": "keep", "label": "Keep running:", "value": a["name"],
+             "options": [(f"'{a['name']}' (takes over '{b['name']}'s destination)", a["name"]),
+                         (f"'{b['name']}' (takes over '{a['name']}'s destination)", b["name"])]},
+        ]
+        if kind == "restic":
+            fields.append({"kind": "select", "id": "mode", "label": "The other destination gets:", "value": "backup",
+                           "options": [("Its own backup from the folders (independent; files read once per "
+                                        "destination)", "backup"),
+                                       ("A copy of the first destination's new snapshots (files read once; needs "
+                                        "restic 0.14+)", "copy")]})
+        elif kind == "tar":
+            fields.append({"kind": "note", "value": "[dim]The archive is packed and compressed once, then copied to "
+                                                    "the other destination.[/dim]"})
+        sa, sb = a.get("schedule") or "daily", b.get("schedule") or "daily"
+        if sa != sb:
+            fields.append({"kind": "select", "id": "schedule", "label": "One schedule for both:", "value": sa,
+                           "options": [(f"{sa}  ('{a['name']}'s)", sa), (f"{sb}  ('{b['name']}'s)", sb)]})
+            fields.append({"kind": "note", "value": "[dim]The more often it runs, the more often both destinations "
+                                                    "get a backup (more uploads to a cloud one).[/dim]"})
+        if sorted(_excl(a)) != sorted(_excl(b)):
+            fields.append({"kind": "select", "id": "excl", "label": "Exclude rules differ:", "value": "union",
+                           "options": [("Combine them (both skip what either skipped)", "union"),
+                                       ("Use the kept job's rules", "keep")]})
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            keep, other = (a, b) if v["keep"] == a["name"] else (b, a)
+            schedule = v.get("schedule") or keep.get("schedule") or "daily"
+            excl = v.get("excl", "keep")
+            mode = v.get("mode", "backup")
+            plan = merge_plan_text(keep, other, schedule, excl, mode, kind)
+
+            def do() -> None:
+                ok, msg = self._merge_apply(kind, keep, other, schedule, excl, mode)
+                if not ok:
+                    self._result("🔀 Merge", False, f"Nothing changed — couldn't write the merged job: {msg}")
+                    return
+                save_state(self.state)
+                self.refresh_all()
+                if msg:
+                    self.notify(msg, severity="warning", timeout=20)
+                self._result("🔀 Merged", True,
+                             f"'{keep['name']}' now backs up to {len(restic_repos(keep))} destinations; "
+                             f"'{other['name']}' is in Deleted Jobs.\n\n{plan}")
+            self._confirm(f"🔀 Merge '{other['name']}' into '{keep['name']}'?", plan, "🔀 Merge", do,
+                          variant="warning")
+        self.push_screen(FormModal(f"🔀 Merge {kind} jobs '{a['name']}' and '{b['name']}'", fields, "Next ›",
+                                   "primary"), go)
+
+    def _merge_apply(self, kind: str, keep: dict, other: dict, schedule: str, excl: str, mode: str) -> tuple[bool, str]:
+        """Fold one backup job into another: settings, files, timers. Rolls back if the files can't be written."""
+        if kind == "backrest":
+            if not self._prime_sudo():
+                return False, "sudo is needed (the plans run as root)"
+            before = json.loads(json.dumps(keep))
+            keep.setdefault("merged_plans", []).append({k: v for k, v in other.items() if k != "merged_plans"})
+            keep["merged_plans"] += other.get("merged_plans") or []
+            keep["schedule"] = schedule or keep.get("schedule", "")
+            # one of them ran on its schedule: the merged plan does too (a paused duplicate mustn't pause all)
+            keep["timer_enabled"] = bool(keep.get("timer_enabled", True) or other.get("timer_enabled", True))
+            ok, msg = install_br_job(keep, None)
+            if not ok:
+                keep.clear()
+                keep.update(before)
+                install_br_job(keep, None)
+                return False, msg
+            br_unschedule(other)
+            self.state["backrest_jobs"].remove(other)
+            return True, ""
+        pool = self._jobs_of(kind)
+        before = json.loads(json.dumps(keep))
+        merge_jobs(keep, other, schedule, excl, mode, kind)
+        keep["timer_enabled"] = bool(before.get("timer_enabled", True) or other.get("timer_enabled", True))
+        ok, msg = self._regenerate_job(kind, keep)
+        timer_only = not ok and "but timer enable failed" in msg   # the script is written; only systemd said no
+        if timer_only:
+            ok, msg = True, ("⚠️ its timer couldn't be switched on (" + msg.split("failed:", 1)[-1].strip()[:120] +
+                             ") — turn it on from the job's row (Toggle Timer) or with "
+                             f"systemctl --user enable --now {'restic-backup-' + keep['name'] if kind == 'restic' else 'its'}.timer")
+        if not ok:
+            keep.clear()
+            keep.update(before)
+            self._regenerate_job(kind, keep)
+            return False, msg
+        if keep.get("pre_steps"):
+            install_pre_hook(kind, keep)
+        pool.remove(other)
+        if kind == "restic":
+            remove_restic_job_files(other["name"], other)
+        else:
+            remove_backup_job_files(kind, other["name"], other)
+        for base in (check_unit_base(kind, other), drill_unit_base(kind, other)):
+            run_systemctl_user("disable", "--now", f"{base}.timer")
+            for ext in ("timer", "service"):
+                (SYSTEMD_USER_DIR / f"{base}.{ext}").unlink(missing_ok=True)
+        run_systemctl_user("daemon-reload")
+        return True, msg if timer_only else ""
+
+    def _merge_all(self) -> None:
+        groups = merge_groups(self.state)
+        if not groups:
+            bl = merge_blockers(self.state)
+            self._result("🔀 Merge all", True, "Nothing to merge: no two backup jobs (or one-way syncs) of the same "
+                         "kind copy the same folders to different places." +
+                         ("\n\nThese back up the same folders but stay separate:\n" + "\n".join(bl) if bl else ""))
+            return
+        has_restic = any(g["kind"] == "restic" for g in groups)
+        has_jobs = any(g["kind"] != "sync" for g in groups)
+        fields = [{"kind": "note", "value": f"Found {len(groups)} group(s) of jobs that back up the same folders to "
+                                            "different places. Each group becomes ONE job with all their "
+                                            "destinations — the one with the most destinations stays. Every "
+                                            "destination keeps its own history and retention; no backup is touched."}]
+        if has_jobs:
+            fields += [
+                {"kind": "select", "id": "sched", "label": "Schedule of each merged job:", "value": "frequent",
+                 "options": [("The most frequent one in the group (no destination gets backups less often)",
+                              "frequent"), ("The schedule of the job that stays", "keep")]},
+                {"kind": "select", "id": "excl", "label": "When exclude rules differ:", "value": "common",
+                 "options": [("Only rules all of them had — backs up a bit more, never less", "common"),
+                             ("Combine them — skips whatever any of them skipped", "union"),
+                             ("The rules of the job that stays", "keep")]}]
+        if has_restic:
+            fields.append({"kind": "select", "id": "mode", "label": "Extra restic destinations get:", "value": "backup",
+                           "options": [("Their own backup from the folders (independent)", "backup"),
+                                       ("A copy of the first destination's new snapshots (files read once)", "copy")]})
+
+        def go(v: dict | None) -> None:
+            if v is None:
+                return
+            sched_rule, excl, mode = v.get("sched", "frequent"), v.get("excl", "common"), v.get("mode", "backup")
+            plans, lines = [], []
+            for g in groups:
+                keep, others, sched, notes = merge_group_plan(g, sched_rule, excl)
+                plans.append((g, keep, others, sched))
+                name = (lambda j: sync_name(j)) if g["kind"] == "sync" else (lambda j: j.get("plan_id") or j["name"])
+                dests = []
+                for j in [keep, *others]:
+                    dests += sync_dests(j) if g["kind"] == "sync" else job_dest_uris(g["kind"], j)
+                lines.append(f"🔀 {g['kind']}: '{name(keep)}' takes over " +
+                             ", ".join(f"'{name(o)}'" for o in others) +
+                             (f"\n     schedule {sched}" if sched else "") +
+                             "".join(f"\n     {n}" for n in notes) +
+                             "\n     → " + "\n       ".join(dests))
+            body = ("\n\n".join(lines) + "\n\nThe jobs that are folded in are removed — their timers turned off, "
+                    "a copy kept in Deleted Jobs (♻ Restore Deleted brings any back). Nothing at any destination "
+                    "is touched.")
+
+            def do() -> None:
+                res = []
+                for g, keep, others, sched in plans:
+                    for o in others:
+                        if g["kind"] == "sync":
+                            old = json.loads(json.dumps(keep))
+                            merge_syncs(keep, o, keep)
+                            ok, msg = apply_sync_job(self.state, keep, old)
+                            if ok:
+                                install_pre_hook("sync", keep)
+                                self.state["syncs"].remove(o)
+                                remove_sync_job(o)
+                            else:
+                                keep.clear()
+                                keep.update(old)
+                                apply_sync_job(self.state, keep)
+                            res.append(("✅" if ok else "❌") + f" sync '{sync_name(o)}' → '{sync_name(keep)}'"
+                                       + ("" if ok else f": {msg}"))
+                            continue
+                        dk = {_dest_key(u) for u in job_dest_uris(g["kind"], keep)}
+                        if dk & {_dest_key(u) for u in job_dest_uris(g["kind"], o)}:
+                            res.append(f"⏭ '{o['name']}' skipped: it shares a destination with '{keep['name']}'")
+                            continue
+                        ok, msg = self._merge_apply(g["kind"], keep, o, sched, excl, mode)
+                        res.append(("✅" if ok else "❌") + f" {g['kind']} '{o['name']}' → '{keep['name']}'"
+                                   + ((f"\n     {msg}" if msg else "") if ok else
+                                      f": nothing changed — couldn't write the merged job's files: {msg}"))
+                    save_state(self.state)
+                log_activity("Merge", f"Merged {sum(r.startswith('✅') for r in res)} job(s) into their twins",
+                             "\n".join(res))
+                self.refresh_all()
+                bl = merge_blockers(self.state)
+                self._result("🔀 Merge all", all(not r.startswith("❌") for r in res), "\n".join(res) + (
+                    "\n\nStill separate, though they back up the same folders:\n" + "\n".join(bl) if bl else ""))
+            self._confirm(f"🔀 Merge {len(groups)} group(s)?", body, "🔀 Merge them all", do, variant="warning")
+        self.push_screen(FormModal("🔀 Merge all duplicate jobs", fields, "Next ›", "primary"), go)
+
+    def _merge_sync_dialog(self, a: dict, b: dict) -> None:
+        syncs = self.state.get("syncs", [])
+        if a is b or a not in syncs or b not in syncs:
+            return
+        trig = lambda j: f"{SYNC_TRIGGER_SHORT.get(j.get('trigger', 'manual'), j.get('trigger'))}" + (  # noqa: E731
+            f" {j.get('schedule')}" if j.get("trigger", "").startswith("cron") else "")
+        fields = [{"kind": "select", "id": "keep", "label": "Keep running:", "value": a["id"],
+                   "options": [(f"'{sync_name(a)}' (takes over '{sync_name(b)}'s destination)", a["id"]),
+                               (f"'{sync_name(b)}' (takes over '{sync_name(a)}'s destination)", b["id"])]}]
+        if (a.get("trigger"), a.get("schedule")) != (b.get("trigger"), b.get("schedule")):
+            fields.append({"kind": "select", "id": "when", "label": "Runs:", "value": a["id"],
+                           "options": [(f"{trig(a)}  ('{sync_name(a)}'s)", a["id"]),
+                                       (f"{trig(b)}  ('{sync_name(b)}'s)", b["id"])]})
+        fields.append({"kind": "note", "value": "[dim]rclone still compares the folder with each destination in turn "
+                                                "— the gain is one schedule / watcher, one set of steps, one status."
+                                                "[/dim]"})
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            keep, other = (a, b) if v["keep"] == a["id"] else (b, a)
+            when = a if v.get("when", keep["id"]) == a["id"] else b
+            dests = sync_dests(keep) + [d for d in sync_dests(other) if d not in sync_dests(keep)]
+            plan = (f"'{sync_name(keep)}' keeps running and copies {keep.get('source')} to:\n" +
+                    "\n".join(f"  • {d}" for d in dests) + f"\n\nRuns: {trig(when)}\nPre-sync steps: both syncs' steps."
+                    f"\n\n'{sync_name(other)}' is removed (a copy goes to Deleted Jobs). The .sync safety markers "
+                    "at each destination stay valid. Nothing at any destination is touched.")
+
+            def do() -> None:
+                old = json.loads(json.dumps(keep))
+                merge_syncs(keep, other, when)
+                ok, msg = apply_sync_job(self.state, keep, old)
+                if not ok:
+                    keep.clear()
+                    keep.update(old)
+                    apply_sync_job(self.state, keep)
+                    self._result("🔀 Merge", False, f"Nothing changed — couldn't write the merged sync: {msg}")
+                    return
+                install_pre_hook("sync", keep)
+                syncs.remove(other)
+                remove_sync_job(other)
+                save_state(self.state)
+                self.refresh_all()
+                self._result("🔀 Merged", True, plan)
+            self._confirm(f"🔀 Merge sync '{sync_name(other)}' into '{sync_name(keep)}'?", plan, "🔀 Merge", do,
+                          variant="warning")
+        self.push_screen(FormModal(f"🔀 Merge syncs '{sync_name(a)}' and '{sync_name(b)}'", fields, "Next ›",
+                                   "primary"), go)
+

@@ -1,0 +1,52 @@
+# --- PATHS & STATE ---
+HOME = Path.home()
+CONFIG_DIR = HOME / ".config" / "backupmanager" if DEMO else APP_CONFIG_DIR
+STATE_FILE = CONFIG_DIR / "state.json"
+RESTIC_SECRETS_DIR = CONFIG_DIR / "restic-secrets"
+SYSTEMD_USER_DIR = HOME / ".config" / "systemd" / "user"
+SYSTEMD_SYSTEM_DIR = Path("/etc/systemd/system")
+SCRIPTS_DIR = HOME / "scripts"
+SYNC_LOGS_DIR = SCRIPTS_DIR / "logs" / "rclone-sync"
+RESTIC_LOGS_DIR = SCRIPTS_DIR / "logs" / "restic-backup"
+SYNC_SCRIPT_PATH = SCRIPTS_DIR / "rclone-sync.sh"
+COPY_LOGS_DIR = SCRIPTS_DIR / "logs" / "rclone-copy"
+SYNC_SERVICE_PATH = SYSTEMD_USER_DIR / "rclone-sync.service"
+# Per-user runtime dir avoids predictable shared /tmp paths other users could pre-create.
+_RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+LOCK_DIR = (_RUNTIME_DIR if _RUNTIME_DIR.is_dir() else Path("/tmp")) / "rclone-sync-locks"
+BISYNC_STATE_DIR = CONFIG_DIR / "bisync-initialized"
+SSH_DIR = HOME / ".ssh"
+
+DEFAULT_STATE = {
+    "discord_webhook": "",
+    "settle_seconds": 30,
+    "max_wait_seconds": 300,
+    "max_concurrent_jobs": 4,
+    "bisync_poll_seconds": 900,
+    "auto_fix_stale_mounts": True,
+    "mounts": [],
+    "syncs": [],
+    "restic_jobs": [],
+    "backup_jobs": [],          # borg / kopia / tar jobs ({"engine": ..., ...})
+    "snapshot_jobs": [],        # automatic ZFS / Btrfs snapshot schedules (root timers)
+    "replications": [],         # ZFS / Btrfs replication to another machine (root timers)
+    "monitors": [],             # 🚦 uptime monitor: containers, VMs, services, hosts, web pages
+    "rest_servers": [],         # restic rest-servers set up on your machines
+    "pbs_jobs": [],             # Proxmox Backup Server jobs (user timers)
+    "cfgbak_jobs": [],          # scheduled config backups (user timers)
+    "notify": {},               # extra notification channels (ntfy, Gotify, email) and alert settings
+    "repo_sizes": {},           # measured repository sizes (with history for growth)
+    "wg_tunnels": [],           # WireGuard tunnels managed here (configs live in /etc/wireguard)
+    "backrest_jobs": [],        # Backrest plans migrated to plain restic (root timers)
+    "health": {"hosts": [], "interval": 10, "auto": True},  # remote health monitor (opt-in per host)
+    "clonezilla_locations": [],
+    "ssh_hosts": [],            # hosts set up on the SSH page (user, host, port, key_file, verified)
+    "discovered_sync_units": [],
+    "update_check": True,       # look on GitHub for a newer version at start-up (at most once a day)
+    "last_update_check": 0,
+    "tool_update_check": True,
+    "last_tool_check": 0,
+    "update_skip": "",          # a version the user chose to skip
+    "theme": "textual-dark",
+}
+

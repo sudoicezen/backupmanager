@@ -1,0 +1,773 @@
+    # ----- 🗄 restore a database dump -----
+    def _db_restore(self, container: str | None = None, cli: list[str] | None = None) -> None:
+        cli = cli or _container_cli()
+        if not cli:
+            self._result("🗄 Restore a database", False, "Docker / Podman isn't available (or needs a password).")
+            return
+        steps = [x for x in db_dump_steps(self.state) if not container or x[2]["container"] == container]
+        if not steps:
+            if not container:
+                self._result("🗄 Restore a database", False,
+                             "None of your jobs dumps a database yet. Add one: Enter on a backup job › Pre-backup "
+                             "steps › 🔍 Detect databases. Then its dumps are in every backup, ready to put back.")
+                return
+
+            def typed(v: dict | None) -> None:
+                if v:
+                    st = {"type": v["type"], "container": container, "user": v["user"].strip(), "folder": ""}
+                    self._db_restore_file(st, cli)
+            self.push_screen(FormModal(f"🗄 Restore a dump into {container}", [
+                {"kind": "select", "id": "type", "label": "Database:", "value": "postgres",
+                 "options": [("PostgreSQL", "postgres"), ("MySQL / MariaDB", "mysql")]},
+                {"kind": "input", "id": "user", "label": "Database user:", "value": "postgres"}],
+                "Next ›", "primary"), typed)
+            return
+        if len(steps) == 1:
+            self._db_restore_source(*steps[0], cli)
+            return
+        self._menu_fns("🗄 Which database?", [
+            (f"{st['container']} ({st['type']}) — dumped by {job_title(k, j)}", (lambda k=k, j=j, st=st:
+                                                                                self._db_restore_source(k, j, st, cli)))
+            for k, j, st in steps])
+
+    def _db_restore_source(self, kind: str, job: dict, st: dict, cli: list[str]) -> None:
+        items = []
+        for p in dumps_on_disk(st)[:8]:
+            try:
+                info = f"{human_size(p.stat().st_size)}, {time.strftime('%Y-%m-%d %H:%M', time.localtime(p.stat().st_mtime))}"
+            except OSError:
+                info = ""
+            items.append((f"💾 {p.name}  ({info} — still on this computer)",
+                          (lambda p=p: self._db_restore_confirm(st, cli, str(p), [], p.name))))
+        if kind in ("restic", "borg"):
+            items.append(("🕘 An older one, from a backup (pick the date)…",
+                          lambda: self._pick_restic_repo(job, "Take it from which backup destination?",
+                                                         lambda idx: self._db_restore_snaps(kind, job, st, cli, idx))))
+        items.append(("📄 A .sql.gz file I'll point to…", lambda: self._db_restore_file(st, cli)))
+        self._menu_fns(f"🗄 Restore {st['container']} ({st['type']}) — from which dump?", items)
+
+    def _db_restore_file(self, st: dict, cli: list[str]) -> None:
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            p = os.path.expanduser(v["path"].strip())
+            if not os.path.isfile(p):
+                self._result("🗄 Restore a database", False, f"{p} isn't a file.")
+                return
+            self._db_restore_confirm(st, cli, p, [], os.path.basename(p))
+        self.push_screen(FormModal("📄 Which dump file?", [
+            {"kind": "input", "id": "path", "label": "Path to the .sql.gz dump:",
+             "value": str(Path(os.path.expanduser(st.get("folder") or "~")))}], "Next ›", "primary"), go)
+
+    @work(thread=True, exclusive=True, group="db-restore")
+    def _db_restore_snaps(self, kind: str, job: dict, st: dict, cli: list[str], idx: int) -> None:
+        ctx = self._restic_ctx_for_job(job, idx) if kind == "restic" else self._engine_ctx(kind, job, idx)
+        snaps, err = snap_list(ctx)
+        if snaps is None:
+            self.call_from_thread(self._result, "🗄 Restore a database", False, f"Couldn't list the backups: {err}")
+            return
+        snaps = sorted(snaps, key=lambda x: x.get("time", ""), reverse=True)[:40]
+        self.call_from_thread(self._menu_fns, "🕘 From the backup made on…", [
+            (f"{s.get('time', '')[:16].replace('T', ' ')}   ({s.get('short_id') or s['id'][:12]})",
+             (lambda s=s: self._db_restore_in_snap(kind, ctx, st, cli, s))) for s in snaps])
+
+    @work(thread=True, exclusive=True, group="db-restore")
+    def _db_restore_in_snap(self, kind: str, ctx: dict, st: dict, cli: list[str], snap: dict) -> None:
+        folder = os.path.expanduser(st["folder"]).rstrip("/")
+        nodes, err = snap_ls(ctx, snap, folder)
+        pre = dump_prefix(st["container"]) + "-"
+        files = sorted([n for n in nodes or [] if n["type"] == "file" and os.path.basename(n["path"]).startswith(pre)
+                        and n["path"].endswith(".sql.gz")], key=lambda n: n["path"], reverse=True)
+        if not files:
+            self.call_from_thread(self._result, "🗄 Restore a database", False,
+                                  f"That backup has no dump of {st['container']} in {folder}." + (f"\n{err}" if err else ""))
+            return
+        tmp = f"/tmp/bm-dbrestore-{os.getpid()}.sql.gz"
+
+        def extract(n: dict) -> list[str]:
+            if kind == "restic":
+                return ["bash", "-c", shlex.join(restic_ctx_cmd(ctx, "dump", snap["id"], n["path"])) +
+                        f" > {shlex.quote(tmp)}"]
+            env = ["env"] + [f"{k}={v}" for k, v in ctx.get("envd", {}).items()]
+            return ["bash", "-c", shlex.join(env + ["borg", "extract", "--stdout", f"{ctx['repo']}::{snap['id']}",
+                                                    n["path"].lstrip("/")]) + f" > {shlex.quote(tmp)}"]
+        self.call_from_thread(self._menu_fns, f"🗄 Dumps of {st['container']} in that backup", [
+            (f"{os.path.basename(n['path'])}  ({human_size(n.get('size') or 0)})",
+             (lambda n=n: self._db_restore_confirm(st, cli, tmp, extract(n),
+                                                   f"{os.path.basename(n['path'])} from the backup of "
+                                                   f"{snap.get('time', '')[:16].replace('T', ' ')}")))
+            for n in files])
+
+    def _db_restore_confirm(self, st: dict, cli: list[str], dump: str, fetch: list[str], label: str) -> None:
+        c = st["container"]
+        sib = compose_siblings(cli, c)
+        fields = [
+            {"kind": "note", "value": f"Load [bold]{label}[/bold] into [bold]{c}[/bold] ({st['type']})."},
+            {"kind": "checkbox", "id": "safety", "value": True,
+             "label": "First save the database as it is now (a safety dump next to the others)"},
+        ]
+        if sib:
+            fields.append({"kind": "checkbox", "id": "stop", "value": True,
+                           "label": f"Stop the app while loading ({', '.join(sib)}) and start it again after"})
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            q = shlex.quote
+            cl = " ".join(q(x) for x in cli)
+            folder = os.path.expanduser(st.get("folder") or "~")
+            lines = ["set -o pipefail"]
+            if v.get("safety"):
+                user = st.get("user") or ("postgres" if st["type"] == "postgres" else "root")
+                if st["type"] == "postgres":
+                    dump_cmd = f"{cl} exec {q(c)} pg_dumpall --clean --if-exists --username={q(user)}"
+                else:
+                    dump_cmd = (f"{cl} exec {q(c)} sh -c " + q('D=$(command -v mariadb-dump || command -v mysqldump); '
+                                'exec "$D" --all-databases --single-transaction -uroot '
+                                '-p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"'))
+                safe = f"{folder}/{dump_prefix(c)}-before-restore-$(date +%Y-%m-%d_%H%M%S).sql.gz"
+                lines += [f"mkdir -p {q(folder)}", f'S="{safe}"', f'echo "Saving the current database to $S"',
+                          f'{dump_cmd} | gzip > "$S" || {{ echo "!!! The safety dump failed — stopping here."; exit 1; }}']
+            if v.get("stop") and sib:
+                lines += [f"echo 'Stopping {', '.join(sib)}'", f"{cl} stop {' '.join(q(x) for x in sib)}"]
+            lines += [f"echo 'Loading the dump into {c}…'", db_load_bash(cli, c, st["type"], st.get("user") or "", dump)
+                      + " || RC=$?"]
+            if v.get("stop") and sib:
+                lines += [f"echo 'Starting {', '.join(sib)} again'", f"{cl} start {' '.join(q(x) for x in sib)}"]
+            if fetch:
+                lines.append(f"rm -f {q(dump)}")
+            lines.append('exit "${RC:-0}"')
+            cmds = ([fetch] if fetch else []) + [["bash", "-c", "\n".join(lines)]]
+
+            def run() -> None:
+                ok = self._run_terminal_steps(cmds, f"🗄 Restoring {c} from {label}")
+                log_activity("Restore", f"Database {c} restored from {label}" + ("" if ok else " (problems)"))
+                self._result("🗄 Database restore", ok, f"{c} now holds the data from {label}." if ok else
+                             "Something went wrong — the output is in the terminal above. The safety dump (if you "
+                             "made one) is in " + folder + ".")
+            self._confirm(f"Replace the database in {c}?",
+                          f"Everything currently in {c}'s databases is replaced by {label}. Changes since that dump "
+                          "are lost — unless you keep the safety dump ticked.", "🗄 Restore it", run)
+        self.push_screen(FormModal(f"🗄 Restore {c}", fields, "Next ›", "primary"), go)
+
+    # ----- ♻ restore a whole compose stack -----
+    def _stack_restore(self, s: dict, cli: list[str], compose: list[str]) -> None:
+        sdir = os.path.realpath(os.path.expanduser(s.get("dir") or ""))
+        if not sdir or not compose:
+            self._result("♻ Restore the stack", False, "This stack's folder isn't known, so it can't be restored here.")
+            return
+        names = [c["name"] for c in s.get("containers") or []]
+        binds: list[str] = []
+        if names:
+            rc, out = _run_quiet(cli + ["inspect"] + names, timeout=30)
+            try:
+                for info in json.loads(out) if rc == 0 else []:
+                    for m in info.get("Mounts") or []:
+                        src = m.get("Source") or ""
+                        if m.get("Type") == "bind" and os.path.isdir(src) and \
+                                not src.startswith(("/var/run", "/run", "/etc", "/sys", "/proc", "/dev")):
+                            binds.append(os.path.realpath(src))
+            except ValueError:
+                pass
+        folders = [sdir] + sorted({b for b in binds if not (b == sdir or b.startswith(sdir + "/"))})
+        jobs = []
+        for kind, j in all_jobs(self.state):
+            if kind in ("restic", "borg"):
+                srcs = [os.path.realpath(os.path.expanduser(x)) for x in job_sources(j)]
+                if any(sdir == x or sdir.startswith(x.rstrip("/") + "/") for x in srcs):
+                    jobs.append((kind, j))
+        if not jobs:
+            self._result("♻ Restore the stack", False, f"No restic or borg job backs up {sdir}. Back it up first "
+                         "(💾 Back up the compose files / folder… on this stack, or add the folder to a job).")
+            return
+
+        def picked(kind: str, j: dict) -> None:
+            self._pick_restic_repo(j, "Restore it from which backup destination?",
+                                   lambda idx: self._stack_restore_snaps(s, cli, compose, folders, kind, j, idx))
+        if len(jobs) == 1:
+            picked(*jobs[0])
+        else:
+            self._menu_fns(f"♻ {s['name']}: from which job's backups?",
+                           [(job_title(k, j), (lambda k=k, j=j: picked(k, j))) for k, j in jobs])
+
+    @work(thread=True, exclusive=True, group="stack-restore")
+    def _stack_restore_snaps(self, s, cli, compose, folders, kind, job, idx) -> None:
+        ctx = self._restic_ctx_for_job(job, idx) if kind == "restic" else self._engine_ctx(kind, job, idx)
+        snaps, err = snap_list(ctx)
+        if snaps is None:
+            self.call_from_thread(self._result, "♻ Restore the stack", False, f"Couldn't list the backups: {err}")
+            return
+        snaps = sorted(snaps, key=lambda x: x.get("time", ""), reverse=True)[:40]
+        self.call_from_thread(self._menu_fns, f"♻ {s['name']}: back to how it was on…", [
+            (f"{x.get('time', '')[:16].replace('T', ' ')}   ({x.get('short_id') or x['id'][:12]})",
+             (lambda x=x: self._stack_restore_plan(s, cli, compose, folders, kind, job, ctx, x))) for x in snaps])
+
+    @work(thread=True, exclusive=True, group="stack-restore")
+    def _stack_restore_plan(self, s, cli, compose, folders, kind, job, ctx, snap) -> None:
+        srcs = [os.path.realpath(os.path.expanduser(x)) for x in job_sources(job)]
+        covered = [f for f in folders if any(f == x or f.startswith(x.rstrip("/") + "/") for x in srcs)]
+        missing = [f for f in folders if f not in covered]
+        names = {c["name"]: c.get("labels", {}).get("com.docker.compose.service", "") for c in s.get("containers") or []}
+        dbs = []
+        for k, j, st in db_dump_steps(self.state):
+            if st["container"] in names:
+                folder = os.path.expanduser(st["folder"]).rstrip("/")
+                nodes, _e = snap_ls(ctx, snap, folder)
+                pre = dump_prefix(st["container"]) + "-"
+                fs = sorted([n["path"] for n in nodes or [] if n["type"] == "file" and
+                             os.path.basename(n["path"]).startswith(pre) and n["path"].endswith(".sql.gz") and
+                             "before-restore" not in n["path"]], reverse=True)
+                if fs:
+                    dbs.append((st, fs[0], names[st["container"]]))
+        self.call_from_thread(self._stack_restore_confirm, s, cli, compose, covered, missing, kind, ctx, snap, dbs)
+
+    def _stack_restore_confirm(self, s, cli, compose, covered, missing, kind, ctx, snap, dbs) -> None:
+        when = snap.get("time", "")[:16].replace("T", " ")
+        q = shlex.quote
+        cmp = " ".join(q(x) for x in compose)
+        cl = " ".join(q(x) for x in cli)
+        lines = ["set -o pipefail", f"echo 'Stopping {s['name']}'", f"{cmp} down"]
+        if kind == "restic":
+            lines.append(shlex.join(restic_ctx_cmd(ctx, "restore", snap["id"], "--target", "/",
+                                                   *[a for f in covered for a in ("--include", f)])) + " || RC=$?")
+        else:
+            env = ["env"] + [f"{k}={v}" for k, v in ctx.get("envd", {}).items()]
+            lines.append("cd / && " + shlex.join(env + ["borg", "extract", f"{ctx['repo']}::{snap['id']}",
+                                                       *[f.lstrip("/") for f in covered]]) + " || RC=$?")
+        for st, path, svc in dbs:
+            tmp = f"/tmp/bm-stackdb-{dump_prefix(st['container'])}.sql.gz"
+            if kind == "restic":
+                lines.append(shlex.join(restic_ctx_cmd(ctx, "dump", snap["id"], path)) + f" > {q(tmp)}")
+            else:
+                env = ["env"] + [f"{k}={v}" for k, v in ctx.get("envd", {}).items()]
+                lines.append(shlex.join(env + ["borg", "extract", "--stdout", f"{ctx['repo']}::{snap['id']}",
+                                               path.lstrip("/")]) + f" > {q(tmp)}")
+            if svc:
+                lines += [f"echo 'Starting only the database ({svc}) to load its dump'", f"{cmp} up -d {q(svc)}",
+                          "sleep 15"]
+            lines += [db_load_bash(cli, st["container"], st["type"], st.get("user") or "", tmp) + " || RC=$?",
+                      f"rm -f {q(tmp)}"]
+        lines += [f"echo 'Starting {s['name']}'", f"{cmp} up -d", 'exit "${RC:-0}"']
+        body = (f"Puts [bold]{s['name']}[/bold] back the way it was on [bold]{when}[/bold]:\n"
+                f"1. stops it ({' '.join(compose[:2])} down)\n"
+                f"2. restores {len(covered)} folder(s) from that backup:\n" + "\n".join(f"     {f}" for f in covered) +
+                ("\n3. loads " + ", ".join(f"{st['container']}'s database ({os.path.basename(p)})" for st, p, _s in dbs)
+                 + " from the same backup" if dbs else "\n3. (no database dump of this stack in that backup)") +
+                "\n4. starts it again" +
+                (f"\n\nNot in that job's backups (left as they are): {', '.join(missing)}" if missing else "") +
+                "\n\nFiles added since then are kept; files that existed then are overwritten. Named Docker volumes "
+                "are only restored if their folder is in the backup.")
+
+        def run() -> None:
+            ok = self._run_terminal_steps([["bash", "-c", "\n".join(lines)]], f"♻ Restoring {s['name']} to {when}")
+            log_activity("Restore", f"Stack {s['name']} restored to {when}" + ("" if ok else " (problems)"))
+            self._result("♻ Stack restore", ok, f"{s['name']} is back to {when} and running." if ok else
+                         "Something went wrong — see the terminal output above.")
+        self._confirm(f"♻ Restore {s['name']} to {when}?", body.replace("[bold]", "").replace("[/bold]", ""),
+                      "♻ Restore it", run)
+
+    # ----- 🔒 immutable / append-only cloud copies -----
+    def _immutable_pick(self) -> None:
+        items = []
+        for j in self.state.get("restic_jobs", []):
+            for i, r in enumerate(restic_repos(j)):
+                if r["repo"].startswith(("/", "~")):
+                    continue
+                items.append((f"{'🔒 ' if r.get('append_only') else ''}{j['name']}: {r['repo']}",
+                              (lambda j=j, i=i: self._immutable_guide(j, i))))
+        items.append(("🏠 Or: your own append-only server on one of your machines (no cloud account)…",
+                      self._srv_rest_new))
+        self._menu_fns("🔒 Which cloud / server copy should become undeletable?", items)
+
+    def _immutable_guide(self, job: dict, i: int) -> None:
+        r = restic_repos(job)[i]
+        repo = r["repo"]
+        spec = repo[len("rclone:"):] if repo.startswith("rclone:") else repo
+        head = spec.split(":", 1)[0] if ":" in spec else ""
+        rtype = head if head in ("s3", "b2", "sftp", "rest") else remote_type(head)
+        bucket = (spec.split(":", 1)[1].strip("/").split("/")[0] if ":" in spec else "") or "YOUR-BUCKET"
+        guides = {
+            "b2": (f"Backblaze B2 — bucket '{bucket}':\n"
+                   "1. In the B2 web console: Buckets › your bucket › Object Lock: enable it (only possible on new "
+                   "buckets — or make a new bucket with it on), default retention e.g. 30 days.\n"
+                   "2. App Keys › Add a New Application Key, for this bucket only, WITHOUT 'deleteFiles', e.g.:\n"
+                   f"     b2 key create --bucket {bucket} backup-no-delete listBuckets,listFiles,readFiles,writeFiles\n"
+                   "3. Put that key into this destination's rclone remote (Remotes › Edit).\n"
+                   "4. A lifecycle rule ('keep prior versions for N days') cleans up old data by itself."),
+            "s3": (f"S3 (AWS / Wasabi / MinIO / IDrive e2…) — bucket '{bucket}':\n"
+                   "1. Create the bucket with Object Lock ON and versioning ON (most providers can't add Object "
+                   "Lock later); default retention e.g. 30 days, Governance mode.\n"
+                   "2. Make an access key whose policy allows s3:PutObject, s3:GetObject and s3:ListBucket — but "
+                   "not s3:DeleteObject / s3:DeleteObjectVersion / s3:PutBucket*.\n"
+                   "3. Use that key for this destination (Remotes › Edit).\n"
+                   "4. A lifecycle rule expires old versions after the lock period."),
+            "rest": ("A server you control (the strongest: there's no cloud account to steal):\n"
+                     "1. On the server: rest-server --append-only --path /srv/restic   (or with rclone: "
+                     "rclone serve restic --append-only /srv/restic)\n"
+                     "2. Point this destination at rest:http://SERVER:8000/ — backups can be added, never deleted.\n"
+                     "3. Prune on the server itself (a timer there running restic forget --prune), so the server "
+                     "decides what's old — not a computer that could be compromised."),
+        }
+        key = "b2" if rtype == "b2" else ("rest" if rtype in ("rest", "sftp") else "s3")
+        text = (f"🔒 {job['name']} → {repo}\n\nAn undeletable copy can only be added to: ransomware, or someone with "
+                "your passwords, can't delete or encrypt your old backups there.\n\n" + guides[key] +
+                "\n\nThen tell backupmanager it can't delete there: it stops pruning that destination (the "
+                "provider's own rules remove old data), so backups don't fail on a forbidden delete.")
+        now = bool(r.get("append_only"))
+
+        def toggle() -> None:
+            if i == 0:
+                job["append_only"] = not now
+            else:
+                job["extra_repos"][i - 1]["append_only"] = not now
+            save_state(self.state)
+            ok, msg = generate_restic_backup_files(job, self.state)
+            self._result("🔒 Undeletable copy", ok, (f"{repo} is now append-only: backups are added there, never "
+                                                     "pruned from here." if not now else
+                                                     f"{repo} is pruned normally again.") if ok else msg)
+        self.push_screen(ResticSnapshotsModal(f"🔒 Undeletable copy — {job['name']}", text),
+                         lambda _r=None: self._menu_fns(f"🔒 {repo}", [
+                             (("🔓 It's no longer append-only — prune it normally again" if now else
+                               "🔒 Done — it's append-only now: stop pruning it from here"), toggle),
+                             ("Not yet", lambda: None)]))
+
+    # ----- 🔍 what changed between two backups -----
+    def _diff_backups(self, kind: str, job: dict) -> None:
+        if kind not in ("restic", "borg", "kopia", "backrest"):
+            self._result("🔍 Compare backups", False, "Comparing works for restic, borg and kopia backups.")
+            return
+        if kind == "backrest":
+            if not self._prime_sudo():
+                return
+            self._br_pick_dest(job, "Compare backups in which destination?", lambda c: self._diff_pick(kind, job, c))
+            return
+        self._pick_restic_repo(job, "Compare backups in which destination?", lambda idx: self._diff_pick(
+            kind, job, self._restic_ctx_for_job(job, idx) if kind == "restic" else self._engine_ctx(kind, job, idx)))
+
+    @work(thread=True, exclusive=True, group="diff")
+    def _diff_pick(self, kind: str, job: dict, ctx: dict) -> None:
+        snaps, err = snap_list(ctx)
+        if not snaps or len(snaps) < 2:
+            self.call_from_thread(self._result, "🔍 Compare backups", False,
+                                  err or "There need to be at least two backups to compare.")
+            return
+        snaps = sorted(snaps, key=lambda x: x.get("time", ""), reverse=True)[:60]
+        opts = [(f"{x.get('time', '')[:16].replace('T', ' ')}   ({x.get('short_id') or x['id'][:12]})", str(i))
+                for i, x in enumerate(snaps)]
+
+        def go(v: dict | None) -> None:
+            if v:
+                a, b = snaps[int(v["old"])], snaps[int(v["new"])]
+                if a.get("time", "") > b.get("time", ""):
+                    a, b = b, a
+                self._diff_run(kind, ctx, a, b)
+        self.call_from_thread(self.push_screen, FormModal("🔍 What changed between two backups", [
+            {"kind": "select", "id": "old", "label": "Older backup:", "options": opts, "value": "1"},
+            {"kind": "select", "id": "new", "label": "Newer backup:", "options": opts, "value": "0"},
+            {"kind": "note", "value": "[dim]+ added · - removed · M changed (contents) · T type changed[/dim]"},
+        ], "Compare", "primary"), go)
+
+    @work(thread=True, exclusive=True, group="diff")
+    def _diff_run(self, kind: str, ctx: dict, a: dict, b: dict) -> None:
+        self.call_from_thread(self.set_status, "🔍 Comparing the two backups…")
+        if kind in ("restic", "backrest"):
+            cmd, env = restic_ctx_cmd(ctx, "diff", a["id"], b["id"]), None
+        elif kind == "borg":
+            cmd = ["borg", "diff", f"{ctx['repo']}::{a['id']}", b["id"]]
+            env = {**os.environ, **ctx.get("envd", {})}
+        else:
+            cmd = ["kopia", "diff", a.get("root", a["id"]), b.get("root", b["id"]), "--files"]
+            env = {**os.environ, **ctx.get("envd", {})}
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, env=env)
+            out = (res.stdout or "") + (("\n" + res.stderr) if res.returncode and res.stderr else "")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            out = str(e)
+        lines = out.splitlines()
+        counts = {"+": 0, "-": 0, "M": 0}
+        for ln in lines:
+            t = ln.strip()[:1] if kind != "borg" else ("+" if ln.startswith("added") else "-" if
+                                                        ln.startswith("removed") else "M" if ln.strip() else "")
+            if t in counts:
+                counts[t] += 1
+        head = (f"{a.get('time', '')[:16].replace('T', ' ')}  →  {b.get('time', '')[:16].replace('T', ' ')}\n"
+                f"➕ {counts['+']} added · ➖ {counts['-']} removed · ✏️ {counts['M']} changed\n\n")
+        body = "\n".join(lines[:5000]) + (f"\n… and {len(lines) - 5000} more lines" if len(lines) > 5000 else "")
+        self.call_from_thread(self._show_text, "🔍 What changed", head + (body or "No differences."))
+
+    # ----- 🔑 change a repository's password -----
+    def _change_repo_password(self, kind: str, job: dict) -> None:
+        if kind not in ("restic", "borg", "kopia", "backrest"):
+            self._result("🔑 Change password", False, "This works for restic, borg, kopia and Backrest jobs.")
+            return
+        if kind == "backrest":
+            if self._prime_sudo():   # its repository and password file belong to root
+                self._change_repo_password_form(kind, job, 1)
+            return
+        self._pick_restic_repo(job, "Change the password of which repository?",
+                               lambda idx: self._change_repo_password_form(kind, job, idx))
+
+    def _change_repo_password_form(self, kind: str, job: dict, idx: int) -> None:
+        repo = job["uri"] if kind == "backrest" else restic_repos(job)[idx - 1]["repo"]
+        br_note = ("\n[yellow]Backrest itself may still use this repository with the OLD password (it's in "
+                   "Backrest's own settings). Keep the old one working unless Backrest no longer runs this plan — "
+                   "or change it in Backrest too (Repositories › edit) afterwards.[/yellow]") if kind == "backrest" else ""
+        fields = [
+            {"kind": "note", "value": f"[bold]{repo}[/bold]\nThe new password is added and tested first; only then is "
+                                      "the old one removed and the password file updated (the old file is kept, "
+                                      "private, as a dated copy). No backup is touched." + br_note},
+            {"kind": "select", "id": "how", "label": "New password:", "value": "gen",
+             "options": [("Make a strong one for me (shown once — save it)", "gen"), ("I'll type it", "mine")]},
+            {"kind": "input", "id": "p1", "label": "New password (if typing — 12+ characters):", "password": True,
+             "value": ""},
+            {"kind": "input", "id": "p2", "label": "Again:", "password": True, "value": ""},
+        ]
+        if kind in ("restic", "backrest"):
+            fields.append({"kind": "checkbox", "id": "drop", "value": kind != "backrest",
+                           "label": "Remove the old password from the repository (unticked: both work)"})
+
+        def validate(v: dict) -> str | None:
+            if v["how"] == "mine":
+                if len(v["p1"]) < 12:
+                    return "Use at least 12 characters (or let it make one)."
+                if v["p1"] != v["p2"]:
+                    return "The two passwords don't match."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            new = v["p1"] if v["how"] == "mine" else secrets.token_urlsafe(24)
+            self._change_repo_password_run(kind, job, idx, new, v["how"] == "gen", bool(v.get("drop", True)))
+        self.push_screen(FormModal("🔑 Change the repository password", fields, "Change it", "warning", validate), go)
+
+    @work(thread=True, exclusive=True, group="repo-password")
+    def _change_repo_password_run(self, kind: str, job: dict, idx: int, new: str, show: bool,
+                                  drop: bool = True) -> None:
+        if kind == "backrest":
+            r = {"repo": job["uri"], "password_file": str(BR_SECRET_DIR / job["name"]) + ".pass"}
+        else:
+            r = restic_repos(job)[idx - 1]
+        pf = os.path.expanduser(r.get("password_file") or str(RESTIC_SECRETS_DIR / f"{job['name']}.pass"))
+        log = []
+
+        def done(ok: bool, msg: str) -> None:
+            self.call_from_thread(self._result, "🔑 Change password", ok, msg + ("\n\n" + "\n".join(log) if log else ""))
+        fd, tmp = tempfile.mkstemp(prefix="bm-newpw-")
+        try:
+            with os.fdopen(fd, "w") as fh:
+                fh.write(new + "\n")
+            os.chmod(tmp, 0o600)
+            if kind in ("restic", "backrest"):
+                ctx = self._restic_ctx_for_br(job) if kind == "backrest" else self._restic_ctx_for_job(job, idx)
+                rc, out = _run_quiet(restic_ctx_cmd(ctx, "key", "list", "--json"), timeout=300)
+                try:
+                    old_id = next(k["id"] for k in json.loads(out[out.index("["):]) if k.get("current"))
+                except (ValueError, StopIteration):
+                    return done(False, f"Couldn't read the repository's keys (is it reachable?):\n{out.strip()[-400:]}")
+                rc, out = _run_quiet(restic_ctx_cmd(ctx, "key", "add", "--new-password-file", tmp), timeout=300)
+                if rc != 0:
+                    return done(False, f"Adding the new password failed — nothing changed:\n{out.strip()[-400:]}")
+                log.append("✅ new password added")
+                rc, out = _run_quiet(restic_ctx_cmd(ctx, "cat", "config", "--password-file", tmp), timeout=300)
+                if rc != 0:
+                    return done(False, "The new password was added but doesn't open the repository — the old one "
+                                       f"still works and was kept:\n{out.strip()[-300:]}")
+                log.append("✅ new password opens the repository")
+                if drop:
+                    rc, out = _run_quiet(restic_ctx_cmd(ctx, "key", "remove", old_id, "--password-file", tmp),
+                                         timeout=300)
+                    log.append("✅ old password removed" if rc == 0 else f"⚠️ the old password couldn't be removed "
+                               f"(both work for now): {out.strip()[-200:]}")
+                else:
+                    log.append(f"ℹ️ the old password still works too (remove it later: restic key remove {old_id})")
+            elif kind == "borg":
+                ctx = self._engine_ctx("borg", job, idx)
+                env = {**os.environ, **ctx.get("envd", {}), "BORG_NEW_PASSPHRASE": new}
+                res = subprocess.run(["borg", "key", "change-passphrase", ctx["repo"]], capture_output=True, text=True,
+                                     env=env, timeout=600)
+                if res.returncode != 0:
+                    return done(False, f"borg couldn't change it — nothing changed:\n{(res.stderr or '')[-400:]}")
+                env2 = {**os.environ, **ctx.get("envd", {}), "BORG_PASSPHRASE": new}
+                env2.pop("BORG_PASSCOMMAND", None)
+                ok = subprocess.run(["borg", "info", ctx["repo"]], capture_output=True, env=env2, timeout=600).returncode == 0
+                log.append("✅ passphrase changed" + (" and tested" if ok else " (⚠️ the test with it failed)"))
+            else:
+                ctx = self._engine_ctx("kopia", job, idx)
+                env = {**os.environ, **ctx.get("envd", {})}
+                res = subprocess.run(["kopia", "repository", "change-password", "--new-password", new],
+                                     capture_output=True, text=True, env=env, timeout=600)
+                if res.returncode != 0:
+                    return done(False, f"kopia couldn't change it — nothing changed:\n{(res.stderr or '')[-400:]}")
+                log.append("✅ password changed")
+            if kind == "backrest":
+                stamp = time.strftime('%Y%m%d-%H%M%S')
+                plans = [j2 for j2 in self.state.get("backrest_jobs", []) if j2.get("uri") == job["uri"]]
+                for j2 in plans:
+                    f2 = Path(str(BR_SECRET_DIR / j2["name"]) + ".pass")
+                    subprocess.run(["sudo", "-n", "cp", "-p", str(f2), f"{f2}.old-{stamp}"], capture_output=True)
+                    ok2, err2 = _sudo_install_bytes((new + "\n").encode(), f2, 0o600)
+                    log.append(f"✅ password file updated: {f2}" if ok2 else f"❌ {f2}: {err2}")
+                log_activity("Security", f"Password changed for {r['repo']} ({job_title(kind, job)})")
+                return done(True, (f"New password for {r['repo']}:\n\n    {new}\n\nSave it NOW (password manager or "
+                                   "paper).\n" if show else f"{r['repo']} now uses your new password.\n") +
+                            (f"{len(plans)} migrated plan(s) on this repository use it now. " if len(plans) > 1 else "") +
+                            ("Backrest itself still has the OLD password — it keeps working, since the old one "
+                             "wasn't removed. " if not drop else
+                             "If Backrest still runs this repository, change its password there too. ") +
+                            "Make a new 🧾 Disaster-Recovery Sheet if you keep a printed one.")
+            # the password file: keep the old one (private) and write the new one
+            shared = [j2["name"] for k2, j2 in all_jobs(self.state) if k2 in ("restic", "borg", "kopia")
+                      for r2 in restic_repos(j2) if os.path.expanduser(r2.get("password_file") or "") == pf
+                      and r2["repo"] != r["repo"]]
+            target = pf
+            if shared:   # another repository uses the same file with the old password: give this one its own file
+                target = str(Path(pf).with_name(f"{job['name']}-{idx}.pass"))
+                if idx == 1:
+                    job["password_file"] = target
+                else:
+                    job["extra_repos"][idx - 2]["password_file"] = target
+                save_state(self.state)
+                self._regenerate_job(kind, job)
+            if os.path.exists(target):
+                keep = f"{target}.old-{time.strftime('%Y%m%d-%H%M%S')}"
+                shutil.copy2(target, keep)
+                os.chmod(keep, 0o600)
+            fd2 = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd2, "w") as fh:
+                fh.write(new + "\n")
+            log.append(f"✅ password file updated: {target}" + (f" (its own now — {', '.join(shared)} keep(s) {pf})"
+                                                                if shared else ""))
+            log_activity("Security", f"Password changed for {r['repo']} ({job_title(kind, job)})")
+            done(True, (f"New password for {r['repo']}:\n\n    {new}\n\nSave it NOW (password manager or paper) — "
+                        "the old one no longer opens this repository.\n" if show else
+                        f"{r['repo']} now uses your new password.\n") +
+                 "Make a new 🧾 Disaster-Recovery Sheet if you keep a printed one.")
+        except Exception as e:  # noqa: BLE001
+            done(False, f"Stopped: {e}")
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+    # ----- 🚀 first-run guide -----
+    def _firstrun_maybe_offer(self) -> None:
+        if "PYTEST_CURRENT_TEST" in os.environ or self.state.get("firstrun_offered"):
+            return
+        if any(j for _k, j in all_jobs(self.state)) or self.state.get("syncs"):
+            return
+        self.state["firstrun_offered"] = True
+        save_state(self.state)
+        self._menu_fns("🚀 Welcome — no backups yet", [
+            ("🚀 Set up my first backup (3 questions)", self._firstrun_guide),
+            ("Not now — I'll look around (it's on the Home page any time)", lambda: None)])
+
+    def _firstrun_guide(self) -> None:
+        self._firstrun_dests()
+
+    @work(thread=True, exclusive=True, group="firstrun")
+    def _firstrun_dests(self) -> None:
+        host = socket.gethostname().split(".")[0] or "this-computer"
+        dests: list[tuple[str, str]] = []
+        devs, _e = list_block_devices()
+        seen_mp: set[str] = set()
+        for d in devs:
+            for mp in d.get("mounts") or []:
+                if mp in seen_mp or not mp.startswith(("/media/", "/run/media/", "/mnt/")) and not \
+                        (d.get("removable") and mp not in ("/", "/boot", "/home", "[SWAP]")):
+                    continue
+                seen_mp.add(mp)
+                dests.append((f"💾 Drive at {mp} ({human_size(int(d.get('size') or 0))})",
+                              f"{mp.rstrip('/')}/backups/{host}-restic"))
+        remotes = sorted(get_rclone_remotes_detailed(), key=lambda r: r["type"] != "crypt")
+        for r in remotes:
+            dests.append((f"☁️ {r['name']} ({r['type']}{' — encrypted' if r['type'] == 'crypt' else ''})",
+                          f"rclone:{r['name']}:backups/{host}-restic"))
+        dests.append(("📁 A folder I'll type", "__custom"))
+        if not any(v.startswith("rclone:") for _l, v in dests):
+            dests.insert(-1, ("☁️ A cloud account — set one up first (opens ☁️ Remotes)", "__newremote"))
+        home = str(Path.home())
+        fields = [
+            {"kind": "note", "value": "Three questions and you have a working, scheduled, encrypted backup (restic). "
+                                      "Everything it makes is a plain script + systemd timer you can read and run "
+                                      "without this program."},
+            {"kind": "select", "id": "what", "label": "1. What should be backed up?", "value": "home",
+             "options": [(f"🏠 My whole home folder ({home}) — caches skipped", "home"),
+                         ("📄 Documents, Pictures, Desktop, Music, Videos", "docs"),
+                         ("📁 A folder I'll type", "custom")]},
+            {"kind": "input", "id": "what_path", "label": "   folder (if typing):", "value": ""},
+            {"kind": "select", "id": "where", "label": "2. Where should the backup go?", "value": dests[0][1],
+             "options": dests},
+            {"kind": "input", "id": "where_path", "label": "   folder (if typing — best on another disk):", "value": ""},
+            {"kind": "select", "id": "when", "label": "3. How often?", "value": "*-*-* 02:00:00",
+             "options": [("Every night at 2:00", "*-*-* 02:00:00"), ("Every 6 hours", "*-*-* 00/6:00:00"),
+                         ("Every hour", "hourly"), ("Once a week (Sunday 3:00)", "Sun *-*-* 03:00:00")]},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if v["what"] == "custom" and not Path(os.path.expanduser(v["what_path"].strip() or "/nonexistent")).is_dir():
+                return "That folder to back up doesn't exist."
+            if v["where"] == "__custom":
+                w = os.path.expanduser(v["where_path"].strip())
+                if not w.startswith("/"):
+                    return "Type a full path for the backup folder (e.g. /mnt/backup/mine)."
+                src = os.path.expanduser(v["what_path"].strip()) if v["what"] == "custom" else home
+                if w == src or w.startswith(src.rstrip("/") + "/"):
+                    return "The backup can't go inside the folder it backs up — pick another disk or folder."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            if v["where"] == "__newremote":
+                self._switch_to_view("view-remotes")
+                self._result("🚀 First backup", True, "Add your cloud account here (⚙️ Remote Setup) — choose "
+                             "'encrypt it' when asked. Then press 🚀 Set Up My First Backup on the Home page again.")
+                return
+            self._firstrun_create(v, home, host)
+        self.call_from_thread(self.push_screen, FormModal("🚀 Your first backup", fields, "Create it", "success",
+                                                          validate), go)
+
+    def _firstrun_create(self, v: dict, home: str, host: str) -> None:
+        if v["what"] == "home":
+            sources = [home]
+        elif v["what"] == "docs":
+            sources = [str(Path(home) / d) for d in ("Documents", "Pictures", "Desktop", "Music", "Videos")
+                       if (Path(home) / d).is_dir()] or [home]
+        else:
+            sources = [os.path.expanduser(v["what_path"].strip()).rstrip("/") or "/"]
+        repo = os.path.expanduser(v["where_path"].strip()) if v["where"] == "__custom" else v["where"]
+        names = {j["name"] for _k, j in all_jobs(self.state)}
+        name = "my-files"
+        n = 2
+        while name in names:
+            name, n = f"my-files-{n}", n + 1
+        excl = "*.tmp,*.part,*~"
+        if v["what"] == "home":
+            excl += ",.cache,.local/share/Trash,node_modules,.var/app/*/cache,Downloads/*.iso"
+        if repo.startswith("/"):
+            try:
+                Path(repo).mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                self._result("🚀 First backup", False, f"Couldn't make {repo}: {e.strerror or e}")
+                return
+        self._commit_restic_entry({"name": name, "source": sources[0], "sources": sources, "repo": repo,
+                                   "schedule": v["when"], "keep_daily": 7, "keep_weekly": 4, "keep_monthly": 12,
+                                   "excludes": excl, "custom_pass_file": "", "raw_pass": "",
+                                   "create_marker": False, "import_existing": False})
+        job = next((j for j in self.state.get("restic_jobs", []) if j["name"] == name), None)
+        if not job:
+            self._result("🚀 First backup", False, "The job couldn't be created — see the status line.")
+            return
+        log_activity("Setup", f"First-run guide created {name}: {', '.join(sources)} → {repo}")
+        pw = job["password_file"]
+        self._switch_to_view("view-restic")
+        self._menu_fns(f"✅ '{name}' is set up", [
+            ("▶ Run the first backup now (then it runs on its schedule)",
+             lambda: self.run_restic_action_worker(job, mode="backup")),
+            ("🛟 Show my Recovery Scorecard (what else to protect)", lambda: self._switch_to_view("view-recovery")),
+            ("🧾 Print the Disaster-Recovery Sheet (the password!)", lambda: self._switch_to_view("view-recovery")),
+            ("Later", lambda: None)])
+        self.notify(f"⚠️ Your backup password is in {pw}. Without it the backup can't be opened — copy it "
+                    "somewhere safe (password manager or the 🧾 DR sheet).", severity="warning", timeout=20)
+
+    # ----- 🔐 backup security check -----
+    def _sec_refresh(self) -> None:
+        try:
+            self.query_one("#sec-summary", Label).update("⏳ Checking every backup…")
+        except Exception:
+            return
+        self._sec_worker()
+
+    @work(thread=True, exclusive=True, group="seccheck")
+    def _sec_worker(self) -> None:
+        rows = sec_checks(self.state)
+        self.call_from_thread(self._sec_show, rows)
+
+    def _sec_show(self, rows: list[dict]) -> None:
+        self.sec_rows = rows
+        try:
+            t = self.query_one("#sec-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        for r in rows:
+            mark = "  🔧" if r["action"].split(":")[0] in SEC_SAFE_ACTIONS else ""
+            t.add_row(r["sev"], r["job"][:34], r["what"][:80], r["fix"][:70] + mark)
+        if not rows:
+            t.add_row("✅", "", "Nothing missing — every recommended safeguard is in place.", "")
+        n = {k: sum(r["sev"] == k for r in rows) for k in ("❌", "⚠️", "ℹ️", "💡")}
+        safe = sum(r["action"].split(":")[0] in SEC_SAFE_ACTIONS for r in rows)
+        self.query_one("#sec-summary", Label).update(
+            f"❌ {n['❌']} serious · ⚠️ {n['⚠️']} recommended · ℹ️ {n['ℹ️']} worth knowing · 💡 {n['💡']} optional"
+            + (f"   —   🔧 {safe} can be fixed from here in one go (🔧 Fix the Simple Ones)" if safe else ""))
+
+    def _sec_row_menu(self) -> list:
+        r = self._table_row("sec-table", getattr(self, "sec_rows", []))
+        if not r:
+            return []
+        items = [("📖 Why this matters", lambda: self._show_text(
+            f"{r['sev']} {r['what']}", f"{r['job']}\n\n{r['what']}\n\nWhy: {r['why']}\n\nFix: {r['fix']}"))]
+        if r["action"]:
+            items.insert(0, (f"🔧 {r['fix']}", lambda: self._sec_do(r)))
+        return items
+
+    def _sec_do(self, r: dict) -> None:
+        act, kind, job = r["action"], r["kind"], r["ref"]
+        if act.split(":")[0] in SEC_SAFE_ACTIONS:
+            def w() -> None:
+                ok, msg = sec_apply(self.state, r)
+                log_activity("Security", f"Security check fix: {r['what']}", msg)
+                self.call_from_thread(self._result, "🔐 Security check", ok, msg)
+                self.call_from_thread(self._sec_refresh)
+            if act.startswith(("check", "drill")) and kind == "backrest" and not self._prime_sudo():
+                return
+            self.run_worker(w, thread=True, group="seccheck-fix")
+            return
+        if act == "dests":
+            self._open_destinations(kind, job)
+        elif act == "crypt-tar":
+            self._crypt_offer_backup("tar", job)
+        elif act == "crypt-sync":
+            self._crypt_offer_sync(job)
+        elif act == "edit":
+            self._switch_to_view("view-tar")
+            self.set_status(f"Select '{job['name']}' and press ✏️ Edit — tick Encrypt.")
+        elif act == "notify":
+            self._switch_to_view("view-notify")
+            self._notify_config()
+        elif act == "cfgbak":
+            self._switch_to_view("view-cfgbak")
+        elif act == "sheet":
+            self._recovery_sheet_make()
+        elif act == "guide-rclone":
+            self._show_text("🔐 Encrypting rclone.conf", RCLONE_ENCRYPT_GUIDE)
+        elif act == "immutable":
+            self._switch_to_view("view-ransom")
+
+    def _sec_fix_simple(self) -> None:
+        rows = [r for r in getattr(self, "sec_rows", []) if r["action"].split(":")[0] in SEC_SAFE_ACTIONS]
+        if not rows:
+            self._result("🔐 Security check", True, "Nothing left that can be fixed in one go — open the others "
+                         "(Enter) for their steps.")
+            return
+        if any(r["kind"] == "backrest" for r in rows) and not self._prime_sudo():
+            rows = [r for r in rows if r["kind"] != "backrest"]
+
+        def go() -> None:
+            def w() -> None:
+                res = []
+                for r in rows:
+                    ok, msg = sec_apply(self.state, r)
+                    res.append(("✅ " if ok else "❌ ") + msg)
+                log_activity("Security", f"Security check: {len(rows)} fix(es) applied", "\n".join(res))
+                self.call_from_thread(self._result, "🔧 Fixed", all(x.startswith("✅") for x in res), "\n".join(res))
+                self.call_from_thread(self._sec_refresh)
+            self.run_worker(w, thread=True, group="seccheck-fix")
+        self._confirm("🔧 Fix the simple ones?", "These change only things on this computer (file permissions, "
+                      "scheduled checks and drills, the overdue-alert timer, rewriting job scripts):\n\n" +
+                      "\n".join(f"• {r['job']}: {r['fix']}" for r in rows) +
+                      "\n\nNothing is deleted and no cloud settings change. Each one can be switched off again on "
+                      "its job's page.", "🔧 Fix them", go, variant="primary")
+

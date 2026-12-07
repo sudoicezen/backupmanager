@@ -1,0 +1,787 @@
+    # ----- plugins -----
+    def _plugins_startup(self) -> None:
+        """First start with plugins: switch on what this setup already uses (older versions had everything),
+        and offer the ones whose programs are already installed here."""
+        if "plugins_enabled" not in self.state:
+            used = plugins_in_use(self.state)
+            self.state["plugins_enabled"] = sorted(used)
+            save_state(self.state)
+            refresh_hidden_views(self.state)
+            spare = [pid for pid, p in PLUGINS.items() if pid not in used and p["tools"]
+                     and all(dep_installed(t) for t in p["tools"][:1])]
+            if not used:
+                self._plugin_picker(first=True, preselect=set(spare))
+            elif spare:
+                hint = ("This version splits the app into plugins — only the ones that are on appear in the menu. "
+                        "Already switched on, because you use them:\n"
+                        + "\n".join(f"  ✅ {PLUGINS[p]['title']}" for p in sorted(used))
+                        + "\n\nThe programs for the ones below are installed on this computer — add their pages too? "
+                          "(A plugin only adds pages; it never installs programs unless you ask on its page.)")
+                self.push_screen(JobChecklistModal("🧩 Plugins", [(PLUGINS[p]["title"], p) for p in spare], set(),
+                                                   hint, "✅ Turn On Selected", None),
+                                 lambda chosen: [self._plugin_on(pid, quiet=True) for pid in (chosen or [])])
+            else:
+                self._result("🧩 Plugins", True,
+                             "This version splits the app into plugins — only the ones that are on appear in the "
+                             "menu. Switched on for what you already use:\n"
+                             + "\n".join(f"  • {PLUGINS[p]['title']}" for p in sorted(used))
+                             + "\n\nThe rest are under 🧩 Plugins in the menu. A plugin only adds pages: the programs "
+                               "it works with are installed only when you say so on its page.")
+        known = self.state.setdefault("plugins_known", [])
+        if not known:
+            known += [p for p in PLUGINS if p != "firewall"]   # what existed before plugins were tracked
+        for pid in NEW_PLUGINS_ON:
+            if pid not in known:
+                known.append(pid)
+                if pid not in self.state.setdefault("plugins_enabled", []):
+                    self.state["plugins_enabled"].append(pid)
+        save_state(self.state)
+        refresh_hidden_views(self.state)
+
+    def _plugin_picker(self, first: bool = False, preselect: set | None = None) -> None:
+        items = [(f"{p['title']}", pid) for pid, p in PLUGINS.items()]
+        hint = ("Pick what you want in the menu (you can change it any time under 🧩 Plugins). This only adds the "
+                "app's pages — rclone, restic, Docker… are installed later, only if you ask on their page.")
+        self.push_screen(JobChecklistModal("🧩 Welcome — which plugins?" if first else "🧩 Turn on plugins",
+                                           items, set(self.state.get("plugins_enabled") or []) | (preselect or set()),
+                                           hint,
+                                           "✅ Turn On Selected", None),
+                         self._plugin_picked)
+
+    def _plugin_picked(self, chosen: list[str] | None) -> None:
+        if not chosen:
+            return
+        for pid in chosen:
+            self._plugin_on(pid, quiet=True)
+        self._result("🧩 Plugins", True, "Turned on:\n" + "\n".join(f"  • {PLUGINS[p]['title']}" for p in chosen)
+                     + "\n\nThese are the app's pages only — each page offers to install the programs it needs "
+                       "when you open it, and only does it if you say yes.")
+
+    def _plugin_on(self, pid: str, then_open: str = "", quiet: bool = False) -> None:
+        p = PLUGINS[pid]
+        if p.get("module") and module_state(self.state, p["module"]) in ("available", "mismatch"):
+            self._module_install(p["module"])   # download first (asks); it turns the plugin on when done
+            return
+        on = self.state.setdefault("plugins_enabled", [])
+        if pid not in on:
+            on.append(pid)
+        if p.get("module"):
+            en = self.state.setdefault("modules_enabled", [])
+            if p["module"] not in en:
+                en.append(p["module"])
+            if p["module"] not in getattr(self, "loaded_modules", {}):
+                self._module_activate(p["module"])
+        save_state(self.state)
+        refresh_hidden_views(self.state)
+        self._modules_refresh()
+        if then_open:
+            self._switch_to_view(then_open)
+        elif not quiet:
+            self._result("🧩 " + p["title"], True, "Turned on — it's in the menu now. Its page checks for "
+                         + (", ".join(p["tools"]) if p["tools"] else "what it needs")
+                         + " when you open it and offers to install anything missing (only if you say yes).")
+
+    def _plugin_off(self, pid: str) -> None:
+        self.state["plugins_enabled"] = [x for x in self.state.get("plugins_enabled", []) if x != pid]
+        if PLUGINS[pid].get("module"):
+            self.state["modules_enabled"] = [m for m in self.state.get("modules_enabled", [])
+                                             if m != PLUGINS[pid]["module"]]
+        save_state(self.state)
+        refresh_hidden_views(self.state)
+        if self.current_view in PLUGINS[pid]["views"]:
+            self._switch_to_view("view-home")
+        self._modules_refresh()
+        self._result("🧩 " + PLUGINS[pid]["title"], True, "Turned off — its pages are gone from the menu. Nothing it "
+                     "set up (jobs, timers, mounts) is changed or removed; turn it on again to manage them.")
+
+    # ----- optional modules -----
+    def _modules_startup(self) -> None:
+        self.module_row_menus: dict = getattr(self, "module_row_menus", {})
+        self.loaded_modules: dict = getattr(self, "loaded_modules", {})
+        stale = []
+        for mid in list(self.state.get("modules_enabled", [])):
+            if not MODULE_INDEX.get(mid, {}).get("view"):
+                continue
+            need = [d for d in MODULE_INDEX[mid]["requires"] + [mid]
+                    if module_state(self.state, d) in ("available", "mismatch")]
+            if need:
+                stale.append((mid, need))      # this version expects newer plugin files: fetch them quietly
+            else:
+                self._module_activate(mid, quiet=True)
+        if stale:
+            def work() -> None:
+                for mid, need in stale:
+                    errs = [e for d in need for ok, e in [download_module(d)] if not ok]
+                    if errs:
+                        self.call_from_thread(self.notify, f"Couldn't update the {MODULE_INDEX[mid]['title']} plugin "
+                                              f"files ({errs[0][:120]}) — 🧩 Plugins can retry.", severity="warning",
+                                              timeout=12)
+                    else:
+                        self.call_from_thread(self._module_activate, mid, True)
+            self.run_worker(work, thread=True, group="mod-update")
+
+    def _module_activate(self, mid: str, quiet: bool = False) -> bool:
+        info = MODULE_INDEX[mid]
+        try:
+            for dep in info["requires"]:
+                if dep not in self.loaded_modules:
+                    self.loaded_modules[dep] = load_module(dep)
+            if mid not in self.loaded_modules:
+                self.loaded_modules[mid] = load_module(mid)
+            self.loaded_modules[mid].register(self, info["view"])
+            return True
+        except Exception as e:  # noqa: BLE001
+            if not quiet:
+                self._result(f"Module {info['title']}", False, f"Couldn't start it: {e}")
+            else:
+                self.notify(f"Module {info['title']} is off: {e}", severity="warning", timeout=10)
+            return False
+
+    def _module_install(self, mid: str) -> None:
+        info = MODULE_INDEX[mid]
+        need = [d for d in info["requires"] + [mid] if module_state(self.state, d) in ("available", "mismatch")]
+        if not need:
+            self._module_enable(mid)
+            return
+        files = ", ".join(MODULE_INDEX[d]["file"] for d in need)
+        self._confirm(f"📦 Install the {info['title']} module?",
+                      f"Downloads {files} from github.com/{UPDATE_REPO} (modules/ folder) into {MODULES_DIR}, and "
+                      "checks each file's SHA-256 fingerprint against the one this version of backupmanager "
+                      "expects. A file that doesn't match is refused and never run.\n\n"
+                      f"{info['about']}\n\n[bold]This installs the app's pages only[/bold] — not {mid} itself. Its "
+                      "page checks for it and offers to install it, only if you say yes.",
+                      "Download & Install", lambda: self._module_download_worker(mid, need),
+                      "success")
+
+    @work(thread=True, exclusive=True, group="module-download")
+    def _module_download_worker(self, mid: str, need: list[str]) -> None:
+        notes, ok_all = [], True
+        for d in need:
+            self.call_from_thread(self.set_status, f"📦 Downloading {MODULE_INDEX[d]['file']}…")
+            ok, msg = download_module(d)
+            notes.append(("✅ " if ok else "❌ ") + msg)
+            ok_all = ok_all and ok
+        self.call_from_thread(self._module_downloaded, mid, ok_all, notes)
+
+    def _module_downloaded(self, mid: str, ok: bool, notes: list[str]) -> None:
+        if ok:
+            self._module_enable(mid, "\n".join(notes))
+        else:
+            self._result(f"Module {MODULE_INDEX[mid]['title']}", False, "\n".join(notes))
+        self._modules_refresh()
+
+    def _module_enable(self, mid: str, note: str = "") -> None:
+        en = self.state.setdefault("modules_enabled", [])
+        if mid not in en:
+            en.append(mid)
+        if mid in PLUGINS:
+            pe = self.state.setdefault("plugins_enabled", [])
+            if mid not in pe:
+                pe.append(mid)
+            refresh_hidden_views(self.state)
+        save_state(self.state)
+        if self._module_activate(mid):
+            self._result(f"Plugin {MODULE_INDEX[mid]['title']}", True,
+                         "Installed and turned on — open it under Containers. This added the app's pages only: "
+                         f"{mid} itself is installed only if you say yes when its page asks.\n\n{note}".strip())
+            if self.current_view == MODULE_INDEX[mid]["view"]:
+                self._module_view_opened(MODULE_INDEX[mid]["view"])
+        self._modules_refresh()
+
+    def _module_view_opened(self, view_id: str) -> None:
+        for mid, info in MODULE_INDEX.items():
+            if info["view"] == view_id and mid in getattr(self, "loaded_modules", {}) and \
+                    mid in self.state.get("modules_enabled", []):
+                try:
+                    self.loaded_modules[mid].on_show(self, view_id)
+                except Exception as e:  # noqa: BLE001
+                    self.set_status(f"❌ {info['title']}: {e}")
+        if view_id == "view-modules":
+            self._modules_refresh()
+        if view_id == "view-trash":
+            self._trash_refresh()
+        if view_id == "view-recovery":
+            self._rec_refresh()
+        if view_id == "view-activity":
+            self._act_refresh()
+        if view_id == "view-doctor" and getattr(self, "_doctor_rows", None) is None:
+            self._doctor_run()
+        if view_id == "view-findfile":
+            self._ff_show()
+        if view_id == "view-exclude":
+            self._ex_show()
+        if view_id == "view-fleet" and not getattr(self, "_fleet_rows", None):
+            self._fleet_refresh()
+        if view_id == "view-ransom":
+            self._ransom_refresh()
+        if view_id == "view-seccheck":
+            self._sec_refresh()
+        if view_id == "view-backups":
+            self._hub_refresh()
+        if view_id == "view-uptime":
+            self._up_refresh()
+        if view_id == "view-rehearsal":
+            self._dr_show()
+        if view_id == "view-debug":
+            self._dbg_show()
+        if view_id == "view-servers":
+            self._srv_show()
+        if view_id == "view-syncthing":
+            self._st_refresh()
+        if view_id == "view-lab":
+            self._lab_show()
+        if view_id == "view-schedule":
+            self._sched_refresh()
+        if view_id == "view-diskhealth":
+            self._dh_refresh(prompt=False)
+
+    def _modules_refresh(self) -> None:
+        try:
+            t = self.query_one("#mods-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        self._mods_rows = list(PLUGINS)
+        on = set(self.state.get("plugins_enabled") or [])
+        for pid in self._mods_rows:
+            p = PLUGINS[pid]
+            if p.get("module"):
+                ms = module_state(self.state, p["module"])
+                st = ("✅ on" if pid in on and ms in ("enabled", "installed") else
+                      "⏸ installed, off" if ms in ("enabled", "installed") else
+                      "⚠️ wrong version — update" if ms == "mismatch" else "○ not installed (download)")
+                src = "download (checked)"
+            else:
+                st, src = ("✅ on" if pid in on else "⏸ off"), "built in"
+            tools = ", ".join(f"{d} {'✓' if dep_installed(d) else '✗'}" for d in p["tools"]) or "—"
+            t.add_row(p["title"], st, tools, src)
+
+    def _module_selected(self) -> str | None:
+        rows = getattr(self, "_mods_rows", [])
+        try:
+            r = self.query_one("#mods-table", DataTable).cursor_row
+        except Exception:
+            return None
+        return rows[r] if r is not None and 0 <= r < len(rows) else None
+
+    def _handle_module_button(self, bid: str) -> bool:
+        if bid.startswith("btn-mod-install-"):
+            mid = bid[len("btn-mod-install-"):]
+            self._plugin_on(mid)
+            return True
+        if bid not in ("btn-mod-install", "btn-mod-disable", "btn-mod-remove", "btn-mod-refresh"):
+            return False
+        if bid == "btn-mod-refresh":
+            self._modules_refresh()
+            return True
+        pid = self._module_selected()
+        if not pid:
+            return True
+        p = PLUGINS[pid]
+        if bid == "btn-mod-install":
+            self._plugin_on(pid)
+        elif bid == "btn-mod-disable":
+            self._plugin_off(pid)
+        elif not p.get("module"):
+            self._result(p["title"], True, "This plugin is built in — there's nothing to remove; ⏸ Turn Off hides it.")
+        else:
+            info = MODULE_INDEX[p["module"]]
+
+            def go() -> None:
+                self._plugin_off(pid)
+                (MODULES_DIR / info["file"]).unlink(missing_ok=True)
+                if not any(PLUGINS[x].get("module") and x in self.state.get("plugins_enabled", []) for x in PLUGINS):
+                    for d in info["requires"]:
+                        (MODULES_DIR / MODULE_INDEX[d]["file"]).unlink(missing_ok=True)
+                self._modules_refresh()
+                self._result(p["title"], True, f"Removed its file from {MODULES_DIR}. Your containers aren't touched. "
+                             "(A copy in a modules/ folder next to the script, e.g. a git clone, stays.)")
+            self._confirm(f"Remove the {p['title']} plugin?", f"Deletes its downloaded file from {MODULES_DIR}. "
+                          "Your containers and the programs themselves aren't touched.", "Remove", go, "warning")
+        return True
+
+    # ----- restic repository repair -----
+    def _offer_repair_from_output(self, text: str, key: str) -> None:
+        """A failed restic run whose output says the index is damaged or out of date: offer the repair."""
+        if not text or not RESTIC_REPAIR_RE.search(text) or ":" not in key:
+            return
+        kind, name = key.split(":", 1)
+        if kind == "br":
+            kind, job = "backrest", next((j for j in self.state.get("backrest_jobs", []) if j["name"] == name), None)
+        elif kind == "restic":
+            job = next((j for j in self.state.get("restic_jobs", []) if j["name"] == name), None)
+        else:
+            return
+        if not job:
+            return
+        hit = RESTIC_REPAIR_RE.search(text)
+        line = next((ln.strip() for ln in text.splitlines() if hit and hit.group(0) in ln), "")[:200]
+        self._confirm("🛠 The repository needs a repair",
+                      f"[bold]{job.get('plan_id') or job['name']}[/bold]: restic reports that the repository's index "
+                      f"(its table of contents) is damaged or out of date:\n\n[dim]{line}[/dim]\n\n"
+                      "Repairing the index rebuilds it from the data that's actually stored. Your backed-up data "
+                      "isn't changed. Open the repair options (pros and cons of each are shown)?", "🛠 Repair…",
+                      lambda: self._repair_dialog(kind, job), "warning")
+
+    REPAIR_STEPS = {
+        1: ("🛠 Step 1 — Repair the index",
+            "Rebuilds the repository's table of contents from the files that are actually stored.",
+            ["Fast — usually minutes", "Safe — nothing is deleted, your backed-up data isn't touched",
+             "Fixes most 'index' errors (e.g. after an interrupted backup or prune)"],
+            ["Trusts each stored file's header: it can't help if stored files themselves are damaged or missing"]),
+        2: ("🛠 Step 2 — Repair the index, reading every stored file",
+            "Same as step 1, but downloads and verifies every stored file while rebuilding.",
+            ["Finds damaged stored files that step 1 can't see and leaves them out of the index",
+             "Still deletes none of your backed-up data"],
+            ["Downloads the WHOLE repository — can take hours on a cloud remote and use a lot of bandwidth",
+             "Some providers charge for downloads (e.g. Backblaze B2 beyond its free daily allowance)"]),
+        3: ("⚠️ Step 3 — Repair the snapshots (last resort)",
+            "Rewrites the affected snapshots without the files whose data is gone, so the repository is "
+            "consistent again.",
+            ["Backups, prunes and checks work again", "Every file whose data still exists stays restorable",
+             "Only touches snapshots that reference missing data"],
+            ["PERMANENT: files whose data is lost are dropped from those snapshots (they couldn't be restored "
+             "anyway, but the record of them is gone)",
+             "The original snapshots are replaced by rewritten ones (new IDs)",
+             "Run a backup right afterwards so current versions of the missing files are uploaded again"]),
+    }
+
+    def _repair_pros_cons(self, step: int) -> str:
+        title, what, pros, cons = self.REPAIR_STEPS[step]
+        return (f"[bold]{title}[/bold]\n{what}\n"
+                + "".join(f"  [green]+[/green] {p}\n" for p in pros)
+                + "".join(f"  [red]−[/red] {c}\n" for c in cons))
+
+    def _repair_dialog(self, kind: str, job: dict, step: int = 0, failed_text: str = "") -> None:
+        """Choose a repair step (step=0), or — after a step failed — offer the next one."""
+        name = job.get("plan_id") or job["name"]
+        if step:
+            intro = (f"[bold]{name}[/bold] — {failed_text or 'the previous step did not fix the repository.'}\n"
+                     f"The next step is below. Weigh it before going on:")
+            fields = [{"kind": "note", "value": intro},
+                      {"kind": "note", "value": self._repair_pros_cons(step)},
+                      {"kind": "checkbox", "id": "check", "value": True,
+                       "label": "Run a check afterwards (needed to tell whether it worked)"}]
+            label, variant = ("Run step 3" if step == 3 else f"Run step {step}"), ("error" if step == 3 else "warning")
+        else:
+            fields = [{"kind": "note", "value": f"[bold]{name}[/bold] — fixes errors like 'pack … not found in index', "
+                                                "'unable to load index', or check telling you to run 'repair index'. "
+                                                "Start with step 1; if it doesn't fix things, you'll be offered the "
+                                                "next step."}]
+            fields += [{"kind": "note", "value": self._repair_pros_cons(i)} for i in (1, 2, 3)]
+            fields += [{"kind": "select", "id": "step", "label": "Run:", "value": "1",
+                        "options": [(self.REPAIR_STEPS[i][0], str(i)) for i in (1, 2, 3)]},
+                       {"kind": "checkbox", "id": "check", "value": True,
+                        "label": "Run a check afterwards (needed to tell whether it worked)"}]
+            label, variant = "Repair", "warning"
+        fields.append({"kind": "note", "value": "[dim]Stale locks are removed first. Don't run this while a backup, "
+                                                "prune or check is using the repository from another computer.[/dim]"})
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            if kind == "backrest" and not self._prime_sudo():
+                return
+            self._repair_run(kind, job, step or int(v["step"]), bool(v["check"]))
+
+        self.push_screen(FormModal("🛠 Repair Repository", fields, label, variant), go)
+
+    @work(group="repo-repair")
+    async def _repair_run(self, kind: str, job: dict, step: int, do_check: bool) -> None:
+        ctxs = [self._restic_ctx_for_br(job)] if kind == "backrest" else \
+            [self._restic_ctx_for_job(job, i) for i in range(1, len(restic_repos(job)) + 1)]
+        if step == 3:
+            args = ["repair", "snapshots", "--forget"]
+        else:
+            args = (["repair", "index"] if restic_version() >= (0, 16, 0) else ["rebuild-index"]) + \
+                (["--read-all-packs"] if step == 2 else [])
+        q = shlex.join
+        parts = ["RC=0"]
+        as_root = all(c.get("sudo") for c in ctxs)
+        if as_root:   # one root script instead of sudo inside it: it can then run on its own (survives closing)
+            ctxs = [{**c, "sudo": False} for c in ctxs]
+        for ctx in ctxs:
+            parts += [f"echo {shlex.quote('=== ' + ctx['repo'] + ' ===')}",
+                      f"{q(restic_ctx_cmd(ctx, 'unlock'))} 2>&1 | tail -n 2",
+                      f"echo '>>> restic {' '.join(args)}'",
+                      f"{q(restic_ctx_cmd(ctx, *args))} || RC=1"]
+            if do_check:
+                parts += ["echo '>>> restic check'", f"{q(restic_ctx_cmd(ctx, 'check'))} || RC=1"]
+        parts += ['[ $RC = 0 ] && echo "=== Repair finished — the repository is OK. ===" || '
+                  'echo "=== Problems remain — see above. ==="', "exit $RC"]
+        name = job.get("plan_id") or job["name"]
+        rc, out = await self._run_backup_with_progress(
+            f"🛠 Repairing {name} — step {step}",
+            (["sudo", "-n", "bash", "-c"] if as_root else ["bash", "-c"]) + ["\n".join(parts)], dict(os.environ),
+            RESTIC_LOGS_DIR, "no-log-for-restores", False)
+        if rc == 0:
+            self.set_status(f"✅ {name}: repaired (step {step})" + (" and the check passed." if do_check else "."))
+            if step == 3:
+                self.notify("Run a backup of this job now so current versions of any lost files are uploaded again.",
+                            title="Next: back up", timeout=15)
+            self._home_health_refresh()
+            return
+        if rc == 130:
+            self.set_status(f"⏹ {name}: repair cancelled.")
+            return
+        if step < 3:
+            self._repair_dialog(kind, job, step + 1,
+                                f"step {step} finished but the repository still has problems"
+                                + ("" if do_check else " (or the repair command failed)") + ".")
+            return
+        self._show_text("🛠 Repair — all steps tried",
+                        f"{name}: the repository still reports problems after all three repair steps.\n\n"
+                        "What's left:\n"
+                        "  • Run a new backup — it re-uploads anything that's missing for the current files.\n"
+                        "  • Restore what you need from the snapshots that still work (View Snapshots).\n"
+                        "  • If the storage itself is failing, start a fresh repository for this job and keep the "
+                        "old one read-only until you no longer need its history.\n"
+                        "  • The restic forum (forum.restic.net) helps with unusual cases — include the check "
+                        "output from the window.")
+
+    # ----- unlock repositories -----
+    def _unlock_dialog(self, kind: str, job: dict) -> None:
+        lim = job.setdefault("limits", {})
+        borg = kind == "borg"
+        auto = bool(lim.get("auto_unlock"))
+        if borg:
+            about = ("Borg locks a repository while it works. If borg was killed (reboot, power loss, Cancel), the lock "
+                     "stays and the next backups fail with 'Failed to create/acquire the lock'. Breaking the lock is "
+                     "only safe when no borg is using this repository — on this computer or any other.")
+            opts = [("🔓 Break the lock now (nothing is using this repository)", "now"),
+                    (("⏸ Stop" if auto else "🔁 Always") + " breaking a leftover lock before each backup, prune and check"
+                     + ("" if auto else " (only when no other borg runs on this computer)"), "auto")]
+        else:
+            about = ("restic locks a repository while it works. If a backup was killed (reboot, power loss, Cancel), "
+                     "the lock can stay behind and later backups, prunes or checks fail with 'repository is already "
+                     "locked'. Removing stale locks — ones whose process is gone, or older than 30 minutes — is safe. "
+                     "Prune and Check started from the app always do this first.")
+            opts = [("🔓 Remove stale locks now (safe)", "now"),
+                    ("⚠️ Remove ALL locks now — only if no backup, prune or check is running on this repository "
+                     "from any computer", "all"),
+                    (("⏸ Stop" if auto else "🔁 Always") + " removing stale locks before each backup, prune and check",
+                     "auto")]
+        fields = [
+            {"kind": "note", "value": f"[bold]{job.get('plan_id') or job['name']}[/bold] — automatic unlocking is "
+                                      f"[bold]{'on' if auto else 'off'}[/bold]."},
+            {"kind": "note", "value": about},
+            {"kind": "select", "id": "action", "label": "What do you want to do?", "options": opts, "value": "now"},
+        ]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            if kind == "backrest" and not self._prime_sudo():
+                return
+            if v["action"] in ("all", "now") and not v.get("_force"):
+                busy = repo_activity(self.state, job_repo_set(self.state, kind, job))
+                if busy and (v["action"] == "all" or borg):
+                    watch = next((b for b in busy if b.get("task") or b.get("unit")), None)
+
+                    def stop_then_unlock(hard: bool) -> None:
+                        def work_() -> None:
+                            stop_busy(self.state, busy, hard)
+                            for _ in range(12):
+                                if not repo_activity(self.state, job_repo_set(self.state, kind, job)):
+                                    break
+                                time.sleep(5)
+                            self.call_from_thread(go, {**v, "_force": True, "_agreed": True})
+                        self.set_status("⏹ Stopping it, then breaking the lock…" if not hard else
+                                        "💥 Killing it, then breaking the lock…")
+                        threading.Thread(target=work_, daemon=True).start()
+
+                    def anyway() -> None:
+                        self._confirm("Break the lock while it's running?",
+                                      "The job above keeps running without its lock. If it writes to the repository "
+                                      "(backup, prune, repair) at the same time as something else, the repository can "
+                                      "be damaged; a check just fails. Usually stopping it first is better.",
+                                      "🔓 Break it anyway", lambda: go({**v, "_force": True, "_agreed": True}))
+                    self._menu_fns("🔒 Stopped first — the lock is in use right now:\n" + busy_text(busy) +
+                                   "\n\nBreaking it would pull it out from under that job. What do you want to do?", (
+                                       [("👀 Watch it first", (lambda: self._attach_task(*watch["task"])
+                                                              if watch.get("task") else self._watch_unit(watch["unit"])))]
+                                       if watch else []) + [
+                                       ("⏹ Stop that job cleanly, then break the lock", lambda: stop_then_unlock(False)),
+                                       ("💥 It's stuck — kill it, then break the lock", lambda: self._confirm(
+                                           "Kill it?", "Killed instantly, with no chance to clean up: whatever it was "
+                                           "doing is lost (a backup just hasn't happened; the repository itself is "
+                                           "fine — restic and borg only commit finished work). Then the lock is "
+                                           "broken.", "💥 Kill it", lambda: stop_then_unlock(True))),
+                                       ("🔓 Break the lock anyway, leave it running", anyway),
+                                       ("✖ Cancel", lambda: None)])
+                    return
+                if v["action"] == "all" and not v.get("_agreed"):
+                    def agreed() -> None:
+                        go({**v, "_agreed": True})
+                    self._confirm("Remove ALL locks?", "Nothing on this computer is using the repository right now. "
+                                  "But a backup, prune or check running from ANOTHER computer would break if its lock "
+                                  "is removed. Only continue if you're sure nothing else is using it.", "🔓 Remove all",
+                                  agreed)
+                    return
+            if v["action"] == "auto":
+                lim["auto_unlock"] = not auto
+                ok, msg = install_limits(kind, job)
+                if kind == "restic":
+                    generate_restic_backup_files(job, self.state)
+                elif kind == "backrest":
+                    install_br_job(job, None)
+                else:
+                    generate_engine_backup_files(job, self.state)
+                save_state(self.state)
+                self.set_status(("✅ " if ok else "❌ ") + (
+                    "Stale locks are now removed before each backup, prune and check." if lim["auto_unlock"] and not borg else
+                    "A leftover lock is now broken before each backup, prune and check (when no other borg runs here)."
+                    if lim["auto_unlock"] else "Automatic unlocking is off.") + ("" if ok else f" {msg}"))
+                return
+            q = shlex.join
+            parts = ["RC=0"]
+            if borg:
+                for i in range(1, len(restic_repos(job)) + 1):
+                    ctx = self._engine_ctx("borg", job, i)
+                    env = ["env"] + [f"{k}={val}" for k, val in ctx["envd"].items()]
+                    parts += [f"echo {shlex.quote('=== ' + ctx['repo'] + ' ===')}",
+                              f"{q(env + ['borg', 'break-lock'])} && echo 'Lock broken (or there was none).' || RC=1",
+                              f"{q(env + ['borg', 'info'])} >/dev/null 2>&1 && echo 'The repository opens fine now.' "
+                              "|| echo 'borg info still fails — see the error above.'"]
+            else:
+                ctxs = [self._restic_ctx_for_br(job)] if kind == "backrest" else \
+                    [self._restic_ctx_for_job(job, i) for i in range(1, len(restic_repos(job)) + 1)]
+                extra = ["--remove-all"] if v["action"] == "all" else []
+                for ctx in ctxs:
+                    lst = q(restic_ctx_cmd(ctx, "list", "locks", "--no-lock"))
+                    parts += [f"echo {shlex.quote('=== ' + ctx['repo'] + ' ===')}",
+                              f'echo "Locks before: $({lst} 2>/dev/null | grep -c .)"',
+                              f"{q(restic_ctx_cmd(ctx, 'unlock', *extra))} || RC=1",
+                              f'echo "Locks after:  $({lst} 2>/dev/null | grep -c .)"']
+            parts.append("exit $RC")
+            self._engine_restore_run(f"🔓 Unlocking {job.get('plan_id') or job['name']}",
+                                     ["bash", "-c", "\n".join(parts)], dict(os.environ))
+
+        self.push_screen(FormModal("🔓 Unlock Repository", fields, "Go", "primary"), go)
+
+    # ----- restore drills -----
+    def _drill_dialog(self, kind: str, job: dict) -> None:
+        d = job.setdefault("drill", {})
+        fields = [
+            {"kind": "note", "value": f"[bold]{job.get('plan_id') or job['name']}[/bold] — last drill: "
+                                      f"{last_drill_result(kind, job) or 'never'}."},
+            {"kind": "note", "value": "A restore drill restores some random files from the newest backup into a "
+                                      "temporary folder and compares them with the files on this computer — the only "
+                                      "real proof that you can get your data back. Files changed since the backup "
+                                      "are expected to differ; nothing on this computer is touched."},
+            {"kind": "select", "id": "action", "label": "What do you want to do?", "value": "run",
+             "options": [("▶ Run a drill now", "run"), ("⏱ Run drills on a schedule", "schedule"),
+                         ("⏸ Turn scheduled drills off", "off")]},
+            {"kind": "select", "id": "sched-preset", "label": "Schedule:", "value": "CUSTOM", "options": SCHEDULE_PRESETS},
+            {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar:", "value": d.get("schedule") or "*-*-15 04:10:00"},
+        ]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            if kind == "backrest" and not self._prime_sudo():
+                return
+            if v["action"] == "schedule":
+                d["enabled"], d["schedule"] = True, v["sched-custom"].strip()
+            elif v["action"] == "off":
+                d["enabled"] = False
+            if v["action"] != "run":
+                ok, msg = install_drill_timer(kind, job)
+                save_state(self.state)
+                self.set_status(("✅ " if ok else "❌ ") + msg)
+                return
+            ok, err = install_job_script_copy()
+            if not ok:
+                self.set_status(f"❌ {err}")
+                return
+            py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+            log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
+            inner = shlex.join([py, str(CFGBAK_JOB_BIN), "--restore-drill", kind, job["name"]])
+            line = (f"mkdir -p {shlex.quote(str(log_dir))} && {inner} 2>&1 | tee "
+                    f"{shlex.quote(str(log_dir))}/drill-{job_stem(kind, job)}-$(date +%Y-%m-%d_%H-%M-%S).log; "
+                    "exit ${PIPESTATUS[0]}")
+            cmd = (["sudo", "-n", "env", f"HOME={HOME}", "bash", "-c", line] if kind == "backrest" else ["bash", "-c", line])
+            self._check_run(f"🧪 Restore drill — {job.get('plan_id') or job['name']}", cmd, Path(tempfile.gettempdir()),
+                            "no-log-for-drills", "restored correctly")
+
+        self.push_screen(FormModal("🧪 Restore Drill", fields, "Go", "primary"), go)
+
+    # ----- repository checks -----
+    def _check_dialog(self, kind: str, job: dict) -> None:
+        c = job.setdefault("check", {})
+        last = last_check_result(kind, job)
+        fields = [
+            {"kind": "note", "value": f"[bold]{job.get('plan_id') or job['name']}[/bold] — last check: {last or 'never'}. "
+                                      f"Scheduled checks are {'ON (' + c.get('schedule', '') + ')' if c.get('enabled') else 'off'}."},
+            {"kind": "note", "value": "A check confirms the repository is intact and can be restored from — it "
+                                      "catches damaged or missing data on the remote before you need it."},
+            {"kind": "select", "id": "action", "label": "What do you want to do?", "value": "run",
+             "options": [("▶ Check now", "run"), ("⏱ Check on a schedule", "schedule"),
+                         ("⏸ Turn scheduled checks off", "off")]},
+        ]
+        if kind in ("restic", "backrest", "kopia"):
+            fields.append({"kind": "input", "id": "percent", "value": str(c.get("percent", 5)),
+                           "label": "Also download and verify this % of the stored data (0 = structure only; "
+                                    "more = slower, uses download quota):"})
+        if kind == "borg":
+            fields.append({"kind": "checkbox", "id": "thorough", "value": bool(c.get("thorough")),
+                           "label": "Thorough — read and verify all data (slow on big repositories)"})
+        if kind == "tar":
+            fields.append({"kind": "note", "value": "[dim]Tar: the newest archive is downloaded and unpacked into a "
+                                                    "temporary folder to prove it's readable (needs that much free "
+                                                    "space).[/dim]"})
+        fields += [
+            {"kind": "select", "id": "sched-preset", "label": "Schedule (for 'on a schedule'):", "value": "CUSTOM",
+             "options": SCHEDULE_PRESETS},
+            {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar:",
+             "value": c.get("schedule") or CHECK_DEFAULT_SCHEDULE},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if "percent" in v and (not v["percent"].strip().isdigit() or int(v["percent"]) > 100):
+                return "Use a percentage from 0 to 100."
+            if v["action"] == "schedule" and (not v["sched-custom"].strip() or v["sched-custom"].lower() == "manual"):
+                return "Enter a schedule."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            if kind == "backrest" and not self._prime_sudo():
+                return
+            if "percent" in v:
+                c["percent"] = int(v["percent"])
+            if "thorough" in v:
+                c["thorough"] = bool(v["thorough"])
+            if v["action"] == "schedule":
+                c["enabled"], c["schedule"] = True, v["sched-custom"].strip()
+            elif v["action"] == "off":
+                c["enabled"] = False
+            ok, msg, script = install_check(kind, job, self.state)
+            save_state(self.state)
+            if v["action"] != "run":
+                self.set_status(("✅ " if ok else "❌ ") + msg)
+                return
+            if not ok:
+                self.set_status(f"❌ {msg}")
+                return
+            log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
+            cmd = ["sudo", "-n", "env", "BM_UNLOCK=1", str(script)] if kind == "backrest" else \
+                ["env", "BM_UNLOCK=1", str(script)]
+            self._check_run(f"🩺 Checking {job.get('plan_id') or job['name']}", cmd, log_dir,
+                            f"check-{job_stem(kind, job)}", repair_key=(
+                                f"restic:{job['name']}" if kind == "restic" else
+                                f"br:{job['name']}" if kind == "backrest" else ""))
+
+        self.push_screen(FormModal("🩺 Repository Check", fields, "Go", "primary", validate), go)
+
+    @work(group="repo-check")
+    async def _check_run(self, title: str, cmd: list[str], log_dir: Path, slug: str,
+                         ok_text: str = "all repositories OK", repair_key: str = "") -> None:
+        rc, _o = await self._run_backup_with_progress(title, cmd, dict(os.environ), log_dir, slug, False,
+                                                      repair_key=repair_key)
+        self.set_status(f"✅ {title}: {ok_text}." if rc == 0 else f"❌ {title}: problems found — see the window.")
+        self._home_health_refresh()
+
+    # ----- restic repository password / key -----
+    def _restic_key_sharers(self, repo: str) -> list[tuple[str, str, bool]]:
+        """Every stored password file for this repository: (description, path, root-owned)."""
+        out = []
+        for j in self.state.get("restic_jobs", []):
+            for r in restic_repos(j):
+                if r["repo"] == repo and r.get("password_file"):
+                    out.append((f"restic job '{j['name']}'", r["password_file"], False))
+        for j in self.state.get("backrest_jobs", []):
+            for d in br_dests(j):
+                if d["uri"] == repo:
+                    out.append((f"migrated plan '{d['plan_id']}'", str(BR_SECRET_DIR / d["name"]) + ".pass", True))
+        seen, uniq = set(), []
+        for d in out:
+            if d[1] not in seen:
+                seen.add(d[1])
+                uniq.append(d)
+        return uniq
+
+    def _restic_key_dialog(self, what: str, places: list[dict]) -> None:
+        if not places:
+            self.set_status("This job has no stored repository password.")
+            return
+        if any(p["sudo"] for p in places) and not self._prime_sudo():
+            return
+        fields = [
+            {"kind": "select", "id": "place", "label": "Repository:", "value": "0",
+             "options": [(p["label"], str(i)) for i, p in enumerate(places)]},
+            {"kind": "select", "id": "action", "label": "What do you want to change?", "value": "passwd",
+             "options": [("🔑 The password only (same key, new password)", "passwd"),
+                         ("♻️ Both: a new key with a new password, and the old key removed", "rotate"),
+                         ("➕ Add a second key with its own password (the old one keeps working too)", "add"),
+                         ("📋 Nothing — just list the repository's keys", "list")]},
+            {"kind": "note", "value": "[dim]The password opens a key; the key unlocks the data. Changing only the "
+                                      "password keeps the key; 'both' also retires the old key — use it if the old "
+                                      "password or a copy of the key may have leaked.[/dim]"},
+            {"kind": "select", "id": "how", "label": "New password:", "value": "generate",
+             "options": [("Generate a strong random one (shown once so you can save it)", "generate"),
+                         ("I'll type it", "type")]},
+            {"kind": "input", "id": "pw1", "label": "New password (if typing):", "password": True, "value": ""},
+            {"kind": "input", "id": "pw2", "label": "New password again:", "password": True, "value": ""},
+            {"kind": "note", "value": "[yellow]⚠️ restic can't recover a lost password: without a working password "
+                                      "the backups are unreadable. Save the new one somewhere safe. Anything else that "
+                                      "opens this repository (another computer, Backrest) needs the new password "
+                                      "too.[/yellow]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if v["action"] != "list" and v["how"] == "type":
+                if len(v["pw1"]) < 8:
+                    return "Use at least 8 characters."
+                if v["pw1"] != v["pw2"]:
+                    return "The two passwords don't match."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            pl = places[int(v["place"])]
+            action = v["action"]
+            new_pw = ""
+            if action != "list":
+                new_pw = secrets.token_urlsafe(24) if v["how"] == "generate" else v["pw1"]
+            self.set_status("🔑 Working on the repository keys…")
+
+            def work_() -> None:
+                ok, log, keys = restic_key_op(pl["repo"], pl["pass_file"], action, new_pw, pl["sudo"], pl["env"])
+                self.call_from_thread(self._restic_key_done, what, pl, action, new_pw, ok, log, keys)
+
+            self.run_worker(work_, thread=True, group="restic-key")
+
+        self.push_screen(FormModal(f"🔑 Repository password / key — {what}", fields, "Continue", "warning", validate),
+                         go)
+
+    def _restic_key_done(self, what: str, pl: dict, action: str, new_pw: str, ok: bool, log: list[str],
+                         keys: list[dict]) -> None:
+        if action == "list" or not ok:
+            lines = log[:]
+            if keys:
+                lines += ["", "Keys in this repository:"] + [
+                    f"  {'→' if k.get('current') else ' '} {k.get('id', '')[:8]}  {k.get('userName', '')}@"
+                    f"{k.get('hostName', '')}  created {str(k.get('created', ''))[:16].replace('T', ' ')}"
+                    for k in keys] + ["  (→ = the key backupmanager's stored password opens)"]
+            self._show_text("🔑 Repository keys" if ok else "❌ Nothing was changed", "\n".join(lines))
+            self.set_status("" if ok else "❌ The password / key change failed.")
+            return
+        # the repository now uses the new password: update every stored copy
+        updated, failed = [], []
+        for desc, path, root in self._restic_key_sharers(pl["repo"]):
+            if root and not self._prime_sudo():
+                failed.append(desc)
+                continue
+            good, err = write_secret_file(path, new_pw, root)
+            (updated if good else failed).append(desc if good else f"{desc}: {err}")
+        lines = log + ["", "Updated the stored password of: " + (", ".join(updated) or "—")]
+        if failed:
+            lines.append("⚠️ Couldn't update: " + "; ".join(failed) + " — put the new password there yourself.")
+        lines += ["", "New password (save it now — it isn't shown again):", "", f"    {new_pw}", "",
+                  "If another computer or Backrest still uses this repository, give it the new password."]
+        self.set_status("✅ Repository password changed." if action == "passwd" else "✅ Repository key replaced.")
+        self._show_text("🔑 Done", "\n".join(lines))
+

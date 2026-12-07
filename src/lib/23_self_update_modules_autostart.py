@@ -1,0 +1,410 @@
+# =========================================================================================
+# --- SELF-UPDATE FROM GITHUB ---
+# =========================================================================================
+UPDATE_REPO = "sudoicezen/backupmanager"
+UPDATE_BRANCH = "main"
+UPDATE_SCRIPT_NAME = "backupmanager.py"
+# Signed releases: SHA256SUMS lists the script's checksum and SHA256SUMS.sig is an SSH signature of it
+# (tools/sign-release.sh). Public keys listed here — or trusted on the Updates page — are required to have signed
+# an update before it's installed. Public keys only (never a private key).
+RELEASE_SIGNERS: list[str] = []
+RELEASE_NAMESPACE = "backupmanager-release"
+SUMS_NAME = "SHA256SUMS"
+_SSH_PUBKEY_RE = re.compile(r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp\d+|sk-ssh-ed25519@openssh\.com|"
+                            r"sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+={0,3}( .*)?$")
+UPDATE_CHECK_INTERVAL = 20 * 3600  # automatic checks at most about once a day
+
+
+_UPDATE_REF: dict = {"sha": "", "at": 0.0}
+
+
+def _update_ref() -> str:
+    """The branch's newest commit id. raw.githubusercontent.com caches a branch name for ~5 minutes, so a
+    check right after a push saw the old version; a commit id is never stale. Falls back to the branch."""
+    if time.time() - _UPDATE_REF["at"] < 60 and _UPDATE_REF["sha"]:
+        return _UPDATE_REF["sha"]
+    try:
+        req = urllib.request.Request(f"https://api.github.com/repos/{UPDATE_REPO}/commits/{UPDATE_BRANCH}",
+                                     headers={"Accept": "application/vnd.github.sha",
+                                              "User-Agent": f"backupmanager/{APP_VERSION}"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            sha = resp.read(100).decode().strip()
+        if re.fullmatch(r"[0-9a-f]{40}", sha):
+            _UPDATE_REF.update(sha=sha, at=time.time())
+            return sha
+    except Exception:
+        pass
+    return UPDATE_BRANCH
+
+
+# --- OPTIONAL MODULES: downloaded on request, verified against this version's fingerprints ---
+MODULES_DIR = CONFIG_DIR / "modules"
+# id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
+MODULE_INDEX: dict[str, dict] = {
+    "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
+                         "sha256": "a7c81ab48438665cbcd1204fd83ed9bbb999d55da20af3061d597272ccf43dc7", "requires": [], "view": "",
+                         "about": "Used by the Docker and Podman modules; installed with them."},
+    "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
+               "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
+    "podman": {"title": "Podman", "file": "podman.py", "sha256": "a3f89eb17970047f120fa16b94689a2dd60035baf576927dafd9c24b05283e72", "requires": ["container_common"],
+               "view": "view-podman", "about": "The same as Docker, for Podman (rootless or rootful)."},
+}
+
+
+def _sha256_bytes(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def module_candidates(mid: str) -> list[Path]:
+    f = MODULE_INDEX[mid]["file"]
+    return [MODULES_DIR / f, Path(os.path.abspath(sys.argv[0] or __file__)).parent / "modules" / f]
+
+
+def module_file(mid: str) -> tuple[Path | None, str]:
+    """(verified file, problem). Only a file whose SHA-256 matches this version's fingerprint counts."""
+    seen_bad = ""
+    for c in module_candidates(mid):
+        try:
+            if c.is_file():
+                if _sha256_bytes(c.read_bytes()) == MODULE_INDEX[mid]["sha256"]:
+                    return c, ""
+                seen_bad = f"{c} doesn't match this version of backupmanager (update both together)"
+        except OSError:
+            continue
+    return None, seen_bad
+
+
+def module_state(state: dict, mid: str) -> str:
+    """enabled · installed (present & verified, off) · mismatch · available."""
+    f, bad = module_file(mid)
+    if f and mid in state.get("modules_enabled", []):
+        return "enabled"
+    if f:
+        return "installed"
+    return "mismatch" if bad else "available"
+
+
+def _fetch_raw(ref: str, path: str) -> bytes:
+    req = urllib.request.Request(f"https://raw.githubusercontent.com/{UPDATE_REPO}/{ref}/{path}",
+                                 headers={"User-Agent": f"backupmanager/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.read(20 * 2 ** 20)
+
+
+def fetch_module_bytes(file: str, want_sha: str) -> tuple[bytes | None, str]:
+    """A plugin file whose SHA-256 is want_sha: the newest copy if it matches, otherwise the copy from an earlier
+    commit (so a version that's behind the newest still gets exactly the plugin files it was released with)."""
+    try:
+        data = _fetch_raw(_update_ref(), f"modules/{file}")
+    except Exception as e:  # noqa: BLE001
+        return None, f"couldn't download modules/{file}: {e}"
+    if _sha256_bytes(data) == want_sha:
+        return data, ""
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{UPDATE_REPO}/commits?sha={UPDATE_BRANCH}&path=modules/{file}&per_page=40",
+            headers={"Accept": "application/vnd.github+json", "User-Agent": f"backupmanager/{APP_VERSION}"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            shas = [c["sha"] for c in json.loads(resp.read(2 ** 21))]
+        for sha in shas[1:]:
+            old = _fetch_raw(sha, f"modules/{file}")
+            if _sha256_bytes(old) == want_sha:
+                return old, ""
+    except Exception:  # noqa: BLE001
+        pass
+    return None, (f"no copy of {file} on GitHub matches the fingerprint this version expects "
+                  f"({want_sha[:16]}…). Nothing was installed.")
+
+
+def download_module(mid: str) -> tuple[bool, str]:
+    """Fetch modules/<file> from the repository, verify it, save it under MODULES_DIR."""
+    info = MODULE_INDEX[mid]
+    data, err = fetch_module_bytes(info["file"], info["sha256"])
+    if data is None:
+        return False, err
+    MODULES_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = MODULES_DIR / (info["file"] + ".part")
+    tmp.write_bytes(data)
+    tmp.chmod(0o644)
+    os.replace(tmp, MODULES_DIR / info["file"])
+    return True, f"{info['file']} ({human_size(len(data))}, sha256 {_sha256_bytes(data)[:16]}…)"
+
+
+def update_installed_modules(new_script: str, script_dir: Path) -> list[str]:
+    """After a self-update: bring every plugin file that's installed (in MODULES_DIR, or a modules/ folder next to
+    the script) up to the fingerprints the NEW version expects. Returns notes for the update report."""
+    want = dict(re.findall(r'"file": "([A-Za-z0-9_.-]+\.py)",\s*"sha256": "([0-9a-f]{64})"', new_script))
+    notes = []
+    for folder in (MODULES_DIR, script_dir / "modules"):
+        for file, sha in want.items():
+            f = folder / file
+            if not f.is_file() or _sha256_bytes(f.read_bytes()) == sha:
+                continue
+            data, err = fetch_module_bytes(file, sha)
+            if data is None:
+                notes.append(f"⚠️ plugin {file}: {err} (the new version fetches it again when it starts)")
+                continue
+            try:
+                tmp = f.with_name(f".{file}.part")
+                tmp.write_bytes(data)
+                tmp.chmod(0o644)
+                os.replace(tmp, f)
+                notes.append(f"✅ plugin {file} updated")
+            except OSError as e:
+                notes.append(f"⚠️ plugin {file}: couldn't write {f} ({e.strerror}) — the new version fetches it "
+                             "again when it starts")
+    return notes
+
+
+def load_module(mid: str):
+    """Import a verified module file (checked again right before running it)."""
+    f, bad = module_file(mid)
+    if not f:
+        raise RuntimeError(bad or f"module {mid} isn't installed")
+    data = f.read_bytes()
+    if _sha256_bytes(data) != MODULE_INDEX[mid]["sha256"]:
+        raise RuntimeError(f"{f} changed since it was checked")
+    import types
+    mod = types.ModuleType(f"backupmanager_module_{mid}")
+    mod.__file__ = str(f)
+    mod.bm = sys.modules[__name__]            # the module uses the app's building blocks through `bm`
+    exec(compile(data, str(f), "exec"), mod.__dict__)
+    return mod
+
+
+
+def _update_url(path: str) -> str:
+    return f"https://raw.githubusercontent.com/{UPDATE_REPO}/{_update_ref()}/{path}"
+
+
+def version_tuple(v: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in re.findall(r"\d+", v or ""))
+
+
+def _http_get(url: str, timeout: float = 15, max_bytes: int | None = None) -> bytes:
+    headers = {"User-Agent": f"backupmanager/{APP_VERSION}", "Cache-Control": "no-cache"}
+    if max_bytes:
+        headers["Range"] = f"bytes=0-{max_bytes - 1}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(max_bytes) if max_bytes else resp.read()
+
+
+def _version_in(text: str) -> str:
+    m = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    return m.group(1) if m else ""
+
+
+def changelog_since(readme: str, current: str) -> str:
+    """The README's changelog entries for versions newer than `current`."""
+    m = re.search(r"^## Changelog\s*$(.*?)(?=^## |\Z)", readme, re.MULTILINE | re.DOTALL)
+    if not m:
+        return ""
+    cur = version_tuple(current)
+    out: list[str] = []
+    for block in re.split(r"(?=^### )", m.group(1), flags=re.MULTILINE):
+        head = block.strip().splitlines()[0] if block.strip() else ""
+        if not head.startswith("### "):
+            continue
+        versions = [version_tuple(v) for v in re.findall(r"\d{4}\.\d{2}\.\d{2}\.\d+", head)]
+        if versions and max(versions) > cur:
+            out.append(block.strip())
+    return "\n\n".join(out)
+
+
+def check_for_update() -> dict:
+    """{'latest', 'newer', 'changelog', 'error'} — never raises."""
+    result = {"latest": "", "newer": False, "changelog": "", "error": "", "unversioned": False}
+    try:
+        # The version line is near the top, so the first 16 KB is enough (no 600 KB download).
+        head = _http_get(_update_url(UPDATE_SCRIPT_NAME), timeout=10, max_bytes=16384).decode("utf-8", "replace")
+        latest = _version_in(head)
+        if not latest:
+            # Files from before version numbers existed: whatever is there is older than this copy.
+            result["unversioned"] = True
+            return result
+        result["latest"] = latest
+        result["newer"] = version_tuple(latest) > version_tuple(APP_VERSION)
+        if result["newer"]:
+            try:
+                readme = _http_get(_update_url("README.md")).decode("utf-8", "replace")
+                result["changelog"] = changelog_since(readme, APP_VERSION)
+            except Exception:
+                pass
+    except Exception as e:
+        result["error"] = getattr(e, "reason", None) and str(e.reason) or str(e)
+    return result
+
+
+def release_signers(state: dict) -> list[str]:
+    return [k.strip() for k in RELEASE_SIGNERS + [state.get("update_signer") or ""] if k.strip()]
+
+
+def verify_release(data: bytes, name: str, signers: list[str]) -> tuple[str, str]:
+    """Is the downloaded file the one the maintainer signed? ('signed' | 'unsigned' | 'bad', why).
+    Without a trusted key nothing is enforced ('unsigned')."""
+    try:
+        sums = _http_get(_update_url(SUMS_NAME), timeout=20, max_bytes=65536)
+    except Exception:  # noqa: BLE001
+        sums = None
+    if sums is None:
+        return ("bad" if signers else "unsigned"), "No signed checksums (SHA256SUMS) are published for this version."
+    want = next((ln.split()[0] for ln in sums.decode("utf-8", "replace").splitlines()
+                 if len(ln.split()) == 2 and ln.split()[1].lstrip("*") == name), "")
+    if want != _sha256_bytes(data):
+        return ("bad" if signers else "unsigned"), (
+            f"The download doesn't match the published SHA256SUMS for {name}" +
+            (" (not signed for this version yet)." if want else " (it isn't listed)."))
+    if not signers:
+        return "unsigned", ("Matches SHA256SUMS, but no signing key is trusted here, so the signature wasn't "
+                            "checked (🔏 Signed Updates…).")
+    if not shutil.which("ssh-keygen"):
+        return "bad", "ssh-keygen (openssh-client) isn't installed, so the signature can't be checked."
+    try:
+        sig = _http_get(_update_url(SUMS_NAME + ".sig"), timeout=20, max_bytes=65536)
+    except Exception:  # noqa: BLE001
+        return "bad", "SHA256SUMS isn't signed (no SHA256SUMS.sig)."
+    with tempfile.TemporaryDirectory(prefix="bm-verify-") as td:
+        allowed = Path(td) / "allowed_signers"
+        allowed.write_text("".join(f'{RELEASE_NAMESPACE} namespaces="{RELEASE_NAMESPACE}" {k}\n' for k in signers))
+        sigf = Path(td) / "SHA256SUMS.sig"
+        sigf.write_bytes(sig)
+        try:
+            r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(allowed), "-I", RELEASE_NAMESPACE,
+                                "-n", RELEASE_NAMESPACE, "-s", str(sigf)], input=sums, capture_output=True,
+                               timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return "bad", f"Couldn't run ssh-keygen: {e}"
+    if r.returncode == 0:
+        return "signed", "🔏 Signature checked: signed by a key you trust."
+    err = (r.stderr or r.stdout).decode("utf-8", "replace").strip().splitlines()
+    return "bad", "The signature isn't from a key you trust" + (f" ({err[-1][:120]})" if err else "") + "."
+
+
+# --- 🚀 Open backupmanager when a terminal starts or someone logs in over SSH (opt-in) ---
+AUTOSTART_BEGIN = "# >>> backupmanager autostart >>>"
+AUTOSTART_END = "# <<< backupmanager autostart <<<"
+AUTOSTART_MODES = {"all": "every new terminal and every SSH login", "ssh": "SSH logins only",
+                   "local": "terminals on this computer only (not SSH)"}
+
+
+def autostart_rc_files() -> list[Path]:
+    """The shell start-up files of the shells this user has (bash always; zsh if it's used)."""
+    out = [HOME / ".bashrc"]
+    if (HOME / ".zshrc").exists() or os.path.basename(os.environ.get("SHELL", "")) == "zsh":
+        out.append(HOME / ".zshrc")
+    return out
+
+
+def autostart_block(mode: str, ask: bool, script: str) -> str:
+    q = shlex.quote
+    where = {"all": "true", "ssh": '[ -n "${SSH_CONNECTION:-}" ]', "local": '[ -z "${SSH_CONNECTION:-}" ]'}[mode]
+    run = f"python3 {q(script)}"
+    launch = (f'printf "Open backupmanager? [Y/n] (5 s) "; _bm_a=""; read -t 5 _bm_a; echo\n'
+              f'        case "$_bm_a" in [Nn]*) ;; *) {run} ;; esac; unset _bm_a') if ask else run
+    return (f"{AUTOSTART_BEGIN}  ({AUTOSTART_MODES[mode]}; turn off in backupmanager › Check for Updates, or delete "
+            "this block. Skip once with: BM_NOAUTO=1)\n"
+            '# Only for a person at an interactive shell: never for scripts, scp / rsync / sftp, tmux / screen panes,\n'
+            '# or shells started from inside backupmanager itself.\n'
+            'if [[ $- == *i* ]] && [ -t 0 ] && [ -t 1 ] && [ -z "${BM_AUTOSTARTED:-}${BM_NOAUTO:-}${BM_INSIDE:-}" ] \\\n'
+            f'        && [ -z "${{TMUX:-}}${{STY:-}}" ] && {where} && [ -f {q(script)} ]; then\n'
+            "    export BM_AUTOSTARTED=1\n"
+            f"    {launch}\n"
+            "fi\n"
+            f"{AUTOSTART_END}\n")
+
+
+def autostart_status() -> dict:
+    """{'mode': off|all|ssh|local, 'ask': bool, 'files': [...]} from the start-up files."""
+    found = {"mode": "off", "ask": False, "files": []}
+    for f in autostart_rc_files():
+        try:
+            t = f.read_text()
+        except OSError:
+            continue
+        if AUTOSTART_BEGIN in t:
+            blk = t[t.index(AUTOSTART_BEGIN):]
+            found["files"].append(str(f))
+            found["ask"] = "Open backupmanager?" in blk
+            found["mode"] = next((m for m, d in AUTOSTART_MODES.items() if f"({d};" in blk), "all")
+    return found
+
+
+def autostart_apply(mode: str, ask: bool, script: str) -> tuple[bool, str]:
+    """Write (or remove, mode='off') the block in ~/.bashrc / ~/.zshrc. The old file is kept as *.bak-backupmanager."""
+    done = []
+    for f in autostart_rc_files():
+        try:
+            t = f.read_text() if f.exists() else ""
+        except OSError as e:
+            return False, f"Couldn't read {f}: {e.strerror}"
+        if AUTOSTART_BEGIN in t:
+            i = t.index(AUTOSTART_BEGIN)
+            j = t.find(AUTOSTART_END, i)
+            j = len(t) if j < 0 else j + len(AUTOSTART_END)
+            t = (t[:i].rstrip("\n") + "\n" + t[j:].lstrip("\n")) if t[:i].strip() else t[j:].lstrip("\n")
+        elif mode == "off":
+            continue
+        if mode != "off":
+            t = t.rstrip("\n") + ("\n\n" if t.strip() else "") + autostart_block(mode, ask, script)
+        try:
+            if f.exists():
+                shutil.copy2(f, f.with_name(f.name + ".bak-backupmanager"))
+            f.write_text(t)
+        except OSError as e:
+            return False, f"Couldn't write {f}: {e.strerror}"
+        done.append(str(f))
+    if mode == "off":
+        return True, "Turned off" + (f" (removed from {', '.join(done)})." if done else ".")
+    return True, f"backupmanager now opens for {AUTOSTART_MODES[mode]}" + (", after asking" if ask else "") + \
+        f". Added to {', '.join(done)}."
+
+
+def running_script_path() -> Path:
+    return Path(os.path.abspath(sys.argv[0] if sys.argv and sys.argv[0].endswith(".py") else __file__))
+
+
+def install_update(expected_version: str, signers: list[str] | None = None) -> tuple[bool, str, str]:
+    """Download the newest script and swap it in. Returns (ok, message, backup path).
+
+    The download must carry the expected version and compile as Python before anything on disk
+    changes; the old script is kept next to it as <name>.bak-<old version>.
+    """
+    target = running_script_path()
+    try:
+        data = _http_get(_update_url(UPDATE_SCRIPT_NAME), timeout=60)
+    except Exception as e:
+        return False, f"Download failed: {getattr(e, 'reason', None) or e}", ""
+    text = data.decode("utf-8", "replace")
+    got = _version_in(text)
+    if not got or (expected_version and got != expected_version):
+        return False, f"The downloaded file reports version '{got or '?'}', expected {expected_version}.", ""
+    try:
+        compile(text, str(target), "exec")
+    except SyntaxError as e:
+        return False, f"The downloaded file isn't valid Python (line {e.lineno}); nothing was changed.", ""
+    sig_state, sig_msg = verify_release(data, UPDATE_SCRIPT_NAME, list(signers or []))
+    if signers and sig_state != "signed":
+        return False, ("🔏 Not installed — this computer only accepts updates signed by a key it trusts.\n"
+                       f"{sig_msg}\nNothing was changed. (Updates page › 🔏 Signed Updates… to change this.)"), ""
+    backup = target.with_name(f"{target.name}.bak-{APP_VERSION}")
+    try:
+        if not os.access(target.parent, os.W_OK) or not os.access(target, os.W_OK):
+            fallback = HOME / "Downloads" / f"backupmanager-{got}.py"
+            fallback.parent.mkdir(parents=True, exist_ok=True)
+            fallback.write_bytes(data)
+            fallback.chmod(0o755)
+            return False, (f"{target} isn't writable by you, so the new version was saved to {fallback} — "
+                           f"copy it over the old one (e.g. with sudo)."), ""
+        shutil.copy2(target, backup)
+        tmp = target.with_name(f".{target.name}.update-tmp")
+        tmp.write_bytes(data)
+        tmp.chmod(target.stat().st_mode & 0o777 or 0o755)
+        os.replace(tmp, target)
+    except OSError as e:
+        return False, f"Couldn't replace {target}: {e.strerror or e}", ""
+    notes = update_installed_modules(text, target.parent)
+    return True, (f"Updated {target.name} to {got}. {sig_msg}" + ("\n" + "\n".join(notes) if notes else "")), \
+        str(backup)
+
+

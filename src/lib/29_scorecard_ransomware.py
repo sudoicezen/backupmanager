@@ -1,0 +1,301 @@
+# =========================================================================================
+# --- 🛟 RECOVERY SCORECARD (3-2-1) & UNPROTECTED-DATA FINDER ---
+# =========================================================================================
+RULE_321 = """The 3-2-1 rule
+
+Keep 3 copies of anything you can't lose (the original + 2 backups), on 2 different kinds of storage (e.g. this
+disk and another disk / a NAS / the cloud), with 1 copy off-site (another building or the cloud) — so one broken
+disk, one stolen or burnt-down computer, or one ransomware attack can't take everything.
+
+How the scorecard counts:
+• Copies — the original plus every backup job (restic, Borg, Kopia, Tar, Backrest) and one-way sync job that
+  includes the folder.
+• Storage — where each copy lives: the same disk, another disk in this computer, a network share, or a remote.
+• Off-site — an rclone remote, SFTP / SSH host, S3 / B2 / Azure / GCS, a restic REST server, or a network share.
+• Fresh — the newest successful backup is within its schedule (a daily job: about a day).
+• Verified — a 🧪 Restore Drill proved files can be restored in the last 90 days (a repository check counts as
+  half: it proves the repository is intact, not that your files come back).
+• A sync job mirrors the folder: it's a copy, but deletions and ransomware damage are mirrored too — it doesn't
+  replace a versioned backup.
+"""
+OFFSITE_PREFIX = ("sftp:", "s3:", "b2:", "azure:", "gs:", "swift:", "rest:", "rclone:", "ssh://", "sftp://")
+NETWORK_FS = ("nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "fuse.rclone", "9p", "glusterfs", "ceph")
+
+
+def _mount_of(path: str) -> tuple[str, str, str]:
+    """(source, mount point, fs type) holding a local path."""
+    best = ("", "/", "")
+    p = os.path.realpath(path)
+    for src, mp, typ in _proc_mounts():
+        if (p == mp or p.startswith(mp.rstrip("/") + "/")) and len(mp) >= len(best[1]):
+            best = (src, mp, typ)
+    return best
+
+
+def copy_place(dest: str, source: str) -> str:
+    """Where a backup copy lives, relative to its source: offsite · network · other-disk · same-disk."""
+    d = (dest or "").strip()
+    if d.startswith(OFFSITE_PREFIX) or is_rclone_remote(d) or is_ssh_location(d) or re.match(r"^[a-z0-9]+://", d):
+        return "offsite"
+    if not d.startswith(("/", "~")):
+        return "offsite"
+    d = os.path.expanduser(d)
+    src_dev, _m1, _t1 = _mount_of(source)
+    dst_dev, _m2, typ = _mount_of(d)
+    if typ in NETWORK_FS:
+        return "network"
+    return "other-disk" if dst_dev and dst_dev != src_dev else "same-disk"
+
+
+def _log_time(kind: str, job: dict, prefix: str) -> float | None:
+    log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
+    try:
+        logs = sorted(Path(log_dir).glob(f"{prefix}-{job_stem(kind, job)}-*.log"), key=lambda q: q.stat().st_mtime)
+        if not logs:
+            return None
+        t = logs[-1].read_text(errors="replace")
+        ok = ("RESULT: all repositories OK" in t) if prefix == "check" else \
+            bool(re.search(r"RESULT: \d+ identical, \d+ changed since the backup, 0 failed", t))
+        return logs[-1].stat().st_mtime if ok else None
+    except OSError:
+        return None
+
+
+def _sync_last_ok(job: dict) -> float | None:
+    try:
+        ts, st = (SYNC_STATUS_DIR / f"{job['id']}.last").read_text().strip().split("|")[:2]
+        return float(ts) if st == "ok" else None
+    except (OSError, ValueError):
+        return None
+
+
+def _norm(p: str) -> str:
+    return os.path.realpath(os.path.expanduser(p)).rstrip("/") or "/"
+
+
+def _inside(child: str, parent: str) -> bool:
+    return child == parent or child.startswith(parent.rstrip("/") + "/")
+
+
+def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
+    """One row per protected folder: every copy of it, how many / where / how fresh / verified.
+    Also returns the local folders that hold backups (so they aren't suggested as 'unprotected')."""
+    rows: dict[str, dict] = {}
+    repo_dirs: set[str] = set()
+    now = time.time()
+    health = {r["key"]: r for r in backup_health(state)}
+
+    def add(src: str, copy: dict) -> None:
+        k = _norm(src)
+        rows.setdefault(k, {"path": k, "copies": []})["copies"].append(copy)
+
+    jobs = [("restic", j) for j in state.get("restic_jobs", [])] + \
+        [(j.get("engine", "borg"), j) for j in state.get("backup_jobs", [])] + \
+        [("backrest", j) for j in state.get("backrest_jobs", [])]
+    for kind, j in jobs:
+        h = health.get(f"{kind}:{j['name']}") or {}
+        repos = [r["repo"] for r in restic_repos(j)] if kind != "backrest" else [j.get("uri") or j.get("repo", "")]
+        for r in repos:
+            if r and r.startswith(("/", "~")):
+                repo_dirs.add(_norm(r))
+        drill, check = _log_time(kind, j, "drill"), _log_time(kind, j, "check")
+        for src in (job_sources(j) if kind != "backrest" else br_live_paths(j)):
+            for r in repos:
+                add(src, {"kind": "restic (Backrest)" if kind == "backrest" else kind, "name": j.get("plan_id") or
+                          j["name"], "dest": r, "place": copy_place(r, src), "versioned": True,
+                          "last": h.get("last_success"), "stale": bool(h.get("stale")), "failed": h.get("last_ok") is False,
+                          "drill": drill, "check": check})
+    for j in state.get("syncs", []):
+        if j.get("mode") not in ("oneway", "copy"):
+            continue
+        for d in sync_dests(j):
+            if d.startswith(("/", "~")):
+                repo_dirs.add(_norm(d))
+            add(j["source"], {"kind": "rsync" if j.get("tool") == "rsync" else "sync", "name": j.get("label") or j["id"],
+                              "dest": d, "place": copy_place(d, j["source"]), "versioned": False,
+                              "last": _sync_last_ok(j), "stale": False, "failed": False, "drill": None, "check": None})
+    out = []
+    for k, r in sorted(rows.items()):
+        cps = r["copies"]
+        places = {c["place"] for c in cps}
+        media = 1 + len({"other" if p in ("other-disk",) else p for p in places if p != "same-disk"})
+        offsite = bool(places & {"offsite", "network"})
+        newest = max([c["last"] for c in cps if c["last"]] or [0]) or None
+        fresh = any(c["last"] and not c["stale"] and not c["failed"] for c in cps)
+        drilled = max([c["drill"] for c in cps if c["drill"]] or [0]) or None
+        checked = max([c["check"] for c in cps if c["check"]] or [0]) or None
+        verified = "drill" if drilled and now - drilled < 90 * 86400 else \
+            ("check" if checked and now - checked < 35 * 86400 else "")
+        total = 1 + len(cps)
+        versioned = any(c["versioned"] for c in cps)
+        problems = []
+        if total < 3:
+            problems.append(f"only {total} cop{'y' if total == 1 else 'ies'} (3 recommended)")
+        if media < 2:
+            problems.append("every copy is on the same disk")
+        if not offsite:
+            problems.append("no off-site copy")
+        if not versioned:
+            problems.append("only mirrored (no history)")
+        if not fresh:
+            problems.append("no recent successful backup")
+        if not verified:
+            problems.append("never proven restorable")
+        grade = "✅" if not problems else ("🔴" if (not fresh or total < 2) else "🟡")
+        out.append({**r, "total": total, "media": media, "offsite": offsite, "newest": newest, "fresh": fresh,
+                    "verified": verified, "problems": problems, "grade": grade})
+    return out, repo_dirs
+
+
+def find_unprotected(state: dict, protected: list[str], repo_dirs: set[str]) -> list[dict]:
+    """Places that usually matter but no backup job covers: home folders, /etc, database folders, container data,
+    compose stacks and mounted data drives."""
+    cands: dict[str, str] = {}
+
+    def cand(p: str, why: str) -> None:
+        if p and os.path.isdir(p):
+            cands.setdefault(_norm(p), why)
+    try:
+        for d in Path("/home").iterdir():
+            if d.is_dir() and not d.name.startswith("."):
+                cand(str(d), "a home folder")
+    except OSError:
+        pass
+    cand(str(HOME), "your home folder")
+    cand("/etc", "system settings (/etc)")
+    for d, why in (("/var/lib/postgresql", "PostgreSQL databases"), ("/var/lib/mysql", "MySQL / MariaDB databases"),
+                   ("/var/lib/mongodb", "MongoDB databases"), ("/var/lib/redis", "Redis data"),
+                   ("/var/www", "web sites (/var/www)"), ("/srv", "served data (/srv)")):
+        cand(d, why)
+    for eng, stacks in (state.get("compose_stacks") or {}).items():
+        for n, st in stacks.items():
+            cand(st.get("dir", ""), f"{eng} compose stack {n}")
+    for eng in ("docker", "podman"):
+        if not shutil.which(eng):
+            continue
+        rc, ids = _run_quiet([eng, "ps", "-q"], timeout=15)
+        if rc != 0 or not ids.split():
+            continue
+        rc, out = _run_quiet([eng, "inspect", *ids.split()], timeout=30)
+        try:
+            for c in json.loads(out) if rc == 0 else []:
+                name = (c.get("Name") or "").lstrip("/")
+                for m in c.get("Mounts") or []:
+                    src = m.get("Source") or ""
+                    if m.get("Type") in ("bind", "volume") and src.startswith("/") and not src.endswith(".sock") and \
+                            not src.startswith(("/etc/", "/dev", "/proc", "/sys", "/run", "/var/run")) and \
+                            not re.fullmatch(r"[0-9a-f]{64}", m.get("Name") or ""):
+                        cand(src, f"data of container {name}")
+        except ValueError:
+            pass
+    for src, mp, typ in _proc_mounts():
+        if typ in ("ext4", "xfs", "btrfs", "zfs", "ntfs", "ntfs3", "exfat", "vfat", "f2fs") and \
+                mp.startswith(("/mnt/", "/media/", "/srv/", "/data", "/storage", "/tank")):
+            cand(mp, f"a data drive ({typ})")
+    prot = [_norm(p) for p in protected]
+    ignored = {_norm(p) for p in state.get("recovery_ignore", [])}
+    out = []
+    for p, why in sorted(cands.items()):
+        if p in ignored:
+            continue
+        if any(_inside(p, q) for q in prot):
+            continue                                   # fully covered
+        if any(_inside(p, r) or _inside(r, p) and r == p for r in repo_dirs):
+            continue                                   # it's where backups are kept
+        partly = [q for q in prot if _inside(q, p)]
+        holds = [r for r in repo_dirs if _inside(r, p)]
+        out.append({"path": p, "why": why, "partly": partly, "holds_backups": holds})
+    return out
+
+
+# =========================================================================================
+# --- 🔒 RANSOMWARE PROTECTION: could something that takes over this computer delete its backups? ---
+# =========================================================================================
+RANSOM_GUIDE = """Ransomware (or anyone who takes over this computer) can delete the backups too — if this computer is
+allowed to. A backup only survives that if the place it's stored refuses deletions from here.
+
+Ways to get there, from simplest:
+
+1. Append-only Borg repositories
+   Borg can mark a repository append-only: new backups are added, nothing is ever really deleted (a delete is
+   only recorded, and can be undone on the server). 🔒 Make Borg Append-only does it here.
+   ⚠ Pruning then no longer frees space — prune from a trusted machine, or switch it off briefly.
+   Over SSH it's even better to force it on the server, in ~/.ssh/authorized_keys of the backup account:
+     command="borg serve --append-only --restrict-to-path /path/to/repo",restrict ssh-ed25519 AAAA… backup-key
+   (use a key that's only for backups — that line stops the key from doing anything else).
+
+2. restic with an append-only REST server
+   On another machine (a NAS, a Raspberry Pi…), run restic's rest-server with --append-only, or rclone:
+     rest-server --path /srv/restic --append-only --private-repos
+     rclone serve restic --addr :8000 --append-only /srv/restic
+   and use rest:http://that-machine:8000/repo as the repository. Backups can be added, not deleted. Prune on the
+   server itself.
+
+3. Cloud storage keys that can't delete
+   • Backblaze B2: create an application key for the bucket WITHOUT the deleteFiles capability, and keep the
+     bucket's "keep all versions" lifecycle. With rclone, also set hard_delete = false (the default).
+   • S3 / Wasabi / MinIO: turn on Object Lock (governance or compliance mode) with a retention period, or give the
+     key a policy without s3:DeleteObject.
+   • Restic / Kopia over such a remote: backups still work; forget / prune must run from somewhere that has a
+     deleting key.
+
+4. An offline copy
+   A USB disk you plug in now and then, back up to, and unplug (rotate two). Nothing on the network can touch it.
+
+5. Snapshots on the backup server
+   ZFS or Btrfs snapshots taken by the backup server itself (not by this computer) protect even a repository
+   this computer can write to.
+"""
+
+
+def ransom_assess(dest: str, engine: str) -> tuple[str, str]:
+    """(grade, why) — can this computer delete what's stored at dest?"""
+    d = (dest or "").strip()
+    if d.startswith("rest:"):
+        return "🟡", "REST server — protected only if it runs with --append-only (can't be seen from here)"
+    if engine == "borg":
+        rc, out = _run_quiet(["borg", "config", d, "append_only"], timeout=30) if shutil.which("borg") else (1, "")
+        if rc == 0 and out.strip() == "1":
+            return "✅", "Borg repository is append-only"
+        if d.startswith(("ssh://",)) or is_ssh_location(d):
+            return "🟡", "Borg over SSH — protected only if the server forces --append-only for this key"
+        return "❌", "Borg repository isn't append-only — this computer can delete or prune it"
+    if d.startswith("sftp:") or is_ssh_location(d):
+        return "❌", "SFTP / SSH — this computer's key can delete files there"
+    if is_rclone_remote(d) or d.startswith(("rclone:", "s3:", "b2:", "azure:", "gs:")):
+        name = d.split(":", 2)[1] if d.startswith("rclone:") else d.split(":", 1)[0]
+        try:
+            rt = remote_type(name) if (is_rclone_remote(d) or d.startswith("rclone:")) else name
+        except Exception:  # noqa: BLE001
+            rt = name
+        return "🟡", (f"cloud / remote storage ({rt or 'remote'}) — protected only if its key can't delete, or "
+                      "Object Lock / versioning is on (can't be seen from here)")
+    if d.startswith(("/", "~")):
+        typ = _mount_of(os.path.expanduser(d))[2]
+        if typ in NETWORK_FS:
+            return "❌", f"network share ({typ}) — writable from here, so deletable"
+        return "❌", "on this computer — anything that takes it over can delete it"
+    return "🟡", "unknown storage"
+
+
+def ransom_report(state: dict) -> list[dict]:
+    rows = []
+    for kind, lst in (("restic", state.get("restic_jobs", [])), ("engine", state.get("backup_jobs", [])),
+                      ("backrest", state.get("backrest_jobs", []))):
+        for j in lst:
+            eng = j.get("engine", "borg") if kind == "engine" else "restic"
+            repos = [r["repo"] for r in restic_repos(j)] if kind != "backrest" else [j.get("uri") or j.get("repo", "")]
+            for r in repos:
+                g, why = ransom_assess(r, eng)
+                rows.append({"grade": g, "job": j.get("plan_id") or j["name"], "engine": eng, "kind": kind,
+                             "repo": r, "why": why, "jobref": j})
+    for j in state.get("syncs", []):
+        if j.get("mode") in ("oneway", "copy"):
+            for d in sync_dests(j):
+                g, why = ransom_assess(d, "sync")
+                rows.append({"grade": "❌" if g != "✅" else g, "job": j.get("label") or j["id"], "engine": "sync",
+                             "kind": "sync", "repo": d, "why": why + " — and a mirror copies damage across",
+                             "jobref": j})
+    return rows
+
+

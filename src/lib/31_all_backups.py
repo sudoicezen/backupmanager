@@ -1,0 +1,164 @@
+# =========================================================================================
+# --- 📋 ALL MY BACKUPS: every job of every kind in one table ---
+# =========================================================================================
+HUB_TOOL = {"restic": "restic", "borg": "borg", "kopia": "kopia", "tar": "tar", "backrest": "restic ⟵ Backrest",
+            "pbs": "Proxmox Backup", "replication": "replication", "snapshot": "snapshots"}
+
+
+def hub_rows(state: dict) -> list[dict]:
+    """One entry per backup job, whatever made it: {kind, job, name, tool, what, where[], schedule, root}."""
+    out = []
+    for kind, j in all_jobs(state):
+        if kind in ("restic", "borg", "kopia", "tar"):
+            reps = restic_repos(j)
+            out.append({"kind": kind, "job": j, "name": j["name"], "tool": HUB_TOOL[kind], "what": sources_display(j),
+                        "where": [r["repo"] + (" (off)" if r.get("disabled") else "") for r in reps],
+                        "schedule": (j.get("schedule") or "manual") + (" ⏸ timer off" if j.get("timer_enabled")
+                                                                       is False else ""), "root": False})
+        elif kind == "backrest":
+            out.append({"kind": kind, "job": j, "name": j.get("plan_id") or j["name"], "tool": HUB_TOOL[kind],
+                        "what": ", ".join(br_live_paths(j)),
+                        "where": [d["uri"] + (" (off)" if d.get("disabled") else "") for d in br_dests(j)],
+                        "schedule": (j.get("schedule") or "manual") + (" ⏸ timer off" if j.get("timer_enabled")
+                                                                       is False else ""), "root": True})
+    for j in state.get("pbs_jobs", []):
+        out.append({"kind": "pbs", "job": j, "name": j["name"], "tool": HUB_TOOL["pbs"], "what": ", ".join(j["sources"]),
+                    "where": [j["repository"]], "schedule": j.get("schedule") or "manual", "root": False})
+    for j in state.get("replications", []):
+        out.append({"kind": "replication", "job": j, "name": j["name"], "tool": f"{j['fs']} {HUB_TOOL['replication']}",
+                    "what": j["source"], "where": [f"{j['host']}:{j['target']}"], "schedule": j.get("schedule") or
+                    "manual", "root": True})
+    for j in state.get("snapshot_jobs", []):
+        out.append({"kind": "snapshot", "job": j, "name": j["name"], "tool": f"{j.get('fs', 'zfs')} {HUB_TOOL['snapshot']}",
+                    "what": j.get("target", ""), "where": [f"on the same disk (keeps {j.get('keep', '?')})"],
+                    "schedule": j.get("schedule") or "manual", "root": True})
+    return out
+
+
+def hub_new_backup_advice(what: str, where: str) -> list[tuple[str, str, str]]:
+    """(tool id, title, why) — the recommended one first — for 'what do you want to protect, and where to'."""
+    if what == "system":
+        return [("clonezilla", "Clonezilla disk image", "a whole disk, bootable system and all, restored in one go"),
+                ("restic", "restic (files only)", "if the files are enough — reinstall the system, then restore")]
+    if what == "pool":
+        recs = [("snapshot", "ZFS / Btrfs snapshots", "instant undo on the same disk, every hour, almost no space"),
+                ("replication", "Replication to another machine", "a ready-to-use copy elsewhere, only changes sent")]
+        return recs + [("restic", "restic", "plus an encrypted copy in the cloud for a disaster")]
+    if what == "pbs":
+        return [("pbs", "Proxmox Backup Server job", "your PBS keeps, deduplicates and verifies it")]
+    base = [("restic", "restic", "encrypted, deduplicated, any cloud via rclone, a USB drive or your own server"),
+            ("borg", "borg", "the fastest over SSH (a NAS, rsync.net, BorgBase, Hetzner)"),
+            ("kopia", "kopia", "like restic, with built-in compression and policies"),
+            ("tar", "tar archives", "plain archives anyone can open — no special program needed to restore")]
+    if where == "ssh":
+        base.insert(0, base.pop(1))
+    if where == "anyone":
+        base.insert(0, base.pop(3))
+    return base
+
+
+
+def monthly_report(state: dict) -> tuple[str, int]:
+    """A month in review: per job — runs, failures, last success, size and growth, last check/drill."""
+    rows = backup_health(state)
+    lines, nbad = [], 0
+    tot = 0
+    for r in rows:
+        n, bad = month_runs(r["kind_raw"], r["job"])
+        flag = health_flag(r)
+        if flag in ("❌", "⚠️") or bad:
+            nbad += 1
+        tot += r["size"] or 0
+        lines.append(f"{flag} {r['name']} ({r['kind']})\n"
+                     f"     {n} run(s) this month" + (f", ❌ {bad} failed" if bad else ", none failed") +
+                     f" · last success {fmt_age(r['age'])}"
+                     + (f"\n     size {human_size(r['size'])}" + (f" ({r['growth']})" if r["growth"] else "")
+                        if r["size"] else "")
+                     + (f"\n     {r['check']}" if r["check"] else "\n     ⚠️ no check / restore drill on record"))
+    syncs = state.get("syncs", [])
+    head = (f"{len(rows)} backup job(s), {len(syncs)} sync(s)" + (f", {human_size(tot)} stored" if tot else "") +
+            (f" — {nbad} need attention" if nbad else " — all healthy") + "\n\n")
+    tips = []
+    if rows and not any("drill" in (r["check"] or "") for r in rows):
+        tips.append("💡 No restore drill this month — a drill proves the backups can actually be restored.")
+    fc = [r for r in disk_forecast(state, remote=True) if r["days"] is not None or r["free"] is not None]
+    fct = ("\n\n💾 Space at the destinations:\n" + forecast_text(fc)) if fc else ""
+    return head + ("\n".join(lines) or "No backup jobs.") + fct + ("\n\n" + "\n".join(tips) if tips else ""), nbad
+
+
+# --- repository sizes ---
+def measure_repo_size(kind: str, job: dict) -> int | None:
+    try:
+        if kind == "restic":
+            r = restic_repos(job)[0]
+            out = subprocess.run(["restic", "stats", "--mode", "raw-data", "--json"], capture_output=True, text=True,
+                                 timeout=1800, env={**os.environ, "RESTIC_REPOSITORY": r["repo"],
+                                                    "RESTIC_PASSWORD_FILE": r["password_file"]}).stdout
+            return int(json.loads(out[out.index("{"):]).get("total_size"))
+        if kind == "backrest":
+            env = [f"RESTIC_REPOSITORY={job['uri']}", f"RESTIC_PASSWORD_FILE={BR_SECRET_DIR / job['name']}.pass",
+                   f"RESTIC_CACHE_DIR={BR_CACHE_DIR}"] + ([f"RCLONE_CONFIG={job['rclone_conf']}"] if job.get("rclone_conf") else []) \
+                + [f"{k}={v}" for k, v in (job.get("env") or {}).items()]
+            rc, out = _run_quiet(["sudo", "-n", "env", *env, "restic", "stats", "--mode", "raw-data", "--json"], timeout=1800)
+            return int(json.loads(out[out.index("{"):]).get("total_size")) if rc == 0 else None
+        if kind == "borg":
+            r = restic_repos(job)[0]
+            out = subprocess.run(["borg", "info", "--json"], capture_output=True, text=True, timeout=1800,
+                                 env={**os.environ, "BORG_REPO": r["repo"], "BORG_PASSCOMMAND": f"cat {shlex.quote(r['password_file'])}",
+                                      "BORG_RELOCATED_REPO_ACCESS_IS_OK": "yes"}).stdout
+            st = json.loads(out)["cache"]["stats"]
+            return int(st.get("unique_csize") or st.get("total_unique_csize") or 0)
+        if kind == "tar":
+            repo = restic_repos(job)[0]["repo"]
+            if repo.startswith("/"):
+                return sum(f.stat().st_size for f in Path(repo).glob(f"{job_tag(job)}-*.tar*"))
+            out = subprocess.run(["rclone", "size", "--json", "--include", f"{job_tag(job)}-*.tar*", repo],
+                                 capture_output=True, text=True, timeout=1800).stdout
+            return int(json.loads(out).get("bytes"))
+        if kind == "kopia":
+            r = restic_repos(job)[0]
+            env = {**os.environ, "KOPIA_CONFIG_PATH": str(kopia_config_path(job, r["repo"])),
+                   "KOPIA_PASSWORD": Path(r["password_file"]).read_text().strip(), "KOPIA_CHECK_FOR_UPDATES": "false"}
+            out = subprocess.run(["kopia", "content", "stats", "--raw"], capture_output=True, text=True, timeout=1800,
+                                 env=env).stdout
+            m = re.search(r"Total Packed:\s*(\d+)", out) or re.search(r"Total Bytes:\s*(\d+)", out)
+            return int(m.group(1)) if m else None
+    except Exception:
+        return None
+    return None
+
+
+def record_repo_size(state: dict, key: str, size: int) -> None:
+    sizes = state.setdefault("repo_sizes", {})
+    e = sizes.setdefault(key, {"history": []})
+    e["bytes"], e["time"] = size, time.time()
+    e["history"] = [h for h in e["history"] if time.time() - h[0] < 90 * 86400] + [[time.time(), size]]
+
+
+# --- daily alerts / weekly digest (user timer) ---
+HEALTH_UNIT = "backupmanager-health"
+
+
+def install_health_timer(state: dict) -> tuple[bool, str]:
+    cfg = notify_cfg(state)
+    ok, err = install_job_script_copy()
+    if not ok:
+        return False, err
+    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    (SYSTEMD_USER_DIR / f"{HEALTH_UNIT}.service").write_text(
+        f"[Unit]\nDescription=backupmanager: overdue-backup alerts and weekly digest\n\n"
+        f"[Service]\nType=oneshot\nExecStart={py} {CFGBAK_JOB_BIN} --health-alerts\n")
+    timer = SYSTEMD_USER_DIR / f"{HEALTH_UNIT}.timer"
+    if cfg.get("stale_alerts") or cfg.get("digest") or cfg.get("monthly") or cfg.get("prometheus"):
+        timer.write_text("[Unit]\nDescription=Daily backupmanager health check\n\n[Timer]\nOnCalendar=*-*-* 09:07:00\n"
+                         "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
+        run_systemctl_user("daemon-reload")
+        ok, out = run_systemctl_user("enable", "--now", f"{HEALTH_UNIT}.timer")
+        return ok, "Daily health check at 09:07." if ok else out
+    run_systemctl_user("disable", "--now", f"{HEALTH_UNIT}.timer")
+    timer.unlink(missing_ok=True)
+    run_systemctl_user("daemon-reload")
+    return True, "Health alerts and digest are off."
+
+

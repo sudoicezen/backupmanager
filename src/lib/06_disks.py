@@ -1,0 +1,501 @@
+# =========================================================================================
+# --- DISKS & DEVICES: stable device paths, boot/home protection, partitioning ---
+# =========================================================================================
+CRITICAL_MOUNTS: dict[str, str] = {
+    "/": "the running system (/)", "/boot": "/boot (the boot loader and kernels)",
+    "/boot/efi": "the EFI boot partition", "/efi": "the EFI boot partition", "/usr": "/usr (system programs)",
+    "/var": "/var (system data)", "/home": "/home (users' files)",
+}
+# Folders that recursive chown/chmod, mirror syncs or mounts must not touch without an explicit override.
+PROTECTED_DIRS = ("/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/boot", "/proc", "/sys",
+                  "/dev", "/run", "/root")
+PROTECTED_EXACT = ("/", "/var", "/var/lib", "/var/log", "/opt", "/srv", "/mnt", "/media", "/home", "/tmp")
+MKFS_TYPES: list[tuple[str, str, str]] = [
+    # (label, fstype, command)
+    ("ext4 — Linux default, safe choice", "ext4", "mkfs.ext4"),
+    ("xfs — large files, Red Hat default", "xfs", "mkfs.xfs"),
+    ("btrfs — snapshots, compression", "btrfs", "mkfs.btrfs"),
+    ("exFAT — USB sticks shared with Windows / macOS", "exfat", "mkfs.exfat"),
+    ("FAT32 (vfat) — EFI partitions, old devices", "vfat", "mkfs.vfat"),
+    ("NTFS — Windows disks", "ntfs", "mkfs.ntfs"),
+]
+
+
+def _device_links() -> dict[str, list[str]]:
+    """real device path → its /dev/zvol/… and /dev/disk/by-id/… names."""
+    out: dict[str, list[str]] = {}
+    roots = [Path("/dev/zvol"), Path("/dev/disk/by-id")]
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for dirpath, _dirs, files in os.walk(root):
+            for f in files + _dirs:
+                link = Path(dirpath) / f
+                if not link.is_symlink():
+                    continue
+                try:
+                    real = str(link.resolve())
+                except OSError:
+                    continue
+                out.setdefault(real, []).append(str(link))
+    return out
+
+
+def _link_rank(link: str) -> tuple:
+    """Lower = nicer: zvol names, then LVM names, then model+serial ids, then WWN/EUI ids."""
+    name = link.rsplit("/", 1)[-1]
+    if link.startswith("/dev/zvol/"):
+        return (0, len(link))
+    if name.startswith("dm-name-"):
+        return (1, len(name))
+    if name.startswith(("dm-uuid-", "lvm-pv-uuid-", "md-uuid-")):
+        return (5, len(name))
+    if name.startswith(("wwn-", "nvme-eui.", "nvme-nvme.")) or "eui." in name:
+        return (4, len(name))
+    return (2, len(name))
+
+
+def stable_device_path(kpath: str, links: dict[str, list[str]] | None = None) -> tuple[str, str]:
+    """The name to use in fstab and commands: /dev/zvol/<pool>/<vol> for zvols, /dev/disk/by-id/… for
+    everything else. These don't change when disks are added or reordered (sda / vdb can). Returns
+    (path, kind) with kind 'zvol', 'by-id' or 'kernel' (no stable name exists — e.g. a VM disk without a
+    serial number)."""
+    links = links if links is not None else _device_links()
+    cands = sorted(links.get(kpath, []), key=_link_rank)
+    if cands:
+        return cands[0], ("zvol" if cands[0].startswith("/dev/zvol/") else "by-id")
+    return kpath, "kernel"
+
+
+def list_block_devices() -> tuple[list[dict], str]:
+    """Every disk, partition, LVM volume, RAID and zvol, flattened with depth (children follow their parent)."""
+    if not shutil.which("lsblk"):
+        return [], "lsblk is not installed (util-linux)."
+    rc, out = _run_quiet(["lsblk", "-J", "-b", "-p", "-o",
+                          "NAME,KNAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT,MODEL,SERIAL,PKNAME,RM,RO,TRAN"],
+                         timeout=30)
+    if rc != 0:
+        return [], out.strip() or "lsblk failed"
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return [], "Couldn't read lsblk's output."
+    links = _device_links()
+    mounts: dict[str, list[str]] = {}
+    try:
+        for line in Path("/proc/self/mounts").read_text().splitlines():
+            f = line.split()
+            if len(f) >= 2 and f[0].startswith("/dev/"):
+                try:
+                    real = str(Path(f[0]).resolve())
+                except OSError:
+                    real = f[0]
+                mounts.setdefault(real, []).append(fstab_unescape(f[1]))
+    except OSError:
+        pass
+    swaps = set()
+    try:
+        for line in Path("/proc/swaps").read_text().splitlines()[1:]:
+            if line.split():
+                swaps.add(str(Path(line.split()[0]).resolve()))
+    except OSError:
+        pass
+    flat: list[dict] = []
+    seen: set[str] = set()
+
+    def walk(nodes: list[dict], depth: int, parent: str) -> None:
+        for n in nodes or []:
+            kname = n.get("kname") or n.get("name") or ""
+            key = f"{kname}|{parent}"
+            if key in seen:
+                continue
+            seen.add(key)
+            mps = list(dict.fromkeys(([n["mountpoint"]] if n.get("mountpoint") else []) + mounts.get(kname, [])))
+            if kname in swaps and "[SWAP]" not in mps:
+                mps.append("[SWAP]")
+            dtype = n.get("type") or ""
+            stable, kind = stable_device_path(kname, links)
+            if kname.startswith("/dev/zd"):
+                dtype = "zvol" if dtype == "disk" else dtype
+            flat.append({
+                "path": kname, "name": n.get("name") or kname, "size": int(n.get("size") or 0), "type": dtype,
+                "fstype": n.get("fstype") or "", "label": n.get("label") or "", "uuid": n.get("uuid") or "",
+                "mounts": mps, "model": (n.get("model") or "").strip(), "serial": (n.get("serial") or "").strip(),
+                "parent": parent, "removable": bool(n.get("rm")), "ro": bool(n.get("ro")),
+                "tran": n.get("tran") or "", "depth": depth, "stable": stable, "stable_kind": kind,
+                "children": [c.get("kname") or c.get("name") for c in n.get("children") or []],
+            })
+            walk(n.get("children") or [], depth + 1, kname)
+
+    walk(data.get("blockdevices") or [], 0, "")
+    # zram / loop / rom devices are never what you want to partition or mount here
+    flat = [d for d in flat if not d["path"].startswith(("/dev/zram", "/dev/loop", "/dev/sr", "/dev/ram"))]
+    return flat, ""
+
+
+def _ancestors(kpath: str) -> list[str]:
+    """kpath and every device under it (partition → disk, LV → PV → disk, md → members), via lsblk -s."""
+    rc, out = _run_quiet(["lsblk", "-s", "-l", "-n", "-p", "-o", "KNAME", kpath], timeout=15)
+    if rc != 0:
+        return [kpath]
+    return list(dict.fromkeys([kpath] + [l.strip() for l in out.splitlines() if l.strip()]))
+
+
+def protected_devices() -> dict[str, str]:
+    """Devices holding the system, boot files, /home, your home folder or swap → why. Includes the disks
+    under them (partitioning a disk destroys every partition on it)."""
+    out: dict[str, str] = {}
+    targets = dict(CRITICAL_MOUNTS)
+    targets[str(HOME)] = f"your home folder ({HOME})"
+    srcs: list[tuple[str, str, str]] = []
+    for mp, why in targets.items():
+        args = ["findmnt", "-n", "-o", "SOURCE,FSTYPE"]
+        args += ["-T", mp] if mp == str(HOME) else ["--mountpoint", mp]
+        rc, o = _run_quiet(args, timeout=10)
+        if rc == 0 and o.strip():
+            f = o.split()
+            srcs.append((re.sub(r"\[.*\]$", "", f[0]), f[1] if len(f) > 1 else "", why))
+    try:
+        for line in Path("/proc/swaps").read_text().splitlines()[1:]:
+            if line.split() and line.split()[0].startswith("/dev/"):
+                srcs.append((line.split()[0], "swap", "swap space in use"))
+    except OSError:
+        pass
+    for src, fstype, why in srcs:
+        devs: list[str] = []
+        if fstype == "zfs" and shutil.which("zpool"):
+            pool = src.split("/")[0]
+            rc, o = _run_quiet(["zpool", "status", "-P", pool], timeout=15)
+            for tok in o.split():
+                if tok.startswith("/dev/"):
+                    devs.append(tok)
+        elif src.startswith("/dev/"):
+            devs.append(src)
+        for d in devs:
+            try:
+                real = str(Path(d).resolve())
+            except OSError:
+                real = d
+            for a in _ancestors(real):
+                out.setdefault(a, why)
+    return out
+
+
+def is_usb_drive(d: dict) -> bool:
+    """A whole drive connected over USB (sticks, card readers, USB disks) — the only targets for bootable images."""
+    return d.get("type") == "disk" and (d.get("tran") or "").lower() == "usb"
+
+
+def device_guard(dev: dict, devices: list[dict], protected: dict[str, str]) -> tuple[str | None, str | None]:
+    """(hard block, overridable warning) for a destructive action on dev: a mounted device (or one with a
+    mounted partition) can't be changed at all; one holding the system or a home folder needs an override."""
+    by_path = {d["path"]: d for d in devices}
+    family = [dev["path"]]
+    i = 0
+    while i < len(family):
+        for c in (by_path.get(family[i]) or {}).get("children", []):
+            if c not in family:
+                family.append(c)
+        i += 1
+    for k in family:
+        why = protected.get(k)
+        if why:
+            return None, (f"{dev['stable']} holds {why}" if k == dev["path"] else
+                          f"{dev['stable']} contains {k}, which holds {why}")
+    for k in family:
+        mps = [m for m in (by_path.get(k) or {}).get("mounts", []) if m]
+        if mps:
+            return f"{k} is in use ({', '.join(mps)}). Unmount it first (fstab page → ⏏ Unmount).", None
+    return None, None
+
+
+def path_guard(path: str) -> str | None:
+    """Why a folder is dangerous to chown/chmod recursively, mirror into or mount over (None = fine)."""
+    try:
+        p = os.path.realpath(os.path.expanduser(path))
+    except OSError:
+        p = path
+    home = os.path.realpath(str(HOME))
+    if p == "/":
+        return "it's the whole system (/)"
+    if p == home:
+        return f"it's your home folder ({home})"
+    if home.startswith(p.rstrip("/") + "/"):
+        return f"it contains your home folder ({home})"
+    if p in PROTECTED_EXACT:
+        return f"{p} is a system folder"
+    for d in PROTECTED_DIRS:
+        if p == d or p.startswith(d + "/"):
+            return f"{p} is part of the operating system ({d})"
+    for sub in (".ssh", ".gnupg", ".config", ".local"):
+        if p == os.path.join(home, sub):
+            return f"{p} holds your keys / settings"
+    return None
+
+
+def partition_path(disk: str, n: int) -> str:
+    """Kernel name of partition n: sda→sda1, nvme0n1→nvme0n1p1, zd0→zd0p1, /dev/zvol/x/y→/dev/zvol/x/y-part1."""
+    if disk.startswith("/dev/zvol/") or disk.startswith("/dev/disk/"):
+        return f"{disk}-part{n}"
+    return f"{disk}p{n}" if disk[-1].isdigit() else f"{disk}{n}"
+
+
+def parted_free_space(disk: str) -> tuple[str, list[tuple[float, float]], list[dict], str]:
+    """(table type, free regions [(start MiB, end MiB)], partitions, error) from parted."""
+    rc, out = _run_quiet(["sudo", "-n", "parted", "-m", "-s", disk, "unit", "MiB", "print", "free"], timeout=30)
+    if rc != 0 and "unrecognised disk label" not in out.lower() and "unrecognized disk label" not in out.lower():
+        return "", [], [], out.strip()
+    table, free, parts = "", [], []
+    for line in out.splitlines():
+        f = line.rstrip(";").split(":")
+        if len(f) >= 6 and f[0].startswith("/dev/"):
+            table = f[5]
+        elif len(f) >= 5 and f[0].isdigit():
+            start, end = float(f[1].rstrip("MiB")), float(f[2].rstrip("MiB"))
+            if f[4] == "free":
+                if end - start >= 2:
+                    free.append((start, end))
+            else:
+                parts.append({"number": int(f[0]), "start": start, "end": end, "fs": f[4],
+                              "name": f[5] if len(f) > 5 else ""})
+    if table in ("unknown", "loop"):
+        table = ""
+    return table, free, parts, ""
+
+
+def parse_size_mib(text: str) -> float | None:
+    """'20G', '500M', '1.5T', '100%' (= None meaning all) → MiB."""
+    t = (text or "").strip().upper().replace("IB", "").replace("B", "")
+    if t in ("", "100%", "ALL", "MAX"):
+        return None
+    m = re.match(r"^([0-9]*\.?[0-9]+)\s*([KMGT]?)$", t)
+    if not m:
+        return -1
+    mult = {"K": 1 / 1024, "": 1, "M": 1, "G": 1024, "T": 1024 * 1024}[m.group(2)]
+    return float(m.group(1)) * mult
+
+
+def mkfs_command(fstype: str, dev: str, label: str = "") -> list[str]:
+    tool = next((c for _, t, c in MKFS_TYPES if t == fstype), f"mkfs.{fstype}")
+    cmd = [tool]
+    if fstype in ("ext4", "ext3", "ext2"):
+        cmd += ["-F"] + (["-L", label[:16]] if label else [])
+    elif fstype in ("xfs", "btrfs"):
+        cmd += ["-f"] + (["-L", label[:12 if fstype == "xfs" else 255]] if label else [])
+    elif fstype == "vfat":
+        cmd += ["-F", "32"] + (["-n", label[:11].upper()] if label else [])
+    elif fstype == "exfat":
+        cmd += (["-L", label[:15]] if label else [])
+    elif fstype == "ntfs":
+        cmd += ["-f"] + (["-L", label[:32]] if label else [])
+    return cmd + [dev]
+
+
+def default_mount_options(fstype: str) -> str:
+    base = "defaults,nofail"
+    if fstype == "btrfs":
+        return base + ",compress=zstd:1"
+    if fstype in ("vfat", "exfat", "ntfs", "ntfs3"):
+        return f"{base},uid={os.getuid()},gid={os.getgid()},umask=022"
+    return base
+
+
+def wait_for_device(path: str, timeout: float = 15) -> bool:
+    if shutil.which("udevadm"):
+        _run_quiet(["sudo", "-n", "udevadm", "settle", "-t", str(int(timeout))], timeout=timeout + 5)
+    end = time.time() + timeout
+    while time.time() < end:
+        if Path(path).exists():
+            return True
+        time.sleep(0.5)
+    return Path(path).exists()
+
+
+FS_DEP = {"ext4": "e2fsprogs", "xfs": "xfsprogs", "btrfs": "btrfs", "exfat": "exfatprogs", "vfat": "dosfstools",
+          "ntfs": "ntfs"}
+NOT_MOUNTABLE_FS = {"swap", "LVM2_member", "linux_raid_member", "crypto_LUKS", "zfs_member", "isw_raid_member",
+                    "ddf_raid_member", "bcache"}
+
+# (id, label, owner, group, dir mode, file mode). owner/group: "me", "keep", "web", "nobody", "nogroup", "ask".
+PERM_PRESETS: list[tuple[str, str, str, str, str, str]] = [
+    ("private", "🔒 Private — only me (folders 700, files 600)", "me", "me", "700", "600"),
+    ("personal", "👀 Mine, everyone can read (755 / 644)", "me", "me", "755", "644"),
+    ("group-rw", "👥 Team folder — the group can edit (2775 / 664, new files keep the group)", "me", "ask", "2775", "664"),
+    ("group-ro", "👥 Group can read, only the owner edits (2750 / 640)", "me", "ask", "2750", "640"),
+    ("web", "🌐 Website files — web server can read (group = web server, 2755 / 644)", "me", "web", "2755", "644"),
+    ("web-rw", "🌐 Web uploads / cache — web server can write (2775 / 664)", "me", "web", "2775", "664"),
+    ("guest", "🗂 Anonymous Samba / NFS share — anyone can read & write (nobody, 2777 / 666)", "nobody", "nogroup",
+     "2777", "666"),
+    ("dropbox", "📥 Drop folder — everyone can add files, only owners delete (1777, this folder only)", "keep", "keep",
+     "1777", ""),
+    ("readonly", "📚 Read-only archive — nobody can change it (555 / 444)", "keep", "keep", "555", "444"),
+    ("scripts", "⚙️ Scripts folder — files executable (755 / 755)", "me", "me", "755", "755"),
+    ("container", "🐳 Container / service data owned by another user (750 / 640)", "ask", "ask", "750", "640"),
+    ("ssh", "🔑 Repair an SSH folder (~/.ssh 700, keys 600, *.pub 644)", "me", "me", "700", "600"),
+    ("custom", "✏️ Custom owner, group and modes", "keep", "keep", "", ""),
+]
+
+
+def web_server_group() -> str:
+    import grp
+    for g in ("www-data", "apache", "http", "nginx", "wwwrun"):
+        try:
+            grp.getgrnam(g)
+            return g
+        except KeyError:
+            continue
+    return "www-data"
+
+
+def nobody_group() -> str:
+    import grp
+    for g in ("nogroup", "nobody"):
+        try:
+            grp.getgrnam(g)
+            return g
+        except KeyError:
+            continue
+    return "nobody"
+
+
+def perm_owner_problem(user: str, group: str) -> str | None:
+    import grp
+    import pwd
+    if user and not user.isdigit():
+        try:
+            pwd.getpwnam(user)
+        except KeyError:
+            return f"There's no user called '{user}' on this computer (a number like 1000 also works)."
+    if group and not group.isdigit():
+        try:
+            grp.getgrnam(group)
+        except KeyError:
+            return f"There's no group called '{group}' (create it first, or use a number)."
+    return None
+
+
+def perm_commands(path: str, user: str, group: str, dmode: str, fmode: str, recursive: bool,
+                  ssh_fix: bool = False) -> list[list[str]]:
+    """chown/chmod commands. Recursive work goes through find -xdev, so other filesystems mounted inside
+    the folder are left alone, and symlinks are never followed."""
+    cmds: list[list[str]] = []
+    owner = f"{user}:{group}" if user and group else (user or (f":{group}" if group else ""))
+    is_dir = os.path.isdir(path) and not os.path.islink(path)
+    if ssh_fix:
+        return [["chown", "-R", "-h", owner or f"{os.getuid()}:{os.getgid()}", path],
+                ["chmod", "700", path],
+                ["find", path, "-xdev", "-type", "d", "-exec", "chmod", "700", "{}", "+"],
+                ["find", path, "-xdev", "-type", "f", "-exec", "chmod", "600", "{}", "+"],
+                ["find", path, "-xdev", "-type", "f", "-name", "*.pub", "-exec", "chmod", "644", "{}", "+"]]
+    if recursive and is_dir:
+        if owner:
+            cmds.append(["find", path, "-xdev", "-exec", "chown", "-h", owner, "{}", "+"])
+        if dmode:
+            cmds.append(["find", path, "-xdev", "-type", "d", "-exec", "chmod", dmode, "{}", "+"])
+        if fmode:
+            cmds.append(["find", path, "-xdev", "-type", "f", "-exec", "chmod", fmode, "{}", "+"])
+    else:
+        if owner:
+            cmds.append(["chown", "-h", owner, path])
+        mode = dmode if is_dir else fmode
+        if mode:
+            cmds.append(["chmod", mode, path])
+    return cmds
+
+
+def perm_survey(path: str, limit: int = 300000) -> dict:
+    """How many files/folders a recursive change touches, and how many belong to someone else."""
+    me = os.getuid()
+    info = {"files": 0, "dirs": 0, "others": 0, "mounts": [], "truncated": False}
+    try:
+        top_dev = os.lstat(path).st_dev
+    except OSError:
+        return info
+    for root, dirs, files in os.walk(path):
+        keep = []
+        for d in dirs:
+            full = os.path.join(root, d)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if st.st_dev != top_dev:
+                info["mounts"].append(full)
+                continue
+            info["dirs"] += 1
+            info["others"] += st.st_uid != me
+            keep.append(d)
+        dirs[:] = keep
+        for f in files:
+            try:
+                st = os.lstat(os.path.join(root, f))
+            except OSError:
+                continue
+            info["files"] += 1
+            info["others"] += st.st_uid != me
+        if info["files"] + info["dirs"] > limit:
+            info["truncated"] = True
+            break
+    return info
+
+
+def describe_permissions(path: str, max_entries: int = 40) -> str:
+    import grp
+    import pwd
+    import stat as _stat
+
+    def who(st) -> str:
+        try:
+            u = pwd.getpwuid(st.st_uid).pw_name
+        except KeyError:
+            u = str(st.st_uid)
+        try:
+            g = grp.getgrgid(st.st_gid).gr_name
+        except KeyError:
+            g = str(st.st_gid)
+        return f"{u}:{g}"
+
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        return f"{path}: {e.strerror or e}"
+    lines = [f"{path}", f"  owner {who(st)}   mode {_stat.filemode(st.st_mode)} ({oct(st.st_mode & 0o7777)[2:]})"]
+    guard = path_guard(path)
+    if guard:
+        lines.append(f"  🛡 Protected: {guard} — changes need an override.")
+    if shutil.which("getfacl"):
+        rc, out = _run_quiet(["getfacl", "-p", "-s", path], timeout=10)
+        if rc == 0 and out.strip():
+            lines.append("  ⚠️ This folder has ACLs (extra per-user rules), which can grant more than the mode shows:")
+            lines += ["    " + l for l in out.strip().splitlines() if l and not l.startswith("#")]
+    if _stat.S_ISDIR(st.st_mode):
+        lines.append("")
+        try:
+            entries = sorted(os.scandir(path), key=lambda e: e.name)
+        except OSError as e:
+            lines.append(f"  (can't list: {e.strerror or e})")
+            entries = []
+        for e in entries[:max_entries]:
+            try:
+                est = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            lines.append(f"  {_stat.filemode(est.st_mode)}  {who(est):<22} {e.name}{'/' if e.is_dir() else ''}")
+        if len(entries) > max_entries:
+            lines.append(f"  … and {len(entries) - max_entries} more")
+    return "\n".join(lines)
+
+
+def sync_target_guard(loc: str) -> str | None:
+    """Why mirroring into loc is dangerous (system folder, home folder or above), for local and SSH places."""
+    if is_rclone_remote(loc):
+        return None
+    if is_ssh_location(loc):
+        path = loc.split(":", 1)[1].rstrip("/") or "/"
+        if path in ("/", "~", "", "/home", "/root", "/etc", "/usr", "/var", "/boot") or \
+                re.match(r"^/home/[^/]+$", path):
+            return "that's the system or a whole home folder on that host"
+        return None
+    return path_guard(loc)
+
+

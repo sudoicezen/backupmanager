@@ -1,0 +1,1041 @@
+    # ----- WireGuard -----
+    def _wg_tunnels(self) -> list[dict]:
+        return self.state.setdefault("wg_tunnels", [])
+
+    def refresh_wg_page(self) -> None:
+        try:
+            t = self.query_one("#wg-table", DataTable)
+            pt = self.query_one("#wg-peers-table", DataTable)
+        except Exception:
+            return
+        t.clear()
+        pt.clear()
+        self.wg_peer_rows = []
+        for tun in self._wg_tunnels():
+            r = tun.get("routing") or {}
+            if tun.get("role") == "server":
+                route = "NAT to " + tun["wan"] if tun.get("nat") else "tunnel only"
+                where = f"listens :{tun.get('listen_port')}"
+            else:
+                route = {"full": "everything", "split": "only some networks", "tunnel": "tunnel network",
+                         "imported": "as imported"}.get(r.get("mode", ""), r.get("mode", "?"))
+                if r.get("full_except_lan"):
+                    route += " except LAN"
+                if r.get("users"):
+                    route += f" · users: {', '.join(r['users'])}" + (" · kill switch" if r.get("killswitch") else "")
+                where = ", ".join(p.get("endpoint", "") for p in tun.get("peers", []))[:40]
+            boot = ({"yes": "yes", "no": "no"}.get(_quiet_out(["nmcli", "-g", "connection.autoconnect", "connection",
+                                                               "show", tun["name"]]).strip(), "?")
+                    if tun.get("source") == "NetworkManager" else run_systemctl_user_enabled_system(f"wg-quick@{tun['name']}"))
+            t.add_row(tun["name"], tun.get("role", "client"), tun["address"], where, str(len(tun.get("peers", []))),
+                      route, "● up" if wg_iface_up(tun["name"]) else "○ down", boot)
+            for p in tun.get("peers", []):
+                self.wg_peer_rows.append((tun, p))
+                pt.add_row(tun["name"], p.get("name", ""), p.get("allowed_ips", ""), p.get("endpoint", ""),
+                           p.get("public_key", "")[:12] + "…", p.get("deployed", ""))
+        for f in getattr(self, "wg_found", []):
+            t.add_row(f"🔍 {f['name']}", "found", f.get("address", ""), f"{f['source']} — not managed here", "?",
+                      "—", "● up" if f.get("running") else "○ down", f.get("boot", "?"))
+        if not self._wg_tunnels() and not getattr(self, "wg_found", []):
+            t.add_row("No tunnels yet", "", "", "Press ➕ New Tunnel… or 📥 Import Config…", "", "", "", "")
+        if not getattr(self, "_wg_scanning", False):
+            self._wg_scanning = True
+            self._wg_scan_worker()
+
+    @work(thread=True, group="wg-scan")
+    def _wg_scan_worker(self) -> None:
+        try:
+            found = wg_find_existing({t["name"] for t in self._wg_tunnels()} |
+                                     set(self.state.get("wg_ignored", [])))
+        finally:
+            self._wg_scanning = False
+        if [f["name"] for f in found] != [f["name"] for f in getattr(self, "wg_found", [])]:
+            self.wg_found = found
+            self.call_from_thread(self._wg_found_changed)
+
+    def _wg_found_changed(self) -> None:
+        self._wg_scanning = True        # don't scan again for this redraw
+        self.refresh_wg_page()
+        self._wg_scanning = False
+        n = len(self.wg_found)
+        if n and self.current_view == "view-wg":
+            self.set_status(f"🔍 Found {n} WireGuard tunnel(s) set up outside this tool — 🔍 Add Existing Tunnels… "
+                            "to manage them here.")
+
+    def _wg_find(self) -> None:
+        if not self._prime_sudo():
+            self._result("🔍 Existing tunnels", False, "Reading /etc/wireguard needs sudo.")
+            return
+        found = wg_find_existing({t["name"] for t in self._wg_tunnels()})
+        self.wg_found = [f for f in found if f["name"] not in self.state.get("wg_ignored", [])]
+        if not found:
+            self._result("🔍 Existing tunnels", True, "No WireGuard tunnels found outside this tool (looked at "
+                         "/etc/wireguard, wg-quick services, NetworkManager and running interfaces).")
+            self.refresh_wg_page()
+            return
+        items = [(f"{f['name']}  ({f['source']}, {'up' if f.get('running') else 'down'}"
+                  f"{', starts at boot' if f.get('boot') == 'yes' else ''}{', ' + f['address'] if f.get('address') else ''})",
+                  f["name"]) for f in found]
+
+        def chosen(names: list[str] | None) -> None:
+            if names is None:
+                return
+            added = []
+            for f in found:
+                if f["name"] not in names:
+                    continue
+                t = {"name": f["name"], "external": True, "source": f["source"], "conf_path": f.get("conf", ""),
+                     "role": "client", "address": f.get("address", ""), "peers": []}
+                if f.get("conf"):
+                    text = _quiet_out(["sudo", "-n", "cat", f["conf"]])
+                    c = wg_parse_any(text)
+                    t["address"] = c.get("address") or t["address"]
+                    t["listen_port"] = c.get("listen_port", "")
+                    t["peers"] = [{"name": f"peer{i + 1}", **{k: v for k, v in p.items() if k != "psk"}}
+                                  for i, p in enumerate(c["peers"])]
+                    t["role"] = "server" if c.get("listen_port") and not all(p.get("endpoint") for p in c["peers"]) \
+                        else "client"
+                full = any("0.0.0.0/0" in p.get("allowed_ips", "") for p in t["peers"])
+                t["routing"] = {"mode": "full" if full else "imported"}
+                self._wg_tunnels().append(t)
+                added.append(f["name"])
+            ign = self.state.setdefault("wg_ignored", [])
+            for f in found:     # the ones left unticked aren't suggested again
+                if f["name"] not in names and f["name"] not in ign:
+                    ign.append(f["name"])
+            save_state(self.state)
+            self.wg_found = []
+            self.refresh_wg_page()
+            if added:
+                self._result("🔍 Existing tunnels", True, "Added: " + ", ".join(added) + "\n\nThey keep their own "
+                             "config files — nothing was changed. ▶ Up, ⏹ Down, ⏯ Start at Boot, 📊 Status and 📄 Show "
+                             "Config work on them. Peers and routing are edited in their own config "
+                             "(or NetworkManager), so those buttons explain instead of rewriting it.")
+        self.push_screen(JobChecklistModal("🔍 WireGuard tunnels found on this computer", items,
+                                           {f["name"] for f in found},
+                                           "Tick the ones to show and control here. Their config files aren't "
+                                           "changed. Unticked ones won't be suggested again.",
+                                           "✅ Add Selected", None), chosen)
+
+    def _wg_selected(self, role: str | None = None, editing: bool = False) -> dict | None:
+        rows = self._wg_tunnels()
+        try:
+            r = self.query_one("#wg-table", DataTable).cursor_row
+        except Exception:
+            r = None
+        if r is not None and r >= len(rows) and r - len(rows) < len(getattr(self, "wg_found", [])):
+            self.set_status("That tunnel isn't managed here yet — 🔍 Add Existing Tunnels… adds it.")
+            return None
+        tun = self._table_row("wg-table", rows)
+        if not tun:
+            self.set_status("Select a tunnel first.")
+            return None
+        if editing and tun.get("external"):
+            where = ("NetworkManager (nm-connection-editor, or nmcli connection edit " + tun["name"] + ")"
+                     if tun.get("source") == "NetworkManager" else (tun.get("conf_path") or f"/etc/wireguard/{tun['name']}.conf"))
+            self._result(f"WireGuard {tun['name']}", False,
+                         f"{tun['name']} was set up outside this tool, so its peers and routing live in {where}. "
+                         "It isn't rewritten unless you ask: " + (
+                             "NetworkManager tunnels stay with NetworkManager." if tun.get("source") == "NetworkManager"
+                             else "🛠 Take Over Management… converts it (the original is kept as a backup) so peers, "
+                                  "routing and deploying work here too.")
+                         + "\n\n▶ Up, ⏹ Down, ⏯ Start at Boot, 📊 Status and 📄 Show Config work on it either way.")
+            return None
+        if role and tun.get("role", "client") != role:
+            self.set_status(f"That needs a {role} tunnel — '{tun['name']}' is a {tun.get('role', 'client')}.")
+            return None
+        return tun
+
+    def _wg_free_name(self) -> str:
+        used = {t["name"] for t in self._wg_tunnels()}
+        i = 0
+        while f"wg{i}" in used or Path(f"/sys/class/net/wg{i}").exists():
+            i += 1
+        return f"wg{i}"
+
+    def _wg_finish_new(self, t: dict, priv: str, start: bool, boot: bool, fw_steps: list[list[str]],
+                       extra_msg: str = "") -> None:
+        if not self._prime_sudo():
+            return
+        t["table_offset"] = max([x.get("table_offset", 0) for x in self._wg_tunnels()] + [0]) + 1
+        ok, msg = apply_wg_tunnel(t, priv)
+        if not ok:
+            self._show_text("WireGuard tunnel not saved", msg)
+            return
+        self._wg_tunnels().append(t)
+        save_state(self.state)
+        notes = [msg]
+        if fw_steps:
+            self._run_terminal_steps(fw_steps, "Opening the WireGuard port in the firewall (you opted in).")
+        if boot:
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "enable", f"wg-quick@{t['name']}"], timeout=30)
+            notes.append("Starts at boot." if rc == 0 else f"⚠️ Couldn't enable at boot: {out.strip()[-150:]}")
+        if start:
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "restart", f"wg-quick@{t['name']}"], timeout=60)
+            notes.append("Tunnel is up." if rc == 0 else f"⚠️ Starting failed: {out.strip()[-300:]}")
+        self.refresh_wg_page()
+        self._show_text(f"WireGuard '{t['name']}'", "\n".join(notes + ([extra_msg] if extra_msg else [])))
+
+    def _wg_fw_steps(self, fw: str, port: int) -> list[list[str]]:
+        if fw == "firewalld":
+            return [["sudo", "firewall-cmd", "--permanent", f"--add-port={port}/udp"],
+                    ["sudo", "firewall-cmd", "--reload"]]
+        if fw == "ufw":
+            return [["sudo", "ufw", "allow", f"{port}/udp"]]
+        return []
+
+    def _wg_new(self) -> None:
+        if not self.require_dep_ids(["wireguard", "iproute2", "sudo"], "WireGuard"):
+            return
+        fields = [{"kind": "select", "id": "role", "label": "What should this tunnel do?", "value": "client",
+                   "options": [("🔌 Client — connect this computer to a WireGuard server / VPN", "client"),
+                               ("🏠 Server — let my other devices connect to this computer", "server")]},
+                  {"kind": "note", "value": "[dim]Have a .conf file from a VPN provider? Use 📥 Import Config… "
+                                            "instead.[/dim]"}]
+        self.push_screen(FormModal("➕ New WireGuard tunnel", fields, "Next ›", "primary"),
+                         lambda v: (self._wg_new_server() if v["role"] == "server" else self._wg_new_client())
+                         if v else None)
+
+    def _wg_new_server(self) -> None:
+        fw = firewall_kind()
+        wan = default_route_iface()
+        fields = [
+            {"kind": "input", "id": "name", "label": "Interface name:", "value": self._wg_free_name()},
+            {"kind": "input", "id": "address", "label": "This server's tunnel address and network:",
+             "value": "10.8.0.1/24"},
+            {"kind": "input", "id": "port", "label": "UDP port to listen on:", "value": "51820"},
+            {"kind": "input", "id": "endpoint", "label": "How devices reach this computer — public IP or DNS name "
+                                                         "(used in their configs; forward the UDP port on your router):",
+             "value": socket.getfqdn() if "." in socket.getfqdn() else ""},
+            {"kind": "checkbox", "id": "nat", "value": False,
+             "label": "Let devices reach my network and the internet through this computer — turns on IP "
+                      "forwarding and adds NAT (iptables) rules while the tunnel is up"},
+            {"kind": "input", "id": "wan", "label": "Network interface towards your LAN / internet (for NAT):",
+             "value": wan},
+            {"kind": "note", "value": "[yellow]⚠️ NAT / forwarding makes this computer a router for the tunnel: "
+                                      "devices can reach everything it can. IP forwarding stays on until reboot "
+                                      "after the tunnel stops.[/yellow]"},
+            *([{"kind": "note", "value": f"[bold yellow]⚠️ Firewall:[/bold yellow] {fw} is running and may block "
+                                         "the WireGuard port. It's left alone unless you tick the box; the rule "
+                                         "isn't removed when you delete the tunnel."},
+               {"kind": "checkbox", "id": "fw", "value": False, "label": f"Open the UDP port in {fw} — optional"}]
+              if fw else []),
+            {"kind": "checkbox", "id": "start", "value": True, "label": "Start it now"},
+            {"kind": "checkbox", "id": "boot", "value": True, "label": "Start at boot"},
+        ]
+        names = {t["name"] for t in self._wg_tunnels()}
+
+        def validate(v: dict) -> str | None:
+            bad = wg_iface_problem(v["name"].strip())
+            if bad:
+                return bad
+            if v["name"].strip() in names:
+                return "A tunnel with that name exists."
+            try:
+                ipaddress.ip_interface(v["address"].strip())
+            except ValueError:
+                return "Address must look like 10.8.0.1/24."
+            if not v["port"].strip().isdigit() or not 1 <= int(v["port"]) <= 65535:
+                return "Port must be 1–65535."
+            if v["nat"] and not v["wan"].strip():
+                return "Enter the network interface for NAT (e.g. eth0)."
+            if v["nat"] and not shutil.which("iptables"):
+                return "NAT needs iptables (iptables-nft), which isn't installed — untick NAT or install it."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            try:
+                priv, pub = wg_genkey()
+            except (OSError, subprocess.CalledProcessError) as e:
+                self._show_text("Couldn't create keys", str(e))
+                return
+            port = int(v["port"])
+            t = {"name": v["name"].strip(), "role": "server", "address": v["address"].strip(), "listen_port": port,
+                 "public_key": pub, "endpoint_host": v["endpoint"].strip(), "nat": bool(v["nat"]),
+                 "wan": v["wan"].strip(), "peers": []}
+            self._wg_finish_new(t, priv, v["start"], v["boot"], self._wg_fw_steps(fw, port) if v.get("fw") else [],
+                                f"Server public key: {pub}\nNext: ➕ Add Device… or 📦 Deploy to Hosts…")
+
+        self.push_screen(FormModal("🏠 New WireGuard server", fields, "Create", "success", validate), go)
+
+    def _wg_new_client(self) -> None:
+        fields = [
+            {"kind": "input", "id": "name", "label": "Interface name:", "value": self._wg_free_name()},
+            {"kind": "input", "id": "address", "label": "This computer's tunnel address (given by the server admin):",
+             "value": "10.8.0.2/24"},
+            {"kind": "input", "id": "endpoint", "label": "Server address and port:", "value": "",
+             "placeholder": "vpn.example.com:51820"},
+            {"kind": "input", "id": "server_key", "label": "Server's public key:", "value": ""},
+            {"kind": "input", "id": "dns", "label": "DNS server through the tunnel (optional):", "value": ""},
+            {"kind": "note", "value": "Starts with only the tunnel's own network going through it — choose more with "
+                                      "🧭 Routing… afterwards (everything, certain networks, certain users)."},
+            {"kind": "checkbox", "id": "start", "value": True, "label": "Start it now"},
+            {"kind": "checkbox", "id": "boot", "value": False, "label": "Start at boot"},
+        ]
+        names = {t["name"] for t in self._wg_tunnels()}
+
+        def validate(v: dict) -> str | None:
+            bad = wg_iface_problem(v["name"].strip())
+            if bad or v["name"].strip() in names:
+                return bad or "A tunnel with that name exists."
+            try:
+                ipaddress.ip_interface(v["address"].strip())
+            except ValueError:
+                return "Address must look like 10.8.0.2/24."
+            if not re.fullmatch(r"\[?[A-Za-z0-9.:-]+\]?:\d{1,5}", v["endpoint"].strip()):
+                return "Server address must be host:port (e.g. vpn.example.com:51820)."
+            if not wg_key_ok(v["server_key"]):
+                return "That isn't a WireGuard public key (44 characters ending in =)."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            try:
+                priv, pub = wg_genkey()
+            except (OSError, subprocess.CalledProcessError) as e:
+                self._show_text("Couldn't create keys", str(e))
+                return
+            t = {"name": v["name"].strip(), "role": "client", "address": v["address"].strip(),
+                 "dns": v["dns"].strip(), "public_key": pub, "routing": {"mode": "tunnel"},
+                 "peers": [{"name": "server", "public_key": v["server_key"].strip(), "endpoint": v["endpoint"].strip(),
+                            "allowed_ips": wg_network(v["address"].strip()), "keepalive": "25"}]}
+            self._wg_finish_new(t, priv, v["start"], v["boot"], [],
+                                f"This computer's public key: {pub}\nAdd it on the server as a peer with "
+                                f"AllowedIPs = {str(ipaddress.ip_interface(t['address']).ip)}/32.")
+
+        self.push_screen(FormModal("🔌 New WireGuard client", fields, "Create", "success", validate), go)
+
+    def _wg_import(self) -> None:
+        if not self.require_dep_ids(["wireguard", "iproute2", "sudo"], "WireGuard"):
+            return
+        fields = [
+            {"kind": "input", "id": "file", "label": "WireGuard .conf file:", "value": str(HOME / "Downloads") + "/",
+             "placeholder": "~/Downloads/my-vpn.conf"},
+            {"kind": "input", "id": "name", "label": "Interface name (blank = from the file name):", "value": ""},
+            {"kind": "checkbox", "id": "start", "value": False, "label": "Start it now"},
+            {"kind": "checkbox", "id": "boot", "value": False, "label": "Start at boot"},
+            {"kind": "note", "value": "[dim]The private key goes into /etc/wireguard/<name>.key (root only). Delete "
+                                      "the downloaded file afterwards.[/dim]"},
+        ]
+        names = {t["name"] for t in self._wg_tunnels()}
+
+        def validate(v: dict) -> str | None:
+            f = Path(os.path.expanduser(v["file"].strip()))
+            if not f.is_file():
+                return f"{f} isn't a file."
+            name = v["name"].strip() or re.sub(r"[^A-Za-z0-9_=+.-]", "", f.stem)[:15]
+            bad = wg_iface_problem(name)
+            if bad or name in names:
+                return bad or f"A tunnel named {name} exists — type another interface name."
+            conf, err = parse_wg_conf(f.read_text(errors="replace"))
+            return err or None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            f = Path(os.path.expanduser(v["file"].strip()))
+            name = v["name"].strip() or re.sub(r"[^A-Za-z0-9_=+.-]", "", f.stem)[:15]
+            conf, priv = parse_wg_conf(f.read_text(errors="replace"))
+            try:
+                pub = wg_pubkey(priv)
+            except (OSError, subprocess.CalledProcessError):
+                self._show_text("Bad key", "The PrivateKey in that file isn't valid.")
+                return
+            full = any("0.0.0.0/0" in p.get("allowed_ips", "") for p in conf["peers"])
+            t = {"name": name, "role": "client", "address": conf["address"], "dns": conf.get("dns", ""),
+                 "mtu": conf.get("mtu", ""), "public_key": pub, "peers": conf["peers"],
+                 "routing": {"mode": "full" if full else "imported"}}
+            for i, p in enumerate(t["peers"]):
+                p.setdefault("name", "server" if i == 0 else f"peer{i + 1}")
+            self._wg_finish_new(t, priv, v["start"], v["boot"], [], f"Imported from {f}. You can delete that file now.")
+
+        self.push_screen(FormModal("📥 Import a WireGuard config", fields, "Import", "success", validate), go)
+
+    def _wg_routing(self) -> None:
+        t = self._wg_selected(editing=True)
+        if not t:
+            return
+        if t.get("role") == "server":
+            self._show_text("Routing for server tunnels", "What a device sends through the tunnel is set in that "
+                            "device's own config — choose it when you ➕ Add Device… or 📦 Deploy to Hosts…. "
+                            "To let devices reach your network / the internet, the server needs NAT (set when the "
+                            "tunnel was created; remove and re-create to change it).")
+            return
+        r = t.get("routing") or {}
+        lan = local_lan_networks()
+        fields = [
+            {"kind": "select", "id": "mode", "label": "What goes through the tunnel?", "value": r.get("mode", "tunnel")
+             if r.get("mode") in ("full", "split", "tunnel") else "full",
+             "options": [("🌍 Everything (all internet traffic)", "full"),
+                         ("🎯 Only the networks / hosts listed below", "split"),
+                         ("🔒 Only the tunnel's own network", "tunnel")]},
+            {"kind": "checkbox", "id": "lan", "value": bool(r.get("full_except_lan", True)),
+             "label": f"With 'Everything': keep my local network direct — {', '.join(lan) or 'none found'} "
+                      "(printers, NAS, router stay reachable)"},
+            {"kind": "input", "id": "nets", "label": "Networks / hosts for 'only these' (comma separated):",
+             "value": ", ".join(r.get("nets", [])), "placeholder": "192.168.50.0/24, 10.0.0.5, nas.example.com"},
+            {"kind": "input", "id": "users", "label": "Only these Linux users' traffic (blank = everyone on this computer):",
+             "value": ", ".join(r.get("users", [])), "placeholder": "e.g. torrent, backup"},
+            {"kind": "note", "value": "[dim]Per-user routing sends just those users' programs through the tunnel — "
+                                      "run a program as that user (sudo -u torrent …) or give a service its own "
+                                      "user. Everyone else stays on the normal connection.[/dim]"},
+            {"kind": "checkbox", "id": "kill", "value": bool(r.get("killswitch")),
+             "label": "Kill switch for those users — block their traffic while the tunnel is down (until reboot or "
+                      "until you turn it off here)"},
+            {"kind": "input", "id": "dns", "label": "DNS server through the tunnel (optional):", "value": t.get("dns", "")},
+        ]
+
+        def validate(v: dict) -> str | None:
+            nets, err = resolve_targets(v["nets"])
+            if err:
+                return err
+            if v["mode"] == "split" and not nets:
+                return "List at least one network or host for 'only these'."
+            users, err = parse_user_list(v["users"])
+            if err:
+                return err
+            import pwd
+            for u in users:
+                try:
+                    pwd.getpwnam(u)
+                except KeyError:
+                    return f"There's no user called {u}."
+            if "root" in users:
+                return "root can't be routed per user (WireGuard's own packets count as root's) — use another user."
+            if v["kill"] and not users:
+                return "The kill switch works per user — list the users, or untick it."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            nets, _ = resolve_targets(v["nets"])
+            users, _ = parse_user_list(v["users"])
+            routing = {"mode": v["mode"], "nets": nets, "users": users, "killswitch": bool(v["kill"]) and bool(users),
+                       "full_except_lan": bool(v["lan"]), "exclude": lan if (v["mode"] == "full" and v["lan"]) else []}
+            # a host route to the server itself must never go into the tunnel
+            if t["peers"] and routing["exclude"] and v["mode"] == "full":
+                # with an exclusion list wg-quick can't use its fwmark trick, so the server itself must stay
+                # outside the tunnel or the encrypted packets would loop back into it
+                host = t["peers"][0].get("endpoint", "").rsplit(":", 1)[0].strip("[]")
+                ips, _err = resolve_targets(host)
+                routing["exclude"] = routing["exclude"] + [x for x in ips if ":" not in x]
+            old = t.get("routing") or {}
+            if old.get("users"):
+                # clear the previous per-user rules (a kill switch leaves them in place on purpose)
+                base = 10000 + (t.get("table_offset") or 0) * 50
+                table = WG_TABLE_BASE + 100 + (t.get("table_offset") or 0)
+                cmds = [f"ip {f} rule del priority {base + i} 2>/dev/null" for i in range(len(old["users"]))
+                        for f in ("-4", "-6")] + [f"ip {f} route flush table {table} 2>/dev/null" for f in ("-4", "-6")]
+                _run_quiet(["sudo", "-n", "sh", "-c", "; ".join(cmds) + "; true"], timeout=20)
+            t["routing"] = routing
+            t["dns"] = v["dns"].strip()
+            if t["peers"]:
+                t["peers"][0]["allowed_ips"] = wg_allowed_ips(routing, wg_network(t["address"]))
+            ok, msg = apply_wg_tunnel(t)
+            save_state(self.state)
+            self.refresh_wg_page()
+            self.set_status(f"✅ Routing updated. {msg}" if ok else f"❌ {msg}")
+
+        self.push_screen(FormModal(f"🧭 Routing for {t['name']}", fields, "Apply", "success", validate), go)
+
+    def _wg_peer_fields(self, t: dict, name: str = "") -> list[dict]:
+        lan = local_lan_networks()
+        return [
+            {"kind": "select", "id": "route", "label": "What should the device send through the tunnel?",
+             "value": "tunnel",
+             "options": [("🔒 Only the tunnel network (reach this server and other devices)", "tunnel"),
+                         (f"🏠 Tunnel + this server's LAN ({', '.join(lan) or 'none found'})", "lan"),
+                         ("🌍 Everything (all its internet traffic — needs NAT on this server)", "full")]},
+            {"kind": "input", "id": "endpoint", "label": "Server address devices connect to (host:port):",
+             "value": f"{t.get('endpoint_host') or ''}:{t.get('listen_port', 51820)}"},
+            {"kind": "input", "id": "dns", "label": "DNS for the device (optional):", "value": ""},
+        ]
+
+    def _wg_make_peer(self, t: dict, name: str, v: dict, behind: str = "", host_key: str = "") -> tuple[dict, str]:
+        """Create a peer on server tunnel t; returns (peer, client config text)."""
+        priv, pub = wg_genkey()
+        addr = wg_next_address(t)
+        lan = local_lan_networks()
+        nets = lan if v["route"] == "lan" else []
+        routing = {"mode": "full" if v["route"] == "full" else "split", "nets": nets, "dns": v.get("dns", "").strip()}
+        peer = {"name": name, "public_key": pub, "allowed_ips": ", ".join([addr] + ([behind] if behind else [])),
+                "host_key": host_key}
+        conf = wg_client_conf(t, peer, priv, v["endpoint"].strip(), routing)
+        t.setdefault("peers", []).append(peer)
+        WG_CLIENT_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(WG_CLIENT_DIR, 0o700)
+        f = WG_CLIENT_DIR / f"{t['name']}-{sanitize_slug(name)}.conf"
+        fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(conf)
+        peer["conf_file"] = str(f)
+        return peer, conf
+
+    def _wg_endpoint_problem(self, ep: str) -> str | None:
+        if not re.fullmatch(r"\[?[A-Za-z0-9.:-]+\]?:\d{1,5}", ep.strip()) or ep.strip().startswith(":"):
+            return "Enter the server address devices use, as host:port (your public IP or DNS name)."
+        return None
+
+    def _wg_add_peer(self) -> None:
+        t = self._wg_selected("server", editing=True)
+        if not t:
+            return
+        fields = [{"kind": "input", "id": "name", "label": "Device name (e.g. phone, laptop):", "value": ""},
+                  *self._wg_peer_fields(t),
+                  {"kind": "input", "id": "behind", "label": "Network behind this device, for site-to-site "
+                                                             "(optional, e.g. 192.168.20.0/24):", "value": ""}]
+
+        def validate(v: dict) -> str | None:
+            if not sanitize_slug(v["name"]):
+                return "Give the device a name."
+            if any(p.get("name") == v["name"].strip() for p in t.get("peers", [])):
+                return "A device with that name exists."
+            if v["behind"].strip():
+                try:
+                    ipaddress.ip_network(v["behind"].strip(), strict=False)
+                except ValueError:
+                    return "The network behind the device must look like 192.168.20.0/24."
+            if not wg_next_address(t):
+                return "The tunnel network is full."
+            return self._wg_endpoint_problem(v["endpoint"])
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            peer, conf = self._wg_make_peer(t, v["name"].strip(), v, v["behind"].strip())
+            ok, msg = apply_wg_tunnel(t)
+            save_state(self.state)
+            self.refresh_wg_page()
+            text = (f"{msg}\n\nConfig for {peer['name']} (saved as {peer['conf_file']} — copy it to the device, "
+                    "then delete it; it contains the device's private key):\n\n" + conf)
+            if shutil.which("qrencode"):
+                self._confirm(f"Device '{peer['name']}' added", text.replace("[", "\\["), "Show QR Code (for phones)",
+                              lambda: self._run_terminal_steps([["sh", "-c", f"qrencode -t ansiutf8 < {shlex.quote(peer['conf_file'])}"]],
+                                                               f"Scan this with the WireGuard app on {peer['name']}:"),
+                              "primary")
+            else:
+                self._show_text(f"Device '{peer['name']}' added", text + "\n(Install qrencode for a QR code for phones.)")
+
+        self.push_screen(FormModal(f"➕ Add a device to {t['name']}", fields, "Create", "success", validate), go)
+
+    def _wg_deploy(self) -> None:
+        t = self._wg_selected("server", editing=True)
+        if not t:
+            return
+        if not getattr(self, "sshc_hosts", None):
+            try:
+                self.refresh_ssh_connect()
+            except Exception:
+                pass
+        hosts = [h for h in getattr(self, "sshc_hosts", []) if h.get("host")]
+        if not hosts:
+            self._show_text("No SSH hosts", "Add hosts on SSH → 🔑 Hosts & Keys first.")
+            return
+        fields: list[dict] = [{"kind": "note", "value": f"Each ticked host gets its own key and address in "
+                                                        f"[bold]{t['name']}[/bold], its config is copied to "
+                                                        "/etc/wireguard there and (optionally) started. sudo on the "
+                                                        "host may ask for its password in the terminal."}]
+        for i, h in enumerate(hosts):
+            name = h.get("alias") or (f"{h['user']}@{h['host']}" if h.get("user") else h["host"])
+            had = next((p for p in t.get("peers", []) if p.get("host_key") == self._remote_key(h)), None)
+            fields.append({"kind": "checkbox", "id": f"h{i}", "value": False,
+                           "label": name + (f"  (already a peer: {had['allowed_ips']})" if had else "")})
+        fields += self._wg_peer_fields(t)
+        fields += [
+            {"kind": "input", "id": "iface", "label": "Interface name on the hosts:", "value": t["name"]},
+            {"kind": "checkbox", "id": "install", "value": True, "label": "Install wireguard-tools there if missing"},
+            {"kind": "checkbox", "id": "start", "value": True, "label": "Start it there and enable it at boot"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if not any(v.get(f"h{i}") for i in range(len(hosts))):
+                return "Tick at least one host."
+            return wg_iface_problem(v["iface"].strip()) or self._wg_endpoint_problem(v["endpoint"])
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            chosen = [h for i, h in enumerate(hosts) if v.get(f"h{i}")]
+            refused = [(h, ssh_host_problem(h)) for h in chosen]
+            refused = [(h, w) for h, w in refused if w]
+            if refused:
+                self._result("SSH key required", False, "WireGuard is only deployed to hosts that accept your SSH key "
+                             "— nothing was changed.\n\n" + "\n".join(f"• {w}" for _h, w in refused))
+                return
+            iface = v["iface"].strip()
+            jobs = []
+            for h in chosen:
+                key = self._remote_key(h)
+                old = next((p for p in t.get("peers", []) if p.get("host_key") == key), None)
+                if old:  # re-deploy: new key, same name
+                    t["peers"].remove(old)
+                name = h.get("alias") or h["host"]
+                peer, conf = self._wg_make_peer(t, name, v, "", key)
+                jobs.append((h, peer, conf))
+            ok, msg = apply_wg_tunnel(t)
+            results = []
+            with self.suspend():
+                print("\033[2J\033[H", end="")
+                print(f"📦 Deploying WireGuard '{t['name']}' to {len(jobs)} host(s)  ({msg})\n")
+                for h, peer, conf in jobs:
+                    who = h.get("alias") or (f"{h['user']}@{h['host']}" if h.get("user") else h["host"])
+                    print(f"━━━ {who} → {peer['allowed_ips']} ━━━", flush=True)
+                    try:
+                        cp = subprocess.run(remote_ssh(h, f'umask 077; cat > "$HOME/.bm-wg-{iface}.conf"'),
+                                            input=conf.encode(), timeout=120)
+                        rc = cp.returncode
+                        if rc == 0:
+                            rc = subprocess.run(remote_ssh(h, "sh -c " + shlex.quote(WG_REMOTE_INSTALL) +
+                                                           f" bm {shlex.quote(iface)} {int(v['start'])} {int(v['install'])}",
+                                                           tty=True, raw=True), timeout=900).returncode
+                    except (OSError, subprocess.TimeoutExpired) as e:
+                        print(f"!!! {e}")
+                        rc = -1
+                    self._remote_close(h)
+                    if rc == 0:
+                        peer["deployed"] = who
+                        print("    ✅ Done")
+                    else:
+                        print(f"    ❌ Failed (exit {rc}) — the config is kept in {peer['conf_file']}")
+                    results.append((who, rc == 0))
+                    print()
+                try:
+                    input("Press Enter to return to backupmanager… ")
+                except EOFError:
+                    pass
+            save_state(self.state)
+            self.refresh_wg_page()
+            good = sum(1 for _, okk in results if okk)
+            self.set_status(f"📦 WireGuard deployed to {good} of {len(results)} host(s)."
+                            + ("" if ok else f" ⚠️ Local tunnel: {msg}"))
+
+        self.push_screen(FormModal(f"📦 Deploy '{t['name']}' to hosts", fields, "Deploy", "success", validate), go)
+
+    def _wg_takeover(self) -> None:
+        rows = self._wg_tunnels()
+        try:
+            r = self.query_one("#wg-table", DataTable).cursor_row
+        except Exception:
+            r = None
+        t = rows[r] if r is not None and 0 <= r < len(rows) else None
+        if not t or not t.get("external"):
+            self._result("🛠 Take over", False, "Select a tunnel that was added with 🔍 Add Existing Tunnels… — "
+                         "tunnels made here are already managed.")
+            return
+        if t.get("source") == "NetworkManager":
+            self._result("🛠 Take over", False, f"{t['name']} belongs to NetworkManager, which keeps its own settings — "
+                         "taking it over would mean two tools fighting over one tunnel. Edit it with "
+                         "nm-connection-editor, or delete it there and 📥 Import its config here.")
+            return
+        if not self._prime_sudo():
+            return
+        conf = t.get("conf_path") or str(WG_DIR / f"{t['name']}.conf")
+        text = _quiet_out(["sudo", "-n", "cat", conf])
+        if not text.strip():
+            self._result("🛠 Take over", False, f"Couldn't read {conf}.")
+            return
+        new, priv, psks, kept, dropped = wg_takeover_plan(text)
+        problems = []
+        if not priv:
+            if "wg set %i private-key" in text:
+                problems.append("its private key is loaded from another file (PostUp) — not supported")
+            else:
+                problems.append("it has no PrivateKey")
+        if not new.get("address"):
+            problems.append("it has no Address")
+        if problems:
+            self._result("🛠 Take over", False, f"{t['name']} can't be taken over: " + "; ".join(problems) + ".")
+            return
+        bak = f"{conf}.bak-before-backupmanager"
+        body = (f"Rewrites {conf} in the format this tool manages, so ➕ Add Device, 🧭 Routing, 📦 Deploy and "
+                f"🗑 Remove Device work on {t['name']}.\n\n"
+                f"• The original is copied to {bak} first.\n"
+                f"• Its private key moves to {WG_DIR / (t['name'] + '.key')} (root only).\n"
+                f"• Kept: address{'es' if ',' in new['address'] else ''} {new['address']}"
+                + (f", port {new['listen_port']}" if new.get("listen_port") else "")
+                + (f", DNS {new['dns']}" if new.get("dns") else "") + f", {len(new['peers'])} peer(s)"
+                + ("".join(f"\n    – {k}" for k in kept)) + "\n"
+                + (("[bold yellow]⚠️ Can't be kept (gone after the rewrite — still in the backup):[/bold yellow]"
+                    + "".join(f"\n    – {d}" for d in dropped) + "\n") if dropped else "")
+                + "\nIf it's up, it restarts once (a few seconds without the tunnel).")
+
+        def go() -> None:
+            if not self._prime_sudo():
+                return
+            rc, out = _run_quiet(["sudo", "-n", "cp", "-p", conf, bak], timeout=15)
+            if rc != 0:
+                self._result("🛠 Take over", False, f"Couldn't back up {conf}: {out.strip()[-200:]} — nothing changed.")
+                return
+            for pub, psk in psks.items():
+                f = WG_DIR / f"{t['name']}-{hashlib.sha256(pub.encode()).hexdigest()[:10]}.psk"
+                ok, err = _sudo_install_bytes((psk + "\n").encode(), f, 0o600)
+                if not ok:
+                    self._result("🛠 Take over", False, f"Couldn't save a preshared key: {err} — nothing changed "
+                                 f"(the original is in {bak}).")
+                    return
+                for pr in new["peers"]:
+                    if pr["public_key"] == pub:
+                        pr["psk_file"] = str(f)
+            try:
+                pub_key = wg_pubkey(priv)
+            except (OSError, subprocess.CalledProcessError):
+                self._result("🛠 Take over", False, "The PrivateKey in that config isn't valid — nothing changed.")
+                return
+            t2 = {**{k: v for k, v in t.items() if k not in ("external", "source", "conf_path")}, **new,
+                  "name": t["name"], "public_key": pub_key, "taken_over_from": bak}
+            t2["table_offset"] = max([x.get("table_offset", 0) for x in self._wg_tunnels()] + [0]) + 1
+            ok, msg = apply_wg_tunnel(t2, priv)
+            if not ok:
+                _run_quiet(["sudo", "-n", "cp", "-p", bak, conf], timeout=15)
+                self._result("🛠 Take over", False, f"{msg}\n\nThe original config was put back.")
+                return
+            self.state["wg_tunnels"] = [t2 if x is t else x for x in self._wg_tunnels()]
+            save_state(self.state)
+            self.refresh_wg_page()
+            self._result("🛠 Take over", True, f"{t['name']} is now managed here. {msg}\nOriginal: {bak} "
+                         "(copy it back over the .conf to undo).")
+        self._confirm(f"🛠 Take over {t['name']}?", body, "Take Over", go, "warning")
+
+    def _wg_external_button(self, bid: str, t: dict) -> bool:
+        name, nm = t["name"], t.get("source") == "NetworkManager"
+        if bid == "btn-wg-del":
+            def forget() -> None:
+                self.state["wg_tunnels"] = [x for x in self._wg_tunnels() if x is not t]
+                save_state(self.state)
+                self.refresh_wg_page()
+                self.set_status(f"✅ {name} is no longer shown here (the tunnel itself wasn't touched).")
+            self._confirm(f"Stop managing '{name}' here?", "It's only removed from this list — the tunnel, its config "
+                          "and whether it starts at boot stay exactly as they are. 🔍 Add Existing Tunnels… brings it "
+                          "back.", "Remove from List", forget, "warning")
+            return True
+        if nm:
+            if bid == "btn-wg-show":
+                self._show_text(f"📄 {name} (NetworkManager)", _quiet_out(["nmcli", "connection", "show", name])
+                                or "nmcli couldn't show it.")
+                return True
+            if bid == "btn-wg-status":
+                out = _quiet_out(["sudo", "-n", "wg", "show", name]) if self._prime_sudo() else ""
+                self._show_text(f"📊 {name}", out.strip() or "The tunnel is down (or wg isn't installed).")
+                return True
+            cmd = {"btn-wg-up": ["nmcli", "connection", "up", name], "btn-wg-down": ["nmcli", "connection", "down", name],
+                   "btn-wg-boot": ["nmcli", "connection", "modify", name, "connection.autoconnect",
+                                   "no" if _quiet_out(["nmcli", "-g", "connection.autoconnect", "connection", "show",
+                                                       name]).strip() == "yes" else "yes"]}[bid]
+            rc, out = _run_quiet(cmd, timeout=60)
+            self.set_status(f"✅ {name}: done." if rc == 0 else f"❌ {out.strip()[-200:]}")
+            self.refresh_wg_page()
+            return True
+        if not self._prime_sudo():
+            return True
+        unit = f"wg-quick@{name}"
+        if bid == "btn-wg-show":
+            text = _quiet_out(["sudo", "-n", "cat", t.get("conf_path") or str(WG_DIR / f"{name}.conf")])
+            text = re.sub(r"(?im)^(\s*(PrivateKey|PresharedKey)\s*=\s*).*$", r"\1(hidden)", text)
+            self._show_text(f"📄 {t.get('conf_path') or name}", text or "Couldn't read the config.")
+        elif bid == "btn-wg-status":
+            self._show_text(f"📊 {name}", _quiet_out(["sudo", "-n", "wg", "show", name]).strip() or "The tunnel is down.")
+        elif bid == "btn-wg-up":
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "restart", unit], timeout=60)
+            self.set_status(f"✅ {name} is up." if rc == 0 else f"❌ {out.strip()[-200:]}")
+        elif bid == "btn-wg-down":
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "stop", unit], timeout=60)
+            if rc == 0 and wg_iface_up(name):
+                rc, out = _run_quiet(["sudo", "-n", "wg-quick", "down", name], timeout=60)
+            self.set_status(f"✅ {name} is down." if rc == 0 else f"❌ {out.strip()[-200:]}")
+        elif bid == "btn-wg-boot":
+            on = run_systemctl_user_enabled_system(unit) == "yes"
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "disable" if on else "enable", unit], timeout=30)
+            self.set_status((f"✅ {name} {'no longer starts' if on else 'starts'} at boot.") if rc == 0
+                            else f"❌ {out.strip()[-200:]}")
+        self.refresh_wg_page()
+        return True
+
+    def _handle_wg_button(self, bid: str) -> bool:
+        if not bid.startswith("btn-wg-"):
+            return False
+        simple = {"btn-wg-new": self._wg_new, "btn-wg-import": self._wg_import, "btn-wg-peer": self._wg_add_peer,
+                  "btn-wg-find": self._wg_find, "btn-wg-takeover": self._wg_takeover,
+                  "btn-wg-deploy": self._wg_deploy, "btn-wg-routing": self._wg_routing,
+                  "btn-wg-refresh": self.refresh_wg_page}
+        if bid in simple:
+            simple[bid]()
+            return True
+        if bid == "btn-wg-delpeer":
+            row = self._table_row("wg-peers-table", getattr(self, "wg_peer_rows", []))
+            if not row:
+                self.set_status("Select a device in the lower table first.")
+                return True
+            t, p = row
+            if t.get("external"):
+                self._wg_selected(editing=True)
+                return True
+
+            def go_del() -> None:
+                if not self._prime_sudo():
+                    return
+                t["peers"] = [x for x in t["peers"] if x is not p]
+                if p.get("conf_file"):
+                    Path(p["conf_file"]).unlink(missing_ok=True)
+                ok, msg = apply_wg_tunnel(t)
+                save_state(self.state)
+                self.refresh_wg_page()
+                self.set_status(f"✅ Removed {p.get('name')}. {msg}" if ok else f"❌ {msg}")
+
+            self._confirm(f"Remove '{p.get('name')}' from {t['name']}?",
+                          "It can no longer connect. (Its config on the device itself isn't removed.)", "Remove", go_del)
+            return True
+        t = self._wg_selected()
+        if not t:
+            return True
+        unit = f"wg-quick@{t['name']}"
+        if bid in ("btn-wg-up", "btn-wg-down", "btn-wg-boot", "btn-wg-status", "btn-wg-show", "btn-wg-del") \
+                and t.get("external"):
+            return self._wg_external_button(bid, t)
+        if bid in ("btn-wg-up", "btn-wg-down", "btn-wg-boot", "btn-wg-status"):
+            if not self._prime_sudo():
+                return True
+        if bid == "btn-wg-up":
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "restart", unit], timeout=60)
+            self.set_status(f"✅ {t['name']} is up." if rc == 0 else f"❌ {out.strip()[-200:]}")
+            if rc != 0:
+                _rc, log = _run_quiet(["sudo", "-n", "journalctl", "-u", unit, "-n", "20", "--no-pager"], timeout=15)
+                self._show_text(f"{t['name']} didn't start", log)
+        elif bid == "btn-wg-down":
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "stop", unit], timeout=60)
+            if rc == 0 and wg_iface_up(t["name"]):
+                rc, out = _run_quiet(["sudo", "-n", "wg-quick", "down", t["name"]], timeout=60)
+            note = " Kill switch still blocks its users until reboot or until you change Routing." \
+                if (t.get("routing") or {}).get("killswitch") else ""
+            self.set_status((f"✅ {t['name']} is down." + note) if rc == 0 else f"❌ {out.strip()[-200:]}")
+        elif bid == "btn-wg-boot":
+            on = run_systemctl_user_enabled_system(unit) == "yes"
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "disable" if on else "enable", unit], timeout=30)
+            self.set_status((f"✅ {t['name']} {'no longer starts' if on else 'starts'} at boot.") if rc == 0
+                            else f"❌ {out.strip()[-200:]}")
+        elif bid == "btn-wg-status":
+            _rc, out = _run_quiet(["sudo", "-n", "wg", "show", t["name"]], timeout=15)
+            extra = ""
+            if (t.get("routing") or {}).get("users"):
+                _r, rules = _run_quiet(["ip", "rule", "show"], timeout=10)
+                extra = "\n\nRouting rules (per-user):\n" + rules
+            self._show_text(f"📊 {t['name']}", (out.strip() or "The tunnel is down.") + extra)
+        elif bid == "btn-wg-show":
+            files = [p.get("conf_file") for p in t.get("peers", []) if p.get("conf_file")]
+            self._show_text(f"📄 /etc/wireguard/{t['name']}.conf", wg_render_conf(t) + "\n# The private key is in "
+                            f"/etc/wireguard/{t['name']}.key (root only).\n" + ("\nDevice configs:\n  " + "\n  ".join(files)
+                                                                                 if files else ""))
+        elif bid == "btn-wg-del":
+            def go() -> None:
+                if not self._prime_sudo():
+                    return
+                _run_quiet(["sudo", "-n", "systemctl", "disable", "--now", unit], timeout=60)
+                if wg_iface_up(t["name"]):
+                    _run_quiet(["sudo", "-n", "wg-quick", "down", t["name"]], timeout=60)
+                _run_quiet(["sudo", "-n", "rm", "-f", str(WG_DIR / f"{t['name']}.conf"),
+                            str(WG_DIR / f"{t['name']}.key")] + [p["psk_file"] for p in t.get("peers", [])
+                                                                if p.get("psk_file")], timeout=15)
+                self.state["wg_tunnels"] = [x for x in self._wg_tunnels() if x is not t]
+                save_state(self.state)
+                self.refresh_wg_page()
+                self.set_status(f"✅ Removed tunnel {t['name']}.")
+
+            self._confirm(f"Remove tunnel '{t['name']}'?", "Stops it, removes it from boot and deletes "
+                          f"/etc/wireguard/{t['name']}.conf and its key. Device configs saved in "
+                          f"{WG_CLIENT_DIR} are kept. Firewall rules you added aren't removed.", "Remove", go)
+        return True
+
+    # ----- Remote health monitor -----
+    def _health_cfg(self) -> dict:
+        cfg = self.state.setdefault("health", {})
+        cfg.setdefault("hosts", [])
+        cfg.setdefault("interval", 10)
+        cfg.setdefault("auto", True)
+        return cfg
+
+    def _health_all_hosts(self) -> list[tuple[str, str, dict | None]]:
+        """(key, label, host or None for this computer)."""
+        if not getattr(self, "sshc_hosts", None):
+            try:
+                self.refresh_ssh_connect()
+            except Exception:
+                pass
+        out: list[tuple[str, str, dict | None]] = [("__local__", f"💻 This computer ({socket.gethostname()})", None)]
+        for h in getattr(self, "sshc_hosts", []):
+            if h.get("host"):
+                out.append((self._remote_key(h), h.get("alias") or
+                            (f"{h['user']}@{h['host']}" if h.get("user") else h["host"]), h))
+        return out
+
+    def _health_opened(self) -> None:
+        cfg = self._health_cfg()
+        try:
+            with self.prevent(Checkbox.Changed, Select.Changed):
+                self.query_one("#health-auto", Checkbox).value = bool(cfg["auto"])
+                self.query_one("#health-interval", Select).value = int(cfg["interval"])
+        except Exception:
+            pass
+        if not getattr(self, "_health_timer", None):
+            self._health_last = 0.0
+            self._health_busy = False
+            self._health_timer = self.set_interval(1.0, self._health_tick)
+        self._health_render()
+        self._health_poll()
+
+    def _health_tick(self) -> None:
+        if getattr(self, "current_view", "") != "view-health" or self._health_busy:
+            return
+        cfg = self._health_cfg()
+        try:
+            cfg["auto"] = self.query_one("#health-auto", Checkbox).value
+            iv = self.query_one("#health-interval", Select).value
+            cfg["interval"] = int(iv) if iv != Select.BLANK else 10
+        except Exception:
+            pass
+        if cfg["auto"] and time.time() - self._health_last >= cfg["interval"]:
+            self._health_poll()
+
+    def _health_poll(self) -> None:
+        targets = [x for x in self._health_all_hosts() if x[0] in self._health_cfg()["hosts"]]
+        if not targets or getattr(self, "_health_busy", False):
+            return
+        self._health_busy = True
+        self._health_last = time.time()
+
+        def work_() -> None:
+            res: dict = {}
+            lock = threading.Lock()
+
+            def one(key: str, h: dict | None) -> None:
+                d = fetch_health(h)
+                with lock:
+                    res[key] = d
+
+            ths = [threading.Thread(target=one, args=(k, h), daemon=True) for k, _l, h in targets]
+            for th in ths:
+                th.start()
+            for th in ths:
+                th.join(timeout=30)
+            self.call_from_thread(self._health_done, res)
+
+        self.run_worker(work_, thread=True, group="health")
+
+    def _health_done(self, res: dict) -> None:
+        self._health_busy = False
+        data = getattr(self, "health_data", {})
+        data.update(res)
+        self.health_data = data
+        self._health_render()
+
+    def _health_render(self) -> None:
+        try:
+            t = self.query_one("#health-table", DataTable)
+        except Exception:
+            return
+        cfg = self._health_cfg()
+        rows = [x for x in self._health_all_hosts() if x[0] in cfg["hosts"]]
+        self.health_rows = rows
+        cur = t.cursor_row
+        t.clear()
+        data = getattr(self, "health_data", {})
+        for key, label, _h in rows:
+            d = data.get(key)
+            if not d:
+                t.add_row(label, "⏳ waiting", "", "", "", "", "", "", "", "")
+                continue
+            if d.get("error"):
+                t.add_row(label, f"⚠️ {d['error']}", "", "", "", "", "", "", "", "")
+                continue
+            mem = d.get("mem", {})
+            mt, ma = mem.get("MemTotal", 0), mem.get("MemAvailable", 0)
+            mem_s = f"{100 * (mt - ma) / mt:.0f}% of {human_size(mt)}" if mt else "?"
+            disks = sorted(d.get("disks", []), key=lambda x: x["used"] / x["total"], reverse=True)
+            disk_s = (f"{100 * disks[0]['used'] / disks[0]['total']:.0f}% {disks[0]['mount']}" if disks else "—")
+            rx = sum(v[0] for v in d.get("net", {}).values())
+            tx = sum(v[1] for v in d.get("net", {}).values())
+            gpus = d.get("gpus", [])
+            gpu_s = ", ".join(f"{g['util']:.0f}%" if g.get("util") is not None else "n/a" for g in gpus) or "—"
+            warn = (d["cpu"] > 90) or (mt and (mt - ma) / mt > 0.92) or (disks and disks[0]["used"] / disks[0]["total"] > 0.9)
+            t.add_row(label, "⚠️ busy" if warn else "✅ ok", f"{d['cpu']:.0f}%",
+                      f"{d.get('load', '').split(' ')[0]} / {d.get('cpus', '?')} CPU", mem_s, disk_s,
+                      f"{fmt_rate(rx)} / {fmt_rate(tx)}", gpu_s,
+                      f"{d['temp']:.0f}°C" if d.get("temp") else "—", time.strftime("%H:%M:%S", time.localtime(d["time"])))
+        if not rows:
+            t.add_row("Nothing monitored yet", "Press ✅ Choose Hosts to Monitor…", "", "", "", "", "", "", "", "")
+        if cur is not None and rows:
+            try:
+                t.move_cursor(row=min(cur, len(rows) - 1))
+            except Exception:
+                pass
+        self._health_detail()
+
+    def _health_detail(self) -> None:
+        try:
+            t = self.query_one("#health-table", DataTable)
+            box = self.query_one("#health-detail", TextArea)
+        except Exception:
+            return
+        rows = getattr(self, "health_rows", [])
+        if t.cursor_row is None or not (0 <= t.cursor_row < len(rows)):
+            box.text = ""
+            return
+        key, label, _h = rows[t.cursor_row]
+        d = getattr(self, "health_data", {}).get(key) or {}
+        if not d or d.get("error"):
+            box.text = f"{label}: {d.get('error', 'no data yet')}"
+            return
+        up = d.get("uptime", 0)
+        lines = [f"{label} — {d.get('host', '')} · up {up // 86400}d {up % 86400 // 3600}h · load {d.get('load', '')} · "
+                 f"{d.get('cpus', '?')} CPUs · CPU {d['cpu']:.0f}%"]
+        mem = d.get("mem", {})
+        if mem.get("MemTotal"):
+            lines.append(f"Memory: {human_size(mem['MemTotal'] - mem.get('MemAvailable', 0))} used of "
+                         f"{human_size(mem['MemTotal'])}" + (f" · swap {human_size(mem.get('SwapTotal', 0) - mem.get('SwapFree', 0))}"
+                                                            f" of {human_size(mem['SwapTotal'])}" if mem.get("SwapTotal") else ""))
+        lines.append("Disks:")
+        for x in sorted(d.get("disks", []), key=lambda x: x["mount"]):
+            pct = 100 * x["used"] / x["total"]
+            bar = "█" * int(pct / 5) + "░" * (20 - int(pct / 5))
+            lines.append(f"  {bar} {pct:5.1f}%  {human_size(x['used']):>10} / {human_size(x['total']):<10} {x['mount']}")
+        lines.append("Network (per second):")
+        for iface, (rx, tx) in sorted(d.get("net", {}).items()):
+            lines.append(f"  {iface:<16} ↓ {fmt_rate(rx):>12}   ↑ {fmt_rate(tx):>12}")
+        if d.get("gpus"):
+            lines.append("GPUs:")
+            for g in d["gpus"]:
+                u = f"{g['util']:.0f}%" if g.get("util") is not None else "n/a"
+                m = f" · VRAM {human_size(g['mem_used'])} / {human_size(g['mem_total'])}" if g.get("mem_total") else ""
+                tmp = f" · {g['temp']}°C" if g.get("temp") else ""
+                lines.append(f"  {g['name']}: {u}{m}{tmp}")
+        box.text = "\n".join(lines)
+
+    def _handle_health_button(self, bid: str) -> bool:
+        if not bid.startswith("btn-health-"):
+            return False
+        if bid == "btn-health-refresh":
+            self._health_poll()
+            self.set_status("🔄 Refreshing…")
+        elif bid == "btn-health-hosts":
+            cfg = self._health_cfg()
+            allh = self._health_all_hosts()
+            fields = [{"kind": "note", "value": "Tick the hosts to monitor (opt-in). Unticked hosts are never "
+                                                "contacted. Hosts need a key login; nothing is installed on them."}]
+            for i, (key, label, _h) in enumerate(allh):
+                fields.append({"kind": "checkbox", "id": f"h{i}", "label": label, "value": key in cfg["hosts"]})
+
+            def go(v: dict | None) -> None:
+                if v is None:
+                    return
+                cfg["hosts"] = [key for i, (key, _l, _h) in enumerate(allh) if v.get(f"h{i}")]
+                save_state(self.state)
+                self._health_render()
+                self._health_poll()
+                self.set_status(f"Monitoring {len(cfg['hosts'])} host(s)." if cfg["hosts"]
+                                else "Monitoring is off — no hosts are contacted.")
+
+            self.push_screen(FormModal("✅ Choose Hosts to Monitor", fields, "Save", "success"), go)
+        return True
+

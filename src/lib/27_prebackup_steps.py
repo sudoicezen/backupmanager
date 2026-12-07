@@ -1,0 +1,627 @@
+# =========================================================================================
+# --- PRE-BACKUP STEPS (database dumps…) and REPOSITORY CHECKS ---
+# =========================================================================================
+HOOKS_DIR = CONFIG_DIR / "hooks"
+
+
+def job_stem(kind: str, job: dict) -> str:
+    """Base name shared by a job's script, hook and check units."""
+    if kind == "sync":
+        return f"sync-{job['id']}"
+    if kind == "restic":
+        return f"restic-backup-{job['name']}"
+    if kind == "backrest":
+        return br_unit_base(job)
+    return backup_unit_base(kind, job["name"])
+
+
+def pre_hook_path(kind: str, job: dict) -> Path:
+    return (BR_SECRET_DIR / f"{job['name']}.pre.sh") if kind == "backrest" else HOOKS_DIR / f"{job_stem(kind, job)}.pre.sh"
+
+
+RESUME_BASH = 'bm_resume_containers() {   # start / unpause the containers the pre-steps stopped — also after a failure\n    local f="$1" how cli c\n    [[ -n "$f" && -s "$f" ]] || return 0\n    while read -r how cli c; do\n        [[ -n "$c" ]] || continue\n        if [[ "$how" == -c ]]; then echo "$(date): undoing: $c"; else echo "$(date): ${how/unpause/resum}ing container $c again"; fi\n        "$cli" "$how" "$c" >/dev/null 2>&1 || echo "$(date): WARNING: couldn\'t $how container $c — start it by hand"\n    done < "$f"\n    rm -f "$f"\n}\n'
+
+
+def pre_hook_bash(hook: str) -> str:
+    """The lines a backup script runs before backing up (only does something if the hook file exists)."""
+    limits = hook[:-len(".pre.sh")] + ".limits.sh" if hook.endswith(".pre.sh") else hook + ".limits.sh"
+    resume = RESUME_BASH.replace('echo "', 'echo >>"${RUN_LOG:-/dev/stderr}" "')
+    return f"""# Speed limits & run conditions — backupmanager: ≡ Actions → Limits & Conditions.
+LIMITS="{limits}"
+if [[ -f "$LIMITS" ]]; then . "$LIMITS"; fi
+# Steps that run before the backup (database dumps…) — backupmanager: ≡ Actions → Pre-backup Steps.
+PRE_HOOK="{hook}"
+# Containers a step stopped for a consistent copy are started again when this script ends, however it ends.
+{resume}_bm_prev_exit() {{ _BM_PREV_EXIT=$1; }}
+_BM_PREV_EXIT=""; _BM_T="$(trap -p EXIT)"; [[ -n "$_BM_T" ]] && eval "_bm_prev_exit ${{_BM_T#trap -- }}"
+trap 'bm_resume_containers "${{PRE_HOOK%.pre.sh}}.resume"; if [[ -s "${{PRE_HOOK%.pre.sh}}.after" ]]; then bash "${{PRE_HOOK%.pre.sh}}.after" >>"${{RUN_LOG:-/dev/null}}" 2>&1; rm -f "${{PRE_HOOK%.pre.sh}}.after"; fi; [[ -n "$_BM_PREV_EXIT" ]] && eval "$_BM_PREV_EXIT"' EXIT
+[[ -z "$(trap -p TERM)" ]] && trap 'exit 143' TERM
+[[ -z "$(trap -p INT)" ]] && trap 'exit 130' INT
+if [[ -x "$PRE_HOOK" ]]; then
+    log_line "Running pre-backup steps…"
+    if ! "$PRE_HOOK" >>"$RUN_LOG" 2>&1; then
+        if [[ -f "${{PRE_HOOK%.sh}}.strict" ]]; then
+            log_line "ABORTED: a pre-backup step failed (see the log)."
+            notify_discord "🛑 Backup Aborted (pre-backup step failed)" 15158332 "$(tail -n 8 "$RUN_LOG")"
+            exit 1
+        fi
+        log_line "WARNING: a pre-backup step failed — backing up anyway."
+        notify_discord "⚠️ Pre-backup step failed" 15105570 "$(tail -n 8 "$RUN_LOG")"
+    fi
+fi
+"""
+
+
+def container_cli_plain() -> str:
+    """docker or podman, usable without sudo (what a user timer can run)."""
+    for tool in ("docker", "podman"):
+        if shutil.which(tool) and _run_quiet([tool, "ps", "-q"], timeout=15)[0] == 0:
+            return tool
+    return ""
+
+
+def list_db_containers(cli: list[str]) -> list[dict]:
+    rc, out = _run_quiet(cli + ["ps", "--format", "{{.Names}}\t{{.Image}}"], timeout=20)
+    found = []
+    for line in out.splitlines() if rc == 0 else []:
+        f = line.split("\t")
+        if len(f) < 2:
+            continue
+        img = f[1].lower()
+        kind = "postgres" if any(k in img for k in ("postgres", "pgvecto", "postgis", "timescale")) else \
+            "mysql" if any(k in img for k in ("mysql", "mariadb", "percona")) else ""
+        if kind:
+            found.append({"name": f[0], "image": f[1], "kind": kind})
+    return found
+
+
+# --- find the databases that belong to a job: running DB containers + compose / .env files in its folders ---
+COMPOSE_NAMES = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
+DB_USER_KEYS = {"postgres": ("POSTGRES_USER", "DB_USERNAME", "DB_USER", "POSTGRES_USERNAME", "PGUSER"),
+                "mysql": ("MYSQL_USER", "MARIADB_USER", "DB_USERNAME", "DB_USER")}
+
+
+def _read_env_file(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        for line in path.read_text(errors="replace").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip().removeprefix("export ").strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+                v = v[1:-1]
+            else:
+                v = v.split(" #")[0].strip()
+            out[k] = v
+    except OSError:
+        pass
+    return out
+
+
+def _resolve_vars(val: str, env: dict[str, str]) -> str:
+    def sub(m):
+        name, default = m.group(1), m.group(3) or ""
+        return env.get(name) or default
+    return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(:?-([^}]*))?\}", sub, val).strip("'\" ")
+
+
+def compose_db_settings(folder: Path) -> dict:
+    """A compose project folder: its .env plus the environment: lines in its compose file, with ${VARS}
+    filled in from the .env. Returns {"env": {...}, "compose": path|None, "images": [...], "names": [...]}"""
+    env = _read_env_file(folder / ".env")
+    comp = next((folder / n for n in COMPOSE_NAMES if (folder / n).is_file()), None)
+    merged = dict(env)
+    images, names = [], []
+    if comp:
+        try:
+            text = comp.read_text(errors="replace")
+        except OSError:
+            text = ""
+        for m in re.finditer(r"^\s*-?\s*([A-Z][A-Z0-9_]*)\s*[:=]\s*(.+?)\s*$", text, re.M):
+            merged.setdefault(m.group(1), _resolve_vars(m.group(2), env))
+        images = [_resolve_vars(x, env) for x in re.findall(r"^\s*image:\s*(\S+)", text, re.M)]
+        names = [_resolve_vars(x, env) for x in re.findall(r"^\s*container_name:\s*(\S+)", text, re.M)]
+    return {"env": merged, "compose": str(comp) if comp else None, "images": images, "names": names}
+
+
+def _find_compose_dirs(roots: list[str], depth: int = 3, max_dirs: int = 4000) -> list[Path]:
+    found, seen = [], 0
+    for root in roots:
+        base = len(Path(root).parts)
+        for dp, dns, fns in os.walk(root):
+            seen += 1
+            if seen > max_dirs:
+                return found
+            if any(n in fns for n in COMPOSE_NAMES) or ".env" in fns:
+                found.append(Path(dp))
+            if len(Path(dp).parts) - base >= depth:
+                dns[:] = []
+            else:
+                dns[:] = [d for d in dns if not d.startswith(".") and d not in ("node_modules", "library", "upload",
+                                                                                 "thumbs", "encoded-video")]
+    return found
+
+
+def _inside(path: str, folder: str) -> bool:
+    path, folder = path.rstrip("/"), folder.rstrip("/")
+    return bool(path) and bool(folder) and (path == folder or path.startswith(folder + "/"))
+
+
+def detect_databases(folders: list[str]) -> dict:
+    """Database containers related to a job's folders, with the user name to dump as.
+    Returns {"dbs": [...], "stopped": [...], "notes": [...]}."""
+    res: dict = {"dbs": [], "stopped": [], "notes": []}
+    cli = _container_cli()
+    folders = [f.rstrip("/") for f in folders if f]
+    compose_dirs = _find_compose_dirs(folders)
+    by_dir = {str(d): compose_db_settings(d) for d in compose_dirs}
+    if not cli:
+        res["notes"].append("Docker / Podman isn't available (or not without a password), so running databases "
+                            "can't be listed.")
+    running = list_db_containers(cli) if cli else []
+    infos: dict[str, dict] = {}
+    if running:
+        rc, js = _run_quiet(cli + ["inspect"] + [c["name"] for c in running], timeout=30)
+        try:
+            for i in json.loads(js) if rc == 0 else []:
+                infos[(i.get("Name") or "").lstrip("/")] = i
+        except ValueError:
+            pass
+    for c in running:
+        info = infos.get(c["name"], {})
+        labels = (info.get("Config") or {}).get("Labels") or {}
+        cenv = dict(e.split("=", 1) for e in (info.get("Config") or {}).get("Env") or [] if "=" in e)
+        mounts = [m.get("Source", "") for m in info.get("Mounts") or [] if m.get("Source")]
+        wd = labels.get("com.docker.compose.project.working_dir", "")
+        project = labels.get("com.docker.compose.project", "")
+        why = ""
+        cdir = ""
+        if wd and any(_inside(wd, f) for f in folders):
+            why, cdir = f"compose project in {wd}", wd
+        for d in by_dir:   # a folder named after the container or its compose project
+            if not why and Path(d).name.lower() in {c["name"].lower(), project.lower()} | \
+                    {c["name"].lower().split("_")[0], c["name"].lower().split("-")[0]}:
+                why, cdir = f"folder {d}", d
+            if not why and c["name"] in by_dir[d]["names"]:
+                why, cdir = f"container_name in {by_dir[d]['compose']}", d
+        live = [m for m in mounts if any(_inside(m, f) for f in folders)]
+        if not why and live:
+            why = f"its data is in {live[0]}"
+        # who to dump as: the container's own environment first, then the project's compose / .env files
+        settings = by_dir.get(cdir or wd, {}).get("env", {}) if (cdir or wd) else {}
+        if not settings and wd and Path(wd).is_dir():
+            settings = compose_db_settings(Path(wd))["env"]
+        user, src = "", ""
+        for k in ("POSTGRES_USER",) if c["kind"] == "postgres" else ("MYSQL_USER", "MARIADB_USER"):
+            if cenv.get(k):
+                user, src = cenv[k], f"container setting {k}"
+                break
+        if c["kind"] == "mysql" and (cenv.get("MYSQL_ROOT_PASSWORD") or cenv.get("MARIADB_ROOT_PASSWORD")):
+            user, src = "root", "root password is set in the container"
+        if not user:
+            for k in DB_USER_KEYS[c["kind"]]:
+                if settings.get(k):
+                    user, src = settings[k], f"{k} in the compose / .env files"
+                    break
+        if not user:
+            user, src = ("postgres", "default") if c["kind"] == "postgres" else ("root", "default")
+        res["dbs"].append({"name": c["name"], "image": c["image"], "kind": c["kind"], "user": user, "user_from": src,
+                           "related": bool(why), "why": why, "compose_dir": cdir or wd,
+                           "live_data": [m for m in live if not m.endswith((".sock", ".conf"))]})
+    names = {c["name"] for c in running}
+    for d, st in by_dir.items():
+        for img in st["images"]:
+            low = img.lower()
+            if any(k in low for k in ("postgres", "pgvecto", "postgis", "timescale", "mysql", "mariadb")):
+                cn = next((n for n in st["names"] if n not in names), "")
+                if not any(_inside(r["compose_dir"], d) or r["compose_dir"] == d for r in res["dbs"]):
+                    res["stopped"].append(f"{d}: {img}{(' (' + cn + ')') if cn else ''}")
+    return res
+
+
+def presteps_summary(steps: list[dict], strict: bool = False) -> str:
+    if not steps:
+        return "[dim]Nothing runs before the backup.[/dim]"
+    dbs = [st["container"] for st in steps if st["type"] in ("postgres", "mysql")]
+    held = [c for st in steps if st["type"] == "quiesce" for c in st.get("containers") or []]
+    cmds = len([st for st in steps if st["type"] == "command"])
+    dbs += [st.get("container") or Path(st.get("path", "")).name for st in steps
+            if st["type"] in ("sqlite", "mongodb", "redis")]
+    wake = [st["host"] for st in steps if st["type"] == "wake"]
+    parts = ([f"wakes {', '.join(wake)}"] if wake else []) + \
+        ([f"dumps {', '.join(dbs)}"] if dbs else []) + ([f"{cmds} command(s)"] if cmds else []) + \
+        ([f"stops {', '.join(held)} until it's done"] if held else [])
+    return "✅ Before each backup: " + "; ".join(parts) + (" (skips the backup if one fails)" if strict else "")
+
+
+def pre_hook_script(steps: list[dict], cli: str) -> str:
+    """Bash for a job's pre-backup steps. Each dump goes to <name>-<date>.sql.gz in its folder (written to a
+    .part file first), and only the newest N are kept."""
+    q = shlex.quote
+    lines = ["#!/usr/bin/env bash", "# Pre-backup steps — generated by backupmanager; edit them there.",
+             "set -o pipefail", "FAIL=0", ""]
+    quiesce = [st for st in steps if st["type"] in ("quiesce", "vm")]
+    if quiesce:   # the backup script starts them again when it ends (bm_resume_containers)
+        lines += ['RESUME="${BM_RESUME_FILE:-${0%.pre.sh}.resume}"', RESUME_BASH]
+    # containers and VMs are stopped / frozen last, so database dumps still find them running
+    ordered = [x for x in steps if x["type"] == "wake"] + \
+        [x for x in steps if x["type"] not in ("quiesce", "wake", "vm")] + \
+        [x for x in steps if x["type"] == "quiesce"] + [x for x in steps if x["type"] == "vm"]
+    for i, st in enumerate(ordered, 1):
+        lines.append(f"# step {i}: {st.get('label', st['type'])}")
+        if st["type"] in ("postgres", "mysql"):
+            c = st["container"]
+            out = st["folder"]
+            keep = max(1, int(st.get("keep", 3)))
+            prefix = re.sub(r"[^A-Za-z0-9_.-]", "_", c)
+            if st["type"] == "postgres":
+                dump = f"{cli or 'docker'} exec {q(c)} pg_dumpall --clean --if-exists --username={q(st.get('user') or 'postgres')}"
+            else:
+                u = st.get("user") or "root"
+                if u == "root":
+                    inner = ('D=$(command -v mariadb-dump || command -v mysqldump); '
+                             'exec "$D" --all-databases --single-transaction --routines --events -uroot '
+                             '-p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"')
+                else:   # an app user can only dump its own database
+                    inner = ('D=$(command -v mariadb-dump || command -v mysqldump); '
+                             f'exec "$D" --single-transaction --routines -u{shlex.quote(u)} '
+                             '-p"${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" --databases "${MYSQL_DATABASE:-$MARIADB_DATABASE}"')
+                dump = f"{cli or 'docker'} exec {q(c)} sh -c " + q(inner)
+            lines += [
+                f"OUT={q(out)}; mkdir -p \"$OUT\"",
+                f"F=\"$OUT/{prefix}-$(date +%Y-%m-%d_%H%M%S).sql.gz\"",
+                f"echo \"$(date): dumping {st['type']} in container {c} → $F\"",
+                f"if {dump} | gzip > \"$F.part\" && [ -s \"$F.part\" ]; then",
+                "    mv \"$F.part\" \"$F\"; echo \"    ok ($(du -h \"$F\" | cut -f1))\"",
+                f"    ls -1t \"$OUT\"/{prefix}-*.sql.gz 2>/dev/null | tail -n +{keep + 1} | xargs -r rm -f --",
+                "else",
+                f"    rm -f \"$F.part\"; echo \"    FAILED: database dump of {c}\"; FAIL=1",
+                "fi", ""]
+        elif st["type"] == "quiesce":
+            how, back = ("pause", "unpause") if st.get("mode") == "pause" else ("stop", "start")
+            c_cli = cli or "docker"
+            for c in st.get("containers") or []:
+                lines += [
+                    f"if [[ \"$({c_cli} inspect -f '{{{{.State.Running}}}} {{{{.State.Paused}}}}' {q(c)} 2>/dev/null)\" == \"true false\" ]]; then",
+                    f"    echo \"$(date): {'pausing' if how == 'pause' else 'stopping'} container {c} for a consistent copy\"",
+                    f"    if {c_cli} {how} {'-t 60 ' if how == 'stop' else ''}{q(c)} >/dev/null; then echo {q(back + ' ' + c_cli + ' ' + c)} >> \"$RESUME\"",
+                    f"    else echo \"    FAILED: couldn't {how} {c}\"; FAIL=1; fi",
+                    "else",
+                    f"    echo \"$(date): container {c} isn't running — left as it is\"",
+                    "fi"]
+            lines.append("")
+        elif st["type"] in ("sqlite", "mongodb", "redis"):
+            keep = max(1, int(st.get("keep", 3)))
+            out = st["folder"]
+            name = re.sub(r"[^A-Za-z0-9_.-]", "_", st.get("container") or Path(st.get("path", "db")).stem)
+            ext = {"sqlite": "sqlite.gz", "mongodb": "mongo.archive.gz", "redis": "rdb.gz"}[st["type"]]
+            c_cli = cli or "docker"
+            if st["type"] == "sqlite":   # a consistent copy while the program keeps using the database
+                make = (f"python3 -c 'import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); d=sqlite3.connect(sys.argv[2]); "
+                        f"s.backup(d); d.close()' {q(st['path'])} \"$F.db\" && gzip -c \"$F.db\" > \"$F.part\"; "
+                        f"R=$?; rm -f \"$F.db\"; [ $R = 0 ]")
+            elif st["type"] == "mongodb":
+                make = (f"{c_cli} exec {q(st['container'])} sh -c " + q(
+                    'exec mongodump --archive --gzip ${MONGO_INITDB_ROOT_USERNAME:+--username="$MONGO_INITDB_ROOT_USERNAME" '
+                    '--password="$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase=admin}') + " > \"$F.part\"")
+            else:
+                make = (f"{c_cli} exec {q(st['container'])} redis-cli SAVE >/dev/null && "
+                        f"{c_cli} cp {q(st['container'] + ':' + st.get('rdb', '/data/dump.rdb'))} \"$F.rdb\" && "
+                        f"gzip -c \"$F.rdb\" > \"$F.part\"; R=$?; rm -f \"$F.rdb\"; [ $R = 0 ]")
+            lines += [
+                f"OUT={q(out)}; mkdir -p \"$OUT\"",
+                f"F=\"$OUT/{name}-$(date +%Y-%m-%d_%H%M%S).{ext}\"",
+                f"echo \"$(date): dumping {st['type']} {name} → $F\"",
+                f"if {make} && [ -s \"$F.part\" ]; then",
+                "    mv \"$F.part\" \"$F\"; echo \"    ok ($(du -h \"$F\" | cut -f1))\"",
+                f"    ls -1t \"$OUT\"/{name}-*.{ext} 2>/dev/null | tail -n +{keep + 1} | xargs -r rm -f --",
+                "else",
+                f"    rm -f \"$F.part\"; echo \"    FAILED: {st['type']} dump of {name}\"; FAIL=1",
+                "fi", ""]
+        elif st["type"] == "wake":
+            host, port, wait = st["host"], int(st.get("port") or 22), int(st.get("wait") or 180)
+            after = st.get("sleep_after") or ""
+            lines += [
+                f"if timeout 3 bash -c {q(f'</dev/tcp/{host}/{port}')} 2>/dev/null; then",
+                f"    echo \"$(date): {host} is awake\"",
+                "else",
+                f"    echo \"$(date): waking {host} (Wake-on-LAN {st['mac']})\"",
+                "    python3 -c 'import socket,sys; m=bytes.fromhex(sys.argv[1].replace(\":\",\"\").replace(\"-\",\"\")); "
+                "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); "
+                f"[s.sendto(b\"\\xff\"*6+m*16,(sys.argv[2],9)) for _ in range(3)]' {q(st['mac'])} {q(st.get('broadcast') or '255.255.255.255')}",
+                f"    for _i in $(seq 1 {max(1, wait // 5)}); do sleep 5; timeout 3 bash -c {q(f'</dev/tcp/{host}/{port}')} 2>/dev/null && break; done",
+                f"    if timeout 3 bash -c {q(f'</dev/tcp/{host}/{port}')} 2>/dev/null; then",
+                f"        echo \"    {host} is up\"; sleep 10"]
+            if after:   # it was asleep: put it back to sleep when the backup is over (the backup script runs this)
+                lines += [f"        echo {q(after)} > \"${{BM_AFTER_FILE:-${{0%.pre.sh}}.after}}\""]
+            lines += [f"    else echo \"    FAILED: {host} didn't wake up within {wait}s\"; FAIL=1; fi", "fi", ""]
+        elif st["type"] == "vm":
+            lines += vm_step_bash(st) + [""]
+        else:
+            lines += [f"echo \"$(date): running: {st['command'][:80]}\"",
+                      f"bash -c {q(st['command'])} || {{ echo \"    FAILED (exit $?)\"; FAIL=1; }}", ""]
+    if quiesce:   # ▶ Test the steps: nothing backs up, so start them again straight away
+        lines += ['if [[ -n "${BM_PRESTEP_TEST:-}" ]]; then sleep 2; bm_resume_containers "$RESUME"; fi', ""]
+    lines.append("exit $FAIL")
+    return "\n".join(lines) + "\n"
+
+
+VM_COMMIT_SH = r"""#!/usr/bin/env bash
+# backupmanager: merge a VM's live-backup snapshot back into its disks (blockcommit), then remove the overlay files.
+V="virsh -c $1"; vm=$2
+for t in $($V domblklist "$vm" --details | awk '$1=="file" && $2=="disk" {print $3}'); do
+    ov=$($V domblklist "$vm" | awk -v t="$t" '$1==t {print $2}')
+    case "$ov" in *.bm-backup) ;; *) continue ;; esac
+    if $V blockcommit "$vm" "$t" --active --pivot --wait >/dev/null; then
+        rm -f "$ov" 2>/dev/null || sudo -n rm -f "$ov" 2>/dev/null || echo "$(date): remove $ov by hand"
+    else
+        echo "$(date): WARNING: couldn't merge $vm's disk $t back — run: virsh blockcommit $vm $t --active --pivot"
+    fi
+done
+"""
+
+
+def vm_step_bash(st: dict) -> list[str]:
+    """A VM made consistent for the backup: its definition saved, then paused, shut down, or its disks frozen by a
+    live disk-only snapshot (the backup reads the frozen disks while the VM keeps running on an overlay). The backup
+    script undoes it when it ends — however it ends."""
+    q = shlex.quote
+    vm, uri, mode = st["vm"], st.get("uri") or "qemu:///system", st.get("mode", "snapshot")
+    V = f"virsh -c {q(uri)}"
+    out = st.get("folder") or ""
+    L = [f'echo "$(date): VM {vm}: making a consistent copy ({mode})"']
+    if out:
+        L += [f"mkdir -p {q(out)} && {V} dumpxml {q(vm)} > {q(out + '/' + vm + '.xml')} || "
+              f"echo \"    WARNING: couldn't save {vm}'s definition\""]
+    L += [f'if [[ "$({V} domstate {q(vm)} 2>/dev/null)" != running ]]; then',
+          f'    echo "    {vm} isn\'t running — its disks are already still"']
+    if mode == "pause":
+        L += [f"elif {V} suspend {q(vm)} >/dev/null; then",
+              f"    printf '%s\\n' {q('-c bash ' + V + ' resume ' + q(vm))} >> \"$RESUME\"; echo \"    paused\"",
+              f'else echo "    FAILED: couldn\'t pause {vm}"; FAIL=1; fi']
+    elif mode == "shutdown":
+        L += [f"elif {V} shutdown {q(vm)} >/dev/null; then",
+              f'    for _i in $(seq 1 60); do [[ "$({V} domstate {q(vm)})" == "shut off" ]] && break; sleep 3; done',
+              f'    if [[ "$({V} domstate {q(vm)})" == "shut off" ]]; then',
+              f"        printf '%s\\n' {q('-c bash ' + V + ' start ' + q(vm))} >> \"$RESUME\"; echo \"    shut down\"",
+              f'    else echo "    FAILED: {vm} didn\'t shut down within 3 minutes"; FAIL=1; fi',
+              f'else echo "    FAILED: couldn\'t shut {vm} down"; FAIL=1; fi']
+    else:
+        L += ["else",
+              '    VMC="${RESUME%.resume}.vm-commit.sh"',
+              f"    printf '%s' {q(VM_COMMIT_SH)} > \"$VMC\"",
+              f'    AG=""; {V} qemu-agent-command {q(vm)} \'{{"execute":"guest-ping"}}\' >/dev/null 2>&1 && AG=--quiesce',
+              f"    if {V} snapshot-create-as {q(vm)} bm-backup --disk-only --atomic --no-metadata $AG >/dev/null; then",
+              f"        printf '%s\\n' \"-c bash bash $VMC {q(uri)} {q(vm)}\" >> \"$RESUME\"",
+              '        echo "    disks frozen (live snapshot${AG:+, file systems quiesced by the guest agent})"',
+              f'    else echo "    FAILED: couldn\'t snapshot {vm} (qcow2 / raw file disks only)"; FAIL=1; fi',
+              "fi"]
+    return L
+
+
+def vm_disks(name: str, uri: str = "qemu:///system") -> list[str]:
+    rc, out = _run_quiet(["virsh", "-c", uri, "domblklist", name, "--details"], timeout=20)
+    return [p.split()[3] for p in out.splitlines()[2:] if rc == 0 and len(p.split()) >= 4 and p.split()[1] == "disk"
+            and p.split()[0] in ("file", "block")]
+
+
+def install_pre_hook(kind: str, job: dict) -> tuple[bool, str]:
+    """Write (or remove) a job's pre-backup steps. Backrest jobs run as root, so theirs are root-owned."""
+    steps = job.get("pre_steps") or []
+    path = pre_hook_path(kind, job)
+    strict = Path(str(path)[:-3] + ".strict")
+    if kind == "backrest":
+        if not steps:
+            subprocess.run(["sudo", "-n", "rm", "-f", str(path), str(strict)], capture_output=True)
+            return True, "No pre-backup steps."
+        ok, err = _sudo_install_file(pre_hook_script(steps, "docker" if shutil.which("docker") else "podman"),
+                                     path, "0700")
+        if ok:
+            if job.get("pre_strict"):
+                _sudo_install_file("", strict, "0600")
+            else:
+                subprocess.run(["sudo", "-n", "rm", "-f", str(strict)], capture_output=True)
+        return ok, err or f"Saved {len(steps)} step(s)."
+    if not steps:
+        path.unlink(missing_ok=True)
+        strict.unlink(missing_ok=True)
+        return True, "No pre-backup steps."
+    HOOKS_DIR.mkdir(parents=True, exist_ok=True)
+    path.write_text(pre_hook_script(steps, container_cli_plain() or "docker"))
+    path.chmod(0o700)
+    if job.get("pre_strict"):
+        strict.write_text("")
+    else:
+        strict.unlink(missing_ok=True)
+    return True, f"Saved {len(steps)} step(s)."
+
+
+def add_pre_hook_to_scripts(sudo: bool = False) -> int:
+    """Older generated scripts don't call pre-backup steps yet: add the call (it does nothing without steps)."""
+    n = 0
+    if not sudo:
+        for f in list(SCRIPTS_DIR.glob("restic-backup-*.sh")) + [x for e in ("borg", "kopia", "tar")
+                                                                  for x in SCRIPTS_DIR.glob(f"{e}-backup-*.sh")]:
+            try:
+                t = f.read_text()
+                if "\nOK_REPOS=()\n" not in t or "LIMITS=" in t:
+                    continue
+                if "PRE_HOOK=" in t:   # an earlier version added only the pre-backup steps
+                    i = t.index("# Steps that run before the backup")
+                    lim = str(HOOKS_DIR / f"{f.stem}.limits.sh")
+                    f.write_text(t[:i] + f'LIMITS="{lim}"\nif [[ -f "$LIMITS" ]]; then . "$LIMITS"; fi\n' + t[i:])
+                    gen_rehash(f, t)
+                    n += 1
+                    continue
+                snippet = pre_hook_bash(str(HOOKS_DIR / f"{f.stem}.pre.sh"))
+                i = t.index("\nOK_REPOS=()\n") + 1
+                f.write_text(t[:i] + snippet + "\n" + t[i:])
+                gen_rehash(f, t)
+                n += 1
+            except (OSError, ValueError):
+                continue
+        return n
+    for f in ROOT_LIB_DIR.glob("backupmanager-backrest-*.sh") if ROOT_LIB_DIR.is_dir() else []:
+        rc, t = _run_quiet(["sudo", "-n", "cat", str(f)], timeout=10)
+        marker = "\nunshare --mount"
+        if rc != 0 or "PRE_HOOK=" in t or marker not in t:
+            continue
+        name = f.stem[len("backupmanager-backrest-"):]
+        snippet = pre_hook_bash(str(BR_SECRET_DIR / f"{name}.pre.sh")).replace(
+            'log_line "', 'echo "$(date): ').replace("log_line '", "echo '")
+        i = t.index(marker) + 1
+        ok, _e = _sudo_install_file(t[:i] + snippet + "\n" + t[i:], f, "0700")
+        n += ok
+    return n
+
+
+# --- repository checks ---
+CHECK_DEFAULT_SCHEDULE = "*-*-01 03:30:00"   # monthly, like Backrest's default
+
+
+def check_unit_base(kind: str, job: dict) -> str:
+    return f"backupmanager-check-{job_stem(kind, job)}"
+
+
+def check_script(kind: str, job: dict, state: dict) -> str:
+    """A script that verifies a job's repositories and reports problems to Discord."""
+    q = shlex.quote
+    c = job.get("check") or {}
+    pct = max(0, min(100, int(c.get("percent", 5) or 0)))
+    base = check_unit_base(kind, job)
+    if kind == "backrest":
+        log_dir, webhook = BR_LOG_DIR, (state.get("discord_webhook", "") if notify_forced(state)
+                                        else job.get("webhook", ""))
+    else:
+        log_dir = RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind)
+        webhook = job_webhook(state, job)
+    head = [
+        "#!/usr/bin/env bash",
+        f"# backupmanager: repository check for {kind} job '{job['name']}'",
+        "set -o pipefail",
+        f"LOG_DIR={q(str(log_dir))}; mkdir -p \"$LOG_DIR\"",
+        f"LOG=\"$LOG_DIR/check-{job_stem(kind, job)}-$(date +%Y-%m-%d_%H-%M-%S).log\"",
+        "exec > >(tee -a \"$LOG\") 2>&1",
+        f"WEBHOOK={q(webhook or '')}",
+        bm_tag_bash("Repository check", f"{kind} {job['name']}"),
+        "notify() { [ -z \"$WEBHOOK\" ] && return 0; command -v curl >/dev/null || return 0;",
+        "  curl -s -m 20 -H 'Content-Type: application/json' -X POST \"$WEBHOOK\" "
+        "-d \"$(bm_tag \"{\\\"embeds\\\":[{\\\"title\\\":\\\"$1\\\",\\\"description\\\":\\\"$2\\\",\\\"color\\\":15158332}]}\")\" "
+        ">/dev/null 2>&1; }",
+        "FAILED=()",
+        f"echo \"=== $(date) — checking {kind} job '{job['name']}' ===\"",
+    ]
+    body: list[str] = []
+    if kind == "backrest":
+        secret = BR_SECRET_DIR / job["name"]
+        body += [f"export RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')} RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}",
+                 f"[ -f {q(str(secret) + '.env')} ] && {{ set -a; . {q(str(secret) + '.env')}; set +a; }}"]
+        if job.get("rclone_conf"):
+            body.append(f"export RCLONE_CONFIG={q(job['rclone_conf'])}")
+        repos = [(job["uri"], None)]
+    else:
+        repos = [(r["repo"], r.get("password_file")) for r in restic_repos(job)]
+    envf = {r["repo"]: r.get("env_file", "") for r in restic_repos(job)} if kind != "backrest" else {}
+    for repo, pf in repos:
+        if envf.get(repo):
+            body.append(f"set -a; [ -f {q(envf[repo])} ] && . {q(envf[repo])}; set +a")
+        if kind in ("restic", "backrest"):
+            env = (f"RESTIC_REPOSITORY={q(repo)}" if not envf.get(repo) else 'RESTIC_REPOSITORY="$RESTIC_REPOSITORY"') \
+                + (f" RESTIC_PASSWORD_FILE={q(pf)}" if pf else "")
+            rflags = " ".join(q(f) for f in job.get("repo_flags", [])) if kind == "backrest" else ""
+            body.append(stale_unlock_bash(str(unlock_flag_path(kind, job)), f"env {env} restic {rflags}".rstrip()))
+            cmd = f"env {env} restic {rflags} check".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
+        elif kind == "borg":
+            benv = (f"env BORG_REPO={q(repo)} BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf or ''))} "
+                    f"BORG_RSH='ssh -o BatchMode=yes' BORG_RELOCATED_REPO_ACCESS_IS_OK=yes")
+            body.append(borg_unlock_bash(str(unlock_flag_path(kind, job)), f"{benv} borg"))
+            cmd = f"{benv} borg check" + (" --verify-data" if c.get("thorough") else "")
+        elif kind == "kopia":
+            cmd = (f"env KOPIA_CONFIG_PATH={q(str(kopia_config_path(job, repo)))} KOPIA_PASSWORD=\"$(cat {q(pf or '')})\" "
+                   f"KOPIA_CHECK_FOR_UPDATES=false kopia snapshot verify --verify-files-percent={pct}")
+        else:  # tar: unpack the newest archive into a temporary folder and count what's in it
+            script = backup_script_path("tar", job["name"])
+            idx = [r["repo"] for r in restic_repos(job)].index(repo) + 1
+            cmd = (f"bash -c {q(f'N=$(REPO_INDEX={idx} {shlex.quote(str(script))} --list | grep -E \"[.]tar\" | sort | tail -n 1); '
+                                 f'[ -n \"$N\" ] || {{ echo \"no archives\"; exit 1; }}; T=$(mktemp -d); '
+                                 f'echo \"unpacking $N to test it…\"; REPO_INDEX={idx} {shlex.quote(str(script))} --restore \"$N\" \"$T\" '
+                                 f'>/dev/null && echo \"ok: $(find \"$T\" -type f | wc -l) files readable\"; R=$?; rm -rf \"$T\"; exit $R')}")
+        body += [f"echo; echo \">>> {repo}\"",
+                 f"if {cmd}; then echo \"✅ {repo}: OK\"; else echo \"❌ {repo}: PROBLEMS FOUND\"; FAILED+=({q(repo)}); fi"]
+    tail = ["echo",
+            "if [ ${#FAILED[@]} -gt 0 ]; then",
+            f"  notify \"❌ Repository check failed — {kind} job {job['name']} on $(hostname)\" \"${{FAILED[*]}}\"",
+            "  echo \"=== RESULT: problems in ${FAILED[*]} ===\"; exit 1",
+            "fi",
+            "echo \"=== RESULT: all repositories OK ===\""]
+    return "\n".join(head + body + tail) + "\n"
+
+
+def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
+    """Write the check script and (when scheduled) its timer. Returns (ok, message, script path)."""
+    base = check_unit_base(kind, job)
+    c = job.get("check") or {}
+    text = check_script(kind, job, state)
+    if kind == "backrest":
+        script = ROOT_LIB_DIR / f"{base}.sh"
+        ok, err = _sudo_install_file(text, script, "0700")
+        if not ok:
+            return False, err, script
+        svc = f"[Unit]\nDescription=backupmanager: repository check ({job['name']})\nAfter=network-online.target\n\n" \
+              f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart={script}\n"
+        tmr = f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={c.get('schedule') or CHECK_DEFAULT_SCHEDULE}\n" \
+              "Persistent=true\nRandomizedDelaySec=30m\n\n[Install]\nWantedBy=timers.target\n"
+        _sudo_install_file(svc, Path(f"/etc/systemd/system/{base}.service"), "0644")
+        if c.get("enabled"):
+            _sudo_install_file(tmr, Path(f"/etc/systemd/system/{base}.timer"), "0644")
+            subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+            r = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", f"{base}.timer"], capture_output=True, text=True)
+            return r.returncode == 0, (r.stderr.strip() or f"Checks scheduled: {c.get('schedule')}."), script
+        subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+        subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer"], capture_output=True)
+        subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+        return True, "Scheduled checks are off.", script
+    SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    script = SCRIPTS_DIR / f"{base}.sh"
+    script.write_text(text)
+    script.chmod(0o700)
+    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    (SYSTEMD_USER_DIR / f"{base}.service").write_text(
+        f"[Unit]\nDescription=backupmanager: repository check ({job['name']})\nAfter=network-online.target\n\n"
+        f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart={script}\n")
+    timer = SYSTEMD_USER_DIR / f"{base}.timer"
+    if c.get("enabled"):
+        timer.write_text(f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={c.get('schedule') or CHECK_DEFAULT_SCHEDULE}\n"
+                         "Persistent=true\nRandomizedDelaySec=30m\n\n[Install]\nWantedBy=timers.target\n")
+        run_systemctl_user("daemon-reload")
+        ok, out = run_systemctl_user("enable", "--now", f"{base}.timer")
+        return ok, (f"Checks scheduled: {c.get('schedule')}." if ok else out), script
+    run_systemctl_user("disable", "--now", f"{base}.timer")
+    timer.unlink(missing_ok=True)
+    run_systemctl_user("daemon-reload")
+    return True, "Scheduled checks are off.", script
+
+
+def last_check_result(kind: str, job: dict) -> str:
+    log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
+    try:
+        logs = sorted(Path(log_dir).glob(f"check-{job_stem(kind, job)}-*.log"))
+    except OSError:
+        return ""
+    if not logs:
+        return "never checked"
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(logs[-1].stat().st_mtime))
+    try:
+        t = logs[-1].read_text(errors="replace")
+    except OSError:
+        return f"last check {when}"
+    if "RESULT: all repositories OK" in t:
+        return f"✅ OK on {when}"
+    if "RESULT: problems" in t:
+        return f"❌ problems found on {when}"
+    return f"⏳ unfinished check from {when}"
+
+

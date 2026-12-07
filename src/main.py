@@ -1,0 +1,146 @@
+def run_self_test() -> int:
+    """Start the app invisibly, open every page, menu and Actions list, and report anything that breaks.
+    Changes nothing: no job is run and nothing is saved."""
+    import asyncio as _aio
+    problems: list[str] = []
+    visited = 0
+
+    async def main() -> None:
+        nonlocal visited
+        global save_state
+        real_save = save_state
+        save_state = lambda *_a, **_k: None   # never write state during the test
+        app = BackupManagerApp()
+        try:
+            async with app.run_test(size=(180, 55)) as pilot:
+                await pilot.pause(1.0)
+                for _cat, tools in CATEGORY_UTILITIES.items():
+                    for label, vid in tools:
+                        try:
+                            app._switch_to_view(vid)
+                            await pilot.pause(0.3)
+                            visited += 1
+                        except Exception as e:
+                            problems.append(f"page {label}: {type(e).__name__}: {e}")
+                try:
+                    app.push_screen(NavMenuModal(app.current_view or "view-home"))
+                    await pilot.pause(0.3)
+                    app.pop_screen()
+                except Exception as e:
+                    problems.append(f"main menu: {type(e).__name__}: {e}")
+                for pid in list(getattr(app, "action_menus", {})):
+                    try:
+                        app._switch_to_view(pid)
+                        await pilot.pause(0.2)
+                        app._open_actions_menu(pid)
+                        await pilot.pause(0.2)
+                        while len(app.screen_stack) > 1:
+                            app.pop_screen()
+                    except Exception as e:
+                        problems.append(f"≡ Actions on {pid}: {type(e).__name__}: {e}")
+                await pilot.pause(0.5)
+        except Exception as e:
+            problems.append(f"app: {type(e).__name__}: {e}")
+        finally:
+            save_state = real_save
+
+    try:
+        _aio.run(main())
+    except Exception as e:
+        problems.append(f"could not start: {type(e).__name__}: {e}")
+    print(f"backupmanager {APP_VERSION} self-test: {visited} page(s) opened.")
+    if problems:
+        print(f"❌ {len(problems)} problem(s):")
+        for pr in problems:
+            print("  - " + pr)
+        return 1
+    print("✅ No problems found (stylesheet, pages, main menu, Actions menus).")
+    return 0
+
+
+if __name__ == "__main__":
+    if "--lab" in sys.argv[1:] or Path(sys.argv[0]).name.startswith("backupmanager-lab"):
+        _ok, _why = lab_env_ok()
+        if not _ok:
+            print(f"🧪 backupmanager-lab refuses to start: {_why}.\n\nThe practice-lab version only runs inside the "
+                  "lab's throw-away virtual machines, so its exercises (formatting disks, making pools, wiping "
+                  "machines) can never reach a real computer.\nTo build the lab: run backupmanager normally and "
+                  "open 🧪 Practice Lab.", file=sys.stderr)
+            sys.exit(2)
+        LAB_MODE = True
+        _st = load_state()
+        _st["plugins_enabled"] = sorted(set(_st.get("plugins_enabled") or []) | {
+            "rclone", "restic", "borg", "ssh", "zfs", "btrfs", "disks", "docker"})
+        save_state(_st)
+        refresh_hidden_views(_st)
+    if DEMO:
+        BR_LOG_DIR = HOME / "var-log-backupmanager"       # root folders: inside the demo home too
+        BR_SECRET_DIR = HOME / "etc-backupmanager"
+        ROOT_LIB_DIR = HOME / "usr-local-lib-backupmanager"
+        demo_seed()
+        install_demo_fakes()
+        if "--screenshots" in sys.argv[1:]:
+            _i = sys.argv.index("--screenshots")
+            _dir = Path(os.path.expanduser((sys.argv[_i + 1:] + ["backupmanager-screenshots"])[0])).absolute() \
+                if len(sys.argv) > _i + 1 and not sys.argv[_i + 1].startswith("-") else Path.cwd() / "backupmanager-screenshots"
+            print(f"🎬 Demo screenshots → {_dir}")
+            _n = asyncio.run(_take_screenshots(_dir))
+            print(f"🎬 {_n} screenshots saved (SVG — open in a browser; plus status-page.html).")
+            sys.exit(0 if _n else 1)
+    if "--self-test" in sys.argv[1:]:
+        sys.exit(run_self_test())
+    _cli = [a for a in sys.argv[1:] if a != "--bootstrapped"]
+    if _cli and _cli[0] in CLI_CMDS:
+        sys.exit(run_cli(_cli))
+    install_plain_symbols()
+    PLAIN_SYMBOLS = bool(load_state().get("plain_symbols")) or os.environ.get("BM_PLAIN") == "1"
+    if "--watch" in sys.argv[1:]:
+        sys.exit(run_watch())
+    if "--status-web" in sys.argv[1:]:
+        sys.exit(run_status_web())
+    for _flag, _fn in (("--dr-stage", dr_stage), ("--dr-unstage", dr_unstage), ("--dr-report", run_dr_report),
+                       ("--dr-auto", run_dr_auto), ("--dr-gateway", run_dr_gateway)):
+        if _flag in sys.argv[1:]:
+            _i = sys.argv.index(_flag)
+            sys.exit(_fn(Path(os.path.abspath((sys.argv[_i + 1:] + ["."])[0]))))
+    if "--ai-explain-monitor" in sys.argv[1:]:
+        _st = load_state()
+        _m = next((x for x in _st.get("monitors", []) if x["id"] == (sys.argv[sys.argv.index("--ai-explain-monitor") + 1:]
+                                                                    + [""])[0]), None)
+        if _m:
+            ai_auto_explain(_st, f"{_m['name']} is down", ai_monitor_context(_m))
+        sys.exit(0)
+    if "--health-alerts" in sys.argv[1:]:
+        sys.exit(run_health_alerts())
+    if "--restore-drill" in sys.argv[1:]:
+        _i = sys.argv.index("--restore-drill")
+        _a = sys.argv[_i + 1:] + ["", ""]
+        sys.exit(run_restore_drill(_a[0], _a[1]))
+    if "--notify" in sys.argv[1:]:
+        _i = sys.argv.index("--notify")
+        _a = sys.argv[_i + 1:] + ["", "", "", "", ""]
+        _st = load_state()
+        _ok = _a[1] == str(COLOR_OK)
+        # Discord already got it from the script itself; send to the other channels
+        send_notifications(_st, _a[0], _a[2], ok=_ok, discord=False, is_success_event=_ok, source=_a[3],
+                           detail=_a[4])
+        checkin_send("ok" if _ok else "fail" if _a[1] == "15158332" else "", _a[3],
+                     re.sub(r" on \S+$", "", _a[4]))
+        write_prom_metrics(_st)
+        with contextlib.suppress(Exception):
+            anomaly_alerts(_st)
+        if _a[1] == "15158332":
+            _hit = find_job_by_detail(_st, f"{_a[0]} {_a[4]}")
+            if _hit:
+                with contextlib.suppress(Exception):
+                    ai_auto_explain(_st, _hit[1].get("plan_id") or _hit[1]["name"], ai_job_context(*_hit))
+        sys.exit(0)
+    if "--run-config-backup" in sys.argv[1:]:
+        _i = sys.argv.index("--run-config-backup")
+        sys.exit(run_scheduled_config_backup(sys.argv[_i + 1] if len(sys.argv) > _i + 1 else ""))
+    app = BackupManagerApp()
+    app.run()
+    if getattr(app, "restart_after_exit", False):
+        # Start the freshly installed version (through the bootstrap, in case it needs new packages).
+        script = str(running_script_path())
+        os.execv(sys.executable, [sys.executable, script, *[a for a in sys.argv[1:] if a != "--bootstrapped"]])

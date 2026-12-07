@@ -1,0 +1,941 @@
+    # --- SYNC JOBS (app side) ---
+    def _selected_sync_job(self, quiet: bool = False) -> dict | None:
+        st = self.query_one("#syncs-table", DataTable)
+        jobs = self.state.get("syncs", [])
+        if st.cursor_row is not None and 0 <= st.cursor_row < len(jobs):
+            return jobs[st.cursor_row]
+        if not quiet:
+            self.set_status("Select a sync job row first.")
+        return None
+
+    def _marker_cell(self, job: dict) -> str:
+        cache = getattr(self, "sync_marker_cache", {})
+        parts = []
+        for loc in [job["source"]] + sync_dests(job):
+            v = cache.get(loc)
+            if v is None and not is_rclone_remote(loc):
+                v = marker_status(loc)["state"]
+            icon = MARKER_ICONS.get(v, "…")
+            parts.append(icon + (" LOST" if v == "lost" else " REPLACED" if v == "replaced" else ""))
+        return f"{parts[0]} · {' '.join(parts[1:])}"
+
+    def _render_syncs_table(self) -> None:
+        st = self.query_one("#syncs-table", DataTable)
+        prev = st.cursor_row
+        st.clear()
+        for j in self.state.get("syncs", []):
+            mode_label = {"bisync": "↔ Two-Way", "copy": "⇢ Copy"}.get(j.get("mode"), "→ One-Way")
+            runs = SYNC_TRIGGER_SHORT.get(j.get("trigger", "manual"), "▶️ Manual")
+            if j.get("trigger") == "realtime":
+                runs += (f" ({SYNC_WATCH_CHOICES[sync_watch_sides(j)].lower()}, "
+                         f"{fmt_duration(sync_timing(self.state, j, 'settle_seconds'))} delay)")
+            if j.get("trigger", "").startswith("cron-"):
+                runs += f" {j.get('schedule', '')}"
+            st.add_row(j.get("label") or j["id"], sync_tool_label(j), mode_label, j["source"], j["dest"], runs,
+                       sync_job_status(j), sync_last_run(j), self._marker_cell(j))
+        if prev is not None and 0 <= prev < len(self.state.get("syncs", [])):
+            st.move_cursor(row=prev)
+
+    def _update_sync_summary_label(self) -> None:
+        jobs = self.state.get("syncs", [])
+        n = {t: sum(1 for j in jobs if j.get("trigger") == t) for t in dict(SYNC_TRIGGERS)}
+        self.query_one("#sync-svc-status-label", Label).update(
+            f"{len(jobs)} job(s): {n['realtime']} real-time, {n['cron-user'] + n['cron-root']} scheduled, "
+            f"{n['manual']} manual · scripts in {sync_scripts_dir(self.state)}")
+
+    def _check_sync_markers(self, announce: bool = False) -> None:
+        locs = sorted({loc for j in self.state.get("syncs", []) for loc in [j["source"]] + sync_dests(j)
+                       if shutil.which("rclone") or not is_rclone_remote(loc)})
+        if not locs:
+            self._render_syncs_table()
+            if announce:
+                self.notify("No sync jobs use a .sync marker yet.", title=".sync markers")
+            return
+        self.set_status(f"🔍 Checking .sync markers in {len(locs)} location(s)…")
+        if announce:
+            self.notify(f"Checking {len(locs)} location(s)…", title=".sync markers", timeout=3)
+        self._sync_marker_worker(locs, announce)
+
+    @work(thread=True, exclusive=True, group="sync-markers")
+    def _sync_marker_worker(self, locs: list[str], announce: bool = False) -> None:
+        # upgrade=True: markers that are present but not recorded yet get recorded now.
+        def progress(done: int, total: int, loc: str) -> None:
+            self.call_from_thread(self.set_status, f"🔍 Checking .sync markers… {done}/{total} ({loc})")
+
+        res = check_markers(locs, upgrade=True, progress=progress)
+        results = {loc: st["state"] for loc, st in res.items()}
+        errors = {loc: st["marker"].get("error", "") for loc, st in res.items() if st["state"] == "unknown"}
+        self.call_from_thread(self._sync_markers_checked, results, announce, errors)
+
+    def _sync_markers_checked(self, results: dict, announce: bool = False, errors: dict | None = None) -> None:
+        self.sync_marker_cache = {**getattr(self, "sync_marker_cache", {}), **results}
+        if self.current_view == "view-syncs":
+            self._render_syncs_table()
+        bad = [loc for loc, v in results.items() if v in ("lost", "replaced")]
+        missing = [loc for loc, v in results.items() if v == "missing"]
+        unknown = [loc for loc, v in results.items() if v == "unknown"]
+        ok = sum(1 for v in results.values() if v == "ok")
+        if bad:
+            msg = (f"🚫 .sync marker LOST or REPLACED in: {', '.join(bad)} — those jobs are blocked. If a drive or "
+                   "mount dropped off, reconnect it and Re-check; otherwise see 🛟 Lost .sync Markers….")
+        elif missing:
+            msg = f"⚠️ No .sync marker in: {', '.join(missing)}"
+        else:
+            msg = f"✅ All {ok} .sync marker(s) checked and OK."
+        if unknown:
+            msg += " ⚠️ Couldn't check: " + "; ".join(f"{loc} ({(errors or {}).get(loc, '?')})" for loc in unknown)
+        self.set_status(msg)
+        if announce:
+            summary = (f"{ok} OK · {len(missing)} missing · {len(bad)} lost/replaced · {len(unknown)} couldn't check")
+            self.notify(msg if (bad or missing or unknown) else summary, title=".sync markers",
+                        severity="error" if bad else "warning" if (missing or unknown) else "information",
+                        timeout=12 if (bad or unknown) else 6)
+
+    def _validate_sync_job(self, res: dict, editing: dict | None) -> str | None:
+        why = ssh_policy_problem([res["source"]] + sync_dests(res))
+        if why:
+            return why
+        problem = sync_loop_problem(res["source"], sync_dests(res), self.state.get("mounts", []))
+        if problem:
+            return problem
+        for j in self.state.get("syncs", []):
+            if j is editing:
+                continue
+            if j["source"] == res["source"] and set(sync_dests(j)) & set(sync_dests(res)):
+                return f"Job '{j.get('label') or j['id']}' already syncs {res['source']} to that destination."
+        return None
+
+    def _open_sync_editor(self, existing: dict | None = None, prefill: dict | None = None) -> None:
+        def handle(res: dict | None) -> None:
+            if res:
+                self._save_sync_job(res, existing)
+                if self.current_view == "view-rsync":
+                    self.refresh_rsync_page()
+
+        self.push_screen(SyncJobModal(existing=existing, remotes=self.remotes_list, prefill=prefill,
+                                      validate=lambda r: self._validate_sync_job(r, existing)), handle)
+
+    def _save_sync_job(self, res: dict, existing: dict | None) -> None:
+        create_marker = res.pop("create_marker", False)
+        trigger = res["trigger"]
+        need = {"realtime": ["inotifywait"], "cron-user": ["cron"], "cron-root": ["cron", "sudo"]}.get(trigger, [])
+        locs = [res["source"]] + sync_dests(res)
+        if any(is_rclone_remote(x) for x in locs):
+            need.append("rclone")
+        if res.get("tool") == "rsync":
+            need += ["rsync"] + (["ssh"] if any(is_ssh_location(x) for x in locs) else [])
+        note = ""
+        if need and not self.require_dep_ids(need, f"Sync job ({SYNC_TRIGGER_SHORT[trigger]})"):
+            res["trigger"] = "manual"
+            note = (f" Saved as manual for now — install what's missing (see the prompt), then Edit the job and "
+                    f"choose {SYNC_TRIGGER_SHORT[trigger]} again.")
+        if res["trigger"] == "cron-root" or (existing or {}).get("trigger") == "cron-root":
+            if not self._prime_sudo():
+                self.set_status("Root-scheduled jobs need sudo; nothing was changed.")
+                return
+        old = dict(existing) if existing else None
+        if existing:
+            existing.update(res)
+            job = existing
+        else:
+            job = {**res}
+            job["id"] = make_sync_id(job, {j["id"] for j in self.state["syncs"]})
+            self.state["syncs"].append(job)
+            self.set_timer(1.5, lambda: self._offer_sync_merge(job["id"]))
+            self.set_timer(1.0, lambda: self._crypt_offer_sync(job))
+        save_state(self.state)
+        self.set_status(f"⏳ Saving sync job {job['id']}…")
+        self._sync_save_worker(job, old, create_marker, note)
+
+    @work(thread=True, group="sync-save")
+    def _sync_save_worker(self, job: dict, old: dict | None, create_marker: bool, note: str) -> None:
+        marker_errs = []
+        install_pre_hook("sync", job)
+        if create_marker:
+            for loc in [job["source"]] + sync_dests(job):
+                ok, err = ensure_sync_marker(loc, self.state.get("mounts", []), create_folder=True)
+                if not ok:
+                    marker_errs.append(f"{loc}: {err}")
+        ok, msg = apply_sync_job(self.state, job, old)
+        cron_warn = job.get("trigger", "").startswith("cron-") and not cron_daemon_running()
+        if job.get("mode") == "bisync" and not job.get("download_hash"):
+            for loc in [job["source"]] + sync_dests(job):
+                lim = remote_compare_limits(loc)
+                if not lim["modtime"] and not lim["hash"]:
+                    note += (f" ⚠️ {split_remote_spec(loc)[0]} can't tell rclone modification times or checksums, so "
+                             "two-way sync only notices new, deleted or resized files there (and 'newer wins' "
+                             "can't apply). Edit the job and tick 'compare files by checksum' to catch every edit.")
+                    break
+        self.call_from_thread(self._sync_saved, job, ok, msg, marker_errs, note, cron_warn)
+
+    def _sync_saved(self, job: dict, ok: bool, msg: str, marker_errs: list[str], note: str, cron_warn: bool) -> None:
+        save_state(self.state)
+        self.refresh_all()
+        self._check_sync_markers()
+        if self.log_streaming:
+            self.restart_log_stream()
+        extra = ""
+        if marker_errs:
+            extra += " ⚠️ Couldn't create .sync marker(s): " + "; ".join(marker_errs)
+        if cron_warn:
+            extra += (" ⚠️ No cron daemon is running, so the schedule won't fire — start it with "
+                      "'sudo systemctl enable --now cron' (or crond).")
+        self.set_status((f"✅ Saved {job['id']}: {msg}" if ok else f"⚠️ {job['id']}: {msg}") + note + extra)
+        if ok and job.get("trigger") == "realtime":
+            self._verify_unit_started(sync_unit_name(job))
+
+    # --- LOST / REPLACED .sync MARKERS ---
+    def _open_lost_markers(self) -> None:
+        n = len(marker_locations(self.state))
+        if not n:
+            self.notify("No sync or backup job uses a .sync marker yet.", title="Lost .sync markers")
+            return
+        self.set_status(f"🔍 Checking {n} .sync marker location(s) used by sync and backup jobs…")
+        self.notify(f"Checking {n} location(s)… the list opens when done.", title="Lost .sync markers", timeout=4)
+        self._lost_markers_worker()
+
+    @work(thread=True, exclusive=True, group="sync-markers")
+    def _lost_markers_worker(self) -> None:
+        uses = marker_locations(self.state)
+        mounts = self.state.get("mounts", [])
+        locs = [loc for loc in uses if shutil.which("rclone") or not is_rclone_remote(loc)]
+
+        def progress(done: int, total: int, loc: str) -> None:
+            self.call_from_thread(self.set_status, f"🔍 Checking .sync markers… {done}/{total} ({loc})")
+
+        checked = check_markers(locs, upgrade=True, progress=progress)
+        items, states, overview = [], {}, []
+        for loc in locs:
+            st = checked[loc]
+            used_by = uses[loc]
+            states[loc] = st["state"]
+            overview.append({"location": loc, "state": st["state"], "uses": used_by,
+                             "note": "" if st["state"] in ("ok", "lost", "replaced", "missing")
+                             else st["marker"].get("error", "")})
+            if st["state"] not in ("lost", "replaced"):
+                continue
+            items.append({
+                "location": loc, "state": st["state"], "uses": used_by,
+                "why": marker_problem_text(st),
+                "diag": marker_diagnostics(loc, mounts, st),
+                "problem": unmounted_drive_problem(loc, mounts, st.get("pin")),
+                "oneway": oneway_jobs_from(self.state, loc),
+            })
+        self.call_from_thread(self._lost_markers_found, items, states, overview)
+
+    def _lost_markers_found(self, items: list[dict], states: dict, overview: list[dict]) -> None:
+        self.sync_marker_cache = {**getattr(self, "sync_marker_cache", {}), **states}
+        if self.current_view == "view-syncs":
+            self._render_syncs_table()
+        self.set_status(f"🚫 {len(items)} location(s) with a lost or replaced .sync marker." if items
+                        else "✅ No lost or replaced .sync markers — every recorded marker is where it was.")
+
+        def handle(chosen: list[tuple[str, bool]] | None) -> None:
+            if chosen:
+                self.set_status(f"⏳ Re-establishing {len(chosen)} .sync marker(s)…")
+                self._reestablish_worker(chosen)
+
+        self.push_screen(LostMarkersModal(items, overview), handle)
+
+    @work(thread=True, group="sync-save")
+    def _reestablish_worker(self, chosen: list[tuple[str, bool]]) -> None:
+        done, errs, baselines = [], [], 0
+        for loc, allow_moved in chosen:
+            ok, err = reestablish_marker(loc, self.state.get("mounts", []), allow_moved=allow_moved)
+            if ok:
+                done.append(loc)
+                baselines += reset_bisync_baselines(self.state, loc)
+            else:
+                errs.append(f"{loc}: {err}")
+        self.call_from_thread(self._reestablished, done, errs, baselines)
+
+    def _reestablished(self, done: list[str], errs: list[str], baselines: int) -> None:
+        self.refresh_all()
+        self._check_sync_markers()
+        msg = f"✅ New .sync marker in: {', '.join(done)}" if done else "Nothing re-established"
+        if baselines:
+            msg += f"; {baselines} two-way job(s) will rebuild their baseline on the next run (nothing deleted)"
+        if errs:
+            msg += ". ⚠️ " + "; ".join(errs)
+        self.set_status(msg + ".")
+
+    def _create_sync_markers(self, jobs: list[dict], reapply: bool) -> None:
+        if not jobs:
+            self.set_status("No sync jobs yet.")
+            return
+        if reapply and any(j.get("trigger") == "cron-root" for j in jobs) and not self._prime_sudo():
+            jobs = [j for j in jobs if j.get("trigger") != "cron-root"]
+        self.set_status("🧷 Creating missing .sync markers…")
+        self._sync_markers_create_worker(jobs, reapply)
+
+    @work(thread=True, group="sync-save")
+    def _sync_markers_create_worker(self, jobs: list[dict], reapply: bool) -> None:
+        made, errs = [], []
+        mounts = self.state.get("mounts", [])
+        for loc in dict.fromkeys(loc for j in jobs for loc in [j["source"]] + sync_dests(j)):
+            st = marker_status(loc, upgrade=True)["state"]
+            if st == "ok":
+                continue
+            # Only folders that never had a marker, and only folders that already exist: this button
+            # must not paper over a drive that dropped off.
+            ok, err = ensure_sync_marker(loc, mounts, create_folder=False)
+            (made if ok else errs).append(loc if ok else f"{loc}: {err}")
+        if reapply:
+            migrate_legacy_sync_setup(self.state)
+            for j in jobs:
+                ok, msg = apply_sync_job(self.state, j, dict(j))
+                if not ok:
+                    errs.append(f"{j['id']}: {msg}")
+        self.call_from_thread(self._sync_markers_created, made, errs, reapply)
+
+    def _sync_markers_created(self, made: list[str], errs: list[str], reapply: bool) -> None:
+        save_state(self.state)
+        self.refresh_all()
+        self._check_sync_markers()
+        msg = f"✅ Created {len(made)} .sync marker(s)" if made else "✅ Every side already had its .sync marker"
+        if reapply:
+            msg += "; regenerated every job's script and trigger"
+        if errs:
+            msg += ". ⚠️ " + "; ".join(errs)
+        self.set_status(msg + ".")
+
+    def _apply_sync_jobs_worker(self, pairs: list[tuple[dict, dict]], verb: str) -> None:
+        self.set_status(f"⏳ {verb} {len(pairs)} sync job(s)…")
+        self._apply_sync_jobs_thread(pairs, verb)
+
+    @work(thread=True, group="sync-save")
+    def _apply_sync_jobs_thread(self, pairs: list[tuple[dict, dict]], verb: str) -> None:
+        errs = []
+        for job, old in pairs:
+            ok, msg = apply_sync_job(self.state, job, old)
+            if not ok:
+                errs.append(f"{job['id']}: {msg}")
+        self.call_from_thread(self._sync_jobs_applied, len(pairs), errs, verb)
+
+    def _sync_jobs_applied(self, n: int, errs: list[str], verb: str) -> None:
+        save_state(self.state)
+        self.refresh_all()
+        if self.log_streaming:
+            self.restart_log_stream()
+        self.set_status(f"✅ {verb} {n} sync job(s)." if not errs else f"⚠️ {verb}: " + "; ".join(errs))
+
+    @work(thread=True, group="verify-unit")
+    def _verify_unit_started(self, unit: str) -> None:
+        """A unit that fails right after starting: show the user why (from the journal)."""
+        time.sleep(4)
+        _, state = run_systemctl_user("is-active", unit)
+        if state in ("active", "activating"):
+            return
+        try:
+            res = subprocess.run(["journalctl", "--user", "-u", unit, "-n", "40", "--no-pager", "-o", "cat"],
+                                 capture_output=True, text=True, timeout=10)
+            journal = res.stdout.strip() or res.stderr.strip()
+        except Exception as e:
+            journal = str(e)
+        _, status = run_systemctl_user("status", "--no-pager", "-n", "0", unit)
+        text = (f"{unit} is '{state or 'inactive'}' a few seconds after starting.\n\n"
+                f"--- systemctl --user status ---\n{status}\n\n--- last journal lines ---\n{journal or '(none)'}")
+        self.call_from_thread(lambda: self.push_screen(ResticSnapshotsModal(f"⚠️ {unit} didn't start", text)))
+
+    def _startup_sync_and_mount_fixes(self) -> None:
+        notes = migrate_legacy_sync_setup(self.state)
+        renamed = fix_mount_unit_names(self.state)
+        if renamed:
+            notes.append("renamed mount unit(s): " + ", ".join(renamed))
+        if notes:
+            self.refresh_all()
+            self.set_status("🔧 " + "; ".join(notes))
+
+    def refresh_active_jobs_table(self) -> None:
+        # Scanning /proc and querying each rclone's stats endpoint happens in a thread.
+        self._active_jobs_worker()
+
+    @work(thread=True, exclusive=True, group="active-jobs")
+    def _active_jobs_worker(self) -> None:
+        jobs = get_active_sync_jobs()
+        self.call_from_thread(self._render_active_jobs, jobs)
+
+    def _render_active_jobs(self, jobs: list[dict]) -> None:
+        ajt = self.query_one("#active-jobs-table", DataTable)
+        prev_row = ajt.cursor_row
+        self.active_jobs = jobs
+        ajt.clear()
+
+        if not self.active_jobs:
+            ajt.add_row("-", "No sync jobs currently running", "-", "-", "-", "-", "-", "Idle")
+            return
+
+        for job in self.active_jobs:
+            ajt.add_row(
+                str(job["pid"]),
+                job["source"],
+                job["dest"],
+                job["progress"],
+                job["speed"],
+                job["eta"],
+                job["elapsed"],
+                job["activity"],
+            )
+
+        if prev_row is not None and 0 <= prev_row < len(self.active_jobs):
+            ajt.move_cursor(row=prev_row)
+
+    @work
+    async def stop_jobs_worker(self, jobs_to_stop: list[dict]) -> None:
+        if not jobs_to_stop:
+            self.set_status("No active sync jobs to stop.")
+            return
+
+        pids_str = ", ".join(str(j["pid"]) for j in jobs_to_stop)
+        self.set_status(f"⏳ Sending safe SIGINT to sync job(s) PID {pids_str} (cleaning partial files)...")
+
+        results = await asyncio.gather(
+            *(safely_terminate_sync_job(j) for j in jobs_to_stop)
+        )
+        self.refresh_active_jobs_table()
+
+        ok_count = sum(1 for ok, _ in results if ok)
+        last_msg = results[-1][1] if results else ""
+        if ok_count == len(results):
+            self.set_status(f"✅ {last_msg}")
+        else:
+            self.set_status(f"⚠️ Stopped {ok_count}/{len(results)} jobs: {last_msg}")
+
+    def _build_log_unit_options(self) -> list[tuple[str, str]]:
+        options = [
+            ("All Rclone & Backup Services", "ALL"),
+        ]
+        for j in self.state.get("syncs", []):
+            if j.get("trigger") == "realtime":
+                options.append((sync_unit_name(j), sync_unit_name(j)))
+        for m in self.state["mounts"]:
+            svc = m.get("unit_name") or f"rclone-mount-{m['name']}.service"
+            options.append((svc, svc))
+        for rj in self.state.get("restic_jobs", []):
+            rsvc = f"restic-backup-{rj['name']}.service"
+            options.append((rsvc, rsvc))
+        for bj in self.state.get("backup_jobs", []):
+            bsvc = f"{backup_unit_base(bj['engine'], bj['name'])}.service"
+            options.append((bsvc, bsvc))
+        return options
+
+    def refresh_all(self) -> None:
+        rt = self.query_one("#remotes-table", DataTable)
+        rt.clear()
+        self.remotes_list = get_rclone_remotes_detailed()
+        for r in self.remotes_list:
+            deps = find_remote_dependents(self.state, r["name"])
+            usage_parts = []
+            if deps["mounts"]:
+                usage_parts.append(f"{len(deps['mounts'])} mount(s)")
+            if deps["syncs"]:
+                usage_parts.append(f"{len(deps['syncs'])} sync(s)")
+            if deps["restic"]:
+                usage_parts.append(f"{len(deps['restic'])} restic")
+            if deps["backups"]:
+                usage_parts.append(f"{len(deps['backups'])} kopia/tar")
+            usage_str = ", ".join(usage_parts) if usage_parts else "Unused"
+            rt.add_row(r["name"], r["type"], usage_str)
+        self._show_remote_usage()
+
+        mt = self.query_one("#mounts-table", DataTable)
+        mt.clear()
+        for m in self.state["mounts"]:
+            svc = m.get("unit_name") or f"rclone-mount-{m['name']}.service"
+            scope = m.get("scope", "user")
+            if scope == "system":
+                active_state = run_systemctl_system_status(svc)
+                status_str = f"● {active_state} [sys]" if active_state == "active" else f"○ {active_state} [sys]"
+            else:
+                ok, active_state = run_systemctl_user("is-active", svc)
+                status_str = f"● {active_state}" if ok else f"○ {active_state or 'inactive'}"
+
+            ep_health, ep_detail = check_mount_point_health(m["mount_point"])
+            findings = audit_mount_config(m)
+            if ep_health == "stale":
+                health_str = f"🛑 {ep_detail}"
+            elif findings:
+                health_str = f"⚠️ {len(findings)} suggestion(s)"
+            else:
+                health_str = "✅ Optimized"
+
+            vfs_summary = f"{m.get('vfs_cache_mode', 'full')} / {m.get('cache_size', '10G')}"
+            preset_id = m.get("preset") or detect_mount_preset(m)
+            if preset_id in MOUNT_PRESETS:
+                vfs_summary += " · " + MOUNT_PRESETS[preset_id]["label"].split(" — ")[0].split(" (")[0]
+            mt.add_row(svc, m["remote"], m["mount_point"], vfs_summary, health_str, status_str)
+
+        self._render_syncs_table()
+
+        self._render_restic_table()
+
+        self._update_sync_summary_label()
+
+        self.query_one("#cfg-webhook", Input).value = self.state.get("discord_webhook", "")
+        self.query_one("#cfg-settle", Input).value = str(self.state.get("settle_seconds", 30))
+        self.query_one("#cfg-maxwait", Input).value = str(self.state.get("max_wait_seconds", 300))
+        self.query_one("#cfg-bisync-poll", Input).value = str(self.state.get("bisync_poll_seconds", 900))
+        self.query_one("#cfg-jobs", Input).value = str(self.state.get("max_concurrent_jobs", 4))
+        self.query_one("#cfg-autofix-mounts", Checkbox).value = bool(
+            self.state.get("auto_fix_stale_mounts", True)
+        )
+        self.query_one("#cfg-scripts-dir", Input).value = str(sync_scripts_dir(self.state))
+
+        select = self.query_one("#log-unit-select", Select)
+        options = self._build_log_unit_options()
+        valid_values = {val for _, val in options}
+        if self.selected_log_unit not in valid_values:
+            self.selected_log_unit = "ALL"
+        select.set_options(options)
+        select.value = self.selected_log_unit
+        self.refresh_active_jobs_table()
+        self.refresh_engine_tables()
+        self._refresh_discovery_remotes()
+        if self.current_view == "view-zfs":
+            self.refresh_zfs_tables()
+        elif self.current_view == "view-btrfs":
+            self.refresh_btrfs_tables()
+
+    # --- ONE-SHOT MANUAL SYNC & RESTIC WORKERS ---
+    @work(group="sync-now")
+    async def trigger_manual_sync(self, job: dict, force_resync: bool = False) -> None:
+        script = Path(job.get("script_path") or sync_script_path(self.state, job))
+        if job.get("trigger") != "cron-root" and not script.exists():
+            ok, msg = await asyncio.to_thread(apply_sync_job, self.state, job, dict(job))
+            save_state(self.state)
+            if not ok:
+                self.set_status(f"❌ Couldn't create the job's script: {msg}")
+                return
+            script = Path(job["script_path"])
+        cmd = [str(script)] + (["--resync"] if force_resync else [])
+        if job.get("trigger") == "cron-root":
+            cmd = ["sudo", "-n"] + cmd
+        arrow = "<->" if job.get("mode") == "bisync" else "->"
+        label = "Bisync --resync" if force_resync else f"Sync ({job.get('mode', 'oneway')})"
+        where = f"{job['source']} {arrow} {job['dest']}"
+        self.set_status(f"{label} running: {where} ...")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            _, stderr = await proc.communicate()
+            self.refresh_active_jobs_table()
+            err = stderr.decode("utf-8", errors="replace").strip()
+            if proc.returncode == 0:
+                self.set_status(f"✅ {label} finished: {where} — {sync_last_run(job).split('· ', 1)[-1]}")
+                self._refresh_last_run_column()
+            elif proc.returncode == 4:
+                self.set_status("⏳ Not started: an earlier run of this job is still going (maybe one you stopped "
+                                "the app during). Check ⚡ Active Running Sync Jobs below — stop it there if it's "
+                                "stuck or syncing the wrong folder — then run it again.")
+            elif proc.returncode == 3 and "marker" in err:
+                self.set_status(f"🛑 Skipped — {err.splitlines()[0]}. Use 🧷 Create Missing .sync Markers if "
+                                "that location is correct.")
+            else:
+                self.set_status(f"❌ {label} exited ({proc.returncode}): {(err.splitlines() or ['See Live Logs'])[-1]}")
+        except Exception as e:
+            self.set_status(f"❌ Error launching sync: {e}")
+
+    async def _run_backup_with_progress(self, title: str, cmd: list[str], env: dict, log_dir: Path, slug: str,
+                                        restic: bool, job_key: str = "", repair_key: str = "", detach: bool = True,
+                                        attach_dir: str = "") -> tuple[int, str]:
+        """Run a backup script with a live progress window. (exit code, full output).
+        detach: it runs as its own task (systemd unit + log), so it keeps going when backupmanager is closed and
+        any copy of backupmanager can watch it. attach_dir: watch such a task that's already running."""
+        repos: set[str] = set()
+        if not attach_dir:
+            # ⛔ Something is already using this repository? Starting would only hit its lock — and unlocking
+            # to get past it would break the running one.
+            try:
+                repos = await asyncio.to_thread(repos_of_command, self.state, cmd, env)
+                busy = await asyncio.to_thread(repo_activity, self.state, repos) if repos else []
+            except Exception:  # noqa: BLE001
+                busy = []
+            while busy:
+                watch = next((b for b in busy if b.get("task") or b.get("unit")), None)
+                opts = ([("👀 Watch the one that's running", "watch")] if watch else []) + [
+                    ("⏳ Start this automatically when it's finished", "wait"),
+                    ("⏹ Stop the running one (cleanly), then start this", "stop"),
+                    ("▶ Start anyway (it will wait for — or fail on — the repository lock)", "anyway"),
+                    ("✖ Don't start it", "no")]
+                pick = await self.push_screen_wait(ActionMenuModal(opts, None, (
+                    f"⛔ That repository is busy right now:\n{busy_text(busy)}\n\nStarting \"{title}\" now would "
+                    "just hit its lock. Don't unlock it to get past — that breaks the one that's running.")))
+                if pick == "watch":
+                    if watch.get("task"):
+                        self._attach_task(*watch["task"])
+                    else:
+                        self._watch_unit(watch["unit"])
+                    return 1, "busy"
+                if pick == "wait":
+                    self.notify(f"\"{title}\" starts by itself as soon as the repository is free.",
+                                title="⏳ Waiting", timeout=10)
+                    while busy:
+                        self.set_status(f"⏳ Waiting for the repository to be free before: {title}")
+                        await asyncio.sleep(15)
+                        busy = await asyncio.to_thread(repo_activity, self.state, repos)
+                    self.set_status(f"▶ The repository is free — starting {title}.")
+                    break
+                if pick == "stop":
+                    self.set_status("⏹ Stopping the running job…")
+                    await asyncio.to_thread(stop_busy, self.state, busy)
+                    for _ in range(12):
+                        busy = await asyncio.to_thread(repo_activity, self.state, repos)
+                        if not busy:
+                            break
+                        await asyncio.sleep(5)
+                    if busy:
+                        hard = await self.push_screen_wait(ActionMenuModal([
+                            ("💥 Kill it (it's stuck) — its lock is then broken for you", "kill"),
+                            ("✖ Leave it running and don't start this", "no")], None,
+                            "It didn't stop within a minute:\n" + busy_text(busy)))
+                        if hard != "kill":
+                            return 1, "busy"
+                        await asyncio.to_thread(stop_busy, self.state, busy, True)
+                        await asyncio.sleep(2)
+                        await asyncio.to_thread(self._unlock_after_kill, repos)
+                    busy = []
+                    break
+                if pick == "anyway":
+                    break
+                return 1, "busy"
+        run = {"title": title, "cancelled": False, "proc": None, "pct": None, "status": "Starting…", "tail": [],
+               "job_key": job_key, "task_dir": attach_dir}
+
+        def cancel() -> None:
+            run["cancelled"] = True
+            pr = run["proc"]
+            if pr is not None and pr.returncode is None:
+                if pr.pid:
+                    threading.Thread(target=cancel_process_tree, args=(pr.pid,), daemon=True).start()
+                elif run.get("task_dir"):
+                    m = task_meta(run["task_dir"])
+                    if m.get("unit"):
+                        _run_quiet((["sudo", "-n", "systemctl"] if m.get("sudo") else ["systemctl", "--user"]) +
+                                   ["stop", m["unit"]], timeout=30)
+
+        run["cancel"] = cancel
+        modal = BackupProgressModal(title, cancel)
+        run["modal"] = modal
+        self.push_screen(modal)
+        self._running_jobs = [r for r in getattr(self, "_running_jobs", []) if r["proc"] is None or
+                              r["proc"].returncode is None] + [run]
+        start = time.time()
+        if restic:
+            env = {**env, "RESTIC_PROGRESS_FPS": "0.5"}  # restic prints progress lines even without a terminal
+        out_lines: list[str] = []
+        tdir = attach_dir
+        if not tdir and detach:
+            tdir = await asyncio.to_thread(task_start, title, cmd, env, {
+                "slug": slug, "log_dir": str(log_dir), "restic": restic, "job_key": job_key,
+                "repair_key": repair_key, "repos": sorted(repos)}) or ""
+            run["task_dir"] = tdir
+        if tdir:
+            proc = TaskProc(tdir)
+            start = proc.start
+            m = task_meta(tdir)
+            if not attach_dir and not m.get("sudo") and m.get("unit") and not getattr(self, "_linger_told", False) \
+                    and getattr(self, "bm_session", {}).get("remote") and \
+                    not Path(f"/var/lib/systemd/linger/{getpass_user()}").exists():
+                self._linger_told = True
+                self.notify("It keeps running if you close backupmanager — but logging out of every session on "
+                            "this computer stops it. To keep tasks going after logout: loginctl enable-linger",
+                            title="⏳ Runs in the background", timeout=20)
+        else:
+            try:
+                proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
+                                                            stderr=asyncio.subprocess.STDOUT, env=env)
+            except Exception as e:
+                modal.finish(False, f"❌ Couldn't start: {e}")
+                return 127, str(e)
+            if detach:   # listed for other windows too (watch-only; it stops if this window closes)
+                reg = task_register(title, {"slug": slug, "log_dir": str(log_dir), "restic": restic,
+                                            "job_key": job_key, "repair_key": repair_key, "repos": sorted(repos)})
+                if reg:
+                    try:
+                        (Path(reg) / "pid").write_text(str(proc.pid))
+                    except OSError:
+                        pass
+                    run["task_dir"] = reg
+        run["proc"] = proc
+        run["start"] = start
+        reg_log = None
+        if not tdir and run.get("task_dir"):
+            try:
+                reg_log = open(Path(run["task_dir"]) / "log", "ab")
+            except OSError:
+                reg_log = None
+
+        async def task_reader() -> None:   # a detached task: follow its log file
+            pos, buf = 0, b""
+            logf = Path(tdir) / "log"
+            while True:
+                data = b""
+                try:
+                    with open(logf, "rb") as fh:
+                        fh.seek(pos)
+                        data = fh.read()
+                except OSError:
+                    pass
+                pos += len(data)
+                if data:
+                    buf += data
+                    parts = re.split(rb"[\r\n]", buf)
+                    buf = parts.pop()
+                    out_lines.extend(p.decode("utf-8", "replace") for p in parts if p.strip())
+                    del out_lines[:-5000]
+                elif proc.returncode is not None:
+                    break
+                await asyncio.sleep(0.5)
+            if buf.strip():
+                out_lines.append(buf.decode("utf-8", "replace"))
+
+        async def reader() -> None:
+            assert proc.stdout is not None
+            buf = b""
+            while True:
+                chunk = await proc.stdout.read(4096)
+                if not chunk:
+                    break
+                if reg_log is not None:
+                    try:
+                        reg_log.write(chunk)
+                        reg_log.flush()
+                    except OSError:
+                        pass
+                buf += chunk
+                parts = re.split(rb"[\r\n]", buf)
+                buf = parts.pop()
+                out_lines.extend(p.decode("utf-8", "replace") for p in parts if p.strip())
+            if buf.strip():
+                out_lines.append(buf.decode("utf-8", "replace"))
+
+        task = asyncio.create_task(task_reader() if tdir else reader())
+        log_path = None
+        while not task.done():
+            await asyncio.sleep(1.0)
+            log_path = log_path or newest_log_since(log_dir, slug, start)
+            tail = list(out_lines)
+            if log_path:
+                try:
+                    with open(log_path, "rb") as fh:
+                        fh.seek(max(0, log_path.stat().st_size - 16384))
+                        tail = [ln for ln in fh.read().decode("utf-8", "replace").splitlines() if ln.strip()]
+                except OSError:
+                    pass
+            pct = progress_percent(tail)
+            elapsed = fmt_duration(int(time.time() - start))
+            detail = progress_detail(tail)
+            status = (f"{pct:.1f}% · {detail + ' · ' if detail else ''}running for {elapsed}" if pct is not None else
+                      f"Running for {elapsed}" + (f" · {detail}" if detail else
+                                                  " — waiting for the first progress report…"))
+            if run["cancelled"]:
+                status = f"⏹ Stopping… ({elapsed})"
+            run.update(pct=pct, status=status, tail=tail)
+            modal = run["modal"]
+            if modal.is_attached:
+                modal.set_progress(pct, status, tail)
+            else:
+                self.set_status(f"{title}: " + (f"{pct:.0f}%" if pct is not None else "running")
+                                + f" · {elapsed} — press p to show progress")
+        await task
+        rc = await proc.wait()
+        if reg_log is not None:
+            try:
+                reg_log.close()
+                (Path(run["task_dir"]) / "rc").write_text(str(rc))
+            except OSError:
+                pass
+        if restic and log_path:
+            strip_progress_lines(log_path)
+        elapsed = fmt_duration(int(time.time() - start))
+        final_ok = (rc == 0 or (restic and rc == 3)) and not run["cancelled"]
+        final_msg = (f"⏹ Cancelled after {elapsed}. Nothing half-finished is kept — the next run carries on."
+                     if run["cancelled"] else
+                     f"✅ Finished in {elapsed}." if rc == 0 else
+                     (f"⚠️ Finished in {elapsed}, but some files couldn't be read (see the log)." if restic and rc == 3
+                      else f"❌ Failed after {elapsed} (exit code {rc}) — the last lines are above."))
+        run["final"] = (final_ok, final_msg)
+        modal = run["modal"]
+        if modal.is_attached:
+            modal.finish(final_ok, final_msg)
+        else:
+            self.set_status(f"{title}: {final_msg}")
+        if run["cancelled"] and rc == 0:
+            rc = 130
+        if rc not in (0, 130) and not run["cancelled"] and (repair_key or job_key):
+            self._offer_repair_from_output("\n".join(out_lines), repair_key or job_key)
+        return rc, "\n".join(out_lines)
+
+    def action_show_progress_for(self, run: dict) -> None:
+        modal = BackupProgressModal(run["title"], run["cancel"])
+        run["modal"] = modal
+        self.push_screen(modal)
+        self.call_after_refresh(lambda: modal.set_progress(run["pct"], run["status"], run["tail"]))
+
+    def _foreign_tasks(self) -> list[tuple[str, dict]]:
+        """Detached tasks this window isn't showing yet (started earlier, or by another backupmanager)."""
+        mine = {r.get("task_dir") for r in getattr(self, "_running_jobs", []) if r.get("task_dir")}
+        return [(d, m) for d, m in tasks_running() if d not in mine]
+
+    @work(group="task-attach")
+    async def _attach_task(self, d: str, m: dict) -> None:
+        rc, _o = await self._run_backup_with_progress(m.get("title", "Task"), [], {}, Path(m.get("log_dir") or HOME),
+                                                      m.get("slug", "no-log"), bool(m.get("restic")),
+                                                      m.get("job_key", ""), m.get("repair_key", ""), attach_dir=d)
+        self.set_status(f"{m.get('title', 'Task')}: " + ("✅ done." if rc == 0 else f"finished (exit {rc})."))
+
+    def _tasks_badge(self) -> None:
+        """Top bar, every page: how many backups / restores / repairs are running (any window)."""
+        try:
+            b = self.query_one("#btn-tasks-running", Button)
+        except Exception:
+            return
+        try:
+            n = len(self._all_running(getattr(self, "_badge_units", [])))
+        except Exception:  # noqa: BLE001
+            return
+        b.label = f"⏳ {n} running — p" if n else "⏳"
+        b.set_class(not n, "hidden")
+        self._badge_units_worker()
+        if HAND_EDIT_EVENTS and not isinstance(self.screen, ModalScreen):
+            self._hand_edit_prompt(HAND_EDIT_EVENTS.pop(0))
+
+    @work(thread=True, exclusive=True, group="badge-units")
+    def _badge_units_worker(self) -> None:
+        """Backups systemd started (their timers): counted in the badge without blocking the screen."""
+        try:
+            self._badge_units = running_backup_units(self.state)
+        except Exception:  # noqa: BLE001
+            self._badge_units = []
+
+    def _tasks_notice(self) -> None:
+        try:
+            tasks_cleanup()
+            fl = self._foreign_tasks()
+        except Exception:  # noqa: BLE001
+            return
+        if fl:
+            when = time.strftime("%H:%M", time.localtime(fl[0][1].get("start", 0)))
+            self.notify(f"{fl[0][1].get('title', 'A task')} (started {when})"
+                        + (f" and {len(fl) - 1} more" if len(fl) > 1 else "") + " — still running. Press p to watch.",
+                        title="⏳ Still running", timeout=20)
+
+    def toggle_favorite(self, view_id: str) -> bool:
+        """Add / remove a page from ⭐ Favorites. Returns True when it's now a favorite."""
+        favs = self.state.setdefault("favorites", [])
+        if view_id in favs:
+            favs.remove(view_id)
+            now = False
+        else:
+            favs.append(view_id)
+            now = True
+        save_state(self.state)
+        self._fav_button_refresh(self.current_view)
+        return now
+
+    def _fav_button_refresh(self, view_id: str) -> None:
+        try:
+            b = self.screen_stack[0].query_one("#btn-fav-toggle", Button)
+        except Exception:  # noqa: BLE001
+            return
+        fav = view_id in self.state.get("favorites", [])
+        b.label = "★" if fav else "☆"
+        with contextlib.suppress(Exception):
+                b.tooltip = ("★ In Favorites — click to remove" if fav else
+                         "☆ Add this page to ⭐ Favorites (top of the menu)")
+
+    def action_toggle_fav_page(self) -> None:
+        v = self.current_view or "view-home"
+        now = self.toggle_favorite(v)
+        self.set_status(("⭐ Added to Favorites (top of the menu)." if now else "Removed from Favorites."))
+
+    def _all_running(self, units: list | None = None) -> list[tuple[str, float, str, object]]:
+        """Everything running now, any window: (title, started, detail, open-its-progress function)."""
+        out = []
+        for r in getattr(self, "_running_jobs", []):
+            if r.get("proc") is None or r["proc"].returncode is not None:
+                continue
+            pct = f"{r['pct']:.0f}% · " if isinstance(r.get("pct"), (int, float)) else ""
+            out.append((r["title"], r.get("start") or time.time(), f"{pct}this window",
+                        (lambda r=r: None if r["modal"].is_attached else self.action_show_progress_for(r))))
+        for d, m in self._foreign_tasks():
+            out.append((m.get("title", "Task"), m.get("start") or 0, "started earlier / another window",
+                        (lambda d=d, m=m: self._attach_task(d, m))))
+        if units is None:
+            try:
+                units = running_backup_units(self.state)
+            except Exception:  # noqa: BLE001
+                units = []
+        for u in units:
+            out.append((u["label"], u.get("since") or 0, "started by its timer", (lambda u=u: self._watch_unit(u))))
+        return sorted(out, key=lambda x: x[1])
+
+    def action_show_progress(self) -> None:
+        """Pick any running backup / restore / repair and open its live progress."""
+        allr = self._all_running()
+        if not allr:
+            self.set_status("Nothing is running right now.")
+            return
+        if len(allr) == 1:
+            allr[0][3]()
+            return
+
+        def since(t: float) -> str:
+            m = max(0, int((time.time() - t) / 60)) if t else 0
+            return f"{m // 60}h {m % 60:02d}m" if m >= 60 else f"{m} min"
+        self._menu_fns(f"⏳ {len(allr)} running now — pick one to watch", [
+            (f"{title}   ·   running {since(t)}   ·   {detail}", fn) for title, t, detail, fn in allr])
+
+    @work(group="restic-action")
+    async def run_restic_action_worker(self, job: dict, mode: str = "backup", repo_index: int = 1) -> None:
+        if not shutil.which("restic"):
+            self.check_utility_dependencies("view-restic", silent_if_ok=False)
+            return
+
+        slug = job["name"]
+        script_path = SCRIPTS_DIR / f"restic-backup-{slug}.sh"
+        if not script_path.exists():
+            generate_restic_backup_files(job, self.state)
+
+        cmd = [str(script_path)]
+        if mode == "snapshots":
+            cmd.append("--snapshots")
+            self.set_status(f"⏳ Fetching Restic snapshots for '{slug}'...")
+        elif mode == "prune":
+            cmd.append("--prune-only")
+            self.set_status(f"⏳ Running Restic forget & prune for '{slug}'...")
+        else:
+            self.set_status(f"⏳ Running Restic backup '{slug}' ({job['source']} → {job['repo']})...")
+
+        try:
+            if mode == "backup":
+                rc, output = await self._run_backup_with_progress(
+                    f"💾 Restic backup — {slug}", cmd, {**os.environ, "REPO_INDEX": str(repo_index), "BM_MANUAL": "1"},
+                    RESTIC_LOGS_DIR, slug, restic=True, job_key=f"restic:{slug}")
+                self.refresh_all()
+                self.set_status(f"✅ Restic backup completed for '{slug}'." if rc in (0, 3) else
+                                f"❌ Restic backup failed for '{slug}' (exit {rc}) — see the progress window / Live Logs.")
+                return
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env={**os.environ, "REPO_INDEX": str(repo_index), "BM_UNLOCK": "1"},  # prune: stale locks only
+            )
+            stdout, _ = await proc.communicate()
+            output = stdout.decode("utf-8", errors="replace").strip()
+            self.refresh_all()
+            if mode == "snapshots":
+                self.push_screen(
+                    ResticSnapshotsModal(f"Restic Snapshots — {slug}", output or "No snapshots found in repository yet.")
+                )
+                self.set_status(f"Loaded snapshots for '{slug}'.")
+            elif proc.returncode == 0:
+                self.set_status(f"✅ Restic {mode} completed for '{slug}'.")
+            else:
+                last_line = output.splitlines()[-1] if output else f"Exit code {proc.returncode}"
+                self.set_status(f"❌ Restic {mode} failed for '{slug}': {last_line}")
+                self._offer_repair_from_output(output, f"restic:{slug}")
+        except Exception as e:
+            self.set_status(f"❌ Error running Restic {mode}: {e}")
+

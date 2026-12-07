@@ -1,0 +1,715 @@
+    # ----- pre-backup steps (database dumps) -----
+    def _job_folders(self, kind: str, job: dict) -> list[str]:
+        """Real folders on this computer that the job backs up (where a dump must go to be included)."""
+        if kind == "backrest":
+            return [m["host"].rstrip("/") for m in job.get("maps", [])] or list(job.get("paths", []))
+        return [x.rstrip("/") for x in job_sources(job)]
+
+    def _presteps_field(self, kind: str, draft: dict, job_from_form) -> dict:
+        """A form row: '🗄️ Pre-backup Steps / Detect Databases…' button + summary. job_from_form(modal) gives the
+        job as the form currently describes it (name, folders); the steps are kept in `draft` until Save."""
+        def press(modal) -> None:
+            work = {**job_from_form(modal), **draft}
+
+            def changed() -> None:
+                draft["pre_steps"], draft["pre_strict"] = work["pre_steps"], bool(work.get("pre_strict"))
+                modal.set_status("presteps", presteps_summary(draft["pre_steps"], draft["pre_strict"]))
+
+            self._presteps_dialog(kind, work, changed)
+
+        return {"kind": "button", "id": "presteps", "label": "🗄️ Pre-backup Steps / Detect Databases…",
+                "status": presteps_summary(draft["pre_steps"], draft["pre_strict"]), "on_press": press}
+
+    def _presteps_add_dbmore(self, kind: str, job: dict, saved) -> None:
+        cli = container_cli_plain() or "docker"
+        names = [x for x in _run_quiet([cli, "ps", "--format", "{{.Names}}"], timeout=15)[1].split() if x]
+        srcs = job_sources(job) if kind != "backrest" else []
+        fields = [
+            {"kind": "select", "id": "type", "label": "Kind:", "value": "sqlite",
+             "options": [("SQLite file (e.g. Home Assistant, Vaultwarden, Jellyfin)", "sqlite"),
+                         ("MongoDB container (mongodump)", "mongodb"), ("Redis container (its dump.rdb)", "redis")]},
+            {"kind": "input", "id": "path", "label": "SQLite: the database file:", "value": ""},
+            {"kind": "select", "id": "container", "label": "MongoDB / Redis: container:",
+             "value": names[0] if names else "", "options": [(n, n) for n in names] or [("(none running)", "")]},
+            {"kind": "input", "id": "folder", "label": "Put the dumps in (inside what's backed up):",
+             "value": os.path.join(srcs[0], "db-dumps") if srcs else str(Path.home() / "db-dumps")},
+            {"kind": "input", "id": "keep", "label": "Keep the newest:", "value": "3"}]
+
+        def validate(v: dict) -> str | None:
+            if v["type"] == "sqlite" and not Path(os.path.expanduser(v["path"].strip())).is_file():
+                return "That SQLite file doesn't exist."
+            if v["type"] != "sqlite" and not v["container"]:
+                return "Pick the container."
+            return None if v["keep"].strip().isdigit() else "Keep: a number."
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            st = {"type": v["type"], "folder": os.path.expanduser(v["folder"].strip()), "keep": int(v["keep"])}
+            if v["type"] == "sqlite":
+                st["path"] = os.path.expanduser(v["path"].strip())
+                st["label"] = f"SQLite copy of {st['path']}"
+            else:
+                st["container"] = v["container"]
+                st["label"] = f"{v['type']} dump of {v['container']}"
+            job.setdefault("pre_steps", []).append(st)
+            saved(f"Added: {st['label']}.")
+        self.push_screen(FormModal("➕ Another kind of database", fields, "Add", "success", validate), go)
+
+    def _presteps_add_vm(self, kind: str, job: dict, saved) -> None:
+        if not shutil.which("virsh"):
+            self._result("🖥 Virtual machines", False, "virsh (libvirt) isn't installed here.")
+            return
+        rc, out = _run_quiet(["virsh", "-c", "qemu:///system", "list", "--all", "--name"], timeout=20)
+        vms = [x for x in out.split() if x] if rc == 0 else []
+        if not vms:
+            self._result("🖥 Virtual machines", False, "No virtual machines found (qemu:///system) — or you can't ask "
+                         "libvirt as yourself (the libvirt group).")
+            return
+        folders = [os.path.realpath(os.path.expanduser(f)) for f in self._job_folders(kind, job)]
+        fields = [
+            {"kind": "note", "value": "A running VM's disk changes while it's copied — the copy may not boot. Before "
+                                      "the backup this makes it still, and the backup script undoes it when it ends "
+                                      "(also after a failure). The VM's definition (XML) is saved too, so it can be "
+                                      "re-created with virsh define."},
+            {"kind": "select", "id": "vm", "label": "Virtual machine:", "value": vms[0],
+             "options": [(x, x) for x in vms]},
+            {"kind": "select", "id": "mode", "label": "How:", "value": "snapshot", "options": [
+                ("📸 Live snapshot — keeps running; the backup reads the frozen disks (qcow2 / raw files)", "snapshot"),
+                ("⏸ Pause it during the backup (seconds to minutes of standstill)", "pause"),
+                ("⏹ Shut it down during the backup (the safest copy; it's started again after)", "shutdown")]},
+            {"kind": "input", "id": "folder", "label": "Save its definition (XML) in:",
+             "value": (folders[0] + "/vm-definitions") if folders else str(HOME / "vm-definitions")},
+        ]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            disks = vm_disks(v["vm"])
+            covered = [d for d in disks if any(d == f or d.startswith(f.rstrip("/") + "/") for f in folders)]
+            unread = [d for d in disks if kind != "backrest" and not os.access(d, os.R_OK)]
+            st = {"type": "vm", "vm": v["vm"], "mode": v["mode"], "uri": "qemu:///system",
+                  "folder": os.path.expanduser(v["folder"].strip()),
+                  "label": f"VM {v['vm']}: {dict(snapshot='live snapshot', pause='paused', shutdown='shut down')[v['mode']]}"
+                           " during the backup"}
+            job.setdefault("pre_steps", []).append(st)
+            notes = []
+            if disks and len(covered) < len(disks):
+                notes.append("⚠️ Not in this job's folders yet — add them, or the disks aren't backed up:\n" +
+                             "\n".join("     " + d for d in disks if d not in covered))
+            if unread:
+                notes.append("⚠️ This job runs as you, and these can only be read by root (libvirt's folder): back "
+                             "them up with a job that runs as root, or keep VM disks where you can read them:\n" +
+                             "\n".join("     " + d for d in unread))
+            if not any(st["folder"] == f or st["folder"].startswith(f.rstrip("/") + "/") for f in folders):
+                notes.append(f"⚠️ {st['folder']} (the definition) isn't in this job's folders either.")
+            if v["mode"] == "snapshot" and any(d.startswith("/dev/") for d in disks):
+                notes.append("⚠️ A disk is a block device (e.g. a zvol): live snapshots need disk files — use ZFS "
+                             "snapshots / replication for those, or pause / shut down instead.")
+            saved(f"Added: {st['label']}." + ((" " + " ".join(n.splitlines()[0] for n in notes)) if notes else ""),
+                  reopen=not notes)
+            if notes:
+                self._result("🖥 " + st["label"], True, "Added.\n\n" + "\n\n".join(notes))
+        self.push_screen(FormModal("🖥 Back up a virtual machine consistently", fields, "Add", "success"), go)
+
+    def _presteps_add_wake(self, kind: str, job: dict, saved) -> None:
+        fields = [
+            {"kind": "note", "value": "Before the backup: if the machine doesn't answer, send it a Wake-on-LAN packet "
+                                      "and wait until it does. (Wake-on-LAN must be on in its BIOS / network settings; "
+                                      "it works inside your own network.)"},
+            {"kind": "input", "id": "host", "label": "Machine (name or IP):", "value": ""},
+            {"kind": "input", "id": "mac", "label": "Its network card's MAC address:", "value": ""},
+            {"kind": "input", "id": "port", "label": "Port that answers when it's up:", "value": "22"},
+            {"kind": "input", "id": "wait", "label": "Wait up to (seconds):", "value": "180"},
+            {"kind": "input", "id": "bcast", "label": "Broadcast address:", "value": "255.255.255.255"},
+            {"kind": "input", "id": "after", "label": "Afterwards, if it was asleep, run (empty = leave it on):",
+             "value": ""},
+            {"kind": "note", "value": "[dim]e.g.  ssh -o BatchMode=yes admin@nas sudo systemctl suspend  — key login, "
+                                      "and allow that one command in sudoers there.[/dim]"}]
+
+        def validate(v: dict) -> str | None:
+            if not re.match(r"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$", v["mac"].strip()):
+                return "The MAC address looks like aa:bb:cc:dd:ee:ff."
+            if not re.match(r"^[A-Za-z0-9_.-]+$", v["host"].strip()):
+                return "The machine's name or IP."
+            if not (v["port"].strip().isdigit() and v["wait"].strip().isdigit()):
+                return "Port and wait are numbers."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            st = {"type": "wake", "host": v["host"].strip(), "mac": v["mac"].strip(), "port": int(v["port"]),
+                  "wait": int(v["wait"]), "broadcast": v["bcast"].strip(), "sleep_after": v["after"].strip(),
+                  "label": f"wake {v['host'].strip()} (Wake-on-LAN)"}
+            job.setdefault("pre_steps", []).append(st)
+            if kind in ("restic", "borg", "kopia", "tar") and job in self._jobs_of(kind):
+                self._regenerate_job(kind, job)   # its script runs the 'afterwards' command
+            saved(f"Added: {st['label']}.")
+        self.push_screen(FormModal("⏰ Wake a machine before the backup", fields, "Add", "success", validate), go)
+
+    def _apply_draft_presteps(self, kind: str, name: str, src: dict) -> None:
+        """After Save in the add / edit form: store the steps drafted there and write the job's hook."""
+        if "pre_steps" not in src:
+            return
+        key = "restic_jobs" if kind == "restic" else "backup_jobs"
+        job = next((j for j in self.state.get(key, []) if j.get("name") == name and
+                    (kind == "restic" or j.get("engine") == kind)), None)
+        if not job:
+            return
+        job["pre_steps"], job["pre_strict"] = list(src["pre_steps"]), bool(src.get("pre_strict"))
+        install_pre_hook(kind, job)
+        save_state(self.state)
+
+    def _presteps_dialog(self, kind: str, job: dict, draft_cb=None) -> None:
+        """A small menu: test, detect databases, add / remove steps, what happens when a step fails.
+        With draft_cb (opened from an add / edit form) nothing is written until that form is saved."""
+        steps = job.setdefault("pre_steps", [])
+        name = job.get("plan_id") or job["name"]
+        listing = "\n".join(f"  {i}. {st.get('label', st['type'])}" for i, st in enumerate(steps, 1)) or "  (none yet)"
+        title = (f"🗄️ Pre-sync Steps — {name}\nRun before every manual or scheduled sync.\n\n"
+                 if kind == "sync" else
+                 f"🗄️ Pre-backup Steps — {name}\nRun before every backup (scheduled or Backup Now).\n\n") + \
+            f"Current steps:\n{listing}"
+        items = []
+        if steps:
+            items.append(("▶ Test the steps now", "test"))
+        items += [("🔍 Detect databases in this job's folders", "detect"),
+                  ("➕ Add a database dump by hand", "db"),
+                  ("➕ Dump SQLite, MongoDB or Redis…", "dbmore"),
+                  ("⏰ Wake a sleeping NAS / server first (Wake-on-LAN)…", "wake"),
+                  ("⏸ Stop containers while it runs (consistent copy)…", "quiesce"),
+                  ("🖥 Back up a virtual machine consistently (pause / shut down / live snapshot)…", "vm"),
+                  ("🗄 Restore one of its database dumps…", "dbrestore"),
+                  ("➕ Add a command", "cmd")]
+        if steps:
+            items.append(("🗑 Remove a step", "remove"))
+        items.append(("⚙ If a step fails: " + ("skip the backup" if job.get("pre_strict") else "back up anyway, and warn")
+                      + "  (change)", "strict"))
+
+        def saved(msg: str = "", reopen: bool = True) -> None:
+            if draft_cb:
+                draft_cb()
+                self.set_status("✅ " + (msg or "Updated.") + " Saved with the job when you press Save.")
+            else:
+                if kind == "backrest" and not self._prime_sudo():
+                    return
+                ok, out = install_pre_hook(kind, job)
+                save_state(self.state)
+                if ok and any(st.get("type") == "quiesce" for st in job.get("pre_steps") or []):
+                    out2 = self._quiesce_script_update(kind, job)
+                    if out2:
+                        out = f"{out} {out2}"
+                self.set_status(("✅ " if ok else "❌ ") + (msg or out))
+            if reopen:
+                self._presteps_dialog(kind, job, draft_cb)
+
+        def go(a: str | None) -> None:
+            if a is None:
+                return
+            if a == "strict":
+                job["pre_strict"] = not job.get("pre_strict")
+                saved("Saved: " + ("backups are skipped when a step fails." if job["pre_strict"] else
+                                   "backups run even if a step fails."))
+            elif a == "detect":
+                self._presteps_detect(kind, job, saved)
+            elif a == "db":
+                self._presteps_add_db(kind, job, saved)
+            elif a == "cmd":
+                self._presteps_add_cmd(kind, job, saved)
+            elif a == "quiesce":
+                self._presteps_add_quiesce(kind, job, saved)
+            elif a == "dbrestore":
+                self._db_restore()
+            elif a == "dbmore":
+                self._presteps_add_dbmore(kind, job, saved)
+            elif a == "wake":
+                self._presteps_add_wake(kind, job, saved)
+            elif a == "vm":
+                self._presteps_add_vm(kind, job, saved)
+            elif a == "remove":
+                self.push_screen(ActionMenuModal([(st.get("label", st["type"]), str(i)) for i, st in enumerate(steps)],
+                                                 None, "🗑 Remove which step?"),
+                                 lambda x: (steps.pop(int(x)), saved("Removed the step.")) if x is not None
+                                 else self._presteps_dialog(kind, job, draft_cb))
+            elif a == "test":
+                if kind == "backrest" and not self._prime_sudo():
+                    return
+                if draft_cb:   # not saved yet: test a temporary copy
+                    cli = ("docker" if shutil.which("docker") else "podman") if kind == "backrest" else \
+                        (container_cli_plain() or "docker")
+                    fd, tmp = tempfile.mkstemp(prefix="bm-presteps-", suffix=".sh")
+                    with os.fdopen(fd, "w") as fh:
+                        fh.write(pre_hook_script(steps, cli))
+                    os.chmod(tmp, 0o700)
+                    hook = Path(tmp)
+                else:
+                    install_pre_hook(kind, job)
+                    hook = pre_hook_path(kind, job)
+                cmd = ["sudo", "-n", "env", "BM_PRESTEP_TEST=1", "bash", str(hook)] if kind == "backrest" else \
+                    ["bash", str(hook)]
+                self._engine_restore_run("🗄️ Testing pre-backup steps", cmd, {**os.environ, "BM_PRESTEP_TEST": "1"})
+
+        self.push_screen(ActionMenuModal(items, None, title), go)
+
+    def _presteps_detect(self, kind: str, job: dict, saved) -> None:
+        folders = self._job_folders(kind, job)
+        self.set_status("🔍 Looking for databases (running containers, compose and .env files)…")
+
+        def work_() -> None:
+            try:
+                res = detect_databases(folders)
+            except Exception as e:  # noqa: BLE001 — show it rather than crash the worker
+                res = {"dbs": [], "stopped": [], "notes": [f"Detection failed: {e}"]}
+            self.call_from_thread(self._presteps_detected, kind, job, saved, folders, res)
+
+        self.run_worker(work_, thread=True, group="db-detect", exclusive=True)
+
+    def _presteps_detected(self, kind: str, job: dict, saved, folders: list[str], res: dict) -> None:
+        have = {st.get("container") for st in job.get("pre_steps", [])}
+        dbs = [d for d in res["dbs"] if d["name"] not in have]
+        notes = list(res["notes"])
+        for d in res["dbs"]:
+            for m in d["live_data"]:
+                notes.append(f"⚠️ This job backs up {d['name']}'s live database files ({m}). Those copies usually "
+                             "can't be restored — keep the dump and consider excluding that folder.")
+        for x in res["stopped"]:
+            notes.append(f"ℹ️ A database in {x} isn't running, so it can't be dumped right now.")
+        if not dbs:
+            already = [d["name"] for d in res["dbs"] if d["name"] in have]
+            msg = ("No running database containers found." if not res["dbs"] else
+                   "Every database found already has a dump step: " + ", ".join(already) + ".")
+            self._show_text("🔍 Detect databases", "\n\n".join([msg] + notes))
+            return
+
+        def dump_dir(d: dict) -> str:
+            cd = d.get("compose_dir") or ""
+            if cd and any(_inside(cd, f) for f in folders):
+                return cd.rstrip("/") + "/db-dumps"
+            return (folders[0] + "/db-dumps") if folders else str(HOME / "db-dumps")
+
+        rows = []
+        for d in dbs:
+            tag = "✓ belongs to this job" if d["related"] else "not linked to this job's folders"
+            rows.append((f"{d['name']}  [{d['kind']}, user {d['user']} — {d['user_from']}]\n"
+                         f"      {tag}{(' (' + d['why'] + ')') if d['why'] else ''} → dumps to {dump_dir(d)}",
+                         d["name"]))
+        hint = ("Tick the databases to dump before each backup. The user name comes from the container's own settings "
+                "or its compose / .env files; dumps keep the newest 3.")
+        if notes:
+            hint += "\n" + "\n".join(notes)
+
+        def go(chosen: list[str] | None) -> None:
+            if not chosen:
+                saved("No databases added.")
+                return
+            for d in dbs:
+                if d["name"] not in chosen:
+                    continue
+                folder = dump_dir(d)
+                job.setdefault("pre_steps", []).append({
+                    "type": d["kind"], "container": d["name"], "user": d["user"], "folder": folder, "keep": 3,
+                    "label": f"{'Postgres' if d['kind'] == 'postgres' else 'MySQL/MariaDB'} dump of '{d['name']}' "
+                             f"→ {folder} (keep 3)"})
+            saved(f"Added {len(chosen)} database dump(s). Choose ▶ Test the steps now to try them.")
+
+        self.push_screen(JobChecklistModal("🔍 Databases found", rows, {d["name"] for d in dbs if d["related"]},
+                                           hint, "➕ Add Selected", None), go)
+
+    def _presteps_add_db(self, kind: str, job: dict, saved) -> None:
+        plain = container_cli_plain()
+        cli = _container_cli()
+        found = list_db_containers(cli) if cli else []
+        folders = self._job_folders(kind, job)
+        default_folder = (folders[0] + "/db-dumps") if folders else str(HOME / "db-dumps")
+        fields: list[dict] = []
+        if not cli:
+            fields.append({"kind": "note", "value": "[yellow]Docker / Podman isn't available — enter the container "
+                                                    "name by hand.[/yellow]"})
+        elif kind != "backrest" and not plain:
+            fields.append({"kind": "note", "value": "[yellow]⚠️ Your user can't run docker without sudo, and this job "
+                                                    "runs as you, so the dump would fail. Add yourself to the docker "
+                                                    "group (sudo usermod -aG docker $USER, then log out and in).[/yellow]"})
+        copts = [(f"{c['name']}  ({c['image']})", c["name"]) for c in found] + [("Another container (type it below)", "")]
+        fields += [
+            {"kind": "select", "id": "container", "label": "Database container:", "options": copts, "value": copts[0][1]},
+            {"kind": "input", "id": "other", "label": "…or container name:", "value": ""},
+            {"kind": "select", "id": "type", "label": "Database:", "value": found[0]["kind"] if found else "postgres",
+             "options": [("PostgreSQL (Immich, Nextcloud, Paperless…) — pg_dumpall", "postgres"),
+                         ("MySQL / MariaDB — dump of all databases", "mysql")]},
+            {"kind": "input", "id": "user", "label": "Database user (Postgres: usually postgres; MySQL: root, or the app's user):",
+             "value": "postgres"},
+            {"kind": "input", "id": "folder", "value": default_folder,
+             "label": "Save dumps in (must be inside a folder this job backs up):"},
+            {"kind": "input", "id": "keep", "label": "Keep the newest N dumps there:", "value": "3"},
+            {"kind": "note", "value": "[dim]Immich: the dump is the supported way to back up its database — keep "
+                                      "excluding the live database folder.[/dim]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            name = (v["other"].strip() or v["container"]).strip()
+            if not name:
+                return "Pick or type the container."
+            f = os.path.expanduser(v["folder"].strip()).rstrip("/")
+            if not os.path.isabs(f):
+                return "Use a full path for the dump folder."
+            if folders and not any(f == x or f.startswith(x + "/") for x in folders):
+                return "That folder isn't inside what this job backs up, so the dumps wouldn't be saved: " + \
+                    ", ".join(folders)
+            if not v["keep"].strip().isdigit() or int(v["keep"]) < 1:
+                return "Keep at least 1 dump."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            name = (v["other"].strip() or v["container"]).strip()
+            st = {"type": v["type"], "container": name,
+                  "user": v["user"].strip() or ("postgres" if v["type"] == "postgres" else "root"),
+                  "folder": os.path.expanduser(v["folder"].strip()).rstrip("/"), "keep": int(v["keep"]),
+                  "label": f"{'Postgres' if v['type'] == 'postgres' else 'MySQL/MariaDB'} dump of '{name}' → "
+                           f"{os.path.expanduser(v['folder'].strip())} (keep {v['keep']})"}
+            job.setdefault("pre_steps", []).append(st)
+            saved(f"Added: {st['label']}. Choose ▶ Test the steps now to try it.")
+
+        self.push_screen(FormModal("🗄️ Add a database dump", fields, "Add", "success", validate), go)
+
+    def _quiesce_script_update(self, kind: str, job: dict) -> str:
+        """Scripts written before 2026.12.04.58 can't start stopped containers again: rewrite this job's."""
+        try:
+            if kind == "backrest":
+                ok, m = install_br_job(job, None)
+            elif kind == "sync":
+                ok, m = apply_sync_job(self.state, job)
+            elif kind in ("restic", "borg", "kopia", "tar"):
+                ok, m = self._regenerate_job(kind, job)
+            else:
+                return ""
+        except Exception as e:  # noqa: BLE001
+            ok, m = False, str(e)
+        return "" if ok else f"⚠️ The job's script couldn't be updated ({m}) — open the job and Save."
+
+    def _presteps_add_quiesce(self, kind: str, job: dict, saved) -> None:
+        """Stop (or pause) containers before the backup and start them again after — files of a stopped app are
+        a consistent copy; a running database's files usually are not."""
+        cli = _container_cli()
+        if not cli:
+            self._result("⏸ Stop containers", False, "Docker / Podman isn't available (or needs a password).")
+            return
+        if kind not in ("backrest",) and cli[0] == "sudo":
+            self._result("⏸ Stop containers", False,
+                         "Your user can't run docker without sudo, and this job runs as you — it couldn't stop or "
+                         "start them. Add yourself to the docker group (sudo usermod -aG docker $USER, then log out "
+                         "and in), or use a root-run job.")
+            return
+        rc, out = _run_quiet(cli + ["ps", "-a", "--format", "{{.Names}}\t{{.Image}}\t{{.State}}"], timeout=20)
+        conts = [l.split("\t") for l in out.splitlines() if l.count("\t") >= 2] if rc == 0 else []
+        if not conts:
+            self._result("⏸ Stop containers", False, "No containers found.")
+            return
+        folders = [os.path.realpath(os.path.expanduser(f)) for f in self._job_folders(kind, job)]
+        rc2, mo = _run_quiet(cli + ["inspect", "-f", "{{.Name}}|{{range .Mounts}}{{.Source}};{{end}}"] +
+                             [c[0] for c in conts], timeout=30)
+        related = set()
+        for line in mo.splitlines() if rc2 == 0 else []:
+            name, _, srcs = line.partition("|")
+            for src in filter(None, srcs.split(";")):
+                if any(_inside(src, f) or _inside(f, src) for f in folders):
+                    related.add(name.lstrip("/"))
+        have = {c for st in job.get("pre_steps") or [] if st["type"] == "quiesce" for c in st.get("containers") or []}
+        rows = [(f"{n}  ({img}, {state})" + ("  ✓ its data is in this job's folders" if n in related else ""), n)
+                for n, img, state, *_ in conts if n not in have]
+        if not rows:
+            self._result("⏸ Stop containers", True, "Every container is already stopped by this job's steps.")
+            return
+        hint = ("Tick the containers to stop before each backup — they're started again when it ends, even if it "
+                "fails. Ones not running then are left alone. ✓ = keeps its data in what this job backs up.\n"
+                "Downtime = the backup's length; with restic / borg that's usually minutes after the first run. "
+                "For a big database, a dump (🔍 Detect databases) avoids the downtime.")
+
+        def pick(chosen: list[str] | None) -> None:
+            if not chosen:
+                return
+
+            def mode(m: str | None) -> None:
+                if m is None:
+                    return
+                job.setdefault("pre_steps", []).append({
+                    "type": "quiesce", "containers": list(chosen), "mode": m,
+                    "label": f"{'Pause' if m == 'pause' else 'Stop'} {', '.join(chosen)} during the backup "
+                             "(started again after)"})
+                saved(f"Added: {'pause' if m == 'pause' else 'stop'} {', '.join(chosen)} while it runs. "
+                      "▶ Test the steps stops and restarts them once.")
+            self.push_screen(ActionMenuModal([
+                ("⏹ Stop them (safest: everything is written to disk)", "stop"),
+                ("⏸ Pause them (faster: frozen in place, connections kept)", "pause")], None,
+                "⏸ Stop or pause?"), mode)
+
+        self.push_screen(JobChecklistModal("⏸ Stop containers during the backup", rows, related & {r[1] for r in rows},
+                                           hint, "➕ Add Selected", None), pick)
+
+    def _presteps_add_cmd(self, kind: str, job: dict, saved) -> None:
+        fields = [{"kind": "input", "id": "cmd", "label": "Command (runs with bash; "
+                                                         + ("as root" if kind == "backrest" else "as you") + "):",
+                   "value": "", "placeholder": "e.g. docker stop paperless"},
+                  {"kind": "input", "id": "label", "label": "Short description (optional):", "value": ""}]
+
+        def go(v: dict | None) -> None:
+            if v and v["cmd"].strip():
+                job.setdefault("pre_steps", []).append({"type": "command", "command": v["cmd"].strip(),
+                                                        "label": v["label"].strip() or f"Run: {v['cmd'].strip()[:60]}"})
+                saved()
+
+        self.push_screen(FormModal("🗄️ Add a command", fields, "Add", "success"), go)
+
+    # ----- retention preview -----
+    def _retention_preview(self, kind: str, job: dict) -> None:
+        """What the job's retention ('forget') would remove right now — nothing is deleted."""
+        if kind == "backrest":
+            if not self._prime_sudo():
+                return
+            ctx = self._restic_ctx_for_br(job)
+            keep = [f"--{k}={v}" for k, v in (job.get("retention") or {}).items()]
+            if not keep:
+                self._show_text("🗓 Retention", "This plan keeps every snapshot (no retention rules).")
+                return
+            cmd = restic_ctx_cmd(ctx, "forget", "--dry-run", "--host", job["host"],
+                                 *(["--tag", job["tags"][0]] if job.get("tags") else []), "--group-by", "", *keep)
+        else:
+            ctx = self._restic_ctx_for_job(job, 1)
+            cmd = restic_ctx_cmd(ctx, "forget", "--dry-run", "--tag", job_tag(job), "--group-by", "host,tags",
+                                 f"--keep-daily={job.get('keep_daily', 7)}", f"--keep-weekly={job.get('keep_weekly', 4)}",
+                                 f"--keep-monthly={job.get('keep_monthly', 6)}")
+        self.set_status("🗓 Working out what retention would remove…")
+
+        def work_() -> None:
+            rc, out = _run_quiet(cmd, timeout=1800)
+            total = sum(int(x) for x in re.findall(r"remove (\d+) snapshots?", out))
+            head = (f"Retention would remove {total} snapshot(s) now (dry run — nothing was deleted).\n\n" if rc == 0
+                    else "restic reported a problem:\n\n")
+            self.call_from_thread(self._show_text, f"🗓 Retention preview — {job.get('plan_id') or job['name']}",
+                                  head + out.strip())
+            self.call_from_thread(self.set_status, "")
+
+        self.run_worker(work_, thread=True, group="retprev")
+
+    # ----- speed limits & run conditions -----
+    def _limits_dialog(self, kind: str, job: dict) -> None:
+        lim = job.setdefault("limits", {})
+        fields = [
+            {"kind": "note", "value": f"[bold]{job.get('plan_id') or job['name']}[/bold] — apply to scheduled runs; "
+                                      "Backup Now in the app ignores the hours / battery / metered rules (limits and "
+                                      "low priority still apply)."},
+            {"kind": "input", "id": "up", "label": "Upload limit in MB/s (0 = no limit):",
+             "value": f"{(lim.get('up_kib') or 0) / 1024:g}"},
+            {"kind": "input", "id": "down", "label": "Download limit in MB/s (0 = no limit — affects restores and checks):",
+             "value": f"{(lim.get('down_kib') or 0) / 1024:g}"},
+            {"kind": "checkbox", "id": "low", "value": lim.get("low_priority", True),
+             "label": "Low CPU and disk priority, so the computer stays responsive"},
+            {"kind": "input", "id": "window", "label": "Only run between these hours, e.g. 22-6 (blank = any time):",
+             "value": lim.get("window", "")},
+            {"kind": "checkbox", "id": "battery", "value": bool(lim.get("battery")),
+             "label": "Skip when running on battery (laptops)"},
+            {"kind": "checkbox", "id": "metered", "value": bool(lim.get("metered")),
+             "label": "Skip on a metered connection (phone hotspot…) — needs NetworkManager"},
+            {"kind": "note", "value": "[dim]Skipped runs show up as overdue on the home page if they keep being "
+                                      "skipped.[/dim]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            for k in ("up", "down"):
+                try:
+                    if float(v[k] or 0) < 0:
+                        raise ValueError
+                except ValueError:
+                    return "Limits must be numbers (MB/s)."
+            w = v["window"].strip()
+            if w and not re.fullmatch(r"([01]?\d|2[0-3])-([01]?\d|2[0-4])", w):
+                return "Hours look like 22-6 or 1-5 (start-end, 24-hour clock)."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            if kind == "backrest" and not self._prime_sudo():
+                return
+            job["limits"] = {"up_kib": int(float(v["up"] or 0) * 1024), "down_kib": int(float(v["down"] or 0) * 1024),
+                             "low_priority": bool(v["low"]), "window": v["window"].strip(),
+                             "battery": bool(v["battery"]), "metered": bool(v["metered"]),
+                             "auto_unlock": bool(lim.get("auto_unlock"))}
+            ok, msg = install_limits(kind, job)
+            # make sure the job's script loads them (regenerate it)
+            if kind == "restic":
+                generate_restic_backup_files(job, self.state)
+            elif kind == "backrest":
+                install_br_job(job, None)
+            else:
+                generate_engine_backup_files(job, self.state)
+            save_state(self.state)
+            self.set_status(("✅ " if ok else "❌ ") + f"Limits & conditions: {msg}")
+
+        self.push_screen(FormModal("🚦 Limits & Conditions", fields, "Save", "success", validate), go)
+
+    # ----- Backrest plan → this computer's rclone config -----
+    def _br_use_user_conf(self, job: dict) -> None:
+        if _uses_own_rclone_conf(job):
+            self._result("Already using your rclone config", True,
+                         f"{job['name']} already uses this computer's rclone config ({job.get('rclone_conf') or rclone_config_path()})"
+                         " — nothing to switch. Remote Setup's edit, test, reconnect and rename cover it.")
+            return
+        if not self._prime_sudo():
+            self._result("rclone config", False, "Switching needs your sudo password (the plan runs as root).")
+            return
+        self._confirm("🔗 Use this computer's rclone config",
+                      f"[bold]{job['name']}[/bold] uses a remote from Backrest's rclone config ({job['rclone_conf']}). "
+                      f"Switching copies it into your rclone config ({rclone_config_path()}) — under a new name only "
+                      "if yours already has a different remote with that name — so Remote Setup's edit, test, "
+                      "reconnect and rename cover this plan.\n\n"
+                      "  [green]+[/green] one place for all your remotes\n"
+                      "  [green]+[/green] login refreshes (OAuth tokens) are saved in your config\n"
+                      "  [red]−[/red] Backrest's own file is no longer used by this plan (it isn't changed)\n\n"
+                      "Afterwards it tests the plan with your config — the remote is reachable, the restic repository "
+                      "is there and opens — and switches back automatically if the test fails.",
+                      "Switch & test", lambda: self._br_switch_confs([job]), "primary")
+
+    def _br_switch_confs(self, jobs: list[dict]) -> None:
+        self.set_status(f"🔗 Switching {len(jobs)} plan(s) to this computer's rclone config…")
+        self.notify("Switching… this takes a few seconds.", title="🔗 rclone config", timeout=4)
+        self.run_worker(lambda: self._br_switch_confs_work(jobs), thread=True, group="br-conf", exclusive=True)
+
+    def _br_switch_confs_work(self, jobs: list[dict]) -> None:
+        notes = []
+        for n, job in enumerate(jobs, 1):
+            self.call_from_thread(self.set_status, f"🔗 [{n}/{len(jobs)}] {job['name']}: switching and testing…")
+            prev = json.loads(json.dumps(job))
+            ok, msg = br_adopt_user_conf(job)
+            if ok and not _uses_own_rclone_conf(job):
+                ok = False
+            if ok:
+                iok, imsg = install_br_job(job, None)
+                ok, msg = (ok and iok), (msg if iok else imsg)
+            if ok:   # prove it works before keeping it
+                tok, tmsg = br_test_repo(job)
+                if tok:
+                    msg += f"\n    🧪 test: {tmsg}"
+                else:
+                    job.clear()
+                    job.update(prev)
+                    install_br_job(job, None)
+                    ok, msg = False, (f"the test failed, so it was switched back to Backrest's rclone config "
+                                      f"(backups keep working as before).\n    🧪 {tmsg}")
+            if (job.get("check") or {}).get("enabled"):
+                install_check("backrest", job, self.state)
+            notes.append(("✅ " if ok else "❌ ") + f"{job['name']}: {msg}")
+        bad = any(n.startswith("❌") for n in notes)
+        self.call_from_thread(save_state, self.state)
+        self.call_from_thread(self.refresh_all)
+        self.call_from_thread(self._result, "Backrest plans → this computer's rclone config", not bad,
+                              ("Done — tested and working with your rclone config." if not bad else
+                               "Some plans couldn't be switched — details below.") + "\n\n" + "\n".join(notes))
+
+    def _br_conf_startup_check(self) -> None:
+        """Plans imported by an older version still use Backrest's rclone.conf: offer the switch once."""
+        old = [j for j in self.state.get("backrest_jobs", [])
+               if j.get("uri", "").startswith("rclone:") and not _uses_own_rclone_conf(j)]
+        if not old or self.state.get("br_conf_switch_asked"):
+            return
+        self.state["br_conf_switch_asked"] = True
+        save_state(self.state)
+
+        def yes() -> None:
+            if self._prime_sudo():
+                self._br_switch_confs(old)
+
+        self._confirm("🔗 Your Backrest plans still use Backrest's rclone config",
+                      f"{len(old)} plan(s) imported from Backrest ({', '.join(j['name'] for j in old)}) read their "
+                      "remotes from Backrest's own rclone.conf, so the Remotes page (edit, test, reconnect, rename) "
+                      "doesn't cover them. Switch them to this computer's rclone config now? Each remote is copied "
+                      "into yours (under a new name only if yours has a different remote with that name); "
+                      "Backrest's file isn't changed.\n\n[dim]You can also do it later per plan: ≡ Actions → "
+                      "🔗 Use This Computer's rclone Config.[/dim]\n\nEach plan is tested right after the switch "
+                      "(remote reachable, repository found and opened); a plan that fails the test is switched back.",
+                      "Switch & test", yes, "primary")
+
+    # ----- removing an rclone mount (user units made here, or system units found on the computer) -----
+    def _sudo_systemctl(self, *args: str) -> tuple[bool, str]:
+        r = subprocess.run(["sudo", "-n", "systemctl", *args], capture_output=True, text=True)
+        return r.returncode == 0, (r.stderr or r.stdout).strip()
+
+    def _remove_mount(self, mount: dict) -> None:
+        svc = mount.get("unit_name") or f"rclone-mount-{mount['name']}.service"
+        system = mount.get("scope") == "system"
+        path = mount.get("unit_path") or str((SYSTEMD_SYSTEM_DIR if system else SYSTEMD_USER_DIR) / svc)
+        where = (f"a system service ({path}) — not one this tool made; removing it needs sudo" if system
+                 else f"a user service ({path})")
+
+        def drop_from_list() -> None:
+            self.state["mounts"] = [m for m in self.state["mounts"] if m is not mount]
+
+        def remove(v: dict | None) -> None:
+            if v is None:
+                return
+            if v.get("how") == "forget":
+                drop_from_list()
+                ign = self.state.setdefault("ignored_mount_units", [])
+                if path not in ign:
+                    ign.append(path)
+                save_state(self.state)
+                self.refresh_all()
+                self._result(f"Mount {mount['name']}", True, f"Removed from the list — {svc} itself is untouched and "
+                             "keeps running, and it won't be added back when the tool starts.")
+                return
+            notes = []
+            if system and not self._prime_sudo():
+                self._result(f"Mount {mount['name']}", False, "Removing a system service needs sudo — nothing "
+                             "was changed.")
+                return
+            kept = trash_save("mount", mount, [path], [(svc, "system" if system else "user")])
+            if kept:
+                notes.append(kept)
+            if system:
+                ok, out = self._sudo_systemctl("disable", "--now", svc)
+                notes.append("⏹ stopped and disabled" if ok else f"⚠️ disable: {out}")
+                unmount_path_lazy(mount["mount_point"])
+                r = subprocess.run(["sudo", "-n", "rm", "-f", path], capture_output=True, text=True)
+                gone = r.returncode == 0 and not Path(path).exists()
+                notes.append(f"🗑 deleted {path}" if gone else f"❌ couldn't delete {path}: {(r.stderr or '').strip()}")
+                self._sudo_systemctl("daemon-reload")
+                self._sudo_systemctl("reset-failed", svc)
+            else:
+                ok, out = run_systemctl_user("disable", "--now", svc)
+                notes.append("⏹ stopped and disabled" if ok else f"⚠️ disable: {out}")
+                unmount_path_lazy(mount["mount_point"])
+                gone = True
+                for f in {Path(path), SYSTEMD_USER_DIR / svc}:
+                    try:
+                        if f.exists():
+                            f.unlink()
+                            notes.append(f"🗑 deleted {f}")
+                    except OSError as e:
+                        gone = False
+                        notes.append(f"❌ couldn't delete {f}: {e.strerror}")
+                run_systemctl_user("daemon-reload")
+                run_systemctl_user("reset-failed", svc)
+            if gone:
+                drop_from_list()
+                ign = self.state.get("ignored_mount_units", [])
+                if path in ign:
+                    ign.remove(path)
+            save_state(self.state)
+            self.refresh_all()
+            if self.log_streaming:
+                self.restart_log_stream()
+            self._result(f"Mount {mount['name']}", gone, "\n".join(notes) + (
+                "" if gone else "\n\nThe service file is still there, so it would come back the next time the tool "
+                                "starts — it stays in the list until it can be deleted (or choose 'only remove it "
+                                "from this list')."))
+
+        self.push_screen(FormModal(f"Remove the mount {mount['name']}?", [
+            {"kind": "note", "value": f"{mount.get('remote', '')} → {mount['mount_point']}\nIt's {where}."},
+            {"kind": "select", "id": "how", "label": "What should happen?", "value": "delete", "options": [
+                ("Stop it, unmount it and delete the service (it won't come back)", "delete"),
+                ("Only remove it from this list — leave the service running", "forget")]},
+            {"kind": "note", "value": "[dim]Files on the remote aren't touched either way.[/dim]"}],
+            "Remove", "error", agree=lambda v: v.get("how") == "delete", agree_footer=AGREE_RESTORABLE), remove)
+

@@ -1,0 +1,381 @@
+    # ----- snapshot browser (restic) -----
+    def _restic_ctx_for_job(self, job: dict, idx: int = 1) -> dict:
+        r = restic_repos(job)[idx - 1]
+        return {"label": f"{job['name']} → {r['repo']}", "repo": r["repo"], "pass_file": r["password_file"],
+                "sudo": False, "env": read_env_file(r.get("env_file", "")), "flags": [], "filter": [], "maps": [],
+                "name": job["name"]}
+
+    def _br_pick_dest(self, job: dict, title: str, then) -> None:
+        """A merged plan has several repositories: ask which one (snapshots, restore, compare…)."""
+        dests = br_dests(job)
+        if len(dests) == 1:
+            then(self._restic_ctx_for_br(job))
+            return
+        self._menu_fns(title, [(f"{n}. {d.get('plan_id', '?')} → {d['uri']}   —   {dest_kind_label(d['uri'])[0]}",
+                                (lambda d=d: then(self._restic_ctx_for_br({**job, **d, "maps": d.get("maps") or
+                                                                            job.get("maps") or []}))))
+                               for n, d in enumerate(dests, 1)])
+
+    def _restic_ctx_for_br(self, job: dict) -> dict:
+        env = dict(job.get("env", {}))
+        if job.get("rclone_conf"):
+            env["RCLONE_CONFIG"] = job["rclone_conf"]
+        env["RESTIC_CACHE_DIR"] = BR_CACHE_DIR
+        return {"label": f"{job['plan_id']} (from Backrest) → {job['uri']}", "repo": job["uri"],
+                "pass_file": str(BR_SECRET_DIR / job["name"]) + ".pass", "sudo": True, "env": env,
+                "flags": list(job.get("repo_flags", [])),
+                "filter": (["--host", job["host"]] if job.get("host") else []) +
+                          (["--tag", job["tags"][0]] if job.get("tags") else []),
+                "maps": job.get("maps", []), "name": job["name"]}
+
+    def _open_snapshot_browser(self, ctx: dict) -> None:
+        if not shutil.which("restic"):
+            self.check_utility_dependencies("view-restic", silent_if_ok=False)
+            return
+        if ctx["sudo"] and not self._prime_sudo():
+            return
+        self.push_screen(SnapshotBrowserModal(ctx))
+
+    def _snapshot_restore(self, ctx: dict, snap: dict, path: str | None, is_dir: bool) -> None:
+        if ctx.get("kind", "restic") != "restic":
+            self._engine_restore(ctx, snap, path, is_dir)
+            return
+        sid = snap["id"]
+        what = f"the whole snapshot {snap.get('short_id', '')}" if path is None else \
+            f"{'folder' if is_dir else 'file'} {path}"
+        stamp = snap.get("time", "")[:16].replace(":", "").replace("T", "-")
+        default_target = str(HOME / f"restore-{ctx['name']}-{stamp}")
+        maps = ctx.get("maps") or []
+        if maps:
+            orig_note = ("Original location = the real folders on this computer that Backrest's paths came from "
+                         "(e.g. /sonarr → its folder in your docker config).")
+        else:
+            orig_note = "Original location = exactly where the files were when they were backed up."
+        newer = restic_version() >= (0, 17, 0)
+        fields = [
+            {"kind": "note", "value": f"Restore [bold]{what}[/bold] from {snap.get('time', '')[:16].replace('T', ' ')}"},
+            {"kind": "select", "id": "where", "label": "Restore to:", "value": "folder",
+             "options": [("📁 A separate folder (safe — nothing existing is touched)", "folder"),
+                         ("↩️ The original location (puts the files back in place)", "original")]},
+            {"kind": "input", "id": "target", "label": "Folder (for 'a separate folder'):", "value": default_target},
+            {"kind": "note", "value": f"[dim]{orig_note} In a separate folder the files keep their full paths, e.g. "
+                                      f"<folder>{(path or (snap.get('paths') or ['/'])[0])}.[/dim]"},
+        ]
+        if newer:
+            fields.append({"kind": "select", "id": "overwrite", "label": "Files that already exist:", "value": "if-changed",
+                           "options": [("Replace them if they differ (recommended)", "if-changed"),
+                                       ("Replace only if the backup copy is newer", "if-newer"),
+                                       ("Never replace — only restore missing files", "never"),
+                                       ("Always replace", "always")]})
+        if ctx["sudo"]:
+            fields.append({"kind": "checkbox", "id": "mine", "value": True,
+                           "label": "Make files restored into a separate folder mine (they're restored as root)"})
+        guard_paths = [path] if path else list(snap.get("paths") or [])
+        fields += [{"kind": "checkbox", "id": "override", "value": False,
+                    "label": "Override protection — I really want to restore over a system or home folder"}]
+
+        def host_targets(p: str) -> list[tuple[str, str, str]]:
+            """(restic source 'ID:path' or ID, include, host target) commands to put p back in place."""
+            if not maps:
+                return [(sid, p, "/")]
+            out = []
+            for m in maps:
+                sm = m["snap"].rstrip("/")
+                if p == sm or p.startswith(sm + "/"):
+                    rel = p[len(sm):]
+                    host = m["host"].rstrip("/") + rel
+                    if is_dir or p == sm:
+                        return [(f"{sid}:{p}", "", host)]
+                    return [(f"{sid}:{os.path.dirname(p)}", "/" + os.path.basename(p), os.path.dirname(host))]
+                if sm.startswith(p.rstrip("/") + "/") or p == "/":
+                    out.append((f"{sid}:{sm}", "", m["host"]))
+            return out
+
+        def validate(v: dict) -> str | None:
+            if v["where"] == "folder":
+                t = os.path.expanduser(v["target"].strip())
+                if not os.path.isabs(t):
+                    return "Use a full path for the folder."
+                g = path_guard(t)
+                if g and not v.get("override"):
+                    return f"Not into {t}: {g}. Pick another folder (or tick Override)."
+            else:
+                if maps and not any(host_targets(p) for p in guard_paths):
+                    return "That path isn't on one of the plan's folder mappings, so it has no original location."
+                for p in guard_paths:
+                    g = path_guard(p if not maps else (host_targets(p)[0][2] if host_targets(p) else p))
+                    if g and not v.get("override"):
+                        return f"Restoring over {p}: {g}. Tick Override if you mean it."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            ow = ["--overwrite", v["overwrite"]] if newer and v.get("overwrite") else []
+            cmds: list[list[str]] = []
+            if v["where"] == "folder":
+                t = os.path.expanduser(v["target"].strip())
+                c = ["restore", sid, "--target", t] + (["--include", path] if path else []) + ow
+                cmds.append(restic_ctx_cmd(ctx, *c))
+                if ctx["sudo"] and v.get("mine"):
+                    cmds.append(["sudo", "-n", "chown", "-R", f"{os.getuid()}:{os.getgid()}", t])
+                elif not ctx["sudo"]:
+                    Path(t).mkdir(parents=True, exist_ok=True)
+                dest = t
+            else:
+                for p in guard_paths:
+                    for src, inc, tgt in host_targets(p):
+                        c = ["restore", src, "--target", tgt] + (["--include", inc] if inc else []) + ow
+                        if src == sid and path is None:
+                            c = ["restore", sid, "--target", "/"] + ow
+                        cmds.append(restic_ctx_cmd(ctx, *c))
+                    if not maps and path is None:
+                        break
+                dest = "the original location"
+            if not cmds:
+                self.set_status("Nothing to restore.")
+                return
+            if ctx["sudo"] and not self._prime_sudo():
+                return
+            if len(cmds) == 1:
+                full = cmds[0]
+            elif all(c[:2] == ["sudo", "-n"] for c in cmds):   # one root task rather than sudo inside a script
+                full = ["sudo", "-n", "sh", "-c", " && ".join(shlex.join(c[2:]) for c in cmds)]
+            else:
+                full = ["sh", "-c", " && ".join(shlex.join(c) for c in cmds)]
+            self._snapshot_restore_run(f"♻️ Restoring {what} → {dest}", full)
+
+        self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate, agree=True), go)
+
+    @work(group="snap-restore")
+    async def _snapshot_restore_run(self, title: str, cmd: list[str]) -> None:
+        rc, _out = await self._run_backup_with_progress(title, cmd, dict(os.environ), RESTIC_LOGS_DIR,
+                                                        "no-log-for-restores", True)
+        self.set_status(f"✅ {title} — done." if rc == 0 else f"❌ {title} — failed (exit {rc}).")
+
+    def _engine_restore(self, ctx: dict, snap: dict, path: str | None, is_dir: bool) -> None:
+        kind = ctx["kind"]
+        what = f"the whole backup {snap.get('short_id', '')}" if path is None else \
+            f"{'folder' if is_dir else 'file'} {path}"
+        stamp = (snap.get("time", "")[:16] or "x").replace(":", "").replace("T", "-")
+        fields = [
+            {"kind": "note", "value": f"Restore [bold]{what}[/bold] ({kind}, {snap.get('time', '')[:16].replace('T', ' ')})"},
+            {"kind": "select", "id": "where", "label": "Restore to:", "value": "folder",
+             "options": [("📁 A separate folder (safe — nothing existing is touched)", "folder"),
+                         ("↩️ The original location (puts the files back in place)", "original")]},
+            {"kind": "input", "id": "target", "label": "Folder (for 'a separate folder'):",
+             "value": str(HOME / f"restore-{ctx['name']}-{stamp}")},
+            {"kind": "note", "value": "[dim]In a separate folder the files keep their full paths inside it.[/dim]"},
+        ]
+        if kind in ("kopia", "tar"):
+            fields.append({"kind": "select", "id": "overwrite", "label": "Files that already exist:", "value": "replace",
+                           "options": [("Replace them", "replace"), ("Never replace — only restore missing files", "never")]})
+        else:
+            fields.append({"kind": "note", "value": "[dim]borg replaces files that already exist.[/dim]"})
+        fields.append({"kind": "checkbox", "id": "override", "value": False,
+                       "label": "Override protection — I really want to restore over a system or home folder"})
+        guard_paths = [path] if path else list(snap.get("paths") or [])
+
+        def validate(v: dict) -> str | None:
+            if v["where"] == "folder":
+                t = os.path.expanduser(v["target"].strip())
+                if not os.path.isabs(t):
+                    return "Use a full path for the folder."
+                g = path_guard(t)
+                if g and not v.get("override"):
+                    return f"Not into {t}: {g}. Pick another folder (or tick Override)."
+            else:
+                for p in guard_paths:
+                    g = path_guard(p)
+                    if g and not v.get("override"):
+                        return f"Restoring over {p}: {g}. Tick Override if you mean it."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            t = os.path.expanduser(v["target"].strip())
+            try:
+                cmd, env = snap_restore_cmd(ctx, snap, path, t, v["where"] == "original", v.get("overwrite", ""))
+            except Exception as e:
+                self.set_status(f"❌ {e}")
+                return
+            dest = t if v["where"] == "folder" else "the original location"
+            self._engine_restore_run(f"♻️ Restoring {what} → {dest}", cmd, env)
+
+        self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate, agree=True), go)
+
+    @work(group="snap-restore")
+    async def _engine_restore_run(self, title: str, cmd: list[str], env: dict) -> None:
+        rc, _o = await self._run_backup_with_progress(title, cmd, env, RESTIC_LOGS_DIR, "no-log-for-restores", False)
+        self.set_status(f"✅ {title} — done." if rc == 0 else f"❌ {title} — failed (exit {rc}).")
+
+    def _engine_ctx(self, engine: str, job: dict, idx: int = 1) -> dict:
+        r = restic_repos(job)[idx - 1]
+        script = backup_script_path(engine, job["name"])
+        if not script.exists():
+            generate_engine_backup_files(job, self.state)
+        srcs = [x.rstrip("/") for x in job_sources(job)]
+        envd: dict[str, str] = {}
+        if engine == "borg":
+            envd = {"BORG_REPO": r["repo"], "BORG_RSH": "ssh -o BatchMode=yes",
+                    "BORG_RELOCATED_REPO_ACCESS_IS_OK": "yes",
+                    "BORG_PASSCOMMAND": f"cat {shlex.quote(r['password_file'])}"}
+        elif engine == "kopia":
+            try:
+                pw = Path(r["password_file"]).read_text().strip()
+            except OSError:
+                pw = ""
+            envd = {"KOPIA_CONFIG_PATH": str(kopia_config_path(job, r["repo"])), "KOPIA_PASSWORD": pw,
+                    "KOPIA_CHECK_FOR_UPDATES": "false"}
+        ctx = {"kind": engine, "label": f"{job['name']} ({engine}) → {r['repo']}", "repo": r["repo"],
+               "pass_file": r.get("password_file") or job.get("password_file", ""), "sudo": False, "env": {},
+               "envd": envd, "flags": [], "filter": [], "maps": [], "name": job["name"], "script": str(script),
+               "repo_index": idx, "sources": srcs,
+               "tar_base": os.path.dirname(srcs[0]) if len(srcs) == 1 else "/"}
+        return ctx
+
+    # ----- borg / kopia / tar pages: same conveniences as restic -----
+    def _engine_pick_jobs_to_run(self, engine: str) -> None:
+        jobs = self._engine_jobs(engine)
+        if not jobs:
+            self.set_status(f"There are no {engine} jobs yet — add one from ≡ Actions.")
+            return
+        items = [(f"{j['name']}  —  {sources_display(j)} → {j['repo']}"[:110], str(i)) for i, j in enumerate(jobs)]
+        pre: set[str] = set()
+        try:
+            row = self.query_one(f"#{engine}-table", DataTable).cursor_row
+            if row is not None and 0 <= row < len(items):
+                pre.add(str(row))
+        except Exception:
+            pass
+
+        def chosen(keys: list[str] | None) -> None:
+            if keys:
+                self._run_engine_queue(engine, [jobs[int(k)] for k in keys])
+
+        self.push_screen(JobChecklistModal(f"💾 Back up now — which {BACKUP_ENGINES[engine]['label']} jobs?",
+                                           items, pre), chosen)
+
+    @work(group="engine-queue", exclusive=True)
+    async def _run_engine_queue(self, engine: str, queue: list[dict]) -> None:
+        results = []
+        for n, job in enumerate(queue, 1):
+            script = backup_script_path(engine, job["name"])
+            if not script.exists():
+                generate_engine_backup_files(job, self.state)
+            prefix = f"[{n}/{len(queue)}] " if len(queue) > 1 else ""
+            title = f"{prefix}💾 {BACKUP_ENGINES[engine]['label']} backup — {job['name']}"
+            rc, _o = await self._run_backup_with_progress(title, [str(script)], {**os.environ, "REPO_INDEX": "1", "BM_MANUAL": "1"},
+                                                          backup_logs_dir(engine), job["name"], restic=False,
+                                                          job_key=f"{engine}:{job['name']}")
+            runs = getattr(self, "_running_jobs", [])
+            cancelled = bool(runs and runs[-1].get("title") == title and runs[-1].get("cancelled"))
+            results.append(("⏹ " if cancelled else "✅ " if rc == 0 else "❌ ") + job["name"] +
+                           ("" if rc == 0 or cancelled else f" (exit {rc})"))
+            if cancelled:
+                results += [f"⏭ {j['name']} — skipped" for j in queue[n:]]
+                break
+            if n < len(queue) and runs and runs[-1].get("title") == title and rc == 0:
+                m = runs[-1].get("modal")
+                if m is not None and m.is_attached:
+                    m.dismiss(None)
+        self.refresh_engine_tables()
+        if len(queue) > 1:
+            self._show_text("💾 Backup results", "\n".join(results))
+
+    def _engine_status_rows(self, engine: str, units: list[dict] | None = None) -> list[str]:
+        live: dict[str, str] = {}
+        now = time.time()
+        for r in list(getattr(self, "_running_jobs", [])):
+            if (r.get("job_key") or "").startswith(engine + ":") and r.get("proc") is not None and \
+                    r["proc"].returncode is None:
+                live[r["job_key"]] = f"⚡ running · {fmt_duration(int(now - (r.get('start') or now)))}"
+        for u in units or []:
+            if u["kind"] == engine and f"{engine}:{u['slug']}" not in live:
+                live[f"{engine}:{u['slug']}"] = "⚡ running (timer)" + (
+                    f" · {fmt_duration(int(now - u['since']))}" if u.get("since") else "")
+        out = []
+        for j in self._engine_jobs(engine):
+            k = f"{engine}:{j['name']}"
+            if k in live:
+                out.append(live[k])
+            else:
+                out.append(timer_status_label(get_unit_timer_status(backup_unit_base(engine, j["name"])),
+                                              j.get("schedule", "manual")))
+        return out
+
+    def _engine_live_tick(self) -> None:
+        view = getattr(self, "current_view", "")
+        engine = {"view-borg": "borg", "view-kopia": "kopia", "view-tar": "tar"}.get(view)
+        if not engine or getattr(self, "_engine_tick_busy", False):
+            return
+        self._engine_tick_busy = True
+
+        want_health = time.time() - getattr(self, "_engine_health_at", 0.0) > 20
+
+        def work_() -> None:
+            try:
+                rows = self._engine_status_rows(engine, running_backup_units(self.state))
+            except Exception:
+                rows = None
+            self.call_from_thread(self._engine_live_apply, engine, rows)
+            if want_health:
+                try:
+                    cells = health_cells(self.state, ("borg", "kopia", "tar"))
+                except Exception:
+                    return
+                self.call_from_thread(self._engine_health_apply, cells)
+
+        self.run_worker(work_, thread=True, group="engine-live", exclusive=True)
+
+    def _engine_health_apply(self, cells: dict[str, str]) -> None:
+        self._engine_health_cache = cells
+        self._engine_health_at = time.time()
+        for e in ("borg", "kopia", "tar"):
+            self._apply_health_column(f"{e}-table", cells)
+
+    def _engine_live_apply(self, engine: str, rows: list[str] | None) -> None:
+        self._engine_tick_busy = False
+        if rows is None:
+            return
+        try:
+            t = self.query_one(f"#{engine}-table", DataTable)
+        except Exception:
+            return
+        if t.row_count != len(rows):
+            return
+        for i, txt in enumerate(rows):
+            try:
+                t.update_cell_at(Coordinate(i, 5), txt)
+            except Exception:
+                pass
+
+    def _engine_show_progress(self, engine: str) -> None:
+        running: list[tuple[str, dict | None, dict | None]] = []
+        for r in getattr(self, "_running_jobs", []):
+            if (r.get("job_key") or "").startswith(engine + ":") and r.get("proc") is not None and \
+                    r["proc"].returncode is None:
+                running.append((r["title"], r, None))
+        for u in running_backup_units(self.state):
+            if u["kind"] == engine:
+                running.append((f"{u['label']} — started by its timer", None, u))
+        if not running:
+            self.set_status(f"No {engine} backup is running right now.")
+            return
+
+        def open_one(i: int) -> None:
+            _l, run, unit = running[i]
+            if run is not None:
+                if not run["modal"].is_attached:
+                    self.action_show_progress_for(run)
+            else:
+                self._watch_unit(unit)
+
+        if len(running) == 1:
+            open_one(0)
+        else:
+            self.push_screen(ActionMenuModal([(lbl, str(i)) for i, (lbl, _r, _u) in enumerate(running)], None,
+                                             "📈 Which running backup?"),
+                             lambda v: open_one(int(v)) if v is not None else None)
+

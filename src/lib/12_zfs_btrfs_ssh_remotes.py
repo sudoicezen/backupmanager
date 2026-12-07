@@ -1,0 +1,942 @@
+# --- ZFS SCANNING & MANAGEMENT HELPERS ---
+ZFS_TUNING_PRESETS: dict[str, dict[str, str]] = {
+    "sql_oltp": {
+        "label": "SQL Database / OLTP (16K recordsize, noatime, lz4)",
+        "props": {
+            "recordsize": "16K",
+            "atime": "off",
+            "compression": "lz4",
+            "logbias": "throughput",
+        },
+    },
+    "vm_zvol": {
+        "label": "VM / Block Storage Zvol (16K volblocksize, lz4)",
+        "props": {
+            "volblocksize": "16K",
+            "compression": "lz4",
+        },
+    },
+    "media_large": {
+        "label": "Media / Large Files (1M recordsize, noatime, zstd)",
+        "props": {
+            "recordsize": "1M",
+            "atime": "off",
+            "compression": "zstd",
+        },
+    },
+    "general_balanced": {
+        "label": "General Purpose (lz4 compression, noatime)",
+        "props": {
+            "compression": "lz4",
+            "atime": "off",
+        },
+    },
+}
+
+
+def scan_zfs_pools_and_datasets() -> dict:
+    pools: list[dict] = []
+    datasets: list[dict] = []
+
+    if shutil.which("zpool"):
+        res = subprocess.run(
+            ["zpool", "list", "-H", "-o", "name,size,alloc,free,health"],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 5:
+                    pools.append({
+                        "name": parts[0],
+                        "size": parts[1],
+                        "alloc": parts[2],
+                        "free": parts[3],
+                        "health": parts[4],
+                    })
+
+    if shutil.which("zfs"):
+        res = subprocess.run(
+            [
+                "zfs", "list", "-H", "-t", "filesystem,volume",
+                "-o", "name,type,used,avail,mountpoint,compression,recordsize,volblocksize",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 8:
+                    datasets.append({
+                        "name": parts[0],
+                        "type": parts[1],
+                        "used": parts[2],
+                        "avail": parts[3],
+                        "mountpoint": parts[4],
+                        "compression": parts[5],
+                        "recordsize": parts[6],
+                        "volblocksize": parts[7],
+                    })
+
+    return {"pools": pools, "datasets": datasets}
+
+
+def get_zfs_dataset_properties(dataset_name: str) -> dict[str, str]:
+    if not shutil.which("zfs"):
+        return {}
+    res = subprocess.run(
+        [
+            "zfs", "get", "-H", "-o", "property,value",
+            "mountpoint,compression,recordsize,volblocksize,atime,logbias,sync,primarycache",
+            dataset_name,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    props: dict[str, str] = {}
+    if res.returncode == 0:
+        for line in res.stdout.splitlines():
+            parts = line.split("\t", 1)
+            if len(parts) == 2:
+                props[parts[0].strip()] = parts[1].strip()
+    return props
+
+
+def create_zfs_item(
+    name: str,
+    kind: str = "filesystem",
+    size: str = "",
+    mountpoint: str = "",
+    compression: str = "lz4",
+) -> tuple[bool, str]:
+    if not shutil.which("zfs"):
+        return False, "zfs binary not found"
+    cmd = ["zfs", "create"]
+    if kind == "volume":
+        if not size:
+            return False, "Volume size (e.g. 20G) is required for a ZFS volume."
+        cmd.extend(["-V", size])
+    if compression and compression != "default":
+        cmd.extend(["-o", f"compression={compression}"])
+    if kind == "filesystem" and mountpoint:
+        cmd.extend(["-o", f"mountpoint={mountpoint}"])
+    cmd.append(name)
+
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode == 0:
+        return True, f"Created ZFS {kind} '{name}'."
+    err = (res.stderr or res.stdout).strip()
+    if "permission" in err.lower():
+        res2 = subprocess.run(["sudo", "-n", *cmd], capture_output=True, text=True)
+        if res2.returncode == 0:
+            return True, f"Created ZFS {kind} '{name}' (via sudo)."
+        err = (res2.stderr or res2.stdout).strip()
+    return False, f"Failed to create ZFS {kind} '{name}': {err}"
+
+
+def apply_zfs_properties(dataset_name: str, props: dict[str, str]) -> tuple[bool, str]:
+    if not shutil.which("zfs"):
+        return False, "zfs binary not found"
+    if not props:
+        return True, "No properties to update."
+
+    cmds = [["zfs", "set", f"{k}={v}", dataset_name] for k, v in props.items() if v]
+    for cmd in cmds:
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout).strip()
+            if "permission" in err.lower():
+                res2 = subprocess.run(["sudo", "-n", *cmd], capture_output=True, text=True)
+                if res2.returncode != 0:
+                    return False, f"Failed {' '.join(cmd)}: {(res2.stderr or res2.stdout).strip()}"
+            else:
+                return False, f"Failed {' '.join(cmd)}: {err}"
+    return True, f"Updated {len(cmds)} property setting(s) on '{dataset_name}'."
+
+
+# --- BTRFS SCANNING & MANAGEMENT HELPERS ---
+BTRFS_TUNING_PRESETS: dict[str, dict] = {
+    "sql_oltp": {
+        "label": "SQL Database / OLTP (nodatacow, noatime)",
+        "props": {"nodatacow": "true"},
+        "mount_opts": "noatime,nodatacow",
+    },
+    "vm_images": {
+        "label": "VM / Large Disk Images (nodatacow, noatime)",
+        "props": {"nodatacow": "true"},
+        "mount_opts": "noatime,nodatacow",
+    },
+    "general_zstd": {
+        "label": "General / Compressed (compress=zstd:3, noatime)",
+        "props": {"compression": "zstd:3"},
+        "mount_opts": "noatime,compress=zstd:3",
+    },
+    "default_clean": {
+        "label": "Standard / Default (noatime)",
+        "props": {},
+        "mount_opts": "noatime",
+    },
+}
+
+
+def scan_btrfs_filesystems_and_subvolumes() -> dict:
+    filesystems: list[dict] = []
+    subvolumes: list[dict] = []
+
+    if not shutil.which("btrfs"):
+        return {"filesystems": filesystems, "subvolumes": subvolumes}
+
+    res_fs = subprocess.run(["btrfs", "filesystem", "show"], capture_output=True, text=True)
+    if res_fs.returncode == 0:
+        cur_uuid = ""
+        cur_total = "-"
+        cur_used = "-"
+        devs: list[str] = []
+        for line in res_fs.stdout.splitlines():
+            m_hdr = re.match(r"^Label:\s*(.*?)\s+uuid:\s*([0-9a-fA-F-]+)", line)
+            if m_hdr:
+                if cur_uuid:
+                    filesystems.append({
+                        "uuid": cur_uuid,
+                        "total": cur_total,
+                        "used": cur_used,
+                        "devices": ", ".join(devs) or "-",
+                    })
+                cur_uuid = m_hdr.group(2)
+                cur_total = "-"
+                cur_used = "-"
+                devs = []
+                continue
+            m_tot = re.search(r"Total devices\s+\d+\s+FS bytes used\s+([0-9.]+[KMGTP]?i?B?)", line)
+            if m_tot:
+                cur_used = m_tot.group(1)
+            m_dev = re.search(r"devid\s+\d+\s+size\s+([^\s]+)\s+used\s+([^\s]+)\s+path\s+(.+)$", line)
+            if m_dev:
+                cur_total = m_dev.group(1)
+                devs.append(m_dev.group(3).strip())
+        if cur_uuid:
+            filesystems.append({
+                "uuid": cur_uuid,
+                "total": cur_total,
+                "used": cur_used,
+                "devices": ", ".join(devs) or "-",
+            })
+
+    btrfs_mounts: list[dict] = []
+    if Path("/proc/mounts").exists():
+        for line in Path("/proc/mounts").read_text(errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[2] == "btrfs":
+                mp = _decode_proc_mount_path(parts[1])
+                opts = parts[3]
+                m_sv = re.search(r"subvolid=(\d+)", opts)
+                m_path = re.search(r"(?:^|,)subvol=([^,]*)", opts)
+                btrfs_mounts.append({
+                    "device": parts[0],
+                    "mountpoint": mp,
+                    "opts": opts,
+                    "subvolid": m_sv.group(1) if m_sv else "",
+                    "subvol": m_path.group(1) if m_path else "/",
+                })
+
+    # `btrfs subvolume list -p -u` prints e.g.
+    #   ID 256 gen 812 parent 5 top level 5 uuid 1f0e... path @home
+    # The original regex required a non-existent "gc N" field, so nothing ever matched.
+    # Extra columns are tolerated in case a btrfs-progs version adds some.
+    row_re = re.compile(
+        r"^ID\s+(\d+)\s+gen\s+\d+\s+(?:cgen\s+\d+\s+)?parent\s+(\d+)\s+top level\s+(\d+)"
+        r"(?:\s+\S+\s+\S+)*?\s+uuid\s+([0-9a-fA-F-]+)\s+path\s+(.+)$"
+    )
+    seen_devices: set[str] = set()
+    for bm in btrfs_mounts:
+        mp = bm["mountpoint"]
+        if bm["device"] in seen_devices:
+            continue  # one listing per filesystem is enough; it covers all subvolumes
+        seen_devices.add(bm["device"])
+        res_sv = subprocess.run(
+            ["btrfs", "subvolume", "list", "-p", "-u", mp],
+            capture_output=True,
+            text=True,
+        )
+        if res_sv.returncode != 0:
+            err = (res_sv.stderr or res_sv.stdout).strip()
+            subvolumes.append({
+                "id": "-", "parent_id": "-", "root_mount": mp, "mountpoint": "-",
+                "path": f"(listing failed: {err[:60]} — needs root?)", "uuid": "",
+                "device": bm["device"], "error": True,
+            })
+            continue
+        for line in res_sv.stdout.splitlines():
+            m_row = row_re.match(line.strip())
+            if not m_row:
+                continue
+            sv_id, parent_id, _, uuid_str, rel_path = m_row.groups()
+            matched_mp = next(
+                (x["mountpoint"] for x in btrfs_mounts
+                 if x["subvolid"] == sv_id and x["device"] == bm["device"]),
+                "-",
+            )
+            subvolumes.append({
+                "id": sv_id,
+                "parent_id": parent_id,
+                "root_mount": mp,
+                "mountpoint": matched_mp,
+                "path": rel_path.strip(),
+                "uuid": uuid_str,
+                "device": bm["device"],
+            })
+
+    return {"filesystems": filesystems, "subvolumes": subvolumes, "mounts": btrfs_mounts}
+
+
+def _run_maybe_sudo(cmd: list[str]) -> subprocess.CompletedProcess:
+    """Run as the user; on a permission error retry with non-interactive sudo.
+
+    The app primes sudo credentials (sudo -v, outside the TUI) before calling helpers
+    that use this, so `sudo -n` never blocks on a hidden password prompt.
+    """
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode == 0:
+        return res
+    err = (res.stderr or res.stdout).lower()
+    if any(k in err for k in ("permission", "not permitted", "only root", "must be superuser")):
+        return subprocess.run(["sudo", "-n", *cmd], capture_output=True, text=True)
+    return res
+
+
+def _mkdir_maybe_sudo(path: Path) -> tuple[bool, str]:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        return True, ""
+    except PermissionError:
+        res = subprocess.run(["sudo", "-n", "mkdir", "-p", str(path)], capture_output=True, text=True)
+        if res.returncode == 0:
+            return True, ""
+        return False, (res.stderr or res.stdout).strip() or f"Permission denied creating {path}"
+    except OSError as e:
+        return False, str(e)
+
+
+def create_btrfs_subvolume(
+    parent_mount: str,
+    subvol_name: str,
+    mountpoint: str = "",
+    device: str = "",
+    parent_subvol: str = "/",
+) -> tuple[bool, str]:
+    if not shutil.which("btrfs"):
+        return False, "btrfs binary not found"
+    target = Path(parent_mount) / subvol_name.lstrip("/")
+    ok_dir, err_dir = _mkdir_maybe_sudo(target.parent)
+    if not ok_dir:
+        return False, f"Cannot create parent directory '{target.parent}': {err_dir}"
+    res = _run_maybe_sudo(["btrfs", "subvolume", "create", str(target)])
+    if res.returncode != 0:
+        return False, f"Failed to create subvolume '{target}': {(res.stderr or res.stdout).strip()}"
+
+    if mountpoint:
+        if not device:
+            return False, f"Created subvolume '{target}', but its device is unknown so it wasn't mounted."
+        rel = "/".join(p for p in (parent_subvol.strip("/"), subvol_name.strip("/")) if p)
+        ok_m, msg_m = set_btrfs_subvolume_mountpoint(device, rel, mountpoint, persist_fstab=False)
+        if not ok_m:
+            return False, f"Created subvolume '{target}', but mount failed: {msg_m}"
+        return True, f"Created subvolume '{target}' and mounted at '{mountpoint}'."
+    return True, f"Created Btrfs subvolume '{target}'."
+
+
+def _fs_uuid_for_device(device: str) -> str:
+    if not shutil.which("findmnt"):
+        return ""
+    res = subprocess.run(["findmnt", "-n", "-o", "UUID", "--source", device],
+                         capture_output=True, text=True)
+    lines = res.stdout.split()
+    return lines[0] if res.returncode == 0 and lines else ""
+
+
+def set_btrfs_subvolume_mountpoint(
+    device: str,
+    subvol_rel: str,
+    mountpoint: str,
+    mount_opts: str = "defaults",
+    persist_fstab: bool = False,
+) -> tuple[bool, str]:
+    """Mount a subvolume by device + subvol= option.
+
+    `mount /some/dir /mnt/x` (what the original code did) fails with "not a block device";
+    a subvolume has to be mounted from the filesystem's device with -o subvol=<path>.
+    """
+    if not shutil.which("mount"):
+        return False, "mount binary not found"
+    mp_path = Path(os.path.expanduser(mountpoint))
+    ok_dir, err_dir = _mkdir_maybe_sudo(mp_path)
+    if not ok_dir:
+        return False, f"Cannot create mountpoint '{mp_path}': {err_dir}"
+
+    clean_opts = [o for o in mount_opts.split(",") if o and o != "defaults"
+                  and not o.startswith(("subvol=", "subvolid="))]
+    full_opts = ",".join([f"subvol=/{subvol_rel.strip('/')}", *clean_opts])
+    res = _run_maybe_sudo(["mount", "-o", full_opts, device, str(mp_path)])
+    if res.returncode != 0:
+        return False, f"Mount failed: {(res.stderr or res.stdout).strip()}"
+
+    if persist_fstab:
+        uuid = _fs_uuid_for_device(device)
+        source = f"UUID={uuid}" if uuid else device
+        fstab_line = f"{source}  {mp_path}  btrfs  {full_opts}  0  0\n"
+        try:
+            existing = Path("/etc/fstab").read_text(errors="replace")
+            already = any(
+                len(ln.split()) >= 2 and ln.split()[1] == str(mp_path)
+                for ln in existing.splitlines() if not ln.lstrip().startswith("#")
+            )
+            if not already:
+                helper_cmd = (
+                    f"cp /etc/fstab /etc/fstab.bak.backupmanager && "
+                    f"printf '%s' {shlex.quote(fstab_line)} >> /etc/fstab"
+                )
+                f_res = subprocess.run(["sudo", "-n", "sh", "-c", helper_cmd], capture_output=True, text=True)
+                if f_res.returncode != 0:
+                    return True, f"Mounted at '{mp_path}', but /etc/fstab update failed: {(f_res.stderr or f_res.stdout).strip()}"
+        except Exception as e:
+            return True, f"Mounted at '{mp_path}', but could not update /etc/fstab: {e}"
+
+    return True, f"Mounted subvolume '/{subvol_rel.strip('/')}' at '{mp_path}' ({full_opts})."
+
+
+def apply_btrfs_properties(target_path: str, props: dict[str, str]) -> tuple[bool, str]:
+    if not shutil.which("btrfs"):
+        return False, "btrfs binary not found"
+    if not props:
+        return True, "No Btrfs properties to update."
+
+    notes: list[str] = []
+    for k, v in props.items():
+        if k == "nodatacow" and v.lower() in ("true", "1", "yes", "on"):
+            if not shutil.which("chattr"):
+                return False, "chattr not found (install e2fsprogs) — needed for nodatacow."
+            cmd = ["chattr", "+C", target_path]
+            notes.append("+C only affects files created after this point")
+        else:
+            cmd = ["btrfs", "property", "set", target_path, k, v]
+        res = _run_maybe_sudo(cmd)
+        if res.returncode != 0:
+            return False, f"Failed {' '.join(cmd)}: {(res.stderr or res.stdout).strip()}"
+    suffix = f" ({'; '.join(notes)})" if notes else ""
+    return True, f"Applied {len(props)} Btrfs setting(s) on '{target_path}'{suffix}."
+
+
+# --- SSH KEY DISCOVERY ---
+def list_local_ssh_pubkeys() -> list[dict]:
+    keys: list[dict] = []
+    if not SSH_DIR.exists():
+        return keys
+    preferred = ["id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"]
+    pub_files = sorted(
+        SSH_DIR.glob("*.pub"),
+        key=lambda p: (0 if p.name in preferred else 1, p.name),
+    )
+    for pub in pub_files:
+        priv = pub.with_suffix("")
+        if priv.exists():
+            try:
+                pub_line = pub.read_text(errors="replace").strip()
+                parts = pub_line.split()
+                key_type = parts[0] if parts else "ssh-key"
+                comment = parts[2] if len(parts) > 2 else ""
+            except Exception:
+                key_type = "ssh-key"
+                comment = ""
+            keys.append({
+                "pub_path": str(pub),
+                "priv_path": str(priv),
+                "name": priv.name,
+                "key_type": key_type,
+                "comment": comment,
+            })
+    return keys
+
+
+# --- REMOTE REFERENCE FINDER ---
+def _remote_prefix(remote_name: str) -> str:
+    return remote_name if remote_name.endswith(":") else f"{remote_name}:"
+
+
+def _spec_uses_remote(spec: str, prefix: str) -> bool:
+    for part in spec.split(","):
+        cleaned = part.strip()
+        if cleaned.startswith("rclone:"):
+            cleaned = cleaned[len("rclone:"):]
+        if cleaned == prefix or cleaned.startswith(prefix):
+            return True
+    return False
+
+
+def find_remote_dependents(state: dict, remote_name: str) -> dict:
+    prefix = _remote_prefix(remote_name)
+    affected_mounts = [
+        m for m in state.get("mounts", [])
+        if _spec_uses_remote(m.get("remote", ""), prefix)
+    ]
+    affected_syncs = []
+    for idx, s in enumerate(state.get("syncs", [])):
+        if _spec_uses_remote(s.get("source", ""), prefix) or _spec_uses_remote(s.get("dest", ""), prefix):
+            affected_syncs.append((idx, s))
+    affected_restic = [
+        rj for rj in state.get("restic_jobs", [])
+        if _spec_uses_remote(rj.get("repo", ""), prefix)
+    ]
+    affected_backups = [
+        bj for bj in state.get("backup_jobs", [])
+        if _spec_uses_remote(bj.get("repo", ""), prefix)
+    ]
+    return {
+        "remote": prefix,
+        "mounts": affected_mounts,
+        "syncs": affected_syncs,
+        "restic": affected_restic,
+        "backups": affected_backups,
+    }
+
+
+
+# --- renaming an rclone remote: carry every job, mount and script over to the new name ---
+def _remote_ref_re(old: str) -> re.Pattern:
+    # 'old:' at the start of a location, after a comma / space / quote, or after 'rclone:' (restic repositories)
+    return re.compile(r"(?<![\w.@-])" + re.escape(old) + r":")
+
+
+def _rename_in(obj, rx: re.Pattern, new: str):
+    if isinstance(obj, str):
+        return rx.sub(new.replace("\\", "\\\\") + ":", obj)
+    if isinstance(obj, list):
+        return [_rename_in(x, rx, new) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _rename_in(v, rx, new) for k, v in obj.items()}
+    return obj
+
+
+def _uses_own_rclone_conf(job: dict) -> bool:
+    rc = job.get("rclone_conf")
+    if not rc:
+        return True
+    try:
+        return Path(rc).resolve() == rclone_config_path().resolve()
+    except OSError:
+        return False
+
+
+def rclone_conf_sections(text: str) -> dict[str, str]:
+    """{remote name: its section text, header included} from an rclone.conf."""
+    out, cur, buf = {}, None, []
+    for line in text.splitlines():
+        m = re.match(r"^\[([^\]]+)\]\s*$", line)
+        if m:
+            if cur is not None:
+                out[cur] = "\n".join(buf).rstrip() + "\n"
+            cur, buf = m.group(1), [line]
+        elif cur is not None:
+            buf.append(line)
+    if cur is not None:
+        out[cur] = "\n".join(buf).rstrip() + "\n"
+    return out
+
+
+def read_maybe_root(path: str) -> str | None:
+    try:
+        return Path(path).read_text()
+    except PermissionError:
+        rc, out = _run_quiet(["sudo", "-n", "cat", path], timeout=10)
+        return out if rc == 0 else None
+    except OSError:
+        return None
+
+
+def rclone_conf_encrypted(text: str) -> bool:
+    return "RCLONE_ENCRYPT_V0:" in (text or "")
+
+
+def br_confs_with_remote(state: dict, name: str) -> dict[str, list[str]]:
+    """Backrest plans that use their own rclone.conf which has this remote: {conf path: [plan names]}."""
+    out: dict[str, list[str]] = {}
+    rx = _remote_ref_re(name)
+    for j in state.get("backrest_jobs", []):
+        if _uses_own_rclone_conf(j) or not rx.search(j.get("uri", "")):
+            continue
+        t = read_maybe_root(j["rclone_conf"])
+        if t and name in rclone_conf_sections(t):
+            out.setdefault(j["rclone_conf"], []).append(j["name"])
+    return out
+
+
+
+def rclone_conf_rename(path: str, old: str, new: str, copy: bool = False, sudo: bool = False) -> tuple[bool, str]:
+    """Rename (or copy) a remote by editing rclone.conf — rclone has no non-interactive rename / copy command.
+    A backup of the file is kept as <file>.bak-backupmanager."""
+    text = read_maybe_root(path) if sudo else (Path(path).read_text() if Path(path).exists() else None)
+    if text is None:
+        return False, f"couldn't read {path}"
+    if rclone_conf_encrypted(text):
+        return False, "the rclone config is password-protected — rename it with the classic 'rclone config'"
+    secs = rclone_conf_sections(text)
+    if old not in secs:
+        return False, f"there's no remote called {old} in {path}"
+    if new in secs:
+        return False, f"a remote called {new} already exists in {path}"
+    hdr = re.compile(r"^\[" + re.escape(old) + r"\]\s*$", re.M)
+    if copy:
+        body = secs[old].split("\n", 1)[1] if "\n" in secs[old] else ""
+        out = text.rstrip("\n") + f"\n\n[{new}]\n{body}"
+    else:
+        out = hdr.sub(f"[{new}]", text, count=1)
+    out = out if out.endswith("\n") else out + "\n"
+    if sudo:
+        subprocess.run(["sudo", "-n", "cp", "-p", path, path + ".bak-backupmanager"], capture_output=True)
+        st = subprocess.run(["sudo", "-n", "stat", "-c", "%a %u %g", path], capture_output=True, text=True).stdout.split()
+        ok, err = _sudo_install_file(out, Path(path), st[0] if st else "600")
+        if ok and len(st) == 3:
+            subprocess.run(["sudo", "-n", "chown", f"{st[1]}:{st[2]}", path], capture_output=True)
+        return ok, err or ("copied" if copy else "renamed")
+    p = Path(path)
+    shutil.copy2(p, str(p) + ".bak-backupmanager")
+    tmp = p.with_name(p.name + ".tmp-backupmanager")
+    tmp.write_text(out)
+    os.chmod(tmp, p.stat().st_mode & 0o777)
+    os.replace(tmp, p)
+    return True, "copied" if copy else "renamed"
+
+
+
+def br_adopt_user_conf(job: dict, new_name: str | None = None) -> tuple[bool, str]:
+    """Point a Backrest plan at this computer's rclone config: copy its remote from Backrest's rclone.conf into
+    yours (identical one already there → just use it; a different one with that name → copy it as NAME-backrest).
+    Changes the job dict and your rclone.conf only; the caller re-installs the plan."""
+    if _uses_own_rclone_conf(job):
+        return True, "already uses this computer's rclone config"
+    m = re.match(r"^rclone:([^:]+):", job.get("uri", ""))
+    if not m:
+        return True, "not an rclone repository"
+    remote = m.group(1)
+    theirs = read_maybe_root(job["rclone_conf"])
+    if theirs is None:
+        return False, f"couldn't read {job['rclone_conf']}"
+    mine_path = rclone_config_path()
+    mine = mine_path.read_text() if mine_path.exists() else ""
+    if rclone_conf_encrypted(theirs) or rclone_conf_encrypted(mine):
+        return False, "an rclone config is password-protected — copy the remote by hand with 'rclone config'"
+    sec = rclone_conf_sections(theirs).get(remote)
+    if not sec:
+        return False, f"{job['rclone_conf']} has no remote called {remote}"
+    have = rclone_conf_sections(mine)
+    norm = lambda t: "\n".join(sorted(ln.strip() for ln in t.splitlines()[1:] if ln.strip()))  # noqa: E731
+    name = remote
+    if remote in have and norm(have[remote]) != norm(sec):
+        name = new_name or f"{remote}-backrest"
+        i = 2
+        while not new_name and name in have and norm(have[name]) != norm(sec):
+            name, i = f"{remote}-backrest{i}", i + 1
+    if name not in have:
+        body = sec.split("\n", 1)[1] if "\n" in sec else ""
+        mine_path.parent.mkdir(parents=True, exist_ok=True)
+        if mine_path.exists():
+            shutil.copy2(mine_path, str(mine_path) + ".bak-backupmanager")
+        text = mine.rstrip("\n") + ("\n\n" if mine.strip() else "") + f"[{name}]\n{body}"
+        mine_path.write_text(text if text.endswith("\n") else text + "\n")
+        mine_path.chmod(0o600)
+        mine = mine_path.read_text()
+    if name != remote:
+        upd = _rename_in(job, _remote_ref_re(remote), name)
+        job.clear()
+        job.update(upd)
+    job["rclone_conf"] = str(mine_path)
+    return True, (f"uses your remote {name}:" + (" (copied from Backrest's config)" if name not in have else "")
+                  + (f" — renamed from {remote}: because yours already has a different {remote}:" if name != remote
+                     else ""))
+
+
+
+def br_test_repo(job: dict) -> tuple[bool, str]:
+    """As the plan would run (root, its rclone config): can rclone reach the remote, is there a restic repository
+    there, and does the password open it?"""
+    m = re.match(r"^rclone:(.+)$", job.get("uri", ""))
+    if not m:
+        return True, "not an rclone repository"
+    rpath = m.group(1)
+    conf = job.get("rclone_conf") or str(rclone_config_path())
+    root = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    rc, out = _run_quiet(root + ["env", f"RCLONE_CONFIG={conf}", "rclone", "lsf", "--max-depth", "1", rpath],
+                         timeout=90)
+    if rc != 0:
+        return False, f"rclone can't reach {rpath}:\n{out.strip()[-600:]}"
+    entries = set(out.split())
+    if "config" not in entries or not ({"keys/", "data/", "snapshots/", "index/"} & entries):
+        return False, (f"the remote works, but there's no restic repository at {rpath} "
+                       f"(it holds: {', '.join(sorted(entries)[:12]) or 'nothing'})")
+    secret = str(BR_SECRET_DIR / job["name"])
+    inner = (f"if [ -f {shlex.quote(secret + '.env')} ]; then set -a; . {shlex.quote(secret + '.env')}; set +a; fi; "
+             f"export RCLONE_CONFIG={shlex.quote(conf)} RESTIC_REPOSITORY={shlex.quote(job['uri'])} "
+             f"RESTIC_PASSWORD_FILE={shlex.quote(secret + '.pass')} RESTIC_CACHE_DIR={shlex.quote(BR_CACHE_DIR)}; "
+             f"exec restic {' '.join(shlex.quote(f) for f in job.get('repo_flags', []))} snapshots --json --latest 1")
+    rc, out = _run_quiet(root + ["bash", "-c", inner], timeout=180)
+    if rc != 0:
+        return False, f"the repository is there, but restic couldn't open it:\n{out.strip()[-600:]}"
+    try:
+        snaps = json.loads(out[out.index("["):]) if "[" in out else []
+    except ValueError:
+        snaps = []
+    last = (snaps[-1].get("time", "")[:16].replace("T", " ") if snaps else "")
+    return True, f"rclone reached {rpath}, found the restic repository and opened it" + \
+        (f" (newest snapshot {last})" if last else "")
+
+
+
+def rename_remote_everywhere(state: dict, old: str, new: str, root_ok: bool,
+                             also_confs: set[str] | frozenset = frozenset()) -> list[str]:
+    """After `rclone config rename old new`: update mounts, sync jobs, backup jobs (and their scripts,
+    timers, kopia connections, check scripts) and config-backup destinations. Returns a report."""
+    old, new = old.rstrip(":"), new.rstrip(":")
+    rx = _remote_ref_re(old)
+    report: list[str] = []
+
+    def changed(item: dict) -> tuple[dict, bool]:
+        upd = _rename_in(item, rx, new)
+        return upd, upd != item
+
+    # mounts: rewrite the unit and restart it
+    for i, m in enumerate(state.get("mounts", [])):
+        upd, ch = changed(m)
+        if not ch:
+            continue
+        state["mounts"][i] = upd
+        try:
+            unit = generate_mount_service(upd)
+            run_systemctl_user("daemon-reload")
+            if upd.get("enable", True) and upd.get("scope", "user") == "user":
+                run_systemctl_user("restart", unit.name)
+            report.append(f"✅ mount {upd['name']}: unit rewritten" + (" and restarted" if upd.get("enable", True) else ""))
+        except Exception as e:  # noqa: BLE001
+            report.append(f"❌ mount {m.get('name')}: {e}")
+    # sync jobs: tear the old one down and apply the new one (cron line, real-time service, script)
+    for i, j in enumerate(state.get("syncs", [])):
+        upd, ch = changed(j)
+        if not ch:
+            continue
+        if upd.get("trigger") == "cron-root" and not root_ok:
+            report.append(f"⚠️ sync {j.get('label') or j['id']}: runs as root — open its Edit form and Save once")
+        state["syncs"][i] = upd
+        ok, msg = apply_sync_job(state, upd, j)
+        report.append(("✅ " if ok else "❌ ") + f"sync {upd.get('label') or upd['id']}: {msg}")
+    # restic jobs
+    for i, j in enumerate(state.get("restic_jobs", [])):
+        upd, ch = changed(j)
+        if not ch:
+            continue
+        state["restic_jobs"][i] = upd
+        ok, msg = generate_restic_backup_files(upd, state)
+        if (upd.get("check") or {}).get("enabled"):
+            install_check("restic", upd, state)
+        report.append(("✅ " if ok else "❌ ") + f"restic job {upd['name']}: script regenerated")
+    # borg / kopia / tar jobs
+    for i, j in enumerate(state.get("backup_jobs", [])):
+        upd, ch = changed(j)
+        if not ch:
+            continue
+        eng = j.get("engine", "borg")
+        if eng == "kopia":   # kopia keeps the remote name inside its connection files
+            for r_old, r_new in zip(restic_repos(j), restic_repos(upd)):
+                a, b = kopia_config_path(j, r_old["repo"]), kopia_config_path(upd, r_new["repo"])
+                try:
+                    if a.exists():
+                        t = rx.sub(new + ":", a.read_text())
+                        b.parent.mkdir(parents=True, exist_ok=True)
+                        b.write_text(t)
+                        b.chmod(0o600)
+                        if a != b:
+                            a.unlink()
+                except OSError as e:
+                    report.append(f"⚠️ kopia job {j['name']}: couldn't update its connection file ({e})")
+        state["backup_jobs"][i] = upd
+        ok, msg = generate_engine_backup_files(upd, state)
+        if (upd.get("check") or {}).get("enabled"):
+            install_check(eng, upd, state)
+        report.append(("✅ " if ok else "❌ ") + f"{eng} job {upd['name']}: script regenerated")
+    # Backrest plans (root): only those that use this computer's rclone config
+    for i, j in enumerate(state.get("backrest_jobs", [])):
+        upd, ch = changed(j)
+        if not ch:
+            continue
+        if not _uses_own_rclone_conf(j) and j.get("rclone_conf") not in also_confs:
+            report.append(f"ℹ️ Backrest plan {j['name']}: uses its own rclone config ({j.get('rclone_conf')}) — "
+                          "left as it is")
+            continue
+        if not root_ok:
+            report.append(f"⚠️ Backrest plan {j['name']}: needs your sudo password — rename again from the app, "
+                          "or Edit the plan and Save")
+            continue
+        state["backrest_jobs"][i] = upd
+        ok, msg = install_br_job(upd, None)
+        if (upd.get("check") or {}).get("enabled"):
+            install_check("backrest", upd, state)
+        report.append(("✅ " if ok else "❌ ") + f"Backrest plan {upd['name']}: {msg}")
+    # scheduled config backups store the remote name on its own
+    for j in state.get("cfgbak_jobs", []):
+        hit = False
+        for d in j.get("dests", []):
+            if d.get("source", "").rstrip(":") == old:
+                d["source"] = new + (":" if d["source"].endswith(":") else "")
+                hit = True
+        if hit:
+            report.append(f"✅ config backup {j.get('name')}: destination updated")
+    return report
+
+
+# --- a mount point moved (fstab edit): carry every job that uses paths under it along ---
+def _path_ref_re(old: str) -> re.Pattern:
+    """The local path 'old' (and anything below it) inside any text — not '/old2', not 'host:/old' (remote)."""
+    return re.compile(r"(?<![\w.:/-])" + re.escape(old.rstrip("/")) + r"(?=/|$|[\s\"',;\]\)])")
+
+
+def _path_in(obj, rx: re.Pattern, new: str):
+    if isinstance(obj, str):
+        return rx.sub(new.rstrip("/").replace("\\", "\\\\"), obj)
+    if isinstance(obj, list):
+        return [_path_in(x, rx, new) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _path_in(v, rx, new) for k, v in obj.items()}
+    return obj
+
+
+def path_users(state: dict, old: str) -> list[str]:
+    """What refers to the folder 'old' (or below it): mounts, sync / backup jobs, schedules, stacks, shares."""
+    rx = _path_ref_re(old)
+    out = []
+    names = {"mounts": "rclone mount", "syncs": "sync job", "restic_jobs": "Restic job", "backup_jobs": None,
+             "backrest_jobs": "Backrest plan", "cfgbak_jobs": "config backup schedule",
+             "snapshot_jobs": "snapshot schedule", "smb_shares": "SMB share", "nfs_exports": "NFS export"}
+    for key, word in names.items():
+        for j in state.get(key, []):
+            if rx.search(json.dumps(j)):
+                out.append(f"{word or (j.get('engine', 'borg').capitalize() + ' job')} "
+                           f"{j.get('label') or j.get('name') or j.get('id') or j.get('path')}")
+    for eng, stacks in (state.get("compose_stacks") or {}).items():
+        for n, st in stacks.items():
+            if rx.search(json.dumps(st)):
+                out.append(f"{eng} compose stack {n}")
+    return out
+
+
+def move_path_everywhere(state: dict, old: str, new: str, root_ok: bool) -> list[str]:
+    """Rewrite every job's settings and scripts from old/… to new/… (a mount point moved)."""
+    rx = _path_ref_re(old)
+    report: list[str] = []
+
+    def changed(item: dict) -> tuple[dict, bool]:
+        upd = _path_in(item, rx, new)
+        return upd, upd != item
+
+    for i, m in enumerate(state.get("mounts", [])):
+        upd, ch = changed(m)
+        if not ch:
+            continue
+        if upd.get("scope") == "system":
+            report.append(f"⚠️ rclone mount {m.get('name')}: a system service — change its mount point by hand")
+            continue
+        state["mounts"][i] = upd
+        try:
+            unit = generate_mount_service(upd)
+            run_systemctl_user("daemon-reload")
+            if upd.get("enable", True):
+                run_systemctl_user("restart", unit.name)
+            report.append(f"✅ rclone mount {upd['name']}: now mounts at {upd.get('mount_point')}")
+        except Exception as e:  # noqa: BLE001
+            report.append(f"❌ rclone mount {m.get('name')}: {e}")
+    for i, j in enumerate(state.get("syncs", [])):
+        upd, ch = changed(j)
+        if not ch:
+            continue
+        if upd.get("trigger") == "cron-root" and not root_ok:
+            report.append(f"⚠️ sync {j.get('label') or j['id']}: runs as root — open its Edit form and Save once")
+        state["syncs"][i] = upd
+        ok, msg = apply_sync_job(state, upd, j)
+        report.append(("✅ " if ok else "❌ ") + f"sync {upd.get('label') or upd['id']}: {msg}")
+    for i, j in enumerate(state.get("restic_jobs", [])):
+        upd, ch = changed(j)
+        if not ch:
+            continue
+        state["restic_jobs"][i] = upd
+        ok, _m = generate_restic_backup_files(upd, state)
+        if (upd.get("check") or {}).get("enabled"):
+            install_check("restic", upd, state)
+        report.append(("✅ " if ok else "❌ ") + f"Restic job {upd['name']}: script regenerated")
+    for i, j in enumerate(state.get("backup_jobs", [])):
+        upd, ch = changed(j)
+        if not ch:
+            continue
+        eng = j.get("engine", "borg")
+        if eng == "kopia":     # kopia's connection file is named after the repository path
+            for r_old, r_new in zip(restic_repos(j), restic_repos(upd)):
+                a, b = kopia_config_path(j, r_old["repo"]), kopia_config_path(upd, r_new["repo"])
+                try:
+                    if a.exists() and a != b:
+                        b.parent.mkdir(parents=True, exist_ok=True)
+                        b.write_text(rx.sub(new.rstrip("/"), a.read_text()))
+                        b.chmod(0o600)
+                        a.unlink()
+                except OSError as e:
+                    report.append(f"⚠️ kopia job {j['name']}: couldn't move its connection file ({e})")
+        state["backup_jobs"][i] = upd
+        ok, _m = generate_engine_backup_files(upd, state)
+        if (upd.get("check") or {}).get("enabled"):
+            install_check(eng, upd, state)
+        report.append(("✅ " if ok else "❌ ") + f"{eng} job {upd['name']}: script regenerated")
+    for i, j in enumerate(state.get("backrest_jobs", [])):
+        upd, ch = changed(j)
+        if not ch:
+            continue
+        if not root_ok:
+            report.append(f"⚠️ Backrest plan {j['name']}: needs sudo — Edit the plan and Save once")
+            continue
+        state["backrest_jobs"][i] = upd
+        ok, msg = install_br_job(upd, None)
+        if (upd.get("check") or {}).get("enabled"):
+            install_check("backrest", upd, state)
+        report.append(("✅ " if ok else "❌ ") + f"Backrest plan {upd['name']}: {msg}")
+    for i, j in enumerate(state.get("cfgbak_jobs", [])):
+        upd, ch = changed(j)
+        if ch:
+            state["cfgbak_jobs"][i] = upd
+            report.append(f"✅ config backup schedule {j.get('name')}: destination updated")
+    if state.get("cfgbak_places"):
+        state["cfgbak_places"] = _path_in(state["cfgbak_places"], rx, new)
+    for i, j in enumerate(state.get("snapshot_jobs", [])):
+        upd, ch = changed(j)
+        if ch:
+            report.append(f"⚠️ snapshot schedule {j.get('name')}: uses a path there — Edit it and Save once")
+    for eng, stacks in (state.get("compose_stacks") or {}).items():
+        for n, st in list(stacks.items()):
+            upd, ch = changed(st)
+            if ch:
+                stacks[n] = upd
+                report.append(f"✅ {eng} compose stack {n}: folder updated — its running containers still use the "
+                              "old paths until you ▶ Up the stack (Docker page)")
+    for eng, stacks in (state.get("compose_stacks") or {}).items():   # paths written inside compose files
+        for n, st in stacks.items():
+            for f in [x for x in (st.get("files") or "").split(",") if x] + \
+                    ([os.path.join(st["dir"], ".env")] if st.get("dir") else []):
+                try:
+                    if rx.search(Path(f).read_text(errors="replace")):
+                        report.append(f"⚠️ {eng} stack {n}: {os.path.basename(f)} mentions {old} — change it in "
+                                      "📝 Edit compose & .env (the editor's checks flag paths that don't exist)")
+                except OSError:
+                    pass
+    for key, word in (("smb_shares", "SMB share"), ("nfs_exports", "NFS export")):
+        for j in state.get(key, []):
+            if rx.search(json.dumps(j)):
+                report.append(f"⚠️ {word} {j.get('name') or j.get('path')}: shares a folder there — remove it and "
+                              "share the new path (Samba / NFS keep their own config)")
+    save_state(state)
+    return report
+
+

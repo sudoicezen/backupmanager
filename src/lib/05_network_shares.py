@@ -1,0 +1,259 @@
+# =============================================================================================
+# --- NETWORK SHARES: fstab editing, SMB/NFS client mounts, Samba shares, NFS exports ---
+# =============================================================================================
+FSTAB_PATH = Path("/etc/fstab")
+FSTAB_OFF = "#bm-off# "            # prefix for entries disabled from backupmanager
+FSTAB_TAG = "# backupmanager: "    # comment line placed above entries we add
+CRED_DIR = Path("/etc/backupmanager/credentials")
+SMB_CONF = Path("/etc/samba/smb.conf")
+SMB_SHARES_CONF = Path("/etc/samba/backupmanager-shares.conf")
+SMB_INCLUDE_LINE = f"include = {SMB_SHARES_CONF}"
+NFS_EXPORTS_FILE = Path("/etc/exports.d/backupmanager.exports")  # exports.d only reads *.exports
+SYSTEM_MOUNTPOINTS = {"/", "/boot", "/boot/efi", "/efi", "/usr", "/var", "/home", "none", "swap"}
+NETWORK_FS = {"cifs", "smb3", "nfs", "nfs4", "sshfs", "fuse.sshfs", "davfs", "glusterfs", "ceph"}
+
+
+def fstab_escape(s: str) -> str:
+    return s.replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011")
+
+
+def fstab_unescape(s: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+
+def parse_fstab(text: str) -> list[dict]:
+    """Entries with their line index; disabled ones (our #bm-off# prefix) included."""
+    out = []
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        disabled = line.startswith(FSTAB_OFF)
+        body = line[len(FSTAB_OFF):] if disabled else line
+        s = body.strip()
+        if not s or s.startswith("#"):
+            continue
+        f = s.split()
+        if len(f) < 3:
+            continue
+        label = ""
+        if i > 0 and lines[i - 1].startswith(FSTAB_TAG):
+            label = lines[i - 1][len(FSTAB_TAG):].strip()
+        out.append({
+            "line": i, "disabled": disabled, "label": label,
+            "spec": fstab_unescape(f[0]), "file": fstab_unescape(f[1]), "type": f[2],
+            "options": f[3] if len(f) > 3 else "defaults",
+            "dump": f[4] if len(f) > 4 else "0", "pass": f[5] if len(f) > 5 else "0",
+        })
+    return out
+
+
+def fstab_line(e: dict) -> str:
+    return "\t".join([fstab_escape(e["spec"]), fstab_escape(e["file"]), e["type"], e.get("options") or "defaults",
+                      str(e.get("dump", "0")), str(e.get("pass", "0"))])
+
+
+def fstab_with(text: str, entry: dict | None, replace_line: int | None = None, remove: bool = False,
+               disabled: bool | None = None) -> str:
+    """New fstab text: add `entry` (replace_line None), replace or remove the entry at replace_line,
+    or toggle it. Our label comment above an entry moves/disappears with it."""
+    lines = text.splitlines()
+    if replace_line is None:
+        if lines and lines[-1].strip():
+            lines.append("")
+        if entry.get("label"):
+            lines.append(FSTAB_TAG + entry["label"])
+        lines.append(fstab_line(entry))
+    else:
+        has_tag = replace_line > 0 and lines[replace_line - 1].startswith(FSTAB_TAG)
+        if remove:
+            del lines[replace_line]
+            if has_tag:
+                del lines[replace_line - 1]
+        else:
+            cur = parse_fstab(text)
+            old = next((e for e in cur if e["line"] == replace_line), None)
+            new = dict(entry or old)
+            off = old["disabled"] if disabled is None else disabled
+            lines[replace_line] = (FSTAB_OFF if off else "") + fstab_line(new)
+            if entry is not None and entry.get("label") is not None:
+                if has_tag and not entry["label"]:
+                    del lines[replace_line - 1]
+                elif has_tag:
+                    lines[replace_line - 1] = FSTAB_TAG + entry["label"]
+                elif entry["label"]:
+                    lines.insert(replace_line, FSTAB_TAG + entry["label"])
+    return "\n".join(lines) + "\n"
+
+
+def mounted_targets() -> dict[str, str]:
+    """mount point → filesystem type, from /proc/self/mounts."""
+    out = {}
+    try:
+        for line in Path("/proc/self/mounts").read_text().splitlines():
+            f = line.split()
+            if len(f) >= 3:
+                out[fstab_unescape(f[1])] = f[2]
+    except OSError:
+        pass
+    return out
+
+
+def _findmnt_verify(text: str) -> tuple[set[str], str]:
+    """(errors keyed by mount point, full report) for an fstab text."""
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".fstab") as tmp:
+        tmp.write(text)
+        path = tmp.name
+    try:
+        rc, out = _run_quiet(["findmnt", "--verify", "--verbose", "--tab-file", path], timeout=30)
+    finally:
+        os.unlink(path)
+    errors, target = set(), ""
+    for ln in out.splitlines():
+        if ln and not ln[0].isspace() and "[" not in ln:
+            target = ln.strip()
+        elif "[E]" in ln:
+            errors.add(f"{target}: {ln.strip()}")
+        elif "parse error" in ln.lower() and not ln.strip().startswith("0 parse"):
+            errors.add(ln.strip())
+    return errors, out.replace(path, "/etc/fstab (new)").strip()
+
+
+def fstab_verify(text: str, baseline: str | None = None) -> tuple[bool, str]:
+    """findmnt --verify on the proposed text. Only errors the change introduces block it: an entry
+    that's already broken (say a USB disk that isn't plugged in) mustn't stop every other edit.
+    A missing mount point isn't counted — it's created before mounting."""
+    if not shutil.which("findmnt"):
+        return True, "findmnt not available — skipped the check."
+    errors, report = _findmnt_verify(text)
+    errors = {e for e in errors if "No such file" not in e and "target does not exist" not in e}
+    if baseline is not None:
+        old, _ = _findmnt_verify(baseline)
+        errors -= old
+    if errors:
+        return False, "New problems:\n  " + "\n  ".join(sorted(errors)) + "\n\nFull report:\n" + report
+    return True, report
+
+
+def fstab_source_problem(e: dict) -> str | None:
+    """A local disk entry that would hang the next boot: its device isn't there and it has no nofail."""
+    opts = e["options"].split(",")
+    if e["type"] in NETWORK_FS or e["type"] in ("swap", "tmpfs", "proc", "sysfs", "devpts", "none") \
+            or "nofail" in opts or "noauto" in opts or "bind" in opts:
+        return None
+    spec = e["spec"]
+    if re.match(r"^(UUID|LABEL|PARTUUID|PARTLABEL)=", spec):
+        found = shutil.which("findfs") and _run_quiet(["findfs", spec], timeout=10)[0] == 0
+        if not found and Path("/dev/disk").is_dir():
+            key, _, val = spec.partition("=")
+            found = Path(f"/dev/disk/by-{key.lower()}/{val}").exists()
+    elif spec.startswith("/dev/"):
+        found = Path(spec).exists()
+    else:
+        return None
+    if found:
+        return None
+    return (f"{spec} isn't connected right now. Without 'nofail' in the options the computer would stop at "
+            "boot (emergency mode) whenever it's missing — add nofail (or noauto), or connect the disk first.")
+
+
+def fstab_backups() -> list[Path]:
+    return sorted(FSTAB_PATH.parent.glob("fstab.bak-backupmanager-*"), reverse=True)
+
+
+def apply_fstab(new_text: str) -> tuple[bool, str]:
+    """Verify, back up, install, prune old backups, daemon-reload. Needs cached sudo."""
+    try:
+        current = FSTAB_PATH.read_text()
+    except OSError:
+        current = None
+    ok, report = fstab_verify(new_text, current)
+    if not ok:
+        return False, "findmnt found errors, nothing was changed:\n" + report
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    ok, err = _sudo_install_bytes(new_text.encode(), FSTAB_PATH, 0o644, keep_bak=f".bak-backupmanager-{stamp}")
+    if not ok:
+        return False, f"Couldn't write /etc/fstab: {err}"
+    for old in fstab_backups()[10:]:
+        subprocess.run(["sudo", "-n", "rm", "-f", str(old)], capture_output=True)
+    subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+    return True, f"Saved /etc/fstab (previous version kept as fstab.bak-backupmanager-{stamp})."
+
+
+def automount_unit(target: str) -> str:
+    rc, out = _run_quiet(["systemd-escape", "-p", "--suffix=automount", target], timeout=10)
+    return out.strip() if rc == 0 else ""
+
+
+def mount_hint(fstype: str, output: str) -> str:
+    o = output.lower()
+    if fstype in ("cifs", "smb3"):
+        for code, hint in (("error(13)", "wrong username or password (or the user may not access this share)"),
+                           ("error(2)", "the share name doesn't exist on that server"),
+                           ("error(112)", "server unreachable, or it doesn't speak the SMB version chosen — try "
+                                          "another 'SMB version'"),
+                           ("error(95)", "the server doesn't support the SMB version or options chosen — try "
+                                         "another 'SMB version'"),
+                           ("error(115)", "the server didn't answer — check its address and that port 445 is open"),
+                           ("error(5)", "I/O error — often an old NAS needing a lower SMB version"),
+                           ("wrong fs type", "the CIFS tools aren't installed (cifs-utils)")):
+            if code in o:
+                return hint
+    else:
+        for code, hint in (("access denied", "the server doesn't export this path to this computer (check the "
+                                              "server's /etc/exports client list)"),
+                           ("no such file", "that export path doesn't exist on the server"),
+                           ("timed out", "the server didn't answer — check its address and firewall (port 2049)"),
+                           ("connection refused", "no NFS server is running there"),
+                           ("wrong fs type", "the NFS client tools aren't installed")):
+            if code in o:
+                return hint
+    return ""
+
+
+def test_mount(source: str, fstype: str, options: str, timeout: int = 40) -> tuple[bool, str]:
+    """Mount once in a scratch folder and unmount again. Needs cached sudo."""
+    opts = ",".join(o for o in options.split(",")
+                    if o and not o.startswith("x-systemd") and o not in ("_netdev", "nofail", "noauto", "auto",
+                                                                          "user", "users"))
+    tmp = f"/run/backupmanager-test-{secrets.token_hex(4)}"
+    subprocess.run(["sudo", "-n", "mkdir", "-p", tmp], capture_output=True)
+    try:
+        rc, out = _run_quiet(["sudo", "-n", "mount", "-t", fstype, "-o", opts or "defaults", source, tmp],
+                             timeout=timeout)
+        if rc == 0:
+            subprocess.run(["sudo", "-n", "umount", tmp], capture_output=True, timeout=30)
+            return True, "Connected and mounted successfully (test mount removed again)."
+        hint = mount_hint(fstype, out)
+        return False, (out.strip() or f"mount failed (exit {rc})") + (f"\n\nLikely cause: {hint}." if hint else "")
+    finally:
+        subprocess.run(["sudo", "-n", "rmdir", tmp], capture_output=True)
+
+
+def mount_entry_now(e: dict) -> tuple[bool, str]:
+    target = e["file"]
+    subprocess.run(["sudo", "-n", "mkdir", "-p", target], capture_output=True)
+    if "x-systemd.automount" in e["options"].split(","):
+        unit = automount_unit(target)
+        rc, out = _run_quiet(["sudo", "-n", "systemctl", "start", unit], timeout=30)
+        if rc != 0:
+            return False, out.strip()
+        try:  # touching the folder triggers the automount
+            subprocess.run(["ls", target], capture_output=True, timeout=45)
+        except subprocess.TimeoutExpired:
+            pass
+    else:
+        rc, out = _run_quiet(["sudo", "-n", "mount", target], timeout=60)
+        if rc != 0:
+            hint = mount_hint(e["type"], out)
+            return False, out.strip() + (f" — likely: {hint}" if hint else "")
+    if os.path.ismount(target):
+        return True, f"Mounted {e['spec']} at {target}."
+    return False, f"{target} isn't mounted (check Live Logs / `journalctl -b` for the mount unit)."
+
+
+def unmount_entry_now(e: dict) -> tuple[bool, str]:
+    rc, out = _run_quiet(["sudo", "-n", "umount", e["file"]], timeout=60)
+    if rc != 0 and "target is busy" in out:
+        return False, f"{e['file']} is in use (a program has files open there). Close them and try again."
+    return rc == 0, (f"Unmounted {e['file']}." if rc == 0 else out.strip())
+
+

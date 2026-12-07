@@ -1,0 +1,424 @@
+# --- RESTIC BACKUP SCRIPT & SYSTEMD TIMER GENERATORS ---
+def ensure_restic_password_file(
+    slug: str, custom_pass_file: str = "", raw_password: str = "", generate_if_missing: bool = True
+) -> Path:
+    """Shared by Restic, Borg, Kopia and encrypted tar jobs.
+
+    generate_if_missing=False is used when importing an existing repository: inventing a
+    random password there would just lock the job out of its own backups.
+    """
+    RESTIC_SECRETS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if custom_pass_file:
+        p = Path(os.path.expanduser(custom_pass_file))
+        if raw_password or (not p.exists() and generate_if_missing):
+            # A custom path that doesn't exist yet would make every restic call fail.
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text((raw_password or secrets.token_urlsafe(32)) + "\n")
+            p.chmod(0o600)
+        return p
+
+    pass_path = RESTIC_SECRETS_DIR / f"{slug}.pass"
+    if raw_password:
+        pass_path.write_text(raw_password + "\n")
+        pass_path.chmod(0o600)
+    elif not pass_path.exists() and generate_if_missing:
+        pass_path.write_text(secrets.token_urlsafe(32) + "\n")
+        pass_path.chmod(0o600)
+    return pass_path
+
+
+def read_env_file(path: str) -> dict:
+    """KEY=value lines of a private per-destination env file (e.g. your rest-server's login)."""
+    out: dict[str, str] = {}
+    try:
+        for line in Path(os.path.expanduser(path)).read_text().splitlines() if path else []:
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                out[k.strip()] = shlex.split(v)[0] if v.strip() else ""
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def restic_repos(job: dict) -> list[dict]:
+    """The job's repositories: the main one first, then any extra destinations."""
+    main = {"repo": job["repo"], "password_file": job.get("password_file", ""),
+            "import_existing": bool(job.get("import_existing")), "append_only": bool(job.get("append_only")),
+            "disabled": bool(job.get("disabled")), "tag": job.get("tag", "")}
+    return [main] + [r for r in job.get("extra_repos", []) if r.get("repo")]
+
+
+def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
+    SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    RESTIC_LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+
+    slug = job["name"]
+    script_path = SCRIPTS_DIR / f"restic-backup-{slug}.sh"
+    service_path = SYSTEMD_USER_DIR / f"restic-backup-{slug}.service"
+    timer_path = SYSTEMD_USER_DIR / f"restic-backup-{slug}.timer"
+
+    pass_file = job["password_file"]
+    sources = job_sources(job)
+    repo = job["repo"]
+    excludes = [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
+    keep_daily = int(job.get("keep_daily", 7))
+    keep_weekly = int(job.get("keep_weekly", 4))
+    keep_monthly = int(job.get("keep_monthly", 6))
+    schedule = job.get("schedule", "daily").strip()
+    discord_webhook = job_webhook(state, job)
+    bm_tag_src = bm_tag_bash("Restic backup", slug)
+
+    # Each line carries its own continuation so an empty list leaves no blank line
+    # (a blank line would end the `restic backup` command early).
+    exclude_flags = "".join(f'        --exclude "{_bash_dq(ex)}" \\\n' for ex in excludes)
+    timer_wanted = bool(job.get("timer_enabled", True))
+    allow_init = "0" if job.get("import_existing") else "1"
+
+    repos = restic_repos(job)
+    repo_list = _bash_array([r["repo"] for r in repos])
+    pass_list = _bash_array([r["password_file"] for r in repos])
+    init_list = " ".join("0" if r.get("import_existing") else "1" for r in repos)
+    env_list = _bash_array([r.get("env_file", "") for r in repos])
+    # Per repository (merged jobs keep each repository's own history and retention):
+    #   tag   — what new snapshots are tagged with (a merged-in repository keeps its old job's name)
+    #   mode  — backup (read the folders) or copy (restic copy the new snapshots from repository 1)
+    #   prune — the tags retention runs for there; keep — its own daily / weekly / monthly
+    modes = ["backup"] + [("copy" if r.get("mode") == "copy" and not repos[0].get("disabled") else "backup")
+                          for r in repos[1:]]   # the first one switched off: nothing to copy from — back up instead
+    rtags = [r.get("tag") or slug for r in repos]
+    ptags = [" ".join(dict.fromkeys(([rtags[0]] if m == "copy" else [t]) + list(r.get("prune_tags") or [])))
+             for r, m, t in zip(repos, modes, rtags)]
+    keeps = [" ".join(str(int(r.get(k, d))) for k, d in (("keep_daily", keep_daily), ("keep_weekly", keep_weekly),
+                                                       ("keep_monthly", keep_monthly)))
+             for r in repos]
+
+    script_content = f"""#!/usr/bin/env bash
+set -o pipefail
+
+# --- RESTIC BACKUP JOB: {slug} (Auto-generated by backupmanager) ---
+# Backs the same folders up to every repository below, one after another. A repository that
+# fails doesn't stop the others. --snapshots / --restore use repository 1 unless REPO_INDEX=N
+# (1-based) is set; --prune-only prunes all of them.
+REPOS=({repo_list})
+PASS_FILES=({pass_list})
+ALLOW_INITS=({init_list})   # 0 = imported existing repository: never initialise it
+ENV_FILES=({env_list})   # per repository: a private file with its login (e.g. your own rest-server), or ""
+MODES=({_bash_array(modes)})   # backup = read the folders; copy = restic copy from repository 1
+ENABLED=({" ".join("0" if r.get("disabled") else "1" for r in repos)})   # 0 = switched off in backupmanager (✏️ Edit)
+REPO_TAGS=({_bash_array(rtags)})
+DELETE_ALERT={int(job.get("delete_alert", 500))}   # warn when this many files vanished since the previous backup (0 = off)
+PRUNE_TAGS=({_bash_array(ptags)})
+KEEPS=({_bash_array(keeps)})   # daily weekly monthly, per repository
+APPEND_ONLY=({" ".join("1" if r.get("append_only") else "0" for r in repos)})   # 1 = can't delete there: no prune
+
+SOURCE_DIRS=({_bash_array(sources)})
+SOURCE_DIR="${{SOURCE_DIRS[*]}}"   # for messages
+LOG_DIR="{RESTIC_LOGS_DIR}"
+LOCK_FILE="/tmp/restic-backup-{slug}.lock"
+export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log (every 10 s) for the app
+DISCORD_WEBHOOK="{_bash_dq(discord_webhook)}"
+KEEP_DAILY={keep_daily}
+KEEP_WEEKLY={keep_weekly}
+KEEP_MONTHLY={keep_monthly}
+
+mkdir -p "$LOG_DIR"
+RUN_LOG="$LOG_DIR/{slug}-$(date +%Y-%m-%d_%H-%M-%S).log"
+
+log_line() {{
+    echo "$(date): $1" | tee -a "$RUN_LOG"
+}}
+
+json_escape() {{
+    if command -v python3 >/dev/null 2>&1; then
+        printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read())[1:-1])'
+    else
+        printf '%s' "$1" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' | awk '{{printf "%s\\\\n", $0}}' | sed 's/\\\\n$//'
+    fi
+}}
+
+{bm_tag_src}
+notify_discord() {{
+    local TITLE="$1" COLOR="$2" DETAIL="$3"
+    {notify_hook_line()}
+    [[ -z "$DISCORD_WEBHOOK" ]] && return
+    {discord_levels_bash("$COLOR")}
+    local SAFE_DETAIL=$(json_escape "$DETAIL")
+    local SAFE_SRC=$(json_escape "$SOURCE_DIR")
+    local SAFE_REPO=$(json_escape "${{RESTIC_REPOSITORY:-${{REPOS[*]}}}}")
+    local HOST=$(hostname)
+    local PAYLOAD
+    PAYLOAD=$(cat <<EOF
+{{
+  "username": "Restic Backup Bot",
+  "embeds": [{{
+    "title": "$TITLE on $HOST",
+    "color": $COLOR,
+    "fields": [
+      {{ "name": "Job", "value": "\\`{slug}\\`", "inline": true }},
+      {{ "name": "Source", "value": "\\`$SAFE_SRC\\`", "inline": false }},
+      {{ "name": "Repository", "value": "\\`$SAFE_REPO\\`", "inline": false }},
+      {{ "name": "Details", "value": "\\`\\`\\`$SAFE_DETAIL\\`\\`\\`", "inline": false }}
+    ],
+    "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  }}]
+}}
+EOF
+)
+    curl -s -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" "$DISCORD_WEBHOOK" >/dev/null 2>&1
+}}
+
+use_repo() {{
+    export RESTIC_REPOSITORY="${{REPOS[$1]}}"
+    export RESTIC_PASSWORD_FILE="${{PASS_FILES[$1]}}"
+    if [[ -n "${{ENV_FILES[$1]:-}}" && -f "${{ENV_FILES[$1]}}" ]]; then set -a; . "${{ENV_FILES[$1]}}"; set +a; fi
+    ALLOW_INIT="${{ALLOW_INITS[$1]}}"
+}}
+
+# Only initialise when restic says the repository doesn't exist (exit 10 on restic >= 0.17,
+# or the "does not exist" message on older versions). Any other failure (wrong password,
+# network down) must surface as an error instead of attempting 'restic init'.
+ensure_repo() {{
+    local MODE="$1" CHECK RC
+    CHECK=$(restic cat config 2>&1 >/dev/null)
+    RC=$?
+    (( RC == 0 )) && return 0
+    if [[ $RC -eq 10 ]] || grep -qiE "does not exist|Is there a repository at the following location" <<< "$CHECK"; then
+        if [[ -n "$MODE" || "$ALLOW_INIT" != "1" ]]; then
+            log_line "Repository $RESTIC_REPOSITORY has not been initialised yet (run a backup first)."
+            return 1
+        fi
+        log_line "Initializing new Restic repository at $RESTIC_REPOSITORY..."
+        if ! restic init >>"$RUN_LOG" 2>&1; then
+            log_line "ERROR: restic init failed for $RESTIC_REPOSITORY."
+            notify_discord "⚠️ Restic Init Failed" 15158332 "$(tail -n 5 "$RUN_LOG")"
+            return 1
+        fi
+        return 0
+    fi
+    log_line "ERROR: cannot open repository $RESTIC_REPOSITORY (exit $RC): $CHECK"
+    notify_discord "⚠️ Restic Repository Unreachable" 15158332 "$CHECK"
+    return 1
+}}
+
+exec 200>"$LOCK_FILE"
+if ! flock -n 200; then
+    log_line "SKIPPED: Another backup for '{slug}' is already running."
+    exit 0
+fi
+
+find "$LOG_DIR" -name "{slug}-*.log" -type f -mtime +60 -delete
+
+IDX=$(( ${{REPO_INDEX:-1}} - 1 ))
+if (( IDX < 0 || IDX >= ${{#REPOS[@]}} )); then
+    echo "REPO_INDEX must be between 1 and ${{#REPOS[@]}}"
+    exit 2
+fi
+
+if [[ "$1" == "--snapshots" ]]; then
+    use_repo "$IDX"
+    ensure_repo list || exit 1
+    # All snapshots, not just this job's tag, so imported repositories show their history.
+    restic snapshots
+    exit $?
+fi
+
+if [[ "$1" == "--restore" ]]; then
+    if [[ -z "$2" || -z "$3" ]]; then
+        echo "usage: [REPO_INDEX=N] $0 --restore SNAPSHOT_ID TARGET_DIR"
+        exit 2
+    fi
+    use_repo "$IDX"
+    ensure_repo restore || exit 1
+    mkdir -p "$3" || exit 1
+    restic restore "$2" --target "$3"
+    exit $?
+fi
+
+if [[ "$1" == "--prune-only" ]]; then
+    RC_ALL=0
+    for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
+        use_repo "$i"
+        ensure_repo prune || {{ RC_ALL=1; continue; }}
+{stale_unlock_bash(str(HOOKS_DIR / f"restic-backup-{slug}.unlock"), "restic", "        ")}
+        log_line "Running manual forget & prune for '{slug}' on $RESTIC_REPOSITORY..."
+        read -r KD KW KM <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY}}"
+        for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do
+            restic forget --prune --tag "$T" --group-by host,tags --keep-daily "$KD" --keep-weekly "$KW" --keep-monthly "$KM" >>"$RUN_LOG" 2>&1 || RC_ALL=1
+        done
+    done
+    exit $RC_ALL
+fi
+
+{marker_check_bash()}
+{crumb_bash("restic", job)}
+# Every source folder must exist and carry its recorded .sync marker, or nothing is backed up.
+for S in "${{SOURCE_DIRS[@]}}"; do
+    if [[ ! -d "$S" ]]; then
+        log_line "ERROR: Source directory $S does not exist."
+        notify_discord "⚠️ Restic Backup Failed" 15158332 "Source directory $S does not exist."
+        exit 1
+    fi
+    if ! check_marker "$S"; then
+        log_line "ABORTED: $S: $MARKER_INFO"
+        notify_discord "🛑 Restic Backup Aborted (.sync marker)" 15105570 "$S: $MARKER_INFO"
+        exit 1
+    fi
+done
+for (( k = 0; k < ${{#SOURCE_DIRS[@]}}; k++ )); do
+    if ! crumb_guard source "${{SOURCE_DIRS[$k]}}" "${{CRUMB_SRC_IDS[$k]:-}}"; then
+        log_line "ABORTED: nothing backed up — $CRUMB_INFO"
+        notify_discord "🛑 Restic Backup Aborted (source missing?)" 15105570 "$CRUMB_INFO"
+        exit 1
+    fi
+done
+
+{pre_hook_bash(str(HOOKS_DIR / f"restic-backup-{slug}.pre.sh"))}
+OK_REPOS=()
+FAILED_REPOS=()
+for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
+    if [[ "${{ENABLED[$i]:-1}}" != 1 ]]; then
+        log_line "Skipping ${{REPOS[$i]}} — switched off (backupmanager › ✏️ Edit)"
+        continue
+    fi
+    use_repo "$i"
+    if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then
+        log_line "SKIPPED $RESTIC_REPOSITORY: $CRUMB_INFO"
+        notify_discord "🛑 Restic Backup: wrong or missing drive" 15105570 "$RESTIC_REPOSITORY: $CRUMB_INFO"
+        FAILED_REPOS+=("$RESTIC_REPOSITORY (wrong or missing drive)")
+        continue
+    fi
+    if ! ensure_repo; then
+        FAILED_REPOS+=("$RESTIC_REPOSITORY (can't open)")
+        continue
+    fi
+    if [[ "${{MODES[$i]}}" == copy ]]; then
+        if [[ "${{OK_REPOS[0]:-}}" != "${{REPOS[0]}}" ]]; then
+            FAILED_REPOS+=("$RESTIC_REPOSITORY (nothing to copy: the backup to ${{REPOS[0]}} failed)")
+            continue
+        fi
+        log_line "Copying the new snapshots ($((i + 1))/${{#REPOS[@]}}): ${{REPOS[0]}} -> $RESTIC_REPOSITORY"
+        restic copy --from-repo "${{REPOS[0]}}" --from-password-file "${{PASS_FILES[0]}}" --tag "${{REPO_TAGS[0]}}" >>"$RUN_LOG" 2>&1
+    else
+        log_line "Starting Restic backup ($((i + 1))/${{#REPOS[@]}}): $SOURCE_DIR -> $RESTIC_REPOSITORY"
+        restic backup "${{SOURCE_DIRS[@]}}" \\
+            --exclude ".sync" --exclude "{CRUMB_NAME}" \\
+{exclude_flags}            --tag "backupmanager" \\
+            --tag "${{REPO_TAGS[$i]:-{slug}}}" >>"$RUN_LOG" 2>&1
+    fi
+    BACKUP_RC=$?
+    # 3 = some files couldn't be read; the snapshot was still made.
+    if [[ $BACKUP_RC -ne 0 && $BACKUP_RC -ne 3 ]]; then
+        log_line "ERROR: Restic backup to $RESTIC_REPOSITORY failed (exit code $BACKUP_RC)."
+        notify_discord "⚠️ Restic Backup Failed" 15158332 "$(tail -n 8 "$RUN_LOG")"
+        FAILED_REPOS+=("$RESTIC_REPOSITORY (backup exit $BACKUP_RC)")
+        continue
+    fi
+    read -r KD KW KM <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY}}"
+    PRUNE_RC=0
+    PT="${{PRUNE_TAGS[$i]:-{slug}}}"
+    if [[ "${{APPEND_ONLY[$i]:-0}}" == 1 ]]; then
+        log_line "$RESTIC_REPOSITORY is append-only (nothing can be deleted there) — no prune; its own lifecycle rules clean up."
+        PT=""
+    else
+        log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM)..."
+    fi
+    for T in $PT; do
+        restic forget --prune \\
+            --tag "$T" --group-by host,tags \\
+            --keep-daily "$KD" \\
+            --keep-weekly "$KW" \\
+            --keep-monthly "$KM" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
+    done
+    (( PRUNE_RC != 0 )) && log_line "WARNING: forget/prune on $RESTIC_REPOSITORY exited $PRUNE_RC (the backup itself succeeded)."
+    [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -f "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
+        && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
+    if (( ${{#OK_REPOS[@]}} == 0 )) && [[ "${{MODES[$i]}}" != copy ]] && (( DELETE_ALERT > 0 )); then
+        # Lots of files gone since the previous backup? (accidental rm, failing disk, ransomware)
+        mapfile -t _S < <(restic snapshots --tag "${{REPO_TAGS[$i]:-{slug}}}" --host "$(hostname)" --latest 2 \
+                          --group-by '' --compact 2>/dev/null | grep -oE '^[0-9a-f]{{8}}')
+        if (( ${{#_S[@]}} == 2 )); then
+            _RM=$(restic diff "${{_S[0]}}" "${{_S[1]}}" 2>/dev/null | sed -n 's/.*Files: .*new, *\\([0-9]*\\) removed.*/\\1/p' | tail -n 1)
+            if [[ "${{_RM:-0}}" =~ ^[0-9]+$ ]] && (( _RM >= DELETE_ALERT )); then
+                log_line "WARNING: $_RM files that were in the previous backup are gone now."
+                notify_discord "🧭 $_RM files gone since the previous backup" 15105570 "Since the previous backup, $_RM files disappeared from ${{SOURCE_DIRS[*]}}. If you didn't delete them, restore them from snapshot ${{_S[0]}} (Find a File in Any Backup, or restic restore ${{_S[0]}})."
+            fi
+        fi
+    fi
+    OK_REPOS+=("$RESTIC_REPOSITORY")
+done
+unset RESTIC_REPOSITORY
+
+SUMMARY="Backed up to ${{#OK_REPOS[@]}} of ${{#REPOS[@]}} repositories."
+for R in "${{OK_REPOS[@]}}"; do SUMMARY+=$'\\n'"✓ $R"; done
+for R in "${{FAILED_REPOS[@]}}"; do SUMMARY+=$'\\n'"✗ $R"; done
+if (( ${{#FAILED_REPOS[@]}} > 0 )); then
+    log_line "Restic backup '{slug}' finished with errors: $SUMMARY"
+    notify_discord "⚠️ Restic Backup Partly Failed" 15158332 "$SUMMARY"
+    exit 1
+fi
+log_line "Completed Restic backup '{slug}': $SUMMARY"
+notify_discord "✅ Restic Backup Completed" 3066993 "$SUMMARY"
+exit 0
+"""
+    script_path.write_text(script_content)
+    script_path.chmod(0o755)
+
+    service_content = f"""[Unit]
+Description=Restic Encrypted Backup ({slug})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={script_path}
+StandardOutput=journal
+StandardError=journal
+"""
+    service_path.write_text(service_content)
+
+    if schedule and schedule.lower() != "manual" and timer_wanted:
+        timer_content = f"""[Unit]
+Description=Scheduled Restic Backup Timer ({slug})
+
+[Timer]
+OnCalendar={schedule}
+Persistent=true
+RandomizedDelaySec=2m
+
+[Install]
+WantedBy=timers.target
+"""
+        timer_path.write_text(timer_content)
+        run_systemctl_user("daemon-reload")
+        ok, out = run_systemctl_user("enable", "--now", timer_path.name)
+        if not ok:
+            return False, f"Saved script, but timer enable failed: {out}"
+        return True, f"Saved {script_path.name} & enabled timer ({schedule})"
+    else:
+        run_systemctl_user("disable", "--now", timer_path.name)
+        if timer_path.exists():
+            timer_path.unlink()
+        run_systemctl_user("daemon-reload")
+        why = "timer paused" if schedule.lower() != "manual" else "manual schedule"
+        return True, f"Saved {script_path.name} ({why} — timer disabled)"
+
+
+def remove_restic_job_files(slug: str, job: dict | None = None) -> None:
+    timer_name = f"restic-backup-{slug}.timer"
+    service_name = f"restic-backup-{slug}.service"
+    if job is not None:
+        trash_save("restic", job, [SYSTEMD_USER_DIR / timer_name, SYSTEMD_USER_DIR / service_name,
+                                   SCRIPTS_DIR / f"restic-backup-{slug}.sh"], [(timer_name, "user")])
+    run_systemctl_user("disable", "--now", timer_name)
+    run_systemctl_user("stop", service_name)
+    for p in (
+        SYSTEMD_USER_DIR / timer_name,
+        SYSTEMD_USER_DIR / service_name,
+        SCRIPTS_DIR / f"restic-backup-{slug}.sh",
+    ):
+        if p.exists():
+            p.unlink()
+    run_systemctl_user("daemon-reload")
+
+

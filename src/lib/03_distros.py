@@ -1,0 +1,205 @@
+# --- LINUX DISTRIBUTIONS: Debian/Ubuntu, Fedora, RHEL/Rocky/Alma, Arch (+ openSUSE, Alpine) ---
+def os_release() -> dict:
+    data: dict = {}
+    for path in ("/etc/os-release", "/usr/lib/os-release"):
+        try:
+            for line in Path(path).read_text().splitlines():
+                k, _, v = line.partition("=")
+                if k.strip() and not k.startswith("#"):
+                    data[k.strip()] = v.strip().strip('"').strip("'")
+            break
+        except OSError:
+            continue
+    return data
+
+
+def distro_family(info: dict | None = None) -> str:
+    """'debian', 'fedora', 'rhel', 'arch', 'suse', 'alpine' or 'other'."""
+    info = os_release() if info is None else info
+    ids = {info.get("ID", "").lower()} | set(info.get("ID_LIKE", "").lower().split())
+    if ids & {"arch", "archlinux", "manjaro", "endeavouros", "garuda", "cachyos", "artix"}:
+        return "arch"
+    if ids & {"rhel", "centos", "rocky", "almalinux", "ol", "scientific", "eurolinux", "circle"}:
+        return "rhel"
+    if "fedora" in ids:
+        return "fedora"
+    if ids & {"debian", "ubuntu", "linuxmint", "pop", "raspbian", "kali", "elementary", "zorin"}:
+        return "debian"
+    if any(i.startswith(("suse", "opensuse", "sles")) for i in ids):
+        return "suse"
+    if "alpine" in ids:
+        return "alpine"
+    return "other"
+
+
+DISTRO_FAMILY_LABELS = {
+    "debian": "Debian / Ubuntu family", "fedora": "Fedora", "rhel": "Red Hat family (RHEL / Rocky / Alma)",
+    "arch": "Arch family", "suse": "openSUSE / SLES", "alpine": "Alpine", "other": "unrecognised distro",
+}
+
+
+def distro_name() -> str:
+    info = os_release()
+    return info.get("PRETTY_NAME") or info.get("NAME") or os.uname().sysname
+
+
+def aur_helper() -> str | None:
+    for h in ("paru", "yay", "pikaur", "trizen"):
+        if shutil.which(h):
+            return h
+    return None
+
+
+def _epel_enabled() -> bool:
+    try:
+        if subprocess.run(["rpm", "-q", "epel-release"], capture_output=True).returncode == 0:
+            return True
+    except OSError:
+        pass
+    return any(Path("/etc/yum.repos.d").glob("epel*.repo"))
+
+
+def install_plan(missing: list[dict], family: str | None = None) -> tuple[list[list[str]], list[str]]:
+    """Commands to run in order to install `missing` on this distro, plus notes for anything that
+    can't be installed automatically (AUR without a helper, third-party repos, live ISOs)."""
+    family = family or distro_family()
+    pm_name, prefix = detect_package_manager()
+    if not pm_name:
+        return [], ["No supported package manager found (apt, dnf, pacman, zypper, apk): install the "
+                    "packages listed above by hand."]
+    steps: list[list[str]] = []
+    notes: list[str] = []
+    repo_pkgs: list[str] = []
+    aur_pkgs: list[str] = []
+    need_epel = False
+    for m in missing:
+        dep_id = m["id"]
+        manual = MANUAL_DEPS.get(dep_id, {}).get(family)
+        if manual:
+            notes.append(manual)
+            continue
+        if family == "arch" and dep_id in AUR_DEPS:
+            aur_pkgs += AUR_DEPS[dep_id].split()
+            continue
+        if family == "rhel" and dep_id in EPEL_DEPS:
+            need_epel = True
+        repo_pkgs += m["package"].split()
+    repo_pkgs = list(dict.fromkeys(repo_pkgs))
+
+    if need_epel and not _epel_enabled():
+        info = os_release()
+        major = (info.get("VERSION_ID", "9").split(".") or ["9"])[0]
+        if info.get("ID", "").lower() == "rhel":
+            # Red Hat's own repos don't carry epel-release; Rocky/Alma/CentOS/Oracle do.
+            steps.append(["sudo", "dnf", "install", "-y",
+                          f"https://dl.fedoraproject.org/pub/epel/epel-release-latest-{major}.noarch.rpm"])
+        else:
+            steps.append(["sudo", "dnf", "install", "-y", "epel-release"])
+        notes.insert(0, "rclone, restic, borg, inotify-tools and the clipboard tools come from EPEL "
+                     "(Extra Packages for Enterprise Linux), so it's enabled first.")
+    if repo_pkgs:
+        if pm_name == "apt":
+            steps.append(["sudo", "apt-get", "update"])
+        if pm_name == "pacman":
+            steps.append(["sudo", "pacman", "-S", "--needed", "--noconfirm", *repo_pkgs])
+        else:
+            steps.append([*prefix, *repo_pkgs])
+        if any(m["id"] == "cron" for m in missing) and shutil.which("systemctl"):
+            steps.append(["sudo", "systemctl", "enable", "--now", CRON_SERVICE.get(family, "cron")])
+        if any(m["id"] == "docker" for m in missing) and shutil.which("systemctl"):
+            steps.append(["sudo", "systemctl", "enable", "--now", "docker"])
+            steps.append(["sudo", "usermod", "-aG", "docker", os.environ.get("USER") or getpass_user()])
+    if aur_pkgs:
+        helper = aur_helper()
+        if helper:
+            # AUR helpers refuse to run as root; they call sudo themselves when installing.
+            steps.append([helper, "-S", "--needed", *aur_pkgs])
+            notes.append(f"{', '.join(aur_pkgs)} come from the AUR and are built with {helper}.")
+        else:
+            notes.append(f"{', '.join(aur_pkgs)} are in the AUR, not Arch's official repos. Install an "
+                         "AUR helper such as paru or yay (or build them with makepkg), then try again.")
+    return steps, notes
+
+
+def describe_install_plan(steps: list[list[str]]) -> str:
+    return "\n".join(shlex.join(c) for c in steps)
+
+
+def detect_package_manager() -> tuple[str | None, list[str]]:
+    if shutil.which("apt-get"):
+        return "apt", ["sudo", "apt-get", "install", "-y"]
+    if shutil.which("dnf"):
+        return "dnf", ["sudo", "dnf", "install", "-y"]
+    if shutil.which("pacman"):
+        return "pacman", ["sudo", "pacman", "-S", "--needed", "--noconfirm"]
+    if shutil.which("zypper"):
+        return "zypper", ["sudo", "zypper", "install", "-y"]
+    if shutil.which("apk"):
+        return "apk", ["sudo", "apk", "add"]
+    return None, []
+
+
+def dep_installed(dep_id: str) -> bool:
+    """Quick yes/no: is a dependency's program there (no version check)."""
+    dep = next((d for d in DEPENDENCIES if d["id"] == dep_id), None)
+    if not dep:
+        return True
+    present = [b for b in dep["bins"] if shutil.which(b)]
+    return len(present) == len(dep["bins"]) if dep.get("require", "any") == "all" else bool(present)
+
+
+def scan_dependencies(dep_ids: list[str] | None = None) -> list[dict]:
+    pm_name, _ = detect_package_manager()
+    selected = DEPENDENCIES if dep_ids is None else [d for d in DEPENDENCIES if d["id"] in dep_ids]
+    results = []
+    for dep in selected:
+        present = [b for b in dep["bins"] if shutil.which(b)]
+        missing_bins = [b for b in dep["bins"] if b not in present]
+        if dep.get("require", "any") == "all":
+            installed = not missing_bins
+        else:
+            installed = bool(present)
+        pkg = dep["packages"].get(pm_name or "apt", dep["id"])
+
+        version_str = ""
+        outdated = False
+        if installed and (dep.get("min_version") or dep.get("max_version")):
+            ver = _installed_version(dep)
+            if ver is not None:
+                version_str = ".".join(str(x) for x in ver)
+                if dep.get("min_version") and ver < dep["min_version"]:
+                    outdated = True
+                if dep.get("max_version") and ver >= dep["max_version"]:
+                    outdated = True
+        req_parts = []
+        if dep.get("min_version"):
+            req_parts.append("≥ " + ".".join(str(x) for x in dep["min_version"]))
+        if dep.get("max_version"):
+            req_parts.append("< " + ".".join(str(x) for x in dep["max_version"]))
+        notes = dep.get("pm_note", {})
+        pm_note = notes.get(pm_name or "", notes.get("*", ""))
+        family = distro_family()
+        if MANUAL_DEPS.get(dep["id"], {}).get(family):
+            pm_note = MANUAL_DEPS[dep["id"]][family]
+        elif family == "arch" and dep["id"] in AUR_DEPS:
+            pkg = AUR_DEPS[dep["id"]]
+            pm_note = f"From the AUR ({pkg})" + ("" if aur_helper() else ": needs an AUR helper such as paru or yay.")
+        elif family == "rhel" and dep["id"] in EPEL_DEPS:
+            pm_note = "From EPEL, which is enabled automatically if needed."
+
+        results.append({
+            "id": dep["id"],
+            "installed": installed,
+            "found_bin": present[0] if present else None,
+            "missing_bins": missing_bins if not installed else [],
+            "purpose": dep["purpose"],
+            "package": pkg,
+            "version": version_str,
+            "outdated": outdated,
+            "min_version": " and ".join(req_parts),
+            "upgrade_hint": dep.get("upgrade_hint", ""),
+            "pm_note": pm_note,
+        })
+    return results
+
+

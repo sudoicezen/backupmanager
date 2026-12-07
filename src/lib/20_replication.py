@@ -1,0 +1,127 @@
+# =========================================================================================
+# --- 🔁 ZFS / BTRFS REPLICATION: incremental snapshots to another machine (root timer, plain script) ---
+# =========================================================================================
+REP_PREFIX = "bmrep"
+
+
+def rep_unit_base(job: dict) -> str:
+    return f"backupmanager-replicate-{re.sub(r'[^A-Za-z0-9_.-]', '_', job['name'])}"
+
+
+def rep_script(job: dict, user: str | None = None) -> str:
+    """The replication script: snapshot, send what's new since the last snapshot both sides have, prune."""
+    q = shlex.quote
+    user = user or getpass_user()
+    home = str(Path.home())
+    ssh = ["ssh", "-i", job["key_file"], "-p", str(job.get("port") or 22), "-o", "BatchMode=yes",
+           "-o", f"UserKnownHostsFile={home}/.ssh/known_hosts", "-o", "StrictHostKeyChecking=accept-new",
+           f"{job['user']}@{job['host']}"]
+    rs = "sudo -n " if job.get("remote_sudo") else ""
+    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3"
+    head = f"""#!/usr/bin/env bash
+# backupmanager: replicate {job['fs']} {job['source']} → {job['user']}@{job['host']}:{job['target']}
+# Runs as root (zfs/btrfs send need it); talks to the other machine with {user}'s SSH key. Plain script —
+# it works without backupmanager. Snapshots it makes are named {REP_PREFIX}-DATE; it keeps the newest {job.get('keep', 7)}.
+set -uo pipefail
+R=({' '.join(q(x) for x in ssh)})
+SRC={q(job['source'])}
+DST={q(job['target'])}
+KEEP={int(job.get('keep', 7))}
+NOW={REP_PREFIX}-$(date +%Y%m%d-%H%M%S)
+fail() {{
+    echo "REPLICATION FAILED: $*"
+    [ -f {q(str(CFGBAK_JOB_BIN))} ] && sudo -u {q(user)} -H {q(py)} {q(str(CFGBAK_JOB_BIN))} --notify \\
+        "❌ Replication {job['name']} failed on $(hostname)" 15158332 "$*" "Replication" {q(job['name'])} >/dev/null 2>&1
+    exit 1
+}}
+echo "=== $(date) — replicating $SRC to {job['host']}:$DST"
+"""
+    if job["fs"] == "zfs":
+        body = f"""zfs snapshot "$SRC@$NOW" || fail "couldn't snapshot $SRC"
+LAST=$("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>/dev/null" | \\
+       sed -n "s|^$DST@\\({REP_PREFIX}-.*\\)$|\\1|p" | tail -1)
+if [ -n "$LAST" ] && zfs list -H "$SRC@$LAST" >/dev/null 2>&1; then
+    echo "incremental: $LAST → $NOW"
+    zfs send -c -I "$SRC@$LAST" "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u -F $DST" || fail "send/receive failed"
+elif "${{R[@]}}" "zfs list -H $DST" >/dev/null 2>&1; then
+    fail "$DST exists on {job['host']} but has no snapshot in common with $SRC — rename or remove it there, then run again"
+else
+    echo "first run: full copy of $SRC@$NOW"
+    zfs send -c "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u $DST" || fail "the first full send failed"
+fi
+# keep the newest $KEEP on both sides (never the one just sent)
+zfs list -H -t snapshot -o name -s creation -d 1 "$SRC" | grep "@{REP_PREFIX}-" | head -n -"$KEEP" | \\
+    while read -r s; do zfs destroy "$s"; done
+"${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST | grep '@{REP_PREFIX}-' | head -n -$KEEP | \\
+    while read -r s; do {rs}zfs destroy \\"\\$s\\"; done" || echo "(couldn't prune on {job['host']})"
+"""
+    else:
+        body = f"""SNAPDIR="$(dirname "$SRC")/.{REP_PREFIX}-$(basename "$SRC")"
+mkdir -p "$SNAPDIR"
+btrfs subvolume snapshot -r "$SRC" "$SNAPDIR/$NOW" >/dev/null || fail "couldn't snapshot $SRC"
+sync
+PREV=$(ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" | sort | grep -v "^$NOW$" | tail -1)
+if [ -n "$PREV" ] && "${{R[@]}}" "test -d $DST/$PREV"; then
+    echo "incremental: $PREV → $NOW"
+    btrfs send -q -p "$SNAPDIR/$PREV" "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $DST" || fail "send/receive failed"
+else
+    echo "full copy of $NOW"
+    btrfs send -q "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $DST" || fail "send/receive failed"
+fi
+ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" | sort | head -n -"$KEEP" | \\
+    while read -r s; do btrfs subvolume delete -c "$SNAPDIR/$s" >/dev/null; done
+"${{R[@]}}" "ls -1 $DST | grep '^{REP_PREFIX}-' | sort | head -n -$KEEP | \\
+    while read -r s; do {rs}btrfs subvolume delete $DST/\\$s >/dev/null; done" || echo "(couldn't prune on {job['host']})"
+"""
+    return head + body + 'echo "=== done: $NOW is on the other machine"\n'
+
+
+def rep_remote_prep(job: dict) -> str:
+    """What the receiving machine needs, once (shown to the user — run there)."""
+    u = job["user"]
+    if job["fs"] == "zfs":
+        parent = job["target"].rsplit("/", 1)[0] if "/" in job["target"] else job["target"]
+        return (f"On {job['host']}, once — let {u} receive into {parent} without sudo (ZFS delegation):\n"
+                f"    sudo zfs allow {u} create,mount,receive,destroy,snapshot,hold,release {parent}\n"
+                f"(The pool there must exist; {job['target']} itself is created by the first run.)")
+    return (f"On {job['host']}, once — the target folder must be on Btrfs, and {u} needs to run btrfs receive / "
+            f"delete with sudo, no password:\n    sudo mkdir -p {job['target']}\n"
+            f"    echo '{u} ALL=(root) NOPASSWD: /usr/bin/btrfs receive *, /usr/bin/btrfs subvolume delete *' | "
+            f"sudo tee /etc/sudoers.d/backupmanager-replicate\n    sudo chmod 440 /etc/sudoers.d/backupmanager-replicate")
+
+
+def install_replication(job: dict) -> tuple[bool, str]:
+    base = rep_unit_base(job)
+    script = ROOT_LIB_DIR / f"{base}.sh"
+    steps = [(rep_script(job), script, "0700"),
+             (f"[Unit]\nDescription=backupmanager: replicate {job['source']} to {job['host']}\n"
+              "After=network-online.target\nWants=network-online.target\n\n"
+              f"[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\nExecStart={script}\n",
+              Path(f"/etc/systemd/system/{base}.service"), "0644")]
+    if job.get("schedule") and job["schedule"] != "manual":
+        steps.append((f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={job['schedule']}\n"
+                      "Persistent=true\nRandomizedDelaySec=2m\n\n[Install]\nWantedBy=timers.target\n",
+                      Path(f"/etc/systemd/system/{base}.timer"), "0644"))
+    for content, dest, mode in steps:
+        ok, err = _sudo_install_file(content, dest, mode)
+        if not ok:
+            return False, f"Could not install {dest}: {err}"
+    subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+    if len(steps) == 3:
+        r = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", f"{base}.timer"], capture_output=True,
+                           text=True)
+        if r.returncode != 0:
+            return False, f"Installed, but enabling {base}.timer failed: {(r.stderr or r.stdout).strip()}"
+        return True, f"Scheduled: {job['schedule']} ({base}.timer)."
+    return True, f"Installed — runs only when you start it ({base}.service)."
+
+
+def remove_replication(job: dict) -> None:
+    base = rep_unit_base(job)
+    subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+    subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer",
+                    f"/etc/systemd/system/{base}.service", str(ROOT_LIB_DIR / f"{base}.sh")], capture_output=True)
+    subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+
+
+

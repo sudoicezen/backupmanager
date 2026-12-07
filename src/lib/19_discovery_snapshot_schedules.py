@@ -1,0 +1,572 @@
+# --- DISCOVERY OF EXISTING BACKUPS ON REMOTES / PATHS ---
+DISCOVERY_INCLUDES = [
+    "config", "keys/*", "README", "kopia.repository.f", "clonezilla-img",
+    "*.tar", "*.tar.gz", "*.tgz", "*.tar.zst", "*.tar.xz", "*.tar.bz2", "*.tar.gpg", "*.tar.*.gpg",
+]
+TAR_NAME_RE = re.compile(r"^(?P<slug>[A-Za-z0-9_.-]+?)-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.(tar|tgz)")
+
+
+def rclone_remote_info() -> dict[str, dict]:
+    if not shutil.which("rclone"):
+        return {}
+    try:
+        res = subprocess.run(["rclone", "config", "dump"], capture_output=True, text=True, timeout=20)
+        return json.loads(res.stdout) if res.returncode == 0 else {}
+    except Exception:
+        return {}
+
+
+
+
+def _rclone_head(path: str, nbytes: int = 400) -> str:
+    try:
+        res = subprocess.run(["rclone", "cat", "--head", str(nbytes), path],
+                             capture_output=True, text=True, timeout=60)
+        return res.stdout
+    except Exception:
+        return ""
+
+
+LOCAL_SOURCE = "__local__"
+
+
+def source_location(source: str, path: str) -> str:
+    """Combine a scan source (LOCAL_SOURCE or 'remote:') with a folder path inside it."""
+    path = (path or "").strip()
+    if source == LOCAL_SOURCE:
+        p = os.path.expanduser(path or "~")
+        return p if os.path.isabs(p) else str(HOME / p)
+    if is_rclone_remote(path):
+        return path  # a full remote:path was typed; use it as-is
+    return join_location(source, path.strip("/"))
+
+
+def list_subfolders(source: str, path: str) -> tuple[list[str], str]:
+    """Folder names directly inside `path` (local filesystem or an rclone remote)."""
+    if source == LOCAL_SOURCE:
+        try:
+            names = [e.name for e in os.scandir(path or "/") if e.is_dir()]
+        except OSError as e:
+            return [], e.strerror or str(e)
+    else:
+        if not shutil.which("rclone"):
+            return [], "rclone is not installed"
+        try:
+            res = subprocess.run(
+                ["rclone", "lsf", "--dirs-only", "--max-depth", "1", source_location(source, path)],
+                capture_output=True, text=True, timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            return [], "listing timed out"
+        if res.returncode != 0:
+            return [], (res.stderr or "listing failed").strip().splitlines()[-1]
+        names = [ln.strip().rstrip("/") for ln in res.stdout.splitlines() if ln.strip()]
+    return sorted(names, key=lambda n: (n.startswith("."), n.lower())), ""
+
+
+def parse_ssh_targets(text: str, default_user: str = "", default_port: str = "22") -> list[dict]:
+    """'nas.local, pi@raspberrypi, root@10.0.0.5:2222' -> [{"user", "host", "port"}, ...]."""
+    targets: list[dict] = []
+    seen: set[tuple] = set()
+    for token in re.split(r"[,\s]+", text.strip()):
+        if not token:
+            continue
+        user, _, hostport = token.rpartition("@")
+        host, port = hostport, default_port
+        m = re.fullmatch(r"\[(.+)\](?::(\d+))?", hostport)  # [IPv6]:port
+        if m:
+            host, port = m.group(1), m.group(2) or default_port
+        elif hostport.count(":") == 1:
+            h, _, p = hostport.partition(":")
+            if p.isdigit():
+                host, port = h, p
+        t = {"user": user or default_user, "host": host, "port": str(port)}
+        key = (t["user"], t["host"], t["port"])
+        if host and key not in seen:
+            seen.add(key)
+            targets.append(t)
+    return targets
+
+
+def format_ssh_target(t: dict) -> str:
+    host = f"[{t['host']}]" if ":" in t["host"] else t["host"]
+    port = f":{t['port']}" if str(t["port"]) != "22" else ""
+    return f"{t['user']}@{host}{port}"
+
+
+def default_remote_name(host: str, taken: set[str]) -> str:
+    try:
+        ipaddress.ip_address(host)
+        base = "sftp-" + host.replace(".", "-").replace(":", "-")
+    except ValueError:
+        base = sanitize_slug(host.split(".")[0]) or "sftp"
+    name, n = base, 2
+    while name in taken:
+        name = f"{base}-{n}"
+        n += 1
+    return name
+
+
+def rclone_create_sftp_remote(name: str, host: str, user: str, port: str, key_file: str) -> tuple[bool, str]:
+    """Create an SFTP remote non-interactively (rclone config create NAME sftp key=value ...)."""
+    if not shutil.which("rclone"):
+        return False, "rclone is not installed"
+    cmd = ["rclone", "config", "create", name, "sftp", f"host={host}", f"user={user}", f"port={port}"]
+    if key_file:
+        cmd.append(f"key_file={os.path.expanduser(key_file)}")
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return False, "rclone config create timed out"
+    if res.returncode != 0:
+        return False, f"rclone config create failed: {(res.stderr or res.stdout).strip()}"
+    return True, f"Created remote {name}:"
+
+
+def borg_repo_for_location(loc: str, state: dict) -> tuple[str, str]:
+    """Borg can't speak rclone: map a remote location to a mount path or ssh:// URL."""
+    if not is_rclone_remote(loc):
+        return loc, ""
+    for m in state.get("mounts", []):
+        mr = m.get("remote", "")
+        if not mr:
+            continue
+        base = mr if mr.endswith(":") else mr.rstrip("/") + "/"
+        if loc == mr or loc.startswith(base):
+            rest = loc[len(mr):].lstrip("/")
+            return str(Path(m["mount_point"]) / rest), f"via your mount at {m['mount_point']}"
+    remote_name, _, path = loc.partition(":")
+    info = rclone_remote_info().get(remote_name, {})
+    if info.get("type") == "sftp" and info.get("host"):
+        user = info.get("user") or os.environ.get("USER", "")
+        port = info.get("port") or "22"
+        url_path = path if path.startswith("/") else f"/~/{path}"
+        return f"ssh://{user}@{info['host']}:{port}{url_path}", "via SSH (the server needs borg installed)"
+    return "", "Borg can't read rclone remotes directly — add a Mount for this remote, then scan again"
+
+
+DISCOVERY_TIMEOUT_SECONDS = 900
+
+
+def discover_backups(
+    location: str,
+    state: dict,
+    max_depth: int = 5,
+    progress: dict | None = None,
+    cancel: threading.Event | None = None,
+) -> tuple[list[dict], str]:
+    """Scan a remote/path for backup repositories.
+
+    `progress` is a dict this function keeps updated (phase, files seen, last path, deadline)
+    so the UI can render live feedback; `cancel` aborts the scan when set.
+    """
+    prog = progress if progress is not None else {}
+    if not shutil.which("rclone"):
+        return [], "rclone is not installed"
+    cmd = ["rclone", "lsf", "-R", "--files-only", "--fast-list", "--max-depth", str(max_depth)]
+    for pat in DISCOVERY_INCLUDES:
+        cmd += ["--include", pat]
+    cmd.append(location)
+
+    prog.update({
+        "phase": f"Listing {location}",
+        "seen": 0,
+        "last": "",
+        "deadline": time.monotonic() + DISCOVERY_TIMEOUT_SECONDS,
+    })
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except OSError as e:
+        return [], str(e)
+
+    out_lines: list[str] = []
+    err_chunks: list[str] = []
+
+    def read_stdout() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            out_lines.append(line)
+            prog["seen"] = prog.get("seen", 0) + 1
+            prog["last"] = line.strip()
+
+    def read_stderr() -> None:
+        assert proc.stderr is not None
+        err_chunks.append(proc.stderr.read())
+
+    readers = [threading.Thread(target=read_stdout, daemon=True), threading.Thread(target=read_stderr, daemon=True)]
+    for t in readers:
+        t.start()
+    while proc.poll() is None:
+        if cancel is not None and cancel.is_set():
+            proc.kill()
+            return [], "cancelled"
+        if time.monotonic() > prog["deadline"]:
+            proc.kill()
+            return [], f"scan timed out after {DISCOVERY_TIMEOUT_SECONDS // 60} min (try a sub-path or a smaller depth)"
+        time.sleep(0.2)
+    for t in readers:
+        t.join(timeout=5)
+    stdout = "".join(out_lines)
+    stderr = "".join(err_chunks)
+    if proc.returncode != 0 and not stdout:
+        return [], (stderr or "rclone lsf failed").strip().splitlines()[-1]
+
+    files_by_dir: dict[str, set[str]] = {}
+    keys_parents: set[str] = set()
+    for line in stdout.splitlines():
+        rel = line.strip()
+        if not rel:
+            continue
+        d, _, name = rel.rpartition("/")
+        files_by_dir.setdefault(d, set()).add(name)
+        if d == "keys" or d.endswith("/keys"):
+            keys_parents.add(d.rpartition("/")[0] if "/" in d else "")
+
+    remote = is_rclone_remote(location)
+    findings: list[dict] = []
+    prog["phase"] = f"Identifying backups in {location} ({len(files_by_dir)} folder(s) to check)"
+    for d, names in sorted(files_by_dir.items()):
+        if cancel is not None and cancel.is_set():
+            return findings, "cancelled"
+        prog["last"] = d or location
+        loc = join_location(location, d)
+        default_name = sanitize_slug(Path(d).name if d else location.rstrip(":/").split(":")[-1].split("/")[-1]) or "imported"
+
+        if "config" in names and d in keys_parents:
+            findings.append({
+                "tool": "restic", "location": loc, "detail": "Restic repository (config + keys/)",
+                "import": {"name": default_name, "repo": f"rclone:{loc}" if remote else loc, "import_existing": True},
+            })
+        elif "config" in names and "README" in names:
+            if "borg" in _rclone_head(join_location(loc, "README")).lower():
+                repo, note = borg_repo_for_location(loc, state)
+                findings.append({
+                    "tool": "borg", "location": loc,
+                    "detail": f"Borg repository{(' — ' + note) if note else ''}",
+                    "import": {"name": default_name, "repo": repo, "import_existing": True} if repo else None,
+                })
+
+        if "kopia.repository.f" in names:
+            findings.append({
+                "tool": "kopia", "location": loc, "detail": "Kopia repository",
+                "import": {"name": default_name, "repo": f"rclone:{loc}" if remote else loc, "import_existing": True},
+            })
+
+        if "clonezilla-img" in names:
+            findings.append({
+                "tool": "clonezilla", "location": loc,
+                "detail": f"Clonezilla image '{Path(d).name or loc}'",
+                "import": {"location": parent_location(loc)},
+            })
+
+        tar_groups: dict[str, list[str]] = {}
+        foreign_tars = 0
+        for n in names:
+            if ".tar" not in n and not n.endswith(".tgz"):
+                continue
+            m = TAR_NAME_RE.match(n)
+            if m:
+                tar_groups.setdefault(m.group("slug"), []).append(n)
+            else:
+                foreign_tars += 1
+        for slug, files in sorted(tar_groups.items()):
+            newest = sorted(files)[-1]
+            comp = next((c for c, (ext, _, _) in TAR_COMPRESSION.items() if ext and f".tar{ext}" in newest), "none")
+            if newest.endswith(".tgz"):
+                comp = "gzip"
+            findings.append({
+                "tool": "tar", "location": loc,
+                "detail": f"{len(files)} '{slug}' archive(s), newest {newest}",
+                "import": {"name": slug, "repo": loc, "compression": comp,
+                           "encrypt": newest.endswith(".gpg"), "import_existing": True},
+            })
+        if foreign_tars:
+            findings.append({
+                "tool": "tar", "location": loc,
+                "detail": f"{foreign_tars} other tar archive(s) (naming not from backupmanager — restore manually)",
+                "import": None,
+            })
+    return findings, ""
+
+
+def scan_clonezilla_location(loc: str) -> tuple[list[dict], str]:
+    images: list[dict] = []
+    if not is_rclone_remote(loc):
+        base = Path(os.path.expanduser(loc))
+        if not base.is_dir():
+            return [], "folder does not exist"
+        for marker in sorted(base.glob("*/clonezilla-img")):
+            img = marker.parent
+            detail = ""
+            for f in ("disk", "parts"):
+                if (img / f).exists():
+                    detail = f"{f}: {(img / f).read_text(errors='replace').strip()}"
+                    break
+            images.append({"name": img.name, "location": loc, "detail": detail})
+        return images, ""
+    if not shutil.which("rclone"):
+        return [], "rclone is not installed"
+    res = subprocess.run(
+        ["rclone", "lsf", "-R", "--files-only", "--max-depth", "2",
+         "--include", "clonezilla-img", "--include", "disk", "--include", "parts", loc],
+        capture_output=True, text=True, timeout=300,
+    )
+    if res.returncode != 0:
+        return [], (res.stderr or "listing failed").strip().splitlines()[-1]
+    by_dir: dict[str, set[str]] = {}
+    for line in res.stdout.splitlines():
+        d, _, name = line.strip().rpartition("/")
+        by_dir.setdefault(d, set()).add(name)
+    for d, names in sorted(by_dir.items()):
+        if "clonezilla-img" not in names or not d:
+            continue
+        detail = ""
+        for f in ("disk", "parts"):
+            if f in names:
+                detail = f"{f}: {_rclone_head(join_location(loc, f'{d}/{f}'), 200).strip()}"
+                break
+        images.append({"name": d, "location": loc, "detail": detail})
+    return images, ""
+
+
+# --- ZFS / BTRFS SNAPSHOT HELPERS ---
+def _priv(cmd: list[str], ok_msg: str) -> tuple[bool, str]:
+    res = _run_maybe_sudo(cmd)
+    if res.returncode == 0:
+        return True, ok_msg
+    return False, f"{' '.join(cmd)} failed: {(res.stderr or res.stdout).strip()}"
+
+
+def scan_zfs_snapshots() -> list[dict]:
+    if not shutil.which("zfs"):
+        return []
+    res = subprocess.run(
+        ["zfs", "list", "-H", "-t", "snapshot", "-o", "name,used,refer,creation", "-s", "creation"],
+        capture_output=True, text=True,
+    )
+    snaps = []
+    if res.returncode == 0:
+        for line in res.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 4 and "@" in parts[0]:
+                snaps.append({
+                    "name": parts[0], "dataset": parts[0].split("@", 1)[0],
+                    "used": parts[1], "refer": parts[2], "creation": parts[3],
+                })
+    return snaps
+
+
+def zfs_snapshot_create(dataset: str, snap_name: str, recursive: bool) -> tuple[bool, str]:
+    cmd = ["zfs", "snapshot"] + (["-r"] if recursive else []) + [f"{dataset}@{snap_name}"]
+    return _priv(cmd, f"Created snapshot {dataset}@{snap_name}{' (recursive)' if recursive else ''}.")
+
+
+def zfs_snapshot_destroy(snap: str) -> tuple[bool, str]:
+    return _priv(["zfs", "destroy", snap], f"Destroyed {snap}.")
+
+
+def zfs_snapshot_rollback(snap: str) -> tuple[bool, str]:
+    return _priv(["zfs", "rollback", "-r", snap], f"Rolled back to {snap}.")
+
+
+def zfs_snapshot_clone(snap: str, new_dataset: str) -> tuple[bool, str]:
+    return _priv(["zfs", "clone", snap, new_dataset], f"Cloned {snap} to {new_dataset}.")
+
+
+def scan_btrfs_snapshots(btrfs_mounts: list[dict]) -> list[dict]:
+    snaps: list[dict] = []
+    seen: set[str] = set()
+    for bm in btrfs_mounts:
+        if bm["device"] in seen:
+            continue
+        seen.add(bm["device"])
+        res = _run_maybe_sudo(["btrfs", "subvolume", "list", "-s", bm["mountpoint"]])
+        if res.returncode != 0:
+            snaps.append({
+                "error": True, "id": "-", "otime": "-", "root_mount": bm["mountpoint"], "device": bm["device"],
+                "path": f"(listing needs root — click Refresh to authenticate: {(res.stderr or '').strip()[:50]})",
+            })
+            continue
+        for line in res.stdout.splitlines():
+            m_id = re.search(r"\bID\s+(\d+)", line)
+            m_ot = re.search(r"\botime\s+(\S+\s+\S+)", line)
+            m_p = re.search(r"\bpath\s+(.+)$", line)
+            if m_id and m_p:
+                path = m_p.group(1).strip()
+                if path.startswith("<FS_TREE>/"):
+                    path = path[len("<FS_TREE>/"):]
+                snaps.append({
+                    "id": m_id.group(1), "otime": m_ot.group(1) if m_ot else "-",
+                    "path": path, "root_mount": bm["mountpoint"], "device": bm["device"], "mountpoint": "-",
+                })
+    return snaps
+
+
+def btrfs_snapshot_create(source: str, dest_dir: str, name: str, readonly: bool) -> tuple[bool, str]:
+    ok_dir, err = _mkdir_maybe_sudo(Path(dest_dir))
+    if not ok_dir:
+        return False, f"Cannot create {dest_dir}: {err}"
+    target = str(Path(dest_dir) / name)
+    cmd = ["btrfs", "subvolume", "snapshot"] + (["-r"] if readonly else []) + [source, target]
+    return _priv(cmd, f"Created {'read-only ' if readonly else ''}snapshot {target}.")
+
+
+def btrfs_subvol_delete(path: str) -> tuple[bool, str]:
+    return _priv(["btrfs", "subvolume", "delete", path], f"Deleted {path}.")
+
+
+def btrfs_snapshot_copy(snapshot: str, dest: str) -> tuple[bool, str]:
+    ok_dir, err = _mkdir_maybe_sudo(Path(dest).parent)
+    if not ok_dir:
+        return False, err
+    return _priv(["btrfs", "subvolume", "snapshot", snapshot, dest],
+                 f"Created writable copy {dest} — swap it in when ready.")
+
+
+# --- AUTOMATIC SNAPSHOT SCHEDULES (root systemd timers) ---
+# Snapshots need root, so these run as system units. The script is installed root-owned
+# under /usr/local/lib so a user-writable file is never executed as root.
+ROOT_LIB_DIR = Path("/usr/local/lib/backupmanager")
+_LEGACY_ROOT_LIB_DIR = Path("/usr/local/lib/rclone-tui")
+
+
+def snapshot_unit_base(job: dict) -> str:
+    """Timer/service name. Schedules created before the rename keep their original names."""
+    return job.get("unit_base") or f"rclone-tui-snap-{job['name']}"
+
+
+def _snapshot_lib_dir(base: str) -> Path:
+    return _LEGACY_ROOT_LIB_DIR if base.startswith("rclone-tui-") else ROOT_LIB_DIR
+
+
+def selinux_relabel(path: Path | str, sudo: bool = True) -> None:
+    """Fedora/RHEL: a file written via a temp file can keep the wrong SELinux label (e.g. a unit in
+    /etc/systemd/system that systemd then refuses to read). restorecon resets the policy default;
+    a no-op where SELinux isn't in use (Debian/Ubuntu/Arch)."""
+    if not shutil.which("restorecon") or not Path("/sys/fs/selinux/enforce").exists():
+        return
+    cmd = ["restorecon", "-F", str(path)]
+    subprocess.run((["sudo", "-n"] if sudo and os.geteuid() != 0 else []) + cmd, capture_output=True)
+
+
+def _sudo_install_file(content: str, dest: Path, mode: str) -> tuple[bool, str]:
+    with tempfile.NamedTemporaryFile("w", delete=False) as tmp:
+        tmp.write(content)
+        tmp_path = tmp.name
+    try:
+        res = subprocess.run(
+            ["sudo", "-n", "install", "-D", "-m", mode, "-o", "root", "-g", "root", tmp_path, str(dest)],
+            capture_output=True, text=True,
+        )
+    finally:
+        os.unlink(tmp_path)
+    if res.returncode == 0:
+        selinux_relabel(dest)
+    return res.returncode == 0, (res.stderr or res.stdout).strip()
+
+
+def _snapshot_script(job: dict) -> str:
+    slug = job["name"]
+    keep = max(1, int(job.get("keep", 24)))
+    days = max(0, int(job.get("max_days", 0) or 0))
+    # Rotation: keep the newest KEEP automatic snapshots, and also drop any older than MAX_DAYS (0 = no age
+    # limit). The newest one always survives. "--prune-only" rotates without taking a new snapshot.
+    if job["fs"] == "zfs":
+        rflag = "-r" if job.get("recursive") else ""
+        return f"""#!/bin/bash
+# backupmanager automatic ZFS snapshot job: {slug}
+set -o pipefail
+DS="{_bash_dq(job['target'])}"
+PREFIX="auto-{slug}-"
+KEEP={keep}
+MAX_DAYS={days}
+if [[ "$1" != "--prune-only" ]]; then
+    SNAP="$DS@${{PREFIX}}$(date +%Y-%m-%d_%H%M%S)"
+    zfs snapshot {rflag} "$SNAP" || {{ echo "Snapshot of $DS failed"; exit 1; }}
+    echo "Created $SNAP"
+fi
+NOW=$(date +%s)
+# oldest first: name <tab> creation (epoch)
+SNAPS=()
+# only this job's snapshots: "auto-<job>-" followed by exactly a timestamp (so job "web" never touches "web-2")
+while IFS= read -r L; do
+    [[ "${{L%%$'\t'*}}" =~ ^"$DS@$PREFIX"[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}_[0-9]{{6}}$ ]] && SNAPS+=("$L")
+done < <(zfs list -Hp -t snapshot -o name,creation -s creation -d 1 "$DS")
+N=${{#SNAPS[@]}}
+for (( i=0; i<N-1; i++ )); do
+    S="${{SNAPS[$i]%%$'\t'*}}"
+    C="${{SNAPS[$i]##*$'\t'}}"
+    if (( N - i > KEEP )) || (( MAX_DAYS > 0 && NOW - C > MAX_DAYS * 86400 )); then
+        zfs destroy {rflag} "$S" && echo "Destroyed $S"
+    fi
+done
+"""
+    return f"""#!/bin/bash
+# backupmanager automatic Btrfs snapshot job: {slug}
+set -o pipefail
+SRC="{_bash_dq(job['target'])}"
+DEST="{_bash_dq(job['dest_dir'])}"
+PREFIX="auto-{slug}-"
+KEEP={keep}
+MAX_DAYS={days}
+mkdir -p "$DEST" || exit 1
+if [[ "$1" != "--prune-only" ]]; then
+    NAME="${{PREFIX}}$(date +%Y-%m-%d_%H%M%S)"
+    btrfs subvolume snapshot -r "$SRC" "$DEST/$NAME" || {{ echo "Snapshot of $SRC failed"; exit 1; }}
+fi
+NOW=$(date +%s)
+# names carry the timestamp, so sorting by name = oldest first
+SNAPS=()
+while IFS= read -r L; do
+    [[ "$L" =~ ^"$PREFIX"[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}_[0-9]{{6}}$ ]] && SNAPS+=("$L")
+done < <(find "$DEST" -mindepth 1 -maxdepth 1 -name "${{PREFIX}}*" -printf '%f\\n' | sort)
+N=${{#SNAPS[@]}}
+for (( i=0; i<N-1; i++ )); do
+    S="${{SNAPS[$i]}}"
+    TS="${{S#"$PREFIX"}}"
+    C=$(date -d "${{TS%_*}} ${{TS:11:2}}:${{TS:13:2}}:${{TS:15:2}}" +%s 2>/dev/null || echo "$NOW")
+    if (( N - i > KEEP )) || (( MAX_DAYS > 0 && NOW - C > MAX_DAYS * 86400 )); then
+        btrfs subvolume delete "$DEST/$S"
+    fi
+done
+"""
+
+
+def generate_snapshot_job(job: dict) -> tuple[bool, str]:
+    job.setdefault("unit_base", f"backupmanager-snap-{job['name']}")
+    base = snapshot_unit_base(job)
+    script_dest = _snapshot_lib_dir(base) / f"{base}.sh"
+    what = f"{job['fs'].upper()} snapshots of {job['target']}"
+    steps = [
+        (_snapshot_script(job), script_dest, "0755"),
+        (f"""[Unit]
+Description=backupmanager: {what}
+
+[Service]
+Type=oneshot
+ExecStart={script_dest}
+""", Path(f"/etc/systemd/system/{base}.service"), "0644"),
+        (f"""[Unit]
+Description=Schedule for backupmanager {what}
+
+[Timer]
+OnCalendar={job['schedule']}
+Persistent=true
+RandomizedDelaySec=1m
+
+[Install]
+WantedBy=timers.target
+""", Path(f"/etc/systemd/system/{base}.timer"), "0644"),
+    ]
+    for content, dest, mode in steps:
+        ok, err = _sudo_install_file(content, dest, mode)
+        if not ok:
+            return False, f"Could not install {dest}: {err}"
+    subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+    res = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", f"{base}.timer"],
+                         capture_output=True, text=True)
+    if res.returncode != 0:
+        return False, f"Installed, but enabling {base}.timer failed: {(res.stderr or res.stdout).strip()}"
+    return True, f"Enabled {base}.timer ({job['schedule']}, keep {job.get('keep')})."
+
+

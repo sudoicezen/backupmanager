@@ -1,0 +1,440 @@
+    # --- dependency indicator (top bar) ---
+    def _view_label(self, view_id: str) -> str:
+        return dict((v, label) for items in CATEGORY_UTILITIES.values() for label, v in items).get(view_id, view_id)
+
+    def _dependency_report(self, view_id: str | None = None) -> dict:
+        """Core requirements + the given page's tools, plus system warnings."""
+        view_id = view_id or self.current_view
+        dep_ids = list(dict.fromkeys(STARTUP_DEPS + self._deps_for_view(view_id)))
+        scan = scan_dependencies(dep_ids=dep_ids)
+        if self._core_env_problems is None:
+            self._core_env_problems = check_runtime_environment(None)
+        env = list(dict.fromkeys(self._core_env_problems + check_runtime_environment(view_id)))
+        return {
+            "view": view_id,
+            "label": f"{self._view_label(view_id)} (+ core requirements)",
+            "dep_ids": dep_ids,
+            "missing": [d for d in scan if not d["installed"]],
+            "outdated": [d for d in scan if d["installed"] and d["outdated"]],
+            "env": env,
+        }
+
+    def update_dependency_indicator(self, view_id: str | None = None) -> dict:
+        report = self._dependency_report(view_id)
+        self._dep_report = report
+        try:
+            btn = self.query_one("#btn-check-current-deps", Button)
+        except Exception:      # the page is being built or torn down
+            return report
+        for cls in ("dep-ok", "dep-warn", "dep-flash-red", "dep-flash-yellow"):
+            btn.remove_class(cls)
+        n_bad = len(report["missing"]) + len(report["outdated"])
+        if report["missing"]:
+            btn.label = f"❗ {len(report['missing'])} Missing Dependenc{'y' if len(report['missing']) == 1 else 'ies'}"
+        elif report["outdated"]:
+            btn.label = f"❗ {len(report['outdated'])} Unsupported Version{'s' if len(report['outdated']) > 1 else ''}"
+        elif report["env"]:
+            btn.label = f"❗ {len(report['env'])} System Warning{'s' if len(report['env']) > 1 else ''}"
+            btn.add_class("dep-warn")
+        else:
+            btn.label = "✅ Dependencies OK"
+            btn.add_class("dep-ok")
+        self._dep_flashing = n_bad > 0
+        if self._dep_flashing:
+            btn.add_class("dep-flash-red")
+        return report
+
+    def _flash_dependency_indicator(self) -> None:
+        if not self._dep_flashing:
+            return
+        try:
+            btn = self.query_one("#btn-check-current-deps", Button)
+        except Exception:      # the page is being built or torn down
+            return
+        if btn.has_class("dep-flash-red"):
+            btn.remove_class("dep-flash-red")
+            btn.add_class("dep-flash-yellow")
+        else:
+            btn.remove_class("dep-flash-yellow")
+            btn.add_class("dep-flash-red")
+
+    def show_dependency_report(self) -> None:
+        """Indicator clicked: re-check everything for this page and show the details."""
+        self._core_env_problems = None  # re-run the system checks too
+        report = self.update_dependency_indicator()
+        self._open_dependency_modal(report["dep_ids"], report["label"], report["missing"],
+                                    report["outdated"], report["env"])
+
+    def _open_dependency_modal(self, dep_ids, context_label: str, missing: list[dict],
+                               outdated: list[dict], env_problems: list[str]) -> None:
+        pm_name, install_prefix = detect_package_manager()
+
+        def handle_install_choice(steps: list[list[str]] | None) -> None:
+            if not steps:
+                if missing:
+                    self.set_status(f"⚠️ Not installed: {', '.join(m['id'] for m in missing)} "
+                                    "(the flashing button in the top bar shows this again).")
+                return
+            ok = True
+            with self.suspend():
+                for cmd in steps:
+                    print(f"\n>>> Running: {shlex.join(cmd)}\n", flush=True)
+                    try:
+                        rc = subprocess.run(cmd).returncode
+                    except OSError as e:
+                        print(f"!!! {e}")
+                        rc = 127
+                    if rc != 0:
+                        print(f"\n!!! That command failed (exit {rc}); stopping here.")
+                        ok = False
+                        break
+                try:
+                    input("\nPress Enter to return to Backup Manager...")
+                except EOFError:
+                    pass
+            post_scan = scan_dependencies(dep_ids=dep_ids)
+            still_missing = [m["id"] for m in post_scan if not m["installed"]]
+            self.refresh_all()
+            self.update_dependency_indicator()
+            if not still_missing and ok:
+                self.set_status(f"✅ Installed all missing dependencies for {context_label}!")
+            else:
+                self.set_status(f"⚠️ Still missing for {context_label}: {', '.join(still_missing)}")
+
+        self.push_screen(
+            DependencyModal(missing, pm_name, install_prefix, context_label=context_label,
+                            outdated=outdated, env_problems=env_problems),
+            handle_install_choice,
+        )
+
+    def require_deps(self, view_id: str | None = None) -> bool:
+        """Gate an action: re-scan right now and prompt if anything required is missing."""
+        target = view_id or self.current_view
+        dep_ids = self._deps_for_view(target)
+        missing = [d for d in scan_dependencies(dep_ids=dep_ids) if not d["installed"]]
+        if not missing:
+            return True
+        self.check_utility_dependencies(target, silent_if_ok=True, force_prompt=True)
+        return False
+
+    def _prime_sudo(self) -> bool:
+        """Cache sudo credentials outside the TUI so helpers can use `sudo -n`.
+
+        A plain `sudo` launched while Textual owns the terminal prompts invisibly and hangs.
+        """
+        if os.geteuid() == 0 or not shutil.which("sudo"):
+            return True
+        if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0:
+            self._root_scripts_progress()
+            return True
+        with self.suspend():
+            print("\n>>> Root privileges are needed for this operation.\n")
+            ok = subprocess.run(["sudo", "-v"]).returncode == 0
+        if ok:
+            self._root_scripts_progress()
+        return ok
+
+    def _root_scripts_progress(self) -> None:
+        if not getattr(self, "_root_scripts_patched", False) and self.state.get("backrest_jobs"):
+            self._root_scripts_patched = True
+            threading.Thread(target=add_progress_to_restic_scripts, args=(True,), daemon=True).start()
+            threading.Thread(target=add_pre_hook_to_scripts, args=(True,), daemon=True).start()
+            threading.Thread(target=regenerate_br_scripts_for_levels, args=(self.state,), daemon=True).start()
+
+    def refresh_zfs_tables(self) -> None:
+        zpt = self.query_one("#zfs-pools-table", DataTable)
+        zdt = self.query_one("#zfs-datasets-table", DataTable)
+        zpt.clear()
+        zdt.clear()
+
+        data = scan_zfs_pools_and_datasets()
+        self.zfs_pools = data["pools"]
+        self.zfs_datasets = data["datasets"]
+
+        for p in self.zfs_pools:
+            h = p["health"]
+            zpt.add_row(p["name"], p["size"], p["alloc"], p["free"],
+                        h if h == "ONLINE" else f"⚠️ {h} — disk missing or failing (🩺 Status / 🧹 Remove)")
+
+        for d in self.zfs_datasets:
+            sz_col = d["volblocksize"] if d["type"] == "volume" else d["recordsize"]
+            zdt.add_row(
+                d["name"],
+                d["type"],
+                d["used"],
+                d["avail"],
+                d["mountpoint"],
+                d["compression"],
+                sz_col,
+            )
+
+    def refresh_btrfs_tables(self) -> None:
+        bft = self.query_one("#btrfs-fs-table", DataTable)
+        bst = self.query_one("#btrfs-subvols-table", DataTable)
+        bft.clear()
+        bst.clear()
+
+        data = scan_btrfs_filesystems_and_subvolumes()
+        self.btrfs_filesystems = data["filesystems"]
+        self.btrfs_subvolumes = data["subvolumes"]
+        self.btrfs_mounts = data.get("mounts", [])
+
+        for f in self.btrfs_filesystems:
+            bft.add_row(f["uuid"], f["total"], f["used"], f["devices"])
+
+        for sv in self.btrfs_subvolumes:
+            bst.add_row(
+                sv["id"],
+                sv["parent_id"],
+                sv["path"],
+                sv["mountpoint"],
+                sv["root_mount"],
+            )
+
+    def _btrfs_subvol_path(self, sv: dict) -> str:
+        """Where a subvolume is reachable on disk.
+
+        `sv["path"]` is relative to the filesystem's top level, but root_mount may itself be
+        a subvolume (e.g. / mounted with subvol=/@), so strip that prefix before joining.
+        """
+        if sv["mountpoint"] != "-":
+            return sv["mountpoint"]
+        root = next((m for m in self.btrfs_mounts if m["mountpoint"] == sv["root_mount"]), None)
+        root_sub = (root or {}).get("subvol", "/").strip("/")
+        rel = sv["path"].strip("/")
+        if root_sub and (rel == root_sub or rel.startswith(root_sub + "/")):
+            rel = rel[len(root_sub):].lstrip("/")
+        return str(Path(sv["root_mount"]) / rel)
+
+    def _execute_stale_mount_fix(self, report: dict, quiet_startup: bool = False) -> None:
+        sys_units = report.get("conflicting_system_units", [])
+        issues = report.get("issues", [])
+
+        if sys_units:
+            with self.suspend():
+                print(f"\n>>> Disabling conflicting system-level units: {', '.join(sys_units)}\n")
+                subprocess.run(["sudo", "systemctl", "disable", "--now", *sys_units])
+                input("\nPress Enter to continue cleaning stale mounts in Backup Manager...")
+
+        unmount_targets = list(dict.fromkeys(iss["mount_point"] for iss in issues))
+        services_to_restart = list(
+            dict.fromkeys(iss["service"] for iss in issues if iss.get("restart_user_unit"))
+        )
+
+        for svc in services_to_restart:
+            run_systemctl_user("stop", svc)
+
+        failed_unmounts = []
+        for mp in unmount_targets:
+            ok, msg = unmount_path_lazy(mp)
+            if not ok:
+                failed_unmounts.append(msg)
+
+        run_systemctl_user("reset-failed")
+        for svc in services_to_restart:
+            run_systemctl_user("restart", svc)
+
+        self.refresh_all()
+        if self.log_streaming:
+            self.restart_log_stream()
+
+        prefix = "🔄 Startup auto-fix: " if quiet_startup else "✅ "
+        if failed_unmounts:
+            self.set_status(f"⚠️ Partial cleanup: {failed_unmounts[0]}")
+        else:
+            self.set_status(
+                f"{prefix}Cleared {len(unmount_targets)} stale mount(s) & restarted {len(services_to_restart)} service(s)!"
+            )
+
+    def _delete_remote_and_cascade(self, remote_name: str, cascade: bool) -> None:
+        clean_name = remote_name.rstrip(":")
+        prefix = _remote_prefix(remote_name)
+
+        res = subprocess.run(
+            ["rclone", "config", "delete", clean_name],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout).strip()
+            self.set_status(f"❌ Failed to delete remote {clean_name}: {err}")
+            return
+        log_activity("Remote", f"rclone remote '{clean_name}' deleted" + (" (with its jobs)" if cascade else ""))
+
+        removed_mounts = 0
+        removed_syncs = 0
+        removed_restic = 0
+
+        if cascade:
+            keep_mounts = []
+            for m in self.state.get("mounts", []):
+                if _spec_uses_remote(m.get("remote", ""), prefix):
+                    svc = m.get("unit_name") or f"rclone-mount-{m['name']}.service"
+                    if m.get("scope") == "system" and not self._prime_sudo():
+                        keep_mounts.append(m)
+                        continue
+                    trash_save("mount", m, [m.get("unit_path") or str(SYSTEMD_USER_DIR / svc)],
+                               [(svc, m.get("scope") or "user")])
+                    if m.get("scope") == "system":       # a system service found on the computer: needs sudo
+                        self._sudo_systemctl("disable", "--now", svc)
+                        unmount_path_lazy(m["mount_point"])
+                        subprocess.run(["sudo", "-n", "rm", "-f", m.get("unit_path") or str(SYSTEMD_SYSTEM_DIR / svc)],
+                                       capture_output=True)
+                        self._sudo_systemctl("daemon-reload")
+                        removed_mounts += 1
+                        continue
+                    run_systemctl_user("disable", "--now", svc)
+                    unmount_path_lazy(m["mount_point"])
+                    for svc_file in {SYSTEMD_USER_DIR / svc, Path(m.get("unit_path") or SYSTEMD_USER_DIR / svc)}:
+                        if svc_file.exists():
+                            svc_file.unlink()
+                    removed_mounts += 1
+                else:
+                    keep_mounts.append(m)
+            if removed_mounts > 0:
+                self.state["mounts"] = keep_mounts
+                run_systemctl_user("daemon-reload")
+
+            updated_syncs = []
+            for s in self.state.get("syncs", []):
+                if _spec_uses_remote(s.get("source", ""), prefix):
+                    removed_syncs += 1
+                    remove_sync_job(s)
+                    continue
+                dest_parts = sync_dests(s)
+                remaining_dests = [d for d in dest_parts if not _spec_uses_remote(d, prefix)]
+                if len(remaining_dests) < len(dest_parts):
+                    removed_syncs += 1
+                    if remaining_dests:
+                        old = dict(s)
+                        s["dest"] = ",".join(remaining_dests)
+                        apply_sync_job(self.state, s, old)
+                        updated_syncs.append(s)
+                    else:
+                        remove_sync_job(s)
+                else:
+                    updated_syncs.append(s)
+
+            if removed_syncs > 0:
+                self.state["syncs"] = updated_syncs
+
+            keep_restic = []
+            for rj in self.state.get("restic_jobs", []):
+                if _spec_uses_remote(rj.get("repo", ""), prefix):
+                    remove_restic_job_files(rj["name"], rj)
+                    removed_restic += 1
+                else:
+                    keep_restic.append(rj)
+            if removed_restic > 0:
+                self.state["restic_jobs"] = keep_restic
+
+            keep_backups = []
+            for bj in self.state.get("backup_jobs", []):
+                if _spec_uses_remote(bj.get("repo", ""), prefix):
+                    remove_backup_job_files(bj["engine"], bj["name"], bj)
+                    removed_restic += 1
+                else:
+                    keep_backups.append(bj)
+            self.state["backup_jobs"] = keep_backups
+
+            save_state(self.state)
+
+        self.refresh_all()
+        if self.log_streaming:
+            self.restart_log_stream()
+
+        if cascade and (removed_mounts or removed_syncs or removed_restic):
+            self.set_status(
+                f"✅ Deleted '{clean_name}' + removed {removed_mounts} mount(s), {removed_syncs} sync(s) & {removed_restic} backup job(s)."
+            )
+        else:
+            self.set_status(f"✅ Deleted remote '{clean_name}' from rclone config.")
+
+    def _run_ssh_key_wizard(self, cfg: dict) -> None:
+        port = cfg.get("port", "22").strip() or "22"
+        gen_new = cfg.get("gen_new", False)
+        key_name = cfg.get("key_name", "id_ed25519").strip() or "id_ed25519"
+        selected_pub = cfg.get("selected_pub", "")
+        targets = parse_ssh_targets(cfg.get("target", ""), os.environ.get("USER", ""), port)
+
+        if not targets or any(not t["user"] for t in targets):
+            self.set_status("❌ Enter at least one target as user@host (e.g. user@192.168.1.50).")
+            return
+
+        if not shutil.which("ssh-keygen") or not shutil.which("ssh-copy-id"):
+            self.require_deps("view-ssh")
+            return
+
+        SSH_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if gen_new or not selected_pub:
+            priv_path = SSH_DIR / key_name
+            pub_path = Path(f"{priv_path}.pub")
+        else:
+            pub_path = Path(selected_pub)
+            priv_path = pub_path.with_suffix("")
+
+        results: list[tuple[dict, str]] = []  # (target, "ok" | "copy-failed" | "verify-failed: why")
+        with self.suspend():
+            many = len(targets) > 1
+            print(f"\n=== Guided SSH Key Setup — {len(targets)} host(s) ===\n")
+            if gen_new or not pub_path.exists():
+                print(f">>> Generating Ed25519 SSH key pair at {priv_path}")
+                print("    (leave the passphrase empty if rclone/scheduled backups must use it unattended)\n")
+                gen_res = subprocess.run(
+                    ["ssh-keygen", "-t", "ed25519", "-f", str(priv_path), "-C", f"backupmanager@{os.uname().nodename}"]
+                )
+                if gen_res.returncode != 0 or not pub_path.exists():
+                    print("\n❌ SSH key generation did not complete.")
+                    input("Press Enter to return to Backup Manager...")
+                    self.refresh_all()
+                    return
+            else:
+                print(f">>> Using existing public key {pub_path}\n")
+            if many:
+                print("You'll be asked for each host's password once (and to accept new host keys).\n")
+
+            for i, t in enumerate(targets, start=1):
+                target = f"{t['user']}@{t['host']}"
+                print(f"\n--- [{i}/{len(targets)}] {target} (port {t['port']}) ---")
+                copy_res = subprocess.run(["ssh-copy-id", "-i", str(pub_path), "-p", t["port"], target])
+                if copy_res.returncode != 0:
+                    print("❌ ssh-copy-id failed (check host, port, user and password).")
+                    results.append((t, "copy-failed"))
+                    continue
+                test_res = subprocess.run(
+                    ["ssh", "-i", str(priv_path), "-p", t["port"], "-o", "BatchMode=yes",
+                     "-o", "ConnectTimeout=8", target, "echo SSH_KEY_AUTH_OK"],
+                    capture_output=True, text=True,
+                )
+                if test_res.returncode == 0 and "SSH_KEY_AUTH_OK" in test_res.stdout:
+                    print("✅ Passwordless SSH authentication verified!")
+                    results.append((t, "ok"))
+                else:
+                    why = (test_res.stderr or "").strip().splitlines()[-1:] or ["unknown error"]
+                    print(f"⚠️ Key copied, but the login test failed: {why[0]}")
+                    results.append((t, f"verify-failed: {why[0]}"))
+
+            if many:
+                print("\n=== Summary ===")
+                for t, res in results:
+                    mark = "✅" if res == "ok" else "❌"
+                    print(f"  {mark} {format_ssh_target(t):40} {res if res != 'ok' else 'ready'}")
+            input("\nPress Enter to return to Backup Manager...")
+
+        verified = [t for t, res in results if res == "ok"]
+        for t in verified:
+            self._record_ssh_host(t["user"], t["host"], t["port"], str(priv_path))
+        self.refresh_all()
+        self.refresh_ssh_page()
+        failed = len(results) - len(verified)
+        if not verified:
+            self.set_status(f"⚠️ SSH key setup didn't succeed for {len(results)} host(s).")
+            return
+        self.set_status(f"✅ SSH key verified on {len(verified)} host(s)"
+                        + (f", {failed} failed" if failed else "") + f" (key: {priv_path}).")
+        if len(verified) == 1:
+            t = verified[0]
+            self._offer_rclone_remote(t["user"], t["host"], t["port"], str(priv_path))
+        else:
+            self._offer_rclone_remotes_batch(verified, str(priv_path))
+

@@ -1,0 +1,713 @@
+    # ----- backup health on the home page -----
+    def _home_health_refresh(self) -> None:
+        def work_() -> None:
+            try:
+                rows = backup_health(self.state)
+            except Exception:
+                rows = []
+            try:
+                rec, _rd = recovery_scorecard(self.state)
+                self.rec_home = (sum(r["grade"] == "✅" for r in rec), sum(r["grade"] == "🟡" for r in rec),
+                                 sum(r["grade"] == "🔴" for r in rec))
+            except Exception:
+                self.rec_home = None
+            self.call_from_thread(self._home_health_render, rows)
+            syncs = []
+            for j in self.state.get("syncs", []):
+                try:
+                    status, last = sync_job_status(j), sync_last_run(j)
+                except Exception:
+                    status, last = "?", "—"
+                syncs.append((j, status, last))
+            self.call_from_thread(self._home_syncs_render, syncs)
+            self.call_from_thread(self._home_mounts_render, self._home_mount_rows())
+            if time.time() - getattr(self, "_remote_check_at", 0) > 300:   # remotes: every 5 minutes
+                self._remote_check_at = time.time()
+                self._home_remote_check()
+
+        self.run_worker(work_, thread=True, group="home-health", exclusive=True)
+
+    def _home_health_render(self, rows: list[dict]) -> None:
+        try:
+            t = self.query_one("#home-health", DataTable)
+            lbl = self.query_one("#home-health-label", Label)
+        except Exception:
+            return
+        t.clear()
+        nbad = 0
+        for r in rows:
+            flag = health_flag(r)
+            nbad += flag in ("❌", "⚠️")
+            last_run = ("—" if r["last_time"] is None else
+                        ("ok " if r["last_ok"] else "FAILED " if r["last_ok"] is False else "") +
+                        time.strftime("%m-%d %H:%M", time.localtime(r["last_time"])))
+            size = (human_size(r["size"]) + (f" ({r['growth']})" if r["growth"] else "")) if r["size"] else "—"
+            t.add_row(flag, r["name"], r["kind"], fmt_age(r["age"]) + (" — overdue" if r["stale"] else ""), last_run,
+                      r["check"] or "—", size)
+        t.display = bool(rows)
+        rec = getattr(self, "rec_home", None)
+        rec_txt = (f"   ·   🛟 3-2-1: ✅ {rec[0]} 🟡 {rec[1]} 🔴 {rec[2]} (Backups › Recovery Scorecard)"
+                   if rec and any(rec) else "")
+        lbl.update((f"📋 Backup health — {len(rows)} job(s)" + (f", [bold]{nbad} need attention[/bold]" if nbad else
+                                                                 ", all fine") if rows else "📋 Backup health — no jobs yet")
+                   + rec_txt)
+
+    def _home_mount_rows(self) -> list[tuple]:
+        """rclone mounts and network / extra fstab mounts, with whether they're mounted right now."""
+        mounted = {os.path.normpath(mp): src for src, mp, _t in _proc_mounts()}
+        rows = []
+        for m in self.state.get("mounts", []):
+            mp = os.path.normpath(os.path.expanduser(m.get("mount_point", "")))
+            unit = m.get("unit_name") or f"rclone-mount-{m['name']}.service"
+            ok_u, active = run_systemctl_user("is-active", unit)
+            active = (active or "").strip() or "unknown"
+            if mp in mounted:
+                flag, st = "✅", "mounted"
+            elif not m.get("enable", True):
+                flag, st = "○", "off"
+            else:
+                flag, st = "❌", f"not mounted (service {active})"
+            rows.append((flag, m["name"], m.get("remote", ""), mp, "rclone (systemd user)", st))
+        try:
+            fst = parse_fstab(FSTAB_PATH.read_text()) if FSTAB_PATH.exists() else []
+        except OSError:
+            fst = []
+        net = ("cifs", "smb3", "nfs", "nfs4", "sshfs", "fuse.sshfs", "fuse.rclone", "davfs")
+        for e in fst:
+            if e["disabled"] or e["file"] in ("none", "swap", "/") or e["file"].startswith(("/boot", "/proc", "/sys")):
+                continue
+            if e["type"] not in net and "backupmanager" not in (e.get("label") or ""):
+                continue   # the system's own disks stay on the fstab page
+            fp = os.path.normpath(e["file"])
+            on_demand = "noauto" in e["options"] or "x-systemd.automount" in e["options"]
+            if fp in mounted:
+                flag, st = "✅", "mounted"
+            elif on_demand:
+                flag, st = "○", "mounts when used" if "automount" in e["options"] else "not mounted (noauto)"
+            else:
+                flag, st = "❌", "not mounted"
+            rows.append((flag, e.get("label") or fp.rsplit("/", 1)[-1], e["spec"], fp, f"fstab ({e['type']})", st))
+        return rows
+
+    def _home_mounts_render(self, rows: list[tuple]) -> None:
+        try:
+            t = self.query_one("#home-mounts", DataTable)
+            lbl = self.query_one("#home-mounts-label", Label)
+        except Exception:
+            return
+        t.clear()
+        for r in rows:
+            t.add_row(*r)
+        t.display = bool(rows)
+        bad = sum(r[0] == "❌" for r in rows)
+        lbl.update(f"🗂️ Mounts — {len(rows)}" + (f", [bold]{bad} not mounted[/bold]" if bad else ", all fine")
+                   if rows else "🗂️ Mounts — none")
+
+    def _home_remote_check(self) -> None:
+        remotes = [r for r in getattr(self, "remotes_list", [])]
+        if not remotes or not shutil.which("rclone"):
+            self.call_from_thread(self._home_remotes_render, remotes, {})
+            return
+        res: dict[str, tuple[bool, str, float]] = dict(getattr(self, "_remote_status", {}))
+        self.call_from_thread(self._home_remotes_render, remotes, res, True)
+        lock = threading.Lock()
+
+        def one(r: dict) -> None:
+            try:
+                p = subprocess.run(["rclone", "lsd", "--max-depth", "1", "--contimeout", "10s", "--timeout", "20s",
+                                    "--low-level-retries", "1", "--retries", "1", r["name"]],
+                                   capture_output=True, text=True, timeout=45)
+                ok = p.returncode == 0
+                msg = "connected" if ok else ((p.stderr or "").strip().splitlines()[-1:] or ["failed"])[0][-90:]
+            except subprocess.TimeoutExpired:
+                ok, msg = False, "no answer within 45 s"
+            with lock:
+                res[r["name"]] = (ok, msg, time.time())
+
+        ths = [threading.Thread(target=one, args=(r,), daemon=True) for r in remotes]
+        for th in ths:
+            th.start()
+        for th in ths:
+            th.join(60)
+        self._remote_status = res
+        self.call_from_thread(self._home_remotes_render, remotes, res)
+
+    def _home_remotes_render(self, remotes: list[dict], res: dict, checking: bool = False) -> None:
+        try:
+            t = self.query_one("#home-remotes", DataTable)
+            lbl = self.query_one("#home-remotes-label", Label)
+        except Exception:
+            return
+        t.clear()
+        bad = 0
+        for r in remotes:
+            st = res.get(r["name"])
+            if st is None:
+                t.add_row("…", r["name"], r.get("type", ""), "checking…", "")
+                continue
+            bad += not st[0]
+            t.add_row("✅" if st[0] else "❌", r["name"], r.get("type", ""), st[1],
+                      time.strftime("%H:%M", time.localtime(st[2])))
+        t.display = bool(remotes)
+        lbl.update(f"☁️ Remotes — {len(remotes)}" + (" (checking…)" if checking else "") +
+                   (f", [bold]{bad} not reachable[/bold]" if bad else (", all connected" if res and not checking else ""))
+                   if remotes else "☁️ Remotes — none set up")
+
+    def _home_syncs_render(self, syncs: list) -> None:
+        try:
+            t = self.query_one("#home-syncs", DataTable)
+            lbl = self.query_one("#home-syncs-label", Label)
+        except Exception:
+            return
+        t.clear()
+        nbad = 0
+        for j, status, last in syncs:
+            trig = j.get("trigger", "manual")
+            if last.startswith(("❌", "🛑")) or (trig != "manual" and status.startswith("○")):
+                flag = "❌"                       # last run failed / was skipped, or its service / timer isn't set up
+            elif last.startswith("⏳"):
+                flag = "⚡"
+            elif last.startswith("✅"):
+                flag = "✅"
+            else:
+                flag = "○"                        # never run
+            nbad += flag == "❌"
+            mode = {"bisync": "↔ Two-way", "copy": "⇢ Copy"}.get(j.get("mode"), "→ One-way")
+            runs = SYNC_TRIGGER_SHORT.get(j.get("trigger", "manual"), "▶️ Manual")
+            t.add_row(flag, j.get("label") or j["id"], mode, j["source"], j["dest"], runs, status, last)
+        t.display = bool(syncs)
+        lbl.update(f"🔁 Sync jobs — {len(syncs)}" + (f", [bold]{nbad} need attention[/bold]" if nbad else ", all fine")
+                   if syncs else "🔁 Sync jobs — none yet")
+
+    def _measure_sizes(self, kinds: tuple[str, ...] | None = None) -> None:
+        jobs = [("restic", j) for j in self.state.get("restic_jobs", [])] + \
+            [(j.get("engine", "borg"), j) for j in self.state.get("backup_jobs", [])] + \
+            [("backrest", j) for j in self.state.get("backrest_jobs", [])]
+        if kinds:
+            jobs = [(k, j) for k, j in jobs if k in kinds]
+        if not jobs:
+            self.set_status("No backup jobs yet.")
+            return
+        if any(k == "backrest" for k, _ in jobs) and not self._prime_sudo():
+            return
+        self.set_status(f"📏 Measuring {len(jobs)} repositor{'y' if len(jobs) == 1 else 'ies'} (can take a few minutes)…")
+
+        def work_() -> None:
+            done = 0
+            for n, (kind, j) in enumerate(jobs, 1):
+                self.call_from_thread(self.set_status, f"📏 [{n}/{len(jobs)}] {j.get('plan_id') or j['name']}…")
+                size = measure_repo_size(kind, j)
+                if size is not None:
+                    record_repo_size(self.state, f"{kind}:{j['name']}", size)
+                    done += 1
+            self.call_from_thread(save_state, self.state)
+            self.call_from_thread(self.set_status, f"📏 Measured {done} of {len(jobs)} repositories.")
+            self.call_from_thread(self._home_health_refresh)
+            self._restic_health_at = self._engine_health_at = 0.0   # the pages' Size column refreshes too
+
+        self.run_worker(work_, thread=True, group="sizes", exclusive=True)
+
+    # ----- notifications page -----
+    def _notify_show(self) -> None:
+        cfg, sec = notify_cfg(self.state), notify_secrets()
+        lines = [
+            f"Discord (Settings):   {'set' if self.state.get('discord_webhook') else '—'}"
+            f" — sends: {', '.join(cfg['discord_levels']) or 'nothing'}",
+            f"ntfy:                 {cfg['ntfy_url'] or '—'}" + (" (token set)" if sec.get("ntfy_token") else ""),
+            f"Gotify:               {cfg['gotify_url'] or '—'}" + (" (token set)" if sec.get("gotify_token") else ""),
+            f"Email:                {cfg['email_to'] or '—'}" + (f" via {cfg['smtp_host']}:{cfg['smtp_port']}" if cfg['smtp_host'] else ""),
+            f"Apprise:              {len(sec.get('apprise_urls', '').split())} service(s)" + (
+                "" if not sec.get("apprise_urls") or shutil.which("apprise") else " — ⚠️ apprise isn't installed"),
+            f"Webhook (n8n…):       {'set' if sec.get('webhook_url') else '—'}",
+            f"Prometheus metrics:   {PROM_FILE if cfg.get('prometheus') else 'off'}",
+            "",
+            f"Successful backups:   {'notify' if cfg['on_success'] else 'only failures are sent'} (ntfy / Gotify / email)",
+            f"Overdue alerts:       {'on — daily at 09:07' if cfg['stale_alerts'] else 'off'} (allowed slack: {cfg['stale_days']} day(s))",
+            f"Weekly summary:       {'on — ' + cfg['digest_day'] if cfg['digest'] else 'off'}",
+            "",
+        ]
+        try:
+            text, _n = health_report(self.state)
+            lines += ["Current summary:", text]
+        except Exception:
+            pass
+        try:
+            self.query_one("#notify-info", TextArea).text = "\n".join(lines)
+        except Exception:
+            pass
+
+    def _checkin_config(self) -> None:
+        c = checkin_cfg()
+        fields = [
+            {"kind": "note", "value": (
+                "Alerts can't come from a computer that's off, broken or stolen. A [bold]check-in[/bold] service "
+                "turns that around: every backup reports in when it finishes, and the service warns you (email, "
+                "phone, Discord…) when one [italic]doesn't[/italic] report in on time.\n"
+                "• [bold]Healthchecks.io[/bold] (free tier, or self-hosted): paste your project's [bold]ping key[/bold] "
+                "(Settings › API Access › Ping key). A check is created automatically for every job and for this "
+                "computer — then set each one's period / grace on their site.\n"
+                "• [bold]Uptime Kuma or any URL[/bold]: one push URL; {job} in it is replaced by the job's name.")},
+            {"kind": "select", "id": "kind", "label": "Service:", "value": c["kind"],
+             "options": [("Off", "off"), ("Healthchecks.io (or self-hosted Healthchecks)", "hc"),
+                         ("Uptime Kuma push URL / any URL", "url")]},
+            {"kind": "input", "id": "base", "label": "Healthchecks address:", "value": c["base"]},
+            {"kind": "input", "id": "key", "label": "Healthchecks ping key:", "value": c["key"], "password": True},
+            {"kind": "input", "id": "url_ok", "label": "URL to call when a job succeeds:", "value": c["url_ok"],
+             "placeholder": "https://kuma.example/api/push/AbCd?status=up&msg={job}"},
+            {"kind": "input", "id": "url_fail", "label": "URL to call when a job fails (optional):",
+             "value": c["url_fail"], "placeholder": "https://kuma.example/api/push/AbCd?status=down&msg={job}"},
+            {"kind": "checkbox", "id": "heartbeat", "value": c["heartbeat"],
+             "label": "Also send a heartbeat for this computer (so you hear when it's off or offline)"},
+            {"kind": "input", "id": "minutes", "label": "Heartbeat every (minutes):", "value": str(c["minutes"])},
+            {"kind": "note", "value": "[dim]Restic, Borg, Kopia and tar jobs report in right away; sync jobs and "
+                                      "Backrest plans after 🔄 Apply (offered after Save). Nothing but the job's name "
+                                      "and this computer's name is sent.[/dim]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if v["kind"] == "hc":
+                if not re.match(r"^https?://\S+$", v["base"].strip()):
+                    return "The Healthchecks address should look like https://hc-ping.com"
+                if not re.match(r"^[A-Za-z0-9_-]{8,}$", v["key"].strip()):
+                    return "Paste the project's ping key (letters, digits, - and _) — not a check's URL."
+            if v["kind"] == "url":
+                for k in ("url_ok", "url_fail"):
+                    if v[k].strip() and not re.match(r"^https?://\S+$", v[k].strip()):
+                        return "URLs start with https:// (or http://)."
+                if not v["url_ok"].strip():
+                    return "Give at least the URL to call on success."
+            if not v["minutes"].strip().isdigit() or not 1 <= int(v["minutes"]) <= 1440:
+                return "Heartbeat: 1 to 1440 minutes."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            new = {"kind": v["kind"], "base": v["base"].strip().rstrip("/") or "https://hc-ping.com",
+                   "key": v["key"].strip(), "url_ok": v["url_ok"].strip(), "url_fail": v["url_fail"].strip(),
+                   "heartbeat": bool(v["heartbeat"]), "minutes": int(v["minutes"])}
+            sec = notify_secrets()
+            sec["checkin"] = new
+            save_notify_secrets(sec)
+            ok, msg = checkin_install(new)
+            if new["kind"] != "off":
+                install_job_script_copy()
+            log_activity("Notifications", f"Check-ins: {dict(off='off', hc='Healthchecks', url='own URL')[new['kind']]}"
+                         + (f", heartbeat every {new['minutes']} min" if new["kind"] != "off" and new["heartbeat"] else ""))
+            if not ok or new["kind"] == "off":
+                self._result("📡 Check-ins", ok, msg)
+                return
+
+            def test() -> None:
+                checkin_send("ok", "backupmanager", "test")
+                self.set_status("📡 Test check-in sent as '" + checkin_slug(socket.gethostname().split(".")[0],
+                                                                            "backupmanager", "test") + "'.")
+            self._menu_fns(f"📡 {msg}", [
+                ("🔄 Update sync jobs and Backrest plans so they report in too", self._checkin_apply),
+                ("🧪 Send a test check-in now", test),
+                ("✅ Done", lambda: None)])
+        self.push_screen(FormModal("📡 Check-ins (dead-man's switch)", fields, "Save", "primary", validate), go)
+
+    def _checkin_apply(self) -> None:
+        notes = []
+        for j in self.state.get("syncs", []):
+            try:
+                ok, m = apply_sync_job(self.state, j)
+            except Exception as e:  # noqa: BLE001
+                ok, m = False, str(e)
+            if not ok:
+                notes.append(f"⚠️ sync {j.get('label') or j['id']}: {m}")
+        n_sync = len(self.state.get("syncs", []))
+        n_br = 0
+        if self.state.get("backrest_jobs") and self._prime_sudo():
+            n_br = regenerate_br_scripts_for_levels(self.state)
+        self._result("📡 Check-ins", not notes,
+                     f"Updated {n_sync - len(notes)} sync job(s) and {n_br} Backrest plan(s)." +
+                     ("\n" + "\n".join(notes) if notes else ""))
+
+    def _notify_config(self) -> None:
+        cfg, sec = notify_cfg(self.state), notify_secrets()
+        days = [("Monday", "Mon"), ("Tuesday", "Tue"), ("Wednesday", "Wed"), ("Thursday", "Thu"), ("Friday", "Fri"),
+                ("Saturday", "Sat"), ("Sunday", "Sun")]
+        fields = [
+            {"kind": "note", "value": "[bold]ntfy[/bold] — e.g. https://ntfy.sh/my-secret-topic (pick a hard-to-guess "
+                                      "topic), or your own server."},
+            {"kind": "input", "id": "ntfy_url", "label": "ntfy topic URL:", "value": cfg["ntfy_url"]},
+            {"kind": "input", "id": "ntfy_token", "label": "ntfy access token (optional; blank = keep):", "value": "",
+             "password": True},
+            {"kind": "note", "value": "[bold]Apprise[/bold] — one URL per service, separated by spaces: Telegram, "
+                                      "Pushover, Slack, Matrix, Signal, Teams… (100+; see the Apprise wiki for the "
+                                      "URL of each). Needs the apprise program."},
+            {"kind": "input", "id": "apprise_urls", "label": "Apprise URLs (blank = keep; 'off' = remove):",
+             "value": "", "password": True},
+            {"kind": "note", "value": "[bold]Webhook[/bold] — n8n, Home Assistant, Node-RED, Zapier, Make…: every "
+                                      "alert is sent as JSON (title, text, ok, source, host, time) to this address."},
+            {"kind": "input", "id": "webhook_url", "label": "Webhook URL (blank = keep; 'off' = remove):", "value": "",
+             "password": True},
+            {"kind": "checkbox", "id": "prometheus", "value": bool(cfg.get("prometheus")),
+             "label": "📈 Write Prometheus metrics (for node_exporter's textfile collector) after every backup"},
+            {"kind": "input", "id": "prom_path", "label": "   metrics file:", "value": cfg.get("prom_path") or str(PROM_FILE)},
+            {"kind": "note", "value": "[bold]Gotify[/bold]"},
+            {"kind": "input", "id": "gotify_url", "label": "Gotify server URL:", "value": cfg["gotify_url"]},
+            {"kind": "input", "id": "gotify_token", "label": "Gotify app token (blank = keep):", "value": "",
+             "password": True},
+            {"kind": "note", "value": "[bold]Email[/bold]"},
+            {"kind": "input", "id": "email_to", "label": "Send to:", "value": cfg["email_to"]},
+            {"kind": "input", "id": "email_from", "label": "From (blank = the SMTP user):", "value": cfg["email_from"]},
+            {"kind": "input", "id": "smtp_host", "label": "SMTP server:", "value": cfg["smtp_host"]},
+            {"kind": "input", "id": "smtp_port", "label": "SMTP port:", "value": str(cfg["smtp_port"])},
+            {"kind": "select", "id": "smtp_security", "label": "Security:", "value": cfg["smtp_security"],
+             "options": [("STARTTLS (port 587)", "starttls"), ("SSL/TLS (port 465)", "ssl"), ("None", "none")]},
+            {"kind": "input", "id": "smtp_user", "label": "SMTP user:", "value": cfg["smtp_user"]},
+            {"kind": "input", "id": "smtp_pass", "label": "SMTP password (blank = keep):", "value": "", "password": True},
+            {"kind": "note", "value": "[bold]Discord — one webhook for everything[/bold]"},
+            {"kind": "input", "id": "discord_webhook", "label": "Universal Discord webhook (the same one as in Global "
+                                                                "Sync Settings):",
+             "value": self.state.get("discord_webhook", ""), "placeholder": "https://discord.com/api/webhooks/…"},
+            {"kind": "checkbox", "id": "force_global", "value": bool(cfg.get("force_global")),
+             "label": "🔒 Override — every system (sync jobs, backups, Backrest plans, checks, OS alerts, config "
+                      "backups) sends here; each one's own webhook (or 'off') is ignored"},
+            {"kind": "checkbox", "id": "clear_own", "value": False,
+             "label": "🧹 Also clear every job's own webhook for good (can't be undone)"},
+            {"kind": "note", "value": "[dim]Every alert says which system sent it: on Discord the sender reads "
+                                      "'backupmanager · Restic backup' (or Sync job, Backrest plan, OS error alerts…) "
+                                      "with the job and computer above the message; email / ntfy / Gotify put "
+                                      "[system] in front of the subject.[/dim]"},
+            {"kind": "note", "value": "Which messages the backup scripts send to Discord:"},
+            {"kind": "checkbox", "id": "dl_error", "value": "error" in cfg["discord_levels"],
+             "label": "❌ Failures (backup failed, repository unreachable…)"},
+            {"kind": "checkbox", "id": "dl_warning", "value": "warning" in cfg["discord_levels"],
+             "label": "⚠️ Warnings (finished with unreadable files, pre-backup step or prune failed, .sync marker abort)"},
+            {"kind": "checkbox", "id": "dl_success", "value": "success" in cfg["discord_levels"],
+             "label": "✅ Successes (every completed backup, with a short summary)"},
+            {"kind": "note", "value": "[bold]What to send[/bold] (ntfy / Gotify / email)"},
+            {"kind": "checkbox", "id": "on_success", "value": cfg["on_success"],
+             "label": "Also tell me about successful backups (to ntfy / Gotify / email)"},
+            {"kind": "checkbox", "id": "stale_alerts", "value": cfg["stale_alerts"],
+             "label": "Overdue-backup alerts — once a day, report scheduled jobs that haven't succeeded in time"},
+            {"kind": "input", "id": "stale_days", "label": "Extra days allowed before a daily job counts as overdue:",
+             "value": str(cfg["stale_days"])},
+            {"kind": "checkbox", "id": "anomaly_alerts", "value": bool(cfg.get("anomaly_alerts", True)),
+             "label": "🧐 Unusual-backup alerts — far more changed files or data than usual, or far fewer files "
+                      "(a ransomware or missing-drive hint)"},
+            {"kind": "input", "id": "anomaly_factor", "label": "   'Far more' means at least this many times the usual:",
+             "value": str(cfg.get("anomaly_factor", 5))},
+            {"kind": "checkbox", "id": "digest", "value": cfg["digest"], "label": "Weekly summary of all jobs"},
+            {"kind": "select", "id": "digest_day", "label": "Summary day:", "value": cfg["digest_day"], "options": days},
+            {"kind": "checkbox", "id": "monthly", "value": bool(cfg.get("monthly")),
+             "label": "Monthly report on the 1st (runs, failures, sizes, drills per job)"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            wp = webhook_problem(v.get("discord_webhook", "")) if v.get("discord_webhook", "").lower() != "off" else \
+                "The universal webhook can't be 'off' — leave it empty for no Discord messages."
+            if wp:
+                return wp
+            if v.get("force_global") and not v.get("discord_webhook", "").strip():
+                return "The override needs a universal webhook to send to."
+            wu = v.get("webhook_url", "").strip()
+            if wu and wu.lower() != "off" and not wu.startswith(("https://", "http://")):
+                return "The webhook URL must start with https:// or http://"
+            for k in ("ntfy_url", "gotify_url"):
+                if v[k].strip() and not v[k].strip().startswith(("https://", "http://")):
+                    return f"{k.split('_')[0]} URL must start with https:// or http://"
+            if not v["smtp_port"].strip().isdigit() or not v["stale_days"].strip().isdigit():
+                return "Port and days must be numbers."
+            if not re.match(r"^\d+(\.\d+)?$", v.get("anomaly_factor", "5").strip()) or float(v["anomaly_factor"]) < 2:
+                return "'Far more' is a number, at least 2."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            new = {k: v[k].strip() for k in ("ntfy_url", "gotify_url", "email_to", "email_from", "smtp_host", "smtp_user")}
+            new.update(smtp_port=int(v["smtp_port"]), smtp_security=v["smtp_security"], on_success=bool(v["on_success"]),
+                       stale_alerts=bool(v["stale_alerts"]), stale_days=int(v["stale_days"]), digest=bool(v["digest"]),
+                       digest_day=v["digest_day"], monthly=bool(v.get("monthly")),
+                       prometheus=bool(v.get("prometheus")), prom_path=v.get("prom_path", "").strip(),
+                       discord_levels=[x for x in DISCORD_LEVELS if v.get(f"dl_{x}")],
+                       force_global=bool(v.get("force_global")), anomaly_alerts=bool(v.get("anomaly_alerts")),
+                       anomaly_factor=float(v.get("anomaly_factor") or 5))
+            old_route = (self.state.get("discord_webhook", ""), bool(cfg.get("force_global")))
+            self.state["notify"] = new
+            self.state["discord_webhook"] = v.get("discord_webhook", "").strip()
+            cleared = clear_job_webhooks(self.state) if v.get("clear_own") else 0
+            route_changed = cleared or old_route != (self.state["discord_webhook"], new["force_global"])
+            write_discord_levels(new["discord_levels"])
+            sec2 = dict(sec)
+            for k in ("ntfy_token", "gotify_token", "smtp_pass"):
+                if v[k]:
+                    sec2[k] = v[k]
+            if v.get("webhook_url", "").strip().lower() == "off":
+                sec2.pop("webhook_url", None)
+            elif v.get("webhook_url", "").strip():
+                sec2["webhook_url"] = v["webhook_url"].strip()
+            if v.get("apprise_urls", "").strip().lower() == "off":
+                sec2.pop("apprise_urls", None)
+            elif v.get("apprise_urls", "").strip():
+                sec2["apprise_urls"] = v["apprise_urls"].strip()
+            save_notify_secrets(sec2)
+            save_state(self.state)
+            write_prom_metrics(self.state)
+            ok, msg = install_health_timer(self.state)
+            threading.Thread(target=add_notify_hook_to_scripts, daemon=True).start()
+            threading.Thread(target=add_discord_levels_to_scripts, daemon=True).start()
+            self._notify_show()
+            self.set_status(("✅ Saved. " if ok else "⚠️ Saved, but: ") + msg)
+            if route_changed:
+                self._notify_apply_all(f"Cleared {cleared} job webhook(s). " if cleared else "")
+
+        self.push_screen(FormModal("🔔 Notifications & Alerts", fields, "Save", "success", validate), go)
+
+    def _notify_apply_all(self, prefix: str = "") -> None:
+        """Rewrite every job's script so the webhook choice and the source headers take effect."""
+        root = any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])) or \
+            bool(self.state.get("backrest_jobs"))
+        root_ok = self._prime_sudo() if root else False
+        self.set_status("🔄 Applying the notification settings to every job…")
+
+        def work_() -> None:
+            notes = regenerate_alert_scripts(self.state, root_ok)
+            self.call_from_thread(self._result, "🔔 Notifications", True, prefix + " ".join(notes) + (
+                "\n\n🔒 Override on: every system sends to the universal webhook." if notify_forced(self.state)
+                else "\n\nJobs with their own webhook keep using it; the rest use the universal one."))
+        self.run_worker(work_, thread=True, group="notify-apply")
+
+    def _notify_test(self) -> None:
+        self.set_status("🧪 Sending a test to every channel…")
+
+        def work_() -> None:
+            errs = send_notifications(self.state, f"🧪 Test from backupmanager on {socket.gethostname()}",
+                                      "If you can read this, notifications work.", ok=True, source="Test")
+            self.call_from_thread(self._show_text, "🧪 Test notifications",
+                                  "Sent to every configured channel." if not errs else "Problems:\n" + "\n".join(errs))
+
+        self.run_worker(work_, thread=True, group="notify")
+
+    @work(thread=True, exclusive=True, group="notify")
+    def _notify_monthly(self) -> None:
+        self.call_from_thread(self.set_status, "🗓 Putting the monthly report together…")
+        text, nbad = monthly_report(self.state)
+        title = f"🗓 Monthly backup report — {socket.gethostname()}" + (f" ({nbad} need attention)" if nbad else "")
+        on = bool(notify_cfg(self.state).get("monthly"))
+        note = ("\n\n— This is sent automatically on the 1st of each month." if on else
+                "\n\n— Turn on 'Monthly report' in ⚙️ Configure… to get this on the 1st of each month.")
+
+        def after(_r=None) -> None:
+            def send() -> None:
+                def w() -> None:
+                    errs = send_notifications(self.state, title, text, ok=not nbad, source="Monthly report")
+                    self.call_from_thread(self.set_status, "🗓 Report sent." if not errs else "⚠️ " + "; ".join(errs))
+                self.run_worker(w, thread=True, group="notify")
+            self._menu_fns("🗓 Monthly report", [("📤 Send it to my notification channels now", send),
+                                                ("Close", lambda: None)])
+        self.call_from_thread(self.push_screen, ResticSnapshotsModal(title, text + note), after)
+
+    def _notify_digest(self) -> None:
+        def work_() -> None:
+            text, nbad = health_report(self.state)
+            errs = send_notifications(self.state, f"📰 Backup summary — {socket.gethostname()}" +
+                                      (f" ({nbad} need attention)" if nbad else ""), text, ok=not nbad, source="Backup summary")
+            self.call_from_thread(self.set_status, "📰 Summary sent." if not errs else "⚠️ " + "; ".join(errs))
+
+        self.run_worker(work_, thread=True, group="notify")
+
+    # ----- home page: what's running now -----
+    def _home_running_tick(self) -> None:
+        if getattr(self, "current_view", "") != "view-home" or getattr(self, "_home_busy", False):
+            return
+        self._home_busy = True
+
+        def work_() -> None:
+            try:
+                units = running_backup_units(self.state)
+                for u in units:
+                    tail, _p = latest_log_tail(u["log_dir"], u["slug"], u["since"])
+                    u["pct"] = progress_percent(tail) if u["restic"] else None
+                    u["latest"] = (progress_detail(tail) or (tail[-1] if tail else ""))[:70]
+                for d, m in self._foreign_tasks():
+                    try:
+                        with open(Path(d) / "log", "rb") as fh:
+                            fh.seek(max(0, (Path(d) / "log").stat().st_size - 16384))
+                            tail = [ln for ln in re.split(r"[\r\n]", fh.read().decode("utf-8", "replace")) if ln.strip()]
+                    except OSError:
+                        tail = []
+                    units.append({"task": (d, m), "label": m.get("title", "Task"), "since": m.get("start"),
+                                  "pct": progress_percent(tail), "latest": (progress_detail(tail) or
+                                                                           (tail[-1] if tail else ""))[:70]})
+            except Exception:
+                units = []
+            self.call_from_thread(self._home_running_render, units)
+
+        self.run_worker(work_, thread=True, group="home-running", exclusive=True)
+
+    def _home_running_render(self, units: list[dict]) -> None:
+        self._home_busy = False
+        rows: list[dict] = []
+        for r in getattr(self, "_running_jobs", []):
+            if r.get("proc") is not None and r["proc"].returncode is None:
+                rows.append({"label": r["title"], "source": "this window", "since": r.get("start"), "pct": r.get("pct"),
+                             "latest": str(r.get("status", ""))[:70], "run": r})
+        for u in units:
+            if "task" in u:
+                rows.append({"label": u["label"], "source": "started earlier / other window", "since": u["since"],
+                             "pct": u.get("pct"), "latest": u.get("latest", ""), "task": u["task"]})
+                continue
+            rows.append({"label": u["label"], "source": "timer / systemd", "since": u["since"], "pct": u.get("pct"),
+                         "latest": u.get("latest", ""), "unit": u})
+        self.home_running = rows
+        try:
+            t = self.query_one("#home-running", DataTable)
+            lbl = self.query_one("#home-running-label", Label)
+        except Exception:
+            return
+        cur = t.cursor_row
+        t.clear()
+        for r in rows:
+            el = fmt_duration(int(time.time() - r["since"])) if r.get("since") else "?"
+            pct = r.get("pct")
+            bar = ("█" * int(pct / 10) + "░" * (10 - int(pct / 10)) + f" {pct:.0f}%") if pct is not None else "running…"
+            t.add_row(r["label"], r["source"], el, bar, r["latest"])
+        lbl.update(f"⚡ Running now: {len(rows)} job(s) — select one, then 📈 Show Progress" if rows else
+                   "⚡ Running now: nothing")
+        t.display = bool(rows)
+        try:
+            self.query_one("#home-running-bar").display = bool(rows)
+        except Exception:
+            pass
+        if rows and cur is not None:
+            try:
+                t.move_cursor(row=min(cur, len(rows) - 1))
+            except Exception:
+                pass
+
+    def _home_selected_running(self) -> dict | None:
+        rows = getattr(self, "home_running", [])
+        try:
+            i = self.query_one("#home-running", DataTable).cursor_row
+        except Exception:
+            return None
+        if i is not None and 0 <= i < len(rows):
+            return rows[i]
+        self.set_status("Nothing selected — no job is running.")
+        return None
+
+    def _stop_unit(self, u: dict) -> None:
+        # --no-block: systemd sends the stop signal and returns; restic then shuts down cleanly in the background
+        if u["system"]:
+            if not self._prime_sudo():
+                return
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "stop", "--no-block", u["unit"]], timeout=30)
+        else:
+            rc, out = _run_quiet(["systemctl", "--user", "stop", "--no-block", u["unit"]], timeout=30)
+        if rc == 0:
+            self._stopped_units = getattr(self, "_stopped_units", set()) | {u["unit"]}
+        self.set_status(f"⏹ Stopping {u['label']}…" if rc == 0 else f"❌ Couldn't stop it: {out.strip()[-200:]}")
+        self._home_running_tick()
+
+    @work(group="watch-unit")
+    async def _watch_unit(self, u: dict) -> None:
+        """Progress window for a backup systemd is running: follows its log until it finishes."""
+        title = f"📈 {u['label']}"
+        modal = BackupProgressModal(title, lambda: self._stop_unit(u))
+        self.push_screen(modal)
+        if not u["log_dir"]:
+            modal.set_progress(None, "Running — this kind of job has no live log to follow.", [])
+        while True:
+            state = "inactive"
+            cmd = ["systemctl"] + ([] if u["system"] else ["--user"]) + ["is-active", u["unit"]]
+            try:
+                proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
+                                                            stderr=asyncio.subprocess.DEVNULL)
+                state = (await proc.communicate())[0].decode().strip()
+            except Exception:
+                pass
+            tail, _p = latest_log_tail(u["log_dir"], u["slug"], u["since"])
+            pct = progress_percent(tail) if u["restic"] else None
+            el = fmt_duration(int(time.time() - u["since"])) if u.get("since") else "?"
+            detail = progress_detail(tail)
+            if modal.is_attached:
+                modal.set_progress(pct, (f"{pct:.1f}% · " if pct is not None else "") +
+                                   (f"{detail} · " if detail else "") + f"running for {el}", tail)
+            if state not in ("activating", "active", "deactivating"):
+                break
+            if state == "deactivating" and modal.is_attached:
+                modal.set_progress(pct, "⏹ Stopping…", tail)
+            if not modal.is_attached:
+                return
+            await asyncio.sleep(2)
+        if modal.is_attached:
+            rc, out = _run_quiet(["systemctl"] + ([] if u["system"] else ["--user"]) +
+                                 ["show", u["unit"], "-p", "Result", "--value"], timeout=10)
+            res = out.strip()
+            ok = res in ("success", "")
+            modal.finish(ok, "✅ Finished." if ok else
+                         "⏹ Stopped. Nothing half-finished is kept — the next run carries on." if res in ("signal", "exit-code")
+                         and getattr(self, "_stopped_units", set()) & {u["unit"]} else
+                         f"❌ Finished with result '{res}' — see the log.")
+        self._home_running_tick()
+
+    def _handle_home_running_button(self, bid: str) -> bool:
+        if bid == "btn-restic-sizes":
+            self._measure_sizes(("restic", "backrest"))
+            return True
+        m = re.match(r"^btn-(borg|kopia|tar)-sizes$", bid)
+        if m:
+            self._measure_sizes((m.group(1),))
+            return True
+        if bid == "btn-home-firstrun":
+            self._firstrun_guide()
+            return True
+        if bid == "btn-home-notify":
+            self._switch_to_view("view-notify")
+            return True
+        if bid == "btn-notify-apply":
+            self._notify_apply_all()
+            return True
+        if bid == "btn-notify-checkin":
+            self._checkin_config()
+            return True
+        if bid == "btn-notify-monthly":
+            self._notify_monthly()
+            return True
+        if bid in ("btn-notify-config", "btn-notify-test", "btn-notify-digest"):
+            {"btn-notify-config": self._notify_config, "btn-notify-test": self._notify_test,
+             "btn-notify-digest": self._notify_digest}[bid]()
+            return True
+        if bid not in ("btn-home-progress", "btn-home-stop"):
+            return False
+        r = self._home_selected_running()
+        if not r:
+            return True
+        if bid == "btn-home-progress":
+            if "run" in r:
+                if not r["run"]["modal"].is_attached:
+                    self.action_show_progress_for(r["run"])
+            elif "task" in r:
+                self._attach_task(*r["task"])
+            else:
+                self._watch_unit(r["unit"])
+        else:
+            if "task" in r:
+                d, m = r["task"]
+
+                def stop_task() -> None:
+                    pid = TaskProc(d, m.get("start")).pid
+                    if m.get("sudo") and not self._prime_sudo():
+                        return
+                    if pid:
+                        threading.Thread(target=cancel_process_tree, args=(pid,), daemon=True).start()
+                    elif m.get("unit"):
+                        _run_quiet((["sudo", "-n", "systemctl"] if m.get("sudo") else ["systemctl", "--user"]) +
+                                   ["stop", m["unit"]], timeout=30)
+                    self.set_status(f"⏹ Stopping {r['label']}…")
+                self._confirm(f"Stop {r['label']}?", "It stops cleanly (restic / borg release their locks); the next "
+                              "run carries on.", "Stop", stop_task, "warning")
+            elif "run" in r:
+                self._confirm(f"Stop {r['label']}?", "The backup stops cleanly; the next run carries on.", "Stop",
+                              r["run"]["cancel"], "warning")
+            else:
+                self._confirm(f"Stop {r['label']}?", "The backup stops cleanly; the next run carries on.", "Stop",
+                              lambda: self._stop_unit(r["unit"]), "warning")
+        return True
+

@@ -1,0 +1,679 @@
+# --- MODALS ---
+class ZfsCreateModal(ModalScreen[dict | None]):
+    def __init__(self, pool_names: list[str]):
+        super().__init__()
+        self.pool_names = pool_names
+
+    def compose(self) -> ComposeResult:
+        with Container(id="modal-box-wide"):
+            yield Label("⚡ Create ZFS Dataset or Zvol", classes="modal-title")
+            yield Label("Full Dataset / Volume Name (e.g. tank/db or tank/vm-disk0):")
+            default_prefix = f"{self.pool_names[0]}/" if self.pool_names else "tank/"
+            yield Input(value=default_prefix, placeholder="tank/dataset-name", id="zfs-c-name")
+
+            yield Label("Type:")
+            yield Select(
+                [
+                    ("Filesystem Dataset (zfs create)", "filesystem"),
+                    ("Block Volume / Zvol (zfs create -V)", "volume"),
+                ],
+                value="filesystem",
+                allow_blank=False,
+                id="zfs-c-type",
+            )
+
+            yield Label("Volume Size (required for Zvol, e.g. 20G, 500M):")
+            yield Input(value="20G", placeholder="20G", id="zfs-c-size")
+
+            yield Label("Mountpoint (for filesystem dataset, e.g. /mnt/db or 'none'):")
+            yield Input(value="", placeholder="Default ZFS inheritance (leave blank)", id="zfs-c-mp")
+
+            yield Label("Compression:")
+            yield Select(
+                [
+                    ("lz4 (Fast, recommended)", "lz4"),
+                    ("zstd (High ratio)", "zstd"),
+                    ("off", "off"),
+                    ("Inherit / Default", "default"),
+                ],
+                value="lz4",
+                allow_blank=False,
+                id="zfs-c-comp",
+            )
+
+            with Horizontal(classes="modal-buttons"):
+                yield Button("Create", variant="success", id="create")
+                yield Button("Cancel", id="cancel")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "cancel":
+            self.dismiss(None)
+            return
+        name = self.query_one("#zfs-c-name", Input).value.strip()
+        kind_sel = self.query_one("#zfs-c-type", Select)
+        kind = str(kind_sel.value) if kind_sel.value != Select.BLANK else "filesystem"
+        size = self.query_one("#zfs-c-size", Input).value.strip()
+        mp = self.query_one("#zfs-c-mp", Input).value.strip()
+        comp_sel = self.query_one("#zfs-c-comp", Select)
+        comp = str(comp_sel.value) if comp_sel.value != Select.BLANK else "lz4"
+        if name:
+            self.dismiss({
+                "name": name,
+                "kind": kind,
+                "size": size,
+                "mountpoint": mp,
+                "compression": comp,
+            })
+
+
+class ZfsEditTuneModal(ModalScreen[dict | None]):
+    # Properties that don't exist on zvols, and ones fixed at creation time.
+    FILESYSTEM_ONLY = {"recordsize", "atime", "mountpoint"}
+    READ_ONLY_AFTER_CREATE = {"volblocksize"}
+
+    def __init__(self, dataset_name: str, current_props: dict[str, str], is_volume: bool = False):
+        super().__init__()
+        self.dataset_name = dataset_name
+        self.current_props = current_props
+        self.is_volume = is_volume
+
+    def compose(self) -> ComposeResult:
+        p = self.current_props
+        preset_opts = [(v["label"], k) for k, v in ZFS_TUNING_PRESETS.items()]
+        with Container(id="modal-box-wide"):
+            yield Label(f"🛠️ Edit ZFS Properties & Tuning: {self.dataset_name}", classes="modal-title")
+
+            yield Label("Performance Tuning Preset (populates fields below):")
+            yield Select(preset_opts, prompt="Select workload preset...", allow_blank=True, id="zfs-preset")
+
+            yield Label("Mountpoint (e.g. /mnt/postgres, /tank/data, or 'none'):")
+            yield Input(value=p.get("mountpoint", ""), id="zfs-p-mp")
+
+            with Horizontal(classes="form-row"):
+                with Vertical(classes="form-col"):
+                    yield Label("Recordsize (e.g. 16K, 128K, 1M):")
+                    yield Input(value=p.get("recordsize", "128K"), id="zfs-p-recsize")
+                with Vertical(classes="form-col"):
+                    yield Label("Compression (lz4, zstd, off):")
+                    yield Input(value=p.get("compression", "lz4"), id="zfs-p-comp")
+                with Vertical(classes="form-col"):
+                    yield Label("Atime (on / off):")
+                    yield Input(value=p.get("atime", "on"), id="zfs-p-atime")
+
+            with Horizontal(classes="form-row"):
+                with Vertical(classes="form-col"):
+                    yield Label("Logbias (latency / throughput):")
+                    yield Input(value=p.get("logbias", "latency"), id="zfs-p-logbias")
+                with Vertical(classes="form-col"):
+                    yield Label("Custom Extra Property (e.g. volblocksize=16K or sync=always):")
+                    yield Input(value="", placeholder="prop=value", id="zfs-p-extra")
+
+            with Horizontal(classes="modal-buttons"):
+                yield Button("Apply ZFS Settings", variant="primary", id="save")
+                yield Button("Cancel", id="cancel")
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id == "zfs-preset" and event.value != Select.BLANK:
+            preset = ZFS_TUNING_PRESETS.get(str(event.value))
+            if preset:
+                pr = preset["props"]
+                if "recordsize" in pr:
+                    self.query_one("#zfs-p-recsize", Input).value = pr["recordsize"]
+                if "volblocksize" in pr:
+                    self.query_one("#zfs-p-extra", Input).value = f"volblocksize={pr['volblocksize']}"
+                if "compression" in pr:
+                    self.query_one("#zfs-p-comp", Input).value = pr["compression"]
+                if "atime" in pr:
+                    self.query_one("#zfs-p-atime", Input).value = pr["atime"]
+                if "logbias" in pr:
+                    self.query_one("#zfs-p-logbias", Input).value = pr["logbias"]
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "cancel":
+            self.dismiss(None)
+            return
+
+        candidates: dict[str, str] = {}
+        mp = self.query_one("#zfs-p-mp", Input).value.strip()
+        if mp:
+            candidates["mountpoint"] = os.path.expanduser(mp) if mp != "none" else "none"
+        candidates["recordsize"] = self.query_one("#zfs-p-recsize", Input).value.strip()
+        candidates["compression"] = self.query_one("#zfs-p-comp", Input).value.strip()
+        candidates["atime"] = self.query_one("#zfs-p-atime", Input).value.strip()
+        candidates["logbias"] = self.query_one("#zfs-p-logbias", Input).value.strip()
+        extra = self.query_one("#zfs-p-extra", Input).value.strip()
+        if extra and "=" in extra:
+            ek, ev = extra.split("=", 1)
+            candidates[ek.strip()] = ev.strip()
+
+        props: dict[str, str] = {}
+        skipped: list[str] = []
+        for k, v in candidates.items():
+            if not v or v == "-" or v == self.current_props.get(k):
+                continue  # unchanged or not applicable ("-" is what zfs reports for N/A)
+            if self.is_volume and k in self.FILESYSTEM_ONLY:
+                skipped.append(k)
+                continue
+            if k in self.READ_ONLY_AFTER_CREATE:
+                skipped.append(f"{k} (fixed at creation)")
+                continue
+            props[k] = v
+        if skipped:
+            self.app.notify(f"Skipped: {', '.join(skipped)}", severity="warning")
+        self.dismiss(props)
+
+
+class BtrfsCreateSubvolModal(ModalScreen[dict | None]):
+    def __init__(self, mount_roots: list[str]):
+        super().__init__()
+        self.mount_roots = mount_roots
+
+    def compose(self) -> ComposeResult:
+        default_root = self.mount_roots[0] if self.mount_roots else "/mnt/btrfs"
+        with Container(id="modal-box-wide"):
+            yield Label("🌿 Create Btrfs Subvolume", classes="modal-title")
+            yield Label("Parent Btrfs Mount Root:")
+            yield Input(value=default_root, id="bt-c-root")
+
+            yield Label("Subvolume Name / Relative Path (e.g. @pgdata or apps/immich):")
+            yield Input(value="", placeholder="@pgdata", id="bt-c-name")
+
+            yield Label("Optional Mountpoint Path (mounts immediately after creation):")
+            yield Input(value="", placeholder="/mnt/pgdata", id="bt-c-mp")
+
+            with Horizontal(classes="modal-buttons"):
+                yield Button("Create Subvolume", variant="success", id="create")
+                yield Button("Cancel", id="cancel")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "cancel":
+            self.dismiss(None)
+            return
+        root = os.path.expanduser(self.query_one("#bt-c-root", Input).value.strip())
+        name = self.query_one("#bt-c-name", Input).value.strip()
+        mp = self.query_one("#bt-c-mp", Input).value.strip()
+        if root and name:
+            self.dismiss({
+                "root": root,
+                "name": name,
+                "mountpoint": os.path.expanduser(mp) if mp else "",
+            })
+
+
+class BtrfsEditTuneModal(ModalScreen[dict | None]):
+    def __init__(self, target_path: str):
+        super().__init__()
+        self.target_path = target_path
+
+    def compose(self) -> ComposeResult:
+        preset_opts = [(v["label"], k) for k, v in BTRFS_TUNING_PRESETS.items()]
+        with Container(id="modal-box-wide"):
+            yield Label(f"🛠️ Edit Btrfs Properties, Mountpoint & Tuning: {self.target_path}", classes="modal-title")
+
+            yield Label("Workload Tuning Preset:")
+            yield Select(preset_opts, prompt="Select workload preset...", allow_blank=True, id="bt-preset")
+
+            yield Label("Btrfs Property (e.g. compression, ro, label):")
+            yield Input(value="compression", id="bt-prop-key")
+
+            yield Label("Property Value (e.g. zstd:3, lzo, zlib, true, false):")
+            yield Input(value="zstd:3", id="bt-prop-val")
+
+            yield Label("Mountpoint Path (leave blank to only apply property):")
+            yield Input(value="", placeholder="/mnt/subvol-target", id="bt-mountpoint")
+
+            yield Label("Mount Options (for mount/fstab):")
+            yield Input(value="noatime,compress=zstd:3", id="bt-mount-opts")
+
+            yield Checkbox("Persist mount entry in /etc/fstab", value=False, id="bt-fstab")
+            yield Label("A backup copy is kept as /etc/fstab.bak.backupmanager.", classes="check-hint")
+
+            with Horizontal(classes="modal-buttons"):
+                yield Button("Apply Btrfs Settings", variant="primary", id="save")
+                yield Button("Cancel", id="cancel")
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id == "bt-preset" and event.value != Select.BLANK:
+            preset = BTRFS_TUNING_PRESETS.get(str(event.value))
+            if preset:
+                self.query_one("#bt-mount-opts", Input).value = preset["mount_opts"]
+                pr = preset["props"]
+                if "nodatacow" in pr:
+                    self.query_one("#bt-prop-key", Input).value = "nodatacow"
+                    self.query_one("#bt-prop-val", Input).value = "true"
+                elif "compression" in pr:
+                    self.query_one("#bt-prop-key", Input).value = "compression"
+                    self.query_one("#bt-prop-val", Input).value = pr["compression"]
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "cancel":
+            self.dismiss(None)
+            return
+
+        prop_key = self.query_one("#bt-prop-key", Input).value.strip()
+        prop_val = self.query_one("#bt-prop-val", Input).value.strip()
+        mp = self.query_one("#bt-mountpoint", Input).value.strip()
+        m_opts = self.query_one("#bt-mount-opts", Input).value.strip() or "defaults"
+        persist = self.query_one("#bt-fstab", Checkbox).value
+
+        props: dict[str, str] = {}
+        if prop_key and prop_val:
+            props[prop_key] = prop_val
+
+        self.dismiss({
+            "props": props,
+            "mountpoint": os.path.expanduser(mp) if mp else "",
+            "mount_opts": m_opts,
+            "persist_fstab": persist,
+        })
+
+
+class RemoteRemovalModal(ModalScreen[str | None]):
+    def __init__(self, deps: dict):
+        super().__init__()
+        self.deps = deps
+        self.remote = deps["remote"]
+        self.mounts = deps["mounts"]
+        self.syncs = deps["syncs"]
+        self.restic = deps.get("restic", [])
+        self.backups = deps.get("backups", [])
+
+    def compose(self) -> ComposeResult:
+        with Container(id="modal-box-wide"):
+            yield Label(f"🗑️ Remove Rclone Remote: {self.remote}", classes="modal-title")
+            yield Label(
+                f"This will delete [bold]{self.remote}[/bold] from your rclone configuration (`rclone config delete`)."
+            )
+
+            if self.mounts or self.syncs or self.restic or self.backups:
+                yield Label(
+                    f"\n[bold yellow]⚠️ Found Dependent Configurations Using {self.remote}:[/bold yellow]"
+                )
+                if self.mounts:
+                    yield Label(f"[bold]Systemd Mount Services ({len(self.mounts)}):[/bold]")
+                    for m in self.mounts:
+                        svc = m.get("unit_name") or f"rclone-mount-{m['name']}.service"
+                        yield Label(f"  • {svc} ({m['remote']} → {m['mount_point']})")
+
+                if self.syncs:
+                    yield Label(f"\n[bold]Sync jobs using it ({len(self.syncs)}):[/bold]")
+                    for _, s in self.syncs:
+                        lbl = f"[{s['label']}] " if s.get("label") else ""
+                        arrow = "↔" if s.get("mode") == "bisync" else "→"
+                        yield Label(f"  • {lbl}{s['source']} {arrow} {s['dest']}")
+
+                if self.restic:
+                    yield Label(f"\n[bold]Restic Backup Jobs ({len(self.restic)}):[/bold]")
+                    for rj in self.restic:
+                        yield Label(f"  • restic-backup-{rj['name']} ({rj['source']} → {rj['repo']})")
+
+                if self.backups:
+                    yield Label(f"\n[bold]Kopia / Tar Backup Jobs ({len(self.backups)}):[/bold]")
+                    for bj in self.backups:
+                        yield Label(f"  • {backup_unit_base(bj['engine'], bj['name'])} ({bj['source']} → {bj['repo']})")
+
+                yield Label(
+                    "\nWould you also like to remove these dependent mount services, sync mappings, and Restic jobs?"
+                )
+            else:
+                yield Label(
+                    "\n[green]No mount services, sync mappings, or Restic jobs reference this remote.[/green]"
+                )
+
+            with Horizontal(classes="modal-buttons"):
+                if self.mounts or self.syncs or self.restic or self.backups:
+                    yield Button(
+                        "Remove Remote + Clean Dependents",
+                        variant="error",
+                        id="remove-cascade",
+                    )
+                    yield Button(
+                        "Remove Remote Only",
+                        variant="warning",
+                        id="remove-only",
+                    )
+                else:
+                    yield Button("Confirm Remove Remote", variant="error", id="remove-only")
+                yield Button("Cancel", id="cancel")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "remove-cascade":
+            self.dismiss("cascade")
+        elif event.button.id == "remove-only":
+            self.dismiss("only")
+        else:
+            self.dismiss(None)
+
+
+class SshKeyWizardModal(ModalScreen[dict | None]):
+    def __init__(self, existing_keys: list[dict], target: str = "", port: str = "22"):
+        super().__init__()
+        self.existing_keys = existing_keys
+        self.target = target
+        self.port = port
+
+    def compose(self) -> ComposeResult:
+        with Container(id="modal-box-wide"):
+            yield Label("🔑 SSH Key & Remote Host Setup (for Rclone SFTP/SSH)", classes="modal-title")
+
+            if self.existing_keys:
+                yield Label(f"[bold green]✅ Found {len(self.existing_keys)} Local SSH Key Pair(s) in ~/.ssh:[/bold green]")
+                options = [
+                    (f"{k['name']} ({k['key_type']}) — {k['comment'] or k['pub_path']}", k["pub_path"])
+                    for k in self.existing_keys
+                ]
+                yield Select(options, value=options[0][1], allow_blank=False, id="ssh-key-select")
+                yield Checkbox(
+                    "Generate a brand-new Ed25519 SSH key pair instead",
+                    value=False,
+                    id="ssh-gen-new",
+                )
+            else:
+                yield Label(
+                    "[bold yellow]⚠️ No SSH key pair found in ~/.ssh.[/bold yellow]\n"
+                    "This wizard will generate a new Ed25519 key pair (`~/.ssh/id_ed25519`) first."
+                )
+                yield Checkbox(
+                    "Generate new Ed25519 SSH key pair (~/.ssh/id_ed25519)",
+                    value=True,
+                    disabled=True,
+                    id="ssh-gen-new",
+                )
+
+            yield Label("\nNew Key Filename (if generating new, inside ~/.ssh/):")
+            yield Input(value="id_ed25519", placeholder="id_ed25519", id="ssh-key-name")
+
+            yield Label("\nRemote SSH Target(s) — `user@host`, or several separated by commas "
+                        "(`user@host:port` allowed; no user = your login name):")
+            yield Input(value=self.target, placeholder="user@192.168.1.50", id="ssh-target")
+
+            yield Label("Default SSH Port (for targets without :port):")
+            yield Input(value=self.port, placeholder="22", id="ssh-port")
+
+            yield Label("[dim]Once the key works you'll be asked whether to create an rclone remote for this host.[/dim]")
+
+            with Horizontal(classes="modal-buttons"):
+                yield Button("Run SSH Key Setup & Sync to Remote", variant="success", id="run-ssh")
+                yield Button("Cancel", id="cancel")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "cancel":
+            self.dismiss(None)
+            return
+
+        gen_new = self.query_one("#ssh-gen-new", Checkbox).value
+        key_name = self.query_one("#ssh-key-name", Input).value.strip() or "id_ed25519"
+        target = self.query_one("#ssh-target", Input).value.strip()
+        port = self.query_one("#ssh-port", Input).value.strip() or "22"
+
+        selected_pub = ""
+        if self.existing_keys and not gen_new:
+            sel = self.query_one("#ssh-key-select", Select)
+            if sel.value != Select.BLANK:
+                selected_pub = str(sel.value)
+
+        self.dismiss({
+            "gen_new": gen_new,
+            "key_name": key_name,
+            "selected_pub": selected_pub,
+            "target": target,
+            "port": port,
+        })
+
+
+class ResticJobModal(ModalScreen[dict | None]):
+    SCHEDULE_PRESETS = [
+        ("Daily at 2:00 AM (*-*-* 02:00:00)", "*-*-* 02:00:00"),
+        ("Hourly (hourly)", "hourly"),
+        ("Every 6 Hours (*-*-* 00/6:00:00)", "*-*-* 00/6:00:00"),
+        ("Weekly — Sunday 3:00 AM (Sun *-*-* 03:00:00)", "Sun *-*-* 03:00:00"),
+        ("Manual Only (no systemd timer)", "manual"),
+        ("Custom OnCalendar expression (edit below)", "CUSTOM"),
+    ]
+
+    def __init__(self, existing: dict | None = None, prefill: dict | None = None, notice: str = ""):
+        super().__init__()
+        self.existing = existing
+        self.prefill = prefill
+        self.notice = notice
+        src = prefill if (prefill and "pre_steps" in prefill) else (existing or {})
+        self.draft = {"pre_steps": [dict(x) for x in src.get("pre_steps") or []],
+                      "pre_strict": bool(src.get("pre_strict"))}
+
+    def compose(self) -> ComposeResult:
+        j = self.prefill or self.existing or {}
+        cur_sched = j.get("schedule", "*-*-* 02:00:00")
+        preset_values = {val for _, val in self.SCHEDULE_PRESETS if val != "CUSTOM"}
+        initial_preset = cur_sched if cur_sched in preset_values else "CUSTOM"
+
+        with Container(id="modal-box-wide"):
+            yield Label(
+                f"🛡️ Edit Restic Backup Job: {j.get('name')}" if self.existing
+                else ("📥 Import Existing Restic Repository" if self.prefill and not self.prefill.get("_new")
+                      else "🛡️ Create Restic Backup Job & Schedule"),
+                classes="modal-title",
+            )
+            if self.notice:
+                yield Label(f"[bold red]⚠️ {self.notice}[/bold red]")
+
+            yield Label("Job Slug (e.g. documents):")
+            yield Input(value=j.get("name", ""), placeholder="documents", id="r-name", disabled=bool(self.existing))
+
+            yield Label("Folders to back up (one per line — all go into the same snapshot):")
+            yield TextArea("\n".join(job_sources(j)), id="r-src", classes="form-paths")
+            with Horizontal(classes="toolbar"):
+                yield Button("📂 Add Folder…", variant="primary", id="r-src-add")
+                yield Label("[dim]Each folder needs its own .sync marker (ticked below).[/dim]", classes="inline-chk")
+
+            yield Label("Restic Repository Path or Remote (local path, rclone:remote:path, or sftp:user@host:/path):")
+            yield Input(
+                value=j.get("repo", ""),
+                placeholder="rclone:myremote:restic-repo",
+                id="r-repo",
+            )
+
+            yield Label("Schedule Preset:")
+            yield Select(
+                self.SCHEDULE_PRESETS,
+                value=initial_preset,
+                allow_blank=False,
+                id="r-sched-preset",
+            )
+
+            yield Label("Systemd OnCalendar Expression (or 'manual'):")
+            yield Input(value=cur_sched, placeholder="*-*-* 02:00:00", id="r-sched-custom")
+            yield Checkbox("▶ Run on this schedule (timer on) — untick to run it only by hand for now",
+                           value=bool(j.get("timer_enabled", True)), id="r-timer")
+
+            with Horizontal(classes="form-row"):
+                with Vertical(classes="form-col"):
+                    yield Label("Keep Daily Snapshots:")
+                    yield Input(value=str(j.get("keep_daily", 7)), id="r-daily")
+                with Vertical(classes="form-col"):
+                    yield Label("Keep Weekly Snapshots:")
+                    yield Input(value=str(j.get("keep_weekly", 4)), id="r-weekly")
+                with Vertical(classes="form-col"):
+                    yield Label("Keep Monthly Snapshots:")
+                    yield Input(value=str(j.get("keep_monthly", 6)), id="r-monthly")
+
+            yield Label("Exclude Patterns (comma-separated, e.g. *.tmp,*.cache,node_modules):")
+            yield Input(value=j.get("excludes", "*.tmp,*.part,*~"), id="r-excludes")
+
+            yield Label("Repository Password File Path (leave blank to auto-generate in ~/.config/backupmanager/restic-secrets/):")
+            yield Input(value=j.get("password_file", ""), placeholder="Auto-managed secure keyfile", id="r-passfile")
+
+            yield Label("Repository Password (needed for an existing repository; blank = keep current, "
+                        "or generate one for a brand-new repository):")
+            yield Input(value="", password=True, placeholder="Leave blank unless setting a specific passphrase", id="r-rawpass")
+
+            yield Checkbox(
+                "Existing repository — import it",
+                value=bool(j.get("import_existing")),
+                id="r-import",
+            )
+            yield Label("[dim]   Never initialises a new repository; enter the repository's existing password above.[/dim]")
+            yield Checkbox("Ensure a .sync safety marker exists in every source folder", value=True, id="r-marker")
+
+            if self.existing and len(restic_repos(self.existing)) > 1:
+                yield Label("[bold]Destinations[/bold] — untick one to stop backing up there for now (its backups and "
+                            "settings stay; tick it again any time). ✂️ Split (Enter on the job) makes one its own job.")
+                for i, r in enumerate(restic_repos(self.existing)):
+                    yield Checkbox(f"{i + 1}. {r['repo']}" + (f"   (was '{r['merged_from']}')" if r.get("merged_from")
+                                                             else "") + ("   — append-only" if r.get("append_only")
+                                                                         else ""),
+                                   value=not r.get("disabled"), id=f"r-dest-{i}")
+
+            yield Label("Before each backup (database dumps, commands):")
+            with Horizontal(classes="toolbar"):
+                yield Button("🗄️ Pre-backup Steps / Detect Databases…", variant="primary", id="r-presteps")
+                yield Label(presteps_summary(self.draft["pre_steps"], self.draft["pre_strict"]), id="r-presteps-status",
+                            classes="inline-chk")
+
+            with Horizontal(classes="modal-buttons"):
+                yield Button("Save & Initialize Backup Job", variant="success", id="save")
+                yield Button("Cancel", id="cancel")
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id == "r-sched-preset" and event.value != Select.BLANK:
+            val = str(event.value)
+            if val != "CUSTOM":
+                self.query_one("#r-sched-custom", Input).value = val
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id == "cancel":
+            self.dismiss(None)
+            return
+        if event.button.id == "r-src-add":
+            add_folder_to_textarea(self, self.query_one("#r-src", TextArea))
+            return
+        if event.button.id == "r-presteps":
+            draft = {"name": self.query_one("#r-name", Input).value.strip() or "new-job",
+                     "sources": parse_source_lines(self.query_one("#r-src", TextArea).text), **self.draft}
+
+            def changed() -> None:
+                self.draft = {"pre_steps": draft["pre_steps"], "pre_strict": bool(draft.get("pre_strict"))}
+                self.query_one("#r-presteps-status", Label).update(
+                    presteps_summary(self.draft["pre_steps"], self.draft["pre_strict"]))
+
+            self.app._presteps_dialog("restic", draft, changed)  # type: ignore[attr-defined]
+            return
+        if event.button.id != "save":
+            return
+
+        name = self.query_one("#r-name", Input).value.strip().replace(" ", "-")
+        sources = parse_source_lines(self.query_one("#r-src", TextArea).text)
+        problem = sources_problem(sources)
+        if problem:
+            self.app.notify(problem, severity="error", timeout=10)
+            return
+        source = sources[0]
+        repo = self.query_one("#r-repo", Input).value.strip()
+        if ":" not in repo:
+            repo = os.path.expanduser(repo)
+        schedule = self.query_one("#r-sched-custom", Input).value.strip() or "manual"
+        excludes = self.query_one("#r-excludes", Input).value.strip()
+        custom_pass_file = self.query_one("#r-passfile", Input).value.strip()
+        raw_pass = self.query_one("#r-rawpass", Input).value
+        create_marker = self.query_one("#r-marker", Checkbox).value
+        import_existing = self.query_one("#r-import", Checkbox).value
+
+        if import_existing and not raw_pass:
+            pf = custom_pass_file or (self.existing or {}).get("password_file", "")
+            if not pf or not Path(os.path.expanduser(pf)).exists():
+                self.app.notify("Importing an existing repository needs its password (or an existing password file).",
+                                severity="error", timeout=8)
+                return
+
+        try:
+            keep_daily = int(self.query_one("#r-daily", Input).value.strip() or "7")
+            keep_weekly = int(self.query_one("#r-weekly", Input).value.strip() or "4")
+            keep_monthly = int(self.query_one("#r-monthly", Input).value.strip() or "6")
+        except ValueError:
+            keep_daily, keep_weekly, keep_monthly = 7, 4, 6
+
+        dest_on = None
+        if self.existing and len(restic_repos(self.existing)) > 1:
+            dest_on = [self.query_one(f"#r-dest-{i}", Checkbox).value for i in range(len(restic_repos(self.existing)))]
+            if not any(dest_on):
+                self.app.notify("Keep at least one destination switched on (or turn the job's timer off instead).",
+                                severity="error", timeout=8)
+                return
+        if name and source and repo:
+            self.dismiss({
+                "dest_on": dest_on,
+                "timer_enabled": self.query_one("#r-timer", Checkbox).value,
+                "name": name,
+                "source": source,
+                "sources": sources,
+                "repo": repo,
+                "schedule": schedule,
+                "keep_daily": keep_daily,
+                "keep_weekly": keep_weekly,
+                "keep_monthly": keep_monthly,
+                "excludes": excludes,
+                "custom_pass_file": custom_pass_file,
+                "raw_pass": raw_pass,
+                "create_marker": create_marker,
+                "import_existing": import_existing,
+                "pre_steps": self.draft["pre_steps"],
+                "pre_strict": self.draft["pre_strict"],
+            })
+
+
+class ResticDestinationsModal(ModalScreen[dict | None]):
+    """Lists a backup job's destinations (Restic/Borg/Kopia repositories or Tar folders/remotes).
+
+    Returns {"action": "add"} / {"action": "remove", "index": i}.
+    """
+
+    def __init__(self, job: dict, kind: str = "restic"):
+        super().__init__()
+        self.job = job
+        self.kind = kind
+        self.repos = restic_repos(job)
+
+    def compose(self) -> ComposeResult:
+        with Container(id="modal-box-wide"):
+            yield Label(f"🗂️ Backup Destinations — {self.job['name']}", classes="modal-title")
+            if self.kind == "tar":
+                yield Label("Every run writes a fresh archive of the same folders to each destination below, one "
+                            "after another, and keeps the last N archives in each. One that fails doesn't stop the "
+                            "others. The first one is the job's main destination (change it with Edit).")
+            else:
+                yield Label("Every run backs the same folders up to each repository below, one after another. "
+                            "Each repository keeps its own password and its own history; one that fails doesn't "
+                            "stop the others. The first one is the job's main repository (change it with Edit).")
+            yield DataTable(id="rd-table")
+            with Horizontal(classes="modal-buttons"):
+                yield Button("+ Add Destination…", variant="success", id="rd-add")
+                yield Button("- Remove Selected", variant="error", id="rd-remove")
+                yield Button("Close", id="rd-close")
+
+    def on_mount(self) -> None:
+        t = self.query_one("#rd-table", DataTable)
+        t.add_columns("#", "Repository", "Type", "Password file")
+        t.cursor_type = "row"
+        for i, r in enumerate(self.repos):
+            kind = "main" if i == 0 else "extra"
+            if self.kind != "tar":
+                kind += " · existing" if r.get("import_existing") else " · created by this job"
+            t.add_row(str(i + 1), r["repo"], kind, r.get("password_file") or "-")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        bid = event.button.id
+        if bid == "rd-add":
+            self.dismiss({"action": "add"})
+        elif bid == "rd-remove":
+            row = self.query_one("#rd-table", DataTable).cursor_row
+            if row is None or row < 1 or row >= len(self.repos):
+                self.app.notify("Select an extra destination (row 2 or later) — the main repository is changed "
+                                "with Edit.", severity="warning")
+                return
+            self.dismiss({"action": "remove", "index": row})
+        else:
+            self.dismiss(None)
+
+
+

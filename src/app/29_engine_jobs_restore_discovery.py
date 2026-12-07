@@ -1,0 +1,744 @@
+    # --- Borg / Kopia / Tar jobs ---
+    def _engine_jobs(self, engine: str) -> list[dict]:
+        return [j for j in self.state.get("backup_jobs", []) if j.get("engine") == engine]
+
+    def refresh_engine_tables(self) -> None:
+        for engine, eng in BACKUP_ENGINES.items():
+            t = self.query_one(f"#{engine}-table", DataTable)
+            t.clear()
+            for j in self._engine_jobs(engine):
+                tstat = get_unit_timer_status(backup_unit_base(engine, j["name"]))
+                if eng["dwm"]:
+                    ret = f"{j.get('keep_daily', 7)}d / {j.get('keep_weekly', 4)}w / {j.get('keep_monthly', 6)}m"
+                else:
+                    ret = f"last {j.get('keep_last', 5)}"
+                    if engine == "tar":
+                        ret += f" · {j.get('compression', 'zstd')}{' · gpg' if j.get('encrypt') else ''}"
+                n_repos = len(restic_repos(j))
+                t.add_row(j["name"], sources_display(j),
+                          j["repo"] + (f"  (+{n_repos - 1} more)" if n_repos > 1 else ""),
+                          j.get("schedule", "manual"), ret,
+                          timer_status_label(tstat, j.get("schedule", "manual")),
+                          *getattr(self, "_engine_health_cache", {}).get(f"{engine}:{j['name']}", ("…", "…")))
+        self._engine_health_at = 0.0
+
+    def _backup_job_fields(self, engine: str, j: dict, editing: bool) -> list[dict]:
+        eng = BACKUP_ENGINES[engine]
+        cur_sched = j.get("schedule", "*-*-* 02:00:00")
+        preset_values = {v for _, v in SCHEDULE_PRESETS if v != "CUSTOM"}
+        fields: list[dict] = [
+            {"kind": "note", "value": f"[dim]{eng['blurb']}[/dim]"},
+            {"kind": "input", "id": "name", "label": "Job Slug (letters, digits, - _ .):",
+             "value": j.get("name", ""), "placeholder": "documents", "disabled": editing},
+            {"kind": "paths", "id": "source", "label": "Folders to back up (one per line — all go into the same backup):",
+             "value": job_sources(j)},
+            {"kind": "input", "id": "repo", "label": eng["repo_label"],
+             "value": j.get("repo", ""), "placeholder": eng["repo_placeholder"]},
+            {"kind": "select", "id": "sched-preset", "label": "Schedule Preset:", "options": SCHEDULE_PRESETS,
+             "value": cur_sched if cur_sched in preset_values else "CUSTOM"},
+            {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar Expression (or 'manual'):",
+             "value": cur_sched},
+        ]
+        if eng["dwm"]:
+            fields += [
+                {"kind": "input", "id": "keep_daily", "label": "Keep Daily:", "value": j.get("keep_daily", 7)},
+                {"kind": "input", "id": "keep_weekly", "label": "Keep Weekly:", "value": j.get("keep_weekly", 4)},
+                {"kind": "input", "id": "keep_monthly", "label": "Keep Monthly:", "value": j.get("keep_monthly", 6)},
+            ]
+        else:
+            fields.append({"kind": "input", "id": "keep_last", "label": "Keep the newest N archives:",
+                           "value": j.get("keep_last", 5)})
+        if engine == "tar":
+            fields += [
+                {"kind": "select", "id": "compression", "label": "Compression:",
+                 "options": [("zstd (fast, good ratio)", "zstd"), ("gzip (most compatible)", "gzip"),
+                             ("xz (smallest, slow)", "xz"), ("none", "none")],
+                 "value": j.get("compression", "zstd")},
+                {"kind": "checkbox", "id": "encrypt",
+                 "label": "Encrypt archives with GPG (AES-256, uses the password below)",
+                 "value": j.get("encrypt", False)},
+            ]
+        fields += [
+            {"kind": "input", "id": "excludes", "label": "Exclude Patterns (comma-separated):",
+             "value": j.get("excludes", "*.tmp,*.part,*~")},
+            {"kind": "input", "id": "passfile",
+             "label": "Password File (blank = auto-generate under ~/.config/backupmanager/restic-secrets/):",
+             "value": j.get("password_file", ""), "placeholder": "Auto-managed keyfile"},
+            {"kind": "input", "id": "rawpass",
+             "label": "Repository Password (needed for an existing repository; blank = keep current, "
+                      "or generate one for a brand-new repository):",
+             "value": "", "password": True, "placeholder": "Leave blank to keep existing / auto-generate"},
+            {"kind": "note", "value": "[dim]Tick the next box for a repository that already exists: it is never "
+                                      "re-initialised, and its existing password is required.[/dim]"},
+            {"kind": "checkbox", "id": "import",
+             "label": "Existing repository — import it",
+             "value": j.get("import_existing", False)},
+            {"kind": "checkbox", "id": "marker", "label": "Ensure a .sync safety marker exists in every source folder",
+             "value": True},
+        ]
+        return fields
+
+    def _open_backup_job_modal(self, engine: str, existing: dict | None = None, prefill: dict | None = None,
+                               notice: str = "") -> None:
+        eng = BACKUP_ENGINES[engine]
+        editing = existing is not None
+        base = prefill or existing or {}
+
+        def validate(v: dict) -> str | None:
+            name = sanitize_slug(v.get("name") or base.get("name", ""))
+            if not name or not v.get("repo"):
+                return "Slug and repository/destination are required."
+            problem = sources_problem(v.get("source") or [])
+            if problem:
+                return problem
+            if not editing and any(j["name"] == name for j in self._engine_jobs(engine)):
+                return f"A {eng['label']} job named '{name}' already exists."
+            try:
+                for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_last"):
+                    if k in v:
+                        int(v[k])
+            except ValueError:
+                return "Retention values must be whole numbers."
+            if engine == "borg" and (is_rclone_remote(v["repo"]) or v["repo"].startswith("rclone:")):
+                return ("Borg can't use rclone remotes directly. Mount the remote under 'Rclone: Systemd Mounts' "
+                        "and use the mount path, or use ssh://user@host/path.")
+            needs_pass = eng["password"] or (engine == "tar" and v.get("encrypt"))
+            if needs_pass and v.get("import") and not v.get("rawpass"):
+                pf = v.get("passfile") or ""
+                if not pf or not Path(os.path.expanduser(pf)).exists():
+                    return "Importing an existing repository needs its password (or an existing password file)."
+            return None
+
+        draft = {"pre_steps": [dict(x) for x in base.get("pre_steps") or []], "pre_strict": bool(base.get("pre_strict"))}
+
+        def handle(v: dict | None) -> None:
+            if v:
+                v.update(pre_steps=draft["pre_steps"], pre_strict=draft["pre_strict"])
+                self._save_backup_entry(engine, v, existing)
+
+        title = f"🛡️ Edit {eng['label']} Job: {existing['name']}" if editing else (
+            f"📥 Import Existing {eng['label']} Backup" if prefill else f"🛡️ New {eng['label']} Backup Job")
+        fields = self._backup_job_fields(engine, base, editing)
+        if notice:
+            fields.insert(0, {"kind": "note", "value": f"[bold red]⚠️ {notice}[/bold red]"})
+        fields.append(self._presteps_field(engine, draft, lambda m: {
+            "name": sanitize_slug(m.collect().get("name") or base.get("name", "")) or "new-job",
+            "sources": list(m.collect().get("source") or [])}))
+        self.push_screen(FormModal(title, fields, "Save Job", "success", validate), handle)
+
+    def _commit_backup_entry(self, engine: str, v: dict, existing: dict | None) -> None:
+        eng = BACKUP_ENGINES[engine]
+        name = sanitize_slug(v.get("name") or (existing or {}).get("name", ""))
+        sources = list(v["source"])
+        source = sources[0]
+        repo = v["repo"].strip()
+        if engine == "kopia" and is_rclone_remote(repo):
+            repo = f"rclone:{repo}"
+        if not is_rclone_remote(repo) and not repo.startswith(("rclone:", "ssh://")):
+            repo = os.path.expanduser(repo)
+
+        self._prepare_backup_sources(sources, bool(v.get("marker")))
+
+        needs_pass = eng["password"] or (engine == "tar" and v.get("encrypt"))
+        pass_file = ""
+        if needs_pass:
+            pass_file = str(ensure_restic_password_file(
+                f"{engine}-{name}",
+                custom_pass_file=v.get("passfile", ""),
+                raw_password=v.get("rawpass", ""),
+                generate_if_missing=not v.get("import"),
+            ))
+        job = {
+            "engine": engine,
+            "name": name,
+            "source": source,
+            "sources": sources,
+            "repo": repo,
+            "schedule": v.get("sched-custom") or "manual",
+            "excludes": v.get("excludes", ""),
+            "password_file": pass_file,
+            "import_existing": bool(v.get("import")),
+            "timer_enabled": True,
+        }
+        if eng["dwm"]:
+            job.update({k: int(v[k]) for k in ("keep_daily", "keep_weekly", "keep_monthly")})
+        else:
+            job["keep_last"] = int(v["keep_last"])
+        if engine == "tar":
+            job["compression"] = v.get("compression", "zstd")
+            job["encrypt"] = bool(v.get("encrypt"))
+
+        jobs = self.state.setdefault("backup_jobs", [])
+        previous = next((j for j in jobs if j.get("engine") == engine and j["name"] == name), None)
+        if previous and previous.get("extra_repos"):
+            # Editing must keep the job's extra destinations (managed under 🗂️ Destinations).
+            job["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != repo]
+        self.state["backup_jobs"] = [j for j in jobs if not (j.get("engine") == engine and j["name"] == name)]
+        self.state["backup_jobs"].append(job)
+        save_state(self.state)
+        ok, msg = generate_engine_backup_files(job, self.state)
+        self.refresh_all()
+        if self.selected_log_unit == "ALL" and self.log_streaming:
+            self.restart_log_stream()
+        extra = f" (Keyfile: {pass_file})" if pass_file and not v.get("import") else ""
+        self.set_status(f"✅ {msg}{extra}" if ok else f"⚠️ {msg}")
+        # Make sure any tool this particular job needs (rclone, gpg, zstd, ssh...) is present.
+        self.update_dependency_indicator()
+
+    def _handle_engine_button(self, bid: str) -> bool:
+        m = re.match(r"^btn-(borg|kopia|tar)-(add|edit|run|list|restore|prune|timer|del|dests|find|progress|presteps|check|limits|drill|unlock)$", bid)
+        if not m:
+            return False
+        engine, action = m.groups()
+        if action == "run":
+            self._engine_pick_jobs_to_run(engine)
+            return True
+        if action == "progress":
+            self._engine_show_progress(engine)
+            return True
+        if action == "add":
+            self._open_backup_job_modal(engine)
+            return True
+        if action == "find":
+            self._open_repo_finder(engine)
+            return True
+        job = self._table_row(f"{engine}-table", self._engine_jobs(engine))
+        if not job:
+            return True
+        if action == "presteps":
+            self._presteps_dialog(engine, job)
+            return True
+        if action == "check":
+            self._check_dialog(engine, job)
+            return True
+        if action == "limits":
+            self._limits_dialog(engine, job)
+            return True
+        if action == "drill":
+            self._drill_dialog(engine, job)
+            return True
+        if action == "unlock":
+            self._unlock_dialog(engine, job)
+            return True
+        if action == "edit":
+            self._open_backup_job_modal(engine, existing=job)
+        elif action == "dests":
+            self._open_destinations(engine, job)
+        elif action in ("list", "restore"):
+            self._pick_restic_repo(job, "Browse backups in which destination?",
+                                   lambda idx: self.push_screen(SnapshotBrowserModal(self._engine_ctx(engine, job, idx))))
+        elif action == "prune":
+            self._confirm(f"Prune '{job['name']}' now?", "Deletes the old backups the retention settings no longer "
+                          "keep — they can't be restored afterwards.", "Prune",
+                          lambda: self.run_engine_script_worker(engine, job, "prune"))
+        elif action == "run":
+            self.run_engine_script_worker(engine, job, action)
+        elif action == "timer":
+            tstat = get_unit_timer_status(backup_unit_base(engine, job["name"]))
+            if tstat["timer_active"] == "active":
+                run_systemctl_user("disable", "--now", tstat["timer_name"])
+                job["timer_enabled"] = False
+                save_state(self.state)
+                self.refresh_engine_tables()
+                self.set_status(f"⏸ Disabled timer {tstat['timer_name']}.")
+            else:
+                if job.get("schedule", "manual").lower() == "manual":
+                    job["schedule"] = "*-*-* 02:00:00"
+                job["timer_enabled"] = True
+                save_state(self.state)
+                ok, msg = generate_engine_backup_files(job, self.state)
+                self.refresh_engine_tables()
+                self.set_status(f"✅ {msg}" if ok else f"⚠️ {msg}")
+        elif action == "del":
+            def do_remove() -> None:
+                remove_backup_job_files(engine, job["name"], job)
+                self.state["backup_jobs"] = [j for j in self.state.get("backup_jobs", []) if j is not job]
+                save_state(self.state)
+                self.refresh_all()
+                self.set_status(f"Removed {engine} job '{job['name']}' (repository data & password file kept).")
+
+            self._confirm(f"Remove {BACKUP_ENGINES[engine]['label']} job '{job['name']}'?",
+                          "The script, service and timer are removed. Your backups and password file are kept.",
+                          "Remove Job", do_remove, footer=AGREE_RESTORABLE)
+        return True
+
+    @work
+    async def run_engine_script_worker(self, engine: str, job: dict, action: str, repo_index: int = 1) -> None:
+        script = backup_script_path(engine, job["name"])
+        if not script.exists():
+            generate_engine_backup_files(job, self.state)
+        args = {"run": [], "list": ["--list"], "prune": ["--prune-only"]}[action]
+        label = {"run": "backup", "list": "listing", "prune": "prune"}[action]
+        self.set_status(f"⏳ Running {engine} {label} for '{job['name']}'...")
+        if action == "run":
+            rc, _ = await self._run_backup_with_progress(
+                f"💾 {BACKUP_ENGINES[engine]['label']} backup — {job['name']}", [str(script)],
+                {**os.environ, "REPO_INDEX": str(repo_index), "BM_MANUAL": "1"}, backup_logs_dir(engine), job["name"],
+                restic=False)
+            self.refresh_engine_tables()
+            self.set_status(f"✅ {engine} backup completed for '{job['name']}'." if rc == 0 else
+                            f"❌ {engine} backup failed for '{job['name']}' (exit {rc}) — see the progress window.")
+            return
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                str(script), *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                env={**os.environ, "REPO_INDEX": str(repo_index), "BM_UNLOCK": "1"},  # prune: stale locks only
+            )
+            stdout, _ = await proc.communicate()
+        except Exception as e:
+            self.set_status(f"❌ Could not run {script.name}: {e}")
+            return
+        output = stdout.decode("utf-8", errors="replace").strip()
+        self.refresh_engine_tables()
+        if action == "list":
+            text = format_kopia_listing(output)[0] if engine == "kopia" and proc.returncode == 0 else output
+            self.push_screen(ResticSnapshotsModal(
+                f"{BACKUP_ENGINES[engine]['label']} — {job['name']}", text or "Nothing found."))
+            self.set_status(f"Loaded {engine} listing for '{job['name']}'.")
+        elif proc.returncode == 0:
+            self.set_status(f"✅ {engine} {label} completed for '{job['name']}'.")
+        else:
+            last = output.splitlines()[-1] if output else f"exit code {proc.returncode}"
+            self.set_status(f"❌ {engine} {label} failed for '{job['name']}': {last}")
+
+    # --- Restore (Restic / Borg / Kopia / Tar) ---
+    def _restic_restore_selected(self) -> None:
+        jobs = self.state.get("restic_jobs", [])
+        job = self._table_row("restic-table", jobs)
+        if job:
+            self._pick_restic_repo(job, "Restore from which repository?",
+                                   lambda idx: self.restore_flow_worker("restic", job, idx))
+
+    def _restic_browse_selected(self) -> None:
+        job = self._table_row("restic-table", self.state.get("restic_jobs", []))
+        if job:
+            self._pick_restic_repo(job, "Restore from which repository?",
+                                   lambda idx: self._open_snapshot_browser(self._restic_ctx_for_job(job, idx)))
+
+    def _pick_restic_repo(self, job: dict, title: str, then) -> None:
+        """Jobs with several destinations: restore from the preferred one (if it's set to 'always' and can be
+        reached), otherwise ask — preferred and reachable ones first, each labelled (USB drive, cloud…)."""
+        repos = restic_repos(job)
+        if len(repos) == 1:
+            then(1)
+            return
+        info = [(i + 1, r["repo"], *dest_kind_label(r["repo"])) for i, r in enumerate(repos)]
+        pref = job.get("restore_pref")
+        pref = pref if isinstance(pref, int) and 1 <= pref <= len(repos) else None
+        if pref and job.get("restore_pref_always"):
+            if info[pref - 1][3]:
+                self.set_status(f"Using your preferred destination {info[pref - 1][1]} (change: the "
+                                "destination list in this window, or Destinations…).")
+                then(pref)
+                return
+            self.notify(f"Your preferred destination {info[pref - 1][1]} isn't connected — pick another.",
+                        title="Restore from", timeout=8)
+        order = sorted(info, key=lambda x: (x[0] != pref, not x[3], x[0]))
+        default = next((x[0] for x in order if x[3]), order[0][0])
+        opts = [(f"{'★ ' if n == pref else ''}{n}. {repo}   —   {label}", str(n)) for n, repo, label, _ok in order]
+        fields = [
+            {"kind": "select", "id": "idx", "label": "Restore from:", "options": opts, "value": str(default)},
+            {"kind": "select", "id": "remember", "label": "Next time:", "value": "always" if job.get(
+                "restore_pref_always") else ("pref" if pref else "ask"),
+             "options": [("Ask me each time (this one is ticked first)", "pref"),
+                         ("Always use this one, without asking (asks only if it can't be reached)", "always"),
+                         ("Ask each time, no preference", "ask")]},
+            {"kind": "note", "value": "[dim]A USB drive or local disk is usually much faster to restore from than "
+                                      "the cloud; the cloud is there for when the drive is lost too.[/dim]"},
+        ]
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            n = int(v["idx"])
+            if v["remember"] == "ask":
+                job.pop("restore_pref", None)
+                job.pop("restore_pref_always", None)
+            else:
+                job["restore_pref"] = n
+                job["restore_pref_always"] = v["remember"] == "always"
+            save_state(self.state)
+            then(n)
+        self.push_screen(FormModal(title, fields, "Continue", "primary"), go)
+
+    @work
+    async def restore_flow_worker(self, kind: str, job: dict, repo_index: int = 1) -> None:
+        if kind == "restic":
+            script = SCRIPTS_DIR / f"restic-backup-{job['name']}.sh"
+            if not script.exists():
+                generate_restic_backup_files(job, self.state)
+            list_args = ["--snapshots"]
+            id_label = "Snapshot ID to restore (or 'latest'):"
+        else:
+            script = backup_script_path(kind, job["name"])
+            if not script.exists():
+                generate_engine_backup_files(job, self.state)
+            list_args = ["--list"]
+            id_label = BACKUP_ENGINES[kind]["id_label"]
+        self.set_status(f"⏳ Loading restore points for '{job['name']}'...")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                str(script), *list_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                env={**os.environ, "REPO_INDEX": str(repo_index), "BM_UNLOCK": "1"},  # prune: stale locks only
+            )
+            stdout, _ = await proc.communicate()
+        except Exception as e:
+            self.set_status(f"❌ Could not run {script.name}: {e}")
+            return
+        out = stdout.decode("utf-8", errors="replace").strip()
+        if proc.returncode != 0:
+            self.set_status(f"❌ Couldn't list restore points: {out.splitlines()[-1] if out else proc.returncode}")
+            return
+        listing, default_id = format_restore_listing(kind, out)
+        live = [Path(x).resolve() for x in job_sources(job)]
+
+        def validate(v: dict) -> str | None:
+            if not v.get("rid") or not v.get("target"):
+                return "Choose a restore point and a target directory."
+            target = Path(os.path.expanduser(v["target"])).resolve()
+            for source in live:
+                if target == source or source in target.parents or target in source.parents:
+                    return (f"Restore into a separate folder — not a live source ({source}), inside it, "
+                            "or above it.")
+            if target.exists() and any(target.iterdir()):
+                return "Target folder isn't empty — pick a new folder."
+            return None
+
+        def handle(v: dict | None) -> None:
+            if v:
+                self._run_restore_in_terminal(script, v["rid"], os.path.expanduser(v["target"]), repo_index)
+
+        self.push_screen(FormModal(
+            f"♻️ Restore — {job['name']} ({kind})",
+            [
+                {"kind": "text", "value": listing},
+                {"kind": "input", "id": "rid", "label": id_label, "value": default_id},
+                {"kind": "input", "id": "target", "label": "Restore into (new, empty folder):",
+                 "value": str(HOME / "restore" / f"{kind}-{job['name']}")},
+            ],
+            "Restore", "warning", validate, agree=True), handle)
+        self.set_status("Pick a restore point.")
+
+    def _run_restore_in_terminal(self, script: Path, rid: str, target: str, repo_index: int = 1) -> None:
+        with self.suspend():
+            print(f"\n>>> Restoring '{rid}' into {target}\n")
+            res = subprocess.run([str(script), "--restore", rid, target],
+                                 env={**os.environ, "REPO_INDEX": str(repo_index)})
+            print("\n✅ Restore finished." if res.returncode == 0 else f"\n❌ Restore exited with code {res.returncode}.")
+            input("\nPress Enter to return to Backup Manager...")
+        self.set_status(f"✅ Restored into {target}" if res.returncode == 0 else f"❌ Restore failed ({res.returncode}).")
+
+    # --- Discovery of existing backups ---
+    def _refresh_discovery_remotes(self) -> None:
+        sel = self.query_one("#disc-remote", Select)
+        opts = [("💻 Local disk (this computer)", LOCAL_SOURCE)] + [
+            (f"☁️ {r['name']} ({r['type']})", r["name"]) for r in self.remotes_list
+        ]
+        with self.prevent(Select.Changed):
+            cur = sel.value
+            sel.set_options(opts)
+            if cur != Select.BLANK and cur in [v for _, v in opts]:
+                sel.value = cur
+        self._update_discovery_target()
+
+    def _discovery_source(self) -> str:
+        val = self.query_one("#disc-remote", Select).value
+        return "" if val == Select.BLANK else str(val)
+
+    def _update_discovery_target(self) -> None:
+        """Show the exact location that 'Scan' will use, next to the buttons."""
+        src = self._discovery_source()
+        label = self.query_one("#disc-target", Label)
+        if not src:
+            label.update("[dim]Choose a source to scan[/dim]")
+            return
+        loc = source_location(src, self.query_one("#disc-path", Input).value)
+        label.update(f"Will scan: [bold]{loc.replace('[', chr(92) + '[')}[/bold]")
+
+    def _on_discovery_source_changed(self, src: str) -> None:
+        path_input = self.query_one("#disc-path", Input)
+        if src == LOCAL_SOURCE:
+            path_input.placeholder = "Folder on this computer, e.g. /mnt/usb/backups (blank = home folder)"
+            if not path_input.value.startswith(("/", "~")):
+                path_input.value = str(HOME)
+        else:
+            path_input.placeholder = f"Folder inside {src} (blank = whole remote), or use Browse…"
+            if path_input.value.startswith(("/", "~")) or is_rclone_remote(path_input.value):
+                path_input.value = ""
+        self._update_discovery_target()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "disc-path":
+            self._update_discovery_target()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "cfgbak-folder":
+            self._cfgbak_list_archives()
+
+    def _discovery_browse(self) -> None:
+        src = self._discovery_source()
+        if not src:
+            self.set_status("Pick a source (local disk or a remote) first, then Browse.")
+            return
+        path_input = self.query_one("#disc-path", Input)
+        start = path_input.value.strip()
+        if src != LOCAL_SOURCE and is_rclone_remote(start):
+            start = start.split(":", 1)[1] if start.startswith(src) else ""
+        label = "Local disk" if src == LOCAL_SOURCE else src
+
+        def handle(chosen: str | None) -> None:
+            if chosen is None:
+                return
+            path_input.value = chosen
+            self._update_discovery_target()
+            self.set_status(f"Folder set to {source_location(src, chosen)} — click Scan.")
+
+        self.push_screen(FolderBrowserModal(src, label, start), handle)
+
+    def _find_backups_on_selected_remote(self) -> None:
+        """Open the scan page with this remote chosen as the source — but don't scan yet.
+
+        Scanning a whole remote can take a long time, so the user picks a folder first
+        (type it, or use Browse…) and then presses Scan.
+        """
+        r = self._table_row("remotes-table", self.remotes_list)
+        if not r:
+            self.set_status("Select a remote row first.")
+            return
+        self._switch_to_view("view-discover")
+        self._refresh_discovery_remotes()  # make sure this remote is in the Source list
+        with self.prevent(Select.Changed):
+            self.query_one("#disc-remote", Select).value = r["name"]
+        self.query_one("#disc-path", Input).value = ""
+        self._on_discovery_source_changed(r["name"])
+        # Runs after the view switch's own focus change, so the Browse button ends up focused.
+        self.call_after_refresh(lambda: self.query_one("#btn-disc-browse", Button).focus())
+        self.set_status(
+            f"Source set to {r['name']} — choose a folder (type it or press 📂 Browse…), then press 🔎 Scan."
+        )
+
+    def _discovery_scan_clicked(self) -> None:
+        src = self._discovery_source()
+        path = self.query_one("#disc-path", Input).value.strip()
+        if src:
+            loc = source_location(src, path)
+        elif path:
+            loc = path if is_rclone_remote(path) else os.path.expanduser(path)
+        else:
+            loc = ""
+        if not loc:
+            self.set_status("Pick a source (local disk or a remote) to scan.")
+            return
+        try:
+            depth = max(1, min(12, int(self.query_one("#disc-depth", Input).value or "5")))
+        except ValueError:
+            depth = 5
+        self._start_discovery([loc], depth)
+
+    def _start_discovery(self, locations: list[str], depth: int = 5) -> None:
+        if self.current_view != "view-discover":
+            self._switch_to_view("view-discover")
+        if not self.require_deps("view-discover"):
+            return
+        if self._disc_cancel is not None:
+            self._disc_cancel.set()  # stop a scan that's still running before starting another
+        t = self.query_one("#disc-table", DataTable)
+        t.clear()
+        t.add_row("…", ", ".join(locations), f"Scanning (depth {depth})…", "")
+        self.discovery_results = []
+        self._disc_cancel = threading.Event()
+        self._disc_progress = {
+            "started": time.monotonic(), "index": 0, "total": len(locations), "depth": depth,
+            "phase": "Starting rclone…", "seen": 0, "last": "",
+            "deadline": time.monotonic() + DISCOVERY_TIMEOUT_SECONDS,
+        }
+        self.query_one("#disc-progress-row").remove_class("hidden")
+        self.query_one("#disc-progress-label").remove_class("hidden")
+        self.query_one("#btn-disc-scan", Button).disabled = True
+        if self._disc_timer is None:
+            self._disc_timer = self.set_interval(0.5, self._render_discovery_progress)
+        else:
+            self._disc_timer.resume()
+        self._render_discovery_progress()
+        self.discover_worker(locations, depth, self._disc_progress, self._disc_cancel)
+
+    def _render_discovery_progress(self) -> None:
+        p = self._disc_progress
+        if not p:
+            return
+        now = time.monotonic()
+        elapsed = _format_elapsed(now - p["started"])
+        remaining = _format_elapsed(max(0.0, p["deadline"] - now))
+        where = f"location {p['index']}/{p['total']} · " if p["total"] > 1 else ""
+        last = p.get("last", "")
+        if len(last) > 70:
+            last = "…" + last[-69:]
+        cancelling = self._disc_cancel is not None and self._disc_cancel.is_set()
+        lines = [
+            f"[bold]{'Cancelling…' if cancelling else p['phase']}[/bold]",
+            f"{where}elapsed [cyan]{elapsed}[/cyan] · gives up in {remaining} · depth {p['depth']} · "
+            f"[green]{p.get('seen', 0)}[/green] backup-marker file(s) seen so far",
+        ]
+        if last:
+            lines.append(f"[dim]last seen: {last.replace('[', chr(92) + '[')}[/dim]")
+        self.query_one("#disc-progress-label", Label).update("\n".join(lines))
+        self.set_status(f"🔎 Scanning… {elapsed} elapsed, {p.get('seen', 0)} marker file(s) seen")
+
+    def _discovery_cancel(self) -> None:
+        if self._disc_cancel is not None and not self._disc_cancel.is_set():
+            self._disc_cancel.set()
+            self._render_discovery_progress()
+        else:
+            self.set_status("No scan is running.")
+
+    @work(thread=True, exclusive=True, group="discover")
+    def discover_worker(self, locations: list[str], depth: int, progress: dict, cancel: threading.Event) -> None:
+        results: list[dict] = []
+        errors: list[str] = []
+        for i, loc in enumerate(locations, start=1):
+            if cancel.is_set():
+                break
+            progress["index"] = i
+            found, err = discover_backups(loc, self.state, depth, progress=progress, cancel=cancel)
+            results.extend(found)
+            if err:
+                errors.append(f"{loc}: {err}")
+        self.call_from_thread(self._show_discovery_results, results, errors, cancel)
+
+    def _show_discovery_results(self, results: list[dict], errors: list[str],
+                                cancel: threading.Event | None = None) -> None:
+        if cancel is not None and cancel is not self._disc_cancel:
+            return  # results from a scan that was superseded by a newer one
+        elapsed = _format_elapsed(time.monotonic() - self._disc_progress.get("started", time.monotonic()))
+        self._disc_progress = {}
+        self._disc_cancel = None
+        if self._disc_timer is not None:
+            self._disc_timer.pause()
+        self.query_one("#disc-progress-row").add_class("hidden")
+        self.query_one("#disc-progress-label").add_class("hidden")
+        self.query_one("#btn-disc-scan", Button).disabled = False
+        if cancel is not None and cancel.is_set():
+            errors = [e for e in errors if not e.endswith("cancelled")]
+            self.set_status(f"✖ Scan cancelled after {elapsed} — showing anything found so far.")
+        self.discovery_all = results
+        self._render_discovery_rows(errors, cancel)
+        if cancel is not None and cancel.is_set():
+            return
+        msg = f"🔎 Found {len(results)} backup location(s) in {elapsed}."
+        if errors:
+            msg += f" Errors: {'; '.join(errors)[:120]}"
+        self.set_status(msg + (" Select one and click 'Import Selected'." if results else ""))
+
+    def _render_discovery_rows(self, errors: list[str] | None = None, cancel=None) -> None:
+        """Results filtered by the Show: choice (the Restic / Borg / … pages open it pre-filtered)."""
+        errors = errors or []
+        try:
+            kind = str(self.query_one("#disc-filter", Select).value)
+        except Exception:
+            kind = "all"
+        results = [r for r in getattr(self, "discovery_all", [])
+                   if kind == "all" or str(r.get("tool", "")).lower().startswith(kind)]
+        self.discovery_results = results
+        t = self.query_one("#disc-table", DataTable)
+        t.clear()
+        for r in results:
+            t.add_row(r["tool"], r["location"], r["detail"], "✅ Yes" if r.get("import") else "—")
+        if not results:
+            was_cancelled = cancel is not None and cancel.is_set()
+            hidden = len(getattr(self, "discovery_all", [])) - len(results)
+            t.add_row("-", "Scan cancelled — nothing found yet" if was_cancelled else
+                      (f"Nothing of this kind ({hidden} other result(s) hidden by Show:)" if hidden else
+                       "No existing backups found"),
+                      "; ".join(errors) or ("" if was_cancelled else "Try a deeper scan or a sub-path"), "")
+
+    def _open_repo_finder(self, kind: str) -> None:
+        """Restic / Borg / Kopia / Tar pages: open the backup finder showing only that kind."""
+        self.nav_cat = "cat-backup"
+        self._switch_to_view("view-discover")
+        try:
+            self.query_one("#disc-filter", Select).value = kind
+        except Exception:
+            pass
+        self._render_discovery_rows()
+        self.set_status(f"Pick a local disk or remote (and folder), then 🔎 Scan — only {kind} backups are shown; "
+                        "Import Selected adds one as a job.")
+
+    def _discovery_import_selected(self) -> None:
+        r = self._table_row("disc-table", self.discovery_results)
+        if not r:
+            return
+        if not r.get("import"):
+            self.set_status(f"Can't import this one: {r['detail']}")
+            return
+        tool = r["tool"]
+        prefill = dict(r["import"])
+        if tool == "restic":
+            def handle_restic(res: dict | None) -> None:
+                if res:
+                    self._save_restic_entry(res)
+
+            def new_job() -> None:
+                self._switch_to_view("view-restic")
+                self.push_screen(ResticJobModal(prefill=prefill), handle_restic)
+
+            jobs = self.state.get("restic_jobs", [])
+            if not jobs:
+                new_job()
+                return
+
+            def chosen(v: dict | None) -> None:
+                if not v:
+                    return
+                if v["target"] == "__new__":
+                    new_job()
+                    return
+                job = next((j for j in jobs if j["name"] == v["target"]), None)
+                if job:
+                    self._switch_to_view("view-restic")
+                    self._restic_add_destination(job, {"repo": prefill["repo"], "import_existing": True})
+
+            self.push_screen(FormModal("📥 Import Restic Repository", [
+                {"kind": "note", "value": f"Found a Restic repository at [bold]{prefill['repo']}[/bold]."},
+                {"kind": "select", "id": "target", "label": "Use it for:",
+                 "options": [("A new backup job", "__new__")] + [
+                     (f"An extra destination of job '{j['name']}' ({sources_display(j)})", j["name"]) for j in jobs],
+                 "value": "__new__"},
+            ], "Continue", "primary"), chosen)
+        elif tool in BACKUP_ENGINES:
+            jobs = self._engine_jobs(tool)
+            label = BACKUP_ENGINES[tool]["label"]
+
+            def new_engine_job() -> None:
+                self._switch_to_view(BACKUP_ENGINES[tool]["view"])
+                self._open_backup_job_modal(tool, prefill=prefill)
+
+            if not jobs or not prefill.get("repo"):
+                new_engine_job()
+                return
+
+            def chosen_engine(v: dict | None) -> None:
+                if not v:
+                    return
+                if v["target"] == "__new__":
+                    new_engine_job()
+                    return
+                job = next((j for j in jobs if j["name"] == v["target"]), None)
+                if job:
+                    self._switch_to_view(BACKUP_ENGINES[tool]["view"])
+                    self._add_destination(tool, job, {"repo": prefill["repo"], "import_existing": True})
+
+            self.push_screen(FormModal(f"📥 Import {label} Backup", [
+                {"kind": "note", "value": f"Found a {label} backup at [bold]{prefill['repo']}[/bold]."},
+                {"kind": "select", "id": "target", "label": "Use it for:",
+                 "options": [("A new backup job", "__new__")] + [
+                     (f"An extra destination of job '{j['name']}' ({sources_display(j)})", j["name"]) for j in jobs],
+                 "value": "__new__"},
+            ], "Continue", "primary"), chosen_engine)
+        elif tool == "clonezilla":
+            locs = self.state.setdefault("clonezilla_locations", [])
+            if prefill["location"] not in locs:
+                locs.append(prefill["location"])
+                save_state(self.state)
+            self._switch_to_view("view-clonezilla")
+            self.set_status(f"✅ Added {prefill['location']} as a Clonezilla image location.")
+

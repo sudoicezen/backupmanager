@@ -319,6 +319,20 @@ From then on an update that isn't signed by that key — or doesn't match `SHA25
 changes. Plugins are already pinned by checksum inside the script, so they're covered too.
 
 
+## Working on the code
+
+`backupmanager.py` ships as **one file** on purpose: one download installs it, the updater swaps that one
+file, and you can copy it to a rescue machine and run it. To make it readable and reviewable, the same code
+also lives in [`src/`](src/) as ~80 pieces by topic (`src/lib/` — features, `src/app/` — the screens,
+`src/main.py` — start-up), listed in order in `src/PARTS`. Joining them gives back `backupmanager.py` byte for byte.
+
+- Edit a piece in `src/`, then `python3 tools/build.py` to rebuild `backupmanager.py`.
+- Or edit `backupmanager.py` directly, then `python3 tools/build.py --split` to update `src/`.
+- `python3 tools/build.py --check` — CI runs it and fails if the two don't match. Commit both.
+
+The pieces are slices of one file, not separate modules: they share one namespace, and those in `src/app/` are
+methods of `BackupManagerApp` (so they start indented). Tests: `cd tests && python -m pytest -q`.
+
 ## Screenshots
 
 Made by the demo mode (`./backupmanager.py --screenshots`) — a made-up home server, refreshed on every push.
@@ -335,6 +349,12 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 ## Changelog
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
+
+### 2026.12.06.45
+
+- **Readable source**: the code is now also kept in `src/` — about 80 files by topic (each feature, each group of
+  screens), joined by `tools/build.py` into the same single `backupmanager.py` as before. Nothing changes for
+  using or installing it; CI checks that the two always match. See *Working on the code*.
 
 ### 2026.12.06.44
 

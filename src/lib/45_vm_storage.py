@@ -1,0 +1,294 @@
+# --- 💽 where VMs' disks live (practice lab, recovery rehearsal): a folder, a ZFS pool (zvols) or Btrfs ---
+VM_STORE_FUNCS = r"""SUDO=${SUDO:-sudo}
+store_prep() {   # the place for the VMs' disks: a ZFS dataset (zvols), a Btrfs subvolume (no copy-on-write) or a folder
+    case "$STORE_KIND" in
+        zvol)  $SUDO zfs list -H -o name "$STORE" >/dev/null 2>&1 || $SUDO zfs create -p -o canmount=off "$STORE" || return 1 ;;
+        btrfs) if ! $SUDO test -d "$STORE"; then
+                   $SUDO btrfs subvolume create "$STORE" >/dev/null || return 1
+                   $SUDO chattr +C "$STORE"     # no copy-on-write for VM disks (they'd fragment badly)
+               fi ;;
+        *)     $SUDO mkdir -p "$STORE" || return 1 ;;
+    esac
+    $SUDO mkdir -p "$IMGDIR"
+}
+disk_path() { if [ "$STORE_KIND" = zvol ]; then echo "/dev/zvol/$STORE/$1"; else echo "$STORE/$1.${2:-qcow2}"; fi; }
+disk_opts() {   # virt-install --disk options for a disk made here
+    if [ "$STORE_KIND" = zvol ] || [ "${1:-}" = raw ]; then echo "driver.type=raw,cache=none,io=native,discard=unmap"
+    else echo "driver.type=qcow2,discard=unmap"; fi
+}
+mk_zvol() {   # NAME SIZE_GB — thin (-s), 16K blocks, lz4, hidden from this computer's disk scans (volmode=dev),
+              # only metadata cached on the host (the VM caches its own data)
+    $SUDO zfs create -s -V "$2G" -o volblocksize=16K -o compression=lz4 -o volmode=dev -o primarycache=metadata \
+        "$STORE/$1" || return 1
+    for _ in $(seq 1 30); do [ -e "/dev/zvol/$STORE/$1" ] && return 0; $SUDO udevadm settle 2>/dev/null; sleep 1; done
+    echo "the zvol $STORE/$1 didn't appear"; return 1
+}
+disk_root() {   # NAME SIZE_GB BASE-IMAGE → a VM's system disk, made from the cloud image
+    if [ "$STORE_KIND" = zvol ]; then
+        mk_zvol "$1" "$2" || return 1
+        local tz=(); qemu-img convert --help 2>&1 | grep -q target-is-zero && tz=(--target-is-zero)
+        $SUDO qemu-img convert -n "${tz[@]}" -O raw "$3" "$(disk_path "$1")"
+    else
+        $SUDO qemu-img create -q -f qcow2 -F qcow2 -b "$3" "$(disk_path "$1")" "$2G"
+    fi
+}
+disk_data() {   # NAME SIZE_GB [raw] → a blank disk (raw: a plain file this computer can mount too)
+    if [ "$STORE_KIND" = zvol ]; then mk_zvol "$1" "$2"
+    elif [ "${3:-}" = raw ]; then $SUDO truncate -s "$2G" "$(disk_path "$1" img)"
+    else $SUDO qemu-img create -q -f qcow2 "$(disk_path "$1")" "$2G"; fi
+}
+disk_rm() {
+    if [ "$STORE_KIND" = zvol ]; then $SUDO zfs destroy -r "$STORE/$1" 2>/dev/null
+    else $SUDO rm -f "$STORE/$1.qcow2" "$STORE/$1.img"; fi
+    return 0
+}
+store_destroy() {   # every disk in the place, the place itself and the downloaded image
+    case "$STORE_KIND" in
+        zvol)  $SUDO zfs destroy -r "$STORE" 2>/dev/null ;;
+        btrfs) $SUDO find "$STORE" -mindepth 1 -delete 2>/dev/null; $SUDO btrfs subvolume delete "$STORE" >/dev/null 2>&1 ;;
+        *)     $SUDO rm -rf "$STORE" ;;
+    esac
+    $SUDO rm -rf "$IMGDIR"
+}
+"""
+
+
+def vm_store_sh(kind: str, where: str) -> str:
+    q = shlex.quote
+    imgdir = f"/var/lib/libvirt/images/{os.path.basename(where.rstrip('/')) or 'vm'}-base" if kind == "zvol" else where
+    return f"STORE_KIND={kind}; STORE={q(where)}; IMGDIR={q(imgdir)}\n" + VM_STORE_FUNCS
+
+
+def _free_at(path: str) -> int | None:
+    p = path
+    while p and not os.path.exists(p):
+        p = os.path.dirname(p.rstrip("/")) or "/"
+    try:
+        st = os.statvfs(p or "/")
+        return st.f_bavail * st.f_frsize
+    except OSError:
+        return None
+
+
+def vm_storage_options(name: str) -> list[dict]:
+    """Where VMs' disks can go: ZFS pools (a zvol per disk), Btrfs file systems (a subvolume), libvirt's folder."""
+    out = []
+    if shutil.which("zfs"):
+        rc, txt = _run_quiet(["zfs", "list", "-H", "-p", "-o", "name,avail", "-d", "0"], timeout=20)
+        for line in txt.splitlines() if rc == 0 else []:
+            p = line.split("\t")
+            if len(p) == 2 and p[1].isdigit():
+                out.append({"kind": "zvol", "where": f"{p[0]}/{name}", "free": int(p[1]),
+                            "label": f"🧊 ZFS pool {p[0]}: a zvol per disk, tuned for VMs — {human_size(int(p[1]))} "
+                                     f"free (removing = zfs destroy {p[0]}/{name})"})
+    seen = set()
+    for src, mp, typ in _proc_mounts():
+        if typ != "btrfs" or src in seen or mp.startswith(("/boot", "/snap", "/var/lib/docker", "/run")) or "/." in mp:
+            continue
+        seen.add(src)
+        free = _free_at(mp)
+        out.append({"kind": "btrfs", "where": mp.rstrip("/") + f"/{name}-vms", "free": free,
+                    "label": f"🌳 Btrfs {mp}: a subvolume of its own, copy-on-write off for the disks — "
+                             f"{human_size(free or 0)} free"})
+    d = f"/var/lib/libvirt/images/{name}"
+    out.append({"kind": "dir", "where": d, "free": _free_at(d),
+                "label": f"📁 libvirt's usual folder ({d}) — {human_size(_free_at(d) or 0)} free"})
+    out.append({"kind": "dir", "where": "", "free": None, "label": "📁 Another folder (type it below)"})
+    return out
+
+
+def vm_store_problem(kind: str, where: str) -> str | None:
+    """Why VMs can't keep their disks there (libvirt runs them as its own user)."""
+    if kind == "zvol":
+        return None if re.match(r"^[A-Za-z0-9][\w.:-]*(/[\w.:-]+)+$", where) else "That isn't a ZFS dataset name."
+    if not where.startswith("/"):
+        return "Use a full path."
+    p = os.path.dirname(where.rstrip("/"))
+    while p and p != "/":
+        if os.path.exists(p):
+            try:
+                if not os.stat(p).st_mode & 0o001:
+                    return (f"libvirt runs the VMs as its own user, which can't get into {p} (only its owner can). "
+                            f"Pick a folder outside it — or let others pass through it: chmod o+x {p}")
+            except OSError:
+                pass
+        p = os.path.dirname(p)
+    return None
+
+
+def vm_store_fields(cur_kind: str, cur_where: str, name: str) -> tuple[list[dict], list[dict]]:
+    opts = vm_storage_options(name)
+    pick = next((str(i) for i, o in enumerate(opts) if o["kind"] == cur_kind and o["where"] == cur_where), None)
+    if pick is None and cur_where:
+        pick = str(len(opts) - 1)
+    if pick is None:   # offer a pool / Btrfs first when there is one
+        pick = "0"
+    return opts, [
+        {"kind": "select", "id": "store", "label": "Where the VMs' disks go:", "value": pick,
+         "options": [(o["label"], str(i)) for i, o in enumerate(opts)]},
+        {"kind": "input", "id": "store_dir", "label": "   Another folder:",
+         "value": cur_where if pick == str(len(opts) - 1) else "", "placeholder": "/srv/vms"}]
+
+
+def vm_store_choice(opts: list[dict], v: dict) -> tuple[str, str, int | None]:
+    o = opts[int(v.get("store", "0"))]
+    if not o["where"]:
+        w = os.path.expanduser(v.get("store_dir", "").strip()).rstrip("/")
+        return "dir", w, _free_at(w)
+    return o["kind"], o["where"], o["free"]
+
+
+def lab_files(distro: str = "ubuntu", ram_mb: int = 2048, root_gb: int = 20, data_gb: int = 5,
+              bm_script: str = "", desktop: bool = False, store_kind: str = "dir",
+              store: str = "/var/lib/libvirt/images/bmlab") -> dict[str, str]:
+    """Every file of the lab folder: plain scripts you can read, run and delete without backupmanager."""
+    name, url, osinfo = LAB_IMAGES[distro]
+    vms = LAB_VMS + ([LAB_DESKTOP] if desktop else [])
+    ipcase = " ".join(f"{n}) echo {LAB_NET}.{ip} ;;" for n, ip, _d in LAB_ALL_VMS)
+    common = LAB_COMMON_SH.replace("@@VMS@@", " ".join(n for n, _i, _d in vms)).replace("@@IPCASE@@", ipcase) + \
+        vm_store_sh(store_kind, store)
+    vm_lines = "\n".join(f"build_vm {n} {ip:02x} {d}" + (" gui" if n == "desktop" else "") for n, ip, d in vms)
+    up = "#!/usr/bin/env bash\n# backupmanager practice lab — builds 3 throw-away VMs (libvirt/KVM).\n" + common + r'''
+for t in virsh virt-install qemu-img curl ssh-keygen ssh; do
+    command -v "$t" >/dev/null || { echo "Missing: $t — see README-LAB.md (Prerequisites)."; exit 1; }
+done
+$VIRSH list >/dev/null 2>&1 || { echo "Can't talk to libvirt (qemu:///system). Add yourself to the 'libvirt' group"
+    echo "(sudo usermod -aG libvirt $USER), log out and in, and make sure libvirtd is running."; exit 1; }
+[ -f id_lab ] || ssh-keygen -q -t ed25519 -N "" -C "backupmanager-lab" -f id_lab
+[ -f lab-password ] || { (umask 077; head -c 18 /dev/urandom | base64 | tr -d '/+=' > lab-password); }
+PUB=$(cat id_lab.pub); PW=$(cat lab-password)
+store_prep || { echo "Couldn't prepare $STORE for the VMs' disks."; exit 1; }
+BASE="$IMGDIR/base-@@DISTRO@@.img"
+if ! sudo test -f "$BASE"; then
+    echo ">>> Downloading @@NAME@@ (once)..."
+    sudo curl -fL -o "$BASE.part" "@@URL@@" && sudo mv "$BASE.part" "$BASE"
+fi
+if ! $VIRSH net-info bmlab >/dev/null 2>&1; then
+    $VIRSH net-define network.xml && $VIRSH net-autostart bmlab
+fi
+$VIRSH net-start bmlab >/dev/null 2>&1 || true
+build_vm() {   # name, mac/ip byte (hex), number of extra data disks, [gui]
+    local n=$1 mac=$2 nd=$3 gui=${4:-} disks=() look=(--graphics none) mem=@@RAM@@
+    if [ "$gui" = gui ]; then look=(--graphics spice --video virtio --channel spicevmc); mem=$(( mem < 3072 ? 3072 : mem )); fi
+    if $VIRSH dominfo "lab-$n" >/dev/null 2>&1; then
+        if [ "$($VIRSH domstate "lab-$n" 2>/dev/null)" != running ]; then
+            $VIRSH start "lab-$n" >/dev/null && echo "lab-$n started"
+        else
+            echo "lab-$n is running"
+        fi
+        return
+    fi
+    echo ">>> lab-$n"
+    disk_root "lab-$n" @@ROOT@@ "$BASE" || { echo "Couldn't make lab-$n's disk in $STORE."; exit 1; }
+    for i in $(seq 1 "$nd"); do
+        disk_data "lab-$n-data$i" @@DATA@@ || { echo "Couldn't make lab-$n's data disk $i."; exit 1; }
+        disks+=(--disk "path=$(disk_path "lab-$n-data$i"),bus=virtio,serial=lab-$n-data$i,$(disk_opts)")
+    done
+    sed -e "s|@@PUBKEY@@|$PUB|" -e "s|@@PW@@|$PW|g" "user-data-$n.yaml" > "/tmp/bmlab-$n.yaml"
+    virt-install --connect qemu:///system --name "lab-$n" --memory "$mem" --vcpus 2 --import \
+        --disk "path=$(disk_path "lab-$n"),bus=virtio,$(disk_opts)" "${disks[@]}" \
+        --network "network=bmlab,mac=52:54:00:b4:7a:$mac" --osinfo @@OSINFO@@ \
+        --cloud-init "user-data=/tmp/bmlab-$n.yaml" "${look[@]}" --noautoconsole
+    rm -f "/tmp/bmlab-$n.yaml"
+}
+''' + vm_lines + r'''
+echo ">>> Waiting for the VMs to finish their first boot (installing packages takes a few minutes)..."
+for n in $VMS; do
+    for i in $(seq 1 120); do
+        ssh -i id_lab -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=known_hosts \
+            -o ConnectTimeout=5 "lab@$(ip_of "$n")" "cloud-init status --wait >/dev/null 2>&1; true" 2>/dev/null && break
+        sleep 5
+    done
+    echo "    lab-$n ready at $(ip_of "$n")"
+done
+BM="${BM_SCRIPT:-@@BM@@}"
+if [ -n "$BM" ] && [ -f "$BM" ]; then
+    for n in $VMS; do
+        [ "$n" = main ] || [ "$n" = desktop ] || continue
+        scp -q -i id_lab -o UserKnownHostsFile=known_hosts "$BM" "lab@$(ip_of "$n"):backupmanager.py"
+        ssh -i id_lab -o UserKnownHostsFile=known_hosts "lab@$(ip_of "$n")" chmod +x backupmanager.py
+        echo "    backupmanager copied to lab-$n (~/backupmanager.py)"
+    done
+fi
+cat <<EOF
+
+The lab is up.
+  Log in:        ./lab-ssh.sh main      (or nas, cloud)
+  Start the app: ./lab-ssh.sh main ./backupmanager.py
+  Password of user 'lab' on every VM:  $(cat lab-password)   (also in ./lab-password)
+  Pretend cloud: MinIO (S3) at http://$(ip_of cloud):9000 — access key labadmin, secret = the same password
+                 buckets: backups (normal), locked (Object Lock: nothing can be deleted for a day)
+                 web console: http://$(ip_of cloud):9001
+  Alert inbox:   http://$(ip_of cloud):8080/lab-alerts   (ntfy — open it in your browser)
+  Exercises:     README-LAB.md, or 🧪 Practice Lab in backupmanager
+  Before the disaster test:  ./lab-snapshot.sh before-dr     Undo:  ./lab-snapshot.sh --revert before-dr
+  Remove it all: ./lab-down.sh
+EOF
+'''
+    up = (up.replace("@@DISTRO@@", distro).replace("@@NAME@@", name).replace("@@URL@@", url)
+          .replace("@@ROOT@@", str(int(root_gb))).replace("@@DATA@@", str(int(data_gb)))
+          .replace("@@RAM@@", str(int(ram_mb))).replace("@@OSINFO@@", osinfo).replace("@@BM@@", bm_script))
+    down = "#!/usr/bin/env bash\n# Removes the practice lab: its VMs, their disks and the bmlab network. Nothing else.\n" \
+        + common + r'''
+ALL=0; [ "${1:-}" = "--all" ] && ALL=1     # --all: also the downloaded base image
+for n in $VMS; do
+    $VIRSH destroy "lab-$n" >/dev/null 2>&1 || true
+    $VIRSH undefine "lab-$n" --snapshots-metadata --nvram >/dev/null 2>&1 || \
+        $VIRSH undefine "lab-$n" >/dev/null 2>&1 || true
+    disk_rm "lab-$n"; for i in 1 2 3 4 5; do disk_rm "lab-$n-data$i"; done
+    echo "removed lab-$n"
+done
+$VIRSH net-destroy bmlab >/dev/null 2>&1 || true
+$VIRSH net-undefine bmlab >/dev/null 2>&1 || true
+[ "$ALL" = 1 ] && store_destroy
+rm -f known_hosts
+echo "The lab is gone.$([ "$ALL" = 1 ] || echo ' (The downloaded image is kept for next time — ./lab-down.sh --all removes it.)')"
+'''
+    rebuild = "#!/usr/bin/env bash\n# Disaster drill: wipe ONE lab VM back to a blank install (its data disks too, unless --keep-data).\n" \
+        + common + r'''
+n=${1:?usage: ./lab-rebuild.sh main|nas|cloud [--keep-data]}
+KEEP=0; [ "${2:-}" = "--keep-data" ] && KEEP=1
+$VIRSH destroy "lab-$n" >/dev/null 2>&1 || true
+$VIRSH undefine "lab-$n" --snapshots-metadata >/dev/null 2>&1 || $VIRSH undefine "lab-$n" >/dev/null 2>&1 || true
+disk_rm "lab-$n"
+[ "$KEEP" = 1 ] || for i in 1 2 3 4 5; do disk_rm "lab-$n-data$i"; done
+ssh-keygen -q -R "$(ip_of "$n")" -f known_hosts 2>/dev/null || true
+echo "lab-$n is gone — building a fresh one..."
+exec ./lab-up.sh
+'''
+    snap = "#!/usr/bin/env bash\n# Snapshot every lab VM (or revert to a snapshot): ./lab-snapshot.sh NAME | --revert NAME | --list\n" \
+        + common + r'''
+if [ "$STORE_KIND" = zvol ]; then   # raw zvols: ZFS snapshots of every lab disk (the VMs are switched off to go back)
+    case "${1:-}" in
+        --list) $SUDO zfs list -H -t snapshot -o name -r "$STORE" | sed 's/.*@//' | sort -u ;;
+        --revert)
+            for n in $VMS; do $VIRSH destroy "lab-$n" >/dev/null 2>&1 || true; done
+            for z in $($SUDO zfs list -H -o name -t volume -r "$STORE"); do
+                $SUDO zfs rollback -r "$z@${2:?name}" && echo "$z reverted"
+            done
+            for n in $VMS; do $VIRSH start "lab-$n" >/dev/null 2>&1 && echo "lab-$n started"; done ;;
+        "") echo "usage: ./lab-snapshot.sh NAME | --revert NAME | --list"; exit 1 ;;
+        *) $SUDO zfs snapshot -r "$STORE@$1" && echo "snapshot $1 of every lab disk (ZFS)" ;;
+    esac
+    exit
+fi
+case "${1:-}" in
+    --list) for n in $VMS; do echo "lab-$n:"; $VIRSH snapshot-list "lab-$n" --name; done ;;
+    --revert) for n in $VMS; do $VIRSH snapshot-revert "lab-$n" "${2:?name}" --running && echo "lab-$n reverted"; done ;;
+    "") echo "usage: ./lab-snapshot.sh NAME | --revert NAME | --list"; exit 1 ;;
+    *) for n in $VMS; do $VIRSH dominfo "lab-$n" >/dev/null 2>&1 || continue
+           $VIRSH snapshot-create-as "lab-$n" "$1" >/dev/null && echo "lab-$n: snapshot $1"; done ;;
+esac
+'''
+    sshs = "#!/usr/bin/env bash\n# ./lab-ssh.sh main|nas|cloud [command]\n" + common + r'''
+n=${1:?usage: ./lab-ssh.sh main|nas|cloud [command]}; shift
+exec ssh -t -i id_lab -o UserKnownHostsFile=known_hosts "lab@$(ip_of "$n")" "$@"
+'''
+    files = {"lab-up.sh": up, "lab-down.sh": down, "lab-rebuild.sh": rebuild, "lab-snapshot.sh": snap,
+             "lab-ssh.sh": sshs, "network.xml": lab_network_xml(), "README-LAB.md": lab_readme(distro)}
+    for n, _ip, _d in vms:
+        files[f"user-data-{n}.yaml"] = lab_user_data(n, distro, desktop)
+    files["lab-guide.py"] = lab_guide_py()
+    return files
+
+

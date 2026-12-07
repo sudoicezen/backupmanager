@@ -1,0 +1,272 @@
+    # ----- page actions -----
+    def _br_edit(self, job: dict) -> None:
+        r = job.get("retention", {})
+        fields = [
+            {"kind": "note", "value": f"[bold]{job['plan_id']}[/bold] → {job['uri']}"},
+            {"kind": "select", "id": "sched-preset", "label": "Schedule Preset:", "value": "CUSTOM",
+             "options": SCHEDULE_PRESETS},
+            {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar (manual = no timer):",
+             "value": job.get("schedule") or "manual"},
+            {"kind": "checkbox", "id": "timer_on", "value": bool(job.get("timer_enabled", True)),
+             "label": "▶ Run on this schedule (timer on) — untick to run it only by hand for now"},
+            *[{"kind": "input", "id": k, "label": f"{k.replace('-', ' ').capitalize()} (0 = not used):",
+               "value": str(r.get(k, 0))} for k in ("keep-last", "keep-hourly", "keep-daily", "keep-weekly",
+                                                     "keep-monthly", "keep-yearly")],
+            {"kind": "note", "value": "[dim]All zero = keep everything.[/dim]"},
+            {"kind": "textarea", "id": "maps", "label": "Folder mappings (host:snapshot path), one per line:",
+             "value": "\n".join(f"{m['host']}:{m['snap']}" for m in job.get("maps", []))},
+            {"kind": "input", "id": "excludes", "label": "Excludes (comma separated):",
+             "value": ", ".join(job.get("excludes", []))},
+            {"kind": "input", "id": "webhook", "label": "Discord webhook for failures (optional):",
+             "value": job.get("webhook", "")},
+            {"kind": "checkbox", "id": "prune", "value": job.get("prune_weekly", True), "label": "Prune weekly (Sunday)"},
+        ]
+        if len(br_dests(job)) > 1:
+            fields.append({"kind": "note", "value": "[bold]Destinations[/bold] — untick one to stop backing up there for "
+                                                    "now (its backups and settings stay). ✂️ Split (Enter on the plan) "
+                                                    "makes one its own plan again."})
+            fields += [{"kind": "checkbox", "id": f"dest{i}", "value": not d.get("disabled"),
+                        "label": f"{i + 1}. {d['uri']}   ({d['plan_id']})"} for i, d in enumerate(br_dests(job))]
+        draft = {"pre_steps": [dict(x) for x in job.get("pre_steps") or []], "pre_strict": bool(job.get("pre_strict"))}
+        fields.append(self._presteps_field("backrest", draft, lambda m: {
+            **job, "maps": [{"host": x["host"], "snap": x["container"]} for x in parse_mappings(m.collect()["maps"])[0]]}))
+
+        def validate(v: dict) -> str | None:
+            if len(br_dests(job)) > 1 and not any(v.get(f"dest{i}") for i in range(len(br_dests(job)))):
+                return "Keep at least one destination switched on (or turn the plan's timer off instead)."
+            for k in ("keep-last", "keep-hourly", "keep-daily", "keep-weekly", "keep-monthly", "keep-yearly"):
+                if not (v.get(k) or "0").isdigit():
+                    return "Retention values must be whole numbers."
+            maps, err = parse_mappings(v["maps"])
+            if err:
+                return err
+            for m in maps:
+                g = path_guard(m["container"])
+                if g and m["container"] not in ("/mnt", "/srv", "/media", "/opt"):
+                    return f"{m['container']}: {g}."
+            return webhook_problem(v.get("webhook", ""))
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            sched = v["sched-custom"].strip()
+            job["schedule"] = "" if sched.lower() in ("", "manual") else sched
+            job["timer_enabled"] = bool(v.get("timer_on", True))
+            job["retention"] = {k: int(v[k]) for k in ("keep-last", "keep-hourly", "keep-daily", "keep-weekly",
+                                                       "keep-monthly", "keep-yearly") if int(v.get(k) or 0)}
+            maps, _ = parse_mappings(v["maps"])
+            job["maps"] = [{"host": m["host"], "snap": m["container"]} for m in maps]
+            job["excludes"] = [e.strip() for e in v["excludes"].split(",") if e.strip()]
+            job["webhook"] = v.get("webhook", "").strip()
+            job["prune_weekly"] = bool(v["prune"])
+            if len(br_dests(job)) > 1:
+                for i, d in enumerate(br_dests(job)):
+                    d["disabled"] = not v.get(f"dest{i}")
+            job["pre_steps"], job["pre_strict"] = draft["pre_steps"], draft["pre_strict"]
+            install_pre_hook("backrest", job)
+            ok, msg = install_br_job(job, None)
+            save_state(self.state)
+            self.refresh_backrest_page()
+            self.set_status(("✅ " if ok else "❌ ") + msg)
+
+        self.push_screen(FormModal(f"✏️ Edit '{job['plan_id']}'", fields, "Save", "success", validate), go)
+
+    def _br_restore(self, job: dict) -> None:
+        fields = [
+            {"kind": "input", "id": "snap", "label": "Snapshot ID (see 📜 Snapshots) or 'latest':", "value": "latest"},
+            {"kind": "input", "id": "target", "label": "Restore into this folder:",
+             "value": str(HOME / f"restore-{job['name']}")},
+            {"kind": "input", "id": "include", "label": "Only this path inside the snapshot (optional, e.g. /sonarr):",
+             "value": ""},
+            {"kind": "note", "value": "[dim]Files come back under their snapshot paths, e.g. <folder>/sonarr/…, "
+                                      "owned as they were backed up. Copy what you need into place afterwards.[/dim]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            t = os.path.expanduser(v["target"].strip())
+            if not os.path.isabs(t):
+                return "Use a full path."
+            g = path_guard(t)
+            return f"Not into {t}: {g}." if g else None
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            t = os.path.expanduser(v["target"].strip())
+            args = ["--restore", v["snap"].strip() or "latest", t] + ([v["include"].strip()] if v["include"].strip() else [])
+            self._br_run_progress(job, f"♻️ Restoring {job['plan_id']} into {t}", args)
+
+        self.push_screen(FormModal(f"♻️ Restore '{job['plan_id']}'", fields, "Restore", "warning", validate, agree=True), go)
+
+    @work(group="br-run")
+    async def _br_run_progress(self, job: dict, title: str, args: list[str]) -> None:
+        """Run the root job script with the in-app progress window (restic progress lines, live log)."""
+        script = str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")
+        self.set_status(f"{title}…")
+        rc, _out = await self._run_backup_with_progress(
+            title, ["sudo", "-n", "env", "RESTIC_PROGRESS_FPS=0.5", "BM_MANUAL=1", "BM_UNLOCK=1", script, *args],
+            dict(os.environ), BR_LOG_DIR,
+            br_unit_base(job), True, job_key=f"br:{job['name']}" if not args else "", repair_key=f"br:{job['name']}")
+        self.refresh_backrest_page()
+        self.set_status(f"✅ {title} — done." if rc in (0, 3) else f"❌ {title} — failed (exit {rc}); see the window / log.")
+
+    def _br_real_paths(self, job: dict) -> None:
+        """Back up the real folders instead of showing them at Backrest's container paths. Nothing is uploaded
+        again (restic stores content, not paths); older snapshots stay and still restore to the right place."""
+        name = job.get("plan_id") or job["name"]
+        if job.get("real_paths"):
+            self._result("🔁 Real paths", True, f"'{name}' already backs up the real folders:\n  " +
+                         "\n  ".join(br_live_paths(job)))
+            return
+        maps = job.get("maps", [])
+        pairs = [(p, br_expand(p, maps)) for p in job.get("paths") or []]
+        missing = [p for p, r in pairs if not r]
+        if missing:
+            self._result("🔁 Real paths", False, "These plan folders aren't on — and don't contain — any folder "
+                         "mapped into the Backrest container, so there's no real path to switch to:\n  " +
+                         "\n  ".join(missing) + "\n\nAdd the mapping with ✏️ Edit… (container folder → folder on "
+                         "this computer), then try again.")
+            return
+        if not self._prime_sudo():
+            return
+        gone = [r for _p, rs in pairs for r in rs
+                if subprocess.run(["sudo", "-n", "test", "-e", r], capture_output=True).returncode]
+        if gone:
+            self._result("🔁 Real paths", False, "These folders don't exist on this computer, so the backup would "
+                         "fail:\n  " + "\n  ".join(gone) + "\n\nFix the mapping (✏️ Edit…) or create them first.")
+            return
+        body = ("New snapshots will hold the folders under their real names:\n" +
+                "\n".join(f"  {p}  →  {', '.join(rs)}" for p, rs in pairs) +
+                ("\n  (a folder made of several mounted folders becomes those folders — everything that was "
+                 "in it is still backed up)" if any(len(rs) > 1 or br_real_path(p, maps) is None
+                                                  for p, rs in pairs) else "") +
+                "\n\n• Nothing is uploaded again — restic keeps files by content, and all of it is already in the "
+                "repository. But the first run reads and checks every file once (there's no earlier snapshot "
+                "with these paths to compare with), so it takes about as long as reading the folders from disk."
+                "\n• Older snapshots stay exactly as they are and still restore to the right folders."
+                "\n• Retention keeps treating old and new snapshots as one history (same host and tag)."
+                "\n• Backrest itself can't continue this plan afterwards — if it still runs it, turn that plan off "
+                "there, or it keeps adding snapshots under the old paths.")
+
+        def go() -> None:
+            prev = json.loads(json.dumps(job))
+            for d in br_dests(job):     # a merged plan: every destination switches
+                d["real_paths"] = True
+            ok, msg = install_br_job(job, None)
+            if not ok:
+                job.clear()
+                job.update(prev)
+                install_br_job(job, None)
+                self._result("🔁 Real paths", False, f"Couldn't update the plan (nothing changed): {msg}")
+                return
+            save_state(self.state)
+            self.refresh_all()
+
+            def run() -> None:
+                self._br_run_progress(job, f"💾 First backup of {name} with real paths (reads every file once)", [])
+            self._menu_fns(f"🔁 '{name}' now backs up the real folders.", [
+                ("▶ Run the first backup now (recommended — the slow one, while you're watching)", run),
+                ("⏰ Let the timer do it at its next run", lambda: None)])
+        self._confirm(f"🔁 Switch '{name}' to the real paths?", body, "🔁 Switch", go, variant="warning")
+
+    def _handle_backrest_button(self, bid: str, forced: dict | None = None) -> bool:
+        if not bid.startswith("btn-br-"):
+            return False
+        if bid == "btn-br-import":
+            self._br_import()
+            return True
+        if bid == "btn-br-file":
+            self._br_import_file()
+            return True
+        if bid == "btn-br-refresh":
+            self.refresh_backrest_page()
+            return True
+        job = forced or self._br_selected()
+        if not job:
+            return True
+        base = br_unit_base(job)
+        script = str(ROOT_LIB_DIR / f"{base}.sh")
+        if bid in ("btn-br-run", "btn-br-dry", "btn-br-prune"):
+            if not self._prime_sudo():
+                return True
+            arg = {"btn-br-run": [], "btn-br-dry": ["--dry-run"], "btn-br-prune": ["--prune"]}[bid]
+            title = {"btn-br-run": f"💾 Backing up {job['plan_id']}", "btn-br-dry": f"🧪 Dry run of {job['plan_id']}",
+                     "btn-br-prune": f"🧹 Pruning the repository of {job['plan_id']}"}[bid]
+            self._br_run_progress(job, title, arg)
+        elif bid in ("btn-br-snaps", "btn-br-restore"):
+            self._br_pick_dest(job, f"📜 {job['plan_id']}: the snapshots of which destination?",
+                               self._open_snapshot_browser)
+        elif bid == "btn-br-snaps-text":
+            if not self._prime_sudo():
+                return True
+            self.set_status(f"📜 Reading the snapshots of {job['plan_id']}…")
+
+            def work_() -> None:
+                rc, out = _run_quiet(["sudo", "-n", script, "--snapshots"], timeout=600)
+                self.call_from_thread(self._show_text, f"📜 Snapshots — {job['plan_id']}",
+                                      out.strip() or f"restic exited {rc} with no output.")
+                self.call_from_thread(self.set_status, "" if rc == 0 else "⚠️ Couldn't list the snapshots.")
+
+            self.run_worker(work_, thread=True, group="backrest")
+        elif bid == "btn-br-retprev":
+            self._retention_preview("backrest", job)
+        elif bid == "btn-br-limits":
+            self._limits_dialog("backrest", job)
+        elif bid == "btn-br-drill":
+            self._drill_dialog("backrest", job)
+        elif bid == "btn-br-unlock":
+            self._unlock_dialog("backrest", job)
+        elif bid == "btn-br-repair":
+            self._repair_dialog("backrest", job)
+        elif bid == "btn-br-userconf":
+            self._br_use_user_conf(job)
+        elif bid == "btn-br-realpaths":
+            self._br_real_paths(job)
+        elif bid == "btn-br-presteps":
+            self._presteps_dialog("backrest", job)
+        elif bid == "btn-br-check":
+            self._check_dialog("backrest", job)
+        elif bid == "btn-br-key":
+            places = []
+            for d in br_dests(job):     # a merged plan: every destination
+                ctx = self._restic_ctx_for_br(d)
+                places.append({"label": d["uri"], "repo": d["uri"], "pass_file": ctx["pass_file"], "sudo": True,
+                               "env": ctx["env"]})
+            self._restic_key_dialog(f"migrated plan '{job['plan_id']}'", places)
+        elif bid == "btn-br-edit":
+            self._br_edit(job)
+        elif bid == "btn-br-timer":
+            if not job.get("schedule"):
+                self.set_status("This plan has no schedule — ✏️ Edit to set one.")
+                return True
+            if not self._prime_sudo():
+                return True
+            on = run_systemctl_system_active(f"{base}.timer")
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "disable" if on else "enable", "--now", f"{base}.timer"],
+                                 timeout=30)
+            job["timer_enabled"] = not on
+            save_state(self.state)
+            self.refresh_backrest_page()
+            self.set_status((f"⏸ Timer off for {job['plan_id']}." if on else f"▶ Timer on for {job['plan_id']}.")
+                            if rc == 0 else f"❌ {out.strip()[-200:]}")
+        elif bid == "btn-br-log":
+            log = self._br_last_log(job)
+            if not log:
+                self.set_status("No runs yet.")
+            else:
+                text, err = read_root_file(str(log))
+                self._show_text(f"📄 {log.name}", (text or err)[-20000:])
+        elif bid == "btn-br-del":
+            def go() -> None:
+                if not self._prime_sudo():
+                    return
+                remove_br_job(job)
+                self.state["backrest_jobs"] = [j for j in self._br_jobs() if j is not job]
+                save_state(self.state)
+                self.refresh_backrest_page()
+                self.set_status(f"✅ Removed the job for {job['plan_id']}. Its snapshots stay in the repository.")
+
+            self._confirm(f"Remove the job for '{job['plan_id']}'?", "Removes the timer, script and stored password. "
+                          "The repository and all snapshots are kept.", "Remove", go, footer=AGREE_RESTORABLE)
+        return True
+

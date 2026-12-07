@@ -1,0 +1,1397 @@
+# =========================================================================================
+# --- CONFIG BACKUP & RESTORE (everything this tool creates or relies on) ---
+# =========================================================================================
+CFGBAK_FORMAT = 1
+CFGBAK_PREFIX = "backupmanager-config-"
+CFGBAK_DEFAULT_DIR = HOME / "backupmanager-config-backups"
+CFGBAK_REFERENCE_DIR = HOME / "backupmanager-restored-reference"
+
+# (id, label, restored automatically?)
+CFGBAK_CATEGORIES: list[tuple[str, str]] = [
+    ("app", "backupmanager settings & job list"),
+    ("secrets", "Backup repository passwords (restic / borg / kopia keyfiles)"),
+    ("kopia", "Kopia repository connection files"),
+    ("rclone", "rclone remotes (rclone.conf)"),
+    ("units", "systemd user units (mounts, sync daemon, backup timers)"),
+    ("scripts", "Generated scripts in ~/scripts"),
+    ("ssh", "SSH client config, known_hosts & authorized_keys"),
+    ("sshkeys", "SSH key pairs (private keys!)"),
+    ("system", "Snapshot schedules & system mount units (root files)"),
+    ("reference", "/etc/fstab (saved for reference, never written back)"),
+]
+CFGBAK_CATEGORY_LABEL = dict(CFGBAK_CATEGORIES)
+CFGBAK_SENSITIVE = {"secrets", "rclone", "sshkeys", "kopia"}
+# Text files whose contents may hold the old home folder path (rewritten if the username changed).
+CFGBAK_REMAP_CATS = {"app", "units", "scripts", "kopia", "ssh", "system", "rclone"}
+
+
+def rclone_config_path() -> Path:
+    if shutil.which("rclone"):
+        try:
+            res = subprocess.run(["rclone", "config", "file"], capture_output=True, text=True, timeout=10)
+            for line in reversed(res.stdout.splitlines()):
+                line = line.strip()
+                if line.startswith("/"):
+                    return Path(line)
+        except Exception:
+            pass
+    env = os.environ.get("RCLONE_CONFIG")
+    if env:
+        return Path(env).expanduser()
+    return HOME / ".config" / "rclone" / "rclone.conf"
+
+
+def _portable_path(p: Path) -> str:
+    """Home-relative paths are stored as ~/... so a restore works under another username."""
+    try:
+        return "~/" + str(p.relative_to(HOME))
+    except ValueError:
+        return str(p)
+
+
+def _cfgbak_unit_enabled(unit: str, system: bool = False) -> str:
+    cmd = ["systemctl"] + ([] if system else ["--user"]) + ["is-enabled", unit]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        return (res.stdout.strip().splitlines() or ["unknown"])[0]
+    except Exception:
+        return "unknown"
+
+
+# The standalone restore script (also tools/backupmanager-restore.sh in the repository). It's written next to every
+# config backup and inside it, so the setup can be rebuilt with plain bash — backupmanager isn't needed.
+RESTORE_KIT_NAME = "backupmanager-restore.sh"
+RESTORE_KIT_SH = r'''#!/usr/bin/env bash
+# =====================================================================================================
+#  backupmanager-restore.sh — rebuild this computer's backups, syncs and mounts from a config backup,
+#  WITHOUT backupmanager. Plain bash + standard tools (tar, python3; gpg only for encrypted archives).
+#
+#    bash backupmanager-restore.sh                      newest backupmanager-config-*.tar.gz[.gpg] next to it
+#    bash backupmanager-restore.sh ARCHIVE              a specific archive (local file, or remote:path if rclone
+#                                                       is already set up)
+#    options:  --yes        don't ask (installs programs, restores settings, enables timers / mounts)
+#              --data       also put your DATA back from the newest backup of every job (asks "I agree" first)
+#              --dry-run    only show what would be done
+#              --from=local | --from=cloud   jobs that back up to several places: restore from a local / USB
+#                           drive, or from the cloud (default: the destination you marked as preferred in
+#                           backupmanager, else the first one that's connected; without --yes it asks)
+#
+#  What it does, in order — every step is shown before it runs and can be skipped:
+#    1. unpacks the archive (asks for the passphrase if it's encrypted)
+#    2. installs the programs the jobs use (rclone, restic, borg, fuse…) with your package manager
+#    3. puts every file back: rclone remotes, repository passwords, scripts, systemd units, SSH config & keys,
+#       root scripts / units — an existing file that differs is kept as <name>.before-restore-<date>
+#    4. adds the fstab lines and crontab lines that are missing (shown first, never replaces the file)
+#    5. creates mount points, reloads systemd and turns on the timers / mounts that were on
+#    6. (--data, or if you say yes) restores the newest backup of each job to where its files were
+#
+#  Nothing in here is specific to one computer: it reads everything from the archive. It's written next to
+#  every config backup, so it's there when you need it. Source: github.com/sudoicezen/backupmanager
+# =====================================================================================================
+set -o pipefail
+YES=0; DATA=0; DRY=0; ARCHIVE=""; FROM=""
+for a in "$@"; do
+    case "$a" in
+        --yes|-y) YES=1 ;;
+        --data) DATA=1 ;;
+        --dry-run|-n) DRY=1 ;;
+        --from=*) FROM="${a#--from=}" ;;
+        -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+        *) ARCHIVE="$a" ;;
+    esac
+done
+STAMP=$(date +%Y%m%d-%H%M%S)
+B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; N=$'\e[0m'
+[ -t 1 ] || { B=; G=; Y=; R=; N=; }
+say()  { printf '%s\n' "$*"; }
+step() { printf '\n%s== %s ==%s\n' "$B" "$*" "$N"; }
+ok()   { printf '%s✔%s %s\n' "$G" "$N" "$*"; }
+warn() { printf '%s!%s %s\n' "$Y" "$N" "$*"; }
+die()  { printf '%s✘ %s%s\n' "$R" "$*" "$N" >&2; exit 1; }
+ask()  {   # ask "question" [default y|n]
+    local def="${2:-y}" r
+    if [ "$YES" = 1 ]; then return 0; fi
+    read -r -p "$1 [$([ "$def" = y ] && echo Y/n || echo y/N)] " r </dev/tty || r=""
+    r="${r:-$def}"; [[ "$r" =~ ^[Yy] ]]
+}
+run()  { if [ "$DRY" = 1 ]; then say "   would run: $*"; else "$@"; fi; }
+SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo"
+asroot() { if [ "$DRY" = 1 ]; then say "   would run as root: $*"; else $SUDO "$@"; fi; }
+
+# ---------- 0. the package manager ----------
+PM=""
+for p in apt-get dnf zypper pacman apk; do command -v "$p" >/dev/null 2>&1 && { PM=$p; break; }; done
+pkg_install() {   # pkg_install name… (best effort, one at a time so one missing name doesn't stop the rest)
+    local p
+    for p in "$@"; do
+        case "$PM" in
+            apt-get) asroot env DEBIAN_FRONTEND=noninteractive apt-get install -y "$p" ;;
+            dnf) asroot dnf install -y "$p" ;;
+            zypper) asroot zypper --non-interactive install "$p" ;;
+            pacman) asroot pacman -S --noconfirm --needed "$p" ;;
+            apk) asroot apk add "$p" ;;
+            *) warn "No known package manager — install $p yourself."; return 1 ;;
+        esac || warn "Couldn't install $p."
+    done
+}
+need() {   # need COMMAND PACKAGE — install if missing
+    command -v "$1" >/dev/null 2>&1 && return 0
+    say "   $1 isn't installed — installing $2…"
+    [ "$PM" = apt-get ] && [ -z "$APT_UPDATED" ] && { asroot apt-get update -qq; APT_UPDATED=1; }
+    pkg_install "$2"
+    command -v "$1" >/dev/null 2>&1
+}
+need python3 python3 || die "python3 is needed to read the archive's list of files."
+
+# ---------- 1. find and unpack the archive ----------
+step "1. The config backup"
+HERE=$(cd "$(dirname "$0")" && pwd)
+if [ -z "$ARCHIVE" ]; then
+    ARCHIVE=$(ls -1t "$HERE"/backupmanager-config-*.tar.gz* "$PWD"/backupmanager-config-*.tar.gz* \
+              "$HOME"/backupmanager-config-backups/backupmanager-config-*.tar.gz* 2>/dev/null | head -n 1)
+    [ -n "$ARCHIVE" ] || die "No backupmanager-config-*.tar.gz found next to this script — pass the archive's path."
+fi
+WORK=$(mktemp -d /tmp/bm-restore-XXXXXX) || die "mktemp failed"
+chmod 700 "$WORK"
+trap 'rm -rf "$WORK"' EXIT
+if [[ "$ARCHIVE" == *:* && ! -e "$ARCHIVE" ]]; then
+    command -v rclone >/dev/null 2>&1 || die "$ARCHIVE looks like an rclone remote, but rclone isn't set up here. Download the archive (e.g. from the provider's website) and pass the file instead."
+    say "Downloading $ARCHIVE…"
+    rclone copyto "$ARCHIVE" "$WORK/$(basename "$ARCHIVE")" || die "Download failed."
+    ARCHIVE="$WORK/$(basename "$ARCHIVE")"
+fi
+[ -f "$ARCHIVE" ] || die "$ARCHIVE not found."
+say "Using: $ARCHIVE"
+TAR="$ARCHIVE"
+if [ "$(head -c 2 "$ARCHIVE" | od -An -tx1 | tr -d ' \n')" != "1f8b" ]; then
+    need gpg gnupg || need gpg gpg || die "gpg is needed to decrypt this archive."
+    say "The archive is encrypted — enter the passphrase you chose when it was made."
+    gpg --quiet --pinentry-mode loopback --no-symkey-cache -o "$WORK/config.tar.gz" -d "$ARCHIVE" </dev/tty || die "Couldn't decrypt (wrong passphrase?)."
+    TAR="$WORK/config.tar.gz"
+fi
+mkdir "$WORK/x"
+tar -xzf "$TAR" -C "$WORK/x" || die "The archive is damaged (tar failed)."
+[ -f "$WORK/x/manifest.json" ] || die "No manifest.json inside — is this a backupmanager config backup?"
+X="$WORK/x"
+
+# One python helper reads manifest.json and the saved settings; bash does the work.
+cat > "$WORK/h.py" <<'PY'
+import json, os, sys, shlex
+X = sys.argv[1]; cmd = sys.argv[2]
+man = json.load(open(os.path.join(X, "manifest.json")))
+HOME = os.path.expanduser("~")
+def real(p): return HOME + p[1:] if p.startswith("~/") else p
+def pfile(j):   # the job's password file (the default place when none was chosen)
+    return real(j.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
+def state():
+    for f in man["files"]:
+        if f["path"].endswith("/backupmanager/state.json") or f["path"].endswith("/rclone-tui/state.json"):
+            try: return json.load(open(os.path.join(X, f["member"])))
+            except Exception: pass
+    return {}
+if cmd == "info":
+    st = state()
+    print(f"Made {man.get('created','?')} on {man.get('hostname','?')} (user {man.get('user','?')}, home {man.get('home','?')}), backupmanager {man.get('app_version','?')}")
+    print(f"{len(man['files'])} files. Jobs: {len(st.get('restic_jobs',[]))} restic, {len(st.get('backup_jobs',[]))} borg/kopia/tar, "
+          f"{len(st.get('backrest_jobs',[]))} Backrest plans, {len(st.get('syncs',[]))} syncs, {len(st.get('mounts',[]))} mounts, "
+          f"{len(st.get('snapshot_jobs',[]))} snapshot schedules")
+elif cmd == "files":   # member \t real path \t mode \t root \t category
+    for f in man["files"]:
+        print("\t".join([f["member"], real(f["path"]), oct(f.get("mode") or 0o600)[2:], "1" if f.get("root") else "0", f.get("cat","")]))
+elif cmd == "units":   # unit \t system? \t enabled-state
+    for f in man["files"]:
+        if f.get("unit"):
+            print("\t".join([f["unit"], "1" if f.get("root") else "0", f.get("enabled") or ""]))
+elif cmd == "oldhome":
+    print(man.get("home",""))
+elif cmd == "tools":
+    st = state(); names = {os.path.basename(f["path"]) for f in man["files"]}
+    need = set()
+    if any(n == "rclone.conf" for n in names) or st.get("mounts") or st.get("syncs"): need.add("rclone")
+    if st.get("restic_jobs") or st.get("backrest_jobs"): need.add("restic")
+    eng = {j.get("engine","borg") for j in st.get("backup_jobs",[])}
+    need |= eng & {"borg", "kopia"}
+    if st.get("mounts"): need.add("fuse")
+    if any(s.get("tool") == "rsync" for s in st.get("syncs",[])): need.add("rsync")
+    print(" ".join(sorted(need)))
+elif cmd == "mountpoints":
+    for m in state().get("mounts", []):
+        if m.get("mount_point"): print(real(m["mount_point"]) if m["mount_point"].startswith("~") else m["mount_point"])
+elif cmd == "datajobs":   # one line per (job, destination): key kind name what n repo label ok pref cmd
+    import re
+    st = state()
+    def q(s): return shlex.quote(str(s))
+    def slug(t): return (re.sub(r"[^A-Za-z0-9_-]+", "-", t or "").strip("-_").lower()[:48].strip("-_") or "repo")
+    def where(loc):
+        s = loc[7:] if loc.startswith("rclone:") else loc
+        if s.startswith(("/", "~")):
+            p = real(s) if s.startswith("~") else s
+            ok = os.path.exists(p)
+            kind = "USB / external drive" if p.startswith(("/media/", "/run/media/", "/mnt/")) else "local disk"
+            return kind + ("" if ok else " (not connected)"), ok, True
+        if s.startswith(("sftp:", "ssh://", "rest:")):
+            return "server", True, False
+        return "cloud: " + s.split(":", 1)[0], True, False
+    def find_crumb(cid):
+        """A USB drive / disk that's mounted somewhere else now: look for its breadcrumb file."""
+        for root in ("/media", "/run/media", "/mnt", "/srv", HOME):
+            for dp, ds, fs in os.walk(root):
+                if dp.count("/") - root.count("/") >= 5:
+                    ds[:] = []
+                ds[:] = [d for d in ds if d not in (".cache", "node_modules", ".git", "data", "keys", "snapshots")]
+                if ".backupmanager-crumb.json" in fs:
+                    try:
+                        if json.load(open(os.path.join(dp, ".backupmanager-crumb.json"))).get("id") == cid:
+                            return dp
+                    except Exception:
+                        pass
+        return None
+    def emit(kind, j, repos, cmdf, what):
+        pref = j.get("restore_pref") if isinstance(j.get("restore_pref"), int) else 0
+        crumbs = {c.get("path"): c.get("id") for c in j.get("crumbs") or []}
+        for i, r in enumerate(repos, 1):
+            rp = real(r["repo"]) if r["repo"].startswith("~") else r["repo"]
+            moved = ""
+            if rp.startswith("/") and not os.path.exists(rp) and crumbs.get(rp):
+                hit = find_crumb(crumbs[rp])
+                if hit:
+                    r = dict(r, repo=hit)
+                    moved = f" — found by its breadcrumb (was {rp})"
+            label, ok, local = where(r["repo"])
+            label += moved
+            print("\t".join([f"{kind}:{j['name']}", kind, j.get("plan_id") or j["name"], what, str(i), r["repo"],
+                             label, "1" if ok else "0", "1" if i == pref else "0", "1" if local else "0",
+                             cmdf(i, r)]))
+    for j in st.get("restic_jobs", []):
+        repos = [{"repo": j["repo"], "password_file": j.get("password_file")}] + list(j.get("extra_repos") or [])
+        srcs = j.get("sources") or [j.get("source", "")]
+        def c(i, r, j=j):
+            tag = j["name"] if r.get("mode") == "copy" or not r.get("tag") else r["tag"]
+            pf = real(r.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
+            return f"RESTIC_PASSWORD_FILE={q(pf)} restic -r {q(r['repo'])} restore latest --tag {q(tag)} --target /"
+        emit("restic", j, repos, c, ", ".join(srcs) or "-")
+    for j in st.get("backup_jobs", []):
+        eng = j.get("engine", "borg"); srcs = j.get("sources") or [j.get("source", "")]
+        repos = [{"repo": j["repo"], "password_file": j.get("password_file")}] + list(j.get("extra_repos") or [])
+        def c(i, r, j=j, eng=eng, srcs=srcs):
+            pf = real(r.get("password_file") or j.get("password_file") or
+                      f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
+            if eng == "borg":
+                pre = r.get("tag") or j["name"]
+                return (f"export BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf))} BORG_RELOCATED_REPO_ACCESS_IS_OK=yes; "
+                        f"A=$(borg list --short {q(r['repo'])} | grep -E {q('^' + pre + '-')} | tail -n 1); "
+                        f"[ -n \"$A\" ] && cd / && borg extract --list {q(r['repo'])}::\"$A\"")
+            if eng == "kopia":
+                base = os.path.join(HOME, ".config/backupmanager/kopia")
+                cfg = os.path.join(base, j["name"] + ".config") if i == 1 else \
+                    os.path.join(base, f"{j['name']}--{slug(r['repo'])}.config")
+                return "; ".join(f"export KOPIA_PASSWORD=\"$(cat {q(pf)})\"; "
+                                 f"ID=$(kopia --config-file {q(cfg)} snapshot list {q(s)} --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[-1][\"id\"] if d else \"\")'); "
+                                 f"[ -n \"$ID\" ] && kopia --config-file {q(cfg)} snapshot restore \"$ID\" {q(s)}" for s in srcs)
+            pre = r.get("tag") or j["name"]
+            return f"echo 'tar job: extract the newest {pre}-*.tar* from {r['repo']} with: tar -xpf FILE -C /'"
+        emit(eng, j, repos, c, ", ".join(srcs) or "-")
+    for j in st.get("backrest_jobs", []):
+        pf = f"/etc/backupmanager/backrest/{j['name']}.pass"
+        tag = (j.get("tags") or [""])[0]
+        base = f"sudo env RESTIC_PASSWORD_FILE={q(pf)} restic -r {q(j['uri'])}"
+        if j.get("real_paths") or not j.get("maps"):
+            cmd = f"{base} restore latest --host {q(j.get('host', ''))} --tag {q(tag)} --target /"
+        else:
+            cmd = "; ".join(f"{base} restore latest:{q(m['snap'])} --host {q(j.get('host', ''))} --tag {q(tag)} --target {q(m['host'])}"
+                            for m in j["maps"])
+        emit("backrest", j, [{"repo": j["uri"]}], lambda i, r, cmd=cmd: cmd,
+             ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j.get("paths", [])))
+PY
+H() { python3 "$WORK/h.py" "$X" "$@"; }
+H info
+ask "Rebuild this computer's backup setup from it?" y || exit 0
+
+# ---------- 2. programs ----------
+step "2. Programs the jobs use"
+TOOLS=$(H tools)
+say "Needed: ${TOOLS:-nothing special}"
+if [ -n "$TOOLS" ] && ask "Install the missing ones (with $PM, needs sudo)?" y; then
+    for t in $TOOLS; do
+        case "$t" in
+            rclone) need rclone rclone ;;
+            restic) need restic restic ;;
+            borg) need borg borgbackup || need borg borg ;;
+            kopia) command -v kopia >/dev/null 2>&1 || warn "Kopia isn't in most distributions — install it from https://kopia.io/docs/installation/" ;;
+            rsync) need rsync rsync ;;
+            fuse) command -v fusermount3 >/dev/null 2>&1 || command -v fusermount >/dev/null 2>&1 || pkg_install fuse3 ;;
+        esac
+    done
+    ok "Programs checked (anything that failed is listed above)."
+fi
+
+# ---------- 3. files ----------
+step "3. Settings, passwords, scripts and service files"
+OLDHOME=$(H oldhome)
+NF=0; KEPT=0
+while IFS=$'\t' read -r member dest mode root cat; do
+    [ "$cat" = reference ] && continue             # /etc/fstab: only the missing lines are added (step 4)
+    src="$X/$member"; [ -f "$src" ] || continue
+    # files from another home folder (new username): fix the paths inside text files
+    if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ] && [[ "$cat" != secrets && "$cat" != sshkeys ]] && grep -Iq . "$src" 2>/dev/null; then
+        sed -i "s#${OLDHOME}#${HOME}#g" "$src"
+    fi
+    if [ "$root" = 1 ]; then
+        if $SUDO test -f "$dest" && ! $SUDO cmp -s "$src" "$dest"; then asroot cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi
+        asroot install -D -m "$mode" "$src" "$dest"
+    else
+        if [ -f "$dest" ] && ! cmp -s "$src" "$dest"; then run cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi
+        run install -D -m "$mode" "$src" "$dest"
+    fi
+    NF=$((NF+1))
+done < <(H files)
+ok "$NF file(s) put back$([ $KEPT -gt 0 ] && echo " — $KEPT different file(s) kept as *.before-restore-$STAMP")."
+[ -d "$HOME/.ssh" ] && run chmod 700 "$HOME/.ssh"
+
+# ---------- 4. fstab and crontab ----------
+step "4. /etc/fstab and crontab (only lines that are missing)"
+FSTAB=$(find "$X/files/root/etc" -maxdepth 1 -name fstab 2>/dev/null | head -n 1)
+if [ -n "$FSTAB" ]; then
+    MISSING=$(grep -vE '^\s*(#|$)' "$FSTAB" | while IFS= read -r l; do
+        set -- $l; [ -n "$2" ] || continue
+        [ "$2" = / ] || [ "$2" = /boot ] || [ "$2" = /boot/efi ] || [ "$2" = none ] || [ "$3" = swap ] && continue
+        grep -qE "^[^#]*[[:space:]]$(printf '%s' "$2" | sed 's/[.[\*^$/]/\\&/g')[[:space:]]" /etc/fstab || printf '%s\n' "$l"
+    done)
+    if [ -n "$MISSING" ]; then
+        say "These mounts were in the old /etc/fstab but aren't in this one:"; say "$MISSING" | sed 's/^/    /'
+        warn "Disks are matched by UUID / LABEL — check the devices exist here (lsblk -f) before adding them."
+        if ask "Add them to /etc/fstab (the current file is kept as /etc/fstab.before-restore-$STAMP)?" n; then
+            asroot cp -p /etc/fstab "/etc/fstab.before-restore-$STAMP"
+            printf '\n# added by backupmanager-restore.sh %s\n%s\n' "$STAMP" "$MISSING" | asroot tee -a /etc/fstab >/dev/null
+            say "$MISSING" | awk '{print $2}' | while read -r mp; do asroot mkdir -p "$mp"; done
+            asroot systemctl daemon-reload
+            ok "Added. They mount at the next start, or now with: sudo mount -a"
+        fi
+    else
+        ok "Nothing missing in /etc/fstab."
+    fi
+fi
+for who in user root; do
+    CT="$X/extra/crontab-$who"
+    [ -s "$CT" ] || continue
+    if ! command -v crontab >/dev/null 2>&1; then
+        need crontab cron || need crontab cronie || { warn "No crontab here — add these $who lines by hand:"; sed 's/^/    /' "$CT"; continue; }
+    fi
+    if [ "$who" = root ]; then CUR=$($SUDO crontab -l 2>/dev/null); else CUR=$(crontab -l 2>/dev/null); fi
+    ADD=$(grep -vE '^\s*(#|$)' "$CT" | while IFS= read -r l; do grep -qxF -- "$l" <<<"$CUR" || printf '%s\n' "$l"; done)
+    [ -n "$ADD" ] || continue
+    say "Missing from the $who crontab:"; say "$ADD" | sed 's/^/    /'
+    if ask "Add them?" y; then
+        if [ "$who" = root ]; then { [ -n "$CUR" ] && printf '%s\n' "$CUR"; printf '%s\n' "$ADD"; } | asroot crontab -
+        else { [ -n "$CUR" ] && printf '%s\n' "$CUR"; printf '%s\n' "$ADD"; } | run crontab -; fi \
+            && ok "$who crontab updated." || warn "Couldn't update the $who crontab."
+    fi
+done
+
+# ---------- 5. turn things on ----------
+step "5. Mount points, timers and mounts"
+H mountpoints | while read -r mp; do [ -n "$mp" ] && run mkdir -p "$mp"; done
+run systemctl --user daemon-reload 2>/dev/null
+asroot systemctl daemon-reload 2>/dev/null
+ON=0
+while IFS=$'\t' read -r unit sys state; do
+    [ "$state" = enabled ] || continue
+    if [ "$sys" = 1 ]; then asroot systemctl enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || warn "Couldn't start $unit (sudo systemctl status $unit)"
+    else run systemctl --user enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || warn "Couldn't start $unit (systemctl --user status $unit)"; fi
+done < <(H units)
+ok "$ON timer(s) / mount(s) / service(s) turned on, as they were."
+if command -v loginctl >/dev/null 2>&1 && [ ! -e "/var/lib/systemd/linger/$(id -un)" ]; then
+    warn "Timers run while you're logged in. To run them even when you aren't: loginctl enable-linger"
+fi
+
+# ---------- 6. data ----------
+step "6. Your data (optional)"
+JOBS=$(H datajobs)
+if [ -z "$JOBS" ]; then
+    say "No backup jobs in this archive."
+else
+    say "Each job's newest backup can be put back where its files were:"
+    if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ]; then
+        warn "The backups hold paths under $OLDHOME (the old home folder) — that's where restored files land; move them to $HOME afterwards."
+    fi
+    KEYS=$(cut -f1 <<<"$JOBS" | awk '!seen[$0]++')
+    while IFS= read -r key; do
+        first=$(awk -F'\t' -v k="$key" '$1==k' <<<"$JOBS" | head -n 1)
+        IFS=$'\t' read -r _k kind name what _rest <<<"$first"
+        say "    • $kind '$name': $what"
+        awk -F'\t' -v k="$key" '$1==k { printf "        %s. %s  (%s)%s\n", $5, $6, $7, ($9=="1" ? "  ★ preferred" : "") }' <<<"$JOBS"
+    done <<<"$KEYS"
+    if [ "$DATA" = 1 ] || { [ "$YES" = 0 ] && ask "Restore the data now?" n; }; then
+        warn "This writes the backed-up files over whatever is at those paths now (newer files there are replaced)."
+        if [ "$YES" = 0 ] || [ "$DATA" = 1 ]; then
+            read -r -p "Type I agree to continue: " AG </dev/tty || AG=""
+            [ "$(printf '%s' "$AG" | tr 'A-Z' 'a-z' | xargs)" = "i agree" ] || { say "Skipped."; KEYS=""; }
+        fi
+        while IFS= read -r key; do
+            [ -n "$key" ] || continue
+            mapfile -t L < <(awk -F'\t' -v k="$key" '$1==k' <<<"$JOBS")
+            IFS=$'\t' read -r _k kind name what _n _r _l _o _p _loc _c <<<"${L[0]}"
+            # which destination: --from, then the preferred one, then the first that's connected
+            DEF=""
+            for line in "${L[@]}"; do
+                IFS=$'\t' read -r _k _kd _nm _w n repo label ok pref loc cmd <<<"$line"
+                [ "$ok" = 1 ] || continue
+                if [ "$FROM" = local ] && [ "$loc" = 1 ]; then DEF=$n; break; fi
+                if [ "$FROM" = cloud ] && [ "$loc" = 0 ]; then DEF=$n; break; fi
+            done
+            if [ -z "$DEF" ]; then
+                for line in "${L[@]}"; do IFS=$'\t' read -r _k _kd _nm _w n _r _l ok pref _x _c <<<"$line"; [ "$pref" = 1 ] && [ "$ok" = 1 ] && { DEF=$n; break; }; done
+            fi
+            if [ -z "$DEF" ]; then
+                for line in "${L[@]}"; do IFS=$'\t' read -r _k _kd _nm _w n _r _l ok _p _x _c <<<"$line"; [ "$ok" = 1 ] && { DEF=$n; break; }; done
+            fi
+            DEF=${DEF:-1}
+            CH=$DEF
+            if [ "$YES" = 0 ]; then
+                ask "Restore $kind '$name' ($what)?" y || continue
+                if (( ${#L[@]} > 1 )); then
+                    say "  From which destination?"
+                    for line in "${L[@]}"; do
+                        IFS=$'\t' read -r _k _kd _nm _w n repo label ok pref _x _c <<<"$line"
+                        say "    $n) $repo  ($label)$([ "$pref" = 1 ] && echo "  ★ preferred")$([ "$n" = "$DEF" ] && echo "  ← default")"
+                    done
+                    read -r -p "  Number [$DEF]: " CH </dev/tty || CH=""
+                    CH=${CH:-$DEF}
+                fi
+            fi
+            cmd=""
+            for line in "${L[@]}"; do
+                IFS=$'\t' read -r _k _kd _nm _w n repo label ok pref _x c <<<"$line"
+                [ "$n" = "$CH" ] && { cmd=$c; src=$repo; }
+            done
+            [ -n "$cmd" ] || { warn "No destination $CH for $name — skipped."; continue; }
+            say "--- $kind '$name' from $src ---"
+            if [ "$DRY" = 1 ]; then say "   would run: $cmd"; else bash -c "$cmd" && ok "$name restored." || warn "$name: the restore reported a problem (see above)."; fi
+        done <<<"$KEYS"
+    fi
+fi
+
+step "Done"
+say "Your backups, syncs and mounts are set up again. Check them with:"
+say "    systemctl --user list-timers         systemctl --user --failed"
+say "Want the app back too?  git clone https://github.com/sudoicezen/backupmanager && python3 backupmanager/backupmanager.py"
+'''
+
+
+def write_restore_kit(folder: Path) -> Path:
+    p = Path(folder) / RESTORE_KIT_NAME
+    p.write_text(RESTORE_KIT_SH)
+    p.chmod(0o755)
+    return p
+
+
+def related_crontab(root: bool = False) -> str:
+    """The crontab lines that run backupmanager's scripts (for the standalone restore)."""
+    rc, out = _run_quiet((["sudo", "-n"] if root else []) + ["crontab", "-l"], timeout=15)
+    if rc != 0:
+        return ""
+    keys = (str(SCRIPTS_DIR), str(ROOT_LIB_DIR), "backupmanager", "rclone-sync-", "restic-backup-", "-backup-")
+    return "".join(l + "\n" for l in out.splitlines() if l.strip() and not l.lstrip().startswith("#")
+                   and any(k in l for k in keys))
+
+
+def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[dict]:
+    """Every file backupmanager created or depends on, grouped by category.
+
+    Not included on purpose: the Python venv (rebuilt automatically), logs, bisync 'initialized'
+    markers (rclone's own bisync listings live elsewhere, so a restored marker would make the
+    first bisync fail instead of doing the needed --resync), and *.bak / *.tmp leftovers.
+    """
+    found: dict[str, dict] = {}
+
+    def add(cat: str, p: Path, root: bool = False, unit: str | None = None) -> None:
+        try:
+            if not p.is_file():
+                return
+            st = p.stat()
+        except OSError:
+            return
+        key = str(p)
+        if key in found:
+            return
+        found[key] = {"cat": cat, "path": key, "size": st.st_size, "mode": st.st_mode & 0o7777,
+                      "root": root, "unit": unit, "readable": os.access(p, os.R_OK)}
+
+    skip_dirs = {"venv", "bisync-initialized", "__pycache__"}
+    if CONFIG_DIR.is_dir():
+        for dirpath, dirnames, filenames in os.walk(CONFIG_DIR):
+            rel_parts = Path(dirpath).relative_to(CONFIG_DIR).parts
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+            for fn in filenames:
+                if fn.endswith((".tmp", ".lock", ".log")) or fn.startswith("state.corrupt-") or ".bak-" in fn:
+                    continue
+                top = rel_parts[0] if rel_parts else ""
+                cat = {"restic-secrets": "secrets", "kopia": "kopia"}.get(top, "app")
+                if top == "" and fn.endswith(".pass"):
+                    cat = "secrets"
+                add(cat, Path(dirpath) / fn)
+
+    add("rclone", rclone_conf or rclone_config_path())
+
+    unit_patterns = ("rclone-mount-*.service", "rclone-sync.service", "rclone-copy*.service",
+                     "rclone-copy*.timer", "*-backup-*.service", "*-backup-*.timer", "rclone-sync-*.service",
+                     "rclone-sync-*.timer", "rclone-sync-*.path", "backupmanager-*.service", "backupmanager-*.timer")
+    if SYSTEMD_USER_DIR.is_dir():
+        for pat in unit_patterns:
+            for p in SYSTEMD_USER_DIR.glob(pat):
+                add("units", p, unit=p.name)
+    for m in state.get("mounts", []) + state.get("discovered_sync_units", []):
+        up = m.get("unit_path")
+        if not up:
+            continue
+        if m.get("scope", "user") == "system":
+            add("system", Path(up), root=True, unit=Path(up).name)
+        else:
+            add("units", Path(up), unit=Path(up).name)
+
+    if SCRIPTS_DIR.is_dir():
+        for pat in ("rclone-*.sh", "*-backup-*.sh", "backupmanager-*.sh"):
+            for p in SCRIPTS_DIR.glob(pat):
+                add("scripts", p)
+    for j in state.get("syncs", []):  # sync scripts can live in a folder of the user's choosing
+        if j.get("script_path"):
+            sp = Path(j["script_path"])
+            add("system" if sp.parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR) else "scripts", sp,
+                root=sp.parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR))
+
+    for name in ("config", "known_hosts", "authorized_keys"):
+        add("ssh", SSH_DIR / name)
+    key_files: set[Path] = set()
+    if SSH_DIR.is_dir():
+        for pub in SSH_DIR.glob("*.pub"):
+            key_files.add(pub)
+            priv = pub.with_suffix("")
+            if priv.exists():
+                key_files.add(priv)
+    for h in state.get("ssh_hosts", []):
+        if h.get("key_file"):
+            kp = Path(os.path.expanduser(h["key_file"]))
+            key_files.update({kp, kp.with_name(kp.name + ".pub")})
+    for kp in sorted(key_files):
+        add("sshkeys", kp)
+
+    sysd = Path("/etc/systemd/system")
+    for prefix in ("backupmanager-snap-", "rclone-tui-snap-", "backupmanager-backrest-", "backupmanager-check-",
+                   "backupmanager-disk-health", "rclone-sync-"):
+        for ext in ("service", "timer"):
+            for p in sysd.glob(f"{prefix}*.{ext}"):
+                add("system", p, root=True, unit=p.name)
+    for lib in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR):
+        if lib.is_dir():
+            for p in lib.glob("*.sh"):
+                add("system", p, root=True)
+    add("reference", Path("/etc/fstab"), root=True)
+    if state.get("backrest_jobs"):   # migrated Backrest plans: their password / env files live in a root folder
+        rc, out = _run_quiet(["sudo", "-n", "find", str(BR_SECRET_DIR), "-maxdepth", "1", "-type", "f"], timeout=15)
+        for line in out.splitlines() if rc == 0 else []:
+            p = Path(line.strip())
+            if p.suffix in (".pass", ".env", ".sh", ".strict") or p.name.endswith(".pre.sh"):
+                key = str(p)
+                if key not in found:
+                    found[key] = {"cat": "secrets", "path": key, "size": 0, "mode": 0o600, "root": True,
+                                  "unit": None, "readable": False}
+
+    order = {c: i for i, (c, _) in enumerate(CFGBAK_CATEGORIES)}
+    items = sorted(found.values(), key=lambda e: (order.get(e["cat"], 99), e["path"]))
+    for e in items:
+        if e["unit"]:
+            e["enabled"] = _cfgbak_unit_enabled(e["unit"], system=e["root"])
+    return items
+
+
+def _read_file_bytes(path: str, root: bool) -> bytes:
+    try:
+        return Path(path).read_bytes()
+    except PermissionError:
+        if not root:
+            raise
+        res = subprocess.run(["sudo", "-n", "cat", path], capture_output=True)
+        if res.returncode != 0:
+            raise PermissionError(f"{path}: needs root to read ({res.stderr.decode(errors='replace').strip()})")
+        return res.stdout
+
+
+def _member_name(portable: str) -> str:
+    if portable.startswith("~/"):
+        return "files/home/" + portable[2:]
+    return "files/root" + portable
+
+
+def gpg_binary() -> str | None:
+    return shutil.which("gpg") or shutil.which("gpg2")
+
+
+def _gpg_run(args: list[str], passphrase: str) -> tuple[bool, str]:
+    gpg = gpg_binary()
+    if not gpg:
+        return False, "gpg is not installed"
+    with tempfile.TemporaryDirectory(prefix="bm-gpg-") as gh:
+        # A throwaway GNUPGHOME: symmetric mode needs no keyring, and this avoids a gpg-agent
+        # pinentry popping up over the TUI or caching the passphrase.
+        os.chmod(gh, 0o700)
+        res = subprocess.run(
+            [gpg, "--homedir", gh, "--batch", "--yes", "--no-symkey-cache", "--pinentry-mode", "loopback",
+             "--passphrase-fd", "0", *args],
+            input=passphrase + "\n", capture_output=True, text=True,
+        )
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout).strip().splitlines()
+        return False, (err[-1] if err else f"gpg exited {res.returncode}")
+    return True, ""
+
+
+def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, passphrase: str = "",
+                         progress=None, tag: str = "") -> tuple[bool, str, Path | None, str]:
+    """Write the .tar.gz (or .tar.gz.gpg) into workdir. Returns (ok, summary or error, path, archive name).
+    A tag (scheduled job name) is added after the timestamp so rotation only touches that job's archives."""
+    chosen = [e for e in entries if e["cat"] in cats]
+    if not chosen:
+        return False, "Nothing selected to back up.", None, ""
+    host = re.sub(r"[^A-Za-z0-9.-]", "-", socket.gethostname() or "host")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    name = f"{CFGBAK_PREFIX}{host}-{stamp}" + (f"-{tag}" if tag else "") + ".tar.gz" + (".gpg" if passphrase else "")
+    manifest = {
+        "format": CFGBAK_FORMAT, "app_version": APP_VERSION, "created": time.strftime("%Y-%m-%d %H:%M:%S %z"),
+        "hostname": socket.gethostname(), "user": os.environ.get("USER", ""), "home": str(HOME),
+        "files": [], "skipped": [], "job": tag,
+    }
+    tar_path = Path(workdir) / "backup.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tar:
+        for i, e in enumerate(chosen):
+            if progress:
+                progress(f"Reading {i + 1}/{len(chosen)}: {e['path']}")
+            try:
+                data = _read_file_bytes(e["path"], e["root"])
+            except Exception as ex:
+                manifest["skipped"].append({"path": e["path"], "error": str(ex)})
+                continue
+            portable = _portable_path(Path(e["path"]))
+            member = _member_name(portable)
+            ti = tarfile.TarInfo(member)
+            ti.size = len(data)
+            ti.mode = 0o600
+            ti.mtime = int(time.time())
+            tar.addfile(ti, io.BytesIO(data))
+            manifest["files"].append({
+                "cat": e["cat"], "path": portable, "member": member, "mode": e["mode"],
+                "sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "root": e["root"],
+                "unit": e.get("unit"), "enabled": e.get("enabled"),
+            })
+        mbytes = json.dumps(manifest, indent=2).encode()
+        ti = tarfile.TarInfo("manifest.json")
+        ti.size = len(mbytes)
+        ti.mode = 0o600
+        ti.mtime = int(time.time())
+        tar.addfile(ti, io.BytesIO(mbytes))
+        extras = [(RESTORE_KIT_NAME, RESTORE_KIT_SH.encode(), 0o755)]
+        for who, root in (("user", False), ("root", True)):
+            ct = related_crontab(root)
+            if ct:
+                extras.append((f"extra/crontab-{who}", ct.encode(), 0o600))
+        for nm, data, mode in extras:
+            ti = tarfile.TarInfo(nm)
+            ti.size, ti.mode, ti.mtime = len(data), mode, int(time.time())
+            tar.addfile(ti, io.BytesIO(data))
+        readme = (
+            "backupmanager configuration backup\n\n"
+            "Restore WITHOUT backupmanager (plain bash):\n"
+            "    bash backupmanager-restore.sh  <this archive>\n"
+            "  (the script is next to the archive, and inside it). It installs the programs, puts every file back,\n"
+            "  adds missing fstab / crontab lines, turns timers and mounts back on and — if you want — restores\n"
+            "  your data from the newest backups.\n\n"
+            "Or with backupmanager: Backups -> Config Backup & Restore.\n"
+            "manifest.json maps every file under files/ to its original location\n"
+            "(files/home/... = your home folder, files/root/... = absolute system paths).\n"
+        ).encode()
+        ti = tarfile.TarInfo("README.txt")
+        ti.size = len(readme)
+        ti.mode = 0o644
+        tar.addfile(ti, io.BytesIO(readme))
+
+    final = tar_path
+    if passphrase:
+        if progress:
+            progress("Encrypting with gpg (AES-256)…")
+        enc = Path(workdir) / name
+        ok, err = _gpg_run(["--symmetric", "--cipher-algo", "AES256", "-o", str(enc), str(tar_path)], passphrase)
+        if not ok:
+            return False, f"Encryption failed: {err}", None, ""
+        final = enc
+    n_ok, n_skip = len(manifest["files"]), len(manifest["skipped"])
+    summary = f"{n_ok} file(s)" + (f", {n_skip} unreadable and skipped" if n_skip else "")
+    return True, summary, final, name
+
+
+def deliver_config_archive(path: Path, name: str, source: str, dest_dir: str, progress=None,
+                           create_dir: bool = True) -> tuple[bool, str, str]:
+    """Copy a built archive to a local folder or a remote. Returns (ok, error, final location)."""
+    if source == LOCAL_SOURCE:
+        out_dir = Path(os.path.expanduser(dest_dir or str(CFGBAK_DEFAULT_DIR)))
+        try:
+            if create_dir:
+                out_dir.mkdir(parents=True, exist_ok=True)
+            elif not out_dir.is_dir():
+                return False, f"{out_dir} doesn't exist (drive not plugged in?)", ""
+            dest = out_dir / name
+            shutil.copyfile(path, dest)
+            os.chmod(dest, 0o600)
+            write_restore_kit(out_dir)   # so the archive can be restored without backupmanager
+        except OSError as ex:
+            return False, f"Couldn't write to {out_dir}: {ex.strerror or ex}", ""
+        return True, "", str(dest)
+    if not shutil.which("rclone"):
+        return False, "rclone is not installed", ""
+    folder_loc = source_location(source, dest_dir)
+    ok, err, folder_loc = ensure_remote_folder(folder_loc)
+    if not ok:
+        return False, err, ""
+    dest_loc = join_location(folder_loc, name)
+    if progress:
+        progress(f"Uploading to {dest_loc}…")
+    res = subprocess.run(["rclone", "copyto", str(path), dest_loc], capture_output=True, text=True)
+    if res.returncode != 0:
+        return False, f"Upload failed: {(res.stderr or res.stdout).strip()[-300:]}", ""
+    try:   # the standalone restore script next to it (no secrets in it)
+        kit = write_restore_kit(path.parent)
+        subprocess.run(["rclone", "copyto", str(kit), join_location(folder_loc, RESTORE_KIT_NAME)],
+                       capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return True, "", dest_loc
+
+
+def remote_type(remote: str) -> str:
+    name = remote.split(":", 1)[0]
+    rc, out = _run_quiet(["rclone", "config", "show", name], timeout=20)
+    m = re.search(r"^type\s*=\s*(\S+)", out or "", re.M)
+    return m.group(1) if rc == 0 and m else ""
+
+
+def ensure_remote_folder(loc: str) -> tuple[bool, str, str]:
+    """Make sure a folder on a remote exists, creating it if needed. Returns (ok, error, location to use).
+    Seafile's first folder is a library: if a new library can't be created there, the folder is made inside an
+    existing library instead ('My Library' if there is one) and that location is returned."""
+    if not is_rclone_remote(loc):
+        return True, "", loc
+
+    def run(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["rclone", *args], capture_output=True, text=True, timeout=120)
+
+    try:
+        if run("lsf", "--max-depth", "1", "--dirs-only", loc).returncode == 0:
+            return True, "", loc
+        r = run("mkdir", loc)
+        if r.returncode == 0:
+            return True, "", loc
+        err = ((r.stderr or r.stdout).strip().splitlines()[-1:] or ["rclone mkdir failed"])[0][-200:]
+        remote, path = loc.split(":", 1)
+        path = path.strip("/")
+        if remote_type(loc) == "seafile" and path:
+            libs = [x.rstrip("/") for x in run("lsf", "--dirs-only", f"{remote}:").stdout.splitlines() if x.strip()]
+            first = path.split("/", 1)[0]
+            if first not in libs and libs:   # it tried to create a new library: use an existing one instead
+                lib = "My Library" if "My Library" in libs else libs[0]
+                alt = f"{remote}:{lib}/{path}"
+                if run("lsf", "--max-depth", "1", "--dirs-only", alt).returncode == 0 or run("mkdir", alt).returncode == 0:
+                    return True, "", alt
+            return False, (f"The folder {loc} doesn't exist and couldn't be created ({err}), and no Seafile library "
+                           "could take it — check the account's permissions."), loc
+    except subprocess.TimeoutExpired:
+        return False, f"rclone timed out reaching {loc}", loc
+    return False, f"The folder {loc} doesn't exist and couldn't be created: {err}", loc
+
+
+def create_config_backup(entries: list[dict], cats: set[str], dest_dir: str, source: str,
+                         passphrase: str = "", progress=None) -> tuple[bool, str, str]:
+    """Write a .tar.gz (or .tar.gz.gpg) of the chosen categories. Returns (ok, message, final location)."""
+    with tempfile.TemporaryDirectory(prefix="bm-cfgbak-") as td:
+        os.chmod(td, 0o700)
+        ok, summary, path, name = build_config_archive(entries, cats, Path(td), passphrase, progress)
+        if not ok or path is None:
+            return False, summary, ""
+        ok, err, where = deliver_config_archive(path, name, source, dest_dir, progress)
+        return (True, summary, where) if ok else (False, err, "")
+
+
+def cfgbak_name_info(name: str) -> dict:
+    """host, timestamp and schedule name from a config backup's file name."""
+    m = re.match(rf"^{re.escape(CFGBAK_PREFIX)}(.+?)-(\d{{8}}-\d{{6}})(?:-(.+?))?\.tar\.gz(?:\.gpg)?$", name)
+    if not m:
+        return {"host": "", "stamp": "", "schedule": ""}
+    return {"host": m.group(1), "stamp": m.group(2), "schedule": m.group(3) or ""}
+
+
+def list_config_backups(source: str, folder: str) -> tuple[list[dict], str]:
+    """Config backup archives in a local folder or on a remote, newest first."""
+    out: list[dict] = []
+    if source == LOCAL_SOURCE:
+        d = Path(os.path.expanduser(folder or str(CFGBAK_DEFAULT_DIR)))
+        if not d.is_dir():
+            return [], f"{d} doesn't exist yet"
+        for p in d.iterdir():
+            if p.name.startswith(CFGBAK_PREFIX) and p.name.endswith((".tar.gz", ".tar.gz.gpg")) and p.is_file():
+                st = p.stat()
+                out.append({"name": p.name, "location": str(p), "size": st.st_size,
+                            "modified": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))})
+    else:
+        if not shutil.which("rclone"):
+            return [], "rclone is not installed"
+        loc = source_location(source, folder)
+        try:
+            res = subprocess.run(["rclone", "lsf", "--files-only", "--format", "pst", "--separator", "\t",
+                                  "--include", f"{CFGBAK_PREFIX}*", loc],
+                                 capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            return [], "rclone timed out listing the folder"
+        if res.returncode != 0:
+            msg = (res.stderr or res.stdout).strip()
+            if re.search(r"directory not found|not found|doesn't exist|does not exist", msg, re.I):
+                return [], ""   # nothing uploaded there yet
+            return [], msg.splitlines()[-1:][0] if msg else "rclone lsf failed"
+        for line in res.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 3 or not parts[0].endswith((".tar.gz", ".tar.gz.gpg")):
+                continue
+            try:
+                size = int(parts[1])
+            except ValueError:
+                size = 0
+            out.append({"name": parts[0], "location": join_location(loc, parts[0]), "size": size,
+                        "modified": parts[2][:16]})
+    out.sort(key=lambda a: a["name"], reverse=True)  # names carry a sortable timestamp
+    return out, ""
+
+
+def fetch_config_backup(location: str, workdir: Path, passphrase: str = "") -> tuple[Path | None, str]:
+    """Copy (if remote) and decrypt (if .gpg) an archive into workdir; returns the plain .tar.gz."""
+    name = location.rstrip("/").rsplit("/", 1)[-1]
+    local = Path(location)
+    if is_rclone_remote(location):
+        local = workdir / name
+        res = subprocess.run(["rclone", "copyto", location, str(local)], capture_output=True, text=True)
+        if res.returncode != 0:
+            return None, f"Download failed: {(res.stderr or res.stdout).strip()[-300:]}"
+    if not local.is_file():
+        return None, f"{location} not found"
+    encrypted = name.endswith(".gpg")
+    if not encrypted:
+        # A renamed archive: anything that isn't gzip is treated as gpg-encrypted.
+        try:
+            with open(local, "rb") as fh:
+                encrypted = fh.read(2) != b"\x1f\x8b"
+        except OSError as e:
+            return None, f"Couldn't read {local}: {e.strerror or e}"
+        if encrypted and not passphrase:
+            return None, CFGBAK_NEEDS_PASSPHRASE
+    if encrypted:
+        plain = workdir / (name[:-4] if name.endswith(".gpg") else name + ".plain")
+        ok, err = _gpg_run(["--decrypt", "-o", str(plain), str(local)], passphrase)
+        if not ok:
+            if "bad session key" in err.lower() or "decryption failed" in err.lower():
+                return None, "Wrong passphrase (gpg couldn't decrypt the archive)."
+            return None, f"Decryption failed: {err}"
+        return plain, ""
+    return local, ""
+
+
+CFGBAK_NEEDS_PASSPHRASE = "__needs_passphrase__"
+CFGBAK_JOB_BIN = CONFIG_DIR / "bin" / "backupmanager.py"        # stable copy the timers run
+CFGBAK_PASS_DIR = CONFIG_DIR / "cfgbak-passwords"
+CFGBAK_STATUS_DIR = CONFIG_DIR / "cfgbak-status"
+CFGBAK_REMOTE_FOLDER = "backupmanager-config-backups"
+
+
+def cfgbak_unit_base(job: dict) -> str:
+    return f"backupmanager-cfgbak-{job['name']}"
+
+
+def cfgbak_pass_file(job: dict) -> Path:
+    return CFGBAK_PASS_DIR / f"{job['name']}.pass"
+
+
+def cfgbak_archive_info(name: str, host: str | None = None) -> dict | None:
+    """Parse backupmanager-config-<host>-<YYYYmmdd-HHMMSS>[-<job>].tar.gz[.gpg]."""
+    m = re.match(r"^" + re.escape(CFGBAK_PREFIX) + r"(.+?)-(\d{8}-\d{6})(?:-([A-Za-z0-9_.-]+?))?\.tar\.gz(\.gpg)?$",
+                 name)
+    if not m:
+        return None
+    if host is not None and m.group(1) != host:
+        return None
+    try:
+        ts = time.mktime(time.strptime(m.group(2), "%Y%m%d-%H%M%S"))
+    except ValueError:
+        return None
+    return {"host": m.group(1), "time": ts, "tag": m.group(3) or "", "encrypted": bool(m.group(4))}
+
+
+def cfgbak_host() -> str:
+    return re.sub(r"[^A-Za-z0-9.-]", "-", socket.gethostname() or "host")
+
+
+def plan_config_prune(archives: list[dict], keep: int, max_days: int, tag: str | None = None,
+                      host: str | None = None, now: float | None = None) -> tuple[list[dict], list[dict]]:
+    """Which archives to delete. keep = newest N to keep (0 = no count limit); max_days = delete anything older
+    (0 = no age limit). The newest matching archive is never deleted. tag None = every archive of the host,
+    "" = manual ones only, a name = that scheduled job's only. Returns (delete, keep)."""
+    now = now or time.time()
+    host = host if host is not None else cfgbak_host()
+    matching = []
+    for a in archives:
+        info = cfgbak_archive_info(a["name"], host)
+        if not info or (tag is not None and info["tag"] != tag):
+            continue
+        matching.append({**a, **info})
+    matching.sort(key=lambda a: a["time"], reverse=True)
+    delete, kept = [], []
+    for i, a in enumerate(matching):
+        too_many = keep > 0 and i >= keep
+        too_old = max_days > 0 and (now - a["time"]) > max_days * 86400
+        (delete if i > 0 and (too_many or too_old) else kept).append(a)
+    return delete, kept
+
+
+def delete_config_archive(location: str) -> tuple[bool, str]:
+    if is_rclone_remote(location):
+        res = subprocess.run(["rclone", "deletefile", location], capture_output=True, text=True, timeout=300)
+        return res.returncode == 0, (res.stderr or res.stdout).strip()[-200:]
+    try:
+        Path(location).unlink()
+        return True, ""
+    except OSError as e:
+        return False, str(e.strerror or e)
+
+
+def prune_config_backups(source: str, folder: str, keep: int, max_days: int, tag: str | None = None,
+                         dry_run: bool = False) -> tuple[list[str], list[str], list[str]]:
+    """Returns (deleted or would-delete names, kept names, errors)."""
+    archives, err = list_config_backups(source, folder)
+    if err:
+        return [], [], [err]
+    delete, kept = plan_config_prune(archives, keep, max_days, tag)
+    done, errors = [], []
+    for a in delete:
+        if dry_run:
+            done.append(a["name"])
+            continue
+        ok, msg = delete_config_archive(a["location"])
+        (done.append(a["name"]) if ok else errors.append(f"{a['name']}: {msg}"))
+    return done, [a["name"] for a in kept], errors
+
+
+def mountpoint_of(path: str) -> str:
+    """The mount point holding path (the nearest existing ancestor)."""
+    p = Path(os.path.abspath(os.path.expanduser(path)))
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    p = p.resolve()
+    while not os.path.ismount(p) and p != p.parent:
+        p = p.parent
+    return str(p)
+
+
+def cfgbak_dest_mount(folder: str) -> str:
+    """The separate drive a local destination lives on ('' if it's on / or the home filesystem). A scheduled run
+    skips the destination while that drive isn't mounted, rather than filling the empty mount-point folder."""
+    mp = mountpoint_of(folder)
+    return "" if mp in ("/", mountpoint_of(str(HOME))) else mp
+
+
+def cfgbak_dest_label(d: dict) -> str:
+    return d["folder"] if d["source"] == LOCAL_SOURCE else source_location(d["source"], d["folder"])
+
+
+def install_job_script_copy() -> tuple[bool, str]:
+    """Keep a copy of this script where the scheduled jobs expect it (the downloaded copy may move)."""
+    try:
+        src = running_script_path()
+        data = src.read_bytes()
+        CFGBAK_JOB_BIN.parent.mkdir(parents=True, exist_ok=True)
+        if CFGBAK_JOB_BIN.exists() and CFGBAK_JOB_BIN.read_bytes() == data:
+            return True, ""
+        tmp = CFGBAK_JOB_BIN.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        tmp.chmod(0o700)
+        os.replace(tmp, CFGBAK_JOB_BIN)
+        return True, ""
+    except OSError as e:
+        return False, f"Couldn't copy the script to {CFGBAK_JOB_BIN}: {e.strerror or e}"
+
+
+def linger_enabled() -> bool:
+    user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+    rc, out = _run_quiet(["loginctl", "show-user", user, "-p", "Linger"], timeout=10)
+    return rc == 0 and "Linger=yes" in out
+
+
+def write_cfgbak_job_units(job: dict) -> tuple[bool, str]:
+    ok, err = install_job_script_copy()
+    if not ok:
+        return False, err
+    base = cfgbak_unit_base(job)
+    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    (SYSTEMD_USER_DIR / f"{base}.service").write_text(f"""[Unit]
+Description=backupmanager: scheduled config backup '{job['name']}'
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart={py} {CFGBAK_JOB_BIN} --run-config-backup {job['name']}
+""")
+    (SYSTEMD_USER_DIR / f"{base}.timer").write_text(f"""[Unit]
+Description=Schedule for backupmanager config backup '{job['name']}'
+
+[Timer]
+OnCalendar={job['schedule']}
+Persistent=true
+RandomizedDelaySec=2m
+
+[Install]
+WantedBy=timers.target
+""")
+    run_systemctl_user("daemon-reload")
+    ok, out = run_systemctl_user("enable", "--now", f"{base}.timer")
+    return (True, f"Enabled {base}.timer ({job['schedule']}).") if ok else (False, f"Timer didn't start: {out}")
+
+
+def remove_cfgbak_job_units(job: dict) -> None:
+    base = cfgbak_unit_base(job)
+    run_systemctl_user("disable", "--now", f"{base}.timer")
+    for suffix in (".timer", ".service"):
+        (SYSTEMD_USER_DIR / f"{base}{suffix}").unlink(missing_ok=True)
+    run_systemctl_user("daemon-reload")
+    cfgbak_pass_file(job).unlink(missing_ok=True)
+    (CFGBAK_STATUS_DIR / f"{job['name']}.json").unlink(missing_ok=True)
+
+
+def save_cfgbak_passphrase(job: dict, passphrase: str) -> None:
+    CFGBAK_PASS_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(CFGBAK_PASS_DIR, 0o700)
+    f = cfgbak_pass_file(job)
+    fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(passphrase)
+
+
+def read_cfgbak_status(job: dict) -> dict:
+    try:
+        return json.loads((CFGBAK_STATUS_DIR / f"{job['name']}.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _post_discord(webhook: str, title: str, text: str, ok: bool, source: str = "Config backup",
+                  detail: str = "") -> None:
+    if not webhook:
+        return
+    import urllib.request
+    body = json.dumps(tag_payload({"embeds": [{"title": title, "description": text[:1800],
+                                               "color": 3066993 if ok else 15158332}]}, source,
+                                  detail or socket.gethostname())).encode()
+    try:
+        req = urllib.request.Request(webhook, data=body, headers={"Content-Type": "application/json",
+                                                                  "User-Agent": "backupmanager"})
+        urllib.request.urlopen(req, timeout=20).read()
+    except Exception:
+        pass
+
+
+def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list[str]]:
+    """One scheduled config backup: build once, copy to every destination, then rotate each destination."""
+    lines: list[str] = []
+
+    def say(msg: str) -> None:
+        lines.append(msg)
+        log(msg)
+
+    say(f"Config backup '{job['name']}' started {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    pw = ""
+    if job.get("encrypt"):
+        try:
+            pw = cfgbak_pass_file(job).read_text().rstrip("\n")
+        except OSError:
+            say(f"❌ Passphrase file {cfgbak_pass_file(job)} is missing — edit the job and set the passphrase again.")
+            pw = None
+        if pw is not None and not gpg_binary():
+            say("❌ gpg is not installed, so the backup can't be encrypted.")
+            pw = None
+    ok_all = pw is not None
+    if ok_all:
+        entries = collect_config_files(state)
+        cats = set(job.get("cats") or [])
+        with tempfile.TemporaryDirectory(prefix="bm-cfgbak-") as td:
+            os.chmod(td, 0o700)
+            ok, summary, path, name = build_config_archive(entries, cats, Path(td), pw or "", None, job["name"])
+            if not ok or path is None:
+                say(f"❌ {summary}")
+                ok_all = False
+            else:
+                say(f"Built {name}: {summary}")
+                for d in job.get("dests", []):
+                    label = cfgbak_dest_label(d)
+                    if d["source"] == LOCAL_SOURCE and d.get("mount") and not os.path.ismount(d["mount"]):
+                        say(f"⚠️ {label}: skipped — {d['mount']} isn't mounted (drive unplugged?).")
+                        ok_all = False
+                        continue
+                    ok, err, where = deliver_config_archive(path, name, d["source"], d["folder"],
+                                                            create_dir=d["source"] != LOCAL_SOURCE)
+                    if not ok:
+                        say(f"❌ {label}: {err}")
+                        ok_all = False
+                        continue
+                    if d["source"] != LOCAL_SOURCE:
+                        used = where.rsplit("/", 1)[0].split(":", 1)[1]
+                        if used.strip("/") != d["folder"].strip("/"):
+                            say(f"ℹ️ {label} couldn't be created, so the folder is now {where.rsplit('/', 1)[0]}")
+                            d["folder"] = used
+                            save_state(state)
+                    say(f"✅ {where}")
+                    keep, days = int(job.get("keep", 0) or 0), int(job.get("max_days", 0) or 0)
+                    if keep or days:
+                        gone, kept, errs = prune_config_backups(d["source"], d["folder"], keep, days, job["name"])
+                        say(f"   rotation: {len(kept)} kept, {len(gone)} removed"
+                            + (f" ({', '.join(gone)})" if gone else ""))
+                        for e in errs:
+                            say(f"   ⚠️ {e}")
+    # sync jobs made for this schedule (🛡 Also Back Up / Sync the Archives) run right after it, so the new
+    # archive goes out straight away instead of waiting for the sync's own schedule
+    if ok_all is not False:
+        for sj in cfgbak_linked_syncs(state, job):
+            script = Path(sj.get("script_path") or sync_script_path(state, sj))
+            if not script.exists():
+                say(f"⚠️ sync '{sj.get('label') or sj['id']}': its script is missing — open the job and Save it once")
+                continue
+            try:
+                r = subprocess.run((["sudo", "-n"] if sj.get("trigger") == "cron-root" else []) + [str(script),
+                                   "after-config-backup"], capture_output=True, text=True, timeout=3600)
+                say(("✅" if r.returncode == 0 else "❌") + f" sync '{sj.get('label') or sj['id']}' → {sj['dest']}: "
+                    + (sync_last_run(sj).split("· ", 1)[-1] if r.returncode == 0 else
+                       ((r.stderr or r.stdout).strip().splitlines() or [f"exit {r.returncode}"])[-1][-200:]))
+                ok_all = ok_all and r.returncode == 0
+            except subprocess.TimeoutExpired:
+                say(f"❌ sync '{sj.get('label') or sj['id']}': still running after an hour — stopped waiting")
+                ok_all = False
+    status = {"time": time.strftime("%Y-%m-%d %H:%M"), "ok": ok_all, "log": lines[-40:]}
+    try:
+        CFGBAK_STATUS_DIR.mkdir(parents=True, exist_ok=True)
+        (CFGBAK_STATUS_DIR / f"{job['name']}.json").write_text(json.dumps(status, indent=1))
+    except OSError:
+        pass
+    if not ok_all:
+        _post_discord(job_webhook(state, job), f"⚠️ Config backup '{job['name']}' on {socket.gethostname()} had problems",
+                      "\n".join(lines), False)
+    return ok_all, lines
+
+
+def cfgbak_linked_syncs(state: dict, job: dict) -> list[dict]:
+    """Sync jobs that mirror this schedule's archives (made by 🛡 Also Back Up / Sync the Archives)."""
+    ids = set(job.get("linked_syncs") or [])
+    label = f"config-backups-{job['name']}"
+    return [j for j in state.get("syncs", []) if j.get("id") in ids or j.get("label") == label]
+
+
+def run_scheduled_config_backup(name: str) -> int:
+    state = load_state()
+    job = next((j for j in state.get("cfgbak_jobs", []) if j.get("name") == name), None)
+    if not job:
+        print(f"No scheduled config backup named '{name}'.", file=sys.stderr)
+        return 2
+    ok, _ = run_config_backup_job(job, state)
+    return 0 if ok else 1
+
+
+def read_config_backup(tar_path: Path) -> tuple[dict | None, dict[str, bytes], str]:
+    """Manifest + file contents, each checked against its recorded SHA-256."""
+    try:
+        with tarfile.open(tar_path, "r:gz") as tar:
+            mf = tar.extractfile("manifest.json")
+            if mf is None:
+                return None, {}, "manifest.json missing — not a backupmanager config backup"
+            manifest = json.loads(mf.read())
+            if manifest.get("format", 0) > CFGBAK_FORMAT:
+                return None, {}, "This backup was made by a newer backupmanager; update the script first."
+            blobs: dict[str, bytes] = {}
+            for f in manifest.get("files", []):
+                fh = tar.extractfile(f["member"])
+                if fh is None:
+                    return None, {}, f"{f['member']} missing from archive"
+                data = fh.read()
+                if hashlib.sha256(data).hexdigest() != f["sha256"]:
+                    return None, {}, f"Checksum mismatch for {f['path']} — the archive is damaged."
+                blobs[f["member"]] = data
+    except (tarfile.TarError, OSError, json.JSONDecodeError, KeyError) as e:
+        return None, {}, f"Couldn't read archive: {e}"
+    return manifest, blobs, ""
+
+
+def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
+    """Refuse to write anywhere a config backup has no business touching (crafted archives)."""
+    if ".." in dest.parts or not dest.is_absolute():
+        return False
+    def under(base: Path) -> bool:
+        try:
+            dest.relative_to(base)
+            return True
+        except ValueError:
+            return False
+    if cat in ("app", "secrets", "kopia"):
+        return under(CONFIG_DIR) and not under(CONFIG_DIR / "venv")
+    if cat == "rclone":
+        return under(HOME) and dest.name.endswith(".conf")
+    if cat == "units":
+        return dest.parent == SYSTEMD_USER_DIR and dest.suffix in (".service", ".timer")
+    if cat == "scripts":
+        if dest.parent == SCRIPTS_DIR and dest.suffix == ".sh":
+            return True
+        # per-job sync scripts may sit in a custom folder inside your home
+        return dest.name.startswith("rclone-sync-") and dest.suffix == ".sh" and \
+            str(dest).startswith(str(HOME).rstrip("/") + "/")
+    if cat in ("ssh", "sshkeys"):
+        return dest.parent == SSH_DIR
+    if cat == "system":
+        if dest.parent == Path("/etc/systemd/system") and dest.suffix in (".service", ".timer"):
+            return True
+        return dest.parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR) and dest.suffix == ".sh"
+    if cat == "reference":
+        return True  # never written to its original path (goes to CFGBAK_REFERENCE_DIR)
+    return False
+
+
+def cfgbak_dest_for(entry: dict) -> Path:
+    p = entry["path"]
+    return HOME / p[2:] if p.startswith("~/") else Path(p)
+
+
+def remap_home(data: bytes, old_home: str, new_home: str) -> bytes:
+    if not old_home or old_home == new_home:
+        return data
+    return re.sub(re.escape(old_home.encode()) + rb"(?=[/\"'\s:]|$)", new_home.encode(), data)
+
+
+def plan_config_restore(manifest: dict, blobs: dict[str, bytes]) -> list[dict]:
+    """Per file: what restoring it would do (new / same / changed / refused)."""
+    plan = []
+    old_home = manifest.get("home", "")
+    for f in manifest.get("files", []):
+        dest = cfgbak_dest_for(f)
+        data = blobs.get(f["member"], b"")
+        if f["cat"] in CFGBAK_REMAP_CATS:
+            data = remap_home(data, old_home, str(HOME))
+        item = {**f, "dest": str(dest), "data": data}
+        if f["cat"] == "reference":
+            item["dest"] = str(CFGBAK_REFERENCE_DIR / (dest.name + ".from-backup"))
+            item["status"] = "reference"
+        elif not _cfgbak_allowed_dest(f["cat"], dest):
+            item["status"] = "refused"
+        else:
+            try:
+                cur = _read_file_bytes(str(dest), f.get("root", False)) if dest.exists() else None
+            except Exception:
+                cur = None
+            item["status"] = "new" if cur is None and not dest.exists() else (
+                "same" if cur == data else "changed")
+        plan.append(item)
+    return plan
+
+
+def _sudo_install_bytes(data: bytes, dest: Path, mode: int, keep_bak: str = "") -> tuple[bool, str]:
+    with tempfile.NamedTemporaryFile(delete=False) as tmp:
+        tmp.write(data)
+        tmp_path = tmp.name
+    try:
+        if keep_bak and dest.exists():
+            subprocess.run(["sudo", "-n", "cp", "-p", str(dest), f"{dest}{keep_bak}"], capture_output=True)
+        res = subprocess.run(
+            ["sudo", "-n", "install", "-D", "-m", f"{mode:o}", "-o", "root", "-g", "root", tmp_path, str(dest)],
+            capture_output=True, text=True,
+        )
+    finally:
+        os.unlink(tmp_path)
+    if res.returncode == 0:
+        selinux_relabel(dest)
+    return res.returncode == 0, (res.stderr or res.stdout).strip()
+
+
+def apply_config_restore(plan: list[dict], cats: set[str], keep_bak: bool, reenable: bool,
+                         progress=None) -> dict:
+    """Write the chosen categories back. Returns counts and per-file notes for the report."""
+    rep = {"written": [], "same": 0, "refused": [], "failed": [], "baks": 0, "enabled": [],
+           "enable_failed": [], "skipped_enable": [], "reference": []}
+    suffix = ".bak-" + time.strftime("%Y%m%d-%H%M%S")
+    user_units = system_units = False
+    for i, it in enumerate(p for p in plan if p["cat"] in cats):
+        if progress:
+            progress(f"Restoring {i + 1}: {it['path']}")
+        st = it["status"]
+        dest = Path(it["dest"])
+        if st == "refused":
+            rep["refused"].append(it["path"])
+            continue
+        if st == "same":
+            rep["same"] += 1
+            continue
+        try:
+            if st == "reference":
+                CFGBAK_REFERENCE_DIR.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(it["data"])
+                rep["reference"].append(str(dest))
+                continue
+            if it.get("root"):
+                ok, err = _sudo_install_bytes(it["data"], dest, it["mode"] or 0o644,
+                                              suffix if keep_bak and st == "changed" else "")
+                if not ok:
+                    rep["failed"].append(f"{it['path']}: {err}")
+                    continue
+                system_units |= bool(it.get("unit"))
+            else:
+                if dest.parent == SSH_DIR or dest.parent.name in ("restic-secrets",):
+                    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                else:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                if keep_bak and st == "changed":
+                    shutil.copy2(dest, dest.with_name(dest.name + suffix))
+                    rep["baks"] += 1
+                tmp = dest.with_name(f".{dest.name}.restore-tmp")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(it["data"])
+                os.chmod(tmp, it["mode"] or 0o600)
+                os.replace(tmp, dest)
+                user_units |= bool(it.get("unit"))
+            rep["written"].append(it["path"])
+        except OSError as e:
+            rep["failed"].append(f"{it['path']}: {e.strerror or e}")
+
+    if user_units:
+        run_systemctl_user("daemon-reload")
+    if system_units:
+        subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+    if reenable:
+        engine_bins = {"restic-backup-": "restic", "borg-backup-": "borg", "kopia-backup-": "kopia",
+                       "tar-backup-": "tar", "rclone-": "rclone"}
+        for it in plan:
+            if it["cat"] not in cats or not it.get("unit") or it.get("enabled") != "enabled":
+                continue
+            if it["path"] not in rep["written"] and it["status"] != "same":
+                continue
+            unit = it["unit"]
+            need = next((b for pre, b in engine_bins.items() if unit.startswith(pre)), None)
+            if need and not shutil.which(need):
+                rep["skipped_enable"].append(f"{unit} (install {need} first)")
+                continue
+            if it.get("root"):
+                res = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", unit],
+                                     capture_output=True, text=True)
+                ok, out = res.returncode == 0, (res.stderr or res.stdout).strip()
+            else:
+                ok, out = run_systemctl_user("enable", "--now", unit)
+            (rep["enabled"] if ok else rep["enable_failed"]).append(unit if ok else f"{unit}: {out[-200:]}")
+    return rep
+
+

@@ -1,0 +1,84 @@
+# The pieces of backupmanager.py, in order: file<TAB>its first line with words in it (tools/build.py)
+lib/00_header_bootstrap.py	#!/usr/bin/env python3
+lib/01_paths_state.py	# --- PATHS & STATE ---
+lib/02_catalog_plugins_dependencies.py	# --- CATEGORY & UTILITY DEFINITIONS ---
+lib/03_distros.py	# --- LINUX DISTRIBUTIONS: Debian/Ubuntu, Fedora, RHEL/Rocky/Alma, Arch (+ openSUSE, Alpine) ---
+lib/04_tool_updates.py	# --- TOOL UPDATES: installed vs distro repo vs upstream, with upgrade warnings ---
+lib/05_network_shares.py	# --- NETWORK SHARES: fstab editing, SMB/NFS client mounts, Samba shares, NFS exports ---
+lib/06_disks.py	# --- DISKS & DEVICES: stable device paths, boot/home protection, partitioning ---
+lib/07_wireguard.py	# --- WIREGUARD: tunnels, peers, per-user / per-network routing, deploy to hosts ---
+lib/08_remote_health.py	# --- REMOTE HEALTH MONITOR (CPU, memory, disks, network, GPU over SSH) ---
+lib/09_rclone_config.py	# --- RCLONE CONFIG SCREENS (built from `rclone config providers`) ---
+lib/10_backrest.py	# --- BACKREST → RESTIC MIGRATION ---
+lib/11_firewall.py	# --- FIREWALL: ufw, iptables & nftables — what's active, what collides, and changes with a backup first ---
+lib/12_zfs_btrfs_ssh_remotes.py	# --- ZFS SCANNING & MANAGEMENT HELPERS ---
+lib/13_mounts_telemetry_generators.py	# --- STALE & DUPLICATE MOUNT SCANNER, CLEANER & ROOT-CAUSE DIAGNOSTICS ---
+lib/14_sync_jobs.py	# --- SYNC JOBS: one script per job, run manually, in real time (systemd) or from cron ---
+lib/15_markers_breadcrumbs.py	# --- .sync MARKER IDENTITY ---
+lib/16_restic_scripts.py	# --- RESTIC BACKUP SCRIPT & SYSTEMD TIMER GENERATORS ---
+lib/17_snapshots_engines.py	# --- SNAPSHOTS, EXTRA BACKUP ENGINES (BORG / KOPIA / TAR), CLONEZILLA & DISCOVERY ---
+lib/18_ssh_remote_systems.py	# --- LOCAL NETWORK SCAN FOR SSH HOSTS ---
+lib/19_discovery_snapshot_schedules.py	# --- DISCOVERY OF EXISTING BACKUPS ON REMOTES / PATHS ---
+lib/20_replication.py	# --- 🔁 ZFS / BTRFS REPLICATION: incremental snapshots to another machine (root timer, plain script) ---
+lib/21_own_servers_providers.py	# --- 🏠 YOUR OWN BACKUP SERVER (rest-server), PROXMOX BACKUP SERVER, BACKUP PROVIDERS ---
+lib/22_config_backup.py	# --- CONFIG BACKUP & RESTORE (everything this tool creates or relies on) ---
+lib/23_self_update_modules_autostart.py	# --- SELF-UPDATE FROM GITHUB ---
+lib/24_modals.py	# --- MODALS ---
+lib/25_help_texts.py	# --- PER-PAGE HELP (❓ Help button / F1) ---
+lib/26_session_long_jobs.py	# --- LOCAL OR REMOTE SESSION (shown in the top bar) ---
+lib/27_prebackup_steps.py	# --- PRE-BACKUP STEPS (database dumps…) and REPOSITORY CHECKS ---
+lib/28_notifications_health.py	# --- NOTIFICATIONS (Discord, ntfy, Gotify, email), BACKUP HEALTH, REPOSITORY SIZES ---
+lib/29_scorecard_ransomware.py	# --- 🛟 RECOVERY SCORECARD (3-2-1) & UNPROTECTED-DATA FINDER ---
+lib/30_disk_health_schedule.py	# --- 🩺 DISK HEALTH: SMART, scrubs and a daily check with alerts ---
+lib/31_all_backups.py	# --- 📋 ALL MY BACKUPS: every job of every kind in one table ---
+lib/32_uptime_monitor.py	# --- 🚦 UPTIME MONITOR: containers, VMs, services, hosts and web pages — alerts when one stays down ---
+lib/33_demo.py	# --- 🎬 DEMO MODE: a made-up home server, for trying the program out and for screenshots ---
+lib/34_repo_safety_drills.py	# --- speed limits & run conditions ---
+lib/35_os_alerts.py	# --- OS ERROR ALERTS → DISCORD ---
+lib/36_themes_navigation.py	# --- THEMES ---
+lib/37_snapshot_browser_find_exclude.py	# --- snapshot browser backends: restic, borg, kopia, tar ---
+lib/38_crypt_locks.py	# --- 🔐 rclone crypt: an encrypted folder on top of a cloud remote ---
+lib/39_db_restore_backup_modals.py	# --- 🗄 Put a database dump back (the other half of the pre-backup dump steps) ---
+lib/40_sync_mount_modals.py	class SyncJobModal(ModalScreen[dict | None]):
+lib/41_job_files_merge_rename.py	# --- MAIN TUI APP ---
+lib/42_debug.py	# --- 🐞 DEBUG MODE & REPORT: what was done, as one text file — with everything personal taken out ---
+lib/43_security_check.py	# --- 🔐 BACKUP SECURITY CHECK: recommended safeguards, fixed from here where possible ---
+lib/44_practice_lab.py	# --- 🧪 PRACTICE LAB: throw-away VMs to learn on (libvirt script + manual guide + exercises) ---
+lib/45_vm_storage.py	# --- 💽 where VMs' disks live (practice lab, recovery rehearsal): a folder, a ZFS pool (zvols) or Btrfs ---
+lib/46_rehearsal.py	# --- 🚑 DISASTER-RECOVERY REHEARSAL: a throw-away VM rebuilt from your backups, cut off from your network ---
+lib/47_rehearsal_gateway.py	# --- 🔑 restore from scratch: a READ-ONLY gateway to your real repositories (your logins stay on this computer) ---
+lib/48_uninstall_share_syncthing.py	# --- 🧹 CLEAN UNINSTALL: remove everything backupmanager set up — never your backups ---
+app/00_app_core.py	class BackupManagerApp(App):
+app/01_topbar_dependencies.py	    # --- dependency indicator (top bar) ---
+app/02_sync_jobs.py	    # --- SYNC JOBS (app side) ---
+app/03_live_logs.py	    # --- LIVE LOG STREAMING ---
+app/04_snapshots_engines.py	    # --- SNAPSHOTS, BORG / KOPIA / TAR, CLONEZILLA & BACKUP DISCOVERY (APP SIDE) ---
+app/05_config_backup.py	    # --- CONFIG BACKUP & RESTORE (APP SIDE) ---
+app/06_rsync_alerts_system_check.py	    # --- RSYNC: sync & copy jobs (same job system as rclone syncs: triggers, markers, logs) ---
+app/07_network_shares_zfs_pools.py	    # --- NETWORK SHARES: fstab, SMB / NFS client mounts, Samba shares, NFS exports ---
+app/08_backrest.py	    # --- BACKREST → RESTIC MIGRATION (page) ---
+app/09_home_health_notifications.py	    # ----- backup health on the home page -----
+app/10_snapshot_browser.py	    # ----- snapshot browser (restic) -----
+app/11_prebackup_steps.py	    # ----- pre-backup steps (database dumps) -----
+app/12_tools_scorecard_find_merge.py	    # ----- 📅 schedule overview -----
+app/13_restore_tools_security.py	    # ----- 🗄 restore a database dump -----
+app/14_practice_lab.py	    # ----- 🧪 practice lab -----
+app/15_replication_servers_misc.py	    # ----- 🔁 replication -----
+app/16_all_backups.py	    # ----- 📋 All My Backups -----
+app/17_uptime_ai.py	    # ----- 🚦 Uptime Monitor -----
+app/18_rehearsal_debug.py	    # ----- 🚑 disaster-recovery rehearsal -----
+app/19_doctor_activity_deleted.py	    # ----- 📄 What each job made · ✋ hand edits · 🩺 doctor -----
+app/20_plugins_repo_maintenance.py	    # ----- plugins -----
+app/21_page_actions.py	    # ----- page actions -----
+app/22_ssh_firewall.py	    # --- WIREGUARD & REMOTE HEALTH MONITOR (pages) ---
+app/23_wireguard_remote_health.py	    # ----- WireGuard -----
+app/24_disks.py	    # --- DISKS & PARTITIONS, local mounts, OWNERSHIP & PERMISSIONS ---
+app/25_zfs_btrfs_mounts_permissions.py	    # ----- ZFS -----
+app/26_fstab_smb_nfs.py	    # ---------------- fstab page ----------------
+app/27_tool_updates.py	    # --- TOOL UPDATES (rclone, restic, ZFS, …) ---
+app/28_self_update.py	    # --- UPDATES (APP SIDE) ---
+app/29_engine_jobs_restore_discovery.py	    # --- Borg / Kopia / Tar jobs ---
+app/30_clonezilla_snapshot_jobs.py	    # --- Clonezilla ---
+app/31_ssh_remote_systems.py	    # --- SSH: KEYS & REMOTE HOSTS PAGE ---
+app/32_copy_hardening_rest.py	    # --- One-off "Copy Files" (rclone copy) ---
+main.py	def run_self_test() -> int:

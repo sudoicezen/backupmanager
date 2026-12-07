@@ -1,0 +1,685 @@
+# =========================================================================================
+# --- 🐞 DEBUG MODE & REPORT: what was done, as one text file — with everything personal taken out ---
+# =========================================================================================
+DEBUG_LOG = CONFIG_DIR / "debug.log"
+DEBUG_FLAG = CONFIG_DIR / "debug.on"
+
+
+def debug_on() -> bool:
+    return DEBUG_FLAG.exists()
+
+
+_DEBUG_SEEN: dict[str, list] = {}       # command → [last written, repeats since]
+_DEBUG_REDACT = None
+
+
+def debug_note(cmd, rc: int, out: str = "") -> None:
+    """Debug mode: one line per command the app runs (rotated at 2 MB). Personal details are taken out as it's
+    written (the file is safe to send as it is), and the same successful command — the status polls every few
+    seconds — is written once per 10 minutes with how often it ran. Failures are always written. Never raises."""
+    global _DEBUG_REDACT
+    try:
+        if not DEBUG_FLAG.exists():
+            return
+        c = " ".join(str(x) for x in cmd) if isinstance(cmd, (list, tuple)) else str(cmd)
+        now = time.time()
+        seen = _DEBUG_SEEN.get(c)
+        if rc == 0 and seen and now - seen[0] < 600:
+            seen[1] += 1
+            return
+        rep = f" (and {seen[1]}× more since {time.strftime('%H:%M', time.localtime(seen[0]))})" if seen and seen[1] else ""
+        _DEBUG_SEEN[c] = [now, 0]
+        if len(_DEBUG_SEEN) > 2000:
+            _DEBUG_SEEN.clear()
+        if DEBUG_LOG.exists() and DEBUG_LOG.stat().st_size > 2_000_000:
+            DEBUG_LOG.replace(DEBUG_LOG.with_suffix(".log.1"))
+        tail = " | ".join((out or "").strip().splitlines()[-3:])[:300]
+        line = f"rc={rc} {c[:600]}" + (f"  → {tail}" if tail else "") + rep
+        if _DEBUG_REDACT is None:
+            _DEBUG_REDACT = Redactor([])
+        with open(DEBUG_LOG, "a") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {_DEBUG_REDACT(line)}\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class Redactor:
+    """Takes everything personal out of text, replacing it with consistent placeholders (the same bucket is
+    'bucket-1' everywhere), so the report still shows what's the same and what's different."""
+    KEEP_DOMAINS = {"github.com", "githubusercontent.com", "rclone.org", "restic.net", "backblazeb2.com",
+                    "amazonaws.com", "localhost", "example.com", "hc-ping.com", "ntfy.sh", "debian.org", "ubuntu.com"}
+
+    def __init__(self, extra: list[str] | None = None):
+        self.map: dict[str, str] = {}
+        self.n: dict[str, int] = {}
+        user = getpass_user()
+        self.fixed = [(str(Path.home()), "~"), (f"/home/{user}", "/home/<user>"), (f"/Users/{user}", "/Users/<user>")]
+        self.words = [w for w in ([socket.gethostname(), socket.gethostname().split(".")[0], user] + (extra or []))
+                      if w and len(w) >= 2]
+        self.remotes: set[str] = set()
+        try:
+            self.remotes = {r["name"] for r in get_rclone_remotes_detailed()}
+        except Exception:  # noqa: BLE001
+            pass
+
+    def ph(self, kind: str, value: str) -> str:
+        key = f"{kind}:{value}"
+        if key not in self.map:
+            self.n[kind] = self.n.get(kind, 0) + 1
+            self.map[key] = f"<{kind}-{self.n[kind]}>"
+        return self.map[key]
+
+    def __call__(self, text: str) -> str:
+        if not text:
+            return text
+        t = text
+        for a, b in self.fixed:
+            t = t.replace(a, b)
+        # secrets first
+        t = re.sub(r"https://(?:\w+\.)?discord(?:app)?\.com/api/webhooks/\S+", "<discord-webhook>", t)
+        t = re.sub(r"(?i)(https?|rest|s3|ftp|sftp|smb|webdav)://([^/\s:@]+):([^@\s/]+)@", r"\1://<login>@", t)
+        t = re.sub(r"(?i)\b(password|passwd|pass|secret|token|api[_-]?key|access[_-]?key|account[_-]?(?:id|key)|key)"
+                   r"(\s*[=:]\s*)(['\"]?)[^\s'\"]{3,}", r"\1\2\3<hidden>", t)
+        t = re.sub(r"(?i)\b(AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|B2_ACCOUNT_KEY|B2_ACCOUNT_ID|RESTIC_PASSWORD|"
+                   r"BORG_PASSPHRASE|KOPIA_PASSWORD|RCLONE_CONFIG_PASS|AZURE_ACCOUNT_KEY)=\S+", r"\1=<hidden>", t)
+        t = re.sub(r"\b[A-Za-z0-9+/_=-]{32,}\b", "<secret>", t)
+        t = re.sub(r"\bssh-(?:ed25519|rsa|ecdsa)[^\n]*", "<ssh-public-key>", t)
+        t = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b", lambda m: self.ph("email", m.group(0)), t)
+        t = re.sub(r"(?<![<\w])([A-Za-z_][\w.-]{0,31})@(?=[\w<\[])", "<login>@", t)   # user@host in addresses
+        # where things are: addresses, names, buckets
+        t = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
+                   lambda m: m.group(0) if m.group(0).startswith(("127.", "0.")) else self.ph("ip", m.group(0)), t)
+        t = re.sub(r"\b([a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|de|uk|us|ca|eu|cloud|dev|app|me|"
+                   r"info|biz|lan|local|home|internal|tech|xyz|online|site|nl|fr|au|ch|se|no|fi|it|es|pl|be))\b",
+                   lambda m: m.group(0) if any(m.group(0) == d or m.group(0).endswith("." + d)
+                                               for d in self.KEEP_DOMAINS) else self.ph("domain", m.group(0)), t)
+        t = re.sub(r"\b(b2|s3|gs|azure|swift):([A-Za-z0-9._-]+)", lambda m: f"{m.group(1)}:{self.ph('bucket', m.group(2))}", t)
+        t = re.sub(r"(s3:<(?:domain|bucket)-\d+>)/([A-Za-z0-9._-]+)", lambda m: f"{m.group(1)}/{self.ph('bucket', m.group(2))}", t)
+        for r in sorted(self.remotes, key=len, reverse=True):
+            if len(r) >= 2:
+                t = re.sub(rf"(?<![\w/-]){re.escape(r)}(?=:)", self.ph("remote", r), t)
+        for w in sorted(self.words, key=len, reverse=True):
+            t = re.sub(re.escape(w), self.ph("name", w) if w not in (getpass_user(),) else "<user>", t,
+                       flags=re.IGNORECASE)
+        return t
+
+
+def _script_settings(text: str) -> str:
+    """The parts of a generated script that say what it does: its comments, its settings arrays, and (Backrest
+    plans) each destination's settings — not the long boilerplate."""
+    keep, in_case = [], False
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith("use_dest() {"):
+            in_case = True
+        if in_case:
+            keep.append(ln)
+            if s == "}":
+                in_case = False
+            continue
+        if s.startswith("#") or re.match(r"^[A-Z][A-Z0-9_]*=", s) or s.startswith(("export RESTIC_REPOSITORY",
+                                                                                      "OnCalendar=", "ExecStart=")):
+            keep.append(ln)
+    return "\n".join(keep[:160])
+
+
+_PROGRESS_LINE = re.compile(r"^\[\d+:\d+(?::\d+)?\]\s+[\d.]+%|^\s*\[[\d:]+\]\s+\d+ files|ETA\s+\d")
+_KEY_LINE = re.compile(r"^(===|---|!!!)|destination \d|switched off|snapshot [0-9a-f]{6,} saved|Fatal|error|Error|"
+                       r"failed|FAILED|denied|unable|didn't find section|no such|Files:|Added to the repository|"
+                       r"processed \d+ files|SKIPPED|WARNING|Retention|keep \d+ snapshots|remove \d+ snapshots")
+
+
+def log_digest(txt: str, key_max: int = 90, tail: int = 25) -> str:
+    """A run's log, made short enough to read: every line that tells what happened (destinations, saved
+    snapshots, errors, retention) from the whole log, then its last lines — progress-bar lines left out."""
+    lines = [x for x in txt.splitlines() if not _PROGRESS_LINE.search(x)]
+    key = [x for x in lines if _KEY_LINE.search(x)]
+    if len(key) > key_max:
+        key = key[:key_max // 2] + [f"… ({len(key) - key_max} more) …"] + key[-key_max // 2:]
+    return ("  key lines of the whole run:\n" + "\n".join("    " + x for x in key) +
+            f"\n  last {tail} lines (progress lines left out):\n" + "\n".join("    " + x for x in lines[-tail:]))
+
+
+def debug_report(state: dict, extra_words: list[str] | None = None, root_ok: bool = False) -> str:
+    red = Redactor(extra_words)
+    L: list[str] = []
+
+    def sec(title: str) -> None:
+        L.extend(["", "=" * 78, f"== {title}", "=" * 78])
+
+    def add(text: str) -> None:
+        L.append(red(text))
+
+    def root_read(p: Path) -> str:
+        try:
+            return p.read_text(errors="replace")
+        except OSError:
+            if not root_ok:
+                return "(root only — not read: no sudo)"
+            rc, out = _run_quiet(["sudo", "-n", "cat", str(p)], timeout=15)
+            return out if rc == 0 else "(couldn't read)"
+    sec("backupmanager debug report")
+    osr = ""
+    try:
+        osr = next((ln.split("=", 1)[1].strip('"') for ln in Path("/etc/os-release").read_text().splitlines()
+                    if ln.startswith("PRETTY_NAME=")), "")
+    except OSError:
+        pass
+    add(f"made: {time.strftime('%Y-%m-%d %H:%M %Z')}   version: {APP_VERSION}   debug mode: {'on' if debug_on() else 'off'}")
+    add(f"system: {osr} · kernel {os.uname().release} · python {sys.version.split()[0]}")
+    for tool in ("restic", "rclone", "borg", "kopia", "zfs", "docker", "podman", "systemctl"):
+        if shutil.which(tool):
+            rc, out = _run_quiet([tool, "version"] if tool in ("zfs", "restic") else [tool, "--version"], timeout=10)
+            add(f"  {tool}: {(out.strip().splitlines() or ['?'])[0][:90]}")
+    sec("jobs")
+    for kind, j in all_jobs(state):
+        if kind in ("restic", "borg", "kopia", "tar"):
+            add(f"[{kind}] {j['name']}  schedule={j.get('schedule')}  timer_enabled={j.get('timer_enabled', True)}"
+                f"  tag={j.get('tag', '')}")
+            add(f"    folders: {', '.join(job_sources(j))}")
+            for i, r in enumerate(restic_repos(j), 1):
+                add(f"    dest {i}: {r['repo']}" + "".join(f"  {k}={r[k]}" for k in
+                    ("mode", "disabled", "append_only", "import_existing", "merged_from", "tag") if r.get(k)) +
+                    ("  login-file" if r.get("env_file") else ""))
+        elif kind == "backrest":
+            add(f"[backrest] {j.get('plan_id')} (file name {j['name']})  schedule={j.get('schedule')}  "
+                f"timer_enabled={j.get('timer_enabled', True)}  real_paths={bool(j.get('real_paths'))}")
+            for i, d in enumerate(br_dests(j), 1):
+                add(f"    dest {i}: {d['uri']}  plan={d.get('plan_id')}  tags={d.get('tags')}  paths={d.get('paths')}"
+                    f"  disabled={bool(d.get('disabled'))}  rclone_conf={'yes' if d.get('rclone_conf') else 'no'}"
+                    f"  env_keys={sorted((d.get('env') or {}).keys())}")
+            add(f"    maps: {[(m['host'], m['snap']) for m in j.get('maps') or []]}")
+        elif kind in ("sync", "mount"):
+            add(f"[{kind}] {j.get('name') or j.get('id')}: {j.get('source', j.get('remote', ''))} → "
+                f"{j.get('dest', j.get('mount_point', ''))}  mode={j.get('mode', '')}")
+    for k in ("pbs_jobs", "replications", "snapshot_jobs", "monitors", "rest_servers"):
+        for j in state.get(k, []):
+            add(f"[{k}] " + ", ".join(f"{a}={b}" for a, b in j.items() if a not in ("password", "env") and
+                                      not isinstance(b, (dict, list))))
+    sec("timers")
+    for scope in ("user", "system"):
+        rc, out = _run_quiet(["systemctl"] + (["--user"] if scope == "user" else []) +
+                             ["list-timers", "--all", "--no-pager"], timeout=20)
+        for ln in out.splitlines():
+            if any(x in ln for x in ("backupmanager", "restic-backup", "borg-backup", "kopia-backup", "tar-backup",
+                                     "rclone-")) or ln.startswith("NEXT"):
+                add(f"  [{scope}] {ln.rstrip()}")
+    sec("what the job scripts are set to (settings part)")
+    for kind, j in all_jobs(state):
+        if kind == "restic":
+            p = SCRIPTS_DIR / f"restic-backup-{j['name']}.sh"
+        elif kind in ("borg", "kopia", "tar"):
+            p = backup_script_path(kind, j["name"])
+        elif kind == "backrest":
+            p = ROOT_LIB_DIR / f"{br_unit_base(j)}.sh"
+        else:
+            continue
+        add(f"--- {p}")
+        txt = root_read(p) if kind == "backrest" else (p.read_text(errors="replace") if p.exists() else "(missing)")
+        add(_script_settings(txt))
+    sec("last run of each job (end of its log)")
+    for kind, j in all_jobs(state):
+        if kind not in ("restic", "borg", "kopia", "tar", "backrest"):
+            continue
+        log_dir, slug = _job_logs(kind, j)
+        logs = []
+        try:
+            if kind == "backrest" and root_ok:
+                rc, out = _run_quiet(["sudo", "-n", "sh", "-c", f"ls -1t {shlex.quote(str(log_dir))}/{slug}-*.log "
+                                      "2>/dev/null | head -1"], timeout=10)
+                logs = [Path(out.strip())] if out.strip() else []
+            else:
+                logs = sorted(Path(log_dir).glob(f"{slug}-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)[:1]
+        except OSError:
+            logs = []
+        add(f"--- {j.get('plan_id') or j['name']} ({kind}): {logs[0] if logs else 'no log'}")
+        if logs:
+            txt = root_read(logs[0]) if kind == "backrest" else logs[0].read_text(errors="replace")
+            add(log_digest(txt))
+    sec("setup doctor")
+    try:
+        for d in doctor_checks(state):
+            add(f"  {d.get('sev', '')} {d.get('job', '')}: {d.get('what', d.get('problem', ''))}")
+    except Exception as e:  # noqa: BLE001
+        add(f"  (couldn't run: {e})")
+    try:
+        for b in merge_blockers(state):
+            add("  merge: " + b)
+    except Exception:  # noqa: BLE001
+        pass
+    sec("activity (last 40)")
+    try:
+        for ln in ACTIVITY_LOG.read_text(errors="replace").splitlines()[-40:]:
+            add("  " + ln[:400])
+    except OSError:
+        add("  (none)")
+    sec("debug log (last 200 commands)" if debug_on() or DEBUG_LOG.exists() else "debug log: debug mode is off")
+    try:
+        for ln in DEBUG_LOG.read_text(errors="replace").splitlines()[-200:]:
+            add("  " + ln)
+    except OSError:
+        pass
+    L += ["", f"(personal details replaced: {len(red.map)} placeholder(s) like <ip-1>, <bucket-1>, <name-1>; "
+          "password and key files were never read)"]
+    return "\n".join(L) + "\n"
+
+
+
+_DEBUG_HOOK = debug_note
+
+
+def merge_blockers(state: dict) -> list[str]:
+    """Jobs that back up the same folders but can't be merged — and why."""
+    items = [("restic", j, sorted(_norm_sources(j))) for j in state.get("restic_jobs", [])] + \
+        [(j.get("engine"), j, sorted(_norm_sources(j))) for j in state.get("backup_jobs", [])
+         if j.get("engine") in ("borg", "tar")] + \
+        [("backrest", j, sorted(br_live_paths(j))) for j in state.get("backrest_jobs", [])]
+    cand = {(id(c["a"]), id(c["b"])) for c in merge_candidates(state)}
+    out = []
+    for i, (ka, a, sa) in enumerate(items):
+        for kb, b, sb in items[i + 1:]:
+            if sa != sb or (id(a), id(b)) in cand or (id(b), id(a)) in cand:
+                continue
+            na, nb = a.get("plan_id") or a["name"], b.get("plan_id") or b["name"]
+            if ka != kb:
+                why = ("a migrated Backrest plan runs as root and a restic job as you, so they can't share one "
+                       "script — they keep running side by side" if "backrest" in (ka, kb) else
+                       f"different tools ({ka} and {kb})")
+            elif {_dest_key(u) for u in job_dest_uris(ka, a)} & {_dest_key(u) for u in job_dest_uris(kb, b)}:
+                why = "they back up to the same repository — that's the same backup twice; remove one of them"
+            elif ka == "tar":
+                why = "one is encrypted and the other isn't (or they use different passphrases)"
+            else:
+                why = "not sure — please report it"
+            out.append(f"• '{na}' ({ka}) and '{nb}' ({kb}): {why}.")
+    return out
+
+
+def job_dest_uris(kind: str, job: dict) -> list[str]:
+    return [d["uri"] for d in br_dests(job)] if kind == "backrest" else [r["repo"] for r in restic_repos(job)]
+
+
+def br_unschedule(job: dict) -> None:
+    """Take a plan's own timer, service and script away — but keep its password and settings files (a merged
+    plan still uses them, and splitting it off again needs them)."""
+    base = br_unit_base(job)
+    subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+    subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer", f"/etc/systemd/system/{base}.service",
+                    str(ROOT_LIB_DIR / f"{base}.sh")], capture_output=True)
+    subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+
+
+def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
+    """Take destination idx (1-based, >1) out of a restic job as its own job again. Returns the new job."""
+    r = job["extra_repos"].pop(idx - 2)
+    names = {j["name"] for _k, j in all_jobs(state)}
+    name = r.get("merged_from") or f"{job['name']}-{idx}"
+    base, n = name, 2
+    while name in names:
+        name, n = f"{base}-{n}", n + 1
+    new = {k: v for k, v in json.loads(json.dumps(job)).items()
+           if k not in ("extra_repos", "check", "drill", "restore_pref", "pre_steps")}
+    new.update({"name": name, "repo": r["repo"], "password_file": r.get("password_file") or job.get("password_file", ""),
+                "import_existing": True, "extra_repos": []})
+    for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_last", "append_only", "env_file"):
+        if k in r:
+            new[k] = r[k]
+    state.setdefault("restic_jobs", []).append(new)
+    return new
+
+
+def _keeps_text(kind: str, j: dict) -> str:
+    if kind == "tar":
+        return f"keeps the last {j.get('keep_last', 5)} archives"
+    return f"keeps {j.get('keep_daily', 7)}d / {j.get('keep_weekly', 4)}w / {j.get('keep_monthly', 6)}m"
+
+
+def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind: str = "restic") -> str:
+    lines = [f"'{a['name']}' keeps running and also takes over '{b['name']}'s destination(s):", ""]
+    for r in restic_repos(a):
+        lines.append(f"  • {r['repo']}  (as now, {_keeps_text(kind, a)})")
+    for r in restic_repos(b):
+        how = {"restic": ("a copy of the snapshots made in the first repository (files read once)" if mode == "copy"
+                          else "backed up from the folders"),
+               "borg": "backed up from the folders, its archives keep their old names",
+               "tar": "a copy of the archive made for the first destination (packed once), old file names kept"}[kind]
+        lines.append(f"  • {r['repo']}  ({how}; its own history and retention: {_keeps_text(kind, b)})")
+    ex = sorted(set(_excl(a)) | set(_excl(b))) if excl_mode == "union" else _excl(a)
+    lines += ["", f"Schedule: {schedule}",
+              f"Exclude rules: {', '.join(ex) or 'none'}" + ("  (both jobs' rules combined)" if excl_mode == "union"
+                                                              else f"  ('{a['name']}'s rules)"),
+              "Pre-backup steps: both jobs' steps, each database dumped once per run.",
+              "Notifications and limits: '" + a["name"] + "'s settings."]
+    if kind == "tar" and (a.get("compression") != b.get("compression")):
+        lines.append(f"Compression: '{a['name']}'s ({a.get('compression', 'zstd')}) from now on — old archives keep "
+                     "theirs and still restore.")
+    lines += ["", f"'{b['name']}' itself is removed — its timer is turned off and a copy goes to Deleted Jobs "
+              "(♻ Restore Deleted brings it back). No backup in any destination is touched."]
+    return "\n".join(lines)
+
+
+def merge_jobs(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind: str = "restic") -> None:
+    """Fold job b into a (settings only — the caller rewrites a's files and removes b's)."""
+    for r in restic_repos(b):
+        e = {"repo": r["repo"], "import_existing": True, "tag": r.get("tag") or b["name"], "merged_from": b["name"],
+             "password_file": r.get("password_file") or (str(RESTIC_SECRETS_DIR / f"{b['name']}.pass")
+                                                         if kind != "tar" else "")}
+        if kind == "tar":
+            e["keep_last"] = int(r.get("keep_last", b.get("keep_last", 5)))
+        else:
+            for k, d in (("keep_daily", 7), ("keep_weekly", 4), ("keep_monthly", 6)):
+                e[k] = int(r.get(k, b.get(k, d)))
+        if kind == "restic":
+            e["mode"] = mode
+            e["prune_tags"] = sorted(set(r.get("prune_tags") or []) | {e["tag"]})
+        a.setdefault("extra_repos", []).append(e)
+    a["schedule"] = schedule
+    if excl_mode == "union":
+        a["excludes"] = ",".join(sorted(set(_excl(a)) | set(_excl(b))))
+    elif excl_mode == "common":
+        a["excludes"] = ",".join(sorted(set(_excl(a)) & set(_excl(b))))
+    have = {_step_key(x) for x in a.get("pre_steps") or []}
+    for st in b.get("pre_steps") or []:
+        if _step_key(st) not in have:
+            a.setdefault("pre_steps", []).append(st)
+            have.add(_step_key(st))
+
+
+def sync_merge_candidates(state: dict) -> list[dict]:
+    """One-way / copy sync jobs copying the same source to different places with the same tool and mode."""
+    out = []
+    syncs = state.get("syncs", [])
+    for i, a in enumerate(syncs):
+        for b in syncs[i + 1:]:
+            if a.get("mode", "oneway") not in ("oneway", "copy") or a.get("mode", "oneway") != b.get("mode", "oneway"):
+                continue
+            if (a.get("tool") or "rclone") != (b.get("tool") or "rclone"):
+                continue
+            if _norm_loc(a.get("source", "")) != _norm_loc(b.get("source", "")):
+                continue
+            if {_norm_loc(d) for d in sync_dests(a)} & {_norm_loc(d) for d in sync_dests(b)}:
+                continue
+            out.append({"a": a, "b": b, "same_trigger": (a.get("trigger"), a.get("schedule")) ==
+                        (b.get("trigger"), b.get("schedule"))})
+    return out
+
+
+def sync_name(j: dict) -> str:
+    return j.get("label") or j["id"]
+
+
+def merge_syncs(a: dict, b: dict, trigger_from: dict) -> None:
+    a["dest"] = ",".join(sync_dests(a) + [d for d in sync_dests(b) if d not in sync_dests(a)])
+    if trigger_from is b:
+        for k in ("trigger", "schedule", "settle_seconds", "max_wait_seconds"):
+            if k in b:
+                a[k] = b[k]
+    have = {_step_key(x) for x in a.get("pre_steps") or []}
+    for st in b.get("pre_steps") or []:
+        if _step_key(st) not in have:
+            a.setdefault("pre_steps", []).append(st)
+            have.add(_step_key(st))
+
+
+def _sched_runs_per_week(schedule: str) -> float:
+    """Roughly how often a systemd calendar schedule runs (for picking 'the most frequent')."""
+    sc = (schedule or "daily").strip()
+    if shutil.which("systemd-analyze"):
+        rc, out = _run_quiet(["systemd-analyze", "calendar", "--iterations=400", sc], timeout=15)
+        if rc == 0:
+            times = re.findall(r"(?:Next elapse|Iter\. #\d+):\s+\w+ (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", out)
+            if len(times) >= 2:
+                try:
+                    ts = [time.mktime(time.strptime(t, "%Y-%m-%d %H:%M:%S")) for t in times]
+                    span = ts[-1] - ts[0]
+                    if span > 0:
+                        return (len(ts) - 1) / span * 7 * 86400
+                except ValueError:
+                    pass
+    return _calendar_runs_per_week(sc)
+
+
+def _calendar_runs_per_week(sc: str) -> float:
+    """Estimate without systemd-analyze: hourly / daily / weekly words, or 'DOW *-*-* HH:MM:SS' fields."""
+    words = {"minutely": 7 * 1440, "hourly": 168, "daily": 7, "weekly": 1, "monthly": 12 / 52,
+             "quarterly": 4 / 52, "yearly": 1 / 52, "annually": 1 / 52}
+    if sc.lower() in words:
+        return float(words[sc.lower()])
+
+    def count(f: str, n: int) -> float:
+        tot = 0.0
+        for part in f.split(","):
+            if part in ("*", ""):
+                tot += n
+            elif "/" in part:
+                st = part.split("/")[1]
+                tot += n / max(1, int(st)) if st.isdigit() else 1
+            elif ".." in part:
+                lo, hi = part.split("..")[:2]
+                tot += (int(hi) - int(lo) + 1) if lo.isdigit() and hi.isdigit() else 1
+            else:
+                tot += 1
+        return tot
+    toks = sc.split()
+    t = next((x for x in reversed(toks) if ":" in x), "00:00:00").split(":")
+    per_day = count(t[0], 24) * (count(t[1], 60) if len(t) > 1 else 1)
+    dow = next((x for x in toks if re.match(r"^[A-Za-z]{3}", x)), "")
+    days = count(dow.replace("-", ".."), 7) if dow and not re.match(r"^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\.\.", dow) \
+        else 7.0
+    if dow and ".." in dow.replace("-", ".."):
+        days = 5.0 if dow.lower().startswith("mon") and dow.lower().endswith("fri") else days
+    date = next((x for x in toks if re.match(r"^[\d*]+-[\d*]+-[\d*]+$", x)), "*-*-*")
+    if not date.endswith("*"):          # a day of the month: about once a month
+        days = 12 / 52 * count(date.split("-")[-1], 1)
+    return per_day * days
+
+
+def merge_groups(state: dict) -> list[dict]:
+    """Every set of jobs (same tool) backing up the same folders to different places, as one group each:
+    {kind, jobs: [...]} for restic / borg / tar, {kind: 'sync', jobs} for syncs. Built from the pairs."""
+    out = []
+    for kind, pairs in (("job", merge_candidates(state)), ("sync", [{**c, "kind": "sync"} for c in
+                                                                   sync_merge_candidates(state)])):
+        parent: dict[int, int] = {}
+        objs: dict[int, tuple[str, dict]] = {}
+
+        def find(x: int) -> int:
+            while parent.setdefault(x, x) != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+        for c in pairs:
+            ia, ib = id(c["a"]), id(c["b"])
+            objs[ia], objs[ib] = (c["kind"], c["a"]), (c["kind"], c["b"])
+            parent[find(ia)] = find(ib)
+        groups: dict[int, list] = {}
+        for i in objs:
+            groups.setdefault(find(i), []).append(objs[i])
+        for g in groups.values():
+            if len(g) >= 2:
+                out.append({"kind": g[0][0], "jobs": [j for _k, j in g]})
+    # keep the order the jobs appear in (the first one stays)
+    order = {id(j): n for n, (_k, j) in enumerate(all_jobs(state))}
+    for g in out:
+        g["jobs"].sort(key=lambda j: order.get(id(j), 0))
+    return out
+
+
+def merge_group_plan(g: dict, sched_rule: str, excl_mode: str) -> tuple[dict, list[dict], str, list[str]]:
+    """(the job that stays, the ones folded into it, the schedule, notes) for one group."""
+    jobs = g["jobs"]
+    keep = max(jobs, key=lambda j: len(sync_dests(j) if g["kind"] == "sync" else job_dest_uris(g["kind"], j)))
+    others = [j for j in jobs if j is not keep]
+    notes: list[str] = []
+    if g["kind"] == "sync":
+        return keep, others, "", notes
+    if g["kind"] == "backrest" and not any(j.get("schedule") for j in jobs):
+        sched = ""     # all of them only ran when started by hand
+    elif sched_rule == "frequent":
+        sched = max((j.get("schedule") or "daily" for j in jobs if j.get("schedule") or g["kind"] != "backrest"),
+                    key=_sched_runs_per_week)
+    else:
+        sched = keep.get("schedule") or "daily"
+    if g["kind"] == "backrest":
+        notes.append("each destination keeps its own repository, password, tags, excludes and retention")
+    elif excl_mode == "common" and len({tuple(sorted(_excl(j))) for j in jobs}) > 1:
+        notes.append("exclude rules: only those every job had (so nothing is skipped that one of them backed up)")
+    return keep, others, sched, notes
+
+
+
+def overlap_notes(state: dict) -> list[tuple[str, dict, str]]:
+    """Heads-ups (never merged): (kind, job, note)."""
+    out = []
+    jobs = [("restic", j) for j in state.get("restic_jobs", [])] + \
+        [(j.get("engine", "borg"), j) for j in state.get("backup_jobs", [])]
+    by_src: dict[tuple, list] = {}
+    for k, j in jobs:
+        by_src.setdefault(_norm_sources(j), []).append((k, j))
+    for grp in by_src.values():
+        kinds = {k for k, _j in grp}
+        if len(kinds) > 1:
+            k, j = grp[0]
+            others = ", ".join(f"{k2} job '{j2['name']}'" for k2, j2 in grp[1:] if k2 != k)
+            out.append((k, j, f"the same folders are also backed up by {others} — fine if it's on purpose (two "
+                              "different tools protect against one tool's bug)"))
+    remote = lambda loc: (loc.split(":", 1)[0] if re.match(r"^[A-Za-z0-9_.@ -]+:", loc or "") and not  # noqa: E731
+                          (loc or "").startswith(("/", "~")) else "")
+    for s in state.get("syncs", []):
+        if s.get("mode", "oneway") == "bisync":
+            continue
+        for k, j in jobs:
+            if _norm_loc(s.get("source", "")) in _norm_sources(j):
+                rs = {remote(d) for d in sync_dests(s)} - {""}
+                rb = {remote(r["repo"]) for r in restic_repos(j)} - {""}
+                both = rs & rb
+                if both:
+                    out.append(("sync", s, f"{s.get('source')} is mirrored to '{sorted(both)[0]}:' and also backed up "
+                                           f"there by {k} job '{j['name']}' — that provider stores it twice"))
+    seen: dict[str, dict] = {}
+    for m in state.get("mounts", []):
+        key = _norm_loc(m.get("remote", ""))
+        if key and key in seen:
+            out.append(("mount", m, f"mounts the same remote ({m.get('remote')}) as '{seen[key].get('name')}' — "
+                                    "probably a leftover; remove one if you don't need both"))
+        seen.setdefault(key, m)
+    return out
+
+
+def doctor_checks(state: dict) -> list[dict]:
+    """Is everything still consistent? One item per problem: {sev, job, problem, fix, kind, job_ref, action}."""
+    out: list[dict] = []
+    try:
+        remotes = {r["name"].rstrip(":") for r in get_rclone_remotes_detailed()} if shutil.which("rclone") else set()
+    except Exception:  # noqa: BLE001
+        remotes = set()
+    db = _gen_db().get("hashes", {})
+    user_on: dict[str, tuple[str, str]] = {}
+
+    def unit_state(u: str, scope: str) -> tuple[str, str]:
+        key = scope + u
+        if key not in user_on:
+            pre = ["systemctl", "--user"] if scope == "user" else ["systemctl"]
+            en = _run_quiet(pre + ["is-enabled", u], timeout=10)[1].strip().splitlines()
+            ac = _run_quiet(pre + ["is-active", u], timeout=10)[1].strip().splitlines()
+            user_on[key] = (en[-1] if en else "", ac[-1] if ac else "")
+        return user_on[key]
+
+    def add(sev, kind, job, problem, fix, action=""):
+        out.append({"sev": sev, "job": job_title(kind, job), "problem": problem, "fix": fix, "kind": kind,
+                    "ref": job, "action": action})
+    for kind, job in all_jobs(state):
+        a = job_artifacts(state, kind, job)
+        for x in a["files"]:
+            if "pre-backup" in x["what"] and not x["exists"]:
+                continue
+            if not x["exists"]:
+                add("❌", kind, job, f"{os.path.basename(x['path'])} is missing", "Rewrite the job's files", "regen")
+                continue
+            if x["secret"] and not x["root"]:
+                try:
+                    st = os.stat(x["path"])
+                    if st.st_mode & 0o077:
+                        add("⚠️", kind, job, f"password file {x['path']} can be read by others "
+                            f"({oct(st.st_mode & 0o777)[2:]})", "chmod 600", f"chmod:{x['path']}")
+                    if os.path.getsize(x["path"]) == 0:
+                        add("❌", kind, job, f"password file {x['path']} is empty", "Put the password back "
+                            "(it's on your recovery sheet / in your password manager)")
+                except OSError:
+                    pass
+            if _hand_edited(x["path"], db):
+                add("✋", kind, job, f"{os.path.basename(x['path'])} was edited by hand",
+                    "Fine — it's kept; saving the job asks what to do", "")
+            if x["unit"].endswith(".timer") and kind not in ("mount",):
+                en, ac = unit_state(x["unit"], x["scope"])
+                off_on_purpose = job.get("timer_disabled") or job.get("timer_enabled") is False or \
+                    not job.get("enabled", True)
+                if en not in ("enabled", "static") and off_on_purpose:
+                    add("ℹ️", kind, job, f"its timer is switched off — it runs only when started by hand "
+                        f"(schedule: {job.get('schedule') or 'none'})", "Turn it on: ✏️ Edit › 'Run on this "
+                        "schedule', or here", f"enable:{x['scope']}:{x['unit']}")
+                elif en not in ("enabled", "static"):
+                    add("⚠️", kind, job, f"it's scheduled ({job.get('schedule') or '?'}), but its timer "
+                        f"{x['unit']} is {en or 'not installed'} — so it won't actually run then", "Turn the timer on",
+                        f"enable:{x['scope']}:{x['unit']}")
+                elif ac == "failed":
+                    add("❌", kind, job, f"{x['unit']} failed", "Restart it", f"enable:{x['scope']}:{x['unit']}")
+            if x["unit"].endswith(".service"):
+                en, ac = unit_state(x["unit"], x["scope"])
+                if ac == "failed":
+                    add("❌", kind, job, f"its last run failed ({x['unit']})", "Show the log",
+                        f"log:{x['scope']}:{x['unit']}")
+                if kind == "mount" and ac != "active" and job.get("enabled", True):
+                    add("⚠️", kind, job, f"the mount isn't running ({ac or 'stopped'})", "Start it",
+                        f"start:{x['scope']}:{x['unit']}")
+        # remotes the job uses
+        locs = []
+        if kind in ("restic", "borg", "kopia", "tar"):
+            locs = [r["repo"] for r in restic_repos(job)]
+        elif kind == "sync":
+            locs = [job.get("source", "")] + list(sync_dests(job))
+        elif kind == "mount":
+            locs = [job.get("remote", "")]
+        for loc in locs:
+            m = re.match(r"^(?:rclone:)?([A-Za-z0-9_.@ -]+):", loc or "")
+            if m and not loc.startswith(("/", "~", "sftp:", "s3:", "b2:", "rest:", "azure:", "gs:", "swift:")) \
+                    and remotes and m.group(1) not in remotes:
+                add("❌", kind, job, f"uses the rclone remote '{m.group(1)}:', which doesn't exist any more",
+                    "Recreate the remote, or edit the job")
+        if kind == "mount":
+            mp = os.path.expanduser(job.get("mount_point", ""))
+            if mp and not os.path.isdir(mp):
+                add("⚠️", kind, job, f"its mount point {mp} doesn't exist", "Create the folder", f"mkdir:{mp}")
+        if kind == "sync" and job.get("trigger", "").startswith("cron") and not a["cron"]:
+            add("⚠️", kind, job, "it's meant to run from cron, but its crontab line is missing",
+                "Rewrite the job's files", "regen")
+    for c in merge_candidates(state):
+        add("🔀", c["kind"], c["a"], f"backs up the same folders as '{c['b']['name']}' (to a different place)"
+            + (f" — the same database is dumped {c['double_dumps'] + 1}× per round" if c["double_dumps"] else ""),
+            "Merge into one job with both destinations", f"merge:{c['kind']}:{c['b']['name']}")
+    for c in sync_merge_candidates(state):
+        add("🔀", "sync", c["a"], f"copies the same folder as sync '{sync_name(c['b'])}' (to a different place)",
+            "Merge into one sync with both destinations", f"msync:{c['b']['id']}")
+    for k, j, note in overlap_notes(state):
+        add("ℹ️", k, j, note, "Just so you know", "")
+    for c in crumb_problems(state):
+        add("🧭", c["kind"], c["job"], f"its {c['role']} {c['path']}: {c['why']}",
+            "Find where it went (🧭 scan)", "crumbfind")
+    for kind, job in all_jobs(state):
+        if kind in ("restic", "borg", "kopia", "tar"):
+            sp = SCRIPTS_DIR / f"restic-backup-{job['name']}.sh" if kind == "restic" else backup_script_path(kind, job["name"])
+            try:
+                if sp.exists() and "crumb_guard" not in sp.read_text():
+                    add("🧭", kind, job, "no breadcrumbs yet (written by this version when the job's files are "
+                        "rewritten)", "Rewrite the job's files", "regen")
+            except OSError:
+                pass
+    for j in state.get("backrest_jobs", []):    # root scripts: only when sudo needs no password right now
+        rc, t = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(j)}.sh")], timeout=10)
+        if rc == 0 and t.strip() and t.strip() != br_script(j).strip():
+            add("⚠️", "backrest", j, "its script was written by an older version (newer ones fix things, e.g. "
+                "excludes on destinations that read the real folders)", "Rewrite it with this version", "regen")
+    return out
+
+
+

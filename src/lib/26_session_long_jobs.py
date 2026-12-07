@@ -1,0 +1,404 @@
+# --- LOCAL OR REMOTE SESSION (shown in the top bar) ---
+SSH_SERVER_PROCS = {"sshd", "sshd-session", "sshd-auth", "mosh-server", "dropbear"}
+
+
+def _ssh_ancestor() -> str:
+    """Name of an SSH/mosh server among our parent processes ('' if none). Catches sessions where the
+    SSH_* variables are gone: under sudo (env_reset) or in a tmux started over SSH."""
+    pid = os.getppid()
+    for _ in range(40):
+        if pid <= 1:
+            break
+        try:
+            comm = Path(f"/proc/{pid}/comm").read_text().strip()
+            if comm in SSH_SERVER_PROCS:
+                return comm
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            pid = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return ""
+
+
+def primary_ip() -> str:
+    """This machine's main IPv4 address (the one used for its default route)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+            sk.connect(("192.0.2.1", 9))  # TEST-NET address: picks the route, sends nothing
+            return sk.getsockname()[0]
+    except OSError:
+        pass
+    rc, out = _run_quiet(["hostname", "-I"], timeout=5)
+    return (out.split() or [""])[0]
+
+
+def session_info() -> dict:
+    """{'remote', 'host', 'ip' (address you connected to), 'client' (where you connected from), 'via'}."""
+    host = socket.gethostname()
+    conn = os.environ.get("SSH_CONNECTION", "").split()
+    if len(conn) >= 3:
+        return {"remote": True, "host": host, "ip": conn[2], "client": conn[0], "via": "ssh"}
+    via = _ssh_ancestor()
+    if via or os.environ.get("SSH_CLIENT") or os.environ.get("SSH_TTY"):
+        client = (os.environ.get("SSH_CLIENT", "").split() or [""])[0]
+        return {"remote": True, "host": host, "ip": primary_ip(), "client": client,
+                "via": "mosh" if via == "mosh-server" else "ssh"}
+    return {"remote": False, "host": host, "ip": primary_ip(), "client": "", "via": ""}
+
+
+def session_badge_text(info: dict) -> str:
+    if info["remote"]:
+        return f"📡 REMOTE · {info['host']}" + (f" · {info['ip']}" if info["ip"] else "")
+    return f"💻 LOCAL · {info['host']}"
+
+
+def session_summary(info: dict) -> str:
+    if info["remote"]:
+        return (f"Remote session ({info['via']}) on {info['host']}" + (f" ({info['ip']})" if info["ip"] else "")
+                + (f", connected from {info['client']}" if info["client"] else ""))
+    return f"Local session on {info['host']}" + (f" ({info['ip']})" if info["ip"] else "")
+
+
+def platform_summary() -> str:
+    pm_name, _ = detect_package_manager()
+    return f"{distro_name()} ({DISTRO_FAMILY_LABELS[distro_family()]}, {pm_name or 'no known package manager'})"
+
+
+def short_tool_label(cat_label: str, label: str) -> str:
+    """'Rclone: Systemd Mounts' under the Rclone category reads better as 'Systemd Mounts'."""
+    return label[len(cat_label) + 2:] if label.startswith(f"{cat_label}: ") else label
+
+
+NAV_MENU_BUTTON = "≡ Menu  (m)"
+# The top bar is one row of boxes on the same terminal lines: one character that this program and the terminal
+# measure differently (a symbol made "emoji" by U+FE0F, or one a newer Unicode made wide, like ☰) shifts the rest of
+# that line by a cell — the boxes' middle rows then stick out on one side and leave a notch on the other. So the top
+# bar only uses plain characters and emoji that are wide everywhere.
+
+
+# Restic's own progress line: "[0:05] 12.34%  45 files 1.2 GiB, total 1000 files 2.3 GiB, 0 errors ETA 0:35"
+RESTIC_PROGRESS_RE = re.compile(r"^\[(\d+:)?\d+:\d+\]\s+(\d{1,3}(?:\.\d+)?)%")
+ANY_PERCENT_RE = re.compile(r"\((\d{1,3}(?:\.\d+)?)%\)|\b(\d{1,3}(?:\.\d+)?)%")
+
+
+def progress_percent(lines: list[str]) -> float | None:
+    """The latest percentage in a backup's output, if it reports one."""
+    for line in reversed(lines[-40:]):
+        m = RESTIC_PROGRESS_RE.match(line.strip())
+        if m:
+            return float(m.group(2))
+        m = ANY_PERCENT_RE.search(line)
+        if m and ("ETA" in line or "estimated" in line or "%)" in line):
+            return float(m.group(1) or m.group(2))
+    return None
+
+
+def newest_log_since(log_dir: Path, slug: str, since: float) -> Path | None:
+    try:
+        logs = [p for p in log_dir.glob(f"{slug}-*.log") if p.stat().st_mtime >= since - 2]
+    except OSError:
+        return None
+    return max(logs, key=lambda p: p.stat().st_mtime) if logs else None
+
+
+def process_tree(pid: int) -> list[int]:
+    """pid and all its descendants (children first), from /proc."""
+    children: dict[int, list[int]] = {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f"/proc/{d}/stat") as fh:
+                ppid = int(fh.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children.setdefault(ppid, []).append(int(d))
+    out: list[int] = []
+
+    def walk(p: int) -> None:
+        for c in children.get(p, []):
+            walk(c)
+        out.append(p)
+
+    walk(pid)
+    return out
+
+
+# --- Long jobs that outlive the window: backups, restores, repairs, checks, prunes ---
+# Each runs as its own systemd unit (user, or system for sudo jobs) with a log file, so closing backupmanager
+# doesn't stop it and any copy of backupmanager — this one later, or one opened over SSH — can watch it.
+TASKS_DIR = CONFIG_DIR / "tasks"
+_USER_SYSTEMD_OK: bool | None = None
+
+
+def _user_systemd_ok() -> bool:
+    global _USER_SYSTEMD_OK
+    if _USER_SYSTEMD_OK is None:
+        _USER_SYSTEMD_OK = bool(shutil.which("systemd-run")) and \
+            _run_quiet(["systemctl", "--user", "show-environment"], timeout=10)[0] == 0
+    return _USER_SYSTEMD_OK
+
+
+def task_start(title: str, cmd: list[str], env: dict, meta: dict) -> str | None:
+    """Start cmd detached; returns its task folder (None = couldn't — the caller runs it the old way)."""
+    sudo = cmd[:2] == ["sudo", "-n"]
+    if sudo and not shutil.which("systemd-run"):
+        return None
+    if not sudo and any(a == "sudo" or "sudo -n " in a for a in cmd):
+        return None   # sudo inside the command only works from this terminal (sudo remembers the password per tty)
+    tid = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+    d = TASKS_DIR / tid
+    try:
+        d.mkdir(parents=True, mode=0o700)
+        os.chmod(TASKS_DIR, 0o700)
+        inner = cmd[2:] if sudo else cmd
+        q = shlex.quote
+        if not sudo:   # sudo resets the environment anyway; the command carries what it needs (env X=Y …)
+            fd = os.open(d / "env", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                for k, v in env.items():
+                    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k) and k not in ("PWD", "OLDPWD", "SHLVL", "_"):
+                        fh.write(f"export {k}={q(v)}\n")
+        (d / "run.sh").write_text(
+            "#!/bin/bash\n# backupmanager task — " + title.replace("\n", " ") + "\n"
+            f"D={q(str(d))}\n"
+            'if [ -f "$D/env" ]; then . "$D/env"; rm -f "$D/env"; fi\n'
+            'echo $$ > "$D/pid"\n'
+            f"cd {q(str(HOME))} 2>/dev/null\n"
+            f'{shlex.join(inner)} >>"$D/log" 2>&1 </dev/null\n'
+            'RC=$?\necho $RC > "$D/rc.tmp" && mv -f "$D/rc.tmp" "$D/rc"\n'
+            + (f'chown -R {os.getuid()}:{os.getgid()} "$D" 2>/dev/null\n' if sudo else ""))
+        unit = f"bm-task-{tid}"
+        meta = {**meta, "title": title, "start": time.time(), "unit": unit, "sudo": sudo, "id": tid,
+                "host_pid": os.getpid()}
+        (d / "meta.json").write_text(json.dumps(meta, default=str))
+        run_sh = str(d / "run.sh")
+        if sudo:
+            rc, out = _run_quiet(["sudo", "-n", "systemd-run", "--quiet", "--collect", f"--unit={unit}",
+                                  f"--description=backupmanager: {title[:120]}", "/bin/bash", run_sh], timeout=30)
+        elif _user_systemd_ok():
+            rc, out = _run_quiet(["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}",
+                                  f"--description=backupmanager: {title[:120]}", "/bin/bash", run_sh], timeout=30)
+        else:   # no user systemd (e.g. some SSH sessions): its own session, so closing the terminal doesn't stop it
+            meta["unit"] = ""
+            (d / "meta.json").write_text(json.dumps(meta, default=str))
+            subprocess.Popen(["/bin/bash", run_sh], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            rc = 0
+        if rc != 0:
+            shutil.rmtree(d, ignore_errors=True)
+            return None
+        return str(d)
+    except OSError:
+        shutil.rmtree(d, ignore_errors=True)
+        return None
+
+
+def task_register(title: str, meta: dict) -> str:
+    """A job that has to stay attached to this window (sudo inside a script): still listed, with a log, so
+    other copies of backupmanager can see it and watch it (it stops if this window closes)."""
+    tid = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+    d = TASKS_DIR / tid
+    try:
+        d.mkdir(parents=True, mode=0o700)
+        (d / "meta.json").write_text(json.dumps({**meta, "title": title, "start": time.time(), "unit": "",
+                                                 "sudo": False, "id": tid, "attached": True,
+                                                 "host_pid": os.getpid()}, default=str))
+        return str(d)
+    except OSError:
+        return ""
+
+
+def task_meta(d: str | Path) -> dict:
+    try:
+        return json.loads((Path(d) / "meta.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+class TaskProc:
+    """Looks like an asyncio process for the progress window, but watches a detached task's folder."""
+
+    def __init__(self, d: str, start: float | None = None):
+        self.dir = Path(d)
+        self.start = start or task_meta(d).get("start") or time.time()
+        self._rc: int | None = None
+
+    @property
+    def pid(self) -> int | None:
+        try:
+            return int((self.dir / "pid").read_text().strip())
+        except (OSError, ValueError):
+            return None
+
+    def _read_rc(self) -> int | None:
+        try:
+            return int((self.dir / "rc").read_text().strip())
+        except (OSError, ValueError):
+            return None
+
+    @property
+    def returncode(self) -> int | None:
+        if self._rc is not None:
+            return self._rc
+        rc = self._read_rc()
+        if rc is not None:
+            self._rc = rc
+            return rc
+        pid = self.pid
+        if pid is None:
+            if time.time() - self.start > 120:
+                self._rc = 127    # never started
+            return self._rc
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            time.sleep(0.3)
+            self._rc = self._read_rc()
+            if self._rc is None:
+                self._rc = 130    # stopped (cancelled, killed, or the computer restarted)
+        except PermissionError:
+            pass                  # a root task that's still running
+        return self._rc
+
+    async def wait(self) -> int:
+        while self.returncode is None:
+            await asyncio.sleep(1)
+        return self._rc  # type: ignore[return-value]
+
+
+def tasks_running() -> list[tuple[str, dict]]:
+    """Detached tasks still going (started by any copy of backupmanager), newest first."""
+    out = []
+    if not TASKS_DIR.is_dir():
+        return out
+    for d in sorted(TASKS_DIR.iterdir(), reverse=True):
+        m = task_meta(d)
+        if m and TaskProc(str(d), m.get("start")).returncode is None:
+            out.append((str(d), m))
+    return out
+
+
+def tasks_cleanup(days: int = 14) -> None:
+    if not TASKS_DIR.is_dir():
+        return
+    for d in TASKS_DIR.iterdir():
+        try:
+            age = time.time() - d.stat().st_mtime
+            if not (d / "meta.json").exists():
+                if age > 86400:
+                    shutil.rmtree(d, ignore_errors=True)
+            elif age > days * 86400 and TaskProc(str(d)).returncode is not None:
+                shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            continue
+
+
+def cancel_process_tree(pid: int) -> None:
+    """Stop a running backup: SIGINT then SIGTERM to the whole tree (restic, borg… clean up their locks on
+    either). Processes running as root (sudo jobs) are signalled through sudo."""
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        need_sudo = []
+        for p in process_tree(pid):
+            try:
+                os.kill(p, sig)
+            except PermissionError:
+                need_sudo.append(str(p))
+            except ProcessLookupError:
+                pass
+        if need_sudo:
+            subprocess.run(["sudo", "-n", "kill", f"-{sig.name[3:]}", *need_sudo], capture_output=True)
+        time.sleep(2)
+
+
+def progress_detail(lines: list[str]) -> str:
+    """The useful part of the last restic progress line: '45 files 1.2 GiB, total 1000 files 2.3 GiB, ETA 0:35'."""
+    for ln in reversed(lines[-20:]):
+        m = RESTIC_PROGRESS_RE.match(ln.strip())
+        if m:
+            rest = re.sub(r"^\[[^\]]*\]\s*[\d.]+%\s*", "", ln.strip())
+            return rest[:110]
+    return ""
+
+
+def _unit_start_epoch(unit: str, system: bool) -> float | None:
+    """When a running service started (from systemd's monotonic start time)."""
+    cmd = ["systemctl"] + ([] if system else ["--user"]) + ["show", unit, "-p", "ExecMainStartTimestampMonotonic",
+                                                            "--value"]
+    rc, out = _run_quiet(cmd, timeout=10)
+    try:
+        mono = int(out.strip()) / 1e6
+        with open("/proc/uptime") as fh:
+            up = float(fh.read().split()[0])
+        return time.time() - (up - mono) if mono else None
+    except (ValueError, OSError):
+        return None
+
+
+def running_backup_units(state: dict) -> list[dict]:
+    """Backups that systemd is running right now (started by their timer or by hand outside this window)."""
+    found: list[dict] = []
+    for system in (False, True):
+        cmd = ["systemctl"] + ([] if system else ["--user"]) + ["list-units", "--type=service", "--no-legend",
+                                                                "--plain", "--state=activating"]
+        rc, out = _run_quiet(cmd, timeout=15)
+        if rc != 0:
+            continue
+        for line in out.splitlines():
+            unit = line.split()[0] if line.split() else ""
+            name = unit[:-8] if unit.endswith(".service") else unit
+            item = None
+            if not system:
+                m = re.match(r"^(restic|borg|kopia|tar)-backup-(.+)$", name)
+                if m:
+                    eng, slug = m.groups()
+                    item = {"kind": eng, "label": f"{eng} job '{slug}'", "slug": slug,
+                            "log_dir": RESTIC_LOGS_DIR if eng == "restic" else backup_logs_dir(eng),
+                            "restic": eng == "restic"}
+                elif name.startswith("backupmanager-cfgbak-"):
+                    item = {"kind": "config", "label": f"config backup '{name[21:]}'", "slug": "", "log_dir": None,
+                            "restic": False}
+            else:
+                if name.startswith("backupmanager-backrest-"):
+                    job = next((j for j in state.get("backrest_jobs", []) if br_unit_base(j) == name), None)
+                    item = {"kind": "restic (root)", "label": f"restic plan '{job['plan_id'] if job else name[23:]}' "
+                                                              f"⟵ Backrest", "slug": name, "log_dir": BR_LOG_DIR,
+                            "restic": True}
+                elif name.startswith("backupmanager-snap-"):
+                    item = {"kind": "snapshot", "label": f"snapshot schedule '{name[19:]}'", "slug": "",
+                            "log_dir": None, "restic": False}
+            if item:
+                item.update(unit=unit, system=system, since=_unit_start_epoch(unit, system), source="timer")
+                found.append(item)
+    return found
+
+
+def add_progress_to_restic_scripts(sudo: bool = False) -> int:
+    """Older generated restic scripts don't log progress during timer runs; add the one line they need."""
+    n = 0
+    line = 'export RESTIC_PROGRESS_FPS="${RESTIC_PROGRESS_FPS:-0.1}"   # progress lines in the log for the app\n'
+    if not sudo:
+        for f in SCRIPTS_DIR.glob("restic-backup-*.sh"):
+            try:
+                t = f.read_text()
+                if "RESTIC_PROGRESS_FPS" in t or "\nLOCK_FILE=" not in t:
+                    continue
+                i = t.index("\nLOCK_FILE=")
+                j = t.index("\n", i + 1) + 1
+                f.write_text(t[:j] + line + t[j:])
+                gen_rehash(f, t)
+                n += 1
+            except (OSError, ValueError):
+                continue
+        return n
+    for f in ROOT_LIB_DIR.glob("backupmanager-backrest-*.sh") if ROOT_LIB_DIR.is_dir() else []:
+        rc, t = _run_quiet(["sudo", "-n", "cat", str(f)], timeout=10)
+        if rc != 0 or "RESTIC_PROGRESS_FPS" in t or "\nexport RESTIC_CACHE_DIR=" not in t:
+            continue
+        i = t.index("\nexport RESTIC_CACHE_DIR=")
+        j = t.index("\n", i + 1) + 1
+        ok, _e = _sudo_install_file(t[:j] + line + t[j:], f, "0700")
+        n += ok
+    return n
+
+

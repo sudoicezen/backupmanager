@@ -1,0 +1,308 @@
+# =========================================================================================
+# --- 🧹 CLEAN UNINSTALL: remove everything backupmanager set up — never your backups ---
+# =========================================================================================
+_OUR_UNIT_GLOBS = ("restic-backup-*", "borg-backup-*", "kopia-backup-*", "tar-backup-*", "backupmanager-*",
+                   "rclone-mount-*", "rclone-sync-*", "rclone-bisync-*", "rsync-sync-*")
+_OUR_SCRIPT_GLOBS = ("restic-backup-*.sh", "borg-backup-*.sh", "kopia-backup-*.sh", "tar-backup-*.sh",
+                     "backupmanager-*.sh", "*.pre.sh", "*.limits.sh")
+
+
+def uninstall_plan(state: dict) -> dict:
+    """What a clean uninstall removes, and what it leaves alone. Reads only."""
+    user_units, root_units, files, root_files = set(), set(), set(), set()
+    for kind, job in all_jobs(state):
+        try:
+            a = job_artifacts(state, kind, job)
+        except Exception:  # noqa: BLE001
+            continue
+        for x in a["files"]:
+            if x["secret"]:
+                continue
+            (root_files if x["root"] else files).add(x["path"])
+            if x["unit"]:
+                (root_units if x["scope"] == "system" or x["root"] else user_units).add(x["unit"])
+    for g in _OUR_UNIT_GLOBS:
+        for p in list(SYSTEMD_USER_DIR.glob(g)) if SYSTEMD_USER_DIR.is_dir() else []:
+            if p.suffix in (".service", ".timer", ".path"):
+                user_units.add(p.name)
+                files.add(str(p))
+        for p in Path("/etc/systemd/system").glob(g):
+            if p.suffix in (".service", ".timer", ".path"):
+                root_units.add(p.name)
+                root_files.add(str(p))
+    for j in state.get("replications", []):
+        b = rep_unit_base(j)
+        root_units.update({f"{b}.timer", f"{b}.service"})
+    for j in state.get("pbs_jobs", []):
+        b = pbs_unit_base(j)
+        user_units.update({f"{b}.timer", f"{b}.service"})
+        files.add(str(SCRIPTS_DIR / f"{b}.sh"))
+    for g in _OUR_SCRIPT_GLOBS:
+        files.update(str(p) for p in SCRIPTS_DIR.glob(g)) if SCRIPTS_DIR.is_dir() else None
+    cron_user = [ln for ln in (crontab_read(False)[1] if shutil.which("crontab") else "").splitlines()
+                 if CRON_MARK in ln]
+    autostart = [str(f) for f in autostart_rc_files() if f.exists() and AUTOSTART_BEGIN in f.read_text(errors="replace")]
+    keep = ["Every backup, repository, archive and snapshot — wherever they are",
+            "rclone's remotes (~/.config/rclone/rclone.conf) and your SSH keys",
+            "Lines in /etc/fstab (your disk / share mounts) — they're ordinary system settings",
+            f"Logs in {SCRIPTS_DIR / 'logs'}", "Anything on other machines (rest-server, replicas, the lab)"]
+    return {"user_units": sorted(user_units), "root_units": sorted(root_units),
+            "files": sorted(f for f in files if os.path.exists(f) or f.endswith((".timer", ".service"))),
+            "root_files": sorted(root_files | ({str(ROOT_LIB_DIR)} if ROOT_LIB_DIR.exists() else set())),
+            "cron_user": cron_user, "autostart": autostart, "keep": keep}
+
+
+def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path: str = "") -> str:
+    q = shlex.quote
+    L = ["#!/usr/bin/env bash", "# backupmanager: clean uninstall — removes what backupmanager set up. Your backups "
+         "are NOT touched.", "set -u"]
+    if plan["user_units"]:
+        L += ["# timers and services of your user", "for u in " + " ".join(q(u) for u in plan["user_units"]) + "; do",
+              '    systemctl --user disable --now "$u" >/dev/null 2>&1; done']
+    if plan["files"]:
+        L += ["rm -f " + " ".join(q(f) for f in plan["files"])]
+    L += ["systemctl --user daemon-reload"]
+    if plan["cron_user"]:
+        L += [f"crontab -l 2>/dev/null | grep -vF {q(CRON_MARK)} | crontab -"]
+    for f in plan["autostart"]:
+        L += [f"sed -i.bak-backupmanager {q('/' + re.escape(AUTOSTART_BEGIN).replace('/', chr(92) + '/') + '/,/' + re.escape(AUTOSTART_END).replace('/', chr(92) + '/') + '/d')} {q(f)}"]
+    if plan["root_units"] or plan["root_files"]:
+        L += ["# system-wide parts (sudo)"]
+        if plan["root_units"]:
+            L += ["for u in " + " ".join(q(u) for u in plan["root_units"]) + "; do",
+                  '    sudo systemctl disable --now "$u" >/dev/null 2>&1; done']
+        L += ["sudo rm -rf " + " ".join(q(f) for f in plan["root_files"] +
+                                        [f"/etc/systemd/system/{u}" for u in plan["root_units"]]),
+              "sudo systemctl daemon-reload",
+              f"sudo crontab -u root -l 2>/dev/null | grep -qF {q(CRON_MARK)} && "
+              f"sudo crontab -u root -l | grep -vF {q(CRON_MARK)} | sudo crontab -u root -"]
+    if remove_config:
+        L += ["# settings, password files and the program's own Python packages",
+              f"rm -rf {q(str(CONFIG_DIR))}"]
+    if remove_app and app_path:
+        L += [f"rm -f {q(app_path)}"]
+    L += ['echo "backupmanager is removed. Your backups are untouched."']
+    return "\n".join(L) + "\n"
+
+# --- 📤 copy one job to another computer (a small JSON file) ---
+JOB_EXPORT_KINDS = ("restic", "borg", "kopia", "tar", "sync")
+
+
+def export_job_bundle(kind: str, job: dict, with_password: bool) -> dict:
+    b = {"backupmanager_job": 1, "version": APP_VERSION, "kind": kind, "from": socket.gethostname(),
+         "job": json.loads(json.dumps(job))}
+    if with_password and kind != "sync":
+        pws = {}
+        for r in restic_repos(job):
+            pf = os.path.expanduser(r.get("password_file") or "")
+            if pf and os.path.isfile(pf):
+                try:
+                    pws[r["repo"]] = Path(pf).read_text().rstrip("\n")
+                except OSError:
+                    pass
+        b["passwords"] = pws
+    return b
+
+
+def import_job_bundle(state: dict, bundle: dict) -> tuple[str, dict, list[str]]:
+    """Adds the job to state (renamed if the name is taken); returns (kind, job, notes). Doesn't write files."""
+    if bundle.get("backupmanager_job") != 1 or bundle.get("kind") not in JOB_EXPORT_KINDS:
+        raise ValueError("This isn't a backupmanager job file.")
+    kind, job, notes = bundle["kind"], bundle["job"], []
+    if kind == "sync":
+        ids = {j.get("id") for j in state.get("syncs", [])}
+        while job.get("id") in ids:
+            job["id"] = f"{job['id']}-2"
+        state.setdefault("syncs", []).append(job)
+    else:
+        names = {j["name"] for k, j in all_jobs(state) if k in ("restic", "borg", "kopia", "tar")}
+        base, n = job["name"], 2
+        while job["name"] in names:
+            job["name"], n = f"{base}-{n}", n + 1
+        if job["name"] != base:
+            notes.append(f"Renamed to {job['name']} ({base} exists here).")
+        pws = bundle.get("passwords") or {}
+        for i, r in enumerate(restic_repos(job)):
+            target = job if i == 0 else job["extra_repos"][i - 1]
+            if r["repo"] in pws:
+                RESTIC_SECRETS_DIR.mkdir(parents=True, exist_ok=True)
+                pf = RESTIC_SECRETS_DIR / f"{job['name']}{'' if i == 0 else '-' + str(i + 1)}.pass"
+                fd = os.open(pf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(pws[r["repo"]] + "\n")
+                target["password_file"] = str(pf)
+            elif r.get("password_file") and not os.path.isfile(os.path.expanduser(r["password_file"])):
+                notes.append(f"⚠️ No password for {r['repo']} — put it in {r['password_file']} before the first run.")
+            target["import_existing"] = True       # the repository exists already: never initialise a new one
+        (state.setdefault("restic_jobs", []) if kind == "restic" else state.setdefault("backup_jobs", [])).append(job)
+    missing = [s for s in (job_sources(job) if kind != "sync" else [job.get("source", "")])
+               if s and s.startswith("/") and not os.path.exists(s)]
+    if missing:
+        notes.append("⚠️ Not on this computer: " + ", ".join(missing) + " — edit the job if the folders are elsewhere.")
+    return kind, job, notes
+
+
+# --- 🔑 the printable password page (the recovery sheet's other half) ---
+def password_sheet(state: dict) -> list[tuple[str, str, str]]:
+    """(what, where it's used, the secret) for every password backupmanager knows. Reads only."""
+    rows: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for kind, job in all_jobs(state):
+        if kind not in ("restic", "borg", "kopia", "tar"):
+            continue
+        for r in restic_repos(job):
+            pf = os.path.expanduser(r.get("password_file") or "")
+            if not pf or (pf, r["repo"]) in seen:
+                continue
+            seen.add((pf, r["repo"]))
+            try:
+                pw = Path(pf).read_text().strip()
+            except OSError:
+                pw = f"(couldn't read {pf})"
+            rows.append((f"{kind} repository", f"{job['name']} → {r['repo']}", pw))
+            if r.get("env_file"):
+                env = read_env_file(r["env_file"])
+                if env.get("RESTIC_REPOSITORY"):
+                    rows.append(("server login", r["repo"], env["RESTIC_REPOSITORY"]))
+    for j in state.get("backrest_jobs", []):
+        for d in br_dests(j):     # a merged plan: every destination has its own password
+            rc, out = _run_quiet(["sudo", "-n", "cat", f"{BR_SECRET_DIR / d['name']}.pass"], timeout=10)
+            rows.append(("restic repository (Backrest plan)", f"{d.get('plan_id') or j['name']} → {d.get('uri')}",
+                         out.strip() if rc == 0 else "(needs sudo — unlock it first)"))
+    for j in state.get("pbs_jobs", []):
+        try:
+            rows.append(("Proxmox Backup Server", j["repository"], Path(j["password_file"]).read_text().strip()))
+        except OSError:
+            pass
+    if shutil.which("rclone"):
+        for name, cfg in rclone_config_dump().items():
+            if cfg.get("type") != "crypt":
+                continue
+            for k, what in (("password", "password"), ("password2", "salt (password2)")):
+                if cfg.get(k):
+                    rc, out = _run_quiet(["rclone", "reveal", cfg[k]], timeout=10)
+                    rows.append((f"rclone encrypted remote — {what}", f"{name}: on {cfg.get('remote', '')}",
+                                 out.strip() if rc == 0 else "(rclone reveal failed)"))
+    return rows
+
+
+def password_sheet_html(rows: list[tuple[str, str, str]]) -> str:
+    import html as _h
+    tr = "".join(f"<tr><td>{_h.escape(a)}</td><td>{_h.escape(b)}</td><td class='pw'>{_h.escape(c)}</td></tr>"
+                 for a, b, c in rows)
+    return (f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>backupmanager passwords — "
+            f"{_h.escape(socket.gethostname())}</title><style>body{{font-family:sans-serif;margin:2em}}"
+            "table{border-collapse:collapse;width:100%}td,th{border:1px solid #999;padding:.4em;vertical-align:top}"
+            ".pw{font-family:monospace;font-size:1.1em;word-break:break-all}.warn{border:2px solid #c00;padding:.6em}"
+            "</style></head><body>"
+            f"<h1>🔑 Backup passwords — {_h.escape(socket.gethostname())}</h1>"
+            f"<p>Printed {time.strftime('%Y-%m-%d %H:%M')}. With the disaster-recovery sheet this is everything "
+            "needed to open your backups without this computer.</p>"
+            "<p class='warn'><b>Keep this page somewhere safe and away from the computer</b> (a safe, a sealed "
+            "envelope with someone you trust). Anyone holding it, plus your backups, can read your files. "
+            "Delete the file after printing.</p>"
+            f"<table><tr><th>What</th><th>Used for</th><th>Password / key</th></tr>{tr}</table>"
+            "</body></html>")
+
+
+# --- 🔄 Syncthing: continuous two-way sync between your devices, set up with its own command line ---
+def syncthing_cli(*args: str, timeout: int = 20) -> tuple[int, str]:
+    return _run_quiet(["syncthing", "cli", *args], timeout=timeout)
+
+
+def syncthing_status() -> dict:
+    st = {"installed": bool(shutil.which("syncthing")), "running": False, "id": "", "folders": [], "devices": []}
+    if not st["installed"]:
+        return st
+    st["running"] = run_systemctl_user("is-active", "syncthing.service")[1].strip() == "active"
+    rc, out = syncthing_cli("show", "system")
+    if rc == 0:
+        try:
+            st["id"] = json.loads(out).get("myID", "")
+            st["running"] = True
+        except ValueError:
+            pass
+    if st["running"]:
+        rc, out = syncthing_cli("config", "dump-json", timeout=30)
+        try:
+            cfg = json.loads(out) if rc == 0 else {}
+        except ValueError:
+            cfg = {}
+        st["folders"] = cfg.get("folders") or []
+        st["devices"] = [d for d in cfg.get("devices") or [] if d.get("deviceID") != st["id"]]
+    return st
+
+# ✋ Hand-edit protection around every generator that writes a job's script / units
+generate_restic_backup_files = _guard(lambda job, state, *a, **k: ("restic", job, state), generate_restic_backup_files)
+generate_engine_backup_files = _guard(lambda job, state, *a, **k: (job.get("engine", "borg"), job, state),
+                                      generate_engine_backup_files)
+apply_sync_job = _guard(lambda state, job, *a, **k: ("sync", job, state), apply_sync_job)
+install_br_job = _guard(lambda job, *a, **k: ("backrest", job, {}), install_br_job)
+generate_snapshot_job = _guard(lambda job, *a, **k: ("snapshot", job, {}), generate_snapshot_job)
+write_cfgbak_job_units = _guard(lambda job, *a, **k: ("cfgbak", job, {}), write_cfgbak_job_units)
+generate_mount_service = _guard(lambda mount, *a, **k: ("mount", mount, {}), generate_mount_service)
+
+
+try:
+    from textual.command import Hit, Provider
+except ImportError:   # very old Textual: no command palette
+    Hit = Provider = None
+try:
+    from textual.command import DiscoveryHit
+except ImportError:
+    DiscoveryHit = None
+
+
+def palette_entries(app) -> list[tuple[str, object, str]]:
+    """Ctrl+P: every page in the menu and every button on those pages, as (text, function, hint)."""
+    cats = dict((cid, name) for name, cid in MENU_CATEGORIES)
+    labels: dict[str, str] = {}
+    for cid, items in CATEGORY_UTILITIES.items():
+        for label, vid in items:
+            if vid not in HIDDEN_VIEWS:
+                labels.setdefault(vid, f"{cats.get(cid, '').strip()} › {label}" if cats.get(cid) else label)
+    for vid, label in SUB_VIEW_LABELS.items():
+        if vid not in HIDDEN_VIEWS:
+            labels.setdefault(vid, label)
+    out = [(f"Go to: {lbl}", (lambda v=vid: app._switch_to_view(v)), "page") for vid, lbl in labels.items()]
+    try:
+        base = app.screen_stack[0]
+        panes = list(base.query(".view-pane"))
+    except Exception:  # noqa: BLE001
+        panes = []
+    for pane in panes:
+        vid = pane.id or ""
+        if vid not in labels:
+            continue
+        short = labels[vid].split(" › ")[-1]
+        seen = set()
+        for b in pane.query(Button):
+            if not b.id or b.id.startswith("btn-actions-") or b.disabled:
+                continue
+            text = re.sub(r"\s+", " ", str(b.label)).strip()
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            out.append((f"{text}  ({short})", (lambda v=vid, bid=b.id: app._palette_press(v, bid)), "button"))
+    return out
+
+
+if Provider is not None:
+    class BMCommands(Provider):
+        """Jump to any page, or press any button, by typing part of its name."""
+
+        async def search(self, query: str):
+            matcher = self.matcher(query)
+            for text, fn, hint in palette_entries(self.app):
+                score = matcher.match(text)
+                if score > 0:
+                    yield Hit(score, matcher.highlight(text), fn,
+                              help="open this page" if hint == "page" else "press this button")
+
+        if DiscoveryHit is not None:
+            async def discover(self):
+                for text, fn, hint in palette_entries(self.app):
+                    if hint == "page":
+                        yield DiscoveryHit(text, fn, help="open this page")
+
+

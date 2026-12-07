@@ -354,6 +354,15 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.07.50
+
+- **🧪 Lab: you can see what the first boot is doing.** While lab-up.sh waits for the VMs, it now says every 30
+  seconds where each one is — booting, has its address, up and installing (with the line it's on) — instead of
+  sitting silently. If a VM can't reach the internet (so it can't install anything — usually Docker's firewall
+  blocking the lab network), it says so with the commands to check and a fix to read first; it changes no firewall
+  rule itself. A VM that isn't running, finishes with errors, or isn't ready after 25 minutes is reported with what
+  to look at, instead of "ready".
+
 ### 2026.12.07.49
 
 - **🧪 Lab: a slow image download no longer takes forever.** The ~600 MB base image download now resumes where it

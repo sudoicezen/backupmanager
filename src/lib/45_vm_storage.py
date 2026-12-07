@@ -211,14 +211,48 @@ build_vm() {   # name, mac/ip byte (hex), number of extra data disks, [gui]
     rm -f "/tmp/bmlab-$n.yaml"
 }
 ''' + vm_lines + r'''
-echo ">>> Waiting for the VMs to finish their first boot (installing packages takes a few minutes)..."
+echo ">>> Waiting for the VMs' first boot: they install their packages (5-15 minutes; progress below)..."
+SSHL=(ssh -i id_lab -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=known_hosts -o ConnectTimeout=5)
 for n in $VMS; do
-    for i in $(seq 1 120); do
-        ssh -i id_lab -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=known_hosts \
-            -o ConnectTimeout=5 "lab@$(ip_of "$n")" "cloud-init status --wait >/dev/null 2>&1; true" 2>/dev/null && break
+    ip=$(ip_of "$n"); t0=$SECONDS; last=0; up=""; netchk=""
+    while :; do
+        el=$(( SECONDS - t0 )); mm=$(printf '%dm%02ds' $((el / 60)) $((el % 60)))
+        if [ "$($VIRSH domstate "lab-$n" 2>/dev/null)" != running ]; then
+            echo "    lab-$n isn't running ($($VIRSH domstate "lab-$n" 2>&1)). Start it: virsh -c qemu:///system start lab-$n"
+            break
+        fi
+        if st=$("${SSHL[@]}" "lab@$ip" "cloud-init status 2>/dev/null | sed -n 's/^status: //p'" 2>/dev/null); then
+            [ -z "$up" ] && { up=1; echo "    lab-$n is up ($mm) — installing its packages…"; }
+            case "$st" in
+                done) echo "    lab-$n ready at $ip ($mm)"; break ;;
+                error|degraded*) echo "    lab-$n finished with problems ($mm) — see: ./lab-ssh.sh $n sudo tail -40 /var/log/cloud-init-output.log"; break ;;
+            esac
+            if [ -z "$netchk" ] && [ "$el" -gt 240 ]; then
+                netchk=1
+                "${SSHL[@]}" "lab@$ip" "curl -sI --max-time 8 http://archive.ubuntu.com >/dev/null" 2>/dev/null || {
+                    echo "    ⚠ lab-$n can't reach the internet, so it can't install anything. Usual cause: another"
+                    echo "      firewall (Docker's sets forwarding to DROP) blocks the lab network virbr-bmlab. Check:"
+                    echo "        sudo iptables -S FORWARD | head -3        (look for: -P FORWARD DROP)"
+                    echo "      A fix to read first — it lets the lab network out, nothing else:"
+                    echo "        sudo iptables -I DOCKER-USER -i virbr-bmlab -j ACCEPT; sudo iptables -I DOCKER-USER -o virbr-bmlab -j ACCEPT"; }
+            fi
+            if [ $(( el - last )) -ge 30 ]; then
+                last=$el
+                echo "      $mm: $("${SSHL[@]}" "lab@$ip" "sudo tail -n 1 /var/log/cloud-init-output.log 2>/dev/null | cut -c1-90" 2>/dev/null)"
+            fi
+        elif [ $(( el - last )) -ge 30 ]; then
+            last=$el
+            lease=$($VIRSH net-dhcp-leases bmlab 2>/dev/null | grep -c "$ip/") || true
+            if [ "${lease:-0}" -gt 0 ]; then echo "      $mm: lab-$n has its address, SSH isn't answering yet (still booting)…"
+            else echo "      $mm: lab-$n is booting (no network yet) — to watch it: virsh -c qemu:///system console lab-$n  (leave: Ctrl+])"; fi
+        fi
+        if [ "$el" -gt 1500 ]; then
+            echo "    lab-$n still isn't ready after 25 minutes. Look at its screen: virsh -c qemu:///system console lab-$n"
+            echo "    Run ./lab-up.sh again later — it carries on where it is (nothing is built twice)."
+            break
+        fi
         sleep 5
     done
-    echo "    lab-$n ready at $(ip_of "$n")"
 done
 BM="${BM_SCRIPT:-@@BM@@}"
 if [ -n "$BM" ] && [ -f "$BM" ]; then

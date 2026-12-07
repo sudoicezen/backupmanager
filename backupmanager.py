@@ -25876,7 +25876,7 @@ def dr_disk_gb(plan: dict) -> int:
 
 def dr_data_gb(plan: dict) -> int:
     """The full restore's data disk (thin): what's restored, plus room for the apps to write."""
-    return int(dr_restore_bytes(plan) * 1.15 / 1024 ** 3) + 10
+    return -(-dr_restore_bytes(plan) * 115 // (100 * 1024 ** 3)) + 10      # rounded up
 
 
 def dr_space(plan: dict) -> tuple[int, int | None, int, int | None]:

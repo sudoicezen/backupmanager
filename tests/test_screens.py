@@ -1562,3 +1562,12 @@ def test_vm_status_and_restore_script(monkeypatch):
     assert "rm " not in sh                                          # never deletes anything
     assert BM.PLUGIN_OF_VIEW["view-vms"] == "vms" and "vms" in BM.plugins_in_use(st)
     assert BM.demo_answer(["virsh", "-c", "qemu:///system", "list", "--all", "--name"])[1].split()[0] == "homeassistant"
+
+
+def test_vm_disk_place_is_always_asked():
+    opts, fields = BM.vm_store_fields("zvol", "tank/bmlab", "bmlab")
+    sel = fields[0]
+    assert sel["value"] == "" and sel["options"][0][1] == ""          # nothing pre-picked, not even the last place
+    assert BM.vm_store_choice(opts, {"store": ""}) == ("", "", None)
+    last = str(len(opts) - 2)                                          # libvirt's folder
+    assert BM.vm_store_choice(opts, {"store": last})[0] == "dir"

@@ -77,6 +77,8 @@
             d = os.path.expanduser(v["dir"].strip())
             if os.path.isdir(d) and os.listdir(d) and not os.path.exists(os.path.join(d, "rehearse.sh")):
                 return "That folder has other things in it — pick an empty or new one."
+            if not str(v.get("store", "")).strip():
+                return "Choose where the VM's disks go: a ZFS pool, a Btrfs file system or a folder."
             sk, sw, _f = vm_store_choice(store_opts, v)
             if not sw:
                 return "Type the folder for the VM's disks."

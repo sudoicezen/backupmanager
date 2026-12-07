@@ -40,6 +40,10 @@
             {"kind": "checkbox", "id": "copy", "value": True, "label": "Copy this backupmanager into lab-main"},
         ]
         store_opts, store_fields = vm_store_fields(cur.get("store_kind", ""), cur.get("store", ""), "bmlab")
+        if cur.get("store"):
+            fields.append({"kind": "note", "value": f"[dim]Last time: {cur['store']} "
+                                                    f"({ {'zvol': 'ZFS zvols', 'btrfs': 'Btrfs'}.get(cur.get('store_kind'), 'a folder')})"
+                                                    "[/dim]"})
         fields += store_fields + [
             {"kind": "checkbox", "id": "desktop", "value": bool(cur.get("desktop")),
              "label": "Also a desktop client VM (lab-desktop: Xfce, its screen opens in its exercise — 3 GB more "
@@ -52,6 +56,8 @@
                 return "Use a full path."
             if os.path.isdir(d) and os.listdir(d) and not os.path.exists(os.path.join(d, "lab-up.sh")):
                 return "That folder has other things in it — pick an empty or new folder."
+            if not str(v.get("store", "")).strip():
+                return "Choose where the VMs' disks go: a ZFS pool, a Btrfs file system or a folder."
             sk, sw, free = vm_store_choice(store_opts, v)
             if not sw:
                 return "Type the folder for the VMs' disks."
@@ -59,11 +65,20 @@
                 return f"Only {human_size(free)} free there — the lab wants at least 15 GB (its disks grow as used)."
             return vm_store_problem(sk, sw)
 
-        def go(v: dict | None) -> None:
+        def go(v: dict | None, moved_ok: bool = False) -> None:
             if not v:
                 return
             d = Path(os.path.expanduser(v["dir"].strip()))
             sk, sw, _free = vm_store_choice(store_opts, v)
+            if not moved_ok and cur.get("store") and (sk, sw) != (cur.get("store_kind"), cur.get("store")) and \
+                    _run_quiet(lab_cmd(["virsh", "-c", "qemu:///system", "dominfo", "lab-main"]), timeout=20)[0] == 0:
+                self._confirm("🧪 Your lab already exists somewhere else",
+                              f"The lab you built has its VMs' disks in [bold]{cur['store']}[/bold]. The new scripts "
+                              f"would use [bold]{sw}[/bold] — and then ./lab-down.sh no longer finds the old disks.\n\n"
+                              "Best: 🧹 Remove the Lab first, then create it again in the new place. Or carry on — the "
+                              f"old VMs stay until you remove them by hand (virsh undefine lab-… and the disks in "
+                              f"{cur['store']}).", "Write the new scripts anyway", lambda: go(v, True), "warning")
+                return
             files = lab_files(v["distro"], int(v["ram"]), 20, int(v["data"]),
                               str(running_script_path()) if v["copy"] else "", bool(v.get("desktop")), sk, sw)
             try:

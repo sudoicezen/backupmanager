@@ -354,6 +354,13 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.07.51
+
+- **🧪 Lab & 🚑 rehearsal: where the VMs' disks go is asked every time.** Nothing is pre-picked — not the last
+  place, not the first ZFS pool. Choose a ZFS pool (zvols), a Btrfs file system or a folder; the lab form shows
+  where it was last time. If a lab already exists in another place, it warns first: the old VMs and disks stay
+  there and lab-down.sh would no longer find them, so remove the lab before moving it.
+
 ### 2026.12.07.50
 
 - **🧪 Lab: you can see what the first boot is doing.** While lab-up.sh waits for the VMs, it now says every 30

@@ -116,21 +116,27 @@ def vm_store_problem(kind: str, where: str) -> str | None:
     return None
 
 
-def vm_store_fields(cur_kind: str, cur_where: str, name: str) -> tuple[list[dict], list[dict]]:
+def vm_store_fields(cur_kind: str, cur_where: str, name: str, ask: bool = True) -> tuple[list[dict], list[dict]]:
+    """The 'where do the VMs' disks go' question. ask=True: nothing is chosen until the person picks (a ZFS pool,
+    Btrfs or a folder) — it never quietly reuses the last place."""
     opts = vm_storage_options(name)
-    pick = next((str(i) for i, o in enumerate(opts) if o["kind"] == cur_kind and o["where"] == cur_where), None)
-    if pick is None and cur_where:
+    pick = None if ask else next((str(i) for i, o in enumerate(opts)
+                                  if o["kind"] == cur_kind and o["where"] == cur_where), None)
+    if pick is None and cur_where and not ask:
         pick = str(len(opts) - 1)
-    if pick is None:   # offer a pool / Btrfs first when there is one
-        pick = "0"
+    choices = [(o["label"], str(i)) for i, o in enumerate(opts)]
+    if pick is None:
+        pick = ""
+        choices = [("👉 Choose where the VMs' disks go…", "")] + choices
     return opts, [
-        {"kind": "select", "id": "store", "label": "Where the VMs' disks go:", "value": pick,
-         "options": [(o["label"], str(i)) for i, o in enumerate(opts)]},
+        {"kind": "select", "id": "store", "label": "Where the VMs' disks go:", "value": pick, "options": choices},
         {"kind": "input", "id": "store_dir", "label": "   Another folder:",
          "value": cur_where if pick == str(len(opts) - 1) else "", "placeholder": "/srv/vms"}]
 
 
 def vm_store_choice(opts: list[dict], v: dict) -> tuple[str, str, int | None]:
+    if not str(v.get("store", "")).strip():
+        return "", "", None                 # not chosen yet
     o = opts[int(v.get("store", "0"))]
     if not o["where"]:
         w = os.path.expanduser(v.get("store_dir", "").strip()).rstrip("/")

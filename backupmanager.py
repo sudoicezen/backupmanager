@@ -25532,8 +25532,9 @@ LAB_IMAGES = {
 LAB_PACKAGES = {
     # only what the first exercises need: Docker, Borg, Syncthing and Apprise are installed by the exercise that
     # uses them (backupmanager offers it on the page), so the lab is up much sooner
-    "ubuntu": ["zfsutils-linux", "btrfs-progs", "rclone", "restic", "fuse3", "sshfs", "python3-venv", "sqlite3", "tree"],
-    "debian": ["btrfs-progs", "rclone", "restic", "fuse3", "sshfs", "python3-venv", "sqlite3", "tree"],
+    "ubuntu": ["zfsutils-linux", "btrfs-progs", "rclone", "restic", "fuse3", "sshfs", "python3-venv", "sqlite3", "tree",
+               "iptables"],   # iptables: the 💥 faults use it (tiny, usually there already)
+    "debian": ["btrfs-progs", "rclone", "restic", "fuse3", "sshfs", "python3-venv", "sqlite3", "tree", "iptables"],
 }
 
 

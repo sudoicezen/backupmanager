@@ -1403,3 +1403,20 @@ def test_top_bar_has_no_width_ambiguous_characters():
     texts += [BM.nav_location(v) for _l, items in BM.CATEGORY_UTILITIES.items() for _x, v in items]
     for t in texts:
         assert "️" not in t and "☰" not in t, t
+
+
+def test_debug_log_is_redacted_and_quiet():
+    import os
+    BM.DEBUG_FLAG.parent.mkdir(parents=True, exist_ok=True)
+    BM.DEBUG_FLAG.write_text("x")
+    BM.DEBUG_LOG.unlink(missing_ok=True)
+    BM._DEBUG_SEEN.clear()
+    try:
+        for _ in range(5):
+            BM.debug_note(["systemctl", "--user", "list-units"], 0)
+        BM.debug_note(["cat", os.path.expanduser("~") + "/secret"], 1, "no such file")
+        txt = BM.DEBUG_LOG.read_text()
+        assert txt.count("list-units") == 1                   # a poll is written once, not every few seconds
+        assert os.path.expanduser("~") not in txt and BM.getpass_user() not in txt.replace("<user>", "")
+    finally:
+        BM.DEBUG_FLAG.unlink()

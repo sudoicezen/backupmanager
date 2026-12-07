@@ -322,6 +322,13 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.41
+
+- **🐞 debug.log is now safe to send as it is** — personal details (user name, home folder, host name, IP addresses,
+  domains…) are taken out as each line is written, like in the debug report. And it's readable: the status checks
+  that run every few seconds (running backups, container checks) are written once per 10 minutes with how often
+  they ran, instead of filling the file; failed commands are always written.
+
 ### 2026.12.06.40
 
 - **No more notched buttons in the top bar.** The cause: the top bar's boxes share the same terminal lines, and a

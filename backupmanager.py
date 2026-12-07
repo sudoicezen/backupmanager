@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.40"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.41"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -23680,17 +23680,36 @@ def debug_on() -> bool:
     return DEBUG_FLAG.exists()
 
 
+_DEBUG_SEEN: dict[str, list] = {}       # command → [last written, repeats since]
+_DEBUG_REDACT = None
+
+
 def debug_note(cmd, rc: int, out: str = "") -> None:
-    """Debug mode: one line per command the app runs (rotated at 2 MB). Never raises."""
+    """Debug mode: one line per command the app runs (rotated at 2 MB). Personal details are taken out as it's
+    written (the file is safe to send as it is), and the same successful command — the status polls every few
+    seconds — is written once per 10 minutes with how often it ran. Failures are always written. Never raises."""
+    global _DEBUG_REDACT
     try:
         if not DEBUG_FLAG.exists():
             return
+        c = " ".join(str(x) for x in cmd) if isinstance(cmd, (list, tuple)) else str(cmd)
+        now = time.time()
+        seen = _DEBUG_SEEN.get(c)
+        if rc == 0 and seen and now - seen[0] < 600:
+            seen[1] += 1
+            return
+        rep = f" (and {seen[1]}× more since {time.strftime('%H:%M', time.localtime(seen[0]))})" if seen and seen[1] else ""
+        _DEBUG_SEEN[c] = [now, 0]
+        if len(_DEBUG_SEEN) > 2000:
+            _DEBUG_SEEN.clear()
         if DEBUG_LOG.exists() and DEBUG_LOG.stat().st_size > 2_000_000:
             DEBUG_LOG.replace(DEBUG_LOG.with_suffix(".log.1"))
-        c = " ".join(str(x) for x in cmd) if isinstance(cmd, (list, tuple)) else str(cmd)
         tail = " | ".join((out or "").strip().splitlines()[-3:])[:300]
+        line = f"rc={rc} {c[:600]}" + (f"  → {tail}" if tail else "") + rep
+        if _DEBUG_REDACT is None:
+            _DEBUG_REDACT = Redactor([])
         with open(DEBUG_LOG, "a") as fh:
-            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} rc={rc} {c[:600]}" + (f"  → {tail}" if tail else "") + "\n")
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {_DEBUG_REDACT(line)}\n")
     except Exception:  # noqa: BLE001
         pass
 

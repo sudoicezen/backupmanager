@@ -836,7 +836,8 @@ def test_lab_covers_new_features():
     assert ids.index("deploy") < ids.index("replicate") < ids.index("dr") < ids.index("uninstall")
     assert dict((n, d) for n, _i, d in BM.LAB_VMS)["nas"] == 3          # the replication pool's disk
     st = next(e for e in BM.LAB_EXERCISES if e["id"] == "syncthing")
-    assert any("apt install -y syncthing" in t for t, _v, _c in st["tasks"])   # installed by its exercise    for e in BM.LAB_EXERCISES:                                              # every automatic check runs
+    assert any("apt install -y syncthing" in t for t, _v, _c in st["tasks"])   # installed by its exercise
+    for e in BM.LAB_EXERCISES:                                              # every automatic check runs
         for _t, view, cid in e["tasks"]:
             assert view in BM.LAB_VIEWS
             if cid and not cid.startswith(("ssh:", "nas")):

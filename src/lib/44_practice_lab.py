@@ -5,7 +5,8 @@ LAB_DIR_DEFAULT = Path.home() / "backupmanager-lab"
 LAB_NET = "192.168.123"
 LAB_PASSWORD = "backuplab123"   # one simple password for the whole lab: the VMs are reachable only from your computer
 LAB_VMS = [("main", 10, 3), ("nas", 11, 3), ("cloud", 12, 1)]    # name, last IP octet, extra data disks
-LAB_DESKTOP = ("desktop", 13, 0)                                   # optional: a graphical client computer
+LAB_DESKTOP = ("desktop", 13, 0)
+LAB_APT_CACHE_PORT = 3142   # apt-cacher-ng on lab-cloud: every package is downloaded from the internet once                                   # optional: a graphical client computer
 LAB_ALL_VMS = LAB_VMS + [LAB_DESKTOP]
 LAB_DESKTOP_PACKAGES = ["xfce4", "xfce4-terminal", "lightdm", "lightdm-gtk-greeter", "thunar", "mousepad",
                         "gvfs-backends", "gvfs-fuse", "spice-vdagent", "rclone", "restic", "fuse3", "python3-venv",
@@ -17,17 +18,18 @@ LAB_IMAGES = {
                "bookworm/latest/debian-12-generic-amd64.qcow2", "debian12"),
 }
 LAB_PACKAGES = {
-    "ubuntu": ["zfsutils-linux", "btrfs-progs", "rclone", "restic", "borgbackup", "fuse3", "sshfs", "python3-venv",
-               "sqlite3", "tree", "docker.io", "docker-compose-v2", "iptables", "syncthing", "apprise"],
-    "debian": ["btrfs-progs", "rclone", "restic", "borgbackup", "fuse3", "sshfs", "python3-venv", "sqlite3", "tree",
-               "docker.io", "docker-compose", "iptables", "syncthing", "apprise"],
+    # only what the first exercises need: Docker, Borg, Syncthing and Apprise are installed by the exercise that
+    # uses them (backupmanager offers it on the page), so the lab is up much sooner
+    "ubuntu": ["zfsutils-linux", "btrfs-progs", "rclone", "restic", "fuse3", "sshfs", "python3-venv", "sqlite3", "tree"],
+    "debian": ["btrfs-progs", "rclone", "restic", "fuse3", "sshfs", "python3-venv", "sqlite3", "tree"],
 }
 
 
 def lab_user_data(vm: str, distro: str, desktop: bool = False) -> str:
     """cloud-init for one lab VM. @@PUBKEY@@ and @@PW@@ are filled in by lab-up.sh (generated at build time)."""
     hosts = "\n".join(f"      {LAB_NET}.{ip} lab-{n}" for n, ip, _d in LAB_ALL_VMS)
-    pk = {"cloud": ["curl", "ca-certificates"], "desktop": LAB_DESKTOP_PACKAGES}.get(vm, LAB_PACKAGES[distro])
+    pk = {"cloud": ["curl", "ca-certificates", "apt-cacher-ng"], "desktop": LAB_DESKTOP_PACKAGES}.get(vm, LAB_PACKAGES[distro])
+    cache = f"{LAB_NET}.{dict((n, ip) for n, ip, _d in LAB_ALL_VMS)['cloud']}:{LAB_APT_CACHE_PORT}"
     out = ["#cloud-config", f"hostname: lab-{vm}", "manage_etc_hosts: false", "users:", "  - name: lab",
            "    sudo: ALL=(ALL) NOPASSWD:ALL", "    shell: /bin/bash", "    lock_passwd: false",
            "    ssh_authorized_keys:", "      - @@PUBKEY@@",
@@ -42,9 +44,15 @@ def lab_user_data(vm: str, distro: str, desktop: bool = False) -> str:
            "  - path: /usr/local/bin/backupmanager-lab", "    permissions: '0755'", "    content: |",
            "      #!/bin/sh", "      # the guided practice-lab version of backupmanager (same program, --lab)",
            "      exec \"$HOME/backupmanager.py\" --lab \"$@\""]
+    if vm != "cloud":   # fetch packages through lab-cloud's cache when it answers; straight from the internet if not
+        out += ["  - path: /usr/local/bin/apt-proxy-detect", "    permissions: '0755'", "    content: |",
+                "      #!/bin/bash", f"      timeout 2 bash -c '</dev/tcp/{cache.replace(':', '/')}' 2>/dev/null "
+                f"&& echo http://{cache} || echo DIRECT",
+                "  - path: /etc/apt/apt.conf.d/01lab-cache", "    content: |",
+                '      Acquire::http::Proxy-Auto-Detect "/usr/local/bin/apt-proxy-detect";']
     run = ["runcmd:", "  - cat /etc/hosts.lab >> /etc/hosts"]
     if vm in ("main", "nas"):
-        run += ["  - usermod -aG docker lab || true"]
+        run += ["  - groupadd -f docker", "  - usermod -aG docker lab"]   # ready for when Docker is installed
     if vm in ("main", "desktop"):   # folders the exercises use, so nobody has to open a shell just to make them
         run += ["  - install -d -o lab -g lab /home/lab/cloud-sim /home/lab/cloud-sim/shared /home/lab/Documents /home/lab/shared"]
     if vm == "desktop":   # log straight in to an Xfce desktop as 'lab'

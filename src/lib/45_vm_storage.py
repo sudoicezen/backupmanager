@@ -153,7 +153,9 @@ def lab_files(distro: str = "ubuntu", ram_mb: int = 2048, root_gb: int = 20, dat
     ipcase = " ".join(f"{n}) echo {LAB_NET}.{ip} ;;" for n, ip, _d in LAB_ALL_VMS)
     common = LAB_COMMON_SH.replace("@@VMS@@", " ".join(n for n, _i, _d in vms)).replace("@@IPCASE@@", ipcase) + \
         vm_store_sh(store_kind, store)
-    vm_lines = "\n".join(f"build_vm {n} {ip:02x} {d}" + (" gui" if n == "desktop" else "") for n, ip, d in vms)
+    order = sorted(vms, key=lambda v: v[0] != "cloud")    # lab-cloud first: it holds the package cache
+    vm_lines = "\n".join(f"build_vm {n} {ip:02x} {d}" + (" gui" if n == "desktop" else "") +
+                         ("\nwait_cache" if n == "cloud" else "") for n, ip, d in order)
     up = "#!/usr/bin/env bash\n# backupmanager practice lab — builds 3 throw-away VMs (libvirt/KVM).\n" + common + r'''
 for t in virsh virt-install qemu-img curl ssh-keygen ssh; do
     command -v "$t" >/dev/null || { echo "Missing: $t — see README-LAB.md (Prerequisites)."; exit 1; }
@@ -215,6 +217,16 @@ build_vm() {   # name, mac/ip byte (hex), number of extra data disks, [gui]
         --network "network=bmlab,mac=52:54:00:b4:7a:$mac" --osinfo @@OSINFO@@ \
         --cloud-init "user-data=/tmp/bmlab-$n.yaml" "${look[@]}" --noautoconsole
     rm -f "/tmp/bmlab-$n.yaml"
+}
+wait_cache() {   # the other VMs download their packages through lab-cloud's cache — wait for it (10 minutes at most)
+    local c=@@CACHE@@ t0=$SECONDS
+    timeout 2 bash -c "</dev/tcp/${c%:*}/${c#*:}" 2>/dev/null && return 0
+    echo ">>> Waiting for lab-cloud's package cache (so each package is downloaded once, not once per VM)..."
+    until timeout 2 bash -c "</dev/tcp/${c%:*}/${c#*:}" 2>/dev/null; do
+        [ $(( SECONDS - t0 )) -gt 600 ] && { echo "    not up after 10 minutes — the other VMs download directly."; return 0; }
+        sleep 5
+    done
+    echo "    the cache is up ($(( (SECONDS - t0) / 60 ))m)"
 }
 ''' + vm_lines + r'''
 echo ">>> Waiting for the VMs' first boot: they install their packages (5-15 minutes; progress below)..."
@@ -287,7 +299,8 @@ EOF
 '''
     up = (up.replace("@@DISTRO@@", distro).replace("@@NAME@@", name).replace("@@URL@@", url)
           .replace("@@ROOT@@", str(int(root_gb))).replace("@@DATA@@", str(int(data_gb)))
-          .replace("@@RAM@@", str(int(ram_mb))).replace("@@LABPW@@", LAB_PASSWORD).replace("@@OSINFO@@", osinfo).replace("@@BM@@", bm_script))
+          .replace("@@RAM@@", str(int(ram_mb))).replace("@@LABPW@@", LAB_PASSWORD)
+          .replace("@@CACHE@@", f"{LAB_NET}.12:{LAB_APT_CACHE_PORT}").replace("@@OSINFO@@", osinfo).replace("@@BM@@", bm_script))
     down = "#!/usr/bin/env bash\n# Removes the practice lab: its VMs, their disks and the bmlab network. Nothing else.\n" \
         + common + r'''
 ALL=0; [ "${1:-}" = "--all" ] && ALL=1     # --all: also the downloaded base image

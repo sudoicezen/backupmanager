@@ -1536,6 +1536,9 @@ def test_lab_is_beginner_friendly():
     assert BM.LAB_PASSWORD in up and "urandom" not in up                  # one simple lab password
     assert "-C -" in up and "--speed-limit" in up and "LAB_IMAGE" in up    # a slow download resumes / restarts
     assert "--graphics none" not in up and "listen=127.0.0.1" in up        # a screen in virt-manager, local only
+    assert up.index("build_vm cloud") < up.index("build_vm main") and "wait_cache" in up and "@@" not in up
+    assert "apt-cacher-ng" in files["user-data-cloud.yaml"] and "Proxy-Auto-Detect" in files["user-data-main.yaml"]
+    assert "docker.io" not in files["user-data-main.yaml"]                 # heavy extras come with their exercise
     assert all(e.get("intro") for e in BM.LAB_EXERCISES)                   # every exercise says what it's about
     rc = next(e for e in BM.LAB_EXERCISES if e["id"] == "rclone")
     assert "REMOTE" in rc["intro"] and all("Name:" in t[0] or "Name of" in t[0] for t in rc["tasks"])

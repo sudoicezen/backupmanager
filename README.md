@@ -354,6 +354,15 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.07.55
+
+- **🧪 The lab builds much faster.**
+  - **Each package is downloaded once.** lab-cloud now runs a package cache (apt-cacher-ng) and is built first;
+    lab-main, lab-nas and lab-desktop fetch their packages through it, so the first VM downloads a package from
+    Ubuntu and the others get it over the lab network. If the cache isn't there, they download directly as before.
+  - **Less installed up front**: Docker, Borg, Syncthing and Apprise are installed by the exercise that uses them
+    (backupmanager offers it on the page; the steps say so), so the VMs are ready sooner.
+
 ### 2026.12.07.54
 
 - **Fixed: 🧪 ▶ Build / Start It showed the list of exercises instead of building.** Chosen from ≡ Actions, a

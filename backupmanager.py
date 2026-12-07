@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.07.54"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.07.55"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -25517,7 +25517,8 @@ LAB_DIR_DEFAULT = Path.home() / "backupmanager-lab"
 LAB_NET = "192.168.123"
 LAB_PASSWORD = "backuplab123"   # one simple password for the whole lab: the VMs are reachable only from your computer
 LAB_VMS = [("main", 10, 3), ("nas", 11, 3), ("cloud", 12, 1)]    # name, last IP octet, extra data disks
-LAB_DESKTOP = ("desktop", 13, 0)                                   # optional: a graphical client computer
+LAB_DESKTOP = ("desktop", 13, 0)
+LAB_APT_CACHE_PORT = 3142   # apt-cacher-ng on lab-cloud: every package is downloaded from the internet once                                   # optional: a graphical client computer
 LAB_ALL_VMS = LAB_VMS + [LAB_DESKTOP]
 LAB_DESKTOP_PACKAGES = ["xfce4", "xfce4-terminal", "lightdm", "lightdm-gtk-greeter", "thunar", "mousepad",
                         "gvfs-backends", "gvfs-fuse", "spice-vdagent", "rclone", "restic", "fuse3", "python3-venv",
@@ -25529,17 +25530,18 @@ LAB_IMAGES = {
                "bookworm/latest/debian-12-generic-amd64.qcow2", "debian12"),
 }
 LAB_PACKAGES = {
-    "ubuntu": ["zfsutils-linux", "btrfs-progs", "rclone", "restic", "borgbackup", "fuse3", "sshfs", "python3-venv",
-               "sqlite3", "tree", "docker.io", "docker-compose-v2", "iptables", "syncthing", "apprise"],
-    "debian": ["btrfs-progs", "rclone", "restic", "borgbackup", "fuse3", "sshfs", "python3-venv", "sqlite3", "tree",
-               "docker.io", "docker-compose", "iptables", "syncthing", "apprise"],
+    # only what the first exercises need: Docker, Borg, Syncthing and Apprise are installed by the exercise that
+    # uses them (backupmanager offers it on the page), so the lab is up much sooner
+    "ubuntu": ["zfsutils-linux", "btrfs-progs", "rclone", "restic", "fuse3", "sshfs", "python3-venv", "sqlite3", "tree"],
+    "debian": ["btrfs-progs", "rclone", "restic", "fuse3", "sshfs", "python3-venv", "sqlite3", "tree"],
 }
 
 
 def lab_user_data(vm: str, distro: str, desktop: bool = False) -> str:
     """cloud-init for one lab VM. @@PUBKEY@@ and @@PW@@ are filled in by lab-up.sh (generated at build time)."""
     hosts = "\n".join(f"      {LAB_NET}.{ip} lab-{n}" for n, ip, _d in LAB_ALL_VMS)
-    pk = {"cloud": ["curl", "ca-certificates"], "desktop": LAB_DESKTOP_PACKAGES}.get(vm, LAB_PACKAGES[distro])
+    pk = {"cloud": ["curl", "ca-certificates", "apt-cacher-ng"], "desktop": LAB_DESKTOP_PACKAGES}.get(vm, LAB_PACKAGES[distro])
+    cache = f"{LAB_NET}.{dict((n, ip) for n, ip, _d in LAB_ALL_VMS)['cloud']}:{LAB_APT_CACHE_PORT}"
     out = ["#cloud-config", f"hostname: lab-{vm}", "manage_etc_hosts: false", "users:", "  - name: lab",
            "    sudo: ALL=(ALL) NOPASSWD:ALL", "    shell: /bin/bash", "    lock_passwd: false",
            "    ssh_authorized_keys:", "      - @@PUBKEY@@",
@@ -25554,9 +25556,15 @@ def lab_user_data(vm: str, distro: str, desktop: bool = False) -> str:
            "  - path: /usr/local/bin/backupmanager-lab", "    permissions: '0755'", "    content: |",
            "      #!/bin/sh", "      # the guided practice-lab version of backupmanager (same program, --lab)",
            "      exec \"$HOME/backupmanager.py\" --lab \"$@\""]
+    if vm != "cloud":   # fetch packages through lab-cloud's cache when it answers; straight from the internet if not
+        out += ["  - path: /usr/local/bin/apt-proxy-detect", "    permissions: '0755'", "    content: |",
+                "      #!/bin/bash", f"      timeout 2 bash -c '</dev/tcp/{cache.replace(':', '/')}' 2>/dev/null "
+                f"&& echo http://{cache} || echo DIRECT",
+                "  - path: /etc/apt/apt.conf.d/01lab-cache", "    content: |",
+                '      Acquire::http::Proxy-Auto-Detect "/usr/local/bin/apt-proxy-detect";']
     run = ["runcmd:", "  - cat /etc/hosts.lab >> /etc/hosts"]
     if vm in ("main", "nas"):
-        run += ["  - usermod -aG docker lab || true"]
+        run += ["  - groupadd -f docker", "  - usermod -aG docker lab"]   # ready for when Docker is installed
     if vm in ("main", "desktop"):   # folders the exercises use, so nobody has to open a shell just to make them
         run += ["  - install -d -o lab -g lab /home/lab/cloud-sim /home/lab/cloud-sim/shared /home/lab/Documents /home/lab/shared"]
     if vm == "desktop":   # log straight in to an Xfce desktop as 'lab'
@@ -25784,7 +25792,9 @@ def lab_files(distro: str = "ubuntu", ram_mb: int = 2048, root_gb: int = 20, dat
     ipcase = " ".join(f"{n}) echo {LAB_NET}.{ip} ;;" for n, ip, _d in LAB_ALL_VMS)
     common = LAB_COMMON_SH.replace("@@VMS@@", " ".join(n for n, _i, _d in vms)).replace("@@IPCASE@@", ipcase) + \
         vm_store_sh(store_kind, store)
-    vm_lines = "\n".join(f"build_vm {n} {ip:02x} {d}" + (" gui" if n == "desktop" else "") for n, ip, d in vms)
+    order = sorted(vms, key=lambda v: v[0] != "cloud")    # lab-cloud first: it holds the package cache
+    vm_lines = "\n".join(f"build_vm {n} {ip:02x} {d}" + (" gui" if n == "desktop" else "") +
+                         ("\nwait_cache" if n == "cloud" else "") for n, ip, d in order)
     up = "#!/usr/bin/env bash\n# backupmanager practice lab — builds 3 throw-away VMs (libvirt/KVM).\n" + common + r'''
 for t in virsh virt-install qemu-img curl ssh-keygen ssh; do
     command -v "$t" >/dev/null || { echo "Missing: $t — see README-LAB.md (Prerequisites)."; exit 1; }
@@ -25846,6 +25856,16 @@ build_vm() {   # name, mac/ip byte (hex), number of extra data disks, [gui]
         --network "network=bmlab,mac=52:54:00:b4:7a:$mac" --osinfo @@OSINFO@@ \
         --cloud-init "user-data=/tmp/bmlab-$n.yaml" "${look[@]}" --noautoconsole
     rm -f "/tmp/bmlab-$n.yaml"
+}
+wait_cache() {   # the other VMs download their packages through lab-cloud's cache — wait for it (10 minutes at most)
+    local c=@@CACHE@@ t0=$SECONDS
+    timeout 2 bash -c "</dev/tcp/${c%:*}/${c#*:}" 2>/dev/null && return 0
+    echo ">>> Waiting for lab-cloud's package cache (so each package is downloaded once, not once per VM)..."
+    until timeout 2 bash -c "</dev/tcp/${c%:*}/${c#*:}" 2>/dev/null; do
+        [ $(( SECONDS - t0 )) -gt 600 ] && { echo "    not up after 10 minutes — the other VMs download directly."; return 0; }
+        sleep 5
+    done
+    echo "    the cache is up ($(( (SECONDS - t0) / 60 ))m)"
 }
 ''' + vm_lines + r'''
 echo ">>> Waiting for the VMs' first boot: they install their packages (5-15 minutes; progress below)..."
@@ -25918,7 +25938,8 @@ EOF
 '''
     up = (up.replace("@@DISTRO@@", distro).replace("@@NAME@@", name).replace("@@URL@@", url)
           .replace("@@ROOT@@", str(int(root_gb))).replace("@@DATA@@", str(int(data_gb)))
-          .replace("@@RAM@@", str(int(ram_mb))).replace("@@LABPW@@", LAB_PASSWORD).replace("@@OSINFO@@", osinfo).replace("@@BM@@", bm_script))
+          .replace("@@RAM@@", str(int(ram_mb))).replace("@@LABPW@@", LAB_PASSWORD)
+          .replace("@@CACHE@@", f"{LAB_NET}.12:{LAB_APT_CACHE_PORT}").replace("@@OSINFO@@", osinfo).replace("@@BM@@", bm_script))
     down = "#!/usr/bin/env bash\n# Removes the practice lab: its VMs, their disks and the bmlab network. Nothing else.\n" \
         + common + r'''
 ALL=0; [ "${1:-}" = "--all" ] && ALL=1     # --all: also the downloaded base image
@@ -28046,7 +28067,9 @@ LAB_EXERCISES: list[dict] = [
      "tasks": [
         ("@@MENU:view-syncthing@@ › ▶ Install & Start. It shows lab-main's device ID.", "view-syncthing",
          "stmain"),
-        ("In the lab-nas terminal (it opened on your computer), start Syncthing there and let it trust lab-main:\n"
+        ("In the lab-nas terminal (it opened on your computer), install and start Syncthing there and let it trust "
+         "lab-main:\n"
+         "  sudo apt install -y syncthing\n"
          "  sudo loginctl enable-linger lab; systemctl --user enable --now syncthing; sleep 5\n"
          "  syncthing cli config devices add --device-id @@STID@@ --name lab-main\n"
          "  syncthing cli config devices @@STID@@ auto-accept-folders set true\n"
@@ -28076,12 +28099,15 @@ LAB_EXERCISES: list[dict] = [
          "restic:lab-s3"),
         ("Backup Now, then browse a snapshot and restore one file into a new folder.", "view-restic",
          "restic-ran"),
-        ("@@MENU:view-borg@@: back up /etc to ssh://lab@lab-nas/home/lab/borg.", "view-borg", "borg:lab-nas"),
+        ("@@MENU:view-borg@@: back up /etc to ssh://lab@lab-nas/home/lab/borg. Borg must be on both ends: the page "
+         "offers to install it here, and on lab-nas run  sudo apt install -y borgbackup  (./lab-ssh.sh nas).",
+         "view-borg", "borg:lab-nas"),
         ("Oops, a duplicate: make a second restic job of /tank/data to lab-sftp:restic-dup. Then @@MENU:view-doctor@@ › "
          "🔀 Merge All Duplicate Jobs — one job with all three destinations.", "view-doctor", "merged")]},
     {"id": "db", "title": "A database container with dumps", "where": "lab-main", "intro": "A database that's running can't simply be copied — the copy may be broken. A DUMP asks the database to write out a clean copy first; the backup then saves that.",
      "tasks": [
-        ("@@MENU:view-docker@@ (install the module when it offers). Then in a shell: docker run -d --name labdb "
+        ("@@MENU:view-docker@@ — say yes when it offers to install Docker and the module. Then in a shell: "
+         "docker run -d --name labdb "
          "-e POSTGRES_PASSWORD=lab postgres:16", "view-docker", "docker:labdb"),
         ("Give the restic job a pre-step that dumps labdb (≡ Actions › Pre-steps). Back up.", "view-restic",
          "dbdump"),

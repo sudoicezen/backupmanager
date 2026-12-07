@@ -683,7 +683,9 @@ LAB_EXERCISES: list[dict] = [
      "tasks": [
         ("@@MENU:view-syncthing@@ › ▶ Install & Start. It shows lab-main's device ID.", "view-syncthing",
          "stmain"),
-        ("In the lab-nas terminal (it opened on your computer), start Syncthing there and let it trust lab-main:\n"
+        ("In the lab-nas terminal (it opened on your computer), install and start Syncthing there and let it trust "
+         "lab-main:\n"
+         "  sudo apt install -y syncthing\n"
          "  sudo loginctl enable-linger lab; systemctl --user enable --now syncthing; sleep 5\n"
          "  syncthing cli config devices add --device-id @@STID@@ --name lab-main\n"
          "  syncthing cli config devices @@STID@@ auto-accept-folders set true\n"
@@ -713,12 +715,15 @@ LAB_EXERCISES: list[dict] = [
          "restic:lab-s3"),
         ("Backup Now, then browse a snapshot and restore one file into a new folder.", "view-restic",
          "restic-ran"),
-        ("@@MENU:view-borg@@: back up /etc to ssh://lab@lab-nas/home/lab/borg.", "view-borg", "borg:lab-nas"),
+        ("@@MENU:view-borg@@: back up /etc to ssh://lab@lab-nas/home/lab/borg. Borg must be on both ends: the page "
+         "offers to install it here, and on lab-nas run  sudo apt install -y borgbackup  (./lab-ssh.sh nas).",
+         "view-borg", "borg:lab-nas"),
         ("Oops, a duplicate: make a second restic job of /tank/data to lab-sftp:restic-dup. Then @@MENU:view-doctor@@ › "
          "🔀 Merge All Duplicate Jobs — one job with all three destinations.", "view-doctor", "merged")]},
     {"id": "db", "title": "A database container with dumps", "where": "lab-main", "intro": "A database that's running can't simply be copied — the copy may be broken. A DUMP asks the database to write out a clean copy first; the backup then saves that.",
      "tasks": [
-        ("@@MENU:view-docker@@ (install the module when it offers). Then in a shell: docker run -d --name labdb "
+        ("@@MENU:view-docker@@ — say yes when it offers to install Docker and the module. Then in a shell: "
+         "docker run -d --name labdb "
          "-e POSTGRES_PASSWORD=lab postgres:16", "view-docker", "docker:labdb"),
         ("Give the restic job a pre-step that dumps labdb (≡ Actions › Pre-steps). Back up.", "view-restic",
          "dbdump"),

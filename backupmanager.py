@@ -19519,8 +19519,10 @@ def demo_answer(cmd) -> tuple[int, str]:
 
 
 def _demo_safe(cmd, **kw):
+    if isinstance(cmd, list) and len(cmd) > 3 and cmd[3] == "bm-demo":   # already answered (run → Popen)
+        return cmd
     rc, out = demo_answer(cmd)
-    return ["sh", "-c", 'printf "%s" "$1"; exit "$2"', "sh", out, str(rc)]
+    return ["sh", "-c", 'printf "%s" "$1"; exit "$2"', "bm-demo", out, str(rc)]
 
 
 def install_demo_fakes() -> None:
@@ -19563,13 +19565,15 @@ def install_demo_fakes() -> None:
     shutil.which = lambda name, *a, **kw: f"/usr/bin/{name}" if name in known else real_which(name, *a, **kw)
     socket.gethostname = lambda: DEMO_HOST
     _gp.getuser = lambda: "alex"
+    real_ismount = os.path.ismount
+    os.path.ismount = lambda p: str(p).startswith("/home/alex/mounts/") or real_ismount(p)
 
 
 def demo_seed() -> None:
     """The made-up home server's settings, logs and reports."""
     if STATE_FILE.exists():
         return
-    home = str(HOME)
+    home = "/home/alex"     # what the made-up server shows (the demo's own files live in a throw-away folder)
     for d in (CONFIG_DIR, RESTIC_LOGS_DIR, backup_logs_dir("borg"), SYSTEMD_USER_DIR, RESTIC_SECRETS_DIR, BR_LOG_DIR):
         Path(d).mkdir(parents=True, exist_ok=True)
     now = time.time()
@@ -19623,7 +19627,7 @@ def demo_seed() -> None:
           "mounts": [{"name": "nas", "remote": "nas-sftp:", "mount_point": f"{home}/mounts/nas", "enabled": True},
                      {"name": "gdrive", "remote": "gdrive:", "mount_point": f"{home}/mounts/gdrive", "enabled": True}],
           "snapshot_jobs": [{"name": "tank-data-hourly", "fs": "zfs", "kind": "zfs", "target": "tank/data",
-                             "schedule": "hourly", "keep": {"hourly": 24, "daily": 14}}],
+                             "schedule": "hourly"}],
           "monitors": [{"id": f"m{i}", "type": t, "name": n, "target": x, "enabled": True, "grace_min": 3,
                         "repeat_h": 6, "every_min": 1}
                        for i, (t, n, x) in enumerate([("container", "immich_server", "immich_server"),
@@ -19680,6 +19684,16 @@ def demo_seed() -> None:
                        {"name": "nextcloud-db", "service": "db", "state": "running", "health": "healthy"}],
                     "dbs": [{"service": "db", "tables": {"nextcloud": 187}, "check": True}],
                     "ports": [{"service": "app", "port": 8080, "http": 200}], "notes": []}]}))
+    for u in ("restic-backup-documents", "restic-backup-photos", "borg-backup-home-to-nas", "rclone-mount-nas",
+              "rclone-mount-gdrive", "backupmanager-watch"):
+        (SYSTEMD_USER_DIR / f"{u}.service").write_text("[Service]\nExecStart=/bin/true\n")
+        if not u.startswith("rclone-mount"):
+            (SYSTEMD_USER_DIR / f"{u}.timer").write_text("[Timer]\nOnCalendar=daily\n")
+    for sj in st["syncs"]:
+        with contextlib.suppress(Exception):
+            un = sync_unit_name(sj)
+            (SYSTEMD_USER_DIR / f"{un}.service").write_text("[Service]\nExecStart=/bin/true\n")
+            (SYSTEMD_USER_DIR / f"{un}.timer").write_text("[Timer]\nOnCalendar=hourly\n")
     st["rehearsals"] = [{"name": "home-server", "dir": str(rd), "from": ["server-apps (Backrest)"], "created": now - 86400,
                          "last_run": now - 80000, "last_ok": True, "monthly": True}]
     save_state(st)

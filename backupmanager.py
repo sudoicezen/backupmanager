@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.41"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.42"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3598,8 +3598,14 @@ def br_script(job: dict) -> str:
         d_real = bool(d.get("real_paths"))
         d_maps = d.get("maps") or []
 
-        def ex(e: str, d_real=d_real, d_maps=d_maps) -> str:   # absolute excludes follow the folders
-            return (br_real_path(e, d_maps) or e) if d_real and e.startswith("/") else e
+        def ex(e: str, d_real=d_real, d_maps=d_maps) -> str:   # excludes follow the folders
+            if not d_real:
+                return e
+            if e.startswith("/"):
+                return br_real_path(e, d_maps) or e
+            # 'immich/core/database' (matches anywhere) named a container folder: on the real folders it's the
+            # real one — left as it was, it would match nothing and the folder would be backed up after all
+            return br_real_path("/" + e.lstrip("./"), d_maps) or e
         d_paths = " ".join(q(x) for x in (br_live_paths(d) if d_real else d.get("paths") or []))
         secret = BR_SECRET_DIR / d["name"]
         keep = " ".join(f"--{k} {int(v)}" for k, v in (d.get("retention") or {}).items())
@@ -23794,6 +23800,23 @@ def _script_settings(text: str) -> str:
     return "\n".join(keep[:160])
 
 
+_PROGRESS_LINE = re.compile(r"^\[\d+:\d+(?::\d+)?\]\s+[\d.]+%|^\s*\[[\d:]+\]\s+\d+ files|ETA\s+\d")
+_KEY_LINE = re.compile(r"^(===|---|!!!)|destination \d|switched off|snapshot [0-9a-f]{6,} saved|Fatal|error|Error|"
+                       r"failed|FAILED|denied|unable|didn't find section|no such|Files:|Added to the repository|"
+                       r"processed \d+ files|SKIPPED|WARNING|Retention|keep \d+ snapshots|remove \d+ snapshots")
+
+
+def log_digest(txt: str, key_max: int = 90, tail: int = 25) -> str:
+    """A run's log, made short enough to read: every line that tells what happened (destinations, saved
+    snapshots, errors, retention) from the whole log, then its last lines — progress-bar lines left out."""
+    lines = [x for x in txt.splitlines() if not _PROGRESS_LINE.search(x)]
+    key = [x for x in lines if _KEY_LINE.search(x)]
+    if len(key) > key_max:
+        key = key[:key_max // 2] + [f"… ({len(key) - key_max} more) …"] + key[-key_max // 2:]
+    return ("  key lines of the whole run:\n" + "\n".join("    " + x for x in key) +
+            f"\n  last {tail} lines (progress lines left out):\n" + "\n".join("    " + x for x in lines[-tail:]))
+
+
 def debug_report(state: dict, extra_words: list[str] | None = None, root_ok: bool = False) -> str:
     red = Redactor(extra_words)
     L: list[str] = []
@@ -23823,7 +23846,7 @@ def debug_report(state: dict, extra_words: list[str] | None = None, root_ok: boo
     add(f"system: {osr} · kernel {os.uname().release} · python {sys.version.split()[0]}")
     for tool in ("restic", "rclone", "borg", "kopia", "zfs", "docker", "podman", "systemctl"):
         if shutil.which(tool):
-            rc, out = _run_quiet([tool, "--version"] if tool not in ("zfs",) else ["zfs", "version"], timeout=10)
+            rc, out = _run_quiet([tool, "version"] if tool in ("zfs", "restic") else [tool, "--version"], timeout=10)
             add(f"  {tool}: {(out.strip().splitlines() or ['?'])[0][:90]}")
     sec("jobs")
     for kind, j in all_jobs(state):
@@ -23889,7 +23912,7 @@ def debug_report(state: dict, extra_words: list[str] | None = None, root_ok: boo
         add(f"--- {j.get('plan_id') or j['name']} ({kind}): {logs[0] if logs else 'no log'}")
         if logs:
             txt = root_read(logs[0]) if kind == "backrest" else logs[0].read_text(errors="replace")
-            add("\n".join(txt.splitlines()[-60:]))
+            add(log_digest(txt))
     sec("setup doctor")
     try:
         for d in doctor_checks(state):
@@ -24224,7 +24247,7 @@ def doctor_checks(state: dict) -> list[dict]:
     """Is everything still consistent? One item per problem: {sev, job, problem, fix, kind, job_ref, action}."""
     out: list[dict] = []
     try:
-        remotes = {r["name"] for r in get_rclone_remotes_detailed()} if shutil.which("rclone") else set()
+        remotes = {r["name"].rstrip(":") for r in get_rclone_remotes_detailed()} if shutil.which("rclone") else set()
     except Exception:  # noqa: BLE001
         remotes = set()
     db = _gen_db().get("hashes", {})
@@ -24328,6 +24351,11 @@ def doctor_checks(state: dict) -> list[dict]:
                         "rewritten)", "Rewrite the job's files", "regen")
             except OSError:
                 pass
+    for j in state.get("backrest_jobs", []):    # root scripts: only when sudo needs no password right now
+        rc, t = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(j)}.sh")], timeout=10)
+        if rc == 0 and t.strip() and t.strip() != br_script(j).strip():
+            add("⚠️", "backrest", j, "its script was written by an older version (newer ones fix things, e.g. "
+                "excludes on destinations that read the real folders)", "Rewrite it with this version", "regen")
     return out
 
 
@@ -34918,6 +34946,17 @@ class BackupManagerApp(App):
                 "sudo": False, "env": read_env_file(r.get("env_file", "")), "flags": [], "filter": [], "maps": [],
                 "name": job["name"]}
 
+    def _br_pick_dest(self, job: dict, title: str, then) -> None:
+        """A merged plan has several repositories: ask which one (snapshots, restore, compare…)."""
+        dests = br_dests(job)
+        if len(dests) == 1:
+            then(self._restic_ctx_for_br(job))
+            return
+        self._menu_fns(title, [(f"{n}. {d.get('plan_id', '?')} → {d['uri']}   —   {dest_kind_label(d['uri'])[0]}",
+                                (lambda d=d: then(self._restic_ctx_for_br({**job, **d, "maps": d.get("maps") or
+                                                                            job.get("maps") or []}))))
+                               for n, d in enumerate(dests, 1)])
+
     def _restic_ctx_for_br(self, job: dict) -> dict:
         env = dict(job.get("env", {}))
         if job.get("rclone_conf"):
@@ -36253,7 +36292,9 @@ class BackupManagerApp(App):
                 for i in range(1, len(restic_repos(j)) + 1):
                     out.append({**self._restic_ctx_for_job(j, i), "kind": "restic"})
             for j in self.state.get("backrest_jobs", []):
-                out.append({**self._restic_ctx_for_br(j), "kind": "restic"})
+                for d in br_dests(j):      # a merged plan: every destination
+                    out.append({**self._restic_ctx_for_br({**j, **d, "maps": d.get("maps") or j.get("maps") or []}),
+                                "kind": "restic"})
         for j in self.state.get("backup_jobs", []):
             eng = j.get("engine", "borg")
             if which in ("all", eng) and shutil.which(eng if eng != "tar" else "tar"):
@@ -37381,7 +37422,7 @@ class BackupManagerApp(App):
         if kind == "backrest":
             if not self._prime_sudo():
                 return
-            self._diff_pick(kind, job, self._restic_ctx_for_br(job))
+            self._br_pick_dest(job, "Compare backups in which destination?", lambda c: self._diff_pick(kind, job, c))
             return
         self._pick_restic_repo(job, "Compare backups in which destination?", lambda idx: self._diff_pick(
             kind, job, self._restic_ctx_for_job(job, idx) if kind == "restic" else self._engine_ctx(kind, job, idx)))
@@ -41902,7 +41943,8 @@ class BackupManagerApp(App):
                      "btn-br-prune": f"🧹 Pruning the repository of {job['plan_id']}"}[bid]
             self._br_run_progress(job, title, arg)
         elif bid in ("btn-br-snaps", "btn-br-restore"):
-            self._open_snapshot_browser(self._restic_ctx_for_br(job))
+            self._br_pick_dest(job, f"📜 {job['plan_id']}: the snapshots of which destination?",
+                               self._open_snapshot_browser)
         elif bid == "btn-br-snaps-text":
             if not self._prime_sudo():
                 return True

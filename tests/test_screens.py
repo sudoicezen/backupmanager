@@ -1420,3 +1420,20 @@ def test_debug_log_is_redacted_and_quiet():
         assert os.path.expanduser("~") not in txt and BM.getpass_user() not in txt.replace("<user>", "")
     finally:
         BM.DEBUG_FLAG.unlink()
+
+
+def test_merged_backrest_excludes_follow_real_folders_and_log_digest():
+    maps = [{"snap": "/immich/core", "host": "/home/u/immich"}, {"snap": "/immich/upload", "host": "/home/u/data"}]
+    job = {"name": "b", "plan_id": "b", "uri": "rclone:b2:x", "host": "h", "tags": ["plan:b"], "maps": maps,
+           "paths": ["/immich"], "excludes": ["/immich/core/database"], "merged_plans": [
+               {"name": "s", "plan_id": "s", "uri": "rclone:sf:x", "host": "h", "tags": ["plan:s"], "maps": maps,
+                "paths": ["/immich"], "excludes": ["immich/core/database", "*.tmp"], "real_paths": True}]}
+    sh = BM.br_script(job)
+    assert "--exclude /home/u/immich/database" in sh            # the relative one now names the real folder
+    assert "--exclude '*.tmp'" in sh                              # a real pattern stays a pattern
+    log = "\n".join(["=== start ===", "--- destination 1/2: b → rclone:b2:x"] +
+                    [f"[0:{i:02d}] 10.00%  1 / 9 packs processed" for i in range(50)] +
+                    ["snapshot abcdef12 saved", "--- destination 2/2: s → rclone:sf:x",
+                     "Fatal: unable to open config file", "!!! backup failed (exit 1)", "=== done ==="])
+    d = BM.log_digest(log)
+    assert "destination 2/2" in d and "Fatal" in d and "packs processed" not in d

@@ -322,6 +322,21 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.42
+
+- **Merged Backrest plans: 📜 Snapshots, ♻️ Restore, 🔍 Compare and 🔎 Find a File now ask which destination** —
+  before, they only ever opened the first one (so a merged plan looked as if it only backed up there). Find a File
+  searches every destination.
+- **Excludes on destinations that read the real folders**: an exclude written as a relative pattern naming a
+  container folder (`immich/core/database`) matched nothing once the destination read the real folders — so that
+  folder (e.g. Immich's live database) was backed up after all. It now becomes the real folder. 🩺 Setup Doctor flags
+  a Backrest plan whose installed script is older than what this version writes, with a one-click rewrite.
+- **Setup Doctor no longer says rclone remotes "don't exist any more"** when they do (newer rclone lists them as
+  `name:` — the colon made every remote look missing).
+- **Debug report**: for each job's last run it now shows every line that tells what happened in the whole run
+  (each destination, saved snapshots, errors, retention, prune), then the last lines — progress-bar lines left out.
+  restic's version shows correctly.
+
 ### 2026.12.06.41
 
 - **🐞 debug.log is now safe to send as it is** — personal details (user name, home folder, host name, IP addresses,

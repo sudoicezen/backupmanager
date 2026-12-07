@@ -3,3 +3,6 @@ __pycache__/
 *.tmp
 .venv/
 venv/
+
+# personal notes for Claude Code — never commit
+CLAUDE.local.md

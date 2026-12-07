@@ -354,6 +354,14 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.07.54
+
+- **Fixed: 🧪 ▶ Build / Start It showed the list of exercises instead of building.** Chosen from ≡ Actions, a
+  button whose name has "start" in it was taken for one that works on the selected row, so it first asked "which
+  one?" — and on the lab page the rows are the exercises. The lab's buttons never ask that now, and ▶ Build / Start
+  It and 🖥 Open lab-main sit on the page itself. Same fix for other whole-page buttons that were wrongly asking:
+  ▶ Start Checking and 🌐 Status Web Page (uptime), ⏹ Stop (Find a File, Excludes) and 🔎 Restore a File.
+
 ### 2026.12.07.53
 
 - **🧪 ▶ Build / Start It does what it says.**

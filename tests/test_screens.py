@@ -1572,3 +1572,22 @@ def test_vm_disk_place_is_always_asked():
     assert BM.vm_store_choice(opts, {"store": ""}) == ("", "", None)
     last = str(len(opts) - 2)                                          # libvirt's folder
     assert BM.vm_store_choice(opts, {"store": last})[0] == "dir"
+
+
+async def test_lab_build_button_builds(bm):
+    """▶ Build / Start It is on the page itself and never asks 'which exercise?' — it opens the lab form."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(172, 50)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app._switch_to_view("view-lab")
+        await pilot.pause(0.3)
+        btn = app.query_one("#btn-lab-up", bm.Button)
+        assert btn.display                                               # pinned, not hidden in ≡ Actions
+        for pid, bid in (("view-lab", "btn-lab-info"), ("view-lab", "btn-lab-down"), ("view-uptime", "btn-up-start"),
+                         ("view-findfile", "btn-ff-stop")):
+            assert not app._needs_row_pick(pid, app.query_one(f"#{bid}", bm.Button)), bid
+        assert not app._needs_row_pick("view-lab", btn)
+        await pilot.click("#btn-lab-up")
+        await pilot.pause(0.5)
+        assert isinstance(app.screen, bm.FormModal), type(app.screen)

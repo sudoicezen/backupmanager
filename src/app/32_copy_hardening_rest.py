@@ -495,7 +495,7 @@
                     "view-syscheck", "view-updates"}
     COMPACT_MIN = 3      # pages with at least this many toolbar buttons get an Actions menu
     COMPACT_PIN = 0      # buttons kept on the page next to ≡ Actions — none: pages are for monitoring
-    COMPACT_PINNED: dict[str, list[str]] = {}
+    COMPACT_PINNED: dict[str, list[str]] = {"view-lab": ["btn-lab-up", "btn-lab-open"]}
 
     def _compact_toolbars(self) -> None:
         """Keep each busy page tidy: a ≡ Actions… button opens a grouped menu with the less-used buttons."""
@@ -668,7 +668,9 @@
 
     # Actions that work on "the selected row" ask which row first when chosen from ≡ Actions (from a row's own
     # Enter pop-out the row is already chosen). Only on pages with a single table, so the right list is used.
-    ROW_PICK_SKIP = {"btn-edit-restic", "btn-run-restic", "btn-restic-progress", "btn-borg-run", "btn-kopia-run",
+    ROW_PICK_SKIP = {"btn-lab-up", "btn-lab-info", "btn-lab-down",            # the lab table lists exercises, not labs
+                     "btn-ff-stop", "btn-ex-stop", "btn-up-start", "btn-up-web", "btn-hub-find",   # whole-page actions
+                     "btn-edit-restic", "btn-run-restic", "btn-restic-progress", "btn-borg-run", "btn-kopia-run",
                      "btn-tar-run", "btn-borg-progress", "btn-kopia-progress", "btn-tar-progress"}
     ROW_PICK_RE = re.compile(r"selected|\bjob\b|remove|delete|edit|toggle|timer|snapshots|restore|prune|run now|"
                              r"backup now|start|stop|details|status|last log|last run|destinations|password|\bkey\b|"

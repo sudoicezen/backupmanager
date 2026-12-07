@@ -322,6 +322,23 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.38
+
+- **💽 You choose where VMs' disks go** (🚑 Recovery Rehearsal and 🧪 Practice Lab): a **ZFS pool** — a zvol per
+  disk: thin (`-s`), `volblocksize=16K`, `compression=lz4`, `volmode=dev` (this computer never scans what's inside the
+  VM's disk), `primarycache=metadata` (the VM caches its own data); removing a VM is a `zfs destroy`, and the lab's
+  snapshots become ZFS snapshots — a **Btrfs** file system (a subvolume of its own, copy-on-write off for the disks),
+  libvirt's usual folder, or a folder you name. Detected pools and Btrfs file systems are offered first, with their
+  free space; a folder libvirt's own user can't get into is caught before anything is built.
+- **📦 Full restore rehearsal**: besides the light one (big folders read-only from the backup), the rehearsal can
+  really restore everything — onto a data disk of its own (zvol or a thin file), restored on this computer, handed to
+  the VM and put in place with bind mounts, so there's no second copy. It shows the space needed against what's free
+  where the disks go (and in /var/tmp for a light one), checks again before it runs, and warns: the whole restore point
+  is read (cloud providers may charge for downloads), a full copy of your data sits there until 🧹 End It; not
+  enough space needs "I agree". Backups are only read (restic `--no-lock`, borg `--bypass-lock`) and the VM never
+  gets repository passwords or cloud logins.
+- **🐞 Debug Report & Debug Mode** has its own page under ⚙️ System, with the steps (also still on 🩺 Setup Doctor).
+
 ### 2026.12.06.37
 
 - **🚑 Disaster Recovery Rehearsal** (🛟 Backups): proves you could get running again from your backups, in a

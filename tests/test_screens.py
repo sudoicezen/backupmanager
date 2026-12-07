@@ -1305,3 +1305,34 @@ def test_recovery_rehearsal_plan_and_scripts(tmp_path):
     assert m.is_safe("/home/u/x") and not m.is_safe("/etc/fstab") and not m.is_safe("/homer")
     text, ok = BM.dr_report_text(tmp_path)                                 # no plan here → says so
     assert not ok
+
+
+def test_vm_storage_zvol_btrfs_and_full_restore(tmp_path):
+    import subprocess
+    for kind, where in (("zvol", "tank/bmlab"), ("btrfs", "/data/bmlab-vms"), ("dir", "/var/lib/libvirt/images/bmlab")):
+        sh = BM.vm_store_sh(kind, where)
+        assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+        f = BM.lab_files("ubuntu", 2048, 20, 5, "", False, kind, where)
+        for n, t in f.items():
+            if n.endswith(".sh"):
+                assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0, (kind, n)
+        assert "disk_root \"lab-$n\"" in f["lab-up.sh"] and "$POOL/lab" not in f["lab-up.sh"]
+    sh = BM.vm_store_sh("zvol", "tank/bmdr")
+    assert "volmode=dev" in sh and "volblocksize=16K" in sh and "zfs create -s -V" in sh       # thin, tuned for VMs
+    assert "zfs snapshot -r" in BM.lab_files("ubuntu", store_kind="zvol", store="tank/bmlab")["lab-snapshot.sh"]
+    assert BM.vm_store_problem("zvol", "tank/bmdr") is None and BM.vm_store_problem("zvol", "not a name!")
+    locked = tmp_path / "private"
+    locked.mkdir(mode=0o700)
+    assert "o+x" in (BM.vm_store_problem("dir", str(locked / "vms")) or "")
+    GB = 1024 ** 3
+    plan = {"name": "full one", "stage": "/var/tmp/bmdr-full-one", "mode": "full", "store_kind": "zvol",
+            "store": "tank/bmdr", "items": [{"path": "/srv", "size": 100 * GB, "action": "restore", "src": 0}],
+            "syncs": [], "sources": [], "stacks": []}
+    assert BM.dr_data_gb(plan) == 125 and BM.dr_disk_gb(plan) == 60
+    files = BM.dr_files(plan, "/usr/bin/python3", "/opt/bm/backupmanager.py")
+    (tmp_path / "r.sh").write_text(files["rehearse.sh"])
+    assert subprocess.run(["bash", "-n", str(tmp_path / "r.sh")]).returncode == 0
+    assert "FULL=1" in files["rehearse.sh"] and "datadisk_up" in files["rehearse.sh"] and "serial=bmdrdata" in files["rehearse.sh"]
+    assert "def place_full" in files["dr-inside.py"]
+    plan["mode"] = "light"
+    assert "FULL=0" in BM.dr_files(plan, "/usr/bin/python3", "/x")["rehearse.sh"]

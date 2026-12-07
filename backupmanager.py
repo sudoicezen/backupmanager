@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.37"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.38"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -340,6 +340,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("Live Service & Sync Logs", "view-logs"),
         ("🕘 Activity Log: What Changed (and Undo)", "view-activity"),
         ("🩺 Setup Doctor: Is Everything Still Wired Up?", "view-doctor"),
+        ("🐞 Debug Report & Debug Mode (send me what went wrong)", "view-debug"),
         ("OS Error Alerts: Disks, Pools, Services", "view-osalerts"),
         ("Check for Updates (and Uninstall)", "view-updates"),
         ("Tool Updates (rclone, restic, ZFS…)", "view-toolupdates"),
@@ -14842,6 +14843,25 @@ column on Real-Time Sync & Jobs says which one a job uses.
 """
 
 VIEW_HELP: dict[str, str] = {
+    "view-debug": """
+# 🐞 Debug Report & Debug Mode
+
+For when something doesn't work and you want to show someone (or an AI) what's going on.
+
+**Debug mode** notes every command the app runs, with its result, in `debug.log` (in backupmanager's settings
+folder, at most 2 MB). **The debug report** is one text file: versions, every job with its destinations, switches,
+merged plans and folder mappings, timers, the settings part of each job's script, the end of each job's last log
+(Backrest plans' too — tick it, it asks for sudo), Setup Doctor's findings, why jobs weren't merged, recent
+activity and the debug log.
+
+**Personal details are replaced before it's written**: your user name, home folder and host name, IP addresses,
+domains, bucket and rclone remote names, e-mail addresses, logins in addresses, webhooks and anything that looks
+like a password, token or key — with placeholders that stay the same (<ip-1>, <bucket-1>…), so it still shows
+what's the same and what's different. Add your own words to hide. Password and key files are never read. You see
+the report before you send it; only you can read the file (`~/backupmanager-debug-DATE.txt`).
+
+The same menu is also on 🩺 Setup Doctor (🐞 Debug Report / Debug Mode…).
+""",
     "view-rehearsal": """
 # 🚑 Disaster Recovery Rehearsal
 
@@ -14864,6 +14884,20 @@ Proves you could get running again — not just that the files exist. A throw-aw
    started; rclone's settings are renamed.
 5. The **recovery report**: what came back, time to recover, databases and their tables, web pages answering, files
    missing, and how to open each app from your desktop (`ssh -L PORT:192.168.124.10:PORT you@this-computer`).
+
+**💡 Light or 📦 Full**: light copies configs and app data and shares the big folders read-only; full really restores
+everything onto a data disk of its own (restored on this computer, handed to the VM, put in place with bind mounts
+— no second copy). Full shows how much space it needs against what's free, and warns: the whole restore point is
+read (cloud providers may charge for downloads); a lack of space needs "I agree".
+
+**Where the disks go** (asked each time): a **ZFS pool** — a zvol per disk, thin, 16K blocks, lz4, `volmode=dev`
+(the host never scans what's inside), metadata-only caching; removing the VM is `zfs destroy` — a **Btrfs** file
+system (a subvolume with copy-on-write off), libvirt's usual folder, or a folder you name (it must be reachable by
+libvirt's own user — checked).
+
+**Your backups are only read** (restic `--no-lock`, borg `--bypass-lock`), on this computer. The VM never gets your
+repository passwords or cloud logins (no rclone settings passed in), so nothing in the sandbox can change or delete a
+backup.
 
 **🖥 Log In** to look around; **🧹 End It** removes the VM and the restored copies (they hold your passwords).
 **🗓 Every month** (Enter on one): runs unattended and sends the report — needs sudo without a password.
@@ -24599,13 +24633,155 @@ ip_of() { case "$1" in @@IPCASE@@ esac; }
 '''
 
 
+# --- 💽 where VMs' disks live (practice lab, recovery rehearsal): a folder, a ZFS pool (zvols) or Btrfs ---
+VM_STORE_FUNCS = r"""SUDO=${SUDO:-sudo}
+store_prep() {   # the place for the VMs' disks: a ZFS dataset (zvols), a Btrfs subvolume (no copy-on-write) or a folder
+    case "$STORE_KIND" in
+        zvol)  $SUDO zfs list -H -o name "$STORE" >/dev/null 2>&1 || $SUDO zfs create -p -o canmount=off "$STORE" || return 1 ;;
+        btrfs) if ! $SUDO test -d "$STORE"; then
+                   $SUDO btrfs subvolume create "$STORE" >/dev/null || return 1
+                   $SUDO chattr +C "$STORE"     # no copy-on-write for VM disks (they'd fragment badly)
+               fi ;;
+        *)     $SUDO mkdir -p "$STORE" || return 1 ;;
+    esac
+    $SUDO mkdir -p "$IMGDIR"
+}
+disk_path() { if [ "$STORE_KIND" = zvol ]; then echo "/dev/zvol/$STORE/$1"; else echo "$STORE/$1.${2:-qcow2}"; fi; }
+disk_opts() {   # virt-install --disk options for a disk made here
+    if [ "$STORE_KIND" = zvol ] || [ "${1:-}" = raw ]; then echo "driver.type=raw,cache=none,io=native,discard=unmap"
+    else echo "driver.type=qcow2,discard=unmap"; fi
+}
+mk_zvol() {   # NAME SIZE_GB — thin (-s), 16K blocks, lz4, hidden from this computer's disk scans (volmode=dev),
+              # only metadata cached on the host (the VM caches its own data)
+    $SUDO zfs create -s -V "$2G" -o volblocksize=16K -o compression=lz4 -o volmode=dev -o primarycache=metadata \
+        "$STORE/$1" || return 1
+    for _ in $(seq 1 30); do [ -e "/dev/zvol/$STORE/$1" ] && return 0; $SUDO udevadm settle 2>/dev/null; sleep 1; done
+    echo "the zvol $STORE/$1 didn't appear"; return 1
+}
+disk_root() {   # NAME SIZE_GB BASE-IMAGE → a VM's system disk, made from the cloud image
+    if [ "$STORE_KIND" = zvol ]; then
+        mk_zvol "$1" "$2" || return 1
+        local tz=(); qemu-img convert --help 2>&1 | grep -q target-is-zero && tz=(--target-is-zero)
+        $SUDO qemu-img convert -n "${tz[@]}" -O raw "$3" "$(disk_path "$1")"
+    else
+        $SUDO qemu-img create -q -f qcow2 -F qcow2 -b "$3" "$(disk_path "$1")" "$2G"
+    fi
+}
+disk_data() {   # NAME SIZE_GB [raw] → a blank disk (raw: a plain file this computer can mount too)
+    if [ "$STORE_KIND" = zvol ]; then mk_zvol "$1" "$2"
+    elif [ "${3:-}" = raw ]; then $SUDO truncate -s "$2G" "$(disk_path "$1" img)"
+    else $SUDO qemu-img create -q -f qcow2 "$(disk_path "$1")" "$2G"; fi
+}
+disk_rm() {
+    if [ "$STORE_KIND" = zvol ]; then $SUDO zfs destroy -r "$STORE/$1" 2>/dev/null
+    else $SUDO rm -f "$STORE/$1.qcow2" "$STORE/$1.img"; fi
+    return 0
+}
+store_destroy() {   # every disk in the place, the place itself and the downloaded image
+    case "$STORE_KIND" in
+        zvol)  $SUDO zfs destroy -r "$STORE" 2>/dev/null ;;
+        btrfs) $SUDO find "$STORE" -mindepth 1 -delete 2>/dev/null; $SUDO btrfs subvolume delete "$STORE" >/dev/null 2>&1 ;;
+        *)     $SUDO rm -rf "$STORE" ;;
+    esac
+    $SUDO rm -rf "$IMGDIR"
+}
+"""
+
+
+def vm_store_sh(kind: str, where: str) -> str:
+    q = shlex.quote
+    imgdir = f"/var/lib/libvirt/images/{os.path.basename(where.rstrip('/')) or 'vm'}-base" if kind == "zvol" else where
+    return f"STORE_KIND={kind}; STORE={q(where)}; IMGDIR={q(imgdir)}\n" + VM_STORE_FUNCS
+
+
+def _free_at(path: str) -> int | None:
+    p = path
+    while p and not os.path.exists(p):
+        p = os.path.dirname(p.rstrip("/")) or "/"
+    try:
+        st = os.statvfs(p or "/")
+        return st.f_bavail * st.f_frsize
+    except OSError:
+        return None
+
+
+def vm_storage_options(name: str) -> list[dict]:
+    """Where VMs' disks can go: ZFS pools (a zvol per disk), Btrfs file systems (a subvolume), libvirt's folder."""
+    out = []
+    if shutil.which("zfs"):
+        rc, txt = _run_quiet(["zfs", "list", "-H", "-p", "-o", "name,avail", "-d", "0"], timeout=20)
+        for line in txt.splitlines() if rc == 0 else []:
+            p = line.split("\t")
+            if len(p) == 2 and p[1].isdigit():
+                out.append({"kind": "zvol", "where": f"{p[0]}/{name}", "free": int(p[1]),
+                            "label": f"🧊 ZFS pool {p[0]}: a zvol per disk, tuned for VMs — {human_size(int(p[1]))} "
+                                     f"free (removing = zfs destroy {p[0]}/{name})"})
+    seen = set()
+    for src, mp, typ in _proc_mounts():
+        if typ != "btrfs" or src in seen or mp.startswith(("/boot", "/snap", "/var/lib/docker", "/run")) or "/." in mp:
+            continue
+        seen.add(src)
+        free = _free_at(mp)
+        out.append({"kind": "btrfs", "where": mp.rstrip("/") + f"/{name}-vms", "free": free,
+                    "label": f"🌳 Btrfs {mp}: a subvolume of its own, copy-on-write off for the disks — "
+                             f"{human_size(free or 0)} free"})
+    d = f"/var/lib/libvirt/images/{name}"
+    out.append({"kind": "dir", "where": d, "free": _free_at(d),
+                "label": f"📁 libvirt's usual folder ({d}) — {human_size(_free_at(d) or 0)} free"})
+    out.append({"kind": "dir", "where": "", "free": None, "label": "📁 Another folder (type it below)"})
+    return out
+
+
+def vm_store_problem(kind: str, where: str) -> str | None:
+    """Why VMs can't keep their disks there (libvirt runs them as its own user)."""
+    if kind == "zvol":
+        return None if re.match(r"^[A-Za-z0-9][\w.:-]*(/[\w.:-]+)+$", where) else "That isn't a ZFS dataset name."
+    if not where.startswith("/"):
+        return "Use a full path."
+    p = os.path.dirname(where.rstrip("/"))
+    while p and p != "/":
+        if os.path.exists(p):
+            try:
+                if not os.stat(p).st_mode & 0o001:
+                    return (f"libvirt runs the VMs as its own user, which can't get into {p} (only its owner can). "
+                            f"Pick a folder outside it — or let others pass through it: chmod o+x {p}")
+            except OSError:
+                pass
+        p = os.path.dirname(p)
+    return None
+
+
+def vm_store_fields(cur_kind: str, cur_where: str, name: str) -> tuple[list[dict], list[dict]]:
+    opts = vm_storage_options(name)
+    pick = next((str(i) for i, o in enumerate(opts) if o["kind"] == cur_kind and o["where"] == cur_where), None)
+    if pick is None and cur_where:
+        pick = str(len(opts) - 1)
+    if pick is None:   # offer a pool / Btrfs first when there is one
+        pick = "0"
+    return opts, [
+        {"kind": "select", "id": "store", "label": "Where the VMs' disks go:", "value": pick,
+         "options": [(o["label"], str(i)) for i, o in enumerate(opts)]},
+        {"kind": "input", "id": "store_dir", "label": "   Another folder:",
+         "value": cur_where if pick == str(len(opts) - 1) else "", "placeholder": "/srv/vms"}]
+
+
+def vm_store_choice(opts: list[dict], v: dict) -> tuple[str, str, int | None]:
+    o = opts[int(v.get("store", "0"))]
+    if not o["where"]:
+        w = os.path.expanduser(v.get("store_dir", "").strip()).rstrip("/")
+        return "dir", w, _free_at(w)
+    return o["kind"], o["where"], o["free"]
+
+
 def lab_files(distro: str = "ubuntu", ram_mb: int = 2048, root_gb: int = 20, data_gb: int = 5,
-              bm_script: str = "", desktop: bool = False) -> dict[str, str]:
+              bm_script: str = "", desktop: bool = False, store_kind: str = "dir",
+              store: str = "/var/lib/libvirt/images/bmlab") -> dict[str, str]:
     """Every file of the lab folder: plain scripts you can read, run and delete without backupmanager."""
     name, url, osinfo = LAB_IMAGES[distro]
     vms = LAB_VMS + ([LAB_DESKTOP] if desktop else [])
     ipcase = " ".join(f"{n}) echo {LAB_NET}.{ip} ;;" for n, ip, _d in LAB_ALL_VMS)
-    common = LAB_COMMON_SH.replace("@@VMS@@", " ".join(n for n, _i, _d in vms)).replace("@@IPCASE@@", ipcase)
+    common = LAB_COMMON_SH.replace("@@VMS@@", " ".join(n for n, _i, _d in vms)).replace("@@IPCASE@@", ipcase) + \
+        vm_store_sh(store_kind, store)
     vm_lines = "\n".join(f"build_vm {n} {ip:02x} {d}" + (" gui" if n == "desktop" else "") for n, ip, d in vms)
     up = "#!/usr/bin/env bash\n# backupmanager practice lab — builds 3 throw-away VMs (libvirt/KVM).\n" + common + r'''
 for t in virsh virt-install qemu-img curl ssh-keygen ssh; do
@@ -24616,8 +24792,8 @@ $VIRSH list >/dev/null 2>&1 || { echo "Can't talk to libvirt (qemu:///system). A
 [ -f id_lab ] || ssh-keygen -q -t ed25519 -N "" -C "backupmanager-lab" -f id_lab
 [ -f lab-password ] || { (umask 077; head -c 18 /dev/urandom | base64 | tr -d '/+=' > lab-password); }
 PUB=$(cat id_lab.pub); PW=$(cat lab-password)
-sudo mkdir -p "$POOL"
-BASE="$POOL/base-@@DISTRO@@.img"
+store_prep || { echo "Couldn't prepare $STORE for the VMs' disks."; exit 1; }
+BASE="$IMGDIR/base-@@DISTRO@@.img"
 if ! sudo test -f "$BASE"; then
     echo ">>> Downloading @@NAME@@ (once)..."
     sudo curl -fL -o "$BASE.part" "@@URL@@" && sudo mv "$BASE.part" "$BASE"
@@ -24638,14 +24814,14 @@ build_vm() {   # name, mac/ip byte (hex), number of extra data disks, [gui]
         return
     fi
     echo ">>> lab-$n"
-    sudo qemu-img create -q -f qcow2 -F qcow2 -b "$BASE" "$POOL/lab-$n.qcow2" @@ROOT@@G
+    disk_root "lab-$n" @@ROOT@@ "$BASE" || { echo "Couldn't make lab-$n's disk in $STORE."; exit 1; }
     for i in $(seq 1 "$nd"); do
-        sudo qemu-img create -q -f qcow2 "$POOL/lab-$n-data$i.qcow2" @@DATA@@G
-        disks+=(--disk "path=$POOL/lab-$n-data$i.qcow2,bus=virtio,serial=lab-$n-data$i")
+        disk_data "lab-$n-data$i" @@DATA@@ || { echo "Couldn't make lab-$n's data disk $i."; exit 1; }
+        disks+=(--disk "path=$(disk_path "lab-$n-data$i"),bus=virtio,serial=lab-$n-data$i,$(disk_opts)")
     done
     sed -e "s|@@PUBKEY@@|$PUB|" -e "s|@@PW@@|$PW|g" "user-data-$n.yaml" > "/tmp/bmlab-$n.yaml"
     virt-install --connect qemu:///system --name "lab-$n" --memory "$mem" --vcpus 2 --import \
-        --disk "path=$POOL/lab-$n.qcow2,bus=virtio" "${disks[@]}" \
+        --disk "path=$(disk_path "lab-$n"),bus=virtio,$(disk_opts)" "${disks[@]}" \
         --network "network=bmlab,mac=52:54:00:b4:7a:$mac" --osinfo @@OSINFO@@ \
         --cloud-init "user-data=/tmp/bmlab-$n.yaml" "${look[@]}" --noautoconsole
     rm -f "/tmp/bmlab-$n.yaml"
@@ -24694,12 +24870,12 @@ for n in $VMS; do
     $VIRSH destroy "lab-$n" >/dev/null 2>&1 || true
     $VIRSH undefine "lab-$n" --snapshots-metadata --nvram >/dev/null 2>&1 || \
         $VIRSH undefine "lab-$n" >/dev/null 2>&1 || true
-    sudo rm -f "$POOL/lab-$n.qcow2" "$POOL"/lab-"$n"-data*.qcow2
+    disk_rm "lab-$n"; for i in 1 2 3 4 5; do disk_rm "lab-$n-data$i"; done
     echo "removed lab-$n"
 done
 $VIRSH net-destroy bmlab >/dev/null 2>&1 || true
 $VIRSH net-undefine bmlab >/dev/null 2>&1 || true
-[ "$ALL" = 1 ] && sudo rm -rf "$POOL"
+[ "$ALL" = 1 ] && store_destroy
 rm -f known_hosts
 echo "The lab is gone.$([ "$ALL" = 1 ] || echo ' (The downloaded image is kept for next time — ./lab-down.sh --all removes it.)')"
 '''
@@ -24709,14 +24885,28 @@ n=${1:?usage: ./lab-rebuild.sh main|nas|cloud [--keep-data]}
 KEEP=0; [ "${2:-}" = "--keep-data" ] && KEEP=1
 $VIRSH destroy "lab-$n" >/dev/null 2>&1 || true
 $VIRSH undefine "lab-$n" --snapshots-metadata >/dev/null 2>&1 || $VIRSH undefine "lab-$n" >/dev/null 2>&1 || true
-sudo rm -f "$POOL/lab-$n.qcow2"
-[ "$KEEP" = 1 ] || sudo rm -f "$POOL"/lab-"$n"-data*.qcow2
+disk_rm "lab-$n"
+[ "$KEEP" = 1 ] || for i in 1 2 3 4 5; do disk_rm "lab-$n-data$i"; done
 ssh-keygen -q -R "$(ip_of "$n")" -f known_hosts 2>/dev/null || true
 echo "lab-$n is gone — building a fresh one..."
 exec ./lab-up.sh
 '''
     snap = "#!/usr/bin/env bash\n# Snapshot every lab VM (or revert to a snapshot): ./lab-snapshot.sh NAME | --revert NAME | --list\n" \
         + common + r'''
+if [ "$STORE_KIND" = zvol ]; then   # raw zvols: ZFS snapshots of every lab disk (the VMs are switched off to go back)
+    case "${1:-}" in
+        --list) $SUDO zfs list -H -t snapshot -o name -r "$STORE" | sed 's/.*@//' | sort -u ;;
+        --revert)
+            for n in $VMS; do $VIRSH destroy "lab-$n" >/dev/null 2>&1 || true; done
+            for z in $($SUDO zfs list -H -o name -t volume -r "$STORE"); do
+                $SUDO zfs rollback -r "$z@${2:?name}" && echo "$z reverted"
+            done
+            for n in $VMS; do $VIRSH start "lab-$n" >/dev/null 2>&1 && echo "lab-$n started"; done ;;
+        "") echo "usage: ./lab-snapshot.sh NAME | --revert NAME | --list"; exit 1 ;;
+        *) $SUDO zfs snapshot -r "$STORE@$1" && echo "snapshot $1 of every lab disk (ZFS)" ;;
+    esac
+    exit
+fi
 case "${1:-}" in
     --list) for n in $VMS; do echo "lab-$n:"; $VIRSH snapshot-list "lab-$n" --name; done ;;
     --revert) for n in $VMS; do $VIRSH snapshot-revert "lab-$n" "${2:?name}" --running && echo "lab-$n reverted"; done ;;
@@ -24843,6 +25033,60 @@ def cmd_place():
         json.dump({"placed": placed, "aside": aside}, fh)
     log(f"placed {len(placed)} folder(s); kept {len(aside)} system folder(s) aside in {DR}/from-backup")
     return 0
+
+
+def place_full():
+    """Full restore: the restored files are on a data disk of their own — put them in place with bind mounts (no
+    copy): folders this VM doesn't have yet are mounted whole, existing ones are looked into."""
+    dev = "/dev/disk/by-id/virtio-bmdrdata"
+    for _ in range(30):
+        if os.path.exists(dev):
+            break
+        time.sleep(1)
+    os.makedirs(DR + "/full", exist_ok=True)
+    rc, _o, err = run(["mount", "-o", "noatime", dev, DR + "/full"])
+    if rc:
+        REPORT["notes"].append("the data disk with the full restore couldn't be mounted: " + err.strip()[-200:])
+        return False
+    src = DR + "/full/tree"
+    binds = []
+
+    def place(rel):
+        p = "/" + rel
+        full = os.path.join(src, rel)
+        isdir = os.path.isdir(full) and not os.path.islink(full)
+        if is_safe(p) or not (isdir and any(t.startswith(p + "/") for t in SAFE_TOP)):
+            dest = p if is_safe(p) else DR + "/from-backup" + p
+            if isdir and os.path.isdir(dest) and os.listdir(dest):
+                for c in sorted(os.listdir(full)):
+                    place(rel + "/" + c)
+                return
+            if os.path.islink(full):
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                run(["cp", "-a", full, dest])
+                return
+            if isdir:
+                os.makedirs(dest, exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                if not os.path.exists(dest):
+                    open(dest, "a").close()
+            rc2, _o2, err2 = run(["mount", "--bind", full, dest])
+            if rc2 == 0:
+                binds.append(dest)
+            else:
+                log(f"couldn't put {p} in place: {err2.strip()[-160:]}")
+            return
+        for c in sorted(os.listdir(full)):
+            place(rel + "/" + c)
+
+    if os.path.isdir(src):
+        for c in sorted(os.listdir(src)):
+            place(c)
+    _rc, used, _e = run(["df", "-B1", "--output=used", DR + "/full"])
+    REPORT["full"] = {"mounted": len(binds), "bytes": int((used.split() or ["0", "0"])[-1] or 0)}
+    log(f"full restore in place: {len(binds)} folder(s) / file(s) mounted from the data disk")
+    return True
 
 
 # ---------------------------------------------------------------- compose helpers
@@ -25356,6 +25600,9 @@ def cmd_run():
         REPORT["notes"].append("STOPPED: the VM could still reach " + ", ".join(REPORT["isolation"]["leaks"]) +
                                " — nothing of yours was started")
         return write_report(2)
+    if PLAN.get("mode") == "full":
+        log("putting the fully restored files in place")
+        place_full()
     log("mounting the shared folders (read-only)")
     mount_shares()
     log("switching off the restored backup jobs, syncs and timers")
@@ -25616,9 +25863,34 @@ def dr_host_stacks() -> list[dict]:
     return []
 
 
+def dr_restore_bytes(plan: dict) -> int:
+    return sum(it["size"] for it in plan.get("items", []) if it["action"] == "restore")
+
+
 def dr_disk_gb(plan: dict) -> int:
-    restore = sum(it["size"] for it in plan.get("items", []) if it["action"] == "restore")
-    return int(max(40, min(400, restore * 1.6 / 1024 ** 3 + 30)))
+    """The VM's system disk (thin): the system, the images — and, in a light rehearsal, the restored files."""
+    if plan.get("mode") == "full":
+        return 60
+    return int(max(40, min(400, dr_restore_bytes(plan) * 1.6 / 1024 ** 3 + 30)))
+
+
+def dr_data_gb(plan: dict) -> int:
+    """The full restore's data disk (thin): what's restored, plus room for the apps to write."""
+    return int(dr_restore_bytes(plan) * 1.15 / 1024 ** 3) + 10
+
+
+def dr_space(plan: dict) -> tuple[int, int | None, int, int | None]:
+    """(bytes needed where the VM's disks go, free there, bytes needed in the staging folder, free there)."""
+    rb = dr_restore_bytes(plan)
+    kind, where = plan.get("store_kind") or "dir", plan.get("store") or "/var/lib/libvirt/images/bmdr"
+    if kind == "zvol":
+        rc, out = _run_quiet(["zfs", "list", "-H", "-p", "-o", "avail", where.split("/")[0]], timeout=20)
+        free = int(out.strip()) if rc == 0 and out.strip().isdigit() else None
+    else:
+        free = _free_at(where)
+    if plan.get("mode") == "full":
+        return int(rb * 1.1) + 25 * 1024 ** 3, free, 0, _free_at("/var/tmp")
+    return int(rb * 1.1) + 25 * 1024 ** 3, free, int(rb * 1.05), _free_at("/var/tmp")
 
 
 def dr_files(plan: dict, py: str, bm: str) -> dict[str, str]:
@@ -25654,11 +25926,13 @@ def dr_files(plan: dict, py: str, bm: str) -> dict[str, str]:
 set -uo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 VIRSH="virsh -c qemu:///system"; VXML="virt-xml --connect qemu:///system"
-VM=@@VM@@; POOL=/var/lib/libvirt/images/bmdr
+VM=@@VM@@
 MAC=@@MAC@@; IP_BUILD=@@NETB@@.10; IP=@@NETI@@.10
 STAGE=@@STAGE@@
 BM_PY=@@PY@@; BM=@@BM@@
+FULL=@@FULL@@     # 1: everything is really restored, onto a data disk of its own
 SUDO=sudo; [ "${BM_UNATTENDED:-0}" = 1 ] && SUDO="sudo -n"
+@@STORE@@
 SSHO=(-i id_dr -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -o BatchMode=yes)
 T0=$(date +%s)
 step() { echo "$(( $(date +%s) - T0 )) $*" >> timings.txt; echo; echo ">>> [$(date +%T)] $*"; }
@@ -25673,7 +25947,8 @@ wait_off() {
 down() {
     $VIRSH destroy "$VM" >/dev/null 2>&1 || true
     $VIRSH undefine "$VM" --nvram >/dev/null 2>&1 || $VIRSH undefine "$VM" >/dev/null 2>&1 || true
-    $SUDO rm -f "$POOL/$VM.qcow2"
+    mountpoint -q "$STAGE/full" 2>/dev/null && $SUDO umount -l "$STAGE/full"
+    disk_rm "$VM"; disk_rm "$VM-data"
     "$BM_PY" "$BM" --dr-unstage "$PWD" || true
     rm -f known_hosts
     echo "The rehearsal VM, its disk and the restored files are gone."
@@ -25690,16 +25965,16 @@ build() {
         $VIRSH net-info "$n" >/dev/null 2>&1 || { $VIRSH net-define "$n.xml" >/dev/null && $VIRSH net-autostart "$n" >/dev/null; }
         $VIRSH net-start "$n" >/dev/null 2>&1 || true
     done
-    $SUDO mkdir -p "$POOL" || die "can't create $POOL"
-    BASE="$POOL/base-ubuntu.img"
+    store_prep || die "couldn't prepare $STORE for the VM's disks"
+    BASE="$IMGDIR/base-ubuntu.img"
     if ! $SUDO test -f "$BASE"; then
         echo "Downloading Ubuntu 24.04 (once)..."
         $SUDO curl -fL -o "$BASE.part" "@@IMGURL@@" && $SUDO mv "$BASE.part" "$BASE" || die "the download failed"
     fi
-    $SUDO qemu-img create -q -f qcow2 -F qcow2 -b "$BASE" "$POOL/$VM.qcow2" @@DISK@@G || die "couldn't make the VM's disk"
+    disk_root "$VM" @@DISK@@ "$BASE" || die "couldn't make the VM's disk in $STORE"
     sed "s|__PUBKEY__|$(cat id_dr.pub)|" user-data.yaml > "/tmp/$VM.yaml"
     virt-install --connect qemu:///system --name "$VM" --memory @@RAM@@ --vcpus @@CPUS@@ --import \
-        --disk "path=$POOL/$VM.qcow2,bus=virtio" --network "network=bmdr-build,mac=$MAC" --osinfo ubuntu24.04 \
+        --disk "path=$(disk_path "$VM"),bus=virtio,$(disk_opts)" --network "network=bmdr-build,mac=$MAC" --osinfo ubuntu24.04 \
         --memorybacking source.type=memfd,access.mode=shared \
         --cloud-init "user-data=/tmp/$VM.yaml" --graphics none --noautoconsole >/dev/null || die "virt-install failed"
     rm -f "/tmp/$VM.yaml"
@@ -25707,10 +25982,26 @@ build() {
     vm "$IP_BUILD" "cloud-init status --wait >/dev/null 2>&1; docker compose version" >/dev/null || die "Docker didn't install in the VM"
 }
 
+datadisk_up() {   # full restore: a disk of its own, restored into here on this computer, then handed to the VM
+    mkdir -p "$STAGE"; chmod 700 "$STAGE"
+    disk_rm "$VM-data"
+    disk_data "$VM-data" @@DATAGB@@ raw || die "couldn't make the data disk in $STORE"
+    DEV=$(disk_path "$VM-data" img)
+    $SUDO mkfs.ext4 -q -F -L bmdrdata -m 0 "$DEV" || die "couldn't format the data disk"
+    $SUDO mkdir -p "$STAGE/full" && $SUDO mount -o noatime "$DEV" "$STAGE/full" || die "couldn't mount the data disk"
+    $SUDO chown "$(id -u):$(id -g)" "$STAGE/full"
+    echo "  data disk: $DEV (@@DATAGB@@ GB, thin) — mounted at $STAGE/full"
+}
+
+datadisk_down() { sync; $SUDO umount "$STAGE/full" || die "couldn't unmount the data disk (is something using $STAGE/full?)"; }
+
 copyin() {
     vm "$IP_BUILD" "sudo mkdir -p /dr/restore && sudo chown dr /dr" || die "the VM can't be reached"
     R=(rsync); [ -f "$STAGE/.root" ] && R=($SUDO rsync)
-    if [ -d "$STAGE/tree" ]; then
+    if [ "$FULL" = 1 ]; then    # the data stays on its own disk — only the compose files go in now (for the images)
+        "${R[@]}" -a --numeric-ids --files-from="$STAGE/full/min-files.txt" --rsync-path="sudo rsync" -e "ssh ${SSHO[*]}" \
+            "$STAGE/full/tree/" "dr@$IP_BUILD:/dr/restore/" || die "copying the compose files into the VM failed"
+    elif [ -d "$STAGE/tree" ]; then
         "${R[@]}" -a --numeric-ids --rsync-path="sudo rsync" -e "ssh ${SSHO[*]}" "$STAGE/tree/" "dr@$IP_BUILD:/dr/restore/" \
             || die "copying the restored files into the VM failed"
     fi
@@ -25742,6 +26033,10 @@ isolate() {
         $VXML "$VM" --add-device --filesystem "type=mount,accessmode=passthrough,driver.type=virtiofs,source.dir=$dir,target.dir=$tag" \
             >/dev/null || echo "  couldn't share $dir"
     done < <(python3 -c 'import json,sys; [print(s["tag"], s["dir"]) for s in json.load(open(sys.argv[1]))]' "$STAGE/shares.json")
+    if [ "$FULL" = 1 ]; then
+        $VXML "$VM" --add-device --disk "path=$(disk_path "$VM-data" img),bus=virtio,serial=bmdrdata,$(disk_opts raw)" \
+            >/dev/null || die "couldn't give the VM its data disk"
+    fi
     $VIRSH start "$VM" >/dev/null || die "the VM didn't start on the cut-off network"
     wait_ssh "$IP" 120 || die "the VM doesn't answer on the cut-off network"
 }
@@ -25757,10 +26052,12 @@ case "${1:-all}" in
         rm -f timings.txt report.json report.txt images.txt
         if $VIRSH dominfo "$VM" >/dev/null 2>&1; then echo "An earlier rehearsal VM is still there — removing it first."; down; fi
         step "build the VM (Ubuntu + Docker — it reaches the internet only now, before anything of yours is in it)"; build
-        step "restore from your backups on this computer"
+        if [ "$FULL" = 1 ]; then step "make the data disk for the full restore"; datadisk_up; fi
+        step "restore from your backups on this computer (read-only: nothing in the backups changes)"
         "$BM_PY" "$BM" --dr-stage "$PWD" || die "restoring from the backup failed"
         step "copy the restored files into the VM"; copyin
         step "container images"; images
+        if [ "$FULL" = 1 ]; then datadisk_down; fi
         step "cut the VM off from every network but this computer; share the big folders read-only"; isolate
         step "start everything, load the databases, check"; run_inside
         step "done"
@@ -25772,7 +26069,11 @@ case "${1:-all}" in
 esac
 '''
     q = shlex.quote
-    sh = (sh.replace("@@NAME@@", plan["name"].replace('"', "'")).replace("@@VM@@", vm).replace("@@MAC@@", DR_MAC)
+    sh = (sh.replace("@@STORE@@", vm_store_sh(plan.get("store_kind") or "dir",
+                                                plan.get("store") or "/var/lib/libvirt/images/bmdr"))
+          .replace("@@FULL@@", "1" if plan.get("mode") == "full" else "0")
+          .replace("@@DATAGB@@", str(dr_data_gb(plan)))
+          .replace("@@NAME@@", plan["name"].replace('"', "'")).replace("@@VM@@", vm).replace("@@MAC@@", DR_MAC)
           .replace("@@NETB@@", DR_NET_BUILD).replace("@@NETI@@", DR_NET_ISO).replace("@@STAGE@@", q(stage))
           .replace("@@PY@@", q(py)).replace("@@BM@@", q(bm)).replace("@@NSHARES@@", str(nshares))
           .replace("@@IMGURL@@", DR_IMAGE_URL).replace("@@DISK@@", str(dr_disk_gb(plan)))
@@ -25813,7 +26114,13 @@ def dr_stage(folder: Path) -> int:
     plan = json.loads((folder / "plan.json").read_text())
     state = load_state()
     stage = Path(plan["stage"])
-    restore, tree, mnt = stage / "restore", stage / "tree", stage / "mnt"
+    full = plan.get("mode") == "full"
+    work = stage / "full" if full else stage        # full: on the data disk rehearse.sh mounted there
+    if full and not os.path.ismount(work):
+        print(f"The data disk isn't mounted at {work}.")
+        return 1
+    restore, tree, mnt = work / "restore", work / "tree", stage / "mnt"
+    stage.mkdir(parents=True, exist_ok=True)
     for d in (restore, tree, mnt):
         d.mkdir(parents=True, exist_ok=True)
     os.chmod(stage, 0o700)
@@ -25837,9 +26144,9 @@ def dr_stage(folder: Path) -> int:
             with os.fdopen(fd, "w") as fh:
                 fh.write("\n".join(incl) + "\n")
             os.chmod(lst, 0o644)
-            cmd = restic_ctx_cmd(ctx, "restore", src["snap_id"], "--target", str(restore), "--include-file", lst) \
-                if restic_version() >= (0, 17, 0) else \
-                restic_ctx_cmd(ctx, "restore", src["snap_id"], "--target", str(restore),
+            cmd = restic_ctx_cmd(ctx, "--no-lock", "restore", src["snap_id"], "--target", str(restore), "--include-file",
+                                 lst) if restic_version() >= (0, 17, 0) else \
+                restic_ctx_cmd(ctx, "--no-lock", "restore", src["snap_id"], "--target", str(restore),
                                *[a for p in incl for a in ("--include", p)])
             if ctx.get("sudo"):
                 cmd = _dr_sudo() + cmd[2:]      # interactive: sudo may ask for your password
@@ -25849,7 +26156,7 @@ def dr_stage(folder: Path) -> int:
                 notes.append(f"⚠️ {src['label']}: restic restore ended with code {r.returncode}")
                 rc_all = rc_all or (0 if r.returncode == 3 else 1)
         elif incl and ctx["kind"] == "borg":
-            r = subprocess.run(["borg", "extract", f"::{src['snap_id']}", *[p.lstrip("/") for p in incl]],
+            r = subprocess.run(["borg", "extract", "--bypass-lock", f"::{src['snap_id']}", *[p.lstrip("/") for p in incl]],
                                cwd=restore, env=_ctx_env(ctx))
             if r.returncode:
                 notes.append(f"⚠️ {src['label']}: borg extract ended with code {r.returncode}")
@@ -25932,6 +26239,13 @@ def dr_stage(folder: Path) -> int:
                 shutil.copy2(f, dest)
         notes.append(f"⚠️ {hf['name']}: its compose file isn't in your backups — taken from this computer for the "
                      "rehearsal (in a real disaster it would be gone)")
+    if full:   # what goes into the VM before the data disk does: the compose files (to know the images)
+        mins = []
+        for st in plan.get("stacks") or []:
+            for f in (st["file"], st["dir"] + "/.env"):
+                if (tree / f.lstrip("/")).exists():
+                    mins.append(f.lstrip("/"))
+        (work / "min-files.txt").write_text("\n".join(mins) + "\n")
     (stage / "shares.json").write_text(json.dumps(shares, indent=1))
     (folder / "stage-notes.json").write_text(json.dumps(notes))
     for n in notes:
@@ -26140,7 +26454,7 @@ LAB_VIEWS = {"view-home", "view-ssh", "view-remotes", "view-mounts", "view-syncs
              "view-docker", "view-modules", "view-recovery", "view-seccheck", "view-ransom", "view-cfgbak",
              "view-doctor", "view-notify", "view-logs", "view-activity", "view-findfile", "view-schedule",
              "view-osalerts", "view-diskhealth", "view-servers", "view-syncthing", "view-updates", "view-backups",
-             "view-uptime"}
+             "view-uptime", "view-debug"}
 
 # Each task: (what to do, the page it's done on, an automatic check id — "" = you tick it yourself)
 LAB_EXERCISES: list[dict] = [
@@ -28356,6 +28670,19 @@ class BackupManagerApp(App):
                     yield Button("🔑 Connection Details", id="btn-lab-info")
                     yield Button("🧹 Remove the Lab…", variant="error", id="btn-lab-down")
                 yield DataTable(id="lab-table")
+            with Vertical(id="view-debug", classes="view-pane"):
+                yield Label("[bold]🐞 Debug report & debug mode[/bold] — when something goes wrong: one text file with "
+                            "what's needed to find it, with your personal details taken out.\n\n"
+                            "1. ▶ Turn debug mode on.\n"
+                            "2. Do what goes wrong — e.g. 🛟 All My Backups › Enter on the job › ▶ Back up now, and "
+                            "let it finish.\n"
+                            "3. 📄 Make the report (tick Backrest plans if it's one of those — it asks for sudo).\n"
+                            "4. Read it (it opens) and send the file. Then turn debug mode off.", classes="hint")
+                yield Label("", id="dbg-status")
+                with Horizontal(classes="toolbar"):
+                    yield Button("▶ Turn Debug Mode On / Off", variant="primary", id="btn-dbg-toggle")
+                    yield Button("📄 Make a Debug Report…", variant="success", id="btn-dbg-report")
+                    yield Button("🗑 Clear the Debug Log", id="btn-dbg-clear")
             with Vertical(id="view-rehearsal", classes="view-pane"):
                 yield Label("[bold]🚑 Disaster Recovery Rehearsal[/bold] — rebuild your setup from your backups in a "
                             "throw-away VM that can't reach your network: configs and containers restored, databases "
@@ -37052,6 +37379,9 @@ class BackupManagerApp(App):
             {"kind": "select", "id": "data", "label": "Size of each blank disk:", "value": str(cur.get("data", 5)),
              "options": [("2 GB", "2"), ("5 GB", "5"), ("10 GB", "10")]},
             {"kind": "checkbox", "id": "copy", "value": True, "label": "Copy this backupmanager into lab-main"},
+        ]
+        store_opts, store_fields = vm_store_fields(cur.get("store_kind", ""), cur.get("store", ""), "bmlab")
+        fields += store_fields + [
             {"kind": "checkbox", "id": "desktop", "value": bool(cur.get("desktop")),
              "label": "Also a desktop client VM (lab-desktop: Xfce, its screen opens in its exercise — 3 GB more "
                       "memory, ~1 GB download inside it)"},
@@ -37063,14 +37393,20 @@ class BackupManagerApp(App):
                 return "Use a full path."
             if os.path.isdir(d) and os.listdir(d) and not os.path.exists(os.path.join(d, "lab-up.sh")):
                 return "That folder has other things in it — pick an empty or new folder."
-            return None
+            sk, sw, free = vm_store_choice(store_opts, v)
+            if not sw:
+                return "Type the folder for the VMs' disks."
+            if free is not None and free < 15 * 1024 ** 3:
+                return f"Only {human_size(free)} free there — the lab wants at least 15 GB (its disks grow as used)."
+            return vm_store_problem(sk, sw)
 
         def go(v: dict | None) -> None:
             if not v:
                 return
             d = Path(os.path.expanduser(v["dir"].strip()))
+            sk, sw, _free = vm_store_choice(store_opts, v)
             files = lab_files(v["distro"], int(v["ram"]), 20, int(v["data"]),
-                              str(running_script_path()) if v["copy"] else "", bool(v.get("desktop")))
+                              str(running_script_path()) if v["copy"] else "", bool(v.get("desktop")), sk, sw)
             try:
                 d.mkdir(parents=True, exist_ok=True)
                 for name, text in files.items():
@@ -37080,7 +37416,7 @@ class BackupManagerApp(App):
                 self._result("🧪 Practice lab", False, f"Couldn't write {d}: {e.strerror or e}")
                 return
             self.state["lab"] = {"dir": str(d), "distro": v["distro"], "ram": int(v["ram"]), "data": int(v["data"]),
-                                 "desktop": bool(v.get("desktop"))}
+                                 "desktop": bool(v.get("desktop")), "store_kind": sk, "store": sw}
             save_state(self.state)
             log_activity("Lab", f"Practice lab folder written: {d}")
             self._lab_show()
@@ -38869,6 +39205,18 @@ class BackupManagerApp(App):
             self.call_from_thread(gathered, ai_prepare(raw))
         self.run_worker(w0, thread=True, group="ai-gather")
 
+    def _dbg_show(self) -> None:
+        try:
+            n = len(DEBUG_LOG.read_text(errors="replace").splitlines())
+        except OSError:
+            n = 0
+        try:
+            self.query_one("#dbg-status", Label).update(
+                ("🔴 Debug mode is ON — every command the app runs is noted" if debug_on() else "⚪ Debug mode is off")
+                + f"   ·   debug log: {n} line(s) ({DEBUG_LOG})")
+        except Exception:
+            pass
+
     # ----- 🚑 disaster-recovery rehearsal -----
     def _dr_show(self) -> None:
         rs = self.state.get("rehearsals") or []
@@ -38922,13 +39270,19 @@ class BackupManagerApp(App):
                            "label": f"{'restic (Backrest)' if kind == 'backrest' else kind}: {j.get('plan_id') or j['name']}",
                            "value": "-", "options": [("— not used", "-")] + [
                                (f"from {d[:60]}", str(k + 1)) for k, d in enumerate(dests)]})
+        store_opts, store_fields = vm_store_fields("", "", "bmdr")
         fields += [
-            {"kind": "select", "id": "threshold", "label": "Folders bigger than this are shared read-only, not copied:",
+            {"kind": "select", "id": "mode", "label": "How much comes back:", "value": "light",
+             "options": [("💡 Light — configs & app data copied; big folders read-only straight from the backup",
+                          "light"),
+                         ("📦 Full — really restore everything, onto a disk of its own (needs the space; downloads "
+                          "the whole restore point)", "full")]},
+            {"kind": "select", "id": "threshold", "label": "Light: folders bigger than this are shared read-only:",
              "value": "2", "options": [("1 GB", "1"), ("2 GB", "2"), ("5 GB", "5"), ("20 GB", "20")]},
             {"kind": "select", "id": "ram", "label": "Memory for the VM:", "value": "4096",
              "options": [("2 GB", "2048"), ("4 GB", "4096"), ("8 GB (Immich with face recognition & search)", "8192"),
                          ("16 GB", "16384")]},
-        ]
+        ] + store_fields
 
         def validate(v: dict) -> str | None:
             if not v["name"].strip():
@@ -38940,12 +39294,16 @@ class BackupManagerApp(App):
             d = os.path.expanduser(v["dir"].strip())
             if os.path.isdir(d) and os.listdir(d) and not os.path.exists(os.path.join(d, "rehearse.sh")):
                 return "That folder has other things in it — pick an empty or new one."
-            return None
+            sk, sw, _f = vm_store_choice(store_opts, v)
+            if not sw:
+                return "Type the folder for the VM's disks."
+            return vm_store_problem(sk, sw)
 
         def go(v: dict | None) -> None:
             if not v:
                 return
             chosen = [(kind, j, int(v[f"s{i}"])) for i, (kind, j, _d) in enumerate(srcs) if v.get(f"s{i}") not in ("-", None)]
+            v["store_kind"], v["store_where"], _f = vm_store_choice(store_opts, v)
             if any(k == "backrest" for k, _j, _i in chosen) and not self._prime_sudo():
                 return
             self.set_status("🚑 Looking through the backups (every file is listed once — big backups take a while)…")
@@ -38956,7 +39314,8 @@ class BackupManagerApp(App):
     def _dr_scan(self, v: dict, chosen: list) -> None:
         threshold = int(float(v["threshold"]) * 1024 ** 3)
         plan = {"name": v["name"].strip(), "sources": [], "items": [], "stacks": [], "syncs": [], "host_files": [],
-                "ram": int(v["ram"]), "cpus": 2, "immich_ml": False,
+                "ram": int(v["ram"]), "cpus": 2, "immich_ml": False, "mode": v.get("mode", "light"),
+                "store_kind": v["store_kind"], "store": v["store_where"],
                 "stage": f"/var/tmp/bmdr-{dr_slug(v['name'])}", "created": time.time()}
         problems, roots_real = [], []
         dump_steps = db_dump_steps(self.state)
@@ -38995,6 +39354,8 @@ class BackupManagerApp(App):
                                   {os.path.dirname(dr_unmap(st["file"], maps)) for st in plan["stacks"]})
             for it in items:
                 it.update(src=si, target=dr_target(it["path"], maps), overlay=True)
+                if plan["mode"] == "full" and it["action"] == "share":
+                    it["action"] = "restore"
             plan["items"] += items
         dumps = [{"container": st_["container"], "type": st_["type"], "user": st_.get("user") or "",
                   "globs": [os.path.expanduser(st_["folder"]).rstrip("/") + f"/{dump_prefix(st_['container'])}-*.sql.gz"]}
@@ -39031,10 +39392,13 @@ class BackupManagerApp(App):
         items = sorted(plan["items"], key=lambda it: it["target"])[:90]
         rsz = sum(it["size"] for it in plan["items"] if it["action"] == "restore")
         ssz = sum(it["size"] for it in plan["items"] if it["action"] == "share")
-        fields = [{"kind": "note", "value": (("\n".join(problems) + "\n\n") if problems else "") +
+        full = plan["mode"] == "full"
+        fields = [{"kind": "note", "value": (("\n".join(problems) + "\n\n") if problems else "") + (
+                   f"📦 Full restore: {human_size(rsz)} is really restored, onto a disk of its own. You can still mark "
+                   "folders 'share read-only' or 'leave out' to make it smaller." if full else
                    f"Suggested: copy {human_size(rsz)} into the VM, share {human_size(ssz)} read-only straight from the "
                    "backup. Shared folders get a throw-away writable layer, so apps that write next to them still work "
-                   "and nothing of yours changes."}]
+                   "and nothing of yours changes.")}]
         for k, it in enumerate(items):
             fields.append({"kind": "select", "id": f"i{k}", "value": it["action"],
                            "label": f"{it['target']}{' (its own files)' if it.get('files_only') else ''}  "
@@ -39068,6 +39432,36 @@ class BackupManagerApp(App):
                 return
             for k, it in enumerate(items):
                 it["action"] = r.get(f"i{k}", it["action"])
+            apply_rest(r)
+            need, free, need_tmp, free_tmp = dr_space(plan)
+            where = plan["store"] + (" (ZFS pool)" if plan["store_kind"] == "zvol" else "")
+            body = (f"Space: about {human_size(need)} is needed where the VM's disks go ({where}); "
+                    + (f"{human_size(free)} is free there." if free is not None else "free space unknown.")
+                    + (f"\nThe light restore is staged in /var/tmp first: {human_size(need_tmp)} needed, "
+                       f"{human_size(free_tmp or 0)} free." if need_tmp else ""))
+            short = (free is not None and need > free) or (bool(need_tmp) and free_tmp is not None and need_tmp > free_tmp)
+            if plan["mode"] == "full":
+                body += ("\n\n📦 A full restore:\n"
+                         f"• reads the whole restore point ({human_size(dr_restore_bytes(plan))}) from where it's stored. "
+                         "From a cloud that takes time, and providers like B2, S3 or Wasabi may charge for downloads.\n"
+                         "• only reads your backups (restic --no-lock, borg --bypass-lock): nothing in them changes. Your "
+                         "passwords and cloud logins stay on this computer — the VM never gets them, so nothing in the "
+                         "sandbox could ever change or delete a backup.\n"
+                         "• writes it all onto a thin data disk in the place above, which grows as it fills.\n"
+                         "• leaves a full copy of your data and passwords there until 🧹 End It.")
+            if short:
+                self._confirm("🚑 Not enough space for this rehearsal", body +
+                              "\n\n❌ NOT ENOUGH SPACE: the restore would fill it up and stop half-way — and a full "
+                              "disk disturbs everything else on it (a full ZFS pool or Btrfs file system especially). "
+                              "Make room, pick another place, or 'share read-only' / 'leave out' more folders.",
+                              "Plan it anyway", write, variant="error",
+                              footer="Nothing is restored until you run it — the space is checked again then.")
+            elif plan["mode"] == "full":
+                self._confirm("📦 Plan a full restore?", body, "Plan it", write, variant="warning")
+            else:
+                write()
+
+        def apply_rest(r: dict) -> None:
             for k, st in enumerate(plan["stacks"]):
                 st["start"] = bool(r.get(f"st{k}"))
             plan["host_files"] = [h for h in plan["host_files"]
@@ -39077,6 +39471,8 @@ class BackupManagerApp(App):
             plan["immich_ml"] = bool(r.get("ml"))
             if plan["immich_ml"]:
                 plan["ram"] = max(plan["ram"], 8192)
+
+        def write() -> None:
             d = Path(os.path.expanduser(v["dir"].strip()))
             py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
             try:
@@ -39120,8 +39516,19 @@ class BackupManagerApp(App):
         except OSError:
             fuse_ok = False
 
+        need, free, need_tmp, free_tmp = dr_space(plan)
+        short = (free is not None and need > free) or (bool(need_tmp) and free_tmp is not None and need_tmp > free_tmp)
+
         def start() -> None:
-            self._lab_preflight(lambda: go())
+            if short:
+                self._confirm("🚑 Not enough space", f"This rehearsal needs about {human_size(need)} in {plan['store']} "
+                              f"({human_size(free or 0)} free)" + (f" and {human_size(need_tmp)} in /var/tmp "
+                                                                   f"({human_size(free_tmp or 0)} free)" if need_tmp else "")
+                              + ". It would fill it up and stop half-way — and a full disk disturbs everything else on "
+                              "it.", "Run it anyway", lambda: self._lab_preflight(lambda: go()), variant="error",
+                              footer="Make room or re-plan with fewer folders copied instead.")
+            else:
+                self._lab_preflight(lambda: go())
 
         def go() -> None:
             ok = self._run_terminal_steps([lab_cmd(["bash", str(d / "rehearse.sh"), "all"])],
@@ -40241,6 +40648,8 @@ class BackupManagerApp(App):
             self._up_refresh()
         if view_id == "view-rehearsal":
             self._dr_show()
+        if view_id == "view-debug":
+            self._dbg_show()
         if view_id == "view-servers":
             self._srv_show()
         if view_id == "view-syncthing":
@@ -49616,6 +50025,21 @@ class BackupManagerApp(App):
             return
         if bid.startswith("btn-tutor-"):
             self._tutor_button(bid[len("btn-tutor-"):])
+            return
+        if bid in ("btn-dbg-toggle", "btn-dbg-report", "btn-dbg-clear"):
+            if bid == "btn-dbg-toggle":
+                on = debug_on()
+                if on:
+                    DEBUG_FLAG.unlink(missing_ok=True)
+                else:
+                    DEBUG_FLAG.parent.mkdir(parents=True, exist_ok=True)
+                    DEBUG_FLAG.write_text(time.strftime("%Y-%m-%d %H:%M"))
+                log_activity("Debug", "Debug mode " + ("off" if on else "on"))
+            elif bid == "btn-dbg-report":
+                self._debug_report()
+            else:
+                DEBUG_LOG.unlink(missing_ok=True)
+            self._dbg_show()
             return
         if bid.startswith("btn-dr-"):
             {"new": self._dr_new, "run": self._dr_run, "report": self._dr_report, "ssh": self._dr_ssh,

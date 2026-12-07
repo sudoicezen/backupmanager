@@ -1475,3 +1475,14 @@ def test_vm_step_costs_cli_kit_and_plain_symbols(tmp_path, capsys):
                                                 "merged_plans": [{"name": "b", "plan_id": "b", "uri": "rclone:y:2"}]}],
                              "restic_jobs": [], "backup_jobs": [], "syncs": []})
     assert "rclone:y:2" in BM.recovery_sheet_markdown(sec)        # every destination of a merged plan
+
+
+def test_demo_answers():
+    import json
+    rc, out = BM.demo_answer(["rclone", "listremotes", "--long"])
+    assert rc == 0 and "b2-offsite:" in out and "b2" in out
+    assert len(json.loads(BM.demo_answer(["sudo", "-n", "env", "RESTIC_PASSWORD_FILE=x", "restic", "snapshots",
+                                          "--json"])[1])) == 11
+    assert BM.demo_answer(["systemctl", "--user", "is-active", "x"])[1].strip() == "active"
+    assert BM.demo_answer(["rm", "-rf", "/"]) == (0, "")             # anything else: nothing happens
+    assert [s[0] for s in BM.SCREENSHOTS][:3] == ["home", "menu", "all-my-backups"]

@@ -322,6 +322,14 @@ changes. Plugins are already pinned by checksum inside the script, so they're co
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.06.44
+
+- **🎬 Demo mode**: `./backupmanager.py --demo` opens a made-up home server — restic jobs with several destinations,
+  a merged Backrest plan, borg, syncs, mounts, ZFS, containers with one down, a recovery-rehearsal report — in a
+  throw-away home folder. Every outside command gets a canned answer, so nothing on your computer is read or
+  changed: click anything. `./backupmanager.py --screenshots [folder]` saves a picture (SVG) of 18 main pages,
+  plus the status web page as HTML. On GitHub they're refreshed on every push (the `screenshots` branch).
+
 ### 2026.12.06.43
 
 - **🖥 Virtual machines, backed up consistently** (≡ Actions › Pre-backup Steps › 🖥 Back up a virtual machine): a

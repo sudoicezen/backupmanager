@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.06.43"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.06.44"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -145,6 +145,14 @@ def _bootstrap_textual() -> None:
 _bootstrap_textual()
 sys.argv = [arg for arg in sys.argv if arg != "--bootstrapped"]
 
+# 🎬 Demo mode: made-up data in a throw-away home folder; every outside command is answered with canned text, so
+# nothing on this computer is read or changed. (--screenshots also saves a picture of the main pages.)
+DEMO = "--demo" in sys.argv[1:] or "--screenshots" in sys.argv[1:] or os.environ.get("BM_DEMO") == "1"
+if DEMO:
+    import tempfile as _tf
+    _demo_home = os.environ.get("BM_DEMO_HOME") or _tf.mkdtemp(prefix="backupmanager-demo-")
+    os.environ.update(HOME=_demo_home, USER="alex", LOGNAME="alex", BM_DEMO="1", BM_DEMO_HOME=_demo_home)
+
 import asyncio
 import concurrent.futures
 import copy
@@ -209,7 +217,7 @@ for _sbin in ("/usr/local/sbin", "/usr/sbin", "/sbin"):
 
 # --- PATHS & STATE ---
 HOME = Path.home()
-CONFIG_DIR = APP_CONFIG_DIR
+CONFIG_DIR = HOME / ".config" / "backupmanager" if DEMO else APP_CONFIG_DIR
 STATE_FILE = CONFIG_DIR / "state.json"
 RESTIC_SECRETS_DIR = CONFIG_DIR / "restic-secrets"
 SYSTEMD_USER_DIR = HOME / ".config" / "systemd" / "user"
@@ -19381,6 +19389,357 @@ def install_plain_symbols() -> None:
         orig(self, segments, cell_length)
     Strip.__init__ = init
     Strip._bm_plain = True
+
+
+# =========================================================================================
+# --- 🎬 DEMO MODE: a made-up home server, for trying the program out and for screenshots ---
+# =========================================================================================
+DEMO_HOST = "homeserver"
+_REAL_RUN, _REAL_POPEN = subprocess.run, subprocess.Popen
+
+
+def _demo_snaps() -> str:
+    now = time.time()
+    return json.dumps([{"id": f"{i:02x}" * 32, "short_id": f"{i:02x}" * 4, "time": time.strftime(
+        "%Y-%m-%dT%H:%M:%S.000000000-06:00", time.localtime(now - (12 - i) * 86400)), "hostname": DEMO_HOST,
+        "paths": ["/home/alex/Documents", "/home/alex/Projects"], "tags": ["documents"],
+        "summary": {"total_bytes_processed": 41_000_000_000 + i * 90_000_000}} for i in range(1, 12)])
+
+
+def _demo_ls() -> str:
+    rows = [{"struct_type": "snapshot", "id": "0b" * 32}]
+    for d in ("/home", "/home/alex", "/home/alex/Documents", "/home/alex/Documents/Taxes",
+              "/home/alex/Documents/Letters", "/home/alex/Projects", "/home/alex/Projects/website"):
+        rows.append({"struct_type": "node", "type": "dir", "path": d, "name": d.rsplit("/", 1)[-1], "size": 0,
+                     "mtime": "2026-12-01T10:00:00-06:00"})
+    for f, sz in (("Documents/Taxes/2025-return.pdf", 1_830_000), ("Documents/Taxes/receipts.zip", 48_200_000),
+                  ("Documents/Letters/landlord.odt", 31_000), ("Documents/passport-scan.jpg", 2_400_000),
+                  ("Projects/website/index.html", 12_000), ("Projects/website/style.css", 4_000),
+                  ("Projects/budget.ods", 88_000)):
+        rows.append({"struct_type": "node", "type": "file", "path": "/home/alex/" + f, "name": f.rsplit("/", 1)[-1],
+                     "size": sz, "mtime": "2026-12-03T18:22:00-06:00"})
+    return "\n".join(json.dumps(r) for r in rows)
+
+
+def demo_answer(cmd) -> tuple[int, str]:
+    """What a command would print on the demo server."""
+    a = [str(x) for x in cmd] if isinstance(cmd, (list, tuple)) else shlex.split(str(cmd))
+    while a and (a[0] in ("sudo", "-n", "env", "sg", "nice", "ionice", "timeout") or "=" in a[0] or
+                 re.match(r"^-[a-zA-Z]$", a[0]) or re.match(r"^\d+[sm]?$", a[0])):
+        a = a[1:]
+    if not a:
+        return 0, ""
+    p, rest, j = os.path.basename(a[0]), a[1:], " ".join(a[1:])
+    if p == "rclone":
+        if "listremotes" in rest:
+            rem = [("b2-offsite:", "b2"), ("nas-sftp:", "sftp"), ("gdrive:", "drive"), ("photos-crypt:", "crypt")]
+            return 0, "\n".join(f"{n:<16}{t}" if "--long" in rest else n for n, t in rem) + "\n"
+        if "version" in j:
+            return 0, "rclone v1.68.2\n"
+        if "about" in rest:
+            return 0, json.dumps({"total": 2_000_000_000_000, "used": 812_000_000_000, "free": 1_188_000_000_000})
+        return 0, ""
+    if p == "restic":
+        if "snapshots" in rest:
+            return 0, _demo_snaps()
+        if "ls" in rest:
+            return 0, _demo_ls()
+        if "version" in rest:
+            return 0, "restic 0.17.3 compiled with go1.23 on linux/amd64\n"
+        if "stats" in rest:
+            return 0, json.dumps({"total_size": 43_400_000_000, "total_file_count": 18220})
+        return 0, ""
+    if p == "systemctl":
+        if "is-active" in rest:
+            return 0, "active\n"
+        if "is-enabled" in rest:
+            return 0, "enabled\n"
+        if "list-timers" in rest:
+            return 0, ("NEXT LEFT LAST PASSED UNIT ACTIVATES\n"
+                       "Mon 2026-12-07 01:30:00 CST 4h Sun 2026-12-06 01:30:00 CST 19h restic-backup-documents.timer"
+                       " restic-backup-documents.service\n")
+        return 0, ""
+    if p == "zpool":
+        if "status" in rest:
+            return 0, "  pool: tank\n state: ONLINE\n  scan: scrub repaired 0B in 03:12:44 with 0 errors\nconfig:\n"
+        if "name,size,alloc,free,health" in j:
+            return 0, "tank\t7.25T\t3.12T\t4.13T\tONLINE\nbackup\t3.62T\t1.40T\t2.22T\tONLINE\n"
+        return 0, "tank\nbackup\n"
+    if p == "zfs":
+        if "snapshot" in j:
+            now = int(time.time())
+            return 0, "".join(f"tank/data@auto-{time.strftime('%Y-%m-%d_%H00', time.localtime(now - h * 3600))}\t"
+                              f"{h * 3}M\t412G\t{now - h * 3600}\n" for h in range(1, 13))
+        if "avail" in j:
+            return 0, "tank\t4540000000000\nbackup\t2440000000000\n"
+        return 0, "tank\t3.12T\t4.13T\t/tank\ntank/data\t2.90T\t4.13T\t/tank/data\n"
+    if p in ("docker", "podman"):
+        names = ["immich_server", "immich_postgres", "immich_redis", "nextcloud", "nextcloud-db", "jellyfin",
+                 "homeassistant", "uptime-kuma"]
+        if "compose" in rest and "ls" in rest:
+            return 0, json.dumps([{"Name": "immich", "Status": "running(3)", "ConfigFiles": "/srv/stacks/immich/docker-compose.yml"},
+                                  {"Name": "nextcloud", "Status": "running(2)", "ConfigFiles": "/srv/stacks/nextcloud/compose.yml"}])
+        if "ps" in rest:
+            if "{{.Names}}\t{{.Image}}\t{{.State}}" in j:
+                return 0, "".join(f"{n}\tdemo/{n}:latest\t{'exited' if n == 'jellyfin' else 'running'}\n" for n in names)
+            if "{{.ID}}" in j:
+                return 0, "".join(f"{i:012x}\t{n}\tdemo/{n}:latest\tUp 3 days\n" for i, n in enumerate(names))
+            return 0, "\n".join(names) + "\n"
+        if "inspect" in rest:
+            return 0, ("exited  \n" if "jellyfin" in j else "running healthy\n")
+        if "version" in j:
+            return 0, "Docker version 27.3.1, build ce12230\n"
+        return 0, ""
+    if p == "virsh":
+        if "list" in rest:
+            return 0, "win11\nubuntu-test\n"
+        if "domstate" in rest:
+            return 0, "running\n"
+        return 0, ""
+    if p == "ss":
+        return 0, ("LISTEN 0 4096 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))\n"
+                   "LISTEN 0 4096 0.0.0.0:2283 0.0.0.0:* users:((\"docker-proxy\",pid=2,fd=4))\n")
+    if p == "loginctl":
+        return 0, "Linger=yes\n"
+    if p in ("id", "groups"):
+        return 0, "alex sudo docker libvirt\n"
+    if p == "hostname":
+        return 0, f"{DEMO_HOST}\n" if not rest else "192.168.1.20\n"
+    if p == "ping":
+        return 0, "rtt min/avg/max/mdev = 0.4/0.6/0.9/0.1 ms\n"
+    if p == "lsblk":
+        return 0, json.dumps({"blockdevices": [
+            {"name": "nvme0n1", "size": "1.8T", "type": "disk", "model": "Samsung 990 Pro", "mountpoints": [None],
+             "children": [{"name": "nvme0n1p2", "size": "1.8T", "type": "part", "mountpoints": ["/"], "fstype": "ext4"}]},
+            {"name": "sda", "size": "8T", "type": "disk", "model": "WDC WD80EFZZ", "mountpoints": [None], "fstype": "zfs_member"},
+            {"name": "sdb", "size": "8T", "type": "disk", "model": "WDC WD80EFZZ", "mountpoints": [None], "fstype": "zfs_member"},
+            {"name": "sdc", "size": "4T", "type": "disk", "model": "Seagate Expansion", "tran": "usb",
+             "mountpoints": ["/mnt/usb-backup"], "fstype": "ext4"}]})
+    return 0, ""
+
+
+def _demo_safe(cmd, **kw):
+    rc, out = demo_answer(cmd)
+    return ["sh", "-c", 'printf "%s" "$1"; exit "$2"', "sh", out, str(rc)]
+
+
+def install_demo_fakes() -> None:
+    """Every outside command gets a canned answer (a harmless printf) — nothing on this computer is touched."""
+    import asyncio as _aio
+    import getpass as _gp
+
+    def run(cmd, *a, **kw):
+        kw.pop("shell", None)
+        kw.pop("executable", None)
+        kw.pop("cwd", None)
+        return _REAL_RUN(_demo_safe(cmd), *a, **kw)
+
+    class Popen(_REAL_POPEN):
+        def __init__(self, cmd, *a, **kw):
+            kw.pop("shell", None)
+            kw.pop("executable", None)
+            kw.pop("cwd", None)
+            super().__init__(_demo_safe(cmd), *a, **kw)
+
+    subprocess.run = run
+    subprocess.Popen = Popen
+    subprocess.check_output = lambda cmd, *a, **kw: run(cmd, *a, capture_output=True, **{
+        k: v for k, v in kw.items() if k not in ("stdout", "stderr")}).stdout
+    subprocess.call = lambda cmd, *a, **kw: run(cmd, *a, **kw).returncode
+    real_exec = _aio.create_subprocess_exec
+
+    async def cexec(*cmd, **kw):
+        return await real_exec(*_demo_safe(list(cmd)), **{k: v for k, v in kw.items() if k != "cwd"})
+
+    async def cshell(cmd, **kw):
+        return await real_exec(*_demo_safe(cmd), **{k: v for k, v in kw.items() if k != "cwd"})
+    _aio.create_subprocess_exec = cexec
+    _aio.create_subprocess_shell = cshell
+    known = {"rclone", "restic", "borg", "kopia", "zfs", "zpool", "docker", "virsh", "virt-install", "qemu-img",
+             "systemctl", "journalctl", "sudo", "ssh", "scp", "rsync", "curl", "flock", "inotifywait", "smartctl",
+             "btrfs", "lsblk", "ss", "fusermount3", "apprise", "syncthing", "wg", "ufw", "git", "bash", "sh",
+             "python3", "tar", "zstd", "gpg", "mount", "loginctl", "sqlite3"}
+    real_which = shutil.which
+    shutil.which = lambda name, *a, **kw: f"/usr/bin/{name}" if name in known else real_which(name, *a, **kw)
+    socket.gethostname = lambda: DEMO_HOST
+    _gp.getuser = lambda: "alex"
+
+
+def demo_seed() -> None:
+    """The made-up home server's settings, logs and reports."""
+    if STATE_FILE.exists():
+        return
+    home = str(HOME)
+    for d in (CONFIG_DIR, RESTIC_LOGS_DIR, backup_logs_dir("borg"), SYSTEMD_USER_DIR, RESTIC_SECRETS_DIR, BR_LOG_DIR):
+        Path(d).mkdir(parents=True, exist_ok=True)
+    now = time.time()
+
+    def log(path: Path, when: float, body: str) -> None:
+        path.write_text(body)
+        os.utime(path, (when, when))
+    for name in ("documents", "photos"):
+        for day in range(0, 9):
+            t = now - day * 86400 - 3600 * 5
+            log(RESTIC_LOGS_DIR / f"{name}-{time.strftime('%Y-%m-%d_%H-%M-%S', time.localtime(t))}.log", t,
+                f"=== {time.ctime(t)} ===\nFiles:          {12 + day} new,    {40 + day} changed, 18160 unmodified\n"
+                f"Added to the repository: {120 + day * 7}.4 MiB (88.1 MiB stored)\nsnapshot {day:02x}a1b2c3 saved\n"
+                f"Completed restic backup ({name})\n=== done ===\n")
+        (RESTIC_SECRETS_DIR / f"{name}.pass").write_text("demo-password-not-real\n")
+    for day in range(0, 5):
+        t = now - day * 86400 - 3600 * 3
+        log(backup_logs_dir("borg") / f"home-to-nas-{time.strftime('%Y-%m-%d_%H-%M-%S', time.localtime(t))}.log", t,
+            "Creating archive\nThis archive:  52.10 GB  41.02 GB  210.11 MB\n=== done ===\n")
+    t = now - 4 * 3600
+    log(BR_LOG_DIR / f"backupmanager-backrest-server-apps-{time.strftime('%Y-%m-%d_%H-%M-%S', time.localtime(t))}.log",
+        t, "--- destination 1/2: server-apps → rclone:b2-offsite:apps\nsnapshot 9f2e11aa saved\n"
+           "--- destination 2/2: apps-to-nas → sftp:backup@nas.local:/backups/apps\nsnapshot 4c7d0e19 saved\n=== done ===\n")
+    jobs = [{"name": "documents", "source": f"{home}/Documents", "sources": [f"{home}/Documents", f"{home}/Projects"],
+             "repo": "/mnt/usb-backup/restic", "password_file": str(RESTIC_SECRETS_DIR / "documents.pass"),
+             "schedule": "*-*-* 01:30:00", "timer_enabled": True,
+             "extra_repos": [{"repo": "rclone:b2-offsite:alex-docs", "password_file":
+                              str(RESTIC_SECRETS_DIR / "documents.pass")}],
+             "check": {"enabled": True}, "drill": {"enabled": True}},
+            {"name": "photos", "source": "/srv/photos", "sources": ["/srv/photos"], "repo": "rclone:b2-offsite:alex-photos",
+             "password_file": str(RESTIC_SECRETS_DIR / "photos.pass"), "schedule": "*-*-* 02:00:00",
+             "timer_enabled": True}]
+    st = {**DEFAULT_STATE, "restic_jobs": jobs, "first_run_done": True, "welcome_done": True,
+          "backup_jobs": [{"name": "home-to-nas", "engine": "borg", "source": home, "sources": [home],
+                           "repo": "ssh://backup@nas.local/./borg/home", "password_file": str(RESTIC_SECRETS_DIR / "borg.pass"),
+                           "schedule": "*-*-* 03:00:00", "timer_enabled": True}],
+          "backrest_jobs": [{"name": "server-apps", "plan_id": "server-apps", "uri": "rclone:b2-offsite:apps",
+                             "host": DEMO_HOST, "tags": ["plan:server-apps"], "paths": ["/immich", "/nextcloud"],
+                             "maps": [{"snap": "/immich", "host": "/srv/stacks/immich"},
+                                      {"snap": "/nextcloud", "host": "/srv/stacks/nextcloud"}],
+                             "schedule": "*-*-* 02:30:00", "timer_enabled": True, "real_paths": True,
+                             "merged_plans": [{"name": "apps-to-nas", "plan_id": "apps-to-nas", "host": DEMO_HOST,
+                                               "uri": "sftp:backup@nas.local:/backups/apps", "tags": ["plan:apps-to-nas"],
+                                               "paths": ["/immich", "/nextcloud"], "real_paths": True}],
+                             "pre_steps": [{"type": "postgres", "container": "immich_postgres", "folder":
+                                            "/srv/stacks/immich/dumps", "label": "dump immich_postgres"}]}],
+          "syncs": [{"id": "music", "label": "music-to-nas", "source": "/srv/media/music", "dest": "nas-sftp:music",
+                     "mode": "oneway", "schedule": "hourly", "enabled": True},
+                    {"id": "notes", "label": "notes-everywhere", "source": f"{home}/Notes", "dest": "gdrive:Notes",
+                     "mode": "bisync", "realtime": True, "enabled": True}],
+          "mounts": [{"name": "nas", "remote": "nas-sftp:", "mount_point": f"{home}/mounts/nas", "enabled": True},
+                     {"name": "gdrive", "remote": "gdrive:", "mount_point": f"{home}/mounts/gdrive", "enabled": True}],
+          "snapshot_jobs": [{"name": "tank-data-hourly", "fs": "zfs", "kind": "zfs", "target": "tank/data",
+                             "schedule": "hourly", "keep": {"hourly": 24, "daily": 14}}],
+          "monitors": [{"id": f"m{i}", "type": t, "name": n, "target": x, "enabled": True, "grace_min": 3,
+                        "repeat_h": 6, "every_min": 1}
+                       for i, (t, n, x) in enumerate([("container", "immich_server", "immich_server"),
+                                                      ("container", "nextcloud", "nextcloud"),
+                                                      ("container", "jellyfin", "jellyfin"),
+                                                      ("vm", "win11", "win11"),
+                                                      ("http", "cloud.example.com", "https://cloud.example.com"),
+                                                      ("ping", "router", "192.168.1.1")])],
+          "repo_sizes": {"restic:documents": {"bytes": 43_400_000_000, "time": now, "history": []},
+                         "restic:photos": {"bytes": 612_000_000_000, "time": now, "history": []},
+                         "backrest:server-apps": {"bytes": 88_000_000_000, "time": now, "history": []},
+                         "borg:home-to-nas": {"bytes": 41_000_000_000, "time": now, "history": []}},
+          "notify": {**NOTIFY_DEFAULTS, "ntfy_url": "https://ntfy.sh/alex-demo-alerts"},
+          "status_web": {"enabled": True, "bind": "127.0.0.1", "port": 8787}}
+    ws = {}
+    for i, m in enumerate(st["monitors"]):
+        down = m["name"] == "jellyfin"
+        hist = ("1" * 1300 + "0" * 14) if down else ("1" * 1430 + "0" * 3 + "1" * 7)
+        ws[m["id"]] = {"status": "down" if down else "up", "hist": hist, "last_check": now - 20,
+                       "detail": "exited (137)" if down else ("HTTP 200" if m["type"] == "http" else "running"),
+                       "ms": 84.0 if m["type"] == "http" else (0.6 if m["type"] == "ping" else None),
+                       **({"down_since": now - 840, "alerted": True} if down else {"up_since": now - 3 * 86400})}
+    WATCH_STATE.parent.mkdir(parents=True, exist_ok=True)
+    WATCH_STATE.write_text(json.dumps(ws))
+    rd = HOME / "backupmanager-rehearsal" / "home-server"
+    rd.mkdir(parents=True, exist_ok=True)
+    plan = {"name": "home-server", "stage": "/var/tmp/bmdr-home-server", "mode": "light",
+            "sources": [{"kind": "backrest", "job": "server-apps", "label": "server-apps (Backrest)",
+                         "time": time.strftime("%Y-%m-%dT%H:%M", time.localtime(now - 86400))}],
+            "items": [{"path": "/srv/stacks", "target": "/srv/stacks", "size": 2_100_000_000, "action": "restore", "src": 0},
+                      {"path": "/srv/photos", "target": "/srv/photos", "size": 598_000_000_000, "action": "share", "src": 0}],
+            "syncs": [{"name": "music-to-nas", "source": "/srv/media/music", "dest": "nas-sftp:music", "share": True}],
+            "stacks": []}
+    (rd / "plan.json").write_text(json.dumps(plan))
+    (rd / "timings.txt").write_text("0 build the VM\n412 restore from your backups\n655 copy the restored files\n"
+                                    "742 container images\n931 cut the VM off\n1004 start everything\n1388 done\n")
+    (rd / "images.txt").write_text("host ghcr.io/immich-app/immich-server:v1.122.0\nhost tensorchord/pgvecto-rs:pg14\n"
+                                   "host nextcloud:30\nhost mariadb:11\n")
+    (rd / "report.json").write_text(json.dumps({
+        "isolation": {"ok": True, "leaks": []}, "disabled": [
+            "4 backup job(s), sync(s) and schedule(s) in the restored backupmanager settings — all switched off"],
+        "shares": [{"target": "/srv/photos", "kind": "backup", "source": "server-apps (Backrest)", "ok": True},
+                   {"target": "/srv/media/music", "kind": "sync", "source": "music-to-nas", "ok": True}],
+        "stacks": [{"name": "immich", "ok": True, "secs": 312, "containers": [
+            {"name": f"immich_{x}", "service": x, "state": "running", "health": "healthy"} for x in ("server", "postgres", "redis")],
+            "dbs": [{"service": "database", "dump": "/srv/photos/backups/immich-db-backup-20261205.sql.gz", "loaded": True,
+                     "detail": "no errors"}],
+            "ports": [{"service": "immich-server", "port": 2283, "http": 200}],
+            "immich": {"ping": True, "assets": 48213, "missing": 0, "missing_examples": [],
+                       "oauth": "OAuth was on — switched off for the rehearsal, password login on",
+                       "admin_password": "Rehearsal-7Kq2"}, "notes": []},
+                   {"name": "nextcloud", "ok": True, "secs": 141, "containers": [
+                       {"name": "nextcloud", "service": "app", "state": "running", "health": ""},
+                       {"name": "nextcloud-db", "service": "db", "state": "running", "health": "healthy"}],
+                    "dbs": [{"service": "db", "tables": {"nextcloud": 187}, "check": True}],
+                    "ports": [{"service": "app", "port": 8080, "http": 200}], "notes": []}]}))
+    st["rehearsals"] = [{"name": "home-server", "dir": str(rd), "from": ["server-apps (Backrest)"], "created": now - 86400,
+                         "last_run": now - 80000, "last_ok": True, "monthly": True}]
+    save_state(st)
+
+
+SCREENSHOTS = [
+    ("home", "view-home", None), ("menu", "view-home", "menu"), ("all-my-backups", "view-backups", None),
+    ("all-my-backups-job-menu", "view-backups", "enter:hub-table"), ("recovery-scorecard", "view-recovery", None),
+    ("recovery-rehearsal-report", "view-rehearsal", "drreport"), ("security-check", "view-seccheck", None),
+    ("uptime-monitor", "view-uptime", None), ("restic", "view-restic", None),
+    ("snapshot-browser", "view-restic", "snapshots"), ("rclone-remotes", "view-remotes", None),
+    ("sync-jobs", "view-syncs", None), ("zfs-snapshots", "view-zfs-snap", None), ("docker", "view-docker", None),
+    ("practice-lab", "view-lab", None), ("setup-doctor", "view-doctor", None), ("notifications", "view-notify", None),
+    ("home-windows95", "view-home", "win95"),
+]
+
+
+async def _take_screenshots(folder: Path, size: tuple[int, int] = (172, 50)) -> int:
+    folder.mkdir(parents=True, exist_ok=True)
+    app = BackupManagerApp()
+    n = 0
+    async with app.run_test(size=size) as pilot:
+        await pilot.pause(3)
+
+        async def clear() -> None:
+            for _ in range(10):
+                if len(app.screen_stack) <= 1:
+                    break
+                app.pop_screen()
+                await pilot.pause(0.15)
+            with contextlib.suppress(Exception):
+                app.clear_notifications()
+        for i, (name, view, act) in enumerate(SCREENSHOTS, 1):
+            await clear()
+            try:
+                app._switch_to_view(view)
+                await pilot.pause(2.5)
+                if act == "menu":
+                    app.action_open_menu()
+                elif act and act.startswith("enter:"):
+                    app.query_one("#" + act[6:]).focus()
+                    await pilot.pause(0.3)
+                    await pilot.press("enter")
+                elif act == "drreport":
+                    app._dr_report((app.state.get("rehearsals") or [None])[0])
+                elif act == "snapshots":
+                    app._open_snapshot_browser(app._restic_ctx_for_job(app.state["restic_jobs"][0], 1))
+                elif act == "win95":
+                    app.bm_apply_theme("win95")
+                await pilot.pause(2.5)
+                with contextlib.suppress(Exception):
+                    app.clear_notifications()
+                await pilot.pause(0.3)
+                app.save_screenshot(filename=f"{i:02d}-{name}.svg", path=str(folder))
+                n += 1
+                print(f"  {i:02d}-{name}.svg", flush=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"  {name}: skipped ({e})", flush=True)
+        (folder / "status-page.html").write_text(status_html(status_data(app.state)))
+    return n
 
 
 def run_health_alerts() -> int:
@@ -52004,6 +52363,20 @@ if __name__ == "__main__":
             "rclone", "restic", "borg", "ssh", "zfs", "btrfs", "disks", "docker"})
         save_state(_st)
         refresh_hidden_views(_st)
+    if DEMO:
+        BR_LOG_DIR = HOME / "var-log-backupmanager"       # root folders: inside the demo home too
+        BR_SECRET_DIR = HOME / "etc-backupmanager"
+        ROOT_LIB_DIR = HOME / "usr-local-lib-backupmanager"
+        demo_seed()
+        install_demo_fakes()
+        if "--screenshots" in sys.argv[1:]:
+            _i = sys.argv.index("--screenshots")
+            _dir = Path(os.path.expanduser((sys.argv[_i + 1:] + ["backupmanager-screenshots"])[0])).absolute() \
+                if len(sys.argv) > _i + 1 and not sys.argv[_i + 1].startswith("-") else Path.cwd() / "backupmanager-screenshots"
+            print(f"🎬 Demo screenshots → {_dir}")
+            _n = asyncio.run(_take_screenshots(_dir))
+            print(f"🎬 {_n} screenshots saved (SVG — open in a browser; plus status-page.html).")
+            sys.exit(0 if _n else 1)
     if "--self-test" in sys.argv[1:]:
         sys.exit(run_self_test())
     _cli = [a for a in sys.argv[1:] if a != "--bootstrapped"]

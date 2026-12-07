@@ -21,3 +21,26 @@ jobs:
           fi
       - name: Every page, button, row menu and dialog (headless)
         run: cd tests && python -m pytest -q -p no:cacheprovider --timeout=180 -rf
+  screenshots:
+    # 🎬 the demo mode's screenshots, refreshed on every push to main (kept on the 'screenshots' branch)
+    needs: screens
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install textual
+      - name: Demo screenshots
+        run: python backupmanager.py --screenshots "$PWD/shots"
+      - name: Keep them on the screenshots branch
+        run: |
+          cd shots
+          git init -q -b screenshots
+          git add -A
+          git -c user.name=github-actions -c user.email=actions@users.noreply.github.com commit -q -m "Demo screenshots for ${GITHUB_SHA::7}"
+          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" screenshots

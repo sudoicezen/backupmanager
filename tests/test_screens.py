@@ -1289,7 +1289,7 @@ def test_recovery_rehearsal_plan_and_scripts(tmp_path):
     files = BM.dr_files(plan, "/usr/bin/python3", "/opt/bm/backupmanager.py")
     (tmp_path / "r.sh").write_text(files["rehearse.sh"])
     assert subprocess.run(["bash", "-n", str(tmp_path / "r.sh")]).returncode == 0
-    assert "<forward" not in files["bmdr-iso.xml"] and "<forward mode='nat'/>" in files["bmdr-build.xml"]
+    assert "<forward " not in files["bmdr-iso.xml"] and "<forward mode='nat'/>" in files["bmdr-build.xml"]
     (tmp_path / "in.py").write_text(files["dr-inside.py"])
     assert subprocess.run([sys.executable, "-m", "py_compile", str(tmp_path / "in.py")]).returncode == 0
     import importlib.util

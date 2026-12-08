@@ -123,7 +123,7 @@
             self.push_screen(ResticSnapshotsModal(
                 "🛡️ Harden SSH — no hosts yet",
                 "There are no SSH hosts to harden yet.\n\n"
-                "Use '➕ Add Host…' on this page (type its address or scan your network) to set up a key "
+                "Use ≡ Actions › '➕ Add Host…' on this page (type its address or scan your network) to set up a key "
                 "login to a host first. It will then appear in the hosts table — select it and press "
                 "'🛡️ Harden SSH on Selected Host…' again."))
             return
@@ -495,7 +495,7 @@
                     "view-syscheck", "view-updates"}
     COMPACT_MIN = 3      # pages with at least this many toolbar buttons get an Actions menu
     COMPACT_PIN = 0      # buttons kept on the page next to ≡ Actions — none: pages are for monitoring
-    COMPACT_PINNED: dict[str, list[str]] = {"view-lab": ["btn-lab-up", "btn-lab-open"], "view-ssh": ["btn-ssh-add"],
+    COMPACT_PINNED: dict[str, list[str]] = {"view-lab": ["btn-lab-up", "btn-lab-open"],
                                             "view-ssh-connect": ["btn-sshc-connect", "btn-sshc-add"]}
 
     def _compact_toolbars(self) -> None:

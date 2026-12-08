@@ -640,7 +640,7 @@ The SSH page has four tabs along its top: 🔑 Hosts & Keys · 🖥 Sessions & R
 
 Sets up passwordless SSH logins (used by rclone SFTP remotes, Borg over `ssh://` and Restic `sftp:`).
 
-1. **➕ Add Host…** — one button, two ways:
+1. **≡ Actions › ➕ Add Host…** — two ways:
    * **✏️ Type the address** (IP or name), the user and port, and the key file (📂 Browse). Then choose:
      set up the key login now (copies your key, asks the host's password once), *my key already works* (just
      tests it), or only add it to the list.

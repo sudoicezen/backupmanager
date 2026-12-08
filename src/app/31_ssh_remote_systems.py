@@ -6,7 +6,7 @@
             yield self._ssh_tabbar("view-ssh")
             yield Label(
                 "Set up passwordless SSH logins (used by rclone SFTP remotes, Borg over ssh:// and restic sftp:). "
-                "➕ Add Host: type its address, or scan your network for it. "
+                "≡ Actions › ➕ Add Host: type its address, or scan your network for it. "
                 "After a key is set up on a host you'll be offered an rclone remote for it. To lock a host's SSH "
                 "server down, select it below and press 🛡️ Harden SSH on Selected Host.",
                 classes="hint",

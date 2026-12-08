@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.07.62"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.08.63"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -10844,7 +10844,7 @@ def probe_remote_batch(h: dict) -> dict:
 # A password is fine for setting SSH up (installing a key, an interactive session). Mounts, sync jobs, backups,
 # managing a remote system and WireGuard deployment only run against hosts that let you in with a key.
 _SSH_KEY_OK: dict[str, float] = {}
-SSH_KEY_SETUP_HINT = ("Set up a key first: Remote & Security → SSH → 🔑 Hosts & Keys → ➕ Add Host… (your "
+SSH_KEY_SETUP_HINT = ("Set up a key first: Remote & Security → SSH → 🔑 Hosts & Keys → ≡ Actions → ➕ Add Host… (your "
                       "password is used once, to install the key).")
 
 
@@ -13546,7 +13546,7 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "6221cfa4a0e8e14ecbcdc6e22eccbdcfde95ce28bd08904cfec523a11fbacdc1", "requires": [], "view": "",
+              "sha256": "dfcca3697a5102f5861c12f8706368ad05222185e5b493b40b2cf8d4fb956fc5", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
@@ -15355,7 +15355,7 @@ The SSH page has four tabs along its top: 🔑 Hosts & Keys · 🖥 Sessions & R
 
 Sets up passwordless SSH logins (used by rclone SFTP remotes, Borg over `ssh://` and Restic `sftp:`).
 
-1. **➕ Add Host…** — one button, two ways:
+1. **≡ Actions › ➕ Add Host…** — two ways:
    * **✏️ Type the address** (IP or name), the user and port, and the key file (📂 Browse). Then choose:
      set up the key login now (copies your key, asks the host's password once), *my key already works* (just
      tests it), or only add it to the list.
@@ -46195,7 +46195,7 @@ class BackupManagerApp(App):
             yield self._ssh_tabbar("view-ssh")
             yield Label(
                 "Set up passwordless SSH logins (used by rclone SFTP remotes, Borg over ssh:// and restic sftp:). "
-                "➕ Add Host: type its address, or scan your network for it. "
+                "≡ Actions › ➕ Add Host: type its address, or scan your network for it. "
                 "After a key is set up on a host you'll be offered an rclone remote for it. To lock a host's SSH "
                 "server down, select it below and press 🛡️ Harden SSH on Selected Host.",
                 classes="hint",
@@ -47144,7 +47144,7 @@ class BackupManagerApp(App):
             self.push_screen(ResticSnapshotsModal(
                 "🛡️ Harden SSH — no hosts yet",
                 "There are no SSH hosts to harden yet.\n\n"
-                "Use '➕ Add Host…' on this page (type its address or scan your network) to set up a key "
+                "Use ≡ Actions › '➕ Add Host…' on this page (type its address or scan your network) to set up a key "
                 "login to a host first. It will then appear in the hosts table — select it and press "
                 "'🛡️ Harden SSH on Selected Host…' again."))
             return
@@ -47516,7 +47516,7 @@ class BackupManagerApp(App):
                     "view-syscheck", "view-updates"}
     COMPACT_MIN = 3      # pages with at least this many toolbar buttons get an Actions menu
     COMPACT_PIN = 0      # buttons kept on the page next to ≡ Actions — none: pages are for monitoring
-    COMPACT_PINNED: dict[str, list[str]] = {"view-lab": ["btn-lab-up", "btn-lab-open"], "view-ssh": ["btn-ssh-add"],
+    COMPACT_PINNED: dict[str, list[str]] = {"view-lab": ["btn-lab-up", "btn-lab-open"],
                                             "view-ssh-connect": ["btn-sshc-connect", "btn-sshc-add"]}
 
     def _compact_toolbars(self) -> None:

@@ -361,6 +361,11 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.63
+
+- **SSH: ➕ Add Host moved to ≡ Actions.** The 🔑 Hosts & Keys page no longer shows it as a separate button;
+  open ≡ Actions › ➕ Add Host… (or press Enter on an empty hosts list). The Sessions tab keeps its button.
+
 ### 2026.12.07.62
 
 - **Merged Backrest plans: one alert that covers every destination.** When several Backrest plans were merged

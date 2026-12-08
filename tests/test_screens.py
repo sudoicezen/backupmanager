@@ -1976,7 +1976,8 @@ async def test_changed_files_page_and_add_host(bm):
         await close_popups(app, pilot)
         app._switch_to_view("view-ssh")
         await pilot.pause(0.3)
-        app.query_one("#btn-ssh-add", bm.Button).press()
+        assert not app.query_one("#btn-ssh-add", bm.Button).display    # lives in ≡ Actions now
+        app._handle_ssh_button("btn-ssh-add")                          # what that menu entry does
         await pilot.pause(0.2)
         assert isinstance(app.screen, bm.ActionMenuModal)
         await close_popups(app, pilot)

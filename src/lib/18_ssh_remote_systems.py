@@ -492,7 +492,7 @@ def probe_remote_batch(h: dict) -> dict:
 # A password is fine for setting SSH up (installing a key, an interactive session). Mounts, sync jobs, backups,
 # managing a remote system and WireGuard deployment only run against hosts that let you in with a key.
 _SSH_KEY_OK: dict[str, float] = {}
-SSH_KEY_SETUP_HINT = ("Set up a key first: Remote & Security → SSH → 🔑 Hosts & Keys → ➕ Add Host… (your "
+SSH_KEY_SETUP_HINT = ("Set up a key first: Remote & Security → SSH → 🔑 Hosts & Keys → ≡ Actions → ➕ Add Host… (your "
                       "password is used once, to install the key).")
 
 

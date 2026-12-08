@@ -6,13 +6,13 @@
             yield self._ssh_tabbar("view-ssh")
             yield Label(
                 "Set up passwordless SSH logins (used by rclone SFTP remotes, Borg over ssh:// and restic sftp:). "
+                "➕ Add Host: type its address, or scan your network for it. "
                 "After a key is set up on a host you'll be offered an rclone remote for it. To lock a host's SSH "
                 "server down, select it below and press 🛡️ Harden SSH on Selected Host.",
                 classes="hint",
             )
             with Horizontal(classes="toolbar"):
-                yield Button("🔍 Scan Network for SSH Hosts…", variant="primary", id="btn-ssh-netscan")
-                yield Button("🔑 Set Up Key on a Host…", variant="success", id="btn-ssh-setup")
+                yield Button("➕ Add Host…", variant="success", id="btn-ssh-add")
                 yield Button("+ Generate New Key", variant="primary", id="btn-ssh-genkey")
                 yield Button("📋 Copy Public Key", id="btn-ssh-copykey")
                 yield Button("Refresh", id="btn-ssh-refresh")
@@ -45,6 +45,7 @@
             with Horizontal(classes="toolbar"):
                 yield Button("🖥️ Connect to Selected Host", variant="success", id="btn-sshc-connect")
                 yield Button("Connect to Another Host…", variant="primary", id="btn-sshc-other")
+                yield Button("➕ Add Host…", id="btn-sshc-add")
                 yield Button("📋 Copy ssh Command", id="btn-sshc-copy")
                 yield Button("Refresh", id="btn-sshc-refresh")
             with Horizontal(classes="toolbar"):
@@ -474,7 +475,7 @@
         for k in self.ssh_keys:
             kt.add_row(k["name"], k["key_type"], k["comment"] or "-", k["pub_path"])
         if not self.ssh_keys:
-            kt.add_row("No SSH keys yet", "-", "Use 'Set Up Key on a Host' or 'Generate New Key'", "-")
+            kt.add_row("No SSH keys yet", "-", "Use ➕ Add Host (it makes one) or + Generate New Key", "-")
 
         # Hosts set up here, plus any SFTP remotes already in rclone's config.
         rows: dict[tuple, dict] = {}
@@ -520,24 +521,119 @@
 
     def _ssh_selected_host(self) -> dict | None:
         if not self.ssh_hosts_view:
-            self.set_status("No hosts yet — use 'Set Up Key on a Host…' first.")
+            self.set_status("No hosts yet — use ➕ Add Host… first.")
             return None
         return self._table_row("ssh-hosts-table", self.ssh_hosts_view)
 
-    def _record_ssh_host(self, user: str, host: str, port: str, key_file: str) -> None:
+    def _record_ssh_host(self, user: str, host: str, port: str, key_file: str, verified: str | None = None) -> None:
         hosts = self.state.setdefault("ssh_hosts", [])
         hosts[:] = [h for h in hosts if (h["user"], h["host"], str(h["port"])) != (user, host, str(port))]
         hosts.append({"user": user, "host": host, "port": str(port), "key_file": key_file,
-                      "verified": datetime.now().strftime("%Y-%m-%d %H:%M")})
+                      "verified": datetime.now().strftime("%Y-%m-%d %H:%M") if verified is None else verified})
         save_state(self.state)
 
-    def _handle_ssh_button(self, bid: str) -> bool:
-        if bid == "btn-ssh-netscan":
-            def picked(v: dict | None) -> None:
-                if v:
-                    self._open_ssh_setup(v["target"], v["port"])
+    def _ssh_add_host(self) -> None:
+        """➕ Add Host: one place to add a host — type its address, or find it on the network."""
+        self._menu_fns("➕ Add an SSH host", [
+            ("✏️ Type the address (IP or name) — I know where it is…", self._ssh_add_manual),
+            ("🔍 Scan my network for SSH servers — pick one or several…", self._ssh_add_scan)])
 
-            self.push_screen(NetworkScanModal(), picked)
+    def _ssh_add_scan(self) -> None:
+        def picked(v: dict | None) -> None:
+            if v:
+                self._open_ssh_setup(v["target"], v["port"])
+        self.push_screen(NetworkScanModal(), picked)
+
+    def _ssh_add_manual(self) -> None:
+        keys = list_local_ssh_pubkeys()
+        default_key = keys[0]["pub_path"][:-4] if keys else str(SSH_DIR / "id_ed25519")
+        home = str(HOME)
+        if default_key.startswith(home + "/"):
+            default_key = "~" + default_key[len(home):]
+
+        def validate(v: dict) -> str | None:
+            host = v["host"].strip()
+            if not host or " " in host:
+                return "Type the host's address: an IP like 192.168.1.50, or a name like nas.local."
+            if not v["port"].strip().isdigit() or not 1 <= int(v["port"]) <= 65535:
+                return "The port is a number from 1 to 65535 (SSH's usual one is 22)."
+            if not v["user"].strip():
+                return "Type the user name to log in as on that host."
+            return None
+
+        def go(v: dict | None) -> None:
+            if v is None:
+                return
+            host, user, port = v["host"].strip(), v["user"].strip(), v["port"].strip()
+            if "@" in host:
+                user, host = host.split("@", 1)
+            key = v["key_file"].strip()
+            if v["how"] == "copy":
+                pub = os.path.expanduser(key) + ".pub" if key else ""
+                self._run_ssh_key_wizard({"target": f"{user}@{host}", "port": port,
+                                          "gen_new": not (pub and os.path.exists(pub)),
+                                          "key_name": os.path.basename(os.path.expanduser(key)) or "id_ed25519",
+                                          "selected_pub": pub if pub and os.path.exists(pub) else ""})
+            elif v["how"] == "have":
+                self._ssh_add_test(user, host, port, key)
+            else:
+                self._record_ssh_host(user, host, port, key, verified="")
+                self.refresh_ssh_page()
+                self._result("➕ Host added", True,
+                             f"{user}@{host}:{port} is in the list. The key login hasn't been checked: select it and "
+                             "🧪 Test Connection, or 🔑 Re-run Key Setup for Host to copy your key to it. Backups, "
+                             "copies and sessions need a working key login.")
+
+        self.push_screen(FormModal("✏️ Add an SSH host by its address", [
+            {"kind": "note", "value": "The host must be switched on and run an SSH server (on Linux: the "
+                                      "'openssh-server' package)."},
+            {"kind": "input", "id": "host", "label": "Address (IP or name):", "value": "",
+             "placeholder": "e.g. 192.168.1.50 or nas.local"},
+            {"kind": "input", "id": "user", "label": "Log in as (user on that host):",
+             "value": os.environ.get("USER", "")},
+            {"kind": "input", "id": "port", "label": "SSH port:", "value": "22"},
+            {"kind": "input", "id": "key_file", "label": "Key file (private key, on this computer):",
+             "value": default_key, "browse": "file", "browse_start": str(SSH_DIR)},
+            {"kind": "select", "id": "how", "label": "Key login:", "value": "copy", "options": [
+                ("Set it up now — copy my key to the host (asks its password once)", "copy"),
+                ("My key already works there — just test it and add the host", "have"),
+                ("Only add it to the list for now (no test)", "list")]},
+            {"kind": "note", "value": "[dim]No key yet? 'Set it up now' makes one (an Ed25519 key with the name "
+                                      "above).[/dim]"},
+        ], "Add Host", "success", validate), go)
+
+    @work(thread=True, group="ssh-add-test")
+    def _ssh_add_test(self, user: str, host: str, port: str, key: str) -> None:
+        h = {"user": user, "host": host, "port": port, "key_file": key}
+        self.call_from_thread(self.set_status, f"🧪 Testing the key login to {user}@{host}…")
+        rc, out = _run_quiet(ssh_base_args(h, batch=True) + [f"{user}@{host}", "echo SSH_KEY_AUTH_OK"], timeout=25)
+        if rc == 0 and "SSH_KEY_AUTH_OK" in out:
+            def ok() -> None:
+                self._record_ssh_host(user, host, port, key)
+                self.refresh_ssh_page()
+                self.set_status(f"✅ {user}@{host} added — the key login works.")
+                self._offer_rclone_remote(user, host, port, key)
+            self.call_from_thread(ok)
+            return
+        why = (out.strip().splitlines() or ["no answer"])[-1]
+
+        def failed() -> None:
+            self._confirm("❌ The key login didn't work",
+                          f"{user}@{host}:{port} said: {why}\n\nCopy your key to it now? (It asks the host's "
+                          "password once.) Cancel = the host isn't added.", "Copy My Key",
+                          lambda: self._run_ssh_key_wizard({
+                              "target": f"{user}@{host}", "port": port,
+                              "gen_new": not os.path.exists(os.path.expanduser(key) + ".pub"),
+                              "key_name": os.path.basename(os.path.expanduser(key)) or "id_ed25519",
+                              "selected_pub": os.path.expanduser(key) + ".pub"
+                              if os.path.exists(os.path.expanduser(key) + ".pub") else ""}), "primary")
+        self.call_from_thread(failed)
+
+    def _handle_ssh_button(self, bid: str) -> bool:
+        if bid in ("btn-ssh-add", "btn-sshc-add"):
+            self._ssh_add_host()
+        elif bid == "btn-ssh-netscan":
+            self._ssh_add_scan()
         elif bid == "btn-ssh-setup":
             self._open_ssh_setup()
         elif bid == "btn-ssh-genkey":
@@ -657,6 +753,7 @@
                 with self.suspend():
                     print("\nIn the wizard choose: n (New remote) → sftp, then use:")
                     print(f"  host = {host}\n  user = {user}\n  port = {port}\n  key_file = {key_file}\n")
+                    fh_keep(rclone_config_path(), "before the rclone config wizard")
                     subprocess.run(["rclone", "config"])
                 self.refresh_all()
                 self.refresh_ssh_page()

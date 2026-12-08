@@ -361,6 +361,30 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.07.61
+
+- **🗂 Changed Files: every file backupmanager changes can be put back.** Before backupmanager changes one of your
+  files (/etc/fstab, rclone.conf, your crontab, a shell start-up file, a job's script or systemd unit) it now keeps:
+  - **the original**, as it was before backupmanager ever touched it, right next to the file as
+    `<name>.old-<date-time>`. Kept **forever** by default, so you can always put your computer back the way it was.
+  - **a copy of each version** in a separate folder (`~/.config/backupmanager/file-history`). Kept **30 days** by
+    default and included in the 💾 Config Backup.
+  
+  The new page **🛟 Backups › 🗂 Changed Files** lists the files. Enter on one to look at it, compare a version
+  with the file now, put a version back, save a copy now or delete copies. **Putting one back first shows the
+  differences and what would break.** For example, if a mount uses a renamed rclone remote, putting back the old
+  rclone.conf would break the mount, and it tells you so. Files changed in the same step can go back together, and
+  the current version is saved first, so a put-back can be undone too. **⚙ Keep Settings** chooses how long each is
+  kept (or not at all, with clear warnings — keeping both is strongly recommended). A small daily timer deletes old
+  copies; it never touches the originals.
+- **♻ Deleted Jobs is still there** (🛟 Backups › ♻ Deleted Jobs: Restore, or ♻ Restore Deleted… on each job
+  page). The two pages now link to each other.
+- **SSH: one ➕ Add Host… button.** Type the address (IP or name, user, port, key file with 📂 Browse) or scan your
+  network. When you type the address, you choose: set up the key login now (asks the host's password once), *my key
+  already works* (it just tests it), or only add it to the list. The button now stays on the page instead of hiding
+  in ≡ Actions. Enter on an empty hosts list offers to add one, and Enter on a key gives that key's actions.
+  Pressing the tab you're already on refreshes it and says so.
+
 ### 2026.12.07.60
 
 - **Fixed crashes in several dialogs.** Changing a dropdown in *Find SSH Hosts on Your Network*, the sync job

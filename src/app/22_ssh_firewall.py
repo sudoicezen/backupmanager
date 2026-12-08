@@ -134,7 +134,12 @@
 
     def _handle_scp_button(self, bid: str) -> bool:
         if bid.startswith("btn-sshtab-"):
-            self._switch_to_view(bid[len("btn-sshtab-"):].removesuffix("-scp"))
+            v = bid[len("btn-sshtab-"):].removesuffix("-scp")
+            if v == getattr(self, "current_view", ""):
+                {"view-ssh": self.refresh_ssh_page, "view-ssh-connect": self.refresh_ssh_connect}.get(v, lambda: None)()
+                self.set_status(f"You're on {SUB_VIEW_LABELS.get(v, v)} — refreshed. The other tabs are next to it.")
+            else:
+                self._switch_to_view(v)
             return True
         if bid in ("btn-ssh-scp-up", "btn-ssh-scp-down", "btn-sshc-scp-up", "btn-sshc-scp-down"):
             self._scp_start("up" if bid.endswith("-up") else "down")      # asks which host
@@ -203,8 +208,26 @@
     def _press_with_row(self, bid: str) -> None:
         self._handle_sshc_button(bid)
 
+    def _ssh_keys_row_menu(self) -> list:
+        """Enter on a key (Hosts & Keys tab)."""
+        keys = getattr(self, "ssh_keys", None) or []
+        if not keys:
+            return [("+ Generate a new key…", lambda: self._handle_ssh_button("btn-ssh-genkey")),
+                    ("➕ Add a host (makes a key if you have none)…", self._ssh_add_host)]
+        k = self._table_row("ssh-keys-table", keys)
+        if not k:
+            return []
+        return [("📋 Copy the public key (to paste on a host or a website)",
+                 lambda: self._handle_ssh_button("btn-ssh-copykey")),
+                ("➕ Add a host…", self._ssh_add_host),
+                ("👁 Show the public key", lambda: self._show_text(f"🔑 {k['name']}.pub", Path(k["pub_path"]).read_text(
+                    errors="replace"))),
+                ("+ Generate another key…", lambda: self._handle_ssh_button("btn-ssh-genkey"))]
+
     def _ssh_hosts_row_menu(self) -> list:
         """Enter on a host (Hosts & Keys tab): everything for that host, scp included."""
+        if not getattr(self, "ssh_hosts_view", None):
+            return [("➕ Add a host — type its address or scan your network…", self._ssh_add_host)]
         h = self._ssh_selected_host()
         if not h:
             return []

@@ -115,6 +115,7 @@
 
     def _rclone_classic(self) -> None:
         before = {r["name"] for r in get_rclone_remotes_detailed()}
+        fh_keep(rclone_config_path(), "before the rclone config wizard")
         with self.suspend():
             subprocess.run(["rclone", "config"])
         self._rclone_after_change(before)
@@ -408,7 +409,7 @@
                 vals["o-key_file"] = "~" + kf[len(str(HOME)):] if kf.startswith(str(HOME) + "/") else kf
             fill[val] = {k: v for k, v in vals.items() if k in ids}
         if len(opts) == 1:
-            return [{"kind": "note", "value": "[dim]Tip: hosts you set up on the SSH page (🔑 Set Up Key on a Host) "
+            return [{"kind": "note", "value": "[dim]Tip: hosts you set up on the SSH page (➕ Add Host) "
                                               "can be picked from a list here.[/dim]"}]
         return [{"kind": "select", "id": "_sshhost", "label": "Pick a host you've already set up (fills in host, "
                                                                "user, port and key_file — or type them below):",
@@ -421,6 +422,7 @@
             if not args:
                 self.set_status("Nothing changed.")
                 return
+            fh_keep(rclone_config_path(), f"before changing the rclone remote {name}:")
             rc, out = _run_quiet(["rclone", "config", "update", name, *args, "--non-interactive"], timeout=120)
             if rc != 0 and "unknown flag" in out:
                 rc, out = _run_quiet(["rclone", "config", "update", name, *args], timeout=120)
@@ -432,6 +434,7 @@
                              "of it picks it up after a restart (Mounts → Start / Restart)." if users else ""))
                          if rc == 0 else f"rclone couldn't save the changes:\n\n{out.strip()[-1500:]}")
             return
+        fh_keep(rclone_config_path(), f"before adding the rclone remote {name}:")
         cmd = ["rclone", "config", "create", name, backend["Name"], *args]
         if oauth and not has_browser:
             cmd.append("config_is_local=false")

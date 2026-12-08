@@ -52,7 +52,7 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "3b33eb967f8808f3afe2f5efcfde8541ebe3a97923e74c8b444076a6f4780891", "requires": [], "view": "",
+              "sha256": "6221cfa4a0e8e14ecbcdc6e22eccbdcfde95ce28bd08904cfec523a11fbacdc1", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
@@ -409,6 +409,7 @@ def autostart_apply(mode: str, ask: bool, script: str) -> tuple[bool, str]:
         if mode != "off":
             t = t.rstrip("\n") + ("\n\n" if t.strip() else "") + autostart_block(mode, ask, script)
         try:
+            fh_keep(f, "before changing what opens at log-in", t)
             if f.exists():
                 shutil.copy2(f, f.with_name(f.name + ".bak-backupmanager"))
             f.write_text(t)

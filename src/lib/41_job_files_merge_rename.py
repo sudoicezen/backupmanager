@@ -212,6 +212,7 @@ def _guard(kind_of, fn):
             paths = _guarded_paths(state, kind, job)
             db = _gen_db()
             edited = {p: Path(p).read_bytes() for p in paths if _hand_edited(p, db["hashes"])}
+            fh_keep_many(paths, f"before saving {job_title(kind, job)}")
         except Exception:  # noqa: BLE001
             return fn(*a, **kw)
         res = fn(*a, **kw)

@@ -1411,7 +1411,27 @@ class BackupManagerApp(App):
                     yield Button("🗑 Delete Selected for Good", variant="error", id="btn-trash-delete")
                     yield Button("👁 Show All Kinds", id="btn-trash-all")
                     yield Button("⚙ Settings…", id="btn-trash-settings")
+                    yield Button("🗂 Changed Files…", id="btn-trash-files")
                 yield DataTable(id="trash-table")
+            with LazyPane(id="view-files", classes="view-pane"):
+                yield Label("[bold]🗂 Changed files[/bold] — before backupmanager changes one of your files it keeps "
+                            "the [bold]original[/bold] (as it was before backupmanager touched it) next to the file "
+                            "as <name>.old-<date>, and a [bold]copy of each version[/bold] in a separate folder. Look "
+                            "at them, compare, put one back, or delete them. They're plain files: "
+                            "'cp fstab.old-… fstab' works without this program too. Enter on a file for everything.",
+                            classes="hint")
+                yield Label("", id="fh-summary", classes="hint")
+                with Horizontal(classes="toolbar"):
+                    yield Button("📜 Versions of Selected…", variant="primary", id="btn-fh-versions")
+                    yield Button("♻ Put Back a Version of Selected…", variant="success", id="btn-fh-restore")
+                    yield Button("🔍 Compare Selected…", id="btn-fh-compare")
+                    yield Button("💾 Save a Copy of Selected", id="btn-fh-save")
+                    yield Button("💾 Save Copies of All Now", id="btn-fh-saveall")
+                    yield Button("🗑 Delete Copies of Selected…", variant="error", id="btn-fh-delete")
+                    yield Button("⚙ Keep Settings…", id="btn-fh-settings")
+                    yield Button("♻ Deleted Jobs…", id="btn-fh-trash")
+                    yield Button("🔄 Refresh", id="btn-fh-refresh")
+                yield DataTable(id="fh-table")
             with LazyPane(id="view-modules", classes="view-pane"):
                 yield Label("[bold]🧩 Plugins[/bold] — each one adds the app's pages for something. Only plugins "
                             "that are on appear in the menu.\n[bold]Installing a plugin does NOT install the programs "
@@ -1468,9 +1488,12 @@ class BackupManagerApp(App):
         self.module_row_menus["fw-table"] = self._fw_row_menu
         self.module_row_menus["sshc-table"] = self._sshc_row_menu
         self.module_row_menus["ssh-hosts-table"] = self._ssh_hosts_row_menu
+        self.module_row_menus["ssh-keys-table"] = self._ssh_keys_row_menu
         self.module_row_menus["scp-table"] = self._scp_row_menu
         self.module_row_menus["rec-table"] = self._rec_row_menu
         self.module_row_menus["act-table"] = self._act_row_menu
+        self.module_row_menus["fh-table"] = self._fh_row_menu
+        self._fh_settings_sync()
         self.module_row_menus["doctor-table"] = self._doctor_row_menu
         self.module_row_menus["fleet-table"] = self._fleet_row_menu
         self.module_row_menus["ff-table"] = self._ff_row_menu
@@ -1550,6 +1573,7 @@ class BackupManagerApp(App):
         self.call_after_refresh(self._modules_startup)
         self.call_after_refresh(self._plugins_startup)
         self.call_after_refresh(self._trash_startup)
+        self.call_after_refresh(self._fh_startup)
         self.call_after_refresh(self._home_running_tick)
         self._setup_ssh_tables()
 

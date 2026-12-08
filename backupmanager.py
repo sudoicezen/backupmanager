@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.07.60"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.07.61"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -156,6 +156,7 @@ if DEMO:
 import asyncio
 import concurrent.futures
 import copy
+import difflib
 import contextlib
 import errno
 import fnmatch
@@ -298,6 +299,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("🌐 All My Computers: Backup Status", "view-fleet"),
         ("💾 Config Backup & Restore (reinstall / new PC)", "view-cfgbak"),
         ("♻ Deleted Jobs: Restore", "view-trash"),
+        ("🗂 Changed Files: Originals & Earlier Versions", "view-files"),
     ],
     # the tools that make them, and where they go
     "cat-tools": [
@@ -7848,6 +7850,7 @@ def sync_presteps_problem(job: dict) -> str | None:
 
 def _write_user_script(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    fh_keep(path, "", content)
     # Write a new file and swap it in: rewriting in place can corrupt a bash process that is
     # still reading the old one (a running real-time job).
     tmp = path.with_name(path.name + ".tmp")
@@ -7896,6 +7899,7 @@ def crontab_set_entry(job_id: str, line: str | None, root: bool = False) -> tupl
         kept.append(f"{line} {tag}")
     text = "\n".join(kept).strip("\n")
     text = text + "\n" if text else ""
+    fh_keep("crontab:root" if root else "crontab:user", f"before changing the cron line of sync job {job_id}", text)
     res = subprocess.run(_crontab_cmd(root, "-"), input=text, capture_output=True, text=True)
     if res.returncode != 0:
         return False, (res.stderr or res.stdout).strip() or "crontab write failed"
@@ -9493,6 +9497,7 @@ def _write_user_backup_units(
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     service_path = SYSTEMD_USER_DIR / f"{unit_base}.service"
     timer_path = SYSTEMD_USER_DIR / f"{unit_base}.timer"
+    fh_keep_many([service_path, timer_path], f"before saving {unit_base}")
     service_path.write_text(f"""[Unit]
 Description={description}
 After=network-online.target
@@ -10816,8 +10821,8 @@ def probe_remote_batch(h: dict) -> dict:
 # A password is fine for setting SSH up (installing a key, an interactive session). Mounts, sync jobs, backups,
 # managing a remote system and WireGuard deployment only run against hosts that let you in with a key.
 _SSH_KEY_OK: dict[str, float] = {}
-SSH_KEY_SETUP_HINT = ("Set up a key first: Remote & Security → SSH → 🔑 Hosts & Keys → 🔑 Set Up Key on a "
-                      "Host… (your password is used once, to install the key).")
+SSH_KEY_SETUP_HINT = ("Set up a key first: Remote & Security → SSH → 🔑 Hosts & Keys → ➕ Add Host… (your "
+                      "password is used once, to install the key).")
 
 
 def ssh_key_login_problem(user: str, host: str, port: str | int = 22, key_file: str = "",
@@ -11302,6 +11307,7 @@ def rclone_create_sftp_remote(name: str, host: str, user: str, port: str, key_fi
     """Create an SFTP remote non-interactively (rclone config create NAME sftp key=value ...)."""
     if not shutil.which("rclone"):
         return False, "rclone is not installed"
+    fh_keep(rclone_config_path(), f"before adding the rclone remote {name}:")
     cmd = ["rclone", "config", "create", name, "sftp", f"host={host}", f"user={user}", f"port={port}"]
     if key_file:
         cmd.append(f"key_file={os.path.expanduser(key_file)}")
@@ -11641,6 +11647,7 @@ def selinux_relabel(path: Path | str, sudo: bool = True) -> None:
 
 
 def _sudo_install_file(content: str, dest: Path, mode: str) -> tuple[bool, str]:
+    fh_keep(dest, "", content)
     with tempfile.NamedTemporaryFile("w", delete=False) as tmp:
         tmp.write(content)
         tmp_path = tmp.name
@@ -12077,9 +12084,10 @@ CFGBAK_CATEGORIES: list[tuple[str, str]] = [
     ("sshkeys", "SSH key pairs (private keys!)"),
     ("system", "Snapshot schedules & system mount units (root files)"),
     ("reference", "/etc/fstab (saved for reference, never written back)"),
+    ("history", "🗂 Originals & earlier versions of files backupmanager changed"),
 ]
 CFGBAK_CATEGORY_LABEL = dict(CFGBAK_CATEGORIES)
-CFGBAK_SENSITIVE = {"secrets", "rclone", "sshkeys", "kopia"}
+CFGBAK_SENSITIVE = {"secrets", "rclone", "sshkeys", "kopia", "history"}
 # Text files whose contents may hold the old home folder path (rewritten if the username changed).
 CFGBAK_REMAP_CATS = {"app", "units", "scripts", "kopia", "ssh", "system", "rclone"}
 
@@ -12585,12 +12593,17 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
                 if fn.endswith((".tmp", ".lock", ".log")) or fn.startswith("state.corrupt-") or ".bak-" in fn:
                     continue
                 top = rel_parts[0] if rel_parts else ""
-                cat = {"restic-secrets": "secrets", "kopia": "kopia"}.get(top, "app")
+                cat = {"restic-secrets": "secrets", "kopia": "kopia", "file-history": "history"}.get(top, "app")
                 if top == "" and fn.endswith(".pass"):
                     cat = "secrets"
                 add(cat, Path(dirpath) / fn)
 
     add("rclone", rclone_conf or rclone_config_path())
+    fhd = fh_dir()       # 🗂 the copies folder may live outside the settings folder
+    if fhd.is_dir() and not str(fhd).startswith(str(CONFIG_DIR) + "/"):
+        for p in fhd.rglob("*"):
+            if not p.name.startswith("restore-") and not p.name.endswith(".tmp"):
+                add("history", p)
 
     unit_patterns = ("rclone-mount-*.service", "rclone-sync.service", "rclone-copy*.service",
                      "rclone-copy*.timer", "*-backup-*.service", "*-backup-*.timer", "rclone-sync-*.service",
@@ -13360,6 +13373,7 @@ def plan_config_restore(manifest: dict, blobs: dict[str, bytes]) -> list[dict]:
 
 
 def _sudo_install_bytes(data: bytes, dest: Path, mode: int, keep_bak: str = "") -> tuple[bool, str]:
+    fh_keep(dest, "", data)       # 🗂 keep the original / this version first
     with tempfile.NamedTemporaryFile(delete=False) as tmp:
         tmp.write(data)
         tmp_path = tmp.name
@@ -13413,6 +13427,7 @@ def apply_config_restore(plan: list[dict], cats: set[str], keep_bak: bool, reena
                     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 else:
                     dest.parent.mkdir(parents=True, exist_ok=True)
+                fh_keep(dest, "before a config restore", it["data"])
                 if keep_bak and st == "changed":
                     shutil.copy2(dest, dest.with_name(dest.name + suffix))
                     rep["baks"] += 1
@@ -13508,7 +13523,7 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "3b33eb967f8808f3afe2f5efcfde8541ebe3a97923e74c8b444076a6f4780891", "requires": [], "view": "",
+              "sha256": "6221cfa4a0e8e14ecbcdc6e22eccbdcfde95ce28bd08904cfec523a11fbacdc1", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
@@ -13865,6 +13880,7 @@ def autostart_apply(mode: str, ask: bool, script: str) -> tuple[bool, str]:
         if mode != "off":
             t = t.rstrip("\n") + ("\n\n" if t.strip() else "") + autostart_block(mode, ask, script)
         try:
+            fh_keep(f, "before changing what opens at log-in", t)
             if f.exists():
                 shutil.copy2(f, f.with_name(f.name + ".bak-backupmanager"))
             f.write_text(t)
@@ -14930,6 +14946,36 @@ restore commands — what you'd need if this computer were gone.
 The log keeps the newest 2000 lines; the settings copies the newest 200. Press **Ctrl+P** anywhere to jump
 to any page or button by typing part of its name.
 """,
+    "view-files": """
+# 🗂 Changed Files: Originals & Earlier Versions
+
+The idea: backupmanager should never leave you unable to go back. So **before it changes one of your files** —
+/etc/fstab, rclone.conf, your crontab, a shell start-up file, a job's script or systemd unit — it keeps:
+
+* **The original** — the file as it was *before backupmanager ever touched it* — right next to the file, as
+  `<name>.old-<date-time>`. Kept **forever** by default. This is how you put your computer back the way it was
+  before you used this program. (Files that backupmanager itself created have no original: putting the
+  "original" back removes them.)
+* **A copy of each version** in a separate folder (`~/.config/backupmanager/file-history` unless you choose
+  another one). Kept **30 days** by default. The copies are part of the 💾 Config Backup.
+
+**Enter on a file** to look at it, see its versions, compare one with the file as it is now, put one back,
+save a copy now, or delete copies.
+
+**Putting a version back** first shows you the differences and what may break. An example: you renamed an rclone
+remote, and backupmanager changed your mount's systemd service to the new name. If you now put back the
+*original* rclone.conf (with the old name), the mount would point at a remote that no longer exists — so you're
+told which files use the new name. Files changed in the same step can be put back together. The file as it is
+now is saved first, so a put-back can be undone too.
+
+**⚙ Keep Settings** — originals: forever / a number of days / not at all; copies: a number of days / forever /
+not at all; and where the copies go. Turning these off is **at your own risk**: it's strongly recommended to
+keep both. A small daily timer (`backupmanager-file-history-cleanup`) deletes copies past their time — the
+originals next to your files are never touched by it.
+
+Without this program: the originals are plain files next to yours (`sudo cp /etc/fstab.old-… /etc/fstab`), and
+the copies are plain files in the copies folder (`index.json` there says which file each one is).
+""",
     "view-docker": """
 # Docker
 
@@ -15286,10 +15332,15 @@ The SSH page has four tabs along its top: 🔑 Hosts & Keys · 🖥 Sessions & R
 
 Sets up passwordless SSH logins (used by rclone SFTP remotes, Borg over `ssh://` and Restic `sftp:`).
 
-1. **🔍 Scan Network for SSH Hosts…** — finds SSH servers on your network; tick one or several.
-   Or **🔑 Set Up Key on a Host…** to type one in.
-2. You log in once with the host's password; your public key is installed and a key login is
-   tested. You're then offered an rclone SFTP remote for the host.
+1. **➕ Add Host…** — one button, two ways:
+   * **✏️ Type the address** (IP or name), the user and port, and the key file (📂 Browse). Then choose:
+     set up the key login now (copies your key, asks the host's password once), *my key already works* (just
+     tests it), or only add it to the list.
+   * **🔍 Scan my network** — finds SSH servers on your network; tick one or several (you can also type
+     extra hosts there).
+2. When a key is set up, a key login is tested. You're then offered an rclone SFTP remote for the host.
+
+The tabs along the top switch between the SSH pages; pressing the tab you're on refreshes it.
 
 Also here: generate or copy keys, **Test Connection**, **Open SSH Session**, **Forget Host**, and
 **🛡️ Harden SSH on Selected Host** — key-only login (optionally with password exceptions for given
@@ -19624,6 +19675,7 @@ SCREENSHOTS = [
     ("sync-jobs", "view-syncs", None), ("zfs-snapshots", "view-zfs-snap", None), ("docker", "view-docker", None),
     ("practice-lab", "view-lab", None), ("setup-doctor", "view-doctor", None), ("notifications", "view-notify", None),
     ("home-windows95", "view-home", "win95"), ("virtual-machines", "view-vms", None),
+    ("changed-files", "view-files", None),
 ]
 
 
@@ -21374,6 +21426,7 @@ def create_crypt_remote(name: str, target: str, pw: str, pw2: str) -> tuple[bool
     args = ["rclone", "config", "create", name, "crypt", f"remote={target}", "filename_encryption=standard",
             "directory_name_encryption=true", f"password={pw}"] + ([f"password2={pw2}"] if pw2 else []) + \
         ["--obscure", "--non-interactive"]
+    fh_keep(rclone_config_path(), f"before adding the encrypted remote {name}:")
     rc, out = _run_quiet(args, timeout=60)
     if rc != 0 and "unknown flag" in out:
         args = [a for a in args if a != "--non-interactive"]
@@ -24262,6 +24315,7 @@ def _guard(kind_of, fn):
             paths = _guarded_paths(state, kind, job)
             db = _gen_db()
             edited = {p: Path(p).read_bytes() for p in paths if _hand_edited(p, db["hashes"])}
+            fh_keep_many(paths, f"before saving {job_title(kind, job)}")
         except Exception:  # noqa: BLE001
             return fn(*a, **kw)
         res = fn(*a, **kw)
@@ -24422,6 +24476,597 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
 
 
 
+# --- 🗂 CHANGED FILES: originals & earlier versions of every file backupmanager changes ---
+# Before backupmanager changes a file it keeps:
+#   • the ORIGINAL — the file as it was before backupmanager ever touched it — next to it as <name>.old-<time>
+#     (only for files that existed before backupmanager; kept forever by default), and
+#   • a COPY of each earlier version in a separate folder (the "copies" folder; kept 30 days by default).
+# Both can be looked at, compared, put back and deleted on 🛟 Backups › 🗂 Changed Files. The copies folder is part
+# of the config backup. Plain files only: `cp file.old-… file` puts an original back without this program.
+FH_DIR_DEFAULT = CONFIG_DIR / "file-history"
+FH_SETTINGS: dict = {}            # the app's state["file_history"] (set at start-up); defaults below
+FH_LOCK = threading.RLock()
+FH_ORIG_MODES = {"forever": "Keep forever (recommended)", "days": "Keep for a number of days",
+                 "none": "Don't keep it next to the file"}
+FH_COPY_MODES = {"days": "Keep for a number of days (default 30)", "forever": "Keep forever",
+                 "none": "Don't keep copies (at your own risk)"}
+FH_PSEUDO = {"crontab:user": "your crontab (crontab -l)", "crontab:root": "root's crontab (sudo crontab -l)"}
+FH_CLEAN_TIMER = "backupmanager-file-history-cleanup"
+FH_TOGETHER_SECS = 120            # versions this close together count as one change
+
+
+def fh_settings(state: dict | None = None) -> dict:
+    s = (state.get("file_history") if state is not None else FH_SETTINGS) or {}
+
+    def days(key: str, default: int) -> int:
+        try:
+            return max(1, min(36500, int(s.get(key, default))))
+        except (TypeError, ValueError):
+            return default
+    orig = s.get("orig", "forever")
+    copies = s.get("copies", "days")
+    return {"orig": orig if orig in FH_ORIG_MODES else "forever", "orig_days": days("orig_days", 365),
+            "copies": copies if copies in FH_COPY_MODES else "days", "copies_days": days("copies_days", 30),
+            "dir": s.get("dir") or str(FH_DIR_DEFAULT)}
+
+
+def fh_dir(state: dict | None = None) -> Path:
+    return Path(os.path.expanduser(fh_settings(state)["dir"]))
+
+
+def fh_all_off(state: dict | None = None) -> bool:
+    s = fh_settings(state)
+    return s["orig"] == "none" and s["copies"] == "none"
+
+
+def fh_settings_text(state: dict | None = None) -> str:
+    s = fh_settings(state)
+    o = {"forever": "kept forever", "days": f"kept {s['orig_days']} days",
+         "none": "[bold red]not kept[/bold red]"}[s["orig"]]
+    c = {"forever": "kept forever", "days": f"kept {s['copies_days']} days",
+         "none": "[bold red]not kept[/bold red]"}[s["copies"]]
+    return f"Originals (next to the file, *.old-…): {o} · Copies of each version ({fh_dir(state)}): {c}"
+
+
+# ----- the index: which files, which versions -----
+def _fh_index_path() -> Path:
+    return fh_dir() / "index.json"
+
+
+def fh_load() -> dict:
+    try:
+        idx = json.loads(_fh_index_path().read_text())
+    except (OSError, ValueError):
+        idx = {}
+    idx.setdefault("files", {})
+    idx.setdefault("versions", [])
+    vdir = fh_dir() / "v"
+    idx["versions"] = [v for v in idx["versions"] if v.get("stored") is None or (vdir / v["stored"]).exists()]
+    return idx
+
+
+def fh_save(idx: dict) -> None:
+    d = fh_dir()
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+        tmp = d / "index.json.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(idx, fh, indent=1)
+        os.replace(tmp, d / "index.json")
+    except OSError:
+        pass
+
+
+def fh_label(path: str) -> str:
+    return FH_PSEUDO.get(path, path.replace(str(HOME), "~", 1) if path.startswith(str(HOME) + "/") else path)
+
+
+def _fh_is_root_path(path: str) -> bool:
+    if path == "crontab:root":
+        return True
+    if path in FH_PSEUDO:
+        return False
+    return not path.startswith(str(HOME) + "/")
+
+
+def fh_read(path: str) -> bytes | None:
+    """The file as it is now (None = it doesn't exist). Root-only files are read with `sudo -n cat`."""
+    if path in FH_PSEUDO:
+        ok, text = crontab_read(path == "crontab:root")
+        return text.encode() if ok and text.strip() else None
+    p = Path(path)
+    try:
+        return p.read_bytes()
+    except FileNotFoundError:
+        return None
+    except PermissionError:
+        r = subprocess.run(["sudo", "-n", "cat", path], capture_output=True)
+        return r.stdout if r.returncode == 0 else None
+    except OSError:
+        return None
+
+
+def _fh_mode(path: str) -> int:
+    try:
+        return os.stat(path).st_mode & 0o7777
+    except OSError:
+        return 0o644
+
+
+def _fh_tool_made(path: str) -> bool:
+    """Files backupmanager writes from a job's settings (scripts, units): there's no 'before backupmanager' original."""
+    if path in _gen_db().get("hashes", {}):
+        return True
+    p = Path(path)
+    name = p.name
+    if str(p).startswith(str(SCRIPTS_DIR) + "/") or str(p).startswith(str(ROOT_LIB_DIR) + "/"):
+        return True
+    return p.parent in (SYSTEMD_USER_DIR, Path("/etc/systemd/system")) and (
+        name.startswith(("rclone-", "backupmanager-", "restic-backup-", "rclone-tui-")) or "-backup-" in name)
+
+
+def _fh_stamp() -> str:
+    return time.strftime("%Y%m%d-%H%M%S")
+
+
+def _fh_store(idx: dict, path: str, data: bytes, kind: str, why: str) -> dict:
+    sha = hashlib.sha256(data).hexdigest()
+    vdir = fh_dir() / "v"
+    vdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(fh_dir(), 0o700)
+    vid = f"{_fh_stamp()}-{sha[:10]}"
+    n = 0
+    while (vdir / vid).exists():
+        n += 1
+        vid = f"{_fh_stamp()}-{sha[:10]}-{n}"
+    fd = os.open(vdir / vid, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    v = {"id": vid, "path": path, "when": time.time(), "why": why, "sha": sha, "size": len(data),
+         "mode": _fh_mode(path) if path not in FH_PSEUDO else 0o600, "kind": kind, "stored": vid}
+    idx["versions"].append(v)
+    return v
+
+
+def _fh_beside(path: str, root: bool) -> str:
+    """Copy the original next to the file as <name>.old-<time>. Returns the copy's path ('' when it failed)."""
+    dest = f"{path}.old-{_fh_stamp()}"
+    try:
+        if root:
+            ok = subprocess.run(["sudo", "-n", "cp", "-p", path, dest], capture_output=True).returncode == 0
+        else:
+            shutil.copy2(path, dest)
+            ok = True
+    except OSError:
+        ok = False
+    return dest if ok else ""
+
+
+def fh_keep(path, why: str = "", new: bytes | str | None = None) -> str:
+    """Call BEFORE backupmanager changes (or deletes) a file. Keeps the original and a copy of this version.
+    new: what's about to be written — nothing is kept when it's the same. Returns a short note ('' = nothing kept).
+    Never raises: keeping a copy must not stop the change itself."""
+    try:
+        return _fh_keep(str(path), why or "changed by backupmanager", new)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _fh_keep(path: str, why: str, new) -> str:
+    s = fh_settings()
+    if s["orig"] == "none" and s["copies"] == "none":
+        return ""
+    if isinstance(new, str):
+        new = new.encode()
+    name = os.path.basename(path)
+    if path.startswith(str(fh_dir()) + "/") or any(x in name for x in (".old-", ".hand-edited-", ".bak", ".tmp",
+                                                                       ".restore-tmp")):
+        return ""                 # copies of copies: no
+    data = fh_read(path)
+    with FH_LOCK:
+        idx = fh_load()
+        rec = idx["files"].get(path)
+        root = _fh_is_root_path(path)
+        if data is None:
+            if rec is None:    # backupmanager is about to create it: putting the original back = removing it
+                idx["files"][path] = {"first": time.time(), "created": True, "root": root}
+                fh_save(idx)
+            return ""
+        if new is not None and data == new:
+            return ""
+        sha = hashlib.sha256(data).hexdigest()
+        notes = []
+        if rec is None:
+            made = _fh_tool_made(path)
+            rec = idx["files"][path] = {"first": time.time(), "created": made, "root": root,
+                                        "orig_sha": None if made else sha}
+            if not made:
+                if s["orig"] != "none" and path not in FH_PSEUDO:
+                    rec["beside"] = _fh_beside(path, root)
+                    if rec["beside"]:
+                        notes.append(f"original kept as {os.path.basename(rec['beside'])}")
+                if s["copies"] != "none":
+                    _fh_store(idx, path, data, "original", "the original, before backupmanager changed it")
+                    notes.append("copy saved")
+                fh_save(idx)
+                if notes:
+                    log_activity("Changed files", f"Kept the original of {fh_label(path)}", why)
+                return "; ".join(notes)
+        if s["copies"] == "none":
+            return ""
+        last = next((v for v in reversed(idx["versions"]) if v["path"] == path), None)
+        if last and last["sha"] == sha:
+            return ""
+        _fh_store(idx, path, data, "before", why)
+        fh_save(idx)
+        return "copy saved"
+
+
+def fh_keep_many(paths, why: str) -> None:
+    for p in paths:
+        fh_keep(p, why)
+
+
+def fh_version_data(v: dict) -> bytes | None:
+    if not v.get("stored"):
+        return None
+    try:
+        return (fh_dir() / "v" / v["stored"]).read_bytes()
+    except OSError:
+        return None
+
+
+def fh_original_data(path: str, idx: dict | None = None) -> tuple[bytes | None, str]:
+    """The original (before backupmanager): (data, where from). (None, 'created') = backupmanager made the file."""
+    idx = idx or fh_load()
+    rec = idx["files"].get(path) or {}
+    if rec.get("created"):
+        return None, "created"
+    v = next((v for v in idx["versions"] if v["path"] == path and v["kind"] == "original"), None)
+    if v:
+        d = fh_version_data(v)
+        if d is not None:
+            return d, "copies folder"
+    if rec.get("beside"):
+        d = fh_read(rec["beside"])
+        if d is not None:
+            return d, rec["beside"]
+    return None, ""
+
+
+# ----- which files this page shows -----
+def fh_known_files(state: dict) -> list[dict]:
+    """Every config file backupmanager changed or manages: [{path, what, root, owner}] (owner = job title or '')."""
+    rows: dict[str, dict] = {}
+
+    def add(path: str, what: str, owner: str = "", root: bool | None = None) -> None:
+        if path and path not in rows:
+            rows[path] = {"path": path, "what": what, "owner": owner,
+                          "root": _fh_is_root_path(path) if root is None else root}
+    for kind, job in all_jobs(state):
+        try:
+            for x in job_artifacts(state, kind, job)["files"]:
+                if x["exists"] and not x["secret"]:
+                    add(x["path"], x["what"], job_title(kind, job), x["root"])
+        except Exception:  # noqa: BLE001
+            continue
+    try:
+        add(str(rclone_config_path()), "rclone remotes (rclone.conf)")
+    except Exception:  # noqa: BLE001
+        pass
+    add("/etc/fstab", "mounts at start-up (fstab)", root=True)
+    if shutil.which("crontab"):
+        add("crontab:user", "your crontab")
+    for f in autostart_rc_files():
+        if f.exists():
+            add(str(f), "shell start-up file")
+    idx = fh_load()
+    for p, rec in idx["files"].items():
+        add(p, "changed by backupmanager", root=rec.get("root"))
+    out = []
+    for p, r in rows.items():
+        vers = [v for v in idx["versions"] if v["path"] == p]
+        rec = idx["files"].get(p) or {}
+        if p not in idx["files"] and not vers and not (p in FH_PSEUDO or os.path.exists(p) or r["root"]):
+            continue
+        r.update({"versions": vers, "rec": rec, "last": max((v["when"] for v in vers), default=0)})
+        out.append(r)
+    out.sort(key=lambda r: (-r["last"], r["path"]))
+    return out
+
+
+# ----- what a restore would change, and what it would break -----
+_SYSTEMD_SECTIONS = {"Unit", "Service", "Timer", "Install", "Mount", "Automount", "Path", "Socket", "Interface",
+                     "Peer"}
+
+
+def _fh_names(path: str, text: str) -> dict[str, str]:
+    """The things a file defines that other files can use: {name: how others refer to it}."""
+    names: dict[str, str] = {}
+    base = os.path.basename(path)
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith(("#", ";")):
+            continue
+        m = re.match(r"^\[([^\]]+)\]$", s)
+        if m and m.group(1) not in _SYSTEMD_SECTIONS:
+            n = m.group(1)
+            names[n] = f"{n}:" if base == "rclone.conf" else n          # rclone remotes are used as "name:"
+            continue
+        if base == "config" and ".ssh" in path:
+            m = re.match(r"(?i)^host\s+(.+)$", s)
+            if m:
+                for h in m.group(1).split():
+                    if "*" not in h and "?" not in h:
+                        names[h] = h
+        elif base == "fstab":
+            parts = s.split()
+            if len(parts) >= 2 and parts[1].startswith("/"):
+                names[parts[1]] = parts[1]
+        elif path in FH_PSEUDO and CRON_MARK in s:
+            jid = s.rsplit(CRON_MARK, 1)[1].strip()
+            names[f"cron line of sync job {jid}"] = CRON_MARK + jid
+    return names
+
+
+def _fh_search_places(state: dict, skip: str) -> list[tuple[str, str]]:
+    """(label, path) of every file that could use a name: scripts, units, ssh config, rclone.conf."""
+    places: dict[str, str] = {}
+    for d, pats in ((SYSTEMD_USER_DIR, ("*.service", "*.timer", "*.path", "*.mount")),
+                    (SCRIPTS_DIR, ("*.sh",)), (ROOT_LIB_DIR, ("*.sh",)),
+                    (Path("/etc/systemd/system"), ("backupmanager-*", "rclone-*", "*-backup-*"))):
+        if d.is_dir():
+            for pat in pats:
+                for p in d.glob(pat):
+                    if ".old-" not in p.name and ".hand-edited-" not in p.name:
+                        places[str(p)] = fh_label(str(p))
+    for p in (SSH_DIR / "config",):
+        places[str(p)] = fh_label(str(p))
+    try:
+        places[str(rclone_config_path())] = "rclone.conf"
+    except Exception:  # noqa: BLE001
+        pass
+    for kind, job in all_jobs(state):
+        try:
+            for x in job_artifacts(state, kind, job)["files"]:
+                if not x["secret"]:
+                    places.setdefault(x["path"], fh_label(x["path"]))
+        except Exception:  # noqa: BLE001
+            pass
+    places.pop(skip, None)
+    return [(lbl, p) for p, lbl in places.items()]
+
+
+def _fh_owner(state: dict, path: str) -> str:
+    for kind, job in all_jobs(state):
+        try:
+            if any(x["path"] == path for x in job_artifacts(state, kind, job)["files"]):
+                return job_title(kind, job)
+        except Exception:  # noqa: BLE001
+            continue
+    return ""
+
+
+def fh_impact(state: dict, path: str, cur: bytes | None, new: bytes | None, when: float | None = None) -> dict:
+    """What putting `new` back in place of `cur` does: the differences, what stops working, what else changed then.
+    new None = the file is removed (backupmanager created it)."""
+    ct = (cur or b"").decode(errors="replace")
+    nt = (new or b"").decode(errors="replace")
+    diff = "".join(difflib.unified_diff(ct.splitlines(True), nt.splitlines(True), "now (will be replaced)",
+                                        "after the restore" if new is not None else "after the restore (removed)",
+                                        n=2))
+    warnings: list[str] = []
+    cur_names, new_names = _fh_names(path, ct), _fh_names(path, nt)
+    gone = {n: ref for n, ref in cur_names.items() if n not in new_names}
+    back = [n for n in new_names if n not in cur_names]
+    uses: dict[str, list[str]] = {}
+    if gone:
+        for lbl, p in _fh_search_places(state, path):
+            text = (fh_read(p) or b"").decode(errors="replace")
+            for n, ref in gone.items():
+                if ref in text:
+                    uses.setdefault(n, []).append(lbl)
+        blob = json.dumps({k: state.get(k) for k in ("mounts", "syncs", "restic_jobs", "backup_jobs", "ssh_hosts")},
+                          default=str)
+        for n, ref in gone.items():
+            if ref in blob:
+                uses.setdefault(n, []).append("backupmanager's own job settings")
+        for n, ref in gone.items():
+            who = uses.get(n)
+            if who:
+                warnings.append(f"'{n}' is in the current file but NOT in the version you're putting back. These "
+                                f"use it and will stop working (or fail to start): {', '.join(sorted(set(who)))}.")
+    if back:
+        warnings.append("These come back with the restore (they're not in the current file): " + ", ".join(back))
+    unit = Path(path).suffix in (".service", ".timer", ".path", ".mount", ".socket")
+    if new is None:
+        what = "unit" if unit else "file"
+        warnings.insert(0, f"backupmanager created this {what} — there was no file before, so putting the original "
+                           f"back REMOVES it" + (", after stopping and disabling the unit." if unit else ".")
+                        + " Anything that runs or reads it stops working.")
+        base = Path(path).name
+        for lbl, p in _fh_search_places(state, path):
+            text = (fh_read(p) or b"").decode(errors="replace")
+            if base in text or path in text:
+                warnings.append(f"{lbl} refers to {base} and will break.")
+    elif cur is None:
+        warnings.insert(0, "The file doesn't exist right now — the restore creates it again.")
+    if unit and new is not None:
+        warnings.append("It's a systemd unit: after the restore, systemd re-reads its units (daemon-reload). A "
+                        "running service keeps the old settings until it's restarted.")
+    owner = _fh_owner(state, path)
+    if owner:
+        warnings.append(f"This file belongs to {owner}. backupmanager writes it from the job's settings, so saving "
+                        "that job again replaces your restored version — tick 'keep this version' below to stop that "
+                        "(✋ the job then keeps your file).")
+    together: list[dict] = []
+    if when:
+        idx = fh_load()
+        for v in idx["versions"]:
+            if v["path"] != path and abs(v["when"] - when) <= FH_TOGETHER_SECS:
+                together.append(v)
+    if together:
+        warnings.append("These files were changed in the same step and may need to go back too, or they won't match: "
+                        + ", ".join(sorted({fh_label(v['path']) for v in together})) + ".")
+    return {"diff": diff, "warnings": warnings, "owner": owner, "together": together, "gone": list(gone),
+            "unit": unit}
+
+
+def fh_restore_steps(path: str, data: bytes | None, mode: int) -> tuple[list[list[str]], str]:
+    """Root files: the commands that put `data` back (shown and run in the terminal). Returns (steps, temp file)."""
+    unit = Path(path).suffix in (".service", ".timer", ".path", ".mount", ".socket")
+    if path == "crontab:root":
+        tmp = fh_dir() / f"restore-{_fh_stamp()}.txt"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data or b"")
+        return [["sudo", "crontab", "-u", "root", str(tmp)]], str(tmp)
+    if data is None:
+        steps = []
+        if unit:
+            steps.append(["sudo", "systemctl", "disable", "--now", Path(path).name])
+        steps.append(["sudo", "rm", "-f", path])
+        if unit:
+            steps.append(["sudo", "systemctl", "daemon-reload"])
+        return steps, ""
+    fh_dir().mkdir(parents=True, exist_ok=True)
+    tmp = fh_dir() / f"restore-{_fh_stamp()}-{Path(path).name}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    steps = [["sudo", "install", "-D", "-m", f"{mode & 0o7777:o}", "-o", "root", "-g", "root", str(tmp), path]]
+    if unit:
+        steps.append(["sudo", "systemctl", "daemon-reload"])
+    return steps, str(tmp)
+
+
+def fh_restore_user(path: str, data: bytes | None, mode: int) -> tuple[bool, str]:
+    """Put a user file (or your crontab) back. The current version is kept first, so this can be undone."""
+    fh_keep(path, "before putting an earlier version back", data)
+    unit = Path(path).suffix in (".service", ".timer", ".path", ".mount", ".socket")
+    try:
+        if path == "crontab:user":
+            r = subprocess.run(["crontab", "-"], input=(data or b"").decode(errors="replace"), capture_output=True,
+                               text=True)
+            return r.returncode == 0, (r.stderr or "Your crontab was put back.").strip()
+        p = Path(path)
+        if data is None:
+            if unit:
+                run_systemctl_user("disable", "--now", p.name)
+            p.unlink(missing_ok=True)
+            if unit:
+                run_systemctl_user("daemon-reload")
+            return True, f"Removed {fh_label(path)}" + (" (stopped and disabled first)." if unit else ".")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".restore-tmp")
+        tmp.write_bytes(data)
+        tmp.chmod(mode & 0o7777 or 0o644)
+        os.replace(tmp, p)
+        if unit:
+            run_systemctl_user("daemon-reload")
+        return True, f"Put back {fh_label(path)}."
+    except OSError as e:
+        return False, f"Couldn't write {fh_label(path)}: {e.strerror or e}"
+
+
+# ----- deleting copies and originals, and the time limits -----
+def fh_delete_version(v: dict) -> None:
+    with FH_LOCK:
+        idx = fh_load()
+        idx["versions"] = [x for x in idx["versions"] if x["id"] != v["id"]]
+        if v.get("stored"):
+            (fh_dir() / "v" / v["stored"]).unlink(missing_ok=True)
+        fh_save(idx)
+
+
+def fh_delete_beside(path: str) -> tuple[bool, str]:
+    with FH_LOCK:
+        idx = fh_load()
+        rec = idx["files"].get(path) or {}
+        b = rec.get("beside")
+        if not b:
+            return True, "No original is kept next to this file."
+        if rec.get("root"):
+            ok = subprocess.run(["sudo", "-n", "rm", "-f", b], capture_output=True).returncode == 0
+        else:
+            try:
+                Path(b).unlink(missing_ok=True)
+                ok = True
+            except OSError:
+                ok = False
+        if ok:
+            rec["beside"] = ""
+            rec["beside_deleted"] = time.time()
+            fh_save(idx)
+        return ok, (f"Deleted {b}." if ok else f"Couldn't delete {b} (root file — sudo needed).")
+
+
+def fh_purge(state: dict | None = None) -> int:
+    """Clear copies and originals that are past their time limit. Returns how many went."""
+    s = fh_settings(state)
+    n = 0
+    now = time.time()
+    with FH_LOCK:
+        idx = fh_load()
+        if s["copies"] == "days":
+            limit = now - s["copies_days"] * 86400
+            keep = []
+            for v in idx["versions"]:
+                if v["when"] < limit:
+                    if v.get("stored"):
+                        (fh_dir() / "v" / v["stored"]).unlink(missing_ok=True)
+                    n += 1
+                else:
+                    keep.append(v)
+            idx["versions"] = keep
+        fh_save(idx)
+        paths = [p for p, r in idx["files"].items() if r.get("beside") and (
+            s["orig"] == "none" or (s["orig"] == "days" and r.get("first", now) < now - s["orig_days"] * 86400))]
+    for p in paths:
+        ok, _m = fh_delete_beside(p)
+        n += ok
+    return n
+
+
+def fh_install_timer(state: dict) -> tuple[bool, str]:
+    """A plain user timer that clears copies past their time limit, even when backupmanager isn't opened."""
+    s = fh_settings(state)
+    svc = SYSTEMD_USER_DIR / f"{FH_CLEAN_TIMER}.service"
+    tmr = SYSTEMD_USER_DIR / f"{FH_CLEAN_TIMER}.timer"
+    script = SCRIPTS_DIR / f"{FH_CLEAN_TIMER}.sh"
+    if s["copies"] != "days":
+        run_systemctl_user("disable", "--now", f"{FH_CLEAN_TIMER}.timer")
+        for f in (svc, tmr, script):
+            f.unlink(missing_ok=True)
+        run_systemctl_user("daemon-reload")
+        return True, "No automatic clean-up of copies (" + ("kept forever)." if s["copies"] == "forever"
+                                                            else "copies are off).")
+    v = shlex.quote(str(fh_dir() / "v"))
+    try:
+        SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("#!/bin/bash\n# Auto-generated by backupmanager: deletes copies of changed files older "
+                          f"than {s['copies_days']} days.\n# The originals next to the files (*.old-…) are NOT "
+                          "touched by this script.\n"
+                          f"[ -d {v} ] && find {v} -type f -mtime +{s['copies_days'] - 1} -delete\nexit 0\n")
+        script.chmod(0o700)
+        svc.write_text(f"[Unit]\nDescription=backupmanager: delete copies of changed files older than "
+                       f"{s['copies_days']} days\n\n[Service]\nType=oneshot\nExecStart=/bin/bash {script}\n")
+        tmr.write_text("[Unit]\nDescription=backupmanager: delete old copies of changed files\n\n[Timer]\n"
+                       "OnStartupSec=3min\nOnCalendar=daily\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n")
+    except OSError as e:
+        return False, f"Couldn't write the clean-up timer: {e.strerror}"
+    run_systemctl_user("daemon-reload")
+    ok, out = run_systemctl_user("enable", "--now", f"{FH_CLEAN_TIMER}.timer")
+    return ok, (f"Clean-up timer on: copies older than {s['copies_days']} days are deleted daily." if ok else out)
+
+
+def fh_version_line(v: dict) -> str:
+    kind = {"original": "🟢 original (before backupmanager)", "before": "before a change",
+            "manual": "saved by you", "restore": "before a restore"}.get(v["kind"], v["kind"])
+    return f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(v['when']))} · {kind} · {v['size']} bytes · {v['why'][:60]}"
 # =========================================================================================
 # --- 🐞 DEBUG MODE & REPORT: what was done, as one text file — with everything personal taken out ---
 # =========================================================================================
@@ -27250,7 +27895,27 @@ class BackupManagerApp(App):
                     yield Button("🗑 Delete Selected for Good", variant="error", id="btn-trash-delete")
                     yield Button("👁 Show All Kinds", id="btn-trash-all")
                     yield Button("⚙ Settings…", id="btn-trash-settings")
+                    yield Button("🗂 Changed Files…", id="btn-trash-files")
                 yield DataTable(id="trash-table")
+            with LazyPane(id="view-files", classes="view-pane"):
+                yield Label("[bold]🗂 Changed files[/bold] — before backupmanager changes one of your files it keeps "
+                            "the [bold]original[/bold] (as it was before backupmanager touched it) next to the file "
+                            "as <name>.old-<date>, and a [bold]copy of each version[/bold] in a separate folder. Look "
+                            "at them, compare, put one back, or delete them. They're plain files: "
+                            "'cp fstab.old-… fstab' works without this program too. Enter on a file for everything.",
+                            classes="hint")
+                yield Label("", id="fh-summary", classes="hint")
+                with Horizontal(classes="toolbar"):
+                    yield Button("📜 Versions of Selected…", variant="primary", id="btn-fh-versions")
+                    yield Button("♻ Put Back a Version of Selected…", variant="success", id="btn-fh-restore")
+                    yield Button("🔍 Compare Selected…", id="btn-fh-compare")
+                    yield Button("💾 Save a Copy of Selected", id="btn-fh-save")
+                    yield Button("💾 Save Copies of All Now", id="btn-fh-saveall")
+                    yield Button("🗑 Delete Copies of Selected…", variant="error", id="btn-fh-delete")
+                    yield Button("⚙ Keep Settings…", id="btn-fh-settings")
+                    yield Button("♻ Deleted Jobs…", id="btn-fh-trash")
+                    yield Button("🔄 Refresh", id="btn-fh-refresh")
+                yield DataTable(id="fh-table")
             with LazyPane(id="view-modules", classes="view-pane"):
                 yield Label("[bold]🧩 Plugins[/bold] — each one adds the app's pages for something. Only plugins "
                             "that are on appear in the menu.\n[bold]Installing a plugin does NOT install the programs "
@@ -27307,9 +27972,12 @@ class BackupManagerApp(App):
         self.module_row_menus["fw-table"] = self._fw_row_menu
         self.module_row_menus["sshc-table"] = self._sshc_row_menu
         self.module_row_menus["ssh-hosts-table"] = self._ssh_hosts_row_menu
+        self.module_row_menus["ssh-keys-table"] = self._ssh_keys_row_menu
         self.module_row_menus["scp-table"] = self._scp_row_menu
         self.module_row_menus["rec-table"] = self._rec_row_menu
         self.module_row_menus["act-table"] = self._act_row_menu
+        self.module_row_menus["fh-table"] = self._fh_row_menu
+        self._fh_settings_sync()
         self.module_row_menus["doctor-table"] = self._doctor_row_menu
         self.module_row_menus["fleet-table"] = self._fleet_row_menu
         self.module_row_menus["ff-table"] = self._ff_row_menu
@@ -27389,6 +28057,7 @@ class BackupManagerApp(App):
         self.call_after_refresh(self._modules_startup)
         self.call_after_refresh(self._plugins_startup)
         self.call_after_refresh(self._trash_startup)
+        self.call_after_refresh(self._fh_startup)
         self.call_after_refresh(self._home_running_tick)
         self._setup_ssh_tables()
 
@@ -27892,6 +28561,7 @@ class BackupManagerApp(App):
         clean_name = remote_name.rstrip(":")
         prefix = _remote_prefix(remote_name)
 
+        fh_keep(rclone_config_path(), f"before deleting the rclone remote {clean_name}:")
         res = subprocess.run(
             ["rclone", "config", "delete", clean_name],
             capture_output=True,
@@ -29587,6 +30257,7 @@ class BackupManagerApp(App):
             "home-remotes": ("", "Remote", "Type", "Status", "Checked"),
             "mods-table": ("Plugin", "Status", "Programs it uses (installed?)", "Comes from"),
             "trash-table": ("Deleted", "What", "Name", "Files kept"),
+            "fh-table": ("File", "What it is / used by", "Original (before backupmanager)", "Copies", "Last copy"),
             "act-table": ("When", "Area", "What changed", "Saved copy"),
             "doctor-table": ("", "Job", "Problem", "Fix"),
             "ff-table": ("Name", "Backed up", "Size", "Modified", "Job", "Folder"),
@@ -29704,7 +30375,7 @@ class BackupManagerApp(App):
         "app": "⚙️ App settings", "secrets": "🔑 Repo passwords", "kopia": "📦 Kopia config",
         "rclone": "☁️ rclone remotes", "units": "🧩 User units", "scripts": "📜 Scripts",
         "ssh": "🖧 SSH config", "sshkeys": "🔐 SSH keys", "system": "🛡️ System (root)",
-        "reference": "📄 Reference only",
+        "reference": "📄 Reference only", "history": "🗂 Changed files",
     }
 
     def _compose_cfgbak_pane(self) -> ComposeResult:
@@ -35906,7 +36577,7 @@ class BackupManagerApp(App):
         hosts = [h for h in self.state.get("ssh_hosts", []) if h.get("key_file")]
         if not hosts:
             self._result("🔁 Replication", False, "Replication needs key login to the other machine (Remote & Security › SSH: "
-                         "Set Up Key on a Host) — then come back here.")
+                         "➕ Add Host) — then come back here.")
             return
         if fs == "zfs":
             names = [x for x in _run_quiet(["zfs", "list", "-H", "-o", "name", "-t", "filesystem,volume"],
@@ -36002,7 +36673,7 @@ class BackupManagerApp(App):
         hosts = [h for h in self.state.get("ssh_hosts", []) if h.get("key_file")]
         if not hosts:
             self._result("🏠 rest-server", False, "This sets the server up over SSH with key login — add the machine "
-                         "under Remote & Security › SSH (Set Up Key on a Host) first.")
+                         "under Remote & Security › SSH (➕ Add Host) first.")
             return
         jobs = self.state.get("restic_jobs", [])
         fields = [
@@ -38166,6 +38837,9 @@ class BackupManagerApp(App):
             return True
         if not bid.startswith("btn-trash-"):
             return False
+        if bid == "btn-trash-files":
+            self._switch_to_view("view-files")
+            return True
         if bid == "btn-trash-all":
             self._trash_filter = None
             self._trash_refresh()
@@ -38522,6 +39196,8 @@ class BackupManagerApp(App):
             self._modules_refresh()
         if view_id == "view-trash":
             self._trash_refresh()
+        if view_id == "view-files":
+            self._fh_refresh()
         if view_id == "view-recovery":
             self._rec_refresh()
         if view_id == "view-activity":
@@ -39550,7 +40226,12 @@ class BackupManagerApp(App):
 
     def _handle_scp_button(self, bid: str) -> bool:
         if bid.startswith("btn-sshtab-"):
-            self._switch_to_view(bid[len("btn-sshtab-"):].removesuffix("-scp"))
+            v = bid[len("btn-sshtab-"):].removesuffix("-scp")
+            if v == getattr(self, "current_view", ""):
+                {"view-ssh": self.refresh_ssh_page, "view-ssh-connect": self.refresh_ssh_connect}.get(v, lambda: None)()
+                self.set_status(f"You're on {SUB_VIEW_LABELS.get(v, v)} — refreshed. The other tabs are next to it.")
+            else:
+                self._switch_to_view(v)
             return True
         if bid in ("btn-ssh-scp-up", "btn-ssh-scp-down", "btn-sshc-scp-up", "btn-sshc-scp-down"):
             self._scp_start("up" if bid.endswith("-up") else "down")      # asks which host
@@ -39619,8 +40300,26 @@ class BackupManagerApp(App):
     def _press_with_row(self, bid: str) -> None:
         self._handle_sshc_button(bid)
 
+    def _ssh_keys_row_menu(self) -> list:
+        """Enter on a key (Hosts & Keys tab)."""
+        keys = getattr(self, "ssh_keys", None) or []
+        if not keys:
+            return [("+ Generate a new key…", lambda: self._handle_ssh_button("btn-ssh-genkey")),
+                    ("➕ Add a host (makes a key if you have none)…", self._ssh_add_host)]
+        k = self._table_row("ssh-keys-table", keys)
+        if not k:
+            return []
+        return [("📋 Copy the public key (to paste on a host or a website)",
+                 lambda: self._handle_ssh_button("btn-ssh-copykey")),
+                ("➕ Add a host…", self._ssh_add_host),
+                ("👁 Show the public key", lambda: self._show_text(f"🔑 {k['name']}.pub", Path(k["pub_path"]).read_text(
+                    errors="replace"))),
+                ("+ Generate another key…", lambda: self._handle_ssh_button("btn-ssh-genkey"))]
+
     def _ssh_hosts_row_menu(self) -> list:
         """Enter on a host (Hosts & Keys tab): everything for that host, scp included."""
+        if not getattr(self, "ssh_hosts_view", None):
+            return [("➕ Add a host — type its address or scan your network…", self._ssh_add_host)]
         h = self._ssh_selected_host()
         if not h:
             return []
@@ -42965,6 +43664,7 @@ class BackupManagerApp(App):
 
     def _rclone_classic(self) -> None:
         before = {r["name"] for r in get_rclone_remotes_detailed()}
+        fh_keep(rclone_config_path(), "before the rclone config wizard")
         with self.suspend():
             subprocess.run(["rclone", "config"])
         self._rclone_after_change(before)
@@ -43258,7 +43958,7 @@ class BackupManagerApp(App):
                 vals["o-key_file"] = "~" + kf[len(str(HOME)):] if kf.startswith(str(HOME) + "/") else kf
             fill[val] = {k: v for k, v in vals.items() if k in ids}
         if len(opts) == 1:
-            return [{"kind": "note", "value": "[dim]Tip: hosts you set up on the SSH page (🔑 Set Up Key on a Host) "
+            return [{"kind": "note", "value": "[dim]Tip: hosts you set up on the SSH page (➕ Add Host) "
                                               "can be picked from a list here.[/dim]"}]
         return [{"kind": "select", "id": "_sshhost", "label": "Pick a host you've already set up (fills in host, "
                                                                "user, port and key_file — or type them below):",
@@ -43271,6 +43971,7 @@ class BackupManagerApp(App):
             if not args:
                 self.set_status("Nothing changed.")
                 return
+            fh_keep(rclone_config_path(), f"before changing the rclone remote {name}:")
             rc, out = _run_quiet(["rclone", "config", "update", name, *args, "--non-interactive"], timeout=120)
             if rc != 0 and "unknown flag" in out:
                 rc, out = _run_quiet(["rclone", "config", "update", name, *args], timeout=120)
@@ -43282,6 +43983,7 @@ class BackupManagerApp(App):
                              "of it picks it up after a restart (Mounts → Start / Restart)." if users else ""))
                          if rc == 0 else f"rclone couldn't save the changes:\n\n{out.strip()[-1500:]}")
             return
+        fh_keep(rclone_config_path(), f"before adding the rclone remote {name}:")
         cmd = ["rclone", "config", "create", name, backend["Name"], *args]
         if oauth and not has_browser:
             cmd.append("config_is_local=false")
@@ -45460,13 +46162,13 @@ class BackupManagerApp(App):
             yield self._ssh_tabbar("view-ssh")
             yield Label(
                 "Set up passwordless SSH logins (used by rclone SFTP remotes, Borg over ssh:// and restic sftp:). "
+                "➕ Add Host: type its address, or scan your network for it. "
                 "After a key is set up on a host you'll be offered an rclone remote for it. To lock a host's SSH "
                 "server down, select it below and press 🛡️ Harden SSH on Selected Host.",
                 classes="hint",
             )
             with Horizontal(classes="toolbar"):
-                yield Button("🔍 Scan Network for SSH Hosts…", variant="primary", id="btn-ssh-netscan")
-                yield Button("🔑 Set Up Key on a Host…", variant="success", id="btn-ssh-setup")
+                yield Button("➕ Add Host…", variant="success", id="btn-ssh-add")
                 yield Button("+ Generate New Key", variant="primary", id="btn-ssh-genkey")
                 yield Button("📋 Copy Public Key", id="btn-ssh-copykey")
                 yield Button("Refresh", id="btn-ssh-refresh")
@@ -45499,6 +46201,7 @@ class BackupManagerApp(App):
             with Horizontal(classes="toolbar"):
                 yield Button("🖥️ Connect to Selected Host", variant="success", id="btn-sshc-connect")
                 yield Button("Connect to Another Host…", variant="primary", id="btn-sshc-other")
+                yield Button("➕ Add Host…", id="btn-sshc-add")
                 yield Button("📋 Copy ssh Command", id="btn-sshc-copy")
                 yield Button("Refresh", id="btn-sshc-refresh")
             with Horizontal(classes="toolbar"):
@@ -45928,7 +46631,7 @@ class BackupManagerApp(App):
         for k in self.ssh_keys:
             kt.add_row(k["name"], k["key_type"], k["comment"] or "-", k["pub_path"])
         if not self.ssh_keys:
-            kt.add_row("No SSH keys yet", "-", "Use 'Set Up Key on a Host' or 'Generate New Key'", "-")
+            kt.add_row("No SSH keys yet", "-", "Use ➕ Add Host (it makes one) or + Generate New Key", "-")
 
         # Hosts set up here, plus any SFTP remotes already in rclone's config.
         rows: dict[tuple, dict] = {}
@@ -45974,24 +46677,119 @@ class BackupManagerApp(App):
 
     def _ssh_selected_host(self) -> dict | None:
         if not self.ssh_hosts_view:
-            self.set_status("No hosts yet — use 'Set Up Key on a Host…' first.")
+            self.set_status("No hosts yet — use ➕ Add Host… first.")
             return None
         return self._table_row("ssh-hosts-table", self.ssh_hosts_view)
 
-    def _record_ssh_host(self, user: str, host: str, port: str, key_file: str) -> None:
+    def _record_ssh_host(self, user: str, host: str, port: str, key_file: str, verified: str | None = None) -> None:
         hosts = self.state.setdefault("ssh_hosts", [])
         hosts[:] = [h for h in hosts if (h["user"], h["host"], str(h["port"])) != (user, host, str(port))]
         hosts.append({"user": user, "host": host, "port": str(port), "key_file": key_file,
-                      "verified": datetime.now().strftime("%Y-%m-%d %H:%M")})
+                      "verified": datetime.now().strftime("%Y-%m-%d %H:%M") if verified is None else verified})
         save_state(self.state)
 
-    def _handle_ssh_button(self, bid: str) -> bool:
-        if bid == "btn-ssh-netscan":
-            def picked(v: dict | None) -> None:
-                if v:
-                    self._open_ssh_setup(v["target"], v["port"])
+    def _ssh_add_host(self) -> None:
+        """➕ Add Host: one place to add a host — type its address, or find it on the network."""
+        self._menu_fns("➕ Add an SSH host", [
+            ("✏️ Type the address (IP or name) — I know where it is…", self._ssh_add_manual),
+            ("🔍 Scan my network for SSH servers — pick one or several…", self._ssh_add_scan)])
 
-            self.push_screen(NetworkScanModal(), picked)
+    def _ssh_add_scan(self) -> None:
+        def picked(v: dict | None) -> None:
+            if v:
+                self._open_ssh_setup(v["target"], v["port"])
+        self.push_screen(NetworkScanModal(), picked)
+
+    def _ssh_add_manual(self) -> None:
+        keys = list_local_ssh_pubkeys()
+        default_key = keys[0]["pub_path"][:-4] if keys else str(SSH_DIR / "id_ed25519")
+        home = str(HOME)
+        if default_key.startswith(home + "/"):
+            default_key = "~" + default_key[len(home):]
+
+        def validate(v: dict) -> str | None:
+            host = v["host"].strip()
+            if not host or " " in host:
+                return "Type the host's address: an IP like 192.168.1.50, or a name like nas.local."
+            if not v["port"].strip().isdigit() or not 1 <= int(v["port"]) <= 65535:
+                return "The port is a number from 1 to 65535 (SSH's usual one is 22)."
+            if not v["user"].strip():
+                return "Type the user name to log in as on that host."
+            return None
+
+        def go(v: dict | None) -> None:
+            if v is None:
+                return
+            host, user, port = v["host"].strip(), v["user"].strip(), v["port"].strip()
+            if "@" in host:
+                user, host = host.split("@", 1)
+            key = v["key_file"].strip()
+            if v["how"] == "copy":
+                pub = os.path.expanduser(key) + ".pub" if key else ""
+                self._run_ssh_key_wizard({"target": f"{user}@{host}", "port": port,
+                                          "gen_new": not (pub and os.path.exists(pub)),
+                                          "key_name": os.path.basename(os.path.expanduser(key)) or "id_ed25519",
+                                          "selected_pub": pub if pub and os.path.exists(pub) else ""})
+            elif v["how"] == "have":
+                self._ssh_add_test(user, host, port, key)
+            else:
+                self._record_ssh_host(user, host, port, key, verified="")
+                self.refresh_ssh_page()
+                self._result("➕ Host added", True,
+                             f"{user}@{host}:{port} is in the list. The key login hasn't been checked: select it and "
+                             "🧪 Test Connection, or 🔑 Re-run Key Setup for Host to copy your key to it. Backups, "
+                             "copies and sessions need a working key login.")
+
+        self.push_screen(FormModal("✏️ Add an SSH host by its address", [
+            {"kind": "note", "value": "The host must be switched on and run an SSH server (on Linux: the "
+                                      "'openssh-server' package)."},
+            {"kind": "input", "id": "host", "label": "Address (IP or name):", "value": "",
+             "placeholder": "e.g. 192.168.1.50 or nas.local"},
+            {"kind": "input", "id": "user", "label": "Log in as (user on that host):",
+             "value": os.environ.get("USER", "")},
+            {"kind": "input", "id": "port", "label": "SSH port:", "value": "22"},
+            {"kind": "input", "id": "key_file", "label": "Key file (private key, on this computer):",
+             "value": default_key, "browse": "file", "browse_start": str(SSH_DIR)},
+            {"kind": "select", "id": "how", "label": "Key login:", "value": "copy", "options": [
+                ("Set it up now — copy my key to the host (asks its password once)", "copy"),
+                ("My key already works there — just test it and add the host", "have"),
+                ("Only add it to the list for now (no test)", "list")]},
+            {"kind": "note", "value": "[dim]No key yet? 'Set it up now' makes one (an Ed25519 key with the name "
+                                      "above).[/dim]"},
+        ], "Add Host", "success", validate), go)
+
+    @work(thread=True, group="ssh-add-test")
+    def _ssh_add_test(self, user: str, host: str, port: str, key: str) -> None:
+        h = {"user": user, "host": host, "port": port, "key_file": key}
+        self.call_from_thread(self.set_status, f"🧪 Testing the key login to {user}@{host}…")
+        rc, out = _run_quiet(ssh_base_args(h, batch=True) + [f"{user}@{host}", "echo SSH_KEY_AUTH_OK"], timeout=25)
+        if rc == 0 and "SSH_KEY_AUTH_OK" in out:
+            def ok() -> None:
+                self._record_ssh_host(user, host, port, key)
+                self.refresh_ssh_page()
+                self.set_status(f"✅ {user}@{host} added — the key login works.")
+                self._offer_rclone_remote(user, host, port, key)
+            self.call_from_thread(ok)
+            return
+        why = (out.strip().splitlines() or ["no answer"])[-1]
+
+        def failed() -> None:
+            self._confirm("❌ The key login didn't work",
+                          f"{user}@{host}:{port} said: {why}\n\nCopy your key to it now? (It asks the host's "
+                          "password once.) Cancel = the host isn't added.", "Copy My Key",
+                          lambda: self._run_ssh_key_wizard({
+                              "target": f"{user}@{host}", "port": port,
+                              "gen_new": not os.path.exists(os.path.expanduser(key) + ".pub"),
+                              "key_name": os.path.basename(os.path.expanduser(key)) or "id_ed25519",
+                              "selected_pub": os.path.expanduser(key) + ".pub"
+                              if os.path.exists(os.path.expanduser(key) + ".pub") else ""}), "primary")
+        self.call_from_thread(failed)
+
+    def _handle_ssh_button(self, bid: str) -> bool:
+        if bid in ("btn-ssh-add", "btn-sshc-add"):
+            self._ssh_add_host()
+        elif bid == "btn-ssh-netscan":
+            self._ssh_add_scan()
         elif bid == "btn-ssh-setup":
             self._open_ssh_setup()
         elif bid == "btn-ssh-genkey":
@@ -46111,6 +46909,7 @@ class BackupManagerApp(App):
                 with self.suspend():
                     print("\nIn the wizard choose: n (New remote) → sftp, then use:")
                     print(f"  host = {host}\n  user = {user}\n  port = {port}\n  key_file = {key_file}\n")
+                    fh_keep(rclone_config_path(), "before the rclone config wizard")
                     subprocess.run(["rclone", "config"])
                 self.refresh_all()
                 self.refresh_ssh_page()
@@ -46312,7 +47111,7 @@ class BackupManagerApp(App):
             self.push_screen(ResticSnapshotsModal(
                 "🛡️ Harden SSH — no hosts yet",
                 "There are no SSH hosts to harden yet.\n\n"
-                "Use '🔍 Scan Network for SSH Hosts…' or '🔑 Set Up Key on a Host…' on this page to set up a key "
+                "Use '➕ Add Host…' on this page (type its address or scan your network) to set up a key "
                 "login to a host first. It will then appear in the hosts table — select it and press "
                 "'🛡️ Harden SSH on Selected Host…' again."))
             return
@@ -46684,7 +47483,8 @@ class BackupManagerApp(App):
                     "view-syscheck", "view-updates"}
     COMPACT_MIN = 3      # pages with at least this many toolbar buttons get an Actions menu
     COMPACT_PIN = 0      # buttons kept on the page next to ≡ Actions — none: pages are for monitoring
-    COMPACT_PINNED: dict[str, list[str]] = {"view-lab": ["btn-lab-up", "btn-lab-open"]}
+    COMPACT_PINNED: dict[str, list[str]] = {"view-lab": ["btn-lab-up", "btn-lab-open"], "view-ssh": ["btn-ssh-add"],
+                                            "view-ssh-connect": ["btn-sshc-connect", "btn-sshc-add"]}
 
     def _compact_toolbars(self) -> None:
         """Keep each busy page tidy: a ≡ Actions… button opens a grouped menu with the less-used buttons.
@@ -46880,7 +47680,7 @@ class BackupManagerApp(App):
 
     # Actions that work on "the selected row" ask which row first when chosen from ≡ Actions (from a row's own
     # Enter pop-out the row is already chosen). Only on pages with a single table, so the right list is used.
-    ROW_PICK_SKIP = {"btn-lab-up", "btn-lab-info", "btn-lab-down", "btn-lab-window",            # the lab table lists exercises, not labs
+    ROW_PICK_SKIP = {"btn-fh-trash", "btn-trash-files", "btn-lab-up", "btn-lab-info", "btn-lab-down", "btn-lab-window",            # the lab table lists exercises, not labs
                      "btn-ff-stop", "btn-ex-stop", "btn-up-start", "btn-up-web", "btn-hub-find",   # whole-page actions
                      "btn-edit-restic", "btn-run-restic", "btn-restic-progress", "btn-borg-run", "btn-kopia-run",
                      "btn-tar-run", "btn-borg-progress", "btn-kopia-progress", "btn-tar-progress"}
@@ -47149,6 +47949,8 @@ class BackupManagerApp(App):
         if bid and self._handle_module_button(bid):
             return
         if bid and self._handle_trash_button(bid):
+            return
+        if bid and self._handle_fh_button(bid):
             return
         if bid and self._handle_vm_button(bid):
             return
@@ -48268,6 +49070,386 @@ class BackupManagerApp(App):
             return False
         return True
 
+    # ----- 🗂 changed files: originals & earlier versions -----
+    def _fh_settings_sync(self) -> None:
+        FH_SETTINGS.clear()
+        FH_SETTINGS.update(self.state.get("file_history") or {})
+
+    def _fh_startup(self) -> None:
+        self._fh_settings_sync()
+
+        def work() -> None:
+            fh_purge(self.state)
+            s = fh_settings(self.state)
+            if fh_dir(self.state).is_dir() and s["copies"] == "days" and \
+                    not (SYSTEMD_USER_DIR / f"{FH_CLEAN_TIMER}.timer").exists():
+                fh_install_timer(self.state)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _fh_refresh(self) -> None:
+        try:
+            self.query_one("#fh-summary", Label).update("Looking at the files… " + fh_settings_text(self.state))
+        except Exception:  # noqa: BLE001
+            return
+
+        def work() -> None:
+            rows = fh_known_files(self.state)
+            self.call_from_thread(self._fh_show, rows)
+        self.run_worker(work, thread=True, group="fh-refresh", exclusive=True)
+
+    def _fh_show(self, rows: list[dict]) -> None:
+        self._fh_rows = rows
+        t = self.query_one("#fh-table", DataTable)
+        t.clear()
+        for r in rows:
+            rec = r["rec"]
+            if rec.get("created"):
+                orig = "made by backupmanager"
+            elif rec.get("beside"):
+                orig = "✅ " + os.path.basename(rec["beside"])
+            elif any(v["kind"] == "original" for v in r["versions"]):
+                orig = "✅ in the copies folder"
+            elif rec:
+                orig = "⚠ not kept"
+            else:
+                orig = "not changed yet"
+            last = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["last"])) if r["last"] else "-"
+            t.add_row(fh_label(r["path"])[:70] + ("  (root)" if r["root"] else ""),
+                      (r["owner"] or r["what"])[:50], orig, str(len(r["versions"])), last)
+        if not rows:
+            t.add_row("Nothing yet", "Files appear here once backupmanager changes or manages them", "", "", "")
+        n_files = sum(1 for r in rows if r["versions"] or r["rec"])
+        self.query_one("#fh-summary", Label).update(
+            f"{len(rows)} config file(s), {n_files} with kept copies or originals. {fh_settings_text(self.state)}"
+            + ("\n[bold red]⚠ Keeping originals and copies is turned OFF — backupmanager's changes can't be undone "
+               "from here.[/bold red] (⚙ Keep Settings)" if fh_all_off(self.state) else ""))
+
+    def _fh_selected(self) -> dict | None:
+        rows = getattr(self, "_fh_rows", [])
+        if not rows:
+            self.set_status("Nothing to pick yet.")
+            return None
+        return self._table_row("fh-table", rows)
+
+    def _fh_row_menu(self) -> list:
+        r = self._fh_selected()
+        if not r:
+            return []
+        p = r["path"]
+        return [("👁 Show the file as it is now", lambda: self._fh_view_now(r)),
+                ("📜 Versions: look, compare, put back, delete…", lambda: self._fh_versions(r)),
+                ("♻ Put back the ORIGINAL (from before backupmanager)…",
+                 lambda: self._fh_restore_original(r)),
+                ("💾 Save a copy of it now", lambda: self._fh_save_now([r])),
+                ("🗑 Delete copies / the original…", lambda: self._fh_delete_menu(r)),
+                ("📋 Copy the path", lambda: self._copy_text_with_feedback(p, "path"))]
+
+    def _handle_fh_button(self, bid: str) -> bool:
+        if not bid.startswith("btn-fh-"):
+            return False
+        act = bid[len("btn-fh-"):]
+        if act == "refresh":
+            self._fh_refresh()
+        elif act == "settings":
+            self._fh_settings_form()
+        elif act == "trash":
+            self._trash_open(None)
+        elif act == "saveall":
+            self._fh_save_now(getattr(self, "_fh_rows", []))
+        else:
+            r = self._fh_selected()
+            if r:
+                {"versions": lambda: self._fh_versions(r), "restore": lambda: self._fh_versions(r),
+                 "compare": lambda: self._fh_compare_pick(r), "save": lambda: self._fh_save_now([r]),
+                 "delete": lambda: self._fh_delete_menu(r)}.get(act, lambda: None)()
+        return True
+
+    def _fh_view_now(self, r: dict) -> None:
+        data = fh_read(r["path"])
+        self._show_text(f"👁 {fh_label(r['path'])}", "(the file doesn't exist right now)" if data is None
+                        else data.decode(errors="replace"))
+
+    def _fh_choices(self, r: dict) -> list[tuple[str, dict]]:
+        """(label, {"data", "when", "v"}) for the original and every kept version, newest first."""
+        idx = fh_load()
+        p = r["path"]
+        out = []
+        data, where = fh_original_data(p, idx)
+        rec = idx["files"].get(p) or {}
+        if where == "created":
+            out.append(("🟢 Original: no file — backupmanager created it (putting this back removes it)",
+                        {"data": None, "when": rec.get("first"), "v": None, "original": True}))
+        elif data is not None:
+            out.append((f"🟢 Original, from before backupmanager ({where})",
+                        {"data": data, "when": rec.get("first"), "v": None, "original": True}))
+        for v in sorted((v for v in idx["versions"] if v["path"] == p and v["kind"] != "original"),
+                        key=lambda v: -v["when"]):
+            out.append((fh_version_line(v), {"data": None, "when": v["when"], "v": v, "original": False}))
+        return out
+
+    def _fh_versions(self, r: dict) -> None:
+        ch = self._fh_choices(r)
+        if not ch:
+            self._result("🗂 Versions", False, f"No original or earlier version of {fh_label(r['path'])} is kept yet. "
+                         "💾 Save a copy of it now to start, or change it with backupmanager.")
+            return
+        self._menu_fns(f"📜 {fh_label(r['path'])} — pick a version",
+                       [(lbl, (lambda c=c, lbl=lbl: self._fh_version_menu(r, lbl, c))) for lbl, c in ch])
+
+    def _fh_data(self, c: dict) -> bytes | None:
+        return c["data"] if c["v"] is None else fh_version_data(c["v"])
+
+    def _fh_version_menu(self, r: dict, lbl: str, c: dict) -> None:
+        items = [("👁 Look at this version", lambda: self._show_text(lbl, (self._fh_data(c) or b"(no file)").decode(
+                     errors="replace"))),
+                 ("🔍 Compare it with the file as it is now", lambda: self._fh_compare(r, c)),
+                 ("♻ Put this version back…", lambda: self._fh_restore(r, c, lbl))]
+        if c["v"] is not None:
+            items.append(("🗑 Delete this copy…", lambda: self._confirm(
+                "🗑 Delete this copy?", f"{lbl}\nof {fh_label(r['path'])}\n\nThis copy can't be put back after it's "
+                "deleted.", "Delete", lambda: (fh_delete_version(c["v"]), self._fh_refresh()), "error")))
+        self._menu_fns(lbl[:70], items)
+
+    def _fh_compare_pick(self, r: dict) -> None:
+        ch = self._fh_choices(r)
+        if not ch:
+            self._result("🔍 Compare", False, "There's nothing kept to compare with yet.")
+            return
+        self._menu_fns("🔍 Compare which version with the file as it is now?",
+                       [(lbl, (lambda c=c: self._fh_compare(r, c))) for lbl, c in ch])
+
+    def _fh_compare(self, r: dict, c: dict) -> None:
+        cur = fh_read(r["path"])
+        new = self._fh_data(c)
+        if c["v"] is not None and new is None:
+            self._result("🔍 Compare", False, "That copy is missing from the copies folder.")
+            return
+        info = fh_impact(self.state, r["path"], cur, new, c.get("when") if not c["original"] else None)
+        self._show_text(f"🔍 {fh_label(r['path'])}: now → that version",
+                        (info["diff"] or "No differences — that version is the same as the file now.")
+                        + ("\n\n" + "\n".join("⚠ " + w for w in info["warnings"]) if info["warnings"] else ""))
+
+    def _fh_restore_original(self, r: dict) -> None:
+        orig = [c for _l, c in self._fh_choices(r) if c["original"]]
+        if not orig:
+            self._result("♻ Original", False, f"No original of {fh_label(r['path'])} is kept — backupmanager hasn't "
+                         "changed it, or the original was deleted (⚙ Keep Settings).")
+            return
+        self._fh_restore(r, orig[0], "🟢 the original, from before backupmanager")
+
+    def _fh_restore(self, r: dict, c: dict, lbl: str) -> None:
+        path = r["path"]
+        new = self._fh_data(c)
+        if c["v"] is not None and new is None:
+            self._result("♻ Put back", False, "That copy is missing from the copies folder.")
+            return
+        self.set_status(f"🔍 Checking what putting back {fh_label(path)} would change…")
+
+        def work() -> None:
+            cur = fh_read(path)
+            info = fh_impact(self.state, path, cur, new, c.get("when") if not c["original"] else None)
+            self.call_from_thread(self._fh_restore_ask, r, c, lbl, cur, new, info)
+        self.run_worker(work, thread=True, group="fh-impact", exclusive=True)
+
+    def _fh_restore_ask(self, r: dict, c: dict, lbl: str, cur: bytes | None, new: bytes | None, info: dict) -> None:
+        path = r["path"]
+        if cur == new:
+            self._result("♻ Put back", True, "That version is the same as the file now — nothing to do.")
+            return
+        diff = info["diff"].splitlines()
+        shown = "\n".join(diff[:40]) + (f"\n… {len(diff) - 40} more lines (🔍 Compare shows them all)"
+                                         if len(diff) > 40 else "")
+        warn = "\n".join(f"⚠ {w}" for w in info["warnings"]) or "Nothing else was found that uses this file."
+        fields: list[dict] = [
+            {"kind": "note", "value": f"Put back [bold]{lbl}[/bold]\nof [bold]{fh_label(path)}[/bold]"
+                                      + ("  (root file — the commands run in the terminal)" if r["root"] else "")},
+            {"kind": "note", "value": "[bold]What happens, and what may break:[/bold]\n" + warn},
+            {"kind": "note", "value": "[bold]The differences[/bold] (- now, + after):\n"
+                                      + (shown.replace("[", "\\[") or "(none)")},
+            {"kind": "note", "value": "The file as it is now is saved to the copies first, so you can undo this."
+                                      if fh_settings(self.state)["copies"] != "none" else
+                                      "[bold red]Copies are turned off: the file as it is now is NOT saved — this "
+                                      "can't be undone.[/bold red]"}]
+        if info["owner"] and new is not None:
+            fields.append({"kind": "checkbox", "id": "pin", "value": True,
+                           "label": f"Keep this version even when {info['owner']} is saved again (✋)"})
+        if info["together"]:
+            fields.append({"kind": "checkbox", "id": "together", "value": False,
+                           "label": "Also put back the other files changed in the same step "
+                                    f"({len({v['path'] for v in info['together']})})"})
+
+        def go(v: dict | None) -> None:
+            if v is None:
+                return
+            jobs = [(path, new, r["root"], (c["v"] or {}).get("mode") or _fh_mode(path))]
+            if v.get("together"):
+                for tv in info["together"]:
+                    jobs.append((tv["path"], fh_version_data(tv), _fh_is_root_path(tv["path"]), tv.get("mode", 0o644)))
+            self._fh_do_restore(jobs, lbl, bool(v.get("pin")))
+        self.push_screen(FormModal("♻ Put an earlier version back?", fields, "Put It Back", "error"), go)
+
+    def _fh_do_restore(self, jobs: list[tuple], lbl: str, pin: bool) -> None:
+        notes, steps, tmps = [], [], []
+        if any(root for _p, _d, root, _m in jobs) and not self._prime_sudo():
+            self._result("♻ Put back", False, "Root files need sudo, and it wasn't given. Nothing was changed.")
+            return
+        for path, data, root, mode in jobs:
+            if root:
+                fh_keep(path, "before putting an earlier version back", data)
+                s, tmp = fh_restore_steps(path, data, mode)
+                steps += s
+                if tmp:
+                    tmps.append(tmp)
+            else:
+                ok, msg = fh_restore_user(path, data, mode)
+                notes.append(("✅ " if ok else "❌ ") + msg)
+        if steps:
+            ok = self._run_terminal_steps(steps, f"Putting back {lbl}:\n" + "\n".join(
+                f"  {fh_label(p)}" for p, _d, root, _m in jobs if root))
+            notes.append(("✅ Root file(s) put back." if ok else "❌ A command failed — see the terminal output."))
+            for t in tmps:
+                Path(t).unlink(missing_ok=True)
+        if pin:
+            db = _gen_db()
+            for path, data, _root, _m in jobs:
+                if data is not None:
+                    db.setdefault("pinned", {})[path] = True
+            _gen_save(db)
+            notes.append("✋ The job keeps this version when it's saved again (turn that off on the job's "
+                         "📄 What this job made).")
+        log_activity("Changed files", f"Put back {lbl} of {', '.join(fh_label(p) for p, *_x in jobs)}"[:200],
+                     "\n".join(notes))
+        self._fh_refresh()
+        self._result("♻ Put back", all(n.startswith(("✅", "✋")) for n in notes),
+                     "\n".join(notes) + "\n\nA service that was running keeps its old settings until it's restarted. "
+                     "The version that was there before is in 📜 Versions, if you want it back.")
+
+    def _fh_save_now(self, rows: list[dict]) -> None:
+        if not rows:
+            self.set_status("Nothing to save.")
+            return
+        if fh_settings(self.state)["copies"] == "none":
+            self._result("💾 Save a copy", False, "Copies are turned off (⚙ Keep Settings).")
+            return
+        if any(r["root"] for r in rows) and not self._prime_sudo():
+            rows = [r for r in rows if not r["root"]]
+
+        def work() -> None:
+            n = 0
+            for r in rows:
+                before = len(fh_load()["versions"])
+                fh_keep(r["path"], "saved by you")
+                n += len(fh_load()["versions"]) > before
+            self.call_from_thread(self._fh_refresh)
+            self.call_from_thread(self.set_status, f"💾 Saved {n} new cop{'y' if n == 1 else 'ies'}"
+                                  + (" (the others were unchanged since their last copy)." if n < len(rows) else "."))
+        self.run_worker(work, thread=True, group="fh-save")
+
+    def _fh_delete_menu(self, r: dict) -> None:
+        p = r["path"]
+        vers = r["versions"]
+        items = []
+        if vers:
+            items.append((f"🗑 Delete one copy…", lambda: self._fh_versions(r)))
+            items.append((f"🗑 Delete ALL {len(vers)} copies of this file…", lambda: self._confirm(
+                "🗑 Delete all copies?", f"Every kept copy of {fh_label(p)} — {len(vers)} — including the copy of "
+                "the original in the copies folder.", "Delete All",
+                lambda: ([fh_delete_version(v) for v in vers], self._fh_refresh()), "error",
+                footer="The file itself is not touched. Deleted copies can't be put back.")))
+        if (r["rec"] or {}).get("beside"):
+            b = r["rec"]["beside"]
+
+            def drop() -> None:
+                if r["root"] and not self._prime_sudo():
+                    return
+                ok, msg = fh_delete_beside(p)
+                self._fh_refresh()
+                self._result("🗑 Original", ok, msg)
+            items.append((f"🗑 Delete the original kept next to it ({os.path.basename(b)})…", lambda: self._confirm(
+                "🗑 Delete the original?", f"{b}\n\nThis is your file as it was BEFORE backupmanager changed it. Without "
+                "it (and without its copy in the copies folder) you can't put your system back the way it was.",
+                "Delete", drop, "error")))
+        if not items:
+            self._result("🗑 Delete", True, "Nothing is kept for this file.")
+            return
+        self._menu_fns(f"🗑 {fh_label(p)}", items)
+
+    def _fh_settings_form(self) -> None:
+        s = fh_settings(self.state)
+        risk_text = ("[bold red]⚠ At your own risk:[/bold red] these copies are how you undo what backupmanager "
+                     "changed — and how you put your computer back the way it was before you used it. Turning them "
+                     "off (or keeping them only a short time) means a bad change can't be undone from here. "
+                     "[bold]Keeping both is strongly recommended.[/bold]")
+
+        def validate(v: dict) -> str | None:
+            for k in ("orig_days", "copies_days"):
+                if not v[k].strip().isdigit() or not 1 <= int(v[k]) <= 36500:
+                    return "Days must be a number from 1 to 36500."
+            if (v["orig"] == "none" or v["copies"] == "none") and not v["risk"]:
+                return "You chose not to keep something — tick 'I understand the risk' to go on."
+            if not v["dir"].strip():
+                return "Choose a folder for the copies."
+            return None
+
+        def save(v: dict | None) -> None:
+            if v is None:
+                return
+            new = {"orig": v["orig"], "orig_days": int(v["orig_days"]), "copies": v["copies"],
+                   "copies_days": int(v["copies_days"]),
+                   "dir": "" if os.path.expanduser(v["dir"].strip()) == str(FH_DIR_DEFAULT) else v["dir"].strip()}
+            risky = new["orig"] == "none" or new["copies"] == "none"
+            if risky:
+                gone = []
+                if new["orig"] == "none":
+                    gone.append("every original kept next to a file (*.old-…) is DELETED now")
+                if new["copies"] == "none":
+                    gone.append("no more copies are made (the ones you have stay until you delete them)")
+                self._confirm("⚠ Turn off the safety net?", risk_text + "\n\nWhat happens: " + "; ".join(gone) + ".",
+                              "Turn It Off", lambda: self._fh_settings_apply(new), "error")
+            else:
+                self._fh_settings_apply(new)
+
+        self.push_screen(FormModal("⚙ Changed files: what to keep, and for how long", [
+            {"kind": "note", "value": "Before backupmanager changes one of your files it keeps:\n"
+                                      "• the [bold]original[/bold] (the file as it was before backupmanager touched "
+                                      "it) next to the file, as [bold]<name>.old-<date>[/bold], and\n"
+                                      "• a [bold]copy of each version[/bold] in a separate folder (part of the "
+                                      "config backup).\nDefaults: originals forever, copies 30 days."},
+            {"kind": "select", "id": "orig", "label": "Originals (next to the file):", "value": s["orig"],
+             "options": [(l, k) for k, l in FH_ORIG_MODES.items()]},
+            {"kind": "input", "id": "orig_days", "label": "   …days, if kept for a number of days:",
+             "value": str(s["orig_days"])},
+            {"kind": "select", "id": "copies", "label": "Copies of each version (separate folder):",
+             "value": s["copies"], "options": [(l, k) for k, l in FH_COPY_MODES.items()]},
+            {"kind": "input", "id": "copies_days", "label": "   …days, if kept for a number of days:",
+             "value": str(s["copies_days"])},
+            {"kind": "input", "id": "dir", "label": "Copies folder:", "value": s["dir"]},
+            {"kind": "note", "value": risk_text},
+            {"kind": "checkbox", "id": "risk", "value": False,
+             "label": "I understand the risk (needed only to turn something off)"},
+        ], "Save", "primary", validate), save)
+
+    def _fh_settings_apply(self, new: dict) -> None:
+        old_dir = fh_dir(self.state)
+        self.state["file_history"] = new
+        save_state(self.state)
+        self._fh_settings_sync()
+        new_dir = fh_dir(self.state)
+        moved = ""
+        if new_dir != old_dir and old_dir.is_dir() and not (new_dir.exists() and any(new_dir.iterdir())):
+            try:
+                new_dir.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(old_dir), str(new_dir))
+                moved = f"\nMoved the copies to {new_dir}."
+            except OSError as e:
+                moved = f"\n⚠ Couldn't move the copies to {new_dir}: {e.strerror or e} (they stay in {old_dir})."
+        gone = fh_purge(self.state)
+        ok, msg = fh_install_timer(self.state)
+        log_activity("Changed files", "Changed what's kept: " + fh_settings_text(self.state).replace("[bold red]", "")
+                     .replace("[/bold red]", ""))
+        self._fh_refresh()
+        self._result("⚙ Changed files", ok, fh_settings_text(self.state) + moved
+                     + (f"\nCleared {gone} item(s) now past the limit." if gone else "") + "\n" + msg)
 def run_self_test() -> int:
     """Start the app invisibly, open every page, menu and Actions list, and report anything that breaks.
     Changes nothing: no job is run and nothing is saved."""

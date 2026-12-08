@@ -35,6 +35,7 @@ def create_crypt_remote(name: str, target: str, pw: str, pw2: str) -> tuple[bool
     args = ["rclone", "config", "create", name, "crypt", f"remote={target}", "filename_encryption=standard",
             "directory_name_encryption=true", f"password={pw}"] + ([f"password2={pw2}"] if pw2 else []) + \
         ["--obscure", "--non-interactive"]
+    fh_keep(rclone_config_path(), f"before adding the encrypted remote {name}:")
     rc, out = _run_quiet(args, timeout=60)
     if rc != 0 and "unknown flag" in out:
         args = [a for a in args if a != "--non-interactive"]

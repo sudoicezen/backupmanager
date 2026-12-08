@@ -161,6 +161,7 @@ def _write_user_backup_units(
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     service_path = SYSTEMD_USER_DIR / f"{unit_base}.service"
     timer_path = SYSTEMD_USER_DIR / f"{unit_base}.timer"
+    fh_keep_many([service_path, timer_path], f"before saving {unit_base}")
     service_path.write_text(f"""[Unit]
 Description={description}
 After=network-online.target

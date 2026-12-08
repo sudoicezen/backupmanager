@@ -18,9 +18,10 @@ CFGBAK_CATEGORIES: list[tuple[str, str]] = [
     ("sshkeys", "SSH key pairs (private keys!)"),
     ("system", "Snapshot schedules & system mount units (root files)"),
     ("reference", "/etc/fstab (saved for reference, never written back)"),
+    ("history", "🗂 Originals & earlier versions of files backupmanager changed"),
 ]
 CFGBAK_CATEGORY_LABEL = dict(CFGBAK_CATEGORIES)
-CFGBAK_SENSITIVE = {"secrets", "rclone", "sshkeys", "kopia"}
+CFGBAK_SENSITIVE = {"secrets", "rclone", "sshkeys", "kopia", "history"}
 # Text files whose contents may hold the old home folder path (rewritten if the username changed).
 CFGBAK_REMAP_CATS = {"app", "units", "scripts", "kopia", "ssh", "system", "rclone"}
 
@@ -526,12 +527,17 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
                 if fn.endswith((".tmp", ".lock", ".log")) or fn.startswith("state.corrupt-") or ".bak-" in fn:
                     continue
                 top = rel_parts[0] if rel_parts else ""
-                cat = {"restic-secrets": "secrets", "kopia": "kopia"}.get(top, "app")
+                cat = {"restic-secrets": "secrets", "kopia": "kopia", "file-history": "history"}.get(top, "app")
                 if top == "" and fn.endswith(".pass"):
                     cat = "secrets"
                 add(cat, Path(dirpath) / fn)
 
     add("rclone", rclone_conf or rclone_config_path())
+    fhd = fh_dir()       # 🗂 the copies folder may live outside the settings folder
+    if fhd.is_dir() and not str(fhd).startswith(str(CONFIG_DIR) + "/"):
+        for p in fhd.rglob("*"):
+            if not p.name.startswith("restore-") and not p.name.endswith(".tmp"):
+                add("history", p)
 
     unit_patterns = ("rclone-mount-*.service", "rclone-sync.service", "rclone-copy*.service",
                      "rclone-copy*.timer", "*-backup-*.service", "*-backup-*.timer", "rclone-sync-*.service",
@@ -1301,6 +1307,7 @@ def plan_config_restore(manifest: dict, blobs: dict[str, bytes]) -> list[dict]:
 
 
 def _sudo_install_bytes(data: bytes, dest: Path, mode: int, keep_bak: str = "") -> tuple[bool, str]:
+    fh_keep(dest, "", data)       # 🗂 keep the original / this version first
     with tempfile.NamedTemporaryFile(delete=False) as tmp:
         tmp.write(data)
         tmp_path = tmp.name
@@ -1354,6 +1361,7 @@ def apply_config_restore(plan: list[dict], cats: set[str], keep_bak: bool, reena
                     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 else:
                     dest.parent.mkdir(parents=True, exist_ok=True)
+                fh_keep(dest, "before a config restore", it["data"])
                 if keep_bak and st == "changed":
                     shutil.copy2(dest, dest.with_name(dest.name + suffix))
                     rep["baks"] += 1

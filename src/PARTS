@@ -40,6 +40,7 @@ lib/38_crypt_locks.py	# --- 🔐 rclone crypt: an encrypted folder on top of a c
 lib/39_db_restore_backup_modals.py	# --- 🗄 Put a database dump back (the other half of the pre-backup dump steps) ---
 lib/40_sync_mount_modals.py	class SyncJobModal(ModalScreen[dict | None]):
 lib/41_job_files_merge_rename.py	# --- MAIN TUI APP ---
+lib/41_file_history.py	# --- 🗂 CHANGED FILES: originals & earlier versions of every file backupmanager changes ---
 lib/42_debug.py	# --- 🐞 DEBUG MODE & REPORT: what was done, as one text file — with everything personal taken out ---
 lib/43_security_check.py	# --- 🔐 BACKUP SECURITY CHECK: recommended safeguards, fixed from here where possible ---
 lib/47_lab_core.py	# --- 🧪 PRACTICE LAB (core part): lab mode, the lab password, and the check that this is a lab VM ---
@@ -78,6 +79,7 @@ app/30_clonezilla_snapshot_jobs.py	    # --- Clonezilla ---
 app/31_ssh_remote_systems.py	    # --- SSH: KEYS & REMOTE HOSTS PAGE ---
 app/32_copy_hardening_rest.py	    # --- One-off "Copy Files" (rclone copy) ---
 app/33_virtual_machines.py	    # ----- 🖥 virtual machines -----
+app/34_changed_files.py	    # ----- 🗂 changed files: originals & earlier versions -----
 main.py	def run_self_test() -> int:
 
 # Built modules: the pieces after '@module <name> <what it is>' go into modules/<name>.py (lib/ pieces first,

@@ -29,6 +29,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("🌐 All My Computers: Backup Status", "view-fleet"),
         ("💾 Config Backup & Restore (reinstall / new PC)", "view-cfgbak"),
         ("♻ Deleted Jobs: Restore", "view-trash"),
+        ("🗂 Changed Files: Originals & Earlier Versions", "view-files"),
     ],
     # the tools that make them, and where they go
     "cat-tools": [

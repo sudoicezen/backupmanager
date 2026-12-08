@@ -12,13 +12,14 @@ LAB_EXERCISES: list[dict] = [
         ("Way 1 — type the host in yourself (lab-nas).\n"
          "  1. @@MENU:view-ssh@@. No key under 'Local SSH Keys' yet? + Generate New Key: type ed25519, keep the "
          "name id_ed25519, and just press Enter at the passphrase questions.\n"
-         "  2. 🔑 Set Up Key on a Host… and type it in:  host  lab-nas   user  lab\n"
+         "  2. ➕ Add Host… › ✏️ Type the address:  Address  lab-nas   Log in as  lab   Key login  'Set it up now' "
+         "› Add Host.\n"
          "  3. It asks for the password ONCE:  @@LABPW@@  (the same on every lab VM).\n"
          "  4. Then it asks '☁️ Configure an rclone remote for this host?' — press Cancel this time. You'll make "
          "lab-nas's remote by hand in the next exercise (⚙️ Remote Setup), so you see both ways.",
          "view-ssh", "ssh:lab-nas"),
         ("Way 2 — let backupmanager search for the host (lab-cloud).\n"
-         "  1. 🔍 Scan Network for SSH Hosts…  Range: 192.168.123.0/24 (the lab network — if another network is "
+         "  1. ➕ Add Host… › 🔍 Scan my network.  Range: 192.168.123.0/24 (the lab network — if another network is "
          "shown, pick this one under Network) › 🔍 Scan.\n"
          "  2. It lists every machine that runs an SSH server. Tick only the row for lab-cloud (192.168.123.12) — "
          "Enter or a click ticks it.\n"

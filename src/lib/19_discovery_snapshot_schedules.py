@@ -147,6 +147,7 @@ def rclone_create_sftp_remote(name: str, host: str, user: str, port: str, key_fi
     """Create an SFTP remote non-interactively (rclone config create NAME sftp key=value ...)."""
     if not shutil.which("rclone"):
         return False, "rclone is not installed"
+    fh_keep(rclone_config_path(), f"before adding the rclone remote {name}:")
     cmd = ["rclone", "config", "create", name, "sftp", f"host={host}", f"user={user}", f"port={port}"]
     if key_file:
         cmd.append(f"key_file={os.path.expanduser(key_file)}")
@@ -486,6 +487,7 @@ def selinux_relabel(path: Path | str, sudo: bool = True) -> None:
 
 
 def _sudo_install_file(content: str, dest: Path, mode: str) -> tuple[bool, str]:
+    fh_keep(dest, "", content)
     with tempfile.NamedTemporaryFile("w", delete=False) as tmp:
         tmp.write(content)
         tmp_path = tmp.name

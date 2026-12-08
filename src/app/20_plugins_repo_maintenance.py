@@ -279,6 +279,8 @@
             self._modules_refresh()
         if view_id == "view-trash":
             self._trash_refresh()
+        if view_id == "view-files":
+            self._fh_refresh()
         if view_id == "view-recovery":
             self._rec_refresh()
         if view_id == "view-activity":

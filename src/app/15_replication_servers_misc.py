@@ -39,7 +39,7 @@
         hosts = [h for h in self.state.get("ssh_hosts", []) if h.get("key_file")]
         if not hosts:
             self._result("🔁 Replication", False, "Replication needs key login to the other machine (Remote & Security › SSH: "
-                         "Set Up Key on a Host) — then come back here.")
+                         "➕ Add Host) — then come back here.")
             return
         if fs == "zfs":
             names = [x for x in _run_quiet(["zfs", "list", "-H", "-o", "name", "-t", "filesystem,volume"],
@@ -135,7 +135,7 @@
         hosts = [h for h in self.state.get("ssh_hosts", []) if h.get("key_file")]
         if not hosts:
             self._result("🏠 rest-server", False, "This sets the server up over SSH with key login — add the machine "
-                         "under Remote & Security › SSH (Set Up Key on a Host) first.")
+                         "under Remote & Security › SSH (➕ Add Host) first.")
             return
         jobs = self.state.get("restic_jobs", [])
         fields = [

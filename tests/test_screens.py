@@ -1491,7 +1491,7 @@ def test_demo_answers():
 
 def test_plugins_cover_menu_and_upgrade_keeps_pages():
     core = {"view-home", "view-backups", "view-findfile", "view-recovery", "view-seccheck", "view-ransom",
-            "view-notify", "view-schedule", "view-fleet", "view-cfgbak", "view-trash", "view-discover",
+            "view-notify", "view-schedule", "view-fleet", "view-cfgbak", "view-trash", "view-files", "view-discover",
             "view-exclude", "view-modules", "view-logs", "view-activity", "view-doctor", "view-debug",
             "view-updates", "view-toolupdates", "view-syscheck", "view-k8s"}
     menu = {v for items in BM.CATEGORY_UTILITIES.values() for _l, v in items}
@@ -1654,7 +1654,7 @@ async def test_sftp_host_picker_key_browse_and_remote_browser(bm, tmp_path):
 def test_lab_ssh_uses_both_ways_and_remote_names_are_clear():
     ssh = next(e for e in BM.LAB_EXERCISES if e["id"] == "ssh")
     text = " ".join(t[0] for t in ssh["tasks"])
-    assert "Set Up Key on a Host" in text and "Scan Network for SSH Hosts" in text
+    assert "➕ Add Host… › ✏️ Type the address" in text and "➕ Add Host… › 🔍 Scan my network" in text
     assert "Cancel" in text and "Create the SFTP remote automatically" in text
     rc = next(e for e in BM.LAB_EXERCISES if e["id"] == "rclone")
     text = " ".join(t[0] for t in rc["tasks"])
@@ -1853,3 +1853,90 @@ async def test_form_browse_with_notes_and_scan_select(bm):
         await pilot.pause(0.2)
         assert isinstance(app.screen, bm.NetworkScanModal)
         assert not app.screen.query_one("#ns-custom-port-row").has_class("hidden")
+
+
+def test_changed_files_keep_original_versions_and_restore(tmp_path):
+    """🗂 Before a change: the original next to the file (forever) + a copy of each version; put back with warnings."""
+    BM.FH_SETTINGS.clear()
+    rc = BM.HOME / ".config" / "rclone" / "rclone.conf"
+    rc.parent.mkdir(parents=True, exist_ok=True)
+    rc.write_text("[oldname]\ntype = sftp\nhost = nas\n")
+    assert "original kept" in BM.fh_keep(rc, "before renaming", "[newname]\ntype = sftp\nhost = nas\n")
+    beside = list(rc.parent.glob("rclone.conf.old-*"))
+    assert len(beside) == 1 and "oldname" in beside[0].read_text()
+    rc.write_text("[newname]\ntype = sftp\nhost = nas\n")
+    assert BM.fh_keep(rc, "again", rc.read_text()) == ""              # nothing to keep when nothing changes
+    BM.fh_keep(rc, "a change")
+    BM.fh_keep(rc, "a change")                                         # same content twice: one copy
+    idx = BM.fh_load()
+    vers = [v for v in idx["versions"] if v["path"] == str(rc)]
+    assert [v["kind"] for v in vers] == ["original", "before"]
+    orig, where = BM.fh_original_data(str(rc))
+    assert b"oldname" in orig
+    # a mount uses the new name: putting the original back must say it breaks
+    BM.SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    unit = BM.SYSTEMD_USER_DIR / "rclone-mount-photos.service"
+    unit.write_text("[Service]\nExecStart=rclone mount newname:/photos /mnt/photos\n")
+    info = BM.fh_impact({}, str(rc), rc.read_bytes(), orig)
+    assert any("newname" in w and "rclone-mount-photos.service" in w for w in info["warnings"])
+    assert any("oldname" in w for w in info["warnings"]) and "-[newname]" in info["diff"]
+    ok, _m = BM.fh_restore_user(str(rc), orig, 0o600)
+    assert ok and "oldname" in rc.read_text()
+    assert any(b"newname" in (BM.fh_version_data(v) or b"") for v in BM.fh_load()["versions"])  # undo-able
+    # a file backupmanager makes: its "original" is no file at all
+    s = BM.SCRIPTS_DIR / "rclone-sync-x.sh"
+    s.parent.mkdir(parents=True, exist_ok=True)
+    s.unlink(missing_ok=True)
+    BM.fh_keep(s, "new job")
+    s.write_text("echo hi\n")
+    BM.fh_keep(s, "edit")
+    assert BM.fh_original_data(str(s)) == (None, "created")
+    assert not list(s.parent.glob("rclone-sync-x.sh.old-*"))
+    assert "REMOVES" in BM.fh_impact({}, str(s), s.read_bytes(), None)["warnings"][0]
+    # time limits: copies past 30 days go, the original next to the file stays
+    idx = BM.fh_load()
+    for v in idx["versions"]:
+        v["when"] -= 40 * 86400
+    BM.fh_save(idx)
+    assert BM.fh_purge({}) >= 2 and not BM.fh_load()["versions"] and beside[0].exists()
+    # all off: nothing kept
+    BM.FH_SETTINGS.update({"orig": "none", "copies": "none"})
+    try:
+        rc.write_text("[x]\n")
+        assert BM.fh_keep(rc, "off") == ""
+    finally:
+        BM.FH_SETTINGS.clear()
+    assert ("file-history", "history") and "history" in BM.CFGBAK_CATEGORY_LABEL
+
+
+async def test_changed_files_page_and_add_host(bm):
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app._switch_to_view("view-files")
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if getattr(app, "_fh_rows", None) is not None:
+                break
+        assert app.query_one("#fh-table", bm.DataTable).row_count >= 1
+        app._fh_settings_form()
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, bm.FormModal)
+        await close_popups(app, pilot)
+        app._switch_to_view("view-ssh")
+        await pilot.pause(0.3)
+        app.query_one("#btn-ssh-add", bm.Button).press()
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, bm.ActionMenuModal)
+        await close_popups(app, pilot)
+        app._ssh_add_manual()
+        await pilot.pause(0.2)
+        assert app.screen.query_one("#f-key_file-browse", bm.Button)
+        app.screen.query_one("#f-key_file-browse", bm.Button).press()
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, bm.FolderBrowserModal)
+        await close_popups(app, pilot)
+        app.query_one("#btn-sshtab-view-ssh", bm.Button).press()       # the tab you're on: refreshes, says so
+        await pilot.pause(0.2)
+        assert app.current_view == "view-ssh"

@@ -781,6 +781,7 @@ def sync_presteps_problem(job: dict) -> str | None:
 
 def _write_user_script(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    fh_keep(path, "", content)
     # Write a new file and swap it in: rewriting in place can corrupt a bash process that is
     # still reading the old one (a running real-time job).
     tmp = path.with_name(path.name + ".tmp")
@@ -829,6 +830,7 @@ def crontab_set_entry(job_id: str, line: str | None, root: bool = False) -> tupl
         kept.append(f"{line} {tag}")
     text = "\n".join(kept).strip("\n")
     text = text + "\n" if text else ""
+    fh_keep("crontab:root" if root else "crontab:user", f"before changing the cron line of sync job {job_id}", text)
     res = subprocess.run(_crontab_cmd(root, "-"), input=text, capture_output=True, text=True)
     if res.returncode != 0:
         return False, (res.stderr or res.stdout).strip() or "crontab write failed"

@@ -123,7 +123,7 @@
             self.push_screen(ResticSnapshotsModal(
                 "🛡️ Harden SSH — no hosts yet",
                 "There are no SSH hosts to harden yet.\n\n"
-                "Use '🔍 Scan Network for SSH Hosts…' or '🔑 Set Up Key on a Host…' on this page to set up a key "
+                "Use '➕ Add Host…' on this page (type its address or scan your network) to set up a key "
                 "login to a host first. It will then appear in the hosts table — select it and press "
                 "'🛡️ Harden SSH on Selected Host…' again."))
             return
@@ -495,7 +495,8 @@
                     "view-syscheck", "view-updates"}
     COMPACT_MIN = 3      # pages with at least this many toolbar buttons get an Actions menu
     COMPACT_PIN = 0      # buttons kept on the page next to ≡ Actions — none: pages are for monitoring
-    COMPACT_PINNED: dict[str, list[str]] = {"view-lab": ["btn-lab-up", "btn-lab-open"]}
+    COMPACT_PINNED: dict[str, list[str]] = {"view-lab": ["btn-lab-up", "btn-lab-open"], "view-ssh": ["btn-ssh-add"],
+                                            "view-ssh-connect": ["btn-sshc-connect", "btn-sshc-add"]}
 
     def _compact_toolbars(self) -> None:
         """Keep each busy page tidy: a ≡ Actions… button opens a grouped menu with the less-used buttons.
@@ -691,7 +692,7 @@
 
     # Actions that work on "the selected row" ask which row first when chosen from ≡ Actions (from a row's own
     # Enter pop-out the row is already chosen). Only on pages with a single table, so the right list is used.
-    ROW_PICK_SKIP = {"btn-lab-up", "btn-lab-info", "btn-lab-down", "btn-lab-window",            # the lab table lists exercises, not labs
+    ROW_PICK_SKIP = {"btn-fh-trash", "btn-trash-files", "btn-lab-up", "btn-lab-info", "btn-lab-down", "btn-lab-window",            # the lab table lists exercises, not labs
                      "btn-ff-stop", "btn-ex-stop", "btn-up-start", "btn-up-web", "btn-hub-find",   # whole-page actions
                      "btn-edit-restic", "btn-run-restic", "btn-restic-progress", "btn-borg-run", "btn-kopia-run",
                      "btn-tar-run", "btn-borg-progress", "btn-kopia-progress", "btn-tar-progress"}
@@ -960,6 +961,8 @@
         if bid and self._handle_module_button(bid):
             return
         if bid and self._handle_trash_button(bid):
+            return
+        if bid and self._handle_fh_button(bid):
             return
         if bid and self._handle_vm_button(bid):
             return

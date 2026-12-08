@@ -250,6 +250,7 @@
         clean_name = remote_name.rstrip(":")
         prefix = _remote_prefix(remote_name)
 
+        fh_keep(rclone_config_path(), f"before deleting the rclone remote {clean_name}:")
         res = subprocess.run(
             ["rclone", "config", "delete", clean_name],
             capture_output=True,

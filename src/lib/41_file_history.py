@@ -1,0 +1,591 @@
+# --- 🗂 CHANGED FILES: originals & earlier versions of every file backupmanager changes ---
+# Before backupmanager changes a file it keeps:
+#   • the ORIGINAL — the file as it was before backupmanager ever touched it — next to it as <name>.old-<time>
+#     (only for files that existed before backupmanager; kept forever by default), and
+#   • a COPY of each earlier version in a separate folder (the "copies" folder; kept 30 days by default).
+# Both can be looked at, compared, put back and deleted on 🛟 Backups › 🗂 Changed Files. The copies folder is part
+# of the config backup. Plain files only: `cp file.old-… file` puts an original back without this program.
+FH_DIR_DEFAULT = CONFIG_DIR / "file-history"
+FH_SETTINGS: dict = {}            # the app's state["file_history"] (set at start-up); defaults below
+FH_LOCK = threading.RLock()
+FH_ORIG_MODES = {"forever": "Keep forever (recommended)", "days": "Keep for a number of days",
+                 "none": "Don't keep it next to the file"}
+FH_COPY_MODES = {"days": "Keep for a number of days (default 30)", "forever": "Keep forever",
+                 "none": "Don't keep copies (at your own risk)"}
+FH_PSEUDO = {"crontab:user": "your crontab (crontab -l)", "crontab:root": "root's crontab (sudo crontab -l)"}
+FH_CLEAN_TIMER = "backupmanager-file-history-cleanup"
+FH_TOGETHER_SECS = 120            # versions this close together count as one change
+
+
+def fh_settings(state: dict | None = None) -> dict:
+    s = (state.get("file_history") if state is not None else FH_SETTINGS) or {}
+
+    def days(key: str, default: int) -> int:
+        try:
+            return max(1, min(36500, int(s.get(key, default))))
+        except (TypeError, ValueError):
+            return default
+    orig = s.get("orig", "forever")
+    copies = s.get("copies", "days")
+    return {"orig": orig if orig in FH_ORIG_MODES else "forever", "orig_days": days("orig_days", 365),
+            "copies": copies if copies in FH_COPY_MODES else "days", "copies_days": days("copies_days", 30),
+            "dir": s.get("dir") or str(FH_DIR_DEFAULT)}
+
+
+def fh_dir(state: dict | None = None) -> Path:
+    return Path(os.path.expanduser(fh_settings(state)["dir"]))
+
+
+def fh_all_off(state: dict | None = None) -> bool:
+    s = fh_settings(state)
+    return s["orig"] == "none" and s["copies"] == "none"
+
+
+def fh_settings_text(state: dict | None = None) -> str:
+    s = fh_settings(state)
+    o = {"forever": "kept forever", "days": f"kept {s['orig_days']} days",
+         "none": "[bold red]not kept[/bold red]"}[s["orig"]]
+    c = {"forever": "kept forever", "days": f"kept {s['copies_days']} days",
+         "none": "[bold red]not kept[/bold red]"}[s["copies"]]
+    return f"Originals (next to the file, *.old-…): {o} · Copies of each version ({fh_dir(state)}): {c}"
+
+
+# ----- the index: which files, which versions -----
+def _fh_index_path() -> Path:
+    return fh_dir() / "index.json"
+
+
+def fh_load() -> dict:
+    try:
+        idx = json.loads(_fh_index_path().read_text())
+    except (OSError, ValueError):
+        idx = {}
+    idx.setdefault("files", {})
+    idx.setdefault("versions", [])
+    vdir = fh_dir() / "v"
+    idx["versions"] = [v for v in idx["versions"] if v.get("stored") is None or (vdir / v["stored"]).exists()]
+    return idx
+
+
+def fh_save(idx: dict) -> None:
+    d = fh_dir()
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+        tmp = d / "index.json.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(idx, fh, indent=1)
+        os.replace(tmp, d / "index.json")
+    except OSError:
+        pass
+
+
+def fh_label(path: str) -> str:
+    return FH_PSEUDO.get(path, path.replace(str(HOME), "~", 1) if path.startswith(str(HOME) + "/") else path)
+
+
+def _fh_is_root_path(path: str) -> bool:
+    if path == "crontab:root":
+        return True
+    if path in FH_PSEUDO:
+        return False
+    return not path.startswith(str(HOME) + "/")
+
+
+def fh_read(path: str) -> bytes | None:
+    """The file as it is now (None = it doesn't exist). Root-only files are read with `sudo -n cat`."""
+    if path in FH_PSEUDO:
+        ok, text = crontab_read(path == "crontab:root")
+        return text.encode() if ok and text.strip() else None
+    p = Path(path)
+    try:
+        return p.read_bytes()
+    except FileNotFoundError:
+        return None
+    except PermissionError:
+        r = subprocess.run(["sudo", "-n", "cat", path], capture_output=True)
+        return r.stdout if r.returncode == 0 else None
+    except OSError:
+        return None
+
+
+def _fh_mode(path: str) -> int:
+    try:
+        return os.stat(path).st_mode & 0o7777
+    except OSError:
+        return 0o644
+
+
+def _fh_tool_made(path: str) -> bool:
+    """Files backupmanager writes from a job's settings (scripts, units): there's no 'before backupmanager' original."""
+    if path in _gen_db().get("hashes", {}):
+        return True
+    p = Path(path)
+    name = p.name
+    if str(p).startswith(str(SCRIPTS_DIR) + "/") or str(p).startswith(str(ROOT_LIB_DIR) + "/"):
+        return True
+    return p.parent in (SYSTEMD_USER_DIR, Path("/etc/systemd/system")) and (
+        name.startswith(("rclone-", "backupmanager-", "restic-backup-", "rclone-tui-")) or "-backup-" in name)
+
+
+def _fh_stamp() -> str:
+    return time.strftime("%Y%m%d-%H%M%S")
+
+
+def _fh_store(idx: dict, path: str, data: bytes, kind: str, why: str) -> dict:
+    sha = hashlib.sha256(data).hexdigest()
+    vdir = fh_dir() / "v"
+    vdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(fh_dir(), 0o700)
+    vid = f"{_fh_stamp()}-{sha[:10]}"
+    n = 0
+    while (vdir / vid).exists():
+        n += 1
+        vid = f"{_fh_stamp()}-{sha[:10]}-{n}"
+    fd = os.open(vdir / vid, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    v = {"id": vid, "path": path, "when": time.time(), "why": why, "sha": sha, "size": len(data),
+         "mode": _fh_mode(path) if path not in FH_PSEUDO else 0o600, "kind": kind, "stored": vid}
+    idx["versions"].append(v)
+    return v
+
+
+def _fh_beside(path: str, root: bool) -> str:
+    """Copy the original next to the file as <name>.old-<time>. Returns the copy's path ('' when it failed)."""
+    dest = f"{path}.old-{_fh_stamp()}"
+    try:
+        if root:
+            ok = subprocess.run(["sudo", "-n", "cp", "-p", path, dest], capture_output=True).returncode == 0
+        else:
+            shutil.copy2(path, dest)
+            ok = True
+    except OSError:
+        ok = False
+    return dest if ok else ""
+
+
+def fh_keep(path, why: str = "", new: bytes | str | None = None) -> str:
+    """Call BEFORE backupmanager changes (or deletes) a file. Keeps the original and a copy of this version.
+    new: what's about to be written — nothing is kept when it's the same. Returns a short note ('' = nothing kept).
+    Never raises: keeping a copy must not stop the change itself."""
+    try:
+        return _fh_keep(str(path), why or "changed by backupmanager", new)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _fh_keep(path: str, why: str, new) -> str:
+    s = fh_settings()
+    if s["orig"] == "none" and s["copies"] == "none":
+        return ""
+    if isinstance(new, str):
+        new = new.encode()
+    name = os.path.basename(path)
+    if path.startswith(str(fh_dir()) + "/") or any(x in name for x in (".old-", ".hand-edited-", ".bak", ".tmp",
+                                                                       ".restore-tmp")):
+        return ""                 # copies of copies: no
+    data = fh_read(path)
+    with FH_LOCK:
+        idx = fh_load()
+        rec = idx["files"].get(path)
+        root = _fh_is_root_path(path)
+        if data is None:
+            if rec is None:    # backupmanager is about to create it: putting the original back = removing it
+                idx["files"][path] = {"first": time.time(), "created": True, "root": root}
+                fh_save(idx)
+            return ""
+        if new is not None and data == new:
+            return ""
+        sha = hashlib.sha256(data).hexdigest()
+        notes = []
+        if rec is None:
+            made = _fh_tool_made(path)
+            rec = idx["files"][path] = {"first": time.time(), "created": made, "root": root,
+                                        "orig_sha": None if made else sha}
+            if not made:
+                if s["orig"] != "none" and path not in FH_PSEUDO:
+                    rec["beside"] = _fh_beside(path, root)
+                    if rec["beside"]:
+                        notes.append(f"original kept as {os.path.basename(rec['beside'])}")
+                if s["copies"] != "none":
+                    _fh_store(idx, path, data, "original", "the original, before backupmanager changed it")
+                    notes.append("copy saved")
+                fh_save(idx)
+                if notes:
+                    log_activity("Changed files", f"Kept the original of {fh_label(path)}", why)
+                return "; ".join(notes)
+        if s["copies"] == "none":
+            return ""
+        last = next((v for v in reversed(idx["versions"]) if v["path"] == path), None)
+        if last and last["sha"] == sha:
+            return ""
+        _fh_store(idx, path, data, "before", why)
+        fh_save(idx)
+        return "copy saved"
+
+
+def fh_keep_many(paths, why: str) -> None:
+    for p in paths:
+        fh_keep(p, why)
+
+
+def fh_version_data(v: dict) -> bytes | None:
+    if not v.get("stored"):
+        return None
+    try:
+        return (fh_dir() / "v" / v["stored"]).read_bytes()
+    except OSError:
+        return None
+
+
+def fh_original_data(path: str, idx: dict | None = None) -> tuple[bytes | None, str]:
+    """The original (before backupmanager): (data, where from). (None, 'created') = backupmanager made the file."""
+    idx = idx or fh_load()
+    rec = idx["files"].get(path) or {}
+    if rec.get("created"):
+        return None, "created"
+    v = next((v for v in idx["versions"] if v["path"] == path and v["kind"] == "original"), None)
+    if v:
+        d = fh_version_data(v)
+        if d is not None:
+            return d, "copies folder"
+    if rec.get("beside"):
+        d = fh_read(rec["beside"])
+        if d is not None:
+            return d, rec["beside"]
+    return None, ""
+
+
+# ----- which files this page shows -----
+def fh_known_files(state: dict) -> list[dict]:
+    """Every config file backupmanager changed or manages: [{path, what, root, owner}] (owner = job title or '')."""
+    rows: dict[str, dict] = {}
+
+    def add(path: str, what: str, owner: str = "", root: bool | None = None) -> None:
+        if path and path not in rows:
+            rows[path] = {"path": path, "what": what, "owner": owner,
+                          "root": _fh_is_root_path(path) if root is None else root}
+    for kind, job in all_jobs(state):
+        try:
+            for x in job_artifacts(state, kind, job)["files"]:
+                if x["exists"] and not x["secret"]:
+                    add(x["path"], x["what"], job_title(kind, job), x["root"])
+        except Exception:  # noqa: BLE001
+            continue
+    try:
+        add(str(rclone_config_path()), "rclone remotes (rclone.conf)")
+    except Exception:  # noqa: BLE001
+        pass
+    add("/etc/fstab", "mounts at start-up (fstab)", root=True)
+    if shutil.which("crontab"):
+        add("crontab:user", "your crontab")
+    for f in autostart_rc_files():
+        if f.exists():
+            add(str(f), "shell start-up file")
+    idx = fh_load()
+    for p, rec in idx["files"].items():
+        add(p, "changed by backupmanager", root=rec.get("root"))
+    out = []
+    for p, r in rows.items():
+        vers = [v for v in idx["versions"] if v["path"] == p]
+        rec = idx["files"].get(p) or {}
+        if p not in idx["files"] and not vers and not (p in FH_PSEUDO or os.path.exists(p) or r["root"]):
+            continue
+        r.update({"versions": vers, "rec": rec, "last": max((v["when"] for v in vers), default=0)})
+        out.append(r)
+    out.sort(key=lambda r: (-r["last"], r["path"]))
+    return out
+
+
+# ----- what a restore would change, and what it would break -----
+_SYSTEMD_SECTIONS = {"Unit", "Service", "Timer", "Install", "Mount", "Automount", "Path", "Socket", "Interface",
+                     "Peer"}
+
+
+def _fh_names(path: str, text: str) -> dict[str, str]:
+    """The things a file defines that other files can use: {name: how others refer to it}."""
+    names: dict[str, str] = {}
+    base = os.path.basename(path)
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith(("#", ";")):
+            continue
+        m = re.match(r"^\[([^\]]+)\]$", s)
+        if m and m.group(1) not in _SYSTEMD_SECTIONS:
+            n = m.group(1)
+            names[n] = f"{n}:" if base == "rclone.conf" else n          # rclone remotes are used as "name:"
+            continue
+        if base == "config" and ".ssh" in path:
+            m = re.match(r"(?i)^host\s+(.+)$", s)
+            if m:
+                for h in m.group(1).split():
+                    if "*" not in h and "?" not in h:
+                        names[h] = h
+        elif base == "fstab":
+            parts = s.split()
+            if len(parts) >= 2 and parts[1].startswith("/"):
+                names[parts[1]] = parts[1]
+        elif path in FH_PSEUDO and CRON_MARK in s:
+            jid = s.rsplit(CRON_MARK, 1)[1].strip()
+            names[f"cron line of sync job {jid}"] = CRON_MARK + jid
+    return names
+
+
+def _fh_search_places(state: dict, skip: str) -> list[tuple[str, str]]:
+    """(label, path) of every file that could use a name: scripts, units, ssh config, rclone.conf."""
+    places: dict[str, str] = {}
+    for d, pats in ((SYSTEMD_USER_DIR, ("*.service", "*.timer", "*.path", "*.mount")),
+                    (SCRIPTS_DIR, ("*.sh",)), (ROOT_LIB_DIR, ("*.sh",)),
+                    (Path("/etc/systemd/system"), ("backupmanager-*", "rclone-*", "*-backup-*"))):
+        if d.is_dir():
+            for pat in pats:
+                for p in d.glob(pat):
+                    if ".old-" not in p.name and ".hand-edited-" not in p.name:
+                        places[str(p)] = fh_label(str(p))
+    for p in (SSH_DIR / "config",):
+        places[str(p)] = fh_label(str(p))
+    try:
+        places[str(rclone_config_path())] = "rclone.conf"
+    except Exception:  # noqa: BLE001
+        pass
+    for kind, job in all_jobs(state):
+        try:
+            for x in job_artifacts(state, kind, job)["files"]:
+                if not x["secret"]:
+                    places.setdefault(x["path"], fh_label(x["path"]))
+        except Exception:  # noqa: BLE001
+            pass
+    places.pop(skip, None)
+    return [(lbl, p) for p, lbl in places.items()]
+
+
+def _fh_owner(state: dict, path: str) -> str:
+    for kind, job in all_jobs(state):
+        try:
+            if any(x["path"] == path for x in job_artifacts(state, kind, job)["files"]):
+                return job_title(kind, job)
+        except Exception:  # noqa: BLE001
+            continue
+    return ""
+
+
+def fh_impact(state: dict, path: str, cur: bytes | None, new: bytes | None, when: float | None = None) -> dict:
+    """What putting `new` back in place of `cur` does: the differences, what stops working, what else changed then.
+    new None = the file is removed (backupmanager created it)."""
+    ct = (cur or b"").decode(errors="replace")
+    nt = (new or b"").decode(errors="replace")
+    diff = "".join(difflib.unified_diff(ct.splitlines(True), nt.splitlines(True), "now (will be replaced)",
+                                        "after the restore" if new is not None else "after the restore (removed)",
+                                        n=2))
+    warnings: list[str] = []
+    cur_names, new_names = _fh_names(path, ct), _fh_names(path, nt)
+    gone = {n: ref for n, ref in cur_names.items() if n not in new_names}
+    back = [n for n in new_names if n not in cur_names]
+    uses: dict[str, list[str]] = {}
+    if gone:
+        for lbl, p in _fh_search_places(state, path):
+            text = (fh_read(p) or b"").decode(errors="replace")
+            for n, ref in gone.items():
+                if ref in text:
+                    uses.setdefault(n, []).append(lbl)
+        blob = json.dumps({k: state.get(k) for k in ("mounts", "syncs", "restic_jobs", "backup_jobs", "ssh_hosts")},
+                          default=str)
+        for n, ref in gone.items():
+            if ref in blob:
+                uses.setdefault(n, []).append("backupmanager's own job settings")
+        for n, ref in gone.items():
+            who = uses.get(n)
+            if who:
+                warnings.append(f"'{n}' is in the current file but NOT in the version you're putting back. These "
+                                f"use it and will stop working (or fail to start): {', '.join(sorted(set(who)))}.")
+    if back:
+        warnings.append("These come back with the restore (they're not in the current file): " + ", ".join(back))
+    unit = Path(path).suffix in (".service", ".timer", ".path", ".mount", ".socket")
+    if new is None:
+        what = "unit" if unit else "file"
+        warnings.insert(0, f"backupmanager created this {what} — there was no file before, so putting the original "
+                           f"back REMOVES it" + (", after stopping and disabling the unit." if unit else ".")
+                        + " Anything that runs or reads it stops working.")
+        base = Path(path).name
+        for lbl, p in _fh_search_places(state, path):
+            text = (fh_read(p) or b"").decode(errors="replace")
+            if base in text or path in text:
+                warnings.append(f"{lbl} refers to {base} and will break.")
+    elif cur is None:
+        warnings.insert(0, "The file doesn't exist right now — the restore creates it again.")
+    if unit and new is not None:
+        warnings.append("It's a systemd unit: after the restore, systemd re-reads its units (daemon-reload). A "
+                        "running service keeps the old settings until it's restarted.")
+    owner = _fh_owner(state, path)
+    if owner:
+        warnings.append(f"This file belongs to {owner}. backupmanager writes it from the job's settings, so saving "
+                        "that job again replaces your restored version — tick 'keep this version' below to stop that "
+                        "(✋ the job then keeps your file).")
+    together: list[dict] = []
+    if when:
+        idx = fh_load()
+        for v in idx["versions"]:
+            if v["path"] != path and abs(v["when"] - when) <= FH_TOGETHER_SECS:
+                together.append(v)
+    if together:
+        warnings.append("These files were changed in the same step and may need to go back too, or they won't match: "
+                        + ", ".join(sorted({fh_label(v['path']) for v in together})) + ".")
+    return {"diff": diff, "warnings": warnings, "owner": owner, "together": together, "gone": list(gone),
+            "unit": unit}
+
+
+def fh_restore_steps(path: str, data: bytes | None, mode: int) -> tuple[list[list[str]], str]:
+    """Root files: the commands that put `data` back (shown and run in the terminal). Returns (steps, temp file)."""
+    unit = Path(path).suffix in (".service", ".timer", ".path", ".mount", ".socket")
+    if path == "crontab:root":
+        tmp = fh_dir() / f"restore-{_fh_stamp()}.txt"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data or b"")
+        return [["sudo", "crontab", "-u", "root", str(tmp)]], str(tmp)
+    if data is None:
+        steps = []
+        if unit:
+            steps.append(["sudo", "systemctl", "disable", "--now", Path(path).name])
+        steps.append(["sudo", "rm", "-f", path])
+        if unit:
+            steps.append(["sudo", "systemctl", "daemon-reload"])
+        return steps, ""
+    fh_dir().mkdir(parents=True, exist_ok=True)
+    tmp = fh_dir() / f"restore-{_fh_stamp()}-{Path(path).name}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    steps = [["sudo", "install", "-D", "-m", f"{mode & 0o7777:o}", "-o", "root", "-g", "root", str(tmp), path]]
+    if unit:
+        steps.append(["sudo", "systemctl", "daemon-reload"])
+    return steps, str(tmp)
+
+
+def fh_restore_user(path: str, data: bytes | None, mode: int) -> tuple[bool, str]:
+    """Put a user file (or your crontab) back. The current version is kept first, so this can be undone."""
+    fh_keep(path, "before putting an earlier version back", data)
+    unit = Path(path).suffix in (".service", ".timer", ".path", ".mount", ".socket")
+    try:
+        if path == "crontab:user":
+            r = subprocess.run(["crontab", "-"], input=(data or b"").decode(errors="replace"), capture_output=True,
+                               text=True)
+            return r.returncode == 0, (r.stderr or "Your crontab was put back.").strip()
+        p = Path(path)
+        if data is None:
+            if unit:
+                run_systemctl_user("disable", "--now", p.name)
+            p.unlink(missing_ok=True)
+            if unit:
+                run_systemctl_user("daemon-reload")
+            return True, f"Removed {fh_label(path)}" + (" (stopped and disabled first)." if unit else ".")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".restore-tmp")
+        tmp.write_bytes(data)
+        tmp.chmod(mode & 0o7777 or 0o644)
+        os.replace(tmp, p)
+        if unit:
+            run_systemctl_user("daemon-reload")
+        return True, f"Put back {fh_label(path)}."
+    except OSError as e:
+        return False, f"Couldn't write {fh_label(path)}: {e.strerror or e}"
+
+
+# ----- deleting copies and originals, and the time limits -----
+def fh_delete_version(v: dict) -> None:
+    with FH_LOCK:
+        idx = fh_load()
+        idx["versions"] = [x for x in idx["versions"] if x["id"] != v["id"]]
+        if v.get("stored"):
+            (fh_dir() / "v" / v["stored"]).unlink(missing_ok=True)
+        fh_save(idx)
+
+
+def fh_delete_beside(path: str) -> tuple[bool, str]:
+    with FH_LOCK:
+        idx = fh_load()
+        rec = idx["files"].get(path) or {}
+        b = rec.get("beside")
+        if not b:
+            return True, "No original is kept next to this file."
+        if rec.get("root"):
+            ok = subprocess.run(["sudo", "-n", "rm", "-f", b], capture_output=True).returncode == 0
+        else:
+            try:
+                Path(b).unlink(missing_ok=True)
+                ok = True
+            except OSError:
+                ok = False
+        if ok:
+            rec["beside"] = ""
+            rec["beside_deleted"] = time.time()
+            fh_save(idx)
+        return ok, (f"Deleted {b}." if ok else f"Couldn't delete {b} (root file — sudo needed).")
+
+
+def fh_purge(state: dict | None = None) -> int:
+    """Clear copies and originals that are past their time limit. Returns how many went."""
+    s = fh_settings(state)
+    n = 0
+    now = time.time()
+    with FH_LOCK:
+        idx = fh_load()
+        if s["copies"] == "days":
+            limit = now - s["copies_days"] * 86400
+            keep = []
+            for v in idx["versions"]:
+                if v["when"] < limit:
+                    if v.get("stored"):
+                        (fh_dir() / "v" / v["stored"]).unlink(missing_ok=True)
+                    n += 1
+                else:
+                    keep.append(v)
+            idx["versions"] = keep
+        fh_save(idx)
+        paths = [p for p, r in idx["files"].items() if r.get("beside") and (
+            s["orig"] == "none" or (s["orig"] == "days" and r.get("first", now) < now - s["orig_days"] * 86400))]
+    for p in paths:
+        ok, _m = fh_delete_beside(p)
+        n += ok
+    return n
+
+
+def fh_install_timer(state: dict) -> tuple[bool, str]:
+    """A plain user timer that clears copies past their time limit, even when backupmanager isn't opened."""
+    s = fh_settings(state)
+    svc = SYSTEMD_USER_DIR / f"{FH_CLEAN_TIMER}.service"
+    tmr = SYSTEMD_USER_DIR / f"{FH_CLEAN_TIMER}.timer"
+    script = SCRIPTS_DIR / f"{FH_CLEAN_TIMER}.sh"
+    if s["copies"] != "days":
+        run_systemctl_user("disable", "--now", f"{FH_CLEAN_TIMER}.timer")
+        for f in (svc, tmr, script):
+            f.unlink(missing_ok=True)
+        run_systemctl_user("daemon-reload")
+        return True, "No automatic clean-up of copies (" + ("kept forever)." if s["copies"] == "forever"
+                                                            else "copies are off).")
+    v = shlex.quote(str(fh_dir() / "v"))
+    try:
+        SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("#!/bin/bash\n# Auto-generated by backupmanager: deletes copies of changed files older "
+                          f"than {s['copies_days']} days.\n# The originals next to the files (*.old-…) are NOT "
+                          "touched by this script.\n"
+                          f"[ -d {v} ] && find {v} -type f -mtime +{s['copies_days'] - 1} -delete\nexit 0\n")
+        script.chmod(0o700)
+        svc.write_text(f"[Unit]\nDescription=backupmanager: delete copies of changed files older than "
+                       f"{s['copies_days']} days\n\n[Service]\nType=oneshot\nExecStart=/bin/bash {script}\n")
+        tmr.write_text("[Unit]\nDescription=backupmanager: delete old copies of changed files\n\n[Timer]\n"
+                       "OnStartupSec=3min\nOnCalendar=daily\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n")
+    except OSError as e:
+        return False, f"Couldn't write the clean-up timer: {e.strerror}"
+    run_systemctl_user("daemon-reload")
+    ok, out = run_systemctl_user("enable", "--now", f"{FH_CLEAN_TIMER}.timer")
+    return ok, (f"Clean-up timer on: copies older than {s['copies_days']} days are deleted daily." if ok else out)
+
+
+def fh_version_line(v: dict) -> str:
+    kind = {"original": "🟢 original (before backupmanager)", "before": "before a change",
+            "manual": "saved by you", "restore": "before a restore"}.get(v["kind"], v["kind"])
+    return f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(v['when']))} · {kind} · {v['size']} bytes · {v['why'][:60]}"

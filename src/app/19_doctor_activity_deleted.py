@@ -704,6 +704,9 @@
             return True
         if not bid.startswith("btn-trash-"):
             return False
+        if bid == "btn-trash-files":
+            self._switch_to_view("view-files")
+            return True
         if bid == "btn-trash-all":
             self._trash_filter = None
             self._trash_refresh()

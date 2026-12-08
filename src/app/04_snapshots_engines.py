@@ -180,6 +180,7 @@
             "home-remotes": ("", "Remote", "Type", "Status", "Checked"),
             "mods-table": ("Plugin", "Status", "Programs it uses (installed?)", "Comes from"),
             "trash-table": ("Deleted", "What", "Name", "Files kept"),
+            "fh-table": ("File", "What it is / used by", "Original (before backupmanager)", "Copies", "Last copy"),
             "act-table": ("When", "Area", "What changed", "Saved copy"),
             "doctor-table": ("", "Job", "Problem", "Fix"),
             "ff-table": ("Name", "Backed up", "Size", "Modified", "Job", "Folder"),

@@ -254,6 +254,36 @@ restore commands — what you'd need if this computer were gone.
 The log keeps the newest 2000 lines; the settings copies the newest 200. Press **Ctrl+P** anywhere to jump
 to any page or button by typing part of its name.
 """,
+    "view-files": """
+# 🗂 Changed Files: Originals & Earlier Versions
+
+The idea: backupmanager should never leave you unable to go back. So **before it changes one of your files** —
+/etc/fstab, rclone.conf, your crontab, a shell start-up file, a job's script or systemd unit — it keeps:
+
+* **The original** — the file as it was *before backupmanager ever touched it* — right next to the file, as
+  `<name>.old-<date-time>`. Kept **forever** by default. This is how you put your computer back the way it was
+  before you used this program. (Files that backupmanager itself created have no original: putting the
+  "original" back removes them.)
+* **A copy of each version** in a separate folder (`~/.config/backupmanager/file-history` unless you choose
+  another one). Kept **30 days** by default. The copies are part of the 💾 Config Backup.
+
+**Enter on a file** to look at it, see its versions, compare one with the file as it is now, put one back,
+save a copy now, or delete copies.
+
+**Putting a version back** first shows you the differences and what may break. An example: you renamed an rclone
+remote, and backupmanager changed your mount's systemd service to the new name. If you now put back the
+*original* rclone.conf (with the old name), the mount would point at a remote that no longer exists — so you're
+told which files use the new name. Files changed in the same step can be put back together. The file as it is
+now is saved first, so a put-back can be undone too.
+
+**⚙ Keep Settings** — originals: forever / a number of days / not at all; copies: a number of days / forever /
+not at all; and where the copies go. Turning these off is **at your own risk**: it's strongly recommended to
+keep both. A small daily timer (`backupmanager-file-history-cleanup`) deletes copies past their time — the
+originals next to your files are never touched by it.
+
+Without this program: the originals are plain files next to yours (`sudo cp /etc/fstab.old-… /etc/fstab`), and
+the copies are plain files in the copies folder (`index.json` there says which file each one is).
+""",
     "view-docker": """
 # Docker
 
@@ -610,10 +640,15 @@ The SSH page has four tabs along its top: 🔑 Hosts & Keys · 🖥 Sessions & R
 
 Sets up passwordless SSH logins (used by rclone SFTP remotes, Borg over `ssh://` and Restic `sftp:`).
 
-1. **🔍 Scan Network for SSH Hosts…** — finds SSH servers on your network; tick one or several.
-   Or **🔑 Set Up Key on a Host…** to type one in.
-2. You log in once with the host's password; your public key is installed and a key login is
-   tested. You're then offered an rclone SFTP remote for the host.
+1. **➕ Add Host…** — one button, two ways:
+   * **✏️ Type the address** (IP or name), the user and port, and the key file (📂 Browse). Then choose:
+     set up the key login now (copies your key, asks the host's password once), *my key already works* (just
+     tests it), or only add it to the list.
+   * **🔍 Scan my network** — finds SSH servers on your network; tick one or several (you can also type
+     extra hosts there).
+2. When a key is set up, a key login is tested. You're then offered an rclone SFTP remote for the host.
+
+The tabs along the top switch between the SSH pages; pressing the tab you're on refreshes it.
 
 Also here: generate or copy keys, **Test Connection**, **Open SSH Session**, **Forget Host**, and
 **🛡️ Harden SSH on Selected Host** — key-only login (optionally with password exceptions for given

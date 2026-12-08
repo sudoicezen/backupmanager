@@ -5,7 +5,7 @@
         "app": "⚙️ App settings", "secrets": "🔑 Repo passwords", "kopia": "📦 Kopia config",
         "rclone": "☁️ rclone remotes", "units": "🧩 User units", "scripts": "📜 Scripts",
         "ssh": "🖧 SSH config", "sshkeys": "🔐 SSH keys", "system": "🛡️ System (root)",
-        "reference": "📄 Reference only",
+        "reference": "📄 Reference only", "history": "🗂 Changed files",
     }
 
     def _compose_cfgbak_pane(self) -> ComposeResult:

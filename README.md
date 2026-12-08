@@ -361,6 +361,12 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.68
+
+- **Alerts moved to ⚙️ System:** **🔔 Alerts & Notifications** (Discord channels, who alerts where, email,
+  ntfy…) is now at the top of ⚙️ System, next to **🚨 OS Error Alerts** — all alert settings in one place.
+  (It was under 🛟 Backups.)
+
 ### 2026.12.08.67
 
 - **Fix: ✏️ Rename crashed** (`KeyError: 'name'`) when you had any sync job — sync jobs are known by their id,

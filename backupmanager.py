@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.08.67"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.08.68"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -293,7 +293,6 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("🚑 Disaster Recovery Rehearsal (sandbox VM)", "view-rehearsal"),
         ("🔐 Security Check: Missing Safeguards", "view-seccheck"),
         ("🔒 Ransomware Protection: Can My Backups Be Deleted?", "view-ransom"),
-        ("🔔 Notifications & Backup Alerts", "view-notify"),
         ("📅 Schedule: When Everything Runs (and Clashes)", "view-schedule"),
         ("🌐 All My Computers: Backup Status", "view-fleet"),
         ("💾 Config Backup & Restore (reinstall / new PC)", "view-cfgbak"),
@@ -346,12 +345,13 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("Plugins: Install, Turn On / Off & Remove", "view-modules"),
     ],
     "cat-system": [
+        ("🔔 Alerts & Notifications: Discord, Email, ntfy", "view-notify"),
+        ("🚨 OS Error Alerts: Disks, Pools, Services", "view-osalerts"),
         ("🚦 Uptime Monitor: Containers, VMs, Services & Sites", "view-uptime"),
         ("Live Service & Sync Logs", "view-logs"),
         ("🕘 Activity Log: What Changed (and Undo)", "view-activity"),
         ("🩺 Setup Doctor: Is Everything Still Wired Up?", "view-doctor"),
         ("🐞 Debug Report & Debug Mode (send me what went wrong)", "view-debug"),
-        ("OS Error Alerts: Disks, Pools, Services", "view-osalerts"),
         ("Check for Updates (and Uninstall)", "view-updates"),
         ("Tool Updates (rclone, restic, ZFS…)", "view-toolupdates"),
         ("System Check: Packages & Warnings", "view-syscheck"),

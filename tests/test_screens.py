@@ -1002,7 +1002,9 @@ def test_menu_regrouped_without_duplicates():
     cats = dict(BM.MENU_CATEGORIES)
     assert "🛟 Backups" in cats and "🧰 Backup Tools" in cats and "💾 Storage" in cats
     backup = [v for _l, v in BM.CATEGORY_UTILITIES["cat-backup"]]
-    assert backup[0] == "view-backups" and {"view-notify", "view-schedule", "view-cfgbak", "view-trash"} <= set(backup)
+    assert backup[0] == "view-backups" and {"view-schedule", "view-cfgbak", "view-trash"} <= set(backup)
+    system = [v for _l, v in BM.CATEGORY_UTILITIES["cat-system"]]
+    assert system[:2] == ["view-notify", "view-osalerts"]          # all alert settings in one place
     assert {"view-restic", "view-borg", "view-servers"} <= {v for _l, v in BM.CATEGORY_UTILITIES["cat-tools"]}
 
 

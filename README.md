@@ -361,6 +361,13 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.67
+
+- **Fix: ✏️ Rename crashed** (`KeyError: 'name'`) when you had any sync job — sync jobs are known by their id,
+  and the "is this name already taken?" check didn't expect that. The same check also crashed ✂️ splitting a
+  destination off a Restic job and the quick "back up my files" setup; the recovery guide could crash on a sync
+  job with a pre-sync step. All fixed; a new name is now also checked against sync job names.
+
 ### 2026.12.08.66
 
 - Behind the scenes: the units installed as root — migrated Backrest plans with their checks and restore

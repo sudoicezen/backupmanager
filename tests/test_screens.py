@@ -2155,3 +2155,28 @@ def test_root_systemd_units_pass_systemd_analyze(monkeypatch, tmp_path):
         f.write_text(t)
     ours = _verify_units(made, False, tmp_path)
     assert not ours, "\n".join(ours)
+
+
+async def test_rename_with_a_sync_job_around(bm):
+    """Sync jobs have an 'id', not a 'name': Rename (and the other 'is this name taken?' checks) crashed on them."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.5)
+        await close_popups(app, pilot)
+        plan = dict(_br_plan("backblaze", "/repos/b"), name="backblaze")
+        app.state["backrest_jobs"] = [plan]
+        app.state["syncs"] = [{"id": "photos", "source": "/tmp/a", "dest": "/tmp/b", "mode": "oneway",
+                               "trigger": "manual"}]
+        assert {"backblaze", "photos"} <= bm.taken_job_names(app.state)
+        app._rename_job("backrest", plan)
+        await pilot.pause(0.3)
+        m = app.screen
+        assert isinstance(m, bm.FormModal)
+        m.query_one("#f-new", bm.Input).value = "photos"               # a sync job's name: refused
+        m.query_one("#form-ok", bm.Button).press()
+        await pilot.pause(0.3)
+        assert app.screen is m
+        m.query_one("#f-new", bm.Input).value = "b2-offsite"
+        m.query_one("#form-ok", bm.Button).press()
+        await pilot.pause(0.3)
+        assert plan["plan_id"] == "b2-offsite"

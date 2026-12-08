@@ -14,6 +14,13 @@ def all_jobs(state: dict) -> list[tuple[str, dict]]:
             [("cfgbak", j) for j in state.get("cfgbak_jobs", [])])
 
 
+def taken_job_names(state: dict) -> set[str]:
+    """Every name a job already uses — a new or renamed job must pick another. (Sync jobs are known by 'id',
+    Backrest plans by 'plan_id' and 'name', the rest by 'name'.)"""
+    jobs = [j for _k, j in all_jobs(state)] + state.get("pbs_jobs", []) + state.get("replications", [])
+    return {n for j in jobs for n in (j.get("plan_id"), j.get("name"), j.get("id")) if n}
+
+
 def job_title(kind: str, job: dict) -> str:
     name = job.get("plan_id") or job.get("label") or job.get("name") or job.get("id") or "?"
     return {"restic": "Restic job", "borg": "Borg job", "kopia": "Kopia job", "tar": "tar job",

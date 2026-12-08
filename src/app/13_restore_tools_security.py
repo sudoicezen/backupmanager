@@ -639,7 +639,7 @@
         else:
             sources = [os.path.expanduser(v["what_path"].strip()).rstrip("/") or "/"]
         repo = os.path.expanduser(v["where_path"].strip()) if v["where"] == "__custom" else v["where"]
-        names = {j["name"] for _k, j in all_jobs(self.state)}
+        names = taken_job_names(self.state)
         name = "my-files"
         n = 2
         while name in names:

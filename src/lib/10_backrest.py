@@ -951,7 +951,7 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
             items.append(("cmd", "docker compose up -d <its database service>; sleep 15\n" + db_load_bash(
                 ["docker"], st["container"], st["type"], st.get("user") or "", f"{st['folder']}/<newest>.sql.gz")))
         sec.append(("Containers & databases", items))
-    vms = [(j.get("plan_id") or j["name"], st) for _k, j in all_jobs(state) for st in j.get("pre_steps") or []
+    vms = [(j.get("plan_id") or j.get("name") or j.get("label") or j.get("id"), st) for _k, j in all_jobs(state) for st in j.get("pre_steps") or []
            if st.get("type") == "vm"]
     if vms:
         sec.append(("Virtual machines", [

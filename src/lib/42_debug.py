@@ -312,7 +312,7 @@ def br_unschedule(job: dict) -> None:
 def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
     """Take destination idx (1-based, >1) out of a restic job as its own job again. Returns the new job."""
     r = job["extra_repos"].pop(idx - 2)
-    names = {j["name"] for _k, j in all_jobs(state)}
+    names = taken_job_names(state)
     name = r.get("merged_from") or f"{job['name']}-{idx}"
     base, n = name, 2
     while name in names:

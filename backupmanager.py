@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.08.66"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.08.67"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3831,7 +3831,7 @@ def recovery_sheet(state: dict) -> list[tuple[str, list]]:
             items.append(("cmd", "docker compose up -d <its database service>; sleep 15\n" + db_load_bash(
                 ["docker"], st["container"], st["type"], st.get("user") or "", f"{st['folder']}/<newest>.sql.gz")))
         sec.append(("Containers & databases", items))
-    vms = [(j.get("plan_id") or j["name"], st) for _k, j in all_jobs(state) for st in j.get("pre_steps") or []
+    vms = [(j.get("plan_id") or j.get("name") or j.get("label") or j.get("id"), st) for _k, j in all_jobs(state) for st in j.get("pre_steps") or []
            if st.get("type") == "vm"]
     if vms:
         sec.append(("Virtual machines", [
@@ -24351,6 +24351,13 @@ def all_jobs(state: dict) -> list[tuple[str, dict]]:
             [("cfgbak", j) for j in state.get("cfgbak_jobs", [])])
 
 
+def taken_job_names(state: dict) -> set[str]:
+    """Every name a job already uses — a new or renamed job must pick another. (Sync jobs are known by 'id',
+    Backrest plans by 'plan_id' and 'name', the rest by 'name'.)"""
+    jobs = [j for _k, j in all_jobs(state)] + state.get("pbs_jobs", []) + state.get("replications", [])
+    return {n for j in jobs for n in (j.get("plan_id"), j.get("name"), j.get("id")) if n}
+
+
 def job_title(kind: str, job: dict) -> str:
     name = job.get("plan_id") or job.get("label") or job.get("name") or job.get("id") or "?"
     return {"restic": "Restic job", "borg": "Borg job", "kopia": "Kopia job", "tar": "tar job",
@@ -25615,7 +25622,7 @@ def br_unschedule(job: dict) -> None:
 def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
     """Take destination idx (1-based, >1) out of a restic job as its own job again. Returns the new job."""
     r = job["extra_repos"].pop(idx - 2)
-    names = {j["name"] for _k, j in all_jobs(state)}
+    names = taken_job_names(state)
     name = r.get("merged_from") or f"{job['name']}-{idx}"
     base, n = name, 2
     while name in names:
@@ -36802,7 +36809,7 @@ class BackupManagerApp(App):
         else:
             sources = [os.path.expanduser(v["what_path"].strip()).rstrip("/") or "/"]
         repo = os.path.expanduser(v["where_path"].strip()) if v["where"] == "__custom" else v["where"]
-        names = {j["name"] for _k, j in all_jobs(self.state)}
+        names = taken_job_names(self.state)
         name = "my-files"
         n = 2
         while name in names:
@@ -37830,8 +37837,7 @@ class BackupManagerApp(App):
     # ----- ✏️ rename -----
     def _rename_job(self, kind: str, job: dict) -> None:
         old = job.get("plan_id") if kind == "backrest" else job["name"]
-        taken = {j.get("plan_id") or j["name"] for _k, j in all_jobs(self.state)} | \
-            {j["name"] for j in self.state.get("pbs_jobs", []) + self.state.get("replications", [])}
+        taken = taken_job_names(self.state) - {job.get("plan_id"), job.get("name")}   # (its own names are fine)
         fields = [
             {"kind": "note", "value": (f"[bold]{old}[/bold] — the new name is used for its script, timer, logs and "
                                        "password file. Its backups stay exactly where they are and keep their "

@@ -160,8 +160,7 @@
     # ----- ✏️ rename -----
     def _rename_job(self, kind: str, job: dict) -> None:
         old = job.get("plan_id") if kind == "backrest" else job["name"]
-        taken = {j.get("plan_id") or j["name"] for _k, j in all_jobs(self.state)} | \
-            {j["name"] for j in self.state.get("pbs_jobs", []) + self.state.get("replications", [])}
+        taken = taken_job_names(self.state) - {job.get("plan_id"), job.get("name")}   # (its own names are fine)
         fields = [
             {"kind": "note", "value": (f"[bold]{old}[/bold] — the new name is used for its script, timer, logs and "
                                        "password file. Its backups stay exactly where they are and keep their "

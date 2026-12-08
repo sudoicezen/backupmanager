@@ -75,19 +75,8 @@
                     self.set_status(f"⚠️ Not installed: {', '.join(m['id'] for m in missing)} "
                                     "(the flashing button in the top bar shows this again).")
                 return
-            ok = True
             with self.suspend():
-                for cmd in steps:
-                    print(f"\n>>> Running: {shlex.join(cmd)}\n", flush=True)
-                    try:
-                        rc = subprocess.run(cmd).returncode
-                    except OSError as e:
-                        print(f"!!! {e}")
-                        rc = 127
-                    if rc != 0:
-                        print(f"\n!!! That command failed (exit {rc}); stopping here.")
-                        ok = False
-                        break
+                ok = run_admin_steps(steps)
                 try:
                     input("\nPress Enter to return to Backup Manager...")
                 except EOFError:

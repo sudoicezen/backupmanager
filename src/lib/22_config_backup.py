@@ -138,7 +138,7 @@ pkg_install() {   # pkg_install name… (best effort, one at a time so one missi
 need() {   # need COMMAND PACKAGE — install if missing
     command -v "$1" >/dev/null 2>&1 && return 0
     say "   $1 isn't installed — installing $2…"
-    [ "$PM" = apt-get ] && [ -z "$APT_UPDATED" ] && { asroot apt-get update -qq; APT_UPDATED=1; }
+    [ "$PM" = apt-get ] && [ -z "$APT_UPDATED" ] && { asroot apt-get update -qq || say "   ⚠️ refreshing the package lists failed (a broken package source?) — trying anyway"; APT_UPDATED=1; }
     pkg_install "$2"
     command -v "$1" >/dev/null 2>&1
 }

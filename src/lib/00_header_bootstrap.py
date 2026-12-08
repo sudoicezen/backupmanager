@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.08.68"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.08.69"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -106,8 +106,15 @@ def _bootstrap_textual() -> None:
     py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}-venv"
     venv_install: list[list[str]] = []
     if shutil.which("apt-get"):
-        venv_install = [
-            ["sudo", "apt-get", "update"],
+        # Refresh the package lists only when they're over a day old (each command runs even if one fails,
+        # so a broken package source can't stop the install).
+        try:
+            import time as _t
+            _fresh = any(Path("/var/lib/apt/lists").glob("*_Packages*")) and \
+                _t.time() - Path("/var/lib/apt/lists").stat().st_mtime < 86400
+        except OSError:
+            _fresh = False
+        venv_install = ([] if _fresh else [["sudo", "apt-get", "update"]]) + [
             ["sudo", "apt-get", "install", "-y", py_ver, "python3-venv"],
         ]
     elif shutil.which("dnf"):

@@ -98,8 +98,8 @@ def install_plan(missing: list[dict], family: str | None = None) -> tuple[list[l
         notes.insert(0, "rclone, restic, borg, inotify-tools and the clipboard tools come from EPEL "
                      "(Extra Packages for Enterprise Linux), so it's enabled first.")
     if repo_pkgs:
-        if pm_name == "apt":
-            steps.append(["sudo", "apt-get", "update"])
+        if pm_name == "apt" and not apt_lists_fresh():   # refreshed in the last day: no need (and a broken
+            steps.append(["sudo", "apt-get", "update"])   # source can't hold up the install: run_admin_steps)
         if pm_name == "pacman":
             steps.append(["sudo", "pacman", "-S", "--needed", "--noconfirm", *repo_pkgs])
         else:
@@ -203,3 +203,99 @@ def scan_dependencies(dep_ids: list[str] | None = None) -> list[dict]:
     return results
 
 
+
+
+# --- Package lists: refresh only when old, and never let a failed refresh stop an install ---
+PKG_LISTS_MAX_AGE = 24 * 3600                  # older than this → refresh before installing
+PKG_REFRESH_STAMP = CONFIG_DIR / "pkg-lists-refreshed"
+_REFRESH_CMDS = (("apt-get", "update"), ("apt", "update"), ("nala", "update"), ("dnf", "makecache"),
+                 ("zypper", "refresh"), ("apk", "update"))
+PKG_REFRESH_FAILED = (
+    "⚠️ Refreshing the package lists didn't fully work. That usually means ONE package source is broken — often a "
+    "third-party repository whose signing key expired or whose address is gone. The other sources were refreshed, "
+    "so this carries on: the install below uses the lists you have.")
+
+
+def apt_lists_fresh(max_age: int = PKG_LISTS_MAX_AGE) -> bool:
+    """Were apt's package lists refreshed recently (by anyone: apt, nala, the system's daily job, or us)?"""
+    lists = Path("/var/lib/apt/lists")
+    try:
+        if not any(lists.glob("*_Packages*")):
+            return False                      # never refreshed (a fresh install / container): refresh first
+    except OSError:
+        return False
+    times = []
+    for p in (lists, Path("/var/lib/apt/periodic/update-success-stamp"), PKG_REFRESH_STAMP):
+        with contextlib.suppress(OSError):
+            times.append(p.stat().st_mtime)
+    return bool(times) and time.time() - max(times) < max_age
+
+
+def is_refresh_step(cmd: list[str]) -> bool:
+    c = [x for x in (cmd[1:] if cmd[:1] == ["sudo"] else cmd) if not x.startswith("-")]
+    return tuple([os.path.basename(x) for x in c[:1]] + c[1:2]) in _REFRESH_CMDS
+
+
+def _run_shown(cmd: list[str]) -> tuple[int, list[str]]:
+    """Run a command with its output shown as it comes; also return the lines that name a broken source."""
+    bad = []
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    except OSError as e:
+        print(f"!!! {e}")
+        return 127, []
+    for line in p.stdout:
+        print(line, end="", flush=True)
+        if re.match(r"^(E:|Err:|W: .*(NO_PUBKEY|EXPKEYSIG|not signed|Failed to fetch))", line.strip()):
+            bad.append(line.strip())
+    return p.wait(), bad
+
+
+def run_admin_steps(steps: list[list[str]], label: str = ">>> Running:") -> bool:
+    """Run root commands in the terminal, in order, stopping at the first one that fails — except a package-list
+    refresh: if that fails, say which source is broken and carry on. If an apt install fails and the lists weren't
+    refreshed in this run, refresh them and try it once more. True = everything worked."""
+    refreshed = False
+
+    def refresh(cmd: list[str]) -> None:
+        nonlocal refreshed
+        refreshed = True
+        rc, bad = _run_shown(cmd)
+        with contextlib.suppress(OSError):
+            PKG_REFRESH_STAMP.parent.mkdir(parents=True, exist_ok=True)
+            PKG_REFRESH_STAMP.touch()        # don't refresh again for a day, worked or not
+        if rc != 0:
+            print("\n" + PKG_REFRESH_FAILED)
+            if bad:
+                print("The broken source(s):\n  " + "\n  ".join(dict.fromkeys(bad)))
+            print("To fix it later: correct or remove that source (in /etc/apt/sources.list.d/ on Debian / "
+                  "Ubuntu), then refresh again.\n", flush=True)
+
+    for cmd in steps:
+        print(f"\n{label} {shlex.join(cmd)}\n", flush=True)
+        if is_refresh_step(cmd):
+            refresh(cmd)
+            continue
+        try:
+            rc = subprocess.run(cmd).returncode
+        except OSError as e:
+            print(f"!!! {e}")
+            rc = 127
+        prog = [os.path.basename(x) for x in cmd[:2]]
+        apt_install = "apt-get" in prog and "install" in cmd
+        if rc != 0 and apt_install and not refreshed:
+            print("\nThat didn't work — the package lists may be out of date. Refreshing them and trying once "
+                  "more…\n", flush=True)
+            apt = next(x for x in cmd[:2] if os.path.basename(x) == "apt-get")
+            up = (["sudo"] if cmd[:1] == ["sudo"] else []) + [apt, "update"]
+            print(f"{label} {shlex.join(up)}\n", flush=True)
+            refresh(up)
+            print(f"\n{label} {shlex.join(cmd)}\n", flush=True)
+            try:
+                rc = subprocess.run(cmd).returncode
+            except OSError:
+                rc = 127
+        if rc != 0:
+            print(f"\n!!! That command failed (exit {rc}); stopping here.")
+            return False
+    return True

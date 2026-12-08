@@ -609,8 +609,7 @@
             self.set_status("No supported package manager found.")
             return
         with self.suspend():
-            print(f"\n>>> Running: {shlex.join(cmd)}\n", flush=True)
-            subprocess.run(cmd)
+            run_admin_steps([cmd])
             try:
                 input("\nPress Enter to return to backupmanager… ")
             except EOFError:
@@ -651,19 +650,8 @@
         names = ", ".join(r["label"] for r in actionable if not r.get("blocked")) or "rclone"
 
         def go() -> None:
-            ok = True
             with self.suspend():
-                for cmd in steps:
-                    print(f"\n>>> Running: {shlex.join(cmd)}\n", flush=True)
-                    try:
-                        rc = subprocess.run(cmd).returncode
-                    except OSError as e:
-                        print(f"!!! {e}")
-                        rc = 127
-                    if rc != 0:
-                        print(f"\n!!! That command failed (exit {rc}); stopping here.")
-                        ok = False
-                        break
+                ok = run_admin_steps(steps)
                 try:
                     input("\nPress Enter to return to backupmanager… ")
                 except EOFError:

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.08.68"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.08.69"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -106,8 +106,15 @@ def _bootstrap_textual() -> None:
     py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}-venv"
     venv_install: list[list[str]] = []
     if shutil.which("apt-get"):
-        venv_install = [
-            ["sudo", "apt-get", "update"],
+        # Refresh the package lists only when they're over a day old (each command runs even if one fails,
+        # so a broken package source can't stop the install).
+        try:
+            import time as _t
+            _fresh = any(Path("/var/lib/apt/lists").glob("*_Packages*")) and \
+                _t.time() - Path("/var/lib/apt/lists").stat().st_mtime < 86400
+        except OSError:
+            _fresh = False
+        venv_install = ([] if _fresh else [["sudo", "apt-get", "update"]]) + [
             ["sudo", "apt-get", "install", "-y", py_ver, "python3-venv"],
         ]
     elif shutil.which("dnf"):
@@ -1100,8 +1107,8 @@ def install_plan(missing: list[dict], family: str | None = None) -> tuple[list[l
         notes.insert(0, "rclone, restic, borg, inotify-tools and the clipboard tools come from EPEL "
                      "(Extra Packages for Enterprise Linux), so it's enabled first.")
     if repo_pkgs:
-        if pm_name == "apt":
-            steps.append(["sudo", "apt-get", "update"])
+        if pm_name == "apt" and not apt_lists_fresh():   # refreshed in the last day: no need (and a broken
+            steps.append(["sudo", "apt-get", "update"])   # source can't hold up the install: run_admin_steps)
         if pm_name == "pacman":
             steps.append(["sudo", "pacman", "-S", "--needed", "--noconfirm", *repo_pkgs])
         else:
@@ -1205,6 +1212,102 @@ def scan_dependencies(dep_ids: list[str] | None = None) -> list[dict]:
     return results
 
 
+
+
+# --- Package lists: refresh only when old, and never let a failed refresh stop an install ---
+PKG_LISTS_MAX_AGE = 24 * 3600                  # older than this → refresh before installing
+PKG_REFRESH_STAMP = CONFIG_DIR / "pkg-lists-refreshed"
+_REFRESH_CMDS = (("apt-get", "update"), ("apt", "update"), ("nala", "update"), ("dnf", "makecache"),
+                 ("zypper", "refresh"), ("apk", "update"))
+PKG_REFRESH_FAILED = (
+    "⚠️ Refreshing the package lists didn't fully work. That usually means ONE package source is broken — often a "
+    "third-party repository whose signing key expired or whose address is gone. The other sources were refreshed, "
+    "so this carries on: the install below uses the lists you have.")
+
+
+def apt_lists_fresh(max_age: int = PKG_LISTS_MAX_AGE) -> bool:
+    """Were apt's package lists refreshed recently (by anyone: apt, nala, the system's daily job, or us)?"""
+    lists = Path("/var/lib/apt/lists")
+    try:
+        if not any(lists.glob("*_Packages*")):
+            return False                      # never refreshed (a fresh install / container): refresh first
+    except OSError:
+        return False
+    times = []
+    for p in (lists, Path("/var/lib/apt/periodic/update-success-stamp"), PKG_REFRESH_STAMP):
+        with contextlib.suppress(OSError):
+            times.append(p.stat().st_mtime)
+    return bool(times) and time.time() - max(times) < max_age
+
+
+def is_refresh_step(cmd: list[str]) -> bool:
+    c = [x for x in (cmd[1:] if cmd[:1] == ["sudo"] else cmd) if not x.startswith("-")]
+    return tuple([os.path.basename(x) for x in c[:1]] + c[1:2]) in _REFRESH_CMDS
+
+
+def _run_shown(cmd: list[str]) -> tuple[int, list[str]]:
+    """Run a command with its output shown as it comes; also return the lines that name a broken source."""
+    bad = []
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    except OSError as e:
+        print(f"!!! {e}")
+        return 127, []
+    for line in p.stdout:
+        print(line, end="", flush=True)
+        if re.match(r"^(E:|Err:|W: .*(NO_PUBKEY|EXPKEYSIG|not signed|Failed to fetch))", line.strip()):
+            bad.append(line.strip())
+    return p.wait(), bad
+
+
+def run_admin_steps(steps: list[list[str]], label: str = ">>> Running:") -> bool:
+    """Run root commands in the terminal, in order, stopping at the first one that fails — except a package-list
+    refresh: if that fails, say which source is broken and carry on. If an apt install fails and the lists weren't
+    refreshed in this run, refresh them and try it once more. True = everything worked."""
+    refreshed = False
+
+    def refresh(cmd: list[str]) -> None:
+        nonlocal refreshed
+        refreshed = True
+        rc, bad = _run_shown(cmd)
+        with contextlib.suppress(OSError):
+            PKG_REFRESH_STAMP.parent.mkdir(parents=True, exist_ok=True)
+            PKG_REFRESH_STAMP.touch()        # don't refresh again for a day, worked or not
+        if rc != 0:
+            print("\n" + PKG_REFRESH_FAILED)
+            if bad:
+                print("The broken source(s):\n  " + "\n  ".join(dict.fromkeys(bad)))
+            print("To fix it later: correct or remove that source (in /etc/apt/sources.list.d/ on Debian / "
+                  "Ubuntu), then refresh again.\n", flush=True)
+
+    for cmd in steps:
+        print(f"\n{label} {shlex.join(cmd)}\n", flush=True)
+        if is_refresh_step(cmd):
+            refresh(cmd)
+            continue
+        try:
+            rc = subprocess.run(cmd).returncode
+        except OSError as e:
+            print(f"!!! {e}")
+            rc = 127
+        prog = [os.path.basename(x) for x in cmd[:2]]
+        apt_install = "apt-get" in prog and "install" in cmd
+        if rc != 0 and apt_install and not refreshed:
+            print("\nThat didn't work — the package lists may be out of date. Refreshing them and trying once "
+                  "more…\n", flush=True)
+            apt = next(x for x in cmd[:2] if os.path.basename(x) == "apt-get")
+            up = (["sudo"] if cmd[:1] == ["sudo"] else []) + [apt, "update"]
+            print(f"{label} {shlex.join(up)}\n", flush=True)
+            refresh(up)
+            print(f"\n{label} {shlex.join(cmd)}\n", flush=True)
+            try:
+                rc = subprocess.run(cmd).returncode
+            except OSError:
+                rc = 127
+        if rc != 0:
+            print(f"\n!!! That command failed (exit {rc}); stopping here.")
+            return False
+    return True
 # =============================================================================================
 # --- TOOL UPDATES: installed vs distro repo vs upstream, with upgrade warnings ---
 # =============================================================================================
@@ -12244,7 +12347,7 @@ pkg_install() {   # pkg_install name… (best effort, one at a time so one missi
 need() {   # need COMMAND PACKAGE — install if missing
     command -v "$1" >/dev/null 2>&1 && return 0
     say "   $1 isn't installed — installing $2…"
-    [ "$PM" = apt-get ] && [ -z "$APT_UPDATED" ] && { asroot apt-get update -qq; APT_UPDATED=1; }
+    [ "$PM" = apt-get ] && [ -z "$APT_UPDATED" ] && { asroot apt-get update -qq || say "   ⚠️ refreshing the package lists failed (a broken package source?) — trying anyway"; APT_UPDATED=1; }
     pkg_install "$2"
     command -v "$1" >/dev/null 2>&1
 }
@@ -28641,19 +28744,8 @@ class BackupManagerApp(App):
                     self.set_status(f"⚠️ Not installed: {', '.join(m['id'] for m in missing)} "
                                     "(the flashing button in the top bar shows this again).")
                 return
-            ok = True
             with self.suspend():
-                for cmd in steps:
-                    print(f"\n>>> Running: {shlex.join(cmd)}\n", flush=True)
-                    try:
-                        rc = subprocess.run(cmd).returncode
-                    except OSError as e:
-                        print(f"!!! {e}")
-                        rc = 127
-                    if rc != 0:
-                        print(f"\n!!! That command failed (exit {rc}); stopping here.")
-                        ok = False
-                        break
+                ok = run_admin_steps(steps)
                 try:
                     input("\nPress Enter to return to Backup Manager...")
                 except EOFError:
@@ -32408,17 +32500,7 @@ class BackupManagerApp(App):
         with self.suspend():
             if intro:
                 print(f"\n{intro}\n", flush=True)
-            for cmd in steps:
-                print(f"\n>>> {shlex.join(cmd)}\n", flush=True)
-                try:
-                    rc = subprocess.run(cmd).returncode
-                except OSError as e:
-                    print(f"!!! {e}")
-                    rc = 127
-                if rc != 0:
-                    print(f"\n!!! That command failed (exit {rc}); stopping here.")
-                    ok = False
-                    break
+            ok = run_admin_steps(steps, ">>>")
             log_activity("Admin command", (intro.strip().splitlines() or [shlex.join(steps[0]) if steps else "commands"])[0][:100]
                          + ("" if ok else " (failed)"), "\n".join(shlex.join(c) for c in steps))
             try:
@@ -44562,8 +44644,7 @@ class BackupManagerApp(App):
             self.set_status("No supported package manager found.")
             return
         with self.suspend():
-            print(f"\n>>> Running: {shlex.join(cmd)}\n", flush=True)
-            subprocess.run(cmd)
+            run_admin_steps([cmd])
             try:
                 input("\nPress Enter to return to backupmanager… ")
             except EOFError:
@@ -44604,19 +44685,8 @@ class BackupManagerApp(App):
         names = ", ".join(r["label"] for r in actionable if not r.get("blocked")) or "rclone"
 
         def go() -> None:
-            ok = True
             with self.suspend():
-                for cmd in steps:
-                    print(f"\n>>> Running: {shlex.join(cmd)}\n", flush=True)
-                    try:
-                        rc = subprocess.run(cmd).returncode
-                    except OSError as e:
-                        print(f"!!! {e}")
-                        rc = 127
-                    if rc != 0:
-                        print(f"\n!!! That command failed (exit {rc}); stopping here.")
-                        ok = False
-                        break
+                ok = run_admin_steps(steps)
                 try:
                     input("\nPress Enter to return to backupmanager… ")
                 except EOFError:

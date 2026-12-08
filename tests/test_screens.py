@@ -2182,3 +2182,43 @@ async def test_rename_with_a_sync_job_around(bm):
         m.query_one("#form-ok", bm.Button).press()
         await pilot.pause(0.3)
         assert plan["plan_id"] == "b2-offsite"
+
+
+def test_a_broken_package_source_doesnt_stop_an_install(monkeypatch, tmp_path, capsys):
+    """A failed `apt-get update` (one broken repository) warns, names the source and carries on; an install that
+    fails on lists we didn't refresh gets one refresh-and-retry; lists refreshed today aren't refreshed again."""
+    monkeypatch.setattr(BM, "PKG_REFRESH_STAMP", tmp_path / "stamp")
+    log = tmp_path / "log"
+    apt = tmp_path / "apt-get"
+    apt.write_text(f"""#!/bin/sh
+echo "$*" >> {log}
+case "$1" in
+  update) echo "Err:7 https://repo.example.invalid stable InRelease"
+          echo "W: GPG error: https://repo.example.invalid stable InRelease: NO_PUBKEY 0123ABCD"; exit 100 ;;
+  install) [ -f {tmp_path}/flaky ] && {{ rm {tmp_path}/flaky; exit 100; }}; exit 0 ;;
+esac
+""")
+    apt.chmod(0o755)
+    assert BM.is_refresh_step(["sudo", "apt-get", "update"]) and BM.is_refresh_step([str(apt), "update"])
+    assert not BM.is_refresh_step(["sudo", "apt-get", "install", "-y", "xclip"])
+    assert BM.run_admin_steps([[str(apt), "update"], [str(apt), "install", "-y", "xclip"]])
+    out = capsys.readouterr().out
+    assert "didn't fully work" in out and "NO_PUBKEY 0123ABCD" in out and "stopping here" not in out
+    assert log.read_text().split("\n")[:2] == ["update", "install -y xclip"]
+    assert (tmp_path / "stamp").exists()
+    # An install that fails without a refresh in this run: refresh, then try once more.
+    log.unlink()
+    (tmp_path / "flaky").touch()
+    assert BM.run_admin_steps([[str(apt), "install", "-y", "xclip"]])
+    assert log.read_text().split() == ["install", "-y", "xclip", "update", "install", "-y", "xclip"]
+    # A real failure still stops the run.
+    assert not BM.run_admin_steps([["false"], [str(apt), "install", "-y", "never-reached"]])
+    assert "never-reached" not in log.read_text()
+    # Fresh lists (refreshed by anyone in the last day) → the install plan doesn't refresh again.
+    monkeypatch.setattr(BM, "detect_package_manager", lambda: ("apt", ["sudo", "apt-get", "install", "-y"]))
+    monkeypatch.setattr(BM, "apt_lists_fresh", lambda *a: True)
+    steps, _ = BM.install_plan([{"id": "xclip", "package": "xclip"}], "debian")
+    assert steps == [["sudo", "apt-get", "install", "-y", "xclip"]]
+    monkeypatch.setattr(BM, "apt_lists_fresh", lambda *a: False)
+    steps, _ = BM.install_plan([{"id": "xclip", "package": "xclip"}], "debian")
+    assert steps[0] == ["sudo", "apt-get", "update"]

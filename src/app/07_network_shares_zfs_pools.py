@@ -46,17 +46,7 @@
         with self.suspend():
             if intro:
                 print(f"\n{intro}\n", flush=True)
-            for cmd in steps:
-                print(f"\n>>> {shlex.join(cmd)}\n", flush=True)
-                try:
-                    rc = subprocess.run(cmd).returncode
-                except OSError as e:
-                    print(f"!!! {e}")
-                    rc = 127
-                if rc != 0:
-                    print(f"\n!!! That command failed (exit {rc}); stopping here.")
-                    ok = False
-                    break
+            ok = run_admin_steps(steps, ">>>")
             log_activity("Admin command", (intro.strip().splitlines() or [shlex.join(steps[0]) if steps else "commands"])[0][:100]
                          + ("" if ok else " (failed)"), "\n".join(shlex.join(c) for c in steps))
             try:

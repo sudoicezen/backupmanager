@@ -361,6 +361,17 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.69
+
+- **Installing a plugin's tools no longer fails because of one broken package source.** Before, `apt-get
+  update` ran before every install, and if any one of your package sources was broken (a third-party
+  repository with an expired key or a dead address), it stopped right there and never installed anything. Now:
+  - the package lists are only refreshed when they're more than a day old (a refresh by apt, nala or your
+    system's daily job counts);
+  - if refreshing fails, you're told which source is broken and the install goes ahead anyway;
+  - if an install fails on lists that weren't refreshed, they're refreshed and it's tried once more.
+  The same applies to 🔄 Tool Updates and the first-run setup. (Thanks for the report!)
+
 ### 2026.12.08.68
 
 - **Alerts moved to ⚙️ System:** **🔔 Alerts & Notifications** (Discord channels, who alerts where, email,

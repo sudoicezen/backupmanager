@@ -761,15 +761,29 @@
             return
         self._crypt_setup(name)
 
-    def _crypt_offer_after_new_remote(self, name: str) -> None:
+    def _browse_selected_remote(self) -> None:
+        """📂 Look around inside a remote: its folders and files, with sizes (read-only — nothing is changed)."""
+        name = self._rclone_selected_name()
+        if not name:
+            self.set_status("Select a remote first.")
+            return
+        if not self.require_dep_ids(["rclone"], "Browse a remote"):
+            return
+        self.push_screen(FolderBrowserModal(f"{name}:", f"{name}:", "", title="📂 Browse", browse_only=True))
+
+    def _crypt_offer_after_new_remote(self, name: str, then=None) -> None:
+        """'Add encryption?' for a remote that was just made. then(): what to ask next (once this is answered)."""
+        after = then or (lambda: None)
         if remote_type(name) in CRYPT_SKIP_TYPES or crypt_for(name):
+            after()
             return
         self._menu_fns(f"🔐 {name}: is ready. Add an encrypted folder on it too?\n"
                        "Syncs and mounts put plain files on the provider; an encrypted remote encrypts contents "
                        "and names first. (restic / borg / kopia backups are encrypted already.)", [
                            (f"🔐 Yes — make '{name}-crypt:' (an encrypted folder on {name}:)…",
-                            lambda: self._crypt_setup(name)),
-                           (f"Plain {name}: only — not now (Remotes › 🔐 Add Encryption… any time)", lambda: None)])
+                            lambda: self._crypt_setup(name, then=lambda _n: after())),
+                           (f"✖ No — keep {name}: plain (add encryption any time: Remotes › 🔐 Add Encryption…)",
+                            after)])
 
     def _crypt_offer_sync(self, job: dict) -> None:
         """A new sync job copying to a plain cloud remote: offer to send it to an encrypted folder instead."""

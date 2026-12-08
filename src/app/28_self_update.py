@@ -426,6 +426,7 @@
             "btn-copy-files": lambda: self.require_dep_ids(["rclone"], "Copy Files") and self._open_copy_dialog(),
             "btn-remote-find-backups": self._find_backups_on_selected_remote,
             "btn-remote-crypt": self._crypt_selected_remote,
+            "btn-remote-browse": self._browse_selected_remote,
             "btn-disc-scan": self._discovery_scan_clicked,
             "btn-disc-import": self._discovery_import_selected,
             "btn-disc-cancel": self._discovery_cancel,

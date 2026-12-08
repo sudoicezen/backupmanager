@@ -68,10 +68,38 @@ def rclone_option_fields(backend: dict, provider: str, advanced: bool, current: 
             ph = (f"e.g. {hint}" if hint else "") + (f"  (default: {default})" if default not in ("", None) else "")
             if o.get("IsPassword"):
                 ph = "leave blank to keep the current one" if cur is not None else ph
-            fields.append({"kind": "input", "id": fid, "label": label, "password": bool(o.get("IsPassword")),
-                           "value": "" if o.get("IsPassword") else ("" if cur is None else str(cur)),
-                           "placeholder": ph.strip(), "_opt": o, "_default": default})
+            f = {"kind": "input", "id": fid, "label": label, "password": bool(o.get("IsPassword")),
+                 "value": "" if o.get("IsPassword") else ("" if cur is None else str(cur)),
+                 "placeholder": ph.strip(), "_opt": o, "_default": default}
+            if rclone_is_key_file_option(backend, name):
+                # a file on this computer (an SSH key, known_hosts…): 📂 Browse… from ~/.ssh, and a new SFTP remote
+                # starts with the usual key filled in
+                f.update({"browse": "file", "browse_start": str(SSH_DIR) if SSH_DIR.is_dir() else str(HOME),
+                          "_expand": True})
+                if cur is None and name == "key_file" and not current and backend.get("Name") == "sftp":
+                    f["value"] = default_ssh_key_file()
+            fields.append(f)
     return fields
+
+
+def rclone_is_key_file_option(backend: dict, name: str) -> bool:
+    """Options that name a file on this computer — they get a 📂 Browse… button."""
+    if backend.get("Name") == "sftp":
+        return name in ("key_file", "pubkey_file", "known_hosts_file")
+    return name == "service_account_file"
+
+
+def default_ssh_key_file() -> str:
+    """The private key a new SFTP remote should use: ~/.ssh/id_ed25519, else the first key there is."""
+    for n in ("id_ed25519", "id_ecdsa", "id_rsa"):
+        if (SSH_DIR / n).is_file():
+            return f"~/.ssh/{n}"
+    keys = list_local_ssh_pubkeys()
+    if keys:
+        priv = Path(keys[0].get("pub_path", "")).with_suffix("")
+        if priv.is_file():
+            return "~/" + str(priv.relative_to(HOME)) if str(priv).startswith(str(HOME) + "/") else str(priv)
+    return "~/.ssh/id_ed25519"
 
 
 def rclone_collect(fields: list[dict], values: dict, current: dict | None = None) -> list[str]:
@@ -92,6 +120,8 @@ def rclone_collect(fields: list[dict], values: dict, current: dict | None = None
             sv = (v or "").strip() if isinstance(v, str) else str(v or "")
             if f["kind"] == "input" and not sv:
                 continue
+            if f.get("_expand") and sv.startswith("~"):
+                sv = os.path.expanduser(sv)      # a full path: jobs that run as root must find the same file
             if name in current and str(current[name]) == sv:
                 continue
             if name not in current and sv == str(f["_default"]) and f["kind"] == "select":

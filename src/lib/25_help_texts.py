@@ -540,6 +540,8 @@ Your rclone **remotes** (cloud accounts, SFTP servers, …) and what uses each o
   finishes you're offered a scan for existing backups on any new remote.
 - **🗂️ Mount Selected Remote…** / **🔁 Sync Selected Remote…** — start a mount or a sync job for
   the highlighted remote; you type the path inside it.
+- **📂 Browse Selected Remote…** — look inside the highlighted remote: its folders and files, with sizes. Read-only, nothing is changed.
+- **SFTP remotes:** the setup form has a list of the SSH hosts you already set up (picking one fills in host, user, port and key_file), and key files have a 📂 Browse… button that opens your ~/.ssh folder.
 - **🔎 Find Backups on Selected Remote…** — opens *Find Existing Backups* for this remote.
 - **Remove Selected Remote** — deletes it from rclone's config, optionally with every mount, sync
   and backup job that uses it.

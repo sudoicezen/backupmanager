@@ -354,6 +354,27 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.07.56
+
+- **New remotes: pick the SSH host from a list.** When you add an SFTP remote, the form now starts with a list of
+  the hosts you already set up on the SSH page (and in `~/.ssh/config`). Picking one fills in host, user, port and
+  key file; you can still type them yourself.
+- **Key files: a sensible default and a 📂 Browse… button.** `key_file` starts as `~/.ssh/id_ed25519` (or whichever
+  key you have), and every key-file box can browse for the file, starting in your `~/.ssh` folder.
+- **One question at a time after a new remote.** First "Add an encrypted folder on it too?" (with a clear
+  **✖ No — keep it plain**), then "Look for existing backups?". They used to pop up on top of each other.
+- **📂 Browse Selected Remote…** on *Remotes & Discovery* shows a remote's folders and files, with sizes.
+- **🧪 Test it** now shows files as well as folders, and says plainly when a remote is simply empty.
+- **🧪 Practice lab:**
+  - The SSH exercise now uses both ways: type lab-nas in yourself, and find lab-cloud with **🔍 Scan Network**. One
+    host gets its rclone remote from the question right after the key setup; the other is made by hand in the
+    rclone exercise.
+  - The rclone steps match what you see: which question comes first after **Create**, what to pick, and what
+    **🧪 Test it** should show. Remote 3 says clearly that its name is `lab-local`.
+  - The guide panel on the right scrolls sideways in a narrow terminal, its buttons are on two rows so none are cut
+    off, **⇔ Wider** makes it wider and **📖 Read in full** opens the whole exercise in a large window.
+  - Closed the instructions window by mistake? *Practice Lab › 🪟 Re-open the Instructions Window* opens it again.
+
 ### 2026.12.07.55
 
 - **🧪 The lab builds much faster.**

@@ -234,6 +234,13 @@ class SyncJobModal(ModalScreen[dict | None]):
 
     def on_select_changed(self, event: Select.Changed) -> None:
         event.stop()
+        f = next((f for f in self.fields if f["kind"] == "select" and event.select.id == f"f-{f['id']}"), None)
+        if f and f.get("fill") and event.value != Select.BLANK:
+            for fid, val in (f["fill"].get(str(event.value)) or {}).items():
+                try:
+                    self.query_one(f"#f-{fid}", Input).value = str(val)
+                except Exception:
+                    pass
         sid = event.select.id or ""
         if sid in ("s-src-kind", "s-dst-kind"):
             key = sid.split("-")[1]
@@ -546,6 +553,13 @@ class NetworkScanModal(ModalScreen[dict | None]):
 
     def on_select_changed(self, event: Select.Changed) -> None:
         event.stop()
+        f = next((f for f in self.fields if f["kind"] == "select" and event.select.id == f"f-{f['id']}"), None)
+        if f and f.get("fill") and event.value != Select.BLANK:
+            for fid, val in (f["fill"].get(str(event.value)) or {}).items():
+                try:
+                    self.query_one(f"#f-{fid}", Input).value = str(val)
+                except Exception:
+                    pass
         if event.select.id == "ns-net":
             custom = event.value == CUSTOM_CHOICE
             self.query_one("#ns-custom-net-row").set_class(not custom, "hidden")
@@ -752,6 +766,13 @@ class CopyModal(ModalScreen[dict | None]):
 
     def on_select_changed(self, event: Select.Changed) -> None:
         event.stop()
+        f = next((f for f in self.fields if f["kind"] == "select" and event.select.id == f"f-{f['id']}"), None)
+        if f and f.get("fill") and event.value != Select.BLANK:
+            for fid, val in (f["fill"].get(str(event.value)) or {}).items():
+                try:
+                    self.query_one(f"#f-{fid}", Input).value = str(val)
+                except Exception:
+                    pass
         side = "src" if event.select.id == "cp-src-kind" else "dst" if event.select.id == "cp-dst-kind" else ""
         if not side:
             return
@@ -817,7 +838,10 @@ class FolderBrowserModal(ModalScreen[str | None]):
     For a remote the result is relative to the remote ('' = its root); for local it's absolute.
     """
 
-    def __init__(self, source: str, source_label: str, start: str = "", title: str = "📂 Choose a Folder to Scan"):
+    def __init__(self, source: str, source_label: str, start: str = "", title: str = "📂 Choose a Folder to Scan",
+                 files: bool = False, browse_only: bool = False):
+        """files: also list files, and picking returns a file (Enter on a folder opens it).
+        browse_only: just look around (files and folders, with sizes) — nothing is picked."""
         super().__init__()
         self.title_text = title
         self.source = source
@@ -825,6 +849,9 @@ class FolderBrowserModal(ModalScreen[str | None]):
         self.local = source == LOCAL_SOURCE
         self.current = (os.path.expanduser(start) if start else str(HOME)) if self.local else start.strip("/")
         self.folders: list[str] = []
+        self.browse_only = browse_only
+        self.files_mode = files or browse_only
+        self.entries: list[tuple[str, bool, str]] = []    # (name, is a folder, size) in files mode
 
     def _shown(self, path: str) -> str:
         return path if self.local else source_location(self.source, path)
@@ -847,13 +874,21 @@ class FolderBrowserModal(ModalScreen[str | None]):
             yield Label("", id="fb-status")
             yield DataTable(id="fb-table")
             with Horizontal(classes="modal-buttons"):
-                yield Button("✔ Select Highlighted Folder", variant="success", id="fb-select")
-                yield Button("Use Current Folder", variant="primary", id="fb-select-current")
-                yield Button("Cancel", id="fb-cancel")
+                if self.browse_only:
+                    yield Button("Close", variant="primary", id="fb-cancel")
+                else:
+                    yield Button("✔ Select Highlighted " + ("File" if self.files_mode else "Folder"),
+                                 variant="success", id="fb-select")
+                    if not self.files_mode:
+                        yield Button("Use Current Folder", variant="primary", id="fb-select-current")
+                    yield Button("Cancel", id="fb-cancel")
 
     def on_mount(self) -> None:
         t = self.query_one("#fb-table", DataTable)
-        t.add_columns("Folder")
+        if self.files_mode:
+            t.add_columns("Name", "Size")
+        else:
+            t.add_columns("Folder")
         t.cursor_type = "row"
         self._load(self.current)
 
@@ -869,8 +904,33 @@ class FolderBrowserModal(ModalScreen[str | None]):
 
     @work(thread=True, exclusive=True)
     def _list_worker(self, path: str) -> None:
+        if self.files_mode:
+            entries, err = list_entries(self.source, path)
+            self.app.call_from_thread(self._show_entries, path, entries, err)
+            return
         folders, err = list_subfolders(self.source, path)
         self.app.call_from_thread(self._show_folders, path, folders, err)
+
+    def _show_entries(self, path: str, entries: list[tuple[str, bool, str]], err: str) -> None:
+        if path != self.current or not self.is_mounted:
+            return
+        self.entries = entries
+        self.folders = [n for n, d, _s in entries if d]
+        t = self.query_one("#fb-table", DataTable)
+        t.clear()
+        for name, is_dir, size in entries:
+            t.add_row(("📁 " if is_dir else "📄 ") + name, "" if is_dir else size)
+        status = self.query_one("#fb-status", Label)
+        if err:
+            status.update(f"[red]Couldn't list this folder: {err}[/red]")
+        elif not entries:
+            status.update("[dim]This folder is empty.[/dim]")
+        else:
+            status.update(f"{len(self.folders)} folder(s), {len(entries) - len(self.folders)} file(s). Enter opens a "
+                          "folder" + (" · ⬆ Up goes back." if self.browse_only else
+                                      " · Enter (or ✔) on a file picks it · type a path above to jump."))
+        t.focus()
+        self._update_select_buttons()
 
     def _show_folders(self, path: str, folders: list[str], err: str) -> None:
         if path != self.current or not self.is_mounted:
@@ -894,8 +954,19 @@ class FolderBrowserModal(ModalScreen[str | None]):
     def _highlighted(self) -> str | None:
         t = self.query_one("#fb-table", DataTable)
         idx = t.cursor_row
+        if self.files_mode:
+            if idx is not None and 0 <= idx < len(self.entries):
+                return self._child(self.entries[idx][0])
+            return None
         if self.folders and idx is not None and 0 <= idx < len(self.folders):
             return self._child(self.folders[idx])
+        return None
+
+    def _highlighted_file(self) -> str | None:
+        t = self.query_one("#fb-table", DataTable)
+        idx = t.cursor_row
+        if self.files_mode and idx is not None and 0 <= idx < len(self.entries) and not self.entries[idx][1]:
+            return self._child(self.entries[idx][0])
         return None
 
     @staticmethod
@@ -904,6 +975,14 @@ class FolderBrowserModal(ModalScreen[str | None]):
         return name if len(name) <= 28 else name[:25] + "…"
 
     def _update_select_buttons(self) -> None:
+        if self.browse_only:
+            return
+        if self.files_mode:
+            hl = self._highlighted_file()
+            sel = self.query_one("#fb-select", Button)
+            sel.disabled = hl is None
+            sel.label = f"✔ Select '{self._short(hl)}'" if hl else "✔ Select Highlighted File"
+            return
         hl = self._highlighted()
         sel = self.query_one("#fb-select", Button)
         sel.disabled = hl is None
@@ -918,6 +997,14 @@ class FolderBrowserModal(ModalScreen[str | None]):
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         event.stop()  # don't let the app's copy-row-to-clipboard handler see this
         idx = event.cursor_row
+        if self.files_mode:
+            if 0 <= idx < len(self.entries):
+                name, is_dir, _size = self.entries[idx]
+                if is_dir:
+                    self._load(self._child(name))
+                elif not self.browse_only:
+                    self.dismiss(self._child(name))
+            return
         if 0 <= idx < len(self.folders):
             self._load(self._child(self.folders[idx]))
 
@@ -940,6 +1027,11 @@ class FolderBrowserModal(ModalScreen[str | None]):
         if event.button.id == "fb-up":
             self._load(self._parent_path())
         elif event.button.id == "fb-select":
+            if self.files_mode:
+                f = self._highlighted_file()
+                if f:
+                    self.dismiss(f)
+                return
             # The highlighted row — what people expect "Select" to mean (it used to return the
             # folder you were *in*, e.g. /home/you instead of the highlighted /home/you/Photos).
             self.dismiss(self._highlighted() or self.current)
@@ -1055,6 +1147,10 @@ class FormModal(ModalScreen[dict | None]):
       note:     value (markup line)          text: value (read-only scrollable box)
       button:   id, label (button text), status (text beside it), on_press(modal) — opens something
                 without closing the form; modal.collect() gives the current values, set_status(id, text)
+      input "browse": "file" adds a 📂 Browse… button that picks a local file into it (start: "browse_start",
+                else the folder of the value typed, else home).
+      select "fill": {option value: {field id: text}} — choosing that option types those values into the
+                form's inputs (a pick-list that fills in a whole set of fields; the inputs stay editable).
     validate(values) -> error message or None. Returns {} when there are no fields.
     """
 
@@ -1082,13 +1178,19 @@ class FormModal(ModalScreen[dict | None]):
                     yield TextArea(f["value"], read_only=True, classes="form-text")
                 elif kind == "input":
                     yield Label(f["label"])
-                    yield Input(
+                    inp = Input(
                         value=str(f.get("value", "")),
                         placeholder=f.get("placeholder", ""),
                         password=bool(f.get("password")),
                         disabled=bool(f.get("disabled")),
                         id=f"f-{f['id']}",
                     )
+                    if f.get("browse"):
+                        with Horizontal(classes="form-browse-row"):
+                            yield inp
+                            yield Button("📂 Browse…", id=f"f-{f['id']}-browse")
+                    else:
+                        yield inp
                 elif kind == "select":
                     yield Label(f["label"])
                     opts = f["options"]
@@ -1124,6 +1226,13 @@ class FormModal(ModalScreen[dict | None]):
 
     def on_select_changed(self, event: Select.Changed) -> None:
         event.stop()
+        f = next((f for f in self.fields if f["kind"] == "select" and event.select.id == f"f-{f['id']}"), None)
+        if f and f.get("fill") and event.value != Select.BLANK:
+            for fid, val in (f["fill"].get(str(event.value)) or {}).items():
+                try:
+                    self.query_one(f"#f-{fid}", Input).value = str(val)
+                except Exception:
+                    pass
         if event.select.id == "f-sched-preset" and event.value != Select.BLANK and str(event.value) != "CUSTOM":
             try:
                 self.query_one("#f-sched-custom", Input).value = str(event.value)
@@ -1138,6 +1247,20 @@ class FormModal(ModalScreen[dict | None]):
         bid = event.button.id or ""
         if bid.startswith("f-") and bid.endswith("-add"):
             add_folder_to_textarea(self, self.query_one(f"#{bid[:-4]}", TextArea))
+            return
+        if bid.startswith("f-") and bid.endswith("-browse"):
+            inp = self.query_one(f"#{bid[:-7]}", Input)
+            f = next((f for f in self.fields if f"f-{f['id']}" == bid[:-7]), {})
+            typed = os.path.expanduser(inp.value.strip())
+            start = (os.path.dirname(typed) if typed and os.path.isdir(os.path.dirname(typed))
+                     else os.path.expanduser(f.get("browse_start") or "~"))
+
+            def chosen(path: str | None) -> None:
+                if path:
+                    home = str(HOME)
+                    inp.value = "~" + path[len(home):] if path.startswith(home + "/") else path
+            self.app.push_screen(FolderBrowserModal(LOCAL_SOURCE, "Local disk", start, title="📄 Choose a File",
+                                                    files=True), chosen)
             return
         btn = next((f for f in self.fields if f["kind"] == "button" and bid == f"f-{f['id']}"), None)
         if btn:

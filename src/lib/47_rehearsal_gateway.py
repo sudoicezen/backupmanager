@@ -593,32 +593,57 @@ LAB_EXERCISES: list[dict] = [
         ("Open the ≡ menu (top left) and look through the categories; Ctrl+P finds any page or button by name. "
          "Then tick this step (✔).", "view-home", "")]},
     {"id": "ssh", "title": "SSH: log in to the other machines with a key", "where": "lab-main → lab-nas, lab-cloud",
-     "intro": 'SSH is how one Linux computer logs in to another. A KEY is a pair of files: a private one that stays on lab-main and a public one you put on the other machine once. After that, lab-main logs in without a password — which is what backups, copies and remote checks need, because nobody is there to type it.',
+     "intro": 'SSH is how one Linux computer logs in to another. A KEY is a pair of files: a private one that stays on lab-main and a public one you put on the other machine once. After that, lab-main logs in without a password — which is what backups, copies and remote checks need, because nobody is there to type it. There are two ways to tell backupmanager about a machine — type its name in, or let it search the network — and you\'ll use both.',
      "tasks": [
-        ("@@MENU:view-ssh@@: generate a key (ed25519) if there's none, then 'Set Up Key on a Host': lab-nas, user lab. "
-         "It asks for the password ONCE — user lab, password  @@LABPW@@  (the same on every lab VM).",
+        ("Way 1 — type the host in yourself (lab-nas).\n"
+         "  1. @@MENU:view-ssh@@. No key under 'Local SSH Keys' yet? + Generate New Key: type ed25519, keep the "
+         "name id_ed25519, and just press Enter at the passphrase questions.\n"
+         "  2. 🔑 Set Up Key on a Host… and type it in:  host  lab-nas   user  lab\n"
+         "  3. It asks for the password ONCE:  @@LABPW@@  (the same on every lab VM).\n"
+         "  4. Then it asks '☁️ Configure an rclone remote for this host?' — press Cancel this time. You'll make "
+         "lab-nas's remote by hand in the next exercise (⚙️ Remote Setup), so you see both ways.",
          "view-ssh", "ssh:lab-nas"),
-        ("Do the same for lab-cloud (user lab, password  @@LABPW@@ ). From now on no password is ever needed — "
-         "that's what every remote feature relies on.", "view-ssh", "ssh:lab-cloud")]},
+        ("Way 2 — let backupmanager search for the host (lab-cloud).\n"
+         "  1. 🔍 Scan Network for SSH Hosts…  Range: 192.168.123.0/24 (the lab network — if another network is "
+         "shown, pick this one under Network) › 🔍 Scan.\n"
+         "  2. It lists every machine that runs an SSH server. Tick only the row for lab-cloud (192.168.123.12) — "
+         "Enter or a click ticks it.\n"
+         "  3. Log in as:  lab   › Continue to Key Setup →  and the password  @@LABPW@@  once more.\n"
+         "  4. This time say yes when it asks '☁️ Configure an rclone remote for this host?': 'Create the SFTP "
+         "remote automatically', Remote name:  lab-cloud  › Continue.\n"
+         "From now on no password is ever needed — that's what every remote feature relies on.",
+         "view-ssh", "ssh:lab-cloud"),
+        ("Check: the rclone remote lab-cloud now exists — it's in the SSH page's hosts list and on "
+         "@@MENU:view-remotes@@. That was the quick way to make a remote. (Pressed Cancel by mistake? Select "
+         "lab-cloud in the hosts list › ☁️ Create rclone Remote for Host….)", "view-ssh", "sftp:lab-cloud")]},
     {"id": "rclone", "title": "rclone: connect three kinds of 'cloud'", "where": "lab-main",
      "intro": "rclone is the program that talks to storage somewhere else: a cloud service (Google Drive, Backblaze, "
               "Amazon S3…), another computer, or just a folder. Each place you set up is called a REMOTE — a short "
               "name, like lab-s3, that stands for 'this storage, with these login details'. Once a remote exists, "
               "every backup, sync and mount can use it by name, e.g. lab-s3:backups. The lab has pretend clouds, so "
-              "you can try the three most common kinds without an account anywhere. Every remote is made the same "
-              "way: ⚙️ Remote Setup › ➕ Add a NEW remote, a name and a type, then the few details that type needs.",
+              "you can try the three most common kinds without an account anywhere. You already made one remote "
+              "the quick way (lab-cloud, in exercise 2); here you make them by hand, which works for every kind: "
+              "⚙️ Remote Setup › ➕ Add a NEW remote, a name and a type, then the few details that type needs.",
      "tasks": [
         ("Remote 1 — another computer, over SSH (rclone calls this SFTP). It's how you'd back up to a NAS or a "
          "friend's server.\n"
          "  1. @@MENU:view-remotes@@ › ⚙️ Remote Setup › ➕ Add a NEW remote.\n"
          "  2. Name: lab-sftp    Storage type: sftp    › Next\n"
-         "  3. Fill in only these three, leave everything else empty:\n"
+         "  3. At the top, 'Pick a host you've already set up' lists the hosts from exercise 2. Choose "
+         "lab@lab-nas — it fills in these three for you (or type them; key_file has a 📂 Browse… button that opens "
+         "your ~/.ssh folder):\n"
          "       host: lab-nas\n"
          "       user: lab\n"
          "       key_file: ~/.ssh/id_ed25519   (the key from exercise 2 — so no password is stored)\n"
+         "     Leave everything else empty.\n"
          "  4. Create. A terminal shows rclone's answer — press Enter to come back.\n"
-         "  5. It offers to add encryption: choose No for this one.\n"
-         "Check: lab-sftp is in the list; select it, ⚙️ Remote Setup › 🧪 Test it.", "view-remotes",
+         "  5. Two questions follow, one after the other:\n"
+         "       '🔐 lab-sftp: is ready. Add an encrypted folder on it too?' — choose  ✖ No — keep lab-sftp: plain\n"
+         "       '🔎 Look for existing backups?' — Cancel (a new remote has nothing to find yet).\n"
+         "Test it: Enter on lab-sftp in the list › 🧪 Test it. You should see '✅ It works' and what's in lab's home "
+         "folder on lab-nas: hidden files such as .bashrc and .profile, and the .ssh/ folder (where exercise 2 put "
+         "your key). That's lab-nas, seen through rclone. An ❌ with 'permission denied' means the key isn't set up "
+         "on lab-nas — go back to exercise 2. 📂 Browse Selected Remote… lets you look around inside.", "view-remotes",
          "remote:lab-sftp"),
         ("Remote 2 — S3 object storage, the kind Amazon S3, Backblaze B2 and Wasabi sell. The lab-cloud machine "
          "runs MinIO, a small S3 server, so this one is a real S3 remote.\n"
@@ -629,26 +654,32 @@ LAB_EXERCISES: list[dict] = [
          "       access_key_id: labadmin\n"
          "       secret_access_key: @@LABPW@@\n"
          "       endpoint: http://lab-cloud:9000\n"
-         "  5. Create, then Enter to come back. Don't answer the encryption question yet — that's the next step.\n"
-         "MinIO already has two buckets (an S3 word for top-level folders): backups and locked.",
+         "  5. Create, then Enter to come back. It asks 'Add an encrypted folder on it too?' — that's the next "
+         "step, so read it before you answer.\n"
+         "MinIO already has two buckets (an S3 word for top-level folders): backups and locked — 🧪 Test it on "
+         "lab-s3 shows them.",
          "view-remotes", "remote:lab-s3"),
-        ("Encrypt it. Right after lab-s3 was made, the app asks 'Add encryption?' — say yes. (Missed it? Select "
-         "lab-s3 in the list › 🔐 Add Encryption to Selected Remote…)\n"
+        ("Encrypt it. Right after lab-s3 was made, the app asks 'Add an encrypted folder on it too?' — choose "
+         "🔐 Yes — make 'lab-s3-crypt:'. (Missed it? Select lab-s3 in the list › 🔐 Add Encryption to Selected "
+         "Remote…)\n"
          "       Name of the encrypted remote: lab-s3-crypt\n"
          "       Store the encrypted files in: a folder of its own\n"
          "       Folder name: backups/crypt\n"
          "       Passwords: Make strong ones for me   (in the lab they're simply @@LABPW@@)\n"
+         "After the passwords window it asks '🔎 Look for existing backups?' — Cancel.\n"
          "What you get: a SECOND remote, lab-s3-crypt, that sits on top of lab-s3. Anything saved through it is "
          "scrambled — file contents and names — before it leaves this computer, so the cloud only ever sees "
          "gibberish. You'll see that with your own eyes in the next exercise.", "view-remotes", "crypt:lab-s3"),
-        ("Remote 3 — a 'cloud' that is just a folder on this computer (type alias). Useful for trying things out, "
-         "and the same idea as pointing a backup at a USB drive.\n"
+        ("Remote 3 — a remote named lab-local that is really just a folder on this computer. It acts like a "
+         "'cloud' without being one: handy for trying things out, and the same idea as pointing a backup at a USB "
+         "drive. rclone calls this type 'alias' (another name for a folder).\n"
          "  1. ⚙️ Remote Setup › ➕ Add a NEW remote.\n"
-         "  2. Name: lab-local    Storage type: alias    › Next\n"
+         "  2. Name: lab-local   (that's the remote's name)    Storage type: alias    › Next\n"
          "  3. remote: /home/lab/cloud-sim   (the lab made this folder; on a lab built before Dec 2026: mkdir ~/cloud-sim in a lab-main shell first)\n"
-         "  4. Create — and No to encryption.\n"
-         "Done: the Remotes page lists lab-sftp, lab-s3, lab-s3-crypt and lab-local. Four names you'll use from now "
-         "on.", "view-remotes", "remote:lab-local")]},
+         "  4. Create. A folder can't get an encrypted twin here, so the only question is '🔎 Look for existing "
+         "backups?' — Cancel.\n"
+         "Done: the Remotes page lists lab-cloud, lab-sftp, lab-s3, lab-s3-crypt and lab-local. Names you'll use "
+         "from now on.", "view-remotes", "remote:lab-local")]},
     {"id": "mount", "title": "Mounts, and moving a mount point", "where": "lab-main", "intro": "Mounting makes storage look like a normal folder: open ~/cloud and you're really looking at lab-s3. Programs that only know folders can then use the cloud too.",
      "tasks": [
         ("@@MENU:view-mounts@@: mount lab-s3-crypt: at ~/cloud. Copy a file in, then look at the bucket in the MinIO console "
@@ -1238,6 +1269,9 @@ def lab_check(cid: str, state: dict) -> bool:
             return arg in {r["name"] for r in get_rclone_remotes_detailed()}
         if kind == "crypt":
             return any(t.startswith(arg + ":") for t in crypt_wrappers().values())
+        if kind == "sftp":     # an SFTP remote to this lab VM, whatever it was named
+            ip = f"{LAB_NET}.{dict((n, i) for n, i, _d in LAB_ALL_VMS).get(arg.removeprefix('lab-'), '')}"
+            return any(c.get("type") == "sftp" and c.get("host") in (arg, ip) for c in rclone_config_dump().values())
         if kind == "mount":
             return any(arg in (m.get("remote", "") + " " + m.get("mount_point", "")) for m in state.get("mounts", []))
         if kind == "zpool":

@@ -99,15 +99,19 @@
         new_remotes = [r["name"] for r in self.remotes_list if r["name"].rstrip(":") not in old]
         if new_remotes and scan:
             self.set_status(f"Added remote(s): {', '.join(new_remotes)}")
-            self._confirm(
-                "🔎 Look for existing backups?",
-                f"New remote(s): [bold]{', '.join(new_remotes)}[/bold]\n\n"
-                "Scan them for existing Restic, Borg, Kopia, Clonezilla and tar backups so you can import them "
-                "as jobs? (Large remotes can take a few minutes.)",
-                "Scan Now", lambda: self._start_discovery(new_remotes), variant="success",
-            )
+            self._offer_backup_scan(new_remotes)
         elif not new_remotes:
             self.set_status("Remotes updated.")
+
+    def _offer_backup_scan(self, new_remotes: list[str]) -> None:
+        self._confirm(
+            "🔎 Look for existing backups?",
+            f"New remote(s): [bold]{', '.join(new_remotes)}[/bold]\n\n"
+            "Scan them for existing Restic, Borg, Kopia, Clonezilla and tar backups so you can import them "
+            "as jobs? (Large remotes can take a few minutes. A brand-new, empty remote has nothing to find — "
+            "Cancel is fine.)",
+            "Scan Now", lambda: self._start_discovery(new_remotes), variant="success",
+        )
 
     def _rclone_classic(self) -> None:
         before = {r["name"] for r in get_rclone_remotes_detailed()}
@@ -178,7 +182,7 @@
         act = self._rclone_row_action
         self._menu_fns(f"⚙️ Existing remote: {name}" + (f" ({typ})" if typ else ""), [
             ("✏️ Edit its settings", lambda: act("edit", name)),
-            ("🧪 Test it (list its top folders)", lambda: act("test", name)),
+            ("🧪 Test it (list what's at its top level)", lambda: act("test", name)),
             ("🔄 Reconnect / refresh its login (OAuth remotes)", lambda: act("reconnect", name)),
             ("🏷 Rename it (updates your jobs)", lambda: act("rename", name)),
             ("📑 Copy it under a new name", lambda: act("copy", name)),
@@ -186,9 +190,15 @@
 
     @work(thread=True, group="rclone-test")
     def _rclone_test_worker(self, name: str) -> None:
-        rc, out = _run_quiet(["rclone", "lsf", "--dirs-only", "--max-depth", "1", f"{name}:"], timeout=90)
+        rc, out = _run_quiet(["rclone", "lsf", "--max-depth", "1", f"{name}:"], timeout=90)
+        items = [ln for ln in out.splitlines() if ln.strip()] if rc == 0 else []
+        shown = "\n".join("  📁 " + i if i.endswith("/") else "  📄 " + i for i in items[:60]) + \
+            (f"\n  … and {len(items) - 60} more" if len(items) > 60 else "")
         self.call_from_thread(self._show_text, f"{'✅' if rc == 0 else '❌'} {name}:",
-                              (f"Works. Top-level folders:\n{out.strip() or '(none)'}" if rc == 0
+                              (f"✅ It works — rclone logged in and read the top level of {name}:\n\n"
+                               + (f"What's there (📁 folders end in /):\n{shown}" if items else
+                                  "It's empty — nothing saved there yet. That's normal for a new remote.")
+                               + "\n\n📂 Browse Selected Remote… on the Remotes page looks inside." if rc == 0
                                else f"rclone couldn't list {name}:\n\n{out.strip()[-1500:]}"))
 
     def _remote_users(self, name: str) -> list[str]:
@@ -345,6 +355,8 @@
             head.append({"kind": "note", "value": "[dim]This storage logs in through your browser: after you press "
                                                   "Create, rclone opens the login page (in the terminal you'll see "
                                                   "what to do).[/dim]"})
+        if backend.get("Name") == "sftp":
+            head += self._sftp_host_picker(fields)
         all_fields = head + fields + tail
 
         def go(v: dict | None) -> None:
@@ -367,6 +379,40 @@
 
         self.push_screen(FormModal(("✏️ Edit " if editing else "➕ New remote: ") + name, all_fields,
                                    "Save" if editing else "Create", "success"), go)
+
+    def _sftp_host_picker(self, fields: list[dict]) -> list[dict]:
+        """A drop-down of the SSH hosts this computer knows (SSH page + ~/.ssh/config): picking one fills in host,
+        user, port and key_file below — which stay editable, and 'type it in' leaves them as they are."""
+        ids = {f["id"] for f in fields}
+        seen: set[tuple] = set()
+        opts: list[tuple[str, str]] = [("— type the host in below —", "")]
+        fill: dict[str, dict] = {}
+        known = [dict(h, _from="SSH page") for h in self.state.get("ssh_hosts", [])]
+        try:
+            known += [dict(h, _from="~/.ssh/config") for h in ssh_config_hosts()]
+        except Exception:
+            pass
+        for h in known:
+            host = h.get("host") or h.get("alias") or ""
+            key = (h.get("user", ""), host, str(h.get("port") or "22"))
+            if not host or key in seen:
+                continue
+            seen.add(key)
+            val = str(len(opts))
+            who = f"{h['user']}@{host}" if h.get("user") else host
+            port = str(h.get("port") or "22")
+            opts.append((f"{who}{'' if port == '22' else ':' + port}  ({h['_from']})", val))
+            vals = {"o-host": host, "o-user": h.get("user", ""), "o-port": "" if port == "22" else port}
+            if h.get("key_file"):
+                kf = os.path.expanduser(h["key_file"])
+                vals["o-key_file"] = "~" + kf[len(str(HOME)):] if kf.startswith(str(HOME) + "/") else kf
+            fill[val] = {k: v for k, v in vals.items() if k in ids}
+        if len(opts) == 1:
+            return [{"kind": "note", "value": "[dim]Tip: hosts you set up on the SSH page (🔑 Set Up Key on a Host) "
+                                              "can be picked from a list here.[/dim]"}]
+        return [{"kind": "select", "id": "_sshhost", "label": "Pick a host you've already set up (fills in host, "
+                                                               "user, port and key_file — or type them below):",
+                 "options": opts, "value": "", "fill": fill}]
 
     def _rclone_save(self, name: str, backend: dict, args: list[str], editing: bool, oauth: bool,
                      has_browser: bool) -> None:
@@ -408,9 +454,14 @@
             self._rclone_after_change(before, scan=False)
             return
         self.notify(f"Remote {name}: created.", title="rclone", timeout=8)
-        self._rclone_after_change(before)
-        if backend.get("Name") not in CRYPT_SKIP_TYPES:
-            self.set_timer(1.5, lambda: self._crypt_offer_after_new_remote(name))
+        if backend.get("Name") in CRYPT_SKIP_TYPES:
+            self._rclone_after_change(before)
+            return
+        # One question at a time: first "add encryption?", then "look for existing backups?" — never stacked
+        self._rclone_after_change(before, scan=False)
+        self.set_status(f"Added remote {name}:")
+        self.set_timer(0.5, lambda: self._crypt_offer_after_new_remote(
+            name, then=lambda: self._offer_backup_scan([f"{name}:"])))
 
     def _rclone_edit(self, name: str) -> None:
         dump = rclone_config_dump()

@@ -45,6 +45,13 @@ def demo_answer(cmd) -> tuple[int, str]:
             return 0, "rclone v1.68.2\n"
         if "about" in rest:
             return 0, json.dumps({"total": 2_000_000_000_000, "used": 812_000_000_000, "free": 1_188_000_000_000})
+        if "lsf" in rest:
+            items = [("backups/", -1), ("photos/", -1), ("restic-homeserver/", -1), ("README.txt", 1834)]
+            if "--dirs-only" in rest:
+                return 0, "".join(n + "\n" for n, _s in items if n.endswith("/"))
+            if "ps" in rest:
+                return 0, "".join(f"{n}\t{sz}\n" for n, sz in items)
+            return 0, "".join(n + "\n" for n, _s in items)
         return 0, ""
     if p == "restic":
         if "snapshots" in rest:

@@ -404,9 +404,17 @@ class BackupManagerApp(App):
         border-left: thick $warning;
         background: $boost;
         padding: 0 1;
+        overflow-x: auto;       /* a narrow terminal: scroll sideways instead of cutting the panel off */
+        overflow-y: auto;
     }
-    #lab-tutor-bar { height: auto; }
-    #lab-tutor-bar Button { min-width: 5; margin-right: 1; }
+    .form-browse-row { height: auto; }
+    .form-browse-row Input { width: 1fr; }
+    .form-browse-row Button { width: auto; min-width: 12; }
+    #lab-tutor.wide { width: 75; }
+    #lab-tutor.wider { width: 100; }
+    #lab-tutor-text { width: 1fr; min-width: 40; }
+    .lab-tutor-bar { height: auto; width: auto; min-width: 100%; }
+    .lab-tutor-bar Button { min-width: 5; margin-right: 1; }
     #status-bar {
         dock: bottom;
         height: 1;
@@ -931,12 +939,15 @@ class BackupManagerApp(App):
         if LAB_MODE:
             with VerticalScroll(id="lab-tutor"):
                 yield Static("", id="lab-tutor-text")
-                with Horizontal(id="lab-tutor-bar"):
+                with Horizontal(id="lab-tutor-bar", classes="lab-tutor-bar"):
                     yield Button("◀", id="btn-tutor-prev")
                     yield Button("▶ Take me there", variant="primary", id="btn-tutor-go")
                     yield Button("✔", variant="success", id="btn-tutor-tick")
-                    yield Button("💥", variant="error", id="btn-tutor-break")
                     yield Button("▶▶", id="btn-tutor-next")
+                with Horizontal(id="lab-tutor-bar2", classes="lab-tutor-bar"):
+                    yield Button("💥", variant="error", id="btn-tutor-break")
+                    yield Button("📖 Read in full", id="btn-tutor-full")
+                    yield Button("⇔ Wider", id="btn-tutor-wider")
         with ContentSwitcher(initial="view-home", id="content-switcher"):
             with Vertical(id="view-home", classes="view-pane"):
                 with Vertical(id="help-scroll"):
@@ -965,6 +976,7 @@ class BackupManagerApp(App):
                                  id="btn-rclone-config")
                     yield Button("🗂️ Mount Selected Remote…", variant="success", id="btn-remote-mount")
                     yield Button("🔁 Sync Selected Remote…", variant="success", id="btn-remote-sync")
+                    yield Button("📂 Browse Selected Remote…", variant="primary", id="btn-remote-browse")
                     yield Button("🔎 Find Backups on Selected Remote…", variant="primary", id="btn-remote-find-backups")
                     yield Button("🔐 Add Encryption to Selected Remote…", id="btn-remote-crypt")
                     yield Button("- Remove Selected Remote", variant="error", id="btn-del-remote")
@@ -1183,6 +1195,7 @@ class BackupManagerApp(App):
                     yield Button("🏗 Create the Lab…", variant="success", id="btn-lab-create")
                     yield Button("▶ Build / Start It", variant="primary", id="btn-lab-up")
                     yield Button("🖥 Open lab-main", variant="success", id="btn-lab-open")
+                    yield Button("🪟 Re-open the Instructions Window", id="btn-lab-window")
                     yield Button("📖 Lab Guide (also VirtualBox, Proxmox…)", id="btn-lab-guide")
                     yield Button("🔑 Connection Details", id="btn-lab-info")
                     yield Button("🧹 Remove the Lab…", variant="error", id="btn-lab-down")

@@ -64,6 +64,42 @@ def list_subfolders(source: str, path: str) -> tuple[list[str], str]:
     return sorted(names, key=lambda n: (n.startswith("."), n.lower())), ""
 
 
+def list_entries(source: str, path: str) -> tuple[list[tuple[str, bool, str]], str]:
+    """Folders and files directly inside `path`: [(name, is a folder, size text)] — folders first."""
+    out: list[tuple[str, bool, str]] = []
+    if source == LOCAL_SOURCE:
+        try:
+            for e in os.scandir(path or "/"):
+                try:
+                    d = e.is_dir()
+                    out.append((e.name, d, "" if d else human_size(e.stat().st_size)))
+                except OSError:
+                    out.append((e.name, False, "?"))
+        except OSError as e:
+            return [], e.strerror or str(e)
+    else:
+        if not shutil.which("rclone"):
+            return [], "rclone is not installed"
+        try:
+            res = subprocess.run(["rclone", "lsf", "--max-depth", "1", "--format", "ps", "--separator", "\t",
+                                  source_location(source, path)], capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            return [], "listing timed out"
+        if res.returncode != 0:
+            return [], (res.stderr or "listing failed").strip().splitlines()[-1]
+        for ln in res.stdout.splitlines():
+            name, _t, size = ln.partition("\t")
+            if not name.strip():
+                continue
+            d = name.endswith("/")
+            try:
+                sz = "" if d else human_size(int(size))
+            except ValueError:
+                sz = ""
+            out.append((name.rstrip("/"), d, sz))
+    return sorted(out, key=lambda x: (not x[1], x[0].startswith("."), x[0].lower())), ""
+
+
 def parse_ssh_targets(text: str, default_user: str = "", default_port: str = "22") -> list[dict]:
     """'nas.local, pi@raspberrypi, root@10.0.0.5:2222' -> [{"user", "host", "port"}, ...]."""
     targets: list[dict] = []

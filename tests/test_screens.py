@@ -1595,3 +1595,93 @@ async def test_lab_build_button_builds(bm):
         await pilot.click("#btn-lab-up")
         await pilot.pause(0.5)
         assert isinstance(app.screen, bm.FormModal), type(app.screen)
+
+
+async def test_sftp_host_picker_key_browse_and_remote_browser(bm, tmp_path):
+    """The SFTP remote form: pick a known SSH host (fills host/user/key_file), 📂 Browse… picks a key file;
+    the file browser lists files; the read-only remote browser opens."""
+    ssh = bm.SSH_DIR
+    ssh.mkdir(parents=True, exist_ok=True)
+    (ssh / "id_ed25519").write_text("k")
+    (ssh / "id_ed25519.pub").write_text("ssh-ed25519 AAAA test")
+    backend = {"Name": "sftp", "Options": [
+        {"Name": "host", "Required": True, "Help": "SSH host to connect to."},
+        {"Name": "user", "Help": "SSH username."}, {"Name": "port", "Help": "SSH port.", "DefaultStr": "22"},
+        {"Name": "key_file", "Help": "Path to PEM-encoded private key file."}]}
+    fields = bm.rclone_option_fields(backend, "", False, None)
+    kf = next(f for f in fields if f["id"] == "o-key_file")
+    assert kf["browse"] == "file" and kf["value"] == "~/.ssh/id_ed25519"
+    assert any(a == f"key_file={ssh / 'id_ed25519'}" for a in bm.rclone_collect(fields, {"o-key_file": kf["value"]}))
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.state["ssh_hosts"] = [{"user": "lab", "host": "lab-nas", "port": "22",
+                                   "key_file": str(ssh / "id_ed25519")}]
+        picker = app._sftp_host_picker(fields)
+        assert picker[0]["kind"] == "select" and len(picker[0]["options"]) >= 2
+        app.push_screen(bm.FormModal("sftp", picker + fields, "Create", "success"))
+        await pilot.pause(0.2)
+        app.screen.query_one("#f-_sshhost", bm.Select).value = "1"
+        await pilot.pause(0.2)
+        assert app.screen.query_one("#f-o-host", bm.Input).value == "lab-nas"
+        assert app.screen.query_one("#f-o-user", bm.Input).value == "lab"
+        assert app.screen.query_one("#f-o-key_file", bm.Input).value == "~/.ssh/id_ed25519"
+        app.screen.query_one("#f-o-key_file-browse", bm.Button).press()
+        await pilot.pause(0.5)
+        fb = app.screen
+        assert isinstance(fb, bm.FolderBrowserModal) and fb.files_mode and fb.current == str(ssh)
+        for _ in range(20):
+            await pilot.pause(0.1)
+            if fb.entries:
+                break
+        names = [n for n, _d, _s in fb.entries]
+        assert "id_ed25519" in names and "id_ed25519.pub" in names
+        fb.query_one("#fb-table", bm.DataTable).move_cursor(row=names.index("id_ed25519.pub"))
+        await pilot.pause(0.1)
+        fb.query_one("#fb-select", bm.Button).press()
+        await pilot.pause(0.3)
+        assert app.screen.query_one("#f-o-key_file", bm.Input).value == "~/.ssh/id_ed25519.pub"
+        await close_popups(app, pilot)
+        app.push_screen(bm.FolderBrowserModal(bm.LOCAL_SOURCE, "Local disk", str(ssh), browse_only=True))
+        await pilot.pause(0.3)
+        assert not app.screen.query("#fb-select") and app.screen.query_one("#fb-cancel", bm.Button)
+        await close_popups(app, pilot)
+    entries, err = bm.list_entries(bm.LOCAL_SOURCE, str(ssh))
+    assert not err and entries[0][0] in ("id_ed25519", "id_ed25519.pub")
+
+
+def test_lab_ssh_uses_both_ways_and_remote_names_are_clear():
+    ssh = next(e for e in BM.LAB_EXERCISES if e["id"] == "ssh")
+    text = " ".join(t[0] for t in ssh["tasks"])
+    assert "Set Up Key on a Host" in text and "Scan Network for SSH Hosts" in text
+    assert "Cancel" in text and "Create the SFTP remote automatically" in text
+    rc = next(e for e in BM.LAB_EXERCISES if e["id"] == "rclone")
+    text = " ".join(t[0] for t in rc["tasks"])
+    assert "Pick a host you've already set up" in text and "✖ No — keep lab-sftp: plain" in text
+    assert "Name: lab-local" in text and "It works" in text
+    assert BM.lab_check("sftp:lab-nowhere", {}) is False
+
+
+async def test_lab_panel_scrolls_widens_and_reads_in_full(bm):
+    bm.LAB_MODE = True
+    try:
+        app = bm.BackupManagerApp()
+        async with app.run_test(size=(120, 45)) as pilot:
+            await pilot.pause(0.5)
+            await close_popups(app, pilot)
+            p = app.query_one("#lab-tutor")
+            assert str(p.styles.overflow_x) == "auto"
+            app._tutor_button("wider")
+            assert p.has_class("wide")
+            app._tutor_button("wider")
+            assert p.has_class("wider") and not p.has_class("wide")
+            app._tutor_button("wider")
+            assert not p.has_class("wide") and not p.has_class("wider")
+            app._tutor_button("full")
+            await pilot.pause(0.2)
+            assert len(app.screen_stack) > 1
+            await close_popups(app, pilot)
+    finally:
+        bm.LAB_MODE = False
+        bm.refresh_hidden_views({"plugins_enabled": sorted(bm.PLUGINS)})

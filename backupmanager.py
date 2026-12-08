@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.07.55"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.07.56"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3262,10 +3262,38 @@ def rclone_option_fields(backend: dict, provider: str, advanced: bool, current: 
             ph = (f"e.g. {hint}" if hint else "") + (f"  (default: {default})" if default not in ("", None) else "")
             if o.get("IsPassword"):
                 ph = "leave blank to keep the current one" if cur is not None else ph
-            fields.append({"kind": "input", "id": fid, "label": label, "password": bool(o.get("IsPassword")),
-                           "value": "" if o.get("IsPassword") else ("" if cur is None else str(cur)),
-                           "placeholder": ph.strip(), "_opt": o, "_default": default})
+            f = {"kind": "input", "id": fid, "label": label, "password": bool(o.get("IsPassword")),
+                 "value": "" if o.get("IsPassword") else ("" if cur is None else str(cur)),
+                 "placeholder": ph.strip(), "_opt": o, "_default": default}
+            if rclone_is_key_file_option(backend, name):
+                # a file on this computer (an SSH key, known_hosts…): 📂 Browse… from ~/.ssh, and a new SFTP remote
+                # starts with the usual key filled in
+                f.update({"browse": "file", "browse_start": str(SSH_DIR) if SSH_DIR.is_dir() else str(HOME),
+                          "_expand": True})
+                if cur is None and name == "key_file" and not current and backend.get("Name") == "sftp":
+                    f["value"] = default_ssh_key_file()
+            fields.append(f)
     return fields
+
+
+def rclone_is_key_file_option(backend: dict, name: str) -> bool:
+    """Options that name a file on this computer — they get a 📂 Browse… button."""
+    if backend.get("Name") == "sftp":
+        return name in ("key_file", "pubkey_file", "known_hosts_file")
+    return name == "service_account_file"
+
+
+def default_ssh_key_file() -> str:
+    """The private key a new SFTP remote should use: ~/.ssh/id_ed25519, else the first key there is."""
+    for n in ("id_ed25519", "id_ecdsa", "id_rsa"):
+        if (SSH_DIR / n).is_file():
+            return f"~/.ssh/{n}"
+    keys = list_local_ssh_pubkeys()
+    if keys:
+        priv = Path(keys[0].get("pub_path", "")).with_suffix("")
+        if priv.is_file():
+            return "~/" + str(priv.relative_to(HOME)) if str(priv).startswith(str(HOME) + "/") else str(priv)
+    return "~/.ssh/id_ed25519"
 
 
 def rclone_collect(fields: list[dict], values: dict, current: dict | None = None) -> list[str]:
@@ -3286,6 +3314,8 @@ def rclone_collect(fields: list[dict], values: dict, current: dict | None = None
             sv = (v or "").strip() if isinstance(v, str) else str(v or "")
             if f["kind"] == "input" and not sv:
                 continue
+            if f.get("_expand") and sv.startswith("~"):
+                sv = os.path.expanduser(sv)      # a full path: jobs that run as root must find the same file
             if name in current and str(current[name]) == sv:
                 continue
             if name not in current and sv == str(f["_default"]) and f["kind"] == "select":
@@ -11677,6 +11707,42 @@ def list_subfolders(source: str, path: str) -> tuple[list[str], str]:
     return sorted(names, key=lambda n: (n.startswith("."), n.lower())), ""
 
 
+def list_entries(source: str, path: str) -> tuple[list[tuple[str, bool, str]], str]:
+    """Folders and files directly inside `path`: [(name, is a folder, size text)] — folders first."""
+    out: list[tuple[str, bool, str]] = []
+    if source == LOCAL_SOURCE:
+        try:
+            for e in os.scandir(path or "/"):
+                try:
+                    d = e.is_dir()
+                    out.append((e.name, d, "" if d else human_size(e.stat().st_size)))
+                except OSError:
+                    out.append((e.name, False, "?"))
+        except OSError as e:
+            return [], e.strerror or str(e)
+    else:
+        if not shutil.which("rclone"):
+            return [], "rclone is not installed"
+        try:
+            res = subprocess.run(["rclone", "lsf", "--max-depth", "1", "--format", "ps", "--separator", "\t",
+                                  source_location(source, path)], capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            return [], "listing timed out"
+        if res.returncode != 0:
+            return [], (res.stderr or "listing failed").strip().splitlines()[-1]
+        for ln in res.stdout.splitlines():
+            name, _t, size = ln.partition("\t")
+            if not name.strip():
+                continue
+            d = name.endswith("/")
+            try:
+                sz = "" if d else human_size(int(size))
+            except ValueError:
+                sz = ""
+            out.append((name.rstrip("/"), d, sz))
+    return sorted(out, key=lambda x: (not x[1], x[0].startswith("."), x[0].lower())), ""
+
+
 def parse_ssh_targets(text: str, default_user: str = "", default_port: str = "22") -> list[dict]:
     """'nas.local, pi@raspberrypi, root@10.0.0.5:2222' -> [{"user", "host", "port"}, ...]."""
     targets: list[dict] = []
@@ -15507,6 +15573,8 @@ Your rclone **remotes** (cloud accounts, SFTP servers, …) and what uses each o
   finishes you're offered a scan for existing backups on any new remote.
 - **🗂️ Mount Selected Remote…** / **🔁 Sync Selected Remote…** — start a mount or a sync job for
   the highlighted remote; you type the path inside it.
+- **📂 Browse Selected Remote…** — look inside the highlighted remote: its folders and files, with sizes. Read-only, nothing is changed.
+- **SFTP remotes:** the setup form has a list of the SSH hosts you already set up (picking one fills in host, user, port and key_file), and key files have a 📂 Browse… button that opens your ~/.ssh folder.
 - **🔎 Find Backups on Selected Remote…** — opens *Find Existing Backups* for this remote.
 - **Remove Selected Remote** — deletes it from rclone's config, optionally with every mount, sync
   and backup job that uses it.
@@ -19565,6 +19633,13 @@ def demo_answer(cmd) -> tuple[int, str]:
             return 0, "rclone v1.68.2\n"
         if "about" in rest:
             return 0, json.dumps({"total": 2_000_000_000_000, "used": 812_000_000_000, "free": 1_188_000_000_000})
+        if "lsf" in rest:
+            items = [("backups/", -1), ("photos/", -1), ("restic-homeserver/", -1), ("README.txt", 1834)]
+            if "--dirs-only" in rest:
+                return 0, "".join(n + "\n" for n, _s in items if n.endswith("/"))
+            if "ps" in rest:
+                return 0, "".join(f"{n}\t{sz}\n" for n, sz in items)
+            return 0, "".join(n + "\n" for n, _s in items)
         return 0, ""
     if p == "restic":
         if "snapshots" in rest:
@@ -23271,6 +23346,13 @@ class SyncJobModal(ModalScreen[dict | None]):
 
     def on_select_changed(self, event: Select.Changed) -> None:
         event.stop()
+        f = next((f for f in self.fields if f["kind"] == "select" and event.select.id == f"f-{f['id']}"), None)
+        if f and f.get("fill") and event.value != Select.BLANK:
+            for fid, val in (f["fill"].get(str(event.value)) or {}).items():
+                try:
+                    self.query_one(f"#f-{fid}", Input).value = str(val)
+                except Exception:
+                    pass
         sid = event.select.id or ""
         if sid in ("s-src-kind", "s-dst-kind"):
             key = sid.split("-")[1]
@@ -23583,6 +23665,13 @@ class NetworkScanModal(ModalScreen[dict | None]):
 
     def on_select_changed(self, event: Select.Changed) -> None:
         event.stop()
+        f = next((f for f in self.fields if f["kind"] == "select" and event.select.id == f"f-{f['id']}"), None)
+        if f and f.get("fill") and event.value != Select.BLANK:
+            for fid, val in (f["fill"].get(str(event.value)) or {}).items():
+                try:
+                    self.query_one(f"#f-{fid}", Input).value = str(val)
+                except Exception:
+                    pass
         if event.select.id == "ns-net":
             custom = event.value == CUSTOM_CHOICE
             self.query_one("#ns-custom-net-row").set_class(not custom, "hidden")
@@ -23789,6 +23878,13 @@ class CopyModal(ModalScreen[dict | None]):
 
     def on_select_changed(self, event: Select.Changed) -> None:
         event.stop()
+        f = next((f for f in self.fields if f["kind"] == "select" and event.select.id == f"f-{f['id']}"), None)
+        if f and f.get("fill") and event.value != Select.BLANK:
+            for fid, val in (f["fill"].get(str(event.value)) or {}).items():
+                try:
+                    self.query_one(f"#f-{fid}", Input).value = str(val)
+                except Exception:
+                    pass
         side = "src" if event.select.id == "cp-src-kind" else "dst" if event.select.id == "cp-dst-kind" else ""
         if not side:
             return
@@ -23854,7 +23950,10 @@ class FolderBrowserModal(ModalScreen[str | None]):
     For a remote the result is relative to the remote ('' = its root); for local it's absolute.
     """
 
-    def __init__(self, source: str, source_label: str, start: str = "", title: str = "📂 Choose a Folder to Scan"):
+    def __init__(self, source: str, source_label: str, start: str = "", title: str = "📂 Choose a Folder to Scan",
+                 files: bool = False, browse_only: bool = False):
+        """files: also list files, and picking returns a file (Enter on a folder opens it).
+        browse_only: just look around (files and folders, with sizes) — nothing is picked."""
         super().__init__()
         self.title_text = title
         self.source = source
@@ -23862,6 +23961,9 @@ class FolderBrowserModal(ModalScreen[str | None]):
         self.local = source == LOCAL_SOURCE
         self.current = (os.path.expanduser(start) if start else str(HOME)) if self.local else start.strip("/")
         self.folders: list[str] = []
+        self.browse_only = browse_only
+        self.files_mode = files or browse_only
+        self.entries: list[tuple[str, bool, str]] = []    # (name, is a folder, size) in files mode
 
     def _shown(self, path: str) -> str:
         return path if self.local else source_location(self.source, path)
@@ -23884,13 +23986,21 @@ class FolderBrowserModal(ModalScreen[str | None]):
             yield Label("", id="fb-status")
             yield DataTable(id="fb-table")
             with Horizontal(classes="modal-buttons"):
-                yield Button("✔ Select Highlighted Folder", variant="success", id="fb-select")
-                yield Button("Use Current Folder", variant="primary", id="fb-select-current")
-                yield Button("Cancel", id="fb-cancel")
+                if self.browse_only:
+                    yield Button("Close", variant="primary", id="fb-cancel")
+                else:
+                    yield Button("✔ Select Highlighted " + ("File" if self.files_mode else "Folder"),
+                                 variant="success", id="fb-select")
+                    if not self.files_mode:
+                        yield Button("Use Current Folder", variant="primary", id="fb-select-current")
+                    yield Button("Cancel", id="fb-cancel")
 
     def on_mount(self) -> None:
         t = self.query_one("#fb-table", DataTable)
-        t.add_columns("Folder")
+        if self.files_mode:
+            t.add_columns("Name", "Size")
+        else:
+            t.add_columns("Folder")
         t.cursor_type = "row"
         self._load(self.current)
 
@@ -23906,8 +24016,33 @@ class FolderBrowserModal(ModalScreen[str | None]):
 
     @work(thread=True, exclusive=True)
     def _list_worker(self, path: str) -> None:
+        if self.files_mode:
+            entries, err = list_entries(self.source, path)
+            self.app.call_from_thread(self._show_entries, path, entries, err)
+            return
         folders, err = list_subfolders(self.source, path)
         self.app.call_from_thread(self._show_folders, path, folders, err)
+
+    def _show_entries(self, path: str, entries: list[tuple[str, bool, str]], err: str) -> None:
+        if path != self.current or not self.is_mounted:
+            return
+        self.entries = entries
+        self.folders = [n for n, d, _s in entries if d]
+        t = self.query_one("#fb-table", DataTable)
+        t.clear()
+        for name, is_dir, size in entries:
+            t.add_row(("📁 " if is_dir else "📄 ") + name, "" if is_dir else size)
+        status = self.query_one("#fb-status", Label)
+        if err:
+            status.update(f"[red]Couldn't list this folder: {err}[/red]")
+        elif not entries:
+            status.update("[dim]This folder is empty.[/dim]")
+        else:
+            status.update(f"{len(self.folders)} folder(s), {len(entries) - len(self.folders)} file(s). Enter opens a "
+                          "folder" + (" · ⬆ Up goes back." if self.browse_only else
+                                      " · Enter (or ✔) on a file picks it · type a path above to jump."))
+        t.focus()
+        self._update_select_buttons()
 
     def _show_folders(self, path: str, folders: list[str], err: str) -> None:
         if path != self.current or not self.is_mounted:
@@ -23931,8 +24066,19 @@ class FolderBrowserModal(ModalScreen[str | None]):
     def _highlighted(self) -> str | None:
         t = self.query_one("#fb-table", DataTable)
         idx = t.cursor_row
+        if self.files_mode:
+            if idx is not None and 0 <= idx < len(self.entries):
+                return self._child(self.entries[idx][0])
+            return None
         if self.folders and idx is not None and 0 <= idx < len(self.folders):
             return self._child(self.folders[idx])
+        return None
+
+    def _highlighted_file(self) -> str | None:
+        t = self.query_one("#fb-table", DataTable)
+        idx = t.cursor_row
+        if self.files_mode and idx is not None and 0 <= idx < len(self.entries) and not self.entries[idx][1]:
+            return self._child(self.entries[idx][0])
         return None
 
     @staticmethod
@@ -23941,6 +24087,14 @@ class FolderBrowserModal(ModalScreen[str | None]):
         return name if len(name) <= 28 else name[:25] + "…"
 
     def _update_select_buttons(self) -> None:
+        if self.browse_only:
+            return
+        if self.files_mode:
+            hl = self._highlighted_file()
+            sel = self.query_one("#fb-select", Button)
+            sel.disabled = hl is None
+            sel.label = f"✔ Select '{self._short(hl)}'" if hl else "✔ Select Highlighted File"
+            return
         hl = self._highlighted()
         sel = self.query_one("#fb-select", Button)
         sel.disabled = hl is None
@@ -23955,6 +24109,14 @@ class FolderBrowserModal(ModalScreen[str | None]):
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         event.stop()  # don't let the app's copy-row-to-clipboard handler see this
         idx = event.cursor_row
+        if self.files_mode:
+            if 0 <= idx < len(self.entries):
+                name, is_dir, _size = self.entries[idx]
+                if is_dir:
+                    self._load(self._child(name))
+                elif not self.browse_only:
+                    self.dismiss(self._child(name))
+            return
         if 0 <= idx < len(self.folders):
             self._load(self._child(self.folders[idx]))
 
@@ -23977,6 +24139,11 @@ class FolderBrowserModal(ModalScreen[str | None]):
         if event.button.id == "fb-up":
             self._load(self._parent_path())
         elif event.button.id == "fb-select":
+            if self.files_mode:
+                f = self._highlighted_file()
+                if f:
+                    self.dismiss(f)
+                return
             # The highlighted row — what people expect "Select" to mean (it used to return the
             # folder you were *in*, e.g. /home/you instead of the highlighted /home/you/Photos).
             self.dismiss(self._highlighted() or self.current)
@@ -24092,6 +24259,10 @@ class FormModal(ModalScreen[dict | None]):
       note:     value (markup line)          text: value (read-only scrollable box)
       button:   id, label (button text), status (text beside it), on_press(modal) — opens something
                 without closing the form; modal.collect() gives the current values, set_status(id, text)
+      input "browse": "file" adds a 📂 Browse… button that picks a local file into it (start: "browse_start",
+                else the folder of the value typed, else home).
+      select "fill": {option value: {field id: text}} — choosing that option types those values into the
+                form's inputs (a pick-list that fills in a whole set of fields; the inputs stay editable).
     validate(values) -> error message or None. Returns {} when there are no fields.
     """
 
@@ -24119,13 +24290,19 @@ class FormModal(ModalScreen[dict | None]):
                     yield TextArea(f["value"], read_only=True, classes="form-text")
                 elif kind == "input":
                     yield Label(f["label"])
-                    yield Input(
+                    inp = Input(
                         value=str(f.get("value", "")),
                         placeholder=f.get("placeholder", ""),
                         password=bool(f.get("password")),
                         disabled=bool(f.get("disabled")),
                         id=f"f-{f['id']}",
                     )
+                    if f.get("browse"):
+                        with Horizontal(classes="form-browse-row"):
+                            yield inp
+                            yield Button("📂 Browse…", id=f"f-{f['id']}-browse")
+                    else:
+                        yield inp
                 elif kind == "select":
                     yield Label(f["label"])
                     opts = f["options"]
@@ -24161,6 +24338,13 @@ class FormModal(ModalScreen[dict | None]):
 
     def on_select_changed(self, event: Select.Changed) -> None:
         event.stop()
+        f = next((f for f in self.fields if f["kind"] == "select" and event.select.id == f"f-{f['id']}"), None)
+        if f and f.get("fill") and event.value != Select.BLANK:
+            for fid, val in (f["fill"].get(str(event.value)) or {}).items():
+                try:
+                    self.query_one(f"#f-{fid}", Input).value = str(val)
+                except Exception:
+                    pass
         if event.select.id == "f-sched-preset" and event.value != Select.BLANK and str(event.value) != "CUSTOM":
             try:
                 self.query_one("#f-sched-custom", Input).value = str(event.value)
@@ -24175,6 +24359,20 @@ class FormModal(ModalScreen[dict | None]):
         bid = event.button.id or ""
         if bid.startswith("f-") and bid.endswith("-add"):
             add_folder_to_textarea(self, self.query_one(f"#{bid[:-4]}", TextArea))
+            return
+        if bid.startswith("f-") and bid.endswith("-browse"):
+            inp = self.query_one(f"#{bid[:-7]}", Input)
+            f = next((f for f in self.fields if f"f-{f['id']}" == bid[:-7]), {})
+            typed = os.path.expanduser(inp.value.strip())
+            start = (os.path.dirname(typed) if typed and os.path.isdir(os.path.dirname(typed))
+                     else os.path.expanduser(f.get("browse_start") or "~"))
+
+            def chosen(path: str | None) -> None:
+                if path:
+                    home = str(HOME)
+                    inp.value = "~" + path[len(home):] if path.startswith(home + "/") else path
+            self.app.push_screen(FolderBrowserModal(LOCAL_SOURCE, "Local disk", start, title="📄 Choose a File",
+                                                    files=True), chosen)
             return
         btn = next((f for f in self.fields if f["kind"] == "button" and bid == f"f-{f['id']}"), None)
         if btn:
@@ -27978,32 +28176,57 @@ LAB_EXERCISES: list[dict] = [
         ("Open the ≡ menu (top left) and look through the categories; Ctrl+P finds any page or button by name. "
          "Then tick this step (✔).", "view-home", "")]},
     {"id": "ssh", "title": "SSH: log in to the other machines with a key", "where": "lab-main → lab-nas, lab-cloud",
-     "intro": 'SSH is how one Linux computer logs in to another. A KEY is a pair of files: a private one that stays on lab-main and a public one you put on the other machine once. After that, lab-main logs in without a password — which is what backups, copies and remote checks need, because nobody is there to type it.',
+     "intro": 'SSH is how one Linux computer logs in to another. A KEY is a pair of files: a private one that stays on lab-main and a public one you put on the other machine once. After that, lab-main logs in without a password — which is what backups, copies and remote checks need, because nobody is there to type it. There are two ways to tell backupmanager about a machine — type its name in, or let it search the network — and you\'ll use both.',
      "tasks": [
-        ("@@MENU:view-ssh@@: generate a key (ed25519) if there's none, then 'Set Up Key on a Host': lab-nas, user lab. "
-         "It asks for the password ONCE — user lab, password  @@LABPW@@  (the same on every lab VM).",
+        ("Way 1 — type the host in yourself (lab-nas).\n"
+         "  1. @@MENU:view-ssh@@. No key under 'Local SSH Keys' yet? + Generate New Key: type ed25519, keep the "
+         "name id_ed25519, and just press Enter at the passphrase questions.\n"
+         "  2. 🔑 Set Up Key on a Host… and type it in:  host  lab-nas   user  lab\n"
+         "  3. It asks for the password ONCE:  @@LABPW@@  (the same on every lab VM).\n"
+         "  4. Then it asks '☁️ Configure an rclone remote for this host?' — press Cancel this time. You'll make "
+         "lab-nas's remote by hand in the next exercise (⚙️ Remote Setup), so you see both ways.",
          "view-ssh", "ssh:lab-nas"),
-        ("Do the same for lab-cloud (user lab, password  @@LABPW@@ ). From now on no password is ever needed — "
-         "that's what every remote feature relies on.", "view-ssh", "ssh:lab-cloud")]},
+        ("Way 2 — let backupmanager search for the host (lab-cloud).\n"
+         "  1. 🔍 Scan Network for SSH Hosts…  Range: 192.168.123.0/24 (the lab network — if another network is "
+         "shown, pick this one under Network) › 🔍 Scan.\n"
+         "  2. It lists every machine that runs an SSH server. Tick only the row for lab-cloud (192.168.123.12) — "
+         "Enter or a click ticks it.\n"
+         "  3. Log in as:  lab   › Continue to Key Setup →  and the password  @@LABPW@@  once more.\n"
+         "  4. This time say yes when it asks '☁️ Configure an rclone remote for this host?': 'Create the SFTP "
+         "remote automatically', Remote name:  lab-cloud  › Continue.\n"
+         "From now on no password is ever needed — that's what every remote feature relies on.",
+         "view-ssh", "ssh:lab-cloud"),
+        ("Check: the rclone remote lab-cloud now exists — it's in the SSH page's hosts list and on "
+         "@@MENU:view-remotes@@. That was the quick way to make a remote. (Pressed Cancel by mistake? Select "
+         "lab-cloud in the hosts list › ☁️ Create rclone Remote for Host….)", "view-ssh", "sftp:lab-cloud")]},
     {"id": "rclone", "title": "rclone: connect three kinds of 'cloud'", "where": "lab-main",
      "intro": "rclone is the program that talks to storage somewhere else: a cloud service (Google Drive, Backblaze, "
               "Amazon S3…), another computer, or just a folder. Each place you set up is called a REMOTE — a short "
               "name, like lab-s3, that stands for 'this storage, with these login details'. Once a remote exists, "
               "every backup, sync and mount can use it by name, e.g. lab-s3:backups. The lab has pretend clouds, so "
-              "you can try the three most common kinds without an account anywhere. Every remote is made the same "
-              "way: ⚙️ Remote Setup › ➕ Add a NEW remote, a name and a type, then the few details that type needs.",
+              "you can try the three most common kinds without an account anywhere. You already made one remote "
+              "the quick way (lab-cloud, in exercise 2); here you make them by hand, which works for every kind: "
+              "⚙️ Remote Setup › ➕ Add a NEW remote, a name and a type, then the few details that type needs.",
      "tasks": [
         ("Remote 1 — another computer, over SSH (rclone calls this SFTP). It's how you'd back up to a NAS or a "
          "friend's server.\n"
          "  1. @@MENU:view-remotes@@ › ⚙️ Remote Setup › ➕ Add a NEW remote.\n"
          "  2. Name: lab-sftp    Storage type: sftp    › Next\n"
-         "  3. Fill in only these three, leave everything else empty:\n"
+         "  3. At the top, 'Pick a host you've already set up' lists the hosts from exercise 2. Choose "
+         "lab@lab-nas — it fills in these three for you (or type them; key_file has a 📂 Browse… button that opens "
+         "your ~/.ssh folder):\n"
          "       host: lab-nas\n"
          "       user: lab\n"
          "       key_file: ~/.ssh/id_ed25519   (the key from exercise 2 — so no password is stored)\n"
+         "     Leave everything else empty.\n"
          "  4. Create. A terminal shows rclone's answer — press Enter to come back.\n"
-         "  5. It offers to add encryption: choose No for this one.\n"
-         "Check: lab-sftp is in the list; select it, ⚙️ Remote Setup › 🧪 Test it.", "view-remotes",
+         "  5. Two questions follow, one after the other:\n"
+         "       '🔐 lab-sftp: is ready. Add an encrypted folder on it too?' — choose  ✖ No — keep lab-sftp: plain\n"
+         "       '🔎 Look for existing backups?' — Cancel (a new remote has nothing to find yet).\n"
+         "Test it: Enter on lab-sftp in the list › 🧪 Test it. You should see '✅ It works' and what's in lab's home "
+         "folder on lab-nas: hidden files such as .bashrc and .profile, and the .ssh/ folder (where exercise 2 put "
+         "your key). That's lab-nas, seen through rclone. An ❌ with 'permission denied' means the key isn't set up "
+         "on lab-nas — go back to exercise 2. 📂 Browse Selected Remote… lets you look around inside.", "view-remotes",
          "remote:lab-sftp"),
         ("Remote 2 — S3 object storage, the kind Amazon S3, Backblaze B2 and Wasabi sell. The lab-cloud machine "
          "runs MinIO, a small S3 server, so this one is a real S3 remote.\n"
@@ -28014,26 +28237,32 @@ LAB_EXERCISES: list[dict] = [
          "       access_key_id: labadmin\n"
          "       secret_access_key: @@LABPW@@\n"
          "       endpoint: http://lab-cloud:9000\n"
-         "  5. Create, then Enter to come back. Don't answer the encryption question yet — that's the next step.\n"
-         "MinIO already has two buckets (an S3 word for top-level folders): backups and locked.",
+         "  5. Create, then Enter to come back. It asks 'Add an encrypted folder on it too?' — that's the next "
+         "step, so read it before you answer.\n"
+         "MinIO already has two buckets (an S3 word for top-level folders): backups and locked — 🧪 Test it on "
+         "lab-s3 shows them.",
          "view-remotes", "remote:lab-s3"),
-        ("Encrypt it. Right after lab-s3 was made, the app asks 'Add encryption?' — say yes. (Missed it? Select "
-         "lab-s3 in the list › 🔐 Add Encryption to Selected Remote…)\n"
+        ("Encrypt it. Right after lab-s3 was made, the app asks 'Add an encrypted folder on it too?' — choose "
+         "🔐 Yes — make 'lab-s3-crypt:'. (Missed it? Select lab-s3 in the list › 🔐 Add Encryption to Selected "
+         "Remote…)\n"
          "       Name of the encrypted remote: lab-s3-crypt\n"
          "       Store the encrypted files in: a folder of its own\n"
          "       Folder name: backups/crypt\n"
          "       Passwords: Make strong ones for me   (in the lab they're simply @@LABPW@@)\n"
+         "After the passwords window it asks '🔎 Look for existing backups?' — Cancel.\n"
          "What you get: a SECOND remote, lab-s3-crypt, that sits on top of lab-s3. Anything saved through it is "
          "scrambled — file contents and names — before it leaves this computer, so the cloud only ever sees "
          "gibberish. You'll see that with your own eyes in the next exercise.", "view-remotes", "crypt:lab-s3"),
-        ("Remote 3 — a 'cloud' that is just a folder on this computer (type alias). Useful for trying things out, "
-         "and the same idea as pointing a backup at a USB drive.\n"
+        ("Remote 3 — a remote named lab-local that is really just a folder on this computer. It acts like a "
+         "'cloud' without being one: handy for trying things out, and the same idea as pointing a backup at a USB "
+         "drive. rclone calls this type 'alias' (another name for a folder).\n"
          "  1. ⚙️ Remote Setup › ➕ Add a NEW remote.\n"
-         "  2. Name: lab-local    Storage type: alias    › Next\n"
+         "  2. Name: lab-local   (that's the remote's name)    Storage type: alias    › Next\n"
          "  3. remote: /home/lab/cloud-sim   (the lab made this folder; on a lab built before Dec 2026: mkdir ~/cloud-sim in a lab-main shell first)\n"
-         "  4. Create — and No to encryption.\n"
-         "Done: the Remotes page lists lab-sftp, lab-s3, lab-s3-crypt and lab-local. Four names you'll use from now "
-         "on.", "view-remotes", "remote:lab-local")]},
+         "  4. Create. A folder can't get an encrypted twin here, so the only question is '🔎 Look for existing "
+         "backups?' — Cancel.\n"
+         "Done: the Remotes page lists lab-cloud, lab-sftp, lab-s3, lab-s3-crypt and lab-local. Names you'll use "
+         "from now on.", "view-remotes", "remote:lab-local")]},
     {"id": "mount", "title": "Mounts, and moving a mount point", "where": "lab-main", "intro": "Mounting makes storage look like a normal folder: open ~/cloud and you're really looking at lab-s3. Programs that only know folders can then use the cloud too.",
      "tasks": [
         ("@@MENU:view-mounts@@: mount lab-s3-crypt: at ~/cloud. Copy a file in, then look at the bucket in the MinIO console "
@@ -28623,6 +28852,9 @@ def lab_check(cid: str, state: dict) -> bool:
             return arg in {r["name"] for r in get_rclone_remotes_detailed()}
         if kind == "crypt":
             return any(t.startswith(arg + ":") for t in crypt_wrappers().values())
+        if kind == "sftp":     # an SFTP remote to this lab VM, whatever it was named
+            ip = f"{LAB_NET}.{dict((n, i) for n, i, _d in LAB_ALL_VMS).get(arg.removeprefix('lab-'), '')}"
+            return any(c.get("type") == "sftp" and c.get("host") in (arg, ip) for c in rclone_config_dump().values())
         if kind == "mount":
             return any(arg in (m.get("remote", "") + " " + m.get("mount_point", "")) for m in state.get("mounts", []))
         if kind == "zpool":
@@ -29600,9 +29832,17 @@ class BackupManagerApp(App):
         border-left: thick $warning;
         background: $boost;
         padding: 0 1;
+        overflow-x: auto;       /* a narrow terminal: scroll sideways instead of cutting the panel off */
+        overflow-y: auto;
     }
-    #lab-tutor-bar { height: auto; }
-    #lab-tutor-bar Button { min-width: 5; margin-right: 1; }
+    .form-browse-row { height: auto; }
+    .form-browse-row Input { width: 1fr; }
+    .form-browse-row Button { width: auto; min-width: 12; }
+    #lab-tutor.wide { width: 75; }
+    #lab-tutor.wider { width: 100; }
+    #lab-tutor-text { width: 1fr; min-width: 40; }
+    .lab-tutor-bar { height: auto; width: auto; min-width: 100%; }
+    .lab-tutor-bar Button { min-width: 5; margin-right: 1; }
     #status-bar {
         dock: bottom;
         height: 1;
@@ -30127,12 +30367,15 @@ class BackupManagerApp(App):
         if LAB_MODE:
             with VerticalScroll(id="lab-tutor"):
                 yield Static("", id="lab-tutor-text")
-                with Horizontal(id="lab-tutor-bar"):
+                with Horizontal(id="lab-tutor-bar", classes="lab-tutor-bar"):
                     yield Button("◀", id="btn-tutor-prev")
                     yield Button("▶ Take me there", variant="primary", id="btn-tutor-go")
                     yield Button("✔", variant="success", id="btn-tutor-tick")
-                    yield Button("💥", variant="error", id="btn-tutor-break")
                     yield Button("▶▶", id="btn-tutor-next")
+                with Horizontal(id="lab-tutor-bar2", classes="lab-tutor-bar"):
+                    yield Button("💥", variant="error", id="btn-tutor-break")
+                    yield Button("📖 Read in full", id="btn-tutor-full")
+                    yield Button("⇔ Wider", id="btn-tutor-wider")
         with ContentSwitcher(initial="view-home", id="content-switcher"):
             with Vertical(id="view-home", classes="view-pane"):
                 with Vertical(id="help-scroll"):
@@ -30161,6 +30404,7 @@ class BackupManagerApp(App):
                                  id="btn-rclone-config")
                     yield Button("🗂️ Mount Selected Remote…", variant="success", id="btn-remote-mount")
                     yield Button("🔁 Sync Selected Remote…", variant="success", id="btn-remote-sync")
+                    yield Button("📂 Browse Selected Remote…", variant="primary", id="btn-remote-browse")
                     yield Button("🔎 Find Backups on Selected Remote…", variant="primary", id="btn-remote-find-backups")
                     yield Button("🔐 Add Encryption to Selected Remote…", id="btn-remote-crypt")
                     yield Button("- Remove Selected Remote", variant="error", id="btn-del-remote")
@@ -30379,6 +30623,7 @@ class BackupManagerApp(App):
                     yield Button("🏗 Create the Lab…", variant="success", id="btn-lab-create")
                     yield Button("▶ Build / Start It", variant="primary", id="btn-lab-up")
                     yield Button("🖥 Open lab-main", variant="success", id="btn-lab-open")
+                    yield Button("🪟 Re-open the Instructions Window", id="btn-lab-window")
                     yield Button("📖 Lab Guide (also VirtualBox, Proxmox…)", id="btn-lab-guide")
                     yield Button("🔑 Connection Details", id="btn-lab-info")
                     yield Button("🧹 Remove the Lab…", variant="error", id="btn-lab-down")
@@ -38022,15 +38267,29 @@ class BackupManagerApp(App):
             return
         self._crypt_setup(name)
 
-    def _crypt_offer_after_new_remote(self, name: str) -> None:
+    def _browse_selected_remote(self) -> None:
+        """📂 Look around inside a remote: its folders and files, with sizes (read-only — nothing is changed)."""
+        name = self._rclone_selected_name()
+        if not name:
+            self.set_status("Select a remote first.")
+            return
+        if not self.require_dep_ids(["rclone"], "Browse a remote"):
+            return
+        self.push_screen(FolderBrowserModal(f"{name}:", f"{name}:", "", title="📂 Browse", browse_only=True))
+
+    def _crypt_offer_after_new_remote(self, name: str, then=None) -> None:
+        """'Add encryption?' for a remote that was just made. then(): what to ask next (once this is answered)."""
+        after = then or (lambda: None)
         if remote_type(name) in CRYPT_SKIP_TYPES or crypt_for(name):
+            after()
             return
         self._menu_fns(f"🔐 {name}: is ready. Add an encrypted folder on it too?\n"
                        "Syncs and mounts put plain files on the provider; an encrypted remote encrypts contents "
                        "and names first. (restic / borg / kopia backups are encrypted already.)", [
                            (f"🔐 Yes — make '{name}-crypt:' (an encrypted folder on {name}:)…",
-                            lambda: self._crypt_setup(name)),
-                           (f"Plain {name}: only — not now (Remotes › 🔐 Add Encryption… any time)", lambda: None)])
+                            lambda: self._crypt_setup(name, then=lambda _n: after())),
+                           (f"✖ No — keep {name}: plain (add encryption any time: Remotes › 🔐 Add Encryption…)",
+                            after)])
 
     def _crypt_offer_sync(self, job: dict) -> None:
         """A new sync job copying to a plain cloud remote: offer to send it to an encrypted folder instead."""
@@ -39326,6 +39585,41 @@ class BackupManagerApp(App):
             ("🖥 Open lab-main and the exercises", self._lab_open),
             ("Not now — 🖥 Open lab-main when you're ready", lambda: None)])
 
+    def _lab_guide_start(self) -> tuple[Path, list | None]:
+        """Open the instructions window (lab-guide.py) in a new terminal, unless it's open already.
+        Returns the script's path and the window command (None = no graphical terminal here)."""
+        d = self._lab_dir()
+        guide = d / "lab-guide.py"
+        if not guide.exists():   # labs made before the guide window existed
+            guide.write_text(lab_guide_py())
+            guide.chmod(0o755)
+        win = term_cmd("🧪 Lab instructions", lab_cmd([sys.executable, str(guide)]))
+        if win and not (getattr(self, "_lab_guide_proc", None) and self._lab_guide_proc.poll() is None):
+            try:
+                self._lab_guide_proc = subprocess.Popen(win, start_new_session=True, stdout=subprocess.DEVNULL,
+                                                        stderr=subprocess.DEVNULL, cwd=str(d))
+            except OSError:
+                win = None
+        return guide, win
+
+    def _lab_guide_window(self) -> None:
+        """🪟 Re-open the Instructions Window — for when it was closed (or never showed up)."""
+        if not (self._lab_dir() / "id_lab").exists():
+            self._result("🪟 Instructions window", False, "The lab hasn't been built yet — ▶ Build / Start It first.")
+            return
+        running = getattr(self, "_lab_guide_proc", None) and self._lab_guide_proc.poll() is None
+        guide, win = self._lab_guide_start()
+        if win:
+            self._result("🪟 Instructions window", True,
+                         ("It's already open — look for the window called '🧪 Lab instructions' (it may be behind "
+                          "this one)." if running else "Opened the instructions window in a new terminal.") +
+                         f"\n\nYou can also start it yourself in any terminal on this computer:\n\n"
+                         f"    python3 {guide}")
+        else:
+            self._show_text("🪟 Instructions window", "No graphical terminal was found here, so open one yourself "
+                            f"(a second terminal, tab or tmux pane) on this computer and run:\n\n    python3 {guide}"
+                            "\n\nIt follows the step you're on in backupmanager-lab and shows the whole text.")
+
     def _lab_open(self) -> None:
         """Log in to lab-main and start backupmanager there (copying this version over first)."""
         d = self._lab_dir()
@@ -39341,17 +39635,7 @@ class BackupManagerApp(App):
                           "computer, the lab VMs stay off). Start the lab now? (▶ Build / Start It — the VMs "
                           "that exist are just started.)", "▶ Start the lab", self._lab_up, "primary")
             return
-        guide = d / "lab-guide.py"
-        if not guide.exists():   # labs made before the guide window existed
-            guide.write_text(lab_guide_py())
-            guide.chmod(0o755)
-        win = term_cmd("🧪 Lab instructions", lab_cmd([sys.executable, str(guide)]))
-        if win and not (getattr(self, "_lab_guide_proc", None) and self._lab_guide_proc.poll() is None):
-            try:
-                self._lab_guide_proc = subprocess.Popen(win, start_new_session=True, stdout=subprocess.DEVNULL,
-                                                        stderr=subprocess.DEVNULL, cwd=str(d))
-            except OSError:
-                win = None
+        guide, win = self._lab_guide_start()
         steps = []
         me = running_script_path()
         if me.exists():
@@ -39576,6 +39860,36 @@ class BackupManagerApp(App):
                 p.display = not p.display
             except Exception:
                 pass
+        elif act == "wider":     # 50 → 75 → 100 columns → back to 50
+            try:
+                p = self.query_one("#lab-tutor")
+                if p.has_class("wider"):
+                    p.remove_class("wider")
+                elif p.has_class("wide"):
+                    p.remove_class("wide")
+                    p.add_class("wider")
+                else:
+                    p.add_class("wide")
+            except Exception:
+                pass
+        elif act == "full":
+            self._tutor_full()
+
+    def _tutor_full(self) -> None:
+        """📖 Read in full: the whole exercise in a big window, and how to get the instructions window back."""
+        ex, cur = self._tutor_current()
+        pos = self._tutor_pos()
+        parts = [f"Lab {pos + 1}/{len(LAB_EXERCISES)}: {ex['title']}   ({ex['where']})", ""]
+        if ex.get("intro"):
+            parts += [ex["intro"], ""]
+        for i, (text, _v, _c) in enumerate(ex["tasks"]):
+            mark = "✅" if self._tutor_done(ex, i) else ("👉" if i == cur else "⬜")
+            parts += [f"{mark} Step {i + 1} of {len(ex['tasks'])}", lab_text(text), ""]
+        parts += ["─" * 40,
+                  "Lost the instructions window on your own computer? On your computer: Practice Lab › 🪟 Re-open "
+                  "the Instructions Window — or, in any terminal there, run:  python3 lab-guide.py  in the lab's "
+                  "folder. (F2 hides / shows this panel; ⇔ Wider makes it wider.)"]
+        self._show_text(f"🧪 Lab {pos + 1}: {ex['title']}", "\n".join(parts))
 
     # ----- 🔁 replication -----
     def _rep_menu(self, fs: str) -> None:
@@ -47902,15 +48216,19 @@ class BackupManagerApp(App):
         new_remotes = [r["name"] for r in self.remotes_list if r["name"].rstrip(":") not in old]
         if new_remotes and scan:
             self.set_status(f"Added remote(s): {', '.join(new_remotes)}")
-            self._confirm(
-                "🔎 Look for existing backups?",
-                f"New remote(s): [bold]{', '.join(new_remotes)}[/bold]\n\n"
-                "Scan them for existing Restic, Borg, Kopia, Clonezilla and tar backups so you can import them "
-                "as jobs? (Large remotes can take a few minutes.)",
-                "Scan Now", lambda: self._start_discovery(new_remotes), variant="success",
-            )
+            self._offer_backup_scan(new_remotes)
         elif not new_remotes:
             self.set_status("Remotes updated.")
+
+    def _offer_backup_scan(self, new_remotes: list[str]) -> None:
+        self._confirm(
+            "🔎 Look for existing backups?",
+            f"New remote(s): [bold]{', '.join(new_remotes)}[/bold]\n\n"
+            "Scan them for existing Restic, Borg, Kopia, Clonezilla and tar backups so you can import them "
+            "as jobs? (Large remotes can take a few minutes. A brand-new, empty remote has nothing to find — "
+            "Cancel is fine.)",
+            "Scan Now", lambda: self._start_discovery(new_remotes), variant="success",
+        )
 
     def _rclone_classic(self) -> None:
         before = {r["name"] for r in get_rclone_remotes_detailed()}
@@ -47981,7 +48299,7 @@ class BackupManagerApp(App):
         act = self._rclone_row_action
         self._menu_fns(f"⚙️ Existing remote: {name}" + (f" ({typ})" if typ else ""), [
             ("✏️ Edit its settings", lambda: act("edit", name)),
-            ("🧪 Test it (list its top folders)", lambda: act("test", name)),
+            ("🧪 Test it (list what's at its top level)", lambda: act("test", name)),
             ("🔄 Reconnect / refresh its login (OAuth remotes)", lambda: act("reconnect", name)),
             ("🏷 Rename it (updates your jobs)", lambda: act("rename", name)),
             ("📑 Copy it under a new name", lambda: act("copy", name)),
@@ -47989,9 +48307,15 @@ class BackupManagerApp(App):
 
     @work(thread=True, group="rclone-test")
     def _rclone_test_worker(self, name: str) -> None:
-        rc, out = _run_quiet(["rclone", "lsf", "--dirs-only", "--max-depth", "1", f"{name}:"], timeout=90)
+        rc, out = _run_quiet(["rclone", "lsf", "--max-depth", "1", f"{name}:"], timeout=90)
+        items = [ln for ln in out.splitlines() if ln.strip()] if rc == 0 else []
+        shown = "\n".join("  📁 " + i if i.endswith("/") else "  📄 " + i for i in items[:60]) + \
+            (f"\n  … and {len(items) - 60} more" if len(items) > 60 else "")
         self.call_from_thread(self._show_text, f"{'✅' if rc == 0 else '❌'} {name}:",
-                              (f"Works. Top-level folders:\n{out.strip() or '(none)'}" if rc == 0
+                              (f"✅ It works — rclone logged in and read the top level of {name}:\n\n"
+                               + (f"What's there (📁 folders end in /):\n{shown}" if items else
+                                  "It's empty — nothing saved there yet. That's normal for a new remote.")
+                               + "\n\n📂 Browse Selected Remote… on the Remotes page looks inside." if rc == 0
                                else f"rclone couldn't list {name}:\n\n{out.strip()[-1500:]}"))
 
     def _remote_users(self, name: str) -> list[str]:
@@ -48148,6 +48472,8 @@ class BackupManagerApp(App):
             head.append({"kind": "note", "value": "[dim]This storage logs in through your browser: after you press "
                                                   "Create, rclone opens the login page (in the terminal you'll see "
                                                   "what to do).[/dim]"})
+        if backend.get("Name") == "sftp":
+            head += self._sftp_host_picker(fields)
         all_fields = head + fields + tail
 
         def go(v: dict | None) -> None:
@@ -48170,6 +48496,40 @@ class BackupManagerApp(App):
 
         self.push_screen(FormModal(("✏️ Edit " if editing else "➕ New remote: ") + name, all_fields,
                                    "Save" if editing else "Create", "success"), go)
+
+    def _sftp_host_picker(self, fields: list[dict]) -> list[dict]:
+        """A drop-down of the SSH hosts this computer knows (SSH page + ~/.ssh/config): picking one fills in host,
+        user, port and key_file below — which stay editable, and 'type it in' leaves them as they are."""
+        ids = {f["id"] for f in fields}
+        seen: set[tuple] = set()
+        opts: list[tuple[str, str]] = [("— type the host in below —", "")]
+        fill: dict[str, dict] = {}
+        known = [dict(h, _from="SSH page") for h in self.state.get("ssh_hosts", [])]
+        try:
+            known += [dict(h, _from="~/.ssh/config") for h in ssh_config_hosts()]
+        except Exception:
+            pass
+        for h in known:
+            host = h.get("host") or h.get("alias") or ""
+            key = (h.get("user", ""), host, str(h.get("port") or "22"))
+            if not host or key in seen:
+                continue
+            seen.add(key)
+            val = str(len(opts))
+            who = f"{h['user']}@{host}" if h.get("user") else host
+            port = str(h.get("port") or "22")
+            opts.append((f"{who}{'' if port == '22' else ':' + port}  ({h['_from']})", val))
+            vals = {"o-host": host, "o-user": h.get("user", ""), "o-port": "" if port == "22" else port}
+            if h.get("key_file"):
+                kf = os.path.expanduser(h["key_file"])
+                vals["o-key_file"] = "~" + kf[len(str(HOME)):] if kf.startswith(str(HOME) + "/") else kf
+            fill[val] = {k: v for k, v in vals.items() if k in ids}
+        if len(opts) == 1:
+            return [{"kind": "note", "value": "[dim]Tip: hosts you set up on the SSH page (🔑 Set Up Key on a Host) "
+                                              "can be picked from a list here.[/dim]"}]
+        return [{"kind": "select", "id": "_sshhost", "label": "Pick a host you've already set up (fills in host, "
+                                                               "user, port and key_file — or type them below):",
+                 "options": opts, "value": "", "fill": fill}]
 
     def _rclone_save(self, name: str, backend: dict, args: list[str], editing: bool, oauth: bool,
                      has_browser: bool) -> None:
@@ -48211,9 +48571,14 @@ class BackupManagerApp(App):
             self._rclone_after_change(before, scan=False)
             return
         self.notify(f"Remote {name}: created.", title="rclone", timeout=8)
-        self._rclone_after_change(before)
-        if backend.get("Name") not in CRYPT_SKIP_TYPES:
-            self.set_timer(1.5, lambda: self._crypt_offer_after_new_remote(name))
+        if backend.get("Name") in CRYPT_SKIP_TYPES:
+            self._rclone_after_change(before)
+            return
+        # One question at a time: first "add encryption?", then "look for existing backups?" — never stacked
+        self._rclone_after_change(before, scan=False)
+        self.set_status(f"Added remote {name}:")
+        self.set_timer(0.5, lambda: self._crypt_offer_after_new_remote(
+            name, then=lambda: self._offer_backup_scan([f"{name}:"])))
 
     def _rclone_edit(self, name: str) -> None:
         dump = rclone_config_dump()
@@ -48875,6 +49240,7 @@ class BackupManagerApp(App):
             "btn-copy-files": lambda: self.require_dep_ids(["rclone"], "Copy Files") and self._open_copy_dialog(),
             "btn-remote-find-backups": self._find_backups_on_selected_remote,
             "btn-remote-crypt": self._crypt_selected_remote,
+            "btn-remote-browse": self._browse_selected_remote,
             "btn-disc-scan": self._discovery_scan_clicked,
             "btn-disc-import": self._discovery_import_selected,
             "btn-disc-cancel": self._discovery_cancel,
@@ -51756,7 +52122,7 @@ class BackupManagerApp(App):
 
     # Actions that work on "the selected row" ask which row first when chosen from ≡ Actions (from a row's own
     # Enter pop-out the row is already chosen). Only on pages with a single table, so the right list is used.
-    ROW_PICK_SKIP = {"btn-lab-up", "btn-lab-info", "btn-lab-down",            # the lab table lists exercises, not labs
+    ROW_PICK_SKIP = {"btn-lab-up", "btn-lab-info", "btn-lab-down", "btn-lab-window",            # the lab table lists exercises, not labs
                      "btn-ff-stop", "btn-ex-stop", "btn-up-start", "btn-up-web", "btn-hub-find",   # whole-page actions
                      "btn-edit-restic", "btn-run-restic", "btn-restic-progress", "btn-borg-run", "btn-kopia-run",
                      "btn-tar-run", "btn-borg-progress", "btn-kopia-progress", "btn-tar-progress"}
@@ -51788,7 +52154,8 @@ class BackupManagerApp(App):
         if table_id == "remotes-table":
             if not self._rclone_selected_name():
                 return []
-            return [("✏️ Edit this remote's settings", "__rc:edit"), ("🧪 Test it (list its top folders)", "__rc:test"),
+            return [("📂 Browse it (look at its folders and files)", "btn-remote-browse"),
+                    ("✏️ Edit this remote's settings", "__rc:edit"), ("🧪 Test it (list what's at its top level)", "__rc:test"),
                     ("🔄 Reconnect / refresh login", "__rc:reconnect"), ("🏷 Rename it (updates your jobs)", "__rc:rename"),
                     ("📑 Copy it", "__rc:copy"), ("🗂️ Mount it…", "btn-remote-mount"), ("🔁 Sync it…", "btn-remote-sync"),
                     ("🔎 Find backups on it…", "btn-remote-find-backups"),
@@ -52108,7 +52475,7 @@ class BackupManagerApp(App):
                     (self.state.get("lab") or {}).get("distro", "ubuntu")))
             else:
                 {"create": self._lab_create, "up": self._lab_up, "info": self._lab_info, "open": self._lab_open,
-                 "down": self._lab_down}.get(act, lambda: None)()
+                 "window": self._lab_guide_window, "down": self._lab_down}.get(act, lambda: None)()
             return
         if bid in ("btn-sec-refresh", "btn-sec-fix"):
             self._sec_refresh() if bid == "btn-sec-refresh" else self._sec_fix_simple()

@@ -186,6 +186,41 @@
             ("🖥 Open lab-main and the exercises", self._lab_open),
             ("Not now — 🖥 Open lab-main when you're ready", lambda: None)])
 
+    def _lab_guide_start(self) -> tuple[Path, list | None]:
+        """Open the instructions window (lab-guide.py) in a new terminal, unless it's open already.
+        Returns the script's path and the window command (None = no graphical terminal here)."""
+        d = self._lab_dir()
+        guide = d / "lab-guide.py"
+        if not guide.exists():   # labs made before the guide window existed
+            guide.write_text(lab_guide_py())
+            guide.chmod(0o755)
+        win = term_cmd("🧪 Lab instructions", lab_cmd([sys.executable, str(guide)]))
+        if win and not (getattr(self, "_lab_guide_proc", None) and self._lab_guide_proc.poll() is None):
+            try:
+                self._lab_guide_proc = subprocess.Popen(win, start_new_session=True, stdout=subprocess.DEVNULL,
+                                                        stderr=subprocess.DEVNULL, cwd=str(d))
+            except OSError:
+                win = None
+        return guide, win
+
+    def _lab_guide_window(self) -> None:
+        """🪟 Re-open the Instructions Window — for when it was closed (or never showed up)."""
+        if not (self._lab_dir() / "id_lab").exists():
+            self._result("🪟 Instructions window", False, "The lab hasn't been built yet — ▶ Build / Start It first.")
+            return
+        running = getattr(self, "_lab_guide_proc", None) and self._lab_guide_proc.poll() is None
+        guide, win = self._lab_guide_start()
+        if win:
+            self._result("🪟 Instructions window", True,
+                         ("It's already open — look for the window called '🧪 Lab instructions' (it may be behind "
+                          "this one)." if running else "Opened the instructions window in a new terminal.") +
+                         f"\n\nYou can also start it yourself in any terminal on this computer:\n\n"
+                         f"    python3 {guide}")
+        else:
+            self._show_text("🪟 Instructions window", "No graphical terminal was found here, so open one yourself "
+                            f"(a second terminal, tab or tmux pane) on this computer and run:\n\n    python3 {guide}"
+                            "\n\nIt follows the step you're on in backupmanager-lab and shows the whole text.")
+
     def _lab_open(self) -> None:
         """Log in to lab-main and start backupmanager there (copying this version over first)."""
         d = self._lab_dir()
@@ -201,17 +236,7 @@
                           "computer, the lab VMs stay off). Start the lab now? (▶ Build / Start It — the VMs "
                           "that exist are just started.)", "▶ Start the lab", self._lab_up, "primary")
             return
-        guide = d / "lab-guide.py"
-        if not guide.exists():   # labs made before the guide window existed
-            guide.write_text(lab_guide_py())
-            guide.chmod(0o755)
-        win = term_cmd("🧪 Lab instructions", lab_cmd([sys.executable, str(guide)]))
-        if win and not (getattr(self, "_lab_guide_proc", None) and self._lab_guide_proc.poll() is None):
-            try:
-                self._lab_guide_proc = subprocess.Popen(win, start_new_session=True, stdout=subprocess.DEVNULL,
-                                                        stderr=subprocess.DEVNULL, cwd=str(d))
-            except OSError:
-                win = None
+        guide, win = self._lab_guide_start()
         steps = []
         me = running_script_path()
         if me.exists():
@@ -436,4 +461,34 @@
                 p.display = not p.display
             except Exception:
                 pass
+        elif act == "wider":     # 50 → 75 → 100 columns → back to 50
+            try:
+                p = self.query_one("#lab-tutor")
+                if p.has_class("wider"):
+                    p.remove_class("wider")
+                elif p.has_class("wide"):
+                    p.remove_class("wide")
+                    p.add_class("wider")
+                else:
+                    p.add_class("wide")
+            except Exception:
+                pass
+        elif act == "full":
+            self._tutor_full()
+
+    def _tutor_full(self) -> None:
+        """📖 Read in full: the whole exercise in a big window, and how to get the instructions window back."""
+        ex, cur = self._tutor_current()
+        pos = self._tutor_pos()
+        parts = [f"Lab {pos + 1}/{len(LAB_EXERCISES)}: {ex['title']}   ({ex['where']})", ""]
+        if ex.get("intro"):
+            parts += [ex["intro"], ""]
+        for i, (text, _v, _c) in enumerate(ex["tasks"]):
+            mark = "✅" if self._tutor_done(ex, i) else ("👉" if i == cur else "⬜")
+            parts += [f"{mark} Step {i + 1} of {len(ex['tasks'])}", lab_text(text), ""]
+        parts += ["─" * 40,
+                  "Lost the instructions window on your own computer? On your computer: Practice Lab › 🪟 Re-open "
+                  "the Instructions Window — or, in any terminal there, run:  python3 lab-guide.py  in the lab's "
+                  "folder. (F2 hides / shows this panel; ⇔ Wider makes it wider.)"]
+        self._show_text(f"🧪 Lab {pos + 1}: {ex['title']}", "\n".join(parts))
 

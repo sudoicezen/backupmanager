@@ -668,7 +668,7 @@
 
     # Actions that work on "the selected row" ask which row first when chosen from ≡ Actions (from a row's own
     # Enter pop-out the row is already chosen). Only on pages with a single table, so the right list is used.
-    ROW_PICK_SKIP = {"btn-lab-up", "btn-lab-info", "btn-lab-down",            # the lab table lists exercises, not labs
+    ROW_PICK_SKIP = {"btn-lab-up", "btn-lab-info", "btn-lab-down", "btn-lab-window",            # the lab table lists exercises, not labs
                      "btn-ff-stop", "btn-ex-stop", "btn-up-start", "btn-up-web", "btn-hub-find",   # whole-page actions
                      "btn-edit-restic", "btn-run-restic", "btn-restic-progress", "btn-borg-run", "btn-kopia-run",
                      "btn-tar-run", "btn-borg-progress", "btn-kopia-progress", "btn-tar-progress"}
@@ -700,7 +700,8 @@
         if table_id == "remotes-table":
             if not self._rclone_selected_name():
                 return []
-            return [("✏️ Edit this remote's settings", "__rc:edit"), ("🧪 Test it (list its top folders)", "__rc:test"),
+            return [("📂 Browse it (look at its folders and files)", "btn-remote-browse"),
+                    ("✏️ Edit this remote's settings", "__rc:edit"), ("🧪 Test it (list what's at its top level)", "__rc:test"),
                     ("🔄 Reconnect / refresh login", "__rc:reconnect"), ("🏷 Rename it (updates your jobs)", "__rc:rename"),
                     ("📑 Copy it", "__rc:copy"), ("🗂️ Mount it…", "btn-remote-mount"), ("🔁 Sync it…", "btn-remote-sync"),
                     ("🔎 Find backups on it…", "btn-remote-find-backups"),
@@ -1020,7 +1021,7 @@
                     (self.state.get("lab") or {}).get("distro", "ubuntu")))
             else:
                 {"create": self._lab_create, "up": self._lab_up, "info": self._lab_info, "open": self._lab_open,
-                 "down": self._lab_down}.get(act, lambda: None)()
+                 "window": self._lab_guide_window, "down": self._lab_down}.get(act, lambda: None)()
             return
         if bid in ("btn-sec-refresh", "btn-sec-fix"):
             self._sec_refresh() if bid == "btn-sec-refresh" else self._sec_fix_simple()

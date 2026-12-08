@@ -2,7 +2,7 @@
     # --- TOOL UPDATES (rclone, restic, ZFS, …) ---
     # =========================================================================================
     def _compose_toolupdates_pane(self) -> ComposeResult:
-        with Vertical(id="view-toolupdates", classes="view-pane"):
+        with LazyPane(id="view-toolupdates", classes="view-pane"):
             yield Label("Checks the tools backupmanager relies on against your distro's repositories and the newest "
                         "upstream releases, and warns about updates that need care. Nothing is installed without "
                         "asking.", classes="hint")

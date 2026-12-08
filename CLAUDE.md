@@ -69,7 +69,13 @@ to run or restore their backups.
   `src/app/04_snapshots_engines.py`; Enter-on-row menus via `self.module_row_menus["table-id"]`; refresh hook in
   the view-switch handler (`src/app/20_plugins_repo_maintenance.py`); button dispatch chain in
   `src/app/32_copy_hardening_rest.py` (`_handle_x_button(bid) -> bool`).
-- Pages with ≥3 buttons get a `≡ Actions` menu (`_compact_toolbars`). Buttons whose label matches
+- **Pages are built on first open** (`LazyPane` in `src/lib/24_modals.py`; every `view-pane` is one). Until then
+  its widgets exist but aren't mounted: `self.query_one("#id")` still returns them (the app's override looks them
+  up in `_lazy_index`) and anything set on them shows later — but `pane.query(...)`/`self.query(...)` don't see
+  them, and `Select.set_options` needs a mounted widget: wrap such calls in `self._when_mounted(widget, fn)`.
+  `_switch_to_view` builds the page. Use `self.query_one`, not `self.screen_stack[0].query_one`. `BM_EAGER=1`
+  builds everything at start-up (old behaviour). Pages modules mount into are `LazyPane(..., eager=True)`.
+- Pages with ≥3 buttons get a `≡ Actions` menu (`_compact_pane`, also run on a lazy page's unmounted widgets). Buttons whose label matches
   `ROW_PICK_RE` (words like "start", "remove", "details") first ask "which row?" when chosen from that menu —
   add whole-page buttons to `ROW_PICK_SKIP`. Pin important buttons with `COMPACT_PINNED`.
 - Plugins: `PLUGINS` in `src/lib/02_catalog_plugins_dependencies.py` (each has `group` + `goal` for the 🚀

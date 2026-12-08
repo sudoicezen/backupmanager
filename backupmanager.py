@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.07.57"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.07.58"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -15106,6 +15106,76 @@ class ResticDestinationsModal(ModalScreen[dict | None]):
 
 
 
+
+
+# --- ⚡ PAGES BUILT ON FIRST OPEN: start-up only mounts and styles the page you see ---
+LAZY_PAGES = os.environ.get("BM_EAGER") != "1"     # BM_EAGER=1 builds every page at start-up (as before)
+
+
+def _pending_kids(w) -> list:
+    """A widget's children before it's mounted (the ones a `with` block in compose() gave it)."""
+    return list(getattr(w, "_pending_children", None) or [])
+
+
+def walk_unmounted(widgets) -> list:
+    """Every widget in a composed-but-not-mounted tree, parents before children."""
+    out, stack = [], list(widgets)[::-1]
+    while stack:
+        w = stack.pop()
+        out.append(w)
+        stack.extend(_pending_kids(w)[::-1])
+    return out
+
+
+class LazyPane(Vertical):
+    """A page (view-pane). Its widgets are made at start-up like always, but mounted — and styled, the slow part
+    — only the first time the page is shown. Until then app.query_one() still finds them (see the app's
+    query_one), and whatever code sets on them (table rows, labels, values) shows up once the page is built."""
+
+    def __init__(self, *children, eager: bool = False, **kw):
+        super().__init__(*children, **kw)
+        self.eager = eager or not LAZY_PAGES
+        self._deferred: list | None = None     # widgets waiting to be mounted
+        self.built = False                     # mounted (or being mounted)
+        self.ready = False                     # mounted and composed
+
+    async def mount_composed_widgets(self, widgets: list) -> None:
+        app = self.app
+        index = app.__dict__.setdefault("_lazy_index", {})
+        for w in walk_unmounted(widgets):
+            if w.id:
+                index[w.id] = (w, self)
+        if self.eager or self.id == getattr(app, "_first_view", "view-home"):
+            self.built = True
+            await super().mount_composed_widgets(widgets)
+            self.ready = True
+            return
+        self._deferred = widgets
+        try:
+            app._compact_pane(self, widgets)    # ≡ Actions… set up now, on the unmounted buttons: no flicker later
+        except Exception:  # noqa: BLE001
+            pass
+
+    def build(self) -> None:
+        """Mount the page's widgets (once). They're in the DOM right away; composing them finishes shortly."""
+        if self.built:
+            return
+        self.built = True
+        widgets, self._deferred = self._deferred or [], None
+        if not widgets:
+            self.ready = True
+            return
+        done = self.mount_all(widgets)          # in the page now; their own children follow as they compose
+
+        async def finish() -> None:
+            await done
+            self.ready = True
+            self.app._run_mount_waiters()
+        self.call_later(finish)
+
+    def all_widgets(self) -> list:
+        """The page's widgets, whether it's built yet or not."""
+        return list(self.query("*")) if self.built else walk_unmounted(self._deferred or [])
 # --- PER-PAGE HELP (❓ Help button / F1) ---
 RCLONE_VS_RSYNC = """
 ## rclone or rsync?
@@ -26137,7 +26207,8 @@ def palette_entries(app) -> list[tuple[str, object, str]]:
             continue
         short = labels[vid].split(" › ")[-1]
         seen = set()
-        for b in pane.query(Button):
+        for b in (w for w in (pane.all_widgets() if hasattr(pane, "all_widgets") else pane.query("*"))
+                  if isinstance(w, Button)):       # (a page not built yet: its buttons all the same)
             if not b.id or b.id.startswith("btn-actions-") or b.disabled:
                 continue
             text = re.sub(r"\s+", " ", str(b.label)).strip()
@@ -27102,9 +27173,47 @@ class BackupManagerApp(App):
         """
         stack = self.screen_stack
         base = stack[0] if stack else self.screen
-        if expect_type is None:
-            return base.query_one(selector)
-        return base.query_one(selector, expect_type)
+        try:
+            if expect_type is None:
+                return base.query_one(selector)
+            return base.query_one(selector, expect_type)
+        except NoMatches:
+            # A page that hasn't been opened yet isn't mounted (LazyPane): its widgets exist all the same, and
+            # what's set on them now shows up when the page is built.
+            hit = self.__dict__.get("_lazy_index", {}).get(selector[1:]) \
+                if isinstance(selector, str) and re.fullmatch(r"#[\w-]+", selector) else None
+            if hit and not hit[1].ready and (expect_type is None or isinstance(hit[0], expect_type)):
+                return hit[0]
+            raise
+
+    def _build_view(self, view_id: str) -> None:
+        """Build a page the first time it's needed (start-up only builds the page you see)."""
+        try:
+            pane = self.query_one(f"#{view_id}")
+        except NoMatches:
+            return
+        if isinstance(pane, LazyPane):
+            pane.build()
+
+    def _when_mounted(self, widget, fn) -> None:
+        """Run fn once `widget` is mounted (at once if it is) — for the few calls that need a mounted widget,
+        like Select.set_options. A later call for the same widget replaces an earlier one that's still waiting."""
+        if widget.is_mounted:
+            fn()
+            return
+        self.__dict__.setdefault("_mount_waiters", {})[id(widget)] = (widget, fn)
+        self.set_timer(0.2, self._run_mount_waiters)      # (a page being built right now is ready in a moment)
+
+    def _run_mount_waiters(self) -> None:
+        """Called when a page has been built (and shortly after a call was queued)."""
+        waiters = self.__dict__.get("_mount_waiters", {})
+        for key, (w, fn) in list(waiters.items()):
+            if w.is_mounted:
+                del waiters[key]
+                try:
+                    fn()
+                except Exception as e:  # noqa: BLE001
+                    self.set_status(f"⚠️ {e}")
 
     @contextmanager
     def suspend(self):
@@ -27253,7 +27362,7 @@ class BackupManagerApp(App):
                     yield Button("📖 Read in full", id="btn-tutor-full")
                     yield Button("⇔ Wider", id="btn-tutor-wider")
         with ContentSwitcher(initial="view-home", id="content-switcher"):
-            with Vertical(id="view-home", classes="view-pane"):
+            with LazyPane(id="view-home", classes="view-pane"):
                 with Vertical(id="help-scroll"):
                     yield Markdown(help_for("view-home"), id="home-md")
                 with VerticalScroll(id="home-status"):
@@ -27274,7 +27383,7 @@ class BackupManagerApp(App):
                     yield Button("🚀 Set Up My First Backup…", id="btn-home-firstrun")
                     yield Button("🔔 Notifications & Alerts…", id="btn-home-notify")
                     yield Button("🎨 Change Theme", id="btn-home-theme")
-            with Vertical(id="view-remotes", classes="view-pane"):
+            with LazyPane(id="view-remotes", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Button("⚙️ Remote Setup — add / edit / rename / classic rclone config…", variant="primary",
                                  id="btn-rclone-config")
@@ -27292,7 +27401,7 @@ class BackupManagerApp(App):
                 yield TextArea("Highlight a remote to see its mounts, sync jobs and backups.", read_only=True,
                                show_line_numbers=False, soft_wrap=True, id="remote-usage")
 
-            with Vertical(id="view-mounts", classes="view-pane"):
+            with LazyPane(id="view-mounts", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Button("+ Add Mount", variant="success", id="btn-add-mount")
                     yield Button("Edit & Optimize Selected", variant="warning", id="btn-edit-mount")
@@ -27304,7 +27413,7 @@ class BackupManagerApp(App):
                     yield Button("♻ Restore Deleted…", id="btn-trash-open-mount")
                 yield DataTable(id="mounts-table")
 
-            with Vertical(id="view-syncs", classes="view-pane"):
+            with LazyPane(id="view-syncs", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Button("+ Add Sync Job", variant="success", id="btn-add-sync")
                     yield Button("Edit Job", variant="primary", id="btn-edit-sync")
@@ -27334,7 +27443,7 @@ class BackupManagerApp(App):
                     yield Button("Refresh Jobs", id="btn-refresh-jobs")
                 yield DataTable(id="active-jobs-table")
 
-            with Vertical(id="view-settings", classes="view-pane"):
+            with LazyPane(id="view-settings", classes="view-pane"):
                 yield Label("Discord Webhook URL (leave blank to disable):")
                 yield Input(value=self.state["discord_webhook"], id="cfg-webhook")
                 yield Label("Default wait after the last local change before syncing, seconds (jobs can override):")
@@ -27359,7 +27468,7 @@ class BackupManagerApp(App):
                             "Each job's own trigger (manual, real-time or cron) is set in the job itself.[/dim]")
                 yield Button("Save & Regenerate Sync Scripts", variant="primary", id="btn-save-settings")
 
-            with Vertical(id="view-restic", classes="view-pane"):
+            with LazyPane(id="view-restic", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Button("+ Add Restic Backup Job", variant="success", id="btn-add-restic")
                     yield Button("✏️ Edit Jobs…", variant="primary", id="btn-edit-restic")
@@ -27391,7 +27500,7 @@ class BackupManagerApp(App):
                             id="restic-repos-label")
                 yield DataTable(id="restic-repos-table")
 
-            with Vertical(id="view-zfs", classes="view-pane"):
+            with LazyPane(id="view-zfs", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Button("+ Create Dataset / Zvol", variant="success", id="btn-zfs-create")
                     yield Button("Edit Properties / Mountpoint / Tune", variant="primary", id="btn-zfs-edit")
@@ -27406,7 +27515,7 @@ class BackupManagerApp(App):
                 yield Label("ZFS Filesystems & Volumes:", classes="section-header")
                 yield DataTable(id="zfs-datasets-table")
 
-            with Vertical(id="view-btrfs", classes="view-pane"):
+            with LazyPane(id="view-btrfs", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Button("+ Create Subvolume", variant="success", id="btn-btrfs-create")
                     yield Button("Edit Properties / Mountpoint / Tune", variant="primary", id="btn-btrfs-edit")
@@ -27431,17 +27540,17 @@ class BackupManagerApp(App):
             yield from self._compose_wg_health_panes()
             yield from self._compose_backrest_pane()
             for _vid, _mid in (("view-docker", "docker"), ("view-podman", "podman")):
-                with Vertical(id=_vid, classes="view-pane"):
+                with LazyPane(id=_vid, classes="view-pane", eager=True):   # modules mount into it
                     with Vertical(id=f"{_vid}-body"):
                         yield Label(f"The {MODULE_INDEX[_mid]['title']} pages are an optional module — "
                                     f"{MODULE_INDEX[_mid]['about']}", classes="hint")
                         yield Button(f"📦 Install the {MODULE_INDEX[_mid]['title']} module…", variant="success",
                                      id=f"btn-mod-install-{_mid}")
-            with Vertical(id="view-k8s", classes="view-pane"):
+            with LazyPane(id="view-k8s", classes="view-pane"):
                 yield Label("A Kubernetes module (kubectl: contexts, namespaces, pods, deployments, logs, scale, "
                             "rollout restart) is planned. It will install from Modules like Docker and Podman.",
                             classes="hint")
-            with Vertical(id="view-recovery", classes="view-pane"):
+            with LazyPane(id="view-recovery", classes="view-pane"):
                 yield Label("[bold]🛟 Could you get your data back?[/bold] Every folder your backup and sync jobs "
                             "protect, scored against the 3-2-1 rule: 3 copies, on 2 kinds of storage, 1 off-site — "
                             "plus whether the newest backup is recent and whether a restore was ever proven. "
@@ -27459,7 +27568,7 @@ class BackupManagerApp(App):
                 yield Label("🔍 Not backed up — places that usually matter that no job covers (Enter on one to back "
                             "it up):", classes="section-header")
                 yield DataTable(id="rec-missing")
-            with Vertical(id="view-fleet", classes="view-pane"):
+            with LazyPane(id="view-fleet", classes="view-pane"):
                 yield Label("[bold]🌐 Are the backups running on all my computers?[/bold] This computer plus every "
                             "host on the SSH page (key logins only): failed jobs, backups that stopped, mounts that "
                             "are down, full disks and which backupmanager version each runs. Nothing is changed "
@@ -27468,7 +27577,7 @@ class BackupManagerApp(App):
                 with Horizontal(classes="toolbar"):
                     yield Button("🔄 Check All Now", variant="primary", id="btn-fleet-refresh")
                 yield DataTable(id="fleet-table")
-            with Vertical(id="view-findfile", classes="view-pane"):
+            with LazyPane(id="view-findfile", classes="view-pane"):
                 yield Label("[bold]🔎 Find a file in any backup[/bold] — type part of its name; every version in "
                             "every backup job (restic, Backrest, Borg, Kopia, tar) and ZFS / Btrfs snapshot is "
                             "listed, newest first. Enter on one to restore it — to a separate folder, or back where "
@@ -27478,7 +27587,7 @@ class BackupManagerApp(App):
                     yield Button("🔎 Search…", variant="primary", id="btn-ff-search")
                     yield Button("⏹ Stop Searching", id="btn-ff-stop")
                 yield DataTable(id="ff-table")
-            with Vertical(id="view-exclude", classes="view-pane"):
+            with LazyPane(id="view-exclude", classes="view-pane"):
                 yield Label("[bold]🧹 Exclude advisor[/bold] — looks through what each backup job covers for big "
                             "things that rarely need backing up: caches, node_modules, Python environments, the "
                             "trash, game libraries, container images, disk images — and for backups kept inside what's "
@@ -27489,7 +27598,7 @@ class BackupManagerApp(App):
                     yield Button("🔍 Scan All Jobs", variant="primary", id="btn-ex-scan")
                     yield Button("⏹ Stop", id="btn-ex-stop")
                 yield DataTable(id="ex-table")
-            with Vertical(id="view-lab", classes="view-pane"):
+            with LazyPane(id="view-lab", classes="view-pane"):
                 yield Label("[bold]🧪 Practice lab[/bold] — three throw-away virtual machines with blank disks and a "
                             "pretend cloud (MinIO), to set up a system from scratch: ZFS / Btrfs, snapshots, SSH and "
                             "remote systems, rclone remotes, mounts, syncs, backups — then move things around and "
@@ -27505,7 +27614,7 @@ class BackupManagerApp(App):
                     yield Button("🔑 Connection Details", id="btn-lab-info")
                     yield Button("🧹 Remove the Lab…", variant="error", id="btn-lab-down")
                 yield DataTable(id="lab-table", classes="ns-needs")
-            with Vertical(id="view-debug", classes="view-pane"):
+            with LazyPane(id="view-debug", classes="view-pane"):
                 yield Label("[bold]🐞 Debug report & debug mode[/bold] — when something goes wrong: one text file with "
                             "what's needed to find it, with your personal details taken out.\n\n"
                             "1. ▶ Turn debug mode on.\n"
@@ -27518,7 +27627,7 @@ class BackupManagerApp(App):
                     yield Button("▶ Turn Debug Mode On / Off", variant="primary", id="btn-dbg-toggle")
                     yield Button("📄 Make a Debug Report…", variant="success", id="btn-dbg-report")
                     yield Button("🗑 Clear the Debug Log", id="btn-dbg-clear")
-            with Vertical(id="view-rehearsal", classes="view-pane"):
+            with LazyPane(id="view-rehearsal", classes="view-pane"):
                 yield Label("[bold]🚑 Disaster Recovery Rehearsal[/bold] — rebuild your setup from your backups in a "
                             "throw-away VM that can't reach your network: configs and containers restored, databases "
                             "loaded from their dumps, big folders (movies, photos) read-only straight from the backup or "
@@ -27533,7 +27642,7 @@ class BackupManagerApp(App):
                     yield Button("🖥 Log In to the VM", id="btn-dr-ssh")
                     yield Button("🧹 End It", variant="error", id="btn-dr-down")
                 yield DataTable(id="dr-table", classes="ns-needs")
-            with Vertical(id="view-uptime", classes="view-pane"):
+            with LazyPane(id="view-uptime", classes="view-pane"):
                 yield Label("[bold]🚦 Uptime Monitor[/bold] — watches containers, VMs, services, hosts and web pages "
                             "every minute, and alerts you (🔔 Notifications) when one stays down longer than you "
                             "allow — again while it stays down, and when it's back. Enter on one for more.",
@@ -27550,7 +27659,7 @@ class BackupManagerApp(App):
                     yield Button("📄 Health Report…", id="btn-up-report")
                     yield Button("🌐 Status Web Page (opt-in)…", id="btn-up-web")
                 yield DataTable(id="up-table")
-            with Vertical(id="view-vms", classes="view-pane"):
+            with LazyPane(id="view-vms", classes="view-pane"):
                 yield Label("[bold]🖥 Virtual machines[/bold] — every libvirt / KVM VM on this computer, and whether a "
                             "backup really protects it: made still during the backup (so the copy boots), its disks "
                             "and definition copied. Enter on one to back it up or restore it.", classes="hint")
@@ -27560,7 +27669,7 @@ class BackupManagerApp(App):
                     yield Button("♻️ Restore Selected VM…", variant="primary", id="btn-vm-restore")
                     yield Button("🔄 Refresh", id="btn-vm-refresh")
                 yield DataTable(id="vm-table")
-            with Vertical(id="view-backups", classes="view-pane"):
+            with LazyPane(id="view-backups", classes="view-pane"):
                 yield Label("[bold]📋 All my backups[/bold] — every job, whatever tool makes it: what it protects, "
                             "where it goes, when it runs, and how it's doing. Enter on one for everything you can do "
                             "with it.", classes="hint")
@@ -27571,7 +27680,7 @@ class BackupManagerApp(App):
                     yield Button("🔀 Merge Duplicates…", id="btn-hub-merge")
                     yield Button("🔄 Refresh", id="btn-hub-refresh")
                 yield DataTable(id="hub-table")
-            with Vertical(id="view-syncthing", classes="view-pane"):
+            with LazyPane(id="view-syncthing", classes="view-pane"):
                 yield Label("[bold]🔄 Syncthing[/bold] keeps folders the same on several devices (computers, phones, "
                             "a NAS) all the time, directly between them — no server, no cloud. It's sync, not backup: "
                             "keep backing the folder up, and keep versioning on so a deletion can be undone.",
@@ -27583,7 +27692,7 @@ class BackupManagerApp(App):
                     yield Button("🌐 Its Web Page", id="btn-st-web")
                     yield Button("🔄 Refresh", id="btn-st-refresh")
                 yield DataTable(id="st-table")
-            with Vertical(id="view-servers", classes="view-pane"):
+            with LazyPane(id="view-servers", classes="view-pane"):
                 yield Label("[bold]🏠 Destinations you run yourself[/bold] — your own restic server (append-only: "
                             "undeletable without any cloud account), a Proxmox Backup Server, a backup provider that "
                             "speaks SSH, and ZFS / Btrfs replication to another machine.", classes="hint")
@@ -27594,7 +27703,7 @@ class BackupManagerApp(App):
                     yield Button("🔁 ZFS Replication…", id="btn-srv-zrep")
                     yield Button("🔁 Btrfs Replication…", id="btn-srv-brep")
                 yield DataTable(id="srv-table")
-            with Vertical(id="view-seccheck", classes="view-pane"):
+            with LazyPane(id="view-seccheck", classes="view-pane"):
                 yield Label("[bold]🔐 Is anything missing?[/bold] Every backup checked for the safeguards that are "
                             "recommended: an off-site copy, a separate disk, a private password kept apart from the "
                             "backup, encryption in the cloud, regular checks and restore drills, failure alerts and a "
@@ -27605,7 +27714,7 @@ class BackupManagerApp(App):
                     yield Button("🔄 Check Again", variant="primary", id="btn-sec-refresh")
                     yield Button("🔧 Fix the Simple Ones…", variant="success", id="btn-sec-fix")
                 yield DataTable(id="sec-table")
-            with Vertical(id="view-ransom", classes="view-pane"):
+            with LazyPane(id="view-ransom", classes="view-pane"):
                 yield Label("[bold]🔒 Could ransomware delete your backups?[/bold] Anything that takes over this "
                             "computer can delete the backups it's allowed to delete. Each destination is checked "
                             "below; Enter on one for how to protect it.", classes="hint")
@@ -27615,7 +27724,7 @@ class BackupManagerApp(App):
                     yield Button("📖 How to protect backups", id="btn-ransom-guide")
                     yield Button("🔒 Make a Cloud Copy Undeletable…", id="btn-ransom-immutable")
                 yield DataTable(id="ransom-table")
-            with Vertical(id="view-schedule", classes="view-pane"):
+            with LazyPane(id="view-schedule", classes="view-pane"):
                 yield Label("[bold]📅 When everything runs[/bold] — every backup, check, restore drill, snapshot, "
                             "sync, config backup and scrub that runs by itself, over the next 7 days, and the runs "
                             "that get in each other's way. 'Usually takes' is measured from the last run when there "
@@ -27626,7 +27735,7 @@ class BackupManagerApp(App):
                 yield DataTable(id="sched-table")
                 yield Label("The week:", classes="section-header")
                 yield TextArea("", id="sched-week", read_only=True)
-            with Vertical(id="view-doctor", classes="view-pane"):
+            with LazyPane(id="view-doctor", classes="view-pane"):
                 yield Label("[bold]🩺 Setup doctor[/bold] — checks that everything backupmanager set up still fits "
                             "together: every script and unit file exists, timers are on, mounts are up, the rclone "
                             "remotes jobs use still exist, password files are there and private, cron lines are in "
@@ -27641,7 +27750,7 @@ class BackupManagerApp(App):
                     yield Button("🐞 Debug Report / Debug Mode…", id="btn-doctor-debug")
                     yield Button("🤖 AI Assistant (opt-in)…", id="btn-doctor-ai")
                 yield DataTable(id="doctor-table")
-            with Vertical(id="view-activity", classes="view-pane"):
+            with LazyPane(id="view-activity", classes="view-pane"):
                 yield Label("[bold]🕘 Activity log[/bold] — every change made with this tool: jobs added, edited or "
                             "removed, settings, firewall changes, compose edits, commands run as admin. Where a copy "
                             "from before was kept, Enter on the line offers ↩ Undo.", classes="hint")
@@ -27652,7 +27761,7 @@ class BackupManagerApp(App):
                     yield Button("🧾 Disaster-Recovery Sheet", id="btn-act-sheet")
                     yield Button("🧹 Clear Log", id="btn-act-clear")
                 yield DataTable(id="act-table")
-            with Vertical(id="view-trash", classes="view-pane"):
+            with LazyPane(id="view-trash", classes="view-pane"):
                 yield Label("[bold]♻ Deleted jobs[/bold] — when you remove a mount, sync job, backup job, Backrest plan "
                             "or snapshot schedule, its settings and the files it needed (services, timers, scripts) "
                             "are copied here first. ♻ Restore puts everything back the way it was, timers included.",
@@ -27665,7 +27774,7 @@ class BackupManagerApp(App):
                     yield Button("👁 Show All Kinds", id="btn-trash-all")
                     yield Button("⚙ Settings…", id="btn-trash-settings")
                 yield DataTable(id="trash-table")
-            with Vertical(id="view-modules", classes="view-pane"):
+            with LazyPane(id="view-modules", classes="view-pane"):
                 yield Label("[bold]🧩 Plugins[/bold] — each one adds the app's pages for something. Only plugins "
                             "that are on appear in the menu.\n[bold]Installing a plugin does NOT install the programs "
                             "it works with[/bold] (rclone, restic, Docker, ZFS…): its page checks for them when you open "
@@ -27678,7 +27787,7 @@ class BackupManagerApp(App):
                     yield Button("🗑 Remove Selected (downloaded ones)", variant="error", id="btn-mod-remove")
                     yield Button("🔄 Refresh", id="btn-mod-refresh")
                 yield DataTable(id="mods-table")
-            with Vertical(id="view-notify", classes="view-pane"):
+            with LazyPane(id="view-notify", classes="view-pane"):
                 yield Label("Notifications for backup failures, overdue backups and a weekly summary.", classes="hint")
                 with Horizontal(classes="toolbar"):
                     yield Button("⚙️ Configure…", variant="primary", id="btn-notify-config")
@@ -27689,7 +27798,7 @@ class BackupManagerApp(App):
                     yield Button("📡 Check-ins (Dead-Man's Switch)…", id="btn-notify-checkin")
                 yield TextArea("", id="notify-info", read_only=True)
 
-            with Vertical(id="view-logs", classes="view-pane"):
+            with LazyPane(id="view-logs", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Select(
                         [("All Rclone & Backup Services", "ALL")],
@@ -27879,6 +27988,7 @@ class BackupManagerApp(App):
                           lambda: self._plugin_on(pid, then_open=view_id), "primary")
             return
         self.current_view = view_id
+        self._build_view(view_id)
         self.query_one("#content-switcher", ContentSwitcher).current = view_id
 
         self.query_one("#nav-location", Label).update(nav_location(view_id, getattr(self, "nav_cat", None)))
@@ -27931,7 +28041,7 @@ class BackupManagerApp(App):
             pending.insert(0, f"[dim]… {skipped} earlier line(s) skipped in this burst "
                               "(the last 2,500 lines are kept for Copy / Select mode) …[/dim]")
         try:   # a dialog in front: the log isn't on the active screen — keep the lines for the next flush
-            self.screen_stack[0].query_one("#log-viewer", RichLog).write("\n".join(pending))
+            self.query_one("#log-viewer", RichLog).write("\n".join(pending))
         except (NoMatches, IndexError):
             self._log_pending[:0] = pending
 
@@ -28981,8 +29091,10 @@ class BackupManagerApp(App):
         valid_values = {val for _, val in options}
         if self.selected_log_unit not in valid_values:
             self.selected_log_unit = "ALL"
-        select.set_options(options)
-        select.value = self.selected_log_unit
+        def fill() -> None:
+            select.set_options(options)
+            select.value = self.selected_log_unit
+        self._when_mounted(select, fill)   # (the Live Logs page may not be built yet)
         self.refresh_active_jobs_table()
         self.refresh_engine_tables()
         self._refresh_discovery_remotes()
@@ -29330,7 +29442,7 @@ class BackupManagerApp(App):
 
     def _fav_button_refresh(self, view_id: str) -> None:
         try:
-            b = self.screen_stack[0].query_one("#btn-fav-toggle", Button)
+            b = self.query_one("#btn-fav-toggle", Button)
         except Exception:  # noqa: BLE001
             return
         fav = view_id in self.state.get("favorites", [])
@@ -29569,7 +29681,7 @@ class BackupManagerApp(App):
         self.raw_log_buffer.clear()
         self._log_pending.clear()
         try:
-            self.screen_stack[0].query_one("#log-viewer", RichLog).clear()
+            self.query_one("#log-viewer", RichLog).clear()
         except (NoMatches, IndexError):
             pass
         if self.select_mode:
@@ -29876,7 +29988,7 @@ class BackupManagerApp(App):
     # --- compose / mount wiring ---
     def _compose_extra_panes(self) -> ComposeResult:
         for eng_id, eng in BACKUP_ENGINES.items():
-            with Vertical(id=eng["view"], classes="view-pane"):
+            with LazyPane(id=eng["view"], classes="view-pane"):
                 yield Label(eng["blurb"], classes="hint")
                 with Horizontal(classes="toolbar"):
                     yield Button(f"+ Add {eng['label']} Job", variant="success", id=f"btn-{eng_id}-add")
@@ -29900,7 +30012,7 @@ class BackupManagerApp(App):
                     yield Button("📏 Measure Repository Sizes", id=f"btn-{eng_id}-sizes")
                 yield DataTable(id=f"{eng_id}-table")
 
-        with Vertical(id="view-clonezilla", classes="view-pane"):
+        with LazyPane(id="view-clonezilla", classes="view-pane"):
             yield Label(
                 "Clonezilla images whole disks/partitions. It can't image the disk you're booted from — use "
                 "Clonezilla Live for that. While it runs, the selected location is mounted at /home/partimag "
@@ -29916,7 +30028,7 @@ class BackupManagerApp(App):
             yield Label("Detected Clonezilla Images:", classes="section-header")
             yield DataTable(id="cz-images-table")
 
-        with Vertical(id="view-discover", classes="view-pane"):
+        with LazyPane(id="view-discover", classes="view-pane"):
             yield Label(
                 "Scan an rclone remote (or a local path) for existing Restic, Borg, Kopia, Clonezilla and tar "
                 "backups, then import them as jobs. Depth = how many folder levels deep to look.", classes="hint",
@@ -29944,7 +30056,7 @@ class BackupManagerApp(App):
             yield DataTable(id="disc-table")
 
         for fs, label in (("z", "ZFS"), ("b", "Btrfs")):
-            with Vertical(id=f"view-{'zfs' if fs == 'z' else 'btrfs'}-snap", classes="view-pane"):
+            with LazyPane(id=f"view-{'zfs' if fs == 'z' else 'btrfs'}-snap", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Button("+ Take Snapshot", variant="success", id=f"btn-{fs}snap-create")
                     if fs == "z":
@@ -30118,7 +30230,7 @@ class BackupManagerApp(App):
     }
 
     def _compose_cfgbak_pane(self) -> ComposeResult:
-        with Vertical(id="view-cfgbak", classes="view-pane"):
+        with LazyPane(id="view-cfgbak", classes="view-pane"):
             yield Label(
                 "Save everything backupmanager set up or relies on — rclone remotes, mounts, sync & backup jobs and "
                 "their passwords, SSH keys & hosts, snapshot schedules — into one archive, and put it back after "
@@ -31497,7 +31609,7 @@ class BackupManagerApp(App):
     # --- RSYNC: sync & copy jobs (same job system as rclone syncs: triggers, markers, logs) ---
     # =========================================================================================
     def _compose_rsync_pane(self) -> ComposeResult:
-        with Vertical(id="view-rsync", classes="view-pane"):
+        with LazyPane(id="view-rsync", classes="view-pane"):
             yield Label("rsync copies between folders on this computer, other disks and SSH hosts (user@host:/path). "
                         "Jobs run manually, on a schedule or in real time, with the same .sync safety markers and "
                         "logs as rclone jobs — they also appear on Real-Time Sync & Jobs. Press F1 for rclone vs rsync.",
@@ -31670,7 +31782,7 @@ class BackupManagerApp(App):
     # =========================================================================================
     def _compose_osalerts_pane(self) -> ComposeResult:
         cfg = os_alerts_settings(self.state)
-        with Vertical(id="view-osalerts", classes="view-pane"):
+        with LazyPane(id="view-osalerts", classes="view-pane"):
             yield Label("Sends a Discord message when the operating system reports problems: new errors in the system "
                         "log, services that fail, disks filling up, unhealthy ZFS pools. Checked by a small timer; "
                         "each problem is reported once.", classes="hint")
@@ -31763,7 +31875,7 @@ class BackupManagerApp(App):
     # --- SYSTEM CHECK: every package backupmanager uses, what it's for, what's missing ---
     # =========================================================================================
     def _compose_syscheck_pane(self) -> ComposeResult:
-        with Vertical(id="view-syscheck", classes="view-pane"):
+        with LazyPane(id="view-syscheck", classes="view-pane"):
             yield Label("Everything backupmanager can use on this computer: what's installed, what's missing, which "
                         "package provides it on your distro and which pages need it.", classes="hint")
             yield Label("", id="sc-env")
@@ -31846,7 +31958,7 @@ class BackupManagerApp(App):
     # --- NETWORK SHARES: fstab, SMB / NFS client mounts, Samba shares, NFS exports ---
     # =========================================================================================
     def _compose_shares_panes(self) -> ComposeResult:
-        with Vertical(id="view-fstab", classes="view-pane"):
+        with LazyPane(id="view-fstab", classes="view-pane"):
             yield Label("Everything mounted at boot from /etc/fstab. Add network drives with the guided buttons; "
                         "every change is verified first and the previous fstab is kept.", classes="hint")
             with Horizontal(classes="toolbar"):
@@ -31862,7 +31974,7 @@ class BackupManagerApp(App):
                 yield Button("🔍 Verify fstab", id="btn-fs-verify")
                 yield Button("🕘 Backups / Restore…", id="btn-fs-restore")
             yield DataTable(id="fs-table")
-        with Vertical(id="view-smbshares", classes="view-pane"):
+        with LazyPane(id="view-smbshares", classes="view-pane"):
             yield Label("Share folders from this computer with Windows, macOS and Linux (Samba).", classes="hint")
             yield Label("", id="smb-status")
             with Horizontal(classes="toolbar"):
@@ -31873,7 +31985,7 @@ class BackupManagerApp(App):
                 yield Button("🔗 How to Connect", id="btn-smb-info")
                 yield Button("🔄 Refresh", id="btn-smb-refresh")
             yield DataTable(id="smb-table")
-        with Vertical(id="view-nfsexports", classes="view-pane"):
+        with LazyPane(id="view-nfsexports", classes="view-pane"):
             yield Label("Share folders from this computer with other Linux machines over NFS.", classes="hint")
             yield Label("", id="nfs-status")
             with Horizontal(classes="toolbar"):
@@ -32044,7 +32156,7 @@ class BackupManagerApp(App):
     # --- BACKREST → RESTIC MIGRATION (page) ---
     # =========================================================================================
     def _compose_backrest_pane(self) -> ComposeResult:
-        with Vertical(id="view-backrest", classes="view-pane"):
+        with LazyPane(id="view-backrest", classes="view-pane"):
             yield Label("Move your Backrest plans to plain restic, continuing the same repositories and snapshot "
                         "history — nothing is uploaded again.", classes="hint")
             with Horizontal(classes="toolbar"):
@@ -34683,10 +34795,10 @@ class BackupManagerApp(App):
 
         def press() -> None:
             try:
-                b = self.screen_stack[0].query_one(f"#{bid}", Button)
+                b = self.query_one(f"#{bid}", Button)
             except Exception:
                 return
-            b.post_message(Button.Pressed(b))
+            self._when_mounted(b, lambda: b.post_message(Button.Pressed(b)))   # (a page built just now)
         self.call_after_refresh(press)
 
     # ----- 🔎 Find a File in Any Backup -----
@@ -39822,7 +39934,7 @@ class BackupManagerApp(App):
     # --- WIREGUARD & REMOTE HEALTH MONITOR (pages) ---
     # =========================================================================================
     def _compose_wg_health_panes(self) -> ComposeResult:
-        with Vertical(id="view-firewall", classes="view-pane"):
+        with LazyPane(id="view-firewall", classes="view-pane"):
             yield Label("Firewall: what's active, what collides, and the rules. Every change shows exactly what it "
                         "does, asks first, and saves the current rules beforehand (🕘 Restore puts them back).",
                         classes="hint")
@@ -39845,7 +39957,7 @@ class BackupManagerApp(App):
                 yield Button("💾 iptables: Make Permanent…", id="btn-fw-ipt-save")
             yield TextArea("", id="fw-status", read_only=True)
             yield DataTable(id="fw-table")
-        with Vertical(id="view-wg", classes="view-pane"):
+        with LazyPane(id="view-wg", classes="view-pane"):
             yield Label("WireGuard VPN tunnels: run a server, connect to one, add devices, deploy configs to your "
                         "SSH hosts and choose which traffic uses the tunnel.", classes="hint")
             with Horizontal(classes="toolbar"):
@@ -39868,7 +39980,7 @@ class BackupManagerApp(App):
             yield DataTable(id="wg-table")
             yield Label("Peers / devices (select one for Remove Device):", classes="section-header")
             yield DataTable(id="wg-peers-table")
-        with Vertical(id="view-scp", classes="view-pane"):
+        with LazyPane(id="view-scp", classes="view-pane"):
             yield self._ssh_tabbar("")
             yield Label("Recent file copies (scp). Start one from a host's own menu (Enter on it) or ≡ Actions on the "
                         "SSH tabs — key login only, like every SSH feature. You're asked before anything existing is "
@@ -39882,7 +39994,7 @@ class BackupManagerApp(App):
                 yield Button("🗑 Clear History", id="btn-scp-clear")
             yield Label("Recent copies:", classes="section-header")
             yield DataTable(id="scp-table")
-        with Vertical(id="view-health", classes="view-pane"):
+        with LazyPane(id="view-health", classes="view-pane"):
             yield self._ssh_tabbar("view-health")
             yield Label("Live CPU, memory, disk, network and GPU use of the hosts you opt in. Refreshes while this "
                         "page is open; nothing is installed on the hosts.", classes="hint")
@@ -41774,7 +41886,7 @@ class BackupManagerApp(App):
     # --- DISKS & PARTITIONS, local mounts, OWNERSHIP & PERMISSIONS ---
     # =========================================================================================
     def _compose_disks_panes(self) -> ComposeResult:
-        with Vertical(id="view-disks", classes="view-pane"):
+        with LazyPane(id="view-disks", classes="view-pane"):
             yield Label("Disks, partitions and ZFS volumes. 🛡 = holds the system, boot files or a home folder "
                         "(protected). [bold]Enter on a disk or partition[/bold] for everything you can do with it; the "
                         "buttons ask which device to use. You always see exactly what runs first.", classes="hint")
@@ -41797,7 +41909,7 @@ class BackupManagerApp(App):
                 yield Button("🌳 New Btrfs Filesystem…", id="btn-disk-mkbtrfs")
             yield Label("", id="disks-summary")
             yield DataTable(id="disks-table")
-        with Vertical(id="view-diskhealth", classes="view-pane"):
+        with LazyPane(id="view-diskhealth", classes="view-pane"):
             yield Label("Disk health from SMART (the drives' own self-monitoring), and ZFS / Btrfs scrubs (reading "
                         "everything back to find and repair silent corruption). Enter on a disk or pool for tests and "
                         "schedules.", classes="hint")
@@ -41809,7 +41921,7 @@ class BackupManagerApp(App):
             yield DataTable(id="dh-disks")
             yield Label("Scrubs (ZFS pools, Btrfs filesystems):", classes="section-header")
             yield DataTable(id="dh-scrubs")
-        with Vertical(id="view-perms", classes="view-pane"):
+        with LazyPane(id="view-perms", classes="view-pane"):
             yield Label("Change who owns a file or folder and who may read or change it, with presets for common "
                         "uses. You'll see the commands and how many files they touch before anything changes.",
                         classes="hint")
@@ -44105,7 +44217,7 @@ class BackupManagerApp(App):
     # --- TOOL UPDATES (rclone, restic, ZFS, …) ---
     # =========================================================================================
     def _compose_toolupdates_pane(self) -> ComposeResult:
-        with Vertical(id="view-toolupdates", classes="view-pane"):
+        with LazyPane(id="view-toolupdates", classes="view-pane"):
             yield Label("Checks the tools backupmanager relies on against your distro's repositories and the newest "
                         "upstream releases, and warns about updates that need care. Nothing is installed without "
                         "asking.", classes="hint")
@@ -44802,7 +44914,7 @@ class BackupManagerApp(App):
     # --- UPDATES (APP SIDE) ---
     # =========================================================================================
     def _compose_updates_pane(self) -> ComposeResult:
-        with Vertical(id="view-updates", classes="view-pane"):
+        with LazyPane(id="view-updates", classes="view-pane"):
             yield Label(f"Looks for a newer backupmanager.py at github.com/{UPDATE_REPO} ({UPDATE_BRANCH} branch). "
                         "Installing keeps your current version next to it as backupmanager.py.bak-<version>; "
                         "your settings and jobs are untouched.", classes="hint")
@@ -45699,12 +45811,14 @@ class BackupManagerApp(App):
         opts = [("💻 Local disk (this computer)", LOCAL_SOURCE)] + [
             (f"☁️ {r['name']} ({r['type']})", r["name"]) for r in self.remotes_list
         ]
-        with self.prevent(Select.Changed):
-            cur = sel.value
-            sel.set_options(opts)
-            if cur != Select.BLANK and cur in [v for _, v in opts]:
-                sel.value = cur
-        self._update_discovery_target()
+        def fill() -> None:
+            with self.prevent(Select.Changed):
+                cur = sel.value
+                sel.set_options(opts)
+                if cur != Select.BLANK and cur in [v for _, v in opts]:
+                    sel.value = cur
+            self._update_discovery_target()
+        self._when_mounted(sel, fill)      # (the Find Backups page may not be built yet)
 
     def _discovery_source(self) -> str:
         val = self.query_one("#disc-remote", Select).value
@@ -46707,7 +46821,7 @@ class BackupManagerApp(App):
     # --- SSH: KEYS & REMOTE HOSTS PAGE ---
     # =========================================================================================
     def _compose_ssh_pane(self) -> ComposeResult:
-        with Vertical(id="view-ssh", classes="view-pane"):
+        with LazyPane(id="view-ssh", classes="view-pane"):
             yield self._ssh_tabbar("view-ssh")
             yield Label(
                 "Set up passwordless SSH logins (used by rclone SFTP remotes, Borg over ssh:// and restic sftp:). "
@@ -46742,7 +46856,7 @@ class BackupManagerApp(App):
             yield DataTable(id="ssh-hosts-table")
 
     def _compose_ssh_connect_pane(self) -> ComposeResult:
-        with Vertical(id="view-ssh-connect", classes="view-pane"):
+        with LazyPane(id="view-ssh-connect", classes="view-pane"):
             yield self._ssh_tabbar("view-ssh-connect")
             yield Label("Open an interactive SSH session with any host you've set up here, any rclone SFTP remote, "
                         "or any host named in ~/.ssh/config. The app steps aside while you're connected; type "
@@ -47938,47 +48052,70 @@ class BackupManagerApp(App):
     COMPACT_PINNED: dict[str, list[str]] = {"view-lab": ["btn-lab-up", "btn-lab-open"]}
 
     def _compact_toolbars(self) -> None:
-        """Keep each busy page tidy: a ≡ Actions… button opens a grouped menu with the less-used buttons."""
-        self.action_menus: dict[str, list[str]] = {}
+        """Keep each busy page tidy: a ≡ Actions… button opens a grouped menu with the less-used buttons.
+        (Pages that aren't built yet were tidied when they were made — see LazyPane.)"""
+        self.__dict__.setdefault("action_menus", {})
         try:
             base = self.screen_stack[0]
         except Exception:
             return
         for pane in base.query(".view-pane"):
-            pid = pane.id or ""
-            if pid in self.COMPACT_SKIP:
-                continue
-            rows = [r for r in pane.query("Horizontal.toolbar")]
-            btns = [c for r in rows for c in r.children if isinstance(c, Button) and c.id and c.display]
-            if len(btns) < self.COMPACT_MIN:
-                continue
-            pinned: list[Button] = []
-            if pid in self.COMPACT_PINNED:
-                pinned = [b for want in self.COMPACT_PINNED[pid] for b in btns if b.id == want]
-            else:
-                for want in ("add", "run"):
-                    b = next((x for x in btns if action_group(str(x.label)) == want and x not in pinned), None)
-                    if b is not None and len(pinned) < self.COMPACT_PIN:
-                        pinned.append(b)
-            moved = [b for b in btns if b not in pinned]
-            for b in moved:
-                b.display = False
-            self.action_menus[pid] = [b.id for b in moved]
-            first_row = next(r for r in rows if any(c in btns for c in r.children))
-            act = Button(f"≡ Actions ({len(moved)})…", variant="primary", id=f"btn-actions-{pid}")
-            kids = list(first_row.children)
-            first_btn = next((c for c in kids if c in btns), None)
+            if getattr(pane, "built", True):
+                self._compact_pane(pane)
+
+    def _compact_pane(self, pane, unmounted: list | None = None) -> None:
+        """Tidy one page's toolbars. unmounted: the page's widgets before they're mounted (a LazyPane)."""
+        menus = self.__dict__.setdefault("action_menus", {})
+        done = self.__dict__.setdefault("_compacted", set())
+        pid = pane.id or ""
+        if pid in self.COMPACT_SKIP or pid in done:
+            return
+        if unmounted is not None:
+            every = walk_unmounted(unmounted)
+            kids = _pending_kids
+            hidden = lambda c: not c.display or c.has_class("hidden")      # (styles aren't applied yet)
+        else:
+            every = list(pane.query("*"))
+            kids = lambda w: list(w.children)
+            hidden = lambda c: not c.display
+        rows = [w for w in every if isinstance(w, Horizontal) and w.has_class("toolbar")]
+        btns = [c for r in rows for c in kids(r) if isinstance(c, Button) and c.id and not hidden(c)]
+        done.add(pid)
+        if len(btns) < self.COMPACT_MIN:
+            return
+        pinned: list[Button] = []
+        if pid in self.COMPACT_PINNED:
+            pinned = [b for want in self.COMPACT_PINNED[pid] for b in btns if b.id == want]
+        else:
+            for want in ("add", "run"):
+                b = next((x for x in btns if action_group(str(x.label)) == want and x not in pinned), None)
+                if b is not None and len(pinned) < self.COMPACT_PIN:
+                    pinned.append(b)
+        moved = [b for b in btns if b not in pinned]
+        for b in moved:
+            b.display = False
+        menus[pid] = [b.id for b in moved]
+        first_row = next(r for r in rows if any(c in btns for c in kids(r)))
+        act = Button(f"≡ Actions ({len(moved)})…", variant="primary", id=f"btn-actions-{pid}")
+        hint = Label("[dim]or select a row and press Enter for its actions[/dim]", classes="inline-chk") \
+            if any(isinstance(w, DataTable) for w in every) else None
+        first_btn = next((c for c in kids(first_row) if c in btns), None)
+        if unmounted is not None:
+            lst = first_row._pending_children
+            i = lst.index(first_btn) if first_btn is not None else len(lst)
+            lst[i:i] = [act] + ([hint] if hint else [])
+            index = self.__dict__.setdefault("_lazy_index", {})
+            index[act.id] = (act, pane)
+        else:
             if first_btn is not None:
                 first_row.mount(act, before=first_btn)
             else:
                 first_row.mount(act)
-            if pane.query(DataTable):
-                first_row.mount(Label("[dim]or select a row and press Enter for its actions[/dim]",
-                                      classes="inline-chk"), after=act)
-            for r in rows:
-                if r is not first_row and r.children and \
-                        all(isinstance(c, Button) and not c.display for c in r.children):
-                    r.display = False   # nothing left in this row
+            if hint:
+                first_row.mount(hint, after=act)
+        for r in rows:
+            if r is not first_row and kids(r) and all(isinstance(c, Button) and hidden(c) for c in kids(r)):
+                r.display = False   # nothing left in this row
 
     def _restic_running_now(self) -> list[tuple[str, dict | None, dict | None]]:
         """(label, in-app run, systemd unit) for every restic job backing up right now."""

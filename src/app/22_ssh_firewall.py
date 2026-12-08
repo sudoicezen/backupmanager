@@ -2,7 +2,7 @@
     # --- WIREGUARD & REMOTE HEALTH MONITOR (pages) ---
     # =========================================================================================
     def _compose_wg_health_panes(self) -> ComposeResult:
-        with Vertical(id="view-firewall", classes="view-pane"):
+        with LazyPane(id="view-firewall", classes="view-pane"):
             yield Label("Firewall: what's active, what collides, and the rules. Every change shows exactly what it "
                         "does, asks first, and saves the current rules beforehand (🕘 Restore puts them back).",
                         classes="hint")
@@ -25,7 +25,7 @@
                 yield Button("💾 iptables: Make Permanent…", id="btn-fw-ipt-save")
             yield TextArea("", id="fw-status", read_only=True)
             yield DataTable(id="fw-table")
-        with Vertical(id="view-wg", classes="view-pane"):
+        with LazyPane(id="view-wg", classes="view-pane"):
             yield Label("WireGuard VPN tunnels: run a server, connect to one, add devices, deploy configs to your "
                         "SSH hosts and choose which traffic uses the tunnel.", classes="hint")
             with Horizontal(classes="toolbar"):
@@ -48,7 +48,7 @@
             yield DataTable(id="wg-table")
             yield Label("Peers / devices (select one for Remove Device):", classes="section-header")
             yield DataTable(id="wg-peers-table")
-        with Vertical(id="view-scp", classes="view-pane"):
+        with LazyPane(id="view-scp", classes="view-pane"):
             yield self._ssh_tabbar("")
             yield Label("Recent file copies (scp). Start one from a host's own menu (Enter on it) or ≡ Actions on the "
                         "SSH tabs — key login only, like every SSH feature. You're asked before anything existing is "
@@ -62,7 +62,7 @@
                 yield Button("🗑 Clear History", id="btn-scp-clear")
             yield Label("Recent copies:", classes="section-header")
             yield DataTable(id="scp-table")
-        with Vertical(id="view-health", classes="view-pane"):
+        with LazyPane(id="view-health", classes="view-pane"):
             yield self._ssh_tabbar("view-health")
             yield Label("Live CPU, memory, disk, network and GPU use of the hosts you opt in. Refreshes while this "
                         "page is open; nothing is installed on the hosts.", classes="hint")

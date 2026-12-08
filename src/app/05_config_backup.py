@@ -9,7 +9,7 @@
     }
 
     def _compose_cfgbak_pane(self) -> ComposeResult:
-        with Vertical(id="view-cfgbak", classes="view-pane"):
+        with LazyPane(id="view-cfgbak", classes="view-pane"):
             yield Label(
                 "Save everything backupmanager set up or relies on — rclone remotes, mounts, sync & backup jobs and "
                 "their passwords, SSH keys & hosts, snapshot schedules — into one archive, and put it back after "

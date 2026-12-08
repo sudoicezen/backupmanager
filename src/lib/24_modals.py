@@ -677,3 +677,73 @@ class ResticDestinationsModal(ModalScreen[dict | None]):
 
 
 
+
+
+# --- ⚡ PAGES BUILT ON FIRST OPEN: start-up only mounts and styles the page you see ---
+LAZY_PAGES = os.environ.get("BM_EAGER") != "1"     # BM_EAGER=1 builds every page at start-up (as before)
+
+
+def _pending_kids(w) -> list:
+    """A widget's children before it's mounted (the ones a `with` block in compose() gave it)."""
+    return list(getattr(w, "_pending_children", None) or [])
+
+
+def walk_unmounted(widgets) -> list:
+    """Every widget in a composed-but-not-mounted tree, parents before children."""
+    out, stack = [], list(widgets)[::-1]
+    while stack:
+        w = stack.pop()
+        out.append(w)
+        stack.extend(_pending_kids(w)[::-1])
+    return out
+
+
+class LazyPane(Vertical):
+    """A page (view-pane). Its widgets are made at start-up like always, but mounted — and styled, the slow part
+    — only the first time the page is shown. Until then app.query_one() still finds them (see the app's
+    query_one), and whatever code sets on them (table rows, labels, values) shows up once the page is built."""
+
+    def __init__(self, *children, eager: bool = False, **kw):
+        super().__init__(*children, **kw)
+        self.eager = eager or not LAZY_PAGES
+        self._deferred: list | None = None     # widgets waiting to be mounted
+        self.built = False                     # mounted (or being mounted)
+        self.ready = False                     # mounted and composed
+
+    async def mount_composed_widgets(self, widgets: list) -> None:
+        app = self.app
+        index = app.__dict__.setdefault("_lazy_index", {})
+        for w in walk_unmounted(widgets):
+            if w.id:
+                index[w.id] = (w, self)
+        if self.eager or self.id == getattr(app, "_first_view", "view-home"):
+            self.built = True
+            await super().mount_composed_widgets(widgets)
+            self.ready = True
+            return
+        self._deferred = widgets
+        try:
+            app._compact_pane(self, widgets)    # ≡ Actions… set up now, on the unmounted buttons: no flicker later
+        except Exception:  # noqa: BLE001
+            pass
+
+    def build(self) -> None:
+        """Mount the page's widgets (once). They're in the DOM right away; composing them finishes shortly."""
+        if self.built:
+            return
+        self.built = True
+        widgets, self._deferred = self._deferred or [], None
+        if not widgets:
+            self.ready = True
+            return
+        done = self.mount_all(widgets)          # in the page now; their own children follow as they compose
+
+        async def finish() -> None:
+            await done
+            self.ready = True
+            self.app._run_mount_waiters()
+        self.call_later(finish)
+
+    def all_widgets(self) -> list:
+        """The page's widgets, whether it's built yet or not."""
+        return list(self.query("*")) if self.built else walk_unmounted(self._deferred or [])

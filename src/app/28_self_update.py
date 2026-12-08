@@ -2,7 +2,7 @@
     # --- UPDATES (APP SIDE) ---
     # =========================================================================================
     def _compose_updates_pane(self) -> ComposeResult:
-        with Vertical(id="view-updates", classes="view-pane"):
+        with LazyPane(id="view-updates", classes="view-pane"):
             yield Label(f"Looks for a newer backupmanager.py at github.com/{UPDATE_REPO} ({UPDATE_BRANCH} branch). "
                         "Installing keeps your current version next to it as backupmanager.py.bak-<version>; "
                         "your settings and jobs are untouched.", classes="hint")

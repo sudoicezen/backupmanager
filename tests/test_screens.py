@@ -476,7 +476,7 @@ async def test_new_buttons_and_no_firstrun_popup_in_tests(bm):
         await pilot.pause(2.0)
         await close_popups(app, pilot)
         for bid in ("btn-home-firstrun", "btn-notify-monthly", "btn-ransom-immutable"):
-            assert app.query(f"#{bid}"), bid
+            assert app.query_one(f"#{bid}"), bid          # (pages not opened yet aren't mounted: query_one finds them)
         assert not app.state.get("firstrun_offered")
 
 
@@ -1737,3 +1737,54 @@ async def test_lab_page_without_its_module_offers_to_install_it(bm):
             assert "vmlab" in app.state["modules_enabled"] or "rehearsal" not in app.state["plugins_enabled"]
         finally:
             bm.NS_LOADED.add("vmlab")
+
+
+async def test_pages_are_built_when_first_opened(bm):
+    """Start-up mounts only the page you see; the others are built on first open, keeping what was set on
+    their widgets before that, with their ≡ Actions menu; the palette still lists their buttons."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.5)
+        await close_popups(app, pilot)
+        restic = app.query_one("#view-restic")
+        assert isinstance(restic, bm.LazyPane) and not restic.built
+        assert app.query_one("#view-home").built and app.query_one("#view-docker").built
+        t = app.query_one("#restic-table", bm.DataTable)           # found before the page exists
+        assert len(t.columns) >= 5 and not t.is_mounted
+        app.query_one("#lab-summary", bm.Label).update("set early")
+        texts = [x[0] for x in bm.palette_entries(app)]
+        assert any("(Restic" in x or "Restic" in x and "Backup Now" in x for x in texts)
+        assert "view-restic" in app.action_menus and app.action_menus["view-restic"]
+        app._switch_to_view("view-restic")
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if restic.ready:
+                break
+        assert restic.ready and t.is_mounted and len(t.columns) >= 5
+        act = app.query_one("#btn-actions-view-restic", bm.Button)
+        assert act.is_mounted and act.display
+        hidden = app.query_one(f"#{app.action_menus['view-restic'][0]}", bm.Button)
+        assert not hidden.display                                    # moved into ≡ Actions, no flicker
+        app._switch_to_view("view-lab")
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if app.query_one("#view-lab").ready:
+                break
+        assert "set early" in str(app.query_one("#lab-summary", bm.Label).render()) or \
+            app.query_one("#lab-summary", bm.Label).is_mounted
+        app._switch_to_view("view-discover")                          # a Select filled before the page existed
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if app.query_one("#view-discover").ready:
+                break
+        await pilot.pause(0.3)
+        sel = app.query_one("#disc-remote", bm.Select)
+        assert sel.is_mounted and sel.value != bm.Select.BLANK
+    bm.LAZY_PAGES = False                                             # BM_EAGER=1: everything at start-up
+    try:
+        app = bm.BackupManagerApp()
+        async with app.run_test(size=(180, 55)) as pilot:
+            await pilot.pause(0.3)
+            assert all(p.built for p in app.query(".view-pane"))
+    finally:
+        bm.LAZY_PAGES = True

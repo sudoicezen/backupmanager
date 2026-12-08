@@ -299,10 +299,10 @@
 
         def press() -> None:
             try:
-                b = self.screen_stack[0].query_one(f"#{bid}", Button)
+                b = self.query_one(f"#{bid}", Button)
             except Exception:
                 return
-            b.post_message(Button.Pressed(b))
+            self._when_mounted(b, lambda: b.post_message(Button.Pressed(b)))   # (a page built just now)
         self.call_after_refresh(press)
 
     # ----- 🔎 Find a File in Any Backup -----

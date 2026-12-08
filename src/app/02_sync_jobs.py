@@ -486,8 +486,10 @@
         valid_values = {val for _, val in options}
         if self.selected_log_unit not in valid_values:
             self.selected_log_unit = "ALL"
-        select.set_options(options)
-        select.value = self.selected_log_unit
+        def fill() -> None:
+            select.set_options(options)
+            select.value = self.selected_log_unit
+        self._when_mounted(select, fill)   # (the Live Logs page may not be built yet)
         self.refresh_active_jobs_table()
         self.refresh_engine_tables()
         self._refresh_discovery_remotes()
@@ -835,7 +837,7 @@
 
     def _fav_button_refresh(self, view_id: str) -> None:
         try:
-            b = self.screen_stack[0].query_one("#btn-fav-toggle", Button)
+            b = self.query_one("#btn-fav-toggle", Button)
         except Exception:  # noqa: BLE001
             return
         fav = view_id in self.state.get("favorites", [])

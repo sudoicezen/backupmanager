@@ -2,7 +2,7 @@
     # --- BACKREST → RESTIC MIGRATION (page) ---
     # =========================================================================================
     def _compose_backrest_pane(self) -> ComposeResult:
-        with Vertical(id="view-backrest", classes="view-pane"):
+        with LazyPane(id="view-backrest", classes="view-pane"):
             yield Label("Move your Backrest plans to plain restic, continuing the same repositories and snapshot "
                         "history — nothing is uploaded again.", classes="hint")
             with Horizontal(classes="toolbar"):

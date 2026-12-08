@@ -361,6 +361,16 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.07.58
+
+- **The app opens about five times faster.** It used to build all of its ~58 pages (almost 1,000 buttons, tables
+  and boxes) before showing anything, about 2.8 seconds. Now it builds only the page you see, in about half a second.
+  Every other page is built the first time you open it, which takes a fraction of a second, and stays built after
+  that. Nothing else changes: the Ctrl+P palette still finds every button, and ≡ Actions menus are there from the
+  start.
+  - If a page ever looks wrong, start backupmanager with `BM_EAGER=1 ./backupmanager.py` to build every page at
+    start-up as before, and please report it (🐞 Debug report).
+
 ### 2026.12.07.57
 
 - **A smaller main file: the practice lab and the recovery rehearsal are now a module.** About 3,700 lines (240 KB)

@@ -58,7 +58,7 @@
     # --- compose / mount wiring ---
     def _compose_extra_panes(self) -> ComposeResult:
         for eng_id, eng in BACKUP_ENGINES.items():
-            with Vertical(id=eng["view"], classes="view-pane"):
+            with LazyPane(id=eng["view"], classes="view-pane"):
                 yield Label(eng["blurb"], classes="hint")
                 with Horizontal(classes="toolbar"):
                     yield Button(f"+ Add {eng['label']} Job", variant="success", id=f"btn-{eng_id}-add")
@@ -82,7 +82,7 @@
                     yield Button("📏 Measure Repository Sizes", id=f"btn-{eng_id}-sizes")
                 yield DataTable(id=f"{eng_id}-table")
 
-        with Vertical(id="view-clonezilla", classes="view-pane"):
+        with LazyPane(id="view-clonezilla", classes="view-pane"):
             yield Label(
                 "Clonezilla images whole disks/partitions. It can't image the disk you're booted from — use "
                 "Clonezilla Live for that. While it runs, the selected location is mounted at /home/partimag "
@@ -98,7 +98,7 @@
             yield Label("Detected Clonezilla Images:", classes="section-header")
             yield DataTable(id="cz-images-table")
 
-        with Vertical(id="view-discover", classes="view-pane"):
+        with LazyPane(id="view-discover", classes="view-pane"):
             yield Label(
                 "Scan an rclone remote (or a local path) for existing Restic, Borg, Kopia, Clonezilla and tar "
                 "backups, then import them as jobs. Depth = how many folder levels deep to look.", classes="hint",
@@ -126,7 +126,7 @@
             yield DataTable(id="disc-table")
 
         for fs, label in (("z", "ZFS"), ("b", "Btrfs")):
-            with Vertical(id=f"view-{'zfs' if fs == 'z' else 'btrfs'}-snap", classes="view-pane"):
+            with LazyPane(id=f"view-{'zfs' if fs == 'z' else 'btrfs'}-snap", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Button("+ Take Snapshot", variant="success", id=f"btn-{fs}snap-create")
                     if fs == "z":

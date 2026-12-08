@@ -276,7 +276,8 @@ def palette_entries(app) -> list[tuple[str, object, str]]:
             continue
         short = labels[vid].split(" › ")[-1]
         seen = set()
-        for b in pane.query(Button):
+        for b in (w for w in (pane.all_widgets() if hasattr(pane, "all_widgets") else pane.query("*"))
+                  if isinstance(w, Button)):       # (a page not built yet: its buttons all the same)
             if not b.id or b.id.startswith("btn-actions-") or b.disabled:
                 continue
             text = re.sub(r"\s+", " ", str(b.label)).strip()

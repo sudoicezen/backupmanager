@@ -2,7 +2,7 @@
     # --- NETWORK SHARES: fstab, SMB / NFS client mounts, Samba shares, NFS exports ---
     # =========================================================================================
     def _compose_shares_panes(self) -> ComposeResult:
-        with Vertical(id="view-fstab", classes="view-pane"):
+        with LazyPane(id="view-fstab", classes="view-pane"):
             yield Label("Everything mounted at boot from /etc/fstab. Add network drives with the guided buttons; "
                         "every change is verified first and the previous fstab is kept.", classes="hint")
             with Horizontal(classes="toolbar"):
@@ -18,7 +18,7 @@
                 yield Button("🔍 Verify fstab", id="btn-fs-verify")
                 yield Button("🕘 Backups / Restore…", id="btn-fs-restore")
             yield DataTable(id="fs-table")
-        with Vertical(id="view-smbshares", classes="view-pane"):
+        with LazyPane(id="view-smbshares", classes="view-pane"):
             yield Label("Share folders from this computer with Windows, macOS and Linux (Samba).", classes="hint")
             yield Label("", id="smb-status")
             with Horizontal(classes="toolbar"):
@@ -29,7 +29,7 @@
                 yield Button("🔗 How to Connect", id="btn-smb-info")
                 yield Button("🔄 Refresh", id="btn-smb-refresh")
             yield DataTable(id="smb-table")
-        with Vertical(id="view-nfsexports", classes="view-pane"):
+        with LazyPane(id="view-nfsexports", classes="view-pane"):
             yield Label("Share folders from this computer with other Linux machines over NFS.", classes="hint")
             yield Label("", id="nfs-status")
             with Horizontal(classes="toolbar"):

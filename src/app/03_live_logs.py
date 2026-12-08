@@ -133,7 +133,7 @@
         self.raw_log_buffer.clear()
         self._log_pending.clear()
         try:
-            self.screen_stack[0].query_one("#log-viewer", RichLog).clear()
+            self.query_one("#log-viewer", RichLog).clear()
         except (NoMatches, IndexError):
             pass
         if self.select_mode:

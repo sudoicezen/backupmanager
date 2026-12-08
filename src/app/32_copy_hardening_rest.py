@@ -498,47 +498,70 @@
     COMPACT_PINNED: dict[str, list[str]] = {"view-lab": ["btn-lab-up", "btn-lab-open"]}
 
     def _compact_toolbars(self) -> None:
-        """Keep each busy page tidy: a ≡ Actions… button opens a grouped menu with the less-used buttons."""
-        self.action_menus: dict[str, list[str]] = {}
+        """Keep each busy page tidy: a ≡ Actions… button opens a grouped menu with the less-used buttons.
+        (Pages that aren't built yet were tidied when they were made — see LazyPane.)"""
+        self.__dict__.setdefault("action_menus", {})
         try:
             base = self.screen_stack[0]
         except Exception:
             return
         for pane in base.query(".view-pane"):
-            pid = pane.id or ""
-            if pid in self.COMPACT_SKIP:
-                continue
-            rows = [r for r in pane.query("Horizontal.toolbar")]
-            btns = [c for r in rows for c in r.children if isinstance(c, Button) and c.id and c.display]
-            if len(btns) < self.COMPACT_MIN:
-                continue
-            pinned: list[Button] = []
-            if pid in self.COMPACT_PINNED:
-                pinned = [b for want in self.COMPACT_PINNED[pid] for b in btns if b.id == want]
-            else:
-                for want in ("add", "run"):
-                    b = next((x for x in btns if action_group(str(x.label)) == want and x not in pinned), None)
-                    if b is not None and len(pinned) < self.COMPACT_PIN:
-                        pinned.append(b)
-            moved = [b for b in btns if b not in pinned]
-            for b in moved:
-                b.display = False
-            self.action_menus[pid] = [b.id for b in moved]
-            first_row = next(r for r in rows if any(c in btns for c in r.children))
-            act = Button(f"≡ Actions ({len(moved)})…", variant="primary", id=f"btn-actions-{pid}")
-            kids = list(first_row.children)
-            first_btn = next((c for c in kids if c in btns), None)
+            if getattr(pane, "built", True):
+                self._compact_pane(pane)
+
+    def _compact_pane(self, pane, unmounted: list | None = None) -> None:
+        """Tidy one page's toolbars. unmounted: the page's widgets before they're mounted (a LazyPane)."""
+        menus = self.__dict__.setdefault("action_menus", {})
+        done = self.__dict__.setdefault("_compacted", set())
+        pid = pane.id or ""
+        if pid in self.COMPACT_SKIP or pid in done:
+            return
+        if unmounted is not None:
+            every = walk_unmounted(unmounted)
+            kids = _pending_kids
+            hidden = lambda c: not c.display or c.has_class("hidden")      # (styles aren't applied yet)
+        else:
+            every = list(pane.query("*"))
+            kids = lambda w: list(w.children)
+            hidden = lambda c: not c.display
+        rows = [w for w in every if isinstance(w, Horizontal) and w.has_class("toolbar")]
+        btns = [c for r in rows for c in kids(r) if isinstance(c, Button) and c.id and not hidden(c)]
+        done.add(pid)
+        if len(btns) < self.COMPACT_MIN:
+            return
+        pinned: list[Button] = []
+        if pid in self.COMPACT_PINNED:
+            pinned = [b for want in self.COMPACT_PINNED[pid] for b in btns if b.id == want]
+        else:
+            for want in ("add", "run"):
+                b = next((x for x in btns if action_group(str(x.label)) == want and x not in pinned), None)
+                if b is not None and len(pinned) < self.COMPACT_PIN:
+                    pinned.append(b)
+        moved = [b for b in btns if b not in pinned]
+        for b in moved:
+            b.display = False
+        menus[pid] = [b.id for b in moved]
+        first_row = next(r for r in rows if any(c in btns for c in kids(r)))
+        act = Button(f"≡ Actions ({len(moved)})…", variant="primary", id=f"btn-actions-{pid}")
+        hint = Label("[dim]or select a row and press Enter for its actions[/dim]", classes="inline-chk") \
+            if any(isinstance(w, DataTable) for w in every) else None
+        first_btn = next((c for c in kids(first_row) if c in btns), None)
+        if unmounted is not None:
+            lst = first_row._pending_children
+            i = lst.index(first_btn) if first_btn is not None else len(lst)
+            lst[i:i] = [act] + ([hint] if hint else [])
+            index = self.__dict__.setdefault("_lazy_index", {})
+            index[act.id] = (act, pane)
+        else:
             if first_btn is not None:
                 first_row.mount(act, before=first_btn)
             else:
                 first_row.mount(act)
-            if pane.query(DataTable):
-                first_row.mount(Label("[dim]or select a row and press Enter for its actions[/dim]",
-                                      classes="inline-chk"), after=act)
-            for r in rows:
-                if r is not first_row and r.children and \
-                        all(isinstance(c, Button) and not c.display for c in r.children):
-                    r.display = False   # nothing left in this row
+            if hint:
+                first_row.mount(hint, after=act)
+        for r in rows:
+            if r is not first_row and kids(r) and all(isinstance(c, Button) and hidden(c) for c in kids(r)):
+                r.display = False   # nothing left in this row
 
     def _restic_running_now(self) -> list[tuple[str, dict | None, dict | None]]:
         """(label, in-app run, systemd unit) for every restic job backing up right now."""

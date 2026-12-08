@@ -2,7 +2,7 @@
     # --- DISKS & PARTITIONS, local mounts, OWNERSHIP & PERMISSIONS ---
     # =========================================================================================
     def _compose_disks_panes(self) -> ComposeResult:
-        with Vertical(id="view-disks", classes="view-pane"):
+        with LazyPane(id="view-disks", classes="view-pane"):
             yield Label("Disks, partitions and ZFS volumes. 🛡 = holds the system, boot files or a home folder "
                         "(protected). [bold]Enter on a disk or partition[/bold] for everything you can do with it; the "
                         "buttons ask which device to use. You always see exactly what runs first.", classes="hint")
@@ -25,7 +25,7 @@
                 yield Button("🌳 New Btrfs Filesystem…", id="btn-disk-mkbtrfs")
             yield Label("", id="disks-summary")
             yield DataTable(id="disks-table")
-        with Vertical(id="view-diskhealth", classes="view-pane"):
+        with LazyPane(id="view-diskhealth", classes="view-pane"):
             yield Label("Disk health from SMART (the drives' own self-monitoring), and ZFS / Btrfs scrubs (reading "
                         "everything back to find and repair silent corruption). Enter on a disk or pool for tests and "
                         "schedules.", classes="hint")
@@ -37,7 +37,7 @@
             yield DataTable(id="dh-disks")
             yield Label("Scrubs (ZFS pools, Btrfs filesystems):", classes="section-header")
             yield DataTable(id="dh-scrubs")
-        with Vertical(id="view-perms", classes="view-pane"):
+        with LazyPane(id="view-perms", classes="view-pane"):
             yield Label("Change who owns a file or folder and who may read or change it, with presets for common "
                         "uses. You'll see the commands and how many files they touch before anything changes.",
                         classes="hint")

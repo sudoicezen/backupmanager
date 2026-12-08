@@ -2,7 +2,7 @@
     # --- SSH: KEYS & REMOTE HOSTS PAGE ---
     # =========================================================================================
     def _compose_ssh_pane(self) -> ComposeResult:
-        with Vertical(id="view-ssh", classes="view-pane"):
+        with LazyPane(id="view-ssh", classes="view-pane"):
             yield self._ssh_tabbar("view-ssh")
             yield Label(
                 "Set up passwordless SSH logins (used by rclone SFTP remotes, Borg over ssh:// and restic sftp:). "
@@ -37,7 +37,7 @@
             yield DataTable(id="ssh-hosts-table")
 
     def _compose_ssh_connect_pane(self) -> ComposeResult:
-        with Vertical(id="view-ssh-connect", classes="view-pane"):
+        with LazyPane(id="view-ssh-connect", classes="view-pane"):
             yield self._ssh_tabbar("view-ssh-connect")
             yield Label("Open an interactive SSH session with any host you've set up here, any rclone SFTP remote, "
                         "or any host named in ~/.ssh/config. The app steps aside while you're connected; type "

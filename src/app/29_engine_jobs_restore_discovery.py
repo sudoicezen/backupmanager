@@ -434,12 +434,14 @@
         opts = [("💻 Local disk (this computer)", LOCAL_SOURCE)] + [
             (f"☁️ {r['name']} ({r['type']})", r["name"]) for r in self.remotes_list
         ]
-        with self.prevent(Select.Changed):
-            cur = sel.value
-            sel.set_options(opts)
-            if cur != Select.BLANK and cur in [v for _, v in opts]:
-                sel.value = cur
-        self._update_discovery_target()
+        def fill() -> None:
+            with self.prevent(Select.Changed):
+                cur = sel.value
+                sel.set_options(opts)
+                if cur != Select.BLANK and cur in [v for _, v in opts]:
+                    sel.value = cur
+            self._update_discovery_target()
+        self._when_mounted(sel, fill)      # (the Find Backups page may not be built yet)
 
     def _discovery_source(self) -> str:
         val = self.query_one("#disc-remote", Select).value

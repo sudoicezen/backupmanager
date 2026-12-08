@@ -2,7 +2,7 @@
     # --- RSYNC: sync & copy jobs (same job system as rclone syncs: triggers, markers, logs) ---
     # =========================================================================================
     def _compose_rsync_pane(self) -> ComposeResult:
-        with Vertical(id="view-rsync", classes="view-pane"):
+        with LazyPane(id="view-rsync", classes="view-pane"):
             yield Label("rsync copies between folders on this computer, other disks and SSH hosts (user@host:/path). "
                         "Jobs run manually, on a schedule or in real time, with the same .sync safety markers and "
                         "logs as rclone jobs — they also appear on Real-Time Sync & Jobs. Press F1 for rclone vs rsync.",
@@ -175,7 +175,7 @@
     # =========================================================================================
     def _compose_osalerts_pane(self) -> ComposeResult:
         cfg = os_alerts_settings(self.state)
-        with Vertical(id="view-osalerts", classes="view-pane"):
+        with LazyPane(id="view-osalerts", classes="view-pane"):
             yield Label("Sends a Discord message when the operating system reports problems: new errors in the system "
                         "log, services that fail, disks filling up, unhealthy ZFS pools. Checked by a small timer; "
                         "each problem is reported once.", classes="hint")
@@ -268,7 +268,7 @@
     # --- SYSTEM CHECK: every package backupmanager uses, what it's for, what's missing ---
     # =========================================================================================
     def _compose_syscheck_pane(self) -> ComposeResult:
-        with Vertical(id="view-syscheck", classes="view-pane"):
+        with LazyPane(id="view-syscheck", classes="view-pane"):
             yield Label("Everything backupmanager can use on this computer: what's installed, what's missing, which "
                         "package provides it on your distro and which pages need it.", classes="hint")
             yield Label("", id="sc-env")

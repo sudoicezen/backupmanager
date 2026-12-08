@@ -2222,3 +2222,23 @@ esac
     monkeypatch.setattr(BM, "apt_lists_fresh", lambda *a: False)
     steps, _ = BM.install_plan([{"id": "xclip", "package": "xclip"}], "debian")
     assert steps[0] == ["sudo", "apt-get", "update"]
+
+
+async def test_schedule_with_two_jobs_at_the_same_time(bm):
+    """Two jobs starting at the same moment (a Backrest plan and a config backup both at 02:00) crashed the
+    Schedule page: sorting compared the jobs themselves when their times were equal."""
+    import time
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.5)
+        await close_popups(app, pilot)
+        app._switch_to_view("view-schedule")
+        await pilot.pause(0.5)
+        at = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1)) + 86400 + 2 * 3600   # tomorrow 02:00
+        mk = lambda what, kind: {"what": what, "kind": kind, "unit": what, "scope": "user",  # noqa: E731
+                                 "schedule": "*-*-* 02:00:00", "runs": [at], "minutes": 5, "measured": True,
+                                 "repos": [], "reads": []}
+        app._sched_show([mk("Backrest plan b2", "backup"), mk("Config backup nightly", "config")], [])
+        await pilot.pause(0.3)
+        week = app.query_one("#sched-week", bm.TextArea).text
+        assert "Backrest plan b2" in week and "Config backup nightly" in week

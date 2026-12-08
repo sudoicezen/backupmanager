@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.08.69"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.08.70"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -35166,7 +35166,7 @@ class BackupManagerApp(App):
         lines = []
         for day in range(7):
             d0 = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1)) + day * 86400
-            todays = sorted((r, i) for i in items for r in i["runs"] if d0 <= r < d0 + 86400)
+            todays = sorted(((r, i) for i in items for r in i["runs"] if d0 <= r < d0 + 86400), key=lambda x: x[0])
             lines.append(time.strftime("%A %d %B", time.localtime(d0)) + ("" if todays else " — nothing scheduled"))
             for r, i in todays:
                 end = r + i["minutes"] * 60

@@ -31,7 +31,7 @@
         lines = []
         for day in range(7):
             d0 = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1)) + day * 86400
-            todays = sorted((r, i) for i in items for r in i["runs"] if d0 <= r < d0 + 86400)
+            todays = sorted(((r, i) for i in items for r in i["runs"] if d0 <= r < d0 + 86400), key=lambda x: x[0])
             lines.append(time.strftime("%A %d %B", time.localtime(d0)) + ("" if todays else " — nothing scheduled"))
             for r, i in todays:
                 end = r + i["minutes"] * 60

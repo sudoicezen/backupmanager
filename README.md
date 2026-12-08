@@ -361,6 +361,12 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.70
+
+- **Fix: 📅 Schedule crashed** (`TypeError: '<' not supported between instances of 'dict' and 'dict'`) when two
+  jobs start at exactly the same time — e.g. a Backrest plan and the nightly config backup both at 02:00. Runs
+  at the same moment are now simply listed together.
+
 ### 2026.12.08.69
 
 - **Installing a plugin's tools no longer fails because of one broken package source.** Before, `apt-get

@@ -67,12 +67,21 @@ if __name__ == "__main__":
                   "machines) can never reach a real computer.\nTo build the lab: run backupmanager normally and "
                   "open 🧪 Practice Lab.", file=sys.stderr)
             sys.exit(2)
+        _ok, _why = load_namespace_module("vmlab")
+        if not _ok:
+            print(f"🧪 backupmanager-lab needs its module next to it ({_why}). 🖥 Open lab-main on your computer copies "
+                  "it over (into ~/modules/).", file=sys.stderr)
+            sys.exit(2)
         LAB_MODE = True
         _st = load_state()
         _st["plugins_enabled"] = sorted(set(_st.get("plugins_enabled") or []) | {
             "rclone", "restic", "borg", "ssh", "zfs", "btrfs", "disks", "docker"})
         save_state(_st)
         refresh_hidden_views(_st)
+    # Built modules that are turned on (or that a command below needs) load now, before any page is made
+    _ns_also = ("vmlab",) if DEMO or any(a.startswith("--dr-") for a in sys.argv[1:]) else ()
+    for _p in load_namespace_modules(load_state(), _ns_also):
+        print(f"⚠️ {_p}", file=sys.stderr)
     if DEMO:
         BR_LOG_DIR = HOME / "var-log-backupmanager"       # root folders: inside the demo home too
         BR_SECRET_DIR = HOME / "etc-backupmanager"
@@ -98,9 +107,14 @@ if __name__ == "__main__":
         sys.exit(run_watch())
     if "--status-web" in sys.argv[1:]:
         sys.exit(run_status_web())
-    for _flag, _fn in (("--dr-stage", dr_stage), ("--dr-unstage", dr_unstage), ("--dr-report", run_dr_report),
-                       ("--dr-auto", run_dr_auto), ("--dr-gateway", run_dr_gateway)):
+    for _flag, _fn in (("--dr-stage", "dr_stage"), ("--dr-unstage", "dr_unstage"), ("--dr-report", "run_dr_report"),
+                       ("--dr-auto", "run_dr_auto"), ("--dr-gateway", "run_dr_gateway")):
         if _flag in sys.argv[1:]:
+            if "vmlab" not in NS_LOADED:
+                print(f"❌ {_flag} needs the {MODULE_INDEX['vmlab']['title']} module: turn on 🧩 Plugins › "
+                      f"{PLUGINS['rehearsal']['title']} in backupmanager first.", file=sys.stderr)
+                sys.exit(2)
+            _fn = globals()[_fn]
             _i = sys.argv.index(_flag)
             sys.exit(_fn(Path(os.path.abspath((sys.argv[_i + 1:] + ["."])[0]))))
     if "--ai-explain-monitor" in sys.argv[1:]:

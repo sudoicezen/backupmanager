@@ -48,7 +48,16 @@ MODULE_INDEX: dict[str, dict] = {
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
     "podman": {"title": "Podman", "file": "podman.py", "sha256": "a3f89eb17970047f120fa16b94689a2dd60035baf576927dafd9c24b05283e72", "requires": ["container_common"],
                "view": "view-podman", "about": "The same as Docker, for Podman (rootless or rootful)."},
+    # A built module (tools/build.py writes it from src/ and keeps this fingerprint right): it runs inside this
+    # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
+    # "install the module" button until it's loaded.
+    "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
+              "sha256": "3b33eb967f8808f3afe2f5efcfde8541ebe3a97923e74c8b444076a6f4780891", "requires": [], "view": "",
+              "kind": "namespace", "plugins": ["lab", "rehearsal"],
+              "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
+                       "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
 }
+NS_LOADED: set[str] = set()      # namespace modules that are loaded (their functions and page methods exist)
 
 
 def _sha256_bytes(b: bytes) -> str:
@@ -56,8 +65,12 @@ def _sha256_bytes(b: bytes) -> str:
 
 
 def module_candidates(mid: str) -> list[Path]:
+    """Where a module file may be: downloaded (~/.config/backupmanager/modules), or a modules/ folder next to
+    the script (a git checkout; a practice-lab VM, where 🖥 Open lab-main copies it)."""
     f = MODULE_INDEX[mid]["file"]
-    return [MODULES_DIR / f, Path(os.path.abspath(sys.argv[0] or __file__)).parent / "modules" / f]
+    out = [MODULES_DIR / f, Path(os.path.abspath(sys.argv[0] or __file__)).parent / "modules" / f,
+           Path(os.path.abspath(__file__)).parent / "modules" / f]
+    return list(dict.fromkeys(out))
 
 
 def module_file(mid: str) -> tuple[Path | None, str]:
@@ -171,6 +184,48 @@ def load_module(mid: str):
     exec(compile(data, str(f), "exec"), mod.__dict__)
     return mod
 
+
+
+def _attach_app_methods(cls) -> None:
+    """A namespace module's page methods become BackupManagerApp's own."""
+    for k, v in vars(cls).items():
+        if not (k.startswith("__") and k.endswith("__")):
+            setattr(BackupManagerApp, k, v)
+
+
+def load_namespace_module(mid: str) -> tuple[bool, str]:
+    """Run a verified namespace module inside this script's namespace (once). (ok, problem)"""
+    if mid in NS_LOADED:
+        return True, ""
+    f, bad = module_file(mid)
+    if not f:
+        return False, bad or f"the {MODULE_INDEX[mid]['title']} module isn't installed"
+    data = f.read_bytes()
+    if _sha256_bytes(data) != MODULE_INDEX[mid]["sha256"]:
+        return False, f"{f} changed since it was checked"
+    try:
+        exec(compile(data, str(f), "exec"), globals())
+    except Exception as e:  # noqa: BLE001
+        return False, f"{f.name} didn't load: {e}"
+    NS_LOADED.add(mid)
+    return True, ""
+
+
+def ns_module_of_plugin(pid: str) -> str:
+    return next((m for m, i in MODULE_INDEX.items() if pid in i.get("plugins", [])), "")
+
+
+def load_namespace_modules(state: dict, also: tuple[str, ...] = ()) -> list[str]:
+    """At start-up: load the namespace modules that are turned on (or asked for). Returns problems."""
+    probs = []
+    for mid, info in MODULE_INDEX.items():
+        if info.get("kind") != "namespace" or mid in NS_LOADED:
+            continue
+        if mid in state.get("modules_enabled", []) or mid in also:
+            ok, why = load_namespace_module(mid)
+            if not ok and module_state(state, mid) != "available":
+                probs.append(why)
+    return probs
 
 
 def _update_url(path: str) -> str:

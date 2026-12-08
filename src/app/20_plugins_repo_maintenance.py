@@ -86,9 +86,7 @@
         was = set(self.state.get("plugins_enabled") or [])
         for pid in [p for p in was if p not in chosen and not first]:
             self.state["plugins_enabled"] = [x for x in self.state["plugins_enabled"] if x != pid]
-            if PLUGINS[pid].get("module"):
-                self.state["modules_enabled"] = [m for m in self.state.get("modules_enabled", [])
-                                                 if m != PLUGINS[pid]["module"]]
+            self._module_unused_off(pid)
         if first:
             self.state["plugins_enabled"] = []
         save_state(self.state)
@@ -119,7 +117,7 @@
     def _plugin_on(self, pid: str, then_open: str = "", quiet: bool = False) -> None:
         p = PLUGINS[pid]
         if p.get("module") and module_state(self.state, p["module"]) in ("available", "mismatch"):
-            self._module_install(p["module"])   # download first (asks); it turns the plugin on when done
+            self._module_install(p["module"], pid)   # download first (asks); it turns the plugin on when done
             return
         on = self.state.setdefault("plugins_enabled", [])
         if pid not in on:
@@ -128,7 +126,7 @@
             en = self.state.setdefault("modules_enabled", [])
             if p["module"] not in en:
                 en.append(p["module"])
-            if p["module"] not in getattr(self, "loaded_modules", {}):
+            if p["module"] not in getattr(self, "loaded_modules", {}) and p["module"] not in NS_LOADED:
                 self._module_activate(p["module"])
         save_state(self.state)
         refresh_hidden_views(self.state)
@@ -140,11 +138,16 @@
                          + (", ".join(p["tools"]) if p["tools"] else "what it needs")
                          + " when you open it and offers to install anything missing (only if you say yes).")
 
+    def _module_unused_off(self, pid: str) -> None:
+        """A plugin was turned off: its module too, unless another plugin that's still on uses it."""
+        mid = PLUGINS[pid].get("module")
+        on = set(self.state.get("plugins_enabled") or [])
+        if mid and not any(PLUGINS[q].get("module") == mid for q in on):
+            self.state["modules_enabled"] = [m for m in self.state.get("modules_enabled", []) if m != mid]
+
     def _plugin_off(self, pid: str) -> None:
         self.state["plugins_enabled"] = [x for x in self.state.get("plugins_enabled", []) if x != pid]
-        if PLUGINS[pid].get("module"):
-            self.state["modules_enabled"] = [m for m in self.state.get("modules_enabled", [])
-                                             if m != PLUGINS[pid]["module"]]
+        self._module_unused_off(pid)
         save_state(self.state)
         refresh_hidden_views(self.state)
         if self.current_view in PLUGINS[pid]["views"]:
@@ -159,7 +162,7 @@
         self.loaded_modules: dict = getattr(self, "loaded_modules", {})
         stale = []
         for mid in list(self.state.get("modules_enabled", [])):
-            if not MODULE_INDEX.get(mid, {}).get("view"):
+            if not MODULE_INDEX.get(mid, {}).get("view") and MODULE_INDEX.get(mid, {}).get("kind") != "namespace":
                 continue
             need = [d for d in MODULE_INDEX[mid]["requires"] + [mid]
                     if module_state(self.state, d) in ("available", "mismatch")]
@@ -181,6 +184,14 @@
 
     def _module_activate(self, mid: str, quiet: bool = False) -> bool:
         info = MODULE_INDEX[mid]
+        if info.get("kind") == "namespace":
+            ok, why = load_namespace_module(mid)
+            if not ok:
+                (self.notify(f"Module {info['title']} is off: {why}", severity="warning", timeout=10) if quiet
+                 else self._result(f"Module {info['title']}", False, f"Couldn't start it: {why}"))
+            elif self.current_view in {v for p in info.get("plugins", []) for v in PLUGINS[p]["views"]}:
+                self._module_view_opened(self.current_view)
+            return ok
         try:
             for dep in info["requires"]:
                 if dep not in self.loaded_modules:
@@ -196,53 +207,62 @@
                 self.notify(f"Module {info['title']} is off: {e}", severity="warning", timeout=10)
             return False
 
-    def _module_install(self, mid: str) -> None:
+    def _module_install(self, mid: str, pid: str = "") -> None:
         info = MODULE_INDEX[mid]
         need = [d for d in info["requires"] + [mid] if module_state(self.state, d) in ("available", "mismatch")]
         if not need:
-            self._module_enable(mid)
+            self._module_enable(mid, "", pid)
             return
+        what = (f"[bold]This adds the app's {info['title']} pages only.[/bold] The programs they use (libvirt, "
+                "QEMU) are installed only if you say yes when a page asks." if info.get("kind") == "namespace" else
+                f"[bold]This installs the app's pages only[/bold] — not {mid} itself. Its "
+                "page checks for it and offers to install it, only if you say yes.")
         files = ", ".join(MODULE_INDEX[d]["file"] for d in need)
         self._confirm(f"📦 Install the {info['title']} module?",
                       f"Downloads {files} from github.com/{UPDATE_REPO} (modules/ folder) into {MODULES_DIR}, and "
                       "checks each file's SHA-256 fingerprint against the one this version of backupmanager "
                       "expects. A file that doesn't match is refused and never run.\n\n"
-                      f"{info['about']}\n\n[bold]This installs the app's pages only[/bold] — not {mid} itself. Its "
-                      "page checks for it and offers to install it, only if you say yes.",
-                      "Download & Install", lambda: self._module_download_worker(mid, need),
+                      f"{info['about']}\n\n{what}",
+                      "Download & Install", lambda: self._module_download_worker(mid, need, pid),
                       "success")
 
     @work(thread=True, exclusive=True, group="module-download")
-    def _module_download_worker(self, mid: str, need: list[str]) -> None:
+    def _module_download_worker(self, mid: str, need: list[str], pid: str = "") -> None:
         notes, ok_all = [], True
         for d in need:
             self.call_from_thread(self.set_status, f"📦 Downloading {MODULE_INDEX[d]['file']}…")
             ok, msg = download_module(d)
             notes.append(("✅ " if ok else "❌ ") + msg)
             ok_all = ok_all and ok
-        self.call_from_thread(self._module_downloaded, mid, ok_all, notes)
+        self.call_from_thread(self._module_downloaded, mid, ok_all, notes, pid)
 
-    def _module_downloaded(self, mid: str, ok: bool, notes: list[str]) -> None:
+    def _module_downloaded(self, mid: str, ok: bool, notes: list[str], pid: str = "") -> None:
         if ok:
-            self._module_enable(mid, "\n".join(notes))
+            self._module_enable(mid, "\n".join(notes), pid)
         else:
             self._result(f"Module {MODULE_INDEX[mid]['title']}", False, "\n".join(notes))
         self._modules_refresh()
 
-    def _module_enable(self, mid: str, note: str = "") -> None:
+    def _module_enable(self, mid: str, note: str = "", pid: str = "") -> None:
         en = self.state.setdefault("modules_enabled", [])
         if mid not in en:
             en.append(mid)
-        if mid in PLUGINS:
+        pid = pid or (mid if mid in PLUGINS else "")
+        if pid:
             pe = self.state.setdefault("plugins_enabled", [])
-            if mid not in pe:
-                pe.append(mid)
+            if pid not in pe:
+                pe.append(pid)
             refresh_hidden_views(self.state)
         save_state(self.state)
         if self._module_activate(mid):
-            self._result(f"Plugin {MODULE_INDEX[mid]['title']}", True,
-                         "Installed and turned on — open it under Containers. This added the app's pages only: "
-                         f"{mid} itself is installed only if you say yes when its page asks.\n\n{note}".strip())
+            info = MODULE_INDEX[mid]
+            where = (menu_path(PLUGINS[pid]["views"][0]) if pid and PLUGINS[pid]["views"] else "the menu")
+            self._result(f"Plugin {info['title']}", True,
+                         (f"Installed and turned on — open it under {where}. The programs it uses are installed only "
+                          "if you say yes when its page asks." if info.get("kind") == "namespace" else
+                          f"Installed and turned on — open it under {where}. This added the app's pages only: "
+                          f"{mid} itself is installed only if you say yes when its page asks.")
+                         + f"\n\n{note}".rstrip())
             if self.current_view == MODULE_INDEX[mid]["view"]:
                 self._module_view_opened(MODULE_INDEX[mid]["view"])
         self._modules_refresh()
@@ -281,7 +301,7 @@
             self._up_refresh()
         if view_id == "view-vms":
             self._vm_refresh()
-        if view_id == "view-rehearsal":
+        if view_id == "view-rehearsal" and self._ns_page_ready(view_id):
             self._dr_show()
         if view_id == "view-debug":
             self._dbg_show()
@@ -289,12 +309,36 @@
             self._srv_show()
         if view_id == "view-syncthing":
             self._st_refresh()
-        if view_id == "view-lab":
+        if view_id == "view-lab" and self._ns_page_ready(view_id):
             self._lab_show()
         if view_id == "view-schedule":
             self._sched_refresh()
         if view_id == "view-diskhealth":
             self._dh_refresh(prompt=False)
+
+    def _ns_page_ready(self, view_id: str) -> bool:
+        """A page whose code is in a module: its buttons and table when the module is loaded, otherwise a short
+        note and a button that installs it."""
+        mid = PLUGINS.get(PLUGIN_OF_VIEW.get(view_id, ""), {}).get("module", "")
+        ready = not mid or MODULE_INDEX[mid].get("kind") != "namespace" or mid in NS_LOADED
+        try:
+            pane = self.query_one(f"#{view_id}")
+            for w in pane.query(".ns-needs"):
+                w.display = ready
+            for w in pane.query(".ns-install"):
+                w.display = not ready
+        except Exception:
+            pass
+        return ready
+
+    def _ns_offer(self, mid: str) -> bool:
+        """True if the module is loaded; otherwise offer to install it."""
+        if mid in NS_LOADED:
+            return True
+        pid = next((p for p in MODULE_INDEX[mid].get("plugins", []) if PLUGIN_OF_VIEW.get(self.current_view) == p),
+                   (MODULE_INDEX[mid].get("plugins") or [""])[0])
+        self._plugin_on(pid) if pid else self._module_install(mid)
+        return False
 
     def _modules_refresh(self) -> None:
         try:

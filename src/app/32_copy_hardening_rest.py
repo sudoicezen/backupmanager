@@ -1010,10 +1010,14 @@
             self._dbg_show()
             return
         if bid.startswith("btn-dr-"):
+            if not self._ns_offer("vmlab"):
+                return
             {"new": self._dr_new, "run": self._dr_run, "report": self._dr_report, "ssh": self._dr_ssh,
              "down": self._dr_down}.get(bid[len("btn-dr-"):], lambda: None)()
             return
         if bid.startswith("btn-lab-"):
+            if not self._ns_offer("vmlab"):
+                return
             act = bid[len("btn-lab-"):]
             if act == "guide":
                 d = self._lab_dir() / "README-LAB.md"

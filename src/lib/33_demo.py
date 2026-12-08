@@ -423,7 +423,8 @@ async def _take_screenshots(folder: Path, size: tuple[int, int] = (172, 50)) -> 
                     await pilot.pause(0.3)
                     await pilot.press("enter")
                 elif act == "drreport":
-                    app._dr_report((app.state.get("rehearsals") or [None])[0])
+                    if "vmlab" in NS_LOADED:
+                        app._dr_report((app.state.get("rehearsals") or [None])[0])
                 elif act == "snapshots":
                     app._open_snapshot_browser(app._restic_ctx_for_job(app.state["restic_jobs"][0], 1))
                 elif act == "win95":

@@ -1058,25 +1058,6 @@ def dr_stack(compose_snap: str, text: str, env_text: str, maps: list[dict]) -> d
     return st
 
 
-def dr_host_stacks() -> list[dict]:
-    """Compose stacks this computer runs now (for the ones whose compose file isn't in any backup)."""
-    for cli in ("docker", "podman"):
-        if not shutil.which(cli):
-            continue
-        rc, out = _run_quiet([cli, "compose", "ls", "-a", "--format", "json"], timeout=30)
-        try:
-            rows = json.loads(out[out.index("["):]) if rc == 0 and "[" in out else []
-        except ValueError:
-            rows = []
-        res = []
-        for r in rows:
-            f = (r.get("ConfigFiles") or "").split(",")[0].strip()
-            if f:
-                res.append({"name": r.get("Name", ""), "file": f, "dir": os.path.dirname(f)})
-        return res
-    return []
-
-
 def dr_restore_bytes(plan: dict) -> int:
     return sum(it["size"] for it in plan.get("items", []) if it["action"] == "restore")
 

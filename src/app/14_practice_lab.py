@@ -241,6 +241,10 @@
         me = running_script_path()
         if me.exists():
             steps.append(["scp", "-q", *ssh, str(me), f"lab@{ip}:backupmanager.py"])
+            mod, _bad = module_file("vmlab")       # backupmanager-lab needs this module too (the exercises)
+            if mod:
+                steps.append(["ssh", *ssh, "-o", "BatchMode=yes", f"lab@{ip}", "mkdir -p ~/modules"])
+                steps.append(["scp", "-q", *ssh, str(mod), f"lab@{ip}:modules/vmlab.py"])
         with self.suspend():
             if not win:
                 print(f"\n📋 For the instructions window, open another terminal and run:\n     python3 {guide}\n",

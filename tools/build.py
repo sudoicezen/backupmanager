@@ -1,34 +1,60 @@
 #!/usr/bin/env python3
-"""Build backupmanager.py from the pieces in src/ — or cut it back into them.
+"""Build backupmanager.py (and the built modules) from the pieces in src/ — or cut them back into pieces.
 
 backupmanager.py is shipped as ONE file on purpose: it installs with a single download, updates
 itself by swapping that one file, and can be copied to a rescue machine and run. For reading and
 reviewing, the same code is kept in src/ as a few dozen pieces, listed in order in src/PARTS.
 Joining the pieces gives back backupmanager.py byte for byte.
 
-  python3 tools/build.py            src/ → backupmanager.py
-  python3 tools/build.py --check    fail if backupmanager.py and src/ differ (CI runs this)
-  python3 tools/build.py --split    backupmanager.py → src/ (after editing the big file directly)
+Features nobody needs on a rescue machine (the practice lab, the recovery rehearsal) are BUILT MODULES:
+the pieces after an `@module <name>` line in src/PARTS go into modules/<name>.py instead, which the app
+downloads only when that feature is turned on. The build also writes each built module's SHA-256 into
+MODULE_INDEX (in src/ and in backupmanager.py), and keeps the hand-written modules' fingerprints right too.
+
+  python3 tools/build.py            src/ → backupmanager.py + modules/<built>.py (+ fingerprints)
+  python3 tools/build.py --check    fail if any of them differ from src/ (CI runs this)
+  python3 tools/build.py --split    backupmanager.py + built modules → src/ (after editing those files)
 
 Edit whichever you like; run the matching command before committing so both stay the same.
 The pieces are plain slices of the file, not separate Python modules: the ones in src/app/ are
-methods of BackupManagerApp, so they start indented.
+methods of BackupManagerApp, so they start indented. In a built module they sit in a class whose
+methods are copied onto BackupManagerApp when the module loads.
 """
+import hashlib
+import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
 TARGET = ROOT / "backupmanager.py"
+MODULES = ROOT / "modules"
+INDEX_PIECE = "lib/23_self_update_modules_autostart.py"     # holds MODULE_INDEX
+MAIN = ""                                                    # the main file's section in PARTS
+
+MOD_HEAD = ('"""backupmanager module: {name} — {about}\n\n'
+            'BUILT by tools/build.py from the src/ pieces listed under "@module {name}" in src/PARTS: edit those,\n'
+            'not this file. It runs inside backupmanager.py\'s own namespace, after its SHA-256 matched the one\n'
+            'that version of backupmanager.py expects; its page methods are added to BackupManagerApp."""\n'
+            'MODULE_KIND = "namespace"\n\n\n')
+MOD_CLASS = "class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it when the module loads)\n"
+MOD_FOOT = "\n_attach_app_methods(_ModuleAppMethods)\n"
 
 
-def parts() -> list[tuple[str, str]]:
-    """(file, anchor) per piece. The anchor is the piece's first line that has words in it."""
-    out = []
+def sections() -> dict[str, list[tuple[str, str]]]:
+    """{"" (the main file) or a module name: [(file, anchor)]} — anchor = the piece's first line with words."""
+    out: dict[str, list[tuple[str, str]]] = {MAIN: []}
+    about: dict[str, str] = {}
+    cur = MAIN
     for line in (SRC / "PARTS").read_text(encoding="utf-8").splitlines():
-        if line.strip() and not line.startswith("#"):
+        if line.startswith("@module "):
+            cur, _, desc = line[len("@module "):].partition(" ")
+            out[cur] = []
+            about[cur] = desc.strip(" —-") or cur
+        elif line.strip() and not line.startswith("#"):
             name, _, anchor = line.partition("\t")
-            out.append((name, anchor))
+            out[cur].append((name, anchor))
+    sections.about = about
     return out
 
 
@@ -39,15 +65,50 @@ def anchor_of(lines: list[str]) -> tuple[int, str]:
     raise SystemExit("a piece has no text in it")
 
 
-def joined() -> str:
-    return "".join((SRC / name).read_text(encoding="utf-8") for name, _ in parts())
+def read(name: str) -> str:
+    return (SRC / name).read_text(encoding="utf-8")
 
 
-def split(text: str) -> dict[str, str]:
-    """Cut the big file at each piece's anchor, in order."""
+def module_text(name: str, pieces: list[tuple[str, str]]) -> str:
+    lib = [p for p, _ in pieces if not p.startswith("app/")]
+    app = [p for p, _ in pieces if p.startswith("app/")]
+    if [p for p, _ in pieces] != lib + app:
+        raise SystemExit(f"❌ @module {name}: list its lib/ pieces first, then its app/ pieces")
+    return (MOD_HEAD.format(name=name, about=sections.about[name]) + "".join(read(p) for p in lib)
+            + (MOD_CLASS + "".join(read(p) for p in app) + MOD_FOOT if app else ""))
+
+
+def fix_fingerprints(index_src: str, module_texts: dict[str, str]) -> str:
+    """MODULE_INDEX with every module file's current SHA-256 (built ones from their new text)."""
+    def repl(m: re.Match) -> str:
+        file = m.group(1)
+        stem = file[:-3]
+        if stem in module_texts:
+            data = module_texts[stem].encode("utf-8")
+        elif (MODULES / file).is_file():
+            data = (MODULES / file).read_bytes()
+        else:
+            return m.group(0)
+        return f'"file": "{file}",{m.group(2)}"sha256": "{hashlib.sha256(data).hexdigest()}"'
+    return re.sub(r'"file": "([A-Za-z0-9_.-]+\.py)",(\s*)"sha256": "[0-9a-f]{64}"', repl, index_src)
+
+
+def outputs() -> tuple[dict[Path, str], str]:
+    """Every built file's text, and MODULE_INDEX's piece with up-to-date fingerprints."""
+    secs = sections()
+    mods = {name: module_text(name, pieces) for name, pieces in secs.items() if name != MAIN}
+    index_piece = fix_fingerprints(read(INDEX_PIECE), mods)
+    main = "".join(index_piece if p == INDEX_PIECE else read(p) for p, _ in secs[MAIN])
+    files = {TARGET: main}
+    files.update({MODULES / f"{name}.py": text for name, text in mods.items()})
+    return files, index_piece
+
+
+def split(text: str, pieces: list[tuple[str, str]], label: str) -> dict[str, str]:
+    """Cut a file at each piece's anchor, in order."""
     lines = text.splitlines(keepends=True)
     starts, pos = [], 0
-    for n, (name, anchor) in enumerate(parts()):
+    for n, (name, anchor) in enumerate(pieces):
         if n == 0:
             starts.append(0)
             continue
@@ -62,26 +123,48 @@ def split(text: str) -> dict[str, str]:
                 pos = i
                 break
         else:
-            raise SystemExit(f"❌ can't find where {name} starts — its first line was:\n   {anchor}\n"
+            raise SystemExit(f"❌ can't find where {name} starts in {label} — its first line was:\n   {anchor}\n"
                              f"   If you renamed that line, change it in src/PARTS too.")
     starts.append(len(lines))
-    return {name: "".join(lines[starts[k]:starts[k + 1]]) for k, (name, _) in enumerate(parts())}
+    return {name: "".join(lines[starts[k]:starts[k + 1]]) for k, (name, _) in enumerate(pieces)}
+
+
+def split_module(name: str, pieces: list[tuple[str, str]], text: str) -> dict[str, str]:
+    head = MOD_HEAD.format(name=name, about=sections.about[name])
+    if not text.startswith(head):
+        raise SystemExit(f"❌ modules/{name}.py: its first lines were changed — they're written by the build")
+    body = text[len(head):]
+    lib = [p for p in pieces if not p[0].startswith("app/")]
+    app = [p for p in pieces if p[0].startswith("app/")]
+    out = {}
+    if app:
+        if MOD_CLASS not in body or not body.endswith(MOD_FOOT):
+            raise SystemExit(f"❌ modules/{name}.py: the class line or the last line was changed")
+        body, _, rest = body.partition(MOD_CLASS)
+        out.update(split(rest[:-len(MOD_FOOT)], app, f"modules/{name}.py"))
+    out.update(split(body, lib, f"modules/{name}.py"))
+    return out
 
 
 def main() -> int:
     arg = sys.argv[1] if len(sys.argv) > 1 else ""
     if arg == "--check":
-        if joined() == TARGET.read_text(encoding="utf-8"):
-            print("✅ backupmanager.py matches src/")
+        files, _ = outputs()
+        bad = [p.relative_to(ROOT) for p, text in files.items()
+               if not p.is_file() or p.read_text(encoding="utf-8") != text]
+        if not bad:
+            print("✅ backupmanager.py and the built modules match src/ (fingerprints too)")
             return 0
-        print("❌ backupmanager.py and src/ differ.\n"
-              "   Edited src/?             run: python3 tools/build.py\n"
-              "   Edited backupmanager.py? run: python3 tools/build.py --split")
+        print(f"❌ differ from src/: {', '.join(map(str, bad))}\n"
+              "   Edited src/ or a hand-written module?  run: python3 tools/build.py\n"
+              "   Edited backupmanager.py / a built module?  run: python3 tools/build.py --split")
         return 1
     if arg == "--split":
-        text = TARGET.read_text(encoding="utf-8")
-        pieces = split(text)
-        assert "".join(pieces.values()) == text
+        secs = sections()
+        pieces = split(TARGET.read_text(encoding="utf-8"), secs[MAIN], "backupmanager.py")
+        for name, ps in secs.items():
+            if name != MAIN and (MODULES / f"{name}.py").is_file():
+                pieces.update(split_module(name, ps, (MODULES / f"{name}.py").read_text(encoding="utf-8")))
         changed = 0
         for name, body in pieces.items():
             p = SRC / name
@@ -89,19 +172,25 @@ def main() -> int:
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(body, encoding="utf-8")
                 changed += 1
-        print(f"✅ src/ updated from backupmanager.py ({changed} piece(s) changed)")
+        print(f"✅ src/ updated ({changed} piece(s) changed) — now run python3 tools/build.py for the fingerprints")
         return 0
     if arg:
         print(__doc__)
         return 2
-    for name, _ in parts():
-        body = (SRC / name).read_text(encoding="utf-8")
-        _, a = anchor_of(body.splitlines(keepends=True))
-        if a != dict(parts())[name]:
+    for name, anchor in [x for ps in sections().values() for x in ps]:
+        _, a = anchor_of(read(name).splitlines(keepends=True))
+        if a != anchor:
             print(f"❌ the first line of src/{name} changed — update its line in src/PARTS to:\n   {a}")
             return 1
-    TARGET.write_text(joined(), encoding="utf-8")
-    print("✅ backupmanager.py built from src/")
+    files, index_piece = outputs()
+    if index_piece != read(INDEX_PIECE):
+        (SRC / INDEX_PIECE).write_text(index_piece, encoding="utf-8")
+    for p, text in files.items():
+        if not p.is_file() or p.read_text(encoding="utf-8") != text:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+    built = [p.name for p in files if p != TARGET]
+    print("✅ backupmanager.py built from src/" + (f" (+ modules: {', '.join(built)})" if built else ""))
     return 0
 
 

@@ -7,18 +7,26 @@ to run or restore their backups.
 ## Layout and build — read this first
 
 - `backupmanager.py` is shipped as ONE file on purpose (one-file install, the self-updater swaps that one
-  file, copy it to a rescue machine and run it). ~53k lines.
+  file, copy it to a rescue machine and run it). ~49.5k lines (+ ~4k in `modules/vmlab.py`).
 - The same code lives in `src/` as ~85 slices listed in order in `src/PARTS`:
   `src/lib/` (features, modals, help texts, demo, lab), `src/app/` (methods of `BackupManagerApp`, one file
   per page — they start indented), `src/main.py` (flags, start-up). They share one namespace: no imports
   between them.
-- `python3 tools/build.py` → rebuild `backupmanager.py` from `src/`.
-  `python3 tools/build.py --split` → update `src/` after editing the big file.
-  `python3 tools/build.py --check` → CI fails if they differ. **Always commit both.**
+- `python3 tools/build.py` → rebuild `backupmanager.py` (and built modules + their fingerprints) from `src/`.
+  `python3 tools/build.py --split` → update `src/` after editing the big file or a built module.
+  `python3 tools/build.py --check` → CI fails if they differ. **Always commit src/, backupmanager.py and modules/.**
+- **Built modules:** pieces after `@module <name> …` in `src/PARTS` go into `modules/<name>.py`. Today: `vmlab`
+  (lib 44–47 lab/rehearsal pieces + app/14, app/18_rehearsal). They're "namespace" modules: exec'd in the main
+  script's globals after the SHA-256 check (`load_namespace_module`), their app/ methods copied onto
+  BackupManagerApp. Page *layouts* stay in `src/app/00_app_core.py` (`ns-needs` / `ns-install` classes,
+  `_ns_page_ready`); core code calling into a module must check `"vmlab" in NS_LOADED` (or `self._ns_offer`).
+  Core keeps what other pages need: `47_lab_core.py` (LAB_MODE, lab password, `lab_env_ok`, `menu_path`),
+  `dr_host_stacks` (in 10_backrest). Tests load the module in `conftest.py`.
 - A new piece: add the file under `src/lib` or `src/app` and a line in `src/PARTS` (file, TAB, its first
-  line with letters in it). App pieces go before `main.py`, after the last `src/app/` piece.
-- `modules/docker.py`, `modules/podman.py`, `modules/container_common.py` are downloadable modules; each is
-  pinned by SHA-256 in `MODULE_INDEX` — change a module → update its hash.
+  line with letters in it). App pieces go before `main.py`, after the last `src/app/` piece; a piece for a
+  built module goes in its `@module` section (lib/ pieces first, then app/).
+- `modules/docker.py`, `modules/podman.py`, `modules/container_common.py` are hand-written downloadable modules;
+  each is pinned by SHA-256 in `MODULE_INDEX` — `tools/build.py` updates those hashes for you.
 
 ## Tests and CI
 
@@ -69,11 +77,12 @@ to run or restore their backups.
 
 ## Big features (where to look)
 
-- Practice lab (throw-away libvirt VMs): `src/lib/44_practice_lab.py` (cloud-init, packages, apt cache on
+- Practice lab (throw-away libvirt VMs; built into `modules/vmlab.py`): `src/lib/44_practice_lab.py` (cloud-init, packages, apt cache on
   lab-cloud), `45_vm_storage.py` (dir / ZFS zvol / Btrfs storage, `lab-up.sh`), `47_rehearsal_gateway.py`
-  (exercises `LAB_EXERCISES`, faults, README-LAB). Lab password `backuplab123`. The disk location is asked every
+  + `47_lab_exercises.py` (exercises `LAB_EXERCISES`, faults, README-LAB). Lab password `backuplab123`. The disk location is asked every
   time. `src/app/14_practice_lab.py` is the page.
-- Recovery rehearsal (rebuild in a sandbox VM): `46_rehearsal.py`, `47_rehearsal_gateway.py`, `app/18_…`.
+- Recovery rehearsal (rebuild in a sandbox VM; also in `vmlab`): `46_rehearsal.py`, `47_rehearsal_gateway.py`,
+  `app/18_rehearsal.py`. Debug report + breadcrumbs app code: `app/18_debug_breadcrumbs.py` (core).
 - Virtual machines page: `src/lib/49_virtual_machines.py`, `src/app/33_virtual_machines.py`.
 - Demo mode (`--demo`, `--screenshots [dir]`): `src/lib/33_demo.py` — fakes commands via `demo_answer`; add
   fake answers when a new page runs new commands, and a `SCREENSHOTS` entry for new pages.
@@ -81,6 +90,7 @@ to run or restore their backups.
 
 ## Ideas not done yet
 
-- True download-on-demand modules (practice lab + rehearsal first, Docker-module pattern).
+- More built modules: candidates are the Virtual machines page (Doctor uses `vm_rows`/`vm_unprotected`), Backrest
+  import, WireGuard, Uptime monitor, firewall.
 - Share the lab engine with the sister project `learn-linux-101` later (it started as a copy).
 - The lab's package cache and lighter package list (2026.12.07.55) haven't been through a real full build yet.

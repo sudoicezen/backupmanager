@@ -147,8 +147,9 @@ PLUGINS: dict[str, dict] = {
                  "group": "🚦 Monitoring", "goal": "Alerts for system trouble: failing disks, degraded pools, crashed "
                                                   "services"},
     "rehearsal": {"title": "Disaster-recovery rehearsal (sandbox VM)", "tools": ["libvirt"], "views": ["view-rehearsal"],
+                  "module": "vmlab",
                   "group": "🧪 Learn & test", "goal": "Prove my backups really restore — rebuilt in a sandbox VM"},
-    "lab": {"title": "Practice lab (throw-away VMs)", "tools": ["libvirt"], "views": ["view-lab"],
+    "lab": {"title": "Practice lab (throw-away VMs)", "tools": ["libvirt"], "views": ["view-lab"], "module": "vmlab",
             "group": "🧪 Learn & test", "goal": "Practice lab: learn backups, ZFS and disks on throw-away VMs"},
 }
 PLUGIN_OF_VIEW = {v: pid for pid, p in PLUGINS.items() for v in p["views"]}

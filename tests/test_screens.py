@@ -1685,3 +1685,55 @@ async def test_lab_panel_scrolls_widens_and_reads_in_full(bm):
     finally:
         bm.LAB_MODE = False
         bm.refresh_hidden_views({"plugins_enabled": sorted(bm.PLUGINS)})
+
+
+def test_vmlab_is_a_built_module(tmp_path):
+    """The lab & rehearsal code is built into modules/vmlab.py, pinned by its fingerprint; the main file
+    works without it (and says what to do)."""
+    import hashlib
+    import shutil
+    import subprocess
+    import sys
+    root = BM.Path(BM.__file__).parent
+    assert subprocess.run([sys.executable, str(root / "tools" / "build.py"), "--check"]).returncode == 0
+    data = (root / "modules" / "vmlab.py").read_bytes()
+    assert BM.MODULE_INDEX["vmlab"]["sha256"] == hashlib.sha256(data).hexdigest()
+    core = (root / "backupmanager.py").read_text()
+    assert "LAB_EXERCISES: list" not in core and "def dr_stage(" not in core     # really moved out
+    assert "LAB_EXERCISES: list" in data.decode() and "def lab_env_ok(" in core   # the safety check stays
+    assert {"lab", "rehearsal"} <= set(BM.MODULE_INDEX["vmlab"]["plugins"])
+    alone = tmp_path / "alone"
+    alone.mkdir()
+    shutil.copy(root / "backupmanager.py", alone)
+    env = dict(BM.os.environ, HOME=str(tmp_path))
+    r = subprocess.run([sys.executable, str(alone / "backupmanager.py"), "--dr-report", str(tmp_path)],
+                       capture_output=True, text=True, timeout=120, env=env)
+    assert r.returncode == 2 and "needs the Practice lab" in r.stderr
+
+
+async def test_lab_page_without_its_module_offers_to_install_it(bm):
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        bm.NS_LOADED.discard("vmlab")
+        try:
+            app._switch_to_view("view-lab")
+            await pilot.pause(0.3)
+            pane = app.query_one("#view-lab")
+            assert all(w.display for w in pane.query(".ns-install"))
+            assert not any(w.display for w in pane.query(".ns-needs"))
+            assert app.module_row_menus["lab-table"]() == []
+            app.query_one("#btn-mod-install-lab", bm.Button).press()   # the file is here: just turns it on
+            for _ in range(20):
+                await pilot.pause(0.1)
+                if "vmlab" in bm.NS_LOADED:
+                    break
+            await close_popups(app, pilot)
+            assert "vmlab" in bm.NS_LOADED and "lab" in app.state["plugins_enabled"]
+            assert "vmlab" in app.state["modules_enabled"]
+            assert app._ns_page_ready("view-lab") and not any(w.display for w in pane.query(".ns-install"))
+            app._plugin_off("lab")
+            assert "vmlab" in app.state["modules_enabled"] or "rehearsal" not in app.state["plugins_enabled"]
+        finally:
+            bm.NS_LOADED.add("vmlab")

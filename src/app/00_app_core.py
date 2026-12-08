@@ -410,6 +410,7 @@ class BackupManagerApp(App):
     .form-browse-row { height: auto; }
     .form-browse-row Input { width: 1fr; }
     .form-browse-row Button { width: auto; min-width: 12; }
+    .ns-install { height: auto; }
     #lab-tutor.wide { width: 75; }
     #lab-tutor.wider { width: 100; }
     #lab-tutor-text { width: 1fr; min-width: 40; }
@@ -920,6 +921,18 @@ class BackupManagerApp(App):
         self._freeze_started: float | None = None
         self._freeze_reported_at: float | None = None
 
+    def _ns_install_note(self, pid: str) -> ComposeResult:
+        """For a page whose code is a downloadable module: what it is, and a button that installs it (shown only
+        while the module isn't loaded)."""
+        mid = PLUGINS[pid]["module"]
+        with Vertical(classes="ns-install") as box:
+            box.display = mid not in NS_LOADED
+            yield Label(f"These pages come in an optional module, {MODULE_INDEX[mid]['title']}: "
+                        f"{MODULE_INDEX[mid]['about']} It's downloaded from GitHub only when you want it, and "
+                        "checked against this version's fingerprint before it runs.", classes="hint")
+            yield Button(f"📦 Install the {MODULE_INDEX[mid]['title']} module…", variant="success",
+                         id=f"btn-mod-install-{pid}")
+
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         with Horizontal(id="top-nav-bar"):
@@ -1190,8 +1203,9 @@ class BackupManagerApp(App):
                             "pretend cloud (MinIO), to set up a system from scratch: ZFS / Btrfs, snapshots, SSH and "
                             "remote systems, rclone remotes, mounts, syncs, backups — then move things around and "
                             "do a full disaster recovery. Enter on an exercise for its steps.", classes="hint")
-                yield Label("", id="lab-summary")
-                with Horizontal(classes="toolbar"):
+                yield from self._ns_install_note("lab")
+                yield Label("", id="lab-summary", classes="ns-needs")
+                with Horizontal(classes="toolbar ns-needs"):
                     yield Button("🏗 Create the Lab…", variant="success", id="btn-lab-create")
                     yield Button("▶ Build / Start It", variant="primary", id="btn-lab-up")
                     yield Button("🖥 Open lab-main", variant="success", id="btn-lab-open")
@@ -1199,7 +1213,7 @@ class BackupManagerApp(App):
                     yield Button("📖 Lab Guide (also VirtualBox, Proxmox…)", id="btn-lab-guide")
                     yield Button("🔑 Connection Details", id="btn-lab-info")
                     yield Button("🧹 Remove the Lab…", variant="error", id="btn-lab-down")
-                yield DataTable(id="lab-table")
+                yield DataTable(id="lab-table", classes="ns-needs")
             with Vertical(id="view-debug", classes="view-pane"):
                 yield Label("[bold]🐞 Debug report & debug mode[/bold] — when something goes wrong: one text file with "
                             "what's needed to find it, with your personal details taken out.\n\n"
@@ -1219,14 +1233,15 @@ class BackupManagerApp(App):
                             "loaded from their dumps, big folders (movies, photos) read-only straight from the backup or "
                             "a sync's copy. Then everything is checked and you get a recovery report — and you can log "
                             "in and try your apps. Enter on one for more.", classes="hint")
-                yield Label("", id="dr-summary")
-                with Horizontal(classes="toolbar"):
+                yield from self._ns_install_note("rehearsal")
+                yield Label("", id="dr-summary", classes="ns-needs")
+                with Horizontal(classes="toolbar ns-needs"):
                     yield Button("➕ Plan a Rehearsal…", variant="success", id="btn-dr-new")
                     yield Button("▶ Run It", variant="primary", id="btn-dr-run")
                     yield Button("📄 Last Report", id="btn-dr-report")
                     yield Button("🖥 Log In to the VM", id="btn-dr-ssh")
                     yield Button("🧹 End It", variant="error", id="btn-dr-down")
-                yield DataTable(id="dr-table")
+                yield DataTable(id="dr-table", classes="ns-needs")
             with Vertical(id="view-uptime", classes="view-pane"):
                 yield Label("[bold]🚦 Uptime Monitor[/bold] — watches containers, VMs, services, hosts and web pages "
                             "every minute, and alerts you (🔔 Notifications) when one stays down longer than you "
@@ -1428,9 +1443,9 @@ class BackupManagerApp(App):
         self.module_row_menus["hub-table"] = self._hub_row_menu
         self.module_row_menus["up-table"] = self._up_row_menu
         self.module_row_menus["vm-table"] = self._vm_row_menu
-        self.module_row_menus["dr-table"] = self._dr_row_menu
+        self.module_row_menus["dr-table"] = lambda: self._dr_row_menu() if "vmlab" in NS_LOADED else []
         self.module_row_menus["restic-repos-table"] = self._repos_row_menu
-        self.module_row_menus["lab-table"] = self._lab_row_menu
+        self.module_row_menus["lab-table"] = lambda: self._lab_row_menu() if "vmlab" in NS_LOADED else []
         self.module_row_menus["dh-disks"] = self._dh_disk_menu
         self.module_row_menus["dh-scrubs"] = self._dh_scrub_menu
         rt = self.query_one("#remotes-table", DataTable)

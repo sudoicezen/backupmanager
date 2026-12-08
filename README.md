@@ -337,6 +337,13 @@ also lives in [`src/`](src/) as ~80 pieces by topic (`src/lib/` — features, `s
 The pieces are slices of one file, not separate modules: they share one namespace, and those in `src/app/` are
 methods of `BackupManagerApp` (so they start indented). Tests: `cd tests && python -m pytest -q`.
 
+**Built modules.** Big features nobody needs on a rescue machine are kept out of the one file. The pieces after an
+`@module <name>` line in `src/PARTS` are built into `modules/<name>.py` instead. Today that's `vmlab`, the practice
+lab and the recovery rehearsal. The build writes each module's SHA-256 into `MODULE_INDEX`. The app downloads a
+module from this repository only when you turn on a plugin that uses it, and runs it only if its fingerprint
+matches. The pages' layout stays in the main file, so without the module they show an "📦 Install" button. A
+`modules/` folder next to the script (a git checkout) is used as it is, with no download.
+
 ## Screenshots
 
 Made by the demo mode (`./backupmanager.py --screenshots`) — a made-up home server, refreshed on every push.
@@ -353,6 +360,20 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 ## Changelog
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
+
+### 2026.12.07.57
+
+- **A smaller main file: the practice lab and the recovery rehearsal are now a module.** About 3,700 lines (240 KB)
+  moved out of `backupmanager.py` into `modules/vmlab.py`. It's downloaded only when you turn on 🧪 Practice Lab or
+  🚑 Recovery Rehearsal, and it runs only if its fingerprint matches the one this version expects, like the Docker and
+  Podman modules. So the file you copy to a rescue machine carries only what a rescue needs.
+  - **After updating:** if you use either of them, their page shows **📦 Install the … module**. One press
+    downloads it, and from then on it's updated together with backupmanager. Nothing you set up changes.
+  - The practice lab copies the module to lab-main for you (🖥 Open lab-main).
+  - Turning off one of the two leaves the module in place while the other one still uses it.
+- **For developers:** `src/PARTS` can now list `@module <name>` sections. `tools/build.py` builds those pieces into
+  `modules/<name>.py` and keeps every module's fingerprint in `MODULE_INDEX` up to date by itself (the hand-written
+  Docker and Podman modules too). `--split` and `--check` cover the modules as well.
 
 ### 2026.12.07.56
 

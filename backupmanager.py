@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.08.65"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.08.66"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -17642,6 +17642,14 @@ def scrub_targets() -> list[dict]:
     return out
 
 
+def disk_health_units(script: Path) -> tuple[str, str]:
+    """The daily disk health check's service and timer (installed as root)."""
+    svc = f"[Unit]\nDescription=backupmanager: daily disk health check\n\n[Service]\nType=oneshot\nExecStart={script}\n"
+    tmr = ("[Unit]\nDescription=Daily disk health check\n\n[Timer]\nOnCalendar=daily\nRandomizedDelaySec=1h\n"
+           "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
+    return svc, tmr
+
+
 def disk_health_script(state: dict) -> str:
     return f"""#!/usr/bin/env bash
 # backupmanager: daily disk health check (SMART, ZFS, Btrfs) — alerts when something changes
@@ -35230,10 +35238,7 @@ class BackupManagerApp(App):
                 self._dh_refresh(prompt=False)
                 return
             ok, err = _sudo_install_file(disk_health_script(self.state), script, "0700")
-            svc = f"[Unit]\nDescription=backupmanager: daily disk health check\n\n[Service]\nType=oneshot\n" \
-                  f"ExecStart={script}\n"
-            tmr = "[Unit]\nDescription=Daily disk health check\n\n[Timer]\nOnCalendar=daily\nRandomizedDelaySec=1h\n" \
-                  "Persistent=true\n\n[Install]\nWantedBy=timers.target\n"
+            svc, tmr = disk_health_units(script)
             ok2, _ = _sudo_install_file(svc, Path(f"/etc/systemd/system/{DISK_HEALTH_UNIT}.service"), "0644")
             ok3, _ = _sudo_install_file(tmr, Path(f"/etc/systemd/system/{DISK_HEALTH_UNIT}.timer"), "0644")
             _run_quiet(["sudo", "-n", "systemctl", "daemon-reload"], timeout=30)

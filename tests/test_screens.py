@@ -2038,6 +2038,20 @@ def test_old_webhooks_become_named_discord_channels(monkeypatch, tmp_path):
     BM._NOTIFY_STATE.clear()
 
 
+def _verify_units(files, user: bool, canary_dir) -> list[str]:
+    """systemd-analyze verify on these unit files; returns the complaints about them. A broken canary unit goes
+    along and must be reported — proof the check really ran here (a tool that can't start would pass silently)."""
+    import os
+    import subprocess
+    canary = canary_dir / "bm-canary-broken.timer"
+    canary.write_text("[Timer]\nOnCalendar=*-*-* 99:00:00\n")
+    r = subprocess.run(["systemd-analyze", *(["--user"] if user else []), "verify", *map(str, files), str(canary)],
+                       capture_output=True, text=True, timeout=60, env={**os.environ, "SYSTEMD_LOG_LEVEL": "warning"})
+    out = (r.stdout + r.stderr).splitlines()
+    assert any(canary.name in ln for ln in out), "systemd-analyze didn't check anything:\n" + "\n".join(out)
+    return [ln for ln in out if any(f.name in ln for f in files)]
+
+
 def test_generated_systemd_units_pass_systemd_analyze(monkeypatch, tmp_path):
     """Every kind of unit backupmanager writes is checked by systemd itself (`systemd-analyze verify`) — no
     install, no sudo: the files go to the test's throw-away home and are never started."""
@@ -2071,10 +2085,73 @@ def test_generated_systemd_units_pass_systemd_analyze(monkeypatch, tmp_path):
     assert ok, why
     made = sorted(f for f in set(units.glob("*.service")) | set(units.glob("*.timer")) if f not in before)
     assert len(made) >= 10, [f.name for f in made]
-    r = subprocess.run(["systemd-analyze", "--user", "verify", *map(str, made)], capture_output=True, text=True,
-                       timeout=60, env={**os.environ, "SYSTEMD_LOG_LEVEL": "warning"})
-    # Only complaints about our own files count (the machine's other units can warn too).
-    ours = [ln for ln in (r.stdout + r.stderr).splitlines() if any(f.name in ln for f in made)]
+    ours = _verify_units(made, True, tmp_path)   # only complaints about our own files count
     assert not ours, "\n".join(ours)
     for f in made:
         f.unlink()
+
+
+def test_root_systemd_units_pass_systemd_analyze(monkeypatch, tmp_path):
+    """The units installed as root (Backrest plans, their checks and drills, replication, snapshot schedules, the
+    disk health check) are checked by `systemd-analyze verify` too. Nothing runs as root: the install step is
+    caught and the files land in tmp_path. The scripts they start live in root-only folders, so placeholders
+    stand in for them — only real mistakes in the units count."""
+    import os
+    import shutil
+    import subprocess
+    import pytest
+    if not shutil.which("systemd-analyze"):
+        pytest.skip("systemd-analyze isn't installed")
+    real_run = BM.subprocess.run
+
+    def no_sudo(cmd, *a, **k):                 # every sudo / systemctl call: pretend it worked, run nothing
+        if isinstance(cmd, list) and cmd and cmd[0] in ("sudo", "systemctl"):
+            return BM.subprocess.CompletedProcess(cmd, 0, "", "")
+        return real_run(cmd, *a, **k)
+    monkeypatch.setattr(BM.subprocess, "run", no_sudo)
+    root = tmp_path / "root"
+    units, scripts = root / "units", root / "lib"
+    units.mkdir(parents=True)
+    scripts.mkdir()
+
+    def caught(content, dest, mode):
+        dest = BM.Path(dest)
+        if dest.suffix in (".service", ".timer"):
+            (units / dest.name).write_text(content)
+        else:                                   # a script: a placeholder at a path the units can point to
+            (scripts / dest.name).write_text("#!/bin/sh\n")
+            (scripts / dest.name).chmod(0o755)
+        return True, ""
+    monkeypatch.setattr(BM, "_sudo_install_file", caught)
+    monkeypatch.setattr(BM, "_sudo_install_bytes", lambda *a: (True, ""))
+    monkeypatch.setattr(BM, "install_job_script_copy", lambda: (True, ""))
+    st = {**json.loads(json.dumps(BM.DEFAULT_STATE)), "notify": {}}
+    plan = dict(_br_plan("verify-br", "/repos/v", "*-*-* 01:15:00"), check={"enabled": True},
+                drill={"enabled": True, "schedule": "*-*-15 04:10:00"})
+    assert BM.install_br_job(plan, None)[0]
+    assert BM.install_check("backrest", plan, st)[0]
+    assert BM.install_drill_timer("backrest", plan)[0]
+    for fs, src, tgt in (("zfs", "tank/data", "backup/data"), ("btrfs", "/home", "/srv/replicas")):
+        rep = {"name": f"verify-{fs}", "fs": fs, "source": src, "user": "me", "host": "nas", "port": 22,
+               "key_file": "/k", "target": tgt, "schedule": "hourly", "keep": 7, "remote_sudo": fs == "btrfs"}
+        assert BM.install_replication(rep)[0]
+    snap = {"name": "verify-snap", "fs": "btrfs", "target": "/home", "dest_dir": "/home/.snapshots",
+            "schedule": "*-*-* *:00:00", "keep": 24}
+    assert BM.generate_snapshot_job(snap)[0]
+    for content, name in zip(BM.disk_health_units(BM.ROOT_LIB_DIR / f"{BM.DISK_HEALTH_UNIT}.sh"),
+                             (f"{BM.DISK_HEALTH_UNIT}.service", f"{BM.DISK_HEALTH_UNIT}.timer")):
+        (units / name).write_text(content)
+    (scripts / f"{BM.DISK_HEALTH_UNIT}.sh").write_text("#!/bin/sh\n")
+    (scripts / f"{BM.DISK_HEALTH_UNIT}.sh").chmod(0o755)
+    made = sorted(units.iterdir())
+    kinds = " ".join(f.name for f in made)
+    for want in ("backrest", "check", "drill", "replicate", "snap", "disk-health"):
+        assert want in kinds, (want, kinds)
+    assert len(made) >= 14, kinds
+    for f in made:                              # point the units at the placeholder scripts
+        t = f.read_text()
+        for d in {str(BM.ROOT_LIB_DIR), str(BM._LEGACY_ROOT_LIB_DIR)}:
+            t = t.replace(d + "/", str(scripts) + "/")
+        f.write_text(t)
+    ours = _verify_units(made, False, tmp_path)
+    assert not ours, "\n".join(ours)

@@ -192,10 +192,7 @@
                 self._dh_refresh(prompt=False)
                 return
             ok, err = _sudo_install_file(disk_health_script(self.state), script, "0700")
-            svc = f"[Unit]\nDescription=backupmanager: daily disk health check\n\n[Service]\nType=oneshot\n" \
-                  f"ExecStart={script}\n"
-            tmr = "[Unit]\nDescription=Daily disk health check\n\n[Timer]\nOnCalendar=daily\nRandomizedDelaySec=1h\n" \
-                  "Persistent=true\n\n[Install]\nWantedBy=timers.target\n"
+            svc, tmr = disk_health_units(script)
             ok2, _ = _sudo_install_file(svc, Path(f"/etc/systemd/system/{DISK_HEALTH_UNIT}.service"), "0644")
             ok3, _ = _sudo_install_file(tmr, Path(f"/etc/systemd/system/{DISK_HEALTH_UNIT}.timer"), "0644")
             _run_quiet(["sudo", "-n", "systemctl", "daemon-reload"], timeout=30)

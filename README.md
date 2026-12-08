@@ -361,6 +361,12 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.66
+
+- Behind the scenes: the units installed as root — migrated Backrest plans with their checks and restore
+  drills, replication, snapshot schedules and the daily disk health check — are now checked by
+  `systemd-analyze verify` in the tests as well (nothing is installed or run as root to do it).
+
 ### 2026.12.08.65
 
 - Behind the scenes: every kind of systemd unit backupmanager writes (backups, syncs, OS alerts, config

@@ -15,6 +15,14 @@ UPSTREAM_REPOS = {"rclone": "rclone/rclone", "restic": "restic/restic", "kopia":
 TOOL_CHECK_INTERVAL = 24 * 3600
 
 
+def _quiet_out(cmd: list[str], timeout: int = 10) -> str:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.stdout if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
 def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None) -> tuple[int, str]:
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,

@@ -28,7 +28,8 @@
         with LazyPane(id="view-wg", classes="view-pane"):
             yield Label("WireGuard VPN tunnels: run a server, connect to one, add devices, deploy configs to your "
                         "SSH hosts and choose which traffic uses the tunnel.", classes="hint")
-            with Horizontal(classes="toolbar"):
+            yield from self._ns_install_note("wireguard")
+            with Horizontal(classes="toolbar ns-needs"):
                 yield Button("➕ New Tunnel…", variant="success", id="btn-wg-new")
                 yield Button("📥 Import Config…", variant="primary", id="btn-wg-import")
                 yield Button("🔍 Add Existing Tunnels…", variant="primary", id="btn-wg-find")
@@ -36,7 +37,7 @@
                 yield Button("➕ Add Device…", variant="success", id="btn-wg-peer")
                 yield Button("📦 Deploy to Hosts…", variant="success", id="btn-wg-deploy")
                 yield Button("🧭 Routing…", variant="primary", id="btn-wg-routing")
-            with Horizontal(classes="toolbar"):
+            with Horizontal(classes="toolbar ns-needs"):
                 yield Button("▶ Up", id="btn-wg-up")
                 yield Button("⏹ Down", id="btn-wg-down")
                 yield Button("⏯ Start at Boot", id="btn-wg-boot")
@@ -45,9 +46,9 @@
                 yield Button("🗑 Remove Device…", variant="error", id="btn-wg-delpeer")
                 yield Button("🗑 Remove Tunnel…", variant="error", id="btn-wg-del")
                 yield Button("🔄 Refresh", id="btn-wg-refresh")
-            yield DataTable(id="wg-table")
-            yield Label("Peers / devices (select one for Remove Device):", classes="section-header")
-            yield DataTable(id="wg-peers-table")
+            yield DataTable(id="wg-table", classes="ns-needs")
+            yield Label("Peers / devices (select one for Remove Device):", classes="section-header ns-needs")
+            yield DataTable(id="wg-peers-table", classes="ns-needs")
         with LazyPane(id="view-scp", classes="view-pane"):
             yield self._ssh_tabbar("")
             yield Label("Recent file copies (scp). Start one from a host's own menu (Enter on it) or ≡ Actions on the "

@@ -361,6 +361,15 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.07.59
+
+- **WireGuard is now a module too.** The WireGuard pages (tunnels, devices, deploy, routing) moved out of
+  `backupmanager.py` into `modules/wireguard.py`, about 75 KB. It's downloaded only when you use WireGuard and is
+  checked against this version's fingerprint, like the other modules.
+  - **After updating:** if you use WireGuard, its page shows **📦 Install the WireGuard VPN module** once. Your
+    tunnels keep running either way: they're plain wg-quick configs and never needed backupmanager.
+  - The recovery sheet still lists your tunnels without the module.
+
 ### 2026.12.07.58
 
 - **The app opens about five times faster.** It used to build all of its ~58 pages (almost 1,000 buttons, tables

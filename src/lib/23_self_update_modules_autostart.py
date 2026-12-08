@@ -56,6 +56,12 @@ MODULE_INDEX: dict[str, dict] = {
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
+    "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
+                  "sha256": "3c215428680be6046902a9ca3d3074423a98ae4bc655471973a016a17bcf3292", "requires": [],
+                  "view": "", "kind": "namespace", "plugins": ["wireguard"],
+                  "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
+                           "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
+                           "keep running without it — they're plain wg-quick configs."},
 }
 NS_LOADED: set[str] = set()      # namespace modules that are loaded (their functions and page methods exist)
 

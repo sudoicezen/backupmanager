@@ -1,3 +1,520 @@
+"""backupmanager module: wireguard — WireGuard VPN tunnels (server, clients, devices, deploy, routing)
+
+BUILT by tools/build.py from the src/ pieces listed under "@module wireguard" in src/PARTS: edit those,
+not this file. It runs inside backupmanager.py's own namespace, after its SHA-256 matched the one
+that version of backupmanager.py expects; its page methods are added to BackupManagerApp."""
+MODULE_KIND = "namespace"
+
+
+# =========================================================================================
+# --- WIREGUARD: tunnels, peers, per-user / per-network routing, deploy to hosts ---
+# =========================================================================================
+WG_DIR = Path("/etc/wireguard")
+WG_CLIENT_DIR = CONFIG_DIR / "wireguard"
+WG_TABLE_BASE = 51820
+
+
+def wg_iface_problem(name: str) -> str | None:
+    if not re.fullmatch(r"[A-Za-z0-9_=+.-]{1,15}", name or ""):
+        return "Interface names are 1–15 letters, digits or _=+.- (e.g. wg0)."
+    return None
+
+
+def wg_genkey() -> tuple[str, str]:
+    """(private, public) key pair from `wg`."""
+    priv = subprocess.run(["wg", "genkey"], capture_output=True, text=True, check=True).stdout.strip()
+    pub = subprocess.run(["wg", "pubkey"], input=priv + "\n", capture_output=True, text=True,
+                         check=True).stdout.strip()
+    return priv, pub
+
+
+def wg_pubkey(priv: str) -> str:
+    return subprocess.run(["wg", "pubkey"], input=priv.strip() + "\n", capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+def wg_key_ok(key: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=", (key or "").strip()))
+
+
+def wg_network(address: str) -> str:
+    """'10.8.0.1/24' → '10.8.0.0/24' (the tunnel's network)."""
+    first = address.split(",")[0].strip()
+    return str(ipaddress.ip_interface(first).network)
+
+
+def wg_next_address(t: dict) -> str:
+    net = ipaddress.ip_interface(t["address"].split(",")[0].strip()).network
+    used = {str(ipaddress.ip_interface(t["address"].split(",")[0].strip()).ip)}
+    for pr in t.get("peers", []):
+        for a in pr.get("allowed_ips", "").split(","):
+            a = a.strip()
+            if a:
+                try:
+                    used.add(str(ipaddress.ip_interface(a).ip))
+                except ValueError:
+                    pass
+    for host in net.hosts():
+        if str(host) not in used:
+            return f"{host}/32"
+    return ""
+
+
+def resolve_targets(text: str) -> tuple[list[str], str]:
+    """'192.168.1.0/24, 10.0.0.5, example.com' → networks (hostnames resolved now, to /32 or /128)."""
+    out: list[str] = []
+    for tok in re.split(r"[,\s]+", (text or "").strip()):
+        if not tok:
+            continue
+        try:
+            out.append(str(ipaddress.ip_network(tok, strict=False)))
+            continue
+        except ValueError:
+            pass
+        if not re.fullmatch(r"[A-Za-z0-9.-]+", tok):
+            return [], f"'{tok}' isn't an IP, network or host name."
+        try:
+            infos = socket.getaddrinfo(tok, None)
+        except OSError:
+            return [], f"Couldn't resolve '{tok}'."
+        for fam, *_rest, sa in infos:
+            ip = sa[0]
+            out.append(f"{ip}/32" if fam == socket.AF_INET else f"{ip}/128")
+    return list(dict.fromkeys(out)), ""
+
+
+def local_lan_networks() -> list[str]:
+    """Directly attached IPv4 networks (not tunnels, containers or VM bridges)."""
+    rc, out = _run_quiet(["ip", "-4", "-j", "route", "show", "scope", "link"], timeout=10)
+    nets = []
+    try:
+        for r in json.loads(out) if rc == 0 else []:
+            dev = r.get("dev", "")
+            dst = r.get("dst", "")
+            if "/" in dst and not dev.startswith(("wg", "docker", "br-", "virbr", "veth", "lxc", "tun", "tap", "zt")):
+                nets.append(str(ipaddress.ip_network(dst, strict=False)))
+    except (ValueError, TypeError):
+        pass
+    return list(dict.fromkeys(nets))
+
+
+def default_route_iface() -> str:
+    rc, out = _run_quiet(["ip", "-4", "-j", "route", "show", "default"], timeout=10)
+    try:
+        routes = json.loads(out) if rc == 0 else []
+        return routes[0].get("dev", "") if routes else ""
+    except (ValueError, IndexError, AttributeError):
+        return ""
+
+
+def exclude_networks(base: str, holes: list[str]) -> list[str]:
+    """base minus the holes, as a minimal list of networks (for 'everything except my LAN')."""
+    nets = [ipaddress.ip_network(base)]
+    for h in holes:
+        hn = ipaddress.ip_network(h, strict=False)
+        nxt = []
+        for n in nets:
+            if n.version == hn.version and hn.subnet_of(n):
+                nxt.extend(n.address_exclude(hn))
+            elif n.version == hn.version and n.subnet_of(hn):
+                continue
+            else:
+                nxt.append(n)
+        nets = nxt
+    return [str(n) for n in sorted(nets, key=lambda n: (n.version, n.network_address))]
+
+
+def wg_allowed_ips(routing: dict, tunnel_net: str) -> str:
+    """AllowedIPs for the client side: what goes through the tunnel."""
+    mode = routing.get("mode", "tunnel")
+    if mode == "full":
+        v4 = exclude_networks("0.0.0.0/0", routing.get("exclude", [])) if routing.get("exclude") else ["0.0.0.0/0"]
+        return ", ".join(v4 + ["::/0"])
+    nets = [tunnel_net] + list(routing.get("nets", []))
+    return ", ".join(dict.fromkeys(nets))
+
+
+def wg_user_rules(t: dict) -> tuple[list[str], list[str]]:
+    """PostUp / PostDown lines that send only some Linux users' traffic through the tunnel (policy routing by
+    UID). Table = off stops wg-quick adding routes for everyone."""
+    import pwd
+    r = t.get("routing") or {}
+    users = r.get("users") or []
+    if not users:
+        return [], []
+    table = WG_TABLE_BASE + 100 + (t.get("table_offset") or 0)
+    dests = ["default"] if r.get("mode") == "full" else ([wg_network(t["address"])] + list(r.get("nets", [])))
+    up, down = [], []
+    for d in dests:
+        six = ":" in d
+        ip = "ip -6" if six else "ip -4"
+        up.append(f"{ip} route replace {d} dev %i table {table}")
+    if r.get("mode") == "full":
+        up.append(f"ip -6 route replace default dev %i table {table}")
+    if r.get("killswitch"):
+        up.append(f"ip -4 route replace unreachable default metric 4096 table {table}")
+        up.append(f"ip -6 route replace unreachable default metric 4096 table {table}")
+    for i, u in enumerate(users):
+        try:
+            uid = pwd.getpwnam(u).pw_uid
+        except KeyError:
+            continue
+        prio = 10000 + (t.get("table_offset") or 0) * 50 + i
+        for fam in ("-4", "-6"):
+            up.append(f"ip {fam} rule del priority {prio} 2>/dev/null; ip {fam} rule add uidrange {uid}-{uid} "
+                      f"lookup {table} priority {prio}")
+            if not r.get("killswitch"):
+                down.append(f"ip {fam} rule del priority {prio} 2>/dev/null || true")
+    for fam in ("-4", "-6"):
+        if not r.get("killswitch"):
+            down.append(f"ip {fam} route flush table {table} 2>/dev/null || true")
+    # IPv6 may be disabled: its rules must not stop the tunnel from coming up
+    up = [x + " 2>/dev/null || true" if x.startswith("ip -6") else x for x in up]
+    return up, down
+
+
+def wg_nat_rules(t: dict) -> tuple[list[str], list[str]]:
+    if t.get("role") != "server" or not t.get("nat") or not t.get("wan"):
+        return [], []
+    net, wan = wg_network(t["address"]), t["wan"]
+    rules = [f"-t nat -A POSTROUTING -s {net} -o {wan} -j MASQUERADE", "-A FORWARD -i %i -j ACCEPT",
+             "-A FORWARD -o %i -j ACCEPT"]
+    up = ["sysctl -q -w net.ipv4.ip_forward=1"] + [f"iptables {x}" for x in rules]
+    down = [f"iptables {x.replace(' -A ', ' -D ', 1) if x.startswith('-t') else x.replace('-A ', '-D ', 1)}"
+            for x in rules]
+    return up, down
+
+
+def wg_render_conf(t: dict) -> str:
+    """The local /etc/wireguard/<name>.conf. The private key lives in <name>.key next to it (root only) and is
+    loaded by PostUp, so the config can be regenerated without ever reading the key back."""
+    name = t["name"]
+    lines = [f"# backupmanager WireGuard tunnel '{name}' ({t.get('role', 'client')}) — regenerated by backupmanager;",
+             "# edit it there (manual edits here are overwritten).", "[Interface]", f"Address = {t['address']}"]
+    if t.get("listen_port"):
+        lines.append(f"ListenPort = {t['listen_port']}")
+    if t.get("dns") and t.get("role") != "server":
+        lines.append(f"DNS = {t['dns']}")
+    if t.get("mtu"):
+        lines.append(f"MTU = {t['mtu']}")
+    uup, udown = wg_user_rules(t)
+    nup, ndown = wg_nat_rules(t)
+    extra = [(k, v) for k, v in t.get("extra_iface", [])]
+    if uup:
+        lines.append("Table = off")
+        extra = [(k, v) for k, v in extra if k != "Table"]
+    lines += [f"{k} = {v}" for k, v in extra if k in ("Table", "FwMark")]
+    lines += [f"PreUp = {v}" for k, v in extra if k == "PreUp"]
+    lines.append(f"PostUp = wg set %i private-key {WG_DIR / (name + '.key')}")
+    lines += [f"PostUp = wg set %i peer {pr['public_key']} preshared-key {pr['psk_file']}"
+              for pr in t.get("peers", []) if pr.get("psk_file")]
+    lines += [f"PostUp = {x}" for x in uup + nup]
+    lines += [f"PostUp = {v}" for k, v in extra if k == "PostUp"]
+    lines += [f"PreDown = {v}" for k, v in extra if k == "PreDown"]
+    lines += [f"PostDown = {x}" for x in udown + ndown]
+    lines += [f"PostDown = {v}" for k, v in extra if k == "PostDown"]
+    for pr in t.get("peers", []):
+        lines += ["", f"# {pr.get('name', 'peer')}", "[Peer]", f"PublicKey = {pr['public_key']}"]
+        if pr.get("allowed_ips"):
+            lines.append(f"AllowedIPs = {pr['allowed_ips']}")
+        if pr.get("endpoint"):
+            lines.append(f"Endpoint = {pr['endpoint']}")
+        if pr.get("keepalive"):
+            lines.append(f"PersistentKeepalive = {pr['keepalive']}")
+    return "\n".join(lines) + "\n"
+
+
+def wg_takeover_plan(text: str) -> tuple[dict, str, dict, list[str], list[str]]:
+    """Read a hand-made wg-quick config for taking it over: (tunnel fields, private key, {peer public key: preshared
+    key}, what's kept, what can't be kept)."""
+    t: dict = {"peers": [], "extra_iface": []}
+    priv, psks, kept, dropped = "", {}, [], []
+    cur = None
+    addrs, dns = [], []
+    note = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith(("#", ";")):
+            note = line.lstrip("#; ").strip()[:40]     # a comment right above [Peer] is usually its name
+            continue
+        if not line:
+            continue
+        if line.lower() == "[interface]":
+            cur = t
+            continue
+        if line.lower() == "[peer]":
+            cur = {"name": note} if note else {}
+            t["peers"].append(cur)
+            note = ""
+            continue
+        if cur is not None and cur is not t and not cur.get("name") and note:
+            cur["name"] = note
+        note = ""
+        if "=" not in line or cur is None:
+            continue
+        k, v = (x.strip() for x in line.split("=", 1))
+        kl = k.lower()
+        if cur is t:
+            if kl == "privatekey":
+                priv = v
+            elif kl == "address":
+                addrs += [a.strip() for a in v.split(",") if a.strip()]
+            elif kl == "dns":
+                dns += [a.strip() for a in v.split(",") if a.strip()]
+            elif kl == "listenport":
+                t["listen_port"] = v
+            elif kl == "mtu":
+                t["mtu"] = v
+            elif kl in ("preup", "postup", "predown", "postdown", "table", "fwmark"):
+                canon = {"preup": "PreUp", "postup": "PostUp", "predown": "PreDown", "postdown": "PostDown",
+                         "table": "Table", "fwmark": "FwMark"}[kl]
+                t["extra_iface"].append((canon, v))
+                kept.append(f"{canon} = {v[:70]}")
+            elif kl == "saveconfig":
+                if v.lower() == "true":
+                    dropped.append("SaveConfig = true (it would overwrite the managed config when the tunnel stops)")
+            else:
+                dropped.append(f"[Interface] {k} = {v[:40]}")
+        else:
+            if kl == "publickey":
+                cur["public_key"] = v
+            elif kl == "allowedips":
+                cur["allowed_ips"] = ", ".join(a.strip() for a in ([cur["allowed_ips"]] if cur.get("allowed_ips")
+                                                                     else []) + v.split(",") if a.strip())
+            elif kl == "endpoint":
+                cur["endpoint"] = v
+            elif kl == "persistentkeepalive":
+                cur["keepalive"] = v
+            elif kl == "presharedkey":
+                cur["_psk"] = v
+            else:
+                dropped.append(f"[Peer] {k} = {v[:40]}")
+    t["address"] = ", ".join(addrs)
+    if dns:
+        t["dns"] = ", ".join(dns)
+    for i, pr in enumerate(t["peers"]):
+        pr.setdefault("name", f"peer{i + 1}")
+        if pr.get("_psk") and pr.get("public_key"):
+            psks[pr["public_key"]] = pr.pop("_psk")
+        pr.pop("_psk", None)
+    t["peers"] = [pr for pr in t["peers"] if pr.get("public_key")]
+    if psks:
+        kept.append(f"{len(psks)} preshared key(s) — moved to root-only files next to the config")
+    t["role"] = "server" if t.get("listen_port") and not all(pr.get("endpoint") for pr in t["peers"]) else "client"
+    full = any("0.0.0.0/0" in pr.get("allowed_ips", "") for pr in t["peers"])
+    t["routing"] = {"mode": "full" if full else "imported"} if t["role"] == "client" else {}
+    return t, priv, psks, kept, dropped
+
+
+def wg_client_conf(t: dict, peer: dict, peer_priv: str, endpoint: str, routing: dict) -> str:
+    """Config for a device that connects to server tunnel t."""
+    lines = ["[Interface]", f"# {peer.get('name', 'peer')} → {t['name']} (made by backupmanager)",
+             f"PrivateKey = {peer_priv}",
+             f"Address = {peer['allowed_ips'].split(',')[0].split('/')[0].strip()}/"
+             f"{ipaddress.ip_interface(t['address'].split(',')[0].strip()).network.prefixlen}"]
+    if routing.get("dns"):
+        lines.append(f"DNS = {routing['dns']}")
+    lines += ["", "[Peer]", f"# {t['name']} server", f"PublicKey = {t['public_key']}",
+              f"AllowedIPs = {wg_allowed_ips(routing, wg_network(t['address']))}",
+              f"Endpoint = {endpoint}", "PersistentKeepalive = 25"]
+    return "\n".join(lines) + "\n"
+
+
+def parse_wg_conf(text: str) -> tuple[dict, str]:
+    """A wg-quick config (e.g. from a VPN provider) → interface dict + peers, plus the private key."""
+    iface: dict = {"peers": []}
+    cur = None
+    priv = ""
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.lower() == "[interface]":
+            cur = iface
+            continue
+        if line.lower() == "[peer]":
+            cur = {}
+            iface["peers"].append(cur)
+            continue
+        if "=" not in line or cur is None:
+            continue
+        k, v = (x.strip() for x in line.split("=", 1))
+        k = k.lower()
+        if cur is iface:
+            if k == "privatekey":
+                priv = v
+            elif k in ("address", "dns", "listenport", "mtu", "table"):
+                iface[{"listenport": "listen_port"}.get(k, k)] = v
+        else:
+            if k == "publickey":
+                cur["public_key"] = v
+            elif k == "allowedips":
+                cur["allowed_ips"] = v
+            elif k == "endpoint":
+                cur["endpoint"] = v
+            elif k == "persistentkeepalive":
+                cur["keepalive"] = v
+            elif k == "presharedkey":
+                return {}, "This config uses a PresharedKey, which the guided setup doesn't support yet — " \
+                           "copy it to /etc/wireguard yourself."
+    if not priv or not iface.get("address") or not iface["peers"]:
+        return {}, "That doesn't look like a WireGuard client config (needs [Interface] with PrivateKey and " \
+                   "Address, and at least one [Peer])."
+    return iface, priv
+
+
+# --- WireGuard tunnels set up outside this tool (wg-quick configs, NetworkManager, running interfaces) ---
+def wg_find_existing(known: set[str]) -> list[dict]:
+    """Tunnels on this computer that aren't in the list yet. Works without root (a cached sudo adds the
+    /etc/wireguard files that aren't running or enabled)."""
+    found: dict[str, dict] = {}
+
+    def add(name: str, **kw) -> None:
+        if not name or name in known or not re.fullmatch(r"[\w .:@=+-]{1,60}", name):
+            return
+        found.setdefault(name, {"name": name, "source": "wg-quick", "running": False, "boot": "no",
+                                "address": ""}).update({k: v for k, v in kw.items() if v})
+    # running interfaces
+    try:
+        links = json.loads(_quiet_out(["ip", "-j", "link", "show", "type", "wireguard"]) or "[]")
+    except ValueError:
+        links = []
+    for l in links:
+        add(l.get("ifname", ""), running=True)
+    # wg-quick@ units (enabled or known to systemd)
+    for line in _quiet_out(["systemctl", "list-unit-files", "wg-quick@*", "--no-legend", "--no-pager"]).splitlines():
+        m = re.match(r"wg-quick@(.+?)\.service\s+(\S+)", line.strip())
+        if m and m.group(1):
+            add(m.group(1), boot="yes" if m.group(2) == "enabled" else "no")
+    for line in _quiet_out(["systemctl", "list-units", "wg-quick@*", "--all", "--no-legend", "--no-pager"]).splitlines():
+        m = re.search(r"wg-quick@(.+?)\.service", line)
+        if m:
+            add(m.group(1))
+    # /etc/wireguard/*.conf (the folder is usually root-only: readable directly, or with a cached sudo)
+    names = []
+    try:
+        names = [f for f in os.listdir(WG_DIR)]
+    except PermissionError:
+        names = _quiet_out(["sudo", "-n", "ls", "-1", str(WG_DIR)]).split()
+    except OSError:
+        pass
+    for f in names:
+        if f.endswith(".conf"):
+            add(f[:-5], conf=str(WG_DIR / f))
+    # NetworkManager WireGuard connections
+    for line in _quiet_out(["nmcli", "-t", "-f", "NAME,TYPE,DEVICE,AUTOCONNECT", "connection", "show"]).splitlines():
+        parts = re.split(r"(?<!\\):", line)
+        if len(parts) >= 2 and parts[1] == "wireguard":
+            nm = parts[0].replace("\\:", ":")
+            add(nm, source="NetworkManager", running=bool(len(parts) > 2 and parts[2]),
+                boot="yes" if len(parts) > 3 and parts[3] == "yes" else "no")
+    for f in found.values():
+        if f["source"] == "wg-quick" and not f.get("conf") and (WG_DIR / f"{f['name']}.conf").exists():
+            f["conf"] = str(WG_DIR / f"{f['name']}.conf")
+        try:
+            a = json.loads(_quiet_out(["ip", "-j", "addr", "show", "dev", f["name"]]) or "[]")
+            f["address"] = ", ".join(f"{x['local']}/{x['prefixlen']}" for x in (a[0].get("addr_info") or [])) if a else ""
+        except (ValueError, KeyError, IndexError):
+            pass
+        f["running"] = f["running"] or wg_iface_up(f["name"])
+    return sorted(found.values(), key=lambda f: f["name"])
+
+
+def wg_parse_any(text: str) -> dict:
+    """Lenient read of any wg-quick config (server or client, PresharedKeys, PostUp…) — for showing it, not
+    rewriting it."""
+    iface: dict = {"peers": []}
+    cur = iface
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line.lower() == "[peer]":
+            cur = {}
+            iface["peers"].append(cur)
+            continue
+        if "=" not in line:
+            continue
+        k, v = (x.strip() for x in line.split("=", 1))
+        k = k.lower()
+        if cur is iface:
+            if k in ("address", "dns", "listenport", "mtu"):
+                iface[{"listenport": "listen_port"}.get(k, k)] = v
+            elif k in ("postup", "preup"):
+                iface["has_hooks"] = True
+        else:
+            key = {"publickey": "public_key", "allowedips": "allowed_ips", "endpoint": "endpoint",
+                   "persistentkeepalive": "keepalive"}.get(k)
+            if key:
+                cur[key] = v
+            elif k == "presharedkey":
+                cur["psk"] = True
+    return iface
+
+
+def wg_iface_up(name: str) -> bool:
+    return Path(f"/sys/class/net/{name}").exists()
+
+
+def apply_wg_tunnel(t: dict, priv: str = "") -> tuple[bool, str]:
+    """Write /etc/wireguard/<name>.conf (+ .key when a new private key is given) and reload it if it's up.
+    Needs cached sudo."""
+    subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", "-o", "root", "-g", "root", str(WG_DIR)],
+                   capture_output=True)
+    if priv:
+        ok, err = _sudo_install_bytes((priv.strip() + "\n").encode(), WG_DIR / f"{t['name']}.key", 0o600)
+        if not ok:
+            return False, f"Couldn't write the key: {err}"
+    conf = WG_DIR / f"{t['name']}.conf"
+    subprocess.run(["sudo", "-n", "sh", "-c", f"[ -f {shlex.quote(str(conf))} ] && cp -p {shlex.quote(str(conf))} "
+                                              f"{shlex.quote(str(conf))}.bak-backupmanager || true"],
+                   capture_output=True)
+    ok, err = _sudo_install_bytes(wg_render_conf(t).encode(), conf, 0o600)
+    if not ok:
+        return False, f"Couldn't write {conf}: {err}"
+    if wg_iface_up(t["name"]):
+        unit = f"wg-quick@{t['name']}"
+        if run_systemctl_system_active(unit):
+            rc, out = _run_quiet(["sudo", "-n", "systemctl", "restart", unit], timeout=60)
+        else:
+            rc, out = _run_quiet(["sudo", "-n", "sh", "-c", f"wg-quick down {shlex.quote(t['name'])}; "
+                                                            f"wg-quick up {shlex.quote(t['name'])}"], timeout=60)
+        if rc != 0:
+            return False, f"Saved, but restarting the tunnel failed: {out.strip()[-300:]}"
+        return True, f"Saved and restarted {t['name']}."
+    return True, f"Saved {conf}."
+
+
+WG_REMOTE_INSTALL = r"""
+S=; [ "$(id -u)" = 0 ] || S=sudo
+IF="$1"; START="$2"; INSTALL="$3"
+if ! command -v wg-quick >/dev/null 2>&1; then
+  if [ "$INSTALL" = 1 ]; then
+    echo ">>> Installing wireguard-tools…"
+    if command -v apt-get >/dev/null 2>&1; then $S apt-get install -y wireguard-tools
+    elif command -v dnf >/dev/null 2>&1; then $S dnf install -y wireguard-tools
+    elif command -v pacman >/dev/null 2>&1; then $S pacman -S --needed --noconfirm wireguard-tools
+    elif command -v zypper >/dev/null 2>&1; then $S zypper install -y wireguard-tools
+    elif command -v apk >/dev/null 2>&1; then $S apk add wireguard-tools
+    else echo "!!! Unknown package manager — install wireguard-tools there yourself."; exit 3; fi
+  else
+    echo "!!! wireguard-tools isn't installed there (tick 'Install WireGuard if missing')."; exit 3
+  fi
+fi
+$S install -d -m 700 /etc/wireguard || exit 4
+[ -f "/etc/wireguard/$IF.conf" ] && $S cp -p "/etc/wireguard/$IF.conf" "/etc/wireguard/$IF.conf.bak-backupmanager"
+$S install -m 600 "$HOME/.bm-wg-$IF.conf" "/etc/wireguard/$IF.conf" || exit 5
+rm -f "$HOME/.bm-wg-$IF.conf"
+echo "    Installed /etc/wireguard/$IF.conf"
+if [ "$START" = 1 ]; then
+  $S systemctl enable "wg-quick@$IF" >/dev/null 2>&1
+  $S systemctl restart "wg-quick@$IF" || exit 6
+  echo "    Started wg-quick@$IF (and enabled at boot)"
+  $S wg show "$IF" 2>/dev/null | head -n 12
+fi
+echo BM_WG_OK
+"""
+
+
+class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it when the module loads)
     # ----- WireGuard -----
     def _wg_tunnels(self) -> list[dict]:
         return self.state.setdefault("wg_tunnels", [])
@@ -848,194 +1365,5 @@
                           f"{WG_CLIENT_DIR} are kept. Firewall rules you added aren't removed.", "Remove", go)
         return True
 
-    # ----- Remote health monitor -----
-    def _health_cfg(self) -> dict:
-        cfg = self.state.setdefault("health", {})
-        cfg.setdefault("hosts", [])
-        cfg.setdefault("interval", 10)
-        cfg.setdefault("auto", True)
-        return cfg
 
-    def _health_all_hosts(self) -> list[tuple[str, str, dict | None]]:
-        """(key, label, host or None for this computer)."""
-        if not getattr(self, "sshc_hosts", None):
-            try:
-                self.refresh_ssh_connect()
-            except Exception:
-                pass
-        out: list[tuple[str, str, dict | None]] = [("__local__", f"💻 This computer ({socket.gethostname()})", None)]
-        for h in getattr(self, "sshc_hosts", []):
-            if h.get("host"):
-                out.append((self._remote_key(h), h.get("alias") or
-                            (f"{h['user']}@{h['host']}" if h.get("user") else h["host"]), h))
-        return out
-
-    def _health_opened(self) -> None:
-        cfg = self._health_cfg()
-        try:
-            with self.prevent(Checkbox.Changed, Select.Changed):
-                self.query_one("#health-auto", Checkbox).value = bool(cfg["auto"])
-                self.query_one("#health-interval", Select).value = int(cfg["interval"])
-        except Exception:
-            pass
-        if not getattr(self, "_health_timer", None):
-            self._health_last = 0.0
-            self._health_busy = False
-            self._health_timer = self.set_interval(1.0, self._health_tick)
-        self._health_render()
-        self._health_poll()
-
-    def _health_tick(self) -> None:
-        if getattr(self, "current_view", "") != "view-health" or self._health_busy:
-            return
-        cfg = self._health_cfg()
-        try:
-            cfg["auto"] = self.query_one("#health-auto", Checkbox).value
-            iv = self.query_one("#health-interval", Select).value
-            cfg["interval"] = int(iv) if iv != Select.BLANK else 10
-        except Exception:
-            pass
-        if cfg["auto"] and time.time() - self._health_last >= cfg["interval"]:
-            self._health_poll()
-
-    def _health_poll(self) -> None:
-        targets = [x for x in self._health_all_hosts() if x[0] in self._health_cfg()["hosts"]]
-        if not targets or getattr(self, "_health_busy", False):
-            return
-        self._health_busy = True
-        self._health_last = time.time()
-
-        def work_() -> None:
-            res: dict = {}
-            lock = threading.Lock()
-
-            def one(key: str, h: dict | None) -> None:
-                d = fetch_health(h)
-                with lock:
-                    res[key] = d
-
-            ths = [threading.Thread(target=one, args=(k, h), daemon=True) for k, _l, h in targets]
-            for th in ths:
-                th.start()
-            for th in ths:
-                th.join(timeout=30)
-            self.call_from_thread(self._health_done, res)
-
-        self.run_worker(work_, thread=True, group="health")
-
-    def _health_done(self, res: dict) -> None:
-        self._health_busy = False
-        data = getattr(self, "health_data", {})
-        data.update(res)
-        self.health_data = data
-        self._health_render()
-
-    def _health_render(self) -> None:
-        try:
-            t = self.query_one("#health-table", DataTable)
-        except Exception:
-            return
-        cfg = self._health_cfg()
-        rows = [x for x in self._health_all_hosts() if x[0] in cfg["hosts"]]
-        self.health_rows = rows
-        cur = t.cursor_row
-        t.clear()
-        data = getattr(self, "health_data", {})
-        for key, label, _h in rows:
-            d = data.get(key)
-            if not d:
-                t.add_row(label, "⏳ waiting", "", "", "", "", "", "", "", "")
-                continue
-            if d.get("error"):
-                t.add_row(label, f"⚠️ {d['error']}", "", "", "", "", "", "", "", "")
-                continue
-            mem = d.get("mem", {})
-            mt, ma = mem.get("MemTotal", 0), mem.get("MemAvailable", 0)
-            mem_s = f"{100 * (mt - ma) / mt:.0f}% of {human_size(mt)}" if mt else "?"
-            disks = sorted(d.get("disks", []), key=lambda x: x["used"] / x["total"], reverse=True)
-            disk_s = (f"{100 * disks[0]['used'] / disks[0]['total']:.0f}% {disks[0]['mount']}" if disks else "—")
-            rx = sum(v[0] for v in d.get("net", {}).values())
-            tx = sum(v[1] for v in d.get("net", {}).values())
-            gpus = d.get("gpus", [])
-            gpu_s = ", ".join(f"{g['util']:.0f}%" if g.get("util") is not None else "n/a" for g in gpus) or "—"
-            warn = (d["cpu"] > 90) or (mt and (mt - ma) / mt > 0.92) or (disks and disks[0]["used"] / disks[0]["total"] > 0.9)
-            t.add_row(label, "⚠️ busy" if warn else "✅ ok", f"{d['cpu']:.0f}%",
-                      f"{d.get('load', '').split(' ')[0]} / {d.get('cpus', '?')} CPU", mem_s, disk_s,
-                      f"{fmt_rate(rx)} / {fmt_rate(tx)}", gpu_s,
-                      f"{d['temp']:.0f}°C" if d.get("temp") else "—", time.strftime("%H:%M:%S", time.localtime(d["time"])))
-        if not rows:
-            t.add_row("Nothing monitored yet", "Press ✅ Choose Hosts to Monitor…", "", "", "", "", "", "", "", "")
-        if cur is not None and rows:
-            try:
-                t.move_cursor(row=min(cur, len(rows) - 1))
-            except Exception:
-                pass
-        self._health_detail()
-
-    def _health_detail(self) -> None:
-        try:
-            t = self.query_one("#health-table", DataTable)
-            box = self.query_one("#health-detail", TextArea)
-        except Exception:
-            return
-        rows = getattr(self, "health_rows", [])
-        if t.cursor_row is None or not (0 <= t.cursor_row < len(rows)):
-            box.text = ""
-            return
-        key, label, _h = rows[t.cursor_row]
-        d = getattr(self, "health_data", {}).get(key) or {}
-        if not d or d.get("error"):
-            box.text = f"{label}: {d.get('error', 'no data yet')}"
-            return
-        up = d.get("uptime", 0)
-        lines = [f"{label} — {d.get('host', '')} · up {up // 86400}d {up % 86400 // 3600}h · load {d.get('load', '')} · "
-                 f"{d.get('cpus', '?')} CPUs · CPU {d['cpu']:.0f}%"]
-        mem = d.get("mem", {})
-        if mem.get("MemTotal"):
-            lines.append(f"Memory: {human_size(mem['MemTotal'] - mem.get('MemAvailable', 0))} used of "
-                         f"{human_size(mem['MemTotal'])}" + (f" · swap {human_size(mem.get('SwapTotal', 0) - mem.get('SwapFree', 0))}"
-                                                            f" of {human_size(mem['SwapTotal'])}" if mem.get("SwapTotal") else ""))
-        lines.append("Disks:")
-        for x in sorted(d.get("disks", []), key=lambda x: x["mount"]):
-            pct = 100 * x["used"] / x["total"]
-            bar = "█" * int(pct / 5) + "░" * (20 - int(pct / 5))
-            lines.append(f"  {bar} {pct:5.1f}%  {human_size(x['used']):>10} / {human_size(x['total']):<10} {x['mount']}")
-        lines.append("Network (per second):")
-        for iface, (rx, tx) in sorted(d.get("net", {}).items()):
-            lines.append(f"  {iface:<16} ↓ {fmt_rate(rx):>12}   ↑ {fmt_rate(tx):>12}")
-        if d.get("gpus"):
-            lines.append("GPUs:")
-            for g in d["gpus"]:
-                u = f"{g['util']:.0f}%" if g.get("util") is not None else "n/a"
-                m = f" · VRAM {human_size(g['mem_used'])} / {human_size(g['mem_total'])}" if g.get("mem_total") else ""
-                tmp = f" · {g['temp']}°C" if g.get("temp") else ""
-                lines.append(f"  {g['name']}: {u}{m}{tmp}")
-        box.text = "\n".join(lines)
-
-    def _handle_health_button(self, bid: str) -> bool:
-        if not bid.startswith("btn-health-"):
-            return False
-        if bid == "btn-health-refresh":
-            self._health_poll()
-            self.set_status("🔄 Refreshing…")
-        elif bid == "btn-health-hosts":
-            cfg = self._health_cfg()
-            allh = self._health_all_hosts()
-            fields = [{"kind": "note", "value": "Tick the hosts to monitor (opt-in). Unticked hosts are never "
-                                                "contacted. Hosts need a key login; nothing is installed on them."}]
-            for i, (key, label, _h) in enumerate(allh):
-                fields.append({"kind": "checkbox", "id": f"h{i}", "label": label, "value": key in cfg["hosts"]})
-
-            def go(v: dict | None) -> None:
-                if v is None:
-                    return
-                cfg["hosts"] = [key for i, (key, _l, _h) in enumerate(allh) if v.get(f"h{i}")]
-                save_state(self.state)
-                self._health_render()
-                self._health_poll()
-                self.set_status(f"Monitoring {len(cfg['hosts'])} host(s)." if cfg["hosts"]
-                                else "Monitoring is off — no hosts are contacted.")
-
-            self.push_screen(FormModal("✅ Choose Hosts to Monitor", fields, "Save", "success"), go)
-        return True
-
+_attach_app_methods(_ModuleAppMethods)

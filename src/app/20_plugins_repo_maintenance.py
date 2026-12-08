@@ -331,6 +331,12 @@
             pass
         return ready
 
+    def _handle_wg_button_or_offer(self, bid: str) -> bool:
+        """WireGuard buttons: handled by the WireGuard module, or an offer to install it."""
+        if not bid.startswith("btn-wg-"):
+            return False
+        return self._handle_wg_button(bid) if self._ns_offer("wireguard") else True
+
     def _ns_offer(self, mid: str) -> bool:
         """True if the module is loaded; otherwise offer to install it."""
         if mid in NS_LOADED:

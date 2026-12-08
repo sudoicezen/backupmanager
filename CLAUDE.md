@@ -16,7 +16,8 @@ to run or restore their backups.
   `python3 tools/build.py --split` → update `src/` after editing the big file or a built module.
   `python3 tools/build.py --check` → CI fails if they differ. **Always commit src/, backupmanager.py and modules/.**
 - **Built modules:** pieces after `@module <name> …` in `src/PARTS` go into `modules/<name>.py`. Today: `vmlab`
-  (lib 44–47 lab/rehearsal pieces + app/14, app/18_rehearsal). They're "namespace" modules: exec'd in the main
+  (lib 44–47 lab/rehearsal pieces + app/14, app/18_rehearsal) and `wireguard` (lib/07 + app/23_wireguard; the page
+  layout is in app/22, remote health stays core in app/23_remote_health). They're "namespace" modules: exec'd in the main
   script's globals after the SHA-256 check (`load_namespace_module`), their app/ methods copied onto
   BackupManagerApp. Page *layouts* stay in `src/app/00_app_core.py` (`ns-needs` / `ns-install` classes,
   `_ns_page_ready`); core code calling into a module must check `"vmlab" in NS_LOADED` (or `self._ns_offer`).
@@ -96,7 +97,9 @@ to run or restore their backups.
 
 ## Ideas not done yet
 
-- More built modules: candidates are the Virtual machines page (Doctor uses `vm_rows`/`vm_unprotected`), Backrest
-  import, WireGuard, Uptime monitor, firewall.
+- More built modules: what's left is either small or tangled — Virtual machines (Doctor uses `vm_rows`/
+  `vm_unprotected`), the AI assistant. Keep the Uptime monitor in core: its timer runs `--watch` every minute and
+  must not depend on a download. `10_backrest.py`/`11_firewall.py` hold shared helpers (trash, activity log,
+  systemctl, state), so only their feature parts could move.
 - Share the lab engine with the sister project `learn-linux-101` later (it started as a copy).
 - The lab's package cache and lighter package list (2026.12.07.55) haven't been through a real full build yet.

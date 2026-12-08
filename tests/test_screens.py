@@ -1788,3 +1788,33 @@ async def test_pages_are_built_when_first_opened(bm):
             assert all(p.built for p in app.query(".view-pane"))
     finally:
         bm.LAZY_PAGES = True
+
+
+async def test_wireguard_is_a_built_module(bm):
+    """WireGuard is built into modules/wireguard.py; without it the page offers to install it."""
+    import hashlib
+    root = bm.Path(bm.__file__).parent
+    data = (root / "modules" / "wireguard.py").read_bytes()
+    assert bm.MODULE_INDEX["wireguard"]["sha256"] == hashlib.sha256(data).hexdigest()
+    core = (root / "backupmanager.py").read_text()
+    assert "def wg_find_existing(" not in core and "def _handle_wg_button(" not in core
+    assert "def _quiet_out(" in core                                   # used by the ZFS page too
+    assert bm.PLUGINS["wireguard"]["module"] == "wireguard"
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        bm.NS_LOADED.discard("wireguard")
+        try:
+            app._switch_to_view("view-wg")
+            await pilot.pause(0.4)
+            pane = app.query_one("#view-wg")
+            assert all(w.display for w in pane.query(".ns-install"))
+            assert not any(w.display for w in pane.query(".ns-needs"))
+            assert app._handle_wg_button_or_offer("btn-wg-new") is True      # offers the module, doesn't crash
+            await pilot.pause(0.3)
+            await close_popups(app, pilot)
+            assert app._handle_wg_button_or_offer("btn-other") is False
+        finally:
+            bm.NS_LOADED.add("wireguard")
+        assert app._ns_page_ready("view-wg")

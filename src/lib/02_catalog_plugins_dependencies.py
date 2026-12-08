@@ -129,7 +129,7 @@ PLUGINS: dict[str, dict] = {
     "ssh": {"title": "SSH: keys, hosts, sessions & health monitor", "tools": ["ssh"],
             "views": ["view-ssh", "view-ssh-connect", "view-scp", "view-health"], "sense": False,
             "group": "🌐 Network & remote", "goal": "Other machines over SSH: keys, sessions, file copies, health"},
-    "wireguard": {"title": "WireGuard VPN tunnels", "tools": ["wireguard"], "views": ["view-wg"],
+    "wireguard": {"title": "WireGuard VPN tunnels", "tools": ["wireguard"], "views": ["view-wg"], "module": "wireguard",
                   "group": "🌐 Network & remote", "goal": "WireGuard VPN tunnels"},
     "firewall": {"title": "Firewall: ufw, iptables & nftables", "tools": ["ufw"], "views": ["view-firewall"],
                  "group": "🌐 Network & remote", "goal": "See and change the firewall (always with a backup first)"},

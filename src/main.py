@@ -79,7 +79,8 @@ if __name__ == "__main__":
         save_state(_st)
         refresh_hidden_views(_st)
     # Built modules that are turned on (or that a command below needs) load now, before any page is made
-    _ns_also = ("vmlab",) if DEMO or any(a.startswith("--dr-") for a in sys.argv[1:]) else ()
+    _ns_also = (tuple(m for m, i in MODULE_INDEX.items() if i.get("kind") == "namespace") if DEMO else
+                ("vmlab",) if any(a.startswith("--dr-") for a in sys.argv[1:]) else ())
     for _p in load_namespace_modules(load_state(), _ns_also):
         print(f"⚠️ {_p}", file=sys.stderr)
     if DEMO:

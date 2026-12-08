@@ -407,7 +407,7 @@
             return True
         if self._handle_disks_button(bid) or self._handle_perms_button(bid):
             return True
-        if self._handle_scp_button(bid) or self._handle_fw_button(bid) or self._handle_wg_button(bid) or \
+        if self._handle_scp_button(bid) or self._handle_fw_button(bid) or self._handle_wg_button_or_offer(bid) or \
                 self._handle_health_button(bid):
             return True
         if self._handle_backrest_button(bid):

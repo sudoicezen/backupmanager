@@ -243,7 +243,8 @@
         elif view_id == "view-backrest":
             self.refresh_backrest_page()
         elif view_id == "view-wg":
-            self.refresh_wg_page()
+            if self._ns_page_ready(view_id):
+                self.refresh_wg_page()
         elif view_id == "view-firewall":
             self.refresh_fw_page(prompt=False)
         elif view_id == "view-scp":

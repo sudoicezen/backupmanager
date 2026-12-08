@@ -6,7 +6,6 @@ lib/03_distros.py	# --- LINUX DISTRIBUTIONS: Debian/Ubuntu, Fedora, RHEL/Rocky/A
 lib/04_tool_updates.py	# --- TOOL UPDATES: installed vs distro repo vs upstream, with upgrade warnings ---
 lib/05_network_shares.py	# --- NETWORK SHARES: fstab editing, SMB/NFS client mounts, Samba shares, NFS exports ---
 lib/06_disks.py	# --- DISKS & DEVICES: stable device paths, boot/home protection, partitioning ---
-lib/07_wireguard.py	# --- WIREGUARD: tunnels, peers, per-user / per-network routing, deploy to hosts ---
 lib/08_remote_health.py	# --- REMOTE HEALTH MONITOR (CPU, memory, disks, network, GPU over SSH) ---
 lib/09_rclone_config.py	# --- RCLONE CONFIG SCREENS (built from `rclone config providers`) ---
 lib/10_backrest.py	# --- BACKREST → RESTIC MIGRATION ---
@@ -68,7 +67,7 @@ app/19_doctor_activity_deleted.py	    # ----- 📄 What each job made · ✋ han
 app/20_plugins_repo_maintenance.py	    # ----- plugins -----
 app/21_page_actions.py	    # ----- page actions -----
 app/22_ssh_firewall.py	    # --- WIREGUARD & REMOTE HEALTH MONITOR (pages) ---
-app/23_wireguard_remote_health.py	    # ----- WireGuard -----
+app/23_remote_health.py	    # ----- Remote health monitor -----
 app/24_disks.py	    # --- DISKS & PARTITIONS, local mounts, OWNERSHIP & PERMISSIONS ---
 app/25_zfs_btrfs_mounts_permissions.py	    # ----- ZFS -----
 app/26_fstab_smb_nfs.py	    # ---------------- fstab page ----------------
@@ -91,3 +90,6 @@ lib/47_rehearsal_gateway.py	# --- 🔑 restore from scratch: a READ-ONLY gateway
 lib/47_lab_exercises.py	# --- 🧪 PRACTICE LAB EXERCISES: the steps, their checks, the guide window, the faults ---
 app/14_practice_lab.py	    # ----- 🧪 practice lab -----
 app/18_rehearsal.py	    # ----- 🚑 disaster-recovery rehearsal -----
+@module wireguard WireGuard VPN tunnels (server, clients, devices, deploy, routing)
+lib/07_wireguard.py	# --- WIREGUARD: tunnels, peers, per-user / per-network routing, deploy to hosts ---
+app/23_wireguard.py	    # ----- WireGuard -----

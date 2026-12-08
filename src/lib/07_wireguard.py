@@ -356,14 +356,6 @@ def parse_wg_conf(text: str) -> tuple[dict, str]:
 
 
 # --- WireGuard tunnels set up outside this tool (wg-quick configs, NetworkManager, running interfaces) ---
-def _quiet_out(cmd: list[str], timeout: int = 10) -> str:
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        return r.stdout if r.returncode == 0 else ""
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-
-
 def wg_find_existing(known: set[str]) -> list[dict]:
     """Tunnels on this computer that aren't in the list yet. Works without root (a cached sudo adds the
     /etc/wireguard files that aren't running or enabled)."""

@@ -258,7 +258,7 @@
 
         def work_() -> None:
             try:
-                res = detect_databases(folders)
+                res = detect_databases(folders, job_excluded_dirs(kind, job))
             except Exception as e:  # noqa: BLE001 — show it rather than crash the worker
                 res = {"dbs": [], "stopped": [], "notes": [f"Detection failed: {e}"]}
             self.call_from_thread(self._presteps_detected, kind, job, saved, folders, res)
@@ -274,7 +274,8 @@
                 notes.append(f"⚠️ This job backs up {d['name']}'s live database files ({m}). Those copies usually "
                              "can't be restored — keep the dump and consider excluding that folder.")
         for x in res["stopped"]:
-            notes.append(f"ℹ️ A database in {x} isn't running, so it can't be dumped right now.")
+            notes.append(f"ℹ️ {x}: a compose file in this backup defines a database that isn't running (only the "
+                         "compose file is backed up, not that database's data).")
         if not dbs:
             already = [d["name"] for d in res["dbs"] if d["name"] in have]
             msg = ("No running database containers found." if not res["dbs"] else
@@ -290,12 +291,13 @@
 
         rows = []
         for d in dbs:
-            tag = "✓ belongs to this job" if d["related"] else "not linked to this job's folders"
+            tag = {"data": "✓", "app": "✓", "config": "–"}.get(d.get("link", ""), "– not linked to this job's folders")
             rows.append((f"{d['name']}  [{d['kind']}, user {d['user']} — {d['user_from']}]\n"
-                         f"      {tag}{(' (' + d['why'] + ')') if d['why'] else ''} → dumps to {dump_dir(d)}",
-                         d["name"]))
-        hint = ("Tick the databases to dump before each backup. The user name comes from the container's own settings "
-                "or its compose / .env files; dumps keep the newest 3.")
+                         f"      {tag} {d['why']} → dumps to {dump_dir(d)}".replace("  ", " "), d["name"]))
+        hint = ("Ticked: databases whose data (or whose app's other data) this job backs up — dump them so the backup "
+                "can restore them. Not ticked: ones where only the compose / .env files are in this backup; tick one "
+                "only if this backup should be able to restore that database too. The user name comes from the "
+                "container's own settings or its compose / .env files; dumps keep the newest 3.")
         if notes:
             hint += "\n" + "\n".join(notes)
 

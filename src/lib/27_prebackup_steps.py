@@ -150,12 +150,40 @@ def _inside(path: str, folder: str) -> bool:
     return bool(path) and bool(folder) and (path == folder or path.startswith(folder + "/"))
 
 
-def detect_databases(folders: list[str]) -> dict:
-    """Database containers related to a job's folders, with the user name to dump as.
+def job_excluded_dirs(kind: str, job: dict) -> list[str]:
+    """A job's excludes that are plain folders (no wildcards), as paths on this computer."""
+    ex = job.get("excludes") or []
+    ex = [e.strip() for e in (ex.split(",") if isinstance(ex, str) else ex) if e and e.strip()]
+    out = []
+    for e in ex:
+        if not e.startswith("/") or any(ch in e for ch in "*?["):
+            continue
+        if kind == "backrest":
+            e = br_real_path(e, job.get("maps", [])) or e     # Backrest excludes use the container's paths
+        out.append(e.rstrip("/"))
+    return out
+
+
+def _data_mounts(info: dict) -> list[str]:
+    """The folders a container keeps data in (bind mounts and volumes that are directories, not single files)."""
+    return [m["Source"] for m in info.get("Mounts") or []
+            if m.get("Source") and not m["Source"].startswith(("/var/run", "/run", "/etc/localtime"))
+            and os.path.isdir(m["Source"])]
+
+
+def detect_databases(folders: list[str], excludes: list[str] | None = None) -> dict:
+    """Database containers related to a job's folders, with the user name to dump as. Each one says how it's
+    linked ("link"): "data" — its own database files are in the backup; "app" — other data of the same app
+    (compose project) is; "config" — only its compose / .env files are; "" — not linked. Only "data" and "app"
+    count as related: a backup of compose files alone doesn't hold the database, so it doesn't need a dump.
     Returns {"dbs": [...], "stopped": [...], "notes": [...]}."""
     res: dict = {"dbs": [], "stopped": [], "notes": []}
     cli = _container_cli()
     folders = [f.rstrip("/") for f in folders if f]
+    excludes = [e.rstrip("/") for e in excludes or [] if e]
+
+    def in_backup(p: str) -> bool:
+        return any(_inside(p, f) for f in folders) and not any(_inside(p, e) for e in excludes)
     compose_dirs = _find_compose_dirs(folders)
     by_dir = {str(d): compose_db_settings(d) for d in compose_dirs}
     if not cli:
@@ -163,33 +191,45 @@ def detect_databases(folders: list[str]) -> dict:
                             "can't be listed.")
     running = list_db_containers(cli) if cli else []
     infos: dict[str, dict] = {}
-    if running:
-        rc, js = _run_quiet(cli + ["inspect"] + [c["name"] for c in running], timeout=30)
+    if running:   # every running container: an app's other containers tell whether its data is backed up
+        rc, allnames = _run_quiet(cli + ["ps", "--format", "{{.Names}}"], timeout=20)
+        names_all = [n for n in allnames.split() if n] if rc == 0 else []
+        rc, js = _run_quiet(cli + ["inspect"] + (names_all or [c["name"] for c in running]), timeout=30)
         try:
             for i in json.loads(js) if rc == 0 else []:
                 infos[(i.get("Name") or "").lstrip("/")] = i
         except ValueError:
             pass
+    app_data: dict[str, list[str]] = {}   # compose project → its data folders that are in this backup
+    for i in infos.values():
+        proj = ((i.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project", "")
+        if proj:
+            app_data.setdefault(proj, []).extend(m for m in _data_mounts(i) if in_backup(m))
     for c in running:
         info = infos.get(c["name"], {})
         labels = (info.get("Config") or {}).get("Labels") or {}
         cenv = dict(e.split("=", 1) for e in (info.get("Config") or {}).get("Env") or [] if "=" in e)
-        mounts = [m.get("Source", "") for m in info.get("Mounts") or [] if m.get("Source")]
         wd = labels.get("com.docker.compose.project.working_dir", "")
         project = labels.get("com.docker.compose.project", "")
-        why = ""
-        cdir = ""
+        cfg_why, cdir = "", ""
         if wd and any(_inside(wd, f) for f in folders):
-            why, cdir = f"compose project in {wd}", wd
+            cfg_why, cdir = f"compose project in {wd}", wd
         for d in by_dir:   # a folder named after the container or its compose project
-            if not why and Path(d).name.lower() in {c["name"].lower(), project.lower()} | \
+            if not cfg_why and Path(d).name.lower() in {c["name"].lower(), project.lower()} | \
                     {c["name"].lower().split("_")[0], c["name"].lower().split("-")[0]}:
-                why, cdir = f"folder {d}", d
-            if not why and c["name"] in by_dir[d]["names"]:
-                why, cdir = f"container_name in {by_dir[d]['compose']}", d
-        live = [m for m in mounts if any(_inside(m, f) for f in folders)]
-        if not why and live:
-            why = f"its data is in {live[0]}"
+                cfg_why, cdir = f"folder {d}", d
+            if not cfg_why and c["name"] in by_dir[d]["names"]:
+                cfg_why, cdir = f"container_name in {by_dir[d]['compose']}", d
+        live = [m for m in _data_mounts(info) if in_backup(m)]
+        others = [m for m in app_data.get(project, []) if m not in live] if project else []
+        if live:
+            link, why = "data", f"its database files are in this backup ({live[0]})"
+        elif others:
+            link, why = "app", f"the rest of {project}'s data is in this backup ({others[0]})"
+        elif cfg_why:
+            link, why = "config", f"only its compose / .env files are in this backup ({cfg_why}), not its data"
+        else:
+            link, why = "", ""
         # who to dump as: the container's own environment first, then the project's compose / .env files
         settings = by_dir.get(cdir or wd, {}).get("env", {}) if (cdir or wd) else {}
         if not settings and wd and Path(wd).is_dir():
@@ -209,8 +249,8 @@ def detect_databases(folders: list[str]) -> dict:
         if not user:
             user, src = ("postgres", "default") if c["kind"] == "postgres" else ("root", "default")
         res["dbs"].append({"name": c["name"], "image": c["image"], "kind": c["kind"], "user": user, "user_from": src,
-                           "related": bool(why), "why": why, "compose_dir": cdir or wd,
-                           "live_data": [m for m in live if not m.endswith((".sock", ".conf"))]})
+                           "related": link in ("data", "app"), "link": link, "why": why, "compose_dir": cdir or wd,
+                           "live_data": live})
     names = {c["name"] for c in running}
     for d, st in by_dir.items():
         for img in st["images"]:
@@ -219,6 +259,7 @@ def detect_databases(folders: list[str]) -> dict:
                 cn = next((n for n in st["names"] if n not in names), "")
                 if not any(_inside(r["compose_dir"], d) or r["compose_dir"] == d for r in res["dbs"]):
                     res["stopped"].append(f"{d}: {img}{(' (' + cn + ')') if cn else ''}")
+    # (a stopped one only means its compose file is in the backup — it says nothing about its data)
     return res
 
 

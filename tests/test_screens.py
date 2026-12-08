@@ -2242,3 +2242,49 @@ async def test_schedule_with_two_jobs_at_the_same_time(bm):
         await pilot.pause(0.3)
         week = app.query_one("#sched-week", bm.TextArea).text
         assert "Backrest plan b2" in week and "Config backup nightly" in week
+
+
+def test_db_detection_compose_files_only_isnt_the_database(monkeypatch, tmp_path):
+    """Backing up a folder of compose / .env files doesn't back up the databases they define: those aren't
+    pre-ticked. A database whose app's other data IS backed up is. Excluded folders don't count as backed up."""
+    stacks, data = tmp_path / "stacks", tmp_path / "data"
+    for app_ in ("immich", "nextcloud"):
+        (stacks / app_).mkdir(parents=True)
+        (stacks / app_ / "compose.yml").write_text("services:\n  db:\n    image: postgres:16\n")
+    for d in ("photos", "immich-db", "nc-db", "nc-files"):
+        (data / d).mkdir(parents=True)
+
+    def ctr(name, image, project, mounts):
+        return {"Name": "/" + name, "Config": {"Image": image, "Env": ["POSTGRES_USER=app"], "Labels": {
+            "com.docker.compose.project": project,
+            "com.docker.compose.project.working_dir": str(stacks / project)}},
+            "Mounts": [{"Source": str(m)} for m in mounts]}
+    cs = [ctr("immich_postgres", "tensorchord/pgvecto-rs:pg14", "immich", [data / "immich-db"]),
+          ctr("immich_server", "ghcr.io/immich-app/immich-server", "immich", [data / "photos"]),
+          ctr("nextcloud-db", "postgres:16", "nextcloud", [data / "nc-db"]),
+          ctr("nextcloud", "nextcloud:30", "nextcloud", [data / "nc-files"])]
+
+    def fake(cmd, timeout=0):
+        if "inspect" in cmd:
+            return 0, BM.json.dumps([c for c in cs if c["Name"][1:] in cmd])
+        if "{{.Names}}\t{{.Image}}" in cmd:
+            return 0, "".join(f"{c['Name'][1:]}\t{c['Config']['Image']}\n" for c in cs)
+        return 0, "".join(c["Name"][1:] + "\n" for c in cs)
+    monkeypatch.setattr(BM, "_container_cli", lambda: ["docker"])
+    monkeypatch.setattr(BM, "_run_quiet", fake)
+    # The job backs up the compose folders, Immich's photos, and data/ with Immich's database folder excluded.
+    res = BM.detect_databases([str(stacks), str(data / "photos")])
+    by = {d["name"]: d for d in res["dbs"]}
+    assert by["nextcloud-db"]["link"] == "config" and not by["nextcloud-db"]["related"]
+    assert "only its compose" in by["nextcloud-db"]["why"]
+    assert by["immich_postgres"]["link"] == "app" and by["immich_postgres"]["related"]
+    res = BM.detect_databases([str(stacks), str(data)], [str(data / "immich-db"), str(data / "nc-db")])
+    by = {d["name"]: d for d in res["dbs"]}
+    assert by["immich_postgres"]["link"] == "app" and not by["immich_postgres"]["live_data"]   # excluded: not live
+    assert by["nextcloud-db"]["link"] == "app"                       # its files folder is backed up now
+    res = BM.detect_databases([str(data)])
+    assert {d["name"]: d["link"] for d in res["dbs"]}["immich_postgres"] == "data"
+    # Backrest excludes are the container's paths: they're turned into this computer's folders.
+    plan = {"maps": [{"host": str(data), "snap": "/data"}], "excludes": ["/data/immich-db", "*.tmp"]}
+    assert BM.job_excluded_dirs("backrest", plan) == [str(data / "immich-db")]
+    assert BM.job_excluded_dirs("restic", {"excludes": "/srv/x/, *.log"}) == ["/srv/x"]

@@ -361,6 +361,15 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.71
+
+- **🔍 Detect Databases is more accurate.** Backing up a folder of compose / .env files no longer counts as
+  backing up the databases they define: those are listed as "only its compose / .env files are in this
+  backup, not its data" and aren't ticked. Ticked now: a database whose own data folder is in the backup, or
+  whose app's other data is (e.g. Immich's photos — dump its database so the two match). Your excludes count
+  too (Backrest's container paths included): an excluded database folder isn't reported as "live database
+  files in this backup".
+
 ### 2026.12.08.70
 
 - **Fix: 📅 Schedule crashed** (`TypeError: '<' not supported between instances of 'dict' and 'dict'`) when two

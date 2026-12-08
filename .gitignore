@@ -6,3 +6,4 @@ venv/
 
 # personal notes for Claude Code — never commit
 CLAUDE.local.md
+.venv-tests/

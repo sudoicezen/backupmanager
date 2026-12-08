@@ -361,6 +361,12 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.65
+
+- Behind the scenes: every kind of systemd unit backupmanager writes (backups, syncs, OS alerts, config
+  backups) is now checked by systemd's own `systemd-analyze verify` in the tests, and the tests run with fixed
+  Textual / pytest versions, so a new release of those can't break them unnoticed.
+
 ### 2026.12.08.64
 
 - **Alerts are set up in one place: named Discord channels.** 🔔 Notifications › **💬 Discord Channels** —

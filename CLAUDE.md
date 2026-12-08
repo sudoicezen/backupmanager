@@ -31,8 +31,19 @@ to run or restore their backups.
 
 ## Tests and CI
 
-- `cd tests && python -m pytest -q -p no:cacheprovider --timeout=180` (needs `textual pytest pytest-asyncio
-  pytest-timeout`). `test_page_and_its_buttons` opens every page and presses every button.
+- **Test environment:** the system python has no pytest. Use the project's git-ignored venv `.venv-tests/`
+  (make it if missing: `python3 -m venv .venv-tests && .venv-tests/bin/pip install -r tests/requirements.txt`).
+  Run: `cd tests && ../.venv-tests/bin/python -m pytest -q -p no:cacheprovider --timeout=180` (~5 min).
+- **Versions are pinned** in `tests/requirements.txt` (Textual 8.2.8 today); CI installs the same file. Write
+  code for that Textual version — check its API in `.venv-tests` rather than guessing. Users get the newest
+  Textual (`_bootstrap_textual`), so after a Textual release bump the pin, run the tests and fix what changed.
+- Check UI changes yourself with headless tests (`async with app.run_test() as pilot:`, see `close_popups` in
+  `tests/test_screens.py`) instead of assuming a screen renders. `test_page_and_its_buttons` opens every page
+  and presses every button.
+- Generated systemd units are checked by `systemd-analyze --user verify` in
+  `test_generated_systemd_units_pass_systemd_analyze` (throw-away HOME, nothing installed or started). A new
+  kind of unit → add it there. Tests never touch the real system: `conftest.py` points HOME at a temp folder
+  and blocks sudo/ssh/rclone/disk tools.
 - GitHub Actions: `screens` job (build check + all tests), then `screenshots` (main only): runs
   `backupmanager.py --screenshots` (demo mode) and force-pushes the SVGs to the `screenshots` branch, which the
   README embeds.

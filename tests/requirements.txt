@@ -1,0 +1,7 @@
+# Versions the tests and CI run with. Bump them on purpose (and run the tests), not by accident.
+# The app itself installs the newest Textual for users (see _bootstrap_textual) — after a Textual release,
+# bump textual here, run the tests, and fix what changed.
+textual==8.2.8
+pytest==9.2.0
+pytest-asyncio==1.5.0
+pytest-timeout==2.4.0

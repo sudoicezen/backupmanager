@@ -12,7 +12,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - run: pip install textual pytest pytest-asyncio pytest-timeout
+      - run: pip install -r tests/requirements.txt
       - run: python -m py_compile backupmanager.py modules/*.py
       - name: backupmanager.py matches src/
         run: python tools/build.py --check
@@ -36,7 +36,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - run: pip install textual
+      - run: pip install -r tests/requirements.txt
       - name: Demo screenshots
         run: python backupmanager.py --screenshots "$PWD/shots"
       - name: Keep them on the screenshots branch

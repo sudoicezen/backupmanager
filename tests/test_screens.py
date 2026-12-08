@@ -2036,3 +2036,45 @@ def test_old_webhooks_become_named_discord_channels(monkeypatch, tmp_path):
     assert BM.remove_channel(st, "photos") == 2 and st["syncs"][0]["alert"] == ""
     assert not (tmp_path / "ch" / "photos.url").exists()
     BM._NOTIFY_STATE.clear()
+
+
+def test_generated_systemd_units_pass_systemd_analyze(monkeypatch, tmp_path):
+    """Every kind of unit backupmanager writes is checked by systemd itself (`systemd-analyze verify`) — no
+    install, no sudo: the files go to the test's throw-away home and are never started."""
+    import os
+    import shutil
+    import subprocess
+    import pytest
+    if not shutil.which("systemd-analyze"):
+        pytest.skip("systemd-analyze isn't installed")
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a: (True, ""))   # never touch the real user manager
+    monkeypatch.setattr(BM, "install_job_script_copy", lambda: (True, ""))  # (the tests load it by a relative path)
+    units = BM.SYSTEMD_USER_DIR
+    before = set(units.glob("*")) if units.exists() else set()
+    mk = lambda eng, name, **kw: {"engine": eng, "name": name, "source": "/tmp", "sources": ["/tmp"],  # noqa: E731
+                                  "repo": f"/tmp/{name}-repo", "password_file": "/tmp/p", "schedule": "daily", **kw}
+    restic = {"name": "verify-restic", "source": "/tmp", "sources": ["/tmp"], "repo": "/tmp/r", "password_file":
+              "/tmp/p", "schedule": "*-*-* 02:30:00", "keep_daily": 7, "keep_weekly": 4, "keep_monthly": 6}
+    engines = [mk("borg", "verify-borg"), mk("kopia", "verify-kopia"), mk("tar", "verify-tar")]
+    sync = {"id": "verify-sync", "label": "verify", "source": str(tmp_path / "a"), "dest": str(tmp_path / "b"),
+            "mode": "oneway", "tool": "rclone", "trigger": "realtime", "schedule": "", "create_marker": False}
+    st = {**json.loads(json.dumps(BM.DEFAULT_STATE)), "restic_jobs": [restic], "backup_jobs": engines,
+          "syncs": [sync], "os_alerts": {"enabled": True, "alert": "", "alert_extras": True},
+          "notify": {"ntfy_url": "https://ntfy.example.invalid/t"}}
+    assert BM.generate_restic_backup_files(restic, st)[0]
+    for j in engines:
+        assert BM.generate_engine_backup_files(j, st)[0], j["engine"]
+    BM.apply_sync_job(st, sync)
+    assert BM.apply_os_alerts(st)[0]
+    cfgbak = {"name": "verify-cfg", "schedule": "*-*-* 03:00:00", "dests": [], "cats": []}
+    ok, why = BM.write_cfgbak_job_units(cfgbak)
+    assert ok, why
+    made = sorted(f for f in set(units.glob("*.service")) | set(units.glob("*.timer")) if f not in before)
+    assert len(made) >= 10, [f.name for f in made]
+    r = subprocess.run(["systemd-analyze", "--user", "verify", *map(str, made)], capture_output=True, text=True,
+                       timeout=60, env={**os.environ, "SYSTEMD_LOG_LEVEL": "warning"})
+    # Only complaints about our own files count (the machine's other units can warn too).
+    ours = [ln for ln in (r.stdout + r.stderr).splitlines() if any(f.name in ln for f in made)]
+    assert not ours, "\n".join(ours)
+    for f in made:
+        f.unlink()

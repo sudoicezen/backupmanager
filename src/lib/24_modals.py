@@ -584,6 +584,9 @@ class ResticJobModal(ModalScreen[dict | None]):
                 self.draft = {"pre_steps": draft["pre_steps"], "pre_strict": bool(draft.get("pre_strict"))}
                 self.query_one("#r-presteps-status", Label).update(
                     presteps_summary(self.draft["pre_steps"], self.draft["pre_strict"]))
+                src = self.query_one("#r-src", TextArea)     # a dump folder added to the job: show it here
+                if draft.get("sources") and parse_source_lines(src.text) != draft["sources"]:
+                    src.text = "\n".join(draft["sources"])
 
             self.app._presteps_dialog("restic", draft, changed)  # type: ignore[attr-defined]
             return

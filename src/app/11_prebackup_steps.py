@@ -14,11 +14,61 @@
             def changed() -> None:
                 draft["pre_steps"], draft["pre_strict"] = work["pre_steps"], bool(work.get("pre_strict"))
                 modal.set_status("presteps", presteps_summary(draft["pre_steps"], draft["pre_strict"]))
+                with contextlib.suppress(Exception):     # a dump folder added to the job: show it in the form
+                    ta = modal.query_one("#f-source", TextArea)
+                    if work.get("sources") and parse_source_lines(ta.text) != work["sources"]:
+                        ta.text = "\n".join(work["sources"])
 
             self._presteps_dialog(kind, work, changed)
 
         return {"kind": "button", "id": "presteps", "label": "🗄️ Pre-backup Steps / Detect Databases…",
                 "status": presteps_summary(draft["pre_steps"], draft["pre_strict"]), "on_press": press}
+
+    def _dump_folder_check(self, kind: str, job: dict, folders: list[str], done, retry=None) -> None:
+        """Dumps are only in the backup when their folder is. For folders this job doesn't back up: offer to add
+        them to its folders (backup jobs), keep them outside, or pick another. done(note) carries on."""
+        backed = [os.path.realpath(os.path.expanduser(f)) for f in self._job_folders(kind, job)]
+        excl = [os.path.realpath(e) for e in job_excluded_dirs(kind, job)]
+
+        def covered(f: str) -> bool:
+            rf = os.path.realpath(os.path.expanduser(f))
+            return any(_inside(rf, b) for b in backed) and not any(_inside(rf, e) for e in excl)
+        out = list(dict.fromkeys(os.path.expanduser(f).rstrip("/") for f in folders if not covered(f)))
+        if not out:
+            done("")
+            return
+        listing = "\n".join(f"  • {f}" for f in out)
+        items = []
+        if kind in ("restic", "borg", "kopia", "tar"):
+            def add() -> None:
+                srcs = list(job_sources(job))
+                notes = []
+                for f in out:
+                    with contextlib.suppress(OSError):
+                        os.makedirs(f, exist_ok=True)
+                    if f not in srcs:
+                        srcs.append(f)
+                    ok, err = ensure_sync_marker(f, self.state.get("mounts", []), create_folder=True)
+                    if not ok:
+                        notes.append(f"⚠️ {f}: .sync marker — {err}")
+                job["sources"] = srcs
+                job["source"] = srcs[0]
+                if any(job is j for _k, j in all_jobs(self.state)):       # a saved job: rewrite its script now
+                    save_state(self.state)
+                    ok, msg = self._regenerate_job(kind, job)
+                    if not ok:
+                        notes.append(f"⚠️ {msg}")
+                done(f"Added to the folders this job backs up: {', '.join(out)}. " + " ".join(notes))
+            items.append((f"➕ Add {'it' if len(out) == 1 else 'them'} to the folders this job backs up "
+                          "(recommended)", add))
+        where = ("Path 1 of this sync" if kind == "sync" else "the plan's folders (✏️ Edit › folder mappings)"
+                 if kind == "backrest" else "this job's folders")
+        items.append(("Keep it outside — the dumps are made, but this job doesn't back them up",
+                      lambda: done("⚠️ The dumps go to a folder this job doesn't back up.")))
+        if retry:
+            items.append(("📂 Choose another folder…", retry))
+        self._menu_fns(f"🗄️ Not in this backup yet:\n{listing}\n\nDumps are only saved by the backup when their "
+                       f"folder is part of {where}.", items)
 
     def _presteps_add_dbmore(self, kind: str, job: dict, saved) -> None:
         cli = container_cli_plain() or "docker"
@@ -31,7 +81,8 @@
             {"kind": "input", "id": "path", "label": "SQLite: the database file:", "value": ""},
             {"kind": "select", "id": "container", "label": "MongoDB / Redis: container:",
              "value": names[0] if names else "", "options": [(n, n) for n in names] or [("(none running)", "")]},
-            {"kind": "input", "id": "folder", "label": "Put the dumps in (inside what's backed up):",
+            {"kind": "input", "id": "folder", "browse": "folder",
+             "label": "Put the dumps in (any folder — if this job doesn't back it up, you're offered to add it):",
              "value": os.path.join(srcs[0], "db-dumps") if srcs else str(Path.home() / "db-dumps")},
             {"kind": "input", "id": "keep", "label": "Keep the newest:", "value": "3"}]
 
@@ -52,8 +103,12 @@
             else:
                 st["container"] = v["container"]
                 st["label"] = f"{v['type']} dump of {v['container']}"
-            job.setdefault("pre_steps", []).append(st)
-            saved(f"Added: {st['label']}.")
+
+            def add(note: str) -> None:
+                job.setdefault("pre_steps", []).append(st)
+                saved(f"Added: {st['label']}. {note}".strip())
+            self._dump_folder_check(kind, job, [st["folder"]], add,
+                                    lambda: self._presteps_add_dbmore(kind, job, saved))
         self.push_screen(FormModal("➕ Another kind of database", fields, "Add", "success", validate), go)
 
     def _presteps_add_vm(self, kind: str, job: dict, saved) -> None:
@@ -305,15 +360,38 @@
             if not chosen:
                 saved("No databases added.")
                 return
-            for d in dbs:
-                if d["name"] not in chosen:
-                    continue
-                folder = dump_dir(d)
-                job.setdefault("pre_steps", []).append({
-                    "type": d["kind"], "container": d["name"], "user": d["user"], "folder": folder, "keep": 3,
-                    "label": f"{'Postgres' if d['kind'] == 'postgres' else 'MySQL/MariaDB'} dump of '{d['name']}' "
-                             f"→ {folder} (keep 3)"})
-            saved(f"Added {len(chosen)} database dump(s). Choose ▶ Test the steps now to try them.")
+            picked = [d for d in dbs if d["name"] in chosen]
+            fields = [{"kind": "note", "value": "Where should each database's dumps go? Pick any folder (📂 Browse). "
+                                                "If this job doesn't back it up yet, you're offered to add it."}]
+            for i, d in enumerate(picked):
+                fields.append({"kind": "input", "id": f"dir{i}", "browse": "folder", "value": dump_dir(d),
+                               "label": f"{d['name']} ({d['kind']}) — dumps go to:"})
+            fields.append({"kind": "input", "id": "keep", "label": "Keep the newest N dumps:", "value": "3"})
+
+            def valid(v: dict) -> str | None:
+                for i in range(len(picked)):
+                    if not os.path.isabs(os.path.expanduser(v[f"dir{i}"].strip() or "x")):
+                        return "Use full paths for the dump folders (📂 Browse picks one)."
+                return None if v["keep"].strip().isdigit() and int(v["keep"]) >= 1 else "Keep at least 1 dump."
+
+            def where(v: dict | None) -> None:
+                if not v:
+                    saved("No databases added.")
+                    return
+                keep = int(v["keep"])
+                dirs = [os.path.expanduser(v[f"dir{i}"].strip()).rstrip("/") for i in range(len(picked))]
+
+                def add(note: str) -> None:
+                    for d, folder in zip(picked, dirs):
+                        job.setdefault("pre_steps", []).append({
+                            "type": d["kind"], "container": d["name"], "user": d["user"], "folder": folder,
+                            "keep": keep,
+                            "label": f"{'Postgres' if d['kind'] == 'postgres' else 'MySQL/MariaDB'} dump of "
+                                     f"'{d['name']}' → {folder} (keep {keep})"})
+                    saved(f"Added {len(picked)} database dump(s). {note} Choose ▶ Test the steps now to try "
+                          "them.".replace("  ", " "))
+                self._dump_folder_check(kind, job, dirs, add, lambda: go(chosen))
+            self.push_screen(FormModal("🗄️ Where do the dumps go?", fields, "Next", "success", valid), where)
 
         self.push_screen(JobChecklistModal("🔍 Databases found", rows, {d["name"] for d in dbs if d["related"]},
                                            hint, "➕ Add Selected", None), go)
@@ -341,8 +419,8 @@
                          ("MySQL / MariaDB — dump of all databases", "mysql")]},
             {"kind": "input", "id": "user", "label": "Database user (Postgres: usually postgres; MySQL: root, or the app's user):",
              "value": "postgres"},
-            {"kind": "input", "id": "folder", "value": default_folder,
-             "label": "Save dumps in (must be inside a folder this job backs up):"},
+            {"kind": "input", "id": "folder", "value": default_folder, "browse": "folder",
+             "label": "Save dumps in (any folder — if this job doesn't back it up, you're offered to add it):"},
             {"kind": "input", "id": "keep", "label": "Keep the newest N dumps there:", "value": "3"},
             {"kind": "note", "value": "[dim]Immich: the dump is the supported way to back up its database — keep "
                                       "excluding the live database folder.[/dim]"},
@@ -355,9 +433,6 @@
             f = os.path.expanduser(v["folder"].strip()).rstrip("/")
             if not os.path.isabs(f):
                 return "Use a full path for the dump folder."
-            if folders and not any(f == x or f.startswith(x + "/") for x in folders):
-                return "That folder isn't inside what this job backs up, so the dumps wouldn't be saved: " + \
-                    ", ".join(folders)
             if not v["keep"].strip().isdigit() or int(v["keep"]) < 1:
                 return "Keep at least 1 dump."
             return None
@@ -371,8 +446,11 @@
                   "folder": os.path.expanduser(v["folder"].strip()).rstrip("/"), "keep": int(v["keep"]),
                   "label": f"{'Postgres' if v['type'] == 'postgres' else 'MySQL/MariaDB'} dump of '{name}' → "
                            f"{os.path.expanduser(v['folder'].strip())} (keep {v['keep']})"}
-            job.setdefault("pre_steps", []).append(st)
-            saved(f"Added: {st['label']}. Choose ▶ Test the steps now to try it.")
+
+            def add(note: str) -> None:
+                job.setdefault("pre_steps", []).append(st)
+                saved(f"Added: {st['label']}. {note} Choose ▶ Test the steps now to try it.".replace("  ", " "))
+            self._dump_folder_check(kind, job, [st["folder"]], add, lambda: self._presteps_add_db(kind, job, saved))
 
         self.push_screen(FormModal("🗄️ Add a database dump", fields, "Add", "success", validate), go)
 

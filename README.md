@@ -361,6 +361,16 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.73
+
+- **You choose where database dumps go.** 🔍 Detect databases now asks, for each database you tick, which
+  folder its dumps go to (a suggestion is filled in; 📂 Browse picks any folder). Adding a dump by hand
+  (Postgres / MySQL, SQLite, MongoDB, Redis) no longer insists on a folder inside the job.
+- **If the job doesn't back that folder up, you're asked:** ➕ add it to the folders the job backs up
+  (recommended — the folder and its .sync marker are made, the job's script is updated, and inside an editor
+  it shows up in the folder list), keep it outside (the dumps are made but not backed up by this job), or
+  choose another folder. Excluded folders don't count as backed up.
+
 ### 2026.12.08.72
 
 - **Choose where a backup goes — no typing.** New **📍 Choose…** next to the repository in the Restic, Borg,

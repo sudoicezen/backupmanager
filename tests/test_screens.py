@@ -2358,3 +2358,40 @@ async def test_restic_job_with_picked_destinations_and_marker_prompt(bm, tmp_pat
             if (src / ".sync").exists():
                 break
         assert (src / ".sync").exists() and bm.marker_status(str(src))["state"] == "ok"
+
+
+async def test_dump_folder_outside_the_job_can_be_added(bm, tmp_path):
+    """The user picks where dumps go. A folder the job doesn't back up: offered to add it to the job (with its
+    .sync marker and a rewritten script) — or keep it outside, or choose another."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.5)
+        await close_popups(app, pilot)
+        src, dumps = tmp_path / "docs", tmp_path / "srv" / "pg-dumps"
+        src.mkdir()
+        job = {"name": "dumpjob", "source": str(src), "sources": [str(src)], "repo": str(tmp_path / "repo"),
+               "password_file": str(tmp_path / "p"), "schedule": "manual"}
+        app.state["restic_jobs"] = [job]
+        msgs = []
+        app._presteps_add_db("restic", job, lambda m="", reopen=True: msgs.append(m))
+        await pilot.pause(0.5)
+        form = app.screen
+        assert isinstance(form, bm.FormModal) and form.query_one("#f-folder-browse", bm.Button)
+        form.query_one("#f-other", bm.Input).value = "immich_postgres"
+        form.query_one("#f-folder", bm.Input).value = str(dumps)
+        form.query_one("#form-ok", bm.Button).press()
+        await pilot.pause(0.4)
+        menu = app.screen
+        assert isinstance(menu, bm.ActionMenuModal)                     # not covered: what now?
+        labels = [l for l, _v in menu.items]
+        assert any("Add it to the folders" in l for l in labels) and any("Keep it outside" in l for l in labels)
+        menu.dismiss("0")                                                # ➕ add it
+        await pilot.pause(0.5)
+        assert job["sources"] == [str(src), str(dumps)] and dumps.is_dir()
+        assert bm.marker_status(str(dumps))["state"] == "ok"            # the new folder has its marker
+        assert str(dumps) in (bm.SCRIPTS_DIR / "restic-backup-dumpjob.sh").read_text()
+        assert job["pre_steps"][0]["folder"] == str(dumps) and "Added to the folders" in msgs[-1]
+        # A folder already inside the job: no question asked.
+        done = []
+        app._dump_folder_check("restic", job, [str(src / "db")], lambda note: done.append(note))
+        assert done == [""]

@@ -1123,7 +1123,7 @@ class FormModal(ModalScreen[dict | None]):
       note:     value (markup line)          text: value (read-only scrollable box)
       button:   id, label (button text), status (text beside it), on_press(modal) — opens something
                 without closing the form; modal.collect() gives the current values, set_status(id, text)
-      input "browse": "file" adds a 📂 Browse… button that picks a local file into it (start: "browse_start",
+      input "browse": "file" adds a 📂 Browse… button that picks a local file into it ("folder": a folder) (start: "browse_start",
                 else the folder of the value typed, else home).
       select "fill": {option value: {field id: text}} — choosing that option types those values into the
                 form's inputs (a pick-list that fills in a whole set of fields; the inputs stay editable).
@@ -1228,15 +1228,18 @@ class FormModal(ModalScreen[dict | None]):
             inp = self.query_one(f"#{bid[:-7]}", Input)
             f = next((f for f in self.fields if f"f-{f.get('id')}" == bid[:-7]), {})
             typed = os.path.expanduser(inp.value.strip())
-            start = (os.path.dirname(typed) if typed and os.path.isdir(os.path.dirname(typed))
+            folder = f.get("browse") == "folder"
+            start = (typed if folder and typed and os.path.isdir(typed) else
+                     os.path.dirname(typed) if typed and os.path.isdir(os.path.dirname(typed))
                      else os.path.expanduser(f.get("browse_start") or "~"))
 
             def chosen(path: str | None) -> None:
                 if path:
                     home = str(HOME)
-                    inp.value = "~" + path[len(home):] if path.startswith(home + "/") else path
-            self.app.push_screen(FolderBrowserModal(LOCAL_SOURCE, "Local disk", start, title="📄 Choose a File",
-                                                    files=True), chosen)
+                    inp.value = path if folder else ("~" + path[len(home):] if path.startswith(home + "/") else path)
+            self.app.push_screen(FolderBrowserModal(LOCAL_SOURCE, "Local disk", start,
+                                                    title="📂 Choose a Folder" if folder else "📄 Choose a File",
+                                                    files=not folder), chosen)
             return
         btn = next((f for f in self.fields if f.get("kind") == "button" and bid == f"f-{f.get('id')}"), None)
         if btn:

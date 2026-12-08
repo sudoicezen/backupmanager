@@ -49,7 +49,8 @@ def regenerate_br_scripts_for_levels(state: dict) -> int:
     n = 0
     for job in state.get("backrest_jobs", []):
         rc, t = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")], timeout=10)
-        if rc == 0 and ("discord-levels" not in t or "bm-stale-unlock" not in t or "bm-checkin" not in t):
+        if rc == 0 and ("discord-levels" not in t or "bm-stale-unlock" not in t or "bm-checkin" not in t
+                         or "bm-dest-results" not in t):
             ok, _m = install_br_job(job, None)
             n += ok
     return n

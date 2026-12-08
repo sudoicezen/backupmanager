@@ -548,7 +548,7 @@ all from one place, without writing scripts or systemd units by hand.
 - **❓ Help** (or `F1`): explains the page you're on.
 - **Dependency button** (top bar): green when every tool this page needs is installed; it flashes
   red/yellow when something is missing — click it to see what and install it.
-- `r` refreshes, `q` quits, `Esc` leaves a text box.
+- `h` takes you back to this home page, `r` refreshes, `q` quits, `Esc` leaves a text box.
 
 ## A typical first run
 1. **Sync & Cloud → Rclone: Remotes & Discovery**: press *Launch 'rclone config' Wizard* to add your cloud

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.07.61"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.07.62"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3291,7 +3291,10 @@ notify() {{   # notify TITLE COLOR [DETAIL]
     curl -s -m 20 -H 'Content-Type: application/json' -X POST "$WEBHOOK" -d "$(bm_tag "$P")" >/dev/null 2>&1
 }}
 notify_discord() {{ notify "$@"; }}   # used by the pre-backup steps
-summary() {{ grep -E "^(Files:|Dirs:|Added to the repository|processed|snapshot [0-9a-f]+ saved)" "$LOG" | tail -n 5; }}
+repo_show() {{   # the repository without a password in it (rest:https://user:pw@host/x → rest:https://host/x)
+    case "$RESTIC_REPOSITORY" in *://*@*) echo "${{RESTIC_REPOSITORY%%://*}}://${{RESTIC_REPOSITORY#*@}}" ;;
+                                 *) echo "$RESTIC_REPOSITORY" ;; esac
+}}
 
 if [ "$1" = "--inner" ]; then
     # Inside the private namespace: nothing here is visible to the rest of the system.
@@ -3318,47 +3321,67 @@ echo "=== $(date) - backing up {where} (Backrest plan {job['plan_id']}) ==="
 {pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh'))).replace('log_line "', 'echo "$(date): ')}
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
 FAILED=0; WARNED=0
+RES=$(mktemp)   # one line per destination for the alert (bm-dest-results)
 for D in $(seq 0 $((NDEST - 1))); do
   (   # each destination in its own subshell: one repository's settings never leak into the next
     use_dest "$D"
-    [ "$NDEST" -gt 1 ] && echo "--- destination $((D + 1))/$NDEST: $PLAN → ${{RESTIC_REPOSITORY%%@*}}"
-    if [ "$ON" != 1 ]; then echo "    switched off in backupmanager (✏️ Edit) — skipped"; exit 0; fi
-    {backup_cmd}
-    RC=$?
+    WHERE="$PLAN → $(repo_show)"
+    [ "$NDEST" -gt 1 ] && echo "--- destination $((D + 1))/$NDEST: $WHERE"
+    if [ "$ON" != 1 ]; then
+        echo "    switched off in backupmanager (✏️ Edit) — skipped"
+        echo "⏸ $WHERE: switched off, skipped" >> "$RES"; exit 0
+    fi
+    DLOG="$RES.d$D"
+    {{ {backup_cmd}
+    }} 2>&1 | tee "$DLOG"
+    RC=${{PIPESTATUS[0]}}
+    SNAP=$(grep -oE "^snapshot [0-9a-f]+ saved" "$DLOG" | tail -n 1 | awk '{{print $2}}')
+    ADDED=$(grep -E "^Added to the repository" "$DLOG" | tail -n 1 | sed 's/^Added to the repository: //')
+    DONE="${{SNAP:+snapshot $SNAP}}${{ADDED:+, added $ADDED}}"
     if [ $RC -eq 3 ]; then
         echo "Some files couldn't be read - the snapshot was still saved."
+        echo "⚠️ $WHERE: some files couldn't be read${{DONE:+ ($DONE)}}" >> "$RES"
         exit 3
     elif [ $RC -ne 0 ]; then
         echo "!!! backup failed (exit $RC)"
-        notify "❌ Backup failed ($PLAN)" 15158332 "$(tail -n 8 "$LOG")"
+        {{ echo "❌ $WHERE: FAILED (exit $RC)"; grep -v '^\\[' "$DLOG" | tail -n 3 | sed 's/^/      /'; }} >> "$RES"
         exit 1
+    else
+        echo "✅ $WHERE${{DONE:+: $DONE}}" >> "$RES"
+        RES_RC=0
     fi
     [ -n "$DRY" ] && exit 0
     if [ ${{#KEEP[@]}} -gt 0 ] && [ -n "$FIRST_TAG" ]; then
         echo "--- retention: ${{KEEP[*]}} ---"
-        restic "${{FLAGS[@]}}" forget --host "$HOST" --tag "$FIRST_TAG" --group-by '' "${{KEEP[@]}}" || \\
-            notify "⚠️ Retention failed ($PLAN)" 15105570
+        if ! restic "${{FLAGS[@]}}" forget --host "$HOST" --tag "$FIRST_TAG" --group-by '' "${{KEEP[@]}}"; then
+            echo "      ⚠️ retention (removing old snapshots) failed" >> "$RES"; RES_RC=3
+        fi
     else
         echo "Retention: keep everything (as in Backrest)."
     fi
     if [ "$PRUNE_WEEKLY" = 1 ] && [ "$(date +%u)" = 7 ]; then
         echo "--- weekly prune ---"
-        restic "${{FLAGS[@]}}" prune --max-unused "$MAXUNUSED%" || notify "⚠️ Prune failed ($PLAN)" 15105570
+        if ! restic "${{FLAGS[@]}}" prune --max-unused "$MAXUNUSED%"; then
+            echo "      ⚠️ weekly prune failed" >> "$RES"; RES_RC=3
+        fi
     fi
-    exit 0
+    exit $RES_RC
   )
   case $? in 1) FAILED=$((FAILED + 1)) ;; 3) WARNED=1 ;; esac
 done
+ALL=$(cat "$RES"); rm -f "$RES" "$RES".d*
 [ -n "$DRY" ] && exit 0
 if [ $FAILED -gt 0 ]; then
     echo "!!! $FAILED of $NDEST destination(s) failed"
+    if [ "$NDEST" -gt 1 ]; then T="❌ Backup failed for $FAILED of $NDEST destinations"; else T="❌ Backup failed"; fi
+    notify "$T" 15158332 "$ALL"
     exit 1
 fi
+if [ "$NDEST" -gt 1 ]; then N=" ($NDEST destinations)"; else N=""; fi
 if [ $WARNED = 1 ]; then
-    notify "⚠️ Backup finished with warnings (some files couldn't be read)" 15105570 "$(grep -iE 'error|denied|cannot' "$LOG" | tail -n 5)
-$(summary)"
+    notify "⚠️ Backup finished with warnings$N" 15105570 "$ALL"
 else
-    notify "✅ Backup completed" 3066993 "$(summary)"
+    notify "✅ Backup completed$N" 3066993 "$ALL"
 fi
 echo "=== done $(date) ==="
 """
@@ -15240,7 +15263,7 @@ all from one place, without writing scripts or systemd units by hand.
 - **❓ Help** (or `F1`): explains the page you're on.
 - **Dependency button** (top bar): green when every tool this page needs is installed; it flashes
   red/yellow when something is missing — click it to see what and install it.
-- `r` refreshes, `q` quits, `Esc` leaves a text box.
+- `h` takes you back to this home page, `r` refreshes, `q` quits, `Esc` leaves a text box.
 
 ## A typical first run
 1. **Sync & Cloud → Rclone: Remotes & Discovery**: press *Launch 'rclone config' Wizard* to add your cloud
@@ -16806,7 +16829,8 @@ def regenerate_br_scripts_for_levels(state: dict) -> int:
     n = 0
     for job in state.get("backrest_jobs", []):
         rc, t = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")], timeout=10)
-        if rc == 0 and ("discord-levels" not in t or "bm-stale-unlock" not in t or "bm-checkin" not in t):
+        if rc == 0 and ("discord-levels" not in t or "bm-stale-unlock" not in t or "bm-checkin" not in t
+                         or "bm-dest-results" not in t):
             ok, _m = install_br_job(job, None)
             n += ok
     return n
@@ -27275,6 +27299,7 @@ class BackupManagerApp(App):
     BINDINGS = [
         Binding("q", "quit", "Quit"),
         Binding("m", "open_menu", "Menu"),
+        Binding("h", "go_home", "Home"),
         Binding("f1", "show_help", "Help"),
         Binding("f2", "toggle_tutor", "Lab guide", show=False),
         Binding("r", "refresh_all", "Refresh"),
@@ -27393,6 +27418,14 @@ class BackupManagerApp(App):
         else:
             self._on_extra_view_opened(self.current_view)
         self.set_status(f"🔄 Refreshed ({datetime.now():%H:%M:%S}).")
+
+    def action_go_home(self) -> None:
+        """h: back to the home page (not while a dialog is open)."""
+        if len(self.screen_stack) > 1:
+            return
+        if self.current_view != "view-home":
+            self._switch_to_view("view-home")
+        self.set_status("🏠 Home")
 
     def action_leave_field(self) -> None:
         """Esc: step out of a text box / dropdown so single-key shortcuts (q, r) work again."""

@@ -791,6 +791,7 @@ class BackupManagerApp(App):
     BINDINGS = [
         Binding("q", "quit", "Quit"),
         Binding("m", "open_menu", "Menu"),
+        Binding("h", "go_home", "Home"),
         Binding("f1", "show_help", "Help"),
         Binding("f2", "toggle_tutor", "Lab guide", show=False),
         Binding("r", "refresh_all", "Refresh"),
@@ -909,6 +910,14 @@ class BackupManagerApp(App):
         else:
             self._on_extra_view_opened(self.current_view)
         self.set_status(f"🔄 Refreshed ({datetime.now():%H:%M:%S}).")
+
+    def action_go_home(self) -> None:
+        """h: back to the home page (not while a dialog is open)."""
+        if len(self.screen_stack) > 1:
+            return
+        if self.current_view != "view-home":
+            self._switch_to_view("view-home")
+        self.set_status("🏠 Home")
 
     def action_leave_field(self) -> None:
         """Esc: step out of a text box / dropdown so single-key shortcuts (q, r) work again."""

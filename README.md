@@ -361,6 +361,16 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.07.62
+
+- **Merged Backrest plans: one alert that covers every destination.** When several Backrest plans were merged
+  into one job, the alert only described the job it was merged into. Now each run sends one message that lists
+  every destination with its result: ✅ the snapshot saved and how much was added, ❌ failed with the reason,
+  ⏸ switched off. The title says how many failed, e.g. "Backup failed for 1 of 4 destinations". A failed
+  retention or weekly prune shows up as a warning on that destination's line. Plan scripts written by older
+  versions are rewritten the next time backupmanager starts with sudo ready (or with 🩺 Setup Doctor › Rewrite).
+- **`h` takes you back to the home page** from anywhere (not while a dialog is open or you're typing in a box).
+
 ### 2026.12.07.61
 
 - **🗂 Changed Files: every file backupmanager changes can be put back.** Before backupmanager changes one of your

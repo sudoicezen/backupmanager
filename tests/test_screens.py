@@ -871,6 +871,56 @@ def test_backrest_plans_merge_and_split():
     assert "NDEST=1" in single and subprocess.run(["bash", "-n", "-c", single]).returncode == 0
 
 
+def test_merged_backrest_alert_lists_every_destination(tmp_path):
+    """A merged plan sends ONE alert that names every destination and how it went (not only the first plan's)."""
+    import json as _json
+    import os
+    import subprocess
+    plans = [_br_plan(f"p{i}", f"/repos/r{i}") for i in range(4)]
+    keep = dict(plans[0], webhook="https://example.invalid/hook", real_paths=True,
+                merged_plans=[dict(p, real_paths=True) for p in plans[1:]])
+    keep["merged_plans"][3 - 1]["disabled"] = True                  # p3: switched off
+    t = BM.br_script(keep)
+    for a in (str(BM.BR_LOG_DIR), BM.BR_CACHE_DIR, str(BM.BR_SECRET_DIR)):
+        t = t.replace(a, str(tmp_path / a.strip("/").replace("/", "_")))
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "restic").write_text("#!/bin/bash\ncase \"$RESTIC_REPOSITORY\" in /repos/r1) echo 'Fatal: repository "
+                                 "is locked'; exit 1 ;; esac\n[ \"$1\" = backup ] && { echo 'Added to the repository:"
+                                 " 1.5 MiB'; echo \"snapshot ab${RESTIC_REPOSITORY: -1}cd saved\"; }\nexit 0\n")
+    (bin_ / "curl").write_text(f"#!/bin/bash\nwhile [ $# -gt 0 ]; do [ \"$1\" = -d ] && printf '%s' \"$2\" "
+                               f">> {tmp_path}/sent; shift; done\n")
+    for f in ("restic", "curl"):
+        (bin_ / f).chmod(0o755)
+    (tmp_path / "s.sh").write_text(t)
+    (tmp_path / "tmp").mkdir()
+    env = dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}", TMPDIR=str(tmp_path / "tmp"))
+    r = subprocess.run(["bash", str(tmp_path / "s.sh")], env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1, r.stdout + r.stderr
+    sent = (tmp_path / "sent").read_text()
+    assert sent.count('"embeds"') == 1                              # one alert, not one per destination
+    msg = _json.loads(sent[sent.index("{"):])["embeds"][0]
+    assert "1 of 4 destinations" in msg["title"]
+    d = msg["description"]
+    assert "✅ p0 → /repos/r0: snapshot ab0cd, added 1.5 MiB" in d and "✅ p2 → /repos/r2" in d
+    assert "❌ p1 → /repos/r1: FAILED" in d and "repository is locked" in d
+    assert "⏸ p3 → /repos/r3: switched off" in d
+    assert not list((tmp_path / "tmp").iterdir())                  # nothing left behind
+
+
+async def test_h_goes_home(bm):
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.5)
+        await close_popups(app, pilot)
+        app._switch_to_view("view-files")
+        await pilot.pause(0.2)
+        app.set_focus(None)
+        await pilot.press("h")
+        await pilot.pause(0.2)
+        assert app.current_view == "view-home"
+
+
 def test_split_restic_destination(tmp_path):
     pw = tmp_path / "p"
     pw.write_text("x\n")

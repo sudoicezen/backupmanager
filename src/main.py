@@ -137,10 +137,12 @@ if __name__ == "__main__":
         _st = load_state()
         _ok = _a[1] == str(COLOR_OK)
         # Discord already got it from the script itself; send to the other channels
-        send_notifications(_st, _a[0], _a[2], ok=_ok, discord=False, is_success_event=_ok, source=_a[3],
-                           detail=_a[4])
-        checkin_send("ok" if _ok else "fail" if _a[1] == "15158332" else "", _a[3],
-                     re.sub(r" on \S+$", "", _a[4]))
+        if os.environ.get("BM_EXTRAS") != "0":   # the job may send to Discord only
+            send_notifications(_st, _a[0], _a[2], ok=_ok, discord=False, is_success_event=_ok, source=_a[3],
+                               detail=_a[4])
+        if os.environ.get("BM_CHECKIN") != "0":
+            checkin_send("ok" if _ok else "fail" if _a[1] == "15158332" else "", _a[3],
+                         re.sub(r" on \S+$", "", _a[4]))
         write_prom_metrics(_st)
         with contextlib.suppress(Exception):
             anomaly_alerts(_st)

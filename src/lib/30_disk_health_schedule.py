@@ -88,10 +88,9 @@ def scrub_targets() -> list[dict]:
 
 
 def disk_health_script(state: dict) -> str:
-    webhook = state.get("discord_webhook", "")
     return f"""#!/usr/bin/env bash
 # backupmanager: daily disk health check (SMART, ZFS, Btrfs) — alerts when something changes
-WEBHOOK={shlex.quote(webhook)}
+WEBHOOK={default_webhook_bash()}   # the default Discord channel (🔔 Notifications)
 {bm_tag_bash("Disk health", "SMART, ZFS & Btrfs")}
 STATE=/var/lib/backupmanager; mkdir -p "$STATE"
 MSG=()

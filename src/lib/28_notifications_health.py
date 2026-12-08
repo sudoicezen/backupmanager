@@ -120,9 +120,9 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
         req = urllib.request.Request(url, data=data, headers={"User-Agent": "backupmanager", **headers})
         urllib.request.urlopen(req, timeout=20).read()
 
-    if discord and state.get("discord_webhook"):
+    if discord and default_webhook(state):
         try:
-            post(state["discord_webhook"], json.dumps(tag_payload(
+            post(default_webhook(state), json.dumps(tag_payload(
                 {"embeds": [{"title": title, "description": text[:3800], "color": COLOR_OK if ok else 15158332}]},
                 source, detail)).encode(), {"Content-Type": "application/json"})
         except Exception as e:
@@ -339,10 +339,12 @@ def checkin_bash(source: str, name_expr: str) -> str:  # name_expr: the job's na
             f'"{_bash_dq(name_expr)}" >/dev/null 2>&1 & ); return 0; }}   # bm-checkin')
 
 
-def notify_hook_line() -> str:
-    """Bash line added to the scripts' notify functions: forwards each message to ntfy / Gotify / email."""
+def notify_hook_line(extras: bool = True, checkin: bool = True) -> str:
+    """Bash line added to the scripts' notify functions: forwards each message to ntfy / Gotify / email (and does
+    the check-in, metrics and unusual-backup checks). extras=False: this job doesn't send to those services."""
     py = str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3"
-    return (f'[[ -f "{CFGBAK_JOB_BIN}" ]] && ( "{py}" "{CFGBAK_JOB_BIN}" --notify "$TITLE" "$COLOR" "$DETAIL" '
+    env = ("" if extras else "BM_EXTRAS=0 ") + ("" if checkin else "BM_CHECKIN=0 ")   # (sync jobs check in themselves)
+    return (f'[[ -f "{CFGBAK_JOB_BIN}" ]] && ( {env}"{py}" "{CFGBAK_JOB_BIN}" --notify "$TITLE" "$COLOR" "$DETAIL" '
             '"${BM_SOURCE:-}" "${BM_DETAIL:-}" >/dev/null 2>&1 & )')
 
 

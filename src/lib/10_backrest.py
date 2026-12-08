@@ -367,7 +367,7 @@ def br_script(job: dict) -> str:
        PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
     rconf = [d.get("rclone_conf", "") for d in dests if d.get("rclone_conf", "").startswith(str(HOME) + "/")]
-    webhook = q(_NOTIFY_STATE.get("discord_webhook", "") if notify_forced() else (job.get("webhook") or ""))
+    webhook = job_webhook_bash(_NOTIFY_STATE, job)   # read from the Discord channel's private file at run time
     backup_cmd = ('if [ "$REAL" = 1 ]; then\n'
                   '        restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
                   '"${BFLAGS[@]}" "${PATHS[@]}"   # real folders (bm-realpaths)\n'

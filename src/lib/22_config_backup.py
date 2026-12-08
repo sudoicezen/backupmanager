@@ -1190,8 +1190,11 @@ def run_config_backup_job(job: dict, state: dict, log=print) -> tuple[bool, list
     except OSError:
         pass
     if not ok_all:
-        _post_discord(job_webhook(state, job), f"⚠️ Config backup '{job['name']}' on {socket.gethostname()} had problems",
-                      "\n".join(lines), False)
+        title = f"⚠️ Config backup '{job['name']}' on {socket.gethostname()} had problems"
+        _post_discord(job_webhook(state, job), title, "\n".join(lines), False)
+        if job_extras(state, job):
+            with contextlib.suppress(Exception):
+                send_notifications(state, title, "\n".join(lines), ok=False, discord=False, source="Config backup")
     return ok_all, lines
 
 

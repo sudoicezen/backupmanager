@@ -686,8 +686,7 @@
             {"kind": "input", "id": "max_days", "label": "Rotation: delete archives older than N days (0 = never):",
              "value": str(cur.get("max_days", 90)) if cur else "90"},
             {"kind": "note", "value": "[dim]The newest archive is never deleted, whatever the rotation says.[/dim]"},
-            {"kind": "input", "id": "webhook", "label": WEBHOOK_FIELD_HINT + " Only failures are reported.",
-             "value": (cur or {}).get("webhook", "")},
+            *alert_fields(self.state, cur, "this config backup (only failures are reported)"),
         ]
         if not linger_enabled():
             fields.append({"kind": "note", "value": "[yellow]User timers only run while you're logged in. On a "
@@ -754,7 +753,7 @@
                 return "Rotation values can't be negative."
             if not keep and not days:
                 return "Set at least one rotation limit, or archives will pile up forever."
-            return webhook_problem(v.get("webhook", ""))
+            return None
 
         def save(v: dict | None) -> None:
             if v is None:
@@ -811,7 +810,7 @@
                 "dests": [d for d in collect(v) if cfgbak_dest_label(d) not in v.get("_drop", [])],
                 "encrypt": v["encrypt"] == "gpg", "schedule": v["sched-custom"].strip(),
                 "keep": int(v.get("keep") or 0), "max_days": int(v.get("max_days") or 0),
-                "webhook": v.get("webhook", "").strip(),
+                "alert": v.get("alert", ""), "alert_extras": bool(v.get("alert_extras", True)),
             })
             if job["encrypt"] and v["pw1"]:
                 save_cfgbak_passphrase(job, v["pw1"])

@@ -42,7 +42,7 @@ SYNC_MODE="@@MODE@@"
 SYNC_TOOL="@@TOOL@@"   # rclone or rsync
 WATCH_SIDES="@@WATCH@@"   # real-time: path1, path2 or both
 BISYNC_EXTRA=(@@BISYNC_EXTRA@@)   # e.g. checksum comparison for remotes without modification times
-DISCORD_WEBHOOK="@@WEBHOOK@@"
+DISCORD_WEBHOOK=@@WEBHOOK@@   # read from the Discord channel's private file
 LOG_DIR="@@LOG_DIR@@"
 LOCK_DIR="@@LOCK_DIR@@"
 BISYNC_STATE_DIR="@@BISYNC_DIR@@"
@@ -123,13 +123,20 @@ post_to_discord() {
     rm -f "$RESP_FILE"
 }
 
+send_extras() {   # email / ntfy / other services set up on the Notifications page
+    local TITLE="$1" COLOR="$2" DETAIL="$3"
+    @@EXTRAS@@
+}
+
 send_discord_error() {
     local SRC="$1" DST="$2" MODE="$3" CODE="$4" RUN_LOG="$5"
     local LAST_ERR HOST PAYLOAD
     LAST_ERR=$(grep -E "ERROR|Failed" "$RUN_LOG" | tail -n 1)
     [[ -z "$LAST_ERR" ]] && LAST_ERR="Check log file for details."
-    LAST_ERR=$(json_escape "$LAST_ERR")
     HOST=$(hostname)
+    send_extras "⚠️ Sync Failed ($MODE, job $JOB_ID) on $HOST" 15158332 \
+        "Path 1: $SRC"$'\n'"Path 2: $DST"$'\n'"Exit code $CODE: $LAST_ERR"
+    LAST_ERR=$(json_escape "$LAST_ERR")
     PAYLOAD=$(cat <<EOF
 {
   "username": "Rclone Sync Bot",
@@ -162,6 +169,8 @@ send_discord_missing_marker() {
     give_back "$STAMP"
     local HOST PAYLOAD
     HOST=$(hostname)
+    send_extras "🛑 Sync Skipped: .sync marker problem on $HOST" 15105570 \
+        "Job $JOB_ID didn't run because of the .sync safety marker in $SIDE ($WHERE): ${3:-no .sync marker}"
     PAYLOAD=$(cat <<EOF
 {
   "username": "Rclone Sync Bot",
@@ -184,14 +193,16 @@ send_discord_success() {
     local SRC="$1" DST="$2" MODE="$3" RUN_LOG="$4"
     local ITEMS TOTAL LIST SAFE HOST PAYLOAD
     ITEMS=$(grep -E "INFO[[:space:]]+: .*: (Copied|Deleted|Moved|Updated)" "$RUN_LOG" | sed -E 's/^.*INFO[[:space:]]+: (.*): (Copied|Deleted|Moved|Updated).*$/• [\2] \1/')
-    [[ -z "$ITEMS" || -z "$DISCORD_WEBHOOK" ]] && return
+    [[ -z "$ITEMS" ]] && return
     TOTAL=$(printf '%s\n' "$ITEMS" | wc -l | tr -d ' ')
     LIST=$(printf '%s\n' "$ITEMS" | head -n 15)
     if [ "$TOTAL" -gt 15 ]; then
         LIST="${LIST}"$'\n'"...and $((TOTAL - 15)) more file(s)."
     fi
-    SAFE=$(json_escape "$LIST")
     HOST=$(hostname)
+    send_extras "✅ Sync Completed ($MODE, job $JOB_ID) on $HOST" 3066993 "$TOTAL file(s) changed:"$'\n'"$LIST"
+    [[ -z "$DISCORD_WEBHOOK" ]] && return
+    SAFE=$(json_escape "$LIST")
     PAYLOAD=$(cat <<EOF
 {
   "username": "Rclone Sync Bot",
@@ -692,7 +703,10 @@ def render_sync_script(state: dict, job: dict) -> str:
         "TOOL": "rsync" if job.get("tool") == "rsync" else "rclone",
         "WATCH": sync_watch_sides(job),
         "BISYNC_EXTRA": '"--compare" "size,checksum" "--download-hash"' if job.get("download_hash") else "",
-        "WEBHOOK": job_webhook(state, job),
+        "WEBHOOK": job_webhook_bash(state, job),
+        # Root cron jobs run as root, whose settings aren't yours: they send to Discord only.
+        "EXTRAS": (notify_hook_line(job_extras(state, job), checkin=False)
+                   if job.get("trigger") != "cron-root" and job_extras(state, job) else ":   # (off for this job)"),
         "LOG_DIR": str(SYNC_LOGS_DIR),
         "LOCK_DIR": str(SYNC_LOCK_DIR),
         "STATUS_DIR": str(SYNC_STATUS_DIR),
@@ -714,7 +728,8 @@ def render_sync_script(state: dict, job: dict) -> str:
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
-        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN") else _bash_dq(val)
+        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN",
+                                  "WEBHOOK", "EXTRAS") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out
 

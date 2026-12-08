@@ -121,10 +121,11 @@ class SyncJobModal(ModalScreen[dict | None]):
                 yield Button("🗄️ Pre-sync Steps / Detect Databases…", variant="primary", id="s-presteps")
                 yield Label(presteps_summary(self.draft["pre_steps"], self.draft["pre_strict"]).replace(
                     "backup", "sync"), id="s-presteps-status", classes="inline-chk")
-            yield Label("Discord webhook for this job (optional):")
-            yield Input(value=s.get("webhook", ""), placeholder="empty = global webhook · 'off' = none · or paste a URL",
-                        id="s-webhook")
-            yield Label(WEBHOOK_FIELD_HINT, classes="check-hint")
+            af = alert_fields(_NOTIFY_STATE, s)
+            yield Label(af[0]["label"])
+            yield Select(af[0]["options"], value=af[0]["value"], allow_blank=False, id="s-alert")
+            yield Checkbox("Also send to email / ntfy / other services", value=af[1]["value"], id="s-alert-extras")
+            yield Label("The ones set up on the Notifications page (not for 'as root' cron jobs).", classes="check-hint")
             yield Checkbox("Create the .sync safety markers now", value=True, id="s-marker")
             yield Label("Puts a .sync file in Path 1 and Path 2. A job only runs when BOTH sides have one — "
                         "this protects against syncing an unmounted drive or the wrong folder.", classes="check-hint")
@@ -403,14 +404,10 @@ class SyncJobModal(ModalScreen[dict | None]):
             self.app.notify(f"'{schedule}' isn't a valid cron schedule (5 fields: min hour day month weekday, "
                             "or @hourly / @daily / @weekly).", severity="error")
             return
-        webhook = self.query_one("#s-webhook", Input).value.strip()
-        bad_hook = webhook_problem(webhook)
-        if bad_hook:
-            self.app.notify(bad_hook, severity="error", timeout=10)
-            return
         res = {
             "label": self.query_one("#s-label", Input).value.strip(),
-            "webhook": webhook,
+            "alert": str(self.query_one("#s-alert", Select).value),
+            "alert_extras": self.query_one("#s-alert-extras", Checkbox).value,
             "source": src.rstrip("/") if src != "/" else src,
             "dest": ",".join([dst] + extra),
             "mode": mode,

@@ -66,7 +66,7 @@ def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     keep_weekly = int(job.get("keep_weekly", 4))
     keep_monthly = int(job.get("keep_monthly", 6))
     schedule = job.get("schedule", "daily").strip()
-    discord_webhook = job_webhook(state, job)
+    discord_webhook = job_webhook_bash(state, job)   # read from the channel's private file at run time
     bm_tag_src = bm_tag_bash("Restic backup", slug)
 
     # Each line carries its own continuation so an empty list leaves no blank line
@@ -117,7 +117,7 @@ SOURCE_DIR="${{SOURCE_DIRS[*]}}"   # for messages
 LOG_DIR="{RESTIC_LOGS_DIR}"
 LOCK_FILE="/tmp/restic-backup-{slug}.lock"
 export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log (every 10 s) for the app
-DISCORD_WEBHOOK="{_bash_dq(discord_webhook)}"
+DISCORD_WEBHOOK={discord_webhook}
 KEEP_DAILY={keep_daily}
 KEEP_WEEKLY={keep_weekly}
 KEEP_MONTHLY={keep_monthly}
@@ -140,7 +140,7 @@ json_escape() {{
 {bm_tag_src}
 notify_discord() {{
     local TITLE="$1" COLOR="$2" DETAIL="$3"
-    {notify_hook_line()}
+    {notify_hook_line(job_extras(state, job))}
     [[ -z "$DISCORD_WEBHOOK" ]] && return
     {discord_levels_bash("$COLOR")}
     local SAFE_DETAIL=$(json_escape "$DETAIL")

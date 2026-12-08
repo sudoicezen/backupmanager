@@ -260,7 +260,7 @@ def _bash_array(paths: list[str]) -> str:
 
 
 def _backup_script_preamble(engine_label: str, slug: str, unit_base: str, sources: list[str],
-                            target_display: str, discord_webhook: str, log_dir: Path) -> str:
+                            target_display: str, discord_webhook: str, log_dir: Path, extras: bool = True) -> str:
     bm_tag_src = bm_tag_bash(f"{engine_label} backup", slug)
     return f"""#!/usr/bin/env bash
 set -o pipefail
@@ -272,7 +272,7 @@ SOURCE_DIR="${{SOURCE_DIRS[*]}}"   # for messages
 TARGET_DISPLAY="{_bash_dq(target_display)}"
 LOG_DIR="{log_dir}"
 LOCK_FILE="${{XDG_RUNTIME_DIR:-/tmp}}/{unit_base}.lock"
-DISCORD_WEBHOOK="{_bash_dq(discord_webhook)}"
+DISCORD_WEBHOOK={discord_webhook}
 
 mkdir -p "$LOG_DIR"
 RUN_LOG="$LOG_DIR/{slug}-$(date +%Y-%m-%d_%H-%M-%S).log"
@@ -292,7 +292,7 @@ json_escape() {{
 {bm_tag_src}
 notify_discord() {{
     local TITLE="$1" COLOR="$2" DETAIL="$3"
-    {notify_hook_line()}
+    {notify_hook_line(extras)}
     [[ -z "$DISCORD_WEBHOOK" ]] && return
     {discord_levels_bash("$COLOR")}
     local SAFE_DETAIL=$(json_escape "$DETAIL")
@@ -788,7 +788,7 @@ def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     label = BACKUP_ENGINES[engine]["label"]
     script = _backup_script_preamble(
         label, slug, unit_base, job_sources(job), ", ".join(r["repo"] for r in restic_repos(job)),
-        job_webhook(state, job), log_dir
+        job_webhook_bash(state, job), log_dir, job_extras(state, job)
     ) + crumb_bash(engine, job) + body
     script_path = backup_script_path(engine, slug)
     script_path.write_text(script)

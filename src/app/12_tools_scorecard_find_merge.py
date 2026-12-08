@@ -177,9 +177,10 @@
             {"kind": "checkbox", "id": "on", "value": True, "label": "Daily check & alerts on"
                                                                    + (" (it's on now — untick to turn it off)" if on else "")},
         ]
-        if not self.state.get("discord_webhook"):
-            fields.append({"kind": "note", "value": "[yellow]No universal Discord webhook is set (Notifications → "
-                                                    "⚙️ Configure) — problems are only written to the journal.[/yellow]"})
+        if not default_channel(self.state):
+            fields.append({"kind": "note", "value": "[yellow]No default Discord channel is set (Notifications → "
+                                                    "💬 Discord Channels) — problems are only written to the journal."
+                                                    "[/yellow]"})
 
         def go(v: dict | None) -> None:
             if v is None or not self._prime_sudo():

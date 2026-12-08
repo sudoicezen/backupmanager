@@ -18,7 +18,6 @@ BISYNC_STATE_DIR = CONFIG_DIR / "bisync-initialized"
 SSH_DIR = HOME / ".ssh"
 
 DEFAULT_STATE = {
-    "discord_webhook": "",
     "settle_seconds": 30,
     "max_wait_seconds": 300,
     "max_concurrent_jobs": 4,

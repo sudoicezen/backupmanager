@@ -40,10 +40,9 @@
         with LazyPane(id="view-ssh-connect", classes="view-pane"):
             yield self._ssh_tabbar("view-ssh-connect")
             yield Label("Open an interactive SSH session with any host you've set up here, any rclone SFTP remote, "
-                        "or any host named in ~/.ssh/config. The app steps aside while you're connected; type "
+                        "or any host named in ~/.ssh/config: press Enter on a host to connect. The app steps aside while you're connected; type "
                         "'exit' (or press Ctrl+D) to come back.", classes="hint")
             with Horizontal(classes="toolbar"):
-                yield Button("🖥️ Connect to Selected Host", variant="success", id="btn-sshc-connect")
                 yield Button("Connect to Another Host…", variant="primary", id="btn-sshc-other")
                 yield Button("➕ Add Host…", id="btn-sshc-add")
                 yield Button("📋 Copy ssh Command", id="btn-sshc-copy")

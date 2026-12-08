@@ -877,10 +877,15 @@ def test_merged_backrest_alert_lists_every_destination(tmp_path):
     import os
     import subprocess
     plans = [_br_plan(f"p{i}", f"/repos/r{i}") for i in range(4)]
-    keep = dict(plans[0], webhook="https://example.invalid/hook", real_paths=True,
-                merged_plans=[dict(p, real_paths=True) for p in plans[1:]])
+    keep = dict(plans[0], alert="ops", real_paths=True, merged_plans=[dict(p, real_paths=True) for p in plans[1:]])
+    hook = tmp_path / "ops.url"
+    hook.write_text("https://example.invalid/hook\n")
+    BM._NOTIFY_STATE["notify"] = {"channels": ["ops"]}
     keep["merged_plans"][3 - 1]["disabled"] = True                  # p3: switched off
     t = BM.br_script(keep)
+    BM._NOTIFY_STATE.clear()
+    assert "example.invalid" not in t                               # the script reads the URL, it doesn't hold it
+    t = t.replace(str(BM.channel_file("ops")), str(hook))
     for a in (str(BM.BR_LOG_DIR), BM.BR_CACHE_DIR, str(BM.BR_SECRET_DIR)):
         t = t.replace(a, str(tmp_path / a.strip("/").replace("/", "_")))
     bin_ = tmp_path / "bin"
@@ -1991,3 +1996,43 @@ async def test_changed_files_page_and_add_host(bm):
         app.query_one("#btn-sshtab-view-ssh", bm.Button).press()       # the tab you're on: refreshes, says so
         await pilot.pause(0.2)
         assert app.current_view == "view-ssh"
+
+
+def test_old_webhooks_become_named_discord_channels(monkeypatch, tmp_path):
+    """One global URL + URLs typed into jobs → named channels in private files; jobs point at them."""
+    import subprocess
+    monkeypatch.setattr(BM, "DISCORD_CHANNELS_DIR", tmp_path / "ch")
+    monkeypatch.setattr(BM, "DEFAULT_CHANNEL_FILE", tmp_path / "ch" / "_default.url")
+    g, own = "https://discord.com/api/webhooks/1/global", "https://discord.com/api/webhooks/2/own"
+    st = {"discord_webhook": g, "notify": {},
+          "syncs": [{"id": "s1", "label": "Photos", "webhook": own}, {"id": "s2", "webhook": "off"},
+                    {"id": "s3", "webhook": ""}, {"id": "s4", "webhook": g}],
+          "restic_jobs": [], "backup_jobs": [], "backrest_jobs": [], "cfgbak_jobs": [],
+          "os_alerts": {"webhook": own}}
+    assert BM.migrate_alert_channels(st)
+    assert "discord_webhook" not in st and st["notify"]["channels"] == ["main", "photos"]
+    assert st["notify"]["default_channel"] == "main" and st["notify"]["scripts_need_update"]
+    a = [j["alert"] for j in st["syncs"]]
+    assert a == ["photos", "off", "", "main"] and st["os_alerts"]["alert"] == "photos"
+    assert not any("webhook" in j for j in st["syncs"])
+    assert (tmp_path / "ch" / "photos.url").read_text().strip() == own
+    assert (tmp_path / "ch" / "photos.url").stat().st_mode & 0o077 == 0          # only the user can read it
+    assert (tmp_path / "ch" / "_default.url").read_text().strip() == g
+    assert not BM.migrate_alert_channels(st)                                      # only once
+    assert BM.job_webhook(st, st["syncs"][0]) == own and BM.job_webhook(st, st["syncs"][2]) == g
+    assert BM.job_webhook(st, st["syncs"][1]) == "" and not BM.job_extras(st, st["syncs"][1])
+    # The scripts read the URL when they run; none is written into them.
+    for j in st["syncs"]:
+        j.update(source="/data", dest="/backup", mode="oneway", trigger="manual")
+    BM._remember_state(st)
+    t = BM.render_sync_script(st, st["syncs"][0])
+    assert own not in t and str(tmp_path / "ch" / "photos.url") in t and "send_extras" in t
+    assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    r = subprocess.run(["bash", "-c", "DISCORD_WEBHOOK=" + BM.job_webhook_bash(st, st["syncs"][2])
+                        + '; printf %s "$DISCORD_WEBHOOK"'], capture_output=True, text=True)
+    assert r.stdout == g
+    assert BM.job_webhook_bash(st, st["syncs"][1]) == '""'
+    # Removing a channel sends its jobs back to the default.
+    assert BM.remove_channel(st, "photos") == 2 and st["syncs"][0]["alert"] == ""
+    assert not (tmp_path / "ch" / "photos.url").exists()
+    BM._NOTIFY_STATE.clear()

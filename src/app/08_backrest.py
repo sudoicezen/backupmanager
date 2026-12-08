@@ -392,10 +392,12 @@
         for rid, uri in need_pw.items():
             fields.append({"kind": "input", "id": f"pw-{rid}", "password": True,
                            "label": f"Password for repository '{rid}' ({uri}):", "value": ""})
-        fields += [
-            {"kind": "input", "id": "webhook", "value": "",
-             "label": "Discord webhook for failures (optional — blank = each plan's own webhook from Backrest, "
-                      "if it had one):"},
+        af = alert_fields(self.state, None, "these plans")
+        if any(vw.get("webhook") for vw in views):
+            af[0]["options"].insert(0, ("Keep each plan's own Discord webhook from Backrest (saved as a channel)",
+                                        "_own"))
+            af[0]["value"] = "_own"
+        fields += af + [
             {"kind": "checkbox", "id": "prune", "value": True,
              "label": "Prune once a week (Sunday) — frees space after retention, like Backrest's prune schedule"},
             {"kind": "checkbox", "id": "timers", "value": True, "label": "Turn the schedules on now"},
@@ -417,7 +419,7 @@
                     return f"Plan '{c['plan_id']}' can't be migrated as is (see the warning)."
                 if not c["password"] and not c["pass_file_host"] and not v.get(f"pw-{c['repo_id']}"):
                     return f"Enter the password for repository '{c['repo_id']}'."
-            return webhook_problem(v.get("webhook", ""))
+            return None
 
         def go(v: dict | None) -> None:
             if not v:
@@ -429,7 +431,7 @@
                     c["password"] = t.strip()
                 if not c["password"]:
                     c["password"] = v.get(f"pw-{c['repo_id']}", "")
-            opts = {"webhook": v.get("webhook", "").strip(), "prune": v.get("prune", True),
+            opts = {"alert": v.get("alert", ""), "alert_extras": bool(v.get("alert_extras", True)), "prune": v.get("prune", True),
                     "timers": v.get("timers", True), "stop": v.get("stop", False),
                     "userconf": v.get("userconf", True)}
             self.set_status(f"🔐 Checking {len(chosen)} repositor{'y' if len(chosen) == 1 else 'ies'} as root…")
@@ -492,7 +494,14 @@
                 job = {k: view[k] for k in ("plan_id", "repo_id", "uri", "env", "rclone_conf", "paths", "maps",
                                             "excludes", "iexcludes", "flags", "repo_flags", "schedule", "retention",
                                             "max_unused", "check")}
-                job.update({"name": name, "host": host, "tags": tags, "webhook": opts["webhook"] or view.get("webhook", ""),
+                alert = opts["alert"]
+                if alert == "_own":
+                    own = view.get("webhook", "")
+                    alert = next((c for c in discord_channels(self.state) if channel_url(c) == own), "") if own else ""
+                    if own and not alert:
+                        alert = save_channel(self.state, f"backrest-{view['plan_id']}", own)
+                job.update({"name": name, "host": host, "tags": tags, "alert": alert,
+                            "alert_extras": opts["alert_extras"],
                             "prune_weekly": opts["prune"], "timer_enabled": opts["timers"]})
                 conf_note = ""
                 prev = json.loads(json.dumps(job))

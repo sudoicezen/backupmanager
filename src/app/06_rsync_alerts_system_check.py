@@ -196,8 +196,11 @@
             yield Checkbox("ZFS pools that aren't healthy", value=cfg["zfs"], id="osa-zfs")
             yield Label("Ignore log lines containing (comma separated, e.g. bluetooth, ACPI Error):")
             yield Input(value=cfg["ignore"], id="osa-ignore")
-            yield Label("Discord webhook for these alerts (optional — empty = the global one):")
-            yield Input(value=cfg["webhook"], placeholder="https://discord.com/api/webhooks/…", id="osa-webhook")
+            af = alert_fields(self.state, cfg, "these alerts")
+            yield Label(af[0]["label"])
+            yield Select(af[0]["options"], value=af[0]["value"], allow_blank=False, id="osa-alert")
+            yield Checkbox("Also send to email / ntfy / other services (set up on the Notifications page)",
+                           value=af[1]["value"], id="osa-extras")
             with Horizontal(classes="toolbar"):
                 yield Button("💾 Save & Apply", variant="success", id="btn-osa-save")
                 yield Button("🔍 Check Now (preview)", id="btn-osa-preview")
@@ -208,10 +211,14 @@
         active = run_systemctl_user("is-active", f"{OS_ALERTS_UNIT}.timer")[1].strip() == "active"
         parts = [f"Timer: {'[green]running[/green]' if active else '[yellow]off[/yellow]'}"]
         nc = notify_cfg(self.state)
-        others = [n for n, k in (("ntfy", "ntfy_url"), ("Gotify", "gotify_url"), ("email", "email_to")) if nc.get(k)]
-        if not (cfg["webhook"] or self.state.get("discord_webhook")):
+        others = [n for n, k in (("ntfy", "ntfy_url"), ("Gotify", "gotify_url"), ("email", "email_to")) if nc.get(k)
+                  and job_extras(self.state, cfg)]
+        sel = self.query_one("#osa-alert", Select)
+        af = alert_fields(self.state, cfg)[0]
+        self._when_mounted(sel, lambda: (sel.set_options(af["options"]), setattr(sel, "value", af["value"])))
+        if not job_channel(self.state, cfg):
             parts.append(f"sent to: {', '.join(others)}" if others else
-                         "[yellow]nowhere to send them yet — a Discord webhook here, or 🔔 Notifications[/yellow]")
+                         "[yellow]nowhere to send them yet — set up a channel under 🔔 Notifications[/yellow]")
         elif others:
             parts.append(f"also sent to: {', '.join(others)}")
         if cfg["journal"] and not journal_readable():
@@ -224,17 +231,14 @@
         if not disk.isdigit() or not 0 <= int(disk) <= 100:
             self.set_status("Disk threshold must be a number from 0 to 100.")
             return None
-        hook = self.query_one("#osa-webhook", Input).value.strip()
-        bad = webhook_problem(hook) if hook.lower() != "off" else "Use the global webhook by leaving this empty."
-        if hook and bad:
-            self.set_status(f"⚠️ {bad}")
-            return None
         return {"enabled": self.query_one("#osa-enabled", Checkbox).value,
                 "interval": int(str(self.query_one("#osa-interval", Select).value)),
                 "journal": self.query_one("#osa-journal", Checkbox).value,
                 "failed_units": self.query_one("#osa-units", Checkbox).value,
                 "disk_pct": int(disk), "zfs": self.query_one("#osa-zfs", Checkbox).value,
-                "ignore": self.query_one("#osa-ignore", Input).value.strip(), "webhook": hook}
+                "ignore": self.query_one("#osa-ignore", Input).value.strip(),
+                "alert": str(self.query_one("#osa-alert", Select).value),
+                "alert_extras": self.query_one("#osa-extras", Checkbox).value}
 
     def _handle_osalerts_button(self, bid: str) -> bool:
         if not bid.startswith("btn-osa-"):
@@ -249,8 +253,8 @@
             self.set_status(("✅ " if ok else "⚠️ ") + msg)
             self.refresh_osalerts_page()
         elif bid in ("btn-osa-preview", "btn-osa-test"):
-            if bid == "btn-osa-test" and not (cfg["webhook"] or self.state.get("discord_webhook")):
-                self.set_status("Set a Discord webhook first (here, or the global one in Global Sync Settings).")
+            if bid == "btn-osa-test" and not job_channel(self.state, cfg):
+                self.set_status("Pick a Discord channel first (add one under 🔔 Notifications › 💬 Discord Channels).")
                 return True
             self.state["os_alerts"] = cfg
             save_state(self.state)

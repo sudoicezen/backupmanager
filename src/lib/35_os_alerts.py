@@ -3,11 +3,11 @@ OS_ALERTS_UNIT = "backupmanager-os-alerts"
 OS_ALERTS_SCRIPT = SCRIPTS_DIR / "os-alerts.sh"
 OS_ALERTS_STATE = CONFIG_DIR / "os-alerts"
 OS_ALERTS_DEFAULTS = {"enabled": False, "interval": 15, "journal": True, "failed_units": True, "disk_pct": 90,
-                      "zfs": True, "ignore": "", "webhook": ""}
+                      "zfs": True, "ignore": "", "alert": "", "alert_extras": True}
 
 OS_ALERTS_TEMPLATE = r"""#!/usr/bin/env bash
 # backupmanager: OS error alerts to Discord (generated — change it on System → OS Error Alerts)
-WEBHOOK="@@WEBHOOK@@"
+WEBHOOK=@@WEBHOOK@@
 @@BMTAG@@
 STATE_DIR="@@STATE_DIR@@"
 CHECK_JOURNAL=@@JOURNAL@@
@@ -92,7 +92,7 @@ if [[ -n "$WEBHOOK" ]]; then
     curl -fsS -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" "$WEBHOOK" >/dev/null
 fi
 # ntfy / Gotify / email too (whatever is set up under Notifications)
-[[ -f "@@BMBIN@@" ]] && "@@BMPY@@" "@@BMBIN@@" --notify "🚨 OS alert on $HOST" 15158332 "$TEXT" "OS error alerts" "$HOST" >/dev/null 2>&1
+@@EXTRAS@@[[ -f "@@BMBIN@@" ]] && "@@BMPY@@" "@@BMBIN@@" --notify "🚨 OS alert on $HOST" 15158332 "$TEXT" "OS error alerts" "$HOST" >/dev/null 2>&1
 exit 0
 """
 
@@ -109,10 +109,9 @@ def journal_readable() -> bool:
 
 def write_os_alerts_script(state: dict) -> Path:
     cfg = os_alerts_settings(state)
-    webhook = (state.get("discord_webhook", "") if notify_forced(state)
-               else (cfg["webhook"] or state.get("discord_webhook", ""))).strip()
     ignore = "|".join(p.strip() for p in cfg["ignore"].split(",") if p.strip())
-    script = (OS_ALERTS_TEMPLATE.replace("@@WEBHOOK@@", _bash_dq(webhook))
+    script = (OS_ALERTS_TEMPLATE.replace("@@WEBHOOK@@", job_webhook_bash(state, cfg))
+              .replace("@@EXTRAS@@", "" if job_extras(state, cfg) else "false && ")
               .replace("@@BMTAG@@", bm_tag_bash("OS error alerts", "system journal & disks"))
               .replace("@@STATE_DIR@@", _bash_dq(str(OS_ALERTS_STATE)))
               .replace("@@JOURNAL@@", "1" if cfg["journal"] else "0")
@@ -141,10 +140,10 @@ def apply_os_alerts(state: dict) -> tuple[bool, str]:
         run_systemctl_user("daemon-reload")
         return True, "OS error alerts are off."
     nc = notify_cfg(state)
-    if not ((cfg["webhook"] or state.get("discord_webhook", "")).strip() or nc.get("ntfy_url") or
-            nc.get("gotify_url") or nc.get("email_to") or notify_secrets().get("webhook_url")):
-        return False, ("Set up somewhere to send them first: a Discord webhook (here, or the global one), or ntfy / "
-                       "Gotify / email under 🔔 Notifications.")
+    if not (job_channel(state, cfg) or (job_extras(state, cfg) and (
+            nc.get("ntfy_url") or nc.get("gotify_url") or nc.get("email_to") or notify_secrets().get("webhook_url")))):
+        return False, ("Set up somewhere to send them first: a Discord channel or ntfy / Gotify / email under "
+                       "🔔 Notifications — and pick it here.")
     write_os_alerts_script(state)
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     service.write_text(f"""[Unit]
@@ -171,22 +170,219 @@ WantedBy=timers.target
 
 _NOTIFY_STATE: dict = {}      # the loaded settings, for script builders that only get a job
 
+# --- 💬 Discord channels: named webhooks, set up once on the Notifications page ---
+# Each channel's webhook URL lives in its own private file (mode 0600) that the generated scripts read when they
+# run — the URL is never written into a script. _default.url is a copy of the default channel's URL: jobs set to
+# "use the default" read that one, so changing the default (or a channel's URL) needs no script rewrites.
+DISCORD_CHANNELS_DIR = CONFIG_DIR / "discord-channels"
+DEFAULT_CHANNEL_FILE = DISCORD_CHANNELS_DIR / "_default.url"
+ALERT_JOB_KINDS = (("syncs", "Sync job"), ("restic_jobs", "Restic backup"), ("backup_jobs", "Backup job"),
+                   ("backrest_jobs", "Backrest plan"), ("cfgbak_jobs", "Config backup"))
 
-def notify_forced(state: dict | None = None) -> bool:
-    """🔒 Universal override: every system sends to the one global webhook; jobs' own webhooks are ignored."""
+
+def channel_slug(name: str) -> str:
+    """A channel's name: lower case letters, digits, - and _ (it's also its file name)."""
+    return re.sub(r"[^a-z0-9_-]+", "-", (name or "").strip().lower().lstrip("#")).strip("-_")[:40]
+
+
+def discord_channels(state: dict | None = None) -> list[str]:
     st = state if state is not None else _NOTIFY_STATE
-    return bool((st.get("notify") or {}).get("force_global")) and bool((st.get("discord_webhook") or "").strip())
+    return [c for c in (st.get("notify") or {}).get("channels") or [] if c]
+
+
+def default_channel(state: dict | None = None) -> str:
+    st = state if state is not None else _NOTIFY_STATE
+    d = (st.get("notify") or {}).get("default_channel", "")
+    return d if d in discord_channels(st) else ""
+
+
+def channel_file(name: str) -> Path:
+    return DISCORD_CHANNELS_DIR / f"{channel_slug(name)}.url"
+
+
+def channel_url(name: str) -> str:
+    try:
+        return channel_file(name).read_text().strip() if name else ""
+    except OSError:
+        return ""
+
+
+def _write_private(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        path.parent.chmod(0o700)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text.strip() + "\n")
+
+
+def write_default_channel_file(state: dict) -> None:
+    """Keep _default.url in step with the default channel (absent = no default: those jobs send no Discord)."""
+    url = channel_url(default_channel(state))
+    if url:
+        _write_private(DEFAULT_CHANNEL_FILE, url)
+    else:
+        DEFAULT_CHANNEL_FILE.unlink(missing_ok=True)
+
+
+def save_channel(state: dict, name: str, url: str) -> str:
+    """Add a channel (or change its URL). Returns its name."""
+    name = channel_slug(name)
+    _write_private(channel_file(name), url)
+    n = state.setdefault("notify", {})
+    if name not in (n.get("channels") or []):
+        n["channels"] = list(n.get("channels") or []) + [name]
+    if not default_channel(state):
+        n["default_channel"] = name          # the first channel becomes the default
+    write_default_channel_file(state)
+    _remember_state(state)
+    return name
+
+
+def remove_channel(state: dict, name: str) -> int:
+    """Forget a channel; jobs that sent to it go back to the default. Returns how many jobs that was."""
+    n = state.setdefault("notify", {})
+    n["channels"] = [c for c in n.get("channels") or [] if c != name]
+    if n.get("default_channel") == name:
+        n["default_channel"] = ""
+    channel_file(name).unlink(missing_ok=True)
+    moved = 0
+    for _key, _label, j in alert_targets(state):
+        if j.get("alert") == name:
+            j["alert"] = ""
+            moved += 1
+    write_default_channel_file(state)
+    _remember_state(state)
+    return moved
+
+
+def alert_targets(state: dict) -> list[tuple[str, str, dict]]:
+    """Everything that can send alerts: (state key, kind label, the job's settings)."""
+    out = [(key, label, j) for key, label in ALERT_JOB_KINDS for j in state.get(key, [])]
+    if state.get("os_alerts"):
+        out.append(("os_alerts", "OS error alerts", state["os_alerts"]))
+    return out
+
+
+def job_channel(state: dict, job: dict) -> str:
+    """The Discord channel a job sends to ('' = none): its own pick, else the default. 'off' = no alerts."""
+    a = (job.get("alert") or "").strip()
+    if a == "off":
+        return ""
+    if a and a in discord_channels(state):
+        return a
+    return default_channel(state)
 
 
 def job_webhook(state: dict, job: dict) -> str:
-    """A job's own Discord webhook if it has one; 'off' silences that job; otherwise the global one. With the
-    universal override on, always the global one."""
-    if notify_forced(state):
-        return state.get("discord_webhook", "").strip()
-    own = (job.get("webhook") or "").strip()
-    if own.lower() == "off":
-        return ""
-    return own or state.get("discord_webhook", "")
+    """The webhook URL a job's alerts go to right now (for alerts sent from Python)."""
+    return channel_url(job_channel(state, job))
+
+
+def job_webhook_bash(state: dict, job: dict) -> str:
+    """For a generated script: reads the channel's URL from its private file when the script runs."""
+    a = (job.get("alert") or "").strip()
+    if a == "off":
+        return '""'
+    f = channel_file(a) if a and a in discord_channels(state) else DEFAULT_CHANNEL_FILE
+    return f'"$(cat {shlex.quote(str(f))} 2>/dev/null)"'
+
+
+def default_webhook(state: dict | None = None) -> str:
+    return channel_url(default_channel(state))
+
+
+def default_webhook_bash() -> str:
+    return f'"$(cat {shlex.quote(str(DEFAULT_CHANNEL_FILE))} 2>/dev/null)"'
+
+
+def job_extras(state: dict, job: dict) -> bool:
+    """Does this job also send to email / ntfy / Gotify / Apprise / the JSON webhook?"""
+    return (job.get("alert") or "") != "off" and job.get("alert_extras", True) is not False
+
+
+def alert_choice_label(state: dict, job: dict) -> str:
+    a = (job.get("alert") or "").strip()
+    if a == "off":
+        return "🔕 off"
+    ch = job_channel(state, job)
+    where = f"#{ch}" if ch else "no Discord"
+    return (where if a and a in discord_channels(state) else f"default ({where})") + \
+        (" + other services" if job_extras(state, job) else "")
+
+
+def alert_options(state: dict) -> list[tuple[str, str]]:
+    d = default_channel(state)
+    return ([(f"Use the default ({'#' + d if d else 'no Discord channel yet'})", ""), ("🔕 Off — no alerts", "off")]
+            + [(f"💬 Discord #{c}", c) for c in discord_channels(state)])
+
+
+def alert_fields(state: dict, job: dict | None, what: str = "this job") -> list[dict]:
+    """The two form fields every job editor shows: where its alerts go."""
+    job = job or {}
+    cur = job.get("alert", "")
+    return [
+        {"kind": "select", "id": "alert", "label": f"Alerts for {what} (Discord channels are set up on "
+                                                   "🔔 Notifications › 💬 Discord Channels):",
+         "options": alert_options(state), "value": cur if cur in ("", "off") + tuple(discord_channels(state)) else ""},
+        {"kind": "checkbox", "id": "alert_extras", "value": job.get("alert_extras", True) is not False,
+         "label": "Also send to email / ntfy / other services — the ones set up on the Notifications page"},
+    ]
+
+
+def apply_alert_values(job: dict, v: dict) -> None:
+    job["alert"] = str(v.get("alert") or "")
+    job["alert_extras"] = bool(v.get("alert_extras", True))
+    job.pop("webhook", None)
+
+
+def migrate_alert_channels(state: dict) -> bool:
+    """Older versions: one global webhook URL plus raw URLs per job. Turn them into named channels once (the
+    URLs move into the private channel files) and point each job at its channel. True = something changed."""
+    n = state.setdefault("notify", {})
+    chans = n.setdefault("channels", [])
+    by_url = {channel_url(c): c for c in chans}
+    changed = False
+
+    def name_for(url: str, want: str) -> str:
+        if url in by_url:
+            return by_url[url]
+        base = channel_slug(want) or "channel"
+        name, i = base, 2
+        while name in chans:
+            name, i = f"{base}-{i}", i + 1
+        _write_private(channel_file(name), url)
+        chans.append(name)
+        by_url[url] = name
+        return name
+
+    g = (state.pop("discord_webhook", "") or "").strip()
+    if g.startswith("http"):
+        nm = name_for(g, "main")
+        if not n.get("default_channel"):
+            n["default_channel"] = nm
+        changed = True
+    forced = bool(n.pop("force_global", False))
+    for _key, _label, j in alert_targets(state):
+        for m in [j] + list(j.get("merged_plans") or []):
+            if "webhook" not in m:
+                continue
+            w = (m.pop("webhook") or "").strip()
+            changed = True
+            if m is not j:
+                continue
+            if forced:
+                j["alert"] = ""
+            elif w.lower() == "off":
+                j["alert"] = "off"
+            elif w.startswith("http"):
+                j["alert"] = name_for(w, j.get("label") or j.get("name") or j.get("id") or "job")
+            else:
+                j.setdefault("alert", "")
+    if changed:
+        n["scripts_need_update"] = True         # the app rewrites the scripts so the URLs leave them
+        write_default_channel_file(state)
+    return changed
 
 
 def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
@@ -241,31 +437,12 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
     return notes
 
 
-def clear_job_webhooks(state: dict) -> int:
-    """🧹 Remove every job's own Discord webhook (they then use the global one)."""
-    n = 0
-    for key in ("syncs", "restic_jobs", "backup_jobs", "backrest_jobs", "cfgbak_jobs"):
-        for j in state.get(key, []):
-            if (j.get("webhook") or "").strip():
-                j["webhook"] = ""
-                n += 1
-    osa = state.get("os_alerts") or {}
-    if (osa.get("webhook") or "").strip():
-        osa["webhook"] = ""
-        n += 1
-    return n
-
-
-WEBHOOK_FIELD_HINT = ("Discord webhook for this job only (optional): empty = the global webhook from Global Sync "
-                      "Settings, 'off' = no Discord messages for this job.")
-
-
 def webhook_problem(value: str) -> str | None:
     v = (value or "").strip()
-    if not v or v.lower() == "off":
+    if not v:
         return None
     if not re.match(r"^https://(discord(app)?\.com|ptb\.discord\.com|canary\.discord\.com)/api/webhooks/\d+/\S+$", v):
-        return "That doesn't look like a Discord webhook URL (https://discord.com/api/webhooks/…), or type 'off'."
+        return "That doesn't look like a Discord webhook URL (https://discord.com/api/webhooks/…)."
     return None
 
 

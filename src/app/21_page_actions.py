@@ -17,8 +17,7 @@
              "value": "\n".join(f"{m['host']}:{m['snap']}" for m in job.get("maps", []))},
             {"kind": "input", "id": "excludes", "label": "Excludes (comma separated):",
              "value": ", ".join(job.get("excludes", []))},
-            {"kind": "input", "id": "webhook", "label": "Discord webhook for failures (optional):",
-             "value": job.get("webhook", "")},
+            *alert_fields(self.state, job, "this plan"),
             {"kind": "checkbox", "id": "prune", "value": job.get("prune_weekly", True), "label": "Prune weekly (Sunday)"},
         ]
         if len(br_dests(job)) > 1:
@@ -44,7 +43,7 @@
                 g = path_guard(m["container"])
                 if g and m["container"] not in ("/mnt", "/srv", "/media", "/opt"):
                     return f"{m['container']}: {g}."
-            return webhook_problem(v.get("webhook", ""))
+            return None
 
         def go(v: dict | None) -> None:
             if not v or not self._prime_sudo():
@@ -57,7 +56,7 @@
             maps, _ = parse_mappings(v["maps"])
             job["maps"] = [{"host": m["host"], "snap": m["container"]} for m in maps]
             job["excludes"] = [e.strip() for e in v["excludes"].split(",") if e.strip()]
-            job["webhook"] = v.get("webhook", "").strip()
+            apply_alert_values(job, v)
             job["prune_weekly"] = bool(v["prune"])
             if len(br_dests(job)) > 1:
                 for i, d in enumerate(br_dests(job)):

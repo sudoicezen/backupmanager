@@ -495,8 +495,7 @@
                     "view-syscheck", "view-updates"}
     COMPACT_MIN = 3      # pages with at least this many toolbar buttons get an Actions menu
     COMPACT_PIN = 0      # buttons kept on the page next to ≡ Actions — none: pages are for monitoring
-    COMPACT_PINNED: dict[str, list[str]] = {"view-lab": ["btn-lab-up", "btn-lab-open"],
-                                            "view-ssh-connect": ["btn-sshc-connect", "btn-sshc-add"]}
+    COMPACT_PINNED: dict[str, list[str]] = {"view-lab": ["btn-lab-up", "btn-lab-open"]}
 
     def _compact_toolbars(self) -> None:
         """Keep each busy page tidy: a ≡ Actions… button opens a grouped menu with the less-used buttons.
@@ -1823,8 +1822,6 @@
 
         # --- SETTINGS ---
         elif bid == "btn-save-settings":
-            self.state["discord_webhook"] = self.query_one("#cfg-webhook", Input).value.strip()
-            _remember_state(self.state)
             try:
                 self.state["settle_seconds"] = int(self.query_one("#cfg-settle", Input).value)
                 self.state["max_wait_seconds"] = int(self.query_one("#cfg-maxwait", Input).value)

@@ -361,6 +361,22 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.64
+
+- **Alerts are set up in one place: named Discord channels.** 🔔 Notifications › **💬 Discord Channels** —
+  add each Discord channel you want alerts in (its webhook) under a short name such as `backups` or `urgent`;
+  one is the ⭐ default. **📋 Who Alerts Where** lists every job (syncs, backups, Backrest plans, config
+  backups, OS alerts): *use the default*, *off*, or its own channel — and whether it also goes to email / ntfy /
+  Apprise. Each job's editor has the same two settings. Gone: the webhook box in Global Sync Settings, the
+  per-job URL boxes, and the "override" and "clear" options.
+- Webhook addresses are no longer written into the scripts: they're kept in private files
+  (`~/.config/backupmanager/discord-channels/`) that the scripts read when they run, so changing the default
+  or a channel's address works at once. Your old webhooks move over by themselves (the global one becomes
+  `#main`, a job's own one becomes a channel named after the job) and your scripts are rewritten once.
+- **Sync jobs can now alert email / ntfy / Gotify / Apprise too**, not only Discord (root cron syncs: Discord only).
+- **SSH › Sessions & Remote Systems:** the *Connect to Selected Host* button is gone (press Enter on a host),
+  and ➕ Add Host moved into ≡ Actions.
+
 ### 2026.12.08.63
 
 - **SSH: ➕ Add Host moved to ≡ Actions.** The 🔑 Hosts & Keys page no longer shows it as a separate button;

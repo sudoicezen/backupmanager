@@ -1091,8 +1091,8 @@ class BackupManagerApp(App):
                 yield DataTable(id="active-jobs-table")
 
             with LazyPane(id="view-settings", classes="view-pane"):
-                yield Label("Discord Webhook URL (leave blank to disable):")
-                yield Input(value=self.state["discord_webhook"], id="cfg-webhook")
+                yield Label("[dim]Discord and other alerts: 🔔 Notifications (💬 Discord Channels, 📋 Who Alerts "
+                            "Where).[/dim]")
                 yield Label("Default wait after the last local change before syncing, seconds (jobs can override):")
                 yield Input(value=str(self.state["settle_seconds"]), id="cfg-settle")
                 yield Label("Default 'sync anyway after' while files keep changing, seconds (jobs can override):")
@@ -1455,8 +1455,12 @@ class BackupManagerApp(App):
                     yield Button("🔄 Refresh", id="btn-mod-refresh")
                 yield DataTable(id="mods-table")
             with LazyPane(id="view-notify", classes="view-pane"):
-                yield Label("Notifications for backup failures, overdue backups and a weekly summary.", classes="hint")
+                yield Label("Notifications for backup failures, overdue backups and a weekly summary. Add your "
+                            "Discord channels once (💬), then choose per job where its alerts go (📋) — or let "
+                            "them all use the default channel.", classes="hint")
                 with Horizontal(classes="toolbar"):
+                    yield Button("💬 Discord Channels…", variant="success", id="btn-notify-channels")
+                    yield Button("📋 Who Alerts Where…", variant="primary", id="btn-notify-routes")
                     yield Button("⚙️ Configure…", variant="primary", id="btn-notify-config")
                     yield Button("🧪 Send Test", id="btn-notify-test")
                     yield Button("📰 Send Summary Now", id="btn-notify-digest")
@@ -1503,6 +1507,7 @@ class BackupManagerApp(App):
         self.module_row_menus["act-table"] = self._act_row_menu
         self.module_row_menus["fh-table"] = self._fh_row_menu
         self._fh_settings_sync()
+        self.set_timer(3, self._alerts_scripts_update)   # after the move to named Discord channels (once)
         self.module_row_menus["doctor-table"] = self._doctor_row_menu
         self.module_row_menus["fleet-table"] = self._fleet_row_menu
         self.module_row_menus["ff-table"] = self._ff_row_menu
@@ -1754,7 +1759,7 @@ class BackupManagerApp(App):
                 deps.append("cron")
             if "cron-root" in trig:
                 deps.append("sudo")
-        if not self.state.get("discord_webhook"):
+        if not discord_channels(self.state):
             deps = [d for d in deps if d != "curl"]  # only used for Discord notifications
         if view_id == "view-restic":
             # A restic repo on an rclone remote or sftp needs those tools too.
@@ -1782,7 +1787,7 @@ class BackupManagerApp(App):
                         deps.append(comp_dep)
                     if j.get("encrypt"):
                         deps.append("gpg")
-            if self.state.get("discord_webhook"):
+            if discord_channels(self.state):
                 deps.append("curl")
         if view_id == "view-clonezilla" and any(is_rclone_remote(l) for l in self.state.get("clonezilla_locations", [])):
             deps += ["rclone", "fuse"]

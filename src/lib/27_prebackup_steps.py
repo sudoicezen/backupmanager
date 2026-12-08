@@ -492,12 +492,8 @@ def check_script(kind: str, job: dict, state: dict) -> str:
     c = job.get("check") or {}
     pct = max(0, min(100, int(c.get("percent", 5) or 0)))
     base = check_unit_base(kind, job)
-    if kind == "backrest":
-        log_dir, webhook = BR_LOG_DIR, (state.get("discord_webhook", "") if notify_forced(state)
-                                        else job.get("webhook", ""))
-    else:
-        log_dir = RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind)
-        webhook = job_webhook(state, job)
+    log_dir = BR_LOG_DIR if kind == "backrest" else RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind)
+    webhook = job_webhook_bash(state, job)
     head = [
         "#!/usr/bin/env bash",
         f"# backupmanager: repository check for {kind} job '{job['name']}'",
@@ -505,7 +501,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         f"LOG_DIR={q(str(log_dir))}; mkdir -p \"$LOG_DIR\"",
         f"LOG=\"$LOG_DIR/check-{job_stem(kind, job)}-$(date +%Y-%m-%d_%H-%M-%S).log\"",
         "exec > >(tee -a \"$LOG\") 2>&1",
-        f"WEBHOOK={q(webhook or '')}",
+        f"WEBHOOK={webhook}",
         bm_tag_bash("Repository check", f"{kind} {job['name']}"),
         "notify() { [ -z \"$WEBHOOK\" ] && return 0; command -v curl >/dev/null || return 0;",
         "  curl -s -m 20 -H 'Content-Type: application/json' -X POST \"$WEBHOOK\" "

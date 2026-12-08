@@ -452,7 +452,7 @@ def check_runtime_environment(view_id: str | None = None) -> list[str]:
 
 def _remember_state(state: dict) -> dict:
     _NOTIFY_STATE.clear()
-    _NOTIFY_STATE.update({"notify": state.get("notify") or {}, "discord_webhook": state.get("discord_webhook", "")})
+    _NOTIFY_STATE.update({"notify": state.get("notify") or {}})
     return state
 
 
@@ -465,6 +465,9 @@ def load_state() -> dict:
                 if "mode" not in s:
                     s["mode"] = "oneway"
             normalize_sync_jobs(data)
+            if migrate_alert_channels(data):     # old single webhook / per-job URLs → named Discord channels
+                with contextlib.suppress(OSError):
+                    save_state(data)
             return _remember_state(data)
         except json.JSONDecodeError:
             # Keep the broken file instead of silently overwriting it on the next save

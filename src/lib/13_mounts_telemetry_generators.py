@@ -748,7 +748,7 @@ def parse_existing_sync_script(script_path: Path) -> dict | None:
     parsed: dict = {"syncs": []}
 
     wh = re.search(r'^DISCORD_WEBHOOK="((?:[^"\\]|\\.)*)"', text, re.MULTILINE)
-    if wh:
+    if wh and _bash_undq(wh.group(1)).startswith("https://"):
         parsed["discord_webhook"] = _bash_undq(wh.group(1))
 
     for key, var in (
@@ -862,8 +862,8 @@ def scan_existing_services(state: dict) -> dict:
         parsed_script = parse_existing_sync_script(sp)
         if not parsed_script:
             continue
-        if not state.get("discord_webhook") and parsed_script.get("discord_webhook"):
-            state["discord_webhook"] = parsed_script["discord_webhook"]
+        if not discord_channels(state) and parsed_script.get("discord_webhook"):
+            save_channel(state, "main", parsed_script["discord_webhook"])
         for k in ("settle_seconds", "max_wait_seconds", "max_concurrent_jobs", "bisync_poll_seconds"):
             if k in parsed_script and state.get(k) == DEFAULT_STATE[k]:
                 state[k] = parsed_script[k]
@@ -946,11 +946,11 @@ def audit_sync_setup(state: dict) -> list[dict]:
         findings.append({"severity": "HIGH", "issue": "Scheduled sync jobs exist, but no cron daemon is running.",
                          "fix": "Start it: sudo systemctl enable --now cron (Debian/Ubuntu) or crond (Fedora/Arch)."})
 
-    if not state.get("discord_webhook"):
+    if not default_channel(state):
         findings.append({
             "severity": "LOW",
-            "issue": "Discord webhook URL is empty (sync errors & missing-drive alerts won't notify you).",
-            "fix": "Configure a Discord webhook URL in Global Sync Settings.",
+            "issue": "No default Discord channel (sync errors & missing-drive alerts won't notify you).",
+            "fix": "Add one under 🔔 Notifications › 💬 Discord Channels.",
         })
 
     if state.get("settle_seconds", 30) < 10:

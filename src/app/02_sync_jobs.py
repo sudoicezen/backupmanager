@@ -471,7 +471,6 @@
 
         self._update_sync_summary_label()
 
-        self.query_one("#cfg-webhook", Input).value = self.state.get("discord_webhook", "")
         self.query_one("#cfg-settle", Input).value = str(self.state.get("settle_seconds", 30))
         self.query_one("#cfg-maxwait", Input).value = str(self.state.get("max_wait_seconds", 300))
         self.query_one("#cfg-bisync-poll", Input).value = str(self.state.get("bisync_poll_seconds", 900))

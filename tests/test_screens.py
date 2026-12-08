@@ -1818,3 +1818,38 @@ async def test_wireguard_is_a_built_module(bm):
         finally:
             bm.NS_LOADED.add("wireguard")
         assert app._ns_page_ready("view-wg")
+
+
+async def test_form_browse_with_notes_and_scan_select(bm):
+    """Regression (2026.12.07.56): Browse… crashed on forms with a note field (no 'id'), and the network scan /
+    sync / copy dialogs crashed on any dropdown change because they used FormModal's self.fields."""
+    import inspect
+    for name, cls in vars(bm).items():
+        if isinstance(cls, type) and issubclass(cls, bm.ModalScreen) and cls is not bm.FormModal:
+            src = inspect.getsource(cls) if cls.__module__ == bm.__name__ else ""
+            assert "self.fields" not in src or "self.fields =" in src, f"{name} uses self.fields it never sets"
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        fields = [{"kind": "note", "value": "a note"},
+                  {"kind": "select", "id": "pick", "label": "Pick", "options": [("A", "a"), ("B", "b")],
+                   "value": "a", "fill": {"b": {"key_file": "~/.ssh/other"}}},
+                  {"kind": "input", "id": "key_file", "label": "Key", "value": "", "browse": "file"}]
+        app.push_screen(bm.FormModal("Test", fields, "OK"))
+        await pilot.pause(0.2)
+        app.screen.query_one("#f-pick", bm.Select).value = "b"
+        await pilot.pause(0.2)
+        assert app.screen.query_one("#f-key_file", bm.Input).value == "~/.ssh/other"
+        app.screen.query_one("#f-key_file-browse", bm.Button).press()
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, bm.FolderBrowserModal)
+        app.pop_screen()
+        app.pop_screen()
+        await pilot.pause(0.1)
+        app.push_screen(bm.NetworkScanModal())
+        await pilot.pause(0.2)
+        app.screen.query_one("#ns-port-choice", bm.Select).value = bm.CUSTOM_CHOICE
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, bm.NetworkScanModal)
+        assert not app.screen.query_one("#ns-custom-port-row").has_class("hidden")

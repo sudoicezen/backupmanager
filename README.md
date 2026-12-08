@@ -361,6 +361,12 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.07.60
+
+- **Fixed crashes in several dialogs.** Changing a dropdown in *Find SSH Hosts on Your Network*, the sync job
+  dialog or the copy dialog closed the app, and so did 📂 Browse… for the SSH key file when setting up an SFTP
+  remote. Both came from 2026.12.07.56 and are fixed; a new test covers them.
+
 ### 2026.12.07.59
 
 - **WireGuard is now a module too.** The WireGuard pages (tunnels, devices, deploy, routing) moved out of

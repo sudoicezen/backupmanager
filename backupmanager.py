@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.07.59"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.07.60"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -22990,13 +22990,6 @@ class SyncJobModal(ModalScreen[dict | None]):
 
     def on_select_changed(self, event: Select.Changed) -> None:
         event.stop()
-        f = next((f for f in self.fields if f["kind"] == "select" and event.select.id == f"f-{f['id']}"), None)
-        if f and f.get("fill") and event.value != Select.BLANK:
-            for fid, val in (f["fill"].get(str(event.value)) or {}).items():
-                try:
-                    self.query_one(f"#f-{fid}", Input).value = str(val)
-                except Exception:
-                    pass
         sid = event.select.id or ""
         if sid in ("s-src-kind", "s-dst-kind"):
             key = sid.split("-")[1]
@@ -23309,13 +23302,6 @@ class NetworkScanModal(ModalScreen[dict | None]):
 
     def on_select_changed(self, event: Select.Changed) -> None:
         event.stop()
-        f = next((f for f in self.fields if f["kind"] == "select" and event.select.id == f"f-{f['id']}"), None)
-        if f and f.get("fill") and event.value != Select.BLANK:
-            for fid, val in (f["fill"].get(str(event.value)) or {}).items():
-                try:
-                    self.query_one(f"#f-{fid}", Input).value = str(val)
-                except Exception:
-                    pass
         if event.select.id == "ns-net":
             custom = event.value == CUSTOM_CHOICE
             self.query_one("#ns-custom-net-row").set_class(not custom, "hidden")
@@ -23522,13 +23508,6 @@ class CopyModal(ModalScreen[dict | None]):
 
     def on_select_changed(self, event: Select.Changed) -> None:
         event.stop()
-        f = next((f for f in self.fields if f["kind"] == "select" and event.select.id == f"f-{f['id']}"), None)
-        if f and f.get("fill") and event.value != Select.BLANK:
-            for fid, val in (f["fill"].get(str(event.value)) or {}).items():
-                try:
-                    self.query_one(f"#f-{fid}", Input).value = str(val)
-                except Exception:
-                    pass
         side = "src" if event.select.id == "cp-src-kind" else "dst" if event.select.id == "cp-dst-kind" else ""
         if not side:
             return
@@ -23982,7 +23961,7 @@ class FormModal(ModalScreen[dict | None]):
 
     def on_select_changed(self, event: Select.Changed) -> None:
         event.stop()
-        f = next((f for f in self.fields if f["kind"] == "select" and event.select.id == f"f-{f['id']}"), None)
+        f = next((f for f in self.fields if f.get("kind") == "select" and event.select.id == f"f-{f.get('id')}"), None)
         if f and f.get("fill") and event.value != Select.BLANK:
             for fid, val in (f["fill"].get(str(event.value)) or {}).items():
                 try:
@@ -24006,7 +23985,7 @@ class FormModal(ModalScreen[dict | None]):
             return
         if bid.startswith("f-") and bid.endswith("-browse"):
             inp = self.query_one(f"#{bid[:-7]}", Input)
-            f = next((f for f in self.fields if f"f-{f['id']}" == bid[:-7]), {})
+            f = next((f for f in self.fields if f"f-{f.get('id')}" == bid[:-7]), {})
             typed = os.path.expanduser(inp.value.strip())
             start = (os.path.dirname(typed) if typed and os.path.isdir(os.path.dirname(typed))
                      else os.path.expanduser(f.get("browse_start") or "~"))
@@ -24018,7 +23997,7 @@ class FormModal(ModalScreen[dict | None]):
             self.app.push_screen(FolderBrowserModal(LOCAL_SOURCE, "Local disk", start, title="📄 Choose a File",
                                                     files=True), chosen)
             return
-        btn = next((f for f in self.fields if f["kind"] == "button" and bid == f"f-{f['id']}"), None)
+        btn = next((f for f in self.fields if f.get("kind") == "button" and bid == f"f-{f.get('id')}"), None)
         if btn:
             btn["on_press"](self)
             return

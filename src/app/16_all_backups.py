@@ -96,6 +96,7 @@
                       ("♻️ Restore…", lambda: self._hub_goto(r, rest))]
             if kind != "backrest":
                 items.append(("🗂️ Destinations…", lambda: self._hub_goto(r, dests)))
+                items.append(("🧷 .sync markers — check, make or re-establish…", lambda: self._job_markers(kind, job)))
             if (kind == "restic" and len(restic_repos(job)) > 1) or (kind == "backrest" and job.get("merged_plans")):
                 items.append(("✂️ Split a destination off into its own job…", lambda: self._split_job(kind, job)))
             if kind in ("restic", "borg", "kopia", "backrest"):

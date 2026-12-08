@@ -1076,6 +1076,7 @@ class BackupManagerApp(App):
                     yield Button("🔄 Restart Selected Real-time Job", variant="primary", id="btn-restart-sync")
                     yield Button("📜 View Script", id="btn-sync-viewscript")
                     yield Button("🔍 Re-check Markers", id="btn-sync-checkmarkers")
+                    yield Button("🧷 .sync Markers of the Job…", id="btn-sync-jobmarkers")
                     yield Button("🛟 Lost .sync Markers…", variant="warning", id="btn-sync-lost")
                 with Horizontal(classes="toolbar"):
                     yield Button("📋 Copy Files…", variant="success", id="btn-copy-files")
@@ -1125,6 +1126,7 @@ class BackupManagerApp(App):
                     yield Button("Prune Now", variant="warning", id="btn-prune-restic")
                     yield Button("Restore…", variant="warning", id="btn-restic-restore")
                     yield Button("🗂️ Destinations…", variant="primary", id="btn-restic-dests")
+                    yield Button("🧷 .sync Markers of the Job…", id="btn-restic-markers")
                     yield Button("🔑 Password & Keys…", id="btn-restic-key")
                     yield Button("📈 Show Progress / Cancel", id="btn-restic-progress")
                     yield Button("🗄️ Pre-backup Steps (database dumps)…", id="btn-restic-presteps")

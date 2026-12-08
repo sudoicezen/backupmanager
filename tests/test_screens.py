@@ -2288,3 +2288,73 @@ def test_db_detection_compose_files_only_isnt_the_database(monkeypatch, tmp_path
     plan = {"maps": [{"host": str(data), "snap": "/data"}], "excludes": ["/data/immich-db", "*.tmp"]}
     assert BM.job_excluded_dirs("backrest", plan) == [str(data / "immich-db")]
     assert BM.job_excluded_dirs("restic", {"excludes": "/srv/x/, *.log"}) == ["/srv/x"]
+
+
+def test_job_markers_missing_lost_and_doctor(tmp_path):
+    """Each job knows its marker folders; a never-made or lost marker shows up for repair and in the Doctor."""
+    ok_dir, never, lost = tmp_path / "ok", tmp_path / "never", tmp_path / "lost"
+    for d in (ok_dir, never, lost):
+        d.mkdir()
+        (d / "file.txt").write_text("x")
+    for d in (ok_dir, lost):
+        assert BM.ensure_sync_marker(str(d))[0]
+    (lost / ".sync").unlink()                                       # the recorded marker is gone
+    job = {"name": "docs", "source": str(ok_dir), "sources": [str(ok_dir), str(never), str(lost)],
+           "repo": "/tmp/r", "password_file": "/tmp/p"}
+    st = {"restic_jobs": [job], "syncs": [], "backup_jobs": []}
+    assert BM.job_marker_locations("restic", job) == [str(ok_dir), str(never), str(lost)]
+    checked = BM.check_markers(BM.job_marker_locations("restic", job))
+    items = {i["location"]: i for i in BM.marker_repair_items(st, BM.job_marker_locations("restic", job), checked)}
+    assert set(items) == {str(never), str(lost)}
+    assert items[str(never)]["state"] == "missing" and items[str(lost)]["state"] == "lost"
+    assert any("item(s) at the top level" in x for x in items[str(never)]["diag"])   # shows what's in the folder
+    rows = BM.marker_doctor_rows(st)
+    assert len(rows) == 2 and all(r[0] == "❌" and "won't run" in r[3] for r in rows)
+    assert any(r["action"] == "markers" for r in BM.doctor_checks(st))
+    sync = {"id": "s", "source": str(ok_dir), "dest": f"{never},{lost}", "mode": "oneway"}
+    assert BM.job_marker_locations("sync", sync) == [str(ok_dir), str(never), str(lost)]
+
+
+async def test_restic_job_with_picked_destinations_and_marker_prompt(bm, tmp_path):
+    """New Restic job: the destination is chosen, more can be added ("Also back up to"), and a source folder
+    without its .sync marker brings up the marker dialog right after saving."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.5)
+        await close_popups(app, pilot)
+        usb = tmp_path / "usb"
+        usb.mkdir()
+        (usb / "holiday.jpg").write_text("x")
+        assert app._repo_folder(str(usb), "restic-docs") == str(usb / "restic-docs")     # not among other files
+        (tmp_path / "empty").mkdir()
+        assert app._repo_folder(str(tmp_path / "empty"), "restic-docs") == str(tmp_path / "empty")
+        app.push_screen(bm.ResticJobModal())
+        await pilot.pause(0.5)
+        m = app.screen
+        m.query_one("#r-name", bm.Input).value = "docs"
+        m.query_one("#r-repo-pick", bm.Button).press()
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, bm.ActionMenuModal)               # the place menu
+        await close_popups(app, pilot)
+        src = tmp_path / "docs"
+        src.mkdir()
+        (src / "a.txt").write_text("x")
+        app._commit_restic_entry({"name": "docs", "source": str(src), "sources": [str(src)], "repo": str(usb / "r1"),
+                                  "schedule": "manual", "keep_daily": 7, "keep_weekly": 4, "keep_monthly": 6,
+                                  "excludes": "", "create_marker": False, "import_existing": False,
+                                  "extra_new": [str(usb / "r2"), "rclone:cloud:restic-docs"], "extra_known": {}})
+        job = next(j for j in app.state["restic_jobs"] if j["name"] == "docs")
+        assert [r["repo"] for r in bm.restic_repos(job)] == [str(usb / "r1"), str(usb / "r2"), "rclone:cloud:restic-docs"]
+        assert all(r["password_file"] for r in job["extra_repos"])
+        for _ in range(30):
+            await pilot.pause(0.2)
+            if isinstance(app.screen, bm.LostMarkersModal):
+                break
+        assert isinstance(app.screen, bm.LostMarkersModal)               # no marker yet: asked right away
+        app.screen.query_one("#lm-ok-0", bm.Checkbox).value = True
+        app.screen.query_one("#lm-apply", bm.Button).press()
+        for _ in range(30):
+            await pilot.pause(0.2)
+            if (src / ".sync").exists():
+                break
+        assert (src / ".sync").exists() and bm.marker_status(str(src))["state"] == "ok"

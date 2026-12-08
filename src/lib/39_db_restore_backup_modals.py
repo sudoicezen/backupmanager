@@ -767,10 +767,14 @@ class DependencyModal(ModalScreen[list[list[str]] | None]):
 class LostMarkersModal(ModalScreen[list[tuple[str, bool]] | None]):
     """Lost / replaced .sync markers: what was recorded, what's there now, and an explicit choice."""
 
-    def __init__(self, items: list[dict], overview: list[dict] | None = None):
+    def __init__(self, items: list[dict], overview: list[dict] | None = None, intro: str = "",
+                 title: str = "🛟 Lost or Replaced .sync Markers"):
+        """items may also hold folders that never had a marker (state "missing"): they get one made."""
         super().__init__()
         self.items = items
         self.overview = overview or []
+        self.intro = intro
+        self.title_text = title
 
     def compose(self) -> ComposeResult:
         if not self.items:
@@ -789,16 +793,19 @@ class LostMarkersModal(ModalScreen[list[tuple[str, bool]] | None]):
                     yield Button("Close", variant="primary", id="lm-cancel")
             return
         with Container(id="modal-box-wide"):
-            yield Label("🛟 Lost or Replaced .sync Markers", classes="modal-title")
-            yield Label("These folders had a .sync marker that's now gone (🚫 LOST) or swapped for a different "
-                        "one (⛔ REPLACED), so every job using them is blocked. The usual cause is an unplugged "
-                        "drive or a dropped rclone mount — reconnect it and press Re-check Markers instead.",
+            yield Label(self.title_text, classes="modal-title")
+            if self.intro:
+                yield Label(self.intro)
+            yield Label("A .sync marker is how backupmanager knows a folder is the real one: jobs don't run while "
+                        "it's missing (❌ never made, 🚫 LOST) or swapped for another (⛔ REPLACED). A lost one usually "
+                        "means an unplugged drive or a dropped rclone mount — reconnect it and check again instead.",
                         classes="check-hint")
-            yield Label("Only re-establish a marker when you've checked the folder below is the real one with "
-                        "its files.", classes="check-hint")
+            yield Label("[bold]Before you tick a folder, look at it:[/bold] does it hold the files you want backed "
+                        "up or synced? An empty or wrong folder with a new marker would be backed up — or mirrored "
+                        "— as it is.", classes="check-hint")
             with VerticalScroll(id="lost-markers-list"):
                 for i, it in enumerate(self.items):
-                    badge = "🚫 LOST" if it["state"] == "lost" else "⛔ REPLACED"
+                    badge = {"lost": "🚫 LOST", "missing": "❌ NO MARKER YET"}.get(it["state"], "⛔ REPLACED")
                     yield Label(f"\n[bold]{badge}[/bold]  [cyan]{it['location']}[/cyan]")
                     yield Label(f"  Used by: {', '.join(it['uses'])}", classes="check-hint")
                     yield Label(f"  {it['why']}.", classes="check-hint")
@@ -812,12 +819,14 @@ class LostMarkersModal(ModalScreen[list[tuple[str, bool]] | None]):
                         yield Label(f"  [bold yellow]Careful:[/bold yellow] one-way job(s) {', '.join(it['oneway'])} "
                                     "mirror this folder: whatever isn't in it will be DELETED from their Path 2 "
                                     "on the next run.", classes="check-hint")
-                    yield Checkbox("Re-establish: I've checked this is the real folder", value=False,
+                    yield Checkbox("Create it: I've checked this is the right folder, with its files"
+                                   if it["state"] == "missing" else
+                                   "Re-establish: I've checked this is the real folder, with its files", value=False,
                                    id=f"lm-ok-{i}")
             yield Label("Two-way jobs using a re-established folder rebuild their baseline on the next run, which "
                         "copies in both directions and deletes nothing.", classes="check-hint")
             with Horizontal(classes="modal-buttons"):
-                yield Button("Re-establish Ticked Markers", variant="error", id="lm-apply")
+                yield Button("Make / Re-establish Ticked Markers", variant="error", id="lm-apply")
                 yield Button("Cancel", id="lm-cancel")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -838,7 +847,7 @@ class LostMarkersModal(ModalScreen[list[tuple[str, bool]] | None]):
                     return
             chosen.append((it["location"], moved))
         if not chosen:
-            self.app.notify("Tick 'Re-establish' for at least one folder (or Cancel).", severity="warning")
+            self.app.notify("Tick at least one folder (or Cancel).", severity="warning")
             return
         self.dismiss(chosen)
 

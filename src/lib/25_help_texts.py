@@ -228,6 +228,8 @@ setup, so this is what keeps it trustworthy:
 * the rclone remotes a job uses still exist
 * password files exist, aren't empty and are private (🔧 chmod 600)
 * cron-run syncs still have their crontab line; mount points exist
+* every sync and backup folder still has its `.sync` marker (❌ missing / lost / replaced → the job doesn't
+  run: 🔀 check the folder, then make or re-establish it)
 * ✋ files you've edited by hand — that's fine: when a job is saved, backupmanager keeps a copy of your version
   first and asks whether to put it back (or to always keep it)
 
@@ -620,8 +622,9 @@ Each mount needs its own service name and its own empty mount point.
   Each marker has an id that backupmanager records, so a marker that disappears (🚫 LOST — e.g. an
   unplugged drive or dropped rclone mount) or is swapped for another (⛔ REPLACED) blocks the job
   and is **not** recreated automatically. Reconnect the drive and *Re-check Markers*; if the folder
-  really changed, *🛟 Lost .sync Markers…* shows what was recorded and what's there now and lets you
-  re-establish it. Syncs that would loop through a mount of the same remote are refused.
+  really changed, *🛟 Lost .sync Markers…* (every job) or *🧷 .sync Markers of the Job…* (Enter on a
+  job) shows what was recorded and what's there now and lets you re-establish it. Saving a job whose
+  side has no marker asks right away. Syncs that would loop through a mount of the same remote are refused.
 - **Last Run** shows what each job did last; **Status** shows its service/cron state.
 - **Rebuild Two-Way Baseline** is a repair tool — it restores files missing on either side, so
   recent deletions come back. Use it only when the log asks for `--resync`.
@@ -722,15 +725,20 @@ that machine, with its own distro detected there.
 
 Encrypted, deduplicated snapshots of one or more folders, on a systemd timer.
 
-1. **+ Add Restic Backup Job** — folders to back up (one per line, or 📂 Add Folder), the
-   repository (`rclone:remote:path`, `sftp:user@host:/path` or a local path), schedule, retention
-   and excludes. For an **existing** repository tick *Existing repository* and give its password —
+1. **+ Add Restic Backup Job** — folders to back up (one per line, or 📂 Add Folder), where to back
+   up — press **📍 Choose…** and pick a repository you already use, a folder or USB drive (a
+   `restic-<job>` folder is made inside it unless it's empty), a cloud remote or an SSH server; no
+   typing needed — and, optionally, **Also back up to** more places (➕ Add Another Destination),
+   then schedule, retention and excludes. For an **existing** repository tick *Existing repository* and give its password —
    it's checked before saving and never re-initialised.
 2. **🗂️ Destinations…** — back the same folders up to more repositories too (each with its own
    password). One failing doesn't stop the others.
 
 **Backup Now**, **View Snapshots**, **Restore…** (into a new, empty folder), **Prune Now** and
-**Enable / Toggle Timer** act on the selected job. Each source folder needs a `.sync` marker.
+**Enable / Toggle Timer** act on the selected job. Each source folder needs a `.sync` marker:
+**🧷 .sync Markers of the Job…** (or Enter on the job) shows them and makes / re-establishes a missing
+one — after you've checked the folder holds the files you want backed up. Saving a job whose folder has
+no marker asks the same right away.
 
 ## Import from Backrest (📥 Import from Backrest…)
 

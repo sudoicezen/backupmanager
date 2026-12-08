@@ -13,6 +13,7 @@
                 yield Button("🧪 Preview (dry run)", id="btn-rs-preview")
                 yield Button("▶ Run Now", variant="primary", id="btn-rs-run")
                 yield Button("🗑 Remove", variant="error", id="btn-rs-del")
+                yield Button("🧷 .sync Markers of the Job…", id="btn-rs-markers")
                 yield Button("♻ Restore Deleted…", id="btn-trash-open-rsync")
                 yield Button("🔄 Refresh", id="btn-rs-refresh")
             yield DataTable(id="rs-table")
@@ -168,6 +169,8 @@
                 self.trigger_manual_sync(job, force_resync=False)
             elif bid == "btn-rs-del":
                 self._confirm_remove_sync_job(job)
+            elif bid == "btn-rs-markers":
+                self._job_markers("sync", job)
         return True
 
     # =========================================================================================

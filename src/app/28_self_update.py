@@ -423,6 +423,7 @@
         handlers = {
             "btn-restic-restore": self._restic_browse_selected,
             "btn-restic-dests": self._restic_destinations_selected,
+            "btn-restic-markers": lambda: self._job_markers_selected("restic"),
             "btn-copy-files": lambda: self.require_dep_ids(["rclone"], "Copy Files") and self._open_copy_dialog(),
             "btn-remote-find-backups": self._find_backups_on_selected_remote,
             "btn-remote-crypt": self._crypt_selected_remote,

@@ -295,7 +295,7 @@ def ensure_sync_marker(location: str, mounts: list[dict] | None = None,
         return True, ""
     if st["state"] in ("lost", "replaced", "unknown"):
         extra = "" if st["state"] == "unknown" else \
-            " Not recreating it: check the drive/mount, then use 🛟 Lost .sync Markers… on the Sync page."
+            " Not recreating it: check the drive/mount, then use 🧷 .sync Markers (Enter on the job)."
         return False, marker_problem_text(st) + "." + extra
     problem = unmounted_drive_problem(location, mounts)
     if problem:
@@ -415,6 +415,59 @@ def marker_locations(state: dict) -> dict[str, list[str]]:
         for src in job_sources(j):
             uses.setdefault(src, []).append(f"{label} backup '{j.get('name')}'")
     return uses
+
+
+def job_marker_locations(kind: str, job: dict) -> list[str]:
+    """The folders whose .sync marker this job needs (a sync: both sides; a backup: its source folders)."""
+    if kind == "sync":
+        return list(dict.fromkeys([job.get("source", "")] + list(sync_dests(job))))
+    if kind in ("restic", "borg", "kopia", "tar"):
+        return list(dict.fromkeys(job_sources(job)))
+    return []
+
+
+MARKER_NEVER_TEXT = "this folder has never had a .sync marker, so the jobs using it don't run"
+
+
+def marker_repair_items(state: dict, locs: list[str], checked: dict[str, dict],
+                        include_missing: bool = True) -> list[dict]:
+    """The locations that need a marker made (never had one) or re-established (lost / replaced), with what the
+    user should check first: who uses it, what's in the folder now, an unplugged drive, one-way mirrors."""
+    uses, mounts = marker_locations(state), state.get("mounts", [])
+    want = ("lost", "replaced") + (("missing",) if include_missing else ())
+    out = []
+    for loc in dict.fromkeys(locs):
+        st = checked.get(loc) or {"state": "unknown", "marker": {}}
+        if st["state"] not in want:
+            continue
+        out.append({"location": loc, "state": st["state"], "uses": uses.get(loc, []),
+                    "why": MARKER_NEVER_TEXT if st["state"] == "missing" else marker_problem_text(st),
+                    "diag": marker_diagnostics(loc, mounts, st),
+                    "problem": unmounted_drive_problem(loc, mounts, st.get("pin")),
+                    "oneway": oneway_jobs_from(state, loc)})
+    return out
+
+
+def marker_doctor_rows(state: dict, timeout: float = 20.0) -> list[tuple[str, str, dict, str, str]]:
+    """For the Setup Doctor: (severity, kind, job, problem, fix) for every job whose .sync marker is missing,
+    lost or replaced — such a job doesn't run until it's sorted out."""
+    jobs = [(k, j) for k, j in all_jobs(state) if job_marker_locations(k, j)]
+    locs = [loc for _k, j in jobs for loc in job_marker_locations(_k, j)
+            if loc and (shutil.which("rclone") or not is_rclone_remote(loc))]
+    if not locs:
+        return []
+    checked = check_markers(locs, upgrade=False, timeout=timeout)
+    out = []
+    for kind, job in jobs:
+        for loc in job_marker_locations(kind, job):
+            s = (checked.get(loc) or {}).get("state")
+            if s == "missing":
+                out.append(("❌", kind, job, f"{loc} has no .sync marker — this job won't run",
+                            "Check the folder, then make the marker"))
+            elif s in ("lost", "replaced"):
+                out.append(("❌", kind, job, f"{loc}: {marker_problem_text(checked[loc])} — this job won't run",
+                            "Check the drive / folder, then re-establish the marker"))
+    return out
 
 
 def oneway_jobs_from(state: dict, location: str) -> list[str]:

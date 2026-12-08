@@ -662,6 +662,11 @@ def doctor_checks(state: dict) -> list[dict]:
             "Merge into one sync with both destinations", f"msync:{c['b']['id']}")
     for k, j, note in overlap_notes(state):
         add("ℹ️", k, j, note, "Just so you know", "")
+    try:
+        for sev, kind, job, problem, fix in marker_doctor_rows(state):
+            add(sev, kind, job, problem, fix, "markers")
+    except Exception:  # noqa: BLE001 — a slow or odd location must not stop the other checks
+        pass
     for c in crumb_problems(state):
         add("🧭", c["kind"], c["job"], f"its {c['role']} {c['path']}: {c['why']}",
             "Find where it went (🧭 scan)", "crumbfind")

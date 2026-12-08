@@ -127,7 +127,7 @@
         kind, job, act = r["kind"], r["ref"], r["action"]
         items = []
         if act:
-            items.append(((f"🔀 {r['fix']}…" if act.startswith(("merge:", "msync:")) else f"🔧 {r['fix']}"),
+            items.append(((f"🔀 {r['fix']}…" if act.startswith(("merge:", "msync:", "markers")) else f"🔧 {r['fix']}"),
                           lambda: self._doctor_fix(kind, job, act)))
         items.append(("📄 What this job made — files & how to run it by hand", lambda: self._show_made(kind, job)))
         if act != "regen" and kind in ("restic", "borg", "kopia", "tar", "sync", "backrest", "snapshot", "cfgbak"):
@@ -145,6 +145,9 @@
             return
         if act == "crumbfind":
             self._crumb_find()
+            return
+        if act == "markers":
+            self._job_markers(kind, job)
             return
         if act.startswith("msync:"):
             other = next((j for j in self.state.get("syncs", []) if j["id"] == act[6:]), None)

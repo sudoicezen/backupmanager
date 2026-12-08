@@ -1304,6 +1304,7 @@
                            "value": ""})
         fields.append({"kind": "input", "id": "repo", "label": f"Location of the {what}:",
                        "value": pre.get("repo", ""), "placeholder": placeholder})
+        fields.append(self._repo_pick_field(kind, job["name"]))
         if has_pass:
             fields += [
                 {"kind": "input", "id": "rawpass", "label": "Its password (required for an existing repository; "

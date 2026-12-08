@@ -183,6 +183,8 @@
         self.set_status((f"✅ Saved {job['id']}: {msg}" if ok else f"⚠️ {job['id']}: {msg}") + note + extra)
         if ok and job.get("trigger") == "realtime":
             self._verify_unit_started(sync_unit_name(job))
+        if ok:
+            self._job_markers("sync", job, after_save=True)   # a side without its .sync marker: say so now
 
     # --- LOST / REPLACED .sync MARKERS ---
     def _open_lost_markers(self) -> None:
@@ -241,7 +243,10 @@
     def _reestablish_worker(self, chosen: list[tuple[str, bool]]) -> None:
         done, errs, baselines = [], [], 0
         for loc, allow_moved in chosen:
-            ok, err = reestablish_marker(loc, self.state.get("mounts", []), allow_moved=allow_moved)
+            if marker_status(loc)["state"] == "missing":       # never had one: make the first
+                ok, err = ensure_sync_marker(loc, self.state.get("mounts", []), create_folder=False)
+            else:
+                ok, err = reestablish_marker(loc, self.state.get("mounts", []), allow_moved=allow_moved)
             if ok:
                 done.append(loc)
                 baselines += reset_bisync_baselines(self.state, loc)

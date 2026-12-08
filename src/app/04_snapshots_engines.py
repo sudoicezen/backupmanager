@@ -69,6 +69,7 @@
                     yield Button("Restore…", variant="warning", id=f"btn-{eng_id}-restore")
                     yield Button("Prune Now", variant="warning", id=f"btn-{eng_id}-prune")
                     yield Button("🗂️ Destinations…", variant="primary", id=f"btn-{eng_id}-dests")
+                    yield Button("🧷 .sync Markers of the Job…", id=f"btn-{eng_id}-markers")
                     yield Button("Toggle Timer", id=f"btn-{eng_id}-timer")
                     yield Button("- Remove", variant="error", id=f"btn-{eng_id}-del")
                     yield Button("♻ Restore Deleted…", id=f"btn-trash-open-{eng_id}")

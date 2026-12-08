@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.08.71"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.08.72"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -8553,7 +8553,7 @@ def ensure_sync_marker(location: str, mounts: list[dict] | None = None,
         return True, ""
     if st["state"] in ("lost", "replaced", "unknown"):
         extra = "" if st["state"] == "unknown" else \
-            " Not recreating it: check the drive/mount, then use 🛟 Lost .sync Markers… on the Sync page."
+            " Not recreating it: check the drive/mount, then use 🧷 .sync Markers (Enter on the job)."
         return False, marker_problem_text(st) + "." + extra
     problem = unmounted_drive_problem(location, mounts)
     if problem:
@@ -8673,6 +8673,59 @@ def marker_locations(state: dict) -> dict[str, list[str]]:
         for src in job_sources(j):
             uses.setdefault(src, []).append(f"{label} backup '{j.get('name')}'")
     return uses
+
+
+def job_marker_locations(kind: str, job: dict) -> list[str]:
+    """The folders whose .sync marker this job needs (a sync: both sides; a backup: its source folders)."""
+    if kind == "sync":
+        return list(dict.fromkeys([job.get("source", "")] + list(sync_dests(job))))
+    if kind in ("restic", "borg", "kopia", "tar"):
+        return list(dict.fromkeys(job_sources(job)))
+    return []
+
+
+MARKER_NEVER_TEXT = "this folder has never had a .sync marker, so the jobs using it don't run"
+
+
+def marker_repair_items(state: dict, locs: list[str], checked: dict[str, dict],
+                        include_missing: bool = True) -> list[dict]:
+    """The locations that need a marker made (never had one) or re-established (lost / replaced), with what the
+    user should check first: who uses it, what's in the folder now, an unplugged drive, one-way mirrors."""
+    uses, mounts = marker_locations(state), state.get("mounts", [])
+    want = ("lost", "replaced") + (("missing",) if include_missing else ())
+    out = []
+    for loc in dict.fromkeys(locs):
+        st = checked.get(loc) or {"state": "unknown", "marker": {}}
+        if st["state"] not in want:
+            continue
+        out.append({"location": loc, "state": st["state"], "uses": uses.get(loc, []),
+                    "why": MARKER_NEVER_TEXT if st["state"] == "missing" else marker_problem_text(st),
+                    "diag": marker_diagnostics(loc, mounts, st),
+                    "problem": unmounted_drive_problem(loc, mounts, st.get("pin")),
+                    "oneway": oneway_jobs_from(state, loc)})
+    return out
+
+
+def marker_doctor_rows(state: dict, timeout: float = 20.0) -> list[tuple[str, str, dict, str, str]]:
+    """For the Setup Doctor: (severity, kind, job, problem, fix) for every job whose .sync marker is missing,
+    lost or replaced — such a job doesn't run until it's sorted out."""
+    jobs = [(k, j) for k, j in all_jobs(state) if job_marker_locations(k, j)]
+    locs = [loc for _k, j in jobs for loc in job_marker_locations(_k, j)
+            if loc and (shutil.which("rclone") or not is_rclone_remote(loc))]
+    if not locs:
+        return []
+    checked = check_markers(locs, upgrade=False, timeout=timeout)
+    out = []
+    for kind, job in jobs:
+        for loc in job_marker_locations(kind, job):
+            s = (checked.get(loc) or {}).get("state")
+            if s == "missing":
+                out.append(("❌", kind, job, f"{loc} has no .sync marker — this job won't run",
+                            "Check the folder, then make the marker"))
+            elif s in ("lost", "replaced"):
+                out.append(("❌", kind, job, f"{loc}: {marker_problem_text(checked[loc])} — this job won't run",
+                            "Check the drive / folder, then re-establish the marker"))
+    return out
 
 
 def oneway_jobs_from(state: dict, location: str) -> list[str]:
@@ -14528,6 +14581,7 @@ class ResticJobModal(ModalScreen[dict | None]):
         src = prefill if (prefill and "pre_steps" in prefill) else (existing or {})
         self.draft = {"pre_steps": [dict(x) for x in src.get("pre_steps") or []],
                       "pre_strict": bool(src.get("pre_strict"))}
+        self.known: dict[str, str] = {}      # repository picked from 'already in use' → its password file
 
     def compose(self) -> ComposeResult:
         j = self.prefill or self.existing or {}
@@ -14554,12 +14608,20 @@ class ResticJobModal(ModalScreen[dict | None]):
                 yield Button("📂 Add Folder…", variant="primary", id="r-src-add")
                 yield Label("[dim]Each folder needs its own .sync marker (ticked below).[/dim]", classes="inline-chk")
 
-            yield Label("Restic Repository Path or Remote (local path, rclone:remote:path, or sftp:user@host:/path):")
-            yield Input(
-                value=j.get("repo", ""),
-                placeholder="rclone:myremote:restic-repo",
-                id="r-repo",
-            )
+            yield Label("Where to back up — press 📍 Choose… (a folder or USB drive, a cloud remote, an SSH server, "
+                        "or a repository you already use); typing works too:")
+            with Horizontal(classes="form-browse-row"):
+                yield Input(value=j.get("repo", ""), placeholder="press 📍 Choose…  (or rclone:remote:path, "
+                            "/mnt/usb/restic, sftp:user@host:/path)", id="r-repo")
+                yield Button("📍 Choose…", variant="primary", id="r-repo-pick")
+            if not self.existing:
+                yield Label("Also back up to (optional — the same folders go to each place, every run; each keeps "
+                            "its own history, and one that fails doesn't stop the others):")
+                yield TextArea("", id="r-extra", classes="form-paths")
+                with Horizontal(classes="toolbar"):
+                    yield Button("➕ Add Another Destination…", id="r-extra-pick")
+                    yield Label("[dim]One per line. More can be added later: 🗂️ Destinations.[/dim]",
+                                classes="inline-chk")
 
             yield Label("Schedule Preset:")
             yield Select(
@@ -14636,6 +14698,26 @@ class ResticJobModal(ModalScreen[dict | None]):
         if event.button.id == "r-src-add":
             add_folder_to_textarea(self, self.query_one("#r-src", TextArea))
             return
+        if event.button.id in ("r-repo-pick", "r-extra-pick"):
+            main = event.button.id == "r-repo-pick"
+            name = self.query_one("#r-name", Input).value.strip() or "backup"
+            have = {self.query_one("#r-repo", Input).value.strip()} | (
+                set() if self.existing else set(self.query_one("#r-extra", TextArea).text.split()))
+
+            def picked(loc: str, known: dict | None) -> None:
+                if known and known.get("password_file"):
+                    self.known[loc] = known["password_file"]
+                if main:
+                    self.query_one("#r-repo", Input).value = loc
+                    if known:       # a repository already in use: same password, never initialise it again
+                        if known.get("password_file"):
+                            self.query_one("#r-passfile", Input).value = known["password_file"]
+                        self.query_one("#r-import", Checkbox).value = True
+                else:
+                    ta = self.query_one("#r-extra", TextArea)
+                    ta.text = "\n".join([x for x in ta.text.splitlines() if x.strip()] + [loc])
+            self.app._pick_backup_location("restic", name, picked, {x for x in have if x})  # type: ignore[attr-defined]
+            return
         if event.button.id == "r-presteps":
             draft = {"name": self.query_one("#r-name", Input).value.strip() or "new-job",
                      "sources": parse_source_lines(self.query_one("#r-src", TextArea).text), **self.draft}
@@ -14707,6 +14789,10 @@ class ResticJobModal(ModalScreen[dict | None]):
                 "import_existing": import_existing,
                 "pre_steps": self.draft["pre_steps"],
                 "pre_strict": self.draft["pre_strict"],
+                "extra_new": [] if self.existing else [
+                    x.strip() if ":" in x else os.path.expanduser(x.strip())
+                    for x in self.query_one("#r-extra", TextArea).text.splitlines() if x.strip() and x.strip() != repo],
+                "extra_known": dict(self.known),
             })
 
 
@@ -15066,6 +15152,8 @@ setup, so this is what keeps it trustworthy:
 * the rclone remotes a job uses still exist
 * password files exist, aren't empty and are private (🔧 chmod 600)
 * cron-run syncs still have their crontab line; mount points exist
+* every sync and backup folder still has its `.sync` marker (❌ missing / lost / replaced → the job doesn't
+  run: 🔀 check the folder, then make or re-establish it)
 * ✋ files you've edited by hand — that's fine: when a job is saved, backupmanager keeps a copy of your version
   first and asks whether to put it back (or to always keep it)
 
@@ -15458,8 +15546,9 @@ Each mount needs its own service name and its own empty mount point.
   Each marker has an id that backupmanager records, so a marker that disappears (🚫 LOST — e.g. an
   unplugged drive or dropped rclone mount) or is swapped for another (⛔ REPLACED) blocks the job
   and is **not** recreated automatically. Reconnect the drive and *Re-check Markers*; if the folder
-  really changed, *🛟 Lost .sync Markers…* shows what was recorded and what's there now and lets you
-  re-establish it. Syncs that would loop through a mount of the same remote are refused.
+  really changed, *🛟 Lost .sync Markers…* (every job) or *🧷 .sync Markers of the Job…* (Enter on a
+  job) shows what was recorded and what's there now and lets you re-establish it. Saving a job whose
+  side has no marker asks right away. Syncs that would loop through a mount of the same remote are refused.
 - **Last Run** shows what each job did last; **Status** shows its service/cron state.
 - **Rebuild Two-Way Baseline** is a repair tool — it restores files missing on either side, so
   recent deletions come back. Use it only when the log asks for `--resync`.
@@ -15560,15 +15649,20 @@ that machine, with its own distro detected there.
 
 Encrypted, deduplicated snapshots of one or more folders, on a systemd timer.
 
-1. **+ Add Restic Backup Job** — folders to back up (one per line, or 📂 Add Folder), the
-   repository (`rclone:remote:path`, `sftp:user@host:/path` or a local path), schedule, retention
-   and excludes. For an **existing** repository tick *Existing repository* and give its password —
+1. **+ Add Restic Backup Job** — folders to back up (one per line, or 📂 Add Folder), where to back
+   up — press **📍 Choose…** and pick a repository you already use, a folder or USB drive (a
+   `restic-<job>` folder is made inside it unless it's empty), a cloud remote or an SSH server; no
+   typing needed — and, optionally, **Also back up to** more places (➕ Add Another Destination),
+   then schedule, retention and excludes. For an **existing** repository tick *Existing repository* and give its password —
    it's checked before saving and never re-initialised.
 2. **🗂️ Destinations…** — back the same folders up to more repositories too (each with its own
    password). One failing doesn't stop the others.
 
 **Backup Now**, **View Snapshots**, **Restore…** (into a new, empty folder), **Prune Now** and
-**Enable / Toggle Timer** act on the selected job. Each source folder needs a `.sync` marker.
+**Enable / Toggle Timer** act on the selected job. Each source folder needs a `.sync` marker:
+**🧷 .sync Markers of the Job…** (or Enter on the job) shows them and makes / re-establishes a missing
+one — after you've checked the folder holds the files you want backed up. Saving a job whose folder has
+no marker asks the same right away.
 
 ## Import from Backrest (📥 Import from Backrest…)
 
@@ -22789,10 +22883,14 @@ class DependencyModal(ModalScreen[list[list[str]] | None]):
 class LostMarkersModal(ModalScreen[list[tuple[str, bool]] | None]):
     """Lost / replaced .sync markers: what was recorded, what's there now, and an explicit choice."""
 
-    def __init__(self, items: list[dict], overview: list[dict] | None = None):
+    def __init__(self, items: list[dict], overview: list[dict] | None = None, intro: str = "",
+                 title: str = "🛟 Lost or Replaced .sync Markers"):
+        """items may also hold folders that never had a marker (state "missing"): they get one made."""
         super().__init__()
         self.items = items
         self.overview = overview or []
+        self.intro = intro
+        self.title_text = title
 
     def compose(self) -> ComposeResult:
         if not self.items:
@@ -22811,16 +22909,19 @@ class LostMarkersModal(ModalScreen[list[tuple[str, bool]] | None]):
                     yield Button("Close", variant="primary", id="lm-cancel")
             return
         with Container(id="modal-box-wide"):
-            yield Label("🛟 Lost or Replaced .sync Markers", classes="modal-title")
-            yield Label("These folders had a .sync marker that's now gone (🚫 LOST) or swapped for a different "
-                        "one (⛔ REPLACED), so every job using them is blocked. The usual cause is an unplugged "
-                        "drive or a dropped rclone mount — reconnect it and press Re-check Markers instead.",
+            yield Label(self.title_text, classes="modal-title")
+            if self.intro:
+                yield Label(self.intro)
+            yield Label("A .sync marker is how backupmanager knows a folder is the real one: jobs don't run while "
+                        "it's missing (❌ never made, 🚫 LOST) or swapped for another (⛔ REPLACED). A lost one usually "
+                        "means an unplugged drive or a dropped rclone mount — reconnect it and check again instead.",
                         classes="check-hint")
-            yield Label("Only re-establish a marker when you've checked the folder below is the real one with "
-                        "its files.", classes="check-hint")
+            yield Label("[bold]Before you tick a folder, look at it:[/bold] does it hold the files you want backed "
+                        "up or synced? An empty or wrong folder with a new marker would be backed up — or mirrored "
+                        "— as it is.", classes="check-hint")
             with VerticalScroll(id="lost-markers-list"):
                 for i, it in enumerate(self.items):
-                    badge = "🚫 LOST" if it["state"] == "lost" else "⛔ REPLACED"
+                    badge = {"lost": "🚫 LOST", "missing": "❌ NO MARKER YET"}.get(it["state"], "⛔ REPLACED")
                     yield Label(f"\n[bold]{badge}[/bold]  [cyan]{it['location']}[/cyan]")
                     yield Label(f"  Used by: {', '.join(it['uses'])}", classes="check-hint")
                     yield Label(f"  {it['why']}.", classes="check-hint")
@@ -22834,12 +22935,14 @@ class LostMarkersModal(ModalScreen[list[tuple[str, bool]] | None]):
                         yield Label(f"  [bold yellow]Careful:[/bold yellow] one-way job(s) {', '.join(it['oneway'])} "
                                     "mirror this folder: whatever isn't in it will be DELETED from their Path 2 "
                                     "on the next run.", classes="check-hint")
-                    yield Checkbox("Re-establish: I've checked this is the real folder", value=False,
+                    yield Checkbox("Create it: I've checked this is the right folder, with its files"
+                                   if it["state"] == "missing" else
+                                   "Re-establish: I've checked this is the real folder, with its files", value=False,
                                    id=f"lm-ok-{i}")
             yield Label("Two-way jobs using a re-established folder rebuild their baseline on the next run, which "
                         "copies in both directions and deletes nothing.", classes="check-hint")
             with Horizontal(classes="modal-buttons"):
-                yield Button("Re-establish Ticked Markers", variant="error", id="lm-apply")
+                yield Button("Make / Re-establish Ticked Markers", variant="error", id="lm-apply")
                 yield Button("Cancel", id="lm-cancel")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -22860,7 +22963,7 @@ class LostMarkersModal(ModalScreen[list[tuple[str, bool]] | None]):
                     return
             chosen.append((it["location"], moved))
         if not chosen:
-            self.app.notify("Tick 'Re-establish' for at least one folder (or Cancel).", severity="warning")
+            self.app.notify("Tick at least one folder (or Cancel).", severity="warning")
             return
         self.dismiss(chosen)
 
@@ -26116,6 +26219,11 @@ def doctor_checks(state: dict) -> list[dict]:
             "Merge into one sync with both destinations", f"msync:{c['b']['id']}")
     for k, j, note in overlap_notes(state):
         add("ℹ️", k, j, note, "Just so you know", "")
+    try:
+        for sev, kind, job, problem, fix in marker_doctor_rows(state):
+            add(sev, kind, job, problem, fix, "markers")
+    except Exception:  # noqa: BLE001 — a slow or odd location must not stop the other checks
+        pass
     for c in crumb_problems(state):
         add("🧭", c["kind"], c["job"], f"its {c['role']} {c['path']}: {c['why']}",
             "Find where it went (🧭 scan)", "crumbfind")
@@ -27945,6 +28053,7 @@ class BackupManagerApp(App):
                     yield Button("🔄 Restart Selected Real-time Job", variant="primary", id="btn-restart-sync")
                     yield Button("📜 View Script", id="btn-sync-viewscript")
                     yield Button("🔍 Re-check Markers", id="btn-sync-checkmarkers")
+                    yield Button("🧷 .sync Markers of the Job…", id="btn-sync-jobmarkers")
                     yield Button("🛟 Lost .sync Markers…", variant="warning", id="btn-sync-lost")
                 with Horizontal(classes="toolbar"):
                     yield Button("📋 Copy Files…", variant="success", id="btn-copy-files")
@@ -27994,6 +28103,7 @@ class BackupManagerApp(App):
                     yield Button("Prune Now", variant="warning", id="btn-prune-restic")
                     yield Button("Restore…", variant="warning", id="btn-restic-restore")
                     yield Button("🗂️ Destinations…", variant="primary", id="btn-restic-dests")
+                    yield Button("🧷 .sync Markers of the Job…", id="btn-restic-markers")
                     yield Button("🔑 Password & Keys…", id="btn-restic-key")
                     yield Button("📈 Show Progress / Cancel", id="btn-restic-progress")
                     yield Button("🗄️ Pre-backup Steps (database dumps)…", id="btn-restic-presteps")
@@ -29323,6 +29433,8 @@ class BackupManagerApp(App):
         self.set_status((f"✅ Saved {job['id']}: {msg}" if ok else f"⚠️ {job['id']}: {msg}") + note + extra)
         if ok and job.get("trigger") == "realtime":
             self._verify_unit_started(sync_unit_name(job))
+        if ok:
+            self._job_markers("sync", job, after_save=True)   # a side without its .sync marker: say so now
 
     # --- LOST / REPLACED .sync MARKERS ---
     def _open_lost_markers(self) -> None:
@@ -29381,7 +29493,10 @@ class BackupManagerApp(App):
     def _reestablish_worker(self, chosen: list[tuple[str, bool]]) -> None:
         done, errs, baselines = [], [], 0
         for loc, allow_moved in chosen:
-            ok, err = reestablish_marker(loc, self.state.get("mounts", []), allow_moved=allow_moved)
+            if marker_status(loc)["state"] == "missing":       # never had one: make the first
+                ok, err = ensure_sync_marker(loc, self.state.get("mounts", []), create_folder=False)
+            else:
+                ok, err = reestablish_marker(loc, self.state.get("mounts", []), allow_moved=allow_moved)
             if ok:
                 done.append(loc)
                 baselines += reset_bisync_baselines(self.state, loc)
@@ -30450,6 +30565,14 @@ class BackupManagerApp(App):
         if previous and previous.get("extra_repos"):
             # Editing the job must keep its extra destinations (managed under 🗂️ Destinations).
             job_entry["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != res["repo"]]
+        for loc in res.get("extra_new") or []:   # "Also back up to": more destinations from the start
+            if loc in {r["repo"] for r in restic_repos(job_entry)}:
+                continue
+            known = (res.get("extra_known") or {}).get(loc)   # a repository already in use: its own password
+            pw = known or str(ensure_restic_password_file(f"{res['name']}--{slugify(loc, 'dest')}",
+                                                          generate_if_missing=True))
+            job_entry.setdefault("extra_repos", []).append({"repo": loc, "password_file": pw,
+                                                            "import_existing": bool(known)})
         self.state["restic_jobs"] = [
             j for j in self.state.get("restic_jobs", []) if j["name"] != res["name"]
         ]
@@ -30460,7 +30583,10 @@ class BackupManagerApp(App):
         self.refresh_all()
         if self.selected_log_unit == "ALL" and self.log_streaming:
             self.restart_log_stream()
-        self.set_status(f"✅ {msg} (Keyfile: {pass_path})" if ok else f"⚠️ {msg}")
+        n_dest = len(restic_repos(job_entry))
+        self.set_status((f"✅ {msg} (Keyfile: {pass_path})" + (f" — {n_dest} destinations" if n_dest > 1 else ""))
+                        if ok else f"⚠️ {msg}")
+        self._job_markers("restic", job_entry, after_save=True)   # a folder without its .sync marker: say so now
 
     # =========================================================================================
     # --- SNAPSHOTS, BORG / KOPIA / TAR, CLONEZILLA & BACKUP DISCOVERY (APP SIDE) ---
@@ -30533,6 +30659,7 @@ class BackupManagerApp(App):
                     yield Button("Restore…", variant="warning", id=f"btn-{eng_id}-restore")
                     yield Button("Prune Now", variant="warning", id=f"btn-{eng_id}-prune")
                     yield Button("🗂️ Destinations…", variant="primary", id=f"btn-{eng_id}-dests")
+                    yield Button("🧷 .sync Markers of the Job…", id=f"btn-{eng_id}-markers")
                     yield Button("Toggle Timer", id=f"btn-{eng_id}-timer")
                     yield Button("- Remove", variant="error", id=f"btn-{eng_id}-del")
                     yield Button("♻ Restore Deleted…", id=f"btn-trash-open-{eng_id}")
@@ -32061,6 +32188,7 @@ class BackupManagerApp(App):
                            "value": ""})
         fields.append({"kind": "input", "id": "repo", "label": f"Location of the {what}:",
                        "value": pre.get("repo", ""), "placeholder": placeholder})
+        fields.append(self._repo_pick_field(kind, job["name"]))
         if has_pass:
             fields += [
                 {"kind": "input", "id": "rawpass", "label": "Its password (required for an existing repository; "
@@ -32155,6 +32283,7 @@ class BackupManagerApp(App):
                 yield Button("🧪 Preview (dry run)", id="btn-rs-preview")
                 yield Button("▶ Run Now", variant="primary", id="btn-rs-run")
                 yield Button("🗑 Remove", variant="error", id="btn-rs-del")
+                yield Button("🧷 .sync Markers of the Job…", id="btn-rs-markers")
                 yield Button("♻ Restore Deleted…", id="btn-trash-open-rsync")
                 yield Button("🔄 Refresh", id="btn-rs-refresh")
             yield DataTable(id="rs-table")
@@ -32310,6 +32439,8 @@ class BackupManagerApp(App):
                 self.trigger_manual_sync(job, force_resync=False)
             elif bid == "btn-rs-del":
                 self._confirm_remove_sync_job(job)
+            elif bid == "btn-rs-markers":
+                self._job_markers("sync", job)
         return True
 
     # =========================================================================================
@@ -37898,6 +38029,7 @@ class BackupManagerApp(App):
                       ("♻️ Restore…", lambda: self._hub_goto(r, rest))]
             if kind != "backrest":
                 items.append(("🗂️ Destinations…", lambda: self._hub_goto(r, dests)))
+                items.append(("🧷 .sync markers — check, make or re-establish…", lambda: self._job_markers(kind, job)))
             if (kind == "restic" and len(restic_repos(job)) > 1) or (kind == "backrest" and job.get("merged_plans")):
                 items.append(("✂️ Split a destination off into its own job…", lambda: self._split_job(kind, job)))
             if kind in ("restic", "borg", "kopia", "backrest"):
@@ -38790,7 +38922,7 @@ class BackupManagerApp(App):
         kind, job, act = r["kind"], r["ref"], r["action"]
         items = []
         if act:
-            items.append(((f"🔀 {r['fix']}…" if act.startswith(("merge:", "msync:")) else f"🔧 {r['fix']}"),
+            items.append(((f"🔀 {r['fix']}…" if act.startswith(("merge:", "msync:", "markers")) else f"🔧 {r['fix']}"),
                           lambda: self._doctor_fix(kind, job, act)))
         items.append(("📄 What this job made — files & how to run it by hand", lambda: self._show_made(kind, job)))
         if act != "regen" and kind in ("restic", "borg", "kopia", "tar", "sync", "backrest", "snapshot", "cfgbak"):
@@ -38808,6 +38940,9 @@ class BackupManagerApp(App):
             return
         if act == "crumbfind":
             self._crumb_find()
+            return
+        if act == "markers":
+            self._job_markers(kind, job)
             return
         if act.startswith("msync:"):
             other = next((j for j in self.state.get("syncs", []) if j["id"] == act[6:]), None)
@@ -45189,6 +45324,7 @@ class BackupManagerApp(App):
         handlers = {
             "btn-restic-restore": self._restic_browse_selected,
             "btn-restic-dests": self._restic_destinations_selected,
+            "btn-restic-markers": lambda: self._job_markers_selected("restic"),
             "btn-copy-files": lambda: self.require_dep_ids(["rclone"], "Copy Files") and self._open_copy_dialog(),
             "btn-remote-find-backups": self._find_backups_on_selected_remote,
             "btn-remote-crypt": self._crypt_selected_remote,
@@ -45265,6 +45401,7 @@ class BackupManagerApp(App):
              "value": job_sources(j)},
             {"kind": "input", "id": "repo", "label": eng["repo_label"],
              "value": j.get("repo", ""), "placeholder": eng["repo_placeholder"]},
+            self._repo_pick_field(engine, j.get("name", "")),
             {"kind": "select", "id": "sched-preset", "label": "Schedule Preset:", "options": SCHEDULE_PRESETS,
              "value": cur_sched if cur_sched in preset_values else "CUSTOM"},
             {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar Expression (or 'manual'):",
@@ -45415,9 +45552,10 @@ class BackupManagerApp(App):
         self.set_status(f"✅ {msg}{extra}" if ok else f"⚠️ {msg}")
         # Make sure any tool this particular job needs (rclone, gpg, zstd, ssh...) is present.
         self.update_dependency_indicator()
+        self._job_markers(engine, job, after_save=True)
 
     def _handle_engine_button(self, bid: str) -> bool:
-        m = re.match(r"^btn-(borg|kopia|tar)-(add|edit|run|list|restore|prune|timer|del|dests|find|progress|presteps|check|limits|drill|unlock)$", bid)
+        m = re.match(r"^btn-(borg|kopia|tar)-(add|edit|run|list|restore|prune|timer|del|dests|find|progress|presteps|check|limits|drill|unlock|markers)$", bid)
         if not m:
             return False
         engine, action = m.groups()
@@ -45438,6 +45576,9 @@ class BackupManagerApp(App):
             return True
         if action == "presteps":
             self._presteps_dialog(engine, job)
+            return True
+        if action == "markers":
+            self._job_markers(engine, job)
             return True
         if action == "check":
             self._check_dialog(engine, job)
@@ -48431,7 +48572,7 @@ class BackupManagerApp(App):
     RESTIC_TO_BACKREST = {
         "btn-run-restic": "btn-br-run", "btn-snap-restic": "btn-br-snaps", "btn-restic-restore": "btn-br-restore",
         "btn-edit-restic": "btn-br-edit", "btn-toggle-restic-timer": "btn-br-timer", "btn-del-restic": "btn-br-del",
-        "btn-restic-key": "btn-br-key", "btn-prune-restic": "btn-br-prune", "btn-restic-dests": "",
+        "btn-restic-key": "btn-br-key", "btn-prune-restic": "btn-br-prune", "btn-restic-dests": "", "btn-restic-markers": "",
         "btn-restic-presteps": "btn-br-presteps", "btn-restic-check": "btn-br-check",
         "btn-restic-retprev": "btn-br-retprev", "btn-restic-limits": "btn-br-limits", "btn-restic-drill": "btn-br-drill", "btn-restic-unlock": "btn-br-unlock", "btn-restic-repair": "btn-br-repair", "btn-restic-userconf": "btn-br-userconf",
         "btn-restic-brreal": "btn-br-realpaths",
@@ -48979,6 +49120,9 @@ class BackupManagerApp(App):
 
         elif bid == "btn-sync-checkmarkers":
             self._check_sync_markers(announce=True)
+
+        elif bid == "btn-sync-jobmarkers":
+            self._job_markers_selected("sync")
 
         elif bid == "btn-sync-lost":
             self._open_lost_markers()
@@ -49963,6 +50107,163 @@ class BackupManagerApp(App):
         self._fh_refresh()
         self._result("⚙ Changed files", ok, fh_settings_text(self.state) + moved
                      + (f"\nCleared {gone} item(s) now past the limit." if gone else "") + "\n" + msg)
+    # ----- 📍 choose where a backup goes (point and click) -----
+    def _known_repos(self, kind: str) -> list[dict]:
+        """Repositories this computer already backs up to: {repo, password_file, used_by}."""
+        seen: dict[str, dict] = {}
+        jobs = [("restic", j) for j in self.state.get("restic_jobs", [])] if kind == "restic" else \
+            [(j.get("engine"), j) for j in self.state.get("backup_jobs", []) if j.get("engine") == kind]
+        for _k, j in jobs:
+            for r in restic_repos(j):
+                seen.setdefault(r["repo"], {"repo": r["repo"], "password_file": r.get("password_file", ""),
+                                            "used_by": j["name"]})
+        if kind == "restic":
+            for j in self.state.get("backrest_jobs", []):
+                for d in br_dests(j):
+                    seen.setdefault(d["uri"], {"repo": d["uri"], "password_file": "", "used_by": d.get("plan_id", "")})
+        return list(seen.values())
+
+    def _pick_backup_location(self, kind: str, name: str, done, exclude: set[str] | None = None) -> None:
+        """A menu of places a backup can go: repositories already in use, a folder on this computer or a USB
+        drive, a cloud remote, an SSH server. done(location, known) gets the choice (known = an existing
+        repository's {repo, password_file} or None)."""
+        slug = slugify(name or "backup", "backup")
+        sub = {"restic": f"restic-{slug}", "borg": f"borg-{slug}", "kopia": f"kopia-{slug}"}.get(kind, f"tar-{slug}")
+        items = []
+        for r in self._known_repos(kind):
+            if r["repo"] in (exclude or set()):
+                continue
+            items.append((f"📋 {r['repo']}   (already used by {r['used_by']})", lambda r=r: done(r["repo"], r)))
+
+        def local() -> None:
+            start = next((d for d in (f"/media/{getpass_user()}", "/mnt", "/media") if os.path.isdir(d)), str(HOME))
+
+            def chosen(path: str | None) -> None:
+                if path:
+                    done(self._repo_folder(path, sub), None)
+            self.push_screen(FolderBrowserModal(LOCAL_SOURCE, "Local disk", start,
+                                                title="📂 Choose a folder or drive to back up to"), chosen)
+        items.append(("💻 A folder on this computer, a second disk or a USB drive…", local))
+        if kind in ("restic", "kopia", "tar") and shutil.which("rclone"):
+            for rm in get_rclone_remotes_detailed():
+                def cloud(rm=rm) -> None:
+                    def chosen(path: str | None) -> None:
+                        if path is None:
+                            return
+                        loc = source_location(rm["name"], "/".join(p for p in (path.strip("/"), sub) if p))
+                        done(loc if kind == "tar" else f"rclone:{loc}", None)
+                    self.push_screen(FolderBrowserModal(rm["name"], rm["name"], "",
+                                                        title=f"☁️ Choose a folder on {rm['name']} — a "
+                                                              f"'{sub}' folder is made inside it"), chosen)
+                items.append((f"☁️ {rm['name']}  ({rm['type']})…", cloud))
+        if kind in ("restic", "borg"):
+            for h in (getattr(self, "ssh_hosts_view", None) or [])[:20]:
+                host, user = h.get("host") or h.get("name"), h.get("user") or getpass_user()
+                if not host:
+                    continue
+
+                def ssh(host=host, user=user, port=h.get("port")) -> None:
+                    def go(v: dict | None) -> None:
+                        if v and v.get("path", "").strip():
+                            p = v["path"].strip()
+                            hp = f"{host}:{port}" if port and str(port) != "22" and kind == "borg" else host
+                            done(f"sftp:{user}@{host}:{p}" if kind == "restic" else f"ssh://{user}@{hp}{p}", None)
+                    self.push_screen(FormModal(f"🖥 {user}@{host}", [
+                        {"kind": "note", "value": "The folder on that server (it's made on the first backup). "
+                                                  "Key login only — set it up on the SSH page first."},
+                        {"kind": "input", "id": "path", "label": "Folder:", "value": f"/srv/backups/{sub}"}],
+                        "Use It", "success"), go)
+                items.append((f"🖥 SSH server {user}@{host}…", ssh))
+        self._menu_fns(f"📍 Where should '{name or 'this job'}' be backed up to?", items)
+
+    def _repo_pick_field(self, kind: str, name: str, field: str = "repo") -> dict:
+        """A form row with 📍 Choose…: picks a location into the form's repository field (and, for a repository
+        already in use, its password file and 'existing repository')."""
+        def press(modal) -> None:
+            vals = modal.collect()
+
+            def picked(loc: str, known: dict | None) -> None:
+                with contextlib.suppress(Exception):
+                    modal.query_one(f"#f-{field}", Input).value = loc
+                if known:
+                    with contextlib.suppress(Exception):
+                        if known.get("password_file"):
+                            modal.query_one("#f-passfile", Input).value = known["password_file"]
+                        modal.query_one("#f-import", Checkbox).value = True
+            self._pick_backup_location(kind, vals.get("name") or name, picked, {str(vals.get(field) or "").strip()})
+        return {"kind": "button", "id": f"{field}-pick", "label": "📍 Choose…", "on_press": press,
+                "status": "[dim]a folder or USB drive, a cloud remote, an SSH server, or a repository you already "
+                          "use — no typing needed[/dim]"}
+
+    @staticmethod
+    def _repo_folder(path: str, sub: str) -> str:
+        """A picked local folder: an existing repository (or an empty folder) is used as it is; otherwise a
+        folder for this job is made inside it, so a repository never lands among other files."""
+        p = Path(path)
+        try:
+            is_repo = (p / "config").is_file() and (p / "data").is_dir()
+            empty = p.is_dir() and not any(p.iterdir())
+        except OSError:
+            is_repo = empty = False
+        return path if is_repo or empty else str(p / sub)
+
+    # ----- 🧷 a job's .sync markers: check, make, re-establish -----
+    def _job_markers(self, kind: str, job: dict, after_save: bool = False) -> None:
+        """Show this job's .sync markers and offer to make / re-establish the ones that block it. after_save:
+        only speak up when something's wrong (called right after a job is saved)."""
+        locs = [loc for loc in job_marker_locations(kind, job)
+                if loc and (shutil.which("rclone") or not is_rclone_remote(loc))]
+        if not locs:
+            if not after_save:
+                self._result("🧷 .sync markers", True, "This job doesn't use .sync markers.")
+            return
+        if not after_save:
+            self.set_status(f"🔍 Checking {len(locs)} .sync marker(s) of {job_title(kind, job)}…")
+
+        def work_() -> None:
+            checked = check_markers(locs, upgrade=True)
+            items = marker_repair_items(self.state, locs, checked)
+            self.call_from_thread(self._job_markers_show, kind, job, locs, checked, items, after_save)
+        self.run_worker(work_, thread=True, group="job-markers", exclusive=True)
+
+    def _job_markers_show(self, kind: str, job: dict, locs: list[str], checked: dict, items: list[dict],
+                          after_save: bool) -> None:
+        self.sync_marker_cache = {**getattr(self, "sync_marker_cache", {}),
+                                  **{loc: st["state"] for loc, st in checked.items()}}
+        if not items:
+            if after_save:
+                return
+            lines = [f"{MARKER_ICONS.get(checked[loc]['state'], '?')} {MARKER_WORDS.get(checked[loc]['state'], '?'):<14}"
+                     f" {loc}" for loc in locs]
+            self._show_text(f"🧷 .sync markers — {job_title(kind, job)}",
+                            "Every folder this job needs has its .sync marker:\n\n" + "\n".join(lines)
+                            + ("\n\n⚠️ = couldn't be reached right now — check again when it's online."
+                               if any(checked[loc]["state"] == "unknown" for loc in locs) else ""))
+            return
+        intro = (f"[bold yellow]⚠️ {job_title(kind, job)} was saved, but it won't run yet:[/bold yellow] "
+                 "a folder it uses has no .sync marker." if after_save else
+                 f"[bold]{job_title(kind, job)}[/bold] — the folders below block it.")
+
+        def handle(chosen: list[tuple[str, bool]] | None) -> None:
+            if chosen:
+                self.set_status(f"⏳ Making {len(chosen)} .sync marker(s)…")
+                self._reestablish_worker(chosen)
+            elif after_save:
+                self.set_status("⚠️ Not done — the job won't run until its .sync markers are there "
+                                "(Enter on the job › 🧷 .sync Markers).")
+        self.push_screen(LostMarkersModal(items, intro=intro, title="🧷 .sync Markers"), handle)
+
+    def _job_markers_selected(self, kind: str) -> None:
+        if kind == "rsync":
+            job = self._rs_selected()
+        elif kind == "sync":
+            job = self._selected_sync_job()
+        elif kind == "restic":
+            job = self._table_row("restic-table", self.state.get("restic_jobs", []))
+        else:
+            job = self._table_row(f"{kind}-table", self._engine_jobs(kind))
+        if job:
+            self._job_markers("sync" if kind == "rsync" else kind, job)
 def run_self_test() -> int:
     """Start the app invisibly, open every page, menu and Actions list, and report anything that breaks.
     Changes nothing: no job is run and nothing is saved."""

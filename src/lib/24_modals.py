@@ -439,6 +439,7 @@ class ResticJobModal(ModalScreen[dict | None]):
         src = prefill if (prefill and "pre_steps" in prefill) else (existing or {})
         self.draft = {"pre_steps": [dict(x) for x in src.get("pre_steps") or []],
                       "pre_strict": bool(src.get("pre_strict"))}
+        self.known: dict[str, str] = {}      # repository picked from 'already in use' → its password file
 
     def compose(self) -> ComposeResult:
         j = self.prefill or self.existing or {}
@@ -465,12 +466,20 @@ class ResticJobModal(ModalScreen[dict | None]):
                 yield Button("📂 Add Folder…", variant="primary", id="r-src-add")
                 yield Label("[dim]Each folder needs its own .sync marker (ticked below).[/dim]", classes="inline-chk")
 
-            yield Label("Restic Repository Path or Remote (local path, rclone:remote:path, or sftp:user@host:/path):")
-            yield Input(
-                value=j.get("repo", ""),
-                placeholder="rclone:myremote:restic-repo",
-                id="r-repo",
-            )
+            yield Label("Where to back up — press 📍 Choose… (a folder or USB drive, a cloud remote, an SSH server, "
+                        "or a repository you already use); typing works too:")
+            with Horizontal(classes="form-browse-row"):
+                yield Input(value=j.get("repo", ""), placeholder="press 📍 Choose…  (or rclone:remote:path, "
+                            "/mnt/usb/restic, sftp:user@host:/path)", id="r-repo")
+                yield Button("📍 Choose…", variant="primary", id="r-repo-pick")
+            if not self.existing:
+                yield Label("Also back up to (optional — the same folders go to each place, every run; each keeps "
+                            "its own history, and one that fails doesn't stop the others):")
+                yield TextArea("", id="r-extra", classes="form-paths")
+                with Horizontal(classes="toolbar"):
+                    yield Button("➕ Add Another Destination…", id="r-extra-pick")
+                    yield Label("[dim]One per line. More can be added later: 🗂️ Destinations.[/dim]",
+                                classes="inline-chk")
 
             yield Label("Schedule Preset:")
             yield Select(
@@ -547,6 +556,26 @@ class ResticJobModal(ModalScreen[dict | None]):
         if event.button.id == "r-src-add":
             add_folder_to_textarea(self, self.query_one("#r-src", TextArea))
             return
+        if event.button.id in ("r-repo-pick", "r-extra-pick"):
+            main = event.button.id == "r-repo-pick"
+            name = self.query_one("#r-name", Input).value.strip() or "backup"
+            have = {self.query_one("#r-repo", Input).value.strip()} | (
+                set() if self.existing else set(self.query_one("#r-extra", TextArea).text.split()))
+
+            def picked(loc: str, known: dict | None) -> None:
+                if known and known.get("password_file"):
+                    self.known[loc] = known["password_file"]
+                if main:
+                    self.query_one("#r-repo", Input).value = loc
+                    if known:       # a repository already in use: same password, never initialise it again
+                        if known.get("password_file"):
+                            self.query_one("#r-passfile", Input).value = known["password_file"]
+                        self.query_one("#r-import", Checkbox).value = True
+                else:
+                    ta = self.query_one("#r-extra", TextArea)
+                    ta.text = "\n".join([x for x in ta.text.splitlines() if x.strip()] + [loc])
+            self.app._pick_backup_location("restic", name, picked, {x for x in have if x})  # type: ignore[attr-defined]
+            return
         if event.button.id == "r-presteps":
             draft = {"name": self.query_one("#r-name", Input).value.strip() or "new-job",
                      "sources": parse_source_lines(self.query_one("#r-src", TextArea).text), **self.draft}
@@ -618,6 +647,10 @@ class ResticJobModal(ModalScreen[dict | None]):
                 "import_existing": import_existing,
                 "pre_steps": self.draft["pre_steps"],
                 "pre_strict": self.draft["pre_strict"],
+                "extra_new": [] if self.existing else [
+                    x.strip() if ":" in x else os.path.expanduser(x.strip())
+                    for x in self.query_one("#r-extra", TextArea).text.splitlines() if x.strip() and x.strip() != repo],
+                "extra_known": dict(self.known),
             })
 
 

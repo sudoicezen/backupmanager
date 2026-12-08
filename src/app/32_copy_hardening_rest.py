@@ -927,7 +927,7 @@
     RESTIC_TO_BACKREST = {
         "btn-run-restic": "btn-br-run", "btn-snap-restic": "btn-br-snaps", "btn-restic-restore": "btn-br-restore",
         "btn-edit-restic": "btn-br-edit", "btn-toggle-restic-timer": "btn-br-timer", "btn-del-restic": "btn-br-del",
-        "btn-restic-key": "btn-br-key", "btn-prune-restic": "btn-br-prune", "btn-restic-dests": "",
+        "btn-restic-key": "btn-br-key", "btn-prune-restic": "btn-br-prune", "btn-restic-dests": "", "btn-restic-markers": "",
         "btn-restic-presteps": "btn-br-presteps", "btn-restic-check": "btn-br-check",
         "btn-restic-retprev": "btn-br-retprev", "btn-restic-limits": "btn-br-limits", "btn-restic-drill": "btn-br-drill", "btn-restic-unlock": "btn-br-unlock", "btn-restic-repair": "btn-br-repair", "btn-restic-userconf": "btn-br-userconf",
         "btn-restic-brreal": "btn-br-realpaths",
@@ -1475,6 +1475,9 @@
 
         elif bid == "btn-sync-checkmarkers":
             self._check_sync_markers(announce=True)
+
+        elif bid == "btn-sync-jobmarkers":
+            self._job_markers_selected("sync")
 
         elif bid == "btn-sync-lost":
             self._open_lost_markers()

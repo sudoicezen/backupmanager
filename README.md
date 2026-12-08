@@ -361,6 +361,23 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.72
+
+- **Choose where a backup goes — no typing.** New **📍 Choose…** next to the repository in the Restic, Borg,
+  Kopia and tar job editors and in 🗂️ Add Destination: pick a repository you already use (its password comes
+  along), a folder on this computer / a second disk / a USB drive (a `restic-<job>` folder is made inside it
+  unless it's empty), a cloud remote (browse its folders) or an SSH server. Typing still works.
+- **One Restic job, several places from the start:** a new job has **Also back up to** (➕ Add Another
+  Destination) — the same folders go to each place on every run, each with its own history.
+- **.sync markers, per job.** **🧷 .sync Markers of the Job…** on the Restic, Borg, Kopia, tar, rclone sync and
+  rsync pages (and Enter on a job, and 📋 All My Backups) shows every folder the job needs a marker in and
+  makes a missing one or re-establishes a lost one — only after you tick that you've checked the folder holds
+  the files you want (it shows how many items are in it, warns when it's empty, when a drive looks unplugged,
+  and when a one-way mirror would delete what's missing).
+- **Saving a job whose folder has no marker now says so right away** and offers the same dialog.
+- **The 🩺 Setup Doctor now finds missing / lost / replaced .sync markers** (those jobs don't run) and opens
+  the dialog to fix them.
+
 ### 2026.12.08.71
 
 - **🔍 Detect Databases is more accurate.** Backing up a folder of compose / .env files no longer counts as

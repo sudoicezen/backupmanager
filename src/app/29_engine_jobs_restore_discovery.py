@@ -34,6 +34,7 @@
              "value": job_sources(j)},
             {"kind": "input", "id": "repo", "label": eng["repo_label"],
              "value": j.get("repo", ""), "placeholder": eng["repo_placeholder"]},
+            self._repo_pick_field(engine, j.get("name", "")),
             {"kind": "select", "id": "sched-preset", "label": "Schedule Preset:", "options": SCHEDULE_PRESETS,
              "value": cur_sched if cur_sched in preset_values else "CUSTOM"},
             {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar Expression (or 'manual'):",
@@ -184,9 +185,10 @@
         self.set_status(f"✅ {msg}{extra}" if ok else f"⚠️ {msg}")
         # Make sure any tool this particular job needs (rclone, gpg, zstd, ssh...) is present.
         self.update_dependency_indicator()
+        self._job_markers(engine, job, after_save=True)
 
     def _handle_engine_button(self, bid: str) -> bool:
-        m = re.match(r"^btn-(borg|kopia|tar)-(add|edit|run|list|restore|prune|timer|del|dests|find|progress|presteps|check|limits|drill|unlock)$", bid)
+        m = re.match(r"^btn-(borg|kopia|tar)-(add|edit|run|list|restore|prune|timer|del|dests|find|progress|presteps|check|limits|drill|unlock|markers)$", bid)
         if not m:
             return False
         engine, action = m.groups()
@@ -207,6 +209,9 @@
             return True
         if action == "presteps":
             self._presteps_dialog(engine, job)
+            return True
+        if action == "markers":
+            self._job_markers(engine, job)
             return True
         if action == "check":
             self._check_dialog(engine, job)

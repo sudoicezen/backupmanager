@@ -368,6 +368,14 @@
         if previous and previous.get("extra_repos"):
             # Editing the job must keep its extra destinations (managed under 🗂️ Destinations).
             job_entry["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != res["repo"]]
+        for loc in res.get("extra_new") or []:   # "Also back up to": more destinations from the start
+            if loc in {r["repo"] for r in restic_repos(job_entry)}:
+                continue
+            known = (res.get("extra_known") or {}).get(loc)   # a repository already in use: its own password
+            pw = known or str(ensure_restic_password_file(f"{res['name']}--{slugify(loc, 'dest')}",
+                                                          generate_if_missing=True))
+            job_entry.setdefault("extra_repos", []).append({"repo": loc, "password_file": pw,
+                                                            "import_existing": bool(known)})
         self.state["restic_jobs"] = [
             j for j in self.state.get("restic_jobs", []) if j["name"] != res["name"]
         ]
@@ -378,5 +386,8 @@
         self.refresh_all()
         if self.selected_log_unit == "ALL" and self.log_streaming:
             self.restart_log_stream()
-        self.set_status(f"✅ {msg} (Keyfile: {pass_path})" if ok else f"⚠️ {msg}")
+        n_dest = len(restic_repos(job_entry))
+        self.set_status((f"✅ {msg} (Keyfile: {pass_path})" + (f" — {n_dest} destinations" if n_dest > 1 else ""))
+                        if ok else f"⚠️ {msg}")
+        self._job_markers("restic", job_entry, after_save=True)   # a folder without its .sync marker: say so now
 

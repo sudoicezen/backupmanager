@@ -400,7 +400,9 @@
 
     def _scp_mux(self) -> list[str]:
         """Share one SSH connection between scp and the size checks (no extra logins)."""
-        return ["-o", "ControlMaster=auto", "-o", f"ControlPath={ssh_control_dir()}/bm-ssh-%C", "-o", "ControlPersist=60"]
+        d = ssh_control_dir()
+        return [] if d is None else \
+            ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/bm-ssh-%C", "-o", "ControlPersist=60"]
 
     def _scp_size(self, h: dict, path: str, remote: bool) -> int:
         """Bytes in a file or folder (here, or on the host). 0 if it doesn't exist (yet)."""
@@ -1002,7 +1004,8 @@
             ports = r.get("ssh_ports") or ["22"]
             ipt_ssh = kind != "ufw" and "ACCEPT" in row[2] and (
                 re.search(r"--dports? (?:\S*,)?(?:" + "|".join(map(re.escape, ports)) + r")\b", row[2])
-                or re.search(r"\bssh\b", row[2]))
+                or re.search(r"\bssh\b", row[2])
+                or re.search(r"\bESTABLISHED\b", row[2]))   # "keep open connections": your SSH session is one
             if (ipt_ssh or (kind == "ufw" and _ufw_rule_is_ssh(row[2], ports))) and \
                     os.environ.get("SSH_CONNECTION"):
                 warn = "\n\n[bold red]⚠️ This looks like the SSH rule and you're connected over SSH — deleting it " \

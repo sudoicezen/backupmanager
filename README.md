@@ -365,6 +365,34 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.88
+Fixes from a third review (some of them in last two versions' fixes):
+- **Debug report:** hides secrets again without hiding useful settings (`key_file=`, `password_file=`,
+  `StrictHostKeyChecking`… stay readable); a whole quoted password is hidden, not just its first word; and no line,
+  however strange, can make it slow.
+- **Root cron syncs** hand a symlinked `rclone.conf` (dotfiles managers) back to you properly, and record `.sync`
+  markers in folders another service owns (www-data, postgres…) as that service — or say why they couldn't.
+- **Turning ufw on** only allows the ports the SSH server itself listens on — not the ones your own login opened
+  for X11 or `-R` forwarding.
+- **Restic editor:** a form that reopens after a wrong password keeps a paused timer paused and your on/off
+  switches as you left them; making one of the other destinations the main one keeps its own login settings and
+  switches.
+- **Merging jobs** keeps every distinct pre-backup step (two VMs, two SQLite files…) and the "don't back up if a
+  step fails" setting.
+- **Uptime monitor:** a "down" alert that couldn't be delivered (the network that went down took it with it) is
+  tried again next minute; with many monitors, checks that never got their turn aren't counted as down.
+- **Rest-server passwords** no longer appear in backup summaries, and copy mode works with them again.
+- **Backrest plans:** each destination forgets the previous one's login settings.
+- **Btrfs replication:** a target like `~/snaps` works again, and a failed incremental is retried once as a full copy
+  (also heals a damaged base from older versions).
+- **SSH:** connection sharing is skipped when no safe folder has a short enough path (instead of every ssh failing).
+- **Real-time syncs** that can't start watching (too many folders for the inotify limit) say why and wait 5 minutes,
+  instead of re-running every few seconds.
+- **Smaller:** a copy next to a two-way sync is allowed whichever way round it was typed; disk-health alerts never
+  start an AI explanation of an unrelated job; a full disk while saving the debug report shows a message; deleting
+  the iptables "established connections" rule over SSH warns; a start waiting on another start's setup says so;
+  uninstall leaves a `.bashrc` with a stray backupmanager line alone (and says so).
+
 ### 2026.12.09.87
 The rest of the second review's fixes:
 - **Restore Deleted** no longer refuses a job just because another job uses the same bucket, server or SSH host

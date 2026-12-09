@@ -40,15 +40,15 @@
             def w() -> None:
                 try:
                     txt = debug_report(self.state, extra, root)
-                except Exception as e:  # noqa: BLE001 — a report problem must never close the app
+                    f = Path.home() / f"backupmanager-debug-{time.strftime('%Y-%m-%d_%H%M')}.txt"
+                    fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "w") as fh:
+                        fh.write(txt)
+                except Exception as e:  # noqa: BLE001 — a report problem (or a full disk) must never close the app
                     self.call_from_thread(self._result, "🐞 Debug report", False,
-                                          f"The report couldn't be made: {type(e).__name__}: {e}")
+                                          f"The report couldn't be made or saved: {type(e).__name__}: {e}")
                     self.call_from_thread(self.set_status, "🐞 The debug report failed.")
                     return
-                f = Path.home() / f"backupmanager-debug-{time.strftime('%Y-%m-%d_%H%M')}.txt"
-                fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "w") as fh:
-                    fh.write(txt)
                 self.call_from_thread(self._show_text, f"🐞 {f} — read it before sharing", txt)
                 self.call_from_thread(self.set_status, f"🐞 Saved: {f} (only you can read it). Look it over, then "
                                                        "send it.")

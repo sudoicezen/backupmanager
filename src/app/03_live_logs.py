@@ -374,10 +374,16 @@
             # checks, drills, crumbs, markers…) and the timer as it was; only what the editor shows changes.
             job_entry = {**json.loads(json.dumps(previous)), **job_entry,
                          "timer_enabled": previous.get("timer_enabled", True)}
-            if previous.get("repo") != res["repo"]:
-                # a new main location: the old one's login file and append-only flag don't belong to it
+            if repo_key(previous.get("repo", "")) != repo_key(res["repo"]):
+                # a new main location: the old one's login file and append-only flag don't belong to it — and when
+                # it was one of the job's other destinations, that one's own settings come along
                 job_entry.pop("env_file", None)
                 job_entry.pop("append_only", None)
+                promoted = next((r for r in previous.get("extra_repos") or []
+                                 if repo_key(r.get("repo", "")) == repo_key(res["repo"])), None)
+                for k in ("env_file", "append_only"):
+                    if promoted and promoted.get(k):
+                        job_entry[k] = promoted[k]
         if "auto_unlock" in res:
             lim = job_entry.setdefault("limits", {})
             if bool(lim.get("auto_unlock")) != bool(res["auto_unlock"]):
@@ -385,14 +391,17 @@
                 install_limits("restic", job_entry)
         if previous and previous.get("extra_repos"):
             # Editing the job must keep its extra destinations (managed under 🗂️ Destinations).
-            job_entry["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != res["repo"]]
+            job_entry["extra_repos"] = [r for r in previous["extra_repos"]
+                                        if repo_key(r.get("repo", "")) != repo_key(res["repo"])]
         # the editor's on/off switches and timer: applied here, with the rest of the edit (a cancelled edit
         # changes nothing)
-        if res.get("dest_on") is not None:
-            on = list(res["dest_on"])
-            job_entry["disabled"] = not on[0]
-            for r, flag in zip(job_entry.get("extra_repos") or [], on[1:]):
-                r["disabled"] = not flag
+        if res.get("dest_on") is not None and previous:
+            # the switches belong to the destinations as the editor listed them: matched by address, not by
+            # position (the main location may have changed to one of the others)
+            flags = {repo_key(r["repo"]): bool(f) for r, f in zip(restic_repos(previous), res["dest_on"])}
+            job_entry["disabled"] = not flags.get(repo_key(res["repo"]), True)
+            for r in job_entry.get("extra_repos") or []:
+                r["disabled"] = not flags.get(repo_key(r["repo"]), not r.get("disabled"))
         if "timer_enabled" in res:
             job_entry["timer_enabled"] = bool(res["timer_enabled"])
         for loc in res.get("extra_new") or []:   # "Also back up to": more destinations from the start

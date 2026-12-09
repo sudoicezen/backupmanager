@@ -59,14 +59,20 @@ def ssh_ports() -> list[str]:
     rc, out = _sudo_out("sshd", "-T")
     if rc == 0:
         # a ListenAddress with its own port wins over Port (sshd -T still prints "port 22" then)
-        listen = re.findall(r"(?m)^listenaddress\s+\S*:(\d+)\s*$", out)
+        listen = re.findall(r"(?m)^listenaddress\s+\S*:(\d+)(?:\s+rdomain\s+\S+)?\s*$", out)
         ports += listen or re.findall(r"(?m)^port\s+(\d+)", out)
-    # what really listens: sshd itself, or systemd for it (ssh.socket, e.g. Ubuntu 22.10+)
-    rc, out = _sudo_out("ss", "-Hltnp")
+    # what really listens: the main sshd process only (each login's own sshd / sshd-session also listens — for
+    # X11 and -R forwards — and those ports must never become "SSH" firewall rules), or systemd for it (ssh.socket)
+    pids = set()
+    rc, out = _run_quiet(["systemctl", "show", "-p", "MainPID", "ssh.service", "sshd.service"], timeout=10)
+    if rc == 0:
+        pids = {p for p in re.findall(r"MainPID=(\d+)", out) if p != "0"}
+    rc, out = _sudo_out("ss", "-Hltnp") if pids else (1, "")
     if rc == 0:
         for ln in out.splitlines():
             f = ln.split()
-            if len(f) >= 4 and '"sshd' in ln:
+            if len(f) >= 4 and any(f"pid={p}," in ln for p in pids) and \
+                    not f[3].startswith(("127.", "[::1]", "::1")):
                 m = re.search(r":(\d+)$", f[3])
                 if m:
                     ports.append(m.group(1))

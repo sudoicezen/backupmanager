@@ -69,7 +69,17 @@ give_back() {
         if [[ "$ROOT_RUN" == 1 && ( "$f" == /var/lib/backupmanager/* || "$f" == /var/log/backupmanager/* || "$f" == /run/backupmanager* ) ]]; then
             continue
         fi
-        # -h: never follow a symlink (a link the user put in place of the file would hand them its target)
+        if [[ -L "$f" ]]; then
+            # a link (a dotfiles manager's rclone.conf, say): hand back the file it points to only when that file
+            # sits in a folder the user owns anyway — a link aimed at /etc/shadow is left alone
+            local T
+            T=$(readlink -f -- "$f" 2>/dev/null) || continue
+            if [[ -f "$T" && "$(stat -c %u -- "${T%/*}" 2>/dev/null)" == "${OWNER%%:*}" ]]; then
+                chown -h "$OWNER" "$T" 2>/dev/null
+            fi
+            continue
+        fi
+        # -h: never follow a symlink (one swapped in after the check above still hands over nothing)
         chown -h "$OWNER" "$f" 2>/dev/null
     done
     return 0
@@ -570,7 +580,9 @@ WATCH_IDS=()
 for W in "${WATCH_LOCAL[@]}"; do WATCH_IDS+=("$(watch_id "$W")"); done
 # inotifywait runs on its own (not in a pipeline) so the check below can stop it: when it ends, the loop
 # reading it ends and the script exits non-zero - systemd (Restart=always) then starts a fresh watcher.
-exec 3< <(exec inotifywait -m -r -q -e modify,create,delete,move --exclude '/\.(sync|backupmanager-crumb\.json)$' --format '%w%f' "${WATCH_LOCAL[@]}")
+INW_ERR=$(mktemp)
+WATCH_START=$SECONDS
+exec 3< <(exec inotifywait -m -r -q -e modify,create,delete,move --exclude '/\.(sync|backupmanager-crumb\.json)$' --format '%w%f' "${WATCH_LOCAL[@]}" 2>"$INW_ERR")
 INW_PID=$!
 (
     while sleep 60; do
@@ -598,6 +610,15 @@ while read -r -u 3 FIRST_CHANGED; do
     run_job 0
 done
 kill "$WATCHDOG_PID" 2>/dev/null
+if (( SECONDS - WATCH_START < 60 )); then
+    # it couldn't start watching (too many folders for the inotify limit, a folder it can't read…): restarting
+    # at once would run the sync every few seconds forever — say why, and wait 5 minutes first
+    log_msg "ERROR: the watcher couldn't watch $WATCH_DESC: $(tail -n 3 "$INW_ERR" | tr '\n' ' ') (too many folders? raise fs.inotify.max_user_watches). Trying again in 5 minutes."
+    rm -f "$INW_ERR"
+    sleep 300
+    exit 75
+fi
+rm -f "$INW_ERR"
 log_msg "The watcher stopped - exiting so it is started again."
 exit 75
 '''

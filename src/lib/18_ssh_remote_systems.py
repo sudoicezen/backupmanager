@@ -407,13 +407,19 @@ print("BM_DONE=1")
 """
 
 
-def ssh_control_dir() -> Path:
+def _ctl_ok(d: Path) -> bool:
+    # ssh adds "/backupmanager-ssh-" + a 40-character hash + ".XXXXXXXXXXXXXXXX" while it sets up: a socket path
+    # can only be 107 bytes long (longer = every ssh command fails), and a space or % breaks the option
+    return len(str(d)) <= 30 and not re.search(r"[\s%]", str(d))
+
+
+def ssh_control_dir() -> Path | None:
     """Where shared SSH connections' sockets go: your private runtime folder, or ~/.ssh — never a folder another
     user could write to (they could put a fake socket there and read what's sent over it). ssh can't take a path
     with a space or % in ControlPath, so then a private folder of our own under the temp folder (checked: ours,
     not a link, nobody else can enter it)."""
     for d in (_RUNTIME_DIR, SSH_DIR):
-        if (d is SSH_DIR or d.is_dir()) and not re.search(r"[\s%]", str(d)):
+        if (d is SSH_DIR or d.is_dir()) and _ctl_ok(d):
             try:
                 d.mkdir(mode=0o700, parents=True, exist_ok=True)
             except OSError:
@@ -424,17 +430,19 @@ def ssh_control_dir() -> Path:
     try:
         d.mkdir(mode=0o700, exist_ok=True)
         st = os.lstat(d)
-        if _stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077:
+        if _ctl_ok(d) and _stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077:
             return d
     except OSError:
         pass
-    return SSH_DIR
+    return None   # nowhere safe and short enough: don't share connections (one more password prompt at worst)
 
 
 def ssh_mux_options() -> list[str]:
     """Share one connection between the probe, the copy and the session: one password prompt."""
-    return ["-o", "ControlMaster=auto", "-o", f"ControlPath={ssh_control_dir()}/backupmanager-ssh-%C",
-            "-o", "ControlPersist=120"]
+    d = ssh_control_dir()
+    if d is None:
+        return []
+    return ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/backupmanager-ssh-%C", "-o", "ControlPersist=120"]
 
 
 def remote_ssh(h: dict, command: str = "", tty: bool = False, batch: bool = False, raw: bool = False) -> list[str]:

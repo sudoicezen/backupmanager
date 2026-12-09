@@ -313,16 +313,16 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then
         log_line "SKIPPED $RESTIC_REPOSITORY: $CRUMB_INFO"
         notify_discord "🛑 Restic Backup: wrong or missing drive" 15105570 "$RESTIC_REPOSITORY: $CRUMB_INFO"
-        FAILED_REPOS+=("$RESTIC_REPOSITORY (wrong or missing drive)")
+        FAILED_REPOS+=("${{REPOS[$i]}} (wrong or missing drive)")
         continue
     fi
     if ! ensure_repo; then
-        FAILED_REPOS+=("$RESTIC_REPOSITORY (can't open)")
+        FAILED_REPOS+=("${{REPOS[$i]}} (can't open)")
         continue
     fi
     if [[ "${{MODES[$i]}}" == copy ]]; then
         if [[ "${{OK_REPOS[0]:-}}" != "${{REPOS[0]}}" ]]; then
-            FAILED_REPOS+=("$RESTIC_REPOSITORY (nothing to copy: the backup to ${{REPOS[0]}} failed)")
+            FAILED_REPOS+=("${{REPOS[$i]}} (nothing to copy: the backup to ${{REPOS[0]}} failed)")
             continue
         fi
         log_line "Copying the new snapshots ($((i + 1))/${{#REPOS[@]}}): ${{REPOS[0]}} -> $RESTIC_REPOSITORY"
@@ -339,7 +339,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     if [[ $BACKUP_RC -ne 0 && $BACKUP_RC -ne 3 ]]; then
         log_line "ERROR: Restic backup to $RESTIC_REPOSITORY failed (exit code $BACKUP_RC)."
         notify_discord "⚠️ Restic Backup Failed" 15158332 "$(tail -n 8 "$RUN_LOG")"
-        FAILED_REPOS+=("$RESTIC_REPOSITORY (backup exit $BACKUP_RC)")
+        FAILED_REPOS+=("${{REPOS[$i]}} (backup exit $BACKUP_RC)")
         continue
     fi
     read -r KD KW KM <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY}}"
@@ -373,7 +373,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             fi
         fi
     fi
-    OK_REPOS+=("$RESTIC_REPOSITORY")
+    OK_REPOS+=("${{REPOS[$i]}}")   # as saved (a login file's address can hold a password)
 done
 unset RESTIC_REPOSITORY
 

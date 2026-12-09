@@ -355,7 +355,12 @@ def br_script(job: dict) -> str:
         cases.append(f"""    {i}) export RESTIC_REPOSITORY={q(d['uri'])}
        export RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')}
        unset RCLONE_CONFIG
-       if [ -f {q(str(secret) + '.env')} ]; then set -a; . {q(str(secret) + '.env')}; set +a; fi
+       [ -n "${{BM_ENV_SET:-}}" ] && unset $BM_ENV_SET   # the last destination's login settings don't carry over
+       BM_ENV_SET=""
+       if [ -f {q(str(secret) + '.env')} ]; then
+           BM_ENV_SET=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\\2/p' {q(str(secret) + '.env')} | grep -vxE 'RESTIC_REPOSITORY|RESTIC_PASSWORD_FILE|PATH|HOME' | tr '\\n' ' ')
+           set -a; . {q(str(secret) + '.env')}; set +a
+       fi
        {('export RCLONE_CONFIG=' + q(d['rclone_conf'])) if d.get('rclone_conf') else ':'}
        PLAN={q(d['plan_id'])}; HOST={q(d['host'])}
        FLAGS=({' '.join(q(f) for f in d.get('repo_flags') or [])})

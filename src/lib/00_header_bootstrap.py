@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.09.87"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.09.88"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -62,7 +62,11 @@ class _VenvLock:
             import fcntl
             APP_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
             self.fh = open(APP_CONFIG_DIR / ".venv.lock", "w")
-            fcntl.flock(self.fh, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("Another backupmanager start is setting up its Python packages — waiting for it…", flush=True)
+                fcntl.flock(self.fh, fcntl.LOCK_EX)
         except OSError:
             pass
         return self

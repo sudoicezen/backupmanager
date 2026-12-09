@@ -622,6 +622,9 @@
                 "password_file": res.get("custom_pass_file", ""), "import_existing": True,
                 "pre_steps": res.get("pre_steps") or [], "pre_strict": bool(res.get("pre_strict")),
                 "limits": {"auto_unlock": bool(res.get("auto_unlock"))},
+                # the timer and on/off switches as you set them (not "on" again for a paused job)
+                "timer_enabled": res.get("timer_enabled", (existing or {}).get("timer_enabled", True)),
+                "dest_on": res.get("dest_on"),
             }
 
             def handle(again: dict | None) -> None:

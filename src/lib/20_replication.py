@@ -63,7 +63,9 @@ sync
 # the newest snapshot that is on BOTH machines and was received completely (a run that failed or was killed
 # can leave one here that never got there, or a half-received one there; using either as the base breaks every
 # later run). Completed sends are listed in .sent-ok; older setups without that list trust the names.
-QDST=$(printf '%q' "$DST")
+# quoted for the other machine's shell (sh, dash, bash…: plain single quotes); ~/x is relative to its home anyway
+RDST="$DST"; case "$RDST" in "~") RDST=. ;; "~/"*) RDST="${{RDST:2}}" ;; esac
+QDST="'$RDST'"   # (a target can't contain quotes or spaces: the form refuses them)
 OKLIST="$SNAPDIR/.sent-ok"
 cleanup_failed() {{
     "${{R[@]}}" "{rs}btrfs subvolume delete $QDST/$NOW" >/dev/null 2>&1
@@ -74,7 +76,12 @@ PREV=$(ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" | sort | grep -v "^$NOW$" | grep
        {{ if [ -f "$OKLIST" ]; then grep -Fxf "$OKLIST"; else cat; fi; }} | tail -1)
 if [ -n "$PREV" ]; then
     echo "incremental: $PREV → $NOW"
-    btrfs send -q -p "$SNAPDIR/$PREV" "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}
+    if ! btrfs send -q -p "$SNAPDIR/$PREV" "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST"; then
+        # the base there may be damaged (a half-received copy from an older version): once more, as a full copy
+        echo "incremental failed - trying a full copy of $NOW instead"
+        "${{R[@]}}" "{rs}btrfs subvolume delete $QDST/$NOW" >/dev/null 2>&1
+        btrfs send -q "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}
+    fi
 else
     echo "full copy of $NOW"
     btrfs send -q "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}

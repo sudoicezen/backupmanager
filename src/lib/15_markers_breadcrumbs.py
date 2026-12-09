@@ -573,10 +573,11 @@ check_marker() {
 # gets an id first, so a later `touch .sync` in an empty folder can be told apart from it).
 # Write stdin to a file in a folder the user owns. Running as root, the write is done as that user (OWNER =
 # uid:gid), so a symlink the user put there can never aim root's write at another file.
-bm_owner_write() {
+bm_owner_write() {   # BM_AS=uid:gid writes as that account instead (a folder another service owns)
+    local AS="${BM_AS:-${OWNER:-}}"
     if [[ $EUID -eq 0 ]]; then
-        [[ -n "${OWNER:-}" ]] && command -v setpriv >/dev/null 2>&1 || return 1
-        setpriv --reuid="${OWNER%%:*}" --regid="${OWNER##*:}" --clear-groups -- sh -c 'cat > "$1"' sh "$1"
+        [[ -n "$AS" ]] && command -v setpriv >/dev/null 2>&1 || return 1
+        setpriv --reuid="${AS%%:*}" --regid="${AS##*:}" --clear-groups -- sh -c 'cat > "$1"' sh "$1"
     else
         cat > "$1"
     fi
@@ -612,12 +613,24 @@ location=$P"
             declare -F give_back >/dev/null && give_back "$RCLONE_CONFIG"
         else
             D="${MF%/*}"
-            if [[ $EUID -eq 0 && "$(stat -L -c %u "$D" 2>/dev/null)" == 0 && -z "$(find -L "$D" -maxdepth 0 -perm /022 2>/dev/null)" ]]; then
-                # a folder only root can write to: nobody else can have put a link there
+            local DOWN
+            DOWN=$(stat -L -c %u:%g "$D" 2>/dev/null)
+            if [[ $EUID -ne 0 ]]; then
+                { printf '%s\n' "$TEXT" > "$MF"; } 2>/dev/null || return 0
+            elif [[ "$DOWN" == 0:* ]]; then
+                if [[ -n "$(find -L "$D" -maxdepth 0 -perm /022 2>/dev/null)" ]]; then
+                    # root's folder, but others may write in it: they could have put a link where root writes
+                    declare -F log_msg >/dev/null && log_msg "Couldn't record the .sync marker in $D (others can write there) - give it one by hand: backupmanager › .sync Markers."
+                    return 0
+                fi
                 [[ -L "$MF" ]] && return 0
                 { printf '%s\n' "$TEXT" > "$MF"; } 2>/dev/null || return 0
             else
-                printf '%s\n' "$TEXT" | bm_owner_write "$MF" 2>/dev/null || return 0
+                # a folder a user or service owns (yours, www-data's, postgres'…): written as that account
+                if ! printf '%s\n' "$TEXT" | BM_AS="$DOWN" bm_owner_write "$MF" 2>/dev/null; then
+                    declare -F log_msg >/dev/null && log_msg "Couldn't record the .sync marker in $D."
+                    return 0
+                fi
             fi
         fi
     fi
@@ -921,6 +934,8 @@ def opposing_sync_problem(res: dict, syncs: list[dict], mounts: list[dict], edit
         if j is editing or (jmode == "copy" and mode == "copy"):
             continue
         any_copy = "copy" in (jmode, mode)
+        if any_copy and "bisync" in (jmode, mode):
+            continue   # a copy next to a two-way sync: the two-way one just picks up what the copy brought (either way round)
         for d in sync_dests(res):
             for jd in sync_dests(j):
                 forward = meets(res["source"], jd) and meets(d, j["source"])           # A→B and B→A

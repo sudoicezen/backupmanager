@@ -74,6 +74,20 @@ class Redactor:
             return s
         return s if a.is_loopback or a.is_unspecified else self.ph("ip", s)
 
+    SECRET_PARTS = {"password", "passwd", "pass", "passphrase", "pw", "pwd", "secret", "token", "apikey", "key",
+                    "credential", "credentials", "auth", "authorization", "salt"}
+    SAFE_LAST = {"file", "files", "path", "dir", "folder", "cmd", "command", "name", "type", "mode", "method",
+                 "length", "len", "size", "count", "algorithms", "checking", "authentication", "environment", "ref",
+                 "list", "ttl", "expiry", "expires", "url_file"}
+
+    def _kv(self, m: re.Match) -> str:
+        parts = [re.sub(r"\d+$", "", p) for p in re.split(r"[_-]+", m.group(1).lower()) if p]
+        if not parts or parts[-1] in self.SAFE_LAST or not any(p in self.SECRET_PARTS for p in parts):
+            return m.group(0)
+        v = m.group(3)
+        q = v[0] if v[0] in "\"'" else ""
+        return f"{m.group(1)}{m.group(2)}{q}<hidden>{q}"
+
     def ph(self, kind: str, value: str) -> str:
         key = f"{kind}:{value}"
         if key not in self.map:
@@ -91,17 +105,20 @@ class Redactor:
         t = re.sub(r"https://(?:\w+\.)?discord(?:app)?\.com/api/webhooks/\S+", "<discord-webhook>", t)
         t = re.sub(r"(?i)(https?|rest|s3|ftp|sftp|smb|webdav)://([^/\s:@]+):([^@\s/]+)@", r"\1://<login>@", t)
         # key=value, key: value and JSON-style "key": "value"
-        # key=value, key: value and JSON-style "key": "value" — also with a prefix / suffix on the key
-        # (password2=, secret_access_key =, RCLONE_CONFIG_NAS_PASS=, client_secret: …)
-        t = re.sub(r"(?i)(?<![A-Za-z0-9])([\w-]*?(?:password|passwd|pass|secret|token|api[_-]?key|access[_-]?key|"
-                   r"account[_-]?(?:id|key)|key)\w*)(['\"]?\s*[=:]\s*)(['\"]?)[^\s'\"]{3,}", r"\1\2\3<hidden>", t)
+        t = re.sub(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}", r"\1 <hidden>", t)
+        # key=value, key: value and JSON-style "key": "value" — the name is split at _ and -, and a value is hidden
+        # when one of its parts says secret (password2=, secret_access_key =, RCLONE_CONFIG_NAS_PASS=,
+        # client_secret: …) — but not where the name says it's a file / setting about keys (key_file=,
+        # password_file=, StrictHostKeyChecking=). Bounded pieces: no runaway backtracking on long lines.
+        t = re.sub(r"(?<![\w-])([A-Za-z][\w-]{0,60})(['\"]?\s*[=:]\s*)(\"[^\"\n]{1,500}\"|'[^'\n]{1,500}'|[^\s'\",;]{3,})",
+                   self._kv, t)
         t = re.sub(r"(?i)\b(AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|B2_ACCOUNT_KEY|B2_ACCOUNT_ID|RESTIC_PASSWORD|"
                    r"BORG_PASSPHRASE|KOPIA_PASSWORD|RCLONE_CONFIG_PASS|AZURE_ACCOUNT_KEY)(\s*[=:]\s*)"
                    r"(?:'[^']*'|\"[^\"]*\"|\S+)", r"\1\2<hidden>", t)
-        t = re.sub(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}", r"\1 <hidden>", t)
-        t = re.sub(r"\b[A-Za-z0-9+/_=-]{32,}\b", "<secret>", t)
+        t = re.sub(r"\b[A-Za-z0-9+/_-]{32,}={0,2}(?![\w=])", "<secret>", t)
         t = re.sub(r"\bssh-(?:ed25519|rsa|ecdsa)[^\n]*", "<ssh-public-key>", t)
-        t = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b", lambda m: self.ph("email", m.group(0)), t)
+        t = re.sub(r"(?<![\w.+-])[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){0,8}\.[a-z]{2,}\b",
+                   lambda m: self.ph("email", m.group(0)), t)
         t = re.sub(r"(?<![<\w])([A-Za-z_][\w.-]{0,31})@(?=[\w<\[])", "<login>@", t)   # user@host in addresses
         # where things are: addresses, names, buckets
         # bounded groups (no runaway backtracking on long hex:colon runs); an IPv4 tail (::ffff:10.1.2.3) included
@@ -552,6 +569,8 @@ def merge_jobs(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind:
         if _step_key(st) not in have:
             a.setdefault("pre_steps", []).append(st)
             have.add(_step_key(st))
+    if b.get("pre_steps") and b.get("pre_strict"):   # "don't back up if a step fails" stays when either had it
+        a["pre_strict"] = True
     merge_auto_unlock(a, b)
 
 
@@ -598,6 +617,8 @@ def merge_syncs(a: dict, b: dict, trigger_from: dict) -> None:
         if _step_key(st) not in have:
             a.setdefault("pre_steps", []).append(st)
             have.add(_step_key(st))
+    if b.get("pre_steps") and b.get("pre_strict"):
+        a["pre_strict"] = True
 
 
 def _sched_runs_per_week(schedule: str) -> float:

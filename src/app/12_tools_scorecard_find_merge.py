@@ -949,8 +949,11 @@
                 if _step_key(st) not in have:
                     keep.setdefault("pre_steps", []).append(st)
                     have.add(_step_key(st))
+            if other.get("pre_steps") and other.get("pre_strict"):
+                keep["pre_strict"] = True
             ok, msg = install_br_job(keep, None)
-            if ok and keep.get("pre_steps") != before.get("pre_steps"):
+            if ok and (keep.get("pre_steps") != before.get("pre_steps") or
+                       keep.get("pre_strict") != before.get("pre_strict")):
                 ok, msg = install_pre_hook("backrest", keep)
                 msg = "" if ok else msg
             if not ok:

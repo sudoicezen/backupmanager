@@ -463,6 +463,85 @@ def test_review2_tier2_and_3(tmp_path, monkeypatch):
     assert 'chmod 600 "$1"' in sy and "threshold reached" in sy and "EXIT_CODE -eq 25" in sy
 
 
+def test_review3_fixes(tmp_path, monkeypatch):
+    """Third review: redaction keeps settings readable and stays fast; only the main sshd's ports; merges keep
+    every distinct pre-step and the strict flag; copy vs two-way either way round; SSH socket folder short enough;
+    stray autostart lines; Btrfs ~ targets and full-copy retry; Backrest/Restic login settings per destination;
+    an undelivered "down" alert is retried."""
+    import subprocess
+    import time as _t
+    red = BM.Redactor([])
+    for keep in ("key_file=/home/x/.ssh/bm_rep, port=22", "password_file=/root/.pbs",
+                 "StrictHostKeyChecking=accept-new", "PubkeyAuthentication: yes", "keep_daily: 7", "passive: yes"):
+        assert red(keep) == keep, red(keep)
+    assert "horse" not in red('password: "correct horse battery"')
+    for adv in ("-" * 50000, "pass_" * 10000, "a_pass_word_" * 4000):
+        t0 = _t.time()
+        red(adv)
+        assert _t.time() - t0 < 1.5, adv[:10]
+    # ssh ports: only the main sshd's (a login's X11 / -R listeners don't count)
+    def rq(cmd, **k):
+        return (0, "MainPID=100\nMainPID=0\n") if "MainPID" in cmd else (1, "")
+    def so(*c, timeout=20):
+        if c[0] == "ss":
+            return 0, ('LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=100,fd=3))\n'
+                       'LISTEN 0 128 127.0.0.1:6010 0.0.0.0:* users:(("sshd-session",pid=200,fd=9))\n'
+                       'LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:(("sshd",pid=300,fd=9))\n')
+        return 1, ""
+    monkeypatch.setattr(BM, "_run_quiet", rq)
+    monkeypatch.setattr(BM, "_sudo_out", so)
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    assert BM.ssh_ports() == ["22"]
+    monkeypatch.undo()
+    # merges: two VM steps are two steps; the strict flag stays
+    a = {"name": "a", "repo": "/r/a", "pre_steps": [{"type": "vm", "vm": "web"}]}
+    b = {"name": "b", "repo": "/r/b", "pre_steps": [{"type": "vm", "vm": "db"}, {"type": "vm", "vm": "web"}],
+         "pre_strict": True}
+    BM.merge_jobs(a, b, "daily", "union", "copy", "restic")
+    assert [x["vm"] for x in a["pre_steps"]] == ["web", "db"] and a["pre_strict"] is True
+    # a copy next to a two-way sync is fine whichever way round the two-way one was typed
+    bis = {"id": "b", "source": "/d/b", "dest": "/d/a", "mode": "bisync"}
+    assert BM.opposing_sync_problem({"source": "/d/a", "dest": "/d/b", "mode": "copy"}, [bis], []) is None
+    assert BM.opposing_sync_problem({"source": "/d/a", "dest": "/d/b", "mode": "bisync"},
+                                    [{"id": "c", "source": "/d/b", "dest": "/d/a", "mode": "copy"}], []) is None
+    # SSH sockets: no folder short enough = no connection sharing (instead of every ssh failing)
+    monkeypatch.setattr(BM, "_RUNTIME_DIR", tmp_path / "no such")
+    monkeypatch.setattr(BM, "SSH_DIR", tmp_path / ("x" * 40) / ".ssh")
+    monkeypatch.setattr(BM.tempfile, "gettempdir", lambda: str(tmp_path / ("y" * 40)))
+    assert BM.ssh_control_dir() is None and BM.ssh_mux_options() == []
+    monkeypatch.undo()
+    # uninstall: a stray second begin line means "not a whole block"
+    B, E = BM.AUTOSTART_BEGIN, BM.AUTOSTART_END
+    assert BM._whole_blocks(f"x\n{B}\na\n{E}\n", B, E)
+    assert not BM._whole_blocks(f"{B}\na\n{E}\n{B}\nb\n", B, E)
+    # Btrfs: a ~ target works on any shell; a failed incremental is retried as a full copy
+    rs = BM.rep_script({"name": "r", "fs": "btrfs", "source": "/data", "target": "~/snaps", "host": "nas",
+                        "user": "alex", "keep": 5, "port": 22, "key_file": "/k"})
+    assert "trying a full copy" in rs and subprocess.run(["bash", "-n", "-c", rs]).returncode == 0
+    i = rs.index("RDST=")
+    out = subprocess.run(["bash", "-c", "DST='~/snaps'\n" + rs[i:rs.index("\n", rs.index("QDST=", i))] +
+                          "\nsh -c \"echo $QDST\""], capture_output=True, text=True).stdout.strip()
+    assert out == "snaps"
+    # Backrest: each destination forgets the last one's login settings
+    plan = _br_plan("p", "/r1")
+    plan["merged_plans"] = [_br_plan("q", "/r2")]
+    assert "unset $BM_ENV_SET" in BM.br_script(plan)
+    # Restic: what's recorded / sent is the address as saved (a login file's address can hold a password)
+    job = {"name": "z", "repo": "/r/z", "password_file": "/p", "sources": [str(tmp_path)]}
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
+    sh = next(BM.SCRIPTS_DIR.glob("restic-backup-z*.sh")).read_text()
+    assert 'OK_REPOS+=("${REPOS[$i]}")' in sh and 'OK_REPOS+=("$RESTIC_REPOSITORY")' not in sh
+    # uptime: a "down" alert that reached nobody is tried again next run
+    BM.save_state({"monitors": [{"id": "m", "type": "tcp", "name": "n", "target": "x", "grace_min": 0,
+                                 "repeat_h": 6, "every_min": 1, "enabled": True}]})
+    monkeypatch.setattr(BM, "watch_check", lambda m: (False, "refused", None))
+    monkeypatch.setattr(BM, "send_notifications", lambda *a, **k: ["Discord: network unreachable"])
+    BM.WATCH_STATE.unlink(missing_ok=True)
+    BM.run_watch()
+    st = BM.load_watch_state()["m"]
+    assert st["status"] == "down" and not st.get("alerted")
+
+
 def test_tier2_silent_failures(tmp_path, monkeypatch):
     """Uptime checks run in parallel with a deadline (a hung check is 'down', the rest still alert); overdue
     limits come from systemd's own calendar; check results never come from a look-alike job; a sync copy can go

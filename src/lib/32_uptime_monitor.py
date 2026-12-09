@@ -163,7 +163,8 @@ def run_watch() -> int:
                 up, detail, ms = f.result()
             except Exception as e:  # noqa: BLE001
                 up, detail, ms = False, f"check failed: {e}", None
-            return watch_step(futs[f], ws[futs[f]["id"]], up, detail, ms, now)
+            prev = dict(ws[futs[f]["id"]])
+            return [(futs[f]["id"], prev, a) for a in watch_step(futs[f], ws[futs[f]["id"]], up, detail, ms, now)]
         try:
             for f in cf.as_completed(futs, timeout=WATCH_DEADLINE):
                 alerts += take(f)
@@ -173,20 +174,34 @@ def run_watch() -> int:
                     continue
                 if f.done():   # finished right at the deadline: its answer still counts
                     alerts += take(f)
-                else:          # no answer at all within the deadline: that's down too
-                    alerts += watch_step(m, ws[m["id"]], False, f"no answer within {WATCH_DEADLINE} s", None, now)
+                elif f.running():   # started, but no answer within the deadline: that's down too
+                    prev = dict(ws[m["id"]])
+                    alerts += [(m["id"], prev, a) for a in
+                               watch_step(m, ws[m["id"]], False, f"no answer within {WATCH_DEADLINE} s", None, now)]
                     WATCH_HUNG.append(m["id"])
+                # never started (more due than workers, the first ones slow): nothing recorded — due next minute
         pool.shutdown(wait=False, cancel_futures=True)
     for k in [k for k in ws if k not in {m["id"] for m in state.get("monitors", [])}]:
         ws.pop(k)
+    for mid, prev, (title, text, ok) in alerts:
+        rep = {"sent": 0}
+        errs = send_notifications(state, f"{title} ({socket.gethostname()})", text, ok=ok, source="Uptime Monitor",
+                                  report=rep)
+        if errs and not rep["sent"] and not ok:
+            # a "down" alert that reached nobody (the network that's down took the alert with it): not marked as
+            # sent, so the next run tries again instead of staying quiet until "is back"
+            st = ws.get(mid, {})
+            for k in ("alerted", "last_alert"):
+                if k in prev:
+                    st[k] = prev[k]
+                else:
+                    st.pop(k, None)
     try:
         tmp = WATCH_STATE.with_suffix(".tmp")
         tmp.write_text(json.dumps(ws))
         tmp.replace(WATCH_STATE)
     except OSError:
         pass
-    for title, text, ok in alerts:
-        send_notifications(state, f"{title} ({socket.gethostname()})", text, ok=ok, source="Uptime Monitor")
     ac = ai_cfg(state)
     if ac["provider"] in AI_PROVIDERS and ac.get("auto_explain"):
         for m in mons:

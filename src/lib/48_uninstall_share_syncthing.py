@@ -7,6 +7,23 @@ _OUR_SCRIPT_GLOBS = ("restic-backup-*.sh", "borg-backup-*.sh", "kopia-backup-*.s
                      "backupmanager-*.sh", "*.pre.sh", "*.limits.sh")
 
 
+def _whole_blocks(txt: str, begin: str, end: str) -> bool:
+    """At least one block, and every begin line has its own end line after it (sed '/begin/,/end/d' would
+    otherwise delete from a stray begin line to the end of the file)."""
+    open_ = False
+    seen = False
+    for ln in txt.splitlines():   # like sed: the marker anywhere in the line
+        if begin in ln:
+            if open_:
+                return False
+            open_, seen = True, True
+        elif end in ln:
+            if not open_:
+                return False
+            open_ = False
+    return seen and not open_
+
+
 def uninstall_plan(state: dict) -> dict:
     """What a clean uninstall removes, and what it leaves alone. Reads only."""
     user_units, root_units, files, root_files = set(), set(), set(), set()
@@ -50,14 +67,14 @@ def uninstall_plan(state: dict) -> dict:
                  if CRON_MARK in ln]
     # only whole blocks (begin AND end line): a range with no end would delete the rest of the file
     autostart = [str(f) for f in autostart_rc_files() if f.exists() and
-                 AUTOSTART_BEGIN in (s := f.read_text(errors="replace")) and AUTOSTART_END in s.split(AUTOSTART_BEGIN, 1)[1]]
+                 _whole_blocks(f.read_text(errors="replace"), AUTOSTART_BEGIN, AUTOSTART_END)]
     for f in autostart_rc_files():   # a block that lost its end line is left alone: say so
         try:
             txt = f.read_text(errors="replace") if f.exists() else ""
         except OSError:
             continue
         for b, e in ((AUTOSTART_BEGIN, AUTOSTART_END), (PATH_BEGIN, PATH_END)):
-            if b in txt and e not in txt.split(b, 1)[1]:
+            if b in txt and not _whole_blocks(txt, b, e):
                 kept.append(f"{f}: a backupmanager block there has no end line — remove it by hand (from the line "
                             f"'{b}')")
     keep = ["Every backup, repository, archive and snapshot — wherever they are",
@@ -69,7 +86,7 @@ def uninstall_plan(state: dict) -> dict:
             "root_files": sorted(root_files | ({str(ROOT_LIB_DIR)} if ROOT_LIB_DIR.exists() else set())),
             "cron_user": cron_user, "autostart": autostart, "keep": keep,
             "path_rc": [str(f) for f in autostart_rc_files() if f.exists() and
-                        PATH_BEGIN in (s := f.read_text(errors="replace")) and PATH_END in s.split(PATH_BEGIN, 1)[1]]}
+                        _whole_blocks(f.read_text(errors="replace"), PATH_BEGIN, PATH_END)]}
 
 
 def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path: str = "") -> str:

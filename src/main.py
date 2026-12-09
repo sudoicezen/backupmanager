@@ -150,19 +150,24 @@ if __name__ == "__main__":
         if os.environ.get("BM_EXTRAS") != "0":   # the job may send to Discord only
             send_notifications(_st, _a[0], _a[2], ok=_ok, discord=False, is_success_event=_ok, source=_a[3],
                                detail=_a[4], report=_rep)
-        if os.environ.get("BM_CHECKIN") != "0":
-            checkin_send("ok" if _ok else "fail" if _a[1] == "15158332" else "", _a[3],
-                         re.sub(r" on \S+$", "", _a[4]))
-        write_prom_metrics(_st)
+        # BM_NOTIFY_STRICT=1: the caller wants to know whether the alert reached anyone (exit 3 = it didn't) —
+        # decided now: nothing below (extras that may fail) can change that answer
+        _rc = 3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not _rep["sent"] else 0
+        with contextlib.suppress(Exception):
+            if os.environ.get("BM_CHECKIN") != "0":
+                checkin_send("ok" if _ok else "fail" if _a[1] == "15158332" else "", _a[3],
+                             re.sub(r" on \S+$", "", _a[4]))
+        with contextlib.suppress(Exception):
+            write_prom_metrics(_st)
         with contextlib.suppress(Exception):
             anomaly_alerts(_st)
-        if _a[1] == "15158332":
-            _hit = find_job_by_detail(_st, f"{_a[0]} {_a[4]}")
-            if _hit:
-                with contextlib.suppress(Exception):
+        # a failed backup job: the AI may explain it (not for alerts that aren't about one job — disk health…)
+        if _a[1] == "15158332" and _a[3] not in ("Disk health", "Replication", "Uptime Monitor"):
+            with contextlib.suppress(Exception):
+                _hit = find_job_by_detail(_st, f"{_a[0]} {_a[4]}")
+                if _hit:
                     ai_auto_explain(_st, _hit[1].get("plan_id") or _hit[1]["name"], ai_job_context(*_hit))
-        # BM_NOTIFY_STRICT=1: the caller wants to know whether the alert reached anyone (exit 3 = it didn't)
-        sys.exit(3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not _rep["sent"] else 0)
+        sys.exit(_rc)
     if "--run-config-backup" in sys.argv[1:]:
         _i = sys.argv.index("--run-config-backup")
         sys.exit(run_scheduled_config_backup(sys.argv[_i + 1] if len(sys.argv) > _i + 1 else ""))

@@ -529,11 +529,13 @@ class ResticJobModal(ModalScreen[dict | None]):
             if self.existing and len(restic_repos(self.existing)) > 1:
                 yield Label("[bold]Destinations[/bold] — untick one to stop backing up there for now (its backups and "
                             "settings stay; tick it again any time). ✂️ Split (Enter on the job) makes one its own job.")
+                was_on = (self.prefill or {}).get("dest_on")   # the form reopened after a problem: as you left it
                 for i, r in enumerate(restic_repos(self.existing)):
                     yield Checkbox(f"{i + 1}. {r['repo']}" + (f"   (was '{r['merged_from']}')" if r.get("merged_from")
                                                              else "") + ("   — append-only" if r.get("append_only")
                                                                          else ""),
-                                   value=not r.get("disabled"), id=f"r-dest-{i}")
+                                   value=(bool(was_on[i]) if was_on and i < len(was_on) else not r.get("disabled")),
+                                   id=f"r-dest-{i}")
 
             yield Label("Before each backup (database dumps, commands):")
             with Horizontal(classes="toolbar"):

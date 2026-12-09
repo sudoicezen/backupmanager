@@ -269,7 +269,15 @@ def _excl(job: dict) -> list[str]:
 
 
 def _step_key(st: dict) -> tuple:
-    return (st.get("type"), st.get("container") or "", st.get("command") or "",
+    """What makes two pre-backup steps the same step: every setting (a VM step for 'web' and one for 'db', or two
+    SQLite files, are different steps) — only labels and notes don't count."""
+    return tuple(sorted((k, json.dumps(v, sort_keys=True)) for k, v in st.items()
+                        if k not in ("label", "note", "notes", "id") and v not in (None, "", [], {})))
+
+
+def _dump_key(st: dict) -> tuple:
+    """The same database dump (whatever folder it's written to)."""
+    return (st.get("type"), st.get("container") or "", st.get("command") or "", st.get("db") or "",
             tuple(st.get("containers") or []))
 
 
@@ -295,8 +303,8 @@ def merge_candidates(state: dict) -> list[dict]:
                 if kind == "tar" and (bool(a.get("encrypt")) != bool(b.get("encrypt")) or (
                         a.get("encrypt") and a.get("password_file") != b.get("password_file"))):
                     continue    # one passphrase per tar job: an encrypted destination must stay with its own
-                dumps_a = {_step_key(x) for x in a.get("pre_steps") or [] if x.get("type") in ("postgres", "mysql")}
-                dumps_b = {_step_key(x) for x in b.get("pre_steps") or [] if x.get("type") in ("postgres", "mysql")}
+                dumps_a = {_dump_key(x) for x in a.get("pre_steps") or [] if x.get("type") in ("postgres", "mysql")}
+                dumps_b = {_dump_key(x) for x in b.get("pre_steps") or [] if x.get("type") in ("postgres", "mysql")}
                 out.append({"kind": kind, "a": a, "b": b,
                             "same_schedule": (a.get("schedule") or "daily") == (b.get("schedule") or "daily"),
                             "same_excludes": sorted(_excl(a)) == sorted(_excl(b)),

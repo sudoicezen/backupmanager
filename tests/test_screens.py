@@ -404,6 +404,65 @@ def test_review2_tier1(tmp_path, monkeypatch):
     assert BM.ssh_ports() == ["2222"]
 
 
+def test_review2_tier2_and_3(tmp_path, monkeypatch):
+    """Second review, tiers 2 and 3: exact repository match on restore; Backrest prune covers every destination;
+    check scripts never print logins; login settings don't carry over; scorecard schedules; deletion limit; SSH
+    control folder; uninstall keeps the first .bak; kit grep / home rewrite; root lock files."""
+    import subprocess
+    # restore: two repositories on one server are different repositories
+    assert BM.repo_key("rest:http://u:pw@nas:8000/a") == "rest:http://nas:8000/a"
+    assert BM.repo_key("rest:http://nas:8000/a") != BM.repo_key("rest:http://nas:8000/b")
+    assert BM.repo_key("b2:bucket/a/") == "b2:bucket/a"
+    # Backrest --prune: every destination, each in its own subshell
+    plan = _br_plan("p", "/repos/a")
+    plan["merged_plans"] = [_br_plan("q", "/repos/b")]
+    br = BM.br_script(plan)
+    assert 'DS=$(seq 0 $((NDEST - 1)))' in br and "switched off - not pruned" in br
+    assert subprocess.run(["bash", "-n", "-c", br]).returncode == 0
+    # repository check: no login in what's printed; each repository in a subshell
+    env = tmp_path / "rest.env"
+    env.write_text("AWS_ACCESS_KEY_ID=x\n")
+    job = {"name": "c", "repo": "rest:https://user:S3cretPW@host/c", "password_file": "/p", "env_file": str(env),
+           "extra_repos": [{"repo": "/mnt/d", "password_file": "/p2"}], "check": {}}
+    ck = BM.check_script("restic", job, {})
+    echoes = "\n".join(l for l in ck.splitlines() if "echo" in l or "FAILED+=" in l)
+    assert "S3cretPW" not in echoes and "rest:https://host/c" in ck
+    assert subprocess.run(["bash", "-n", "-c", ck]).returncode == 0
+    # restic backup script: the previous destination's env settings are cleared
+    st = {"restic_jobs": [job]}
+    BM.generate_restic_backup_files({**job, "sources": [str(tmp_path)]}, st)
+    sh = next(BM.SCRIPTS_DIR.glob("restic-backup-c*.sh")).read_text()
+    assert 'unset $BM_ENV_SET' in sh and subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    fn = sh[sh.index("BM_ENV_SET=\"\""):sh.index("ALLOW_INIT=")] + "}"
+    out = subprocess.run(["bash", "-c", "REPOS=(a b); PASS_FILES=(p q); ENV_FILES=(" + str(env) + " ''); ALLOW_INITS=(0 0)\n"
+                          + fn + "\nuse_repo 0; echo \"1:$AWS_ACCESS_KEY_ID\"; use_repo 1; echo \"2:${AWS_ACCESS_KEY_ID:-}\""],
+                         capture_output=True, text=True).stdout
+    assert "1:x" in out and "2:\n" in out + "\n" and "2:x" not in out
+    # scorecard: cron macros and month lists
+    assert BM.cron_max_gap_days("@weekly") == 7 and BM.cron_max_gap_days("@reboot") is None
+    assert BM.cron_max_gap_days("0 3 1 1,7 *") == 366
+    # deletion limit: a broken setting means the default, never "no limit"
+    assert BM._max_delete({}, {"max_delete": "abc"}) == BM.SYNC_MAX_DELETE_DEFAULT
+    assert BM._max_delete({"max_delete": 0}, {}) == 0
+    # SSH sockets never go to a path ssh can't take
+    monkeypatch.setattr(BM, "_RUNTIME_DIR", tmp_path / "no such")
+    monkeypatch.setattr(BM, "SSH_DIR", tmp_path / "my home" / ".ssh")
+    d = BM.ssh_control_dir()
+    assert " " not in str(d) and oct(BM.os.stat(d).st_mode & 0o777) == "0o700"
+    # uninstall: the .bak is made once, before any change
+    plan_u = {"user_units": [], "root_units": [], "files": [], "root_files": [], "cron_user": [],
+              "autostart": ["/h/.bashrc"], "keep": [], "path_rc": ["/h/.bashrc"]}
+    u = BM.uninstall_script(plan_u, False, True)
+    assert "sed -i.bak" not in u and u.index("cp -p /h/.bashrc /h/.bashrc.bak-backupmanager") < u.index("sed -i")
+    # restore kit
+    kit = BM.RESTORE_KIT_SH
+    assert "ere(pre)" in kit and "|:|;|[[:space:]]|$)" in kit and "install -d -m 700 /etc/backupmanager/backrest" in kit
+    # sync script: root's locks root-only; the limit message only from rclone's own words; rsync exit 25
+    sy = BM.render_sync_script({"syncs": [], "mounts": []}, {"id": "s", "source": str(tmp_path), "dest": "gd:x",
+                                                             "mode": "oneway", "trigger": "manual"})
+    assert 'chmod 600 "$1"' in sy and "threshold reached" in sy and "EXIT_CODE -eq 25" in sy
+
+
 def test_tier2_silent_failures(tmp_path, monkeypatch):
     """Uptime checks run in parallel with a deadline (a hung check is 'down', the rest still alert); overdue
     limits come from systemd's own calendar; check results never come from a look-alike job; a sync copy can go

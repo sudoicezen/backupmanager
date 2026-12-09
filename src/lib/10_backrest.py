@@ -425,9 +425,19 @@ fi
 use_dest "${{BM_DEST:-0}}"
 case "$1" in
   --snapshots) exec restic "${{FLAGS[@]}}" snapshots --host "$HOST" ${{FIRST_TAG:+--tag "$FIRST_TAG"}} ;;
-  --prune)
-{stale_unlock_bash(str(unlock_flag_path("backrest", job)), 'restic "${FLAGS[@]}"', "    ")}
-    exec restic "${{FLAGS[@]}}" prune --max-unused "$MAXUNUSED%" ;;
+  --prune)   # every destination (BM_DEST=N: only that one); switched-off ones are left alone
+    if [ -n "${{BM_DEST:-}}" ]; then DS="$BM_DEST"; else DS=$(seq 0 $((NDEST - 1))); fi
+    PRC=0
+    for D in $DS; do
+      (
+        use_dest "$D"
+        [ "$ON" = 1 ] || {{ echo "--- destination $((D + 1)): switched off - not pruned"; exit 0; }}
+        [ "$NDEST" -gt 1 ] && echo "--- destination $((D + 1))/$NDEST: $(repo_show)"
+{stale_unlock_bash(str(unlock_flag_path("backrest", job)), 'restic "${FLAGS[@]}"', "        ")}
+        restic "${{FLAGS[@]}}" prune --max-unused "$MAXUNUSED%"
+      ) || PRC=$?
+    done
+    exit $PRC ;;
   --restore) exec restic "${{FLAGS[@]}}" restore "$2" --target "$3" ${{4:+--include "$4"}} ;;
 esac
 
@@ -1199,11 +1209,11 @@ def trash_restore(m: dict, state: dict) -> tuple[bool, list[str]]:
     # its repository now belongs to another job (it was merged into it): bringing it back would back up and prune
     # the same repository twice
     if kind in ("restic", "borg", "kopia", "tar", "br"):
-        mine = {_dest_key(d) for d in (job_dest_uris("backrest" if kind == "br" else kind, entry))}
+        mine = {repo_key(d) for d in (job_dest_uris("backrest" if kind == "br" else kind, entry)) if d}
         for k2, j2 in all_jobs(state):
             if k2 not in ("restic", "borg", "kopia", "tar", "backrest"):
                 continue
-            both = mine & {_dest_key(d) for d in job_dest_uris(k2, j2)}
+            both = mine & {repo_key(d) for d in job_dest_uris(k2, j2) if d}
             if both:
                 other = j2.get("plan_id") or j2["name"]
                 return False, [f"'{other}' already backs up to {sorted(both)[0]} (it was probably merged into it). "

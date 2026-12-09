@@ -51,6 +51,15 @@ def uninstall_plan(state: dict) -> dict:
     # only whole blocks (begin AND end line): a range with no end would delete the rest of the file
     autostart = [str(f) for f in autostart_rc_files() if f.exists() and
                  AUTOSTART_BEGIN in (s := f.read_text(errors="replace")) and AUTOSTART_END in s.split(AUTOSTART_BEGIN, 1)[1]]
+    for f in autostart_rc_files():   # a block that lost its end line is left alone: say so
+        try:
+            txt = f.read_text(errors="replace") if f.exists() else ""
+        except OSError:
+            continue
+        for b, e in ((AUTOSTART_BEGIN, AUTOSTART_END), (PATH_BEGIN, PATH_END)):
+            if b in txt and e not in txt.split(b, 1)[1]:
+                kept.append(f"{f}: a backupmanager block there has no end line — remove it by hand (from the line "
+                            f"'{b}')")
     keep = ["Every backup, repository, archive and snapshot — wherever they are",
             "rclone's remotes (~/.config/rclone/rclone.conf) and your SSH keys",
             "Lines in /etc/fstab (your disk / share mounts) — they're ordinary system settings",
@@ -75,8 +84,12 @@ def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path
     L += ["systemctl --user daemon-reload"]
     if plan["cron_user"]:
         L += [f"crontab -l 2>/dev/null | grep -vF {q(CRON_MARK)} | crontab -"]
+    # the .bak copy is made once, before the first change (a second sed -i.bak would overwrite it with a copy
+    # that's already missing the first block)
+    for f in sorted(set(plan["autostart"]) | (set(plan.get("path_rc") or []) if remove_app else set())):
+        L += [f"[ -e {q(f + '.bak-backupmanager')} ] || cp -p {q(f)} {q(f + '.bak-backupmanager')}"]
     for f in plan["autostart"]:
-        L += [f"sed -i.bak-backupmanager {q('/' + re.escape(AUTOSTART_BEGIN).replace('/', chr(92) + '/') + '/,/' + re.escape(AUTOSTART_END).replace('/', chr(92) + '/') + '/d')} {q(f)}"]
+        L += [f"sed -i {q('/' + re.escape(AUTOSTART_BEGIN).replace('/', chr(92) + '/') + '/,/' + re.escape(AUTOSTART_END).replace('/', chr(92) + '/') + '/d')} {q(f)}"]
     if plan["root_units"] or plan["root_files"]:
         L += ["# system-wide parts (sudo)"]
         if plan["root_units"]:
@@ -98,7 +111,7 @@ def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path
         rng = '/' + re.escape(PATH_BEGIN).replace('/', chr(92) + '/') + '/,/' + \
             re.escape(PATH_END).replace('/', chr(92) + '/') + '/d'
         for f in plan.get("path_rc") or []:
-            L += [f"sed -i.bak-backupmanager {q(rng)} {q(f)}"]
+            L += [f"sed -i {q(rng)} {q(f)}"]
     L += ['echo "backupmanager is removed. Your backups are untouched."']
     return "\n".join(L) + "\n"
 

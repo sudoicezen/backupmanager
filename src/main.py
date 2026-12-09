@@ -105,7 +105,14 @@ if __name__ == "__main__":
     install_plain_symbols()
     PLAIN_SYMBOLS = bool(load_state().get("plain_symbols")) or os.environ.get("BM_PLAIN") == "1"
     if "--watch" in sys.argv[1:]:
-        sys.exit(run_watch())
+        _rc = run_watch()
+        if WATCH_HUNG:
+            # a check that's still stuck (a server sending a byte at a time) would keep Python from exiting until
+            # systemd kills the run; everything is saved and sent by now, so leave without waiting for it
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(_rc)
+        sys.exit(_rc)
     if "--status-web" in sys.argv[1:]:
         sys.exit(run_status_web())
     for _flag, _fn in (("--dr-stage", "dr_stage"), ("--dr-unstage", "dr_unstage"), ("--dr-report", "run_dr_report"),

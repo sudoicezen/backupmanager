@@ -133,10 +133,10 @@
                     f"Removing ZFS pool {name} ({health}).")
             notes = []
             if v.get("fstab") and users["fstab"]:
-                text = FSTAB_PATH.read_text()
+                text = base = FSTAB_PATH.read_text()
                 for e in sorted(users["fstab"], key=lambda e: e["line"], reverse=True):
                     text = fstab_with(text, None, e["line"], disabled=True)
-                good, msg = apply_fstab(text)
+                good, msg = apply_fstab(text, base)
                 notes.append(f"Disabled {len(users['fstab'])} fstab entr{'y' if len(users['fstab']) == 1 else 'ies'}."
                              if good else f"⚠️ fstab not changed: {msg[:200]}")
             if v.get("snaps") and users["snapshots"]:

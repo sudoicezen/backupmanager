@@ -365,6 +365,34 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.87
+The rest of the second review's fixes:
+- **Restore Deleted** no longer refuses a job just because another job uses the same bucket, server or SSH host
+  (it compares the exact repository now).
+- **Backrest "Prune"** prunes every destination of a merged plan, skipping the ones switched off.
+- **Repository checks** never print a repository's login (`rest:https://user:password@…`) in their log or alert, and
+  each destination's login settings stay with that destination (also in Restic backups).
+- **Health scorecard:** a real-time sync of a folder that simply didn't change is no longer red (it's red when its
+  watcher isn't running); syncs on `@weekly` / `@monthly` / `@reboot` or a list of months are judged correctly.
+- **Start-up:** a computer that only has an older Textual uses it when a newer one can't be set up, instead of
+  refusing to start; timers no longer try to build the program's Python every minute, and two starts at once can't
+  break it.
+- **Live Logs** shows root-cron syncs too.
+- **fstab:** an edit is always checked against the fstab it was made from (also when a dialog was open meanwhile).
+- **Uptime monitor:** a check that hangs can't keep the every-minute run alive until systemd kills it; a result that
+  came in right at the deadline still counts.
+- **Restic editor:** switching destinations on/off or the timer is saved with the rest of the edit — cancelling
+  changes nothing.
+- **SSH / scp:** shared connections never use /tmp, and a home folder with a space in its name works.
+- **Deletion limit:** an empty field means the default (1000), not "no limit".
+- **Firewall:** changes run in the background (no frozen screen); a second press waits for the first; no false
+  "no SSH rule" warning while ufw is off; deleting an iptables SSH rule over SSH warns like ufw does.
+- **Syncs:** an unplugged Path 1 no longer stops you from editing the job (a warning instead); an rsync mirror stopped
+  by the deletion limit says so; a file name can't fake the limit message; root syncs' lock files are root-only.
+- **Uninstall** mentions a damaged backupmanager block in `~/.bashrc`, and keeps the first `.bak` copy of it.
+- **Restore kit:** home-folder paths after `:` / `;` are fixed too, no grep warnings, and Backrest's secrets folder
+  is restored root-only.
+
 ### 2026.12.09.86
 Fixes from a second full review (the most serious ones):
 - **Splitting a Restic job** no longer gives the new job the first destination's login file (it could back up to the

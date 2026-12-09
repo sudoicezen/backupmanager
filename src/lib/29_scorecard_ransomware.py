@@ -64,19 +64,33 @@ def _log_time(kind: str, job: dict, prefix: str) -> float | None:
         return None
 
 
-def cron_max_gap_days(expr: str) -> float:
-    """Roughly the longest wait between two runs of a cron line (minute hour day-of-month month day-of-week)."""
-    f = (expr or "").split()
+def cron_max_gap_days(expr: str) -> float | None:
+    """Roughly the longest wait between two runs of a cron line (minute hour day-of-month month day-of-week).
+    None = it never has to run again (@reboot)."""
+    expr = (expr or "").strip()
+    macros = {"@hourly": 1, "@daily": 1, "@midnight": 1, "@weekly": 7, "@monthly": 31, "@yearly": 366,
+              "@annually": 366, "@reboot": None}
+    if expr in macros:
+        return macros[expr]
+    f = expr.split()
     if len(f) != 5:
         return 1
     dom, mon, dow = f[2], f[3], f[4]
     if mon != "*":
-        return 366 if "," not in mon and "/" not in mon and "-" not in mon else 92
+        return 366   # a month list like 1,7 can leave half a year between runs
     if dom != "*":
         return 31
     if dow != "*":
         return 7
     return 1
+
+
+def _sync_watcher_active(job: dict) -> bool:
+    try:
+        return subprocess.run(["systemctl", "--user", "is-active", "--quiet", sync_unit_name(job)],
+                              capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return True   # can't tell: don't cry wolf
 
 
 def _sync_last_ok(job: dict) -> float | None:
@@ -137,12 +151,15 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
         if j.get("mode") not in ("oneway", "copy"):
             continue
         last = _sync_last_ok(j)
-        # how long without a successful run counts as stale: real-time syncs run on every change (2 days of
-        # silence = something's wrong), scheduled ones by their schedule; a sync only run by hand never goes stale
+        # how long without a successful run counts as stale: scheduled syncs by their schedule; a sync only run by
+        # hand (or @reboot) never goes stale. Real-time syncs only run when something changes — a quiet folder
+        # isn't a problem, a watcher that isn't running is.
         trig = j.get("trigger") or ""
-        limit = 2 if trig == "realtime" else (None if trig == "manual" else
-                                              cron_max_gap_days(j.get("schedule") or "") + 1)
-        stale = limit is not None and (last is None or now - last > limit * 86400)
+        if trig == "realtime":
+            stale = last is None or not _sync_watcher_active(j)
+        else:
+            gap = None if trig == "manual" else cron_max_gap_days(j.get("schedule") or "")
+            stale = gap is not None and (last is None or now - last > (gap + 1) * 86400)
         for d in sync_dests(j):
             if d.startswith(("/", "~")):
                 repo_dirs.add(_norm(d))

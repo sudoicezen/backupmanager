@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.09.86"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.09.87"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -53,19 +53,55 @@ _TEXTUAL_CHECK = ("from textual import work; from textual.widgets import Select,
                   f"sys.exit(0 if v >= {MIN_TEXTUAL!r} else 3)")
 
 
+class _VenvLock:
+    """One process at a time builds or upgrades the venv (a timer and you starting it at once mustn't delete the
+    venv the other one is filling)."""
+    def __enter__(self):
+        self.fh = None
+        try:
+            import fcntl
+            APP_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            self.fh = open(APP_CONFIG_DIR / ".venv.lock", "w")
+            fcntl.flock(self.fh, fcntl.LOCK_EX)
+        except OSError:
+            pass
+        return self
+
+    def __exit__(self, *_a):
+        if self.fh:
+            self.fh.close()
+
+
 def _has_modern_textual(python_bin: str) -> bool:
     res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
     if res.returncode == 3 and Path(python_bin) == VENV_PYTHON:   # ours, but too old for this version: upgrade it
-        print("Updating the 'textual' TUI library for this version of backupmanager…", flush=True)
-        subprocess.run([python_bin, "-m", "pip", "install", "--quiet", "--upgrade", "textual"])
-        res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
-        if res.returncode == 3:   # offline? an older one is better than none: try it
-            print("  (couldn't update it — trying the installed one)", flush=True)
-            return True
+        with _VenvLock():
+            res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)   # done meanwhile?
+            if res.returncode != 3:
+                return res.returncode == 0
+            return _upgrade_venv_textual(python_bin)
+    return res.returncode == 0
+
+
+def _upgrade_venv_textual(python_bin: str) -> bool:
+    print("Updating the 'textual' TUI library for this version of backupmanager…", flush=True)
+    subprocess.run([python_bin, "-m", "pip", "install", "--quiet", "--upgrade", "textual"])
+    res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
+    if res.returncode == 3:   # offline? an older one is better than none: try it
+        print("  (couldn't update it — trying the installed one)", flush=True)
+        return True
     return res.returncode == 0
 
 
 def _try_build_venv() -> bool:
+    with _VenvLock():
+        if VENV_PYTHON.exists() and subprocess.run([str(VENV_PYTHON), "-c", _TEXTUAL_CHECK],
+                                                   capture_output=True).returncode == 0:
+            return True   # another start just built it
+        return _build_venv()
+
+
+def _build_venv() -> bool:
     shutil.rmtree(VENV_DIR, ignore_errors=True)
     VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
     res = subprocess.run(
@@ -79,13 +115,16 @@ def _try_build_venv() -> bool:
     pip_res = subprocess.run(
         [str(VENV_PYTHON), "-m", "pip", "install", "--quiet", "--upgrade", "textual"],
     )
-    if pip_res.returncode != 0 or not _has_modern_textual(str(VENV_PYTHON)):
+    # (checked directly: _has_modern_textual would wait for the lock this start already holds)
+    if pip_res.returncode != 0 or subprocess.run([str(VENV_PYTHON), "-c", _TEXTUAL_CHECK],
+                                                 capture_output=True).returncode not in (0, 3):
         shutil.rmtree(VENV_DIR, ignore_errors=True)
         return False
     return True
 
 
 def _bootstrap_textual() -> None:
+    old_ok = False   # an older Textual imports fine: better than none if a newer one can't be set up
     try:
         from textual import work  # noqa: F401
         from textual.widgets import Select, TextArea  # noqa: F401
@@ -94,6 +133,7 @@ def _bootstrap_textual() -> None:
                 "--bootstrapped" in sys.argv:
             return
         # an older Textual (e.g. the system's): use our own, newer one instead
+        old_ok = True
     except Exception:
         pass
 
@@ -108,6 +148,8 @@ def _bootstrap_textual() -> None:
 
     if VENV_PYTHON.exists() and _has_modern_textual(str(VENV_PYTHON)):
         os.execv(str(VENV_PYTHON), [str(VENV_PYTHON), sys.argv[0], "--bootstrapped", *sys.argv[1:]])
+    if old_ok and not sys.stdin.isatty():
+        return   # a timer / service: run with the installed (older) Textual; setting up a newer one is for you
 
     print("First-run setup: installing 'textual' TUI library...", flush=True)
 
@@ -151,6 +193,9 @@ def _bootstrap_textual() -> None:
     pip_cmd = [sys.executable, "-m", "pip", "install", "--user", "--upgrade", "textual"]
     print("Fallback: install 'textual' into your user site-packages:\n  " + " ".join(pip_cmd))
     if not _confirm("Run it?"):
+        if old_ok:
+            print("Using the older 'textual' that's installed (some screens may not work right).", flush=True)
+            return
         print("Aborted: 'textual' is required to run the TUI.", file=sys.stderr)
         sys.exit(1)
     res = subprocess.run(pip_cmd, check=False)

@@ -86,9 +86,16 @@ set_status() {
 }
 @@CHECKIN_FN@@
 
-# Lock files are shared by user and root runs of the same job, so make them openable by both.
+# Lock files in your own folder are shared by your runs and root's runs of a job, so make them openable by both.
+# Root-cron runs have a lock folder of their own: there only root may hold a lock (an open one would let any user
+# block every root sync).
 lock_file() {
-    [[ -e "$1" ]] || { : >> "$1"; chmod 666 "$1" 2>/dev/null; }
+    if [[ "$ROOT_RUN" == 1 ]]; then
+        [[ -e "$1" ]] || : >> "$1"
+        chmod 600 "$1" 2>/dev/null   # also one an older version left open to everyone
+    else
+        [[ -e "$1" ]] || { : >> "$1"; chmod 666 "$1" 2>/dev/null; }
+    fi
 }
 
 say() { [[ -t 1 ]] && echo "$1"; return 0; }
@@ -310,6 +317,10 @@ sync_worker() {
                 echo "$(grep -cE '^([<>]f|cd|\*deleting)' "$RUN_LOG") 0 0" >> "$COUNT_FILE"
             fi
             append_log_file "$RUN_LOG"
+            if [ $EXIT_CODE -eq 25 ]; then   # rsync: --max-delete stopped it
+                log_msg "STOPPED: more than $MAX_DELETE files would have been deleted in $DEST - nothing more was deleted. If that's really what you want, raise the deletion limit (backupmanager › Settings) or run it once by hand."
+                echo "ERROR: deletion limit ($MAX_DELETE files) reached - the mirror stopped instead of deleting more in $DEST" >> "$RUN_LOG"
+            fi
             if [ $EXIT_CODE -ne 0 ]; then
                 log_msg "ERROR rsync $SOURCE -> $DEST (exit code $EXIT_CODE)"
                 grep -iE "error|failed|denied" "$RUN_LOG" | tail -n 3 >&2
@@ -380,7 +391,8 @@ sync_worker() {
             echo "$(grep -cE "INFO +: .*: (Multi-thread )?(Copied|Deleted|Moved|Updated)" "$RUN_LOG") ${C1:-0} ${C2:-0}" >> "$COUNT_FILE"
         fi
         append_log_file "$RUN_LOG"
-        if [ $EXIT_CODE -ne 0 ] && grep -qiE "max.delete|max-delete" "$RUN_LOG"; then
+        # rclone's own words only (a failed file called max-delete-notes.txt mustn't look like the limit)
+        if [ $EXIT_CODE -ne 0 ] && grep -qE -- "--max-delete(-size)? threshold reached" "$RUN_LOG"; then
             log_msg "STOPPED: more than $MAX_DELETE files would have been deleted in $DEST - nothing more was deleted. If that's really what you want, raise the deletion limit (backupmanager › Settings) or run it once by hand."
             echo "ERROR: deletion limit ($MAX_DELETE files) reached - the mirror stopped instead of deleting more in $DEST" >> "$RUN_LOG"
         fi
@@ -751,6 +763,18 @@ def remote_compare_limits(location: str) -> dict:
     return {"modtime": 0 < precision < 365 * 24 * 3600 * 10 ** 9, "hash": bool(feats.get("Hashes"))}
 
 
+def _max_delete(job: dict, state: dict) -> int:
+    """The mirror deletion limit (0 = none); a setting that isn't a number (an imported config…) = the default."""
+    for v in (job.get("max_delete"), state.get("max_delete")):
+        if v in (None, ""):
+            continue
+        try:
+            return max(0, int(v))
+        except (TypeError, ValueError):
+            break
+    return SYNC_MAX_DELETE_DEFAULT
+
+
 def render_sync_script(state: dict, job: dict) -> str:
     rclone_bin = shutil.which("rclone")
     extra_path = ":".join(dict.fromkeys(
@@ -776,8 +800,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "MAXWAIT": str(sync_timing(state, job, "max_wait_seconds")),
         "POLL": str(sync_timing(state, job, "bisync_poll_seconds")),
         "JOBS": str(max(1, int(state.get("max_concurrent_jobs", 4)))),
-        "MAXDEL": str(max(0, int(job.get("max_delete") if job.get("max_delete") not in (None, "")
-                                 else state.get("max_delete", SYNC_MAX_DELETE_DEFAULT)))),
+        "MAXDEL": str(_max_delete(job, state)),
         "OWNER": f"{os.getuid()}:{os.getgid()}",
         "RCLONE_CONFIG": str(rclone_config_path()),
         "PATH": extra_path or "/usr/bin",

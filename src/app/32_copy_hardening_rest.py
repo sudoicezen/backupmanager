@@ -1523,26 +1523,8 @@
                 target_job = jobs[rst.cursor_row]
 
                 def handle_edit_restic(res: dict | None) -> None:
-                    if res:
-                        on = res.pop("dest_on", None)
-                        timer_on = res.pop("timer_enabled", True)
+                    if res:   # on/off switches and the timer are saved with the rest (see _commit_restic_entry)
                         self._save_restic_entry(res)
-                        j = next((x for x in self.state.get("restic_jobs", []) if x["name"] == res["name"]), None)
-                        if j and bool(j.get("timer_enabled", True)) != bool(timer_on):
-                            j["timer_enabled"] = bool(timer_on)
-                            generate_restic_backup_files(j, self.state)
-                            save_state(self.state)
-                            self.set_status(("▶ It runs on its schedule again: " if timer_on else
-                                             "⏸ Timer off — runs only by hand: ") + j["name"])
-                        if on is not None and j:
-                            j["disabled"] = not on[0]
-                            for r, flag in zip(j.get("extra_repos", []), on[1:]):
-                                r["disabled"] = not flag
-                            generate_restic_backup_files(j, self.state)
-                            save_state(self.state)
-                            off = [r["repo"] for r, f in zip(restic_repos(j), on) if not f]
-                            if off:
-                                self.set_status("⏸ Switched off for now: " + ", ".join(off))
 
                 self.push_screen(ResticJobModal(existing=target_job), handle_edit_restic)
             else:
@@ -1836,7 +1818,9 @@
                 self.state["max_wait_seconds"] = int(self.query_one("#cfg-maxwait", Input).value)
                 self.state["bisync_poll_seconds"] = int(self.query_one("#cfg-bisync-poll", Input).value)
                 self.state["max_concurrent_jobs"] = int(self.query_one("#cfg-jobs", Input).value)
-                self.state["max_delete"] = max(0, int(self.query_one("#cfg-maxdel", Input).value or 0))
+                # an empty field means the default limit, not "no limit" (0 has to be typed on purpose)
+                md = self.query_one("#cfg-maxdel", Input).value.strip()
+                self.state["max_delete"] = max(0, int(md)) if md else SYNC_MAX_DELETE_DEFAULT
             except ValueError:
                 self.set_status("Error: Timers, poll interval, and job counts must be integers.")
                 return

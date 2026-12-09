@@ -417,8 +417,9 @@ def autostart_apply(mode: str, ask: bool, script: str) -> tuple[bool, str]:
             t = t.rstrip("\n") + ("\n\n" if t.strip() else "") + autostart_block(mode, ask, script)
         try:
             fh_keep(f, "before changing what opens at log-in", t)
-            if f.exists():
-                shutil.copy2(f, f.with_name(f.name + ".bak-backupmanager"))
+            bak = f.with_name(f.name + ".bak-backupmanager")
+            if f.exists() and not bak.exists():   # your file from before backupmanager first changed it
+                shutil.copy2(f, bak)
             f.write_text(t)
         except OSError as e:
             return False, f"Couldn't write {f}: {e.strerror}"

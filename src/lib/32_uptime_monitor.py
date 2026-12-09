@@ -132,6 +132,9 @@ def watch_step(m: dict, st: dict, up: bool, detail: str, ms: float | None, now: 
 WATCH_DEADLINE = 45   # seconds for one round of checks (the unit may run for 110)
 
 
+WATCH_HUNG: list[str] = []   # checks still stuck after the deadline (--watch then exits without waiting for them)
+
+
 def run_watch() -> int:
     """One round of checks (the timer runs this every minute)."""
     state = load_state()
@@ -152,18 +155,27 @@ def run_watch() -> int:
         import concurrent.futures as cf
         pool = cf.ThreadPoolExecutor(max_workers=min(16, len(due)))
         futs = {pool.submit(watch_check, m): m for m in due}
+        handled = set()
+
+        def take(f) -> list:
+            handled.add(f)
+            try:
+                up, detail, ms = f.result()
+            except Exception as e:  # noqa: BLE001
+                up, detail, ms = False, f"check failed: {e}", None
+            return watch_step(futs[f], ws[futs[f]["id"]], up, detail, ms, now)
         try:
             for f in cf.as_completed(futs, timeout=WATCH_DEADLINE):
-                m = futs[f]
-                try:
-                    up, detail, ms = f.result()
-                except Exception as e:  # noqa: BLE001
-                    up, detail, ms = False, f"check failed: {e}", None
-                alerts += watch_step(m, ws[m["id"]], up, detail, ms, now)
+                alerts += take(f)
         except cf.TimeoutError:
             for f, m in futs.items():
-                if not f.done():   # no answer at all within the deadline: that's down too
+                if f in handled:
+                    continue
+                if f.done():   # finished right at the deadline: its answer still counts
+                    alerts += take(f)
+                else:          # no answer at all within the deadline: that's down too
                     alerts += watch_step(m, ws[m["id"]], False, f"no answer within {WATCH_DEADLINE} s", None, now)
+                    WATCH_HUNG.append(m["id"])
         pool.shutdown(wait=False, cancel_futures=True)
     for k in [k for k in ws if k not in {m["id"] for m in state.get("monitors", [])}]:
         ws.pop(k)

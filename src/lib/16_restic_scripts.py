@@ -179,10 +179,18 @@ EOF
     curl -s -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" "$DISCORD_WEBHOOK" >/dev/null 2>&1
 }}
 
+BM_ENV_SET=""
 use_repo() {{
+    # the previous destination's login settings (AWS_*, RESTIC_REST_*…) mustn't carry over to this one
+    [[ -n "$BM_ENV_SET" ]] && unset $BM_ENV_SET
+    BM_ENV_SET=""
     export RESTIC_REPOSITORY="${{REPOS[$1]}}"
     export RESTIC_PASSWORD_FILE="${{PASS_FILES[$1]}}"
-    if [[ -n "${{ENV_FILES[$1]:-}}" && -f "${{ENV_FILES[$1]}}" ]]; then set -a; . "${{ENV_FILES[$1]}}"; set +a; fi
+    if [[ -n "${{ENV_FILES[$1]:-}}" && -f "${{ENV_FILES[$1]}}" ]]; then
+        BM_ENV_SET=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\\2/p' "${{ENV_FILES[$1]}}" |
+                     grep -vxE 'RESTIC_REPOSITORY|RESTIC_PASSWORD_FILE|PATH|HOME' | tr '\\n' ' ')
+        set -a; . "${{ENV_FILES[$1]}}"; set +a
+    fi
     ALLOW_INIT="${{ALLOW_INITS[$1]}}"
 }}
 

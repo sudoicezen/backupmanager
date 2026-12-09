@@ -74,7 +74,7 @@
             self.set_status("❌ /etc/fstab was not changed.")
             self._show_text("fstab not changed", msg)
 
-    def _fs_moved(self, e: dict, entry: dict, text: str) -> None:
+    def _fs_moved(self, e: dict, entry: dict, text: str, base: str | None = None) -> None:
         """The mount point changed: offer to move the jobs that use it, and to remount it there now."""
         old, new = e["file"].rstrip("/"), entry["file"].rstrip("/")
         users = path_users(self.state, old)
@@ -114,11 +114,12 @@
                 self._result(f"Mount point moved to {new}", not any(n.startswith("❌") for n in notes),
                              "\n".join(notes) or "fstab updated.")
             self._fs_after_ok = after
-            self._fs_save(text, f"Updated {new} (was {old}).")
+            self._fs_save(text, f"Updated {new} (was {old}).", based_on=base)
 
         self.push_screen(FormModal("📂 Mount point changed", fields, "Save", "primary"), go)
 
     def _fs_raw_editor(self, e: dict | None) -> None:
+        base = self.fstab_text   # what the edit is made from (e's line number belongs to this text)
         cur = e or {"spec": "", "file": "", "type": "", "options": "defaults", "dump": "0", "pass": "0", "label": ""}
         system = bool(e) and self._fs_is_system(e)
         fields = []
@@ -160,15 +161,15 @@
             if not v:
                 return
             entry = {k: v[k] for k in ("spec", "file", "type", "options", "dump", "pass", "label")}
-            text = fstab_with(self.fstab_text, entry, e["line"] if e else None)
+            text = fstab_with(base, entry, e["line"] if e else None)
             if entry["file"] in ("none", "swap"):
-                self._fs_save(text, f"{'Updated' if e else 'Added'} {entry['file']}.")
+                self._fs_save(text, f"{'Updated' if e else 'Added'} {entry['file']}.", based_on=base)
                 return
             moved = bool(e) and e["file"] not in ("none", "swap") and \
                 e["file"].rstrip("/") != entry["file"].rstrip("/")
             self._mount_guard("fstab", entry["spec"], entry["file"], e,
-                              lambda: self._fs_moved(e, entry, text) if moved else
-                              self._fs_save(text, f"{'Updated' if e else 'Added'} {entry['file']}."))
+                              lambda: self._fs_moved(e, entry, text, base) if moved else
+                              self._fs_save(text, f"{'Updated' if e else 'Added'} {entry['file']}.", based_on=base))
 
         self.push_screen(FormModal("✏️ Edit fstab entry" if e else "➕ New fstab entry", fields,
                                    "Save", "primary", validate), handle)
@@ -418,10 +419,11 @@
                 self._fs_mount_worker(e, bid == "btn-fs-mount")
             elif bid == "btn-fs-toggle":
                 off = not e["disabled"]
-                text = fstab_with(self.fstab_text, None, e["line"], disabled=off)
+                base = self.fstab_text
+                text = fstab_with(base, None, e["line"], disabled=off)
 
                 def go_toggle() -> None:
-                    self._fs_save(text, f"{'Disabled' if off else 'Enabled'} {e['file']}.")
+                    self._fs_save(text, f"{'Disabled' if off else 'Enabled'} {e['file']}.", based_on=base)
 
                 if off and self._fs_is_system(e):
                     self._confirm("Disable a system entry?", f"[bold red]{e['file']}[/bold red] is a system mount; "
@@ -429,7 +431,8 @@
                 else:
                     go_toggle()
             elif bid == "btn-fs-del":
-                text = fstab_with(self.fstab_text, None, e["line"], remove=True)
+                base = self.fstab_text
+                text = fstab_with(base, None, e["line"], remove=True)
                 body = (f"Removes [bold]{e['spec']}[/bold] → {e['file']} from /etc/fstab (it stays mounted until "
                         "you unmount or reboot; the previous fstab is kept as a backup).")
                 if self._fs_is_system(e):
@@ -437,7 +440,7 @@
                 if e["type"] in ("cifs", "smb3") and "credentials=" in e["options"]:
                     body += "\n\nThe credentials file it uses is left in place."
                 self._confirm("Remove fstab entry?", body, "Remove",
-                              lambda: self._fs_save(text, f"Removed {e['file']}."))
+                              lambda: self._fs_save(text, f"Removed {e['file']}.", based_on=base))
         return True
 
     @work(thread=True, group="fstab")

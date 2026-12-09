@@ -576,12 +576,13 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         flag = str(unlock_flag_path(kind, job))
         for d in br_dests(job):
             if d.get("disabled"):
-                body.append(f"echo; echo \">>> {d['uri']}: switched off — not checked\"")
+                body.append(f"echo; echo {q('>>> ' + _no_login(d['uri']) + ': switched off — not checked')}")
                 continue
             secret = BR_SECRET_DIR / d["name"]
             rflags = " ".join(q(f) for f in d.get("repo_flags") or [])
             cmd = f"restic {rflags} check".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
-            body += [f"echo; echo \">>> {d['uri']}\"",
+            show = _no_login(d["uri"])
+            body += [f"echo; echo {q('>>> ' + show)}",
                      "if (",
                      f"    export RESTIC_REPOSITORY={q(d['uri'])} RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')} "
                      f"RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}",
@@ -590,15 +591,18 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                      (f"    export RCLONE_CONFIG={q(d['rclone_conf'])}" if d.get("rclone_conf") else "    :"),
                      stale_unlock_bash(flag, f"restic {rflags}".rstrip(), "    "),
                      f"    {cmd}",
-                     f"); then echo \"✅ {d['uri']}: OK\"; else echo \"❌ {d['uri']}: PROBLEMS FOUND\"; "
-                     f"FAILED+=({q(d['uri'])}); fi"]
+                     f"); then echo {q('✅ ' + show + ': OK')}; else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; "
+                     f"FAILED+=({q(show)}); fi"]
         repos = []
     else:
         repos = [(r["repo"], r.get("password_file")) for r in restic_repos(job) if not r.get("disabled")]
-        body += [f"echo; echo \">>> {r['repo']}: switched off — not checked\""
+        body += [f"echo; echo {q('>>> ' + _no_login(r['repo']) + ': switched off — not checked')}"
                  for r in restic_repos(job) if r.get("disabled")]
     envf = {r["repo"]: r.get("env_file", "") for r in restic_repos(job)} if kind != "backrest" else {}
     for repo, pf in repos:
+        show = _no_login(repo)
+        # each repository in its own subshell: one's login file never carries over to the next
+        body += [f"echo; echo {q('>>> ' + show)}", "if ("]
         if envf.get(repo):
             body.append(f"set -a; [ -f {q(envf[repo])} ] && . {q(envf[repo])}; set +a")
         if kind in ("restic", "backrest"):
@@ -622,8 +626,9 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                                  f'[ -n \"$N\" ] || {{ echo \"no archives\"; exit 1; }}; T=$(mktemp -d); '
                                  f'echo \"unpacking $N to test it…\"; REPO_INDEX={idx} {shlex.quote(str(script))} --restore \"$N\" \"$T\" '
                                  f'>/dev/null && echo \"ok: $(find \"$T\" -type f | wc -l) files readable\"; R=$?; rm -rf \"$T\"; exit $R')}")
-        body += [f"echo; echo \">>> {repo}\"",
-                 f"if {cmd}; then echo \"✅ {repo}: OK\"; else echo \"❌ {repo}: PROBLEMS FOUND\"; FAILED+=({q(repo)}); fi"]
+        body += [cmd,
+                 f"); then echo {q('✅ ' + show + ': OK')}; else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; "
+                 f"FAILED+=({q(show)}); fi"]
     tail = ["echo",
             "if [ ${#FAILED[@]} -gt 0 ]; then",
             f"  notify \"❌ Repository check failed — {kind} job {job['name']} on $(hostname)\" \"${{FAILED[*]}}\"",
@@ -631,6 +636,11 @@ def check_script(kind: str, job: dict, state: dict) -> str:
             "fi",
             "echo \"=== RESULT: all repositories OK ===\""]
     return "\n".join(head + body + tail) + "\n"
+
+
+def _no_login(uri: str) -> str:
+    """A repository as it may be shown in logs and alerts: rest:https://user:pw@host/x → rest:https://host/x."""
+    return re.sub(r"^((?:[a-z0-9+]+:)?[a-z0-9+]+://)[^/@\s]+@", r"\1", uri or "", flags=re.I)
 
 
 def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:

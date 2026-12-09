@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.09.86"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.09.87"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -53,19 +53,55 @@ _TEXTUAL_CHECK = ("from textual import work; from textual.widgets import Select,
                   f"sys.exit(0 if v >= {MIN_TEXTUAL!r} else 3)")
 
 
+class _VenvLock:
+    """One process at a time builds or upgrades the venv (a timer and you starting it at once mustn't delete the
+    venv the other one is filling)."""
+    def __enter__(self):
+        self.fh = None
+        try:
+            import fcntl
+            APP_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            self.fh = open(APP_CONFIG_DIR / ".venv.lock", "w")
+            fcntl.flock(self.fh, fcntl.LOCK_EX)
+        except OSError:
+            pass
+        return self
+
+    def __exit__(self, *_a):
+        if self.fh:
+            self.fh.close()
+
+
 def _has_modern_textual(python_bin: str) -> bool:
     res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
     if res.returncode == 3 and Path(python_bin) == VENV_PYTHON:   # ours, but too old for this version: upgrade it
-        print("Updating the 'textual' TUI library for this version of backupmanager…", flush=True)
-        subprocess.run([python_bin, "-m", "pip", "install", "--quiet", "--upgrade", "textual"])
-        res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
-        if res.returncode == 3:   # offline? an older one is better than none: try it
-            print("  (couldn't update it — trying the installed one)", flush=True)
-            return True
+        with _VenvLock():
+            res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)   # done meanwhile?
+            if res.returncode != 3:
+                return res.returncode == 0
+            return _upgrade_venv_textual(python_bin)
+    return res.returncode == 0
+
+
+def _upgrade_venv_textual(python_bin: str) -> bool:
+    print("Updating the 'textual' TUI library for this version of backupmanager…", flush=True)
+    subprocess.run([python_bin, "-m", "pip", "install", "--quiet", "--upgrade", "textual"])
+    res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
+    if res.returncode == 3:   # offline? an older one is better than none: try it
+        print("  (couldn't update it — trying the installed one)", flush=True)
+        return True
     return res.returncode == 0
 
 
 def _try_build_venv() -> bool:
+    with _VenvLock():
+        if VENV_PYTHON.exists() and subprocess.run([str(VENV_PYTHON), "-c", _TEXTUAL_CHECK],
+                                                   capture_output=True).returncode == 0:
+            return True   # another start just built it
+        return _build_venv()
+
+
+def _build_venv() -> bool:
     shutil.rmtree(VENV_DIR, ignore_errors=True)
     VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
     res = subprocess.run(
@@ -79,13 +115,16 @@ def _try_build_venv() -> bool:
     pip_res = subprocess.run(
         [str(VENV_PYTHON), "-m", "pip", "install", "--quiet", "--upgrade", "textual"],
     )
-    if pip_res.returncode != 0 or not _has_modern_textual(str(VENV_PYTHON)):
+    # (checked directly: _has_modern_textual would wait for the lock this start already holds)
+    if pip_res.returncode != 0 or subprocess.run([str(VENV_PYTHON), "-c", _TEXTUAL_CHECK],
+                                                 capture_output=True).returncode not in (0, 3):
         shutil.rmtree(VENV_DIR, ignore_errors=True)
         return False
     return True
 
 
 def _bootstrap_textual() -> None:
+    old_ok = False   # an older Textual imports fine: better than none if a newer one can't be set up
     try:
         from textual import work  # noqa: F401
         from textual.widgets import Select, TextArea  # noqa: F401
@@ -94,6 +133,7 @@ def _bootstrap_textual() -> None:
                 "--bootstrapped" in sys.argv:
             return
         # an older Textual (e.g. the system's): use our own, newer one instead
+        old_ok = True
     except Exception:
         pass
 
@@ -108,6 +148,8 @@ def _bootstrap_textual() -> None:
 
     if VENV_PYTHON.exists() and _has_modern_textual(str(VENV_PYTHON)):
         os.execv(str(VENV_PYTHON), [str(VENV_PYTHON), sys.argv[0], "--bootstrapped", *sys.argv[1:]])
+    if old_ok and not sys.stdin.isatty():
+        return   # a timer / service: run with the installed (older) Textual; setting up a newer one is for you
 
     print("First-run setup: installing 'textual' TUI library...", flush=True)
 
@@ -151,6 +193,9 @@ def _bootstrap_textual() -> None:
     pip_cmd = [sys.executable, "-m", "pip", "install", "--user", "--upgrade", "textual"]
     print("Fallback: install 'textual' into your user site-packages:\n  " + " ".join(pip_cmd))
     if not _confirm("Run it?"):
+        if old_ok:
+            print("Using the older 'textual' that's installed (some screens may not work right).", flush=True)
+            return
         print("Aborted: 'textual' is required to run the TUI.", file=sys.stderr)
         sys.exit(1)
     res = subprocess.run(pip_cmd, check=False)
@@ -3435,9 +3480,19 @@ fi
 use_dest "${{BM_DEST:-0}}"
 case "$1" in
   --snapshots) exec restic "${{FLAGS[@]}}" snapshots --host "$HOST" ${{FIRST_TAG:+--tag "$FIRST_TAG"}} ;;
-  --prune)
-{stale_unlock_bash(str(unlock_flag_path("backrest", job)), 'restic "${FLAGS[@]}"', "    ")}
-    exec restic "${{FLAGS[@]}}" prune --max-unused "$MAXUNUSED%" ;;
+  --prune)   # every destination (BM_DEST=N: only that one); switched-off ones are left alone
+    if [ -n "${{BM_DEST:-}}" ]; then DS="$BM_DEST"; else DS=$(seq 0 $((NDEST - 1))); fi
+    PRC=0
+    for D in $DS; do
+      (
+        use_dest "$D"
+        [ "$ON" = 1 ] || {{ echo "--- destination $((D + 1)): switched off - not pruned"; exit 0; }}
+        [ "$NDEST" -gt 1 ] && echo "--- destination $((D + 1))/$NDEST: $(repo_show)"
+{stale_unlock_bash(str(unlock_flag_path("backrest", job)), 'restic "${FLAGS[@]}"', "        ")}
+        restic "${{FLAGS[@]}}" prune --max-unused "$MAXUNUSED%"
+      ) || PRC=$?
+    done
+    exit $PRC ;;
   --restore) exec restic "${{FLAGS[@]}}" restore "$2" --target "$3" ${{4:+--include "$4"}} ;;
 esac
 
@@ -4209,11 +4264,11 @@ def trash_restore(m: dict, state: dict) -> tuple[bool, list[str]]:
     # its repository now belongs to another job (it was merged into it): bringing it back would back up and prune
     # the same repository twice
     if kind in ("restic", "borg", "kopia", "tar", "br"):
-        mine = {_dest_key(d) for d in (job_dest_uris("backrest" if kind == "br" else kind, entry))}
+        mine = {repo_key(d) for d in (job_dest_uris("backrest" if kind == "br" else kind, entry)) if d}
         for k2, j2 in all_jobs(state):
             if k2 not in ("restic", "borg", "kopia", "tar", "backrest"):
                 continue
-            both = mine & {_dest_key(d) for d in job_dest_uris(k2, j2)}
+            both = mine & {repo_key(d) for d in job_dest_uris(k2, j2) if d}
             if both:
                 other = j2.get("plan_id") or j2["name"]
                 return False, [f"'{other}' already backs up to {sorted(both)[0]} (it was probably merged into it). "
@@ -4617,6 +4672,9 @@ def firewall_report(root_ok: bool) -> dict:
                     m = re.match(r"^\[\s*(\d+)\]\s+(.*)$", line)
                     if m:
                         r["ufw_rules"].append((m.group(1), re.sub(r"\s{2,}", "  ", m.group(2).strip())))
+            else:   # off: the rules it would use when turned on ("ufw allow 22/tcp" …)
+                rc, out = _sudo_out("ufw", "show", "added")
+                r["ufw_added"] = [l.strip() for l in out.splitlines() if l.strip().startswith("ufw ")] if rc == 0 else []
             rc, out = _sudo_out("ufw", "status", "verbose")
             m = re.search(r"Default: (.*)", out)
             r["ufw_defaults"] = m.group(1).strip() if m else ""
@@ -7377,9 +7435,16 @@ set_status() {
 }
 @@CHECKIN_FN@@
 
-# Lock files are shared by user and root runs of the same job, so make them openable by both.
+# Lock files in your own folder are shared by your runs and root's runs of a job, so make them openable by both.
+# Root-cron runs have a lock folder of their own: there only root may hold a lock (an open one would let any user
+# block every root sync).
 lock_file() {
-    [[ -e "$1" ]] || { : >> "$1"; chmod 666 "$1" 2>/dev/null; }
+    if [[ "$ROOT_RUN" == 1 ]]; then
+        [[ -e "$1" ]] || : >> "$1"
+        chmod 600 "$1" 2>/dev/null   # also one an older version left open to everyone
+    else
+        [[ -e "$1" ]] || { : >> "$1"; chmod 666 "$1" 2>/dev/null; }
+    fi
 }
 
 say() { [[ -t 1 ]] && echo "$1"; return 0; }
@@ -7601,6 +7666,10 @@ sync_worker() {
                 echo "$(grep -cE '^([<>]f|cd|\*deleting)' "$RUN_LOG") 0 0" >> "$COUNT_FILE"
             fi
             append_log_file "$RUN_LOG"
+            if [ $EXIT_CODE -eq 25 ]; then   # rsync: --max-delete stopped it
+                log_msg "STOPPED: more than $MAX_DELETE files would have been deleted in $DEST - nothing more was deleted. If that's really what you want, raise the deletion limit (backupmanager › Settings) or run it once by hand."
+                echo "ERROR: deletion limit ($MAX_DELETE files) reached - the mirror stopped instead of deleting more in $DEST" >> "$RUN_LOG"
+            fi
             if [ $EXIT_CODE -ne 0 ]; then
                 log_msg "ERROR rsync $SOURCE -> $DEST (exit code $EXIT_CODE)"
                 grep -iE "error|failed|denied" "$RUN_LOG" | tail -n 3 >&2
@@ -7671,7 +7740,8 @@ sync_worker() {
             echo "$(grep -cE "INFO +: .*: (Multi-thread )?(Copied|Deleted|Moved|Updated)" "$RUN_LOG") ${C1:-0} ${C2:-0}" >> "$COUNT_FILE"
         fi
         append_log_file "$RUN_LOG"
-        if [ $EXIT_CODE -ne 0 ] && grep -qiE "max.delete|max-delete" "$RUN_LOG"; then
+        # rclone's own words only (a failed file called max-delete-notes.txt mustn't look like the limit)
+        if [ $EXIT_CODE -ne 0 ] && grep -qE -- "--max-delete(-size)? threshold reached" "$RUN_LOG"; then
             log_msg "STOPPED: more than $MAX_DELETE files would have been deleted in $DEST - nothing more was deleted. If that's really what you want, raise the deletion limit (backupmanager › Settings) or run it once by hand."
             echo "ERROR: deletion limit ($MAX_DELETE files) reached - the mirror stopped instead of deleting more in $DEST" >> "$RUN_LOG"
         fi
@@ -8042,6 +8112,18 @@ def remote_compare_limits(location: str) -> dict:
     return {"modtime": 0 < precision < 365 * 24 * 3600 * 10 ** 9, "hash": bool(feats.get("Hashes"))}
 
 
+def _max_delete(job: dict, state: dict) -> int:
+    """The mirror deletion limit (0 = none); a setting that isn't a number (an imported config…) = the default."""
+    for v in (job.get("max_delete"), state.get("max_delete")):
+        if v in (None, ""):
+            continue
+        try:
+            return max(0, int(v))
+        except (TypeError, ValueError):
+            break
+    return SYNC_MAX_DELETE_DEFAULT
+
+
 def render_sync_script(state: dict, job: dict) -> str:
     rclone_bin = shutil.which("rclone")
     extra_path = ":".join(dict.fromkeys(
@@ -8067,8 +8149,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "MAXWAIT": str(sync_timing(state, job, "max_wait_seconds")),
         "POLL": str(sync_timing(state, job, "bisync_poll_seconds")),
         "JOBS": str(max(1, int(state.get("max_concurrent_jobs", 4)))),
-        "MAXDEL": str(max(0, int(job.get("max_delete") if job.get("max_delete") not in (None, "")
-                                 else state.get("max_delete", SYNC_MAX_DELETE_DEFAULT)))),
+        "MAXDEL": str(_max_delete(job, state)),
         "OWNER": f"{os.getuid()}:{os.getgid()}",
         "RCLONE_CONFIG": str(rclone_config_path()),
         "PATH": extra_path or "/usr/bin",
@@ -9528,10 +9609,18 @@ EOF
     curl -s -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" "$DISCORD_WEBHOOK" >/dev/null 2>&1
 }}
 
+BM_ENV_SET=""
 use_repo() {{
+    # the previous destination's login settings (AWS_*, RESTIC_REST_*…) mustn't carry over to this one
+    [[ -n "$BM_ENV_SET" ]] && unset $BM_ENV_SET
+    BM_ENV_SET=""
     export RESTIC_REPOSITORY="${{REPOS[$1]}}"
     export RESTIC_PASSWORD_FILE="${{PASS_FILES[$1]}}"
-    if [[ -n "${{ENV_FILES[$1]:-}}" && -f "${{ENV_FILES[$1]}}" ]]; then set -a; . "${{ENV_FILES[$1]}}"; set +a; fi
+    if [[ -n "${{ENV_FILES[$1]:-}}" && -f "${{ENV_FILES[$1]}}" ]]; then
+        BM_ENV_SET=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\\2/p' "${{ENV_FILES[$1]}}" |
+                     grep -vxE 'RESTIC_REPOSITORY|RESTIC_PASSWORD_FILE|PATH|HOME' | tr '\\n' ' ')
+        set -a; . "${{ENV_FILES[$1]}}"; set +a
+    fi
     ALLOW_INIT="${{ALLOW_INITS[$1]}}"
 }}
 
@@ -11198,16 +11287,33 @@ print("BM_DONE=1")
 """
 
 
-def ssh_mux_options() -> list[str]:
-    """Share one connection between the probe, the copy and the session: one password prompt."""
-    # In your private runtime folder (or ~/.ssh), never /tmp: another user could put a fake socket there and
-    # read what's sent over it (keys, configs) or fake the session.
-    d = _RUNTIME_DIR if _RUNTIME_DIR.is_dir() else SSH_DIR
+def ssh_control_dir() -> Path:
+    """Where shared SSH connections' sockets go: your private runtime folder, or ~/.ssh — never a folder another
+    user could write to (they could put a fake socket there and read what's sent over it). ssh can't take a path
+    with a space or % in ControlPath, so then a private folder of our own under the temp folder (checked: ours,
+    not a link, nobody else can enter it)."""
+    for d in (_RUNTIME_DIR, SSH_DIR):
+        if (d is SSH_DIR or d.is_dir()) and not re.search(r"[\s%]", str(d)):
+            try:
+                d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            except OSError:
+                pass
+            return d
+    import stat as _stat
+    d = Path(tempfile.gettempdir()) / f"backupmanager-ssh-{os.getuid()}"
     try:
-        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        d.mkdir(mode=0o700, exist_ok=True)
+        st = os.lstat(d)
+        if _stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077:
+            return d
     except OSError:
         pass
-    return ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/backupmanager-ssh-%C",
+    return SSH_DIR
+
+
+def ssh_mux_options() -> list[str]:
+    """Share one connection between the probe, the copy and the session: one password prompt."""
+    return ["-o", "ControlMaster=auto", "-o", f"ControlPath={ssh_control_dir()}/backupmanager-ssh-%C",
             "-o", "ControlPersist=120"]
 
 
@@ -12735,6 +12841,8 @@ X = sys.argv[1]; cmd = sys.argv[2]
 man = json.load(open(os.path.join(X, "manifest.json")))
 HOME = os.path.expanduser("~")
 def real(p): return HOME + p[1:] if p.startswith("~/") else p
+def ere(s):   # grep -E: escape only what's special there (re.escape's "\-" makes newer grep warn)
+    return "".join("\\" + c if c in "[].()*+?{}|^$\\" else c for c in s)
 def pfile(j):   # the job's password file (the default place when none was chosen)
     return real(j.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
 def state():
@@ -12837,7 +12945,7 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
             if eng == "borg":
                 pre = r.get("tag") or j["name"]
                 return (f"export BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf))} BORG_RELOCATED_REPO_ACCESS_IS_OK=yes; "
-                        f"A=$(borg list --short {q(r['repo'])} | grep -E {q('^' + re.escape(pre) + '-[0-9]{4}-')} | tail -n 1); "
+                        f"A=$(borg list --short {q(r['repo'])} | grep -E {q('^' + ere(pre) + '-[0-9]{4}-')} | tail -n 1); "
                         f"[ -n \"$A\" ] && cd / && borg extract --list {q(r['repo'])}::\"$A\"")
             if eng == "kopia":
                 base = os.path.join(HOME, ".config/backupmanager/kopia")
@@ -12905,7 +13013,7 @@ while IFS=$'\t' read -r member dest mode root cat; do
     # files from another home folder (new username): fix the paths inside text files
     if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ] && [[ "$cat" != secrets && "$cat" != sshkeys ]] && grep -Iq . "$src" 2>/dev/null; then
         # whole folder names only: /home/alex must not turn /home/alexander into /home/<new>ander
-        sed -i -E "s#${OLDHOME}(/|\"|'|[[:space:]]|$)#${HOME}\1#g" "$src"
+        sed -i -E "s#${OLDHOME}(/|\"|'|:|;|[[:space:]]|$)#${HOME}\1#g" "$src"
     fi
     # timers and services that run backupmanager's own Python: until the app has been opened once here, that
     # Python doesn't exist yet — use the system's python3 so they work right away
@@ -12915,6 +13023,8 @@ while IFS=$'\t' read -r member dest mode root cat; do
     fi
     if [ "$root" = 1 ]; then
         if $SUDO test -f "$dest" && ! $SUDO cmp -s "$src" "$dest"; then asroot cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi
+        # Backrest's passwords and settings: the folder itself must stay root-only too
+        case "$dest" in /etc/backupmanager/backrest/*) asroot install -d -m 700 /etc/backupmanager/backrest ;; esac
         asroot install -D -m "$mode" "$src" "$dest"
     else
         if [ -f "$dest" ] && ! cmp -s "$src" "$dest"; then run cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi
@@ -13896,6 +14006,8 @@ def _sudo_install_bytes(data: bytes, dest: Path, mode: int, keep_bak: str = "") 
     try:
         if keep_bak and dest.exists():
             subprocess.run(["sudo", "-n", "cp", "-p", str(dest), f"{dest}{keep_bak}"], capture_output=True)
+        if str(dest).startswith(str(BR_SECRET_DIR) + "/"):   # Backrest's secrets: the folder stays root-only too
+            subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(BR_SECRET_DIR)], capture_output=True)
         res = subprocess.run(
             ["sudo", "-n", "install", "-D", "-m", f"{mode:o}", "-o", "root", "-g", "root", tmp_path, str(dest)],
             capture_output=True, text=True,
@@ -14404,8 +14516,9 @@ def autostart_apply(mode: str, ask: bool, script: str) -> tuple[bool, str]:
             t = t.rstrip("\n") + ("\n\n" if t.strip() else "") + autostart_block(mode, ask, script)
         try:
             fh_keep(f, "before changing what opens at log-in", t)
-            if f.exists():
-                shutil.copy2(f, f.with_name(f.name + ".bak-backupmanager"))
+            bak = f.with_name(f.name + ".bak-backupmanager")
+            if f.exists() and not bak.exists():   # your file from before backupmanager first changed it
+                shutil.copy2(f, bak)
             f.write_text(t)
         except OSError as e:
             return False, f"Couldn't write {f}: {e.strerror}"
@@ -17429,12 +17542,13 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         flag = str(unlock_flag_path(kind, job))
         for d in br_dests(job):
             if d.get("disabled"):
-                body.append(f"echo; echo \">>> {d['uri']}: switched off — not checked\"")
+                body.append(f"echo; echo {q('>>> ' + _no_login(d['uri']) + ': switched off — not checked')}")
                 continue
             secret = BR_SECRET_DIR / d["name"]
             rflags = " ".join(q(f) for f in d.get("repo_flags") or [])
             cmd = f"restic {rflags} check".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
-            body += [f"echo; echo \">>> {d['uri']}\"",
+            show = _no_login(d["uri"])
+            body += [f"echo; echo {q('>>> ' + show)}",
                      "if (",
                      f"    export RESTIC_REPOSITORY={q(d['uri'])} RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')} "
                      f"RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}",
@@ -17443,15 +17557,18 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                      (f"    export RCLONE_CONFIG={q(d['rclone_conf'])}" if d.get("rclone_conf") else "    :"),
                      stale_unlock_bash(flag, f"restic {rflags}".rstrip(), "    "),
                      f"    {cmd}",
-                     f"); then echo \"✅ {d['uri']}: OK\"; else echo \"❌ {d['uri']}: PROBLEMS FOUND\"; "
-                     f"FAILED+=({q(d['uri'])}); fi"]
+                     f"); then echo {q('✅ ' + show + ': OK')}; else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; "
+                     f"FAILED+=({q(show)}); fi"]
         repos = []
     else:
         repos = [(r["repo"], r.get("password_file")) for r in restic_repos(job) if not r.get("disabled")]
-        body += [f"echo; echo \">>> {r['repo']}: switched off — not checked\""
+        body += [f"echo; echo {q('>>> ' + _no_login(r['repo']) + ': switched off — not checked')}"
                  for r in restic_repos(job) if r.get("disabled")]
     envf = {r["repo"]: r.get("env_file", "") for r in restic_repos(job)} if kind != "backrest" else {}
     for repo, pf in repos:
+        show = _no_login(repo)
+        # each repository in its own subshell: one's login file never carries over to the next
+        body += [f"echo; echo {q('>>> ' + show)}", "if ("]
         if envf.get(repo):
             body.append(f"set -a; [ -f {q(envf[repo])} ] && . {q(envf[repo])}; set +a")
         if kind in ("restic", "backrest"):
@@ -17475,8 +17592,9 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                                  f'[ -n \"$N\" ] || {{ echo \"no archives\"; exit 1; }}; T=$(mktemp -d); '
                                  f'echo \"unpacking $N to test it…\"; REPO_INDEX={idx} {shlex.quote(str(script))} --restore \"$N\" \"$T\" '
                                  f'>/dev/null && echo \"ok: $(find \"$T\" -type f | wc -l) files readable\"; R=$?; rm -rf \"$T\"; exit $R')}")
-        body += [f"echo; echo \">>> {repo}\"",
-                 f"if {cmd}; then echo \"✅ {repo}: OK\"; else echo \"❌ {repo}: PROBLEMS FOUND\"; FAILED+=({q(repo)}); fi"]
+        body += [cmd,
+                 f"); then echo {q('✅ ' + show + ': OK')}; else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; "
+                 f"FAILED+=({q(show)}); fi"]
     tail = ["echo",
             "if [ ${#FAILED[@]} -gt 0 ]; then",
             f"  notify \"❌ Repository check failed — {kind} job {job['name']} on $(hostname)\" \"${{FAILED[*]}}\"",
@@ -17484,6 +17602,11 @@ def check_script(kind: str, job: dict, state: dict) -> str:
             "fi",
             "echo \"=== RESULT: all repositories OK ===\""]
     return "\n".join(head + body + tail) + "\n"
+
+
+def _no_login(uri: str) -> str:
+    """A repository as it may be shown in logs and alerts: rest:https://user:pw@host/x → rest:https://host/x."""
+    return re.sub(r"^((?:[a-z0-9+]+:)?[a-z0-9+]+://)[^/@\s]+@", r"\1", uri or "", flags=re.I)
 
 
 def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
@@ -18112,19 +18235,33 @@ def _log_time(kind: str, job: dict, prefix: str) -> float | None:
         return None
 
 
-def cron_max_gap_days(expr: str) -> float:
-    """Roughly the longest wait between two runs of a cron line (minute hour day-of-month month day-of-week)."""
-    f = (expr or "").split()
+def cron_max_gap_days(expr: str) -> float | None:
+    """Roughly the longest wait between two runs of a cron line (minute hour day-of-month month day-of-week).
+    None = it never has to run again (@reboot)."""
+    expr = (expr or "").strip()
+    macros = {"@hourly": 1, "@daily": 1, "@midnight": 1, "@weekly": 7, "@monthly": 31, "@yearly": 366,
+              "@annually": 366, "@reboot": None}
+    if expr in macros:
+        return macros[expr]
+    f = expr.split()
     if len(f) != 5:
         return 1
     dom, mon, dow = f[2], f[3], f[4]
     if mon != "*":
-        return 366 if "," not in mon and "/" not in mon and "-" not in mon else 92
+        return 366   # a month list like 1,7 can leave half a year between runs
     if dom != "*":
         return 31
     if dow != "*":
         return 7
     return 1
+
+
+def _sync_watcher_active(job: dict) -> bool:
+    try:
+        return subprocess.run(["systemctl", "--user", "is-active", "--quiet", sync_unit_name(job)],
+                              capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return True   # can't tell: don't cry wolf
 
 
 def _sync_last_ok(job: dict) -> float | None:
@@ -18185,12 +18322,15 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
         if j.get("mode") not in ("oneway", "copy"):
             continue
         last = _sync_last_ok(j)
-        # how long without a successful run counts as stale: real-time syncs run on every change (2 days of
-        # silence = something's wrong), scheduled ones by their schedule; a sync only run by hand never goes stale
+        # how long without a successful run counts as stale: scheduled syncs by their schedule; a sync only run by
+        # hand (or @reboot) never goes stale. Real-time syncs only run when something changes — a quiet folder
+        # isn't a problem, a watcher that isn't running is.
         trig = j.get("trigger") or ""
-        limit = 2 if trig == "realtime" else (None if trig == "manual" else
-                                              cron_max_gap_days(j.get("schedule") or "") + 1)
-        stale = limit is not None and (last is None or now - last > limit * 86400)
+        if trig == "realtime":
+            stale = last is None or not _sync_watcher_active(j)
+        else:
+            gap = None if trig == "manual" else cron_max_gap_days(j.get("schedule") or "")
+            stale = gap is not None and (last is None or now - last > (gap + 1) * 86400)
         for d in sync_dests(j):
             if d.startswith(("/", "~")):
                 repo_dirs.add(_norm(d))
@@ -19176,6 +19316,9 @@ def watch_step(m: dict, st: dict, up: bool, detail: str, ms: float | None, now: 
 WATCH_DEADLINE = 45   # seconds for one round of checks (the unit may run for 110)
 
 
+WATCH_HUNG: list[str] = []   # checks still stuck after the deadline (--watch then exits without waiting for them)
+
+
 def run_watch() -> int:
     """One round of checks (the timer runs this every minute)."""
     state = load_state()
@@ -19196,18 +19339,27 @@ def run_watch() -> int:
         import concurrent.futures as cf
         pool = cf.ThreadPoolExecutor(max_workers=min(16, len(due)))
         futs = {pool.submit(watch_check, m): m for m in due}
+        handled = set()
+
+        def take(f) -> list:
+            handled.add(f)
+            try:
+                up, detail, ms = f.result()
+            except Exception as e:  # noqa: BLE001
+                up, detail, ms = False, f"check failed: {e}", None
+            return watch_step(futs[f], ws[futs[f]["id"]], up, detail, ms, now)
         try:
             for f in cf.as_completed(futs, timeout=WATCH_DEADLINE):
-                m = futs[f]
-                try:
-                    up, detail, ms = f.result()
-                except Exception as e:  # noqa: BLE001
-                    up, detail, ms = False, f"check failed: {e}", None
-                alerts += watch_step(m, ws[m["id"]], up, detail, ms, now)
+                alerts += take(f)
         except cf.TimeoutError:
             for f, m in futs.items():
-                if not f.done():   # no answer at all within the deadline: that's down too
+                if f in handled:
+                    continue
+                if f.done():   # finished right at the deadline: its answer still counts
+                    alerts += take(f)
+                else:          # no answer at all within the deadline: that's down too
                     alerts += watch_step(m, ws[m["id"]], False, f"no answer within {WATCH_DEADLINE} s", None, now)
+                    WATCH_HUNG.append(m["id"])
         pool.shutdown(wait=False, cancel_futures=True)
     for k in [k for k in ws if k not in {m["id"] for m in state.get("monitors", [])}]:
         ws.pop(k)
@@ -22648,6 +22800,16 @@ def _dest_key(d: str) -> str:
     if re.match(r"^[A-Za-z0-9_.-]+:", d) and not d.startswith(("/", "~")):
         return d.split(":", 1)[0] + ":" + d.split(":", 1)[1].strip("/").split("/")[0]
     return os.path.realpath(os.path.expanduser(d))
+
+
+def repo_key(d: str) -> str:
+    """The exact repository a destination names (login left out, trailing / ignored, local paths resolved) —
+    unlike _dest_key, two repositories in one bucket / on one server stay apart."""
+    d = (d or "").strip()
+    if d.startswith(("/", "~")):
+        return os.path.realpath(os.path.expanduser(d)).rstrip("/") or "/"
+    d = re.sub(r"^((?:[a-z0-9+]+:)?[a-z0-9+]+://)[^/@\s]+@", r"\1", d, flags=re.I)
+    return d.rstrip("/")
 
 
 def job_overlaps(kind: str, job: dict, state: dict) -> list[str]:
@@ -27613,6 +27775,15 @@ def uninstall_plan(state: dict) -> dict:
     # only whole blocks (begin AND end line): a range with no end would delete the rest of the file
     autostart = [str(f) for f in autostart_rc_files() if f.exists() and
                  AUTOSTART_BEGIN in (s := f.read_text(errors="replace")) and AUTOSTART_END in s.split(AUTOSTART_BEGIN, 1)[1]]
+    for f in autostart_rc_files():   # a block that lost its end line is left alone: say so
+        try:
+            txt = f.read_text(errors="replace") if f.exists() else ""
+        except OSError:
+            continue
+        for b, e in ((AUTOSTART_BEGIN, AUTOSTART_END), (PATH_BEGIN, PATH_END)):
+            if b in txt and e not in txt.split(b, 1)[1]:
+                kept.append(f"{f}: a backupmanager block there has no end line — remove it by hand (from the line "
+                            f"'{b}')")
     keep = ["Every backup, repository, archive and snapshot — wherever they are",
             "rclone's remotes (~/.config/rclone/rclone.conf) and your SSH keys",
             "Lines in /etc/fstab (your disk / share mounts) — they're ordinary system settings",
@@ -27637,8 +27808,12 @@ def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path
     L += ["systemctl --user daemon-reload"]
     if plan["cron_user"]:
         L += [f"crontab -l 2>/dev/null | grep -vF {q(CRON_MARK)} | crontab -"]
+    # the .bak copy is made once, before the first change (a second sed -i.bak would overwrite it with a copy
+    # that's already missing the first block)
+    for f in sorted(set(plan["autostart"]) | (set(plan.get("path_rc") or []) if remove_app else set())):
+        L += [f"[ -e {q(f + '.bak-backupmanager')} ] || cp -p {q(f)} {q(f + '.bak-backupmanager')}"]
     for f in plan["autostart"]:
-        L += [f"sed -i.bak-backupmanager {q('/' + re.escape(AUTOSTART_BEGIN).replace('/', chr(92) + '/') + '/,/' + re.escape(AUTOSTART_END).replace('/', chr(92) + '/') + '/d')} {q(f)}"]
+        L += [f"sed -i {q('/' + re.escape(AUTOSTART_BEGIN).replace('/', chr(92) + '/') + '/,/' + re.escape(AUTOSTART_END).replace('/', chr(92) + '/') + '/d')} {q(f)}"]
     if plan["root_units"] or plan["root_files"]:
         L += ["# system-wide parts (sudo)"]
         if plan["root_units"]:
@@ -27660,7 +27835,7 @@ def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path
         rng = '/' + re.escape(PATH_BEGIN).replace('/', chr(92) + '/') + '/,/' + \
             re.escape(PATH_END).replace('/', chr(92) + '/') + '/d'
         for f in plan.get("path_rc") or []:
-            L += [f"sed -i.bak-backupmanager {q(rng)} {q(f)}"]
+            L += [f"sed -i {q(rng)} {q(f)}"]
     L += ['echo "backupmanager is removed. Your backups are untouched."']
     return "\n".join(L) + "\n"
 
@@ -30394,6 +30569,13 @@ class BackupManagerApp(App):
                 set(sync_dests(editing)) == set(sync_dests(res))
             # a job you already run with an empty Path 1 (an inbox that gets emptied) isn't stopped from being edited
             why = sync_source_problem(res["source"], "copy" if same else res.get("mode", "oneway"))
+            if why and editing is not None and editing.get("source") == res["source"] and \
+                    not Path(os.path.expanduser(res["source"])).exists():
+                # an unplugged drive mustn't stop you from changing the job's schedule or label: the job itself
+                # won't run while Path 1 (and its .sync marker) is missing
+                self.notify(f"Path 1 ({res['source']}) isn't there right now (drive unplugged?). Saved anyway — the "
+                            "job won't run until it's back.", severity="warning", timeout=10)
+                why = None
             if why:
                 return why
         why = opposing_sync_problem(res, self.state.get("syncs", []), self.state.get("mounts", []), editing)
@@ -31339,9 +31521,13 @@ class BackupManagerApp(App):
                     f"[bold cyan]▶ File Tail:[/bold cyan] {target_file}",
                 )
 
+                files = [str(target_file)]
+                # root-cron syncs log to a root-owned (readable) folder of their own
+                if any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])):
+                    files.append(str(ROOT_SYNC_LOGS_DIR / target_file.name))
                 try:
                     self.file_proc = await asyncio.create_subprocess_exec(
-                        "tail", "-n", "100", "-F", str(target_file),
+                        "tail", "-q", "-n", "100", "-F", *files,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.DEVNULL,
                     )
@@ -31637,6 +31823,15 @@ class BackupManagerApp(App):
         if previous and previous.get("extra_repos"):
             # Editing the job must keep its extra destinations (managed under 🗂️ Destinations).
             job_entry["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != res["repo"]]
+        # the editor's on/off switches and timer: applied here, with the rest of the edit (a cancelled edit
+        # changes nothing)
+        if res.get("dest_on") is not None:
+            on = list(res["dest_on"])
+            job_entry["disabled"] = not on[0]
+            for r, flag in zip(job_entry.get("extra_repos") or [], on[1:]):
+                r["disabled"] = not flag
+        if "timer_enabled" in res:
+            job_entry["timer_enabled"] = bool(res["timer_enabled"])
         for loc in res.get("extra_new") or []:   # "Also back up to": more destinations from the start
             if loc in {r["repo"] for r in restic_repos(job_entry)}:
                 continue
@@ -33833,10 +34028,10 @@ class BackupManagerApp(App):
                     f"Removing ZFS pool {name} ({health}).")
             notes = []
             if v.get("fstab") and users["fstab"]:
-                text = FSTAB_PATH.read_text()
+                text = base = FSTAB_PATH.read_text()
                 for e in sorted(users["fstab"], key=lambda e: e["line"], reverse=True):
                     text = fstab_with(text, None, e["line"], disabled=True)
-                good, msg = apply_fstab(text)
+                good, msg = apply_fstab(text, base)
                 notes.append(f"Disabled {len(users['fstab'])} fstab entr{'y' if len(users['fstab']) == 1 else 'ies'}."
                              if good else f"⚠️ fstab not changed: {msg[:200]}")
             if v.get("snaps") and users["snapshots"]:
@@ -42377,8 +42572,7 @@ class BackupManagerApp(App):
 
     def _scp_mux(self) -> list[str]:
         """Share one SSH connection between scp and the size checks (no extra logins)."""
-        d = (_RUNTIME_DIR if _RUNTIME_DIR.is_dir() else Path("/tmp"))
-        return ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/bm-ssh-%C", "-o", "ControlPersist=60"]
+        return ["-o", "ControlMaster=auto", "-o", f"ControlPath={ssh_control_dir()}/bm-ssh-%C", "-o", "ControlPersist=60"]
 
     def _scp_size(self, h: dict, path: str, remote: bool) -> int:
         """Bytes in a file or folder (here, or on the host). 0 if it doesn't exist (yet)."""
@@ -42587,16 +42781,28 @@ class BackupManagerApp(App):
         """Read the firewall as it is right now — in the background (about ten sudo / systemctl / sshd commands; one
         that hangs used to freeze the whole screen) — then call then(report). Nothing is called when sudo isn't
         given or ufw is needed but not installed."""
+        if getattr(self, "_fw_busy", False):   # a second press while the first is still reading / changing
+            self.set_status("⏳ The firewall is still busy with the last step — a moment…")
+            return
         if not self._prime_sudo():
             self.set_status("The firewall needs sudo.")
             return
+        self._fw_busy = True
         self.set_status("⏳ Reading the firewall…")
         self._fw_need_worker(then, ufw, False)
 
     @work(thread=True, group="fw-need")
     def _fw_need_worker(self, then, ufw: bool, installed: bool) -> None:
-        r = firewall_report(True)
+        try:
+            r = firewall_report(True)
+        except Exception as e:  # noqa: BLE001 — never leave the page stuck as "busy"
+            self.call_from_thread(self._fw_need_failed, str(e))
+            return
         self.call_from_thread(self._fw_need_done, then, ufw, installed, r)
+
+    def _fw_need_failed(self, err: str) -> None:
+        self._fw_busy = False
+        self._result("🔥 Firewall", False, f"Couldn't read the firewall: {err}")
 
     def _fw_need_done(self, then, ufw: bool, installed: bool, r: dict) -> None:
         self.fw = r
@@ -42604,25 +42810,47 @@ class BackupManagerApp(App):
         if ufw and r["ufw"] is None:
             if not installed and self.require_dep_ids(["ufw"], "ufw"):
                 self._fw_need_worker(then, ufw, True)   # read it again now that ufw is there
+                return
+            self._fw_busy = False
+            if installed:
+                self.set_status("⚠️ ufw still isn't found after installing it — check the install output.")
             return
+        self._fw_busy = False
         then(r)
 
     def _fw_after(self, title: str, rc: int, out: str, backup: str) -> None:
+        self._fw_busy = False
         self.refresh_fw_page(prompt=False)
         self._result(title, rc == 0, (out.strip()[-2500:] or ("Done." if rc == 0 else f"exit {rc}"))
                      + f"\n\nThe rules from before are saved in {backup} (🕘 Restore Rules… puts them back).")
 
     def _fw_run(self, title: str, cmds: list[list[str]]) -> None:
-        backup = fw_backup(title)
-        outs, rc = [], 0
-        for c in cmds:
-            rc, out = _sudo_out(*c, timeout=60)
-            outs.append(f"$ {shlex.join(c)}\n{out.strip()}")
-            if rc != 0:
-                break
-        log_activity("Firewall", f"{title}" + ("" if rc == 0 else " (failed)"), "\n".join(shlex.join(c) for c in cmds),
-                     [{"type": "fw", "path": backup}] if backup and os.path.isdir(backup) else [])
-        self._fw_after(title, rc, "\n\n".join(outs), backup)
+        """Make the change in the background (a backup of the rules first, then each command — up to a minute
+        each): the screen stays usable meanwhile."""
+        if getattr(self, "_fw_busy", False):
+            self.set_status("⏳ The firewall is still busy with the last step — a moment…")
+            return
+        self._fw_busy = True
+        self.set_status(f"⏳ Firewall: {title}…")
+        self._fw_run_worker(title, cmds)
+
+    @work(thread=True, group="fw-run")
+    def _fw_run_worker(self, title: str, cmds: list[list[str]]) -> None:
+        backup, outs, rc = "", [], 0
+        try:
+            backup = fw_backup(title)
+            for c in cmds:
+                rc, out = _sudo_out(*c, timeout=60)
+                outs.append(f"$ {shlex.join(c)}\n{out.strip()}")
+                if rc != 0:
+                    break
+            log_activity("Firewall", f"{title}" + ("" if rc == 0 else " (failed)"),
+                         "\n".join(shlex.join(c) for c in cmds),
+                         [{"type": "fw", "path": backup}] if backup and os.path.isdir(backup) else [])
+        except Exception as e:  # noqa: BLE001
+            rc = rc or 1
+            outs.append(f"error: {e}")
+        self.call_from_thread(self._fw_after, title, rc, "\n\n".join(outs), backup)
 
     def _handle_fw_button(self, bid: str) -> bool:
         if not bid.startswith("btn-fw-"):
@@ -42804,8 +43032,10 @@ class BackupManagerApp(App):
         ]
 
         over_ssh = bool(os.environ.get("SSH_CONNECTION"))
-        ssh_ok = any(_ufw_rule_is_ssh(text, r.get("ssh_ports") or []) and not re.search(r"\b(DENY|REJECT)\b", text)
-                     for _n, text in r.get("ufw_rules") or [])
+        # the rules in force (ufw on) or the ones it will use when turned on (ufw off)
+        texts = [t for _n, t in r.get("ufw_rules") or []] + list(r.get("ufw_added") or [])
+        ssh_ok = any(_ufw_rule_is_ssh(text, r.get("ssh_ports") or []) and
+                     not re.search(r"\b(deny|reject|limit-?out|out)\b", text, re.I) for text in texts)
         if over_ssh and not ssh_ok:
             fields += [{"kind": "note", "value": "[bold red]⚠️ You're connected over SSH and no ufw rule allows SSH. "
                                                  "With incoming 'deny' or 'reject' (and ufw on), new SSH logins stop "
@@ -42941,7 +43171,11 @@ class BackupManagerApp(App):
                 spec = row[2].split(None, 2)[2] if row[2].startswith("-A ") else row[2]
                 title, cmd = "Delete this iptables rule?", [["iptables", "-D", "INPUT", *shlex.split(spec)]]
             warn = ""
-            if kind == "ufw" and _ufw_rule_is_ssh(row[2], r.get("ssh_ports") or ["22"]) and \
+            ports = r.get("ssh_ports") or ["22"]
+            ipt_ssh = kind != "ufw" and "ACCEPT" in row[2] and (
+                re.search(r"--dports? (?:\S*,)?(?:" + "|".join(map(re.escape, ports)) + r")\b", row[2])
+                or re.search(r"\bssh\b", row[2]))
+            if (ipt_ssh or (kind == "ufw" and _ufw_rule_is_ssh(row[2], ports))) and \
                     os.environ.get("SSH_CONNECTION"):
                 warn = "\n\n[bold red]⚠️ This looks like the SSH rule and you're connected over SSH — deleting it " \
                        "can lock you out.[/bold red]"
@@ -44578,7 +44812,7 @@ class BackupManagerApp(App):
             self.set_status("❌ /etc/fstab was not changed.")
             self._show_text("fstab not changed", msg)
 
-    def _fs_moved(self, e: dict, entry: dict, text: str) -> None:
+    def _fs_moved(self, e: dict, entry: dict, text: str, base: str | None = None) -> None:
         """The mount point changed: offer to move the jobs that use it, and to remount it there now."""
         old, new = e["file"].rstrip("/"), entry["file"].rstrip("/")
         users = path_users(self.state, old)
@@ -44618,11 +44852,12 @@ class BackupManagerApp(App):
                 self._result(f"Mount point moved to {new}", not any(n.startswith("❌") for n in notes),
                              "\n".join(notes) or "fstab updated.")
             self._fs_after_ok = after
-            self._fs_save(text, f"Updated {new} (was {old}).")
+            self._fs_save(text, f"Updated {new} (was {old}).", based_on=base)
 
         self.push_screen(FormModal("📂 Mount point changed", fields, "Save", "primary"), go)
 
     def _fs_raw_editor(self, e: dict | None) -> None:
+        base = self.fstab_text   # what the edit is made from (e's line number belongs to this text)
         cur = e or {"spec": "", "file": "", "type": "", "options": "defaults", "dump": "0", "pass": "0", "label": ""}
         system = bool(e) and self._fs_is_system(e)
         fields = []
@@ -44664,15 +44899,15 @@ class BackupManagerApp(App):
             if not v:
                 return
             entry = {k: v[k] for k in ("spec", "file", "type", "options", "dump", "pass", "label")}
-            text = fstab_with(self.fstab_text, entry, e["line"] if e else None)
+            text = fstab_with(base, entry, e["line"] if e else None)
             if entry["file"] in ("none", "swap"):
-                self._fs_save(text, f"{'Updated' if e else 'Added'} {entry['file']}.")
+                self._fs_save(text, f"{'Updated' if e else 'Added'} {entry['file']}.", based_on=base)
                 return
             moved = bool(e) and e["file"] not in ("none", "swap") and \
                 e["file"].rstrip("/") != entry["file"].rstrip("/")
             self._mount_guard("fstab", entry["spec"], entry["file"], e,
-                              lambda: self._fs_moved(e, entry, text) if moved else
-                              self._fs_save(text, f"{'Updated' if e else 'Added'} {entry['file']}."))
+                              lambda: self._fs_moved(e, entry, text, base) if moved else
+                              self._fs_save(text, f"{'Updated' if e else 'Added'} {entry['file']}.", based_on=base))
 
         self.push_screen(FormModal("✏️ Edit fstab entry" if e else "➕ New fstab entry", fields,
                                    "Save", "primary", validate), handle)
@@ -44922,10 +45157,11 @@ class BackupManagerApp(App):
                 self._fs_mount_worker(e, bid == "btn-fs-mount")
             elif bid == "btn-fs-toggle":
                 off = not e["disabled"]
-                text = fstab_with(self.fstab_text, None, e["line"], disabled=off)
+                base = self.fstab_text
+                text = fstab_with(base, None, e["line"], disabled=off)
 
                 def go_toggle() -> None:
-                    self._fs_save(text, f"{'Disabled' if off else 'Enabled'} {e['file']}.")
+                    self._fs_save(text, f"{'Disabled' if off else 'Enabled'} {e['file']}.", based_on=base)
 
                 if off and self._fs_is_system(e):
                     self._confirm("Disable a system entry?", f"[bold red]{e['file']}[/bold red] is a system mount; "
@@ -44933,7 +45169,8 @@ class BackupManagerApp(App):
                 else:
                     go_toggle()
             elif bid == "btn-fs-del":
-                text = fstab_with(self.fstab_text, None, e["line"], remove=True)
+                base = self.fstab_text
+                text = fstab_with(base, None, e["line"], remove=True)
                 body = (f"Removes [bold]{e['spec']}[/bold] → {e['file']} from /etc/fstab (it stays mounted until "
                         "you unmount or reboot; the previous fstab is kept as a backup).")
                 if self._fs_is_system(e):
@@ -44941,7 +45178,7 @@ class BackupManagerApp(App):
                 if e["type"] in ("cifs", "smb3") and "credentials=" in e["options"]:
                     body += "\n\nThe credentials file it uses is left in place."
                 self._confirm("Remove fstab entry?", body, "Remove",
-                              lambda: self._fs_save(text, f"Removed {e['file']}."))
+                              lambda: self._fs_save(text, f"Removed {e['file']}.", based_on=base))
         return True
 
     @work(thread=True, group="fstab")
@@ -50585,26 +50822,8 @@ class BackupManagerApp(App):
                 target_job = jobs[rst.cursor_row]
 
                 def handle_edit_restic(res: dict | None) -> None:
-                    if res:
-                        on = res.pop("dest_on", None)
-                        timer_on = res.pop("timer_enabled", True)
+                    if res:   # on/off switches and the timer are saved with the rest (see _commit_restic_entry)
                         self._save_restic_entry(res)
-                        j = next((x for x in self.state.get("restic_jobs", []) if x["name"] == res["name"]), None)
-                        if j and bool(j.get("timer_enabled", True)) != bool(timer_on):
-                            j["timer_enabled"] = bool(timer_on)
-                            generate_restic_backup_files(j, self.state)
-                            save_state(self.state)
-                            self.set_status(("▶ It runs on its schedule again: " if timer_on else
-                                             "⏸ Timer off — runs only by hand: ") + j["name"])
-                        if on is not None and j:
-                            j["disabled"] = not on[0]
-                            for r, flag in zip(j.get("extra_repos", []), on[1:]):
-                                r["disabled"] = not flag
-                            generate_restic_backup_files(j, self.state)
-                            save_state(self.state)
-                            off = [r["repo"] for r, f in zip(restic_repos(j), on) if not f]
-                            if off:
-                                self.set_status("⏸ Switched off for now: " + ", ".join(off))
 
                 self.push_screen(ResticJobModal(existing=target_job), handle_edit_restic)
             else:
@@ -50898,7 +51117,9 @@ class BackupManagerApp(App):
                 self.state["max_wait_seconds"] = int(self.query_one("#cfg-maxwait", Input).value)
                 self.state["bisync_poll_seconds"] = int(self.query_one("#cfg-bisync-poll", Input).value)
                 self.state["max_concurrent_jobs"] = int(self.query_one("#cfg-jobs", Input).value)
-                self.state["max_delete"] = max(0, int(self.query_one("#cfg-maxdel", Input).value or 0))
+                # an empty field means the default limit, not "no limit" (0 has to be typed on purpose)
+                md = self.query_one("#cfg-maxdel", Input).value.strip()
+                self.state["max_delete"] = max(0, int(md)) if md else SYNC_MAX_DELETE_DEFAULT
             except ValueError:
                 self.set_status("Error: Timers, poll interval, and job counts must be integers.")
                 return
@@ -51795,7 +52016,14 @@ if __name__ == "__main__":
     install_plain_symbols()
     PLAIN_SYMBOLS = bool(load_state().get("plain_symbols")) or os.environ.get("BM_PLAIN") == "1"
     if "--watch" in sys.argv[1:]:
-        sys.exit(run_watch())
+        _rc = run_watch()
+        if WATCH_HUNG:
+            # a check that's still stuck (a server sending a byte at a time) would keep Python from exiting until
+            # systemd kills the run; everything is saved and sent by now, so leave without waiting for it
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(_rc)
+        sys.exit(_rc)
     if "--status-web" in sys.argv[1:]:
         sys.exit(run_status_web())
     for _flag, _fn in (("--dr-stage", "dr_stage"), ("--dr-unstage", "dr_unstage"), ("--dr-report", "run_dr_report"),

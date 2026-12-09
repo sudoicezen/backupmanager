@@ -400,8 +400,7 @@
 
     def _scp_mux(self) -> list[str]:
         """Share one SSH connection between scp and the size checks (no extra logins)."""
-        d = (_RUNTIME_DIR if _RUNTIME_DIR.is_dir() else Path("/tmp"))
-        return ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/bm-ssh-%C", "-o", "ControlPersist=60"]
+        return ["-o", "ControlMaster=auto", "-o", f"ControlPath={ssh_control_dir()}/bm-ssh-%C", "-o", "ControlPersist=60"]
 
     def _scp_size(self, h: dict, path: str, remote: bool) -> int:
         """Bytes in a file or folder (here, or on the host). 0 if it doesn't exist (yet)."""
@@ -610,16 +609,28 @@
         """Read the firewall as it is right now — in the background (about ten sudo / systemctl / sshd commands; one
         that hangs used to freeze the whole screen) — then call then(report). Nothing is called when sudo isn't
         given or ufw is needed but not installed."""
+        if getattr(self, "_fw_busy", False):   # a second press while the first is still reading / changing
+            self.set_status("⏳ The firewall is still busy with the last step — a moment…")
+            return
         if not self._prime_sudo():
             self.set_status("The firewall needs sudo.")
             return
+        self._fw_busy = True
         self.set_status("⏳ Reading the firewall…")
         self._fw_need_worker(then, ufw, False)
 
     @work(thread=True, group="fw-need")
     def _fw_need_worker(self, then, ufw: bool, installed: bool) -> None:
-        r = firewall_report(True)
+        try:
+            r = firewall_report(True)
+        except Exception as e:  # noqa: BLE001 — never leave the page stuck as "busy"
+            self.call_from_thread(self._fw_need_failed, str(e))
+            return
         self.call_from_thread(self._fw_need_done, then, ufw, installed, r)
+
+    def _fw_need_failed(self, err: str) -> None:
+        self._fw_busy = False
+        self._result("🔥 Firewall", False, f"Couldn't read the firewall: {err}")
 
     def _fw_need_done(self, then, ufw: bool, installed: bool, r: dict) -> None:
         self.fw = r
@@ -627,25 +638,47 @@
         if ufw and r["ufw"] is None:
             if not installed and self.require_dep_ids(["ufw"], "ufw"):
                 self._fw_need_worker(then, ufw, True)   # read it again now that ufw is there
+                return
+            self._fw_busy = False
+            if installed:
+                self.set_status("⚠️ ufw still isn't found after installing it — check the install output.")
             return
+        self._fw_busy = False
         then(r)
 
     def _fw_after(self, title: str, rc: int, out: str, backup: str) -> None:
+        self._fw_busy = False
         self.refresh_fw_page(prompt=False)
         self._result(title, rc == 0, (out.strip()[-2500:] or ("Done." if rc == 0 else f"exit {rc}"))
                      + f"\n\nThe rules from before are saved in {backup} (🕘 Restore Rules… puts them back).")
 
     def _fw_run(self, title: str, cmds: list[list[str]]) -> None:
-        backup = fw_backup(title)
-        outs, rc = [], 0
-        for c in cmds:
-            rc, out = _sudo_out(*c, timeout=60)
-            outs.append(f"$ {shlex.join(c)}\n{out.strip()}")
-            if rc != 0:
-                break
-        log_activity("Firewall", f"{title}" + ("" if rc == 0 else " (failed)"), "\n".join(shlex.join(c) for c in cmds),
-                     [{"type": "fw", "path": backup}] if backup and os.path.isdir(backup) else [])
-        self._fw_after(title, rc, "\n\n".join(outs), backup)
+        """Make the change in the background (a backup of the rules first, then each command — up to a minute
+        each): the screen stays usable meanwhile."""
+        if getattr(self, "_fw_busy", False):
+            self.set_status("⏳ The firewall is still busy with the last step — a moment…")
+            return
+        self._fw_busy = True
+        self.set_status(f"⏳ Firewall: {title}…")
+        self._fw_run_worker(title, cmds)
+
+    @work(thread=True, group="fw-run")
+    def _fw_run_worker(self, title: str, cmds: list[list[str]]) -> None:
+        backup, outs, rc = "", [], 0
+        try:
+            backup = fw_backup(title)
+            for c in cmds:
+                rc, out = _sudo_out(*c, timeout=60)
+                outs.append(f"$ {shlex.join(c)}\n{out.strip()}")
+                if rc != 0:
+                    break
+            log_activity("Firewall", f"{title}" + ("" if rc == 0 else " (failed)"),
+                         "\n".join(shlex.join(c) for c in cmds),
+                         [{"type": "fw", "path": backup}] if backup and os.path.isdir(backup) else [])
+        except Exception as e:  # noqa: BLE001
+            rc = rc or 1
+            outs.append(f"error: {e}")
+        self.call_from_thread(self._fw_after, title, rc, "\n\n".join(outs), backup)
 
     def _handle_fw_button(self, bid: str) -> bool:
         if not bid.startswith("btn-fw-"):
@@ -827,8 +860,10 @@
         ]
 
         over_ssh = bool(os.environ.get("SSH_CONNECTION"))
-        ssh_ok = any(_ufw_rule_is_ssh(text, r.get("ssh_ports") or []) and not re.search(r"\b(DENY|REJECT)\b", text)
-                     for _n, text in r.get("ufw_rules") or [])
+        # the rules in force (ufw on) or the ones it will use when turned on (ufw off)
+        texts = [t for _n, t in r.get("ufw_rules") or []] + list(r.get("ufw_added") or [])
+        ssh_ok = any(_ufw_rule_is_ssh(text, r.get("ssh_ports") or []) and
+                     not re.search(r"\b(deny|reject|limit-?out|out)\b", text, re.I) for text in texts)
         if over_ssh and not ssh_ok:
             fields += [{"kind": "note", "value": "[bold red]⚠️ You're connected over SSH and no ufw rule allows SSH. "
                                                  "With incoming 'deny' or 'reject' (and ufw on), new SSH logins stop "
@@ -964,7 +999,11 @@
                 spec = row[2].split(None, 2)[2] if row[2].startswith("-A ") else row[2]
                 title, cmd = "Delete this iptables rule?", [["iptables", "-D", "INPUT", *shlex.split(spec)]]
             warn = ""
-            if kind == "ufw" and _ufw_rule_is_ssh(row[2], r.get("ssh_ports") or ["22"]) and \
+            ports = r.get("ssh_ports") or ["22"]
+            ipt_ssh = kind != "ufw" and "ACCEPT" in row[2] and (
+                re.search(r"--dports? (?:\S*,)?(?:" + "|".join(map(re.escape, ports)) + r")\b", row[2])
+                or re.search(r"\bssh\b", row[2]))
+            if (ipt_ssh or (kind == "ufw" and _ufw_rule_is_ssh(row[2], ports))) and \
                     os.environ.get("SSH_CONNECTION"):
                 warn = "\n\n[bold red]⚠️ This looks like the SSH rule and you're connected over SSH — deleting it " \
                        "can lock you out.[/bold red]"

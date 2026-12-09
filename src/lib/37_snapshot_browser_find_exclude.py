@@ -468,6 +468,16 @@ def _dest_key(d: str) -> str:
     return os.path.realpath(os.path.expanduser(d))
 
 
+def repo_key(d: str) -> str:
+    """The exact repository a destination names (login left out, trailing / ignored, local paths resolved) —
+    unlike _dest_key, two repositories in one bucket / on one server stay apart."""
+    d = (d or "").strip()
+    if d.startswith(("/", "~")):
+        return os.path.realpath(os.path.expanduser(d)).rstrip("/") or "/"
+    d = re.sub(r"^((?:[a-z0-9+]+:)?[a-z0-9+]+://)[^/@\s]+@", r"\1", d, flags=re.I)
+    return d.rstrip("/")
+
+
 def job_overlaps(kind: str, job: dict, state: dict) -> list[str]:
     """Other jobs that already copy (part of) the same folders to the same place."""
     mine_src = [os.path.realpath(os.path.expanduser(s)) for s in

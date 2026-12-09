@@ -84,9 +84,13 @@
                     f"[bold cyan]▶ File Tail:[/bold cyan] {target_file}",
                 )
 
+                files = [str(target_file)]
+                # root-cron syncs log to a root-owned (readable) folder of their own
+                if any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])):
+                    files.append(str(ROOT_SYNC_LOGS_DIR / target_file.name))
                 try:
                     self.file_proc = await asyncio.create_subprocess_exec(
-                        "tail", "-n", "100", "-F", str(target_file),
+                        "tail", "-q", "-n", "100", "-F", *files,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.DEVNULL,
                     )
@@ -382,6 +386,15 @@
         if previous and previous.get("extra_repos"):
             # Editing the job must keep its extra destinations (managed under 🗂️ Destinations).
             job_entry["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != res["repo"]]
+        # the editor's on/off switches and timer: applied here, with the rest of the edit (a cancelled edit
+        # changes nothing)
+        if res.get("dest_on") is not None:
+            on = list(res["dest_on"])
+            job_entry["disabled"] = not on[0]
+            for r, flag in zip(job_entry.get("extra_repos") or [], on[1:]):
+                r["disabled"] = not flag
+        if "timer_enabled" in res:
+            job_entry["timer_enabled"] = bool(res["timer_enabled"])
         for loc in res.get("extra_new") or []:   # "Also back up to": more destinations from the start
             if loc in {r["repo"] for r in restic_repos(job_entry)}:
                 continue

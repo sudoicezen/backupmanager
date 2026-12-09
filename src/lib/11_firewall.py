@@ -108,6 +108,9 @@ def firewall_report(root_ok: bool) -> dict:
                     m = re.match(r"^\[\s*(\d+)\]\s+(.*)$", line)
                     if m:
                         r["ufw_rules"].append((m.group(1), re.sub(r"\s{2,}", "  ", m.group(2).strip())))
+            else:   # off: the rules it would use when turned on ("ufw allow 22/tcp" …)
+                rc, out = _sudo_out("ufw", "show", "added")
+                r["ufw_added"] = [l.strip() for l in out.splitlines() if l.strip().startswith("ufw ")] if rc == 0 else []
             rc, out = _sudo_out("ufw", "status", "verbose")
             m = re.search(r"Default: (.*)", out)
             r["ufw_defaults"] = m.group(1).strip() if m else ""

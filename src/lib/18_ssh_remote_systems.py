@@ -407,16 +407,33 @@ print("BM_DONE=1")
 """
 
 
-def ssh_mux_options() -> list[str]:
-    """Share one connection between the probe, the copy and the session: one password prompt."""
-    # In your private runtime folder (or ~/.ssh), never /tmp: another user could put a fake socket there and
-    # read what's sent over it (keys, configs) or fake the session.
-    d = _RUNTIME_DIR if _RUNTIME_DIR.is_dir() else SSH_DIR
+def ssh_control_dir() -> Path:
+    """Where shared SSH connections' sockets go: your private runtime folder, or ~/.ssh — never a folder another
+    user could write to (they could put a fake socket there and read what's sent over it). ssh can't take a path
+    with a space or % in ControlPath, so then a private folder of our own under the temp folder (checked: ours,
+    not a link, nobody else can enter it)."""
+    for d in (_RUNTIME_DIR, SSH_DIR):
+        if (d is SSH_DIR or d.is_dir()) and not re.search(r"[\s%]", str(d)):
+            try:
+                d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            except OSError:
+                pass
+            return d
+    import stat as _stat
+    d = Path(tempfile.gettempdir()) / f"backupmanager-ssh-{os.getuid()}"
     try:
-        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        d.mkdir(mode=0o700, exist_ok=True)
+        st = os.lstat(d)
+        if _stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077:
+            return d
     except OSError:
         pass
-    return ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/backupmanager-ssh-%C",
+    return SSH_DIR
+
+
+def ssh_mux_options() -> list[str]:
+    """Share one connection between the probe, the copy and the session: one password prompt."""
+    return ["-o", "ControlMaster=auto", "-o", f"ControlPath={ssh_control_dir()}/backupmanager-ssh-%C",
             "-o", "ControlPersist=120"]
 
 

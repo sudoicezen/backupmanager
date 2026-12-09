@@ -118,6 +118,8 @@ X = sys.argv[1]; cmd = sys.argv[2]
 man = json.load(open(os.path.join(X, "manifest.json")))
 HOME = os.path.expanduser("~")
 def real(p): return HOME + p[1:] if p.startswith("~/") else p
+def ere(s):   # grep -E: escape only what's special there (re.escape's "\-" makes newer grep warn)
+    return "".join("\\" + c if c in "[].()*+?{}|^$\\" else c for c in s)
 def pfile(j):   # the job's password file (the default place when none was chosen)
     return real(j.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
 def state():
@@ -220,7 +222,7 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
             if eng == "borg":
                 pre = r.get("tag") or j["name"]
                 return (f"export BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf))} BORG_RELOCATED_REPO_ACCESS_IS_OK=yes; "
-                        f"A=$(borg list --short {q(r['repo'])} | grep -E {q('^' + re.escape(pre) + '-[0-9]{4}-')} | tail -n 1); "
+                        f"A=$(borg list --short {q(r['repo'])} | grep -E {q('^' + ere(pre) + '-[0-9]{4}-')} | tail -n 1); "
                         f"[ -n \"$A\" ] && cd / && borg extract --list {q(r['repo'])}::\"$A\"")
             if eng == "kopia":
                 base = os.path.join(HOME, ".config/backupmanager/kopia")
@@ -288,7 +290,7 @@ while IFS=$'\t' read -r member dest mode root cat; do
     # files from another home folder (new username): fix the paths inside text files
     if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ] && [[ "$cat" != secrets && "$cat" != sshkeys ]] && grep -Iq . "$src" 2>/dev/null; then
         # whole folder names only: /home/alex must not turn /home/alexander into /home/<new>ander
-        sed -i -E "s#${OLDHOME}(/|\"|'|[[:space:]]|$)#${HOME}\1#g" "$src"
+        sed -i -E "s#${OLDHOME}(/|\"|'|:|;|[[:space:]]|$)#${HOME}\1#g" "$src"
     fi
     # timers and services that run backupmanager's own Python: until the app has been opened once here, that
     # Python doesn't exist yet — use the system's python3 so they work right away
@@ -298,6 +300,8 @@ while IFS=$'\t' read -r member dest mode root cat; do
     fi
     if [ "$root" = 1 ]; then
         if $SUDO test -f "$dest" && ! $SUDO cmp -s "$src" "$dest"; then asroot cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi
+        # Backrest's passwords and settings: the folder itself must stay root-only too
+        case "$dest" in /etc/backupmanager/backrest/*) asroot install -d -m 700 /etc/backupmanager/backrest ;; esac
         asroot install -D -m "$mode" "$src" "$dest"
     else
         if [ -f "$dest" ] && ! cmp -s "$src" "$dest"; then run cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi

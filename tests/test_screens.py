@@ -1175,6 +1175,50 @@ async def test_uptime_page(bm):
         assert any("Pause" in x[0] for x in app._up_row_menu())
 
 
+def test_debug_report_shows_why_backups_and_syncs_failed():
+    """The report says how each job's recent runs went, shows the newest FAILED run even when the newest run
+    worked, never mixes up 'dbgpics' with 'dbgpics-cloud', and shows each sync's last result and its errors."""
+    import os
+    import time
+    mk = lambda n: {"name": n, "source": "/tmp", "sources": ["/tmp"], "repo": f"/tmp/{n}", "password_file": "/x"}  # noqa: E731
+    st = {"restic_jobs": [mk("dbgpics"), mk("dbgpics-cloud")], "backup_jobs": [], "backrest_jobs": [],
+          "syncs": [{"id": "docs", "label": "docs", "source": "/tmp", "dest": "gd:docs", "mode": "oneway"},
+                    {"id": "quiet", "source": "/tmp", "dest": "/mnt/x", "mode": "oneway"}]}
+    BM.RESTIC_LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    runs = [("dbgpics-2026-12-01_02-00-00.log", "Fatal: unable to open repository: permission denied\n"
+             "ERROR: Restic backup to /tmp/dbgpics failed\n!!! backup failed\n"),
+            ("dbgpics-2026-12-02_02-00-00.log", "snapshot abc12345 saved\nCompleted restic backup for dbgpics\n"),
+            ("dbgpics-cloud-2026-12-03_02-00-00.log", "!!! backup failed: CLOUD-ONLY-ERROR\n")]
+    now = time.time()
+    for i, (name, body) in enumerate(runs):
+        f = BM.RESTIC_LOGS_DIR / name
+        f.write_text(body)
+        os.utime(f, (now - 300 + i * 100, now - 300 + i * 100))
+    BM.SYNC_LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    (BM.SYNC_LOGS_DIR / "sync-2026-12-08.log").write_text(
+        "Mon Dec  7 01:00:00 UTC 2026: [docs] Finished syncing (oneway) /tmp <-> gd:docs\n"
+        "Tue Dec  8 01:00:00 UTC 2026: [docs] One-way syncing /tmp -> gd:docs\n"
+        "2026/12/08 01:00:05 ERROR : report.pdf: Failed to copy: googleapi: Error 403: quota exceeded\n"
+        "2026/12/08 01:00:05 INFO  : 1 file transferred\n"
+        "Tue Dec  8 01:00:06 UTC 2026: [docs] ERROR syncing (oneway) /tmp <-> gd:docs (exit code 1)\n")
+    try:
+        rep = BM.debug_report(st, [], False)
+    finally:   # other tests use the same test home: leave no logs behind
+        for name, _b in runs:
+            (BM.RESTIC_LOGS_DIR / name).unlink(missing_ok=True)
+        (BM.SYNC_LOGS_DIR / "sync-2026-12-08.log").unlink(missing_ok=True)
+    dbgpics = rep[rep.index("--- dbgpics (restic)"):rep.index("--- dbgpics-cloud (restic)")]
+    assert "newest run: OK" in dbgpics and "1 OK, 1 failed" in dbgpics
+    assert "newest FAILED run" in dbgpics and "permission denied" in dbgpics
+    assert "CLOUD-ONLY-ERROR" not in dbgpics                         # another job's log is never shown here
+    cloud = rep[rep.index("--- dbgpics-cloud (restic)"):]
+    assert "newest run: FAILED" in cloud and "newest success: none" in cloud
+    sync = rep[rep.index("== sync runs"):]
+    assert "1 finished, 1 failed" in sync and "ERROR syncing" in sync and "quota exceeded" in sync
+    assert "newest success:" in sync and "no finished or failed run" in sync     # 'quiet' never ran
+
+
+
 def test_debug_report_hides_personal_details(tmp_path):
     import os
     import socket

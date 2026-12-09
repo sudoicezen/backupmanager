@@ -374,15 +374,32 @@ def _job_logs(kind: str, job: dict) -> tuple[Path, str]:
     return backup_logs_dir(kind), job["name"]
 
 
-def last_backup_results(kind: str, job: dict) -> dict:
-    """Newest run's result and the time of the newest successful run, read from the job's logs."""
+def job_log_name_ok(slug: str, name: str) -> bool:
+    """A log of this job — not of another job whose name starts the same ('photos' vs 'photos-cloud')."""
+    return bool(re.match(rf"^{re.escape(slug)}-\d{{4}}-\d\d-\d\d", name))
+
+
+def job_log_files(kind: str, job: dict, limit: int = 40) -> list[Path]:
+    """The job's run logs, newest first."""
     log_dir, slug = _job_logs(kind, job)
     try:
-        pat = re.compile(rf"^{re.escape(slug)}-\d{{4}}-\d\d-\d\d")   # not another job whose name starts the same
-        logs = sorted((p for p in Path(log_dir).glob(f"{slug}-*.log") if pat.match(p.name)),
-                      key=lambda p: p.stat().st_mtime, reverse=True)[:40]
+        return sorted((p for p in Path(log_dir).glob(f"{slug}-*.log") if job_log_name_ok(slug, p.name)),
+                      key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
     except OSError:
-        logs = []
+        return []
+
+
+def backup_log_verdict(tail: str) -> bool | None:
+    """From the end of a run's log: True = it worked, False = it failed, None = can't tell (still running,
+    killed, or an old log format)."""
+    ok = ("Completed " in tail and " backup " in tail) or "=== done" in tail
+    bad = "finished with errors" in tail or "backup failed" in tail or "!!!" in tail
+    return True if ok and not bad else (False if bad else None)
+
+
+def last_backup_results(kind: str, job: dict) -> dict:
+    """Newest run's result and the time of the newest successful run, read from the job's logs."""
+    logs = job_log_files(kind, job)
     res = {"last_time": None, "last_ok": None, "last_success": None, "needs_repair": False}
     for i, lp in enumerate(logs):
         try:
@@ -391,14 +408,13 @@ def last_backup_results(kind: str, job: dict) -> dict:
                 tail = fh.read().decode("utf-8", "replace")
         except OSError:
             continue
-        ok = ("Completed " in tail and " backup " in tail) or "=== done" in tail
-        bad = "finished with errors" in tail or "backup failed" in tail or "!!!" in tail
+        verdict = backup_log_verdict(tail)
         if i == 0:
             res["last_time"] = lp.stat().st_mtime
-            res["last_ok"] = True if ok and not bad else (False if bad else None)
-            res["needs_repair"] = kind in ("restic", "backrest") and not (ok and not bad) and \
+            res["last_ok"] = verdict
+            res["needs_repair"] = kind in ("restic", "backrest") and verdict is not True and \
                 bool(RESTIC_REPAIR_RE.search(tail))
-        if ok and not bad:
+        if verdict is True:
             res["last_success"] = lp.stat().st_mtime
             break
     return res

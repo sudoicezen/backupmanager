@@ -140,6 +140,47 @@ def log_digest(txt: str, key_max: int = 90, tail: int = 25) -> str:
             f"\n  last {tail} lines (progress lines left out):\n" + "\n".join("    " + x for x in lines[-tail:]))
 
 
+_SYNC_TAGGED = re.compile(r"^(.*?): \[([^\]]+)\] (.*)$")
+_SYNC_DONE = re.compile(r"^(Finished|ERROR|SKIPPED)")
+
+
+def sync_log_summary(job_id: str, days: int = 14) -> dict:
+    """A sync's recent runs from the shared daily sync logs (every line it writes is tagged [its id]; rclone's /
+    rsync's own output is added just before the run's 'Finished' or 'ERROR' line). Returns the newest result
+    line, the newest 'Finished' line, the newest 'ERROR'/'SKIPPED' line with the tool's error lines from that
+    run, and how many runs failed vs finished."""
+    out = {"last": "", "last_ok": "", "last_bad": "", "bad_detail": [], "ok_runs": 0, "bad_runs": 0, "files": 0}
+    try:
+        files = sorted(SYNC_LOGS_DIR.glob("sync-*.log"))[-days:]
+    except OSError:
+        files = []
+    for f in files:                       # oldest first, so later lines win
+        try:
+            lines = f.read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        out["files"] += 1
+        untagged: list[str] = []
+        for ln in lines:
+            m = _SYNC_TAGGED.match(ln)
+            if not m:
+                untagged.append(ln)
+                continue
+            block, untagged = untagged, []
+            if m.group(2) != job_id or not _SYNC_DONE.match(m.group(3)):
+                continue
+            out["last"] = ln
+            if m.group(3).startswith("Finished"):
+                out["last_ok"] = ln
+                out["ok_runs"] += 1
+            else:
+                out["last_bad"] = ln
+                out["bad_runs"] += 1
+                errs = [x for x in block if re.search(r"ERROR|Failed|failed|error|denied|No such", x)]
+                out["bad_detail"] = (errs or block)[-8:]
+    return out
+
+
 def debug_report(state: dict, extra_words: list[str] | None = None, root_ok: bool = False) -> str:
     red = Redactor(extra_words)
     L: list[str] = []
@@ -217,31 +258,94 @@ def debug_report(state: dict, extra_words: list[str] | None = None, root_ok: boo
         add(f"--- {p}")
         txt = root_read(p) if kind == "backrest" else (p.read_text(errors="replace") if p.exists() else "(missing)")
         add(_script_settings(txt))
-    sec("last run of each job (end of its log)")
+    sec("backup runs: result of each job's recent runs, the newest log, and the newest failed one")
+    word = {True: "OK", False: "FAILED", None: "unclear (still running, stopped, or no end line)"}
     for kind, j in all_jobs(state):
         if kind not in ("restic", "borg", "kopia", "tar", "backrest"):
             continue
         log_dir, slug = _job_logs(kind, j)
-        logs = []
-        try:
-            if kind == "backrest" and root_ok:
-                rc, out = _run_quiet(["sudo", "-n", "sh", "-c", f"ls -1t {shlex.quote(str(log_dir))}/{slug}-*.log "
-                                      "2>/dev/null | head -1"], timeout=10)
-                logs = [Path(out.strip())] if out.strip() else []
-            else:
-                logs = sorted(Path(log_dir).glob(f"{slug}-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)[:1]
-        except OSError:
-            logs = []
-        add(f"--- {j.get('plan_id') or j['name']} ({kind}): {logs[0] if logs else 'no log'}")
-        if logs:
-            txt = root_read(logs[0]) if kind == "backrest" else logs[0].read_text(errors="replace")
-            add(log_digest(txt))
-    sec("setup doctor")
+        logs: list[Path] = []
+        if kind == "backrest" and root_ok:
+            rc, out = _run_quiet(["sudo", "-n", "sh", "-c", f"ls -1t {shlex.quote(str(log_dir))}/{slug}-*.log "
+                                  "2>/dev/null | head -40"], timeout=10)
+            logs = [Path(x) for x in out.split() if job_log_name_ok(slug, Path(x).name)]
+        else:
+            logs = job_log_files(kind, j)
+        add(f"--- {j.get('plan_id') or j['name']} ({kind}): {len(logs)} recent log(s)" +
+            ("" if logs else " — never ran, or its logs were cleaned up"))
+        if not logs:
+            continue
+        texts: dict[Path, str] = {}
+
+        def read(p: Path) -> str:
+            if p not in texts:
+                try:
+                    texts[p] = root_read(p) if kind == "backrest" else p.read_text(errors="replace")
+                except OSError:
+                    texts[p] = ""
+            return texts[p]
+        verdicts = [backup_log_verdict(read(p)[-6000:]) for p in logs]
+        ok_at = next((i for i, v in enumerate(verdicts) if v is True), None)
+        bad_at = next((i for i, v in enumerate(verdicts) if v is False), None)
+        add(f"  newest run: {word[verdicts[0]]}  ({logs[0].name})")
+        add("  newest success: " + (f"{logs[ok_at].name}" + (f" — {ok_at} newer run(s) didn't succeed" if ok_at else "")
+                                    if ok_at is not None else f"none in the last {len(logs)} run(s)"))
+        add(f"  of the last {len(logs)} run(s): {verdicts.count(True)} OK, {verdicts.count(False)} failed, "
+            f"{verdicts.count(None)} unclear")
+        add(f"  newest log ({logs[0]}):")
+        add(log_digest(read(logs[0])))
+        if bad_at:   # the newest failure is an older run: show why that one failed too
+            add(f"  newest FAILED run ({logs[bad_at]}):")
+            add(log_digest(read(logs[bad_at]), key_max=40, tail=15))
+    sec("sync runs (from the shared daily sync logs, last 14 days)")
+    syncs = state.get("syncs", [])
+    if not syncs:
+        add("  (no sync jobs)")
+    for s in syncs:
+        r = sync_log_summary(s["id"])
+        add(f"--- {sync_name(s)} [{s['id']}] ({s.get('mode', 'oneway')}, {s.get('tool') or 'rclone'}, "
+            f"{s.get('trigger') or 'schedule'}): {r['ok_runs']} finished, {r['bad_runs']} failed/skipped")
+        if not r["last"]:
+            add("  no finished or failed run in the logs" +
+                ("" if r["files"] else " (no sync logs at all)"))
+            continue
+        add(f"  newest result: {r['last']}")
+        if r["last_ok"] and r["last_ok"] != r["last"]:
+            add(f"  newest success: {r['last_ok']}")
+        elif not r["last_ok"]:
+            add("  newest success: none in these logs")
+        if r["last_bad"]:
+            add(f"  newest failure: {r['last_bad']}")
+            for x in r["bad_detail"]:
+                add(f"      {x[:300]}")
+    failed_units = []
     try:
-        for d in doctor_checks(state):
-            add(f"  {d.get('sev', '')} {d.get('job', '')}: {d.get('what', d.get('problem', ''))}")
+        doctor = doctor_checks(state)
     except Exception as e:  # noqa: BLE001
-        add(f"  (couldn't run: {e})")
+        doctor, doctor_err = [], str(e)
+    else:
+        doctor_err = ""
+    for d in doctor:
+        a = d.get("action") or ""
+        if a.startswith("log:") and a.count(":") >= 2:
+            _x, scope, unit = a.split(":", 2)
+            failed_units.append((scope, unit))
+    if failed_units:
+        sec("failed services: end of their journal")
+        for scope, unit in failed_units:
+            cmd = ["journalctl"] + (["--user"] if scope == "user" else []) + ["-u", unit, "-n", "30", "--no-pager",
+                                                                              "-o", "short-iso"]
+            rc, out = _run_quiet(cmd, timeout=20)
+            if (rc != 0 or not out.strip() or "No entries" in out) and scope != "user" and root_ok:
+                rc, out = _run_quiet(["sudo", "-n"] + cmd, timeout=20)
+            add(f"--- [{scope}] {unit}")
+            for ln in (out.strip().splitlines() or ["(nothing in the journal)"])[-30:]:
+                add("    " + ln[:400])
+    sec("setup doctor")
+    for d in doctor:
+        add(f"  {d.get('sev', '')} {d.get('job', '')}: {d.get('what', d.get('problem', ''))}")
+    if doctor_err:
+        add(f"  (couldn't run: {doctor_err})")
     try:
         for b in merge_blockers(state):
             add("  merge: " + b)

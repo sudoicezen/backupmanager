@@ -361,6 +361,13 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.75
+- **The debug report now says why backups and syncs failed.**
+  - Each backup job: how its newest run went, when it last succeeded, and how many of its recent runs worked or failed. If an older run failed, that run's log is shown too, not only the newest one.
+  - New sync section: each sync's newest result, its last success, and the error lines from its last failed or skipped run (from the daily sync logs).
+  - Failed services: the end of their systemd journal.
+- Fixed: the report could show another job's log when one job's name starts with another's (`photos` and `photos-cloud`).
+
 ### 2026.12.08.74
 - **Merging jobs keeps "Always unlock".** If either job had 🔁 Always unlock on, the merged job has it too (the merge summary says so). Before, only the kept job's setting survived.
 - **Always unlock now reaches every destination:** restic destinations that get *copies* of the first one's snapshots are unlocked before the copy, and merged Backrest plans unlock each repository just before backing it up (before, only the first).

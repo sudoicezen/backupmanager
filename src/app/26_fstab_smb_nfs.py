@@ -40,16 +40,21 @@
     def _fs_is_system(e: dict) -> bool:
         return e["file"] in SYSTEM_MOUNTPOINTS or e["type"] == "swap"
 
-    def _fs_save(self, new_text: str, done_msg: str, mount_after: dict | None = None) -> None:
+    def _fs_save(self, new_text: str, done_msg: str, mount_after: dict | None = None,
+                 based_on: str | None = None) -> None:
+        """based_on: the fstab text the edit was made from (default: what this page last read)."""
         if not self._prime_sudo():
             self.set_status("Changing /etc/fstab needs sudo; nothing was changed.")
             return
         self.set_status("⏳ Checking and saving /etc/fstab…")
-        self._fs_save_worker(new_text, done_msg, mount_after)
+        if based_on is None:
+            based_on = getattr(self, "fstab_text", None) or None
+        self._fs_save_worker(new_text, done_msg, mount_after, based_on)
 
     @work(thread=True, group="fstab")
-    def _fs_save_worker(self, new_text: str, done_msg: str, mount_after: dict | None) -> None:
-        ok, msg = apply_fstab(new_text)
+    def _fs_save_worker(self, new_text: str, done_msg: str, mount_after: dict | None,
+                        based_on: str | None = None) -> None:
+        ok, msg = apply_fstab(new_text, based_on)
         mmsg = ""
         if ok and mount_after:
             mok, mmsg = mount_entry_now(mount_after)
@@ -284,8 +289,9 @@
                 self.call_from_thread(self._fs_saved, False,
                                       f"The test connection failed, so fstab wasn't changed:\n\n{msg}", "", "")
                 return
-        text = fstab_with(FSTAB_PATH.read_text(), entry)
-        ok, msg = apply_fstab(text)
+        base = FSTAB_PATH.read_text()
+        text = fstab_with(base, entry)
+        ok, msg = apply_fstab(text, base)
         mmsg = ""
         if ok and x.get("when") != "manual":
             mok, mmsg = mount_entry_now({**entry})

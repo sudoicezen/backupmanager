@@ -635,6 +635,12 @@ def trash_save(kind: str, entry: dict, files: list, units: list[tuple[str, str]]
             fp = Path(f)
             try:
                 st = fp.stat()
+            except PermissionError:   # in a root-only folder (Backrest plans): ask root (cached sudo)
+                r = subprocess.run(["sudo", "-n", "stat", "-c", "%a %u", f], capture_output=True, text=True)
+                if r.returncode != 0:
+                    continue
+                mode, uid = r.stdout.split()
+                st = types.SimpleNamespace(st_mode=int(mode, 8), st_uid=int(uid))
             except OSError:
                 continue
             try:
@@ -1190,6 +1196,18 @@ def trash_restore(m: dict, state: dict) -> tuple[bool, list[str]]:
     for j in state.get(lst_key, []):
         if _trash_key(kind, j) == key and (kind not in ("borg", "kopia", "tar") or j.get("engine") == kind):
             return False, [f"There's already a {TRASH_KINDS[kind][1]} called '{key}' — remove or rename it first."]
+    # its repository now belongs to another job (it was merged into it): bringing it back would back up and prune
+    # the same repository twice
+    if kind in ("restic", "borg", "kopia", "tar", "br"):
+        mine = {_dest_key(d) for d in (job_dest_uris("backrest" if kind == "br" else kind, entry))}
+        for k2, j2 in all_jobs(state):
+            if k2 not in ("restic", "borg", "kopia", "tar", "backrest"):
+                continue
+            both = mine & {_dest_key(d) for d in job_dest_uris(k2, j2)}
+            if both:
+                other = j2.get("plan_id") or j2["name"]
+                return False, [f"'{other}' already backs up to {sorted(both)[0]} (it was probably merged into it). "
+                               f"To make it a job of its own again, use ✂️ Split on '{other}' instead."]
     notes = []
     for f in m.get("files", []):
         src, dst = Path(m["dir"]) / "files" / f["stored"], Path(f["path"])
@@ -1233,9 +1251,11 @@ def trash_restore(m: dict, state: dict) -> tuple[bool, list[str]]:
 def remove_br_job(job: dict) -> None:
     base = br_unit_base(job)
     secret = BR_SECRET_DIR / job["name"]
+    side, side_units = job_side_paths("backrest", job)
     trash_save("br", job, [f"/etc/systemd/system/{base}.timer", f"/etc/systemd/system/{base}.service",
-                           ROOT_LIB_DIR / f"{base}.sh", str(secret) + ".pass", str(secret) + ".env"],
-               [(f"{base}.timer", "system")])
+                           ROOT_LIB_DIR / f"{base}.sh", str(secret) + ".pass", str(secret) + ".env", *side],
+               [(f"{base}.timer", "system"), *side_units])
+    remove_job_side_files("backrest", job, side)
     subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
     secret = BR_SECRET_DIR / job["name"]
     subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer", f"/etc/systemd/system/{base}.service",

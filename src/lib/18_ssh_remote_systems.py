@@ -408,7 +408,14 @@ print("BM_DONE=1")
 
 def ssh_mux_options() -> list[str]:
     """Share one connection between the probe, the copy and the session: one password prompt."""
-    return ["-o", "ControlMaster=auto", "-o", f"ControlPath=/tmp/backupmanager-ssh-{os.getuid()}-%C",
+    # In your private runtime folder (or ~/.ssh), never /tmp: another user could put a fake socket there and
+    # read what's sent over it (keys, configs) or fake the session.
+    d = _RUNTIME_DIR if _RUNTIME_DIR.is_dir() else SSH_DIR
+    try:
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/backupmanager-ssh-%C",
             "-o", "ControlPersist=120"]
 
 

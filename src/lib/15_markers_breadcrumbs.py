@@ -286,6 +286,27 @@ def marker_problem_text(st: dict) -> str:
     return "no .sync marker"
 
 
+def sync_source_problem(source: str, mode: str) -> str | None:
+    """Path 1 of a one-way / copy sync on this computer: it must exist, and a mirror's must not be empty — an empty
+    or mistyped Path 1 would make the mirror delete everything in Path 2. (Remote Path 1s are checked when the job
+    runs: no .sync marker there = it doesn't run.)"""
+    if is_rclone_remote(source) or is_ssh_location(source):
+        return None
+    p = Path(os.path.expanduser(source))
+    if not p.is_dir():
+        return (f"Path 1 ({source}) doesn't exist. Check the spelling — backupmanager won't create it, because an "
+                "empty Path 1 would make the sync delete everything in Path 2.")
+    if mode == "oneway":
+        try:
+            real = [x for x in os.listdir(p) if x not in (".sync", CRUMB_NAME)]
+        except OSError:
+            return None
+        if not real:
+            return (f"Path 1 ({source}) is empty — a mirror would delete everything in Path 2. Put the files in it "
+                    "first, or use Copy mode (it never deletes).")
+    return None
+
+
 def ensure_sync_marker(location: str, mounts: list[dict] | None = None,
                        create_folder: bool = True) -> tuple[bool, str]:
     """Put a new .sync marker in a folder that has never had one. Refuses when a recorded marker

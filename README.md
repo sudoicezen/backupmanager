@@ -365,6 +365,44 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.82 — safety fixes from a full review
+After updating, run **🩺 Setup Doctor › 🔄 Rewrite All Job Files** once so your existing jobs get these fixes.
+
+**Syncs**
+- A one-way sync never creates its Path 1 any more. A mistyped or missing Path 1 used to be created empty, and the
+  first mirror then deleted everything in Path 2. A new mirror with an empty Path 1 is refused too (use Copy mode).
+- Overriding the "protected location" warning now counts only for the places you approved: a new protected place
+  (like / or your home folder) asks again.
+- Syncs run by root's cron now keep their pre-sync steps in a root-owned file. Before, a file your user could edit
+  was run as root.
+
+**Backups**
+- A rest-server password no longer shows up in backup logs or Discord alerts.
+- Borg retention can no longer delete another job's archives when job names start the same (home / home-media).
+- Adding a Restic job with a name that's already taken is refused (it used to silently replace that job).
+- Deleting a job now also removes its repository-check and restore-drill timers, pre-backup steps and limits
+  (they go to ♻ Deleted Jobs with it). Before, the check kept running and a new job with the same name picked up
+  the old job's steps and limits.
+- Renaming a job keeps its extra destinations' snapshots under retention.
+- Merging keeps each destination's login file, append-only and switched-off settings; splitting a destination off
+  gives it its own tag and login. Bringing back a deleted job whose repository another job now uses is refused
+  (✂️ Split instead).
+- ♻ Deleted Jobs now also keeps a Backrest plan's root-only files.
+
+**SSH & firewall**
+- The SSH-hardening "new login" test always makes a really new connection, so a broken key login is caught even if
+  your ssh config shares connections.
+- The shared SSH connection socket moved out of /tmp into your private runtime folder.
+- ufw: Turn On allows every port SSH listens on (and asks when it can't tell, instead of assuming 22); Defaults warns
+  before blocking SSH; deleting a rule uses ufw's current numbering, so a rule added meanwhile can't shift it.
+
+**fstab, config restore, restore kit**
+- An fstab change is refused if /etc/fstab changed since the page read it (it would have undone that change).
+- Config restore puts Backrest plans' password and login files back.
+- The restore kit: renamed jobs, rest-server and S3/B2 logins, and every destination of a merged Backrest plan work;
+  Tar jobs are no longer reported as restored when nothing was restored; every Kopia folder counts.
+- Fixed: the Virtual Machines page crashed when offering read access to VM disk folders.
+
 ### 2026.12.08.81
 - **Discord: "webhooks", not "channels".** backupmanager posts through Discord webhooks (no bot), and a webhook
   always posts to one channel, so the wording now says what it is: 🔔 Notifications › **💬 Discord Webhooks**.

@@ -44,7 +44,8 @@ def restic_repos(job: dict) -> list[dict]:
     """The job's repositories: the main one first, then any extra destinations."""
     main = {"repo": job["repo"], "password_file": job.get("password_file", ""),
             "import_existing": bool(job.get("import_existing")), "append_only": bool(job.get("append_only")),
-            "disabled": bool(job.get("disabled")), "tag": job.get("tag", "")}
+            "disabled": bool(job.get("disabled")), "tag": job.get("tag", ""), "env_file": job.get("env_file", ""),
+            "prune_tags": list(job.get("prune_tags") or [])}
     return [main] + [r for r in job.get("extra_repos", []) if r.get("repo")]
 
 
@@ -125,8 +126,11 @@ KEEP_MONTHLY={keep_monthly}
 mkdir -p "$LOG_DIR"
 RUN_LOG="$LOG_DIR/{slug}-$(date +%Y-%m-%d_%H-%M-%S).log"
 
+# A rest-server login (rest:http://user:PASSWORD@host/…) never goes into a log or an alert.
+bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):[^/@ ]+@#\\1:***@#g'; }}
+
 log_line() {{
-    echo "$(date): $1" | tee -a "$RUN_LOG"
+    echo "$(date): $1" | bm_hide_pw | tee -a "$RUN_LOG"
 }}
 
 json_escape() {{
@@ -140,12 +144,13 @@ json_escape() {{
 {bm_tag_src}
 notify_discord() {{
     local TITLE="$1" COLOR="$2" DETAIL="$3"
+    DETAIL=$(printf '%s' "$DETAIL" | bm_hide_pw)
     {notify_hook_line(job_extras(state, job))}
     [[ -z "$DISCORD_WEBHOOK" ]] && return
     {discord_levels_bash("$COLOR")}
     local SAFE_DETAIL=$(json_escape "$DETAIL")
     local SAFE_SRC=$(json_escape "$SOURCE_DIR")
-    local SAFE_REPO=$(json_escape "${{RESTIC_REPOSITORY:-${{REPOS[*]}}}}")
+    local SAFE_REPO=$(json_escape "$(printf '%s' "${{RESTIC_REPOSITORY:-${{REPOS[*]}}}}" | bm_hide_pw)")
     local HOST=$(hostname)
     local PAYLOAD
     PAYLOAD=$(cat <<EOF
@@ -407,9 +412,12 @@ WantedBy=timers.target
 def remove_restic_job_files(slug: str, job: dict | None = None) -> None:
     timer_name = f"restic-backup-{slug}.timer"
     service_name = f"restic-backup-{slug}.service"
+    side, side_units = job_side_paths("restic", job or {"name": slug})
     if job is not None:
         trash_save("restic", job, [SYSTEMD_USER_DIR / timer_name, SYSTEMD_USER_DIR / service_name,
-                                   SCRIPTS_DIR / f"restic-backup-{slug}.sh"], [(timer_name, "user")])
+                                   SCRIPTS_DIR / f"restic-backup-{slug}.sh", *side],
+                   [(timer_name, "user"), *side_units])
+    remove_job_side_files("restic", job or {"name": slug}, side)
     run_systemctl_user("disable", "--now", timer_name)
     run_systemctl_user("stop", service_name)
     for p in (

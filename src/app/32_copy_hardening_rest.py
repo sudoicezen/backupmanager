@@ -95,8 +95,11 @@
         return res.returncode == 0, (res.stderr.strip().splitlines() or [""])[-1]
 
     def _remote_run_batch(self, h: dict, command: str) -> tuple[int, str]:
+        """A brand-new login every time (never an existing shared connection from ~/.ssh/config's
+        ControlMaster) — after SSH hardening, this is the test that the new settings still let you in."""
         try:
-            res = subprocess.run([*ssh_base_args(h), f"{h['user']}@{h['host']}", command],
+            res = subprocess.run([*ssh_base_args(h), "-o", "ControlMaster=no", "-o", "ControlPath=none",
+                                  f"{h['user']}@{h['host']}", command],
                                  capture_output=True, text=True, timeout=30)
         except subprocess.TimeoutExpired:
             return -1, "timed out"

@@ -597,6 +597,14 @@ class ResticJobModal(ModalScreen[dict | None]):
             return
 
         name = self.query_one("#r-name", Input).value.strip().replace(" ", "-")
+        if not self.existing:
+            # a new job: a name the scripts can use safely, and never one already taken — saving it would
+            # silently turn the other job into this one
+            name = sanitize_slug(name)
+            if name and name in taken_job_names(self.app.state):
+                self.app.notify(f"There's already a job called '{name}' — pick another name.", severity="error",
+                                timeout=10)
+                return
         sources = parse_source_lines(self.query_one("#r-src", TextArea).text)
         problem = sources_problem(sources)
         if problem:

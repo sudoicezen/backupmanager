@@ -200,9 +200,11 @@ WantedBy=timers.target
 
 def remove_backup_job_files(engine: str, slug: str, job: dict | None = None) -> None:
     base = backup_unit_base(engine, slug)
+    side, side_units = job_side_paths(engine, job or {"name": slug, "engine": engine})
     if job is not None:
         trash_save(engine, job, [SYSTEMD_USER_DIR / f"{base}.timer", SYSTEMD_USER_DIR / f"{base}.service",
-                                 backup_script_path(engine, slug)], [(f"{base}.timer", "user")])
+                                 backup_script_path(engine, slug), *side], [(f"{base}.timer", "user"), *side_units])
+    remove_job_side_files(engine, job or {"name": slug, "engine": engine}, side)
     run_systemctl_user("disable", "--now", f"{base}.timer")
     run_systemctl_user("stop", f"{base}.service")
     for p in (
@@ -524,7 +526,7 @@ backup_current() {{
 prune_current() {{
     # Only this job's archives (prefix match) are pruned; others in a shared repo are untouched.
     log_line "Applying retention on $BORG_REPO (daily=$KEEP_DAILY, weekly=$KEEP_WEEKLY, monthly=$KEEP_MONTHLY)..."
-    borg prune --list --glob-archives "$PREFIX-*" \\
+    borg prune --list --glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-*" \\
         --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY" >>"$RUN_LOG" 2>&1
     local RC=$?
     borg compact "$BORG_REPO" >>"$RUN_LOG" 2>&1

@@ -159,12 +159,18 @@ def fstab_backups() -> list[Path]:
     return sorted(FSTAB_PATH.parent.glob("fstab.bak-backupmanager-*"), reverse=True)
 
 
-def apply_fstab(new_text: str) -> tuple[bool, str]:
-    """Verify, back up, install, prune old backups, daemon-reload. Needs cached sudo."""
+def apply_fstab(new_text: str, based_on: str | None = None) -> tuple[bool, str]:
+    """Verify, back up, install, prune old backups, daemon-reload. Needs cached sudo.
+    based_on: the fstab the edit was made from — if /etc/fstab changed since, nothing is written (the edit would
+    undo those changes)."""
     try:
         current = FSTAB_PATH.read_text()
     except OSError:
         current = None
+    if based_on is not None and current is not None and current != based_on:
+        return False, ("/etc/fstab changed since this page read it (another change here, or outside backupmanager), "
+                       "so nothing was written — your edit would have undone that. The page shows the current file "
+                       "now; make the change again.")
     ok, report = fstab_verify(new_text, current)
     if not ok:
         return False, "findmnt found errors, nothing was changed:\n" + report

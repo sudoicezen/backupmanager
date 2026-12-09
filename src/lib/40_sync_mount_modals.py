@@ -432,32 +432,45 @@ class SyncJobModal(ModalScreen[dict | None]):
             if err:
                 self.app.notify(err, severity="error", timeout=15)
                 return
-        risky = []
+        risky, risky_locs = [], []
         if mode in ("oneway", "bisync"):
             for loc in ([src] if mode == "bisync" else []) + [dst] + extra:
                 why = sync_target_guard(loc)
                 if why:
                     risky.append(f"• {loc}: {why}")
-        if risky and not (self.existing or {}).get("protect_override"):
+                    risky_locs.append(loc)
+        res["protect_override"], unapproved = protect_override_split(self.existing, risky_locs)
+        new_risky = [line for line, loc in zip(risky, risky_locs) if loc in unapproved]
+        if new_risky:
             fields = [{"kind": "note", "value": "[bold red]🛡 This job can DELETE files in a protected place.[/bold red] "
                                                 "A mirror / two-way sync removes anything there that isn't on the "
-                                                "other side:\n" + "\n".join(risky)},
+                                                "other side:\n" + "\n".join(new_risky)},
                       {"kind": "note", "value": "Use Copy mode (never deletes), or a subfolder, unless you're sure."},
                       {"kind": "checkbox", "id": "ok", "value": False,
                        "label": "Override the protection — I want this place mirrored"}]
 
             def decided(v: dict | None) -> None:
                 if v is not None:
-                    res["protect_override"] = True
+                    res["protect_override"] = sorted(set(risky_locs))
                     self.dismiss(res)
 
             self.app.push_screen(FormModal("🛡 Protected location", fields, "Save Anyway", "error",
                                            lambda v: None if v.get("ok") else "Tick the override box, or go back "
                                                                               "and change the job."), decided)
             return
-        if (self.existing or {}).get("protect_override") and risky:
-            res["protect_override"] = True
         self.dismiss(res)
+
+
+def protect_override_split(existing: dict | None, risky_locs: list[str]) -> tuple[list[str], list[str]]:
+    """(protected places this job was already allowed to mirror into, ones it wasn't). The override counts only
+    for the places it was given for: a new protected place asks again."""
+    prev = (existing or {}).get("protect_override")
+    if prev is True:     # older versions saved a plain yes: it covered the places the job had then
+        ex = existing or {}
+        prev = [x for x in ([ex.get("source", "")] if ex.get("mode") == "bisync" else []) + sync_dests(ex)
+                if sync_target_guard(x)]
+    approved = set(prev or [])
+    return sorted(set(risky_locs) & approved), [x for x in risky_locs if x not in approved]
 
 
 class NetworkScanModal(ModalScreen[dict | None]):

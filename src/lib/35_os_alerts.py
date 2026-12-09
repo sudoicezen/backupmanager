@@ -462,6 +462,12 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
             n += ok
         if not root and j.get("pre_steps"):
             install_pre_hook(kind, j)
+    for j in state.get("syncs", []):
+        root = j.get("trigger") == "cron-root"
+        if root and not root_ok:
+            continue
+        if j.get("pre_steps") or root:
+            install_pre_hook("sync", j)   # a root-cron sync's steps move to a root-owned file
     if n:
         notes.append(f"Rewrote {n} limits / restore-drill file(s).")
     if skipped:

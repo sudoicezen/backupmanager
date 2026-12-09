@@ -223,6 +223,67 @@ async def test_detached_task_runs_and_is_watchable():
     assert BM.task_start("t", ["bash", "-c", "sudo -n true"], {}, {}) is None
 
 
+def test_tier1_ssh_firewall_fstab_cfgbak(tmp_path, monkeypatch):
+    """SSH port from the live connection (no guessing 22); SSH rules recognised; the shared-connection socket is
+    never in /tmp; an fstab edit made from an outdated copy is refused; Backrest secrets come back on restore."""
+    monkeypatch.setenv("SSH_CONNECTION", "10.0.0.2 51000 10.0.0.1 2222")
+    assert "2222" in BM.ssh_ports()
+    monkeypatch.delenv("SSH_CONNECTION")
+    assert BM._ufw_rule_is_ssh("2222/tcp  LIMIT IN  Anywhere  # SSH", ["2222"])
+    assert BM._ufw_rule_is_ssh("OpenSSH  ALLOW IN  Anywhere", [])
+    assert not BM._ufw_rule_is_ssh("12222/tcp  ALLOW IN  Anywhere", ["2222"])
+    cp = next(x for x in BM.ssh_mux_options() if x.startswith("ControlPath="))
+    assert not cp.startswith("ControlPath=/tmp/")
+    fst = tmp_path / "fstab"
+    fst.write_text("UUID=a / ext4 defaults 0 1\n")
+    monkeypatch.setattr(BM, "FSTAB_PATH", fst)
+    ok, msg = BM.apply_fstab("UUID=a / ext4 defaults 0 1\nUUID=b /mnt ext4 nofail 0 2\n", based_on="older text\n")
+    assert not ok and "changed since" in msg and fst.read_text() == "UUID=a / ext4 defaults 0 1\n"
+    assert BM._cfgbak_allowed_dest("secrets", BM.BR_SECRET_DIR / "plan.pass")
+    assert BM._cfgbak_allowed_dest("secrets", BM.BR_SECRET_DIR / "plan.env")
+    assert not BM._cfgbak_allowed_dest("secrets", BM.BR_SECRET_DIR / ".." / "shadow")
+    assert not BM._cfgbak_allowed_dest("secrets", BM.Path("/etc/backupmanager/other/plan.pass"))
+
+
+
+def test_restore_kit_restore_commands(tmp_path):
+    """The kit's data-restore commands: a renamed job's old tag, a rest-server login, borg archives anchored on
+    the date, every kopia folder counted, tar never reported as restored, every Backrest destination with its
+    own login file."""
+    import json as _json
+    import subprocess
+    kit = BM.RESTORE_KIT_SH
+    helper = kit.split("cat > \"$WORK/h.py\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    (tmp_path / "h.py").write_text(helper)
+    st = {"restic_jobs": [{"name": "laptop", "tag": "home", "repo": "/r/a", "source": "/x",
+                           "extra_repos": [{"repo": "rest:http://nas:8000/me/", "env_file": "~/.config/l.env",
+                                            "tag": "home"}]}],
+          "backup_jobs": [{"engine": "borg", "name": "bk", "repo": "/r/b", "source": "/x"},
+                          {"engine": "kopia", "name": "kp", "repo": "/r/k", "sources": ["/x", "/y"]},
+                          {"engine": "tar", "name": "tj", "repo": "/r/t", "source": "/x"}],
+          "backrest_jobs": [{"name": "p0", "plan_id": "p0", "uri": "s3:a/b", "tags": ["plan:p0"], "host": "h",
+                             "rclone_conf": "/c.conf", "merged_plans": [{"name": "p1", "plan_id": "p1", "uri": "b2:c",
+                                                                        "tags": ["plan:p1"], "host": "h"}]}]}
+    (tmp_path / "state.json").write_text(_json.dumps(st))
+    (tmp_path / "manifest.json").write_text(_json.dumps({"files": [{"path": "/h/.config/backupmanager/state.json",
+                                                                    "member": "state.json"}]}))
+    out = subprocess.run(["python3", str(tmp_path / "h.py"), str(tmp_path), "datajobs"], capture_output=True,
+                         text=True)
+    assert out.returncode == 0, out.stderr
+    rows = [ln.split("\t") for ln in out.stdout.splitlines()]
+    cmd = {(r[0], r[4]): r[-1] for r in rows}
+    assert "--tag home" in cmd[("restic:laptop", "1")] and "--tag home" in cmd[("restic:laptop", "2")]
+    assert ". " in cmd[("restic:laptop", "2")] and "l.env" in cmd[("restic:laptop", "2")]
+    assert "^bk-[0-9]{4}-" in cmd[("borg:bk", "1")]
+    assert cmd[("kopia:kp", "1")].count("|| RC=1") == 2 and cmd[("kopia:kp", "1")].endswith("exit $RC")
+    assert cmd[("tar:tj", "1")].endswith("exit 3") and "nothing was restored" in cmd[("tar:tj", "1")]
+    assert "p0.env" in cmd[("backrest:p0", "1")] and "RCLONE_CONFIG=/c.conf" in cmd[("backrest:p0", "1")]
+    assert "b2:c" in cmd[("backrest:p0", "2")] and "p1.pass" in cmd[("backrest:p0", "2")]
+    for c in cmd.values():
+        assert subprocess.run(["bash", "-n", "-c", c]).returncode == 0, c
+
+
+
 def test_restore_kit_embedded_matches_tools_copy():
     kit = (BM.Path(__file__).resolve().parents[1] / "tools" / "backupmanager-restore.sh").read_text()
     assert BM.RESTORE_KIT_SH == kit, "run /tmp/work/embed_kit.py: the embedded restore script is out of date"
@@ -313,7 +374,7 @@ def test_merge_borg_tar_sync_and_notes():
         sh = BM.backup_script_path(job["engine"], job["name"]).read_text()
         assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
     borg = BM.backup_script_path("borg", "b1").read_text()
-    assert 'PREFIXES=("b1" "b2")' in borg and '--glob-archives "$PREFIX-*"' in borg and '"30 4 6"' in borg
+    assert 'PREFIXES=("b1" "b2")' in borg and '--glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-*"' in borg and '"30 4 6"' in borg
     tar = BM.backup_script_path("tar", "t1").read_text()
     assert "BUILT_TARGET" in tar and 'KEEP_LASTS=(5 9)' in tar
     BM.merge_syncs(st["syncs"][0], st["syncs"][1], st["syncs"][0])
@@ -943,6 +1004,90 @@ def test_rewrite_all_job_files_writes_drills_limits_and_scripts(tmp_path, monkey
     assert BM.limits_path("restic", job).exists() and BM.unlock_flag_path("restic", job).exists()
     base = BM.drill_unit_base("restic", job)
     assert (BM.SYSTEMD_USER_DIR / f"{base}.service").exists() and (BM.SYSTEMD_USER_DIR / f"{base}.timer").exists()
+
+
+
+def test_tier1_backup_job_fixes(tmp_path, monkeypatch):
+    """Rest-server password hidden in logs/alerts; deleting a job takes its check/drill/hook/limits files along;
+    rename keeps extra destinations' tags; merge keeps per-destination logins; split gets its own tag; a merged-away
+    job can't be restored on top of the job that now owns its repository."""
+    import subprocess
+    pw = tmp_path / "p"
+    pw.write_text("x\n")
+    src = tmp_path / "src"
+    src.mkdir()
+    job = {"name": "hide", "source": str(src), "sources": [str(src)], "repo": "/r/a", "password_file": str(pw),
+           "extra_repos": [{"repo": "rest:http://nas:8000/me/", "password_file": str(pw), "env_file": "/e/login"}]}
+    st = {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []}
+    BM.generate_restic_backup_files(job, st)
+    sh = (BM.SCRIPTS_DIR / "restic-backup-hide.sh").read_text()
+    fn = next(x for x in sh.splitlines() if x.startswith("bm_hide_pw()"))
+    out = subprocess.run(["bash", "-c", fn + '\necho "to rest:http://me:S3cret@nas:8000/me/ ok" | bm_hide_pw'],
+                         capture_output=True, text=True).stdout
+    assert "S3cret" not in out and "me:***@nas" in out
+    assert "| bm_hide_pw | tee" in sh and 'DETAIL=$(printf \'%s\' "$DETAIL" | bm_hide_pw)' in sh
+    # delete: side files go too (and into Deleted Jobs)
+    BM.HOOKS_DIR.mkdir(parents=True, exist_ok=True)
+    side = [BM.pre_hook_path("restic", job), BM.limits_path("restic", job), BM.unlock_flag_path("restic", job),
+            BM.SYSTEMD_USER_DIR / f"{BM.check_unit_base('restic', job)}.timer",
+            BM.SYSTEMD_USER_DIR / f"{BM.drill_unit_base('restic', job)}.service",
+            BM.SCRIPTS_DIR / f"{BM.check_unit_base('restic', job)}.sh"]
+    for f in side:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("x")
+    BM.remove_restic_job_files("hide", job)
+    assert not any(f.exists() for f in side)
+    # rename: extra destinations keep the old tag
+    rj = {"name": "home", "source": str(src), "sources": [str(src)], "repo": "/r/h", "password_file": str(pw),
+          "extra_repos": [{"repo": "/r/h2", "password_file": str(pw)}]}
+    st = {"restic_jobs": [rj], "backup_jobs": [], "backrest_jobs": [], "syncs": []}
+    BM.rename_backup_job(st, "restic", rj, "laptop")
+    assert rj["tag"] == "home" and rj["extra_repos"][0]["tag"] == "home"
+    # merge keeps the folded-in destination's login, append-only and switched-off
+    a = {"name": "a", "source": "/x", "sources": ["/x"], "repo": "/r/1", "password_file": str(pw)}
+    b = {"name": "b", "source": "/x", "sources": ["/x"], "repo": "/r/2", "password_file": str(pw),
+         "extra_repos": [{"repo": "rest:http://nas:8000/b/", "password_file": str(pw), "env_file": "/e/b",
+                          "append_only": True, "disabled": True}]}
+    BM.merge_jobs(a, b, "daily", "keep", "backup")
+    rest = next(r for r in a["extra_repos"] if r["repo"].startswith("rest:"))
+    assert rest["env_file"] == "/e/b" and rest["append_only"] and rest["disabled"]
+    # split: its own tag, its login on the main repository
+    st = {"restic_jobs": [a], "backup_jobs": [], "backrest_jobs": [], "syncs": []}
+    idx = 1 + next(i for i, r in enumerate(a["extra_repos"], 1) if r["repo"].startswith("rest:"))
+    new = BM.split_restic_dest(a, idx, st)
+    assert new["tag"] == "b" and BM.restic_repos(new)[0]["env_file"] == "/e/b"
+    # restore-deleted: refused while another job owns that repository
+    m = {"kind": "restic", "entry": {"name": "gone", "repo": "/r/1", "password_file": str(pw)}, "files": [],
+         "dir": str(tmp_path)}
+    ok, notes = BM.trash_restore(m, st)
+    assert not ok and "Split" in notes[0]
+
+
+
+def test_sync_safety_source_override_and_root_hook(tmp_path):
+    """Tier 1 sync fixes: a missing / empty Path 1 of a mirror is refused (never created); a protected-place
+    override covers only the places it was given for; a root-cron sync runs its steps from a root-owned file."""
+    missing = tmp_path / "Photo"
+    assert "doesn't exist" in BM.sync_source_problem(str(missing), "oneway")
+    assert not missing.exists()
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    (empty / ".sync").write_text("id=x\n")
+    assert "is empty" in BM.sync_source_problem(str(empty), "oneway")
+    assert BM.sync_source_problem(str(empty), "copy") is None          # copy never deletes
+    (empty / "a.jpg").write_text("x")
+    assert BM.sync_source_problem(str(empty), "oneway") is None
+    assert BM.sync_source_problem("gdrive:Photo", "oneway") is None    # remote: checked by its marker at run time
+    # override: per place
+    ex = {"mode": "oneway", "source": "/data", "dest": "/srv", "protect_override": ["/srv"]}
+    assert BM.protect_override_split(ex, ["/srv"]) == (["/srv"], [])
+    assert BM.protect_override_split(ex, ["/home"]) == ([], ["/home"])   # a new protected place asks again
+    old = {"mode": "oneway", "source": "/data", "dest": "/srv", "protect_override": True}
+    assert BM.protect_override_split(old, ["/srv", "/"])[1] == ["/"]
+    # root-cron hook
+    job = {"id": "rootsync", "source": "/data", "dest": "gd:x", "mode": "oneway", "trigger": "cron-root"}
+    assert BM.pre_hook_path("sync", job) == BM.ROOT_LIB_DIR / "sync-rootsync.pre.sh"
+    assert BM.pre_hook_path("sync", {**job, "trigger": "timer"}) == BM.HOOKS_DIR / "sync-rootsync.pre.sh"
 
 
 

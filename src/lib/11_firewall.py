@@ -52,10 +52,27 @@ def _sudo_out(*cmd: str, timeout: int = 20) -> tuple[int, str]:
     return _run_quiet(["sudo", "-n", *cmd], timeout=timeout)
 
 
-def ssh_port() -> str:
+def ssh_ports() -> list[str]:
+    """Every port sshd listens on (sshd -T lists one 'port' line each), plus the one you're connected through
+    right now. [] = couldn't tell — then ask rather than assume 22 (a wrong guess locks you out)."""
+    ports: list[str] = []
     rc, out = _sudo_out("sshd", "-T")
-    m = re.search(r"(?m)^port\s+(\d+)", out) if rc == 0 else None
-    return m.group(1) if m else "22"
+    if rc == 0:
+        ports += re.findall(r"(?m)^port\s+(\d+)", out)
+    conn = (os.environ.get("SSH_CONNECTION") or "").split()
+    if len(conn) == 4 and conn[3].isdigit():
+        ports.append(conn[3])
+    return list(dict.fromkeys(ports))
+
+
+def _ufw_rule_is_ssh(text: str, ports: list[str]) -> bool:
+    """Does this ufw rule line cover SSH (by name or one of its ports)?"""
+    return bool(re.search(r"\b(OpenSSH|SSH|ssh)\b", text)) or \
+        any(re.search(rf"(?<![\d.]){re.escape(p)}(/tcp)?\b", text) for p in ports)
+
+
+def ssh_port() -> str:
+    return (ssh_ports() or ["22"])[0]
 
 
 def firewall_report(root_ok: bool) -> dict:
@@ -84,7 +101,8 @@ def firewall_report(root_ok: bool) -> dict:
     rc, out = _run_quiet(["iptables", "-V"], timeout=10)
     r["variant"] = "nf_tables" if "nf_tables" in out else ("legacy" if "legacy" in out else "")
     if root_ok:
-        r["ssh_port"] = ssh_port()
+        r["ssh_ports"] = ssh_ports()
+        r["ssh_port"] = ",".join(r["ssh_ports"]) or "22"
         rc, out = _sudo_out("iptables", "-S", "INPUT")
         r["ipt_rules"] = [l for l in out.splitlines() if l.startswith("-A INPUT")] if rc == 0 else []
         if shutil.which("iptables-legacy"):

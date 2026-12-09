@@ -199,7 +199,7 @@ def _drill_ctxs(state: dict, kind: str, name: str) -> tuple[dict | None, list[di
         if not job:
             return None, []
         repos = restic_repos(job)
-        tags = [r.get("tag") or job_tag(job) for r in repos]
+        tags = [r.get("tag") or job["name"] for r in repos]   # exactly as the backup script tags them
         out = []
         for i, r in enumerate(repos):
             if r.get("disabled"):
@@ -547,3 +547,41 @@ def wipe_command(loc: str) -> list[str]:
     return ["rclone", "purge", "-v", loc]
 
 
+
+
+# --- a deleted job takes everything of its own with it (else its check / drill timers keep running, and a new job
+#     with the same name picks up its old pre-steps, limits and "always unlock") ---
+def job_side_paths(kind: str, job: dict) -> tuple[list[Path], list[tuple[str, str]]]:
+    """A job's check and drill units and scripts, pre-steps, limits and unlock flag: (files, timers to restore)."""
+    root = kind == "backrest"
+    unit_dir = Path("/etc/systemd/system") if root else SYSTEMD_USER_DIR
+    scope = "system" if root else "user"
+    files: list[Path] = []
+    units: list[tuple[str, str]] = []
+    for base in (check_unit_base(kind, job), drill_unit_base(kind, job)):
+        files += [unit_dir / f"{base}.timer", unit_dir / f"{base}.service"]
+        if (unit_dir / f"{base}.timer").exists():
+            units.append((f"{base}.timer", scope))
+    files.append((ROOT_LIB_DIR if root else SCRIPTS_DIR) / f"{check_unit_base(kind, job)}.sh")
+    hook = pre_hook_path(kind, job)
+    files += [hook, Path(str(hook)[:-3] + ".strict"), limits_path(kind, job), unlock_flag_path(kind, job)]
+    # root's own folders can't be looked into without sudo: list them all (rm -f / the trash skip missing ones)
+    return (files if root else [f for f in files if f.exists()]), units
+
+
+def remove_job_side_files(kind: str, job: dict, files: list[Path] | None = None) -> None:
+    root = kind == "backrest"
+    if files is None:
+        files, _u = job_side_paths(kind, job)
+    for base in (check_unit_base(kind, job), drill_unit_base(kind, job)):
+        if root:
+            subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+        else:
+            run_systemctl_user("disable", "--now", f"{base}.timer")
+    if root:
+        if files:
+            subprocess.run(["sudo", "-n", "rm", "-f", *[str(f) for f in files]], capture_output=True)
+            subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+    else:
+        for f in files:
+            f.unlink(missing_ok=True)

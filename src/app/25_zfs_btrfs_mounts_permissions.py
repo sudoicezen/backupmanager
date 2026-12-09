@@ -337,9 +337,10 @@
             def save(ok: dict | None) -> None:
                 if ok is None:
                     return
-                text = fstab_with(getattr(self, "fstab_text", None) or FSTAB_PATH.read_text(), entry)
+                base = FSTAB_PATH.read_text()   # the file as it is now, never an older copy from the fstab page
+                text = fstab_with(base, entry)
                 self._mount_guard("fstab", entry["spec"], mp, None, lambda: self._fs_save(
-                    text, f"Added {d['stable']} at {mp}.", mount_after=entry if v["now"] else None))
+                    text, f"Added {d['stable']} at {mp}.", mount_after=entry if v["now"] else None, based_on=base))
 
             self.push_screen(FormModal("💽 Check and save", [{"kind": "text", "value": "\n".join(notes)}],
                                        "Save to fstab" + (" & Mount" if v["now"] else ""), "success"), save)

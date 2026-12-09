@@ -264,44 +264,60 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
                              label, "1" if ok else "0", "1" if i == pref else "0", "1" if local else "0",
                              cmdf(i, r)]))
     for j in st.get("restic_jobs", []):
-        repos = [{"repo": j["repo"], "password_file": j.get("password_file")}] + list(j.get("extra_repos") or [])
+        jt = j.get("tag") or j["name"]   # a renamed job keeps its old tag
+        repos = [{"repo": j["repo"], "password_file": j.get("password_file"), "tag": jt,
+                  "env_file": j.get("env_file", "")}] + list(j.get("extra_repos") or [])
         srcs = j.get("sources") or [j.get("source", "")]
-        def c(i, r, j=j):
-            tag = j["name"] if r.get("mode") == "copy" or not r.get("tag") else r["tag"]
+        def c(i, r, j=j, jt=jt):
+            tag = jt if r.get("mode") == "copy" else (r.get("tag") or j["name"])
             pf = real(r.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
-            return f"RESTIC_PASSWORD_FILE={q(pf)} restic -r {q(r['repo'])} restore latest --tag {q(tag)} --target /"
+            login = f"set -a; . {q(real(r['env_file']))}; set +a; " if r.get("env_file") else ""   # rest-server login
+            return f"{login}RESTIC_PASSWORD_FILE={q(pf)} restic -r {q(r['repo'])} restore latest --tag {q(tag)} --target /"
         emit("restic", j, repos, c, ", ".join(srcs) or "-")
     for j in st.get("backup_jobs", []):
         eng = j.get("engine", "borg"); srcs = j.get("sources") or [j.get("source", "")]
-        repos = [{"repo": j["repo"], "password_file": j.get("password_file")}] + list(j.get("extra_repos") or [])
+        repos = [{"repo": j["repo"], "password_file": j.get("password_file"), "tag": j.get("tag", "")}] + \
+            list(j.get("extra_repos") or [])
         def c(i, r, j=j, eng=eng, srcs=srcs):
             pf = real(r.get("password_file") or j.get("password_file") or
                       f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
             if eng == "borg":
                 pre = r.get("tag") or j["name"]
                 return (f"export BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf))} BORG_RELOCATED_REPO_ACCESS_IS_OK=yes; "
-                        f"A=$(borg list --short {q(r['repo'])} | grep -E {q('^' + pre + '-')} | tail -n 1); "
+                        f"A=$(borg list --short {q(r['repo'])} | grep -E {q('^' + re.escape(pre) + '-[0-9]{4}-')} | tail -n 1); "
                         f"[ -n \"$A\" ] && cd / && borg extract --list {q(r['repo'])}::\"$A\"")
             if eng == "kopia":
                 base = os.path.join(HOME, ".config/backupmanager/kopia")
                 cfg = os.path.join(base, j["name"] + ".config") if i == 1 else \
                     os.path.join(base, f"{j['name']}--{slug(r['repo'])}.config")
-                return "; ".join(f"export KOPIA_PASSWORD=\"$(cat {q(pf)})\"; "
-                                 f"ID=$(kopia --config-file {q(cfg)} snapshot list {q(s)} --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[-1][\"id\"] if d else \"\")'); "
-                                 f"[ -n \"$ID\" ] && kopia --config-file {q(cfg)} snapshot restore \"$ID\" {q(s)}" for s in srcs)
+                # every folder counts: one that fails makes the whole restore report a problem
+                return f"export KOPIA_PASSWORD=\"$(cat {q(pf)})\"; RC=0; " + "".join(
+                    f"ID=$(kopia --config-file {q(cfg)} snapshot list {q(s)} --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[-1][\"id\"] if d else \"\")'); "
+                    f"{{ [ -n \"$ID\" ] && kopia --config-file {q(cfg)} snapshot restore \"$ID\" {q(s)}; }} || RC=1; " for s in srcs) + "exit $RC"
             pre = r.get("tag") or j["name"]
-            return f"echo 'tar job: extract the newest {pre}-*.tar* from {r['repo']} with: tar -xpf FILE -C /'"
+            # nothing is restored automatically for tar: say how, and don't report it as restored
+            return (f"echo 'tar job: nothing was restored — extract the newest {pre}-*.tar* from {r['repo']} by hand "
+                    f"(tar -xpf FILE -C /; .zst: zstd -d, .gpg: gpg -d first)'; exit 3")
         emit(eng, j, repos, c, ", ".join(srcs) or "-")
     for j in st.get("backrest_jobs", []):
-        pf = f"/etc/backupmanager/backrest/{j['name']}.pass"
-        tag = (j.get("tags") or [""])[0]
-        base = f"sudo env RESTIC_PASSWORD_FILE={q(pf)} restic -r {q(j['uri'])}"
-        if j.get("real_paths") or not j.get("maps"):
-            cmd = f"{base} restore latest --host {q(j.get('host', ''))} --tag {q(tag)} --target /"
-        else:
-            cmd = "; ".join(f"{base} restore latest:{q(m['snap'])} --host {q(j.get('host', ''))} --tag {q(tag)} --target {q(m['host'])}"
-                            for m in j["maps"])
-        emit("backrest", j, [{"repo": j["uri"]}], lambda i, r, cmd=cmd: cmd,
+        dests = [j] + list(j.get("merged_plans") or [])   # a merged plan: every destination can be the source
+        def c(i, r, j=j):
+            d = r["d"]
+            sec = f"/etc/backupmanager/backrest/{d['name']}"
+            tag = (d.get("tags") or [""])[0]
+            flags = " ".join(q(f) for f in d.get("repo_flags") or [])
+            setup = (f"set -a; [ -f {q(sec + '.env')} ] && . {q(sec + '.env')}; set +a; "   # S3 / B2 keys etc.
+                     + (f"export RCLONE_CONFIG={q(d['rclone_conf'])}; " if d.get("rclone_conf") else "")
+                     + f"export RESTIC_PASSWORD_FILE={q(sec + '.pass')}; ")
+            base = f"restic {flags} -r {q(d['uri'])}".replace("  ", " ")
+            maps = d.get("maps") or j.get("maps") or []
+            if d.get("real_paths") or j.get("real_paths") or not maps:
+                inner = f"{base} restore latest --host {q(d.get('host', ''))} --tag {q(tag)} --target /"
+            else:
+                inner = "RC=0; " + "".join(f"{base} restore latest:{q(m['snap'])} --host {q(d.get('host', ''))} "
+                                           f"--tag {q(tag)} --target {q(m['host'])} || RC=1; " for m in maps) + "exit $RC"
+            return "sudo bash -c " + q(setup + inner)
+        emit("backrest", j, [{"repo": d["uri"], "d": d} for d in dests], c,
              ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j.get("paths", [])))
 PY
 H() { python3 "$WORK/h.py" "$X" "$@"; }
@@ -1249,6 +1265,9 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
             return True
         except ValueError:
             return False
+    if cat == "secrets" and dest.parent == BR_SECRET_DIR and \
+            dest.name.endswith((".pass", ".env", ".pre.sh", ".pre.strict", ".limits.sh", ".unlock")):
+        return True   # a Backrest plan's password / login / steps (root-only, put back with sudo)
     if cat in ("app", "secrets", "kopia"):
         return under(CONFIG_DIR) and not under(CONFIG_DIR / "venv")
     if cat == "rclone":

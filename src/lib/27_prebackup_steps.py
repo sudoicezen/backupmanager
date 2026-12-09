@@ -15,8 +15,18 @@ def job_stem(kind: str, job: dict) -> str:
     return backup_unit_base(kind, job["name"])
 
 
+def _root_hook(kind: str, job: dict) -> bool:
+    """Steps that root runs must live in a root-owned file: a file your user can change would let anything running
+    as you become root at the next run."""
+    return kind == "backrest" or (kind == "sync" and job.get("trigger") == "cron-root")
+
+
 def pre_hook_path(kind: str, job: dict) -> Path:
-    return (BR_SECRET_DIR / f"{job['name']}.pre.sh") if kind == "backrest" else HOOKS_DIR / f"{job_stem(kind, job)}.pre.sh"
+    if kind == "backrest":
+        return BR_SECRET_DIR / f"{job['name']}.pre.sh"
+    if _root_hook(kind, job):
+        return ROOT_LIB_DIR / f"{job_stem(kind, job)}.pre.sh"
+    return HOOKS_DIR / f"{job_stem(kind, job)}.pre.sh"
 
 
 RESUME_BASH = 'bm_resume_containers() {   # start / unpause the containers the pre-steps stopped — also after a failure\n    local f="$1" how cli c\n    [[ -n "$f" && -s "$f" ]] || return 0\n    while read -r how cli c; do\n        [[ -n "$c" ]] || continue\n        if [[ "$how" == -c ]]; then echo "$(date): undoing: $c"; else echo "$(date): ${how/unpause/resum}ing container $c again"; fi\n        "$cli" "$how" "$c" >/dev/null 2>&1 || echo "$(date): WARNING: couldn\'t $how container $c — start it by hand"\n    done < "$f"\n    rm -f "$f"\n}\n'
@@ -454,7 +464,15 @@ def install_pre_hook(kind: str, job: dict) -> tuple[bool, str]:
     steps = job.get("pre_steps") or []
     path = pre_hook_path(kind, job)
     strict = Path(str(path)[:-3] + ".strict")
-    if kind == "backrest":
+    if kind == "sync":   # a sync that changed between root cron and running as you: its old hook goes
+        user_hook, root_hook = HOOKS_DIR / f"{job_stem(kind, job)}.pre.sh", ROOT_LIB_DIR / f"{job_stem(kind, job)}.pre.sh"
+        if _root_hook(kind, job):
+            for f in (user_hook, Path(str(user_hook)[:-3] + ".strict")):
+                f.unlink(missing_ok=True)
+        elif root_hook.exists():
+            subprocess.run(["sudo", "-n", "rm", "-f", str(root_hook), str(root_hook)[:-3] + ".strict"],
+                           capture_output=True)
+    if _root_hook(kind, job):
         if not steps:
             subprocess.run(["sudo", "-n", "rm", "-f", str(path), str(strict)], capture_output=True)
             return True, "No pre-backup steps."

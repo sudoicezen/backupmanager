@@ -656,7 +656,8 @@
         if r["ufw"] == "active":
             self._result("ufw", True, "ufw is already on.")
             return
-        port = r["ssh_port"]
+        ports = r.get("ssh_ports") or []
+        port = ", ".join(f"{p}/tcp" for p in ports) or "?"
         over_ssh = bool(os.environ.get("SSH_CONNECTION"))
         fields = [{"kind": "note", "value": "Turning ufw on blocks every incoming connection that no rule allows "
                                             "(outgoing traffic is still allowed by default)."}]
@@ -667,9 +668,13 @@
         for c in r["collisions"]:
             if c.startswith("⚠️") or c.startswith("❌"):
                 fields.append({"kind": "note", "value": c})
+        if not ports:
+            fields.append({"kind": "input", "id": "ssh_port_in", "value": "", "placeholder": "22",
+                           "label": "[yellow]Couldn't read which port SSH listens on (sshd -T failed).[/yellow] "
+                                    "SSH port(s), comma-separated — check /etc/ssh/sshd_config:"})
         fields += [{"kind": "checkbox", "id": "ssh", "value": True,
-                    "label": f"Allow SSH (port {port}/tcp) first" + (" — you're connected over SSH right now; "
-                                                                    "without this you'd be locked out" if over_ssh else "")},
+                    "label": f"Allow SSH (port {port}) first" + (" — you're connected over SSH right now; "
+                                                                "without this you'd be locked out" if over_ssh else "")},
                    {"kind": "checkbox", "id": "limit", "value": True,
                     "label": "…with rate limiting (ufw limit: blocks an address after 6 tries in 30 s)"}]
         extra_ports = []
@@ -688,14 +693,20 @@
                 return "firewalld is running — turn it off first."
             if over_ssh and not v["ssh"]:
                 return "You're connected over SSH — leaving SSH out would lock you out. Tick it."
+            if v["ssh"] and not ports:
+                given = [x.strip() for x in (v.get("ssh_port_in") or "").split(",") if x.strip()]
+                if not given or not all(x.isdigit() and 0 < int(x) < 65536 for x in given):
+                    return "Type the port(s) SSH listens on (e.g. 22) — guessing wrong would lock you out."
             return None
 
         def go(v: dict | None) -> None:
             if not v:
                 return
             cmds = []
+            use = ports or [x.strip() for x in (v.get("ssh_port_in") or "").split(",") if x.strip()]
             if v["ssh"]:
-                cmds.append(["ufw", "limit" if v["limit"] else "allow", f"{port}/tcp", "comment", "SSH"])
+                for p in use:
+                    cmds.append(["ufw", "limit" if v["limit"] else "allow", f"{p}/tcp", "comment", "SSH"])
             for i, (pt, why) in enumerate(extra_ports):
                 if v.get(f"x{i}"):
                     cmds.append(["ufw", "allow", pt, "comment", why[:60]])
@@ -773,11 +784,26 @@
              "options": [("off", "off"), ("low", "low"), ("medium", "medium"), ("high", "high")]},
         ]
 
+        over_ssh = bool(os.environ.get("SSH_CONNECTION"))
+        ssh_ok = any(_ufw_rule_is_ssh(text, r.get("ssh_ports") or []) and not re.search(r"\b(DENY|REJECT)\b", text)
+                     for _n, text in r.get("ufw_rules") or [])
+        if over_ssh and not ssh_ok:
+            fields += [{"kind": "note", "value": "[bold red]⚠️ You're connected over SSH and no ufw rule allows SSH. "
+                                                 "With incoming 'deny' or 'reject' (and ufw on), new SSH logins stop "
+                                                 "working — add an SSH rule first (➕ Add Rule).[/bold red]"},
+                       {"kind": "checkbox", "id": "agree", "value": False,
+                        "label": "I understand — apply anyway"}]
+
+        def validate(v: dict) -> str | None:
+            if over_ssh and not ssh_ok and v["in"] != "allow" and not v.get("agree"):
+                return "Add an SSH rule first, or tick 'I understand'."
+            return None
+
         def go(v: dict | None) -> None:
             if v:
                 self._fw_run("ufw defaults", [["ufw", "default", v["in"], "incoming"],
                                               ["ufw", "default", v["out"], "outgoing"], ["ufw", "logging", v["log"]]])
-        self.push_screen(FormModal("⚙ ufw defaults & logging", fields, "Apply", "warning"), go)
+        self.push_screen(FormModal("⚙ ufw defaults & logging", fields, "Apply", "warning", validate), go)
 
     def _ufw_reset(self) -> None:
         r = self._fw_need(ufw=True)
@@ -861,7 +887,15 @@
         r = self._fw_need(ufw=(kind == "ufw"))
         if not r:
             return
-        rows = [x for x in getattr(self, "fw_rows", []) if x[0] == kind]
+        if kind == "ufw":   # numbers from ufw right now: an older list may be off by one after any change
+            rows = [("ufw", n, text) for n, text in r.get("ufw_rules") or []]
+            if preset and (preset[1], preset[2]) not in {(x[1], x[2]) for x in rows}:
+                self._result("Delete a rule", False, "The rules changed since this list was shown — nothing was "
+                             "deleted. The page is refreshed; pick the rule again.")
+                self.refresh_fw_page(False)
+                return
+        else:
+            rows = [x for x in getattr(self, "fw_rows", []) if x[0] == kind]
         if not rows:
             self._result("Delete a rule", True, f"No {kind} rules to delete." + (" (ufw is off.)" if kind == "ufw" and
                                                                                  r["ufw"] != "active" else ""))
@@ -875,7 +909,7 @@
                 spec = row[2].split(None, 2)[2] if row[2].startswith("-A ") else row[2]
                 title, cmd = "Delete this iptables rule?", [["iptables", "-D", "INPUT", *shlex.split(spec)]]
             warn = ""
-            if kind == "ufw" and re.search(rf"\b{re.escape(r['ssh_port'])}(/tcp)?\b", row[2]) and \
+            if kind == "ufw" and _ufw_rule_is_ssh(row[2], r.get("ssh_ports") or ["22"]) and \
                     os.environ.get("SSH_CONNECTION"):
                 warn = "\n\n[bold red]⚠️ This looks like the SSH rule and you're connected over SSH — deleting it " \
                        "can lock you out.[/bold red]"

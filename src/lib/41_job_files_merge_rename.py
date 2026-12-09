@@ -328,6 +328,9 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
     notes: list[str] = []
     if kind in ("restic", "borg", "tar") and not job.get("tag"):
         job["tag"] = old   # the snapshots / archives keep their old tag / prefix: one history, retention as before
+    if kind in ("restic", "borg", "tar"):
+        for r in job.get("extra_repos") or []:
+            r.setdefault("tag", old)   # its extra destinations too (theirs fell back to the job's name)
     # old units and script
     base = f"restic-backup-{old}" if kind == "restic" else backup_unit_base(kind, old)
     for u in (f"{base}.timer", f"{base}.service"):

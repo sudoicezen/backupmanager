@@ -98,6 +98,13 @@
         problem = sync_loop_problem(res["source"], sync_dests(res), self.state.get("mounts", []))
         if problem:
             return problem
+        if res.get("mode", "oneway") in ("oneway", "copy"):
+            same = editing is not None and editing.get("source") == res["source"] and \
+                editing.get("mode", "oneway") == res.get("mode", "oneway")
+            # a job you already run with an empty Path 1 (an inbox that gets emptied) isn't stopped from being edited
+            why = sync_source_problem(res["source"], "copy" if same else res.get("mode", "oneway"))
+            if why:
+                return why
         for j in self.state.get("syncs", []):
             if j is editing:
                 continue
@@ -153,7 +160,10 @@
         install_pre_hook("sync", job)
         if create_marker:
             for loc in [job["source"]] + sync_dests(job):
-                ok, err = ensure_sync_marker(loc, self.state.get("mounts", []), create_folder=True)
+                # Path 1 of a one-way / copy job is never created: a mistyped or missing source folder must stop
+                # the job, not become an empty folder that then gets mirrored over Path 2.
+                make = not (loc == job["source"] and job.get("mode", "oneway") in ("oneway", "copy"))
+                ok, err = ensure_sync_marker(loc, self.state.get("mounts", []), create_folder=make)
                 if not ok:
                     marker_errs.append(f"{loc}: {err}")
         ok, msg = apply_sync_job(self.state, job, old)

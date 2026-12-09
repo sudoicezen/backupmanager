@@ -428,6 +428,15 @@ def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
     for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_last", "append_only", "env_file"):
         if k in r:
             new[k] = r[k]
+    # its own history: the tag its snapshots carry (not the job it was in), and what retention also covered
+    # copies of the first destination's snapshots carry that one's tag; its own backups its own (or the job's name)
+    new["tag"] = job_tag(job) if r.get("mode") == "copy" else (r.get("tag") or job["name"])
+    pt = [x for x in (r.get("prune_tags") or []) if x != new["tag"]]
+    if pt:
+        new["prune_tags"] = pt
+    else:
+        new.pop("prune_tags", None)
+    new.pop("disabled", None)
     state.setdefault("restic_jobs", []).append(new)
     return new
 
@@ -479,6 +488,9 @@ def merge_jobs(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind:
         if kind == "restic":
             e["mode"] = mode
             e["prune_tags"] = sorted(set(r.get("prune_tags") or []) | {e["tag"]})
+        for k in ("env_file", "append_only", "disabled"):   # its login file, append-only server, switched off
+            if r.get(k):
+                e[k] = r[k]
         a.setdefault("extra_repos", []).append(e)
     a["schedule"] = schedule
     if excl_mode == "union":

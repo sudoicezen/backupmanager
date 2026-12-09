@@ -718,7 +718,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "OWNER": f"{os.getuid()}:{os.getgid()}",
         "RCLONE_CONFIG": str(rclone_config_path()),
         "PATH": extra_path or "/usr/bin",
-        "PRE_HOOK": str(HOOKS_DIR / f"sync-{job['id']}.pre.sh"),
+        "PRE_HOOK": str(pre_hook_path("sync", job)),   # root cron: a root-owned file (never one your user can edit)
         "RESUME_BASH": RESUME_BASH,
         "CHECKIN_FN": checkin_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
                                    job.get("label") or job["id"]),

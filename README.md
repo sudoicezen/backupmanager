@@ -365,6 +365,12 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.80
+- **🩺 Setup Doctor › 🔄 Rewrite All Job Files…** writes every job's script, timer, check, restore-drill timer and
+  limits file again from its current settings. Use it after updating backupmanager so fixes reach the jobs you made
+  earlier; it also removes leftovers (like merged Backrest plans' old check and drill timers). It was only on the
+  Alerts page as 🔄 Apply to All Jobs Now, which now does the same, restore-drill timers and limits files included.
+
 ### 2026.12.08.79
 - **Restore drills test every destination.** A job with several destinations (merged, made with "Also back up to", or a
   merged Backrest plan) used to drill only the first one. Now each switched-on destination restores its own sample of
@@ -374,7 +380,7 @@ Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --vers
 - **Merged Backrest plans: the repository check covers every destination**, each with its own password, login file,
   rclone config and flags (before: only the first).
 - **Leftover check and drill timers of plans merged into another** are removed the next time the plan is installed
-  (✏️ Edit › Save, or 🔄 Apply to All Jobs Now). Their drills would have failed ("No backrest job called …").
+  (✏️ Edit › Save, or 🩺 Setup Doctor › 🔄 Rewrite All Job Files). Their drills would have failed ("No backrest job called …").
 - The Recovery Scorecard counts the merged plan's own drill and check for every destination.
 
 ### 2026.12.08.78

@@ -461,10 +461,33 @@
         self.set_status("🔄 Applying the notification settings to every job…")
 
         def work_() -> None:
-            notes = regenerate_alert_scripts(self.state, root_ok)
+            notes = rewrite_all_job_files(self.state, root_ok)
             self.call_from_thread(self._result, "🔔 Notifications", True, prefix + " ".join(notes) +
                                   "\n\nEvery job now sends to the channel chosen on 📋 Who Alerts Where.")
         self.run_worker(work_, thread=True, group="notify-apply")
+
+    def _doctor_rewrite_all(self) -> None:
+        """🩺 Setup Doctor › 🔄 Rewrite All Job Files."""
+        def go() -> None:
+            root = any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])) or \
+                bool(self.state.get("backrest_jobs"))
+            root_ok = self._prime_sudo() if root else False
+            self.set_status("🔄 Rewriting every job's files…")
+
+            def work_() -> None:
+                notes = rewrite_all_job_files(self.state, root_ok)
+                save_state(self.state)
+                self.call_from_thread(self._result, "🔄 Rewrite All Job Files", True, " ".join(notes))
+                self.call_from_thread(self._doctor_run)
+            self.run_worker(work_, thread=True, group="doctor-rewrite")
+        self._confirm("🔄 Rewrite all job files?",
+                      "Writes every job's script, timer, check, restore-drill timer and limits file again from its "
+                      "current settings. Do this after updating backupmanager (so fixes reach your existing jobs) or "
+                      "when the doctor finds something out of date. It also removes leftovers, like the check and "
+                      "drill timers of Backrest plans merged into another one.\n\n"
+                      "Your backups aren't touched. A file you edited by hand is kept as a copy next to it "
+                      "(*.hand-edited-<date>), or put back if you chose to keep your version. Backrest plans and "
+                      "root syncs need your sudo password.", "🔄 Rewrite Them", go, variant="primary")
 
     # ----- 💬 Discord channels & 📋 who alerts where -----
     def _discord_channels(self) -> None:

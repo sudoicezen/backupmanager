@@ -926,6 +926,26 @@ def test_scorecard_counts_every_merged_destination_and_parent_folders(tmp_path):
 
 
 
+def test_rewrite_all_job_files_writes_drills_limits_and_scripts(tmp_path, monkeypatch):
+    """🩺 Setup Doctor › 🔄 Rewrite All Job Files: scripts, restore-drill timers and limits files from the settings."""
+    monkeypatch.setattr(BM, "install_job_script_copy", lambda: (True, ""))
+    src = tmp_path / "src"
+    src.mkdir()
+    pw = tmp_path / "p"
+    pw.write_text("pw\n")
+    job = {"name": "rw", "source": str(src), "sources": [str(src)], "repo": str(tmp_path / "repo"),
+           "password_file": str(pw), "schedule": "daily", "limits": {"auto_unlock": True},
+           "drill": {"enabled": True, "schedule": "monthly"}}
+    st = {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []}
+    notes = BM.rewrite_all_job_files(st, False)
+    assert any("Rewrote" in x for x in notes)
+    assert (BM.SCRIPTS_DIR / "restic-backup-rw.sh").exists()
+    assert BM.limits_path("restic", job).exists() and BM.unlock_flag_path("restic", job).exists()
+    base = BM.drill_unit_base("restic", job)
+    assert (BM.SYSTEMD_USER_DIR / f"{base}.service").exists() and (BM.SYSTEMD_USER_DIR / f"{base}.timer").exists()
+
+
+
 def test_checks_and_drills_cover_every_destination(tmp_path, monkeypatch):
     """A merged Backrest plan's check checks every destination with its own settings; restore drills test every
     switched-on destination (copy destinations by the first one's tag), or only the first when asked."""

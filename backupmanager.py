@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.08.79"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.08.80"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -15299,6 +15299,11 @@ setup, so this is what keeps it trustworthy:
 * ✋ files you've edited by hand — that's fine: when a job is saved, backupmanager keeps a copy of your version
   first and asks whether to put it back (or to always keep it)
 
+**🔄 Rewrite All Job Files…** writes every job's script, timer, check, restore-drill timer and limits file again
+from its current settings. Run it after updating backupmanager, so fixes reach jobs you made earlier; it also
+removes leftovers (like the check and drill timers of Backrest plans merged into another). Backups aren't touched;
+files you edited by hand are kept as a copy. (The same thing as 🔔 Alerts › 🔄 Apply to All Jobs Now.)
+
 **Enter** on a line to fix it, or to see **📄 what that job is made of** — every file, and how to run it by hand
 without backupmanager. The same 📄 is in every job's own menu (Enter on a job).
 """,
@@ -21248,7 +21253,36 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
         n += 1
     notes.append(f"Rewrote {n} script(s).")
     if skipped:
-        notes.append(f"{skipped} root-owned script(s) weren't changed (no sudo) — 🔄 Apply to All Jobs Now does them.")
+        notes.append(f"{skipped} root-owned script(s) weren't changed (no sudo) — run 🩺 Setup Doctor › "
+                     "🔄 Rewrite All Job Files again and enter your sudo password.")
+    return notes
+
+
+def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
+    """🩺 Setup Doctor › 🔄 Rewrite All Job Files: every script, unit, check, drill timer and limits file from the
+    current settings — picks up fixes from a newer backupmanager and removes leftovers (merged plans' timers).
+    Files edited by hand are kept as a copy (or put back, if you chose to keep yours)."""
+    notes = regenerate_alert_scripts(state, root_ok)
+    n = skipped = 0
+    for kind, j in all_jobs(state):
+        if kind not in ("restic", "borg", "kopia", "tar", "backrest"):
+            continue
+        root = kind == "backrest"
+        if root and not root_ok:
+            skipped += bool(j.get("drill") or j.get("limits"))
+            continue
+        if j.get("limits"):
+            ok, _m = install_limits(kind, j)
+            n += ok
+        if j.get("drill"):
+            ok, _m = install_drill_timer(kind, j)
+            n += ok
+        if not root and j.get("pre_steps"):
+            install_pre_hook(kind, j)
+    if n:
+        notes.append(f"Rewrote {n} limits / restore-drill file(s).")
+    if skipped:
+        notes.append(f"{skipped} Backrest plan(s) kept their drill / limits files (no sudo).")
     return notes
 
 
@@ -28787,6 +28821,7 @@ class BackupManagerApp(App):
                     yield Button("📄 All Jobs' Files (one list)", id="btn-doctor-files")
                     yield Button("🧭 Find Moved Sources & Destinations", id="btn-doctor-crumbs")
                     yield Button("🔀 Merge All Duplicate Jobs…", id="btn-doctor-mergeall")
+                    yield Button("🔄 Rewrite All Job Files…", id="btn-doctor-rewrite")
                     yield Button("🐞 Debug Report / Debug Mode…", id="btn-doctor-debug")
                     yield Button("🤖 AI Assistant (opt-in)…", id="btn-doctor-ai")
                 yield DataTable(id="doctor-table")
@@ -34243,10 +34278,33 @@ class BackupManagerApp(App):
         self.set_status("🔄 Applying the notification settings to every job…")
 
         def work_() -> None:
-            notes = regenerate_alert_scripts(self.state, root_ok)
+            notes = rewrite_all_job_files(self.state, root_ok)
             self.call_from_thread(self._result, "🔔 Notifications", True, prefix + " ".join(notes) +
                                   "\n\nEvery job now sends to the channel chosen on 📋 Who Alerts Where.")
         self.run_worker(work_, thread=True, group="notify-apply")
+
+    def _doctor_rewrite_all(self) -> None:
+        """🩺 Setup Doctor › 🔄 Rewrite All Job Files."""
+        def go() -> None:
+            root = any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])) or \
+                bool(self.state.get("backrest_jobs"))
+            root_ok = self._prime_sudo() if root else False
+            self.set_status("🔄 Rewriting every job's files…")
+
+            def work_() -> None:
+                notes = rewrite_all_job_files(self.state, root_ok)
+                save_state(self.state)
+                self.call_from_thread(self._result, "🔄 Rewrite All Job Files", True, " ".join(notes))
+                self.call_from_thread(self._doctor_run)
+            self.run_worker(work_, thread=True, group="doctor-rewrite")
+        self._confirm("🔄 Rewrite all job files?",
+                      "Writes every job's script, timer, check, restore-drill timer and limits file again from its "
+                      "current settings. Do this after updating backupmanager (so fixes reach your existing jobs) or "
+                      "when the doctor finds something out of date. It also removes leftovers, like the check and "
+                      "drill timers of Backrest plans merged into another one.\n\n"
+                      "Your backups aren't touched. A file you edited by hand is kept as a copy next to it "
+                      "(*.hand-edited-<date>), or put back if you chose to keep your version. Backrest plans and "
+                      "root syncs need your sudo password.", "🔄 Rewrite Them", go, variant="primary")
 
     # ----- 💬 Discord channels & 📋 who alerts where -----
     def _discord_channels(self) -> None:
@@ -49335,6 +49393,9 @@ class BackupManagerApp(App):
         if bid == "btn-doctor-debug":
             self._debug_menu()
             return
+        if bid == "btn-doctor-rewrite":
+            self._doctor_rewrite_all()
+            return True
         if bid == "btn-doctor-mergeall":
             self._merge_all()
             return

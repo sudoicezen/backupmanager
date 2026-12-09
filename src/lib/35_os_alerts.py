@@ -433,7 +433,36 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
         n += 1
     notes.append(f"Rewrote {n} script(s).")
     if skipped:
-        notes.append(f"{skipped} root-owned script(s) weren't changed (no sudo) — 🔄 Apply to All Jobs Now does them.")
+        notes.append(f"{skipped} root-owned script(s) weren't changed (no sudo) — run 🩺 Setup Doctor › "
+                     "🔄 Rewrite All Job Files again and enter your sudo password.")
+    return notes
+
+
+def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
+    """🩺 Setup Doctor › 🔄 Rewrite All Job Files: every script, unit, check, drill timer and limits file from the
+    current settings — picks up fixes from a newer backupmanager and removes leftovers (merged plans' timers).
+    Files edited by hand are kept as a copy (or put back, if you chose to keep yours)."""
+    notes = regenerate_alert_scripts(state, root_ok)
+    n = skipped = 0
+    for kind, j in all_jobs(state):
+        if kind not in ("restic", "borg", "kopia", "tar", "backrest"):
+            continue
+        root = kind == "backrest"
+        if root and not root_ok:
+            skipped += bool(j.get("drill") or j.get("limits"))
+            continue
+        if j.get("limits"):
+            ok, _m = install_limits(kind, j)
+            n += ok
+        if j.get("drill"):
+            ok, _m = install_drill_timer(kind, j)
+            n += ok
+        if not root and j.get("pre_steps"):
+            install_pre_hook(kind, j)
+    if n:
+        notes.append(f"Rewrote {n} limits / restore-drill file(s).")
+    if skipped:
+        notes.append(f"{skipped} Backrest plan(s) kept their drill / limits files (no sudo).")
     return notes
 
 

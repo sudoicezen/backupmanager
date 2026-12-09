@@ -233,6 +233,11 @@ setup, so this is what keeps it trustworthy:
 * ✋ files you've edited by hand — that's fine: when a job is saved, backupmanager keeps a copy of your version
   first and asks whether to put it back (or to always keep it)
 
+**🔄 Rewrite All Job Files…** writes every job's script, timer, check, restore-drill timer and limits file again
+from its current settings. Run it after updating backupmanager, so fixes reach jobs you made earlier; it also
+removes leftovers (like the check and drill timers of Backrest plans merged into another). Backups aren't touched;
+files you edited by hand are kept as a copy. (The same thing as 🔔 Alerts › 🔄 Apply to All Jobs Now.)
+
 **Enter** on a line to fix it, or to see **📄 what that job is made of** — every file, and how to run it by hand
 without backupmanager. The same 📄 is in every job's own menu (Enter on a job).
 """,

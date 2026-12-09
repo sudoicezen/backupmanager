@@ -1396,6 +1396,7 @@ class BackupManagerApp(App):
                     yield Button("📄 All Jobs' Files (one list)", id="btn-doctor-files")
                     yield Button("🧭 Find Moved Sources & Destinations", id="btn-doctor-crumbs")
                     yield Button("🔀 Merge All Duplicate Jobs…", id="btn-doctor-mergeall")
+                    yield Button("🔄 Rewrite All Job Files…", id="btn-doctor-rewrite")
                     yield Button("🐞 Debug Report / Debug Mode…", id="btn-doctor-debug")
                     yield Button("🤖 AI Assistant (opt-in)…", id="btn-doctor-ai")
                 yield DataTable(id="doctor-table")

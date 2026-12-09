@@ -1081,6 +1081,9 @@
         if bid == "btn-doctor-debug":
             self._debug_menu()
             return
+        if bid == "btn-doctor-rewrite":
+            self._doctor_rewrite_all()
+            return True
         if bid == "btn-doctor-mergeall":
             self._merge_all()
             return

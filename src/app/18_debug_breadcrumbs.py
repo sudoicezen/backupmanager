@@ -71,7 +71,7 @@
                         ctxs = [self._restic_ctx_for_br(job)] if kind == "backrest" else \
                             [self._restic_ctx_for_job(job, i) for i in range(1, len(restic_repos(job)) + 1)]
                         for c in ctxs:
-                            if _norm_repo(c["repo"]) in repos:
+                            if _norm_repo(c.get("repo_id") or c["repo"]) in repos:
                                 _run_quiet(restic_ctx_cmd(c, "unlock"), timeout=120)
                 except Exception:  # noqa: BLE001
                     continue

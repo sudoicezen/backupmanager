@@ -35,13 +35,13 @@ SYNC_SCRIPT_TEMPLATE = r'''#!/usr/bin/env bash
 #   this-script --check    show whether the .sync safety marker exists on every side
 # backupmanager-script-format: 2 (.sync marker ids)
 
-if [[ $EUID -eq 0 && "@@ROOT_RUN@@" != 1 ]]; then
+if [[ $EUID -eq 0 && "@@ROOT_RUN@@" != 1 && "@@OWNER_UID@@" != 0 && -z "${BM_AS_OWNER:-}" ]]; then
     # one of your own jobs, started with sudo: it runs as you. Run as root, it would write its logs, locks and state
     # into your folders, where a link could aim root's writes at any file on the system. (Jobs that need root's
     # rights: set them to root's schedule in backupmanager.)
     command -v setpriv >/dev/null 2>&1 || { echo "This is one of your own sync jobs: run it without sudo." >&2; exit 1; }
     exec setpriv --reuid="@@OWNER_UID@@" --regid="@@OWNER_GID@@" --init-groups -- \
-        env HOME="@@OWNER_HOME@@" USER="@@OWNER_NAME@@" LOGNAME="@@OWNER_NAME@@" "$0" "$@"
+        env BM_AS_OWNER=1 HOME="@@OWNER_HOME@@" USER="@@OWNER_NAME@@" LOGNAME="@@OWNER_NAME@@" "$0" "$@"
 fi
 @@OWNER_FN@@
 
@@ -1097,9 +1097,9 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
                                "or run this job as you instead of as root.")
             root_rb = rb if rb and root_safe_dir(str(Path(rb).parent)) else sys_rb
             ver = rclone_bin_version(root_rb) if root_rb else None
-            if ver and job.get("mode") == "bisync" and ver < (1, 58):
+            if ver and job.get("mode") == "bisync" and ver < (1, 66):
                 return False, (f"Root would use {root_rb} (rclone {'.'.join(map(str, ver))}), which is too old for "
-                               "two-way syncs (they need 1.58 or newer). Update the system's rclone first "
+                               "two-way syncs (they need 1.66 or newer). Update the system's rclone first "
                                "(🔧 Tools › Update rclone), or run this job as you.")
             if root_rb and rb and root_rb != rb:
                 notes.append(f"root runs {root_rb}" + (f" (rclone {'.'.join(map(str, ver))})" if ver else "") +

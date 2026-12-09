@@ -3520,9 +3520,9 @@ def test_own_sync_job_run_with_sudo_runs_as_you():
     assert f'exec setpriv --reuid="{BM.os.getuid()}"' in t and '"$0" "$@"' in t
     assert "@@" not in t and subprocess.run(["bash", "-n", "-c", t]).returncode == 0
     head = t.split("JOB_ID=")[0]
-    assert '[[ $EUID -eq 0 && "0" != 1 ]]' in head
+    assert f'[[ $EUID -eq 0 && "0" != 1 && "{BM.os.getuid()}" != 0 && -z "${{BM_AS_OWNER:-}}" ]]' in head
     root = BM.render_sync_script(st, {**mine, "trigger": "cron-root"})
-    assert '[[ $EUID -eq 0 && "1" != 1 ]]' in root   # never true: root's own jobs stay root
+    assert '[[ $EUID -eq 0 && "1" != 1' in root   # never true: root's own jobs stay root
 
 
 def test_review6_fixes(tmp_path, monkeypatch):
@@ -3622,3 +3622,31 @@ def test_review6_fixes(tmp_path, monkeypatch):
     # the copy the timers run takes the new version's bytes
     BM.install_job_script_copy(b"# new version\n")
     assert BM.CFGBAK_JOB_BIN.read_bytes() == b"# new version\n"
+
+
+def test_review7_regressions(monkeypatch, tmp_path):
+    """Seventh review — mistakes in .91/.92: autostart kept a path from the rest of ~/.bashrc (Fedora's
+    `[ -f /etc/bashrc ]`); a job started as root by a root-run app re-ran itself forever; root's rclone gate was
+    below 1.66; Backrest repositories named by their address file weren't recognised as busy."""
+    # autostart: only our own block's copy counts
+    rc = BM.HOME / ".bashrc"
+    script = tmp_path / "bm.py"
+    script.write_text("#")
+    rc.write_text("if [ -f /etc/bashrc ]; then . /etc/bashrc; fi\n" + BM.autostart_block("all", False, str(script)))
+    monkeypatch.setattr(BM, "autostart_rc_files", lambda: [rc])
+    BM.autostart_refresh(str(tmp_path / "elsewhere.py"), keep_script=True)
+    blk = rc.read_text()
+    assert "/etc/bashrc ]" in blk.split(BM.AUTOSTART_BEGIN)[0]
+    assert "python3 /etc/bashrc" not in blk and str(script) in blk.split(BM.AUTOSTART_BEGIN)[1]
+    rc.unlink()
+    # a job made by an app running as root: no re-run as "the owner" (also root) — a guard stops any loop
+    monkeypatch.setattr(BM, "_owner_vals", lambda: {"OWNER_UID": "0", "OWNER_GID": "0", "OWNER_NAME": "root",
+                                                    "OWNER_HOME": "/root"})
+    sh = BM.render_sync_script({"syncs": [], "mounts": []}, {"id": "x", "source": "/a", "dest": "/b",
+                                                              "mode": "oneway", "trigger": "manual"})
+    assert '"0" != 0' in sh and "BM_AS_OWNER=1" in sh
+    # busy check: a Backrest address with a login, named by root's copy of it
+    plan = dict(_br_plan("bz", "rest:https://u:pw-1@nas/r"))
+    st = {"backrest_jobs": [plan], "restic_jobs": [], "backup_jobs": [], "syncs": []}
+    cmd = BM.restic_ctx_cmd(BM._br_drill_ctx(plan, plan), "unlock")
+    assert BM._norm_repo(plan["uri"]) in BM.repos_of_command(st, cmd)

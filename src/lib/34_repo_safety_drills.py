@@ -177,6 +177,7 @@ def _br_drill_ctx(d: dict, plan: dict) -> dict:
     env["RESTIC_CACHE_DIR"] = BR_CACHE_DIR
     # the address is shown in logs and alerts without its login; restic reads the real one from root's copy
     return {"kind": "restic", "repo": _no_login(d["uri"]), "repo_file": br_repo_file(d), "br_job": d,
+            "repo_id": d["uri"],   # (for "which repository is this" comparisons — never shown or logged)
             "pass_file": str(BR_SECRET_DIR / d["name"]) + ".pass",
             "sudo": os.geteuid() != 0, "env": env, "env_file": str(BR_SECRET_DIR / d["name"]) + ".env",
             "flags": list(d.get("repo_flags", [])),

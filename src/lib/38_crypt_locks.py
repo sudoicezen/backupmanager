@@ -85,6 +85,12 @@ def repos_of_command(state: dict, cmd: list[str], env: dict | None = None) -> se
     text = " ".join(cmd)
     for m in re.finditer(r"(?:RESTIC_REPOSITORY|BORG_REPO)=('[^']*'|\"[^\"]*\"|\S+)", text):
         out.add(_norm_repo(m.group(1)))
+    # a Backrest address with a login is named by root's copy of it (RESTIC_REPOSITORY_FILE): that destination
+    for m in re.finditer(r"RESTIC_REPOSITORY_FILE=(\S+)", text):
+        for plan in state.get("backrest_jobs", []):
+            for d in br_dests(plan):
+                if br_repo_file(d) and br_repo_file(d) == m.group(1).strip("'\""):
+                    out.add(_norm_repo(d["uri"]))
     for i, a in enumerate(cmd[:-1]):
         if a in ("-r", "--repo", "--repository"):
             out.add(_norm_repo(cmd[i + 1]))

@@ -444,15 +444,17 @@ def autostart_refresh(script: str, keep_script: bool = False) -> bool:
     st = autostart_status()
     if st["mode"] == "off":
         return False
-    if keep_script:
+    if keep_script:   # the copy named in our own block (only there: the rest of the file is yours)
         for f in st["files"]:
             try:
-                m = re.search(r"\[ -f ('[^']+'|\S+) \]", Path(f).read_text())
-            except OSError:
+                t = Path(f).read_text()
+                block = t[t.index(AUTOSTART_BEGIN):t.find(AUTOSTART_END, t.index(AUTOSTART_BEGIN))]
+            except (OSError, ValueError):
                 continue
+            m = re.search(r"python3 ('[^']+\.py'|\S+\.py)\b", block)
             if m:
-                old = shlex.split(m.group(1))[0] if m.group(1) else ""
-                if old and os.path.isfile(old):
+                old = shlex.split(m.group(1))[0]
+                if os.path.isfile(old):
                     script = old
                 break
     want = autostart_block(st["mode"], st["ask"], script)

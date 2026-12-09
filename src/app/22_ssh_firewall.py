@@ -652,7 +652,8 @@
         self._fw_busy = False
         self.refresh_fw_page(prompt=False)
         self._result(title, rc == 0, (out.strip()[-2500:] or ("Done." if rc == 0 else f"exit {rc}"))
-                     + f"\n\nThe rules from before are saved in {backup} (🕘 Restore Rules… puts them back).")
+                     + (f"\n\nThe rules from before are saved in {backup} (🕘 Restore Rules… puts them back)."
+                        if backup and os.path.isdir(backup) else "\n\nNo copy of the rules from before was saved."))
 
     def _fw_run(self, title: str, cmds: list[list[str]], no_backup: bool = False) -> None:
         """Make the change in the background (a backup of the rules first, then each command — up to a minute

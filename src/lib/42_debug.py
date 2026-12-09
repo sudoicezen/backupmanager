@@ -41,11 +41,12 @@ def debug_note(cmd, rc: int, out: str = "") -> None:
             _DEBUG_SEEN.clear()
         if DEBUG_LOG.exists() and DEBUG_LOG.stat().st_size > 2_000_000:
             DEBUG_LOG.replace(DEBUG_LOG.with_suffix(".log.1"))
-        tail = " | ".join((out or "").strip().splitlines()[-3:])[-3000:]
+        tail = " | ".join((out or "").strip().splitlines()[-3:])
         if _DEBUG_REDACT is None:
             _DEBUG_REDACT = Redactor([])
-        # hidden first, then shortened (a secret cut in half — its closing quote gone — must still be found)
-        c, tail = _DEBUG_REDACT(c[:4000])[:600], _DEBUG_REDACT(tail)[:300]
+        # hidden first, then shortened (a secret cut in half — its closing quote gone — must still be found); a
+        # very long tail is cut to its end, the part kept is well inside what was hidden
+        c, tail = _DEBUG_REDACT(c[:4000])[:600], _DEBUG_REDACT(tail[-6000:])[-300:]
         line = f"rc={rc} {c}" + (f"  → {tail}" if tail else "") + rep
         with open(DEBUG_LOG, "a") as fh:
             fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")

@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.09.92"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.09.93"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -7543,13 +7543,13 @@ SYNC_SCRIPT_TEMPLATE = r'''#!/usr/bin/env bash
 #   this-script --check    show whether the .sync safety marker exists on every side
 # backupmanager-script-format: 2 (.sync marker ids)
 
-if [[ $EUID -eq 0 && "@@ROOT_RUN@@" != 1 ]]; then
+if [[ $EUID -eq 0 && "@@ROOT_RUN@@" != 1 && "@@OWNER_UID@@" != 0 && -z "${BM_AS_OWNER:-}" ]]; then
     # one of your own jobs, started with sudo: it runs as you. Run as root, it would write its logs, locks and state
     # into your folders, where a link could aim root's writes at any file on the system. (Jobs that need root's
     # rights: set them to root's schedule in backupmanager.)
     command -v setpriv >/dev/null 2>&1 || { echo "This is one of your own sync jobs: run it without sudo." >&2; exit 1; }
     exec setpriv --reuid="@@OWNER_UID@@" --regid="@@OWNER_GID@@" --init-groups -- \
-        env HOME="@@OWNER_HOME@@" USER="@@OWNER_NAME@@" LOGNAME="@@OWNER_NAME@@" "$0" "$@"
+        env BM_AS_OWNER=1 HOME="@@OWNER_HOME@@" USER="@@OWNER_NAME@@" LOGNAME="@@OWNER_NAME@@" "$0" "$@"
 fi
 @@OWNER_FN@@
 
@@ -8605,9 +8605,9 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
                                "or run this job as you instead of as root.")
             root_rb = rb if rb and root_safe_dir(str(Path(rb).parent)) else sys_rb
             ver = rclone_bin_version(root_rb) if root_rb else None
-            if ver and job.get("mode") == "bisync" and ver < (1, 58):
+            if ver and job.get("mode") == "bisync" and ver < (1, 66):
                 return False, (f"Root would use {root_rb} (rclone {'.'.join(map(str, ver))}), which is too old for "
-                               "two-way syncs (they need 1.58 or newer). Update the system's rclone first "
+                               "two-way syncs (they need 1.66 or newer). Update the system's rclone first "
                                "(🔧 Tools › Update rclone), or run this job as you.")
             if root_rb and rb and root_rb != rb:
                 notes.append(f"root runs {root_rb}" + (f" (rclone {'.'.join(map(str, ver))})" if ver else "") +
@@ -14980,15 +14980,17 @@ def autostart_refresh(script: str, keep_script: bool = False) -> bool:
     st = autostart_status()
     if st["mode"] == "off":
         return False
-    if keep_script:
+    if keep_script:   # the copy named in our own block (only there: the rest of the file is yours)
         for f in st["files"]:
             try:
-                m = re.search(r"\[ -f ('[^']+'|\S+) \]", Path(f).read_text())
-            except OSError:
+                t = Path(f).read_text()
+                block = t[t.index(AUTOSTART_BEGIN):t.find(AUTOSTART_END, t.index(AUTOSTART_BEGIN))]
+            except (OSError, ValueError):
                 continue
+            m = re.search(r"python3 ('[^']+\.py'|\S+\.py)\b", block)
             if m:
-                old = shlex.split(m.group(1))[0] if m.group(1) else ""
-                if old and os.path.isfile(old):
+                old = shlex.split(m.group(1))[0]
+                if os.path.isfile(old):
                     script = old
                 break
     want = autostart_block(st["mode"], st["ask"], script)
@@ -21586,6 +21588,7 @@ def _br_drill_ctx(d: dict, plan: dict) -> dict:
     env["RESTIC_CACHE_DIR"] = BR_CACHE_DIR
     # the address is shown in logs and alerts without its login; restic reads the real one from root's copy
     return {"kind": "restic", "repo": _no_login(d["uri"]), "repo_file": br_repo_file(d), "br_job": d,
+            "repo_id": d["uri"],   # (for "which repository is this" comparisons — never shown or logged)
             "pass_file": str(BR_SECRET_DIR / d["name"]) + ".pass",
             "sudo": os.geteuid() != 0, "env": env, "env_file": str(BR_SECRET_DIR / d["name"]) + ".env",
             "flags": list(d.get("repo_flags", [])),
@@ -23695,6 +23698,12 @@ def repos_of_command(state: dict, cmd: list[str], env: dict | None = None) -> se
     text = " ".join(cmd)
     for m in re.finditer(r"(?:RESTIC_REPOSITORY|BORG_REPO)=('[^']*'|\"[^\"]*\"|\S+)", text):
         out.add(_norm_repo(m.group(1)))
+    # a Backrest address with a login is named by root's copy of it (RESTIC_REPOSITORY_FILE): that destination
+    for m in re.finditer(r"RESTIC_REPOSITORY_FILE=(\S+)", text):
+        for plan in state.get("backrest_jobs", []):
+            for d in br_dests(plan):
+                if br_repo_file(d) and br_repo_file(d) == m.group(1).strip("'\""):
+                    out.add(_norm_repo(d["uri"]))
     for i, a in enumerate(cmd[:-1]):
         if a in ("-r", "--repo", "--repository"):
             out.add(_norm_repo(cmd[i + 1]))
@@ -27393,11 +27402,12 @@ def debug_note(cmd, rc: int, out: str = "") -> None:
             _DEBUG_SEEN.clear()
         if DEBUG_LOG.exists() and DEBUG_LOG.stat().st_size > 2_000_000:
             DEBUG_LOG.replace(DEBUG_LOG.with_suffix(".log.1"))
-        tail = " | ".join((out or "").strip().splitlines()[-3:])[-3000:]
+        tail = " | ".join((out or "").strip().splitlines()[-3:])
         if _DEBUG_REDACT is None:
             _DEBUG_REDACT = Redactor([])
-        # hidden first, then shortened (a secret cut in half — its closing quote gone — must still be found)
-        c, tail = _DEBUG_REDACT(c[:4000])[:600], _DEBUG_REDACT(tail)[:300]
+        # hidden first, then shortened (a secret cut in half — its closing quote gone — must still be found); a
+        # very long tail is cut to its end, the part kept is well inside what was hidden
+        c, tail = _DEBUG_REDACT(c[:4000])[:600], _DEBUG_REDACT(tail[-6000:])[-300:]
         line = f"rc={rc} {c}" + (f"  → {tail}" if tail else "") + rep
         with open(DEBUG_LOG, "a") as fh:
             fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
@@ -41105,7 +41115,7 @@ class BackupManagerApp(App):
                         ctxs = [self._restic_ctx_for_br(job)] if kind == "backrest" else \
                             [self._restic_ctx_for_job(job, i) for i in range(1, len(restic_repos(job)) + 1)]
                         for c in ctxs:
-                            if _norm_repo(c["repo"]) in repos:
+                            if _norm_repo(c.get("repo_id") or c["repo"]) in repos:
                                 _run_quiet(restic_ctx_cmd(c, "unlock"), timeout=120)
                 except Exception:  # noqa: BLE001
                     continue
@@ -43796,7 +43806,8 @@ class BackupManagerApp(App):
         self._fw_busy = False
         self.refresh_fw_page(prompt=False)
         self._result(title, rc == 0, (out.strip()[-2500:] or ("Done." if rc == 0 else f"exit {rc}"))
-                     + f"\n\nThe rules from before are saved in {backup} (🕘 Restore Rules… puts them back).")
+                     + (f"\n\nThe rules from before are saved in {backup} (🕘 Restore Rules… puts them back)."
+                        if backup and os.path.isdir(backup) else "\n\nNo copy of the rules from before was saved."))
 
     def _fw_run(self, title: str, cmds: list[list[str]], no_backup: bool = False) -> None:
         """Make the change in the background (a backup of the rules first, then each command — up to a minute

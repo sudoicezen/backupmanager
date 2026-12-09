@@ -365,6 +365,19 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.93
+Fixes for mistakes in the last two releases (found by the seventh review):
+- **Autostart (Fedora / RHEL):** it could be rewritten to run `python3 /etc/bashrc`, because a line from the rest of
+  `~/.bashrc` was taken for its program. Now only backupmanager's own block is read.
+- **App run as root:** your own sync jobs restarted themselves without end when the app itself ran as root. They
+  now run normally, and a guard stops any repeat.
+- **Root-scheduled two-way syncs:** saving one now needs rclone 1.66 or newer for root (before: 1.58, which still
+  fails on the flags two-way syncs use).
+- **Backrest addresses with a login:** the "repository is busy" check and the stale-lock clean-up after stopping a
+  run recognise them again.
+- **Debug log:** long output is cut from its end after hiding secrets, never in the middle.
+- **Firewall:** after "Change it anyway" it no longer says a copy of the old rules was saved.
+
 ### 2026.12.09.92
 The rest of the sixth review.
 - **VM restore:** the restored disk is copied next to the current one first, so a failed copy never touches the

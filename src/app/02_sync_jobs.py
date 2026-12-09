@@ -192,6 +192,12 @@
                 if not ok:
                     marker_errs.append(f"{loc}: {err}")
         ok, msg = apply_sync_job(self.state, job, old)
+        if not ok and old and job["id"] not in SYNC_TORN_DOWN:
+            # refused before anything changed: the job keeps running the way it did, so it's shown that way too
+            job.clear()
+            job.update(old)
+            install_pre_hook("sync", job)   # (its steps were already rewritten for the new settings: put back)
+            msg += " — nothing was changed; the job still runs as before."
         cron_warn = job.get("trigger", "").startswith("cron-") and not cron_daemon_running()
         if job.get("mode") == "bisync" and not job.get("download_hash"):
             for loc in [job["source"]] + sync_dests(job):

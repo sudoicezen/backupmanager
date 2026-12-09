@@ -365,6 +365,19 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.98
+Step 3 of the tenth review: sync jobs.
+- **Two-way real-time sync with your home folder:** the job's own logs, status and state are never synced any more.
+  Before, it copied them to the other side, saw them change there, and ran again without end. This applies only
+  to two-way jobs, and only to those run folders (your settings are synced as before). If a job's first run after
+  updating stops at rclone's "too many deletes" safety check because of this, it rebuilds its two-way baseline
+  once (which never deletes anything).
+- **Switching a sync job to root's schedule:** if that fails (sudo timed out, say), the old setup now stays
+  running, and the page shows the job as it really is.
+- **Status of a stopped run:** a run that's stopped part-way (killed, a reboot, a timeout) now shows
+  "stopped before it finished" instead of "running".
+- **A host that can't be found** (`no such host`) is reported as "couldn't check", not as a lost `.sync` marker.
+
 ### 2026.12.09.97
 Step 2 of the tenth review.
 - **Database dumps are told apart exactly:**

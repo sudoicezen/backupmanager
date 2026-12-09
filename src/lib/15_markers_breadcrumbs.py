@@ -583,7 +583,7 @@ check_marker() {
         if [[ "$P" == *: ]]; then MF="$P.sync"; else MF="$P/.sync"; fi
         ERR=$(mktemp 2>/dev/null || echo /dev/null)
         if TEXT=$(rclone cat "$MF" 2>"$ERR"); then PRESENT=1
-        elif [[ "$ERR" != /dev/null ]] && ! grep -qiE "not found|doesn't exist|does not exist|no such|404" "$ERR"; then
+        elif [[ "$ERR" != /dev/null ]] && ! grep -qiE "object not found|directory not found|file not found|doesn't exist|does not exist|no such file" "$ERR"; then
             MARKER_INFO="couldn't check its .sync marker ($(tail -n 1 "$ERR" | cut -c1-160))"
             rm -f "$ERR"; declare -F give_back >/dev/null && give_back "$RCLONE_CONFIG"; return 4
         fi

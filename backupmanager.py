@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.09.97"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.09.98"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -7629,6 +7629,7 @@ SYNC_MODE="@@MODE@@"
 SYNC_TOOL="@@TOOL@@"   # rclone or rsync
 WATCH_SIDES="@@WATCH@@"   # real-time: path1, path2 or both
 BISYNC_EXTRA=(@@BISYNC_EXTRA@@)   # e.g. checksum comparison for remotes without modification times
+OWN_EXCL=(@@OWN_EXCL@@)   # this job's own logs / status / state inside a synced folder: never synced (they'd set it off again)
 DISCORD_WEBHOOK=@@WEBHOOK@@   # read from the Discord channel's private file
 LOG_DIR="@@LOG_DIR@@"
 LOCK_DIR="@@LOCK_DIR@@"
@@ -7678,6 +7679,7 @@ give_back "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
 
 # One line "epoch|state|files changed|detail" (state: running, ok, error, skipped, busy).
 set_status() {
+    if [[ "$1" == running ]]; then BM_RUNNING=1; else BM_RUNNING=0; fi
     mkdir -p "${STATUS_FILE%/*}"
     give_back "${STATUS_FILE%/*}"
     echo "$(date +%s)|$1|$2|$3" > "$STATUS_FILE.tmp.$$" && mv -f "$STATUS_FILE.tmp.$$" "$STATUS_FILE"
@@ -7899,6 +7901,7 @@ sync_worker() {
             --exclude "*~"
             --exclude ".sync"
             --exclude ".backupmanager-crumb.json"
+            "${OWN_EXCL[@]}"
             --rc
             --rc-addr="127.0.0.1:${RC_PORT}"
             --stats=1m
@@ -7912,7 +7915,7 @@ sync_worker() {
             # The trailing slashes copy the folder's contents rather than the folder itself.
             local ROPTS=(-a --partial --human-readable --itemize-changes --stats
                          --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude "*.tmp" --exclude "*.part"
-                         --exclude "*~")
+                         --exclude "*~" "${OWN_EXCL[@]}")
             [[ "$SYNC_MODE" == "oneway" ]] && ROPTS+=(--delete)
             [[ "$SYNC_MODE" == "oneway" ]] && (( MAX_DELETE > 0 )) && ROPTS+=(--max-delete="$MAX_DELETE")
             log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
@@ -7943,6 +7946,12 @@ sync_worker() {
             # A baseline (--resync) never deletes anything; "newer" keeps the newest copy of files
             # that differ instead of letting Path 1 always win.
             local RESYNC_OPTS=(--resync --resync-mode newer)
+            # the baseline records which of the job's own folders are left out: when that changes, files now left
+            # out look deleted on both sides. A normal run copes with that (and keeps your recent deletions); only
+            # if it stops at its "too many deletes" safety check is the baseline rebuilt (that never deletes)
+            local FILTER_SIG="" SIG_CHANGED=0
+            (( ${#OWN_EXCL[@]} > 0 )) && FILTER_SIG=$(printf '%s\n' "${OWN_EXCL[@]}" | md5sum | cut -c1-12)
+            [[ -f "$BISYNC_MARKER" && "$(cat "$BISYNC_MARKER" 2>/dev/null)" != "$FILTER_SIG" ]] && SIG_CHANGED=1
             if [[ "$FORCE_RESYNC" == "1" || ! -f "$BISYNC_MARKER" ]]; then
                 log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT})"
                 rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
@@ -7966,6 +7975,11 @@ sync_worker() {
                         log_msg "Bisync lock is held by another running rclone bisync of these paths - try again when it finishes"
                     fi
                 fi
+                if [ $EXIT_CODE -ne 0 ] && [[ $SIG_CHANGED == 1 ]] && grep -qi "too many deletes" "$RUN_LOG"; then
+                    log_msg "The folders this job leaves out changed - rebuilding the two-way baseline once (nothing is deleted; files deleted since the last run come back - delete them again)"
+                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                    EXIT_CODE=$?
+                fi
                 if [ $EXIT_CODE -ne 0 ] && grep -qiE "must run --resync|cannot find prior|listing.*(missing|corrupt)" "$RUN_LOG"; then
                     log_msg "Bisync's saved state is unusable (interrupted run?) - rebuilding the baseline with --resync (nothing is deleted)"
                     rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
@@ -7973,7 +7987,7 @@ sync_worker() {
                 fi
             fi
             if [ $EXIT_CODE -eq 0 ]; then
-                touch "$BISYNC_MARKER"
+                printf '%s' "$FILTER_SIG" > "$BISYNC_MARKER"
                 give_back "$BISYNC_MARKER"
             fi
         elif [[ "$SYNC_MODE" == "copy" ]]; then
@@ -8069,6 +8083,8 @@ run_job() {
 
 POLL_PID=""
 on_exit() {
+    # stopped part-way (killed, a reboot, a timeout): the status mustn't say "running" until the next run
+    [[ "${BM_RUNNING:-0}" == 1 ]] && set_status error 0 "stopped before it finished"
     [[ -n "$POLL_PID" ]] && kill "$POLL_PID" 2>/dev/null
     [[ -n "${INW_PID:-}" ]] && kill "$INW_PID" 2>/dev/null
     [[ -n "${INW_ERR:-}" ]] && rm -f "$INW_ERR"
@@ -8158,6 +8174,8 @@ log_msg "Real-time: $WATCH_DESC"
 run_job 0
 if (( ${#WATCH_REMOTE[@]} > 0 && BISYNC_POLL_SECONDS > 0 )); then
     (
+        trap '[[ "${BM_RUNNING:-0}" == 1 ]] && set_status error 0 "stopped before it finished"' EXIT
+        trap 'exit 143' TERM INT
         while true; do
             echo "$(( $(date +%s) + BISYNC_POLL_SECONDS ))" > "$STATUS_FILE.next"
             give_back "$STATUS_FILE.next"
@@ -8461,6 +8479,33 @@ def _max_delete(job: dict, state: dict) -> int:
     return SYNC_MAX_DELETE_DEFAULT
 
 
+def _own_run_dirs(job: dict) -> list[Path]:
+    d = sync_run_dirs(job)
+    own = [d["log"], d["lock"], d["status"], d["bisync"]]
+    if job.get("trigger") == "cron-root":
+        return own + [ROOT_MARKER_PIN_DIR]
+    return own + [MARKER_PIN_DIR, HOME / ".cache" / "rclone" / "bisync"]
+
+
+def own_run_excludes(job: dict) -> list[str]:
+    """rclone filters ('/rel/**', from the top of the synced folder) for this two-way job's own run folders that lie
+    inside one of its local sides (your home folder, say): synced, it would copy its own logs and status to the
+    other side, see them change there and run again — for ever. Only two-way jobs (a mirror or copy never sees the
+    other side change), and only the run folders themselves (your settings are synced like any other file)."""
+    if job.get("mode") != "bisync":
+        return []
+    out = []
+    for side in [job["source"], *sync_dests(job)]:
+        if is_rclone_remote(side) or is_ssh_location(side):
+            continue
+        root = os.path.realpath(os.path.expanduser(side))
+        for d in _own_run_dirs(job):
+            p = os.path.realpath(str(d))
+            if p.startswith(root.rstrip("/") + "/"):
+                out.append("/" + os.path.relpath(p, root) + "/**")
+    return list(dict.fromkeys(out))
+
+
 def watch_exclude_regex(job: dict) -> str:
     """What the real-time watcher ignores: the markers, and the job's own logs, status, locks and state (a job
     watching a folder that holds them — your home folder, say — would otherwise set itself off again and again)."""
@@ -8526,6 +8571,7 @@ def render_sync_script(state: dict, job: dict) -> str:
                        else checkin_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
                                          job.get("label") or job["id"])),
         "WATCH_EXCLUDE": watch_exclude_regex(job),
+        "OWN_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in own_run_excludes(job)),
         "OWNER_FN": (outbox_bash("sync", job["id"], "rsync job" if job.get("tool") == "rsync" else "Sync job",
                                  job.get("label") or job["id"]) if root else ":"),
         **_owner_vals(),
@@ -8536,7 +8582,7 @@ def render_sync_script(state: dict, job: dict) -> str:
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
-        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN",
+        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL",
                                   "WEBHOOK", "EXTRAS") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out
@@ -8704,8 +8750,12 @@ def teardown_sync_job(job: dict, keep_trigger: str | None = None, keep_script: P
     return notes
 
 
+SYNC_TORN_DOWN: set[str] = set()   # jobs whose last apply_sync_job took the old setup down
+
+
 def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[bool, str]:
     """(Re)write the job's script and install its trigger; cleans up whatever the old setup used."""
+    SYNC_TORN_DOWN.discard(job.get("id", ""))
     try:
         ensure_job_crumbs("sync", job)   # 🧭 so a moved source / destination can be found again
     except Exception:  # noqa: BLE001
@@ -8740,7 +8790,7 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
             if root_rb and rb and root_rb != rb:
                 notes.append(f"root runs {root_rb}" + (f" (rclone {'.'.join(map(str, ver))})" if ver else "") +
                              f", not your {rb}")
-    notes = teardown_sync_job(old or job, keep_trigger=trigger, keep_script=script) + notes
+    # the new script (and root's copies) first: if that fails, the old setup is still there and still runs
     if trigger == "cron-root":
         if job.get("tool") != "rsync":
             ok, err = install_root_rclone_config()
@@ -8758,6 +8808,8 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
             _write_user_script(script, content)
         except OSError as e:
             return False, f"Couldn't write {script}: {e.strerror or e}"
+    notes = teardown_sync_job(old or job, keep_trigger=trigger, keep_script=script) + notes
+    SYNC_TORN_DOWN.add(job["id"])   # (from here on a failure can't be "nothing changed")
     job["script_path"] = str(script)
 
     if trigger == "realtime":
@@ -9487,7 +9539,7 @@ check_marker() {
         if [[ "$P" == *: ]]; then MF="$P.sync"; else MF="$P/.sync"; fi
         ERR=$(mktemp 2>/dev/null || echo /dev/null)
         if TEXT=$(rclone cat "$MF" 2>"$ERR"); then PRESENT=1
-        elif [[ "$ERR" != /dev/null ]] && ! grep -qiE "not found|doesn't exist|does not exist|no such|404" "$ERR"; then
+        elif [[ "$ERR" != /dev/null ]] && ! grep -qiE "object not found|directory not found|file not found|doesn't exist|does not exist|no such file" "$ERR"; then
             MARKER_INFO="couldn't check its .sync marker ($(tail -n 1 "$ERR" | cut -c1-160))"
             rm -f "$ERR"; declare -F give_back >/dev/null && give_back "$RCLONE_CONFIG"; return 4
         fi
@@ -32167,6 +32219,12 @@ class BackupManagerApp(App):
                 if not ok:
                     marker_errs.append(f"{loc}: {err}")
         ok, msg = apply_sync_job(self.state, job, old)
+        if not ok and old and job["id"] not in SYNC_TORN_DOWN:
+            # refused before anything changed: the job keeps running the way it did, so it's shown that way too
+            job.clear()
+            job.update(old)
+            install_pre_hook("sync", job)   # (its steps were already rewritten for the new settings: put back)
+            msg += " — nothing was changed; the job still runs as before."
         cron_warn = job.get("trigger", "").startswith("cron-") and not cron_daemon_running()
         if job.get("mode") == "bisync" and not job.get("download_hash"):
             for loc in [job["source"]] + sync_dests(job):

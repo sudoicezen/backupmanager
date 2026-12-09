@@ -3975,3 +3975,58 @@ def test_review9_step2(monkeypatch, tmp_path):
         _t.sleep(0.05)
     r = subprocess.run(["bash", "-c", BM.PRESTEP_WRITE_BASH + f'\nbm_keep "{sp}" db- .sql.gz 1'], capture_output=True, text=True)
     assert r.returncode == 0 and [p.name for p in sp.iterdir()] == ["db-2000-01-03_000000.sql.gz"], r.stderr
+
+
+def test_review9_step3(monkeypatch, tmp_path):
+    """Step 3, sync jobs: a job's own run folders inside a synced folder are never synced (a two-way job would set
+    itself off for ever); 'no such host' isn't a missing marker; a run stopped part-way doesn't stay 'running';
+    a save refused while installing leaves the old setup alone."""
+    import signal
+    import subprocess
+    import time as _t
+    job = {"id": "home2nas", "source": str(BM.HOME), "dest": "/mnt/nas/home", "mode": "bisync", "trigger": "realtime"}
+    ex = BM.own_run_excludes(job)
+    assert any(x.startswith("/.cache/") and x.endswith("/**") for x in ex) and all(x.startswith("/") for x in ex)
+    assert not any("/.config/backupmanager/**" == x for x in ex)          # your settings are synced as usual
+    assert BM.own_run_excludes({**job, "mode": "oneway"}) == []            # (only two-way jobs loop)
+    sh = BM.render_sync_script({"syncs": [], "mounts": []}, job)
+    assert 'OWN_EXCL=(--exclude "/' in sh and '"${OWN_EXCL[@]}"' in sh
+    assert 'printf \'%s\' "$FILTER_SIG" > "$BISYNC_MARKER"' in sh   # a changed filter set → a safe new baseline
+    assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    assert "no such file" in BM.MARKER_CHECK_BASH and '|no such|' not in BM.MARKER_CHECK_BASH
+    # stopped part-way: the status says so
+    src, dst = tmp_path / "a", tmp_path / "b"
+    src.mkdir()
+    dst.mkdir()
+    for d in (src, dst):
+        (d / ".sync").write_text("id=x\n")
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "rclone").write_text("#!/bin/sh\nsleep 30\n")
+    (fake / "rclone").chmod(0o755)
+    j2 = {"id": "slow", "source": str(src), "dest": str(dst), "mode": "oneway", "trigger": "manual"}
+    script = tmp_path / "s.sh"
+    real_which = BM.shutil.which
+    monkeypatch.setattr(BM.shutil, "which", lambda n, *a, **k: str(fake / "rclone") if n == "rclone" else real_which(n, *a, **k))
+    script.write_text(BM.render_sync_script({"syncs": [], "mounts": []}, j2))
+    monkeypatch.setattr(BM.shutil, "which", real_which)
+    p = subprocess.Popen(["bash", str(script)], env={**BM.os.environ, "PATH": f"{fake}:/usr/bin:/bin"},
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    status = BM.sync_run_dirs(j2)["status"] / "slow.last"
+    for _ in range(50):
+        if status.exists() and "|running|" in status.read_text():
+            break
+        _t.sleep(0.2)
+    BM.os.killpg(p.pid, signal.SIGTERM)
+    p.wait(timeout=20)
+    assert "|error|" in status.read_text() and "stopped before it finished" in status.read_text()
+    # refused while installing: the old setup isn't taken down
+    torn = []
+    monkeypatch.setattr(BM, "teardown_sync_job", lambda *a, **k: (torn.append(1), [])[1])
+    monkeypatch.setattr(BM, "_sudo_install_bytes", lambda *a, **k: (False, "sudo timed out"))
+    monkeypatch.setattr(BM, "copy_pins_for_root", lambda *a: None)
+    monkeypatch.setattr(BM, "install_outbox", lambda *a, **k: (True, ""))
+    old = {"id": "r", "source": "/srv/a", "dest": "/srv/b", "mode": "oneway", "trigger": "cron-user",
+           "schedule": "0 * * * *", "tool": "rsync"}
+    ok, msg = BM.apply_sync_job({"syncs": [], "mounts": []}, {**old, "trigger": "cron-root"}, old)
+    assert not ok and not torn

@@ -2010,7 +2010,8 @@ def run_dr_gateway(folder: Path) -> int:
         if not ctx or ctx["kind"] != "restic":
             st["error"] = "only restic repositories can be reached from the VM"
             continue
-        target, renv, url = dr_rclone_target(ctx["repo"], {**os.environ, **(ctx.get("env") or {})})
+        repo = ctx.get("repo_id") or (ctx.get("env") or {}).get("RESTIC_REPOSITORY") or ctx["repo"]   # (with its login)
+        target, renv, url = dr_rclone_target(repo, {**os.environ, **(ctx.get("env") or {})})
         auth = ""
         if url:
             pu = __import__("urllib.parse").parse.urlparse(url)

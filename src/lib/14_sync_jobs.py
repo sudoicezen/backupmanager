@@ -157,7 +157,7 @@ post_to_discord() {
     [[ -z "$DISCORD_WEBHOOK" ]] && return
     local RESP_FILE HTTP_STATUS
     RESP_FILE=$(mktemp)
-    HTTP_STATUS=$(curl -s --proto =https --proto-redir =https -m 30 -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" "$DISCORD_WEBHOOK")
+    HTTP_STATUS=$(curl -s --proto =https --proto-redir =https -m 30 -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK"))   # (the address: not on curl's command line)
     if [[ "$HTTP_STATUS" == 000 ]]; then
         log_msg "Discord webhook failed (no answer - check the webhook address and the network)"
     elif [[ "$HTTP_STATUS" != "204" && "$HTTP_STATUS" != "200" ]]; then
@@ -174,7 +174,7 @@ send_extras() {   # email / ntfy / other services set up on the Notifications pa
 send_discord_error() {
     local SRC="$1" DST="$2" MODE="$3" CODE="$4" RUN_LOG="$5"
     local LAST_ERR HOST PAYLOAD
-    LAST_ERR=$(grep -E "ERROR|Failed" "$RUN_LOG" | tail -n 1)
+    LAST_ERR=$(grep -iE "ERROR|Failed" "$RUN_LOG" | tail -n 1)
     [[ -z "$LAST_ERR" ]] && LAST_ERR="Check log file for details."
     HOST=$(hostname)
     send_extras "⚠️ Sync Failed ($MODE, job $JOB_ID) on $HOST" 15158332 \
@@ -236,6 +236,9 @@ send_discord_success() {
     local SRC="$1" DST="$2" MODE="$3" RUN_LOG="$4"
     local ITEMS TOTAL LIST SAFE HOST PAYLOAD
     ITEMS=$(grep -E "INFO[[:space:]]+: .*: (Copied|Deleted|Moved|Updated)" "$RUN_LOG" | sed -E 's/^.*INFO[[:space:]]+: (.*): (Copied|Deleted|Moved|Updated).*$/• [\2] \1/')
+    if [[ -z "$ITEMS" && "$SYNC_TOOL" == rsync ]]; then   # rsync's --itemize-changes lines: >f… copied, *deleting
+        ITEMS=$(grep -E '^([<>c]f[^ ]* |\*deleting +)' "$RUN_LOG" | sed -E 's/^\*deleting +(.*)$/• [Deleted] \1/; s/^[<>c]f[^ ]* +(.*)$/• [Copied] \1/')
+    fi
     [[ -z "$ITEMS" ]] && return
     TOTAL=$(printf '%s\n' "$ITEMS" | wc -l | tr -d ' ')
     LIST=$(printf '%s\n' "$ITEMS" | head -n 15)
@@ -269,7 +272,7 @@ is_remote() { [[ "$1" =~ ^[^/:]+: ]]; }
 
 @@MARKER_FUNCS@@
 # The recorded .sync marker must be on BOTH sides before anything runs.
-marker_word() { case "$1" in 1) echo "no .sync marker" ;; 2) echo ".sync marker LOST" ;; 3) echo ".sync marker REPLACED" ;; *) echo "ok" ;; esac; }
+marker_word() { case "$1" in 1) echo "no .sync marker" ;; 2) echo ".sync marker LOST" ;; 3) echo ".sync marker REPLACED" ;; 4) echo "couldn't check the .sync marker" ;; *) echo "ok" ;; esac; }
 
 # A global limit on rclone processes shared by every sync job (MAX_CONCURRENT_JOBS slots).
 acquire_slot() {
@@ -423,7 +426,7 @@ sync_worker() {
         fi
         if [ $EXIT_CODE -ne 0 ]; then
             log_msg "ERROR syncing ($SYNC_MODE) $SOURCE <-> $DEST (exit code $EXIT_CODE)"
-            grep -E "ERROR|Failed" "$RUN_LOG" | tail -n 3 >&2
+            grep -iE "ERROR|Failed" "$RUN_LOG" | tail -n 3 >&2
             send_discord_error "$SOURCE" "$DEST" "$SYNC_MODE" "$EXIT_CODE" "$RUN_LOG"
         else
             log_msg "Finished syncing ($SYNC_MODE) $SOURCE <-> $DEST"
@@ -511,6 +514,7 @@ case "$1" in
                 0) echo "OK        $P" ;;
                 1) echo "MISSING   $P"; RC=3 ;;
                 2) echo "LOST      $P  ($MARKER_INFO)"; RC=3 ;;
+                4) echo "UNREACHED $P  ($MARKER_INFO)"; RC=3 ;;
                 *) echo "REPLACED  $P  ($MARKER_INFO)"; RC=3 ;;
             esac
         done
@@ -602,7 +606,7 @@ for W in "${WATCH_LOCAL[@]}"; do WATCH_IDS+=("$(watch_id "$W")"); done
 # reading it ends and the script exits non-zero - systemd (Restart=always) then starts a fresh watcher.
 INW_ERR=$(mktemp)
 WATCH_START=$SECONDS
-exec 3< <(exec inotifywait -m -r -e modify,create,delete,move --exclude '/\.(sync|backupmanager-crumb\.json)$' --format '%w%f' "${WATCH_LOCAL[@]}" 2>"$INW_ERR")
+exec 3< <(exec inotifywait -m -r -e modify,create,delete,move --exclude "@@WATCH_EXCLUDE@@" --format '%w%f' "${WATCH_LOCAL[@]}" 2>"$INW_ERR")
 INW_PID=$!
 (
     while sleep 60; do
@@ -723,7 +727,7 @@ ROOT_SYNC_LOGS_DIR = Path("/var/log/backupmanager/sync")
 ROOT_SYNC_STATE_DIR = Path("/var/lib/backupmanager/root-sync")
 
 
-ROOT_RCLONE_CONFIG = ROOT_SYNC_STATE_DIR / "rclone.conf"
+ROOT_RCLONE_CONFIG = ROOT_SYNC_STATE_DIR / f"rclone-{os.getuid()}.conf"   # one per user (two users' never mix)
 ROOT_MARKER_PIN_DIR = ROOT_SYNC_STATE_DIR / "sync-markers"   # root-cron syncs' .sync marker records (readable by all)
 
 
@@ -745,6 +749,31 @@ def rclone_bin_version(path: str) -> tuple[int, ...] | None:
     rc, out = _run_quiet([path, "version"], timeout=15)
     m = re.search(r"rclone v?(\d+)\.(\d+)(?:\.(\d+))?", out) if rc == 0 else None
     return tuple(int(x or 0) for x in m.groups()) if m else None
+
+
+def root_written_foreign_folders(job: dict) -> list[str]:
+    """Local folders a root-scheduled sync writes and deletes in that aren't root's alone (a user's, or one others
+    may write to): anything running as that user could put a link there and aim root's writes elsewhere."""
+    sides = sync_dests(job) + ([job["source"]] if job.get("mode") == "bisync" else [])
+    out = []
+    for s in sides:
+        if is_rclone_remote(s) or is_ssh_location(s):
+            continue
+        p = os.path.expanduser(s)
+        while p and p != "/" and not os.path.exists(p):
+            p = os.path.dirname(p)
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        if st.st_uid != 0 or st.st_mode & 0o022:
+            import pwd
+            try:
+                who = pwd.getpwuid(st.st_uid).pw_name
+            except KeyError:
+                who = str(st.st_uid)
+            out.append(f"{s} (owned by {who})" if st.st_uid != 0 else f"{s} (others may write there)")
+    return out
 
 
 def install_root_rclone_config() -> tuple[bool, str]:
@@ -855,6 +884,20 @@ def _max_delete(job: dict, state: dict) -> int:
     return SYNC_MAX_DELETE_DEFAULT
 
 
+def watch_exclude_regex(job: dict) -> str:
+    """What the real-time watcher ignores: the markers, and the job's own logs, status, locks and state (a job
+    watching a folder that holds them — your home folder, say — would otherwise set itself off again and again)."""
+    d = sync_run_dirs(job)
+    own = [d["log"], d["lock"], d["status"], d["bisync"]]
+    if job.get("trigger") == "cron-root":   # (root's own folders only: root's scripts never name yours)
+        own.append(ROOT_MARKER_PIN_DIR)
+    else:
+        own += [MARKER_PIN_DIR, HOME / ".cache" / "rclone", CONFIG_DIR, SCRIPTS_DIR / "logs"]
+    ere = lambda s: re.sub(r"([.\[\]()*+?{}|^$\\])", r"\\\1", s)  # noqa: E731
+    dirs = "|".join(dict.fromkeys(ere(str(x).rstrip("/")) for x in own))
+    return f"/\\.(sync|backupmanager-crumb\\.json)$|^({dirs})(/|$)"
+
+
 def _owner_vals() -> dict[str, str]:
     import pwd
     try:
@@ -905,8 +948,9 @@ def render_sync_script(state: dict, job: dict) -> str:
         "CHECKIN_FN": ('ckin() { bm_outbox "" "" "" "$1"; return 0; }   # bm-checkin (sent on by the outbox)' if root
                        else checkin_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
                                          job.get("label") or job["id"])),
-        "OWNER_FN": (outbox_bash("sync", job["id"], "rsync job" if job.get("tool") == "rsync" else "Sync job")
-                     if root else ":"),
+        "WATCH_EXCLUDE": watch_exclude_regex(job),
+        "OWNER_FN": (outbox_bash("sync", job["id"], "rsync job" if job.get("tool") == "rsync" else "Sync job",
+                                 job.get("label") or job["id"]) if root else ":"),
         **_owner_vals(),
     }
     # root's runs keep their .sync marker records in root's own folder (never in yours)
@@ -1091,8 +1135,16 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
         pass
     trigger = job.get("trigger", "manual")
     script = sync_script_path(state, job)
-    notes = teardown_sync_job(old or job, keep_trigger=trigger, keep_script=script)
+    # everything that can say no is checked BEFORE the old setup is taken down: a refused save leaves the job
+    # running as it was (not unscheduled while the page still shows it scheduled)
     content = render_sync_script(state, job)
+    notes: list[str] = []
+    if trigger == "realtime":
+        problem = realtime_watch_problem(job, sync_timing(state, job, "bisync_poll_seconds"))
+        if problem:
+            return False, problem
+    if trigger in ("cron-user", "cron-root") and not valid_cron_expr(job.get("schedule", "0 * * * *")):
+        return False, f"'{job.get('schedule')}' isn't a valid cron schedule."
     if trigger == "cron-root":
         if job.get("tool") != "rsync":
             rb = shutil.which("rclone")
@@ -1111,6 +1163,9 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
             if root_rb and rb and root_rb != rb:
                 notes.append(f"root runs {root_rb}" + (f" (rclone {'.'.join(map(str, ver))})" if ver else "") +
                              f", not your {rb}")
+    notes = teardown_sync_job(old or job, keep_trigger=trigger, keep_script=script) + notes
+    if trigger == "cron-root":
+        if job.get("tool") != "rsync":
             ok, err = install_root_rclone_config()
             if not ok:
                 return False, f"Couldn't give root its own copy of the rclone config: {err}"

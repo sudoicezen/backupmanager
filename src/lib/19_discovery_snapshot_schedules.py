@@ -548,10 +548,13 @@ PREFIX="auto-{slug}-"
 KEEP={keep}
 MAX_DAYS={days}
 {ROOT_DIR_GUARD_BASH}
-bm_enter_root_dir "$DEST" 755 || exit 1   # from here on: names inside it only (./…), never a path through others' folders
+{outbox_bash("snapshot", job['name'], "Snapshot schedule")}
+snap_fail() {{ echo "$1"; bm_outbox "❌ Snapshot schedule {slug} failed on $(hostname)" 15158332 "$1" fail; exit 1; }}
+# from here on: names inside it only (./…), never a path through others' folders
+bm_enter_root_dir "$DEST" 755 || snap_fail "Can't use $DEST safely: it must be a folder only root can change (see the log)"
 if [[ "$1" != "--prune-only" ]]; then
     NAME="${{PREFIX}}$(date +%Y-%m-%d_%H%M%S)"
-    btrfs subvolume snapshot -r "$SRC" "./$NAME" || {{ echo "Snapshot of $SRC failed"; exit 1; }}
+    btrfs subvolume snapshot -r "$SRC" "./$NAME" || snap_fail "Snapshot of $SRC failed"
 fi
 NOW=$(date +%s)
 # names carry the timestamp, so sorting by name = oldest first
@@ -572,17 +575,35 @@ done
 
 
 ROOT_DIR_GUARD_BASH = r"""bm_enter_root_dir() {   # bm_enter_root_dir DIR MODE: work only inside a folder that only root can change
+    local WANT
     [[ -L "$1" ]] && { echo "$1 is a link — refusing to work through it"; return 1; }
-    mkdir -p -m "$2" -- "$1" || return 1
+    WANT=$(realpath -m -- "$1") || return 1
+    if [[ ! -e "$1" ]]; then mkdir -p -m "$2" -- "$1" || return 1; fi
     cd -P -- "$1" || return 1
-    # (a folder your user owns, or one others may write to, could hold links that aim root's deletes elsewhere)
+    # where it really is now (a folder swapped for a link meanwhile lands somewhere else: refused)
+    [[ "$(pwd -P)" == "$WANT" ]] || { echo "$1 changed while it was opened — refusing"; return 1; }
+    # (a folder your user owns, or one others may write to, could hold links that aim root's deletes elsewhere;
+    # an existing folder's permissions are never changed here)
     [[ "$(stat -c %u .)" == 0 ]] || { echo "$1 isn't root's own folder — make it root's (sudo chown root: $1) or pick another"; return 1; }
-    chmod go-w . 2>/dev/null
-    [[ -z "$(find . -maxdepth 0 -perm /022)" ]] || { echo "others may write in $1 — refusing"; return 1; }
+    [[ -z "$(find . -maxdepth 0 -perm /022)" ]] || { echo "others may write in $1 — make it writable by root only (sudo chmod go-w $1)"; return 1; }
 }"""
 
 
 def generate_snapshot_job(job: dict) -> tuple[bool, str]:
+    if job.get("fs") == "btrfs" and job.get("dest_dir"):
+        # its runs work only in a folder only root can change: said now, not by a schedule that quietly stops
+        try:
+            st = os.lstat(job["dest_dir"])
+            if os.path.islink(job["dest_dir"]) or st.st_uid != 0 or st.st_mode & 0o022:
+                return False, (f"{job['dest_dir']} must be a folder only root can change (root deletes old snapshots "
+                               f"there). Make it root's: sudo chown root: {job['dest_dir']} && sudo chmod go-w "
+                               f"{job['dest_dir']} — or pick another folder (one that doesn't exist yet is made "
+                               "for you).")
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+        install_outbox()   # a failed run sends an alert (📮 outbox)
     job.setdefault("unit_base", f"backupmanager-snap-{job['name']}")
     base = snapshot_unit_base(job)
     script_dest = _snapshot_lib_dir(base) / f"{base}.sh"

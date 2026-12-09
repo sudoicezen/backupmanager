@@ -94,13 +94,16 @@ class Redactor:
     # (a quoted value: escaped quotes inside count, and one cut off before its closing quote — a line shortened
     # for the log — is hidden up to the end of the line)
     KV_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z][\w-]{0,60})(['\"]?\s*[=:]\s*)"
-                       r"(\"(?:[^\"\\\n]|\\.){3,500}\"?|'[^'\n]{3,500}'?|[^\s'\",;]{3,})")
+                       # (unquoted: runs through , and ; unless they start the next name=value)
+                       r"(\"(?:[^\"\\\n]|\\.){2,500}\"?|'[^'\n]{2,500}'?|(?:[^\s'\",;]|[,;](?![A-Za-z][\w-]{0,60}=)){2,})")
 
     @classmethod
     def secret_name(cls, name: str) -> bool:
         """Does a setting's name say its value is secret? Split at _ and -; a part counts when it is (or ends in) a
         secret word: password2, PGPASSWORD, ADMINPASS, API_KEYS, TOKENS… — but key_file / password_file (paths)
         and StrictHostKeyChecking don't."""
+        if name.upper() in ("PWD", "OLDPWD"):   # the working folder (sudo's journal lines), not a password
+            return False
         parts = [re.sub(r"\d+$", "", p) for p in re.split(r"[_-]+", name.lower()) if p]
         if not parts or parts[-1] in cls.SAFE_LAST:
             return False
@@ -127,6 +130,9 @@ class Redactor:
         """A long run without spaces: a key / token when it looks random (a long piece, or upper + lower case + digits
         mixed in one piece) — not a path or a unit name made of words (backupmanager-replicate-photos.sh)."""
         pieces = [p for p in re.split(r"[/._=+-]+", m.group(0)) if p]
+        if "/" in m.group(0):   # a path: only a random-looking piece goes, the folder names around it stay
+            return re.sub(r"[A-Za-z0-9]{21,}", lambda q: "<secret>" if re.search(r"\d", q.group(0)) and
+                          re.search(r"[A-Za-z]", q.group(0)) else q.group(0), m.group(0))
         if m.start() > 0 and m.string[m.start() - 1] in "/~":
             # part of a path: folder names like Expansion5TB or Thesis2024 aren't keys — only a very long piece is
             return "<secret>" if any(len(p) > 20 and re.search(r"\d", p) and re.search(r"[A-Za-z]", p)
@@ -151,9 +157,13 @@ class Redactor:
         # secrets first
         t = re.sub(r"https://(?:\w+\.)?discord(?:app)?\.com/api/webhooks/\S+", "<discord-webhook>", t)
         # user:password@ in any address (https, rest, postgres, mailtos, smb…)
-        t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{1,64}):([^@\s/]{1,200})@", r"\1<login>@", t)
+        t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{1,64}):([^@\s]{1,200})@", r"\1<login>@", t)
         # a user name alone in an address (sftp://bob@nas, rest:https://bob@host:8000/)
         t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@<]{1,64})@", r"\1<login>@", t)
+        # "NAME=value with spaces" in quotes (systemd Environment=, docker -e): the value up to the closing quote
+        t = re.sub(r"([\"'])([A-Za-z][\w-]{0,60})=([^\"'\n]*)\1",
+                   lambda m: f"{m.group(1)}{m.group(2)}=<hidden>{m.group(1)}" if self.secret_name(m.group(2))
+                   else m.group(0), t)
         # key=value, key: value and JSON-style "key": "value"
         t = re.sub(r"(?i)\b(bearer|basic|token|digest)\s+[A-Za-z0-9._~+/=-]{8,}", r"\1 <hidden>", t)
         # YAML / prose "password: correct horse battery staple": the whole rest of the line
@@ -174,12 +184,13 @@ class Redactor:
         t = re.sub(r"(--password-command|--passcommand)(\s+)(?:'[^'\n]*'|\"[^\"\n]*\"|\S+)", r"\1\2<hidden>", t)
         t = re.sub(r"(?i)\b(AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|B2_ACCOUNT_KEY|B2_ACCOUNT_ID|RESTIC_PASSWORD|"
                    r"BORG_PASSPHRASE|KOPIA_PASSWORD|RCLONE_CONFIG_PASS|AZURE_ACCOUNT_KEY)(\s*[=:]\s*)"
-                   r"(?:'[^']*'|\"[^\"]*\"|\S+)", r"\1\2<hidden>", t)
+                   r"(?:'[^']*'|\"[^\"]*\"|[^\s'\"]+)", r"\1\2<hidden>", t)
         t = re.sub(r"\b[A-Za-z0-9+/_-]{32,}={0,2}(?![\w=])", self._token, t)
         t = re.sub(r"\bssh-(?:ed25519|rsa|ecdsa)[^\n]*", "<ssh-public-key>", t)
+        units = r"(?:service|timer|socket|mount|automount|path|target|slice|scope|swap|device)"
         t = re.sub(r"(?<![\w.+-])[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){0,8}\.[a-z]{2,}\b",
-                   lambda m: self.ph("email", m.group(0)), t)
-        t = re.sub(r"(?<![<\w/])([A-Za-z_][\w.-]{0,31})@(?=[\w<\[])", "<login>@", t)   # (not pool/dataset@snap)   # user@host in addresses
+                   lambda m: m.group(0) if re.search(rf"\.{units}$", m.group(0)) else self.ph("email", m.group(0)), t)
+        t = re.sub(rf"(?<![<\w/])([A-Za-z_][\w.-]{{0,31}})@(?=[\w<\[])(?![\w.-]*\.{units}\b)", "<login>@", t)   # (not pool/dataset@snap)   # user@host in addresses
         # where things are: addresses, names, buckets
         # bounded groups (no runaway backtracking on long hex:colon runs); an IPv4 tail (::ffff:10.1.2.3) included
         t = re.sub(r"(?<![\w:.])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f]{0,4})(?![\w:])",

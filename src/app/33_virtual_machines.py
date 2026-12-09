@@ -195,12 +195,17 @@
             if p["kind"] == "restic":
                 rep = next((x for x in restic_repos(p["job"]) if not x.get("disabled")), restic_repos(p["job"])[0])
                 q = shlex.quote
-                fetch = [f"mkdir -p \"$R\""]
+                snap = v["snap"].strip() or "latest"
+                # restic runs as you (only copying the disks back needs root); the login file comes after the
+                # address, so a rest-server login in it is kept; 'latest' = this job's newest backup from here
+                fetch = [f"mkdir -p \"$R\"",
+                         f"export RESTIC_REPOSITORY={q(rep['repo'])} RESTIC_PASSWORD_FILE="
+                         f"{q(rep.get('password_file') or p['job'].get('password_file', ''))}"]
                 if rep.get("env_file"):
                     fetch.append(f"set -a; . {q(os.path.expanduser(rep['env_file']))}; set +a")
-                fetch += [f"export RESTIC_REPOSITORY={q(rep['repo'])} RESTIC_PASSWORD_FILE="
-                          f"{q(rep.get('password_file') or p['job'].get('password_file', ''))}",
-                          f"sudo -E restic restore {q(v['snap'].strip() or 'latest')} --target \"$R\" " +
+                filt = (f" --tag {q(rep.get('tag') or job_tag(p['job']))} --host \"$(hostname)\""
+                        if snap == "latest" else "")
+                fetch += [f"restic restore {q(snap)}{filt} --target \"$R\" " +
                           " ".join(f"--include {q(x)}" for x in disks + [xml])]
             text = vm_restore_script(r["name"], disks, xml, into, r.get("uri") or VM_URI, fetch)
             SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)

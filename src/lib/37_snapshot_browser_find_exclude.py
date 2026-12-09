@@ -41,7 +41,10 @@ def snap_list(ctx: dict) -> tuple[list[dict] | None, str]:
             sn["size"] = (sn.get("summary") or {}).get("total_bytes_processed")
         return sorted(snaps, key=lambda x: x.get("time", ""), reverse=True), ""
     if kind == "borg":
-        res = subprocess.run(["borg", "list", "--json"], capture_output=True, text=True, env=_ctx_env(ctx), timeout=600)
+        # this job's archives only (<prefix>-<date>): a repository can be shared by several jobs
+        glob = ["--glob-archives", f"{ctx['prefix']}-*"] if ctx.get("prefix") else []
+        res = subprocess.run(["borg", "list", "--json", *glob], capture_output=True, text=True, env=_ctx_env(ctx),
+                             timeout=600)
         try:
             arcs = json.loads(res.stdout).get("archives", []) if res.returncode == 0 else None
         except ValueError:

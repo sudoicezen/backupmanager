@@ -159,14 +159,29 @@ def fstab_backups() -> list[Path]:
     return sorted(FSTAB_PATH.parent.glob("fstab.bak-backupmanager-*"), reverse=True)
 
 
-def apply_fstab(new_text: str, based_on: str | None = None) -> tuple[bool, str]:
+def read_fstab() -> str | None:
+    """/etc/fstab's text (with sudo when it's not readable by you — some hardened systems); None = couldn't read."""
+    try:
+        return FSTAB_PATH.read_text()
+    except OSError:
+        r = subprocess.run(["sudo", "-n", "cat", str(FSTAB_PATH)], capture_output=True, text=True)
+        return r.stdout if r.returncode == 0 else None
+
+
+def apply_fstab(new_text: str, based_on: str | None = None, whole_file: bool = False) -> tuple[bool, str]:
     """Verify, back up, install, prune old backups, daemon-reload. Needs cached sudo.
     based_on: the fstab the edit was made from — if /etc/fstab changed since, nothing is written (the edit would
     undo those changes)."""
-    try:
-        current = FSTAB_PATH.read_text()
-    except OSError:
-        current = None
+    current = read_fstab()
+    if current is None:
+        return False, "Couldn't read /etc/fstab, so nothing was written (an edit can't be made safely without it)."
+    # a safety net: an edit adds, changes or removes ONE entry — never most of the file (an edit made from an
+    # empty or unreadable copy would otherwise wipe every other mount)
+    entries = lambda s: [ln.strip() for ln in s.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]  # noqa: E731
+    gone = [ln for ln in entries(current) if ln not in entries(new_text)]
+    if len(gone) > 1 and not whole_file:   # (whole_file: putting a saved copy back)
+        return False, (f"This change would remove {len(gone)} lines of /etc/fstab at once, so nothing was written "
+                       "(an edit changes one entry). Reload the page and make the change again.")
     if based_on is not None and current is not None and current != based_on:
         return False, ("/etc/fstab changed since this page read it (another change here, or outside backupmanager), "
                        "so nothing was written — your edit would have undone that. The page shows the current file "

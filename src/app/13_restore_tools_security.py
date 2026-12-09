@@ -208,9 +208,18 @@
 
     @work(thread=True, exclusive=True, group="stack-restore")
     def _stack_restore_plan(self, s, cli, compose, folders, kind, job, ctx, snap) -> None:
-        srcs = [os.path.realpath(os.path.expanduser(x)) for x in job_sources(job)]
-        covered = [f for f in folders if any(f == x or f.startswith(x.rstrip("/") + "/") for x in srcs)]
-        missing = [f for f in folders if f not in covered]
+        # the backup holds each source as it was written (~/stacks/app — even when ~/stacks is a link): a folder
+        # is restored under that name, or restic / borg would find nothing to restore and still report success
+        written = [os.path.expanduser(x).rstrip("/") for x in job_sources(job)]
+        srcs = [(os.path.realpath(w), w) for w in written]
+
+        def as_backed_up(f: str) -> str | None:
+            for real, w in srcs:
+                if f == real or f.startswith(real.rstrip("/") + "/"):
+                    return w + f[len(real):]
+            return None
+        covered = [as_backed_up(f) for f in folders if as_backed_up(f)]
+        missing = [f for f in folders if not as_backed_up(f)]
         names = {c["name"]: c.get("labels", {}).get("com.docker.compose.service", "") for c in s.get("containers") or []}
         dbs = []
         for k, j, st in db_dump_steps(self.state):
@@ -519,15 +528,18 @@
                 log.append("✅ password changed")
             if kind == "backrest":
                 stamp = time.strftime('%Y%m%d-%H%M%S')
-                plans = [j2 for j2 in self.state.get("backrest_jobs", []) if j2.get("uri") == job["uri"]]
+                # every destination on this repository — also ones merged into another plan (each has its own
+                # password file)
+                plans = [d2 for j2 in self.state.get("backrest_jobs", []) for d2 in br_dests(j2)
+                         if d2.get("uri") == job["uri"]]
                 for j2 in plans:
                     f2 = Path(str(BR_SECRET_DIR / j2["name"]) + ".pass")
                     subprocess.run(["sudo", "-n", "cp", "-p", str(f2), f"{f2}.old-{stamp}"], capture_output=True)
                     ok2, err2 = _sudo_install_bytes((new + "\n").encode(), f2, 0o600)
                     log.append(f"✅ password file updated: {f2}" if ok2 else f"❌ {f2}: {err2}")
                 log_activity("Security", f"Password changed for {_no_login(r['repo'])} ({job_title(kind, job)})")
-                return done(True, (f"New password for {r['repo']}:\n\n    {new}\n\nSave it NOW (password manager or "
-                                   "paper).\n" if show else f"{r['repo']} now uses your new password.\n") +
+                return done(True, (f"New password for {_no_login(r['repo'])}:\n\n    {new}\n\nSave it NOW (password "
+                                   "manager or paper).\n" if show else f"{_no_login(r['repo'])} now uses your new password.\n") +
                             (f"{len(plans)} migrated plan(s) on this repository use it now. " if len(plans) > 1 else "") +
                             ("Backrest itself still has the OLD password — it keeps working, since the old one "
                              "wasn't removed. " if not drop else

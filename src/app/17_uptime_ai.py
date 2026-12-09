@@ -106,12 +106,14 @@
                 st = ws.setdefault(m["id"], {})
                 st["last_check"], st["detail"], st["ms"] = now, detail, ms
                 if up:
-                    st.setdefault("up_since", now)
-                    if st.get("status") != "down":
-                        st["status"] = "up"
+                    if st.get("status") != "down":   # (a monitor that's down stays down until the background
+                        st["status"] = "up"         # check says it's back — and its down time keeps counting)
+                        st.setdefault("up_since", now)
+                        st.pop("down_since", None)
                 elif st.get("status") not in ("down",):
                     st["status"] = "pending"
                     st.setdefault("down_since", now)
+                    st.pop("up_since", None)
             _save_watch_state(ws)
             self.call_from_thread(self._up_refresh)
             self.call_from_thread(self.set_status, "🚦 Checked. (Alerts come from the background checks, after the "

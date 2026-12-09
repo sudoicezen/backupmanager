@@ -309,12 +309,7 @@ bm_mkdir() {   # made as the owner of the nearest folder above it that exists
     bm_in "${P:-/}" mkdir -p -- "$1"
 }
 bm_keep() {   # bm_keep DIR PREFIX SUFFIX N: only the newest N dumps stay
-    bm_in "$1" sh -c 'ls -1t -- "$1/$2"*"$3" 2>/dev/null | tail -n +"$4" | xargs -r -d "
-" rm -f --' sh "$1" "$2" "$3" "$(( $4 + 1 ))"
-}
-bm_real_file() {   # a database file read by root: the file itself, not a link (that could point at root's files)
-    [[ ! -L "$1" && "$(realpath -e -- "$1" 2>/dev/null)" == "$1" ]] && return 0
-    echo "    $1 is (or goes through) a link: give its real path in the step"; return 1
+    bm_in "$1" sh -c 'ls -1t -- "$1/$2"*"$3" 2>/dev/null | tail -n +"$4" | xargs -r rm -f --' sh "$1" "$2" "$3" "$(( $4 + 1 ))"
 }"""
 
 
@@ -382,14 +377,24 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
             c_cli = cli or "docker"
             # (working copies go to a private temporary folder; only the finished dump goes into the folder)
             if st["type"] == "sqlite":   # a consistent copy while the program keeps using the database
-                make = (f"bm_real_file {q(st['path'])} && T=$(mktemp -d) && "
-                        f"python3 -c 'import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); d=sqlite3.connect(sys.argv[2]); "
-                        f"s.backup(d); d.close()' {q(st['path'])} \"$T/db\" && gzip -c \"$T/db\" | bm_put \"$OUT\" \"$F.part\"; "
-                        f"R=$?; rm -rf -- \"${{T:?}}\"; [ $R = 0 ]")
+                # read as the owner of the database's folder (as root, its -wal / -shm side files can't be aimed
+                # elsewhere by a link, and root never reads a file through a link someone put there)
+                copy = ("T=$(mktemp -d) || exit 1; python3 -c 'import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); "
+                        "d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close()' \"$1\" \"$T/db\" && gzip -c \"$T/db\"; "
+                        "R=$?; rm -rf -- \"$T\"; exit $R")
+                make = (f"bm_in {q(os.path.dirname(st['path']) or '/')} sh -c {q(copy)} sh {q(st['path'])} | "
+                        f"bm_put \"$OUT\" \"$F.part\"")
             elif st["type"] == "mongodb":
-                make = (f"{c_cli} exec {q(st['container'])} sh -c " + q(
-                    'exec mongodump --archive --gzip ${MONGO_INITDB_ROOT_USERNAME:+--username="$MONGO_INITDB_ROOT_USERNAME" '
-                    '--password="$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase=admin}') + " | bm_put \"$OUT\" \"$F.part\"")
+                # the password through a file inside the container (newer tools: --config), so it isn't on the
+                # dump's command line for the whole dump (`ps` on this computer shows a container's processes too)
+                mongo = ('f=""; if [ -n "$MONGO_INITDB_ROOT_USERNAME" ] && mongodump --help 2>&1 | grep -q -e --config; then '
+                         'f=$(mktemp) && chmod 600 "$f" && printf "password: \\"%s\\"\\n" '
+                         '"$(printf %s "$MONGO_INITDB_ROOT_PASSWORD" | sed \'s/[\\\\"]/\\\\&/g\')" > "$f" || f=""; fi; '
+                         'if [ -n "$f" ]; then mongodump --archive --gzip --username="$MONGO_INITDB_ROOT_USERNAME" '
+                         '--config="$f" --authenticationDatabase=admin; r=$?; rm -f "$f"; exit $r; fi; '
+                         'exec mongodump --archive --gzip ${MONGO_INITDB_ROOT_USERNAME:+--username="$MONGO_INITDB_ROOT_USERNAME" '
+                         '--password="$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase=admin}')
+                make = f"{c_cli} exec {q(st['container'])} sh -c {q(mongo)} | bm_put \"$OUT\" \"$F.part\""
             else:
                 make = (f"T=$(mktemp -d) && {c_cli} exec {q(st['container'])} redis-cli SAVE >/dev/null && "
                         f"{c_cli} cp {q(st['container'] + ':' + st.get('rdb', '/data/dump.rdb'))} \"$T/rdb\" && "
@@ -590,7 +595,8 @@ def check_script(kind: str, job: dict, state: dict) -> str:
              [f"WEBHOOK={job_webhook_bash(state, job)}",
               bm_tag_bash("Repository check", f"{kind} {job['name']}"),
               "notify() { [ -z \"$WEBHOOK\" ] && return 0; command -v curl >/dev/null || return 0;",
-              "  curl -s --proto =https --proto-redir =https -m 20 -H 'Content-Type: application/json' -X POST \"$WEBHOOK\" "
+              "  curl -s --proto =https --proto-redir =https -m 20 -H 'Content-Type: application/json' -X POST "
+              "-K <(printf 'url = \"%s\"\\n' \"$WEBHOOK\") "
               "-d \"$(bm_tag \"{\\\"embeds\\\":[{\\\"title\\\":\\\"$1\\\",\\\"description\\\":\\\"$2\\\",\\\"color\\\":15158332}]}\")\" "
               ">/dev/null 2>&1; }"])
     head = [
@@ -619,7 +625,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
             show = _no_login(d["uri"])
             body += [f"echo; echo {q('>>> ' + show)}",
                      "if (",
-                     f"    export RESTIC_REPOSITORY={q(d['uri'])} RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')} "
+                     f"    export RESTIC_REPOSITORY={br_repo_bash(d)} RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')} "
                      f"RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}",
                      "    unset RCLONE_CONFIG",
                      f"    if [ -f {q(str(secret) + '.env')} ]; then set -a; . {q(str(secret) + '.env')}; set +a; fi",
@@ -644,8 +650,10 @@ def check_script(kind: str, job: dict, state: dict) -> str:
             env = (f"RESTIC_REPOSITORY={q(repo)}" if not envf.get(repo) else 'RESTIC_REPOSITORY="$RESTIC_REPOSITORY"') \
                 + (f" RESTIC_PASSWORD_FILE={q(pf)}" if pf else "")
             rflags = " ".join(q(f) for f in job.get("repo_flags", [])) if kind == "backrest" else ""
-            body.append(stale_unlock_bash(str(unlock_flag_path(kind, job)), f"env {env} restic {rflags}".rstrip()))
-            cmd = f"env {env} restic {rflags} check".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
+            # exported in this repository's subshell (an `env NAME=…` command would show a login address in `ps`)
+            body.append(f"export {env}")
+            body.append(stale_unlock_bash(str(unlock_flag_path(kind, job)), f"restic {rflags}".rstrip()))
+            cmd = f"restic {rflags} check".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
         elif kind == "borg":
             benv = (f"env BORG_REPO={q(repo)} BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf or ''))} "
                     f"BORG_RSH='ssh -o BatchMode=yes' BORG_RELOCATED_REPO_ACCESS_IS_OK=yes")

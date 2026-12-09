@@ -59,9 +59,13 @@ def fh_secret_path(path: str) -> bool:
     """Passwords, logins, keys and root's private copies: never copied into the history (it lives in your home
     folder and goes into config backups — a root-only secret would end up readable by your user)."""
     p = str(path)
-    dirs = (BR_SECRET_DIR, CRED_DIR, ROOT_REP_DIR, WG_DIR, ROOT_SYNC_STATE_DIR, OUTBOX_BASE)
+    # (/etc/wireguard written out: WG_DIR lives in a module that may not be installed)
+    dirs = (BR_SECRET_DIR, CRED_DIR, ROOT_REP_DIR, Path("/etc/wireguard"), ROOT_SYNC_STATE_DIR, OUTBOX_BASE)
+    name = os.path.basename(p)
     return any(p.startswith(str(d).rstrip("/") + "/") for d in dirs) or \
-        p.endswith((".pass", ".env", ".cred", ".key", ".repo", ".psk", ".rclone.conf"))
+        p.endswith((".pass", ".env", ".cred", ".key", ".repo", ".psk", ".rclone.conf")) or \
+        (name == "rclone.conf" and not p.startswith(str(HOME).rstrip("/") + "/")) or \
+        (p.startswith(str(ROOT_LIB_DIR).rstrip("/") + "/") and "backrest" in name)   # (older ones held logins)
 
 
 def fh_load() -> dict:

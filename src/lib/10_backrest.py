@@ -352,7 +352,7 @@ def br_script(job: dict) -> str:
         d_paths = " ".join(q(x) for x in (br_live_paths(d) if d_real else d.get("paths") or []))
         secret = BR_SECRET_DIR / d["name"]
         keep = " ".join(f"--{k} {int(v)}" for k, v in (d.get("retention") or {}).items())
-        cases.append(f"""    {i}) export RESTIC_REPOSITORY={q(d['uri'])}
+        cases.append(f"""    {i}) export RESTIC_REPOSITORY={br_repo_bash(d)}
        export RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')}
        unset RCLONE_CONFIG
        [ -n "${{BM_ENV_SET:-}}" ] && unset $BM_ENV_SET   # the last destination's login settings don't carry over
@@ -383,7 +383,7 @@ def br_script(job: dict) -> str:
 # Same repository, password, host name and tags as Backrest, and the same snapshot paths: the real
 # folders are shown at Backrest's container paths in a private mount namespace that exists only for
 # the backup, so restic continues Backrest's history incrementally (nothing is uploaded twice).
-# Destinations: {len(dests)} — {'; '.join(d['uri'] for d in dests)}
+# Destinations: {len(dests)} — {'; '.join(_no_login(d['uri']) for d in dests)}
 # Usage: {base}.sh [--dry-run | --snapshots | --prune | --restore SNAPSHOT TARGET [INCLUDE]]
 #        (BM_DEST=N picks destination N, counted from 0, for --snapshots / --prune / --restore)
 set -o pipefail
@@ -548,6 +548,12 @@ def br_repo_file(d: dict) -> str:
     can name the file (RESTIC_REPOSITORY_FILE) instead of putting the password on their command line. "" = none."""
     uri = d.get("uri", "")
     return str(BR_SECRET_DIR / f"{d['name']}.repo") if _no_login(uri) != uri else ""
+
+
+def br_repo_bash(d: dict) -> str:
+    """A destination's address for a root script: one with a login in it is read from root's private copy when the
+    script runs (the script itself never holds the password — copies of it end up in places like file history)."""
+    return f'"$(cat {shlex.quote(br_repo_file(d))})"' if br_repo_file(d) else shlex.quote(d["uri"])
 
 
 def br_root_copies(job: dict) -> list[tuple[bytes, Path]]:

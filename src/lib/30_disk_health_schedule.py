@@ -135,7 +135,7 @@ TEXT=$(printf '%s\\n' "${{MSG[@]}}" | head -c 1800)
 SENT=0
 # handed to your backupmanager (📮 outbox): it sends it on as you — Discord and the other services — and keeps
 # trying for two days if they can't be reached
-bm_outbox "🩺 Disk health problem on $(hostname)" 15158332 "$TEXT" && [ -n "$(ls -A "$BM_OUTBOX" 2>/dev/null)" ] && SENT=1
+bm_outbox "🩺 Disk health problem on $(hostname)" 15158332 "$TEXT" && SENT=1
 # remembered once it's handed over (not handed over — no outbox yet: tried again tomorrow)
 if [ "$SENT" = 1 ]; then echo "$SIG" > "$STATE/disk-health.sig"; else printf '%s\\n' "${{MSG[@]}}"; exit 1; fi
 """

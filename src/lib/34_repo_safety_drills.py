@@ -211,7 +211,10 @@ def _drill_ctxs(state: dict, kind: str, name: str) -> tuple[dict | None, list[di
             copy = i > 0 and r.get("mode") == "copy" and not repos[0].get("disabled")   # holds repository 1's snapshots
             out.append({"kind": "restic", "repo": r["repo"], "pass_file": r["password_file"], "sudo": False,
                         "env": read_env_file(r.get("env_file", "")), "env_file": r.get("env_file", ""), "flags": [],
-                        "filter": ["--tag", tags[0] if copy else tags[i]], "maps": []})
+                        # this computer's backups of this job only (a repository shared with other computers or
+                        # jobs: their newest backup isn't a test of this one)
+                        "filter": ["--tag", tags[0] if copy else tags[i], "--host", socket.gethostname()],
+                        "maps": []})
     else:
         job = next((j for j in state.get("backup_jobs", []) if j["name"] == name and j.get("engine") == kind), None)
         if not job:
@@ -234,6 +237,7 @@ def _drill_ctxs(state: dict, kind: str, name: str) -> tuple[dict | None, list[di
                 envd = {"KOPIA_CONFIG_PATH": str(kopia_config_path(job, r["repo"])), "KOPIA_PASSWORD": pw,
                         "KOPIA_CHECK_FOR_UPDATES": "false"}
             out.append({"kind": kind, "repo": r["repo"], "pass_file": r.get("password_file", ""), "envd": envd,
+                        "prefix": r.get("tag") or job["name"],   # (borg: this job's archives only — as the script names them)
                         "script": str(backup_script_path(kind, job["name"])), "repo_index": i + 1, "sources": srcs,
                         "tar_base": os.path.dirname(srcs[0]) if len(srcs) == 1 else "/", "maps": []})
     if not (job.get("drill") or {}).get("all_dests", True):

@@ -72,7 +72,7 @@ def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, origi
         base = tar_snap_base(ctx, snap["id"])
         member = os.path.relpath(path, base) if path else ""
         dest = base if original else os.path.join(target, base.lstrip("/"))
-        keep = " --keep-old-files" if overwrite == "never" else ""
+        keep = " --skip-old-files" if overwrite == "never" else ""   # (--keep-old-files would count each one as an error)
         return ["sh", "-c", f"mkdir -p {q(dest)} && " + _tar_pipeline(ctx, snap["id"]) +
                 f" | tar -x{keep} -C {q(dest)} -f -" + (f" {q(member)}" if member else "")], env
     raise ValueError(kind)

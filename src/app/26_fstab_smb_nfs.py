@@ -3,8 +3,8 @@
         try:
             self.fstab_text = FSTAB_PATH.read_text()
         except OSError as e:
-            self.fstab_text = ""
-            self.set_status(f"⚠️ Can't read /etc/fstab: {e.strerror or e}")
+            self.fstab_text = ""   # (shown empty; a save is refused — apply_fstab reads it again itself)
+            self.set_status(f"⚠️ Can't read /etc/fstab: {e.strerror or e} — changes here are refused until it can be read")
         self.fstab_entries = parse_fstab(self.fstab_text)
         mounted = mounted_targets()
         t = self.query_one("#fs-table", DataTable)
@@ -41,7 +41,7 @@
         return e["file"] in SYSTEM_MOUNTPOINTS or e["type"] == "swap"
 
     def _fs_save(self, new_text: str, done_msg: str, mount_after: dict | None = None,
-                 based_on: str | None = None, after=None) -> None:
+                 based_on: str | None = None, after=None, whole_file: bool = False) -> None:
         """based_on: the fstab text the edit was made from (default: what this page last read). after: run once this
         very save went through (never by a later one: a cancelled step mustn't happen on the next save)."""
         if not self._prime_sudo():
@@ -50,12 +50,12 @@
         self.set_status("⏳ Checking and saving /etc/fstab…")
         if based_on is None:
             based_on = getattr(self, "fstab_text", None) or None
-        self._fs_save_worker(new_text, done_msg, mount_after, based_on, after)
+        self._fs_save_worker(new_text, done_msg, mount_after, based_on, after, whole_file)
 
     @work(thread=True, group="fstab")
     def _fs_save_worker(self, new_text: str, done_msg: str, mount_after: dict | None,
-                        based_on: str | None = None, after=None) -> None:
-        ok, msg = apply_fstab(new_text, based_on)
+                        based_on: str | None = None, after=None, whole_file: bool = False) -> None:
+        ok, msg = apply_fstab(new_text, based_on, whole_file)
         mmsg = ""
         if ok and mount_after:
             mok, mmsg = mount_entry_now(mount_after)
@@ -291,7 +291,7 @@
         if cred is not None:
             data = cifs_credentials_text(x["user"], x["password"], x.get("domain", "")).encode()
             try:
-                in_use = str(cred) in FSTAB_PATH.read_text()
+                in_use = str(cred) in (read_fstab() or "")
             except OSError:
                 in_use = False
             if in_use:   # another mount already uses this login file: changing it would change that one's login
@@ -319,7 +319,10 @@
             if not ok:
                 self.call_from_thread(self._fs_saved, False, f"Couldn't write {cred}: {err}", "", "")
                 return
-        base = FSTAB_PATH.read_text()
+        base = read_fstab()
+        if base is None:
+            self.call_from_thread(self._fs_saved, False, "Couldn't read /etc/fstab — nothing was changed.", "", "")
+            return
         text = fstab_with(base, entry)
         ok, msg = apply_fstab(text, base)
         mmsg = ""
@@ -498,7 +501,7 @@
             except OSError as ex:
                 self.set_status(f"⚠️ Can't read {v['bak']}: {ex.strerror or ex}")
                 return
-            self._fs_save(text, f"Restored {Path(v['bak']).name}.")
+            self._fs_save(text, f"Restored {Path(v['bak']).name}.", whole_file=True)
 
         self.push_screen(FormModal("🕘 Restore an fstab backup", fields, "Restore", "warning", agree=True), go)
 
@@ -689,7 +692,8 @@
         if new_share and chmod and (new_share.get("guest") or new_share.get("anon_ro")):
             steps.append(["sudo", "chmod", "-R", "o+rX", new_share["path"]])
         if new_share and open_fw:
-            steps += firewall_steps(fw, "samba", ["445/tcp", "139/tcp"], new_share.get("hosts_allow", "").split(" ")[0])
+            # one rule per allowed network (only networks: a name or '*' would mean opening it to everyone)
+            steps += share_firewall_steps(fw, "samba", ["445/tcp", "139/tcp"], new_share.get("hosts_allow", ""))
         svc = smb_service()
         steps += [["sudo", "systemctl", "enable", "--now", svc], ["sudo", "systemctl", "reload-or-restart", svc]]
         if new_share and new_share.get("users"):
@@ -980,8 +984,7 @@
                       f"if [ -f {f}.prev ]; then sudo mv -f {f}.prev {f}; else sudo rm -f {f}; fi; "
                       f"sudo exportfs -ra; exit 1; fi; sudo rm -f {f}.prev; echo; sudo exportfs -v"])
         if new_ex and open_fw:
-            sub = new_ex["clients"].split()[0] if "/" in new_ex["clients"].split()[0] else ""
-            steps += firewall_steps(fw, "nfs", ["2049/tcp"], sub)
+            steps += share_firewall_steps(fw, "nfs", ["2049/tcp"], new_ex["clients"])
         return steps, [tmp]
 
     def _nfs_review(self, ex: dict, existing: dict | None, open_fw: bool, fw: str) -> None:

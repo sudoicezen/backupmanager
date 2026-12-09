@@ -56,8 +56,12 @@ def watch_check(m: dict) -> tuple[bool, str, float | None]:
             try:
                 with urllib.request.urlopen(req, timeout=float(m.get("timeout") or 15), context=ctx) as r:
                     code, body = r.status, r.read(512_000).decode("utf-8", "replace")
-            except urllib.error.HTTPError as e:
-                code, body = e.code, ""
+            except urllib.error.HTTPError as e:   # (a 401 / 404 that counts as OK still has a page to look in)
+                code = e.code
+                try:
+                    body = e.read(512_000).decode("utf-8", "replace")
+                except Exception:  # noqa: BLE001
+                    body = ""
             el = ms()
             ok_codes = m.get("codes") or "200-399"
             if not valid_status_codes(ok_codes):
@@ -133,7 +137,10 @@ def watch_step(m: dict, st: dict, up: bool, detail: str, ms: float | None, now: 
 
 def valid_status_codes(text: str) -> bool:
     """'200-399' or '200,301,302' or '200-299, 401': whole status codes (100–599) and ranges."""
-    return bool(re.fullmatch(r"\s*[1-5]\d\d(\s*-\s*[1-5]\d\d)?(\s*,\s*[1-5]\d\d(\s*-\s*[1-5]\d\d)?)*\s*", text or ""))
+    if not re.fullmatch(r"\s*[1-5]\d\d(\s*-\s*[1-5]\d\d)?(\s*,\s*[1-5]\d\d(\s*-\s*[1-5]\d\d)?)*\s*", text or ""):
+        return False
+    # a range the wrong way round (399-200) would never match anything
+    return all(int(a) <= int(b) for a, b in re.findall(r"(\d{3})\s*-\s*(\d{3})", text))
 
 
 WATCH_DEADLINE = 45   # seconds for one round of checks (the unit may run for 110)

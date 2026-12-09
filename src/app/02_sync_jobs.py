@@ -148,6 +148,19 @@
             res["trigger"] = "manual"
             note = (f" Saved as manual for now — install what's missing (see the prompt), then Edit the job and "
                     f"choose {SYNC_TRIGGER_SHORT[trigger]} again.")
+        if res["trigger"] == "cron-root" and not res.pop("_root_ok", False):
+            foreign = root_written_foreign_folders(res)
+            if foreign:   # root writing and deleting in a user's folder: said plainly, then it's your choice
+                self._confirm(
+                    "⚠️ Root would write in folders others control",
+                    "This job runs as root, and it writes and deletes in:\n  " + "\n  ".join(foreign) +
+                    "\n\nAnything running as that user could put a link there and make root's sync write or delete "
+                    "somewhere else on the system. Safer: run the job as you (🕒 your own crontab), or sync into a "
+                    "folder that only root can change.", "Save anyway",
+                    lambda: self._save_sync_job({**res, "_root_ok": True, "create_marker": create_marker}, existing),
+                    "warning")
+                return
+        res.pop("_root_ok", None)
         if res["trigger"] == "cron-root" or (existing or {}).get("trigger") == "cron-root":
             if not self._prime_sudo():
                 self.set_status("Root-scheduled jobs need sudo; nothing was changed.")
@@ -559,9 +572,15 @@
                 self.set_status("⏳ Not started: an earlier run of this job is still going (maybe one you stopped "
                                 "the app during). Check ⚡ Active Running Sync Jobs below — stop it there if it's "
                                 "stuck or syncing the wrong folder — then run it again.")
-            elif proc.returncode == 3 and "marker" in err:
-                self.set_status(f"🛑 Skipped — {err.splitlines()[0]}. Use 🧷 Create Missing .sync Markers if "
-                                "that location is correct.")
+            elif proc.returncode == 3:   # (3 is only ever the script's own "skipped": a tool's 3 becomes 103)
+                why = (err.splitlines() or ["a .sync marker problem"])[0]
+                if re.search(r"LOST|REPLACED|isn't the one recorded|is gone", err):
+                    hint = "Check the drive / folder, then use ⚠️ Lost .sync Markers… to re-establish it."
+                elif "couldn't check" in err:
+                    hint = "The other side couldn't be reached — check the network, then run it again."
+                else:
+                    hint = "Use 🧷 Create Missing .sync Markers if that location is correct."
+                self.set_status(f"🛑 Skipped — {why}. {hint}")
             else:
                 self.set_status(f"❌ {label} exited ({proc.returncode}): {(err.splitlines() or ['See Live Logs'])[-1]}")
         except Exception as e:

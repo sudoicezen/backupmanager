@@ -135,6 +135,26 @@ def rule_blocks_ssh(port: str, proto: str, src: str, ports: list[str], client: s
     return True
 
 
+def session_ssh_ports(r: dict) -> list[str]:
+    """The SSH ports to protect: the ones read from sshd, else the one this SSH session came in on (from
+    SSH_CONNECTION — never a guess, and nothing run on the screen's thread)."""
+    parts = (os.environ.get("SSH_CONNECTION") or "").split()
+    here = [parts[3]] if len(parts) >= 4 and parts[3].isdigit() else []
+    return list(dict.fromkeys([*(r.get("ssh_ports") or []), *here]))
+
+
+def backup_allows_ssh(text: str, ports: list[str]) -> bool:
+    """Does a saved rule set (iptables-save / ufw user.rules) let SSH in on one of these ports?"""
+    if not ports:
+        return False
+    alt = "|".join(map(re.escape, ports))
+    accept = re.compile(rf"--dports? (?:\S*,)?(?:{alt})\b.*-j (?:ACCEPT|ufw-user-limit-accept|ufw-user-limit)")
+    if any(accept.search(ln) for ln in text.splitlines()):
+        return True
+    blocked = re.compile(rf"--dports? (?:\S*,)?(?:{alt})\b.*-j (?:DROP|REJECT)")
+    return bool(re.search(r"^:INPUT ACCEPT", text, re.M)) and not any(blocked.search(ln) for ln in text.splitlines())
+
+
 def ssh_port() -> str:
     return (ssh_ports() or ["22"])[0]
 
@@ -439,6 +459,29 @@ def firewall_steps(kind: str, service: str, ports: list[str], subnet: str = "") 
     return []
 
 
+def client_networks(clients: str) -> list[str]:
+    """The networks a share's 'allowed clients' name, for firewall rules: 192.168.1.0/24, one address
+    (192.168.1.20 → /32), Samba's '192.168.1.' (→ 192.168.1.0/24). Names, '*' and 'ALL' can't become a rule."""
+    out = []
+    for raw in re.split(r"[\s,]+", clients or ""):
+        c = re.sub(r"\(.*$", "", raw.strip())   # (NFS options after the client)
+        if re.fullmatch(r"(\d{1,3}\.){1,3}", c):   # Samba's prefix form
+            parts = c.rstrip(".").split(".")
+            c = ".".join(parts + ["0"] * (4 - len(parts))) + f"/{8 * len(parts)}"
+        try:
+            out.append(str(ipaddress.ip_network(c, strict=False)))
+        except ValueError:
+            continue
+    return list(dict.fromkeys(out))
+
+
+def share_firewall_steps(kind: str, service: str, ports: list[str], clients: str) -> list[list[str]]:
+    """One rule per allowed network — never opened to everyone when the clients aren't networks (then: none)."""
+    return [s for net in client_networks(clients) for s in firewall_steps(kind, service, ports, net)
+            if s[-1] not in ("--reload",)] + ([["sudo", "firewall-cmd", "--reload"]] if kind == "firewalld" and
+                                               client_networks(clients) else [])
+
+
 def guest_access_problems(path: str) -> list[str]:
     """Why anonymous visitors (Samba's guest account, 'nobody') couldn't read this folder."""
     probs = []
@@ -490,6 +533,9 @@ def firewall_review_text(fw: str, open_fw: bool, steps: list[list[str]], what: s
         return ""
     if open_fw:
         rules = [shlex.join(c) for c in steps if c[:2] in (["sudo", "firewall-cmd"], ["sudo", "ufw"])]
+        if not rules:
+            return (f"\n\nFirewall: not changed — the allowed clients aren't networks or addresses (a name or '*'), "
+                    f"and opening {ports} to everyone isn't done for you. Allow it from your network yourself.")
         return ("\n\n⚠️ FIREWALL WILL BE CHANGED (you opted in): " + "; ".join(rules)
                 + ". This rule stays after you stop sharing; remove it yourself if you no longer need it.")
     return (f"\n\nFirewall: not changed. If other computers can't connect, {fw} may be blocking {what} — "

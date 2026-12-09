@@ -52,7 +52,7 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "0bb816409dadc66b674ff400af3c14b56a96848226ae01701d8a01760f38747c", "requires": [], "view": "",
+              "sha256": "cf0e48ae16e067d3107c6c229d7c21d597a66abfe2a55f47b349062c46f8b011", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
@@ -451,10 +451,13 @@ def autostart_refresh(script: str, keep_script: bool = False) -> bool:
                 block = t[t.index(AUTOSTART_BEGIN):t.find(AUTOSTART_END, t.index(AUTOSTART_BEGIN))]
             except (OSError, ValueError):
                 continue
-            m = re.search(r"python3 ('[^']+\.py'|\S+\.py)\b", block)
+            m = re.search(r"python3 ('[^']*'|\S+)", block)
             if m:
-                old = shlex.split(m.group(1))[0]
-                if os.path.isfile(old):
+                try:
+                    old = shlex.split(m.group(1))[0]
+                except ValueError:
+                    old = ""
+                if old.endswith(".py") and os.path.isfile(old):
                     script = old
                 break
     want = autostart_block(st["mode"], st["ask"], script)

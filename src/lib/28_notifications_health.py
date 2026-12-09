@@ -168,6 +168,8 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
             port = int(cfg.get("smtp_port") or 587)
             import ssl
             tls = ssl.create_default_context()   # the server's certificate is checked (else anyone in between
+            if cfg.get("smtp_verify") is False:   # (your choice, for a self-signed one: Notifications › email)
+                tls.check_hostname, tls.verify_mode = False, ssl.CERT_NONE
             if cfg.get("smtp_security") == "ssl":   # could read the login)
                 srv = smtplib.SMTP_SSL(cfg["smtp_host"], port, timeout=30, context=tls)
             else:
@@ -300,7 +302,7 @@ case "$KIND" in
   *)   exit 0 ;;
 esac
 [ -n "$U" ] || exit 0
-if command -v curl >/dev/null 2>&1; then curl -fsS -m 10 --retry 3 -o /dev/null "$U" 2>/dev/null
+if command -v curl >/dev/null 2>&1; then curl -fsS -m 10 --retry 3 -o /dev/null -K <(printf 'url = "%s"\\n' "$U") 2>/dev/null
 else wget -q -T 10 -O /dev/null "$U" 2>/dev/null; fi
 exit 0
 """

@@ -87,7 +87,9 @@
                     return [(f"{sid}:{os.path.dirname(p)}", "/" + os.path.basename(p), os.path.dirname(host))]
                 if sm.startswith(p.rstrip("/") + "/") or p == "/":
                     out.append((f"{sid}:{sm}", "", m["host"]))
-            return out
+            # a real path (a plan switched to 🔁 real paths: its newer backups hold the folders as they are on this
+            # computer): it goes back exactly where it was
+            return out or [(sid, p, "/")]
 
         def validate(v: dict) -> str | None:
             if v["where"] == "folder":
@@ -244,7 +246,7 @@
         ctx = {"kind": engine, "label": f"{job['name']} ({engine}) → {r['repo']}", "repo": r["repo"],
                "pass_file": r.get("password_file") or job.get("password_file", ""), "sudo": False, "env": {},
                "envd": envd, "flags": [], "filter": [], "maps": [], "name": job["name"], "script": str(script),
-               "repo_index": idx, "sources": srcs,
+               "repo_index": idx, "sources": srcs, "prefix": r.get("tag") or job["name"],
                "tar_base": os.path.dirname(srcs[0]) if len(srcs) == 1 else "/"}
         return ctx
 

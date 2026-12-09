@@ -838,7 +838,7 @@
         if r["ufw"] != "active":
             fields.insert(0, {"kind": "note", "value": "ufw is off — the rule is stored and works once ufw is on."})
         over_ssh = bool(os.environ.get("SSH_CONNECTION"))
-        sshp = r.get("ssh_ports") or [ssh_port()]
+        sshp = session_ssh_ports(r)
         if over_ssh:
             fields += [{"kind": "note", "value": f"[bold yellow]⚠️ You're connected over SSH (port "
                                                  f"{', '.join(sshp)}). Denying or rejecting that port stops new SSH "
@@ -956,7 +956,7 @@
             fields.append({"kind": "checkbox", "id": "anyway", "value": False,
                            "label": f"Add it with iptables anyway — I understand it's outside {manager}"})
         over_ssh = bool(os.environ.get("SSH_CONNECTION"))
-        sshp = r.get("ssh_ports") or [ssh_port()]
+        sshp = session_ssh_ports(r)
         if over_ssh:
             fields += [{"kind": "note", "value": f"[bold red]⚠️ You're connected over SSH (port {', '.join(sshp)}). "
                                                  "A DROP or REJECT rule for that port goes before everything else — "
@@ -1046,7 +1046,7 @@
                 spec = row[2].split(None, 2)[2] if row[2].startswith("-A ") else row[2]
                 title, cmd = "Delete this iptables rule?", [["iptables", "-D", "INPUT", *shlex.split(spec)]]
             warn = ""
-            ports = r.get("ssh_ports") or ["22"]
+            ports = session_ssh_ports(r) or ["22"]   # (22 only when not on SSH at all: just for the hint)
             ipt_ssh = kind != "ufw" and "ACCEPT" in row[2] and (
                 re.search(r"--dports? (?:\S*,)?(?:" + "|".join(map(re.escape, ports)) + r")\b", row[2])
                 or re.search(r"\bssh\b", row[2])
@@ -1099,6 +1099,28 @@
                   {"kind": "note", "value": "[dim]Restoring the whole iptables set also replaces rules Docker, "
                                             "WireGuard or fail2ban added since — restart those services afterwards. "
                                             "With ufw active, restore ufw's files instead.[/dim]"}]
+        over_ssh = bool(os.environ.get("SSH_CONNECTION"))
+        sshp = session_ssh_ports(r)
+        if over_ssh:
+            fields += [{"kind": "note", "value": f"[bold red]⚠️ You're connected over SSH (port {', '.join(sshp)}). "
+                                                 "If the saved rules don't let SSH in, restoring them cuts this "
+                                                 "session off.[/bold red]"},
+                       {"kind": "checkbox", "id": "agree_ssh", "value": False,
+                        "label": "I understand — I may lose this SSH session"}]
+
+        def saved_text(v: dict) -> str:
+            d = Path(v["dir"])
+            files = [d / "iptables.rules"] if v["what"] != "ufw" else list((d / "ufw").glob("*user*.rules"))
+            try:
+                return "\n".join(f.read_text(errors="replace") for f in files if f.exists())
+            except OSError:
+                return ""
+
+        def validate(v: dict) -> str | None:
+            if over_ssh and not v.get("agree_ssh") and not backup_allows_ssh(saved_text(v), sshp):
+                return ("Those saved rules don't seem to let SSH in on port " + ", ".join(sshp or ["?"]) +
+                        " — restoring them would cut you off. Tick 'I understand' to restore them anyway.")
+            return None
 
         def go(v: dict | None) -> None:
             if not v:
@@ -1119,5 +1141,5 @@
                 if (d / "ip6tables.rules").exists():
                     cmds.append(["ip6tables-restore", str(d / "ip6tables.rules")])
             self._fw_run("restore", cmds)
-        self.push_screen(FormModal("🕘 Restore firewall rules", fields, "Restore", "warning", agree=True), go)
+        self.push_screen(FormModal("🕘 Restore firewall rules", fields, "Restore", "warning", validate, agree=True), go)
 

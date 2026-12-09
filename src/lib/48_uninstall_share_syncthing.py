@@ -48,18 +48,18 @@ def uninstall_plan(state: dict) -> dict:
             if p.suffix in (".service", ".timer", ".path"):
                 user_units.add(p.name)
                 files.add(str(p))
-        for p in Path("/etc/systemd/system").glob(g):
-            if p.suffix in (".service", ".timer", ".path"):
-                root_units.add(p.name)
-                root_files.add(str(p))
+        # (system units: only this user's jobs' — listed above — never every backupmanager-* unit: on a shared
+        # computer the others belong to other users)
     for j in state.get("replications", []):
         b = rep_unit_base(j)
         root_units.update({f"{b}.timer", f"{b}.service"})
         root_files.update(str(x) for x in rep_root_files(j))   # root's copies of your SSH key and known_hosts
     ob = f"{OUTBOX_UNIT}-{os.getuid()}"   # the 📮 outbox: its units and root's folder of notes for you
     if Path(f"/etc/systemd/system/{ob}.path").exists():
-        root_units.update({f"{ob}.path", f"{ob}.service"})
-        root_files.update({f"/etc/systemd/system/{ob}.path", f"/etc/systemd/system/{ob}.service"})
+        root_units.update({f"{ob}.path", f"{ob}.service", f"{ob}.timer"})
+        root_files.update({f"/etc/systemd/system/{ob}.{x}" for x in ("path", "service", "timer")})
+    if Path(ROOT_RCLONE_CONFIG).exists():   # root's copy of your rclone config (root-scheduled syncs)
+        root_files.add(str(ROOT_RCLONE_CONFIG))
     if outbox_dir().exists():
         root_files.add(str(outbox_dir()))
     for j in state.get("pbs_jobs", []):
@@ -91,7 +91,8 @@ def uninstall_plan(state: dict) -> dict:
             f"Logs in {SCRIPTS_DIR / 'logs'}", "Anything on other machines (rest-server, replicas, the lab)", *kept]
     return {"user_units": sorted(user_units), "root_units": sorted(root_units),
             "files": sorted(f for f in files if os.path.exists(f) or f.endswith((".timer", ".service"))),
-            "root_files": sorted(root_files | ({str(ROOT_LIB_DIR)} if ROOT_LIB_DIR.exists() else set())),
+            "root_files": sorted(root_files),   # (only this user's: ROOT_LIB_DIR may hold other users' jobs)
+            "cron_root_ids": [j["id"] for j in state.get("syncs", []) if j.get("trigger") == "cron-root"],
             "cron_user": cron_user, "autostart": autostart, "keep": keep,
             "path_rc": [str(f) for f in autostart_rc_files() if f.exists() and
                         _whole_blocks(f.read_text(errors="replace"), PATH_BEGIN, PATH_END)]}
@@ -123,8 +124,9 @@ def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path
         L += ["sudo rm -rf " + " ".join(q(f) for f in plan["root_files"] +
                                         [f"/etc/systemd/system/{u}" for u in plan["root_units"]]),
               "sudo systemctl daemon-reload",
-              f"sudo crontab -u root -l 2>/dev/null | grep -qF {q(CRON_MARK)} && "
-              f"sudo crontab -u root -l | grep -vF {q(CRON_MARK)} | sudo crontab -u root -"]
+              *([f"sudo crontab -u root -l 2>/dev/null | grep -qF {q(CRON_MARK)} && "   # (this user's jobs' lines only)
+                 f"sudo crontab -u root -l | grep -vE {q('(' + '|'.join(re.escape(CRON_MARK + i) + '$' for i in plan['cron_root_ids']) + ')')} | sudo crontab -u root -"]
+                if plan.get("cron_root_ids") else [])]
     if remove_config:
         L += ["# settings, password files and the program's own Python packages",
               f"rm -rf {q(str(CONFIG_DIR))}"]

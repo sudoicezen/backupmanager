@@ -365,6 +365,62 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.95
+The ninth review: fixes for the redesign and the open items.
+- **📮 Outbox:**
+  - One delivery at a time, so an alert is never sent twice.
+  - A retry timer (at boot, then every 15 minutes) picks up notes that came in at boot or couldn't be sent.
+  - Each check-in is sent once, never repeated on retries.
+  - Root-scheduled syncs check in under their name again.
+  - Disk health only counts an alert as handed over when the note was really written.
+- **File history** works again when the WireGuard module isn't installed.
+- **Root and your folders:**
+  - Saving a root-scheduled sync that writes into a folder another user owns now warns first, and you choose.
+  - Root's sqlite pre-step copies the database as the folder's owner. Paths through a linked folder work again,
+    and a failing step no longer skips the rest.
+  - The Btrfs snapshot guard never changes an existing folder's permissions, and refuses one that was swapped
+    while being opened.
+  - A snapshot schedule's folder is checked when you save it, and a failed run now sends an alert.
+  - Root's copy of the rclone config is now one per user.
+  - Uninstall only removes this user's root jobs and cron lines.
+- **Firewall:**
+  - Restore Rules checks the saved rules let SSH in before restoring them over SSH.
+  - The SSH port comes from your own session, never a guess of 22.
+  - Share wizards open the firewall only for the networks you allowed.
+- **fstab:** a change that would remove most of `/etc/fstab` is refused, and an unreadable fstab is read with sudo
+  or the change is refused.
+- **Secrets:**
+  - Backrest scripts no longer contain a rest-server login.
+  - Webhook and check-in addresses no longer show on curl's command line.
+  - New rclone remotes' passwords and keys are written into rclone.conf, not passed on the command line.
+  - The MongoDB dump uses a password file when its tools support it.
+  - Repository checks no longer show a login on `env`'s command line.
+  - Email can skip the certificate check for a self-signed mail server, if you choose.
+- **Restores:**
+  - The rehearsal reaches Backrest rest-server repositories again.
+  - Restoring to the original location works after "switch to real paths".
+  - A stack restore through a symlinked folder restores the right files.
+  - Tar's "Never replace" no longer reports failure.
+  - The VM restore script keeps the rest-server login and picks this job's backup.
+  - Drills and restore pickers use only this job's and this computer's backups on shared repositories.
+  - A Backrest password change also updates merged destinations.
+- **Sync jobs:**
+  - A real-time job no longer triggers itself through its own log and status files.
+  - A refused save leaves the old schedule running.
+  - A replaced marker shows as "skipped" with the right advice.
+  - A network failure isn't reported as a lost marker.
+  - rsync jobs send success alerts and include error text in failures.
+- **Debug report:** no more leaks from quoted `Environment=` values, short passwords, or `/` in passwords. Unit
+  names, folder paths and `PWD=` stay readable.
+- **Uptime:**
+  - A reversed status range is refused.
+  - The keyword check works on 401/404 pages.
+  - Check now shows the right up/down time.
+- **Config backups** include the outbox and replication units, and a restore sets the outbox up again.
+- **Autostart** handles quoted paths.
+
+After updating, run **🩺 Setup Doctor › 🔄 Rewrite All Job Files** once with your sudo password.
+
 ### 2026.12.09.94
 **A new design for everything that runs as root**, so the root and secrets problems can't keep coming back.
 - **Root jobs are sealed.** Backrest plans with their checks and drills, root-scheduled syncs, replication,

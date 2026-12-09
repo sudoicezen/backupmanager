@@ -423,9 +423,15 @@
                 self.set_status("Nothing changed.")
                 return
             fh_keep(rclone_config_path(), f"before changing the rclone remote {name}:")
-            rc, out = _run_quiet(["rclone", "config", "update", name, *args, "--non-interactive"], timeout=120)
-            if rc != 0 and "unknown flag" in out:
-                rc, out = _run_quiet(["rclone", "config", "update", name, *args], timeout=120)
+            args, secret = rclone_secret_args(args, backend)   # passwords and keys: into the file, not on argv
+            rc, out = 0, ""
+            if secret:
+                ok, out = rclone_conf_put(name, secret)
+                rc = 0 if ok else 1
+            if rc == 0 and args:
+                rc, out = _run_quiet(["rclone", "config", "update", name, *args, "--non-interactive"], timeout=120)
+                if rc != 0 and "unknown flag" in out:
+                    rc, out = _run_quiet(["rclone", "config", "update", name, *args], timeout=120)
             self._rclone_after_change(before)
             users = self._remote_users(name)
             self._result(f"Remote {name}:", rc == 0,
@@ -435,7 +441,18 @@
                          if rc == 0 else f"rclone couldn't save the changes:\n\n{out.strip()[-1500:]}")
             return
         fh_keep(rclone_config_path(), f"before adding the rclone remote {name}:")
-        cmd = ["rclone", "config", "create", name, backend["Name"], *args]
+        if not oauth:   # passwords and keys go into the file first (never on argv); rclone adds the rest
+            args, secret = rclone_secret_args(args, backend)
+            if secret:
+                ok, err = rclone_conf_put(name, secret, rtype=backend["Name"])
+                if not ok:
+                    self._result(f"New remote {name}:", False, err)
+                    return
+                cmd = ["rclone", "config", "update", name, *args] if args else ["true"]
+            else:
+                cmd = ["rclone", "config", "create", name, backend["Name"], *args]
+        else:
+            cmd = ["rclone", "config", "create", name, backend["Name"], *args]
         if oauth and not has_browser:
             cmd.append("config_is_local=false")
         shown = [a if not any(a.startswith(o["Name"] + "=") and o.get("IsPassword") for o in backend.get("Options", []))

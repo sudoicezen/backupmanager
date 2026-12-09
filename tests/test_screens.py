@@ -3760,3 +3760,109 @@ def test_marked_secrets_never_reach_argv_or_the_log(monkeypatch, tmp_path):
     # secrets are never copied into the file history
     assert BM.fh_secret_path(str(BM.BR_SECRET_DIR / "mk.pass")) and BM.fh_secret_path("/etc/x/y.cred")
     assert not BM.fh_secret_path(str(BM.HOME / ".bashrc"))
+
+
+def test_review8_fixes(monkeypatch, tmp_path):
+    """Eighth review: file history without the WireGuard module; the outbox (one delivery at a time, a retry timer,
+    each check-in once, the sync's label for check-ins, an honest return code); the Btrfs guard never changes an
+    existing folder; root's sqlite copy runs as the folder's owner; redaction; uptime ranges; the watcher ignores
+    its own folders; a refused sync save leaves the old setup alone; root writing in a user's folder is flagged;
+    share firewall rules per network; Restore Rules checks SSH; fstab mass removal refused; rclone secrets into the
+    file; no logins on env / curl command lines; config backups keep the outbox units."""
+    import inspect
+    import subprocess
+    # file history: nothing from a module
+    monkeypatch.delattr(BM, "WG_DIR", raising=False)   # (as when the WireGuard module isn't installed)
+    assert BM.fh_secret_path("/etc/wireguard/wg0.conf") and not BM.fh_secret_path("/etc/fstab")
+    # outbox
+    monkeypatch.setattr(BM, "OUTBOX_BASE", tmp_path / "outbox")
+    monkeypatch.setattr(BM, "OUTBOX_SEEN", tmp_path / "seen.json")
+    box = BM.outbox_dir()
+    sh = BM.outbox_bash("sync", "docs", "Sync job", "My Documents")
+    assert subprocess.run(["bash", "-c", sh + '\nbm_outbox "t" 1 "" ok'], capture_output=True).returncode == 1  # no box
+    box.mkdir(parents=True)
+    assert subprocess.run(["bash", "-c", sh + '\nbm_outbox "t" 15158332 "d" fail'], capture_output=True).returncode == 0
+    pings, tries = [], []
+    monkeypatch.setattr(BM, "checkin_send", lambda m, s, n: pings.append((m, n)))
+    monkeypatch.setattr(BM, "send_notifications", lambda *a, **k: (tries.append(1), ["email: down"])[1])
+    st = {"syncs": [{"id": "docs", "label": "My Documents"}], "notify": {}}
+    for _ in range(3):
+        assert BM.deliver_outbox(st) == 0
+    assert pings == [("fail", "My Documents")] and len(tries) == 3   # tried each time, checked in once
+    import fcntl
+    with open(BM.CONFIG_DIR / "outbox.lock", "a") as held:          # another delivery running: this one waits it out
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert BM.deliver_outbox(st) == 0 and len(tries) == 3
+    svc, path, tmr = BM.outbox_units()
+    assert "OnBootSec=" in tmr and "OnUnitActiveSec=15min" in tmr
+    # the Btrfs guard refuses (and never changes) an existing folder others may write to
+    loose = tmp_path / "loose"
+    loose.mkdir()
+    loose.chmod(0o777)
+    r = subprocess.run(["bash", "-c", BM.ROOT_DIR_GUARD_BASH + f'\nbm_enter_root_dir "{loose}" 700 || exit 7'],
+                       capture_output=True, text=True)
+    assert r.returncode == 7 and oct(loose.stat().st_mode & 0o777) == "0o777"
+    # sqlite: the copy runs as the folder's owner and lands as a dump
+    import sqlite3
+    db = tmp_path / "app" / "app.db"
+    db.parent.mkdir()
+    con = sqlite3.connect(db)
+    con.execute("create table t(x)")
+    con.commit()
+    con.close()
+    out = tmp_path / "dumps"
+    pre = BM.pre_hook_script([{"type": "sqlite", "path": str(db), "folder": str(out), "keep": 2}], "docker")
+    r = subprocess.run(["bash", "-c", pre], capture_output=True, text=True)
+    assert r.returncode == 0 and list(out.glob("app-*.sqlite.gz")), r.stdout + r.stderr
+    # redaction
+    red = BM.Redactor([])
+    assert red('Environment="RESTIC_PASSWORD=abc def"') == 'Environment="RESTIC_PASSWORD=<hidden>"'
+    assert red("username=alex,password=hun ter,uid=1000") == "username=alex,password=<hidden>,uid=1000"
+    assert "pa/ss" not in red("rest:https://alex:pa/ss@nas.lan:8000/alex/")
+    assert red("zfs-scrub-monthly@tank.timer") == "zfs-scrub-monthly@tank.timer"
+    assert red("TTY=pts/0 ; PWD=/srv ; USER=root").count("<hidden>") == 0
+    assert red("/var/lib/docker/volumes/" + "a1b2c3d4" * 8 + "/_data") == "/var/lib/docker/volumes/<secret>/_data"
+    # uptime
+    assert not BM.valid_status_codes("399-200") and BM.valid_status_codes("200-399")
+    # the watcher ignores its own status files
+    job = {"id": "rt", "source": str(BM.HOME), "dest": "/tmp/x", "mode": "oneway", "trigger": "realtime"}
+    rx = BM.watch_exclude_regex(job)
+    test = subprocess.run(["bash", "-c", f'R="{BM._bash_dq(rx)}"; '
+                           f'[[ "{BM.SYNC_STATUS_DIR}/rt.last.tmp.9" =~ $R ]] && ! [[ "{BM.HOME}/docs/a" =~ $R ]]'])
+    assert test.returncode == 0
+    # a save that's refused leaves the old setup running
+    old = {"id": "keep", "source": "/a", "dest": "/b", "mode": "oneway", "trigger": "realtime"}
+    unit = BM.SYSTEMD_USER_DIR / BM.sync_unit_name(old)
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text("[Service]\n")
+    ok, msg = BM.apply_sync_job({"syncs": [], "mounts": []}, {**old, "trigger": "cron-user", "schedule": "nope"}, old)
+    assert not ok and unit.exists()
+    # root writing into a folder that isn't root's is named before saving
+    assert BM.root_written_foreign_folders({"source": "/srv/a", "dest": str(tmp_path), "mode": "oneway"})
+    # share wizards: one rule per allowed network; names / '*' never become a rule for everyone
+    assert BM.client_networks("192.168.1.0/24 192.168.1.20 10.0.0. nas.lan *") == [
+        "192.168.1.0/24", "192.168.1.20/32", "10.0.0.0/24"]
+    assert BM.share_firewall_steps("ufw", "nfs", ["2049/tcp"], "nas.lan *") == []
+    # Restore Rules: does the saved set let SSH in?
+    assert BM.backup_allows_ssh("-A ufw-user-input -p tcp --dport 22 -j ACCEPT\n", ["22"])
+    assert not BM.backup_allows_ssh(":INPUT DROP [0:0]\n-A INPUT -p tcp --dport 80 -j ACCEPT\n", ["22"])
+    # fstab: an edit that would remove most of the file is refused
+    fst = tmp_path / "fstab"
+    fst.write_text("UUID=a / ext4 defaults 0 1\nUUID=b /home ext4 defaults 0 2\nUUID=c /srv ext4 defaults 0 2\n")
+    monkeypatch.setattr(BM, "FSTAB_PATH", fst)
+    ok, msg = BM.apply_fstab("//nas/x /mnt/x cifs defaults 0 0\n", None)
+    assert not ok and "remove 3 lines" in msg
+    # rclone: secrets go into the file, not argv
+    keep, secret = BM.rclone_secret_args(["host=nas", "pass=hunter2", "key_file=/k", "client_secret=abc"],
+                                         {"Options": [{"Name": "pass", "IsPassword": True}]})
+    assert keep == ["host=nas", "key_file=/k"] and secret == {"pass": ("hunter2", True), "client_secret": ("abc", False)}
+    conf = tmp_path / "rclone.conf"
+    conf.write_text("[other]\ntype = local\n")
+    monkeypatch.setattr(BM, "rclone_config_path", lambda: conf)
+    assert BM.rclone_conf_put("nas", {"client_secret": ("abc", False)}, rtype="sftp")[0]
+    assert "[nas]\ntype = sftp\nclient_secret = abc" in conf.read_text() and "[other]" in conf.read_text()
+    # no login address on env's command line; webhook addresses through curl's config, not argv
+    c = BM.check_script("restic", {"name": "r", "repo": "/r", "password_file": "/p", "check": {}}, {"notify": {}})
+    assert "env RESTIC_REPOSITORY" not in c and "export RESTIC_REPOSITORY=" in c and "-K <(printf" in c
+    # config backups keep the outbox units
+    assert BM._cfgbak_allowed_dest("system", BM.Path(f"/etc/systemd/system/backupmanager-outbox-{BM.os.getuid()}.path"))

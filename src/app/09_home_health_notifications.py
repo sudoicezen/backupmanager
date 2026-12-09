@@ -363,6 +363,9 @@
             {"kind": "input", "id": "smtp_port", "label": "SMTP port:", "value": str(cfg["smtp_port"])},
             {"kind": "select", "id": "smtp_security", "label": "Security:", "value": cfg["smtp_security"],
              "options": [("STARTTLS (port 587)", "starttls"), ("SSL/TLS (port 465)", "ssl"), ("None", "none")]},
+            {"kind": "checkbox", "id": "smtp_verify", "value": cfg.get("smtp_verify", True) is not False,
+             "label": "Check the mail server's certificate (untick only for a self-signed one you trust — Proton Mail "
+                      "Bridge, a home mail relay: without the check, anyone in between could read your password)"},
             {"kind": "input", "id": "smtp_user", "label": "SMTP user:", "value": cfg["smtp_user"]},
             {"kind": "input", "id": "smtp_pass", "label": "SMTP password (blank = keep):", "value": "", "password": True},
             {"kind": "note", "value": "[bold]Discord[/bold] — webhooks are added on 💬 Discord Webhooks; every job uses the "
@@ -419,6 +422,7 @@
                 return
             new = {k: v[k].strip() for k in ("ntfy_url", "gotify_url", "email_to", "email_from", "smtp_host", "smtp_user")}
             new.update(smtp_port=int(v["smtp_port"]), smtp_security=v["smtp_security"], on_success=bool(v["on_success"]),
+                       smtp_verify=bool(v.get("smtp_verify", True)),
                        stale_alerts=bool(v["stale_alerts"]), stale_days=int(v["stale_days"]), digest=bool(v["digest"]),
                        digest_day=v["digest_day"], monthly=bool(v.get("monthly")),
                        prometheus=bool(v.get("prometheus")), prom_path=v.get("prom_path", "").strip(),

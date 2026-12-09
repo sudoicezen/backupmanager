@@ -30,17 +30,68 @@ def plain_cloud_remote(spec: str) -> str | None:
     return name if t and t not in CRYPT_SKIP_TYPES else None
 
 
+def rclone_secret_args(args: list[str], backend: dict | None = None) -> tuple[list[str], dict[str, tuple[str, bool]]]:
+    """Split rclone name=value settings: the secret ones (passwords, keys, tokens, client secrets) are written into
+    rclone.conf directly — never given to rclone as command-line arguments, where `ps` shows them to every user.
+    Returns (the other arguments, {name: (value, obscure it)})."""
+    pw = {o["Name"] for o in (backend or {}).get("Options", []) if o.get("IsPassword")}
+    keep, secret = [], {}
+    for a in args:
+        k, sep, v = a.partition("=")
+        if sep and v and (k in pw or Redactor.secret_name(k)):
+            secret[k] = (v, k in pw)
+        else:
+            keep.append(a)
+    return keep, secret
+
+
+def rclone_conf_put(name: str, values: dict[str, tuple[str, bool]], rtype: str = "") -> tuple[bool, str]:
+    """Write settings of remote NAME straight into rclone.conf (made if missing, with type=rtype): obscured where
+    rclone expects that (passwords — through `rclone obscure -`, which reads stdin)."""
+    out = {}
+    for k, (v, obscure) in values.items():
+        if "\n" in v or "\r" in v:
+            return False, f"{k}: a value can't have line breaks"
+        if obscure:
+            rc, o = _run_quiet(["rclone", "obscure", "-"], timeout=20, input=v)
+            if rc != 0 or not o.strip():
+                return False, f"rclone couldn't obscure {k}: {o.strip()[-200:]}"
+            v = o.strip().splitlines()[-1]
+        out[k] = v
+    path = rclone_config_path()
+    try:
+        lines = path.read_text().splitlines() if path.exists() else []
+    except OSError as e:
+        return False, f"Couldn't read {path}: {e.strerror or e}"
+    try:
+        start = next(i for i, ln in enumerate(lines) if ln.strip() == f"[{name}]")
+    except StopIteration:
+        lines += ([""] if lines and lines[-1].strip() else []) + [f"[{name}]"] + ([f"type = {rtype}"] if rtype else [])
+        start = len(lines) - (2 if rtype else 1)
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].strip().startswith("[")), len(lines))
+    body = [ln for ln in lines[start + 1:end] if ln.split("=", 1)[0].strip() not in out]
+    body = [ln for ln in body if ln.strip()] + [f"{k} = {v}" for k, v in out.items()]
+    lines = lines[:start + 1] + body + ([""] if end < len(lines) else []) + lines[end:]
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".rclone-conf-")
+        with os.fdopen(fd, "w") as fh:
+            fh.write("\n".join(lines).rstrip("\n") + "\n")
+        os.replace(tmp, path)   # (mkstemp: mode 600, as rclone keeps it)
+    except OSError as e:
+        return False, f"Couldn't write {path}: {e.strerror or e}"
+    return True, ""
+
+
 def create_crypt_remote(name: str, target: str, pw: str, pw2: str) -> tuple[bool, str]:
-    """rclone config create NAME crypt remote=TARGET … (file and folder names encrypted too)."""
-    args = ["rclone", "config", "create", name, "crypt", f"remote={target}", "filename_encryption=standard",
-            "directory_name_encryption=true", f"password={pw}"] + ([f"password2={pw2}"] if pw2 else []) + \
-        ["--obscure", "--non-interactive"]
+    """An encrypted remote NAME over TARGET (file and folder names encrypted too), written into rclone.conf directly:
+    the passwords never go on a command line."""
     fh_keep(rclone_config_path(), f"before adding the encrypted remote {name}:")
-    rc, out = _run_quiet(args, timeout=60)
-    if rc != 0 and "unknown flag" in out:
-        args = [a for a in args if a != "--non-interactive"]
-        rc, out = _run_quiet(args, timeout=60)
-    return rc == 0, ("" if rc == 0 else out.strip()[-400:])
+    vals = {"remote": (target, False), "filename_encryption": ("standard", False),
+            "directory_name_encryption": ("true", False), "password": (pw, True)}
+    if pw2:
+        vals["password2"] = (pw2, True)
+    return rclone_conf_put(name, vals, rtype="crypt")
 
 
 def crypt_switch_spec(spec: str, crypt: str) -> str:

@@ -617,8 +617,9 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
 
     sysd = Path("/etc/systemd/system")
     for prefix in ("backupmanager-snap-", "rclone-tui-snap-", "backupmanager-backrest-", "backupmanager-check-",
-                   "backupmanager-drill-", "backupmanager-disk-health", "rclone-sync-"):
-        for ext in ("service", "timer"):
+                   "backupmanager-drill-", "backupmanager-disk-health", "rclone-sync-", "backupmanager-replicate-",
+                   f"backupmanager-outbox-{os.getuid()}"):
+        for ext in ("service", "timer", "path"):
             for p in sysd.glob(f"{prefix}*.{ext}"):
                 add("system", p, root=True, unit=p.name)
     for lib in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR):
@@ -1318,7 +1319,7 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
     if cat in ("ssh", "sshkeys"):
         return dest.parent == SSH_DIR
     if cat == "system":
-        if dest.parent == Path("/etc/systemd/system") and dest.suffix in (".service", ".timer"):
+        if dest.parent == Path("/etc/systemd/system") and dest.suffix in (".service", ".timer", ".path"):
             return True
         return dest.parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR) and (
             dest.suffix == ".sh" or (dest.name.startswith("backupmanager-drill-") and dest.suffix == ".py"))
@@ -1442,6 +1443,10 @@ def apply_config_restore(plan: list[dict], cats: set[str], keep_bak: bool, reena
         run_systemctl_user("daemon-reload")
     if system_units:
         subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
+        # root's jobs came back: their alerts need the 📮 outbox (its folder isn't in a backup — made again here)
+        ok, err = install_outbox(force=True)
+        if not ok:
+            rep["enable_failed"].append(f"the alert outbox: {err} — run 🩺 Setup Doctor › 🔄 Rewrite All Job Files")
     if reenable:
         engine_bins = {"restic-backup-": "restic", "borg-backup-": "borg", "kopia-backup-": "kopia",
                        "tar-backup-": "tar", "rclone-": "rclone"}

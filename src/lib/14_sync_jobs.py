@@ -55,10 +55,20 @@ STATUS_FILE="@@STATUS_DIR@@/$JOB_ID.last"   # read by backupmanager's "Last Run"
 OWNER="@@OWNER@@"   # files this script creates while running as root are handed back to this user
 export RCLONE_CONFIG="@@RCLONE_CONFIG@@"
 MARKER_CAN_PIN=1   # record markers seen for the first time (pins live in backupmanager's config)
-export PATH="@@PATH@@:/usr/local/bin:/usr/bin:/bin:$PATH"
+if [[ "@@ROOT_RUN@@" == 1 ]]; then
+    # root: system folders only (plus root-owned ones the tools live in) — never a folder your user can change
+    export PATH="@@PATH@@:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+else
+    export PATH="@@PATH@@:/usr/local/bin:/usr/bin:/bin:$PATH"
+fi
 
 umask 022
-mkdir -p "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
+if [[ $EUID -eq 0 && "@@ROOT_RUN@@" != 1 ]] && command -v setpriv >/dev/null 2>&1; then
+    # one of your own jobs run with sudo: its folders are made as you (root-made ones would stop your later runs)
+    setpriv --reuid="${OWNER%%:*}" --regid="${OWNER##*:}" --clear-groups -- mkdir -p "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
+else
+    mkdir -p "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
+fi
 
 ROOT_RUN=@@ROOT_RUN@@   # 1 = run by root's cron: its logs / status / locks live in root-owned folders
 give_back() {
@@ -581,7 +591,7 @@ for W in "${WATCH_LOCAL[@]}"; do WATCH_IDS+=("$(watch_id "$W")"); done
 # reading it ends and the script exits non-zero - systemd (Restart=always) then starts a fresh watcher.
 INW_ERR=$(mktemp)
 WATCH_START=$SECONDS
-exec 3< <(exec inotifywait -m -r -q -e modify,create,delete,move --exclude '/\.(sync|backupmanager-crumb\.json)$' --format '%w%f' "${WATCH_LOCAL[@]}" 2>"$INW_ERR")
+exec 3< <(exec inotifywait -m -r -e modify,create,delete,move --exclude '/\.(sync|backupmanager-crumb\.json)$' --format '%w%f' "${WATCH_LOCAL[@]}" 2>"$INW_ERR")
 INW_PID=$!
 (
     while sleep 60; do
@@ -609,10 +619,10 @@ while read -r -u 3 FIRST_CHANGED; do
     run_job 0
 done
 kill "$WATCHDOG_PID" 2>/dev/null
-if (( SECONDS - WATCH_START < 60 )); then
-    # it couldn't start watching (too many folders for the inotify limit, a folder it can't read…): restarting
-    # at once would run the sync every few seconds forever — say why, and wait 5 minutes first
-    log_msg "ERROR: the watcher couldn't watch $WATCH_DESC: $(tail -n 3 "$INW_ERR" | tr '\n' ' ') (too many folders? raise fs.inotify.max_user_watches). Trying again in 5 minutes."
+if ! grep -q "Watches established" "$INW_ERR" 2>/dev/null; then
+    # it never started watching (too many folders for the inotify limit, a folder it can't read… — on a big tree
+    # that can take minutes to find out): restarting at once would re-run the sync over and over — say why, wait
+    log_msg "ERROR: the watcher couldn't watch $WATCH_DESC: $(grep -v -e "Setting up watches" -e "Watches established" "$INW_ERR" | tail -n 3 | tr '\n' ' ') (too many folders? raise fs.inotify.max_user_watches). Trying again in 5 minutes."
     rm -f "$INW_ERR"
     sleep 300
     exit 75
@@ -700,6 +710,34 @@ SYNC_WATCH_CHOICES = {
 
 ROOT_SYNC_LOGS_DIR = Path("/var/log/backupmanager/sync")
 ROOT_SYNC_STATE_DIR = Path("/var/lib/backupmanager/root-sync")
+
+
+ROOT_RCLONE_CONFIG = ROOT_SYNC_STATE_DIR / "rclone.conf"
+
+
+def root_safe_dir(d: str) -> bool:
+    """A folder root may run programs from: it and every folder above it belong to root and nobody else can write
+    there (a tool in ~/.local/bin could be swapped by anything running as you)."""
+    try:
+        p = Path(d).resolve()
+        for q in (p, *p.parents):
+            st = os.stat(q)
+            if st.st_uid != 0 or st.st_mode & 0o022:
+                return False
+        return True
+    except OSError:
+        return False
+
+
+def install_root_rclone_config() -> tuple[bool, str]:
+    """Give root-cron syncs their own copy of your rclone config (root-owned, 0600). rclone run as root with a file
+    your user can edit would let anything running as you run commands as root (an sftp remote's `ssh =` line)."""
+    src = rclone_config_path()
+    try:
+        data = Path(src).read_bytes()
+    except OSError:
+        return True, ""   # no rclone config (rsync jobs): nothing to copy
+    return _sudo_install_bytes(data, ROOT_RCLONE_CONFIG, 0o600)
 
 
 def sync_run_dirs(job: dict) -> dict[str, Path]:
@@ -797,8 +835,10 @@ def _max_delete(job: dict, state: dict) -> int:
 
 def render_sync_script(state: dict, job: dict) -> str:
     rclone_bin = shutil.which("rclone")
-    extra_path = ":".join(dict.fromkeys(
-        str(Path(b).parent) for b in (rclone_bin, shutil.which("inotifywait"), shutil.which("flock")) if b))
+    tool_dirs = [str(Path(b).parent) for b in (rclone_bin, shutil.which("inotifywait"), shutil.which("flock")) if b]
+    if job.get("trigger") == "cron-root":
+        tool_dirs = [d for d in tool_dirs if root_safe_dir(d)]
+    extra_path = ":".join(dict.fromkeys(tool_dirs))
     vals = {
         "JOB_ID": job["id"],
         "SOURCE": job["source"],
@@ -822,7 +862,8 @@ def render_sync_script(state: dict, job: dict) -> str:
         "JOBS": str(max(1, int(state.get("max_concurrent_jobs", 4)))),
         "MAXDEL": str(_max_delete(job, state)),
         "OWNER": f"{os.getuid()}:{os.getgid()}",
-        "RCLONE_CONFIG": str(rclone_config_path()),
+        # root cron: root's own copy (made when the job is saved) — your copy is yours to change, root's isn't
+        "RCLONE_CONFIG": str(ROOT_RCLONE_CONFIG if job.get("trigger") == "cron-root" else rclone_config_path()),
         "PATH": extra_path or "/usr/bin",
         "PRE_HOOK": str(pre_hook_path("sync", job)),   # root cron: a root-owned file (never one your user can edit)
         "RESUME_BASH": RESUME_BASH,
@@ -1013,6 +1054,18 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
     notes = teardown_sync_job(old or job, keep_trigger=trigger, keep_script=script)
     content = render_sync_script(state, job)
     if trigger == "cron-root":
+        if job.get("tool") != "rsync":
+            rb = shutil.which("rclone")
+            if rb and not root_safe_dir(str(Path(rb).parent)) and not any(
+                    Path(d, "rclone").exists() for d in ("/usr/local/bin", "/usr/bin", "/bin")):
+                return False, (f"rclone is in {Path(rb).parent}, a folder your user can change — root won't run "
+                               "programs from there. Install rclone system-wide first (🔧 Tools › Update rclone), "
+                               "or run this job as you instead of as root.")
+            ok, err = install_root_rclone_config()
+            if not ok:
+                return False, f"Couldn't give root its own copy of the rclone config: {err}"
+            notes.append("root uses its own copy of your rclone config — after changing a remote, save this job "
+                         "again to copy it over")
         ok, err = _sudo_install_bytes(content.encode(), script, 0o755)
         if not ok:
             return False, f"Couldn't install {script} as root: {err}"

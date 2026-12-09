@@ -386,8 +386,8 @@
                         job_entry[k] = promoted[k]
                 if promoted:
                     # its snapshots carry its own tag: keep using (and pruning) that one
-                    if promoted.get("tag"):
-                        job_entry["tag"] = promoted["tag"]
+                    # (one without a tag of its own got the job's name as its tag, as in split)
+                    job_entry["tag"] = promoted.get("tag") or res["name"]
                     pt = sorted(set(promoted.get("prune_tags") or []) - {job_entry.get("tag")})
                     if pt:
                         job_entry["prune_tags"] = pt
@@ -411,9 +411,10 @@
             job_entry["disabled"] = not flags.get(repo_key(res["repo"]), True)
             for r in job_entry.get("extra_repos") or []:
                 r["disabled"] = not flags.get(repo_key(r["repo"]), not r.get("disabled"))
-            if all(r.get("disabled") for r in restic_repos(job_entry)):
-                # every destination off (the editor can't show the switches for a single one): keep the main one on
-                job_entry["disabled"] = False
+        if all(r.get("disabled") for r in restic_repos(job_entry)):
+            # every destination off (the editor can't show the switches for a single one): keep the main one on
+            job_entry["disabled"] = False
+            if res.get("dest_on") is not None:
                 self.notify("Every destination would have been switched off — the main one stays on. Turn the "
                             "job's timer off instead to pause it.", severity="warning", timeout=10)
         if "timer_enabled" in res:

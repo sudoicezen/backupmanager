@@ -109,9 +109,12 @@ def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: s
           '    [[ "$($V domstate "$VM")" == "shut off" ]] || { echo "It did not shut down — stop it yourself, then run this again."; exit 1; }',
           "fi", "", "# 4. Put the disks back (the current ones are kept as .before-restore)"]
     for d in disks:
-        L += [f'if ask "Replace {d} with the restored copy?"; then',
+        bak = q(d + ".before-restore")
+        L += [f'if ask {q("Replace " + d + " with the restored copy?")}; then',
               f"    sudo mkdir -p {q(os.path.dirname(d))}",
-              f"    [[ -e {q(d)} ]] && sudo mv {q(d)} {q(d + '.before-restore')}",
+              # the copy from before is made once: run again after a failed copy (disk full…), the half-copied file
+              # must not replace it — the half copy is simply overwritten below
+              f"    if [[ -e {q(d)} && ! -e {bak} ]]; then sudo mv {q(d)} {bak}; fi",
               f'    sudo cp --sparse=always "$R"{q(d)} {q(d)}', "fi"]
     L += ["", "# 5. Re-create the VM from its saved definition, and start it",
           f'ask "Define $VM from the saved definition?" && $V define "$R"{q(xml)}',

@@ -228,13 +228,17 @@
         cmp = " ".join(q(x) for x in compose)
         cl = " ".join(q(x) for x in cli)
         lines = ["set -o pipefail", f"echo 'Stopping {s['name']}'", f"{cmp} down"]
+        # files only half restored (no permission on a database folder, disk full…): the stack stays stopped —
+        # starting a database on a mix of old and new files can damage it
+        stop = (" || { echo " + q(f"❌ Restoring the files failed — {s['name']} stays stopped (its folders may be half "
+                                   "restored). Check the output above, then run the restore again.") + "; exit 1; }")
         if kind == "restic":
             lines.append(shlex.join(restic_ctx_cmd(ctx, "restore", snap["id"], "--target", "/",
-                                                   *[a for f in covered for a in ("--include", restic_literal(f))])) + " || RC=$?")
+                                                   *[a for f in covered for a in ("--include", restic_literal(f))])) + stop)
         else:
             env = ["env"] + [f"{k}={v}" for k, v in ctx.get("envd", {}).items()]
-            lines.append("cd / && " + shlex.join(env + ["borg", "extract", f"{ctx['repo']}::{snap['id']}",
-                                                       *[f.lstrip("/") for f in covered]]) + " || RC=$?")
+            lines.append("( cd / && " + shlex.join(env + ["borg", "extract", f"{ctx['repo']}::{snap['id']}",
+                                                         *[f.lstrip("/") for f in covered]]) + " )" + stop)
         for st, path, svc in dbs:
             tmp = os.path.join(tempfile.mkdtemp(prefix="bm-stackdb-"), f"{dump_prefix(st['container'])}.sql.gz")
             if kind == "restic":

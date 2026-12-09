@@ -98,21 +98,30 @@
             if v is None:
                 return
 
-            def after() -> None:
-                notes = []
-                if v.get("remount"):
-                    rc, out = _run_quiet(["sudo", "-n", "umount", old], timeout=60)
-                    if rc == 0:
-                        mok, mmsg = mount_entry_now(entry)
-                        notes.append(("✅ " if mok else "⚠️ ") + (f"Now mounted at {new}." if mok else mmsg))
-                    else:
-                        notes.append(f"⚠️ {old} is busy, so it stays there until a reboot or until you ⏏ Unmount and "
-                                     f"▶ Mount it: {out.strip()[-160:]}")
+            def finish(notes: list[str]) -> None:
                 if v.get("carry") and users:
                     notes += move_path_everywhere(self.state, old, new, True)
                     self.refresh_all()
                 self._result(f"Mount point moved to {new}", not any(n.startswith("❌") for n in notes),
                              "\n".join(notes) or "fstab updated.")
+
+            def remount() -> None:   # in the background: unmounting / mounting a network share can take a minute
+                notes = []
+                rc, out = _run_quiet(["sudo", "-n", "umount", old], timeout=60)
+                if rc == 0:
+                    mok, mmsg = mount_entry_now(entry)
+                    notes.append(("✅ " if mok else "⚠️ ") + (f"Now mounted at {new}." if mok else mmsg))
+                else:
+                    notes.append(f"⚠️ {old} is busy, so it stays there until a reboot or until you ⏏ Unmount and "
+                                 f"▶ Mount it: {out.strip()[-160:]}")
+                self.call_from_thread(finish, notes)
+
+            def after() -> None:
+                if v.get("remount"):
+                    self.set_status(f"⏳ Moving the mount from {old} to {new}…")
+                    self.run_worker(remount, thread=True, group="fstab-move")
+                else:
+                    finish([])
             self._fs_save(text, f"Updated {new} (was {old}).", based_on=base, after=after)
 
         self.push_screen(FormModal("📂 Mount point changed", fields, "Save", "primary"), go)

@@ -588,7 +588,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                      f"RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}",
                      "    unset RCLONE_CONFIG",
                      f"    if [ -f {q(str(secret) + '.env')} ]; then set -a; . {q(str(secret) + '.env')}; set +a; fi",
-                     (f"    export RCLONE_CONFIG={q(d['rclone_conf'])}" if d.get("rclone_conf") else "    :"),
+                     (f"    export RCLONE_CONFIG={q(br_rclone_conf(d))}" if d.get("rclone_conf") else "    :"),
                      stale_unlock_bash(flag, f"restic {rflags}".rstrip(), "    "),
                      f"    {cmd}",
                      f"); then echo {q('✅ ' + show + ': OK')}; else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; "

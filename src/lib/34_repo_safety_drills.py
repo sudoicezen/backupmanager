@@ -173,10 +173,11 @@ def _br_drill_ctx(d: dict, plan: dict) -> dict:
     """One Backrest destination: its own repository, password, login file, rclone config, host and tags."""
     env = dict(d.get("env", {}))
     if d.get("rclone_conf"):
-        env["RCLONE_CONFIG"] = d["rclone_conf"]
+        env["RCLONE_CONFIG"] = br_rclone_conf(d)
     env["RESTIC_CACHE_DIR"] = BR_CACHE_DIR
     return {"kind": "restic", "repo": d["uri"], "pass_file": str(BR_SECRET_DIR / d["name"]) + ".pass",
-            "sudo": os.geteuid() != 0, "env": env, "flags": list(d.get("repo_flags", [])),
+            "sudo": os.geteuid() != 0, "env": env, "env_file": str(BR_SECRET_DIR / d["name"]) + ".env",
+            "flags": list(d.get("repo_flags", [])),
             "filter": (["--host", d["host"]] if d.get("host") else []) + (["--tag", d["tags"][0]] if d.get("tags") else []),
             "maps": [] if d.get("real_paths") else (d.get("maps") or plan.get("maps") or [])}
 
@@ -206,7 +207,7 @@ def _drill_ctxs(state: dict, kind: str, name: str) -> tuple[dict | None, list[di
                 continue
             copy = i > 0 and r.get("mode") == "copy" and not repos[0].get("disabled")   # holds repository 1's snapshots
             out.append({"kind": "restic", "repo": r["repo"], "pass_file": r["password_file"], "sudo": False,
-                        "env": read_env_file(r.get("env_file", "")), "flags": [],
+                        "env": read_env_file(r.get("env_file", "")), "env_file": r.get("env_file", ""), "flags": [],
                         "filter": ["--tag", tags[0] if copy else tags[i]], "maps": []})
     else:
         job = next((j for j in state.get("backup_jobs", []) if j["name"] == name and j.get("engine") == kind), None)

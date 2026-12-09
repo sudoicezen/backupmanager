@@ -56,6 +56,10 @@ def restic_repos(job: dict) -> list[dict]:
 
 
 def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
+    if all(r.get("disabled") for r in restic_repos(job)):
+        # every destination switched off (left over from removing / splitting off the last one that was on): nothing
+        # would ever run, and a single destination has no switch in the editor — the main one is on again
+        job.pop("disabled", None)
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
     RESTIC_LOGS_DIR.mkdir(parents=True, exist_ok=True)
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)

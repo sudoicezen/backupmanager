@@ -150,14 +150,18 @@ def snap_ls(ctx: dict, snap: dict, path: str) -> tuple[list[dict], str]:
                                  text=True, env=_ctx_env(ctx), timeout=7200)
             if res.returncode != 0 and not res.stdout:
                 return [], res.stderr
-            base = ctx.get("tar_base", "/")
+            raw = []
             for line in res.stdout.splitlines():
                 m = re.match(r"^(\S)\S*\s+\S+\s+(\d+)\s+(\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?)\s+(.*)$", line)
-                if not m:
-                    continue
-                name = m.group(4).split(" -> ")[0].split(" link to ")[0]
-                entries.append((os.path.join(base, name.rstrip("/")), "dir" if m.group(1) == "d" else
-                                "link" if m.group(1) in ("l", "h") else "file", int(m.group(2)), m.group(3)))
+                if m:
+                    raw.append((m.group(4).split(" -> ")[0].split(" link to ")[0], m.group(1), m.group(2), m.group(3)))
+            # where this archive's paths start: worked out from the archive itself (the job's folders may have
+            # changed since it was made — one folder is stored as <name>/…, several by their full path)
+            base = tar_archive_base([r[0] for r in raw], ctx.get("sources") or [], ctx.get("tar_base", "/"))
+            ctx.setdefault("tar_bases", {})[snap["id"]] = base
+            for name, t, size, when in raw:
+                entries.append((os.path.join(base, name.rstrip("/")), "dir" if t == "d" else
+                                "link" if t in ("l", "h") else "file", int(size), when))
         _SNAP_TREE_CACHE[key] = _tree_from_entries(entries)
     tree = _SNAP_TREE_CACHE[key]
     return tree.get(path.rstrip("/") or "/", []), ""
@@ -364,6 +368,22 @@ def _rule_for(path: str, name: str) -> dict | None:
                 continue
             return r
     return None
+
+
+def tar_archive_base(names: list[str], sources: list[str], default: str = "/") -> str:
+    """The folder a tar archive's paths are relative to. Stored by full path (several folders: home/alex/Photos/…)
+    → "/"; one folder stored as <name>/… → the folder that holds it."""
+    tops = {n.lstrip("./").split("/")[0] for n in names if n.strip("./")}
+    if not tops:
+        return default
+    full = {s.strip("/").split("/")[0] for s in sources if s.strip("/")}
+    if any("/" in s.strip("/") for s in sources) and tops <= full:
+        return "/"
+    for s in sources:   # one folder: its name is the only top-level entry
+        s = s.rstrip("/")
+        if tops == {os.path.basename(s)}:
+            return os.path.dirname(s) or "/"
+    return default
 
 
 def exclude_pattern(kind: str, path: str, source: str, name_wide: str = "", tar_base: str = "/") -> str:

@@ -21,7 +21,15 @@ def debug_note(cmd, rc: int, out: str = "") -> None:
     try:
         if not DEBUG_FLAG.exists():
             return
-        c = " ".join(str(x) for x in cmd) if isinstance(cmd, (list, tuple)) else str(cmd)
+        if isinstance(cmd, (list, tuple)):
+            # each argument on its own: name=value with a secret name loses its whole value (spaces, quotes and
+            # all — once joined, "password=correct horse battery" can't be told apart any more)
+            c = " ".join(re.sub(r"^(-{0,2}[A-Za-z][\w-]{0,60}=).*$",
+                                lambda m: m.group(1) + "<hidden>" if Redactor.secret_name(
+                                    m.group(1).lstrip("-").rstrip("=")) else m.group(0), str(x), flags=re.S)
+                         for x in cmd)
+        else:
+            c = str(cmd)
         now = time.time()
         seen = _DEBUG_SEEN.get(c)
         if rc == 0 and seen and now - seen[0] < 600:
@@ -83,9 +91,23 @@ class Redactor:
     KV_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z][\w-]{0,60})(['\"]?\s*[=:]\s*)"
                        r"(\"[^\"\n]{3,500}\"|'[^'\n]{3,500}'|[^\s'\",;]{3,})")
 
+    @classmethod
+    def secret_name(cls, name: str) -> bool:
+        """Does a setting's name say its value is secret? Split at _ and -; a part counts when it is (or ends in) a
+        secret word: password2, PGPASSWORD, ADMINPASS, API_KEYS, TOKENS… — but key_file / password_file (paths)
+        and StrictHostKeyChecking don't."""
+        parts = [re.sub(r"\d+$", "", p) for p in re.split(r"[_-]+", name.lower()) if p]
+        if not parts or parts[-1] in cls.SAFE_LAST:
+            return False
+        for p in parts:
+            p = p[:-1] if p.endswith("s") and p[:-1] in cls.SECRET_PARTS else p
+            if p in cls.SECRET_PARTS or (len(p) > 4 and p not in ("bypass", "compass", "surpass", "trespass") and
+                                         p.endswith(("password", "passwd", "pass", "token", "secret"))):
+                return True
+        return False
+
     def _kv(self, m: re.Match, depth: int = 0) -> str:
-        parts = [re.sub(r"\d+$", "", p) for p in re.split(r"[_-]+", m.group(1).lower()) if p]
-        if not parts or parts[-1] in self.SAFE_LAST or not any(p in self.SECRET_PARTS for p in parts):
+        if not self.secret_name(m.group(1)):
             # not a secret itself — but its value may hold one (url=https://x/?token=…, Environment=X_PASS=…);
             # a few levels deep is plenty (a=b=c=… on a strange line mustn't recurse forever)
             if depth >= 4:
@@ -100,6 +122,10 @@ class Redactor:
         """A long run without spaces: a key / token when it looks random (a long piece, or upper + lower case + digits
         mixed in one piece) — not a path or a unit name made of words (backupmanager-replicate-photos.sh)."""
         pieces = [p for p in re.split(r"[/._=+-]+", m.group(0)) if p]
+        if m.start() > 0 and m.string[m.start() - 1] in "/~":
+            # part of a path: folder names like Expansion5TB or Thesis2024 aren't keys — only a very long piece is
+            return "<secret>" if any(len(p) > 20 and re.search(r"\d", p) and re.search(r"[A-Za-z]", p)
+                                     for p in pieces) else m.group(0)
         random = any(len(p) > 20 for p in pieces) or any(
             re.search(r"[A-Z]", p) and re.search(r"[a-z]", p) and re.search(r"\d", p) for p in pieces)
         return "<secret>" if random else m.group(0)
@@ -119,9 +145,13 @@ class Redactor:
             t = t.replace(a, b)
         # secrets first
         t = re.sub(r"https://(?:\w+\.)?discord(?:app)?\.com/api/webhooks/\S+", "<discord-webhook>", t)
-        t = re.sub(r"(?i)(https?|rest|s3|ftp|sftp|smb|webdav)://([^/\s:@]+):([^@\s/]+)@", r"\1://<login>@", t)
+        # user:password@ in any address (https, rest, postgres, mailtos, smb…)
+        t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{1,64}):([^@\s/]{1,200})@", r"\1<login>@", t)
         # key=value, key: value and JSON-style "key": "value"
-        t = re.sub(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}", r"\1 <hidden>", t)
+        t = re.sub(r"(?i)\b(bearer|basic|token|digest)\s+[A-Za-z0-9._~+/=-]{8,}", r"\1 <hidden>", t)
+        # YAML / prose "password: correct horse battery staple": the whole rest of the line
+        t = re.sub(r"(?im)^([ \t-]*[\w-]{0,40}(?:password|passphrase|passwd|secret|token)[\w-]{0,20}[ \t]*:[ \t]+)"
+                   r"(?![\"'<])([^\n]+)$", r"\1<hidden>", t)
         # key=value, key: value and JSON-style "key": "value" — the name is split at _ and -, and a value is hidden
         # when one of its parts says secret (password2=, secret_access_key =, RCLONE_CONFIG_NAS_PASS=,
         # client_secret: …) — but not where the name says it's a file / setting about keys (key_file=,
@@ -135,7 +165,7 @@ class Redactor:
         t = re.sub(r"\bssh-(?:ed25519|rsa|ecdsa)[^\n]*", "<ssh-public-key>", t)
         t = re.sub(r"(?<![\w.+-])[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){0,8}\.[a-z]{2,}\b",
                    lambda m: self.ph("email", m.group(0)), t)
-        t = re.sub(r"(?<![<\w])([A-Za-z_][\w.-]{0,31})@(?=[\w<\[])", "<login>@", t)   # user@host in addresses
+        t = re.sub(r"(?<![<\w/])([A-Za-z_][\w.-]{0,31})@(?=[\w<\[])", "<login>@", t)   # (not pool/dataset@snap)   # user@host in addresses
         # where things are: addresses, names, buckets
         # bounded groups (no runaway backtracking on long hex:colon runs); an IPv4 tail (::ffff:10.1.2.3) included
         t = re.sub(r"(?<![\w:.])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f]{0,4})(?![\w:])",
@@ -520,6 +550,8 @@ def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
     else:
         new.pop("prune_tags", None)
     new.pop("disabled", None)
+    if job.get("extra_repos") is not None and all(r.get("disabled") for r in restic_repos(job)):
+        job["disabled"] = False   # the job it came out of must keep a destination that's on
     state.setdefault("restic_jobs", []).append(new)
     return new
 

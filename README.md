@@ -365,6 +365,32 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.90
+Fixes from a fifth review:
+- **Root cron syncs and Backrest plans use root's own copy of your rclone config.** Before, root ran rclone with
+  your own `rclone.conf` — a file anything running as you can change (an sftp remote's `ssh =` line would run as
+  root). The copy is made when the job is saved (and by 🩺 Setup Doctor › 🔄 Rewrite All Job Files); after changing a
+  remote, save the job again. Root cron syncs also only run programs from system folders: if rclone is only in a
+  folder of yours (`~/.local/bin`), saving asks you to install it system-wide first. (Remotes whose login rotates,
+  like OneDrive, may now and then need `rclone config reconnect` on one side.)
+- **VM restore:** running the restore script again after a failed copy keeps the disk from before.
+- **Restores and snapshot browsing** no longer put cloud keys or a rest-server login on the command line (where the
+  screen, the activity log and sudo's log showed them): they're read from the login file when the command runs.
+- **Debug report / log:** a secret argument (a crypt password with spaces…) is hidden whole; `PGPASSWORD`,
+  `ADMINPASS`, `API_KEYS`, `Authorization: Token …`, passwords in `postgres://` / `mailtos://` addresses and
+  `password: several words` are hidden; folder names like `Expansion5TB` and ZFS names like `tank/data@snap` stay.
+- **Restic:** a job can no longer be left with its only destination switched off (removing / splitting off the last
+  one that was on); typing another destination's address as the main one uses that destination's password and tag.
+- **Uptime monitor:** an alert that reached Discord while a slow channel (email…) was still trying no longer repeats
+  every minute; a pending "is back" isn't sent while the monitor is down again; "Check now" doesn't overwrite what the
+  timer just saved.
+- **Stack restore:** if restoring the files fails, the stack stays stopped instead of starting on half-restored files.
+- **tar restores** to the original place work out where the archive's paths start from the archive itself (they went
+  to the wrong folder after the job's folder list changed).
+- **Smaller:** moving a network share's mount point no longer freezes the screen; SSH ports are found under runit /
+  s6 and in containers; a sync of yours run with sudo makes its folders as you; the real-time watcher's back-off also
+  catches a slow "too many folders" failure.
+
 ### 2026.12.09.89
 Fixes from a fourth review (several in the last version's own fixes):
 - **Root cron syncs:** files are handed back to you only from inside your own folder, so swapping a folder for a

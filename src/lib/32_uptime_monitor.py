@@ -153,12 +153,9 @@ def run_watch() -> int:
     run_start = time.monotonic()
     alerts = []
     due = []
-    # an "is back" alert that reached nobody last time: send it again (unless it went down again since)
-    for m in mons:
-        st = ws.get(m["id"]) or {}
-        bp = st.pop("back_pending", None)
-        if bp and st.get("status") == "up":
-            alerts.append((m["id"], dict(st), (bp[0], bp[1], True)))
+    # an "is back" alert that reached nobody last time: sent again after this round's checks — only if it's still up
+    back_pending = {m["id"]: (ws.get(m["id"]) or {}).pop("back_pending") for m in mons
+                    if (ws.get(m["id"]) or {}).get("back_pending")}
     for m in mons:
         st = ws.setdefault(m["id"], {})
         every = max(1, int(m.get("every_min", 1))) * 60
@@ -201,26 +198,32 @@ def run_watch() -> int:
         pool.shutdown(wait=False, cancel_futures=True)
     for k in [k for k in ws if k not in {m["id"] for m in state.get("monitors", [])}]:
         ws.pop(k)
+    for mid, bp in back_pending.items():
+        st = ws.get(mid) or {}
+        if st.get("status") == "up" and not any(a[0] == mid for a in alerts):
+            alerts.append((mid, dict(st), (bp[0], bp[1], True)))
     # saved first (alerts counted as sent), so a run stopped while sending never makes the next one send it all again
     _save_watch_state(ws)
     if alerts:
         # all at once, within what's left of the run (the unit may run 110 s): a slow channel can't hold up the rest
         import concurrent.futures as cf
 
-        def send(title: str, text: str, ok: bool) -> tuple[list, int]:
-            rep = {"sent": 0}
-            errs = send_notifications(state, f"{title} ({socket.gethostname()})", text, ok=ok,
-                                      source="Uptime Monitor", report=rep)
-            return list(errs or []), rep["sent"]
+        def send(title: str, text: str, ok: bool, rep: dict) -> list:
+            return list(send_notifications(state, f"{title} ({socket.gethostname()})", text, ok=ok,
+                                           source="Uptime Monitor", report=rep) or [])
         spool = cf.ThreadPoolExecutor(max_workers=min(8, len(alerts)))
-        sfuts = [(spool.submit(send, *a), mid, prev, a) for mid, prev, a in alerts]
+        sfuts = []
+        for mid, prev, a in alerts:
+            rep = {"sent": 0}   # filled in as each channel delivers — readable even while a slow one is still going
+            sfuts.append((spool.submit(send, *a, rep), rep, mid, prev, a))
         cf.wait([f for f, *_ in sfuts], timeout=max(5.0, 100 - (time.monotonic() - run_start)))
-        for f, mid, prev, (title, text, ok) in sfuts:
+        for f, rep, mid, prev, (title, text, ok) in sfuts:
             if f.done() and not f.exception():
-                errs, sent = f.result()
-                lost = bool(errs) and not sent
+                lost = bool(f.result()) and not rep["sent"]
             else:
-                lost = True
+                # still going (or it broke): delivered if any channel already had it — retrying would send the same
+                # alert again on those every minute while the slow one keeps timing out
+                lost = not rep["sent"]
                 if not f.done():
                     WATCH_HUNG.append(mid)   # still sending: --watch leaves without waiting for it
             if not lost:

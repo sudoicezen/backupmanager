@@ -2,7 +2,8 @@
     def _restic_ctx_for_job(self, job: dict, idx: int = 1) -> dict:
         r = restic_repos(job)[idx - 1]
         return {"label": f"{job['name']} → {r['repo']}", "repo": r["repo"], "pass_file": r["password_file"],
-                "sudo": False, "env": read_env_file(r.get("env_file", "")), "flags": [], "filter": [], "maps": [],
+                "sudo": False, "env": read_env_file(r.get("env_file", "")), "env_file": r.get("env_file", ""),
+                "flags": [], "filter": [], "maps": [],
                 "name": job["name"]}
 
     def _br_pick_dest(self, job: dict, title: str, then) -> None:
@@ -19,10 +20,11 @@
     def _restic_ctx_for_br(self, job: dict) -> dict:
         env = dict(job.get("env", {}))
         if job.get("rclone_conf"):
-            env["RCLONE_CONFIG"] = job["rclone_conf"]
+            env["RCLONE_CONFIG"] = br_rclone_conf(job)   # runs as root: root's own copy, never your editable file
         env["RESTIC_CACHE_DIR"] = BR_CACHE_DIR
         return {"label": f"{job['plan_id']} (from Backrest) → {job['uri']}", "repo": job["uri"],
                 "pass_file": str(BR_SECRET_DIR / job["name"]) + ".pass", "sudo": True, "env": env,
+                "env_file": str(BR_SECRET_DIR / job["name"]) + ".env",
                 "flags": list(job.get("repo_flags", [])),
                 "filter": (["--host", job["host"]] if job.get("host") else []) +
                           (["--tag", job["tags"][0]] if job.get("tags") else []),

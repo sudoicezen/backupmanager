@@ -68,7 +68,8 @@ def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, origi
         flags = ["--no-overwrite-files"] if overwrite == "never" else []
         return ["kopia", "snapshot", "restore", *flags, snap["root"] + rel, dest], env
     if kind == "tar":
-        base = ctx.get("tar_base", "/")
+        # the base this archive was made with (worked out when it was listed), else the job's current one
+        base = (ctx.get("tar_bases") or {}).get(snap["id"], ctx.get("tar_base", "/"))
         member = os.path.relpath(path, base) if path else ""
         dest = base if original else os.path.join(target, base.lstrip("/"))
         keep = " --keep-old-files" if overwrite == "never" else ""
@@ -77,11 +78,21 @@ def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, origi
     raise ValueError(kind)
 
 
+RESTIC_CTX_PLAIN_ENV = ("RCLONE_CONFIG", "RESTIC_CACHE_DIR", "RESTIC_PROGRESS_FPS")
+
+
 def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
-    """A restic command for a repository context (user job or root-run migrated plan)."""
-    env = [f"RESTIC_REPOSITORY={ctx['repo']}", f"RESTIC_PASSWORD_FILE={ctx['pass_file']}"] + \
-        [f"{k}={v}" for k, v in (ctx.get("env") or {}).items()]
-    return (["sudo", "-n", "env"] if ctx.get("sudo") else ["env"]) + env + ["restic", *ctx.get("flags", []), *args]
+    """A restic command for a repository context (user job or root-run migrated plan). Login settings (cloud keys,
+    a rest-server address with its password) are read from the context's login file when the command runs — never
+    put on the command line, where `ps`, sudo's log, the screen and the activity log would show them."""
+    env = [f"RESTIC_REPOSITORY={ctx['repo']}", f"RESTIC_PASSWORD_FILE={ctx['pass_file']}"]
+    pre = ["sudo", "-n", "env"] if ctx.get("sudo") else ["env"]
+    if ctx.get("env_file"):
+        env += [f"{k}={v}" for k, v in (ctx.get("env") or {}).items() if k in RESTIC_CTX_PLAIN_ENV]
+        return pre + env + ["sh", "-c", 'f=$1; shift; if [ -r "$f" ]; then set -a; . "$f"; set +a; fi; exec restic "$@"',
+                            "restic-ctx", ctx["env_file"], *ctx.get("flags", []), *args]
+    env += [f"{k}={v}" for k, v in (ctx.get("env") or {}).items()]
+    return pre + env + ["restic", *ctx.get("flags", []), *args]
 
 
 _RESTIC_VER: tuple | None = None

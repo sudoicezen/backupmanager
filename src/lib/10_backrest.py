@@ -361,7 +361,7 @@ def br_script(job: dict) -> str:
            BM_ENV_SET=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\\2/p' {q(str(secret) + '.env')} | grep -vxE 'RESTIC_REPOSITORY|RESTIC_PASSWORD_FILE|PATH|HOME' | tr '\\n' ' ')
            set -a; . {q(str(secret) + '.env')}; set +a
        fi
-       {('export RCLONE_CONFIG=' + q(d['rclone_conf'])) if d.get('rclone_conf') else ':'}
+       {('export RCLONE_CONFIG=' + q(br_rclone_conf(d))) if d.get('rclone_conf') else ':'}
        PLAN={q(d['plan_id'])}; HOST={q(d['host'])}
        FLAGS=({' '.join(q(f) for f in d.get('repo_flags') or [])})
        TAGS=({' '.join('--tag ' + q(t) for t in d.get('tags') or [])})
@@ -371,7 +371,6 @@ def br_script(job: dict) -> str:
        KEEP=({keep})
        PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
-    rconf = [d.get("rclone_conf", "") for d in dests if d.get("rclone_conf", "").startswith(str(HOME) + "/")]
     webhook = job_webhook_bash(_NOTIFY_STATE, job)   # read from the Discord channel's private file at run time
     backup_cmd = ('if [ "$REAL" = 1 ]; then\n'
                   '        restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
@@ -397,7 +396,7 @@ use_dest() {{   # the repository, password and settings of destination N
 {chr(10).join(cases)}
   esac
 }}
-{(f"trap 'chown {os.getuid()}:{os.getgid()} " + " ".join(q(r) for r in sorted(set(rconf))) + " 2>/dev/null' EXIT   # token refreshes rewrite it as root") if rconf else ':'}
+:   # (rclone configs in your home folder are used through root's own copies — nothing of yours is changed)
 WEBHOOK={webhook}
 {bm_tag_bash("Backrest plan (restic)", job['name'])}
 {checkin_bash("Backrest plan", job['name'])}
@@ -533,6 +532,16 @@ def br_remove_side_units(plan: dict) -> None:
                         str(ROOT_LIB_DIR / f"{b}.sh")], capture_output=True)
 
 
+def br_rclone_conf(d: dict) -> str:
+    """The rclone config a root-run plan destination uses: a file in your home folder (yours to change) is used
+    through root's own copy, made when the plan is installed — never directly (an sftp remote's `ssh =` line in a file
+    you can edit would run as root)."""
+    rc = d.get("rclone_conf", "")
+    if rc and rc.startswith(str(HOME) + "/"):
+        return str(BR_SECRET_DIR / f"{d['name']}.rclone.conf")
+    return rc
+
+
 def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     """Root files: secrets (0600), script, service, timer. Needs cached sudo."""
     for d in job.get("merged_plans") or []:
@@ -548,6 +557,16 @@ def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     ok, err = _sudo_install_bytes(env_text.encode(), Path(str(secret) + ".env"), 0o600)
     if not ok:
         return False, f"Couldn't store the environment: {err}"
+    for d in br_dests(job):   # root's own copy of an rclone config in your home folder (re-copied on every install)
+        rc = d.get("rclone_conf", "")
+        if rc and br_rclone_conf(d) != rc:
+            try:
+                data = Path(rc).read_bytes()
+            except OSError:
+                continue
+            ok, err = _sudo_install_bytes(data, Path(br_rclone_conf(d)), 0o600)
+            if not ok:
+                return False, f"Couldn't give root its own copy of {rc}: {err}"
     script_dest = ROOT_LIB_DIR / f"{base}.sh"
     timer = job.get("schedule", "")
     steps = [(br_script(job), script_dest, "0700"),

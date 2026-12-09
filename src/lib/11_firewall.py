@@ -59,6 +59,13 @@ def _ppid(pid: str) -> str:
         return ""
 
 
+def _pcomm(pid: str) -> str:
+    try:
+        return Path(f"/proc/{pid}/comm").read_text().strip() if pid and pid != "0" else ""
+    except OSError:
+        return ""
+
+
 def ssh_ports() -> list[str]:
     """Every port sshd listens on (sshd -T lists one 'port' line each), plus the one you're connected through
     right now. [] = couldn't tell — then ask rather than assume 22 (a wrong guess locks you out)."""
@@ -81,10 +88,10 @@ def ssh_ports() -> list[str]:
             if pids:
                 mine = any(f"pid={p}," in ln for p in pids)
             else:
-                # no systemd (OpenRC, runit, a container): the listening sshd whose parent is process 1 — a login's
-                # own sshd (X11 / -R forwards) has another sshd as its parent
+                # no systemd (OpenRC, runit, s6, a container where sshd is process 1): the listening sshd whose parent
+                # isn't an sshd — a login's own sshd (X11 / -R forwards) has another sshd as its parent
                 m = re.search(r'"sshd",pid=(\d+),', ln)
-                mine = bool(m) and _ppid(m.group(1)) == "1"
+                mine = bool(m) and _pcomm(_ppid(m.group(1))) not in ("sshd", "sshd-session")
             if len(f) >= 4 and mine and not f[3].startswith(("127.", "[::1]", "::1")):
                 m = re.search(r":(\d+)$", f[3])
                 if m:

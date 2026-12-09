@@ -612,11 +612,79 @@ def test_review4_fixes(tmp_path, monkeypatch):
         'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=50,fd=3))\n'
         'LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:(("sshd",pid=60,fd=9))\n')) if c[0] == "ss" else (1, ""))
     monkeypatch.setattr(BM, "_ppid", lambda pid: "1" if pid == "50" else "50")
+    monkeypatch.setattr(BM, "_pcomm", lambda pid: {"1": "init", "50": "sshd"}.get(pid, ""))
     monkeypatch.delenv("SSH_CONNECTION", raising=False)
     assert BM.ssh_ports() == ["2222"]
     monkeypatch.undo()
     B, E = BM.AUTOSTART_BEGIN, BM.AUTOSTART_END
     assert BM._whole_blocks(f"{E}\n{B}\na\n{E}\n", B, E)
+
+
+def test_review5_fixes(tmp_path, monkeypatch):
+    """Fifth review: root cron syncs and Backrest plans use root's own copy of the rclone config and a system-only
+    PATH; the VM restore keeps the first safety copy; restore commands never carry login settings on the command
+    line; the debug log hides whole secret arguments; a job can't stay with every destination off; a pending
+    "is back" isn't sent while down again; a tar archive's base comes from the archive; supervised sshd."""
+    import subprocess
+    # root cron: root's own rclone config, system PATH only
+    sh = BM.render_sync_script({"syncs": [], "mounts": []}, {"id": "r", "source": "/srv/a", "dest": "gd:x",
+                                                             "mode": "oneway", "trigger": "cron-root"})
+    assert f'RCLONE_CONFIG="{BM.ROOT_RCLONE_CONFIG}"' in sh and str(BM.rclone_config_path()) not in sh
+    assert 'if [[ "1" == 1 ]]; then' in sh and subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    assert BM.root_safe_dir("/usr/bin") and not BM.root_safe_dir(str(tmp_path))
+    d = {"name": "p", "rclone_conf": str(BM.HOME / ".config" / "rclone" / "rclone.conf")}
+    assert BM.br_rclone_conf(d) == str(BM.BR_SECRET_DIR / "p.rclone.conf")
+    assert BM.br_rclone_conf({"name": "p", "rclone_conf": "/etc/backrest/rclone.conf"}) == "/etc/backrest/rclone.conf"
+    # VM restore: run again after a failed copy, the copy from before stays
+    vm = BM.vm_restore_script("web", ["/var/lib/libvirt/images/web.qcow2"], "/etc/libvirt/qemu/web.xml", "/tmp/r")
+    assert "! -e /var/lib/libvirt/images/web.qcow2.before-restore" in vm
+    assert subprocess.run(["bash", "-n", "-c", vm]).returncode == 0
+    # restore commands: login settings come from the login file, not the command line
+    env = tmp_path / "rest.env"
+    env.write_text("AWS_SECRET_ACCESS_KEY=Sup3rSecretKey\n")
+    ctx = {"repo": "s3:host/b", "pass_file": "/p", "env": {"AWS_SECRET_ACCESS_KEY": "Sup3rSecretKey",
+                                                          "RESTIC_CACHE_DIR": "/c"}, "env_file": str(env)}
+    cmd = BM.restic_ctx_cmd(ctx, "snapshots")
+    assert "Sup3rSecretKey" not in " ".join(cmd) and str(env) in cmd and "RESTIC_CACHE_DIR=/c" in cmd
+    # debug log: a secret argument loses its whole value
+    monkeypatch.setattr(BM, "DEBUG_FLAG", tmp_path / "flag")
+    monkeypatch.setattr(BM, "DEBUG_LOG", tmp_path / "debug.log")
+    (tmp_path / "flag").write_text("")
+    BM.debug_note(["rclone", "config", "create", "c", "crypt", "password=correct horse battery", "password2=ab cd"], 0)
+    log = (tmp_path / "debug.log").read_text()
+    assert "horse" not in log and "ab cd" not in log and "password=<hidden>" in log
+    red = BM.Redactor([])
+    for leak, sec in (("PGPASSWORD=S3cretPw", "S3cretPw"), ("postgres://app:S3cr!t@db/app", "S3cr!t"),
+                      ("password: correct horse battery", "horse"), ("Authorization: Token abc123def456ghi", "abc123")):
+        assert sec not in red(leak), red(leak)
+    for keep in ("dest 1: /media/alex/Expansion5TB/restic-repos/documents", "cannot send tank/data@bm-2026-12-09"):
+        assert red(keep) == keep, red(keep)
+    # a job left with every destination off gets its main one back on
+    job = {"name": "w", "repo": "/r/w", "password_file": "/p", "sources": [str(tmp_path)], "disabled": True}
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
+    assert not job.get("disabled")
+    # uptime: a pending "is back" isn't sent while the monitor is down again
+    BM.save_state({"monitors": [{"id": "m", "type": "tcp", "name": "n", "target": "x", "grace_min": 0,
+                                 "repeat_h": 6, "every_min": 1, "enabled": True}]})
+    BM.WATCH_STATE.write_text(BM.json.dumps({"m": {"status": "up", "back_pending": ["🟢 n is back", "x"]}}))
+    sent = []
+    monkeypatch.setattr(BM, "watch_check", lambda m: (False, "refused", None))
+    monkeypatch.setattr(BM, "send_notifications", lambda st, title, *a, **k: sent.append(title) or [])
+    BM.run_watch()
+    assert not any("is back" in x for x in sent) and not BM.load_watch_state()["m"].get("back_pending")
+    monkeypatch.undo()
+    # tar: the base comes from the archive (the job's folders changed since)
+    assert BM.tar_archive_base(["home/alex/Documents/a.txt"], ["/home/alex/Documents"], "/home/alex") == "/"
+    assert BM.tar_archive_base(["Documents/a.txt"], ["/home/alex/Documents", "/home/alex/Pictures"], "/") == "/home/alex"
+    # sshd under a supervisor (runit, s6) or as process 1
+    monkeypatch.setattr(BM, "_run_quiet", lambda *a, **k: (1, ""))
+    monkeypatch.setattr(BM, "_sudo_out", lambda *c, timeout=20: (0, (
+        'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=50,fd=3))\n'
+        'LISTEN 0 128 0.0.0.0:6010 0.0.0.0:* users:(("sshd",pid=60,fd=9))\n')) if c[0] == "ss" else (1, ""))
+    monkeypatch.setattr(BM, "_ppid", lambda pid: {"50": "7", "60": "50"}[pid])
+    monkeypatch.setattr(BM, "_pcomm", lambda pid: {"7": "runsv", "50": "sshd"}.get(pid, ""))
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    assert BM.ssh_ports() == ["2222"]
 
 
 def test_tier2_silent_failures(tmp_path, monkeypatch):

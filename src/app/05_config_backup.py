@@ -1269,6 +1269,8 @@
                 idx = v["index"] - 1
                 if 0 <= idx < len(extra):
                     removed = extra.pop(idx)
+                    if all(r.get("disabled") for r in restic_repos(job)):
+                        job["disabled"] = False   # what's left must not be all switched off (nothing would run)
                     save_state(self.state)
                     ok, msg = self._regenerate_job(kind, job)
                     self.refresh_all()

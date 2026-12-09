@@ -1555,7 +1555,8 @@
             job = self._table_row("restic-table", self.state.get("restic_jobs", []))
             if job:
                 places = [{"label": f"{r['repo']}", "repo": r["repo"], "pass_file": r["password_file"], "sudo": False,
-                           "env": read_env_file(r.get("env_file", ""))} for r in restic_repos(job)
+                           "env": read_env_file(r.get("env_file", "")), "env_file": r.get("env_file", "")}
+                          for r in restic_repos(job)
                           if r.get("password_file")]
                 self._restic_key_dialog(f"restic job '{job['name']}'", places)
         elif bid == "btn-prune-restic":

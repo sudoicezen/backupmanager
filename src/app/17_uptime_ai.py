@@ -95,10 +95,12 @@
         self.set_status(f"🚦 Checking {len(mons)} monitor(s)…")
 
         def w() -> None:
-            ws = load_watch_state()
             now = time.time()
-            for m in mons:
-                up, detail, ms = watch_check(m)
+            results = [(m, *watch_check(m)) for m in mons]
+            # read the state only now, right before writing it back: the timer's own run may have saved alerts,
+            # rollbacks or a pending "is back" while these checks ran — those must not be overwritten
+            ws = load_watch_state()
+            for m, up, detail, ms in results:
                 st = ws.setdefault(m["id"], {})
                 st["last_check"], st["detail"], st["ms"] = now, detail, ms
                 if up:
@@ -108,10 +110,7 @@
                 elif st.get("status") not in ("down",):
                     st["status"] = "pending"
                     st.setdefault("down_since", now)
-            try:
-                WATCH_STATE.write_text(json.dumps(ws))
-            except OSError:
-                pass
+            _save_watch_state(ws)
             self.call_from_thread(self._up_refresh)
             self.call_from_thread(self.set_status, "🚦 Checked. (Alerts come from the background checks, after the "
                                                    "grace time.)")

@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.08.84"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.08.85"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -42125,10 +42125,25 @@ class BackupManagerApp(App):
                                    [{"kind": "select", "id": "h", "label": "Host:", "options": opts,
                                      "value": opts[0][1]}], "Next ›", "primary"), picked)
 
+    def _in_background(self, fn, then, status: str = "") -> None:
+        """Run fn() (ssh, sudo… anything that can take a while) off the screen's thread, then then(result) on it.
+        The screen stays responsive even when a host is slow or unreachable."""
+        if status:
+            self.set_status(status)
+
+        def work_() -> None:
+            res = fn()
+            self.call_from_thread(then, res)
+        self.run_worker(work_, thread=True, group="bg-ssh")
+
     def _scp_remote_browse(self, h: dict, start: str, then) -> None:
         """Walk folders on the host (ls over ssh) and pick one — or a file when downloading."""
         def show(path: str) -> None:
-            rc, out = self._scp_ssh(h, f"cd {self._rq(path)} 2>/dev/null && pwd && ls -1Ap")
+            self._in_background(lambda: self._scp_ssh(h, f"cd {self._rq(path)} 2>/dev/null && pwd && ls -1Ap"),
+                                lambda res: shown(path, *res), f"⏳ Listing {path} on {self._scp_target(h)}…")
+
+        def shown(path: str, rc: int, out: str) -> None:
+            self.set_status("")
             if rc != 0 or not out.strip():
                 self._result("📂 Browse", False, f"Couldn't list {path} on {self._scp_target(h)}: "
                              f"{out.strip()[-200:]}")
@@ -42215,19 +42230,27 @@ class BackupManagerApp(App):
 
     def _scp_check_and_run(self, h: dict, direction: str, src: str, dst: str, o: dict) -> None:
         """Find out whether the copy would overwrite something, ask if so, then copy."""
-        why = ssh_host_problem(h)
+        name = os.path.basename(src.rstrip("/")) or src
+
+        def check() -> tuple[str | None, bool]:   # over ssh: in the background
+            why = ssh_host_problem(h)
+            if why:
+                return why, False
+            if direction == "up":
+                rc, out = self._scp_ssh(h, f"cd {self._rq(dst)} 2>/dev/null && "
+                                           f"test -e {shlex.quote(name)} && echo EXISTS || echo FREE")
+                return None, "EXISTS" in out
+            return None, os.path.exists(os.path.join(dst, name))
+        self._in_background(check, lambda res: self._scp_checked(h, direction, src, dst, o, name, *res),
+                            f"⏳ Checking {self._scp_target(h)}…")
+
+    def _scp_checked(self, h: dict, direction: str, src: str, dst: str, o: dict, name: str, why: str | None,
+                     exists: bool) -> None:
+        self.set_status("")
         if why:   # checked again here, so 🔁 Run Selected Again can't skip it either
             self._result("SSH key required", False, f"Copying files needs a key login to {self._scp_target(h)}. {why}")
             return
-        name = os.path.basename(src.rstrip("/")) or src
-        if direction == "up":
-            rc, out = self._scp_ssh(h, f"cd {self._rq(dst)} 2>/dev/null && "
-                                       f"test -e {shlex.quote(name)} && echo EXISTS || echo FREE")
-            exists = "EXISTS" in out
-            where = f"{self._scp_target(h)}:{dst.rstrip('/')}/{name}"
-        else:
-            exists = os.path.exists(os.path.join(dst, name))
-            where = os.path.join(dst, name)
+        where = f"{self._scp_target(h)}:{dst.rstrip('/')}/{name}" if direction == "up" else os.path.join(dst, name)
         if exists:
             self._confirm("Overwrite?", f"{where} already exists. Copying replaces it — and for a folder, the files "
                           "with the same names inside it.", "Overwrite", lambda: self._scp_run(h, direction, src, dst, o))
@@ -42442,18 +42465,29 @@ class BackupManagerApp(App):
             self.fw_rows.append(("iptables", str(i), rule))
             t.add_row(str(i), "iptables (by hand)" if r["ufw"] == "active" else "iptables", rule)
 
-    def _fw_need(self, ufw: bool = False) -> dict | None:
+    def _fw_need(self, then, ufw: bool = False) -> None:
+        """Read the firewall as it is right now — in the background (about ten sudo / systemctl / sshd commands; one
+        that hangs used to freeze the whole screen) — then call then(report). Nothing is called when sudo isn't
+        given or ufw is needed but not installed."""
         if not self._prime_sudo():
             self.set_status("The firewall needs sudo.")
-            return None
+            return
+        self.set_status("⏳ Reading the firewall…")
+        self._fw_need_worker(then, ufw, False)
+
+    @work(thread=True, group="fw-need")
+    def _fw_need_worker(self, then, ufw: bool, installed: bool) -> None:
         r = firewall_report(True)
+        self.call_from_thread(self._fw_need_done, then, ufw, installed, r)
+
+    def _fw_need_done(self, then, ufw: bool, installed: bool, r: dict) -> None:
         self.fw = r
+        self.set_status("")
         if ufw and r["ufw"] is None:
-            if self.require_dep_ids(["ufw"], "ufw"):
-                r = firewall_report(True)
-            else:
-                return None
-        return r
+            if not installed and self.require_dep_ids(["ufw"], "ufw"):
+                self._fw_need_worker(then, ufw, True)   # read it again now that ufw is there
+            return
+        then(r)
 
     def _fw_after(self, title: str, rc: int, out: str, backup: str) -> None:
         self.refresh_fw_page(prompt=False)
@@ -42508,8 +42542,10 @@ class BackupManagerApp(App):
         self._show_text("📜 All firewall rules", "\n\n".join(parts)[-60000:])
 
     # -- ufw
-    def _ufw_on(self) -> None:
-        r = self._fw_need(ufw=True)
+    def _ufw_on(self, r: dict | None = None) -> None:
+        if r is None:   # read the firewall first (in the background), then come back here
+            self._fw_need(lambda rep: self._ufw_on(r=rep), ufw=True)
+            return
         if not r:
             return
         if r["ufw"] == "active":
@@ -42573,15 +42609,19 @@ class BackupManagerApp(App):
             self._fw_run("ufw on", cmds)
         self.push_screen(FormModal("✅ Turn ufw on", fields, "Turn On", "warning", validate), go)
 
-    def _ufw_off(self) -> None:
-        r = self._fw_need(ufw=True)
+    def _ufw_off(self, r: dict | None = None) -> None:
+        if r is None:   # read the firewall first (in the background), then come back here
+            self._fw_need(lambda rep: self._ufw_off(r=rep), ufw=True)
+            return
         if r:
             self._confirm("⏹ Turn ufw off?", "Every listening service becomes reachable from the network until it's "
                           "turned on again. Its rules are kept.", "Turn Off",
                           lambda: self._fw_run("ufw off", [["ufw", "disable"]]), "warning")
 
-    def _ufw_add(self) -> None:
-        r = self._fw_need(ufw=True)
+    def _ufw_add(self, r: dict | None = None) -> None:
+        if r is None:   # read the firewall first (in the background), then come back here
+            self._fw_need(lambda rep: self._ufw_add(r=rep), ufw=True)
+            return
         if not r:
             return
         fields = [
@@ -42629,8 +42669,10 @@ class BackupManagerApp(App):
             self._fw_run(f"ufw {v['action']} {pt}", [cmd])
         self.push_screen(FormModal("➕ ufw rule", fields, "Add Rule", "primary", validate), go)
 
-    def _ufw_defaults(self) -> None:
-        r = self._fw_need(ufw=True)
+    def _ufw_defaults(self, r: dict | None = None) -> None:
+        if r is None:   # read the firewall first (in the background), then come back here
+            self._fw_need(lambda rep: self._ufw_defaults(r=rep), ufw=True)
+            return
         if not r:
             return
         fields = [
@@ -42664,16 +42706,20 @@ class BackupManagerApp(App):
                                               ["ufw", "default", v["out"], "outgoing"], ["ufw", "logging", v["log"]]])
         self.push_screen(FormModal("⚙ ufw defaults & logging", fields, "Apply", "warning", validate), go)
 
-    def _ufw_reset(self) -> None:
-        r = self._fw_need(ufw=True)
+    def _ufw_reset(self, r: dict | None = None) -> None:
+        if r is None:   # read the firewall first (in the background), then come back here
+            self._fw_need(lambda rep: self._ufw_reset(r=rep), ufw=True)
+            return
         if r:
             self._confirm("♻ Reset ufw?", "Turns ufw off and deletes ALL its rules (ufw keeps .rules backups in "
                           "/etc/ufw, and this tool saves a copy too). Everything becomes reachable until you turn it on "
                           "again.", "Reset ufw", lambda: self._fw_run("ufw reset", [["ufw", "--force", "reset"]]))
 
     # -- iptables
-    def _ipt_add(self) -> None:
-        r = self._fw_need()
+    def _ipt_add(self, r: dict | None = None) -> None:
+        if r is None:   # read the firewall first (in the background), then come back here
+            self._fw_need(lambda rep: self._ipt_add(r=rep))
+            return
         if not r:
             return
         manager = "ufw" if r["ufw"] == "active" else ("firewalld" if r["firewalld"] else "")
@@ -42720,8 +42766,10 @@ class BackupManagerApp(App):
             self._fw_run(f"iptables {v['target']} {v['port'].strip()}", [cmd])
         self.push_screen(FormModal("➕ iptables rule", fields, "Add Rule", "warning", validate), go)
 
-    def _ipt_save(self) -> None:
-        r = self._fw_need()
+    def _ipt_save(self, r: dict | None = None) -> None:
+        if r is None:   # read the firewall first (in the background), then come back here
+            self._fw_need(lambda rep: self._ipt_save(r=rep))
+            return
         if not r:
             return
         manager = "ufw" if r["ufw"] == "active" else ("firewalld" if r["firewalld"] else "")
@@ -42742,8 +42790,10 @@ class BackupManagerApp(App):
                       lambda: self._fw_run("iptables save", cmds), "error" if manager else "warning")
 
     # -- delete a rule (either kind)
-    def _fw_delete(self, kind: str, preset: tuple | None = None) -> None:
-        r = self._fw_need(ufw=(kind == "ufw"))
+    def _fw_delete(self, kind: str, preset: tuple | None = None, r: dict | None = None) -> None:
+        if r is None:   # read the firewall first (in the background), then come back here
+            self._fw_need(lambda rep: self._fw_delete(kind=kind, preset=preset, r=rep), ufw=(kind == "ufw"))
+            return
         if not r:
             return
         if kind == "ufw":   # numbers from ufw right now: an older list may be off by one after any change
@@ -42786,7 +42836,7 @@ class BackupManagerApp(App):
             return []
         return [(f"🗑 Delete this {row[0]} rule…", lambda: self._fw_delete(row[0], row))]
 
-    def _fw_restore(self, pick: str = "") -> None:
+    def _fw_restore(self, pick: str = "", r: dict | None = None) -> None:
         if not self._prime_sudo():
             return
         dirs = sorted((d for d in FW_BACKUP_DIR.iterdir() if d.is_dir()), reverse=True) if FW_BACKUP_DIR.is_dir() else []
@@ -42794,7 +42844,9 @@ class BackupManagerApp(App):
             self._result("🕘 Restore", True, "No saved rules yet — they're saved automatically before every change, "
                          "or with 💾 Back Up Rules Now.")
             return
-        r = firewall_report(True)
+        if r is None:   # read the firewall first (in the background), then come back here
+            self._fw_need(lambda rep: self._fw_restore(pick, rep))
+            return
         opts = [(d.name.replace("_", " "), str(d)) for d in dirs[:40]]
         fields = [{"kind": "select", "id": "dir", "label": "Saved rules:", "options": opts,
                    "value": pick if pick in [o[1] for o in opts] else opts[0][1]},

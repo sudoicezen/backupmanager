@@ -365,6 +365,13 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.85
+- **The firewall page and file copies no longer freeze the screen.** Reading the firewall (about ten sudo /
+  systemctl / sshd commands) before Turn On, Add / Delete Rule, Defaults, Reset, iptables and Restore now happens
+  in the background ("⏳ Reading the firewall…"), and the dialog opens when the answer is in. Browsing a remote
+  host's folders and checking a copy before it starts work the same way. A slow or unreachable host, or a command
+  that hangs, used to freeze the whole app for up to half a minute. The safety checks are unchanged.
+
 ### 2026.12.08.84 — more safety nets
 After updating, run **🩺 Setup Doctor › 🔄 Rewrite All Job Files** once.
 

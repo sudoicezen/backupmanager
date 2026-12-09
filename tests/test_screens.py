@@ -223,6 +223,61 @@ async def test_detached_task_runs_and_is_watchable():
     assert BM.task_start("t", ["bash", "-c", "sudo -n true"], {}, {}) is None
 
 
+async def test_firewall_and_scp_checks_dont_freeze_the_screen(bm, monkeypatch):
+    """The firewall is read, and scp's checks run, in the background: the button returns at once, the dialog opens
+    when the answer is in — with the same safety checks as before."""
+    import time as _t
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        base = bm.firewall_report(False)
+        rep = {**base, "ufw": "active", "root": True, "firewalld": False, "collisions": [],
+               "ufw_rules": [("1", "2222/tcp  LIMIT IN  Anywhere  # SSH"), ("2", "80/tcp  ALLOW IN  Anywhere")],
+               "ssh_ports": ["2222"], "ssh_port": "2222", "ufw_defaults": "deny (incoming), allow (outgoing)"}
+        def slow_report(root=True):
+            _t.sleep(0.8)
+            return rep
+        monkeypatch.setattr(bm, "firewall_report", slow_report)
+        monkeypatch.setattr(app, "_prime_sudo", lambda: True)
+        t0 = _t.monotonic()
+        app._fw_delete("ufw")
+        assert _t.monotonic() - t0 < 0.3                       # the button didn't wait for the slow read
+        assert not isinstance(app.screen, bm.FormModal)
+        for _ in range(40):
+            await pilot.pause(0.1)
+            if isinstance(app.screen, bm.FormModal):
+                break
+        assert isinstance(app.screen, bm.FormModal)            # then the dialog opened, with ufw's rules
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        await pilot.pause(0.2)
+        # a preset rule that no longer matches ufw's numbering is refused, not deleted
+        ran = []
+        monkeypatch.setattr(app, "_fw_run", lambda *a, **k: ran.append(a))
+        app._fw_delete("ufw", ("ufw", "1", "80/tcp  ALLOW IN  Anywhere"))
+        for _ in range(40):
+            await pilot.pause(0.1)
+            if len(app.screen_stack) > 1:
+                break
+        await pilot.pause(0.3)
+        assert ran == [] and not isinstance(app.screen, bm.AgreeModal)
+        await close_popups(app, pilot)
+        await pilot.pause(0.2)
+        # scp: the overwrite check runs over ssh in the background
+        monkeypatch.setattr(bm, "ssh_host_problem", lambda h: None)
+        monkeypatch.setattr(app, "_scp_ssh", lambda h, cmd: (_t.sleep(0.8), (0, "EXISTS"))[1])
+        t0 = _t.monotonic()
+        app._scp_check_and_run({"host": "h", "user": "u"}, "up", "/tmp/x", "/srv", {})
+        assert _t.monotonic() - t0 < 0.3
+        for _ in range(40):
+            await pilot.pause(0.1)
+            if len(app.screen_stack) > 1:
+                break
+        assert len(app.screen_stack) > 1                       # "Overwrite?" asked once the answer came back
+
+
+
 def test_tier3_improvements(tmp_path, monkeypatch):
     """Mirror deletion limit; opposing syncs refused; root-cron syncs keep their run files in root-owned folders;
     redaction catches IPv6 / JSON passwords / host names; the every-minute timer keeps its compiled copy; the rclone

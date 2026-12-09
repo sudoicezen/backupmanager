@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.08.75"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.08.77"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -10861,7 +10861,7 @@ echo "BM_SHELL=$(basename "${SHELL:-sh}")"
 
 
 LOGIN_MODES = [("Don't start it when I log in (just install)", "off"),
-               ("Ask each time I log in over SSH (no after 10 s)", "ask"),
+               ("Ask each time I log in over SSH (no after 30 s)", "ask"),
                ("Start it every time I log in over SSH (Enter within 3 s = plain shell)", "always")]
 
 # Sent to the remote's python3 on stdin: edits ~/.bashrc (and ~/.zshrc if used) idempotently.
@@ -10882,8 +10882,8 @@ if mode in ("ask", "always"):
               '   && [ -f "$HOME/.local/bin/backupmanager.py" ] && command -v python3 >/dev/null 2>&1; then',
               '  case $- in *i*)']
     if mode == "ask":
-        lines += ["    printf '\\nStart backupmanager? [y/N] (10 s) '",
-                  "    if read -t 10 bm_ans; then case \"$bm_ans\" in y|Y|yes|YES)",
+        lines += ["    printf '\\nStart backupmanager? [y/N] (30 s) '",
+                  "    if read -t 30 bm_ans; then case \"$bm_ans\" in y|Y|yes|YES)",
                   '      BACKUPMANAGER_RUNNING=1 python3 "$HOME/.local/bin/backupmanager.py" ;; esac; else echo; fi',
                   "    unset bm_ans ;;"]
     else:
@@ -14020,6 +14020,9 @@ AUTOSTART_MODES = {"all": "every new terminal and every SSH login", "ssh": "SSH 
                    "local": "terminals on this computer only (not SSH)"}
 
 
+AUTOSTART_WAIT = 30   # seconds the "Open backupmanager? [Y/n]" question waits before it opens by itself
+
+
 def autostart_rc_files() -> list[Path]:
     """The shell start-up files of the shells this user has (bash always; zsh if it's used)."""
     out = [HOME / ".bashrc"]
@@ -14032,7 +14035,7 @@ def autostart_block(mode: str, ask: bool, script: str) -> str:
     q = shlex.quote
     where = {"all": "true", "ssh": '[ -n "${SSH_CONNECTION:-}" ]', "local": '[ -z "${SSH_CONNECTION:-}" ]'}[mode]
     run = f"python3 {q(script)}"
-    launch = (f'printf "Open backupmanager? [Y/n] (5 s) "; _bm_a=""; read -t 5 _bm_a; echo\n'
+    launch = (f'printf "Open backupmanager? [Y/n] ({AUTOSTART_WAIT} s) "; _bm_a=""; read -t {AUTOSTART_WAIT} _bm_a; echo\n'
               f'        case "$_bm_a" in [Nn]*) ;; *) {run} ;; esac; unset _bm_a') if ask else run
     return (f"{AUTOSTART_BEGIN}  ({AUTOSTART_MODES[mode]}; turn off in backupmanager › Check for Updates, or delete "
             "this block. Skip once with: BM_NOAUTO=1)\n"
@@ -14094,7 +14097,125 @@ def autostart_apply(mode: str, ask: bool, script: str) -> tuple[bool, str]:
 
 
 def running_script_path() -> Path:
-    return Path(os.path.abspath(sys.argv[0] if sys.argv and sys.argv[0].endswith(".py") else __file__))
+    """The real file that is running — through the `backupmanager` command (a link) too, so an update replaces
+    the program and not the link."""
+    return Path(os.path.realpath(sys.argv[0] if sys.argv and sys.argv[0].endswith(".py") else __file__))
+
+
+def autostart_refresh(script: str) -> bool:
+    """An autostart block that's on but out of date (an older wait time, or it opens another copy): rewrite it
+    with the same choices. True if it changed something."""
+    st = autostart_status()
+    if st["mode"] == "off":
+        return False
+    want = autostart_block(st["mode"], st["ask"], script)
+    for f in st["files"]:
+        try:
+            t = Path(f).read_text()
+        except OSError:
+            continue
+        i = t.index(AUTOSTART_BEGIN)
+        j = t.find(AUTOSTART_END, i)
+        if j < 0 or t[i:j + len(AUTOSTART_END)] + "\n" != want:
+            return autostart_apply(st["mode"], st["ask"], script)[0]
+    return False
+
+
+# --- 📌 one place for the program, and a `backupmanager` command (the same place 🛰️ Manage Remote System uses) ---
+CENTRAL_DIR = HOME / ".local" / "bin"
+CENTRAL_SCRIPT = CENTRAL_DIR / "backupmanager.py"
+CENTRAL_CMD = CENTRAL_DIR / "backupmanager"
+PATH_BEGIN = "# >>> backupmanager command >>>"
+PATH_END = "# <<< backupmanager command <<<"
+
+
+def _script_version(p: Path) -> str:
+    try:
+        with open(p, "r", errors="replace") as fh:
+            return _version_in(fh.read(4000))
+    except OSError:
+        return ""
+
+
+def central_status() -> dict:
+    """Is backupmanager installed in the central place, which version, is this it, and does `backupmanager` work?"""
+    me = running_script_path()
+    path_dirs = [os.path.realpath(os.path.expanduser(d)) for d in os.environ.get("PATH", "").split(":") if d]
+    rc_path = any(PATH_BEGIN in (f.read_text(errors="replace") if f.exists() else "") for f in autostart_rc_files())
+    return {"installed": CENTRAL_SCRIPT.is_file(), "version": _script_version(CENTRAL_SCRIPT),
+            "is_me": me == Path(os.path.realpath(CENTRAL_SCRIPT)), "me": str(me),
+            "cmd": CENTRAL_CMD.is_symlink() and os.path.realpath(CENTRAL_CMD) == os.path.realpath(CENTRAL_SCRIPT),
+            "cmd_taken": CENTRAL_CMD.exists() and not CENTRAL_CMD.is_symlink(),
+            "on_path": os.path.realpath(CENTRAL_DIR) in path_dirs or rc_path}
+
+
+def _ensure_path_line() -> list[str]:
+    """~/.local/bin on PATH for new terminals (most distros do it at login, but only if the folder existed then)."""
+    done = []
+    for f in autostart_rc_files():
+        try:
+            t = f.read_text() if f.exists() else ""
+        except OSError:
+            continue
+        if PATH_BEGIN in t:
+            continue
+        block = (f"{PATH_BEGIN}  (so you can type `backupmanager`; delete this block to undo)\n"
+                 'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH"; export PATH ;; esac\n'
+                 f"{PATH_END}\n")
+        try:
+            fh_keep(f, "before adding the backupmanager command to PATH", t)
+            f.write_text(t.rstrip("\n") + ("\n\n" if t.strip() else "") + block)
+            done.append(str(f))
+        except OSError:
+            pass
+    return done
+
+
+def install_central() -> tuple[bool, str]:
+    """Copy the running program to ~/.local/bin/backupmanager.py and make the `backupmanager` command. Never
+    replaces a newer version there; the version it replaces is kept as backupmanager.py.bak."""
+    me = running_script_path()
+    notes = []
+    try:
+        CENTRAL_DIR.mkdir(parents=True, exist_ok=True)
+        if me != Path(os.path.realpath(CENTRAL_SCRIPT)):
+            there = _script_version(CENTRAL_SCRIPT)
+            if there and version_tuple(there) > version_tuple(APP_VERSION):
+                notes.append(f"{CENTRAL_SCRIPT} already has a newer version ({there}) — kept.")
+            else:
+                data = me.read_bytes()
+                tmp = CENTRAL_DIR / ".backupmanager.py.tmp"
+                tmp.write_bytes(data)
+                tmp.chmod(0o755)
+                if CENTRAL_SCRIPT.exists():
+                    shutil.copy2(CENTRAL_SCRIPT, CENTRAL_DIR / "backupmanager.py.bak")
+                os.replace(tmp, CENTRAL_SCRIPT)
+                notes.append(f"Copied version {APP_VERSION} to {CENTRAL_SCRIPT}" +
+                             (f" (replacing {there}; that one is kept as backupmanager.py.bak)." if there else "."))
+        if CENTRAL_CMD.is_symlink():
+            CENTRAL_CMD.unlink()
+        if CENTRAL_CMD.exists():
+            notes.append(f"{CENTRAL_CMD} is a different file, so it was left alone — run {CENTRAL_SCRIPT} instead.")
+        else:
+            CENTRAL_CMD.symlink_to("backupmanager.py")
+            notes.append("Made the `backupmanager` command.")
+    except OSError as e:
+        return False, f"Couldn't install to {CENTRAL_DIR}: {e.strerror or e}"
+    added = _ensure_path_line()
+    if added:
+        notes.append(f"Added ~/.local/bin to PATH in {', '.join(added)} — new terminals know `backupmanager`.")
+    return True, "\n".join(notes)
+
+
+def refresh_central() -> str:
+    """Started from another copy (e.g. ~/Downloads) that's newer than the installed one: bring the installed one
+    up to date, so `backupmanager` and autostart never open an old version. '' if nothing was done."""
+    st = central_status()
+    if st["is_me"] or not st["installed"] or (st["version"] and
+                                               version_tuple(st["version"]) >= version_tuple(APP_VERSION)):
+        return ""
+    ok, msg = install_central()
+    return msg if ok else ""
 
 
 def install_update(expected_version: str, signers: list[str] | None = None) -> tuple[bool, str, str]:
@@ -15639,7 +15760,7 @@ that machine, with its own distro detected there.
 - Each machine keeps its own jobs and settings; use Config Backup on each one.
 - **📦 Deploy to Hosts…** installs or updates backupmanager on one or more hosts without opening it, can add a
   `backupmanager` command there, and can make it start when you log in over SSH: *ask each time* (no after
-  10 s) or *every time* (press Enter within 3 s for a plain shell). That's a marked block at the end of
+  30 s) or *every time* (press Enter within 3 s for a plain shell). That's a marked block at the end of
   `~/.bashrc` (and `~/.zshrc`), with a backup of the original, and it never runs for scp/rsync/sftp, commands
   run over ssh, or tmux/screen. Run Deploy again to change it.
 - **🧹 Remove from Host…** takes the login block and command out again (and optionally the script; its jobs
@@ -15858,6 +15979,12 @@ Looks for a newer `backupmanager.py` on GitHub (sudoicezen/backupmanager).
   The current file is kept as `backupmanager.py.bak-<version>` and the app restarts.
 - **Skip This Version** hides that version's reminder.
 - Automatic checks happen at start-up at most once a day; untick the box to turn them off.
+- **📌 `backupmanager` Command…** puts the program in `~/.local/bin/backupmanager.py` (the same place 🛰️ Manage
+  Remote System installs it on other computers) and makes a `backupmanager` command, so you can type
+  `backupmanager` in any terminal. Started from another copy (say one in Downloads) that's newer, it brings the
+  installed one up to date.
+- **🚀 Open Automatically…** opens backupmanager when a terminal starts or you log in over SSH; with *ask first*
+  it waits 30 s for an answer, then opens.
 """,
 }
 
@@ -17527,6 +17654,7 @@ How the scorecard counts:
 • Fresh — the newest successful backup is within its schedule (a daily job: about a day).
 • Verified — a 🧪 Restore Drill proved files can be restored in the last 90 days (a repository check counts as
   half: it proves the repository is intact, not that your files come back).
+• A folder inside another protected folder counts that folder's copies too (unless the job excludes it).
 • A sync job mirrors the folder: it's a copy, but deletions and ransomware damage are mirrored too — it doesn't
   replace a versioned backup.
 """
@@ -17606,17 +17734,24 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
         [("backrest", j) for j in state.get("backrest_jobs", [])]
     for kind, j in jobs:
         h = health.get(f"{kind}:{j['name']}") or {}
-        repos = [r["repo"] for r in restic_repos(j)] if kind != "backrest" else [j.get("uri") or j.get("repo", "")]
-        for r in repos:
-            if r and r.startswith(("/", "~")):
-                repo_dirs.add(_norm(r))
-        drill, check = _log_time(kind, j, "drill"), _log_time(kind, j, "check")
-        for src in (job_sources(j) if kind != "backrest" else br_live_paths(j)):
+        if kind == "backrest":
+            # a merged plan backs up to every destination: each is a copy, with its own folders, drills and checks
+            targets = [(d, [d.get("uri") or d.get("repo", "")], br_live_paths(d)) for d in br_dests(j)
+                       if not d.get("disabled")]
+        else:
+            targets = [(j, [r["repo"] for r in restic_repos(j) if not r.get("disabled")], job_sources(j))]
+        for owner, repos, sources in targets:
             for r in repos:
-                add(src, {"kind": "restic (Backrest)" if kind == "backrest" else kind, "name": j.get("plan_id") or
-                          j["name"], "dest": r, "place": copy_place(r, src), "versioned": True,
-                          "last": h.get("last_success"), "stale": bool(h.get("stale")), "failed": h.get("last_ok") is False,
-                          "drill": drill, "check": check})
+                if r and r.startswith(("/", "~")):
+                    repo_dirs.add(_norm(r))
+            drill, check = _log_time(kind, owner, "drill"), _log_time(kind, owner, "check")
+            excl = [_norm(e) for e in job_excluded_dirs(kind, owner)]
+            for src in sources:
+                for r in repos:
+                    add(src, {"kind": "restic (Backrest)" if kind == "backrest" else kind,
+                              "name": j.get("plan_id") or j["name"], "dest": r, "place": copy_place(r, src),
+                              "versioned": True, "last": h.get("last_success"), "stale": bool(h.get("stale")),
+                              "failed": h.get("last_ok") is False, "drill": drill, "check": check, "excl": excl})
     for j in state.get("syncs", []):
         if j.get("mode") not in ("oneway", "copy"):
             continue
@@ -17626,6 +17761,20 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
             add(j["source"], {"kind": "rsync" if j.get("tool") == "rsync" else "sync", "name": j.get("label") or j["id"],
                               "dest": d, "place": copy_place(d, j["source"]), "versioned": False,
                               "last": _sync_last_ok(j), "stale": False, "failed": False, "drill": None, "check": None})
+    # a folder inside another protected folder is in that one's copies too (unless that job excludes it):
+    # a sync of photos/library still has the versioned, drilled backup of photos behind it
+    own = {k: list(r["copies"]) for k, r in rows.items()}
+    for k in rows:
+        have = {(c["kind"], c["name"], c["dest"]) for c in own[k]}
+        for parent, cps in own.items():
+            if parent == k or not _inside(k, parent):
+                continue
+            for c in cps:
+                key = (c["kind"], c["name"], c["dest"])
+                if key in have or any(_inside(k, e) for e in c.get("excl") or []):
+                    continue
+                have.add(key)
+                rows[k]["copies"].append({**c, "place": copy_place(c["dest"], k), "via": parent})
     out = []
     for k, r in sorted(rows.items()):
         cps = r["copies"]
@@ -26756,7 +26905,8 @@ def uninstall_plan(state: dict) -> dict:
     return {"user_units": sorted(user_units), "root_units": sorted(root_units),
             "files": sorted(f for f in files if os.path.exists(f) or f.endswith((".timer", ".service"))),
             "root_files": sorted(root_files | ({str(ROOT_LIB_DIR)} if ROOT_LIB_DIR.exists() else set())),
-            "cron_user": cron_user, "autostart": autostart, "keep": keep}
+            "cron_user": cron_user, "autostart": autostart, "keep": keep,
+            "path_rc": [str(f) for f in autostart_rc_files() if f.exists() and PATH_BEGIN in f.read_text(errors="replace")]}
 
 
 def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path: str = "") -> str:
@@ -26788,6 +26938,13 @@ def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path
               f"rm -rf {q(str(CONFIG_DIR))}"]
     if remove_app and app_path:
         L += [f"rm -f {q(app_path)}"]
+    if remove_app:   # the `backupmanager` command and its copy, and the PATH line added for it
+        L += [f"[ -L {q(str(CENTRAL_CMD))} ] && rm -f {q(str(CENTRAL_CMD))}",
+              f"rm -f {q(str(CENTRAL_SCRIPT))} {q(str(CENTRAL_DIR / 'backupmanager.py.bak'))}"]
+        rng = '/' + re.escape(PATH_BEGIN).replace('/', chr(92) + '/') + '/,/' + \
+            re.escape(PATH_END).replace('/', chr(92) + '/') + '/d'
+        for f in plan.get("path_rc") or []:
+            L += [f"sed -i.bak-backupmanager {q(rng)} {q(f)}"]
     L += ['echo "backupmanager is removed. Your backups are untouched."']
     return "\n".join(L) + "\n"
 
@@ -30906,6 +31063,7 @@ class BackupManagerApp(App):
     def _setup_extra_tables(self) -> None:
         os.environ["BM_INSIDE"] = "1"   # shells started from here don't auto-open another backupmanager
         self.set_timer(6, self._autostart_offer)
+        self.set_timer(2, self._central_startup)
         self.run_worker(lambda: gen_seed(self.state), thread=True, group="gen-seed")
         self.set_timer(3, self._tasks_notice)   # a restore / repair from earlier (or another window) still going?
         if self.state.get("cfgbak_jobs") or CHECKIN_BIN.exists():
@@ -39602,7 +39760,8 @@ class BackupManagerApp(App):
                              + (", versioned" if c["versioned"] else ", mirror — no history") + ")"
                              + (f", last success {fmt_age((time.time() - c['last']) / 86400)}" if c["last"] else
                                 ", never succeeded") + (" — OVERDUE" if c["stale"] else "")
-                             + (" — LAST RUN FAILED" if c["failed"] else ""))
+                             + (" — LAST RUN FAILED" if c["failed"] else "")
+                             + (f" — as part of {c['via']}" if c.get("via") else ""))
             lines += ["", "To reach 3-2-1:" if r["problems"] else "Meets 3-2-1. 👍"] + \
                 [f"  – {p}" for p in r["problems"]]
             if "never proven restorable" in r["problems"]:
@@ -45158,6 +45317,7 @@ class BackupManagerApp(App):
                 yield Button("⬇ Download & Install", variant="success", id="btn-upd-install", disabled=True)
                 yield Button("Skip This Version", id="btn-upd-skip", disabled=True)
                 yield Button("🔏 Signed Updates…", id="btn-upd-signing")
+                yield Button("📌 `backupmanager` Command…", id="btn-upd-central")
                 yield Button("🚀 Open Automatically…", id="btn-upd-autostart")
                 yield Button("🧹 Uninstall…", variant="error", id="btn-upd-uninstall")
             yield Checkbox("Check for updates when backupmanager starts (at most once a day)",
@@ -45300,6 +45460,8 @@ class BackupManagerApp(App):
             self._uninstall()
         elif bid == "btn-upd-autostart":
             self._autostart_config()
+        elif bid == "btn-upd-central":
+            self._central_dialog()
         elif bid == "btn-upd-install":
             info = getattr(self, "update_info", None) or {}
             if not info.get("newer"):
@@ -45319,7 +45481,7 @@ class BackupManagerApp(App):
 
     def _autostart_config(self) -> None:
         cur = autostart_status()
-        script = str(running_script_path())
+        script = str(CENTRAL_SCRIPT if CENTRAL_SCRIPT.is_file() else running_script_path())
         fields = [
             {"kind": "note", "value": (
                 "backupmanager can open by itself when you open a terminal or log in over SSH — quit it (q) and "
@@ -45336,7 +45498,8 @@ class BackupManagerApp(App):
                          ("SSH logins only (handy on a server)", "ssh"),
                          ("Terminals on this computer only", "local")]},
             {"kind": "checkbox", "id": "ask", "value": cur["ask"] or cur["mode"] == "off",
-             "label": "Ask first (\"Open backupmanager? [Y/n]\" — opens after 5 s, or press n for the prompt)"},
+             "label": f"Ask first (\"Open backupmanager? [Y/n]\" — opens after {AUTOSTART_WAIT} s, or press n for "
+                      "the prompt)"},
             {"kind": "note", "value": f"[dim]Runs: python3 {script}[/dim]"},
         ]
 
@@ -45352,6 +45515,68 @@ class BackupManagerApp(App):
                                                            "~/.bashrc.bak-backupmanager." if ok and v["mode"] != "off"
                                                            else ""))
         self.push_screen(FormModal("🚀 Open backupmanager automatically", fields, "Save", "primary"), go)
+
+    def _central_startup(self) -> None:
+        """At start: keep the installed copy (the `backupmanager` command) current and autostart pointing at it;
+        offer the command once if it isn't there yet."""
+        if DEMO or os.environ.get("CI"):
+            return
+
+        def work() -> None:
+            note = refresh_central()
+            st = central_status()
+            if st["installed"]:
+                autostart_refresh(str(CENTRAL_SCRIPT))
+            else:
+                autostart_refresh(st["me"])     # only the wait time, if it's an older block
+            if note:
+                self.call_from_thread(self.notify, "📌 Also updated the `backupmanager` command: " + note,
+                                      timeout=12)
+            elif not st["installed"] and not self.state.get("central_offered") and sys.stdin.isatty():
+                self.call_from_thread(self.set_timer, 12, self._central_offer)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _central_offer(self) -> None:
+        if self.state.get("central_offered") or central_status()["installed"]:
+            return
+        if isinstance(self.screen, ModalScreen):   # something else is on screen: ask a bit later
+            self.set_timer(20, self._central_offer)
+            return
+        self.state["central_offered"] = True
+        save_state(self.state)
+        self._menu_fns(f"📌 Make a `backupmanager` command?\nbackupmanager is running from {running_script_path()}. "
+                       f"It can put itself in {CENTRAL_SCRIPT} (the same place it uses when you install it on another "
+                       "computer over SSH), so you can just type [bold]backupmanager[/bold] in any terminal, and "
+                       "updates and 🚀 Open Automatically use that copy.", [
+                           ("📌 Yes, install it as a command", self._central_install),
+                           ("Not now (Check for Updates › 📌 `backupmanager` Command… any time)", lambda: None)])
+
+    def _central_install(self) -> None:
+        ok, msg = install_central()
+        if ok:
+            autostart_refresh(str(CENTRAL_SCRIPT))
+            log_activity("Settings", "Installed the backupmanager command", msg)
+            me = running_script_path()
+            if me != Path(os.path.realpath(CENTRAL_SCRIPT)):
+                msg += (f"\n\nFrom now on, type [bold]backupmanager[/bold]. The copy you started ({me}) isn't needed "
+                        "any more — you can delete it (if you keep using it, it keeps the command up to date).")
+            if not central_status()["on_path"]:
+                msg += "\nOpen a new terminal for the command to work (this one started before it existed)."
+        self._result("📌 `backupmanager` command", ok, msg)
+
+    def _central_dialog(self) -> None:
+        st = central_status()
+        lines = [f"Running now: {st['me']} (version {APP_VERSION})",
+                 f"Installed copy: {CENTRAL_SCRIPT} — " + (f"version {st['version'] or '?'}" if st["installed"]
+                                                           else "not installed"),
+                 "`backupmanager` command: " + ("✅ works" if st["cmd"] and st["on_path"] else
+                                                ("made — open a new terminal" if st["cmd"] else
+                                                 "a different file is in the way" if st["cmd_taken"] else "not made")),
+                 "", "The installed copy is the one the command, 🚀 Open Automatically and 🛰️ Manage Remote System "
+                 "use. Starting backupmanager from another copy that's newer updates it."]
+        self._menu_fns("📌 The `backupmanager` command\n" + "\n".join(lines), [
+            (("🔄 Reinstall it from this version" if st["installed"] else "📌 Install it as a command"),
+             self._central_install), ("✖ Close", lambda: None)])
 
     def _autostart_offer(self) -> None:
         """Asked once, the first time this version starts at an interactive terminal."""

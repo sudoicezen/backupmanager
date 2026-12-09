@@ -15,6 +15,7 @@ How the scorecard counts:
 • Fresh — the newest successful backup is within its schedule (a daily job: about a day).
 • Verified — a 🧪 Restore Drill proved files can be restored in the last 90 days (a repository check counts as
   half: it proves the repository is intact, not that your files come back).
+• A folder inside another protected folder counts that folder's copies too (unless the job excludes it).
 • A sync job mirrors the folder: it's a copy, but deletions and ransomware damage are mirrored too — it doesn't
   replace a versioned backup.
 """
@@ -94,17 +95,24 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
         [("backrest", j) for j in state.get("backrest_jobs", [])]
     for kind, j in jobs:
         h = health.get(f"{kind}:{j['name']}") or {}
-        repos = [r["repo"] for r in restic_repos(j)] if kind != "backrest" else [j.get("uri") or j.get("repo", "")]
-        for r in repos:
-            if r and r.startswith(("/", "~")):
-                repo_dirs.add(_norm(r))
-        drill, check = _log_time(kind, j, "drill"), _log_time(kind, j, "check")
-        for src in (job_sources(j) if kind != "backrest" else br_live_paths(j)):
+        if kind == "backrest":
+            # a merged plan backs up to every destination: each is a copy, with its own folders, drills and checks
+            targets = [(d, [d.get("uri") or d.get("repo", "")], br_live_paths(d)) for d in br_dests(j)
+                       if not d.get("disabled")]
+        else:
+            targets = [(j, [r["repo"] for r in restic_repos(j) if not r.get("disabled")], job_sources(j))]
+        for owner, repos, sources in targets:
             for r in repos:
-                add(src, {"kind": "restic (Backrest)" if kind == "backrest" else kind, "name": j.get("plan_id") or
-                          j["name"], "dest": r, "place": copy_place(r, src), "versioned": True,
-                          "last": h.get("last_success"), "stale": bool(h.get("stale")), "failed": h.get("last_ok") is False,
-                          "drill": drill, "check": check})
+                if r and r.startswith(("/", "~")):
+                    repo_dirs.add(_norm(r))
+            drill, check = _log_time(kind, owner, "drill"), _log_time(kind, owner, "check")
+            excl = [_norm(e) for e in job_excluded_dirs(kind, owner)]
+            for src in sources:
+                for r in repos:
+                    add(src, {"kind": "restic (Backrest)" if kind == "backrest" else kind,
+                              "name": j.get("plan_id") or j["name"], "dest": r, "place": copy_place(r, src),
+                              "versioned": True, "last": h.get("last_success"), "stale": bool(h.get("stale")),
+                              "failed": h.get("last_ok") is False, "drill": drill, "check": check, "excl": excl})
     for j in state.get("syncs", []):
         if j.get("mode") not in ("oneway", "copy"):
             continue
@@ -114,6 +122,20 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
             add(j["source"], {"kind": "rsync" if j.get("tool") == "rsync" else "sync", "name": j.get("label") or j["id"],
                               "dest": d, "place": copy_place(d, j["source"]), "versioned": False,
                               "last": _sync_last_ok(j), "stale": False, "failed": False, "drill": None, "check": None})
+    # a folder inside another protected folder is in that one's copies too (unless that job excludes it):
+    # a sync of photos/library still has the versioned, drilled backup of photos behind it
+    own = {k: list(r["copies"]) for k, r in rows.items()}
+    for k in rows:
+        have = {(c["kind"], c["name"], c["dest"]) for c in own[k]}
+        for parent, cps in own.items():
+            if parent == k or not _inside(k, parent):
+                continue
+            for c in cps:
+                key = (c["kind"], c["name"], c["dest"])
+                if key in have or any(_inside(k, e) for e in c.get("excl") or []):
+                    continue
+                have.add(key)
+                rows[k]["copies"].append({**c, "place": copy_place(c["dest"], k), "via": parent})
     out = []
     for k, r in sorted(rows.items()):
         cps = r["copies"]

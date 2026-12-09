@@ -49,7 +49,8 @@ def uninstall_plan(state: dict) -> dict:
     return {"user_units": sorted(user_units), "root_units": sorted(root_units),
             "files": sorted(f for f in files if os.path.exists(f) or f.endswith((".timer", ".service"))),
             "root_files": sorted(root_files | ({str(ROOT_LIB_DIR)} if ROOT_LIB_DIR.exists() else set())),
-            "cron_user": cron_user, "autostart": autostart, "keep": keep}
+            "cron_user": cron_user, "autostart": autostart, "keep": keep,
+            "path_rc": [str(f) for f in autostart_rc_files() if f.exists() and PATH_BEGIN in f.read_text(errors="replace")]}
 
 
 def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path: str = "") -> str:
@@ -81,6 +82,13 @@ def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path
               f"rm -rf {q(str(CONFIG_DIR))}"]
     if remove_app and app_path:
         L += [f"rm -f {q(app_path)}"]
+    if remove_app:   # the `backupmanager` command and its copy, and the PATH line added for it
+        L += [f"[ -L {q(str(CENTRAL_CMD))} ] && rm -f {q(str(CENTRAL_CMD))}",
+              f"rm -f {q(str(CENTRAL_SCRIPT))} {q(str(CENTRAL_DIR / 'backupmanager.py.bak'))}"]
+        rng = '/' + re.escape(PATH_BEGIN).replace('/', chr(92) + '/') + '/,/' + \
+            re.escape(PATH_END).replace('/', chr(92) + '/') + '/d'
+        for f in plan.get("path_rc") or []:
+            L += [f"sed -i.bak-backupmanager {q(rng)} {q(f)}"]
     L += ['echo "backupmanager is removed. Your backups are untouched."']
     return "\n".join(L) + "\n"
 

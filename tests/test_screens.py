@@ -902,6 +902,30 @@ def test_always_unlock_survives_a_merge_and_covers_every_destination(tmp_path):
 
 
 
+def test_scorecard_counts_every_merged_destination_and_parent_folders(tmp_path):
+    """A merged Backrest plan is one copy per destination, and a folder synced inside a backed-up folder also
+    counts that backup (with its history and drills) — unless the backup excludes it."""
+    plans = [_br_plan(f"p{i}", f"rclone:remote{i}:repo", "daily") for i in range(4)]
+    for p in plans:
+        p["real_paths"] = True
+        p["excludes"] = ["/data/skipped"]     # each destination keeps its own exclude rules
+    keep = dict(plans[0], merged_plans=[dict(p) for p in plans[1:]])
+    src = BM.br_live_paths(keep)[0]
+    lib, skipped = src + "/library", src + "/skipped"
+    st = {"restic_jobs": [], "backup_jobs": [], "backrest_jobs": [keep],
+          "syncs": [{"id": "lib", "source": lib, "dest": "gd:lib", "mode": "oneway"},
+                    {"id": "skip", "source": skipped, "dest": "gd:skip", "mode": "oneway"}]}
+    rows = {r["path"]: r for r in BM.recovery_scorecard(st)[0]}
+    top = rows[BM._norm(src)]
+    assert top["total"] == 5 and {c["dest"] for c in top["copies"]} == {f"rclone:remote{i}:repo" for i in range(4)}
+    inner = rows[BM._norm(lib)]
+    assert inner["total"] == 6 and sum(1 for c in inner["copies"] if c.get("via")) == 4
+    assert "only mirrored (no history)" not in inner["problems"]
+    out = rows[BM._norm(skipped)]                     # excluded from the backup: only its sync counts
+    assert out["total"] == 2 and "only mirrored (no history)" in out["problems"]
+
+
+
 def test_merged_backrest_alert_lists_every_destination(tmp_path):
     """A merged plan sends ONE alert that names every destination and how it went (not only the first plan's)."""
     import json as _json
@@ -950,10 +974,17 @@ async def test_h_goes_home(bm):
         await pilot.pause(0.5)
         await close_popups(app, pilot)
         app._switch_to_view("view-files")
-        await pilot.pause(0.2)
+        for _ in range(30):                 # the page is built on first open: wait for it (slow CI machines)
+            await pilot.pause(0.1)
+            if app.current_view == "view-files":
+                break
+        await pilot.pause(0.3)
         app.set_focus(None)
         await pilot.press("h")
-        await pilot.pause(0.2)
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if app.current_view == "view-home":
+                break
         assert app.current_view == "view-home"
 
 
@@ -1173,6 +1204,46 @@ async def test_uptime_page(bm):
         await pilot.pause(0.3)
         assert app.query_one("#up-table").row_count == 1
         assert any("Pause" in x[0] for x in app._up_row_menu())
+
+
+def test_backupmanager_command_install_refresh_and_autostart(monkeypatch):
+    """📌 One installed copy in ~/.local/bin with a `backupmanager` command; an older installed copy is brought up to
+    date, a newer one is kept; autostart is rewritten to open the installed copy and wait 30 s; uninstall removes it."""
+    import os
+    import sys
+    from pathlib import Path
+    monkeypatch.setattr(sys, "argv", [str(Path(__file__).resolve().parents[1] / "backupmanager.py")])
+    rc = BM.HOME / ".bashrc"
+    made = [BM.CENTRAL_SCRIPT, BM.CENTRAL_CMD, BM.CENTRAL_DIR / "backupmanager.py.bak"]
+    try:
+        assert not BM.central_status()["installed"]
+        rc.write_text("# my settings\n" + BM.autostart_block("all", True, "/somewhere/old/backupmanager.py")
+                      .replace(f"({BM.AUTOSTART_WAIT} s)", "(5 s)").replace(f"-t {BM.AUTOSTART_WAIT}", "-t 5"))
+        ok, msg = BM.install_central()
+        assert ok and "command" in msg, msg
+        st = BM.central_status()
+        assert st["installed"] and st["cmd"] and st["version"] == BM.APP_VERSION and st["on_path"]
+        assert os.path.realpath(BM.CENTRAL_CMD) == os.path.realpath(BM.CENTRAL_SCRIPT)
+        BM.install_central()
+        assert rc.read_text().count(BM.PATH_BEGIN) == 1                     # once, however often it runs
+        assert BM.autostart_refresh(str(BM.CENTRAL_SCRIPT))
+        t = rc.read_text()
+        assert "(30 s)" in t and "read -t 30" in t and str(BM.CENTRAL_SCRIPT) in t and "/somewhere/old" not in t
+        assert t.startswith("# my settings") and t.count(BM.AUTOSTART_BEGIN) == 1
+        assert not BM.autostart_refresh(str(BM.CENTRAL_SCRIPT))            # already current: left alone
+        body = BM.CENTRAL_SCRIPT.read_text()
+        BM.CENTRAL_SCRIPT.write_text(body.replace(f'APP_VERSION = "{BM.APP_VERSION}"', 'APP_VERSION = "2000.01.01.1"', 1))
+        assert BM.refresh_central() and BM.central_status()["version"] == BM.APP_VERSION   # older: updated
+        BM.CENTRAL_SCRIPT.write_text(body.replace(f'APP_VERSION = "{BM.APP_VERSION}"', 'APP_VERSION = "2999.01.01.1"', 1))
+        assert BM.refresh_central() == "" and BM.central_status()["version"] == "2999.01.01.1"   # newer: kept
+        sh = BM.uninstall_script(BM.uninstall_plan(BM.load_state()), False, True, "")
+        assert str(BM.CENTRAL_SCRIPT) in sh and str(BM.CENTRAL_CMD) in sh and "backupmanager\\ command" in sh
+    finally:
+        for p in made:
+            if p.is_symlink() or p.exists():
+                p.unlink()
+        rc.unlink(missing_ok=True)
+
 
 
 def test_debug_report_shows_why_backups_and_syncs_failed():

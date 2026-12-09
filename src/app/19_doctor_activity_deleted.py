@@ -562,7 +562,8 @@
                              + (", versioned" if c["versioned"] else ", mirror — no history") + ")"
                              + (f", last success {fmt_age((time.time() - c['last']) / 86400)}" if c["last"] else
                                 ", never succeeded") + (" — OVERDUE" if c["stale"] else "")
-                             + (" — LAST RUN FAILED" if c["failed"] else ""))
+                             + (" — LAST RUN FAILED" if c["failed"] else "")
+                             + (f" — as part of {c['via']}" if c.get("via") else ""))
             lines += ["", "To reach 3-2-1:" if r["problems"] else "Meets 3-2-1. 👍"] + \
                 [f"  – {p}" for p in r["problems"]]
             if "never proven restorable" in r["problems"]:

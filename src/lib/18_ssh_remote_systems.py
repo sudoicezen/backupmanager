@@ -335,7 +335,7 @@ echo "BM_SHELL=$(basename "${SHELL:-sh}")"
 
 
 LOGIN_MODES = [("Don't start it when I log in (just install)", "off"),
-               ("Ask each time I log in over SSH (no after 10 s)", "ask"),
+               ("Ask each time I log in over SSH (no after 30 s)", "ask"),
                ("Start it every time I log in over SSH (Enter within 3 s = plain shell)", "always")]
 
 # Sent to the remote's python3 on stdin: edits ~/.bashrc (and ~/.zshrc if used) idempotently.
@@ -356,8 +356,8 @@ if mode in ("ask", "always"):
               '   && [ -f "$HOME/.local/bin/backupmanager.py" ] && command -v python3 >/dev/null 2>&1; then',
               '  case $- in *i*)']
     if mode == "ask":
-        lines += ["    printf '\\nStart backupmanager? [y/N] (10 s) '",
-                  "    if read -t 10 bm_ans; then case \"$bm_ans\" in y|Y|yes|YES)",
+        lines += ["    printf '\\nStart backupmanager? [y/N] (30 s) '",
+                  "    if read -t 30 bm_ans; then case \"$bm_ans\" in y|Y|yes|YES)",
                   '      BACKUPMANAGER_RUNNING=1 python3 "$HOME/.local/bin/backupmanager.py" ;; esac; else echo; fi',
                   "    unset bm_ans ;;"]
     else:

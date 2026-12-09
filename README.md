@@ -134,7 +134,7 @@ that machine's own distro detected. It checks the host's Python (3.10+) and inst
 `~/.local/bin/backupmanager.py` (checksum-verified, previous copy kept as `.bak`, never downgrades), sharing one
 SSH connection so you type a password at most once. **📦 Deploy to Hosts…** installs or updates it on several hosts at once
 without opening it, can add a `backupmanager` command there, and can make it start when you log in over SSH —
-*ask each time* (no after 10 s) or *every time* (Enter within 3 s gives a plain shell). That's a marked block
+*ask each time* (no after 30 s) or *every time* (Enter within 3 s gives a plain shell). That's a marked block
 at the end of `~/.bashrc` / `~/.zshrc` (original backed up) that only runs for an interactive `ssh host` — never
 for scp, rsync, sftp, commands run over ssh, or tmux/screen. **🧹 Remove from Host…** undoes it (optionally
 deleting the script too). **🔍 Check Remote Versions** shows each key-based host's version and login setting.
@@ -240,6 +240,10 @@ chmod +x backupmanager.py
 ```
 
 Check which version you have with `./backupmanager.py --version` (it's also shown in the title bar).
+
+On first start it offers to install itself as a command: it copies itself to `~/.local/bin/backupmanager.py`
+and makes `backupmanager`, so from then on you just type `backupmanager` (also under Check for Updates ›
+📌 `backupmanager` Command…). That's the same place it uses when you install it on another computer over SSH.
 
 On first run the script creates a private virtual environment in `~/.config/backupmanager/venv` and
 installs Textual there. It asks before running anything with `sudo`.
@@ -360,6 +364,26 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 ## Changelog
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
+
+### 2026.12.08.77
+- **📌 A `backupmanager` command.** backupmanager now has one installed place, `~/.local/bin/backupmanager.py`, with
+  a `backupmanager` command next to it. It's the same place 🛰️ Manage Remote System already used on other computers.
+  - The first time you start it from somewhere else (like Downloads), it offers to install itself there; also under
+    Check for Updates › 📌 `backupmanager` Command….
+  - If you keep starting a copy from somewhere else and it's newer, the installed one is brought up to date, so the
+    command and 🚀 Open Automatically never open an old version.
+  - 🚀 Open Automatically opens the installed copy.
+  - 🧹 Uninstall (with "remove the program") also removes the command and the PATH line.
+- **The automatic-start question waits 30 seconds** (it was 5 s). On remote hosts, "ask each time I log in" waits 30 s
+  too (it was 10 s). Existing set-ups are updated the next time backupmanager starts.
+- Fixed: updating backupmanager when it was started through the `backupmanager` command replaced the command (a link)
+  instead of the program.
+
+### 2026.12.08.76
+- **Recovery Scorecard (3-2-1) counted too few copies:**
+  - A merged Backrest plan now counts every destination, not only the first one. Each destination's own drills and checks count.
+  - A folder inside a backed-up folder (for example a synced photo library inside a backed-up app folder) now also counts that backup, with its history and drills, unless the backup excludes it. Before, such folders showed "only mirrored (no history)" and "never proven restorable".
+  - The details view says "as part of …" for copies that come from a parent folder.
 
 ### 2026.12.08.75
 - **The debug report now says why backups and syncs failed.**

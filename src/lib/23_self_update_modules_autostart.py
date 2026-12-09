@@ -349,6 +349,9 @@ AUTOSTART_MODES = {"all": "every new terminal and every SSH login", "ssh": "SSH 
                    "local": "terminals on this computer only (not SSH)"}
 
 
+AUTOSTART_WAIT = 30   # seconds the "Open backupmanager? [Y/n]" question waits before it opens by itself
+
+
 def autostart_rc_files() -> list[Path]:
     """The shell start-up files of the shells this user has (bash always; zsh if it's used)."""
     out = [HOME / ".bashrc"]
@@ -361,7 +364,7 @@ def autostart_block(mode: str, ask: bool, script: str) -> str:
     q = shlex.quote
     where = {"all": "true", "ssh": '[ -n "${SSH_CONNECTION:-}" ]', "local": '[ -z "${SSH_CONNECTION:-}" ]'}[mode]
     run = f"python3 {q(script)}"
-    launch = (f'printf "Open backupmanager? [Y/n] (5 s) "; _bm_a=""; read -t 5 _bm_a; echo\n'
+    launch = (f'printf "Open backupmanager? [Y/n] ({AUTOSTART_WAIT} s) "; _bm_a=""; read -t {AUTOSTART_WAIT} _bm_a; echo\n'
               f'        case "$_bm_a" in [Nn]*) ;; *) {run} ;; esac; unset _bm_a') if ask else run
     return (f"{AUTOSTART_BEGIN}  ({AUTOSTART_MODES[mode]}; turn off in backupmanager › Check for Updates, or delete "
             "this block. Skip once with: BM_NOAUTO=1)\n"
@@ -423,7 +426,125 @@ def autostart_apply(mode: str, ask: bool, script: str) -> tuple[bool, str]:
 
 
 def running_script_path() -> Path:
-    return Path(os.path.abspath(sys.argv[0] if sys.argv and sys.argv[0].endswith(".py") else __file__))
+    """The real file that is running — through the `backupmanager` command (a link) too, so an update replaces
+    the program and not the link."""
+    return Path(os.path.realpath(sys.argv[0] if sys.argv and sys.argv[0].endswith(".py") else __file__))
+
+
+def autostart_refresh(script: str) -> bool:
+    """An autostart block that's on but out of date (an older wait time, or it opens another copy): rewrite it
+    with the same choices. True if it changed something."""
+    st = autostart_status()
+    if st["mode"] == "off":
+        return False
+    want = autostart_block(st["mode"], st["ask"], script)
+    for f in st["files"]:
+        try:
+            t = Path(f).read_text()
+        except OSError:
+            continue
+        i = t.index(AUTOSTART_BEGIN)
+        j = t.find(AUTOSTART_END, i)
+        if j < 0 or t[i:j + len(AUTOSTART_END)] + "\n" != want:
+            return autostart_apply(st["mode"], st["ask"], script)[0]
+    return False
+
+
+# --- 📌 one place for the program, and a `backupmanager` command (the same place 🛰️ Manage Remote System uses) ---
+CENTRAL_DIR = HOME / ".local" / "bin"
+CENTRAL_SCRIPT = CENTRAL_DIR / "backupmanager.py"
+CENTRAL_CMD = CENTRAL_DIR / "backupmanager"
+PATH_BEGIN = "# >>> backupmanager command >>>"
+PATH_END = "# <<< backupmanager command <<<"
+
+
+def _script_version(p: Path) -> str:
+    try:
+        with open(p, "r", errors="replace") as fh:
+            return _version_in(fh.read(4000))
+    except OSError:
+        return ""
+
+
+def central_status() -> dict:
+    """Is backupmanager installed in the central place, which version, is this it, and does `backupmanager` work?"""
+    me = running_script_path()
+    path_dirs = [os.path.realpath(os.path.expanduser(d)) for d in os.environ.get("PATH", "").split(":") if d]
+    rc_path = any(PATH_BEGIN in (f.read_text(errors="replace") if f.exists() else "") for f in autostart_rc_files())
+    return {"installed": CENTRAL_SCRIPT.is_file(), "version": _script_version(CENTRAL_SCRIPT),
+            "is_me": me == Path(os.path.realpath(CENTRAL_SCRIPT)), "me": str(me),
+            "cmd": CENTRAL_CMD.is_symlink() and os.path.realpath(CENTRAL_CMD) == os.path.realpath(CENTRAL_SCRIPT),
+            "cmd_taken": CENTRAL_CMD.exists() and not CENTRAL_CMD.is_symlink(),
+            "on_path": os.path.realpath(CENTRAL_DIR) in path_dirs or rc_path}
+
+
+def _ensure_path_line() -> list[str]:
+    """~/.local/bin on PATH for new terminals (most distros do it at login, but only if the folder existed then)."""
+    done = []
+    for f in autostart_rc_files():
+        try:
+            t = f.read_text() if f.exists() else ""
+        except OSError:
+            continue
+        if PATH_BEGIN in t:
+            continue
+        block = (f"{PATH_BEGIN}  (so you can type `backupmanager`; delete this block to undo)\n"
+                 'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH"; export PATH ;; esac\n'
+                 f"{PATH_END}\n")
+        try:
+            fh_keep(f, "before adding the backupmanager command to PATH", t)
+            f.write_text(t.rstrip("\n") + ("\n\n" if t.strip() else "") + block)
+            done.append(str(f))
+        except OSError:
+            pass
+    return done
+
+
+def install_central() -> tuple[bool, str]:
+    """Copy the running program to ~/.local/bin/backupmanager.py and make the `backupmanager` command. Never
+    replaces a newer version there; the version it replaces is kept as backupmanager.py.bak."""
+    me = running_script_path()
+    notes = []
+    try:
+        CENTRAL_DIR.mkdir(parents=True, exist_ok=True)
+        if me != Path(os.path.realpath(CENTRAL_SCRIPT)):
+            there = _script_version(CENTRAL_SCRIPT)
+            if there and version_tuple(there) > version_tuple(APP_VERSION):
+                notes.append(f"{CENTRAL_SCRIPT} already has a newer version ({there}) — kept.")
+            else:
+                data = me.read_bytes()
+                tmp = CENTRAL_DIR / ".backupmanager.py.tmp"
+                tmp.write_bytes(data)
+                tmp.chmod(0o755)
+                if CENTRAL_SCRIPT.exists():
+                    shutil.copy2(CENTRAL_SCRIPT, CENTRAL_DIR / "backupmanager.py.bak")
+                os.replace(tmp, CENTRAL_SCRIPT)
+                notes.append(f"Copied version {APP_VERSION} to {CENTRAL_SCRIPT}" +
+                             (f" (replacing {there}; that one is kept as backupmanager.py.bak)." if there else "."))
+        if CENTRAL_CMD.is_symlink():
+            CENTRAL_CMD.unlink()
+        if CENTRAL_CMD.exists():
+            notes.append(f"{CENTRAL_CMD} is a different file, so it was left alone — run {CENTRAL_SCRIPT} instead.")
+        else:
+            CENTRAL_CMD.symlink_to("backupmanager.py")
+            notes.append("Made the `backupmanager` command.")
+    except OSError as e:
+        return False, f"Couldn't install to {CENTRAL_DIR}: {e.strerror or e}"
+    added = _ensure_path_line()
+    if added:
+        notes.append(f"Added ~/.local/bin to PATH in {', '.join(added)} — new terminals know `backupmanager`.")
+    return True, "\n".join(notes)
+
+
+def refresh_central() -> str:
+    """Started from another copy (e.g. ~/Downloads) that's newer than the installed one: bring the installed one
+    up to date, so `backupmanager` and autostart never open an old version. '' if nothing was done."""
+    st = central_status()
+    if st["is_me"] or not st["installed"] or (st["version"] and
+                                               version_tuple(st["version"]) >= version_tuple(APP_VERSION)):
+        return ""
+    ok, msg = install_central()
+    return msg if ok else ""
 
 
 def install_update(expected_version: str, signers: list[str] | None = None) -> tuple[bool, str, str]:

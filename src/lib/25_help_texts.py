@@ -711,7 +711,7 @@ that machine, with its own distro detected there.
 - Each machine keeps its own jobs and settings; use Config Backup on each one.
 - **📦 Deploy to Hosts…** installs or updates backupmanager on one or more hosts without opening it, can add a
   `backupmanager` command there, and can make it start when you log in over SSH: *ask each time* (no after
-  10 s) or *every time* (press Enter within 3 s for a plain shell). That's a marked block at the end of
+  30 s) or *every time* (press Enter within 3 s for a plain shell). That's a marked block at the end of
   `~/.bashrc` (and `~/.zshrc`), with a backup of the original, and it never runs for scp/rsync/sftp, commands
   run over ssh, or tmux/screen. Run Deploy again to change it.
 - **🧹 Remove from Host…** takes the login block and command out again (and optionally the script; its jobs
@@ -930,6 +930,12 @@ Looks for a newer `backupmanager.py` on GitHub (sudoicezen/backupmanager).
   The current file is kept as `backupmanager.py.bak-<version>` and the app restarts.
 - **Skip This Version** hides that version's reminder.
 - Automatic checks happen at start-up at most once a day; untick the box to turn them off.
+- **📌 `backupmanager` Command…** puts the program in `~/.local/bin/backupmanager.py` (the same place 🛰️ Manage
+  Remote System installs it on other computers) and makes a `backupmanager` command, so you can type
+  `backupmanager` in any terminal. Started from another copy (say one in Downloads) that's newer, it brings the
+  installed one up to date.
+- **🚀 Open Automatically…** opens backupmanager when a terminal starts or you log in over SSH; with *ask first*
+  it waits 30 s for an answer, then opens.
 """,
 }
 

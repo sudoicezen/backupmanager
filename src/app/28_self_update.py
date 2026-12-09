@@ -12,6 +12,7 @@
                 yield Button("⬇ Download & Install", variant="success", id="btn-upd-install", disabled=True)
                 yield Button("Skip This Version", id="btn-upd-skip", disabled=True)
                 yield Button("🔏 Signed Updates…", id="btn-upd-signing")
+                yield Button("📌 `backupmanager` Command…", id="btn-upd-central")
                 yield Button("🚀 Open Automatically…", id="btn-upd-autostart")
                 yield Button("🧹 Uninstall…", variant="error", id="btn-upd-uninstall")
             yield Checkbox("Check for updates when backupmanager starts (at most once a day)",
@@ -154,6 +155,8 @@
             self._uninstall()
         elif bid == "btn-upd-autostart":
             self._autostart_config()
+        elif bid == "btn-upd-central":
+            self._central_dialog()
         elif bid == "btn-upd-install":
             info = getattr(self, "update_info", None) or {}
             if not info.get("newer"):
@@ -173,7 +176,7 @@
 
     def _autostart_config(self) -> None:
         cur = autostart_status()
-        script = str(running_script_path())
+        script = str(CENTRAL_SCRIPT if CENTRAL_SCRIPT.is_file() else running_script_path())
         fields = [
             {"kind": "note", "value": (
                 "backupmanager can open by itself when you open a terminal or log in over SSH — quit it (q) and "
@@ -190,7 +193,8 @@
                          ("SSH logins only (handy on a server)", "ssh"),
                          ("Terminals on this computer only", "local")]},
             {"kind": "checkbox", "id": "ask", "value": cur["ask"] or cur["mode"] == "off",
-             "label": "Ask first (\"Open backupmanager? [Y/n]\" — opens after 5 s, or press n for the prompt)"},
+             "label": f"Ask first (\"Open backupmanager? [Y/n]\" — opens after {AUTOSTART_WAIT} s, or press n for "
+                      "the prompt)"},
             {"kind": "note", "value": f"[dim]Runs: python3 {script}[/dim]"},
         ]
 
@@ -206,6 +210,68 @@
                                                            "~/.bashrc.bak-backupmanager." if ok and v["mode"] != "off"
                                                            else ""))
         self.push_screen(FormModal("🚀 Open backupmanager automatically", fields, "Save", "primary"), go)
+
+    def _central_startup(self) -> None:
+        """At start: keep the installed copy (the `backupmanager` command) current and autostart pointing at it;
+        offer the command once if it isn't there yet."""
+        if DEMO or os.environ.get("CI"):
+            return
+
+        def work() -> None:
+            note = refresh_central()
+            st = central_status()
+            if st["installed"]:
+                autostart_refresh(str(CENTRAL_SCRIPT))
+            else:
+                autostart_refresh(st["me"])     # only the wait time, if it's an older block
+            if note:
+                self.call_from_thread(self.notify, "📌 Also updated the `backupmanager` command: " + note,
+                                      timeout=12)
+            elif not st["installed"] and not self.state.get("central_offered") and sys.stdin.isatty():
+                self.call_from_thread(self.set_timer, 12, self._central_offer)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _central_offer(self) -> None:
+        if self.state.get("central_offered") or central_status()["installed"]:
+            return
+        if isinstance(self.screen, ModalScreen):   # something else is on screen: ask a bit later
+            self.set_timer(20, self._central_offer)
+            return
+        self.state["central_offered"] = True
+        save_state(self.state)
+        self._menu_fns(f"📌 Make a `backupmanager` command?\nbackupmanager is running from {running_script_path()}. "
+                       f"It can put itself in {CENTRAL_SCRIPT} (the same place it uses when you install it on another "
+                       "computer over SSH), so you can just type [bold]backupmanager[/bold] in any terminal, and "
+                       "updates and 🚀 Open Automatically use that copy.", [
+                           ("📌 Yes, install it as a command", self._central_install),
+                           ("Not now (Check for Updates › 📌 `backupmanager` Command… any time)", lambda: None)])
+
+    def _central_install(self) -> None:
+        ok, msg = install_central()
+        if ok:
+            autostart_refresh(str(CENTRAL_SCRIPT))
+            log_activity("Settings", "Installed the backupmanager command", msg)
+            me = running_script_path()
+            if me != Path(os.path.realpath(CENTRAL_SCRIPT)):
+                msg += (f"\n\nFrom now on, type [bold]backupmanager[/bold]. The copy you started ({me}) isn't needed "
+                        "any more — you can delete it (if you keep using it, it keeps the command up to date).")
+            if not central_status()["on_path"]:
+                msg += "\nOpen a new terminal for the command to work (this one started before it existed)."
+        self._result("📌 `backupmanager` command", ok, msg)
+
+    def _central_dialog(self) -> None:
+        st = central_status()
+        lines = [f"Running now: {st['me']} (version {APP_VERSION})",
+                 f"Installed copy: {CENTRAL_SCRIPT} — " + (f"version {st['version'] or '?'}" if st["installed"]
+                                                           else "not installed"),
+                 "`backupmanager` command: " + ("✅ works" if st["cmd"] and st["on_path"] else
+                                                ("made — open a new terminal" if st["cmd"] else
+                                                 "a different file is in the way" if st["cmd_taken"] else "not made")),
+                 "", "The installed copy is the one the command, 🚀 Open Automatically and 🛰️ Manage Remote System "
+                 "use. Starting backupmanager from another copy that's newer updates it."]
+        self._menu_fns("📌 The `backupmanager` command\n" + "\n".join(lines), [
+            (("🔄 Reinstall it from this version" if st["installed"] else "📌 Install it as a command"),
+             self._central_install), ("✖ Close", lambda: None)])
 
     def _autostart_offer(self) -> None:
         """Asked once, the first time this version starts at an interactive terminal."""

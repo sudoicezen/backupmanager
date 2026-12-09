@@ -365,6 +365,17 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.99
+Step 4 of the tenth review: the last two root items.
+- **Long tasks that run as root** (repairs and checks started with sudo):
+  - Their script is no longer a file in your folder that something could change before root runs it.
+  - What they write into your task folder (log, exit code) is written as you.
+- **Root's copies of rclone configs:** for root-scheduled syncs and Backrest plans, the files a remote names now
+  get root's own copies too. These are an SFTP `key_file`, a `service_account_file`, a `known_hosts_file` and the
+  like. Root then never reads them from your home folder.
+
+After updating, run **🩺 Setup Doctor › 🔄 Rewrite All Job Files** once to refresh root's copies.
+
 ### 2026.12.09.98
 Step 3 of the tenth review: sync jobs.
 - **Two-way real-time sync with your home folder:** the job's own logs, status and state are never synced any more.

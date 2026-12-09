@@ -3384,10 +3384,10 @@ def test_root_never_runs_or_reads_your_files(monkeypatch, tmp_path):
     BM.CHECKIN_BIN.chmod(0o755)
     conf = BM.HOME / ".config" / "rclone" / "rclone.conf"
     conf.parent.mkdir(parents=True, exist_ok=True)
-    conf.write_text("[b2]\ntype = b2\n")
     key = BM.HOME / ".ssh" / "id_rep"
     key.parent.mkdir(parents=True, exist_ok=True)
     key.write_text("KEY")
+    conf.write_text(f"[b2]\ntype = b2\n\n[nas]\ntype = sftp\nkey_file = {key}\n")   # (a key in your folder)
     BM._remember_state(st)
     plan = dict(_br_plan("rootplan", "rest:https://alex:pw-123@nas:8000/alex/"), rclone_conf=str(conf),
                 check={"enabled": True}, drill={"enabled": True, "schedule": "*-*-15 04:10:00"},
@@ -3422,8 +3422,8 @@ def test_root_never_runs_or_reads_your_files(monkeypatch, tmp_path):
     # outbox service, which runs as you (User=)
     bad = []
     for path, text in files.items():
-        if path.endswith((".rclone.conf", ".key", ".known_hosts", ".repo", ".pass", ".env")):
-            continue   # data copied for root, not something that runs
+        if path.endswith((".key", ".known_hosts", ".repo", ".pass", ".env")) or ".rclone-" in path:
+            continue   # data copied for root, not something that runs (rclone configs ARE checked: what they name)
         if path.endswith(".service") and f"\nUser={BM.os.getuid()}\n" in text and BM.os.getuid() != 0:
             continue
         for line in text.splitlines():
@@ -3437,7 +3437,9 @@ def test_root_never_runs_or_reads_your_files(monkeypatch, tmp_path):
     assert any(x.startswith("RESTIC_REPOSITORY_FILE=") for x in cfg["dests"][0]["cmd"])
     assert cfg["outbox"]["dir"] == str(BM.outbox_dir())
     # root's copies of the rclone config and of the login address were made
-    assert files[str(BM.BR_SECRET_DIR / "rootplan.rclone.conf")] == conf.read_text()
+    rconf = files[str(BM.BR_SECRET_DIR / "rootplan.rclone.conf")]
+    assert "[b2]" in rconf and home not in rconf and "key_file = " + str(BM.BR_SECRET_DIR) in rconf
+    assert [v for p, v in files.items() if "rootplan.rclone-nas-" in p and p.endswith("-key_file")] == ["KEY"]
     assert "pw-123" in files[str(BM.BR_SECRET_DIR / "rootplan.repo")]
     # every root job alerts through the outbox — no webhook, no curl to Discord, nothing of yours run
     sync_text = files[str(BM.ROOT_LIB_DIR / "rclone-sync-rootsync.sh")]
@@ -4030,3 +4032,37 @@ def test_review9_step3(monkeypatch, tmp_path):
            "schedule": "0 * * * *", "tool": "rsync"}
     ok, msg = BM.apply_sync_job({"syncs": [], "mounts": []}, {**old, "trigger": "cron-root"}, old)
     assert not ok and not torn
+
+
+def test_review9_step4(monkeypatch, tmp_path):
+    """Step 4: a long task root runs is handed to systemd-run itself (no script file in your folder that could be
+    changed first), and what it writes into your task folder is written as you; root's rclone copy for root-scheduled
+    syncs brings its own copies of the key files the remotes name."""
+    import subprocess
+    got = {}
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, timeout=0, **k: (got.setdefault("cmd", cmd), (0, ""))[1])
+    real_which = BM.shutil.which
+    monkeypatch.setattr(BM.shutil, "which", lambda n, *a, **k: "/usr/bin/systemd-run" if n == "systemd-run"
+                        else real_which(n, *a, **k))
+    d = BM.task_start("t", ["sudo", "-n", "restic", "check"], {}, {})
+    assert d and not (BM.Path(d) / "run.sh").exists()
+    cmd = got["cmd"]
+    assert cmd[:3] == ["sudo", "-n", "systemd-run"] and cmd[-3:-1] == ["/bin/bash", "-c"]
+    script = cmd[-1]
+    assert "setpriv --reuid=" in script and "chown" not in script
+    # systemd expands $ in a unit's arguments: every $ is doubled, so bash gets the script as written
+    assert "$$$$" in script and "${{PIPESTATUS[0]}}".replace("{{", "{").replace("}}", "}").replace("$", "$$") in script
+    plain = script.replace("$$", "$")
+    assert '"$D/log"' in plain and "trap \"\" INT TERM" in plain
+    assert subprocess.run(["bash", "-n", "-c", plain]).returncode == 0
+    # root's rclone copy: its key file is root's own copy too
+    key = tmp_path / "id"
+    key.write_text("KEY")
+    monkeypatch.setattr(BM, "root_may_read", lambda p: False)
+    conf, extra = BM.root_rclone_conf_copy(f"[nas]\ntype = sftp\nkey_file = {key}\nhost = h\n".encode(),
+                                           BM.Path("/var/lib/x"), "rclone-1000")
+    assert len(extra) == 1 and extra[0][0] == b"KEY" and extra[0][1].name.startswith("rclone-1000-nas-")
+    assert f"key_file = {extra[0][1]}".encode() in conf and str(key).encode() not in conf
+    two = BM.root_rclone_conf_copy(f"[a b]\nkey_file = {key}\n[a_b]\nkey_file = {key}\n".encode(),
+                                   BM.Path("/var/lib/x"), "t")[1]
+    assert two[0][1] != two[1][1]   # (two remotes never share one copy)

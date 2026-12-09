@@ -794,14 +794,52 @@ def root_written_foreign_folders(job: dict) -> list[str]:
     return out
 
 
+def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes, list[tuple[bytes, Path]]]:
+    """Root's copy of an rclone config, plus copies of the files its remotes name (an SSH key_file, a
+    service_account_file, a known_hosts_file…) when your user could change them: root then never reads a file
+    in your folders (a link put there could make root log in with its own key, or read root's files).
+    Returns (the config with those paths pointing at root's copies, [(file data, root path)])."""
+    text = data.decode("utf-8", "replace")
+    if rclone_conf_encrypted(text):
+        return data, []   # (encrypted: can't be read here — copied as it is)
+    out, extra, section = [], [], ""
+    for ln in text.splitlines():
+        m = re.match(r"^\s*\[(.+)\]\s*$", ln)
+        if m:   # (a short hash too: [a b] and [a_b] must never share a file)
+            section = re.sub(r"[^A-Za-z0-9_.-]", "_", m.group(1)) + "-" + hashlib.md5(m.group(1).encode()).hexdigest()[:6]
+        kv = re.match(r"^(\s*)([A-Za-z0-9_]+)(\s*=\s*)(.+?)\s*$", ln)
+        if kv and section:
+            val = os.path.expanduser(kv.group(4))
+            if val.startswith("/") and os.path.isfile(val) and not root_may_read(val):
+                try:
+                    fdata = Path(val).read_bytes()
+                except OSError:
+                    fdata = None
+                if fdata is not None:
+                    dest = dest_dir / f"{tag}-{section}-{kv.group(2)}"
+                    extra.append((fdata, dest))
+                    ln = f"{kv.group(1)}{kv.group(2)}{kv.group(3)}{dest}"
+        out.append(ln)
+    return ("\n".join(out) + "\n").encode(), extra
+
+
 def install_root_rclone_config() -> tuple[bool, str]:
-    """Give root-cron syncs their own copy of your rclone config (root-owned, 0600). rclone run as root with a file
-    your user can edit would let anything running as you run commands as root (an sftp remote's `ssh =` line)."""
+    """Give root-cron syncs their own copy of your rclone config (root-owned, 0600) — and of the key files its
+    remotes name. rclone run as root with a file your user can edit would let anything running as you run commands
+    as root (an sftp remote's `ssh =` line)."""
     src = rclone_config_path()
     try:
         data = Path(src).read_bytes()
     except OSError:
         return True, ""   # no rclone config (rsync jobs): nothing to copy
+    data, extra = root_rclone_conf_copy(data, ROOT_SYNC_STATE_DIR, f"rclone-{os.getuid()}")
+    # (copies of key files the config no longer names: removed first)
+    subprocess.run(["sudo", "-n", "find", str(ROOT_SYNC_STATE_DIR), "-maxdepth", "1", "-name",
+                    f"rclone-{os.getuid()}-*", "-type", "f", "-delete"], capture_output=True)
+    for fdata, dest in extra:
+        ok, err = _sudo_install_bytes(fdata, dest, 0o600)
+        if not ok:
+            return False, err
     return _sudo_install_bytes(data, ROOT_RCLONE_CONFIG, 0o600)
 
 

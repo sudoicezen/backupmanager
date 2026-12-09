@@ -60,6 +60,7 @@ def uninstall_plan(state: dict) -> dict:
         root_files.update({f"/etc/systemd/system/{ob}.{x}" for x in ("path", "service", "timer")})
     if Path(ROOT_RCLONE_CONFIG).exists():   # root's copy of your rclone config (root-scheduled syncs)
         root_files.add(str(ROOT_RCLONE_CONFIG))
+    root_files.update(str(p) for p in Path(ROOT_SYNC_STATE_DIR).glob(f"rclone-{os.getuid()}-*"))   # (its key files)
     if outbox_dir().exists():
         root_files.add(str(outbox_dir()))
     for j in state.get("pbs_jobs", []):

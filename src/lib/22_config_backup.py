@@ -632,7 +632,8 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
         for line in out.splitlines() if rc == 0 else []:
             p = Path(line.strip())
             # (.rclone.conf / .repo: root's own copies of an rclone config and of a login address the plans use)
-            if p.suffix in (".pass", ".env", ".sh", ".strict", ".repo") or p.name.endswith((".pre.sh", ".rclone.conf")):
+            if p.suffix in (".pass", ".env", ".sh", ".strict", ".repo") or p.name.endswith((".pre.sh", ".rclone.conf")) \
+                    or ".rclone-" in p.name:   # (root's copies of key files an rclone config names)
                 key = str(p)
                 if key not in found:
                     found[key] = {"cat": "secrets", "path": key, "size": 0, "mode": 0o600, "root": True,
@@ -1301,8 +1302,8 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
         except ValueError:
             return False
     if cat == "secrets" and dest.parent == BR_SECRET_DIR and \
-            dest.name.endswith((".pass", ".env", ".pre.sh", ".pre.strict", ".limits.sh", ".unlock", ".rclone.conf",
-                                ".repo")):
+            (dest.name.endswith((".pass", ".env", ".pre.sh", ".pre.strict", ".limits.sh", ".unlock", ".rclone.conf",
+                                 ".repo")) or ".rclone-" in dest.name):
         return True   # a Backrest plan's password / login / steps (root-only, put back with sudo)
     if cat in ("app", "secrets", "kopia"):
         return under(CONFIG_DIR) and not under(CONFIG_DIR / "venv")

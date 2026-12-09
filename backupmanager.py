@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.09.98"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.09.99"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3642,7 +3642,8 @@ def br_root_copies(job: dict) -> list[tuple[bytes, Path]]:
         rc = d.get("rclone_conf", "")
         if rc and br_rclone_conf(d) != rc:
             try:
-                out.append((Path(rc).read_bytes(), Path(br_rclone_conf(d))))
+                conf, extra = root_rclone_conf_copy(Path(rc).read_bytes(), BR_SECRET_DIR, f"{d['name']}.rclone")
+                out += extra + [(conf, Path(br_rclone_conf(d)))]   # (key files first, then the config naming them)
             except OSError:
                 pass
         if br_repo_file(d):
@@ -4431,6 +4432,9 @@ def remove_br_job(job: dict) -> None:
                     # root's copies (rclone configs, login addresses): made again whenever the plan is installed
                     *[str(BR_SECRET_DIR / f"{d['name']}{x}") for d in br_dests(job) for x in (".rclone.conf", ".repo")]],
                    capture_output=True)
+    for d in br_dests(job):   # root's copies of the key files those rclone configs named
+        subprocess.run(["sudo", "-n", "find", str(BR_SECRET_DIR), "-maxdepth", "1", "-name", f"{d['name']}.rclone-*",
+                        "-delete"], capture_output=True)
     subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
 
 
@@ -8371,14 +8375,52 @@ def root_written_foreign_folders(job: dict) -> list[str]:
     return out
 
 
+def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes, list[tuple[bytes, Path]]]:
+    """Root's copy of an rclone config, plus copies of the files its remotes name (an SSH key_file, a
+    service_account_file, a known_hosts_file…) when your user could change them: root then never reads a file
+    in your folders (a link put there could make root log in with its own key, or read root's files).
+    Returns (the config with those paths pointing at root's copies, [(file data, root path)])."""
+    text = data.decode("utf-8", "replace")
+    if rclone_conf_encrypted(text):
+        return data, []   # (encrypted: can't be read here — copied as it is)
+    out, extra, section = [], [], ""
+    for ln in text.splitlines():
+        m = re.match(r"^\s*\[(.+)\]\s*$", ln)
+        if m:   # (a short hash too: [a b] and [a_b] must never share a file)
+            section = re.sub(r"[^A-Za-z0-9_.-]", "_", m.group(1)) + "-" + hashlib.md5(m.group(1).encode()).hexdigest()[:6]
+        kv = re.match(r"^(\s*)([A-Za-z0-9_]+)(\s*=\s*)(.+?)\s*$", ln)
+        if kv and section:
+            val = os.path.expanduser(kv.group(4))
+            if val.startswith("/") and os.path.isfile(val) and not root_may_read(val):
+                try:
+                    fdata = Path(val).read_bytes()
+                except OSError:
+                    fdata = None
+                if fdata is not None:
+                    dest = dest_dir / f"{tag}-{section}-{kv.group(2)}"
+                    extra.append((fdata, dest))
+                    ln = f"{kv.group(1)}{kv.group(2)}{kv.group(3)}{dest}"
+        out.append(ln)
+    return ("\n".join(out) + "\n").encode(), extra
+
+
 def install_root_rclone_config() -> tuple[bool, str]:
-    """Give root-cron syncs their own copy of your rclone config (root-owned, 0600). rclone run as root with a file
-    your user can edit would let anything running as you run commands as root (an sftp remote's `ssh =` line)."""
+    """Give root-cron syncs their own copy of your rclone config (root-owned, 0600) — and of the key files its
+    remotes name. rclone run as root with a file your user can edit would let anything running as you run commands
+    as root (an sftp remote's `ssh =` line)."""
     src = rclone_config_path()
     try:
         data = Path(src).read_bytes()
     except OSError:
         return True, ""   # no rclone config (rsync jobs): nothing to copy
+    data, extra = root_rclone_conf_copy(data, ROOT_SYNC_STATE_DIR, f"rclone-{os.getuid()}")
+    # (copies of key files the config no longer names: removed first)
+    subprocess.run(["sudo", "-n", "find", str(ROOT_SYNC_STATE_DIR), "-maxdepth", "1", "-name",
+                    f"rclone-{os.getuid()}-*", "-type", "f", "-delete"], capture_output=True)
+    for fdata, dest in extra:
+        ok, err = _sudo_install_bytes(fdata, dest, 0o600)
+        if not ok:
+            return False, err
     return _sudo_install_bytes(data, ROOT_RCLONE_CONFIG, 0o600)
 
 
@@ -13950,7 +13992,8 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
         for line in out.splitlines() if rc == 0 else []:
             p = Path(line.strip())
             # (.rclone.conf / .repo: root's own copies of an rclone config and of a login address the plans use)
-            if p.suffix in (".pass", ".env", ".sh", ".strict", ".repo") or p.name.endswith((".pre.sh", ".rclone.conf")):
+            if p.suffix in (".pass", ".env", ".sh", ".strict", ".repo") or p.name.endswith((".pre.sh", ".rclone.conf")) \
+                    or ".rclone-" in p.name:   # (root's copies of key files an rclone config names)
                 key = str(p)
                 if key not in found:
                     found[key] = {"cat": "secrets", "path": key, "size": 0, "mode": 0o600, "root": True,
@@ -14619,8 +14662,8 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
         except ValueError:
             return False
     if cat == "secrets" and dest.parent == BR_SECRET_DIR and \
-            dest.name.endswith((".pass", ".env", ".pre.sh", ".pre.strict", ".limits.sh", ".unlock", ".rclone.conf",
-                                ".repo")):
+            (dest.name.endswith((".pass", ".env", ".pre.sh", ".pre.strict", ".limits.sh", ".unlock", ".rclone.conf",
+                                 ".repo")) or ".rclone-" in dest.name):
         return True   # a Backrest plan's password / login / steps (root-only, put back with sudo)
     if cat in ("app", "secrets", "kopia"):
         return under(CONFIG_DIR) and not under(CONFIG_DIR / "venv")
@@ -17440,15 +17483,28 @@ def task_start(title: str, cmd: list[str], env: dict, meta: dict) -> str | None:
                 for k, v in env.items():
                     if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k) and k not in ("PWD", "OLDPWD", "SHLVL", "_"):
                         fh.write(f"export {k}={q(v)}\n")
-        (d / "run.sh").write_text(
-            "#!/bin/bash\n# backupmanager task — " + title.replace("\n", " ") + "\n"
-            f"D={q(str(d))}\n"
-            'if [ -f "$D/env" ]; then . "$D/env"; rm -f "$D/env"; fi\n'
-            'echo $$ > "$D/pid"\n'
-            f"cd {q(str(HOME))} 2>/dev/null\n"
-            f'{shlex.join(inner)} >>"$D/log" 2>&1 </dev/null\n'
-            'RC=$?\necho $RC > "$D/rc.tmp" && mv -f "$D/rc.tmp" "$D/rc"\n'
-            + (f'chown -R {os.getuid()}:{os.getgid()} "$D" 2>/dev/null\n' if sudo else ""))
+        if sudo:
+            # root's task: its script is handed to systemd-run itself (a file in your folder could be changed
+            # before root runs it), and everything it writes into your task folder — log, pid, exit code — is
+            # written as you (a link put there can't aim root's writes at another file)
+            as_you = f"setpriv --reuid={os.getuid()} --regid={os.getgid()} --clear-groups --"
+            root_script = (
+                f"D={q(str(d))}\n"
+                f"echo $$ | {as_you} sh -c 'cat > \"$1\"' sh \"$D/pid\"\n"
+                f"cd {q(str(HOME))} 2>/dev/null\n"
+                # (the log writer ignores Stop's signals: the job finishes its clean-up and its last lines reach the log)
+                f"{{ {shlex.join(inner)}; }} 2>&1 </dev/null | {as_you} sh -c 'trap \"\" INT TERM; cat >> \"$1\"' sh \"$D/log\"\n"
+                "RC=${PIPESTATUS[0]}\n"
+                f"echo $RC | {as_you} sh -c 'cat > \"$1.tmp\" && mv -f \"$1.tmp\" \"$1\"' sh \"$D/rc\"\n")
+        else:
+            (d / "run.sh").write_text(
+                "#!/bin/bash\n# backupmanager task — " + title.replace("\n", " ") + "\n"
+                f"D={q(str(d))}\n"
+                'if [ -f "$D/env" ]; then . "$D/env"; rm -f "$D/env"; fi\n'
+                'echo $$ > "$D/pid"\n'
+                f"cd {q(str(HOME))} 2>/dev/null\n"
+                f'{shlex.join(inner)} >>"$D/log" 2>&1 </dev/null\n'
+                'RC=$?\necho $RC > "$D/rc.tmp" && mv -f "$D/rc.tmp" "$D/rc"\n')
         unit = f"bm-task-{tid}"
         meta = {**meta, "title": title, "start": time.time(), "unit": unit, "sudo": sudo, "id": tid,
                 "host_pid": os.getpid()}
@@ -17456,7 +17512,10 @@ def task_start(title: str, cmd: list[str], env: dict, meta: dict) -> str | None:
         run_sh = str(d / "run.sh")
         if sudo:
             rc, out = _run_quiet(["sudo", "-n", "systemd-run", "--quiet", "--collect", f"--unit={unit}",
-                                  f"--description=backupmanager: {title[:120]}", "/bin/bash", run_sh], timeout=30)
+                                  # (systemd expands $… in a unit's arguments: $$ hands bash a plain $)
+                                  f"--description=backupmanager: {title[:120]}", "/bin/bash", "-c",
+                                  root_script.replace("$", "$$")],
+                                 timeout=30)
         elif _user_systemd_ok():
             rc, out = _run_quiet(["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}",
                                   f"--description=backupmanager: {title[:120]}", "/bin/bash", run_sh], timeout=30)
@@ -29314,6 +29373,7 @@ def uninstall_plan(state: dict) -> dict:
         root_files.update({f"/etc/systemd/system/{ob}.{x}" for x in ("path", "service", "timer")})
     if Path(ROOT_RCLONE_CONFIG).exists():   # root's copy of your rclone config (root-scheduled syncs)
         root_files.add(str(ROOT_RCLONE_CONFIG))
+    root_files.update(str(p) for p in Path(ROOT_SYNC_STATE_DIR).glob(f"rclone-{os.getuid()}-*"))   # (its key files)
     if outbox_dir().exists():
         root_files.add(str(outbox_dir()))
     for j in state.get("pbs_jobs", []):

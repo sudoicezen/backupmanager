@@ -159,15 +159,28 @@ def task_start(title: str, cmd: list[str], env: dict, meta: dict) -> str | None:
                 for k, v in env.items():
                     if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k) and k not in ("PWD", "OLDPWD", "SHLVL", "_"):
                         fh.write(f"export {k}={q(v)}\n")
-        (d / "run.sh").write_text(
-            "#!/bin/bash\n# backupmanager task — " + title.replace("\n", " ") + "\n"
-            f"D={q(str(d))}\n"
-            'if [ -f "$D/env" ]; then . "$D/env"; rm -f "$D/env"; fi\n'
-            'echo $$ > "$D/pid"\n'
-            f"cd {q(str(HOME))} 2>/dev/null\n"
-            f'{shlex.join(inner)} >>"$D/log" 2>&1 </dev/null\n'
-            'RC=$?\necho $RC > "$D/rc.tmp" && mv -f "$D/rc.tmp" "$D/rc"\n'
-            + (f'chown -R {os.getuid()}:{os.getgid()} "$D" 2>/dev/null\n' if sudo else ""))
+        if sudo:
+            # root's task: its script is handed to systemd-run itself (a file in your folder could be changed
+            # before root runs it), and everything it writes into your task folder — log, pid, exit code — is
+            # written as you (a link put there can't aim root's writes at another file)
+            as_you = f"setpriv --reuid={os.getuid()} --regid={os.getgid()} --clear-groups --"
+            root_script = (
+                f"D={q(str(d))}\n"
+                f"echo $$ | {as_you} sh -c 'cat > \"$1\"' sh \"$D/pid\"\n"
+                f"cd {q(str(HOME))} 2>/dev/null\n"
+                # (the log writer ignores Stop's signals: the job finishes its clean-up and its last lines reach the log)
+                f"{{ {shlex.join(inner)}; }} 2>&1 </dev/null | {as_you} sh -c 'trap \"\" INT TERM; cat >> \"$1\"' sh \"$D/log\"\n"
+                "RC=${PIPESTATUS[0]}\n"
+                f"echo $RC | {as_you} sh -c 'cat > \"$1.tmp\" && mv -f \"$1.tmp\" \"$1\"' sh \"$D/rc\"\n")
+        else:
+            (d / "run.sh").write_text(
+                "#!/bin/bash\n# backupmanager task — " + title.replace("\n", " ") + "\n"
+                f"D={q(str(d))}\n"
+                'if [ -f "$D/env" ]; then . "$D/env"; rm -f "$D/env"; fi\n'
+                'echo $$ > "$D/pid"\n'
+                f"cd {q(str(HOME))} 2>/dev/null\n"
+                f'{shlex.join(inner)} >>"$D/log" 2>&1 </dev/null\n'
+                'RC=$?\necho $RC > "$D/rc.tmp" && mv -f "$D/rc.tmp" "$D/rc"\n')
         unit = f"bm-task-{tid}"
         meta = {**meta, "title": title, "start": time.time(), "unit": unit, "sudo": sudo, "id": tid,
                 "host_pid": os.getpid()}
@@ -175,7 +188,10 @@ def task_start(title: str, cmd: list[str], env: dict, meta: dict) -> str | None:
         run_sh = str(d / "run.sh")
         if sudo:
             rc, out = _run_quiet(["sudo", "-n", "systemd-run", "--quiet", "--collect", f"--unit={unit}",
-                                  f"--description=backupmanager: {title[:120]}", "/bin/bash", run_sh], timeout=30)
+                                  # (systemd expands $… in a unit's arguments: $$ hands bash a plain $)
+                                  f"--description=backupmanager: {title[:120]}", "/bin/bash", "-c",
+                                  root_script.replace("$", "$$")],
+                                 timeout=30)
         elif _user_systemd_ok():
             rc, out = _run_quiet(["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}",
                                   f"--description=backupmanager: {title[:120]}", "/bin/bash", run_sh], timeout=30)

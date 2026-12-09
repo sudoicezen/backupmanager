@@ -563,7 +563,8 @@ def br_root_copies(job: dict) -> list[tuple[bytes, Path]]:
         rc = d.get("rclone_conf", "")
         if rc and br_rclone_conf(d) != rc:
             try:
-                out.append((Path(rc).read_bytes(), Path(br_rclone_conf(d))))
+                conf, extra = root_rclone_conf_copy(Path(rc).read_bytes(), BR_SECRET_DIR, f"{d['name']}.rclone")
+                out += extra + [(conf, Path(br_rclone_conf(d)))]   # (key files first, then the config naming them)
             except OSError:
                 pass
         if br_repo_file(d):
@@ -1352,6 +1353,9 @@ def remove_br_job(job: dict) -> None:
                     # root's copies (rclone configs, login addresses): made again whenever the plan is installed
                     *[str(BR_SECRET_DIR / f"{d['name']}{x}") for d in br_dests(job) for x in (".rclone.conf", ".repo")]],
                    capture_output=True)
+    for d in br_dests(job):   # root's copies of the key files those rclone configs named
+        subprocess.run(["sudo", "-n", "find", str(BR_SECRET_DIR), "-maxdepth", "1", "-name", f"{d['name']}.rclone-*",
+                        "-delete"], capture_output=True)
     subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
 
 

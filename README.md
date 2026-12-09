@@ -365,6 +365,26 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.89
+Fixes from a fourth review (several in the last version's own fixes):
+- **Root cron syncs:** files are handed back to you only from inside your own folder, so swapping a folder for a
+  link at the right moment can no longer make root hand over a system file. Markers in a service's folder are
+  written with that account's own group.
+- **Debug report:** finds secrets inside other values (`?token=…` in a monitor's address, `Environment=…_PASS=…`)
+  and in `--password=` / `--password-command` options; long paths and unit names stay readable instead of turning
+  into `<secret>`; no line, however long or strange, slows it down.
+- **Uptime monitor:** what was checked is saved before alerts go out (a slow alert channel can no longer make the
+  same alerts repeat every minute); alerts go out side by side within the run's time; an "is back" that reached
+  nobody is sent again; the longest-unchecked monitors go first.
+- **Restic editor:** making another destination the main one now brings its own password and snapshot tag; a job
+  can't end up with every destination switched off — and a run where that happens is reported as an error.
+- **Copy mode** reads from a first repository with a login in its address (rest-server) — passed privately.
+- **fstab:** a mount-point move that was cancelled (sudo not given) can no longer happen on a later save.
+- **SSH:** closing a remote session never closes a shared connection of your own; SSH ports are found on systems
+  without systemd too.
+- **Smaller:** timers don't retry a Python package upgrade every minute when offline; the real-time watcher cleans
+  up its temp file; uninstall isn't put off by a leftover end line; a full /tmp can't break Apprise alerts.
+
 ### 2026.12.09.88
 Fixes from a third review (some of them in last two versions' fixes):
 - **Debug report:** hides secrets again without hiding useful settings (`key_file=`, `password_file=`,

@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.09.88"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.09.89"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -79,6 +79,8 @@ class _VenvLock:
 def _has_modern_textual(python_bin: str) -> bool:
     res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
     if res.returncode == 3 and Path(python_bin) == VENV_PYTHON:   # ours, but too old for this version: upgrade it
+        if not sys.stdin.isatty():
+            return True   # a timer (every minute, maybe offline): use it as it is — upgrading is for when you start it
         with _VenvLock():
             res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)   # done meanwhile?
             if res.returncode != 3:

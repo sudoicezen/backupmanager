@@ -614,10 +614,12 @@ location=$P"
         else
             D="${MF%/*}"
             local DOWN
-            DOWN=$(stat -L -c %u:%g "$D" 2>/dev/null)
+            DOWN=$(stat -L -c %u "$D" 2>/dev/null)
+            # that account's own group — never the folder's (a folder chowned to a user often keeps group root)
+            [[ -n "$DOWN" && "$DOWN" != 0 ]] && DOWN="$DOWN:$(id -g -- "$DOWN" 2>/dev/null || echo "${OWNER##*:}")"
             if [[ $EUID -ne 0 ]]; then
                 { printf '%s\n' "$TEXT" > "$MF"; } 2>/dev/null || return 0
-            elif [[ "$DOWN" == 0:* ]]; then
+            elif [[ "$DOWN" == 0 ]]; then
                 if [[ -n "$(find -L "$D" -maxdepth 0 -perm /022 2>/dev/null)" ]]; then
                     # root's folder, but others may write in it: they could have put a link where root writes
                     declare -F log_msg >/dev/null && log_msg "Couldn't record the .sync marker in $D (others can write there) - give it one by hand: backupmanager › .sync Markers."

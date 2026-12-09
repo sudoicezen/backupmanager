@@ -222,8 +222,11 @@
         return out, ""
 
     def _remote_close(self, h: dict) -> None:
+        cmd = remote_ssh_close(h)
+        if not cmd:
+            return
         try:
-            subprocess.run(remote_ssh_close(h), capture_output=True, timeout=10)
+            subprocess.run(cmd, capture_output=True, timeout=10)
         except (OSError, subprocess.TimeoutExpired):
             pass
 

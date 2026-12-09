@@ -76,17 +76,33 @@ class Redactor:
 
     SECRET_PARTS = {"password", "passwd", "pass", "passphrase", "pw", "pwd", "secret", "token", "apikey", "key",
                     "credential", "credentials", "auth", "authorization", "salt"}
-    SAFE_LAST = {"file", "files", "path", "dir", "folder", "cmd", "command", "name", "type", "mode", "method",
+    SAFE_LAST = {"file", "files", "path", "dir", "folder", "name", "type", "mode", "method",
                  "length", "len", "size", "count", "algorithms", "checking", "authentication", "environment", "ref",
                  "list", "ttl", "expiry", "expires", "url_file"}
+    # name = value (also --name=value, "name": "value"); the name may start after - or -- but not inside a word
+    KV_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z][\w-]{0,60})(['\"]?\s*[=:]\s*)"
+                       r"(\"[^\"\n]{3,500}\"|'[^'\n]{3,500}'|[^\s'\",;]{3,})")
 
-    def _kv(self, m: re.Match) -> str:
+    def _kv(self, m: re.Match, depth: int = 0) -> str:
         parts = [re.sub(r"\d+$", "", p) for p in re.split(r"[_-]+", m.group(1).lower()) if p]
         if not parts or parts[-1] in self.SAFE_LAST or not any(p in self.SECRET_PARTS for p in parts):
-            return m.group(0)
+            # not a secret itself — but its value may hold one (url=https://x/?token=…, Environment=X_PASS=…);
+            # a few levels deep is plenty (a=b=c=… on a strange line mustn't recurse forever)
+            if depth >= 4:
+                return m.group(0)
+            return m.group(1) + m.group(2) + self.KV_RE.sub(lambda mm: self._kv(mm, depth + 1), m.group(3))
         v = m.group(3)
         q = v[0] if v[0] in "\"'" else ""
         return f"{m.group(1)}{m.group(2)}{q}<hidden>{q}"
+
+    @staticmethod
+    def _token(m: re.Match) -> str:
+        """A long run without spaces: a key / token when it looks random (a long piece, or upper + lower case + digits
+        mixed in one piece) — not a path or a unit name made of words (backupmanager-replicate-photos.sh)."""
+        pieces = [p for p in re.split(r"[/._=+-]+", m.group(0)) if p]
+        random = any(len(p) > 20 for p in pieces) or any(
+            re.search(r"[A-Z]", p) and re.search(r"[a-z]", p) and re.search(r"\d", p) for p in pieces)
+        return "<secret>" if random else m.group(0)
 
     def ph(self, kind: str, value: str) -> str:
         key = f"{kind}:{value}"
@@ -110,12 +126,12 @@ class Redactor:
         # when one of its parts says secret (password2=, secret_access_key =, RCLONE_CONFIG_NAS_PASS=,
         # client_secret: …) — but not where the name says it's a file / setting about keys (key_file=,
         # password_file=, StrictHostKeyChecking=). Bounded pieces: no runaway backtracking on long lines.
-        t = re.sub(r"(?<![\w-])([A-Za-z][\w-]{0,60})(['\"]?\s*[=:]\s*)(\"[^\"\n]{1,500}\"|'[^'\n]{1,500}'|[^\s'\",;]{3,})",
-                   self._kv, t)
+        t = self.KV_RE.sub(self._kv, t)
+        t = re.sub(r"(--password-command|--passcommand)(\s+)(?:'[^'\n]*'|\"[^\"\n]*\"|\S+)", r"\1\2<hidden>", t)
         t = re.sub(r"(?i)\b(AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|B2_ACCOUNT_KEY|B2_ACCOUNT_ID|RESTIC_PASSWORD|"
                    r"BORG_PASSPHRASE|KOPIA_PASSWORD|RCLONE_CONFIG_PASS|AZURE_ACCOUNT_KEY)(\s*[=:]\s*)"
                    r"(?:'[^']*'|\"[^\"]*\"|\S+)", r"\1\2<hidden>", t)
-        t = re.sub(r"\b[A-Za-z0-9+/_-]{32,}={0,2}(?![\w=])", "<secret>", t)
+        t = re.sub(r"\b[A-Za-z0-9+/_-]{32,}={0,2}(?![\w=])", self._token, t)
         t = re.sub(r"\bssh-(?:ed25519|rsa|ecdsa)[^\n]*", "<ssh-public-key>", t)
         t = re.sub(r"(?<![\w.+-])[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){0,8}\.[a-z]{2,}\b",
                    lambda m: self.ph("email", m.group(0)), t)
@@ -126,7 +142,7 @@ class Redactor:
                    self._ipv6, t)
         t = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
                    lambda m: m.group(0) if m.group(0).startswith(("127.", "0.")) else self.ph("ip", m.group(0)), t)
-        t = re.sub(r"(?i)\b([a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|de|uk|us|ca|eu|cloud|dev|app|me|"
+        t = re.sub(r"(?i)(?<![a-z0-9.-])([a-z0-9][a-z0-9-]{0,62}(?:\.[a-z0-9-]{1,63}){0,10}\.(?:com|net|org|io|de|uk|us|ca|eu|cloud|dev|app|me|"
                    r"info|biz|lan|local|home|internal|tech|xyz|online|site|nl|fr|au|ch|se|no|fi|it|es|pl|be|arpa|co|"
                    r"at|dk|cz|ru|jp|br|in|nz|ie|pt|gr|hu|ro|sk|lt|lv|ee|is|tv|cc|ws|one|link|host|space|club|world|"
                    r"network|email|services|systems|fr|gay|lol|zone))\b",

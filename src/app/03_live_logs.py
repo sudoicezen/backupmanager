@@ -384,6 +384,15 @@
                 for k in ("env_file", "append_only"):
                     if promoted and promoted.get(k):
                         job_entry[k] = promoted[k]
+                if promoted:
+                    # its snapshots carry its own tag: keep using (and pruning) that one
+                    if promoted.get("tag"):
+                        job_entry["tag"] = promoted["tag"]
+                    pt = sorted(set(promoted.get("prune_tags") or []) - {job_entry.get("tag")})
+                    if pt:
+                        job_entry["prune_tags"] = pt
+                    else:
+                        job_entry.pop("prune_tags", None)
         if "auto_unlock" in res:
             lim = job_entry.setdefault("limits", {})
             if bool(lim.get("auto_unlock")) != bool(res["auto_unlock"]):
@@ -402,6 +411,11 @@
             job_entry["disabled"] = not flags.get(repo_key(res["repo"]), True)
             for r in job_entry.get("extra_repos") or []:
                 r["disabled"] = not flags.get(repo_key(r["repo"]), not r.get("disabled"))
+            if all(r.get("disabled") for r in restic_repos(job_entry)):
+                # every destination off (the editor can't show the switches for a single one): keep the main one on
+                job_entry["disabled"] = False
+                self.notify("Every destination would have been switched off — the main one stays on. Turn the "
+                            "job's timer off instead to pause it.", severity="warning", timeout=10)
         if "timer_enabled" in res:
             job_entry["timer_enabled"] = bool(res["timer_enabled"])
         for loc in res.get("extra_new") or []:   # "Also back up to": more destinations from the start

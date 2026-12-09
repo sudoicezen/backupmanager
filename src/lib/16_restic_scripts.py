@@ -310,6 +310,8 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         continue
     fi
     use_repo "$i"
+    # the first repository's real address (a login file's can hold the login): copies read from it
+    (( i == 0 )) && FROM_REPO="$RESTIC_REPOSITORY"
     if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then
         log_line "SKIPPED $RESTIC_REPOSITORY: $CRUMB_INFO"
         notify_discord "🛑 Restic Backup: wrong or missing drive" 15105570 "$RESTIC_REPOSITORY: $CRUMB_INFO"
@@ -326,7 +328,14 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             continue
         fi
         log_line "Copying the new snapshots ($((i + 1))/${{#REPOS[@]}}): ${{REPOS[0]}} -> $RESTIC_REPOSITORY"
-        restic copy --from-repo "${{REPOS[0]}}" --from-password-file "${{PASS_FILES[0]}}" --tag "${{REPO_TAGS[0]}}" >>"$RUN_LOG" 2>&1
+        FROM="${{FROM_REPO:-${{REPOS[0]}}}}"
+        if [[ "$FROM" == *://*@* ]]; then
+            # an address with a login in it goes in the environment, not on the command line (ps shows arguments)
+            RESTIC_FROM_REPOSITORY="$FROM" restic copy --from-password-file "${{PASS_FILES[0]}}" \
+                --tag "${{REPO_TAGS[0]}}" >>"$RUN_LOG" 2>&1
+        else
+            restic copy --from-repo "$FROM" --from-password-file "${{PASS_FILES[0]}}" --tag "${{REPO_TAGS[0]}}" >>"$RUN_LOG" 2>&1
+        fi
     else
         log_line "Starting Restic backup ($((i + 1))/${{#REPOS[@]}}): $SOURCE_DIR -> $RESTIC_REPOSITORY"
         restic backup "${{SOURCE_DIRS[@]}}" \\
@@ -377,6 +386,12 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
 done
 unset RESTIC_REPOSITORY
 
+if (( ${{#OK_REPOS[@]}} == 0 && ${{#FAILED_REPOS[@]}} == 0 )); then
+    # nothing failed, but nothing was backed up either: that's not a success
+    log_line "Restic backup '{slug}' finished with errors: nothing was backed up - every destination is switched off (backupmanager › ✏️ Edit)."
+    notify_discord "⚠️ Restic Backup: nothing backed up" 15158332 "Every destination of '{slug}' is switched off."
+    exit 1
+fi
 SUMMARY="Backed up to ${{#OK_REPOS[@]}} of ${{#REPOS[@]}} repositories."
 for R in "${{OK_REPOS[@]}}"; do SUMMARY+=$'\\n'"✓ $R"; done
 for R in "${{FAILED_REPOS[@]}}"; do SUMMARY+=$'\\n'"✗ $R"; done

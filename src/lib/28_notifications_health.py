@@ -182,8 +182,9 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
         if not shutil.which("apprise"):
             errors.append("Apprise: not installed (pip install apprise, or your package manager)")
         else:
-            fd, cf = tempfile.mkstemp(prefix="bm-apprise-", suffix=".txt")   # the URLs hold tokens: not on argv
+            cf = ""
             try:
+                fd, cf = tempfile.mkstemp(prefix="bm-apprise-", suffix=".txt")   # the URLs hold tokens: not on argv
                 with os.fdopen(fd, "w") as fh:
                     fh.write("\n".join(u.strip() for u in sec["apprise_urls"].split() if u.strip()) + "\n")
                 r = subprocess.run(["apprise", "-t", tagged, "-b", f"{source} · {detail}\n\n{text}"[:3800],
@@ -196,7 +197,9 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
             except (OSError, subprocess.TimeoutExpired) as e:
                 errors.append(f"Apprise: {e}")
             finally:
-                os.unlink(cf)
+                if cf:
+                    with contextlib.suppress(OSError):
+                        os.unlink(cf)
     return errors
 
 

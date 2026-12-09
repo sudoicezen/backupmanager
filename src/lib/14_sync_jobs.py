@@ -69,18 +69,16 @@ give_back() {
         if [[ "$ROOT_RUN" == 1 && ( "$f" == /var/lib/backupmanager/* || "$f" == /var/log/backupmanager/* || "$f" == /run/backupmanager* ) ]]; then
             continue
         fi
-        if [[ -L "$f" ]]; then
-            # a link (a dotfiles manager's rclone.conf, say): hand back the file it points to only when that file
-            # sits in a folder the user owns anyway — a link aimed at /etc/shadow is left alone
-            local T
+        local T="$f"
+        if [[ -L "$f" ]]; then   # a link (a dotfiles manager's rclone.conf, say): the file it points to
             T=$(readlink -f -- "$f" 2>/dev/null) || continue
-            if [[ -f "$T" && "$(stat -c %u -- "${T%/*}" 2>/dev/null)" == "${OWNER%%:*}" ]]; then
-                chown -h "$OWNER" "$T" 2>/dev/null
-            fi
-            continue
         fi
-        # -h: never follow a symlink (one swapped in after the check above still hands over nothing)
-        chown -h "$OWNER" "$f" 2>/dev/null
+        [[ "$T" == */* && -n "${T##*/}" ]] || continue
+        # Changed from inside its folder, and only when that folder is the user's: once we're in it, nothing
+        # earlier in the path can be swapped for a link (that would aim root's chown at /etc/shadow), and -h never
+        # follows a link in the last place either.
+        ( cd -P -- "${T%/*}/" 2>/dev/null && [[ "$(stat -c %u . 2>/dev/null)" == "${OWNER%%:*}" ]] &&
+              chown -h -- "$OWNER" "./${T##*/}" ) 2>/dev/null
     done
     return 0
 }
@@ -472,6 +470,7 @@ POLL_PID=""
 on_exit() {
     [[ -n "$POLL_PID" ]] && kill "$POLL_PID" 2>/dev/null
     [[ -n "${INW_PID:-}" ]] && kill "$INW_PID" 2>/dev/null
+    [[ -n "${INW_ERR:-}" ]] && rm -f "$INW_ERR"
     local KIDS
     KIDS=$(jobs -rp)
     [[ -n "$KIDS" ]] && kill $KIDS 2>/dev/null

@@ -18,9 +18,7 @@ def _whole_blocks(txt: str, begin: str, end: str) -> bool:
                 return False
             open_, seen = True, True
         elif end in ln:
-            if not open_:
-                return False
-            open_ = False
+            open_ = False   # (a stray end line with no block open: sed ignores it, so do we)
     return seen and not open_
 
 

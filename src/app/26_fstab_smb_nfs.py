@@ -41,29 +41,29 @@
         return e["file"] in SYSTEM_MOUNTPOINTS or e["type"] == "swap"
 
     def _fs_save(self, new_text: str, done_msg: str, mount_after: dict | None = None,
-                 based_on: str | None = None) -> None:
-        """based_on: the fstab text the edit was made from (default: what this page last read)."""
+                 based_on: str | None = None, after=None) -> None:
+        """based_on: the fstab text the edit was made from (default: what this page last read). after: run once this
+        very save went through (never by a later one: a cancelled step mustn't happen on the next save)."""
         if not self._prime_sudo():
             self.set_status("Changing /etc/fstab needs sudo; nothing was changed.")
             return
         self.set_status("⏳ Checking and saving /etc/fstab…")
         if based_on is None:
             based_on = getattr(self, "fstab_text", None) or None
-        self._fs_save_worker(new_text, done_msg, mount_after, based_on)
+        self._fs_save_worker(new_text, done_msg, mount_after, based_on, after)
 
     @work(thread=True, group="fstab")
     def _fs_save_worker(self, new_text: str, done_msg: str, mount_after: dict | None,
-                        based_on: str | None = None) -> None:
+                        based_on: str | None = None, after=None) -> None:
         ok, msg = apply_fstab(new_text, based_on)
         mmsg = ""
         if ok and mount_after:
             mok, mmsg = mount_entry_now(mount_after)
             mmsg = ("✅ " if mok else "⚠️ Saved, but mounting failed: ") + mmsg
-        self.call_from_thread(self._fs_saved, ok, msg, done_msg, mmsg)
+        self.call_from_thread(self._fs_saved, ok, msg, done_msg, mmsg, after)
 
-    def _fs_saved(self, ok: bool, msg: str, done_msg: str, mmsg: str) -> None:
+    def _fs_saved(self, ok: bool, msg: str, done_msg: str, mmsg: str, after=None) -> None:
         self.refresh_fstab_page()
-        after, self._fs_after_ok = getattr(self, "_fs_after_ok", None), None
         if ok and after:
             after()
         if ok:
@@ -113,8 +113,7 @@
                     self.refresh_all()
                 self._result(f"Mount point moved to {new}", not any(n.startswith("❌") for n in notes),
                              "\n".join(notes) or "fstab updated.")
-            self._fs_after_ok = after
-            self._fs_save(text, f"Updated {new} (was {old}).", based_on=base)
+            self._fs_save(text, f"Updated {new} (was {old}).", based_on=base, after=after)
 
         self.push_screen(FormModal("📂 Mount point changed", fields, "Save", "primary"), go)
 

@@ -132,6 +132,15 @@ def watch_step(m: dict, st: dict, up: bool, detail: str, ms: float | None, now: 
 WATCH_DEADLINE = 45   # seconds for one round of checks (the unit may run for 110)
 
 
+def _save_watch_state(ws: dict) -> None:
+    try:
+        tmp = WATCH_STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(ws))
+        tmp.replace(WATCH_STATE)
+    except OSError:
+        pass
+
+
 WATCH_HUNG: list[str] = []   # checks still stuck after the deadline (--watch then exits without waiting for them)
 
 
@@ -141,14 +150,23 @@ def run_watch() -> int:
     mons = [m for m in state.get("monitors", []) if m.get("enabled", True)]
     ws = load_watch_state()
     now = time.time()
+    run_start = time.monotonic()
     alerts = []
     due = []
+    # an "is back" alert that reached nobody last time: send it again (unless it went down again since)
+    for m in mons:
+        st = ws.get(m["id"]) or {}
+        bp = st.pop("back_pending", None)
+        if bp and st.get("status") == "up":
+            alerts.append((m["id"], dict(st), (bp[0], bp[1], True)))
     for m in mons:
         st = ws.setdefault(m["id"], {})
         every = max(1, int(m.get("every_min", 1))) * 60
         if now - st.get("last_check", 0) < every - 5:
             continue
         due.append(m)
+    # the longest-unchecked first: with more due than can be checked in one round, nobody is left out every time
+    due.sort(key=lambda m: ws.get(m["id"], {}).get("last_check", 0))
     # All checks at once, with one deadline: when several targets are down (exactly when alerts matter), checking
     # them one after another took longer than the run may last — it was stopped before saving or alerting anything.
     if due:
@@ -183,25 +201,41 @@ def run_watch() -> int:
         pool.shutdown(wait=False, cancel_futures=True)
     for k in [k for k in ws if k not in {m["id"] for m in state.get("monitors", [])}]:
         ws.pop(k)
-    for mid, prev, (title, text, ok) in alerts:
-        rep = {"sent": 0}
-        errs = send_notifications(state, f"{title} ({socket.gethostname()})", text, ok=ok, source="Uptime Monitor",
-                                  report=rep)
-        if errs and not rep["sent"] and not ok:
-            # a "down" alert that reached nobody (the network that's down took the alert with it): not marked as
-            # sent, so the next run tries again instead of staying quiet until "is back"
+    # saved first (alerts counted as sent), so a run stopped while sending never makes the next one send it all again
+    _save_watch_state(ws)
+    if alerts:
+        # all at once, within what's left of the run (the unit may run 110 s): a slow channel can't hold up the rest
+        import concurrent.futures as cf
+
+        def send(title: str, text: str, ok: bool) -> tuple[list, int]:
+            rep = {"sent": 0}
+            errs = send_notifications(state, f"{title} ({socket.gethostname()})", text, ok=ok,
+                                      source="Uptime Monitor", report=rep)
+            return list(errs or []), rep["sent"]
+        spool = cf.ThreadPoolExecutor(max_workers=min(8, len(alerts)))
+        sfuts = [(spool.submit(send, *a), mid, prev, a) for mid, prev, a in alerts]
+        cf.wait([f for f, *_ in sfuts], timeout=max(5.0, 100 - (time.monotonic() - run_start)))
+        for f, mid, prev, (title, text, ok) in sfuts:
+            if f.done() and not f.exception():
+                errs, sent = f.result()
+                lost = bool(errs) and not sent
+            else:
+                lost = True
+                if not f.done():
+                    WATCH_HUNG.append(mid)   # still sending: --watch leaves without waiting for it
+            if not lost:
+                continue
             st = ws.get(mid, {})
-            for k in ("alerted", "last_alert"):
-                if k in prev:
-                    st[k] = prev[k]
-                else:
-                    st.pop(k, None)
-    try:
-        tmp = WATCH_STATE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(ws))
-        tmp.replace(WATCH_STATE)
-    except OSError:
-        pass
+            if ok:      # "is back" reached nobody: try it again next run
+                st["back_pending"] = [title, text]
+            else:       # "is down" / "still down" reached nobody: not marked as sent, so the next run tries again
+                for k in ("alerted", "last_alert"):
+                    if k in prev:
+                        st[k] = prev[k]
+                    else:
+                        st.pop(k, None)
+        spool.shutdown(wait=False, cancel_futures=True)
+        _save_watch_state(ws)
     ac = ai_cfg(state)
     if ac["provider"] in AI_PROVIDERS and ac.get("auto_explain"):
         for m in mons:

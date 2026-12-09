@@ -349,7 +349,7 @@ def test_review2_tier1(tmp_path, monkeypatch):
                                {"id": "rt", "source": str(tmp_path), "dest": "gd:x", "mode": "oneway",
                                 "trigger": "realtime"})
     assert 'exec 3< <(exec inotifywait' in sh and 'kill -TERM "$INW_PID"' in sh and "exit 75" in sh
-    assert 'chown -h "$OWNER"' in sh and "bm_owner_write" in sh
+    assert 'chown -h -- "$OWNER"' in sh and "bm_owner_write" in sh
     f = tmp_path / "rt.sh"
     f.write_text(sh)
     assert subprocess.run(["bash", "-n", str(f)]).returncode == 0
@@ -540,6 +540,83 @@ def test_review3_fixes(tmp_path, monkeypatch):
     BM.run_watch()
     st = BM.load_watch_state()["m"]
     assert st["status"] == "down" and not st.get("alerted")
+
+
+def test_review4_fixes(tmp_path, monkeypatch):
+    """Fourth review: root hands files back only from inside the user's own folder; redaction finds secrets inside
+    values and --flags, keeps paths and unit names, and stays fast; the uptime state is saved before sending and an
+    undelivered "is back" is resent; a job never ends with every destination off; copies read a login address from
+    the environment; closing never touches your own ssh master; non-systemd sshd ports; stray end lines."""
+    import subprocess
+    import time as _t
+    sh = BM.render_sync_script({"syncs": [], "mounts": []}, {"id": "s", "source": str(tmp_path), "dest": "gd:x",
+                                                             "mode": "oneway", "trigger": "realtime"})
+    assert 'cd -P -- "${T%/*}/"' in sh and 'chown -h -- "$OWNER" "./${T##*/}"' in sh
+    assert 'rm -f "$INW_ERR"' in sh and subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    red = BM.Redactor([])
+    for leak, secret in (("target=https://status.home.lan/api?token=hunter2xyz, every=1", "hunter2xyz"),
+                         ("Environment=RCLONE_CONFIG_NAS_PASS=hunter2", "hunter2"),
+                         ("--password=hunter2", "hunter2"), ("--sftp-pass=abc123", "abc123"),
+                         ("PRE_STEPS=('mysqldump --password=hunter2 app')", "hunter2"),
+                         ("--password-command 'echo hunter2'", "hunter2")):
+        assert secret not in red(leak), red(leak)
+    for keep in ("ExecStart=/usr/local/lib/backupmanager/backupmanager-replicate-photos.sh",
+                 "btrfs receive /srv/backup/replicas/bmrep-20261209-010203",
+                 "journalctl -u backupmanager-sync-documents-to-nas", '"pass": "2"'):
+        assert red(keep) == keep, red(keep)
+    assert red("t aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3 e") == "t <secret> e"
+    for adv in ("a." * 50000, "1." * 50000, "a-a." * 25000, "a=b=" * 25000, "-" * 100000):
+        t0 = _t.time()
+        red(adv)
+        assert _t.time() - t0 < 2, adv[:8]
+    # uptime: saved before sending (and after); an "is back" that reached nobody is sent again next run
+    BM.save_state({"monitors": [{"id": "m", "type": "tcp", "name": "n", "target": "x", "grace_min": 0,
+                                 "repeat_h": 6, "every_min": 1, "enabled": True}]})
+    saves = []
+    real_save = BM._save_watch_state
+    monkeypatch.setattr(BM, "_save_watch_state", lambda ws: (saves.append(dict(ws.get("m", {}))), real_save(ws)))
+    sent = []
+    monkeypatch.setattr(BM, "watch_check", lambda m: (False, "refused", None))
+    monkeypatch.setattr(BM, "send_notifications", lambda st, title, *a, **k: sent.append(title) or [])
+    BM.WATCH_STATE.unlink(missing_ok=True)
+    BM.run_watch()
+    assert saves and saves[0].get("alerted") and any("is down" in x for x in sent)
+    monkeypatch.setattr(BM, "watch_check", lambda m: (True, "ok", 5))
+    monkeypatch.setattr(BM, "send_notifications", lambda *a, **k: ["ntfy: unreachable"])
+    ws = BM.load_watch_state()
+    ws["m"]["last_check"] = 0
+    BM.WATCH_STATE.write_text(BM.json.dumps(ws))
+    BM.run_watch()
+    assert BM.load_watch_state()["m"].get("back_pending")
+    sent.clear()
+    monkeypatch.setattr(BM, "send_notifications", lambda st, title, *a, **k: sent.append(title) or [])
+    ws = BM.load_watch_state()
+    ws["m"]["last_check"] = _t.time()   # not due: only the pending "is back" goes out
+    BM.WATCH_STATE.write_text(BM.json.dumps(ws))
+    BM.run_watch()
+    assert any("is back" in x for x in sent) and not BM.load_watch_state()["m"].get("back_pending")
+    monkeypatch.undo()
+    # restic: every destination off = an error, not a green run; a login address is read from the environment
+    job = {"name": "y", "repo": "/r/y", "password_file": "/p", "sources": [str(tmp_path)], "disabled": True}
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
+    rs = next(BM.SCRIPTS_DIR.glob("restic-backup-y*.sh")).read_text()
+    assert "every destination is switched off" in rs and 'RESTIC_FROM_REPOSITORY="$FROM"' in rs
+    assert subprocess.run(["bash", "-n", "-c", rs]).returncode == 0
+    # closing: no shared connection of ours = nothing to close (never your own master)
+    monkeypatch.setattr(BM, "ssh_control_dir", lambda: None)
+    assert BM.remote_ssh_close({"host": "nas", "user": "alex", "alias": "nas"}) == []
+    monkeypatch.undo()
+    # sshd without systemd: the listener whose parent is process 1, not a login's forward
+    monkeypatch.setattr(BM, "_run_quiet", lambda *a, **k: (1, ""))
+    monkeypatch.setattr(BM, "_sudo_out", lambda *c, timeout=20: (0, (
+        'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=50,fd=3))\n'
+        'LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:(("sshd",pid=60,fd=9))\n')) if c[0] == "ss" else (1, ""))
+    monkeypatch.setattr(BM, "_ppid", lambda pid: "1" if pid == "50" else "50")
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    assert BM.ssh_ports() == ["2222"]
+    monkeypatch.undo()
+    B, E = BM.AUTOSTART_BEGIN, BM.AUTOSTART_END
+    assert BM._whole_blocks(f"{E}\n{B}\na\n{E}\n", B, E)
 
 
 def test_tier2_silent_failures(tmp_path, monkeypatch):

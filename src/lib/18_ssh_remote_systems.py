@@ -457,8 +457,13 @@ def remote_ssh(h: dict, command: str = "", tty: bool = False, batch: bool = Fals
 
 
 def remote_ssh_close(h: dict) -> list[str]:
+    """Close OUR shared connection. [] when we didn't share one: a bare `ssh -O exit` would close the one your own
+    ~/.ssh/config set up — and every other session riding on it."""
+    opts = ssh_mux_options()
+    if not opts:
+        return []
     base = ssh_session_command(h)
-    return base[:1] + ssh_mux_options() + ["-O", "exit"] + base[1:]
+    return base[:1] + opts + ["-O", "exit"] + base[1:]
 
 
 def parse_remote_probe(out: str) -> dict:

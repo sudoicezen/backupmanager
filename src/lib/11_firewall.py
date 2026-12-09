@@ -52,6 +52,13 @@ def _sudo_out(*cmd: str, timeout: int = 20) -> tuple[int, str]:
     return _run_quiet(["sudo", "-n", *cmd], timeout=timeout)
 
 
+def _ppid(pid: str) -> str:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1]
+    except (OSError, IndexError):
+        return ""
+
+
 def ssh_ports() -> list[str]:
     """Every port sshd listens on (sshd -T lists one 'port' line each), plus the one you're connected through
     right now. [] = couldn't tell — then ask rather than assume 22 (a wrong guess locks you out)."""
@@ -67,12 +74,18 @@ def ssh_ports() -> list[str]:
     rc, out = _run_quiet(["systemctl", "show", "-p", "MainPID", "ssh.service", "sshd.service"], timeout=10)
     if rc == 0:
         pids = {p for p in re.findall(r"MainPID=(\d+)", out) if p != "0"}
-    rc, out = _sudo_out("ss", "-Hltnp") if pids else (1, "")
+    rc, out = _sudo_out("ss", "-Hltnp")
     if rc == 0:
         for ln in out.splitlines():
             f = ln.split()
-            if len(f) >= 4 and any(f"pid={p}," in ln for p in pids) and \
-                    not f[3].startswith(("127.", "[::1]", "::1")):
+            if pids:
+                mine = any(f"pid={p}," in ln for p in pids)
+            else:
+                # no systemd (OpenRC, runit, a container): the listening sshd whose parent is process 1 — a login's
+                # own sshd (X11 / -R forwards) has another sshd as its parent
+                m = re.search(r'"sshd",pid=(\d+),', ln)
+                mine = bool(m) and _ppid(m.group(1)) == "1"
+            if len(f) >= 4 and mine and not f[3].startswith(("127.", "[::1]", "::1")):
                 m = re.search(r":(\d+)$", f[3])
                 if m:
                     ports.append(m.group(1))

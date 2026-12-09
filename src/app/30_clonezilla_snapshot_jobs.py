@@ -596,6 +596,13 @@
 
     def _save_restic_entry(self, res: dict) -> None:
         existing = next((j for j in self.state.get("restic_jobs", []) if j["name"] == res["name"]), None)
+        if existing and not res.get("raw_pass") and not res.get("custom_pass_file") and \
+                repo_key(existing.get("repo", "")) != repo_key(res["repo"]):
+            # the main location changed to one of the job's other destinations: that one's own password
+            promoted = next((r for r in existing.get("extra_repos") or []
+                             if repo_key(r.get("repo", "")) == repo_key(res["repo"])), None)
+            if promoted and promoted.get("password_file"):
+                res["custom_pass_file"] = promoted["password_file"]
         password = self._probe_password(
             res.get("raw_pass", ""),
             res.get("custom_pass_file", ""),

@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.09.88"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.09.89"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -79,6 +79,8 @@ class _VenvLock:
 def _has_modern_textual(python_bin: str) -> bool:
     res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
     if res.returncode == 3 and Path(python_bin) == VENV_PYTHON:   # ours, but too old for this version: upgrade it
+        if not sys.stdin.isatty():
+            return True   # a timer (every minute, maybe offline): use it as it is — upgrading is for when you start it
         with _VenvLock():
             res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)   # done meanwhile?
             if res.returncode != 3:
@@ -4625,6 +4627,13 @@ def _sudo_out(*cmd: str, timeout: int = 20) -> tuple[int, str]:
     return _run_quiet(["sudo", "-n", *cmd], timeout=timeout)
 
 
+def _ppid(pid: str) -> str:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1]
+    except (OSError, IndexError):
+        return ""
+
+
 def ssh_ports() -> list[str]:
     """Every port sshd listens on (sshd -T lists one 'port' line each), plus the one you're connected through
     right now. [] = couldn't tell — then ask rather than assume 22 (a wrong guess locks you out)."""
@@ -4640,12 +4649,18 @@ def ssh_ports() -> list[str]:
     rc, out = _run_quiet(["systemctl", "show", "-p", "MainPID", "ssh.service", "sshd.service"], timeout=10)
     if rc == 0:
         pids = {p for p in re.findall(r"MainPID=(\d+)", out) if p != "0"}
-    rc, out = _sudo_out("ss", "-Hltnp") if pids else (1, "")
+    rc, out = _sudo_out("ss", "-Hltnp")
     if rc == 0:
         for ln in out.splitlines():
             f = ln.split()
-            if len(f) >= 4 and any(f"pid={p}," in ln for p in pids) and \
-                    not f[3].startswith(("127.", "[::1]", "::1")):
+            if pids:
+                mine = any(f"pid={p}," in ln for p in pids)
+            else:
+                # no systemd (OpenRC, runit, a container): the listening sshd whose parent is process 1 — a login's
+                # own sshd (X11 / -R forwards) has another sshd as its parent
+                m = re.search(r'"sshd",pid=(\d+),', ln)
+                mine = bool(m) and _ppid(m.group(1)) == "1"
+            if len(f) >= 4 and mine and not f[3].startswith(("127.", "[::1]", "::1")):
                 m = re.search(r":(\d+)$", f[3])
                 if m:
                     ports.append(m.group(1))
@@ -7433,18 +7448,16 @@ give_back() {
         if [[ "$ROOT_RUN" == 1 && ( "$f" == /var/lib/backupmanager/* || "$f" == /var/log/backupmanager/* || "$f" == /run/backupmanager* ) ]]; then
             continue
         fi
-        if [[ -L "$f" ]]; then
-            # a link (a dotfiles manager's rclone.conf, say): hand back the file it points to only when that file
-            # sits in a folder the user owns anyway — a link aimed at /etc/shadow is left alone
-            local T
+        local T="$f"
+        if [[ -L "$f" ]]; then   # a link (a dotfiles manager's rclone.conf, say): the file it points to
             T=$(readlink -f -- "$f" 2>/dev/null) || continue
-            if [[ -f "$T" && "$(stat -c %u -- "${T%/*}" 2>/dev/null)" == "${OWNER%%:*}" ]]; then
-                chown -h "$OWNER" "$T" 2>/dev/null
-            fi
-            continue
         fi
-        # -h: never follow a symlink (one swapped in after the check above still hands over nothing)
-        chown -h "$OWNER" "$f" 2>/dev/null
+        [[ "$T" == */* && -n "${T##*/}" ]] || continue
+        # Changed from inside its folder, and only when that folder is the user's: once we're in it, nothing
+        # earlier in the path can be swapped for a link (that would aim root's chown at /etc/shadow), and -h never
+        # follows a link in the last place either.
+        ( cd -P -- "${T%/*}/" 2>/dev/null && [[ "$(stat -c %u . 2>/dev/null)" == "${OWNER%%:*}" ]] &&
+              chown -h -- "$OWNER" "./${T##*/}" ) 2>/dev/null
     done
     return 0
 }
@@ -7836,6 +7849,7 @@ POLL_PID=""
 on_exit() {
     [[ -n "$POLL_PID" ]] && kill "$POLL_PID" 2>/dev/null
     [[ -n "${INW_PID:-}" ]] && kill "$INW_PID" 2>/dev/null
+    [[ -n "${INW_ERR:-}" ]] && rm -f "$INW_ERR"
     local KIDS
     KIDS=$(jobs -rp)
     [[ -n "$KIDS" ]] && kill $KIDS 2>/dev/null
@@ -9146,10 +9160,12 @@ location=$P"
         else
             D="${MF%/*}"
             local DOWN
-            DOWN=$(stat -L -c %u:%g "$D" 2>/dev/null)
+            DOWN=$(stat -L -c %u "$D" 2>/dev/null)
+            # that account's own group — never the folder's (a folder chowned to a user often keeps group root)
+            [[ -n "$DOWN" && "$DOWN" != 0 ]] && DOWN="$DOWN:$(id -g -- "$DOWN" 2>/dev/null || echo "${OWNER##*:}")"
             if [[ $EUID -ne 0 ]]; then
                 { printf '%s\n' "$TEXT" > "$MF"; } 2>/dev/null || return 0
-            elif [[ "$DOWN" == 0:* ]]; then
+            elif [[ "$DOWN" == 0 ]]; then
                 if [[ -n "$(find -L "$D" -maxdepth 0 -perm /022 2>/dev/null)" ]]; then
                     # root's folder, but others may write in it: they could have put a link where root writes
                     declare -F log_msg >/dev/null && log_msg "Couldn't record the .sync marker in $D (others can write there) - give it one by hand: backupmanager › .sync Markers."
@@ -9791,6 +9807,8 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         continue
     fi
     use_repo "$i"
+    # the first repository's real address (a login file's can hold the login): copies read from it
+    (( i == 0 )) && FROM_REPO="$RESTIC_REPOSITORY"
     if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then
         log_line "SKIPPED $RESTIC_REPOSITORY: $CRUMB_INFO"
         notify_discord "🛑 Restic Backup: wrong or missing drive" 15105570 "$RESTIC_REPOSITORY: $CRUMB_INFO"
@@ -9807,7 +9825,14 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             continue
         fi
         log_line "Copying the new snapshots ($((i + 1))/${{#REPOS[@]}}): ${{REPOS[0]}} -> $RESTIC_REPOSITORY"
-        restic copy --from-repo "${{REPOS[0]}}" --from-password-file "${{PASS_FILES[0]}}" --tag "${{REPO_TAGS[0]}}" >>"$RUN_LOG" 2>&1
+        FROM="${{FROM_REPO:-${{REPOS[0]}}}}"
+        if [[ "$FROM" == *://*@* ]]; then
+            # an address with a login in it goes in the environment, not on the command line (ps shows arguments)
+            RESTIC_FROM_REPOSITORY="$FROM" restic copy --from-password-file "${{PASS_FILES[0]}}" \
+                --tag "${{REPO_TAGS[0]}}" >>"$RUN_LOG" 2>&1
+        else
+            restic copy --from-repo "$FROM" --from-password-file "${{PASS_FILES[0]}}" --tag "${{REPO_TAGS[0]}}" >>"$RUN_LOG" 2>&1
+        fi
     else
         log_line "Starting Restic backup ($((i + 1))/${{#REPOS[@]}}): $SOURCE_DIR -> $RESTIC_REPOSITORY"
         restic backup "${{SOURCE_DIRS[@]}}" \\
@@ -9858,6 +9883,12 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
 done
 unset RESTIC_REPOSITORY
 
+if (( ${{#OK_REPOS[@]}} == 0 && ${{#FAILED_REPOS[@]}} == 0 )); then
+    # nothing failed, but nothing was backed up either: that's not a success
+    log_line "Restic backup '{slug}' finished with errors: nothing was backed up - every destination is switched off (backupmanager › ✏️ Edit)."
+    notify_discord "⚠️ Restic Backup: nothing backed up" 15158332 "Every destination of '{slug}' is switched off."
+    exit 1
+fi
 SUMMARY="Backed up to ${{#OK_REPOS[@]}} of ${{#REPOS[@]}} repositories."
 for R in "${{OK_REPOS[@]}}"; do SUMMARY+=$'\\n'"✓ $R"; done
 for R in "${{FAILED_REPOS[@]}}"; do SUMMARY+=$'\\n'"✗ $R"; done
@@ -11388,8 +11419,13 @@ def remote_ssh(h: dict, command: str = "", tty: bool = False, batch: bool = Fals
 
 
 def remote_ssh_close(h: dict) -> list[str]:
+    """Close OUR shared connection. [] when we didn't share one: a bare `ssh -O exit` would close the one your own
+    ~/.ssh/config set up — and every other session riding on it."""
+    opts = ssh_mux_options()
+    if not opts:
+        return []
     base = ssh_session_command(h)
-    return base[:1] + ssh_mux_options() + ["-O", "exit"] + base[1:]
+    return base[:1] + opts + ["-O", "exit"] + base[1:]
 
 
 def parse_remote_probe(out: str) -> dict:
@@ -17928,8 +17964,9 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
         if not shutil.which("apprise"):
             errors.append("Apprise: not installed (pip install apprise, or your package manager)")
         else:
-            fd, cf = tempfile.mkstemp(prefix="bm-apprise-", suffix=".txt")   # the URLs hold tokens: not on argv
+            cf = ""
             try:
+                fd, cf = tempfile.mkstemp(prefix="bm-apprise-", suffix=".txt")   # the URLs hold tokens: not on argv
                 with os.fdopen(fd, "w") as fh:
                     fh.write("\n".join(u.strip() for u in sec["apprise_urls"].split() if u.strip()) + "\n")
                 r = subprocess.run(["apprise", "-t", tagged, "-b", f"{source} · {detail}\n\n{text}"[:3800],
@@ -17942,7 +17979,9 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
             except (OSError, subprocess.TimeoutExpired) as e:
                 errors.append(f"Apprise: {e}")
             finally:
-                os.unlink(cf)
+                if cf:
+                    with contextlib.suppress(OSError):
+                        os.unlink(cf)
     return errors
 
 
@@ -19384,6 +19423,15 @@ def watch_step(m: dict, st: dict, up: bool, detail: str, ms: float | None, now: 
 WATCH_DEADLINE = 45   # seconds for one round of checks (the unit may run for 110)
 
 
+def _save_watch_state(ws: dict) -> None:
+    try:
+        tmp = WATCH_STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(ws))
+        tmp.replace(WATCH_STATE)
+    except OSError:
+        pass
+
+
 WATCH_HUNG: list[str] = []   # checks still stuck after the deadline (--watch then exits without waiting for them)
 
 
@@ -19393,14 +19441,23 @@ def run_watch() -> int:
     mons = [m for m in state.get("monitors", []) if m.get("enabled", True)]
     ws = load_watch_state()
     now = time.time()
+    run_start = time.monotonic()
     alerts = []
     due = []
+    # an "is back" alert that reached nobody last time: send it again (unless it went down again since)
+    for m in mons:
+        st = ws.get(m["id"]) or {}
+        bp = st.pop("back_pending", None)
+        if bp and st.get("status") == "up":
+            alerts.append((m["id"], dict(st), (bp[0], bp[1], True)))
     for m in mons:
         st = ws.setdefault(m["id"], {})
         every = max(1, int(m.get("every_min", 1))) * 60
         if now - st.get("last_check", 0) < every - 5:
             continue
         due.append(m)
+    # the longest-unchecked first: with more due than can be checked in one round, nobody is left out every time
+    due.sort(key=lambda m: ws.get(m["id"], {}).get("last_check", 0))
     # All checks at once, with one deadline: when several targets are down (exactly when alerts matter), checking
     # them one after another took longer than the run may last — it was stopped before saving or alerting anything.
     if due:
@@ -19435,25 +19492,41 @@ def run_watch() -> int:
         pool.shutdown(wait=False, cancel_futures=True)
     for k in [k for k in ws if k not in {m["id"] for m in state.get("monitors", [])}]:
         ws.pop(k)
-    for mid, prev, (title, text, ok) in alerts:
-        rep = {"sent": 0}
-        errs = send_notifications(state, f"{title} ({socket.gethostname()})", text, ok=ok, source="Uptime Monitor",
-                                  report=rep)
-        if errs and not rep["sent"] and not ok:
-            # a "down" alert that reached nobody (the network that's down took the alert with it): not marked as
-            # sent, so the next run tries again instead of staying quiet until "is back"
+    # saved first (alerts counted as sent), so a run stopped while sending never makes the next one send it all again
+    _save_watch_state(ws)
+    if alerts:
+        # all at once, within what's left of the run (the unit may run 110 s): a slow channel can't hold up the rest
+        import concurrent.futures as cf
+
+        def send(title: str, text: str, ok: bool) -> tuple[list, int]:
+            rep = {"sent": 0}
+            errs = send_notifications(state, f"{title} ({socket.gethostname()})", text, ok=ok,
+                                      source="Uptime Monitor", report=rep)
+            return list(errs or []), rep["sent"]
+        spool = cf.ThreadPoolExecutor(max_workers=min(8, len(alerts)))
+        sfuts = [(spool.submit(send, *a), mid, prev, a) for mid, prev, a in alerts]
+        cf.wait([f for f, *_ in sfuts], timeout=max(5.0, 100 - (time.monotonic() - run_start)))
+        for f, mid, prev, (title, text, ok) in sfuts:
+            if f.done() and not f.exception():
+                errs, sent = f.result()
+                lost = bool(errs) and not sent
+            else:
+                lost = True
+                if not f.done():
+                    WATCH_HUNG.append(mid)   # still sending: --watch leaves without waiting for it
+            if not lost:
+                continue
             st = ws.get(mid, {})
-            for k in ("alerted", "last_alert"):
-                if k in prev:
-                    st[k] = prev[k]
-                else:
-                    st.pop(k, None)
-    try:
-        tmp = WATCH_STATE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(ws))
-        tmp.replace(WATCH_STATE)
-    except OSError:
-        pass
+            if ok:      # "is back" reached nobody: try it again next run
+                st["back_pending"] = [title, text]
+            else:       # "is down" / "still down" reached nobody: not marked as sent, so the next run tries again
+                for k in ("alerted", "last_alert"):
+                    if k in prev:
+                        st[k] = prev[k]
+                    else:
+                        st.pop(k, None)
+        spool.shutdown(wait=False, cancel_futures=True)
+        _save_watch_state(ws)
     ac = ai_cfg(state)
     if ac["provider"] in AI_PROVIDERS and ac.get("auto_explain"):
         for m in mons:
@@ -26721,17 +26794,33 @@ class Redactor:
 
     SECRET_PARTS = {"password", "passwd", "pass", "passphrase", "pw", "pwd", "secret", "token", "apikey", "key",
                     "credential", "credentials", "auth", "authorization", "salt"}
-    SAFE_LAST = {"file", "files", "path", "dir", "folder", "cmd", "command", "name", "type", "mode", "method",
+    SAFE_LAST = {"file", "files", "path", "dir", "folder", "name", "type", "mode", "method",
                  "length", "len", "size", "count", "algorithms", "checking", "authentication", "environment", "ref",
                  "list", "ttl", "expiry", "expires", "url_file"}
+    # name = value (also --name=value, "name": "value"); the name may start after - or -- but not inside a word
+    KV_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z][\w-]{0,60})(['\"]?\s*[=:]\s*)"
+                       r"(\"[^\"\n]{3,500}\"|'[^'\n]{3,500}'|[^\s'\",;]{3,})")
 
-    def _kv(self, m: re.Match) -> str:
+    def _kv(self, m: re.Match, depth: int = 0) -> str:
         parts = [re.sub(r"\d+$", "", p) for p in re.split(r"[_-]+", m.group(1).lower()) if p]
         if not parts or parts[-1] in self.SAFE_LAST or not any(p in self.SECRET_PARTS for p in parts):
-            return m.group(0)
+            # not a secret itself — but its value may hold one (url=https://x/?token=…, Environment=X_PASS=…);
+            # a few levels deep is plenty (a=b=c=… on a strange line mustn't recurse forever)
+            if depth >= 4:
+                return m.group(0)
+            return m.group(1) + m.group(2) + self.KV_RE.sub(lambda mm: self._kv(mm, depth + 1), m.group(3))
         v = m.group(3)
         q = v[0] if v[0] in "\"'" else ""
         return f"{m.group(1)}{m.group(2)}{q}<hidden>{q}"
+
+    @staticmethod
+    def _token(m: re.Match) -> str:
+        """A long run without spaces: a key / token when it looks random (a long piece, or upper + lower case + digits
+        mixed in one piece) — not a path or a unit name made of words (backupmanager-replicate-photos.sh)."""
+        pieces = [p for p in re.split(r"[/._=+-]+", m.group(0)) if p]
+        random = any(len(p) > 20 for p in pieces) or any(
+            re.search(r"[A-Z]", p) and re.search(r"[a-z]", p) and re.search(r"\d", p) for p in pieces)
+        return "<secret>" if random else m.group(0)
 
     def ph(self, kind: str, value: str) -> str:
         key = f"{kind}:{value}"
@@ -26755,12 +26844,12 @@ class Redactor:
         # when one of its parts says secret (password2=, secret_access_key =, RCLONE_CONFIG_NAS_PASS=,
         # client_secret: …) — but not where the name says it's a file / setting about keys (key_file=,
         # password_file=, StrictHostKeyChecking=). Bounded pieces: no runaway backtracking on long lines.
-        t = re.sub(r"(?<![\w-])([A-Za-z][\w-]{0,60})(['\"]?\s*[=:]\s*)(\"[^\"\n]{1,500}\"|'[^'\n]{1,500}'|[^\s'\",;]{3,})",
-                   self._kv, t)
+        t = self.KV_RE.sub(self._kv, t)
+        t = re.sub(r"(--password-command|--passcommand)(\s+)(?:'[^'\n]*'|\"[^\"\n]*\"|\S+)", r"\1\2<hidden>", t)
         t = re.sub(r"(?i)\b(AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|B2_ACCOUNT_KEY|B2_ACCOUNT_ID|RESTIC_PASSWORD|"
                    r"BORG_PASSPHRASE|KOPIA_PASSWORD|RCLONE_CONFIG_PASS|AZURE_ACCOUNT_KEY)(\s*[=:]\s*)"
                    r"(?:'[^']*'|\"[^\"]*\"|\S+)", r"\1\2<hidden>", t)
-        t = re.sub(r"\b[A-Za-z0-9+/_-]{32,}={0,2}(?![\w=])", "<secret>", t)
+        t = re.sub(r"\b[A-Za-z0-9+/_-]{32,}={0,2}(?![\w=])", self._token, t)
         t = re.sub(r"\bssh-(?:ed25519|rsa|ecdsa)[^\n]*", "<ssh-public-key>", t)
         t = re.sub(r"(?<![\w.+-])[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){0,8}\.[a-z]{2,}\b",
                    lambda m: self.ph("email", m.group(0)), t)
@@ -26771,7 +26860,7 @@ class Redactor:
                    self._ipv6, t)
         t = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
                    lambda m: m.group(0) if m.group(0).startswith(("127.", "0.")) else self.ph("ip", m.group(0)), t)
-        t = re.sub(r"(?i)\b([a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|de|uk|us|ca|eu|cloud|dev|app|me|"
+        t = re.sub(r"(?i)(?<![a-z0-9.-])([a-z0-9][a-z0-9-]{0,62}(?:\.[a-z0-9-]{1,63}){0,10}\.(?:com|net|org|io|de|uk|us|ca|eu|cloud|dev|app|me|"
                    r"info|biz|lan|local|home|internal|tech|xyz|online|site|nl|fr|au|ch|se|no|fi|it|es|pl|be|arpa|co|"
                    r"at|dk|cz|ru|jp|br|in|nz|ie|pt|gr|hu|ro|sk|lt|lv|ee|is|tv|cc|ws|one|link|host|space|club|world|"
                    r"network|email|services|systems|fr|gay|lol|zone))\b",
@@ -27854,9 +27943,7 @@ def _whole_blocks(txt: str, begin: str, end: str) -> bool:
                 return False
             open_, seen = True, True
         elif end in ln:
-            if not open_:
-                return False
-            open_ = False
+            open_ = False   # (a stray end line with no block open: sed ignores it, so do we)
     return seen and not open_
 
 
@@ -31950,6 +32037,15 @@ class BackupManagerApp(App):
                 for k in ("env_file", "append_only"):
                     if promoted and promoted.get(k):
                         job_entry[k] = promoted[k]
+                if promoted:
+                    # its snapshots carry its own tag: keep using (and pruning) that one
+                    if promoted.get("tag"):
+                        job_entry["tag"] = promoted["tag"]
+                    pt = sorted(set(promoted.get("prune_tags") or []) - {job_entry.get("tag")})
+                    if pt:
+                        job_entry["prune_tags"] = pt
+                    else:
+                        job_entry.pop("prune_tags", None)
         if "auto_unlock" in res:
             lim = job_entry.setdefault("limits", {})
             if bool(lim.get("auto_unlock")) != bool(res["auto_unlock"]):
@@ -31968,6 +32064,11 @@ class BackupManagerApp(App):
             job_entry["disabled"] = not flags.get(repo_key(res["repo"]), True)
             for r in job_entry.get("extra_repos") or []:
                 r["disabled"] = not flags.get(repo_key(r["repo"]), not r.get("disabled"))
+            if all(r.get("disabled") for r in restic_repos(job_entry)):
+                # every destination off (the editor can't show the switches for a single one): keep the main one on
+                job_entry["disabled"] = False
+                self.notify("Every destination would have been switched off — the main one stays on. Turn the "
+                            "job's timer off instead to pause it.", severity="warning", timeout=10)
         if "timer_enabled" in res:
             job_entry["timer_enabled"] = bool(res["timer_enabled"])
         for loc in res.get("extra_new") or []:   # "Also back up to": more destinations from the start
@@ -44923,29 +45024,29 @@ class BackupManagerApp(App):
         return e["file"] in SYSTEM_MOUNTPOINTS or e["type"] == "swap"
 
     def _fs_save(self, new_text: str, done_msg: str, mount_after: dict | None = None,
-                 based_on: str | None = None) -> None:
-        """based_on: the fstab text the edit was made from (default: what this page last read)."""
+                 based_on: str | None = None, after=None) -> None:
+        """based_on: the fstab text the edit was made from (default: what this page last read). after: run once this
+        very save went through (never by a later one: a cancelled step mustn't happen on the next save)."""
         if not self._prime_sudo():
             self.set_status("Changing /etc/fstab needs sudo; nothing was changed.")
             return
         self.set_status("⏳ Checking and saving /etc/fstab…")
         if based_on is None:
             based_on = getattr(self, "fstab_text", None) or None
-        self._fs_save_worker(new_text, done_msg, mount_after, based_on)
+        self._fs_save_worker(new_text, done_msg, mount_after, based_on, after)
 
     @work(thread=True, group="fstab")
     def _fs_save_worker(self, new_text: str, done_msg: str, mount_after: dict | None,
-                        based_on: str | None = None) -> None:
+                        based_on: str | None = None, after=None) -> None:
         ok, msg = apply_fstab(new_text, based_on)
         mmsg = ""
         if ok and mount_after:
             mok, mmsg = mount_entry_now(mount_after)
             mmsg = ("✅ " if mok else "⚠️ Saved, but mounting failed: ") + mmsg
-        self.call_from_thread(self._fs_saved, ok, msg, done_msg, mmsg)
+        self.call_from_thread(self._fs_saved, ok, msg, done_msg, mmsg, after)
 
-    def _fs_saved(self, ok: bool, msg: str, done_msg: str, mmsg: str) -> None:
+    def _fs_saved(self, ok: bool, msg: str, done_msg: str, mmsg: str, after=None) -> None:
         self.refresh_fstab_page()
-        after, self._fs_after_ok = getattr(self, "_fs_after_ok", None), None
         if ok and after:
             after()
         if ok:
@@ -44995,8 +45096,7 @@ class BackupManagerApp(App):
                     self.refresh_all()
                 self._result(f"Mount point moved to {new}", not any(n.startswith("❌") for n in notes),
                              "\n".join(notes) or "fstab updated.")
-            self._fs_after_ok = after
-            self._fs_save(text, f"Updated {new} (was {old}).", based_on=base)
+            self._fs_save(text, f"Updated {new} (was {old}).", based_on=base, after=after)
 
         self.push_screen(FormModal("📂 Mount point changed", fields, "Save", "primary"), go)
 
@@ -48510,6 +48610,13 @@ class BackupManagerApp(App):
 
     def _save_restic_entry(self, res: dict) -> None:
         existing = next((j for j in self.state.get("restic_jobs", []) if j["name"] == res["name"]), None)
+        if existing and not res.get("raw_pass") and not res.get("custom_pass_file") and \
+                repo_key(existing.get("repo", "")) != repo_key(res["repo"]):
+            # the main location changed to one of the job's other destinations: that one's own password
+            promoted = next((r for r in existing.get("extra_repos") or []
+                             if repo_key(r.get("repo", "")) == repo_key(res["repo"])), None)
+            if promoted and promoted.get("password_file"):
+                res["custom_pass_file"] = promoted["password_file"]
         password = self._probe_password(
             res.get("raw_pass", ""),
             res.get("custom_pass_file", ""),
@@ -48837,8 +48944,11 @@ class BackupManagerApp(App):
         return out, ""
 
     def _remote_close(self, h: dict) -> None:
+        cmd = remote_ssh_close(h)
+        if not cmd:
+            return
         try:
-            subprocess.run(remote_ssh_close(h), capture_output=True, timeout=10)
+            subprocess.run(cmd, capture_output=True, timeout=10)
         except (OSError, subprocess.TimeoutExpired):
             pass
 

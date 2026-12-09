@@ -175,7 +175,9 @@ def _br_drill_ctx(d: dict, plan: dict) -> dict:
     if d.get("rclone_conf"):
         env["RCLONE_CONFIG"] = br_rclone_conf(d)
     env["RESTIC_CACHE_DIR"] = BR_CACHE_DIR
-    return {"kind": "restic", "repo": d["uri"], "pass_file": str(BR_SECRET_DIR / d["name"]) + ".pass",
+    # the address is shown in logs and alerts without its login; restic reads the real one from root's copy
+    return {"kind": "restic", "repo": _no_login(d["uri"]), "repo_file": br_repo_file(d), "br_job": d,
+            "pass_file": str(BR_SECRET_DIR / d["name"]) + ".pass",
             "sudo": os.geteuid() != 0, "env": env, "env_file": str(BR_SECRET_DIR / d["name"]) + ".env",
             "flags": list(d.get("repo_flags", [])),
             "filter": (["--host", d["host"]] if d.get("host") else []) + (["--tag", d["tags"][0]] if d.get("tags") else []),
@@ -391,16 +393,202 @@ def drill_unit_base(kind: str, job: dict) -> str:
     return f"backupmanager-drill-{job_stem(kind, job)}"
 
 
+BR_DRILL_PY = r'''#!/usr/bin/env python3
+# backupmanager: restore drill for Backrest plan @@TITLE@@ (runs as root). Generated: change the drill in
+# backupmanager, not here. Restores a few random files from the newest backup in every destination into a temporary
+# folder and compares each with the live file. A plain script (Python's standard library only): it works without
+# backupmanager, and it never runs anything of your user's as root (an alert is sent as you).
+import hashlib, json, os, random, re, shutil, socket, subprocess, sys, tempfile, time
+CFG = json.loads(@@CFG@@)
+
+
+def log(s):
+    print(s, flush=True)
+
+
+def run(cmd, timeout=3600):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env={**os.environ, "LC_ALL": "C"})
+        return r.returncode, r.stdout + ("\n" + r.stderr if r.returncode else "")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, str(e)
+
+
+def sha(path):
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def live_path(maps, p):
+    for m in maps:
+        sm = m["snap"].rstrip("/")
+        if p == sm or p.startswith(sm + "/"):
+            return m["host"].rstrip("/") + p[len(sm):]
+    return p
+
+
+def one(d):
+    cmd = d["cmd"]
+    rc, out = run(cmd + ["snapshots", "--json", *d["filter"]], 600)
+    try:
+        snaps = json.loads(out[out.index("["):]) if rc == 0 and "[" in out else None
+    except ValueError:
+        snaps = None
+    if not snaps:
+        log("❌ Couldn't list the backups: " + ((out or "").strip()[-300:] if snaps is None else "none found"))
+        return 0, 0, 1
+    snap = max(snaps, key=lambda x: x.get("time", ""))
+    log(f"Newest backup: {snap.get('short_id', '')} from {snap.get('time', '')[:16].replace('T', ' ')}")
+    rc, out = run(cmd + ["ls", "--json", snap["id"]])
+    files = []
+    for line in out.splitlines():
+        try:
+            n = json.loads(line) if line.strip().startswith("{") else {}
+        except ValueError:
+            continue
+        if n.get("type") == "file" and 0 < int(n.get("size") or 0) <= CFG["max_mb"] * 2 ** 20:
+            files.append(n)
+    if not files:
+        log("❌ No files to test in the newest backup.")
+        return 0, 0, 1
+    pick = random.sample(files, min(CFG["n_files"], len(files)))
+    log(f"Testing {len(pick)} random file(s) (of {len(files)} candidates)…")
+    try:
+        snap_time = time.mktime(time.strptime(snap.get("time", "")[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        snap_time = 0.0
+    ok = changed = bad = 0
+    td = tempfile.mkdtemp(prefix="bm-drill-")
+    try:
+        for f in pick:
+            p = f["path"]
+            tgt = os.path.join(td, f"f{ok + changed + bad}")
+            os.makedirs(tgt, exist_ok=True)
+            lit = re.sub(r"([\[\]*?\\])", r"\\\1", p)   # a real name for --include: [ ] * ? \ match themselves
+            rc, out = run(cmd + ["restore", snap["id"], "--target", tgt, "--include", lit], 1800)
+            h_rest = sha(os.path.join(tgt, p.lstrip("/")))
+            if rc != 0 or h_rest is None:
+                bad += 1
+                log(f"  ❌ couldn't restore {p}: {(out or '').strip()[-160:]}")
+                continue
+            live = live_path(d["maps"], p)
+            h_live = sha(live)
+            if h_live == h_rest:
+                ok += 1
+                log(f"  ✅ {p}")
+                continue
+            try:
+                mt = os.stat(live).st_mtime
+            except OSError:
+                mt = 0
+            if h_live is None or (snap_time and mt > snap_time - 60):
+                changed += 1
+                log(f"  ↻ {p} — restored fine; the live file changed or was removed since the backup")
+            else:
+                bad += 1
+                log(f"  ❌ {p} — restored copy differs from the unchanged live file!")
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+    return ok, changed, bad
+
+
+def alert(failed):
+    """Sent as you (never as root): backupmanager passes it to Discord and your other services."""
+    o = CFG["owner"]
+    if not os.path.isfile(o["bin"]) or not shutil.which("setpriv"):
+        return
+    host = socket.gethostname()
+    run(["setpriv", f"--reuid={o['uid']}", f"--regid={o['gid']}", "--init-groups", "--", "env",
+         f"HOME={o['home']}", f"USER={o['name']}", f"LOGNAME={o['name']}", "BM_DISCORD=1", "BM_CHECKIN=0",
+         o["py"], o["bin"], "--notify", f"❌ Restore drill failed — {CFG['title']} on {host}", "15158332",
+         "Couldn't restore correctly from: " + ", ".join(failed) + ". See the drill log.", "Restore drill",
+         f"{CFG['name']} on {host}"], 120)
+
+
+def main():
+    dests = CFG["dests"]
+    log(f"=== {time.strftime('%Y-%m-%d %H:%M')} — restore drill for backrest job '{CFG['title']}' "
+        f"({len(dests)} destination{'s' if len(dests) != 1 else ''}) ===")
+    if not dests:
+        log("❌ Every destination is switched off — nothing to test.")
+        log("=== RESULT: 0 identical, 0 changed since the backup, 1 failed ===")
+        return 1
+    tot = [0, 0, 0]
+    summary, failed = [], []
+    for i, d in enumerate(dests, 1):
+        if len(dests) > 1:
+            log(f"\n--- destination {i}/{len(dests)}: {d['show']}")
+        res = one(d)
+        tot = [a + b for a, b in zip(tot, res)]
+        summary.append(f"{'❌' if res[2] else '✅'} {d['show']}: {res[0]} identical, {res[1]} changed since the "
+                       f"backup, {res[2]} failed")
+        if res[2]:
+            failed.append(d["show"])
+    if len(dests) > 1:
+        log("\n" + "\n".join(summary))
+    log(f"=== RESULT: {tot[0]} identical, {tot[1]} changed since the backup, {tot[2]} failed ===")
+    if tot[2]:
+        alert(failed)
+    return 1 if tot[2] else 0
+
+
+sys.exit(main())
+'''
+
+
+def br_drill_script(plan: dict) -> str:
+    """The drill a Backrest plan's timer runs as root: a root-owned script with everything it needs written into it
+    (its restic commands use root's own password, login and rclone files). It never runs your copy of backupmanager
+    or your Python as root — a file your user can change would let anything running as you become root."""
+    import pwd
+    _job, ctxs = _drill_ctxs({"backrest_jobs": [plan]}, "backrest", plan["name"])
+    try:
+        pw = pwd.getpwuid(os.getuid())
+        name, home = pw.pw_name, pw.pw_dir
+    except KeyError:
+        name, home = getpass_user(), str(HOME)
+    cfg = {"title": plan.get("plan_id") or plan["name"], "name": plan["name"], "n_files": 20, "max_mb": 200,
+           "dests": [{"show": c["repo"], "cmd": restic_ctx_cmd({**c, "sudo": False}), "filter": c.get("filter", []),
+                      "maps": c.get("maps") or []} for c in ctxs],
+           "owner": {"uid": os.getuid(), "gid": os.getgid(), "name": name, "home": home,
+                     "py": str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3", "bin": str(CFGBAK_JOB_BIN)}}
+    return BR_DRILL_PY.replace("@@TITLE@@", re.sub(r"[\r\n]", " ", cfg["title"])).replace(
+        "@@CFG@@", repr(json.dumps(cfg)))
+
+
+def root_python() -> str:
+    """A python3 root may run: one in a folder only root can change (never your venv)."""
+    for c in ("/usr/bin/python3", "/usr/local/bin/python3", "/bin/python3"):
+        if os.path.exists(c) and root_safe_dir(str(Path(c).parent)):
+            return c
+    return "/usr/bin/python3"
+
+
 def install_drill_timer(kind: str, job: dict) -> tuple[bool, str]:
     d = job.get("drill") or {}
     base = drill_unit_base(kind, job)
-    ok, err = install_job_script_copy()
-    if not ok:
-        return False, err
-    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
     log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
-    cmd = (f"/bin/sh -c 'mkdir -p {log_dir} && {('HOME=' + str(HOME) + ' ') if kind == 'backrest' else ''}"
-           f"{py} {CFGBAK_JOB_BIN} --restore-drill {kind} {job['name']} > {log_dir}/drill-{job_stem(kind, job)}-$$(date +%%Y-%%m-%%d_%%H-%%M-%%S).log 2>&1'")
+    out = f"> {log_dir}/drill-{job_stem(kind, job)}-$$(date +%%Y-%%m-%%d_%%H-%%M-%%S).log 2>&1'"
+    if kind == "backrest":
+        # root's own drill script, run by the system's python3 (-I: nothing from the folder or your settings)
+        drill_py = ROOT_LIB_DIR / f"{base}.py"
+        br_ensure_root_files(job)
+        ok, err = _sudo_install_file(br_drill_script(job), drill_py, "0700")
+        if not ok:
+            return False, f"Couldn't install {drill_py}: {err}"
+        cmd = f"/bin/sh -c 'mkdir -p {log_dir} && {root_python()} -I {drill_py} {out}"
+    else:
+        ok, err = install_job_script_copy()
+        if not ok:
+            return False, err
+        py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+        cmd = f"/bin/sh -c 'mkdir -p {log_dir} && {py} {CFGBAK_JOB_BIN} --restore-drill {kind} {job['name']} {out}"
     svc = f"[Unit]\nDescription=backupmanager: restore drill ({job['name']})\nAfter=network-online.target\n\n" \
           f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart={cmd}\n"
     tmr = f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={d.get('schedule') or '*-*-15 04:10:00'}\n" \
@@ -566,6 +754,8 @@ def job_side_paths(kind: str, job: dict) -> tuple[list[Path], list[tuple[str, st
         if (unit_dir / f"{base}.timer").exists():
             units.append((f"{base}.timer", scope))
     files.append((ROOT_LIB_DIR if root else SCRIPTS_DIR) / f"{check_unit_base(kind, job)}.sh")
+    if root:
+        files.append(ROOT_LIB_DIR / f"{drill_unit_base(kind, job)}.py")   # root's own drill script
     hook = pre_hook_path(kind, job)
     files += [hook, Path(str(hook)[:-3] + ".strict"), limits_path(kind, job), unlock_flag_path(kind, job)]
     # root's own folders can't be looked into without sudo: list them all (rm -f / the trash skip missing ones)

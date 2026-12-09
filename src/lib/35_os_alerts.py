@@ -89,7 +89,7 @@ fi
 TEXT=$(printf '%s\n' "${MSG[@]}" | head -c 1800)
 if [[ -n "$WEBHOOK" ]]; then
     PAYLOAD=$(python3 -c 'import json,sys; t=sys.stdin.buffer.read().decode("utf-8","replace"); print(json.dumps({"embeds":[{"title":"🚨 OS alert on '"$HOST"'","description":t,"color":15158332}]}))' <<< "$TEXT")
-    curl -fsS -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" "$WEBHOOK" >/dev/null
+    curl -fsS --proto =https --proto-redir =https -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" "$WEBHOOK" >/dev/null
 fi
 # ntfy / Gotify / email too (whatever is set up under Notifications)
 @@EXTRAS@@[[ -f "@@BMBIN@@" ]] && "@@BMPY@@" "@@BMBIN@@" --notify "🚨 OS alert on $HOST" 15158332 "$TEXT" "OS error alerts" "$HOST" >/dev/null 2>&1
@@ -279,21 +279,23 @@ def job_webhook(state: dict, job: dict) -> str:
     return channel_url(job_channel(state, job))
 
 
-def job_webhook_bash(state: dict, job: dict) -> str:
-    """For a generated script: reads the channel's URL from its private file when the script runs."""
+def job_webhook_bash(state: dict, job: dict, root: bool = False) -> str:
+    """For a generated script: reads the channel's URL from its private file when the script runs. root=True: a
+    script root runs reads it as you (bm_as_owner, from owner_bash) — never as root, or a link put in its place
+    would hand root's files to the webhook sender."""
     a = (job.get("alert") or "").strip()
     if a == "off":
         return '""'
     f = channel_file(a) if a and a in discord_channels(state) else DEFAULT_CHANNEL_FILE
-    return f'"$(cat {shlex.quote(str(f))} 2>/dev/null)"'
+    return f'"$({"bm_as_owner " if root else ""}cat {shlex.quote(str(f))} 2>/dev/null)"'
 
 
 def default_webhook(state: dict | None = None) -> str:
     return channel_url(default_channel(state))
 
 
-def default_webhook_bash() -> str:
-    return f'"$(cat {shlex.quote(str(DEFAULT_CHANNEL_FILE))} 2>/dev/null)"'
+def default_webhook_bash(root: bool = False) -> str:
+    return f'"$({"bm_as_owner " if root else ""}cat {shlex.quote(str(DEFAULT_CHANNEL_FILE))} 2>/dev/null)"'
 
 
 def job_extras(state: dict, job: dict) -> bool:
@@ -424,6 +426,9 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
     if root_ok:
         for j in state.get("backrest_jobs", []):
             ok, _m = install_br_job(j, None)
+            n += ok
+        for j in state.get("replications", []):   # root's own copies of the SSH key and known_hosts
+            ok, _m = install_replication(j)
             n += ok
         dh = ROOT_LIB_DIR / f"{DISK_HEALTH_UNIT}.sh"
         if subprocess.run(["sudo", "-n", "test", "-f", str(dh)], capture_output=True).returncode == 0:

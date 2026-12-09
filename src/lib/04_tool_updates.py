@@ -23,9 +23,9 @@ def _quiet_out(cmd: list[str], timeout: int = 10) -> str:
         return ""
 
 
-def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None) -> tuple[int, str]:
+def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None, input: str | None = None) -> tuple[int, str]:
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=input,
                              env={**os.environ, "LC_ALL": "C", **(env or {})})
         out = res.stdout + ("\n" + res.stderr if res.returncode else "")
         if _DEBUG_HOOK:

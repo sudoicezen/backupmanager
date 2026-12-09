@@ -98,7 +98,8 @@ def disk_health_units(script: Path) -> tuple[str, str]:
 def disk_health_script(state: dict) -> str:
     return f"""#!/usr/bin/env bash
 # backupmanager: daily disk health check (SMART, ZFS, Btrfs) — alerts when something changes
-WEBHOOK={default_webhook_bash()}   # the default Discord channel (🔔 Notifications)
+{owner_bash()}
+WEBHOOK={default_webhook_bash(root=True)}   # the default Discord channel (🔔 Notifications), read as you
 {bm_tag_bash("Disk health", "SMART, ZFS & Btrfs")}
 STATE=/var/lib/backupmanager; mkdir -p "$STATE"
 MSG=()
@@ -135,14 +136,12 @@ SIG=$(printf '%s\\n' "${{MSG[@]}}" | md5sum | cut -c1-12)
 TEXT=$(printf '%s\\n' "${{MSG[@]}}" | head -c 1800)
 SENT=0
 # email / ntfy / other services set up on the Notifications page (as you, like every other alert)
-if [ -f {shlex.quote(str(CFGBAK_JOB_BIN))} ] && id -u {shlex.quote(_dh_user())} >/dev/null 2>&1; then
-    # exit 0 only when at least one of them really got it (none set up, or all failed: exit 3)
-    sudo -u {shlex.quote(_dh_user())} -H env BM_CHECKIN=0 BM_NOTIFY_STRICT=1 {shlex.quote(_dh_py())} {shlex.quote(str(CFGBAK_JOB_BIN))} --notify \\
-        "🩺 Disk health problem on $(hostname)" 15158332 "$TEXT" "Disk health" "$(hostname)" >/dev/null 2>&1 && SENT=1
-fi
+# exit 0 only when at least one of them really got it (none set up, all failed or no backupmanager: not sent)
+bm_as_owner env BM_CHECKIN=0 BM_NOTIFY_STRICT=1 {shlex.quote(_dh_py())} {shlex.quote(str(CFGBAK_JOB_BIN))} --notify \\
+    "🩺 Disk health problem on $(hostname)" 15158332 "$TEXT" "Disk health" "$(hostname)" >/dev/null 2>&1 && SENT=1
 if [ -n "$WEBHOOK" ]; then
     P=$(python3 -c 'import json,sys; print(json.dumps({{"embeds":[{{"title":"🩺 Disk health problem on '"$(hostname)"'","description":sys.stdin.buffer.read().decode("utf-8","replace"),"color":15158332}}]}}))' <<< "$TEXT")
-    curl -fsS -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$P")" "$WEBHOOK" >/dev/null && SENT=1
+    curl -fsS --proto =https --proto-redir =https -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$P")" "$WEBHOOK" >/dev/null && SENT=1
 fi
 # remembered only once it really went out: a network or Discord outage today means it's sent again tomorrow
 if [ "$SENT" = 1 ]; then echo "$SIG" > "$STATE/disk-health.sig"; else printf '%s\\n' "${{MSG[@]}}"; exit 1; fi

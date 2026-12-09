@@ -319,7 +319,7 @@ notify_discord() {{
 }}
 EOF
 )
-    curl -s -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" "$DISCORD_WEBHOOK" >/dev/null 2>&1
+    curl -s --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" "$DISCORD_WEBHOOK" >/dev/null 2>&1
 }}
 
 exec 200>"$LOCK_FILE"

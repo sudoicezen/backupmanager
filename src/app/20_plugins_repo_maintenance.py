@@ -878,6 +878,8 @@
             self.set_status("🔑 Working on the repository keys…")
 
             def work_() -> None:
+                if pl.get("br_job"):
+                    br_ensure_root_files(pl["br_job"])   # root's own rclone copy (a plan from an older version)
                 ok, log, keys = restic_key_op(pl["repo"], pl["pass_file"], action, new_pw, pl["sudo"], pl["env"])
                 self.call_from_thread(self._restic_key_done, what, pl, action, new_pw, ok, log, keys)
 

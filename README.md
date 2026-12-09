@@ -365,6 +365,32 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.91
+One rule for everything that runs as root, so the same kind of hole can't come back: **root never runs or reads a
+file your user can change.** Before, several root jobs used files in your home folder, and anything running as you
+could have swapped one of them to get root's rights.
+- **Root's own copies:** Backrest plans, their checks and drills, root-scheduled syncs and replication now use copies
+  that only root can change. These cover rclone configs, SSH keys and known_hosts, and repository addresses with a
+  login. The copies are made when you save the job.
+- **Your things run as you:** when a root job sends an alert, does a check-in, reads your Discord settings or
+  records a `.sync` marker, that part runs as your user and never with root's rights.
+- **Restore drills for Backrest plans:** the scheduled drill is now a small root-owned script run by the system's
+  Python. It no longer starts your copy of backupmanager with your Python as root. Failed drills (and failed
+  replication runs) now also reach Discord.
+- **Your own sync job started with `sudo`:** it now restarts itself as you.
+- **No logins on the command line:** repository addresses with a password, and cloud keys, no longer appear in the
+  commands backupmanager runs with sudo (seen by `ps` and in sudo's log). This covers browsing and restoring
+  Backrest snapshots, password changes, size checks and repository tests.
+- **Root-scheduled two-way syncs:** saving one now checks the rclone that root will really use, and refuses one that
+  is too old for two-way syncs.
+- **Discord alerts:** they only go to `https://` addresses, and a failed send no longer copies the server's reply
+  into the log.
+- **Tests:** new tests build every root script and unit and fail if any of them uses a file in your home folder,
+  or if a sudo command carries a password.
+
+After updating, run **🩺 Setup Doctor › 🔄 Rewrite All Job Files** once and enter your sudo password: it makes
+root's copies and rewrites the root scripts.
+
 ### 2026.12.09.90
 Fixes from a fifth review:
 - **Root cron syncs and Backrest plans use root's own copy of your rclone config.** Before, root ran rclone with

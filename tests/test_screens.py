@@ -3068,9 +3068,10 @@ def test_root_systemd_units_pass_systemd_analyze(monkeypatch, tmp_path):
     assert BM.install_br_job(plan, None)[0]
     assert BM.install_check("backrest", plan, st)[0]
     assert BM.install_drill_timer("backrest", plan)[0]
+    (tmp_path / "k").write_text("KEY")
     for fs, src, tgt in (("zfs", "tank/data", "backup/data"), ("btrfs", "/home", "/srv/replicas")):
         rep = {"name": f"verify-{fs}", "fs": fs, "source": src, "user": "me", "host": "nas", "port": 22,
-               "key_file": "/k", "target": tgt, "schedule": "hourly", "keep": 7, "remote_sudo": fs == "btrfs"}
+               "key_file": str(tmp_path / "k"), "target": tgt, "schedule": "hourly", "keep": 7, "remote_sudo": fs == "btrfs"}
         assert BM.install_replication(rep)[0]
     snap = {"name": "verify-snap", "fs": "btrfs", "target": "/home", "dest_dir": "/home/.snapshots",
             "schedule": "*-*-* *:00:00", "keep": 24}
@@ -3330,3 +3331,195 @@ async def test_dump_folder_outside_the_job_can_be_added(bm, tmp_path):
         done = []
         app._dump_folder_check("restic", job, [str(src / "db")], lambda note: done.append(note))
         assert done == [""]
+
+
+def _root_world(monkeypatch, tmp_path):
+    """Everything backupmanager installs as root, captured instead of installed: {path: text}, plus every command
+    run with sudo (argv) — for the tests that check root never uses your files and never gets secrets on argv."""
+    real_run = BM.subprocess.run
+    files: dict[str, str] = {}
+    sudo_argv: list[list[str]] = []
+
+    def fake_run(cmd, *a, **k):
+        if isinstance(cmd, list) and cmd and cmd[0] in ("sudo", "systemctl", "crontab"):
+            sudo_argv.append([str(x) for x in cmd])
+            if cmd[:3] == ["sudo", "-n", "test"]:
+                return BM.subprocess.CompletedProcess(cmd, 1, "", "")
+            return BM.subprocess.CompletedProcess(cmd, 0, "", "")
+        return real_run(cmd, *a, **k)
+    monkeypatch.setattr(BM.subprocess, "run", fake_run)
+
+    def inst_file(content, dest, mode):
+        files[str(dest)] = content
+        return True, ""
+
+    def inst_bytes(data, dest, mode, keep_bak=""):
+        files[str(dest)] = data.decode("utf-8", "replace")
+        return True, ""
+    monkeypatch.setattr(BM, "_sudo_install_file", inst_file)
+    monkeypatch.setattr(BM, "_sudo_install_bytes", inst_bytes)
+    monkeypatch.setattr(BM, "install_job_script_copy", lambda: (True, ""))
+    cron: list[str] = []
+    monkeypatch.setattr(BM, "crontab_set_entry", lambda jid, line, root=False: (cron.append(line or ""), (True, ""))[1])
+    return files, sudo_argv, cron
+
+
+def test_root_never_runs_or_reads_your_files(monkeypatch, tmp_path):
+    """The rule behind a whole family of fixes: nothing root runs may use a file your user can change — no script,
+    program, config, key or address file in your home folder (anything running as you could swap it and become
+    root). Everything root needs is its own copy; what's yours (alerts, check-ins) runs as you via bm_as_owner.
+    Every root script and unit backupmanager makes is built here and checked line by line."""
+    import re as _re
+    files, _argv, cron = _root_world(monkeypatch, tmp_path)
+    home = str(BM.HOME)
+    st = {**json.loads(json.dumps(BM.DEFAULT_STATE)), "notify": {}}
+    BM.save_channel(st, "main", "https://discord.com/api/webhooks/1/x")
+    BM.CHECKIN_BIN.parent.mkdir(parents=True, exist_ok=True)
+    BM.CHECKIN_BIN.write_text("#!/bin/sh\n")
+    BM.CHECKIN_BIN.chmod(0o755)
+    conf = BM.HOME / ".config" / "rclone" / "rclone.conf"
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    conf.write_text("[b2]\ntype = b2\n")
+    key = BM.HOME / ".ssh" / "id_rep"
+    key.parent.mkdir(parents=True, exist_ok=True)
+    key.write_text("KEY")
+    BM._remember_state(st)
+    plan = dict(_br_plan("rootplan", "rest:https://alex:pw-123@nas:8000/alex/"), rclone_conf=str(conf),
+                check={"enabled": True}, drill={"enabled": True, "schedule": "*-*-15 04:10:00"},
+                pre_steps=[{"type": "command", "command": "true"}])
+    st["backrest_jobs"] = [plan]
+    assert BM.install_br_job(plan, "pw")[0]
+    assert BM.install_check("backrest", plan, st)[0]
+    for fs in ("zfs", "btrfs"):
+        rep = {"name": f"rep-{fs}", "fs": fs, "source": "tank/data" if fs == "zfs" else "/srv/data", "user": "me",
+               "host": "nas", "port": 22, "key_file": str(key), "target": "backup/data", "schedule": "hourly",
+               "keep": 7, "remote_sudo": fs == "btrfs"}
+        assert BM.install_replication(rep)[0], fs
+    sync = {"id": "rootsync", "source": "/srv/a", "dest": "/srv/b", "mode": "oneway", "trigger": "cron-root",
+            "schedule": "0 * * * *", "tool": "rsync", "pre_steps": [{"type": "command", "command": "true"}]}
+    st["syncs"] = [sync]
+    assert BM.apply_sync_job(st, sync)[0]
+    BM.install_pre_hook("sync", sync)
+    assert BM.generate_snapshot_job({"name": "rootsnap", "fs": "btrfs", "target": "/srv", "dest_dir": "/srv/.snapshots",
+                                     "schedule": "*-*-* *:00:00", "keep": 24})[0]
+    files[str(BM.ROOT_LIB_DIR / "disk-health.sh")] = BM.disk_health_script(st)
+    for i, t in enumerate(BM.disk_health_units(BM.ROOT_LIB_DIR / "disk-health.sh")):
+        files[f"/etc/systemd/system/dh{i}.service"] = t
+    kinds = " ".join(files)
+    for want in ("backrest", "check", "drill", "replicate", "rclone-sync-rootsync", ".rclone.conf", ".repo",
+                 ".key", ".known_hosts", "disk-health", "rootsnap"):
+        assert want in kinds, (want, kinds)
+    assert all(home not in c for c in cron), cron
+    # lines that may name a file of yours: running something as you, or saying who you are
+    as_owner = _re.compile(r"bm_as_owner|bm_owner_(read|write|mkdir)|^\s*BM_OWNER_|^\s*MARKER_PIN_DIR=|"
+                           r"^\s*CFG = json\.loads\(")
+    bad = []
+    for path, text in files.items():
+        if path.endswith((".rclone.conf", ".key", ".known_hosts", ".repo", ".pass", ".env")):
+            continue   # data copied for root, not something that runs
+        for line in text.splitlines():
+            if home in line and not as_owner.search(line):
+                bad.append(f"{path}: {line.strip()[:160]}")
+    assert not bad, "root uses a file in your home folder:\n" + "\n".join(bad)
+    for path, text in files.items():
+        if path.endswith((".service", ".timer")):
+            assert home not in text, (path, text)
+    # the drill's restic commands use root's files only (your paths are only in its 'send the alert as you' part)
+    drill = next(t for p, t in files.items() if p.endswith(".py"))
+    cfg = json.loads(eval(_re.search(r"CFG = json\.loads\((.*)\)\n", drill).group(1)))
+    assert home not in json.dumps(cfg["dests"]) and "pw-123" not in json.dumps(cfg["dests"])
+    assert cfg["dests"][0]["show"] == "rest:https://nas:8000/alex/"
+    assert any(x.startswith("RESTIC_REPOSITORY_FILE=") for x in cfg["dests"][0]["cmd"])
+    # root's copies of the rclone config and of the login address were made
+    assert files[str(BM.BR_SECRET_DIR / "rootplan.rclone.conf")] == conf.read_text()
+    assert "pw-123" in files[str(BM.BR_SECRET_DIR / "rootplan.repo")]
+    sync_text = files[str(BM.ROOT_LIB_DIR / "rclone-sync-rootsync.sh")]
+    assert 'bm_as_owner cat' in sync_text and 'ckin() { [[ -x' in sync_text and 'bm_as_owner "' in sync_text
+    assert "--proto =https" in sync_text
+    # the scripts are valid bash, and the drill valid Python
+    for path, text in files.items():
+        if path.endswith(".sh"):
+            assert BM.subprocess.run(["bash", "-n", "-c", text]).returncode == 0, path
+    compile(drill, "drill.py", "exec")
+
+
+def test_root_commands_never_carry_secrets_on_argv(monkeypatch, tmp_path):
+    """A repository address with a login (rest:https://user:pw@…) and cloud keys never go on a sudo command line
+    (`ps` shows it to every user, sudo writes it to its log): browsing / restoring / drills read root's copy of the
+    address, key changes, probes and repository tests give them to restic on stdin."""
+    _files, argv, _cron = _root_world(monkeypatch, tmp_path)
+    plan = dict(_br_plan("sec", "rest:https://alex:pw-123@nas:8000/alex/"), env={"AWS_SECRET_ACCESS_KEY": "key-456"})
+    ctx = BM._br_drill_ctx(plan, plan)
+    cmd = BM.restic_ctx_cmd({**ctx, "sudo": True}, "snapshots")
+    joined = " ".join(cmd)
+    assert "pw-123" not in joined and "key-456" not in joined and "RESTIC_REPOSITORY_FILE=" in joined
+    assert ctx["repo"] == "rest:https://nas:8000/alex/"
+    monkeypatch.setattr(BM.os, "geteuid", lambda: 1000)
+    BM.measure_repo_size("backrest", plan)
+    BM.br_probe({**plan, "plan_id": "sec"}, "pw")
+    BM.restic_key_op(plan["uri"], "/x.pass", "list", sudo=True, env=plan["env"])
+    BM.br_test_repo(dict(plan, uri="rclone:b2:bucket"))
+    flat = [" ".join(a) for a in argv]
+    assert flat, "nothing ran with sudo?"
+    assert not [a for a in flat if "pw-123" in a or "key-456" in a], flat
+
+
+def test_backrest_drill_script_runs_on_its_own(monkeypatch, tmp_path):
+    """A Backrest plan's scheduled drill is a root-owned script of its own (standard-library Python): it lists, picks,
+    restores and compares files with nothing from backupmanager — and its timer runs the system's python3, never
+    your venv or your copy of backupmanager."""
+    import subprocess
+    files, _argv, _cron = _root_world(monkeypatch, tmp_path)
+    live = tmp_path / "live"
+    live.mkdir()
+    (live / "a.txt").write_text("hello")
+    (live / "b [1].txt").write_text("world")
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "restic").write_text(f"""#!/usr/bin/env python3
+import json, os, shutil, sys
+a = sys.argv[1:]
+if "snapshots" in a:
+    print(json.dumps([{{"id": "s1", "short_id": "s1", "time": "2000-01-01T00:00:00Z"}}]))
+elif "ls" in a:
+    for n in ("a.txt", "b [1].txt"):
+        print(json.dumps({{"type": "file", "path": "{live}/" + n, "size": 5}}))
+elif "restore" in a:
+    t, inc = a[a.index("--target") + 1], a[a.index("--include") + 1]
+    p = inc.replace("\\\\", "")
+    os.makedirs(t + os.path.dirname(p), exist_ok=True)
+    shutil.copy("{tmp_path}/snap" + p, t + p)
+""")
+    import shutil as _sh
+    _sh.copytree(live, str(tmp_path / "snap") + str(live))   # the backup: as the files were
+    (fake / "restic").chmod(0o755)
+    plan = dict(_br_plan("drillplan", str(tmp_path / "repo")), maps=[], drill={"enabled": True})
+    assert BM.install_drill_timer("backrest", plan)[0]
+    py = files[str(BM.ROOT_LIB_DIR / f"{BM.drill_unit_base('backrest', plan)}.py")]
+    unit = files[f"/etc/systemd/system/{BM.drill_unit_base('backrest', plan)}.service"]
+    assert str(BM.HOME) not in unit and " -I " in unit and str(BM.CFGBAK_JOB_BIN) not in unit
+    (tmp_path / "drill.py").write_text(py)
+    r = subprocess.run(["python3", "-I", str(tmp_path / "drill.py")], capture_output=True, text=True,
+                       env={**BM.os.environ, "PATH": f"{fake}:/usr/bin:/bin"}, timeout=120)
+    assert "RESULT: 2 identical, 0 changed since the backup, 0 failed" in r.stdout, r.stdout + r.stderr
+    assert r.returncode == 0
+    (live / "a.txt").write_text("changed")   # newer than the backup: restored fine, the live file changed
+    r = subprocess.run(["python3", "-I", str(tmp_path / "drill.py")], capture_output=True, text=True,
+                       env={**BM.os.environ, "PATH": f"{fake}:/usr/bin:/bin"}, timeout=120)
+    assert "1 identical, 1 changed since the backup, 0 failed" in r.stdout, r.stdout + r.stderr
+    assert BM.last_drill_result is not None
+
+
+def test_own_sync_job_run_with_sudo_runs_as_you():
+    """One of your own sync jobs started with sudo restarts itself as you (root writing its logs and locks into
+    your folders could be aimed at any file through a link); root-scheduled jobs don't."""
+    import subprocess
+    st = {**json.loads(json.dumps(BM.DEFAULT_STATE))}
+    mine = {"id": "mine", "source": "/a", "dest": "/b", "mode": "oneway", "trigger": "manual"}
+    t = BM.render_sync_script(st, mine)
+    assert f'exec setpriv --reuid="{BM.os.getuid()}"' in t and '"$0" "$@"' in t
+    assert "@@" not in t and subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    head = t.split("JOB_ID=")[0]
+    assert '[[ $EUID -eq 0 && "0" != 1 ]]' in head
+    root = BM.render_sync_script(st, {**mine, "trigger": "cron-root"})
+    assert '[[ $EUID -eq 0 && "1" != 1 ]]' in root   # never true: root's own jobs stay root

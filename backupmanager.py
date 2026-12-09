@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.09.90"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.09.91"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -1396,9 +1396,9 @@ def _quiet_out(cmd: list[str], timeout: int = 10) -> str:
         return ""
 
 
-def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None) -> tuple[int, str]:
+def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None, input: str | None = None) -> tuple[int, str]:
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=input,
                              env={**os.environ, "LC_ALL": "C", **(env or {})})
         out = res.stdout + ("\n" + res.stderr if res.returncode else "")
         if _DEBUG_HOOK:
@@ -3432,7 +3432,7 @@ def br_script(job: dict) -> str:
        KEEP=({keep})
        PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
-    webhook = job_webhook_bash(_NOTIFY_STATE, job)   # read from the Discord channel's private file at run time
+    webhook = job_webhook_bash(_NOTIFY_STATE, job, root=True)   # the channel's private file, read as you at run time
     backup_cmd = ('if [ "$REAL" = 1 ]; then\n'
                   '        restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
                   '"${BFLAGS[@]}" "${PATHS[@]}"   # real folders (bm-realpaths)\n'
@@ -3458,13 +3458,14 @@ use_dest() {{   # the repository, password and settings of destination N
   esac
 }}
 :   # (rclone configs in your home folder are used through root's own copies — nothing of yours is changed)
+{owner_bash()}
 WEBHOOK={webhook}
 {bm_tag_bash("Backrest plan (restic)", job['name'])}
-{checkin_bash("Backrest plan", job['name'])}
+{checkin_bash("Backrest plan", job['name'], root=True)}
 notify() {{   # notify TITLE COLOR [DETAIL]
     case "$2" in 3066993) ckin ok ;; 15158332) ckin fail ;; esac
     [ -z "$WEBHOOK" ] && return 0
-    {discord_levels_bash("$2")}
+    {discord_levels_bash("$2", root=True)}
     command -v curl >/dev/null 2>&1 || return 0
     local T="$1 - restic plan {job['name']} on $(hostname)" P
     if command -v python3 >/dev/null 2>&1; then
@@ -3472,7 +3473,7 @@ notify() {{   # notify TITLE COLOR [DETAIL]
     else
         P="{{\\"embeds\\":[{{\\"title\\":\\"$T\\",\\"color\\":$2}}]}}"
     fi
-    curl -s -m 20 -H 'Content-Type: application/json' -X POST "$WEBHOOK" -d "$(bm_tag "$P")" >/dev/null 2>&1
+    curl -s --proto =https --proto-redir =https -m 20 -H 'Content-Type: application/json' -X POST "$WEBHOOK" -d "$(bm_tag "$P")" >/dev/null 2>&1
 }}
 notify_discord() {{ notify "$@"; }}   # used by the pre-backup steps
 repo_show() {{   # the repository without a password in it (rest:https://user:pw@host/x → rest:https://host/x)
@@ -3590,21 +3591,76 @@ def br_remove_side_units(plan: dict) -> None:
             continue
         subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{b}.timer"], capture_output=True)
         subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{b}.timer", f"/etc/systemd/system/{b}.service",
-                        str(ROOT_LIB_DIR / f"{b}.sh")], capture_output=True)
+                        str(ROOT_LIB_DIR / f"{b}.sh"), str(ROOT_LIB_DIR / f"{b}.py")], capture_output=True)
+
+
+def root_may_read(path: str) -> bool:
+    """May root use this file directly? Only when root owns it and nobody else could change it or the folders above
+    it. A file in a folder only root can open counts as root's own."""
+    try:
+        st = os.stat(path)
+    except PermissionError:
+        return True
+    except OSError:   # not there (yet): only a file in your home folder needs a copy
+        return not str(path).startswith(str(HOME).rstrip("/") + "/")
+    return st.st_uid == 0 and not st.st_mode & 0o022 and root_safe_dir(str(Path(path).parent))
 
 
 def br_rclone_conf(d: dict) -> str:
-    """The rclone config a root-run plan destination uses: a file in your home folder (yours to change) is used
+    """The rclone config a root-run plan destination uses: a file your user (or anyone but root) can change is used
     through root's own copy, made when the plan is installed — never directly (an sftp remote's `ssh =` line in a file
     you can edit would run as root)."""
     rc = d.get("rclone_conf", "")
-    if rc and rc.startswith(str(HOME) + "/"):
+    if rc and not root_may_read(rc):
         return str(BR_SECRET_DIR / f"{d['name']}.rclone.conf")
     return rc
 
 
+def br_repo_file(d: dict) -> str:
+    """Root's private copy of a repository address that has a login in it (rest:https://user:pw@host/…), so commands
+    can name the file (RESTIC_REPOSITORY_FILE) instead of putting the password on their command line. "" = none."""
+    uri = d.get("uri", "")
+    return str(BR_SECRET_DIR / f"{d['name']}.repo") if _no_login(uri) != uri else ""
+
+
+def br_root_copies(job: dict) -> list[tuple[bytes, Path]]:
+    """The files root keeps for a plan's destinations: its copies of rclone configs and login addresses."""
+    out = []
+    for d in br_dests(job):
+        rc = d.get("rclone_conf", "")
+        if rc and br_rclone_conf(d) != rc:
+            try:
+                out.append((Path(rc).read_bytes(), Path(br_rclone_conf(d))))
+            except OSError:
+                pass
+        if br_repo_file(d):
+            out.append((d["uri"].encode() + b"\n", Path(br_repo_file(d))))
+    return out
+
+
+def br_ensure_root_files(job: dict, refresh: bool = False) -> tuple[bool, str]:
+    """Make root's copies (all of them with refresh, else the missing ones: a plan installed by an older version).
+    Needs cached sudo."""
+    for data, dest in br_root_copies(job):
+        if not refresh and subprocess.run(["sudo", "-n", "test", "-f", str(dest)], capture_output=True).returncode == 0:
+            continue
+        subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(dest.parent)], capture_output=True)
+        ok, err = _sudo_install_bytes(data, dest, 0o600)
+        if not ok:
+            return False, f"Couldn't give root its own copy ({dest.name}): {err}"
+    return True, ""
+
+
 def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
-    """Root files: secrets (0600), script, service, timer. Needs cached sudo."""
+    """Root files: secrets (0600), script, service, timer — and the drill script, which has the plan's destinations
+    written into it. Needs cached sudo."""
+    ok, msg = _install_br_job(job, password)
+    if ok and job.get("drill"):
+        install_drill_timer("backrest", job)
+    return ok, msg
+
+
+def _install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     for d in job.get("merged_plans") or []:
         br_remove_side_units(d)
     base = br_unit_base(job)
@@ -3618,16 +3674,10 @@ def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     ok, err = _sudo_install_bytes(env_text.encode(), Path(str(secret) + ".env"), 0o600)
     if not ok:
         return False, f"Couldn't store the environment: {err}"
-    for d in br_dests(job):   # root's own copy of an rclone config in your home folder (re-copied on every install)
-        rc = d.get("rclone_conf", "")
-        if rc and br_rclone_conf(d) != rc:
-            try:
-                data = Path(rc).read_bytes()
-            except OSError:
-                continue
-            ok, err = _sudo_install_bytes(data, Path(br_rclone_conf(d)), 0o600)
-            if not ok:
-                return False, f"Couldn't give root its own copy of {rc}: {err}"
+    # root's own copies of rclone configs your user can change, and of login addresses (re-copied on every install)
+    ok, err = br_ensure_root_files(job, refresh=True)
+    if not ok:
+        return False, err
     script_dest = ROOT_LIB_DIR / f"{base}.sh"
     timer = job.get("schedule", "")
     steps = [(br_script(job), script_dest, "0700"),
@@ -4354,7 +4404,10 @@ def remove_br_job(job: dict) -> None:
     subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
     secret = BR_SECRET_DIR / job["name"]
     subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer", f"/etc/systemd/system/{base}.service",
-                    str(ROOT_LIB_DIR / f"{base}.sh"), str(secret) + ".pass", str(secret) + ".env"], capture_output=True)
+                    str(ROOT_LIB_DIR / f"{base}.sh"), str(secret) + ".pass", str(secret) + ".env",
+                    # root's copies (rclone configs, login addresses): made again whenever the plan is installed
+                    *[str(BR_SECRET_DIR / f"{d['name']}{x}") for d in br_dests(job) for x in (".rclone.conf", ".repo")]],
+                   capture_output=True)
     subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
 
 
@@ -4365,12 +4418,28 @@ def br_probe(view: dict, password: str) -> dict:
         fd = os.open(pf, os.O_WRONLY | os.O_CREAT, 0o600)
         with os.fdopen(fd, "w") as fh:
             fh.write(password)
-        env = [f"RESTIC_PASSWORD_FILE={pf}", f"RESTIC_REPOSITORY={view['uri']}", f"RESTIC_CACHE_DIR={BR_CACHE_DIR}"]
-        if view.get("rclone_conf"):
-            env.append(f"RCLONE_CONFIG={view['rclone_conf']}")
-        env += [f"{k}={v}" for k, v in view.get("env", {}).items()]
-        cmd = ["sudo", "-n", "env", *env, "restic", *view.get("repo_flags", []), "snapshots", "--json"]
-        rc, out = _run_quiet(cmd + ["--tag", f"plan:{view['plan_id']}"], timeout=300)
+        os.chmod(td, 0o711)   # root reads the password file; nobody else can list the folder
+        env = {"RESTIC_PASSWORD_FILE": str(pf), "RESTIC_REPOSITORY": view["uri"], "RESTIC_CACHE_DIR": BR_CACHE_DIR,
+               **view.get("env", {})}
+        tmp_conf = None
+        rcf = view.get("rclone_conf", "")
+        if rcf and not root_may_read(rcf):   # root uses a copy of its own, never a file your user can change
+            tmp_conf = BR_SECRET_DIR / f".probe-{os.getpid()}.rclone.conf"
+            try:
+                data = Path(rcf).read_bytes()
+            except OSError:
+                data = b""
+            subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(BR_SECRET_DIR)], capture_output=True)
+            _sudo_install_bytes(data, tmp_conf, 0o600)
+            rcf = str(tmp_conf)
+        if rcf:
+            env["RCLONE_CONFIG"] = rcf
+        try:
+            rc, out = restic_env_run(env, [*view.get("repo_flags", []), "snapshots", "--json",
+                                           "--tag", f"plan:{view['plan_id']}"], sudo=True)
+        finally:
+            if tmp_conf:
+                subprocess.run(["sudo", "-n", "rm", "-f", str(tmp_conf)], capture_output=True)
         if rc != 0:
             msg = out.strip().splitlines()[-1] if out.strip() else f"restic exited {rc}"
             return {"error": "wrong password" if "wrong password" in out.lower() else msg[:300]}
@@ -4392,11 +4461,10 @@ def restic_key_op(repo: str, pass_file: str, action: str, new_password: str = ""
     then remove the key that was used). The new password is verified before anything old is removed.
     Returns (ok, log lines, keys)."""
     log: list[str] = []
-    base = (["sudo", "-n", "env"] if sudo else ["env"]) + [f"RESTIC_REPOSITORY={repo}"] + \
-        [f"{k}={v}" for k, v in (env or {}).items()]
+    base = {"RESTIC_REPOSITORY": repo, **(env or {})}   # logins and keys: never on the command line
 
     def run(pw_file: str, *args: str, timeout: int = 300) -> tuple[int, str]:
-        return _run_quiet(base + [f"RESTIC_PASSWORD_FILE={pw_file}", "restic", *args], timeout=timeout)
+        return restic_env_run({**base, "RESTIC_PASSWORD_FILE": pw_file}, list(args), sudo=sudo, timeout=timeout)
 
     rc, out = run(pass_file, "key", "list", "--json")
     keys: list[dict] = []
@@ -5961,10 +6029,13 @@ def br_test_repo(job: dict) -> tuple[bool, str]:
     if not m:
         return True, "not an rclone repository"
     rpath = m.group(1)
-    conf = job.get("rclone_conf") or str(rclone_config_path())
+    # root's own copy of the rclone config (never a file your user can change); none set: root's own config, as
+    # the plan's script uses it
+    br_ensure_root_files(job, refresh=True)
+    conf = br_rclone_conf(job) if job.get("rclone_conf") else ""
     root = [] if os.geteuid() == 0 else ["sudo", "-n"]
-    rc, out = _run_quiet(root + ["env", f"RCLONE_CONFIG={conf}", "rclone", "lsf", "--max-depth", "1", rpath],
-                         timeout=90)
+    rc, out = _run_quiet(root + (["env", f"RCLONE_CONFIG={conf}"] if conf else []) +
+                         ["rclone", "lsf", "--max-depth", "1", rpath], timeout=90)
     if rc != 0:
         return False, f"rclone can't reach {rpath}:\n{out.strip()[-600:]}"
     entries = set(out.split())
@@ -5972,11 +6043,13 @@ def br_test_repo(job: dict) -> tuple[bool, str]:
         return False, (f"the remote works, but there's no restic repository at {rpath} "
                        f"(it holds: {', '.join(sorted(entries)[:12]) or 'nothing'})")
     secret = str(BR_SECRET_DIR / job["name"])
-    inner = (f"if [ -f {shlex.quote(secret + '.env')} ]; then set -a; . {shlex.quote(secret + '.env')}; set +a; fi; "
-             f"export RCLONE_CONFIG={shlex.quote(conf)} RESTIC_REPOSITORY={shlex.quote(job['uri'])} "
+    inner = ("unset RCLONE_CONFIG; "
+             f"if [ -f {shlex.quote(secret + '.env')} ]; then set -a; . {shlex.quote(secret + '.env')}; set +a; fi; "
+             + (f"export RCLONE_CONFIG={shlex.quote(conf)}; " if conf else "") +
+             f"export RESTIC_REPOSITORY={shlex.quote(job['uri'])} "
              f"RESTIC_PASSWORD_FILE={shlex.quote(secret + '.pass')} RESTIC_CACHE_DIR={shlex.quote(BR_CACHE_DIR)}; "
              f"exec restic {' '.join(shlex.quote(f) for f in job.get('repo_flags', []))} snapshots --json --latest 1")
-    rc, out = _run_quiet(root + ["bash", "-c", inner], timeout=180)
+    rc, out = _run_quiet(root + ["bash", "-s"], timeout=180, input=inner)   # on stdin: the address may hold a login
     if rc != 0:
         return False, f"the repository is there, but restic couldn't open it:\n{out.strip()[-600:]}"
     try:
@@ -7440,6 +7513,16 @@ SYNC_SCRIPT_TEMPLATE = r'''#!/usr/bin/env bash
 #   this-script --check    show whether the .sync safety marker exists on every side
 # backupmanager-script-format: 2 (.sync marker ids)
 
+if [[ $EUID -eq 0 && "@@ROOT_RUN@@" != 1 ]]; then
+    # one of your own jobs, started with sudo: it runs as you. Run as root, it would write its logs, locks and state
+    # into your folders, where a link could aim root's writes at any file on the system. (Jobs that need root's
+    # rights: set them to root's schedule in backupmanager.)
+    command -v setpriv >/dev/null 2>&1 || { echo "This is one of your own sync jobs: run it without sudo." >&2; exit 1; }
+    exec setpriv --reuid="@@OWNER_UID@@" --regid="@@OWNER_GID@@" --init-groups -- \
+        env HOME="@@OWNER_HOME@@" USER="@@OWNER_NAME@@" LOGNAME="@@OWNER_NAME@@" "$0" "$@"
+fi
+@@OWNER_FN@@
+
 JOB_ID="@@JOB_ID@@"
 SOURCE="@@SOURCE@@"
 DESTS=(@@DESTS@@)
@@ -7468,12 +7551,7 @@ else
 fi
 
 umask 022
-if [[ $EUID -eq 0 && "@@ROOT_RUN@@" != 1 ]] && command -v setpriv >/dev/null 2>&1; then
-    # one of your own jobs run with sudo: its folders are made as you (root-made ones would stop your later runs)
-    setpriv --reuid="${OWNER%%:*}" --regid="${OWNER##*:}" --clear-groups -- mkdir -p "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
-else
-    mkdir -p "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
-fi
+mkdir -p "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
 
 ROOT_RUN=@@ROOT_RUN@@   # 1 = run by root's cron: its logs / status / locks live in root-owned folders
 give_back() {
@@ -7557,9 +7635,11 @@ post_to_discord() {
     [[ -z "$DISCORD_WEBHOOK" ]] && return
     local RESP_FILE HTTP_STATUS
     RESP_FILE=$(mktemp)
-    HTTP_STATUS=$(curl -s -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" "$DISCORD_WEBHOOK")
-    if [[ "$HTTP_STATUS" != "204" && "$HTTP_STATUS" != "200" ]]; then
-        log_msg "Discord webhook failed (HTTP $HTTP_STATUS): $(cat "$RESP_FILE")"
+    HTTP_STATUS=$(curl -s --proto =https --proto-redir =https -m 30 -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" "$DISCORD_WEBHOOK")
+    if [[ "$HTTP_STATUS" == 000 ]]; then
+        log_msg "Discord webhook failed (no answer - check the webhook address and the network)"
+    elif [[ "$HTTP_STATUS" != "204" && "$HTTP_STATUS" != "200" ]]; then
+        log_msg "Discord webhook failed (HTTP $HTTP_STATUS): $(head -c 300 "$RESP_FILE" | tr -d '\000-\010\016-\037')"
     fi
     rm -f "$RESP_FILE"
 }
@@ -8134,6 +8214,12 @@ def root_safe_dir(d: str) -> bool:
         return False
 
 
+def rclone_bin_version(path: str) -> tuple[int, ...] | None:
+    rc, out = _run_quiet([path, "version"], timeout=15)
+    m = re.search(r"rclone v?(\d+)\.(\d+)(?:\.(\d+))?", out) if rc == 0 else None
+    return tuple(int(x or 0) for x in m.groups()) if m else None
+
+
 def install_root_rclone_config() -> tuple[bool, str]:
     """Give root-cron syncs their own copy of your rclone config (root-owned, 0600). rclone run as root with a file
     your user can edit would let anything running as you run commands as root (an sftp remote's `ssh =` line)."""
@@ -8238,6 +8324,16 @@ def _max_delete(job: dict, state: dict) -> int:
     return SYNC_MAX_DELETE_DEFAULT
 
 
+def _owner_vals() -> dict[str, str]:
+    import pwd
+    try:
+        pw = pwd.getpwuid(os.getuid())
+        name, home = pw.pw_name, pw.pw_dir
+    except KeyError:
+        name, home = getpass_user(), str(HOME)
+    return {"OWNER_UID": str(os.getuid()), "OWNER_GID": str(os.getgid()), "OWNER_NAME": name, "OWNER_HOME": home}
+
+
 def render_sync_script(state: dict, job: dict) -> str:
     rclone_bin = shutil.which("rclone")
     tool_dirs = [str(Path(b).parent) for b in (rclone_bin, shutil.which("inotifywait"), shutil.which("flock")) if b]
@@ -8252,7 +8348,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "TOOL": "rsync" if job.get("tool") == "rsync" else "rclone",
         "WATCH": sync_watch_sides(job),
         "BISYNC_EXTRA": '"--compare" "size,checksum" "--download-hash"' if job.get("download_hash") else "",
-        "WEBHOOK": job_webhook_bash(state, job),
+        "WEBHOOK": job_webhook_bash(state, job, root=job.get("trigger") == "cron-root"),
         # Root cron jobs run as root, whose settings aren't yours: they send to Discord only.
         "EXTRAS": (notify_hook_line(job_extras(state, job), checkin=False)
                    if job.get("trigger") != "cron-root" and job_extras(state, job) else ":   # (off for this job)"),
@@ -8273,14 +8369,16 @@ def render_sync_script(state: dict, job: dict) -> str:
         "PRE_HOOK": str(pre_hook_path("sync", job)),   # root cron: a root-owned file (never one your user can edit)
         "RESUME_BASH": RESUME_BASH,
         "CHECKIN_FN": checkin_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
-                                   job.get("label") or job["id"]),
+                                   job.get("label") or job["id"], root=job.get("trigger") == "cron-root"),
+        "OWNER_FN": owner_bash(),
+        **_owner_vals(),
     }
     out = SYNC_SCRIPT_TEMPLATE.replace("@@MARKER_FUNCS@@", marker_check_bash()).replace(
         "@@BMTAG@@", bm_tag_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
-        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN",
+        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN",
                                   "WEBHOOK", "EXTRAS") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out
@@ -8461,11 +8559,21 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
     if trigger == "cron-root":
         if job.get("tool") != "rsync":
             rb = shutil.which("rclone")
-            if rb and not root_safe_dir(str(Path(rb).parent)) and not any(
-                    Path(d, "rclone").exists() for d in ("/usr/local/bin", "/usr/bin", "/bin")):
+            sys_rb = next((str(Path(d, "rclone")) for d in ("/usr/local/bin", "/usr/bin", "/bin")
+                           if Path(d, "rclone").exists() and root_safe_dir(d)), None)
+            if rb and not root_safe_dir(str(Path(rb).parent)) and not sys_rb:
                 return False, (f"rclone is in {Path(rb).parent}, a folder your user can change — root won't run "
                                "programs from there. Install rclone system-wide first (🔧 Tools › Update rclone), "
                                "or run this job as you instead of as root.")
+            root_rb = rb if rb and root_safe_dir(str(Path(rb).parent)) else sys_rb
+            ver = rclone_bin_version(root_rb) if root_rb else None
+            if ver and job.get("mode") == "bisync" and ver < (1, 58):
+                return False, (f"Root would use {root_rb} (rclone {'.'.join(map(str, ver))}), which is too old for "
+                               "two-way syncs (they need 1.58 or newer). Update the system's rclone first "
+                               "(🔧 Tools › Update rclone), or run this job as you.")
+            if root_rb and rb and root_rb != rb:
+                notes.append(f"root runs {root_rb}" + (f" (rclone {'.'.join(map(str, ver))})" if ver else "") +
+                             f", not your {rb}")
             ok, err = install_root_rclone_config()
             if not ok:
                 return False, f"Couldn't give root its own copy of the rclone config: {err}"
@@ -9152,6 +9260,28 @@ def reset_bisync_baselines(state: dict, location: str, errors: list[str] | None 
     return n
 
 
+def owner_bash() -> str:
+    """Bash for scripts root runs: bm_as_owner runs a command as the user who set the job up. Anything of that user's
+    (their alert settings, the check-in helper, backupmanager itself, files in their home folder) is read or run
+    only this way — root running or reading a file your user can change would let anything running as you become
+    root (or read root's files)."""
+    import pwd
+    uid, gid = os.getuid(), os.getgid()
+    try:
+        pw = pwd.getpwuid(uid)
+        name, home = pw.pw_name, pw.pw_dir
+    except KeyError:
+        name, home = getpass_user(), str(HOME)
+    q = shlex.quote
+    return f"""BM_OWNER_UID={uid}; BM_OWNER_GID={gid}; BM_OWNER_NAME={q(name)}; BM_OWNER_HOME={q(home)}
+bm_as_owner() {{   # run as the user who set this up (as root: never with root's rights)
+    if [[ $EUID -ne 0 || $BM_OWNER_UID == 0 ]]; then "$@"; return; fi
+    command -v setpriv >/dev/null 2>&1 || return 126
+    setpriv --reuid="$BM_OWNER_UID" --regid="$BM_OWNER_GID" --init-groups -- \\
+        env HOME="$BM_OWNER_HOME" USER="$BM_OWNER_NAME" LOGNAME="$BM_OWNER_NAME" "$@"
+}}"""
+
+
 MARKER_CHECK_BASH = r"""# --- .sync safety markers (generated by backupmanager) ---
 # check_marker PATH: 0 = the marker recorded for this folder is there; 1 = no marker; 2 = LOST (a
 # recorded marker is gone: unplugged drive, dropped rclone mount, wrong folder); 3 = REPLACED (a
@@ -9163,7 +9293,7 @@ marker_pin_file() { printf '%s/%s' "$MARKER_PIN_DIR" "$(printf '%s' "$1" | sha25
 check_marker() {
     local P="${1%/}" PINF PIN="" TEXT="" MID MF PRESENT=0
     PINF=$(marker_pin_file "$P")
-    [[ -f "$PINF" ]] && PIN=$(marker_field id < "$PINF")
+    PIN=$(bm_owner_read "$PINF" | marker_field id)
     MARKER_INFO=""
     if [[ "$P" =~ ^[^/:@]+@[^/:]+:/ ]]; then
         # rsync over SSH: user@host:/path
@@ -9180,7 +9310,7 @@ check_marker() {
     MID=$(marker_field id <<< "$TEXT")
     if [[ $PRESENT -eq 0 ]]; then
         if [[ -n "$PIN" ]]; then
-            MARKER_INFO="the .sync marker recorded for it ($(marker_field created < "$PINF")) is gone - drive unplugged, mount dropped or folder replaced?"
+            MARKER_INFO="the .sync marker recorded for it ($(bm_owner_read "$PINF" | marker_field created)) is gone - drive unplugged, mount dropped or folder replaced?"
             return 2
         fi
         MARKER_INFO="no .sync marker"
@@ -9205,6 +9335,14 @@ bm_owner_write() {   # BM_AS=uid:gid writes as that account instead (a folder an
         setpriv --reuid="${AS%%:*}" --regid="${AS##*:}" --clear-groups -- sh -c 'cat > "$1"' sh "$1"
     else
         cat > "$1"
+    fi
+}
+bm_owner_read() {   # a file in your folder, read as you (as root: a link there can't show root's files)
+    if [[ $EUID -eq 0 ]]; then
+        [[ -n "${OWNER:-}" ]] && command -v setpriv >/dev/null 2>&1 || return 1
+        setpriv --reuid="${OWNER%%:*}" --regid="${OWNER##*:}" --clear-groups -- cat -- "$1" 2>/dev/null
+    else
+        cat -- "$1" 2>/dev/null
     fi
 }
 bm_owner_mkdir() {
@@ -9756,7 +9894,7 @@ notify_discord() {{
 }}
 EOF
 )
-    curl -s -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" "$DISCORD_WEBHOOK" >/dev/null 2>&1
+    curl -s --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" "$DISCORD_WEBHOOK" >/dev/null 2>&1
 }}
 
 BM_ENV_SET=""
@@ -10369,7 +10507,7 @@ notify_discord() {{
 }}
 EOF
 )
-    curl -s -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" "$DISCORD_WEBHOOK" >/dev/null 2>&1
+    curl -s --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" "$DISCORD_WEBHOOK" >/dev/null 2>&1
 }}
 
 exec 200>"$LOCK_FILE"
@@ -12536,15 +12674,15 @@ def rep_script(job: dict, user: str | None = None) -> str:
     """The replication script: snapshot, send what's new since the last snapshot both sides have, prune."""
     q = shlex.quote
     user = user or getpass_user()
-    home = str(Path.home())
-    ssh = ["ssh", "-i", job["key_file"], "-p", str(job.get("port") or 22), "-o", "BatchMode=yes",
-           "-o", f"UserKnownHostsFile={home}/.ssh/known_hosts", "-o", "StrictHostKeyChecking=accept-new",
-           f"{job['user']}@{job['host']}"]
+    key, known = rep_root_files(job)   # root's own copies: never a key or known_hosts file in your home folder
+    ssh = ["ssh", "-i", str(key), "-p", str(job.get("port") or 22), "-o", "BatchMode=yes",
+           "-o", f"UserKnownHostsFile={known}", "-o", "StrictHostKeyChecking=accept-new",
+           "-o", "IdentitiesOnly=yes", f"{job['user']}@{job['host']}"]
     rs = "sudo -n " if job.get("remote_sudo") else ""
     py = str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3"
     head = f"""#!/usr/bin/env bash
 # backupmanager: replicate {job['fs']} {job['source']} → {job['user']}@{job['host']}:{job['target']}
-# Runs as root (zfs/btrfs send need it); talks to the other machine with {user}'s SSH key. Plain script —
+# Runs as root (zfs/btrfs send need it); talks to the other machine with root's copy of {user}'s SSH key. Plain script —
 # it works without backupmanager. Snapshots it makes are named {REP_PREFIX}-DATE; it keeps the newest {job.get('keep', 7)}.
 set -uo pipefail
 R=({' '.join(q(x) for x in ssh)})
@@ -12552,9 +12690,10 @@ SRC={q(job['source'])}
 DST={q(job['target'])}
 KEEP={int(job.get('keep', 7))}
 NOW={REP_PREFIX}-$(date +%Y%m%d-%H%M%S)
+{owner_bash()}
 fail() {{
     echo "REPLICATION FAILED: $*"
-    [ -f {q(str(CFGBAK_JOB_BIN))} ] && sudo -u {q(user)} -H {q(py)} {q(str(CFGBAK_JOB_BIN))} --notify \\
+    [ -f {q(str(CFGBAK_JOB_BIN))} ] && bm_as_owner env BM_DISCORD=1 {q(py)} {q(str(CFGBAK_JOB_BIN))} --notify \\
         "❌ Replication {job['name']} failed on $(hostname)" 15158332 "$*" "Replication" {q(job['name'])} >/dev/null 2>&1
     exit 1
 }}
@@ -12638,9 +12777,42 @@ def rep_remote_prep(job: dict) -> str:
             f"sudo tee /etc/sudoers.d/backupmanager-replicate\n    sudo chmod 440 /etc/sudoers.d/backupmanager-replicate")
 
 
+ROOT_REP_DIR = Path("/var/lib/backupmanager/replication")
+
+
+def rep_root_files(job: dict) -> tuple[Path, Path]:
+    """Where root keeps its own copy of the job's SSH key and known_hosts."""
+    base = rep_unit_base(job)
+    return ROOT_REP_DIR / f"{base}.key", ROOT_REP_DIR / f"{base}.known_hosts"
+
+
+def install_rep_root_files(job: dict) -> tuple[bool, str]:
+    """Copy the SSH key (and the host keys you already trust) for root. Root using the files in your home folder
+    would let anything running as you swap them: a known_hosts link aims root's writes at any file, a key link
+    makes root log in with root's own key."""
+    key, known = rep_root_files(job)
+    try:
+        kdata = Path(os.path.expanduser(job["key_file"])).read_bytes()
+    except OSError as e:
+        return False, f"Couldn't read the SSH key {job['key_file']}: {e.strerror or e}"
+    subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(ROOT_REP_DIR)], capture_output=True)
+    ok, err = _sudo_install_bytes(kdata, key, 0o600)
+    if not ok:
+        return False, f"Couldn't give root its copy of the SSH key: {err}"
+    try:
+        hosts = (HOME / ".ssh" / "known_hosts").read_bytes()
+    except OSError:
+        hosts = b""
+    ok, err = _sudo_install_bytes(hosts, known, 0o600)
+    return ok, "" if ok else f"Couldn't give root its copy of known_hosts: {err}"
+
+
 def install_replication(job: dict) -> tuple[bool, str]:
     base = rep_unit_base(job)
     script = ROOT_LIB_DIR / f"{base}.sh"
+    ok, err = install_rep_root_files(job)
+    if not ok:
+        return False, err
     steps = [(rep_script(job), script, "0700"),
              (f"[Unit]\nDescription=backupmanager: replicate {job['source']} to {job['host']}\n"
               "After=network-online.target\nWants=network-online.target\n\n"
@@ -12668,7 +12840,8 @@ def remove_replication(job: dict) -> None:
     base = rep_unit_base(job)
     subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
     subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer",
-                    f"/etc/systemd/system/{base}.service", str(ROOT_LIB_DIR / f"{base}.sh")], capture_output=True)
+                    f"/etc/systemd/system/{base}.service", str(ROOT_LIB_DIR / f"{base}.sh"),
+                    *map(str, rep_root_files(job))], capture_output=True)
     subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
 
 
@@ -13454,20 +13627,21 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
 
     sysd = Path("/etc/systemd/system")
     for prefix in ("backupmanager-snap-", "rclone-tui-snap-", "backupmanager-backrest-", "backupmanager-check-",
-                   "backupmanager-disk-health", "rclone-sync-"):
+                   "backupmanager-drill-", "backupmanager-disk-health", "rclone-sync-"):
         for ext in ("service", "timer"):
             for p in sysd.glob(f"{prefix}*.{ext}"):
                 add("system", p, root=True, unit=p.name)
     for lib in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR):
         if lib.is_dir():
-            for p in lib.glob("*.sh"):
+            for p in [*lib.glob("*.sh"), *lib.glob("backupmanager-drill-*.py")]:   # (root's own drill scripts)
                 add("system", p, root=True)
     add("reference", Path("/etc/fstab"), root=True)
     if state.get("backrest_jobs"):   # migrated Backrest plans: their password / env files live in a root folder
         rc, out = _run_quiet(["sudo", "-n", "find", str(BR_SECRET_DIR), "-maxdepth", "1", "-type", "f"], timeout=15)
         for line in out.splitlines() if rc == 0 else []:
             p = Path(line.strip())
-            if p.suffix in (".pass", ".env", ".sh", ".strict") or p.name.endswith(".pre.sh"):
+            # (.rclone.conf / .repo: root's own copies of an rclone config and of a login address the plans use)
+            if p.suffix in (".pass", ".env", ".sh", ".strict", ".repo") or p.name.endswith((".pre.sh", ".rclone.conf")):
                 key = str(p)
                 if key not in found:
                     found[key] = {"cat": "secrets", "path": key, "size": 0, "mode": 0o600, "root": True,
@@ -14121,7 +14295,8 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
         except ValueError:
             return False
     if cat == "secrets" and dest.parent == BR_SECRET_DIR and \
-            dest.name.endswith((".pass", ".env", ".pre.sh", ".pre.strict", ".limits.sh", ".unlock")):
+            dest.name.endswith((".pass", ".env", ".pre.sh", ".pre.strict", ".limits.sh", ".unlock", ".rclone.conf",
+                                ".repo")):
         return True   # a Backrest plan's password / login / steps (root-only, put back with sudo)
     if cat in ("app", "secrets", "kopia"):
         return under(CONFIG_DIR) and not under(CONFIG_DIR / "venv")
@@ -14140,7 +14315,8 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
     if cat == "system":
         if dest.parent == Path("/etc/systemd/system") and dest.suffix in (".service", ".timer"):
             return True
-        return dest.parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR) and dest.suffix == ".sh"
+        return dest.parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR) and (
+            dest.suffix == ".sh" or (dest.name.startswith("backupmanager-drill-") and dest.suffix == ".py"))
     if cat == "reference":
         return True  # never written to its original path (goes to CFGBAK_REFERENCE_DIR)
     return False
@@ -17705,7 +17881,8 @@ def check_script(kind: str, job: dict, state: dict) -> str:
     pct = max(0, min(100, int(c.get("percent", 5) or 0)))
     base = check_unit_base(kind, job)
     log_dir = BR_LOG_DIR if kind == "backrest" else RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind)
-    webhook = job_webhook_bash(state, job)
+    root = kind == "backrest"   # Backrest checks run as root: your alert settings are read as you
+    webhook = job_webhook_bash(state, job, root=root)
     head = [
         "#!/usr/bin/env bash",
         f"# backupmanager: repository check for {kind} job '{job['name']}'",
@@ -17713,10 +17890,11 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         f"LOG_DIR={q(str(log_dir))}; mkdir -p \"$LOG_DIR\"",
         f"LOG=\"$LOG_DIR/check-{job_stem(kind, job)}-$(date +%Y-%m-%d_%H-%M-%S).log\"",
         "exec > >(tee -a \"$LOG\") 2>&1",
+        *([owner_bash()] if root else []),
         f"WEBHOOK={webhook}",
         bm_tag_bash("Repository check", f"{kind} {job['name']}"),
         "notify() { [ -z \"$WEBHOOK\" ] && return 0; command -v curl >/dev/null || return 0;",
-        "  curl -s -m 20 -H 'Content-Type: application/json' -X POST \"$WEBHOOK\" "
+        "  curl -s --proto =https --proto-redir =https -m 20 -H 'Content-Type: application/json' -X POST \"$WEBHOOK\" "
         "-d \"$(bm_tag \"{\\\"embeds\\\":[{\\\"title\\\":\\\"$1\\\",\\\"description\\\":\\\"$2\\\",\\\"color\\\":15158332}]}\")\" "
         ">/dev/null 2>&1; }",
         "FAILED=()",
@@ -17803,6 +17981,7 @@ def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
     text = check_script(kind, job, state)
     if kind == "backrest":
         script = ROOT_LIB_DIR / f"{base}.sh"
+        br_ensure_root_files(job)   # the check uses root's own rclone copies: a plan from an older version gets them now
         ok, err = _sudo_install_file(text, script, "0700")
         if not ok:
             return False, err, script
@@ -17876,12 +18055,17 @@ DISCORD_LEVELS_FILE = CONFIG_DIR / "discord-levels"   # read by the backup scrip
 DISCORD_LEVELS = ("error", "warning", "success")
 
 
-def discord_levels_bash(color_var: str) -> str:
-    """Bash for a notify function: return early when this kind of message is switched off for Discord."""
+def discord_levels_bash(color_var: str, root: bool = False) -> str:
+    """Bash for a notify function: return early when this kind of message is switched off for Discord. root=True:
+    your settings file is read as you (bm_as_owner), never by root."""
     f = shlex.quote(str(DISCORD_LEVELS_FILE))
+    if root:
+        test = f'_L=$(bm_as_owner cat {f} 2>/dev/null) && ! grep -qw "$_LVL" <<< "$_L"'
+    else:
+        test = f'[ -f {f} ] && ! grep -qw "$_LVL" {f}'
     return (f'case "{color_var}" in 3066993) _LVL=success ;; 15105570|16753920|16776960) _LVL=warning ;; '
             f'*) _LVL=error ;; esac\n'
-            f'    if [ -f {f} ] && ! grep -qw "$_LVL" {f}; then return 0; fi   # discord-levels')
+            f'    if {test}; then return 0; fi   # discord-levels')
 
 
 def write_discord_levels(levels: list[str]) -> None:
@@ -17915,7 +18099,7 @@ def regenerate_br_scripts_for_levels(state: dict) -> int:
     for job in state.get("backrest_jobs", []):
         rc, t = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")], timeout=10)
         if rc == 0 and ("discord-levels" not in t or "bm-stale-unlock" not in t or "bm-checkin" not in t
-                         or "bm-dest-results" not in t):
+                         or "bm-dest-results" not in t or "bm_as_owner" not in t):
             ok, _m = install_br_job(job, None)
             n += ok
     return n
@@ -18208,9 +18392,11 @@ def checkin_send(mode: str, source: str, name: str) -> None:
         pass
 
 
-def checkin_bash(source: str, name_expr: str) -> str:  # name_expr: the job's name (quoted for bash here)
-    """Bash for scripts that report results themselves (syncs, Backrest plans): ckin ok|fail."""
-    return (f'ckin() {{ [[ -x "{CHECKIN_BIN}" ]] && ( "{CHECKIN_BIN}" "$1" "{_bash_dq(source)}" '
+def checkin_bash(source: str, name_expr: str, root: bool = False) -> str:  # name_expr: the job's name
+    """Bash for scripts that report results themselves (syncs, Backrest plans): ckin ok|fail. root=True: a script
+    root runs starts the helper as you (bm_as_owner) — it's your file, so it never runs with root's rights."""
+    run = "bm_as_owner " if root else ""
+    return (f'ckin() {{ [[ -x "{CHECKIN_BIN}" ]] && ( {run}"{CHECKIN_BIN}" "$1" "{_bash_dq(source)}" '
             f'"{_bash_dq(name_expr)}" >/dev/null 2>&1 & ); return 0; }}   # bm-checkin')
 
 
@@ -18826,7 +19012,8 @@ def disk_health_units(script: Path) -> tuple[str, str]:
 def disk_health_script(state: dict) -> str:
     return f"""#!/usr/bin/env bash
 # backupmanager: daily disk health check (SMART, ZFS, Btrfs) — alerts when something changes
-WEBHOOK={default_webhook_bash()}   # the default Discord channel (🔔 Notifications)
+{owner_bash()}
+WEBHOOK={default_webhook_bash(root=True)}   # the default Discord channel (🔔 Notifications), read as you
 {bm_tag_bash("Disk health", "SMART, ZFS & Btrfs")}
 STATE=/var/lib/backupmanager; mkdir -p "$STATE"
 MSG=()
@@ -18863,14 +19050,12 @@ SIG=$(printf '%s\\n' "${{MSG[@]}}" | md5sum | cut -c1-12)
 TEXT=$(printf '%s\\n' "${{MSG[@]}}" | head -c 1800)
 SENT=0
 # email / ntfy / other services set up on the Notifications page (as you, like every other alert)
-if [ -f {shlex.quote(str(CFGBAK_JOB_BIN))} ] && id -u {shlex.quote(_dh_user())} >/dev/null 2>&1; then
-    # exit 0 only when at least one of them really got it (none set up, or all failed: exit 3)
-    sudo -u {shlex.quote(_dh_user())} -H env BM_CHECKIN=0 BM_NOTIFY_STRICT=1 {shlex.quote(_dh_py())} {shlex.quote(str(CFGBAK_JOB_BIN))} --notify \\
-        "🩺 Disk health problem on $(hostname)" 15158332 "$TEXT" "Disk health" "$(hostname)" >/dev/null 2>&1 && SENT=1
-fi
+# exit 0 only when at least one of them really got it (none set up, all failed or no backupmanager: not sent)
+bm_as_owner env BM_CHECKIN=0 BM_NOTIFY_STRICT=1 {shlex.quote(_dh_py())} {shlex.quote(str(CFGBAK_JOB_BIN))} --notify \\
+    "🩺 Disk health problem on $(hostname)" 15158332 "$TEXT" "Disk health" "$(hostname)" >/dev/null 2>&1 && SENT=1
 if [ -n "$WEBHOOK" ]; then
     P=$(python3 -c 'import json,sys; print(json.dumps({{"embeds":[{{"title":"🩺 Disk health problem on '"$(hostname)"'","description":sys.stdin.buffer.read().decode("utf-8","replace"),"color":15158332}}]}}))' <<< "$TEXT")
-    curl -fsS -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$P")" "$WEBHOOK" >/dev/null && SENT=1
+    curl -fsS --proto =https --proto-redir =https -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$P")" "$WEBHOOK" >/dev/null && SENT=1
 fi
 # remembered only once it really went out: a network or Discord outage today means it's sent again tomorrow
 if [ "$SENT" = 1 ]; then echo "$SIG" > "$STATE/disk-health.sig"; else printf '%s\\n' "${{MSG[@]}}"; exit 1; fi
@@ -19305,11 +19490,10 @@ def measure_repo_size(kind: str, job: dict) -> int | None:
                                  timeout=1800, env={**os.environ, "RESTIC_REPOSITORY": r["repo"],
                                                     "RESTIC_PASSWORD_FILE": r["password_file"]}).stdout
             return int(json.loads(out[out.index("{"):]).get("total_size"))
-        if kind == "backrest":
-            env = [f"RESTIC_REPOSITORY={job['uri']}", f"RESTIC_PASSWORD_FILE={BR_SECRET_DIR / job['name']}.pass",
-                   f"RESTIC_CACHE_DIR={BR_CACHE_DIR}"] + ([f"RCLONE_CONFIG={job['rclone_conf']}"] if job.get("rclone_conf") else []) \
-                + [f"{k}={v}" for k, v in (job.get("env") or {}).items()]
-            rc, out = _run_quiet(["sudo", "-n", "env", *env, "restic", "stats", "--mode", "raw-data", "--json"], timeout=1800)
+        if kind == "backrest":   # as root, with root's own copies and login file (nothing secret on the command line)
+            br_ensure_root_files(job)
+            rc, out = _run_quiet(restic_ctx_cmd(_br_drill_ctx(job, job), "stats", "--mode", "raw-data", "--json"),
+                                 timeout=1800)
             return int(json.loads(out[out.index("{"):]).get("total_size")) if rc == 0 else None
         if kind == "borg":
             r = restic_repos(job)[0]
@@ -21287,7 +21471,9 @@ def _br_drill_ctx(d: dict, plan: dict) -> dict:
     if d.get("rclone_conf"):
         env["RCLONE_CONFIG"] = br_rclone_conf(d)
     env["RESTIC_CACHE_DIR"] = BR_CACHE_DIR
-    return {"kind": "restic", "repo": d["uri"], "pass_file": str(BR_SECRET_DIR / d["name"]) + ".pass",
+    # the address is shown in logs and alerts without its login; restic reads the real one from root's copy
+    return {"kind": "restic", "repo": _no_login(d["uri"]), "repo_file": br_repo_file(d), "br_job": d,
+            "pass_file": str(BR_SECRET_DIR / d["name"]) + ".pass",
             "sudo": os.geteuid() != 0, "env": env, "env_file": str(BR_SECRET_DIR / d["name"]) + ".env",
             "flags": list(d.get("repo_flags", [])),
             "filter": (["--host", d["host"]] if d.get("host") else []) + (["--tag", d["tags"][0]] if d.get("tags") else []),
@@ -21503,16 +21689,202 @@ def drill_unit_base(kind: str, job: dict) -> str:
     return f"backupmanager-drill-{job_stem(kind, job)}"
 
 
+BR_DRILL_PY = r'''#!/usr/bin/env python3
+# backupmanager: restore drill for Backrest plan @@TITLE@@ (runs as root). Generated: change the drill in
+# backupmanager, not here. Restores a few random files from the newest backup in every destination into a temporary
+# folder and compares each with the live file. A plain script (Python's standard library only): it works without
+# backupmanager, and it never runs anything of your user's as root (an alert is sent as you).
+import hashlib, json, os, random, re, shutil, socket, subprocess, sys, tempfile, time
+CFG = json.loads(@@CFG@@)
+
+
+def log(s):
+    print(s, flush=True)
+
+
+def run(cmd, timeout=3600):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env={**os.environ, "LC_ALL": "C"})
+        return r.returncode, r.stdout + ("\n" + r.stderr if r.returncode else "")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, str(e)
+
+
+def sha(path):
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def live_path(maps, p):
+    for m in maps:
+        sm = m["snap"].rstrip("/")
+        if p == sm or p.startswith(sm + "/"):
+            return m["host"].rstrip("/") + p[len(sm):]
+    return p
+
+
+def one(d):
+    cmd = d["cmd"]
+    rc, out = run(cmd + ["snapshots", "--json", *d["filter"]], 600)
+    try:
+        snaps = json.loads(out[out.index("["):]) if rc == 0 and "[" in out else None
+    except ValueError:
+        snaps = None
+    if not snaps:
+        log("❌ Couldn't list the backups: " + ((out or "").strip()[-300:] if snaps is None else "none found"))
+        return 0, 0, 1
+    snap = max(snaps, key=lambda x: x.get("time", ""))
+    log(f"Newest backup: {snap.get('short_id', '')} from {snap.get('time', '')[:16].replace('T', ' ')}")
+    rc, out = run(cmd + ["ls", "--json", snap["id"]])
+    files = []
+    for line in out.splitlines():
+        try:
+            n = json.loads(line) if line.strip().startswith("{") else {}
+        except ValueError:
+            continue
+        if n.get("type") == "file" and 0 < int(n.get("size") or 0) <= CFG["max_mb"] * 2 ** 20:
+            files.append(n)
+    if not files:
+        log("❌ No files to test in the newest backup.")
+        return 0, 0, 1
+    pick = random.sample(files, min(CFG["n_files"], len(files)))
+    log(f"Testing {len(pick)} random file(s) (of {len(files)} candidates)…")
+    try:
+        snap_time = time.mktime(time.strptime(snap.get("time", "")[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        snap_time = 0.0
+    ok = changed = bad = 0
+    td = tempfile.mkdtemp(prefix="bm-drill-")
+    try:
+        for f in pick:
+            p = f["path"]
+            tgt = os.path.join(td, f"f{ok + changed + bad}")
+            os.makedirs(tgt, exist_ok=True)
+            lit = re.sub(r"([\[\]*?\\])", r"\\\1", p)   # a real name for --include: [ ] * ? \ match themselves
+            rc, out = run(cmd + ["restore", snap["id"], "--target", tgt, "--include", lit], 1800)
+            h_rest = sha(os.path.join(tgt, p.lstrip("/")))
+            if rc != 0 or h_rest is None:
+                bad += 1
+                log(f"  ❌ couldn't restore {p}: {(out or '').strip()[-160:]}")
+                continue
+            live = live_path(d["maps"], p)
+            h_live = sha(live)
+            if h_live == h_rest:
+                ok += 1
+                log(f"  ✅ {p}")
+                continue
+            try:
+                mt = os.stat(live).st_mtime
+            except OSError:
+                mt = 0
+            if h_live is None or (snap_time and mt > snap_time - 60):
+                changed += 1
+                log(f"  ↻ {p} — restored fine; the live file changed or was removed since the backup")
+            else:
+                bad += 1
+                log(f"  ❌ {p} — restored copy differs from the unchanged live file!")
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+    return ok, changed, bad
+
+
+def alert(failed):
+    """Sent as you (never as root): backupmanager passes it to Discord and your other services."""
+    o = CFG["owner"]
+    if not os.path.isfile(o["bin"]) or not shutil.which("setpriv"):
+        return
+    host = socket.gethostname()
+    run(["setpriv", f"--reuid={o['uid']}", f"--regid={o['gid']}", "--init-groups", "--", "env",
+         f"HOME={o['home']}", f"USER={o['name']}", f"LOGNAME={o['name']}", "BM_DISCORD=1", "BM_CHECKIN=0",
+         o["py"], o["bin"], "--notify", f"❌ Restore drill failed — {CFG['title']} on {host}", "15158332",
+         "Couldn't restore correctly from: " + ", ".join(failed) + ". See the drill log.", "Restore drill",
+         f"{CFG['name']} on {host}"], 120)
+
+
+def main():
+    dests = CFG["dests"]
+    log(f"=== {time.strftime('%Y-%m-%d %H:%M')} — restore drill for backrest job '{CFG['title']}' "
+        f"({len(dests)} destination{'s' if len(dests) != 1 else ''}) ===")
+    if not dests:
+        log("❌ Every destination is switched off — nothing to test.")
+        log("=== RESULT: 0 identical, 0 changed since the backup, 1 failed ===")
+        return 1
+    tot = [0, 0, 0]
+    summary, failed = [], []
+    for i, d in enumerate(dests, 1):
+        if len(dests) > 1:
+            log(f"\n--- destination {i}/{len(dests)}: {d['show']}")
+        res = one(d)
+        tot = [a + b for a, b in zip(tot, res)]
+        summary.append(f"{'❌' if res[2] else '✅'} {d['show']}: {res[0]} identical, {res[1]} changed since the "
+                       f"backup, {res[2]} failed")
+        if res[2]:
+            failed.append(d["show"])
+    if len(dests) > 1:
+        log("\n" + "\n".join(summary))
+    log(f"=== RESULT: {tot[0]} identical, {tot[1]} changed since the backup, {tot[2]} failed ===")
+    if tot[2]:
+        alert(failed)
+    return 1 if tot[2] else 0
+
+
+sys.exit(main())
+'''
+
+
+def br_drill_script(plan: dict) -> str:
+    """The drill a Backrest plan's timer runs as root: a root-owned script with everything it needs written into it
+    (its restic commands use root's own password, login and rclone files). It never runs your copy of backupmanager
+    or your Python as root — a file your user can change would let anything running as you become root."""
+    import pwd
+    _job, ctxs = _drill_ctxs({"backrest_jobs": [plan]}, "backrest", plan["name"])
+    try:
+        pw = pwd.getpwuid(os.getuid())
+        name, home = pw.pw_name, pw.pw_dir
+    except KeyError:
+        name, home = getpass_user(), str(HOME)
+    cfg = {"title": plan.get("plan_id") or plan["name"], "name": plan["name"], "n_files": 20, "max_mb": 200,
+           "dests": [{"show": c["repo"], "cmd": restic_ctx_cmd({**c, "sudo": False}), "filter": c.get("filter", []),
+                      "maps": c.get("maps") or []} for c in ctxs],
+           "owner": {"uid": os.getuid(), "gid": os.getgid(), "name": name, "home": home,
+                     "py": str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3", "bin": str(CFGBAK_JOB_BIN)}}
+    return BR_DRILL_PY.replace("@@TITLE@@", re.sub(r"[\r\n]", " ", cfg["title"])).replace(
+        "@@CFG@@", repr(json.dumps(cfg)))
+
+
+def root_python() -> str:
+    """A python3 root may run: one in a folder only root can change (never your venv)."""
+    for c in ("/usr/bin/python3", "/usr/local/bin/python3", "/bin/python3"):
+        if os.path.exists(c) and root_safe_dir(str(Path(c).parent)):
+            return c
+    return "/usr/bin/python3"
+
+
 def install_drill_timer(kind: str, job: dict) -> tuple[bool, str]:
     d = job.get("drill") or {}
     base = drill_unit_base(kind, job)
-    ok, err = install_job_script_copy()
-    if not ok:
-        return False, err
-    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
     log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
-    cmd = (f"/bin/sh -c 'mkdir -p {log_dir} && {('HOME=' + str(HOME) + ' ') if kind == 'backrest' else ''}"
-           f"{py} {CFGBAK_JOB_BIN} --restore-drill {kind} {job['name']} > {log_dir}/drill-{job_stem(kind, job)}-$$(date +%%Y-%%m-%%d_%%H-%%M-%%S).log 2>&1'")
+    out = f"> {log_dir}/drill-{job_stem(kind, job)}-$$(date +%%Y-%%m-%%d_%%H-%%M-%%S).log 2>&1'"
+    if kind == "backrest":
+        # root's own drill script, run by the system's python3 (-I: nothing from the folder or your settings)
+        drill_py = ROOT_LIB_DIR / f"{base}.py"
+        br_ensure_root_files(job)
+        ok, err = _sudo_install_file(br_drill_script(job), drill_py, "0700")
+        if not ok:
+            return False, f"Couldn't install {drill_py}: {err}"
+        cmd = f"/bin/sh -c 'mkdir -p {log_dir} && {root_python()} -I {drill_py} {out}"
+    else:
+        ok, err = install_job_script_copy()
+        if not ok:
+            return False, err
+        py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+        cmd = f"/bin/sh -c 'mkdir -p {log_dir} && {py} {CFGBAK_JOB_BIN} --restore-drill {kind} {job['name']} {out}"
     svc = f"[Unit]\nDescription=backupmanager: restore drill ({job['name']})\nAfter=network-online.target\n\n" \
           f"[Service]\nType=oneshot\nNice=15\nIOSchedulingClass=idle\nExecStart={cmd}\n"
     tmr = f"[Unit]\nDescription=Schedule for {base}\n\n[Timer]\nOnCalendar={d.get('schedule') or '*-*-15 04:10:00'}\n" \
@@ -21678,6 +22050,8 @@ def job_side_paths(kind: str, job: dict) -> tuple[list[Path], list[tuple[str, st
         if (unit_dir / f"{base}.timer").exists():
             units.append((f"{base}.timer", scope))
     files.append((ROOT_LIB_DIR if root else SCRIPTS_DIR) / f"{check_unit_base(kind, job)}.sh")
+    if root:
+        files.append(ROOT_LIB_DIR / f"{drill_unit_base(kind, job)}.py")   # root's own drill script
     hook = pre_hook_path(kind, job)
     files += [hook, Path(str(hook)[:-3] + ".strict"), limits_path(kind, job), unlock_flag_path(kind, job)]
     # root's own folders can't be looked into without sudo: list them all (rm -f / the trash skip missing ones)
@@ -21791,7 +22165,7 @@ fi
 TEXT=$(printf '%s\n' "${MSG[@]}" | head -c 1800)
 if [[ -n "$WEBHOOK" ]]; then
     PAYLOAD=$(python3 -c 'import json,sys; t=sys.stdin.buffer.read().decode("utf-8","replace"); print(json.dumps({"embeds":[{"title":"🚨 OS alert on '"$HOST"'","description":t,"color":15158332}]}))' <<< "$TEXT")
-    curl -fsS -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" "$WEBHOOK" >/dev/null
+    curl -fsS --proto =https --proto-redir =https -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" "$WEBHOOK" >/dev/null
 fi
 # ntfy / Gotify / email too (whatever is set up under Notifications)
 @@EXTRAS@@[[ -f "@@BMBIN@@" ]] && "@@BMPY@@" "@@BMBIN@@" --notify "🚨 OS alert on $HOST" 15158332 "$TEXT" "OS error alerts" "$HOST" >/dev/null 2>&1
@@ -21981,21 +22355,23 @@ def job_webhook(state: dict, job: dict) -> str:
     return channel_url(job_channel(state, job))
 
 
-def job_webhook_bash(state: dict, job: dict) -> str:
-    """For a generated script: reads the channel's URL from its private file when the script runs."""
+def job_webhook_bash(state: dict, job: dict, root: bool = False) -> str:
+    """For a generated script: reads the channel's URL from its private file when the script runs. root=True: a
+    script root runs reads it as you (bm_as_owner, from owner_bash) — never as root, or a link put in its place
+    would hand root's files to the webhook sender."""
     a = (job.get("alert") or "").strip()
     if a == "off":
         return '""'
     f = channel_file(a) if a and a in discord_channels(state) else DEFAULT_CHANNEL_FILE
-    return f'"$(cat {shlex.quote(str(f))} 2>/dev/null)"'
+    return f'"$({"bm_as_owner " if root else ""}cat {shlex.quote(str(f))} 2>/dev/null)"'
 
 
 def default_webhook(state: dict | None = None) -> str:
     return channel_url(default_channel(state))
 
 
-def default_webhook_bash() -> str:
-    return f'"$(cat {shlex.quote(str(DEFAULT_CHANNEL_FILE))} 2>/dev/null)"'
+def default_webhook_bash(root: bool = False) -> str:
+    return f'"$({"bm_as_owner " if root else ""}cat {shlex.quote(str(DEFAULT_CHANNEL_FILE))} 2>/dev/null)"'
 
 
 def job_extras(state: dict, job: dict) -> bool:
@@ -22126,6 +22502,9 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
     if root_ok:
         for j in state.get("backrest_jobs", []):
             ok, _m = install_br_job(j, None)
+            n += ok
+        for j in state.get("replications", []):   # root's own copies of the SSH key and known_hosts
+            ok, _m = install_replication(j)
             n += ok
         dh = ROOT_LIB_DIR / f"{DISK_HEALTH_UNIT}.sh"
         if subprocess.run(["sudo", "-n", "test", "-f", str(dh)], capture_output=True).returncode == 0:
@@ -23442,7 +23821,9 @@ def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
     """A restic command for a repository context (user job or root-run migrated plan). Login settings (cloud keys,
     a rest-server address with its password) are read from the context's login file when the command runs — never
     put on the command line, where `ps`, sudo's log, the screen and the activity log would show them."""
-    env = [f"RESTIC_REPOSITORY={ctx['repo']}", f"RESTIC_PASSWORD_FILE={ctx['pass_file']}"]
+    # a repository address with a login in it (rest:https://user:pw@…) is read from root's private copy of it
+    env = [f"RESTIC_REPOSITORY_FILE={ctx['repo_file']}" if ctx.get("repo_file") else f"RESTIC_REPOSITORY={ctx['repo']}",
+           f"RESTIC_PASSWORD_FILE={ctx['pass_file']}"]
     pre = ["sudo", "-n", "env"] if ctx.get("sudo") else ["env"]
     if ctx.get("env_file"):
         env += [f"{k}={v}" for k, v in (ctx.get("env") or {}).items() if k in RESTIC_CTX_PLAIN_ENV]
@@ -23450,6 +23831,17 @@ def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
                             "restic-ctx", ctx["env_file"], *ctx.get("flags", []), *args]
     env += [f"{k}={v}" for k, v in (ctx.get("env") or {}).items()]
     return pre + env + ["restic", *ctx.get("flags", []), *args]
+
+
+def restic_env_run(env: dict, args: list[str], sudo: bool, timeout: float = 300) -> tuple[int, str]:
+    """restic with settings that may hold secrets (a repository address with its login, cloud keys): given to it
+    through its environment — as root, on stdin — never on the command line, where `ps` and sudo's log show them."""
+    env = {k: str(v) for k, v in env.items() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k)}
+    if not sudo or os.geteuid() == 0:
+        return _run_quiet(["restic", *args], timeout=timeout, env=env)
+    text = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items())
+    return _run_quiet(["sudo", "-n", "sh", "-c", 'eval "$(cat)"; exec restic "$@"', "restic", *args],
+                      timeout=timeout, input=text)
 
 
 _RESTIC_VER: tuple | None = None
@@ -35918,17 +36310,11 @@ class BackupManagerApp(App):
                                for n, d in enumerate(dests, 1)])
 
     def _restic_ctx_for_br(self, job: dict) -> dict:
-        env = dict(job.get("env", {}))
-        if job.get("rclone_conf"):
-            env["RCLONE_CONFIG"] = br_rclone_conf(job)   # runs as root: root's own copy, never your editable file
-        env["RESTIC_CACHE_DIR"] = BR_CACHE_DIR
-        return {"label": f"{job['plan_id']} (from Backrest) → {job['uri']}", "repo": job["uri"],
-                "pass_file": str(BR_SECRET_DIR / job["name"]) + ".pass", "sudo": True, "env": env,
-                "env_file": str(BR_SECRET_DIR / job["name"]) + ".env",
-                "flags": list(job.get("repo_flags", [])),
-                "filter": (["--host", job["host"]] if job.get("host") else []) +
-                          (["--tag", job["tags"][0]] if job.get("tags") else []),
-                "maps": job.get("maps", []), "name": job["name"]}
+        # runs as root: root's own rclone copy and login file, never a file of yours or a password on its command line
+        ctx = _br_drill_ctx(job, job)
+        ctx.update(label=f"{job['plan_id']} (from Backrest) → {_no_login(job['uri'])}", sudo=True,
+                   maps=job.get("maps", []), name=job["name"])
+        return ctx
 
     def _open_snapshot_browser(self, ctx: dict) -> None:
         if not shutil.which("restic"):
@@ -35936,6 +36322,8 @@ class BackupManagerApp(App):
             return
         if ctx["sudo"] and not self._prime_sudo():
             return
+        if ctx.get("br_job"):
+            br_ensure_root_files(ctx["br_job"])   # a plan installed by an older version: root's copies first
         self.push_screen(SnapshotBrowserModal(ctx))
 
     def _snapshot_restore(self, ctx: dict, snap: dict, path: str | None, is_dir: bool) -> None:
@@ -42260,6 +42648,8 @@ class BackupManagerApp(App):
             self.set_status("🔑 Working on the repository keys…")
 
             def work_() -> None:
+                if pl.get("br_job"):
+                    br_ensure_root_files(pl["br_job"])   # root's own rclone copy (a plan from an older version)
                 ok, log, keys = restic_key_op(pl["repo"], pl["pass_file"], action, new_pw, pl["sudo"], pl["env"])
                 self.call_from_thread(self._restic_key_done, what, pl, action, new_pw, ok, log, keys)
 
@@ -42533,8 +42923,9 @@ class BackupManagerApp(App):
             places = []
             for d in br_dests(job):     # a merged plan: every destination
                 ctx = self._restic_ctx_for_br(d)
-                places.append({"label": d["uri"], "repo": d["uri"], "pass_file": ctx["pass_file"], "sudo": True,
-                               "env": ctx["env"]})
+                # the real address (with its login) and the keys go to restic through its environment, not argv
+                places.append({"label": _no_login(d["uri"]), "repo": d["uri"], "pass_file": ctx["pass_file"],
+                               "sudo": True, "env": ctx["env"], "br_job": d})
             self._restic_key_dialog(f"migrated plan '{job['plan_id']}'", places)
         elif bid == "btn-br-edit":
             self._br_edit(job)
@@ -52486,11 +52877,12 @@ if __name__ == "__main__":
               for x in sys.argv[_i + 1:]] + ["", "", "", "", ""]
         _st = load_state()
         _ok = _a[1] == str(COLOR_OK)
-        # Discord already got it from the script itself; send to the other channels
+        # Discord already got it from the script itself (BM_DISCORD=1: a script that doesn't send there itself —
+        # root's drills and replication); send to the other channels
         _rep: dict = {"sent": 0}
         if os.environ.get("BM_EXTRAS") != "0":   # the job may send to Discord only
-            send_notifications(_st, _a[0], _a[2], ok=_ok, discord=False, is_success_event=_ok, source=_a[3],
-                               detail=_a[4], report=_rep)
+            send_notifications(_st, _a[0], _a[2], ok=_ok, discord=os.environ.get("BM_DISCORD") == "1",
+                               is_success_event=_ok, source=_a[3], detail=_a[4], report=_rep)
         # BM_NOTIFY_STRICT=1: the caller wants to know whether the alert reached anyone (exit 3 = it didn't) —
         # decided now: nothing below (extras that may fail) can change that answer
         _rc = 3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not _rep["sent"] else 0

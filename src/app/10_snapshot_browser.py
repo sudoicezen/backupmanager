@@ -18,17 +18,11 @@
                                for n, d in enumerate(dests, 1)])
 
     def _restic_ctx_for_br(self, job: dict) -> dict:
-        env = dict(job.get("env", {}))
-        if job.get("rclone_conf"):
-            env["RCLONE_CONFIG"] = br_rclone_conf(job)   # runs as root: root's own copy, never your editable file
-        env["RESTIC_CACHE_DIR"] = BR_CACHE_DIR
-        return {"label": f"{job['plan_id']} (from Backrest) → {job['uri']}", "repo": job["uri"],
-                "pass_file": str(BR_SECRET_DIR / job["name"]) + ".pass", "sudo": True, "env": env,
-                "env_file": str(BR_SECRET_DIR / job["name"]) + ".env",
-                "flags": list(job.get("repo_flags", [])),
-                "filter": (["--host", job["host"]] if job.get("host") else []) +
-                          (["--tag", job["tags"][0]] if job.get("tags") else []),
-                "maps": job.get("maps", []), "name": job["name"]}
+        # runs as root: root's own rclone copy and login file, never a file of yours or a password on its command line
+        ctx = _br_drill_ctx(job, job)
+        ctx.update(label=f"{job['plan_id']} (from Backrest) → {_no_login(job['uri'])}", sudo=True,
+                   maps=job.get("maps", []), name=job["name"])
+        return ctx
 
     def _open_snapshot_browser(self, ctx: dict) -> None:
         if not shutil.which("restic"):
@@ -36,6 +30,8 @@
             return
         if ctx["sudo"] and not self._prime_sudo():
             return
+        if ctx.get("br_job"):
+            br_ensure_root_files(ctx["br_job"])   # a plan installed by an older version: root's copies first
         self.push_screen(SnapshotBrowserModal(ctx))
 
     def _snapshot_restore(self, ctx: dict, snap: dict, path: str | None, is_dir: bool) -> None:

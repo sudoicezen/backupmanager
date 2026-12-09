@@ -145,11 +145,12 @@ if __name__ == "__main__":
               for x in sys.argv[_i + 1:]] + ["", "", "", "", ""]
         _st = load_state()
         _ok = _a[1] == str(COLOR_OK)
-        # Discord already got it from the script itself; send to the other channels
+        # Discord already got it from the script itself (BM_DISCORD=1: a script that doesn't send there itself —
+        # root's drills and replication); send to the other channels
         _rep: dict = {"sent": 0}
         if os.environ.get("BM_EXTRAS") != "0":   # the job may send to Discord only
-            send_notifications(_st, _a[0], _a[2], ok=_ok, discord=False, is_success_event=_ok, source=_a[3],
-                               detail=_a[4], report=_rep)
+            send_notifications(_st, _a[0], _a[2], ok=_ok, discord=os.environ.get("BM_DISCORD") == "1",
+                               is_success_event=_ok, source=_a[3], detail=_a[4], report=_rep)
         # BM_NOTIFY_STRICT=1: the caller wants to know whether the alert reached anyone (exit 3 = it didn't) —
         # decided now: nothing below (extras that may fail) can change that answer
         _rc = 3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not _rep["sent"] else 0

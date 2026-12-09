@@ -371,7 +371,7 @@ def br_script(job: dict) -> str:
        KEEP=({keep})
        PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
-    webhook = job_webhook_bash(_NOTIFY_STATE, job)   # read from the Discord channel's private file at run time
+    webhook = job_webhook_bash(_NOTIFY_STATE, job, root=True)   # the channel's private file, read as you at run time
     backup_cmd = ('if [ "$REAL" = 1 ]; then\n'
                   '        restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
                   '"${BFLAGS[@]}" "${PATHS[@]}"   # real folders (bm-realpaths)\n'
@@ -397,13 +397,14 @@ use_dest() {{   # the repository, password and settings of destination N
   esac
 }}
 :   # (rclone configs in your home folder are used through root's own copies — nothing of yours is changed)
+{owner_bash()}
 WEBHOOK={webhook}
 {bm_tag_bash("Backrest plan (restic)", job['name'])}
-{checkin_bash("Backrest plan", job['name'])}
+{checkin_bash("Backrest plan", job['name'], root=True)}
 notify() {{   # notify TITLE COLOR [DETAIL]
     case "$2" in 3066993) ckin ok ;; 15158332) ckin fail ;; esac
     [ -z "$WEBHOOK" ] && return 0
-    {discord_levels_bash("$2")}
+    {discord_levels_bash("$2", root=True)}
     command -v curl >/dev/null 2>&1 || return 0
     local T="$1 - restic plan {job['name']} on $(hostname)" P
     if command -v python3 >/dev/null 2>&1; then
@@ -411,7 +412,7 @@ notify() {{   # notify TITLE COLOR [DETAIL]
     else
         P="{{\\"embeds\\":[{{\\"title\\":\\"$T\\",\\"color\\":$2}}]}}"
     fi
-    curl -s -m 20 -H 'Content-Type: application/json' -X POST "$WEBHOOK" -d "$(bm_tag "$P")" >/dev/null 2>&1
+    curl -s --proto =https --proto-redir =https -m 20 -H 'Content-Type: application/json' -X POST "$WEBHOOK" -d "$(bm_tag "$P")" >/dev/null 2>&1
 }}
 notify_discord() {{ notify "$@"; }}   # used by the pre-backup steps
 repo_show() {{   # the repository without a password in it (rest:https://user:pw@host/x → rest:https://host/x)
@@ -529,21 +530,76 @@ def br_remove_side_units(plan: dict) -> None:
             continue
         subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{b}.timer"], capture_output=True)
         subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{b}.timer", f"/etc/systemd/system/{b}.service",
-                        str(ROOT_LIB_DIR / f"{b}.sh")], capture_output=True)
+                        str(ROOT_LIB_DIR / f"{b}.sh"), str(ROOT_LIB_DIR / f"{b}.py")], capture_output=True)
+
+
+def root_may_read(path: str) -> bool:
+    """May root use this file directly? Only when root owns it and nobody else could change it or the folders above
+    it. A file in a folder only root can open counts as root's own."""
+    try:
+        st = os.stat(path)
+    except PermissionError:
+        return True
+    except OSError:   # not there (yet): only a file in your home folder needs a copy
+        return not str(path).startswith(str(HOME).rstrip("/") + "/")
+    return st.st_uid == 0 and not st.st_mode & 0o022 and root_safe_dir(str(Path(path).parent))
 
 
 def br_rclone_conf(d: dict) -> str:
-    """The rclone config a root-run plan destination uses: a file in your home folder (yours to change) is used
+    """The rclone config a root-run plan destination uses: a file your user (or anyone but root) can change is used
     through root's own copy, made when the plan is installed — never directly (an sftp remote's `ssh =` line in a file
     you can edit would run as root)."""
     rc = d.get("rclone_conf", "")
-    if rc and rc.startswith(str(HOME) + "/"):
+    if rc and not root_may_read(rc):
         return str(BR_SECRET_DIR / f"{d['name']}.rclone.conf")
     return rc
 
 
+def br_repo_file(d: dict) -> str:
+    """Root's private copy of a repository address that has a login in it (rest:https://user:pw@host/…), so commands
+    can name the file (RESTIC_REPOSITORY_FILE) instead of putting the password on their command line. "" = none."""
+    uri = d.get("uri", "")
+    return str(BR_SECRET_DIR / f"{d['name']}.repo") if _no_login(uri) != uri else ""
+
+
+def br_root_copies(job: dict) -> list[tuple[bytes, Path]]:
+    """The files root keeps for a plan's destinations: its copies of rclone configs and login addresses."""
+    out = []
+    for d in br_dests(job):
+        rc = d.get("rclone_conf", "")
+        if rc and br_rclone_conf(d) != rc:
+            try:
+                out.append((Path(rc).read_bytes(), Path(br_rclone_conf(d))))
+            except OSError:
+                pass
+        if br_repo_file(d):
+            out.append((d["uri"].encode() + b"\n", Path(br_repo_file(d))))
+    return out
+
+
+def br_ensure_root_files(job: dict, refresh: bool = False) -> tuple[bool, str]:
+    """Make root's copies (all of them with refresh, else the missing ones: a plan installed by an older version).
+    Needs cached sudo."""
+    for data, dest in br_root_copies(job):
+        if not refresh and subprocess.run(["sudo", "-n", "test", "-f", str(dest)], capture_output=True).returncode == 0:
+            continue
+        subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(dest.parent)], capture_output=True)
+        ok, err = _sudo_install_bytes(data, dest, 0o600)
+        if not ok:
+            return False, f"Couldn't give root its own copy ({dest.name}): {err}"
+    return True, ""
+
+
 def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
-    """Root files: secrets (0600), script, service, timer. Needs cached sudo."""
+    """Root files: secrets (0600), script, service, timer — and the drill script, which has the plan's destinations
+    written into it. Needs cached sudo."""
+    ok, msg = _install_br_job(job, password)
+    if ok and job.get("drill"):
+        install_drill_timer("backrest", job)
+    return ok, msg
+
+
+def _install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     for d in job.get("merged_plans") or []:
         br_remove_side_units(d)
     base = br_unit_base(job)
@@ -557,16 +613,10 @@ def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     ok, err = _sudo_install_bytes(env_text.encode(), Path(str(secret) + ".env"), 0o600)
     if not ok:
         return False, f"Couldn't store the environment: {err}"
-    for d in br_dests(job):   # root's own copy of an rclone config in your home folder (re-copied on every install)
-        rc = d.get("rclone_conf", "")
-        if rc and br_rclone_conf(d) != rc:
-            try:
-                data = Path(rc).read_bytes()
-            except OSError:
-                continue
-            ok, err = _sudo_install_bytes(data, Path(br_rclone_conf(d)), 0o600)
-            if not ok:
-                return False, f"Couldn't give root its own copy of {rc}: {err}"
+    # root's own copies of rclone configs your user can change, and of login addresses (re-copied on every install)
+    ok, err = br_ensure_root_files(job, refresh=True)
+    if not ok:
+        return False, err
     script_dest = ROOT_LIB_DIR / f"{base}.sh"
     timer = job.get("schedule", "")
     steps = [(br_script(job), script_dest, "0700"),
@@ -1293,7 +1343,10 @@ def remove_br_job(job: dict) -> None:
     subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
     secret = BR_SECRET_DIR / job["name"]
     subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer", f"/etc/systemd/system/{base}.service",
-                    str(ROOT_LIB_DIR / f"{base}.sh"), str(secret) + ".pass", str(secret) + ".env"], capture_output=True)
+                    str(ROOT_LIB_DIR / f"{base}.sh"), str(secret) + ".pass", str(secret) + ".env",
+                    # root's copies (rclone configs, login addresses): made again whenever the plan is installed
+                    *[str(BR_SECRET_DIR / f"{d['name']}{x}") for d in br_dests(job) for x in (".rclone.conf", ".repo")]],
+                   capture_output=True)
     subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
 
 
@@ -1304,12 +1357,28 @@ def br_probe(view: dict, password: str) -> dict:
         fd = os.open(pf, os.O_WRONLY | os.O_CREAT, 0o600)
         with os.fdopen(fd, "w") as fh:
             fh.write(password)
-        env = [f"RESTIC_PASSWORD_FILE={pf}", f"RESTIC_REPOSITORY={view['uri']}", f"RESTIC_CACHE_DIR={BR_CACHE_DIR}"]
-        if view.get("rclone_conf"):
-            env.append(f"RCLONE_CONFIG={view['rclone_conf']}")
-        env += [f"{k}={v}" for k, v in view.get("env", {}).items()]
-        cmd = ["sudo", "-n", "env", *env, "restic", *view.get("repo_flags", []), "snapshots", "--json"]
-        rc, out = _run_quiet(cmd + ["--tag", f"plan:{view['plan_id']}"], timeout=300)
+        os.chmod(td, 0o711)   # root reads the password file; nobody else can list the folder
+        env = {"RESTIC_PASSWORD_FILE": str(pf), "RESTIC_REPOSITORY": view["uri"], "RESTIC_CACHE_DIR": BR_CACHE_DIR,
+               **view.get("env", {})}
+        tmp_conf = None
+        rcf = view.get("rclone_conf", "")
+        if rcf and not root_may_read(rcf):   # root uses a copy of its own, never a file your user can change
+            tmp_conf = BR_SECRET_DIR / f".probe-{os.getpid()}.rclone.conf"
+            try:
+                data = Path(rcf).read_bytes()
+            except OSError:
+                data = b""
+            subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(BR_SECRET_DIR)], capture_output=True)
+            _sudo_install_bytes(data, tmp_conf, 0o600)
+            rcf = str(tmp_conf)
+        if rcf:
+            env["RCLONE_CONFIG"] = rcf
+        try:
+            rc, out = restic_env_run(env, [*view.get("repo_flags", []), "snapshots", "--json",
+                                           "--tag", f"plan:{view['plan_id']}"], sudo=True)
+        finally:
+            if tmp_conf:
+                subprocess.run(["sudo", "-n", "rm", "-f", str(tmp_conf)], capture_output=True)
         if rc != 0:
             msg = out.strip().splitlines()[-1] if out.strip() else f"restic exited {rc}"
             return {"error": "wrong password" if "wrong password" in out.lower() else msg[:300]}
@@ -1331,11 +1400,10 @@ def restic_key_op(repo: str, pass_file: str, action: str, new_password: str = ""
     then remove the key that was used). The new password is verified before anything old is removed.
     Returns (ok, log lines, keys)."""
     log: list[str] = []
-    base = (["sudo", "-n", "env"] if sudo else ["env"]) + [f"RESTIC_REPOSITORY={repo}"] + \
-        [f"{k}={v}" for k, v in (env or {}).items()]
+    base = {"RESTIC_REPOSITORY": repo, **(env or {})}   # logins and keys: never on the command line
 
     def run(pw_file: str, *args: str, timeout: int = 300) -> tuple[int, str]:
-        return _run_quiet(base + [f"RESTIC_PASSWORD_FILE={pw_file}", "restic", *args], timeout=timeout)
+        return restic_env_run({**base, "RESTIC_PASSWORD_FILE": pw_file}, list(args), sudo=sudo, timeout=timeout)
 
     rc, out = run(pass_file, "key", "list", "--json")
     keys: list[dict] = []

@@ -12,15 +12,15 @@ def rep_script(job: dict, user: str | None = None) -> str:
     """The replication script: snapshot, send what's new since the last snapshot both sides have, prune."""
     q = shlex.quote
     user = user or getpass_user()
-    home = str(Path.home())
-    ssh = ["ssh", "-i", job["key_file"], "-p", str(job.get("port") or 22), "-o", "BatchMode=yes",
-           "-o", f"UserKnownHostsFile={home}/.ssh/known_hosts", "-o", "StrictHostKeyChecking=accept-new",
-           f"{job['user']}@{job['host']}"]
+    key, known = rep_root_files(job)   # root's own copies: never a key or known_hosts file in your home folder
+    ssh = ["ssh", "-i", str(key), "-p", str(job.get("port") or 22), "-o", "BatchMode=yes",
+           "-o", f"UserKnownHostsFile={known}", "-o", "StrictHostKeyChecking=accept-new",
+           "-o", "IdentitiesOnly=yes", f"{job['user']}@{job['host']}"]
     rs = "sudo -n " if job.get("remote_sudo") else ""
     py = str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3"
     head = f"""#!/usr/bin/env bash
 # backupmanager: replicate {job['fs']} {job['source']} → {job['user']}@{job['host']}:{job['target']}
-# Runs as root (zfs/btrfs send need it); talks to the other machine with {user}'s SSH key. Plain script —
+# Runs as root (zfs/btrfs send need it); talks to the other machine with root's copy of {user}'s SSH key. Plain script —
 # it works without backupmanager. Snapshots it makes are named {REP_PREFIX}-DATE; it keeps the newest {job.get('keep', 7)}.
 set -uo pipefail
 R=({' '.join(q(x) for x in ssh)})
@@ -28,9 +28,10 @@ SRC={q(job['source'])}
 DST={q(job['target'])}
 KEEP={int(job.get('keep', 7))}
 NOW={REP_PREFIX}-$(date +%Y%m%d-%H%M%S)
+{owner_bash()}
 fail() {{
     echo "REPLICATION FAILED: $*"
-    [ -f {q(str(CFGBAK_JOB_BIN))} ] && sudo -u {q(user)} -H {q(py)} {q(str(CFGBAK_JOB_BIN))} --notify \\
+    [ -f {q(str(CFGBAK_JOB_BIN))} ] && bm_as_owner env BM_DISCORD=1 {q(py)} {q(str(CFGBAK_JOB_BIN))} --notify \\
         "❌ Replication {job['name']} failed on $(hostname)" 15158332 "$*" "Replication" {q(job['name'])} >/dev/null 2>&1
     exit 1
 }}
@@ -114,9 +115,42 @@ def rep_remote_prep(job: dict) -> str:
             f"sudo tee /etc/sudoers.d/backupmanager-replicate\n    sudo chmod 440 /etc/sudoers.d/backupmanager-replicate")
 
 
+ROOT_REP_DIR = Path("/var/lib/backupmanager/replication")
+
+
+def rep_root_files(job: dict) -> tuple[Path, Path]:
+    """Where root keeps its own copy of the job's SSH key and known_hosts."""
+    base = rep_unit_base(job)
+    return ROOT_REP_DIR / f"{base}.key", ROOT_REP_DIR / f"{base}.known_hosts"
+
+
+def install_rep_root_files(job: dict) -> tuple[bool, str]:
+    """Copy the SSH key (and the host keys you already trust) for root. Root using the files in your home folder
+    would let anything running as you swap them: a known_hosts link aims root's writes at any file, a key link
+    makes root log in with root's own key."""
+    key, known = rep_root_files(job)
+    try:
+        kdata = Path(os.path.expanduser(job["key_file"])).read_bytes()
+    except OSError as e:
+        return False, f"Couldn't read the SSH key {job['key_file']}: {e.strerror or e}"
+    subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(ROOT_REP_DIR)], capture_output=True)
+    ok, err = _sudo_install_bytes(kdata, key, 0o600)
+    if not ok:
+        return False, f"Couldn't give root its copy of the SSH key: {err}"
+    try:
+        hosts = (HOME / ".ssh" / "known_hosts").read_bytes()
+    except OSError:
+        hosts = b""
+    ok, err = _sudo_install_bytes(hosts, known, 0o600)
+    return ok, "" if ok else f"Couldn't give root its copy of known_hosts: {err}"
+
+
 def install_replication(job: dict) -> tuple[bool, str]:
     base = rep_unit_base(job)
     script = ROOT_LIB_DIR / f"{base}.sh"
+    ok, err = install_rep_root_files(job)
+    if not ok:
+        return False, err
     steps = [(rep_script(job), script, "0700"),
              (f"[Unit]\nDescription=backupmanager: replicate {job['source']} to {job['host']}\n"
               "After=network-online.target\nWants=network-online.target\n\n"
@@ -144,7 +178,8 @@ def remove_replication(job: dict) -> None:
     base = rep_unit_base(job)
     subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
     subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer",
-                    f"/etc/systemd/system/{base}.service", str(ROOT_LIB_DIR / f"{base}.sh")], capture_output=True)
+                    f"/etc/systemd/system/{base}.service", str(ROOT_LIB_DIR / f"{base}.sh"),
+                    *map(str, rep_root_files(job))], capture_output=True)
     subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
 
 

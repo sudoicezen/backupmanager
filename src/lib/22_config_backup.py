@@ -610,20 +610,21 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
 
     sysd = Path("/etc/systemd/system")
     for prefix in ("backupmanager-snap-", "rclone-tui-snap-", "backupmanager-backrest-", "backupmanager-check-",
-                   "backupmanager-disk-health", "rclone-sync-"):
+                   "backupmanager-drill-", "backupmanager-disk-health", "rclone-sync-"):
         for ext in ("service", "timer"):
             for p in sysd.glob(f"{prefix}*.{ext}"):
                 add("system", p, root=True, unit=p.name)
     for lib in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR):
         if lib.is_dir():
-            for p in lib.glob("*.sh"):
+            for p in [*lib.glob("*.sh"), *lib.glob("backupmanager-drill-*.py")]:   # (root's own drill scripts)
                 add("system", p, root=True)
     add("reference", Path("/etc/fstab"), root=True)
     if state.get("backrest_jobs"):   # migrated Backrest plans: their password / env files live in a root folder
         rc, out = _run_quiet(["sudo", "-n", "find", str(BR_SECRET_DIR), "-maxdepth", "1", "-type", "f"], timeout=15)
         for line in out.splitlines() if rc == 0 else []:
             p = Path(line.strip())
-            if p.suffix in (".pass", ".env", ".sh", ".strict") or p.name.endswith(".pre.sh"):
+            # (.rclone.conf / .repo: root's own copies of an rclone config and of a login address the plans use)
+            if p.suffix in (".pass", ".env", ".sh", ".strict", ".repo") or p.name.endswith((".pre.sh", ".rclone.conf")):
                 key = str(p)
                 if key not in found:
                     found[key] = {"cat": "secrets", "path": key, "size": 0, "mode": 0o600, "root": True,
@@ -1277,7 +1278,8 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
         except ValueError:
             return False
     if cat == "secrets" and dest.parent == BR_SECRET_DIR and \
-            dest.name.endswith((".pass", ".env", ".pre.sh", ".pre.strict", ".limits.sh", ".unlock")):
+            dest.name.endswith((".pass", ".env", ".pre.sh", ".pre.strict", ".limits.sh", ".unlock", ".rclone.conf",
+                                ".repo")):
         return True   # a Backrest plan's password / login / steps (root-only, put back with sudo)
     if cat in ("app", "secrets", "kopia"):
         return under(CONFIG_DIR) and not under(CONFIG_DIR / "venv")
@@ -1296,7 +1298,8 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
     if cat == "system":
         if dest.parent == Path("/etc/systemd/system") and dest.suffix in (".service", ".timer"):
             return True
-        return dest.parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR) and dest.suffix == ".sh"
+        return dest.parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR) and (
+            dest.suffix == ".sh" or (dest.name.startswith("backupmanager-drill-") and dest.suffix == ".py"))
     if cat == "reference":
         return True  # never written to its original path (goes to CFGBAK_REFERENCE_DIR)
     return False

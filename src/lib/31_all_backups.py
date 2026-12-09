@@ -95,11 +95,10 @@ def measure_repo_size(kind: str, job: dict) -> int | None:
                                  timeout=1800, env={**os.environ, "RESTIC_REPOSITORY": r["repo"],
                                                     "RESTIC_PASSWORD_FILE": r["password_file"]}).stdout
             return int(json.loads(out[out.index("{"):]).get("total_size"))
-        if kind == "backrest":
-            env = [f"RESTIC_REPOSITORY={job['uri']}", f"RESTIC_PASSWORD_FILE={BR_SECRET_DIR / job['name']}.pass",
-                   f"RESTIC_CACHE_DIR={BR_CACHE_DIR}"] + ([f"RCLONE_CONFIG={job['rclone_conf']}"] if job.get("rclone_conf") else []) \
-                + [f"{k}={v}" for k, v in (job.get("env") or {}).items()]
-            rc, out = _run_quiet(["sudo", "-n", "env", *env, "restic", "stats", "--mode", "raw-data", "--json"], timeout=1800)
+        if kind == "backrest":   # as root, with root's own copies and login file (nothing secret on the command line)
+            br_ensure_root_files(job)
+            rc, out = _run_quiet(restic_ctx_cmd(_br_drill_ctx(job, job), "stats", "--mode", "raw-data", "--json"),
+                                 timeout=1800)
             return int(json.loads(out[out.index("{"):]).get("total_size")) if rc == 0 else None
         if kind == "borg":
             r = restic_repos(job)[0]

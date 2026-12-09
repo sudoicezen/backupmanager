@@ -85,7 +85,9 @@ def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
     """A restic command for a repository context (user job or root-run migrated plan). Login settings (cloud keys,
     a rest-server address with its password) are read from the context's login file when the command runs — never
     put on the command line, where `ps`, sudo's log, the screen and the activity log would show them."""
-    env = [f"RESTIC_REPOSITORY={ctx['repo']}", f"RESTIC_PASSWORD_FILE={ctx['pass_file']}"]
+    # a repository address with a login in it (rest:https://user:pw@…) is read from root's private copy of it
+    env = [f"RESTIC_REPOSITORY_FILE={ctx['repo_file']}" if ctx.get("repo_file") else f"RESTIC_REPOSITORY={ctx['repo']}",
+           f"RESTIC_PASSWORD_FILE={ctx['pass_file']}"]
     pre = ["sudo", "-n", "env"] if ctx.get("sudo") else ["env"]
     if ctx.get("env_file"):
         env += [f"{k}={v}" for k, v in (ctx.get("env") or {}).items() if k in RESTIC_CTX_PLAIN_ENV]
@@ -93,6 +95,17 @@ def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
                             "restic-ctx", ctx["env_file"], *ctx.get("flags", []), *args]
     env += [f"{k}={v}" for k, v in (ctx.get("env") or {}).items()]
     return pre + env + ["restic", *ctx.get("flags", []), *args]
+
+
+def restic_env_run(env: dict, args: list[str], sudo: bool, timeout: float = 300) -> tuple[int, str]:
+    """restic with settings that may hold secrets (a repository address with its login, cloud keys): given to it
+    through its environment — as root, on stdin — never on the command line, where `ps` and sudo's log show them."""
+    env = {k: str(v) for k, v in env.items() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k)}
+    if not sudo or os.geteuid() == 0:
+        return _run_quiet(["restic", *args], timeout=timeout, env=env)
+    text = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items())
+    return _run_quiet(["sudo", "-n", "sh", "-c", 'eval "$(cat)"; exec restic "$@"', "restic", *args],
+                      timeout=timeout, input=text)
 
 
 _RESTIC_VER: tuple | None = None

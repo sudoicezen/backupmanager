@@ -35,6 +35,16 @@ SYNC_SCRIPT_TEMPLATE = r'''#!/usr/bin/env bash
 #   this-script --check    show whether the .sync safety marker exists on every side
 # backupmanager-script-format: 2 (.sync marker ids)
 
+if [[ $EUID -eq 0 && "@@ROOT_RUN@@" != 1 ]]; then
+    # one of your own jobs, started with sudo: it runs as you. Run as root, it would write its logs, locks and state
+    # into your folders, where a link could aim root's writes at any file on the system. (Jobs that need root's
+    # rights: set them to root's schedule in backupmanager.)
+    command -v setpriv >/dev/null 2>&1 || { echo "This is one of your own sync jobs: run it without sudo." >&2; exit 1; }
+    exec setpriv --reuid="@@OWNER_UID@@" --regid="@@OWNER_GID@@" --init-groups -- \
+        env HOME="@@OWNER_HOME@@" USER="@@OWNER_NAME@@" LOGNAME="@@OWNER_NAME@@" "$0" "$@"
+fi
+@@OWNER_FN@@
+
 JOB_ID="@@JOB_ID@@"
 SOURCE="@@SOURCE@@"
 DESTS=(@@DESTS@@)
@@ -63,12 +73,7 @@ else
 fi
 
 umask 022
-if [[ $EUID -eq 0 && "@@ROOT_RUN@@" != 1 ]] && command -v setpriv >/dev/null 2>&1; then
-    # one of your own jobs run with sudo: its folders are made as you (root-made ones would stop your later runs)
-    setpriv --reuid="${OWNER%%:*}" --regid="${OWNER##*:}" --clear-groups -- mkdir -p "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
-else
-    mkdir -p "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
-fi
+mkdir -p "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
 
 ROOT_RUN=@@ROOT_RUN@@   # 1 = run by root's cron: its logs / status / locks live in root-owned folders
 give_back() {
@@ -152,9 +157,11 @@ post_to_discord() {
     [[ -z "$DISCORD_WEBHOOK" ]] && return
     local RESP_FILE HTTP_STATUS
     RESP_FILE=$(mktemp)
-    HTTP_STATUS=$(curl -s -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" "$DISCORD_WEBHOOK")
-    if [[ "$HTTP_STATUS" != "204" && "$HTTP_STATUS" != "200" ]]; then
-        log_msg "Discord webhook failed (HTTP $HTTP_STATUS): $(cat "$RESP_FILE")"
+    HTTP_STATUS=$(curl -s --proto =https --proto-redir =https -m 30 -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" "$DISCORD_WEBHOOK")
+    if [[ "$HTTP_STATUS" == 000 ]]; then
+        log_msg "Discord webhook failed (no answer - check the webhook address and the network)"
+    elif [[ "$HTTP_STATUS" != "204" && "$HTTP_STATUS" != "200" ]]; then
+        log_msg "Discord webhook failed (HTTP $HTTP_STATUS): $(head -c 300 "$RESP_FILE" | tr -d '\000-\010\016-\037')"
     fi
     rm -f "$RESP_FILE"
 }
@@ -729,6 +736,12 @@ def root_safe_dir(d: str) -> bool:
         return False
 
 
+def rclone_bin_version(path: str) -> tuple[int, ...] | None:
+    rc, out = _run_quiet([path, "version"], timeout=15)
+    m = re.search(r"rclone v?(\d+)\.(\d+)(?:\.(\d+))?", out) if rc == 0 else None
+    return tuple(int(x or 0) for x in m.groups()) if m else None
+
+
 def install_root_rclone_config() -> tuple[bool, str]:
     """Give root-cron syncs their own copy of your rclone config (root-owned, 0600). rclone run as root with a file
     your user can edit would let anything running as you run commands as root (an sftp remote's `ssh =` line)."""
@@ -833,6 +846,16 @@ def _max_delete(job: dict, state: dict) -> int:
     return SYNC_MAX_DELETE_DEFAULT
 
 
+def _owner_vals() -> dict[str, str]:
+    import pwd
+    try:
+        pw = pwd.getpwuid(os.getuid())
+        name, home = pw.pw_name, pw.pw_dir
+    except KeyError:
+        name, home = getpass_user(), str(HOME)
+    return {"OWNER_UID": str(os.getuid()), "OWNER_GID": str(os.getgid()), "OWNER_NAME": name, "OWNER_HOME": home}
+
+
 def render_sync_script(state: dict, job: dict) -> str:
     rclone_bin = shutil.which("rclone")
     tool_dirs = [str(Path(b).parent) for b in (rclone_bin, shutil.which("inotifywait"), shutil.which("flock")) if b]
@@ -847,7 +870,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "TOOL": "rsync" if job.get("tool") == "rsync" else "rclone",
         "WATCH": sync_watch_sides(job),
         "BISYNC_EXTRA": '"--compare" "size,checksum" "--download-hash"' if job.get("download_hash") else "",
-        "WEBHOOK": job_webhook_bash(state, job),
+        "WEBHOOK": job_webhook_bash(state, job, root=job.get("trigger") == "cron-root"),
         # Root cron jobs run as root, whose settings aren't yours: they send to Discord only.
         "EXTRAS": (notify_hook_line(job_extras(state, job), checkin=False)
                    if job.get("trigger") != "cron-root" and job_extras(state, job) else ":   # (off for this job)"),
@@ -868,14 +891,16 @@ def render_sync_script(state: dict, job: dict) -> str:
         "PRE_HOOK": str(pre_hook_path("sync", job)),   # root cron: a root-owned file (never one your user can edit)
         "RESUME_BASH": RESUME_BASH,
         "CHECKIN_FN": checkin_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
-                                   job.get("label") or job["id"]),
+                                   job.get("label") or job["id"], root=job.get("trigger") == "cron-root"),
+        "OWNER_FN": owner_bash(),
+        **_owner_vals(),
     }
     out = SYNC_SCRIPT_TEMPLATE.replace("@@MARKER_FUNCS@@", marker_check_bash()).replace(
         "@@BMTAG@@", bm_tag_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
-        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN",
+        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN",
                                   "WEBHOOK", "EXTRAS") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out
@@ -1056,11 +1081,21 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
     if trigger == "cron-root":
         if job.get("tool") != "rsync":
             rb = shutil.which("rclone")
-            if rb and not root_safe_dir(str(Path(rb).parent)) and not any(
-                    Path(d, "rclone").exists() for d in ("/usr/local/bin", "/usr/bin", "/bin")):
+            sys_rb = next((str(Path(d, "rclone")) for d in ("/usr/local/bin", "/usr/bin", "/bin")
+                           if Path(d, "rclone").exists() and root_safe_dir(d)), None)
+            if rb and not root_safe_dir(str(Path(rb).parent)) and not sys_rb:
                 return False, (f"rclone is in {Path(rb).parent}, a folder your user can change — root won't run "
                                "programs from there. Install rclone system-wide first (🔧 Tools › Update rclone), "
                                "or run this job as you instead of as root.")
+            root_rb = rb if rb and root_safe_dir(str(Path(rb).parent)) else sys_rb
+            ver = rclone_bin_version(root_rb) if root_rb else None
+            if ver and job.get("mode") == "bisync" and ver < (1, 58):
+                return False, (f"Root would use {root_rb} (rclone {'.'.join(map(str, ver))}), which is too old for "
+                               "two-way syncs (they need 1.58 or newer). Update the system's rclone first "
+                               "(🔧 Tools › Update rclone), or run this job as you.")
+            if root_rb and rb and root_rb != rb:
+                notes.append(f"root runs {root_rb}" + (f" (rclone {'.'.join(map(str, ver))})" if ver else "") +
+                             f", not your {rb}")
             ok, err = install_root_rclone_config()
             if not ok:
                 return False, f"Couldn't give root its own copy of the rclone config: {err}"

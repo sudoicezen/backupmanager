@@ -552,7 +552,8 @@ def check_script(kind: str, job: dict, state: dict) -> str:
     pct = max(0, min(100, int(c.get("percent", 5) or 0)))
     base = check_unit_base(kind, job)
     log_dir = BR_LOG_DIR if kind == "backrest" else RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind)
-    webhook = job_webhook_bash(state, job)
+    root = kind == "backrest"   # Backrest checks run as root: your alert settings are read as you
+    webhook = job_webhook_bash(state, job, root=root)
     head = [
         "#!/usr/bin/env bash",
         f"# backupmanager: repository check for {kind} job '{job['name']}'",
@@ -560,10 +561,11 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         f"LOG_DIR={q(str(log_dir))}; mkdir -p \"$LOG_DIR\"",
         f"LOG=\"$LOG_DIR/check-{job_stem(kind, job)}-$(date +%Y-%m-%d_%H-%M-%S).log\"",
         "exec > >(tee -a \"$LOG\") 2>&1",
+        *([owner_bash()] if root else []),
         f"WEBHOOK={webhook}",
         bm_tag_bash("Repository check", f"{kind} {job['name']}"),
         "notify() { [ -z \"$WEBHOOK\" ] && return 0; command -v curl >/dev/null || return 0;",
-        "  curl -s -m 20 -H 'Content-Type: application/json' -X POST \"$WEBHOOK\" "
+        "  curl -s --proto =https --proto-redir =https -m 20 -H 'Content-Type: application/json' -X POST \"$WEBHOOK\" "
         "-d \"$(bm_tag \"{\\\"embeds\\\":[{\\\"title\\\":\\\"$1\\\",\\\"description\\\":\\\"$2\\\",\\\"color\\\":15158332}]}\")\" "
         ">/dev/null 2>&1; }",
         "FAILED=()",
@@ -650,6 +652,7 @@ def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
     text = check_script(kind, job, state)
     if kind == "backrest":
         script = ROOT_LIB_DIR / f"{base}.sh"
+        br_ensure_root_files(job)   # the check uses root's own rclone copies: a plan from an older version gets them now
         ok, err = _sudo_install_file(text, script, "0700")
         if not ok:
             return False, err, script

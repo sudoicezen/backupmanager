@@ -11,12 +11,17 @@ DISCORD_LEVELS_FILE = CONFIG_DIR / "discord-levels"   # read by the backup scrip
 DISCORD_LEVELS = ("error", "warning", "success")
 
 
-def discord_levels_bash(color_var: str) -> str:
-    """Bash for a notify function: return early when this kind of message is switched off for Discord."""
+def discord_levels_bash(color_var: str, root: bool = False) -> str:
+    """Bash for a notify function: return early when this kind of message is switched off for Discord. root=True:
+    your settings file is read as you (bm_as_owner), never by root."""
     f = shlex.quote(str(DISCORD_LEVELS_FILE))
+    if root:
+        test = f'_L=$(bm_as_owner cat {f} 2>/dev/null) && ! grep -qw "$_LVL" <<< "$_L"'
+    else:
+        test = f'[ -f {f} ] && ! grep -qw "$_LVL" {f}'
     return (f'case "{color_var}" in 3066993) _LVL=success ;; 15105570|16753920|16776960) _LVL=warning ;; '
             f'*) _LVL=error ;; esac\n'
-            f'    if [ -f {f} ] && ! grep -qw "$_LVL" {f}; then return 0; fi   # discord-levels')
+            f'    if {test}; then return 0; fi   # discord-levels')
 
 
 def write_discord_levels(levels: list[str]) -> None:
@@ -50,7 +55,7 @@ def regenerate_br_scripts_for_levels(state: dict) -> int:
     for job in state.get("backrest_jobs", []):
         rc, t = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")], timeout=10)
         if rc == 0 and ("discord-levels" not in t or "bm-stale-unlock" not in t or "bm-checkin" not in t
-                         or "bm-dest-results" not in t):
+                         or "bm-dest-results" not in t or "bm_as_owner" not in t):
             ok, _m = install_br_job(job, None)
             n += ok
     return n
@@ -343,9 +348,11 @@ def checkin_send(mode: str, source: str, name: str) -> None:
         pass
 
 
-def checkin_bash(source: str, name_expr: str) -> str:  # name_expr: the job's name (quoted for bash here)
-    """Bash for scripts that report results themselves (syncs, Backrest plans): ckin ok|fail."""
-    return (f'ckin() {{ [[ -x "{CHECKIN_BIN}" ]] && ( "{CHECKIN_BIN}" "$1" "{_bash_dq(source)}" '
+def checkin_bash(source: str, name_expr: str, root: bool = False) -> str:  # name_expr: the job's name
+    """Bash for scripts that report results themselves (syncs, Backrest plans): ckin ok|fail. root=True: a script
+    root runs starts the helper as you (bm_as_owner) — it's your file, so it never runs with root's rights."""
+    run = "bm_as_owner " if root else ""
+    return (f'ckin() {{ [[ -x "{CHECKIN_BIN}" ]] && ( {run}"{CHECKIN_BIN}" "$1" "{_bash_dq(source)}" '
             f'"{_bash_dq(name_expr)}" >/dev/null 2>&1 & ); return 0; }}   # bm-checkin')
 
 

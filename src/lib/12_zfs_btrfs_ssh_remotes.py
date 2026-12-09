@@ -664,10 +664,13 @@ def br_test_repo(job: dict) -> tuple[bool, str]:
     if not m:
         return True, "not an rclone repository"
     rpath = m.group(1)
-    conf = job.get("rclone_conf") or str(rclone_config_path())
+    # root's own copy of the rclone config (never a file your user can change); none set: root's own config, as
+    # the plan's script uses it
+    br_ensure_root_files(job, refresh=True)
+    conf = br_rclone_conf(job) if job.get("rclone_conf") else ""
     root = [] if os.geteuid() == 0 else ["sudo", "-n"]
-    rc, out = _run_quiet(root + ["env", f"RCLONE_CONFIG={conf}", "rclone", "lsf", "--max-depth", "1", rpath],
-                         timeout=90)
+    rc, out = _run_quiet(root + (["env", f"RCLONE_CONFIG={conf}"] if conf else []) +
+                         ["rclone", "lsf", "--max-depth", "1", rpath], timeout=90)
     if rc != 0:
         return False, f"rclone can't reach {rpath}:\n{out.strip()[-600:]}"
     entries = set(out.split())
@@ -675,11 +678,13 @@ def br_test_repo(job: dict) -> tuple[bool, str]:
         return False, (f"the remote works, but there's no restic repository at {rpath} "
                        f"(it holds: {', '.join(sorted(entries)[:12]) or 'nothing'})")
     secret = str(BR_SECRET_DIR / job["name"])
-    inner = (f"if [ -f {shlex.quote(secret + '.env')} ]; then set -a; . {shlex.quote(secret + '.env')}; set +a; fi; "
-             f"export RCLONE_CONFIG={shlex.quote(conf)} RESTIC_REPOSITORY={shlex.quote(job['uri'])} "
+    inner = ("unset RCLONE_CONFIG; "
+             f"if [ -f {shlex.quote(secret + '.env')} ]; then set -a; . {shlex.quote(secret + '.env')}; set +a; fi; "
+             + (f"export RCLONE_CONFIG={shlex.quote(conf)}; " if conf else "") +
+             f"export RESTIC_REPOSITORY={shlex.quote(job['uri'])} "
              f"RESTIC_PASSWORD_FILE={shlex.quote(secret + '.pass')} RESTIC_CACHE_DIR={shlex.quote(BR_CACHE_DIR)}; "
              f"exec restic {' '.join(shlex.quote(f) for f in job.get('repo_flags', []))} snapshots --json --latest 1")
-    rc, out = _run_quiet(root + ["bash", "-c", inner], timeout=180)
+    rc, out = _run_quiet(root + ["bash", "-s"], timeout=180, input=inner)   # on stdin: the address may hold a login
     if rc != 0:
         return False, f"the repository is there, but restic couldn't open it:\n{out.strip()[-600:]}"
     try:

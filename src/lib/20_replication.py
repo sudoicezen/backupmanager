@@ -60,21 +60,35 @@ zfs list -H -t snapshot -o name -s creation -d 1 "$SRC" | grep "@{REP_PREFIX}-" 
 mkdir -p "$SNAPDIR"
 btrfs subvolume snapshot -r "$SRC" "$SNAPDIR/$NOW" >/dev/null || fail "couldn't snapshot $SRC"
 sync
-# the newest snapshot that is on BOTH machines (a run that failed leaves one here that never got there —
-# using that one as the base would force a full copy)
-THERE=$("${{R[@]}}" "ls -1 $DST" 2>/dev/null | grep "^{REP_PREFIX}-")
-PREV=$(ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" | sort | grep -v "^$NOW$" | grep -Fxf <(printf '%s\n' "$THERE") | tail -1)
+# the newest snapshot that is on BOTH machines and was received completely (a run that failed or was killed
+# can leave one here that never got there, or a half-received one there; using either as the base breaks every
+# later run). Completed sends are listed in .sent-ok; older setups without that list trust the names.
+QDST=$(printf '%q' "$DST")
+OKLIST="$SNAPDIR/.sent-ok"
+cleanup_failed() {{
+    "${{R[@]}}" "{rs}btrfs subvolume delete $QDST/$NOW" >/dev/null 2>&1
+    btrfs subvolume delete "$SNAPDIR/$NOW" >/dev/null 2>&1
+}}
+THERE=$("${{R[@]}}" "ls -1 $QDST" 2>/dev/null | grep "^{REP_PREFIX}-")
+PREV=$(ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" | sort | grep -v "^$NOW$" | grep -Fxf <(printf '%s\\n' "$THERE") |
+       {{ if [ -f "$OKLIST" ]; then grep -Fxf "$OKLIST"; else cat; fi; }} | tail -1)
 if [ -n "$PREV" ]; then
     echo "incremental: $PREV → $NOW"
-    btrfs send -q -p "$SNAPDIR/$PREV" "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $DST" || fail "send/receive failed"
+    btrfs send -q -p "$SNAPDIR/$PREV" "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}
 else
     echo "full copy of $NOW"
-    btrfs send -q "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $DST" || fail "send/receive failed"
+    btrfs send -q "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}
 fi
+echo "$NOW" >> "$OKLIST"
 ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" | sort | head -n -"$KEEP" | \\
     while read -r s; do btrfs subvolume delete -c "$SNAPDIR/$s" >/dev/null; done
-"${{R[@]}}" "ls -1 $DST | grep '^{REP_PREFIX}-' | sort | head -n -$KEEP | \\
-    while read -r s; do {rs}btrfs subvolume delete $DST/\\$s >/dev/null; done" || echo "(couldn't prune on {job['host']})"
+# forget the ones pruned here
+if ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" > "$OKLIST.new"; then
+    grep -Fxf "$OKLIST.new" "$OKLIST" > "$OKLIST.tmp"; mv -f "$OKLIST.tmp" "$OKLIST"
+fi
+rm -f "$OKLIST.new"
+"${{R[@]}}" "ls -1 $QDST | grep '^{REP_PREFIX}-' | sort | head -n -$KEEP | \\
+    while read -r s; do {rs}btrfs subvolume delete $QDST/\\$s >/dev/null; done" || echo "(couldn't prune on {job['host']})"
 """
     return head + body + 'echo "=== done: $NOW is on the other machine"\n'
 

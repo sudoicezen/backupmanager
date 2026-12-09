@@ -99,8 +99,10 @@
         if problem:
             return problem
         if res.get("mode", "oneway") in ("oneway", "copy"):
+            # (only while Path 2 stays the same too: a new Path 2 full of files would be emptied by the first run)
             same = editing is not None and editing.get("source") == res["source"] and \
-                editing.get("mode", "oneway") == res.get("mode", "oneway")
+                editing.get("mode", "oneway") == res.get("mode", "oneway") and \
+                set(sync_dests(editing)) == set(sync_dests(res))
             # a job you already run with an empty Path 1 (an inbox that gets emptied) isn't stopped from being edited
             why = sync_source_problem(res["source"], "copy" if same else res.get("mode", "oneway"))
             if why:
@@ -247,6 +249,10 @@
 
         def handle(chosen: list[tuple[str, bool]] | None) -> None:
             if chosen:
+                locs = {loc for loc, _m in chosen}
+                if any(j.get("mode") == "bisync" and j.get("trigger") == "cron-root"
+                       and locs & {j["source"], *sync_dests(j)} for j in self.state.get("syncs", [])):
+                    self._prime_sudo()   # a root job's baseline lives in a root-only folder
                 self.set_status(f"⏳ Re-establishing {len(chosen)} .sync marker(s)…")
                 self._reestablish_worker(chosen)
 
@@ -262,7 +268,7 @@
                 ok, err = reestablish_marker(loc, self.state.get("mounts", []), allow_moved=allow_moved)
             if ok:
                 done.append(loc)
-                baselines += reset_bisync_baselines(self.state, loc)
+                baselines += reset_bisync_baselines(self.state, loc, errs)
             else:
                 errs.append(f"{loc}: {err}")
         self.call_from_thread(self._reestablished, done, errs, baselines)

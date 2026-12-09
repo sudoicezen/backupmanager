@@ -139,9 +139,10 @@ if __name__ == "__main__":
         _st = load_state()
         _ok = _a[1] == str(COLOR_OK)
         # Discord already got it from the script itself; send to the other channels
+        _rep: dict = {"sent": 0}
         if os.environ.get("BM_EXTRAS") != "0":   # the job may send to Discord only
             send_notifications(_st, _a[0], _a[2], ok=_ok, discord=False, is_success_event=_ok, source=_a[3],
-                               detail=_a[4])
+                               detail=_a[4], report=_rep)
         if os.environ.get("BM_CHECKIN") != "0":
             checkin_send("ok" if _ok else "fail" if _a[1] == "15158332" else "", _a[3],
                          re.sub(r" on \S+$", "", _a[4]))
@@ -153,7 +154,8 @@ if __name__ == "__main__":
             if _hit:
                 with contextlib.suppress(Exception):
                     ai_auto_explain(_st, _hit[1].get("plan_id") or _hit[1]["name"], ai_job_context(*_hit))
-        sys.exit(0)
+        # BM_NOTIFY_STRICT=1: the caller wants to know whether the alert reached anyone (exit 3 = it didn't)
+        sys.exit(3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not _rep["sent"] else 0)
     if "--run-config-backup" in sys.argv[1:]:
         _i = sys.argv.index("--run-config-backup")
         sys.exit(run_scheduled_config_backup(sys.argv[_i + 1] if len(sys.argv) > _i + 1 else ""))

@@ -370,6 +370,10 @@
             # checks, drills, crumbs, markers…) and the timer as it was; only what the editor shows changes.
             job_entry = {**json.loads(json.dumps(previous)), **job_entry,
                          "timer_enabled": previous.get("timer_enabled", True)}
+            if previous.get("repo") != res["repo"]:
+                # a new main location: the old one's login file and append-only flag don't belong to it
+                job_entry.pop("env_file", None)
+                job_entry.pop("append_only", None)
         if "auto_unlock" in res:
             lim = job_entry.setdefault("limits", {})
             if bool(lim.get("auto_unlock")) != bool(res["auto_unlock"]):

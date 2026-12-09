@@ -1,6 +1,7 @@
 """Open every page, press every button, open every row menu and close what pops up — headless."""
 import asyncio
 import json
+import re
 
 import pytest
 
@@ -293,7 +294,11 @@ def test_tier3_improvements(tmp_path, monkeypatch):
     a = {"id": "ab", "source": "/data/a", "dest": "/data/b", "mode": "oneway"}
     assert "already syncs" in BM.opposing_sync_problem({"source": "/data/b", "dest": "/data/a", "mode": "oneway"},
                                                        [a], [])
-    assert BM.opposing_sync_problem({"source": "/data/b", "dest": "/data/a", "mode": "copy"}, [a], []) is None
+    # a copy against a mirror going the other way loses files too; only two copies are harmless together
+    assert "already syncs" in BM.opposing_sync_problem({"source": "/data/b", "dest": "/data/a", "mode": "copy"},
+                                                       [a], [])
+    assert BM.opposing_sync_problem({"source": "/data/b", "dest": "/data/a", "mode": "copy"},
+                                    [{**a, "mode": "copy"}], []) is None
     root = {"id": "r", "trigger": "cron-root"}
     assert str(BM.sync_run_dirs(root)["log"]).startswith("/var/log/backupmanager")
     assert str(BM.sync_run_dirs(root)["status"]).startswith("/var/lib/backupmanager")
@@ -323,6 +328,80 @@ def test_tier3_improvements(tmp_path, monkeypatch):
             assert "INSTALLED" not in bad.stdout and bad.returncode != 0
     assert "BACKUPMANAGER_RUNNING" in BM.autostart_block("all", True, "/x/backupmanager.py")
 
+
+
+def test_review2_tier1(tmp_path, monkeypatch):
+    """Second review, tier 1: a split-off restic job doesn't inherit the first destination's login file; the
+    real-time watcher really restarts; root never chowns through a symlink; --notify says whether anything arrived;
+    the debug report hides prefixed keys / Bearer tokens and can't hang; merged Backrest plans keep both plans'
+    pre-steps; mirror safety checks; Btrfs replication cleans up after a failed receive; SSH ports from
+    ListenAddress; a ufw delete re-checks its rule number."""
+    import subprocess
+    import time as _t
+    # 1. split: the new job gets only its own repository's login / append-only flag
+    job = {"name": "b", "repo": "rest:http://nas:8000/b", "env_file": "/sec/rest.env", "append_only": True,
+           "password_file": "/p", "extra_repos": [{"repo": "/mnt/disk", "password_file": "/p2"}]}
+    st = {"restic_jobs": [job]}
+    new = BM.split_restic_dest(job, 2, st)
+    assert "env_file" not in new and "append_only" not in new and new["repo"] == "/mnt/disk"
+    # 2 + 3. the watcher stops inotifywait itself; root hands files back without following links
+    sh = BM.render_sync_script({"syncs": [], "mounts": []},
+                               {"id": "rt", "source": str(tmp_path), "dest": "gd:x", "mode": "oneway",
+                                "trigger": "realtime"})
+    assert 'exec 3< <(exec inotifywait' in sh and 'kill -TERM "$INW_PID"' in sh and "exit 75" in sh
+    assert 'chown -h "$OWNER"' in sh and "bm_owner_write" in sh
+    f = tmp_path / "rt.sh"
+    f.write_text(sh)
+    assert subprocess.run(["bash", "-n", str(f)]).returncode == 0
+    # 4. no channel set up: nothing arrived (the disk check then doesn't mark the problem as reported)
+    rep = {}
+    BM.send_notifications({}, "t", "x", discord=False, report=rep)
+    assert rep["sent"] == 0
+    dh = BM.disk_health_script({})
+    assert "BM_NOTIFY_STRICT=1" in dh and '"$(hostname)" >/dev/null 2>&1 && SENT=1' in dh
+    # 5 + 6. redaction
+    red = BM.Redactor(["backup", "hidden"])
+    for leak in ("password2=SaltyS4lt", "secret_access_key = abcd1234", "RCLONE_CONFIG_NAS_PASS=s3cr3t",
+                 "AWS_SECRET_ACCESS_KEY: x9y8z7", "Authorization: Bearer abcdefgh12345", "::ffff:10.1.2.3"):
+        out = red(leak)
+        assert all(x not in out for x in ("SaltyS4lt", "abcd1234", "s3cr3t", "x9y8z7", "abcdefgh12345", "10.1.2.3")), out
+    assert re.fullmatch(r"backupmanager restic-<name-\d+>-home", red("backupmanager restic-backup-home"))
+    assert "<hidden>" in red("password=hunter22")
+    t0 = _t.time()
+    red("0:" * 2000 + "g")
+    assert _t.time() - t0 < 2
+    # 7. merged Backrest plans run both plans' pre-steps
+    app = BM.BackupManagerApp()
+    keep = {"name": "a", "plan_id": "a", "pre_steps": [{"type": "cmd", "command": "echo a"}]}
+    other = {"name": "b", "plan_id": "b", "pre_steps": [{"type": "cmd", "command": "pg_dump x"}]}
+    app.state = {"backrest_jobs": [keep, other]}
+    hooks = []
+    monkeypatch.setattr(app, "_prime_sudo", lambda: True)
+    monkeypatch.setattr(BM, "install_br_job", lambda j, _o: (True, ""))
+    monkeypatch.setattr(BM, "install_pre_hook", lambda k, j: hooks.append(list(j.get("pre_steps") or [])) or (True, "Saved"))
+    monkeypatch.setattr(BM, "br_unschedule", lambda j: None)
+    monkeypatch.setattr(BM, "install_limits", lambda *a: None)
+    ok, msg = app._merge_apply("backrest", keep, other, "", "", "")
+    assert ok and msg == "" and [s["command"] for s in keep["pre_steps"]] == ["echo a", "pg_dump x"] and hooks
+    # 8. editing a mirror onto a new Path 2 checks Path 1 again
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    old = {"id": "m", "source": str(empty), "dest": str(tmp_path / "d1"), "mode": "oneway"}
+    app.state = {"syncs": [old], "mounts": []}
+    assert app._validate_sync_job({**old}, old) is None
+    assert "empty" in (app._validate_sync_job({**old, "dest": str(tmp_path / "d2")}, old) or "")
+    # 9. Btrfs: a failed receive is cleaned up; only completed sends are a base
+    rs = BM.rep_script({"name": "r", "fs": "btrfs", "source": "/data", "target": "/backup/x", "host": "nas",
+                        "user": "alex", "keep": 5, "port": 22, "key_file": "/k"})
+    assert "cleanup_failed" in rs and ".sent-ok" in rs
+    f.write_text(rs)
+    assert subprocess.run(["bash", "-n", str(f)]).returncode == 0
+    # 10. SSH ports: a ListenAddress with its own port wins
+    monkeypatch.setattr(BM, "_sudo_out", lambda *c, timeout=20: (0, "port 22\nlistenaddress 0.0.0.0:2222\n")
+                        if c[0] == "sshd" else (1, ""))
+    monkeypatch.setattr(BM, "_run_quiet", lambda *a, **k: (1, ""))
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    assert BM.ssh_ports() == ["2222"]
 
 
 def test_tier2_silent_failures(tmp_path, monkeypatch):

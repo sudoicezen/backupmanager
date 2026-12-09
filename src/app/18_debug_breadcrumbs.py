@@ -38,7 +38,13 @@
             self.set_status("🐞 Writing the debug report…")
 
             def w() -> None:
-                txt = debug_report(self.state, extra, root)
+                try:
+                    txt = debug_report(self.state, extra, root)
+                except Exception as e:  # noqa: BLE001 — a report problem must never close the app
+                    self.call_from_thread(self._result, "🐞 Debug report", False,
+                                          f"The report couldn't be made: {type(e).__name__}: {e}")
+                    self.call_from_thread(self.set_status, "🐞 The debug report failed.")
+                    return
                 f = Path.home() / f"backupmanager-debug-{time.strftime('%Y-%m-%d_%H%M')}.txt"
                 fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(fd, "w") as fh:

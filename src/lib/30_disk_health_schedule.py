@@ -136,9 +136,9 @@ TEXT=$(printf '%s\\n' "${{MSG[@]}}" | head -c 1800)
 SENT=0
 # email / ntfy / other services set up on the Notifications page (as you, like every other alert)
 if [ -f {shlex.quote(str(CFGBAK_JOB_BIN))} ] && id -u {shlex.quote(_dh_user())} >/dev/null 2>&1; then
-    sudo -u {shlex.quote(_dh_user())} -H env BM_CHECKIN=0 {shlex.quote(_dh_py())} {shlex.quote(str(CFGBAK_JOB_BIN))} --notify \\
-        "🩺 Disk health problem on $(hostname)" 15158332 "$TEXT" "Disk health" "$(hostname)" >/dev/null 2>&1
-    [ -z "$WEBHOOK" ] && SENT=1   # no Discord: email / ntfy is all there is (it can't tell us whether it arrived)
+    # exit 0 only when at least one of them really got it (none set up, or all failed: exit 3)
+    sudo -u {shlex.quote(_dh_user())} -H env BM_CHECKIN=0 BM_NOTIFY_STRICT=1 {shlex.quote(_dh_py())} {shlex.quote(str(CFGBAK_JOB_BIN))} --notify \\
+        "🩺 Disk health problem on $(hostname)" 15158332 "$TEXT" "Disk health" "$(hostname)" >/dev/null 2>&1 && SENT=1
 fi
 if [ -n "$WEBHOOK" ]; then
     P=$(python3 -c 'import json,sys; print(json.dumps({{"embeds":[{{"title":"🩺 Disk health problem on '"$(hostname)"'","description":sys.stdin.buffer.read().decode("utf-8","replace"),"color":15158332}}]}}))' <<< "$TEXT")

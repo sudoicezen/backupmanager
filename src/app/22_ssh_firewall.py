@@ -952,7 +952,12 @@
             return
 
         def do(key: str) -> None:
-            row = next(x for x in rows if x[1] == key)
+            row = preset if preset and preset[1] == key and kind != "ufw" else \
+                next((x for x in rows if x[1] == key), None)
+            if row is None:
+                self._result("Delete a rule", False, "That rule isn't in the list any more — nothing was deleted.")
+                self.refresh_fw_page(False)
+                return
             if kind == "ufw":
                 title, cmd = f"Delete ufw rule {row[1]}?", [["ufw", "--force", "delete", row[1]]]
             else:
@@ -963,7 +968,17 @@
                     os.environ.get("SSH_CONNECTION"):
                 warn = "\n\n[bold red]⚠️ This looks like the SSH rule and you're connected over SSH — deleting it " \
                        "can lock you out.[/bold red]"
-            self._confirm(title, f"{row[2]}{warn}", "Delete Rule", lambda: self._fw_run(f"delete {kind} rule", cmd))
+            def checked(rep: dict) -> None:
+                # ufw deletes by number: read the rules again right before, so a rule added in the meantime (fail2ban,
+                # another admin) can't shift the numbers and make this delete a different rule — the SSH one, say
+                if kind == "ufw" and (row[1], row[2]) not in {(n, t) for n, t in rep.get("ufw_rules") or []}:
+                    self._result("Delete a rule", False, "The rules changed while you were deciding — nothing was "
+                                 "deleted. The page is refreshed; pick the rule again.")
+                    self.refresh_fw_page(False)
+                    return
+                self._fw_run(f"delete {kind} rule", cmd)
+            self._confirm(title, f"{row[2]}{warn}", "Delete Rule",
+                          lambda: self._fw_need(checked, ufw=True) if kind == "ufw" else checked({}))
         if preset:
             do(preset[1])
             return

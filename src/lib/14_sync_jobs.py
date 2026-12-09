@@ -69,7 +69,8 @@ give_back() {
         if [[ "$ROOT_RUN" == 1 && ( "$f" == /var/lib/backupmanager/* || "$f" == /var/log/backupmanager/* || "$f" == /run/backupmanager* ) ]]; then
             continue
         fi
-        chown "$OWNER" "$f" 2>/dev/null
+        # -h: never follow a symlink (a link the user put in place of the file would hand them its target)
+        chown -h "$OWNER" "$f" 2>/dev/null
     done
     return 0
 }
@@ -448,6 +449,7 @@ run_job() {
 POLL_PID=""
 on_exit() {
     [[ -n "$POLL_PID" ]] && kill "$POLL_PID" 2>/dev/null
+    [[ -n "${INW_PID:-}" ]] && kill "$INW_PID" 2>/dev/null
     local KIDS
     KIDS=$(jobs -rp)
     [[ -n "$KIDS" ]] && kill $KIDS 2>/dev/null
@@ -554,23 +556,28 @@ fi
 watch_id() { stat -c '%d:%i' "$1" 2>/dev/null || echo gone; }
 WATCH_IDS=()
 for W in "${WATCH_LOCAL[@]}"; do WATCH_IDS+=("$(watch_id "$W")"); done
+# inotifywait runs on its own (not in a pipeline) so the check below can stop it: when it ends, the loop
+# reading it ends and the script exits non-zero - systemd (Restart=always) then starts a fresh watcher.
+exec 3< <(exec inotifywait -m -r -q -e modify,create,delete,move --exclude '/\.(sync|backupmanager-crumb\.json)$' --format '%w%f' "${WATCH_LOCAL[@]}")
+INW_PID=$!
 (
     while sleep 60; do
+        kill -0 "$INW_PID" 2>/dev/null || exit 0
         for i in "${!WATCH_LOCAL[@]}"; do
             if [[ "$(watch_id "${WATCH_LOCAL[$i]}")" != "${WATCH_IDS[$i]}" ]]; then
                 log_msg "${WATCH_LOCAL[$i]} was unmounted or replaced - restarting the watcher so it sees changes again."
-                kill -TERM $$ 2>/dev/null
+                kill -TERM "$INW_PID" 2>/dev/null
                 exit 0
             fi
         done
     done
 ) &
+WATCHDOG_PID=$!
 
-inotifywait -m -r -q -e modify,create,delete,move --exclude '/\.(sync|backupmanager-crumb\.json)$' --format '%w%f' "${WATCH_LOCAL[@]}" |
-while read -r FIRST_CHANGED; do
+while read -r -u 3 FIRST_CHANGED; do
     log_msg "Change detected ($FIRST_CHANGED). Waiting ${SETTLE_SECONDS}s for it to settle..."
     START=$SECONDS
-    while read -r -t "$SETTLE_SECONDS" _; do
+    while read -r -u 3 -t "$SETTLE_SECONDS" _; do
         if (( SECONDS - START >= MAX_WAIT_SECONDS )); then
             log_msg "Max wait (${MAX_WAIT_SECONDS}s) reached - syncing now."
             break
@@ -578,6 +585,9 @@ while read -r FIRST_CHANGED; do
     done
     run_job 0
 done
+kill "$WATCHDOG_PID" 2>/dev/null
+log_msg "The watcher stopped - exiting so it is started again."
+exit 75
 '''
 
 

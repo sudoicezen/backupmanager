@@ -104,9 +104,12 @@ def save_notify_secrets(d: dict) -> None:
 
 
 def send_notifications(state: dict, title: str, text: str, ok: bool = False, discord: bool = True,
-                       is_success_event: bool = False, source: str = "", detail: str = "") -> list[str]:
+                       is_success_event: bool = False, source: str = "", detail: str = "",
+                       report: dict | None = None) -> list[str]:
     """Send to every configured channel. Returns what went wrong (empty = all fine). 'source' names the part of
-    backupmanager that's reporting (shown as the sender / subject prefix)."""
+    backupmanager that's reporting (shown as the sender / subject prefix). report["sent"] = how many arrived."""
+    report = report if report is not None else {}
+    report["sent"] = 0
     source = source or "backupmanager"
     detail = detail or socket.gethostname()
     tagged = f"[{source}] {title}" if source != "backupmanager" else title
@@ -119,6 +122,7 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
     def post(url: str, data: bytes, headers: dict) -> None:
         req = urllib.request.Request(url, data=data, headers={"User-Agent": "backupmanager", **headers})
         urllib.request.urlopen(req, timeout=20).read()
+        report["sent"] += 1
 
     if discord and default_webhook(state):
         try:
@@ -162,6 +166,7 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
             if cfg.get("smtp_user"):
                 srv.login(cfg["smtp_user"], sec.get("smtp_pass", ""))
             srv.send_message(m)
+            report["sent"] += 1
             srv.quit()
         except Exception as e:
             errors.append(f"email: {e}")
@@ -186,6 +191,8 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
                                    capture_output=True, text=True, timeout=60)
                 if r.returncode != 0:
                     errors.append(f"Apprise: {(r.stderr or r.stdout).strip()[-200:]}")
+                else:
+                    report["sent"] += 1
             except (OSError, subprocess.TimeoutExpired) as e:
                 errors.append(f"Apprise: {e}")
             finally:

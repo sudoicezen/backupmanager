@@ -943,11 +943,21 @@
             # one of them ran on its schedule: the merged plan does too (a paused duplicate mustn't pause all)
             keep["timer_enabled"] = bool(keep.get("timer_enabled", True) or other.get("timer_enabled", True))
             unlock_on = merge_auto_unlock(keep, other)
+            # both plans' pre-backup steps (a database dump…) run before the merged plan
+            have = {_step_key(x) for x in keep.get("pre_steps") or []}
+            for st in other.get("pre_steps") or []:
+                if _step_key(st) not in have:
+                    keep.setdefault("pre_steps", []).append(st)
+                    have.add(_step_key(st))
             ok, msg = install_br_job(keep, None)
+            if ok and keep.get("pre_steps") != before.get("pre_steps"):
+                ok, msg = install_pre_hook("backrest", keep)
+                msg = "" if ok else msg
             if not ok:
                 keep.clear()
                 keep.update(before)
                 install_br_job(keep, None)
+                install_pre_hook("backrest", keep)
                 return False, msg
             if unlock_on:
                 install_limits("backrest", keep)

@@ -497,9 +497,9 @@ def oneway_jobs_from(state: dict, location: str) -> list[str]:
             if j.get("mode", "oneway") == "oneway" and j["source"] == location]
 
 
-def reset_bisync_baselines(state: dict, location: str) -> int:
+def reset_bisync_baselines(state: dict, location: str, errors: list[str] | None = None) -> int:
     """Two-way jobs touching a re-established location rebuild their baseline (--resync never deletes)
-    instead of treating every file missing from it as deleted."""
+    instead of treating every file missing from it as deleted. What couldn't be reset goes into errors."""
     n = 0
     for j in state.get("syncs", []):
         if j.get("mode") != "bisync":
@@ -507,14 +507,23 @@ def reset_bisync_baselines(state: dict, location: str) -> int:
         for d in sync_dests(j):
             if location in (j["source"], d):
                 h = hashlib.md5(f"{j['source']}|{d}".encode()).hexdigest()
-                for suffix in (".init", ".root.init"):
-                    f = sync_run_dirs(j)["bisync"] / f"bisync_{h}{suffix}"
-                    if f.exists():
-                        if os.access(f.parent, os.W_OK):
+                files = [sync_run_dirs(j)["bisync"] / f"bisync_{h}{suffix}" for suffix in (".init", ".root.init")]
+                folder = files[0].parent
+                if not folder.exists() or os.access(folder, os.R_OK | os.W_OK | os.X_OK):
+                    for f in files:
+                        if f.exists():
                             f.unlink(missing_ok=True)
-                        else:   # a root-cron sync's state lives in a root-owned folder
-                            subprocess.run(["sudo", "-n", "rm", "-f", str(f)], capture_output=True)
-                        n += 1
+                            n += 1
+                    continue
+                # a root-cron sync's state lives in a root-owned folder: only root can see and remove it
+                r = subprocess.run(["sudo", "-n", "sh", "-c",
+                                    'n=0; for f; do if [ -e "$f" ]; then rm -f -- "$f" && n=$((n+1)); fi; done; '
+                                    'echo "$n"', "sh", *map(str, files)], capture_output=True, text=True)
+                if r.returncode == 0 and r.stdout.strip().isdigit():
+                    n += int(r.stdout.strip())
+                elif errors is not None:
+                    errors.append(f"{j.get('label') or j['id']}: couldn't reset its two-way baseline (needs sudo) "
+                                  "— run it once with --resync before its next run, or it may carry deletions over")
     return n
 
 
@@ -562,11 +571,27 @@ check_marker() {
 }
 # First sighting of a marker that isn't recorded yet: record it (an empty .sync from an older version
 # gets an id first, so a later `touch .sync` in an empty folder can be told apart from it).
+# Write stdin to a file in a folder the user owns. Running as root, the write is done as that user (OWNER =
+# uid:gid), so a symlink the user put there can never aim root's write at another file.
+bm_owner_write() {
+    if [[ $EUID -eq 0 ]]; then
+        [[ -n "${OWNER:-}" ]] && command -v setpriv >/dev/null 2>&1 || return 1
+        setpriv --reuid="${OWNER%%:*}" --regid="${OWNER##*:}" --clear-groups -- sh -c 'cat > "$1"' sh "$1"
+    else
+        cat > "$1"
+    fi
+}
+bm_owner_mkdir() {
+    if [[ $EUID -eq 0 ]]; then
+        [[ -n "${OWNER:-}" ]] && command -v setpriv >/dev/null 2>&1 || return 1
+        setpriv --reuid="${OWNER%%:*}" --regid="${OWNER##*:}" --clear-groups -- mkdir -p -- "$1"
+    else
+        mkdir -p -- "$1"
+    fi
+}
 pin_marker() {
-    local P="$1" MF="$2" MID="$3" TEXT="$4" PINF NOW CREATED
+    local P="$1" MF="$2" MID="$3" TEXT="$4" PINF NOW CREATED D
     PINF=$(marker_pin_file "$P")
-    # running as root: never write through a symlink (it could point root's write at any file)
-    if [[ $EUID -eq 0 ]] && [[ -L "$PINF" || -L "$MARKER_PIN_DIR" || -L "$MF" ]]; then return 0; fi
     NOW=$(date -Iseconds)
     CREATED=$(marker_field created <<< "$TEXT")
     if [[ -z "$MID" ]]; then
@@ -586,14 +611,19 @@ location=$P"
             printf '%s\n' "$TEXT" | rclone rcat "$MF" 2>/dev/null || return 0
             declare -F give_back >/dev/null && give_back "$RCLONE_CONFIG"
         else
-            { printf '%s\n' "$TEXT" > "$MF"; } 2>/dev/null || return 0
-            declare -F give_back >/dev/null && give_back "$MF"
+            D="${MF%/*}"
+            if [[ $EUID -eq 0 && "$(stat -L -c %u "$D" 2>/dev/null)" == 0 && -z "$(find -L "$D" -maxdepth 0 -perm /022 2>/dev/null)" ]]; then
+                # a folder only root can write to: nobody else can have put a link there
+                [[ -L "$MF" ]] && return 0
+                { printf '%s\n' "$TEXT" > "$MF"; } 2>/dev/null || return 0
+            else
+                printf '%s\n' "$TEXT" | bm_owner_write "$MF" 2>/dev/null || return 0
+            fi
         fi
     fi
-    mkdir -p "$MARKER_PIN_DIR" 2>/dev/null || return 0
-    { printf 'id=%s\ncreated=%s\ngeneration=1\nhost=%s\nlocation=%s\npinned=%s\n' \
-        "$MID" "${CREATED:-$NOW}" "$(hostname)" "$P" "$NOW" > "$PINF"; } 2>/dev/null
-    declare -F give_back >/dev/null && give_back "$MARKER_PIN_DIR" "$PINF"
+    bm_owner_mkdir "$MARKER_PIN_DIR" 2>/dev/null || return 0
+    printf 'id=%s\ncreated=%s\ngeneration=1\nhost=%s\nlocation=%s\npinned=%s\n' \
+        "$MID" "${CREATED:-$NOW}" "$(hostname)" "$P" "$NOW" | bm_owner_write "$PINF" 2>/dev/null
     return 0
 }
 """
@@ -880,19 +910,21 @@ def opposing_sync_problem(res: dict, syncs: list[dict], mounts: list[dict], edit
     """Two syncs pointing in opposite directions over the same folders (A→B and B→A, or a mirror next to a two-way
     sync of the same pair): each run deletes or overwrites what the other just brought over."""
     mode = res.get("mode", "oneway")
-    if mode == "copy":
-        return None
     ep = lambda loc: resolve_sync_endpoint(loc, mounts)  # noqa: E731
     def meets(a: str, b: str) -> bool:
         x, y = ep(a), ep(b)
         return x[0] == y[0] and _paths_overlap(x[1], y[1])
     for j in syncs:
-        if j is editing or j.get("mode", "oneway") == "copy":
+        jmode = j.get("mode", "oneway")
+        # two copies never delete anything; a copy against a mirror going the other way does lose files (the
+        # mirror deletes what's new on its side before the copy brings it over)
+        if j is editing or (jmode == "copy" and mode == "copy"):
             continue
+        any_copy = "copy" in (jmode, mode)
         for d in sync_dests(res):
             for jd in sync_dests(j):
                 forward = meets(res["source"], jd) and meets(d, j["source"])           # A→B and B→A
-                same_pair = j.get("mode") == "bisync" or mode == "bisync"
+                same_pair = (jmode == "bisync" or mode == "bisync") and not any_copy
                 same_pair = same_pair and meets(res["source"], j["source"]) and meets(d, jd)
                 if forward or same_pair:
                     name = j.get("label") or j["id"]

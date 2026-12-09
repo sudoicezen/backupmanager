@@ -46,6 +46,8 @@ def debug_note(cmd, rc: int, out: str = "") -> None:
 class Redactor:
     """Takes everything personal out of text, replacing it with consistent placeholders (the same bucket is
     'bucket-1' everywhere), so the report still shows what's the same and what's different."""
+    OWN_WORDS = {"hidden", "secret", "login", "ip", "email", "domain", "bucket", "remote", "name", "user",
+                 "ssh-public-key", "discord-webhook"}
     KEEP_DOMAINS = {"github.com", "githubusercontent.com", "rclone.org", "restic.net", "backblazeb2.com",
                     "amazonaws.com", "localhost", "example.com", "hc-ping.com", "ntfy.sh", "debian.org", "ubuntu.com"}
 
@@ -89,17 +91,22 @@ class Redactor:
         t = re.sub(r"https://(?:\w+\.)?discord(?:app)?\.com/api/webhooks/\S+", "<discord-webhook>", t)
         t = re.sub(r"(?i)(https?|rest|s3|ftp|sftp|smb|webdav)://([^/\s:@]+):([^@\s/]+)@", r"\1://<login>@", t)
         # key=value, key: value and JSON-style "key": "value"
-        t = re.sub(r"(?i)\b(password|passwd|pass|secret|token|api[_-]?key|access[_-]?key|account[_-]?(?:id|key)|key)"
-                   r"(['\"]?\s*[=:]\s*)(['\"]?)[^\s'\"]{3,}", r"\1\2\3<hidden>", t)
+        # key=value, key: value and JSON-style "key": "value" — also with a prefix / suffix on the key
+        # (password2=, secret_access_key =, RCLONE_CONFIG_NAS_PASS=, client_secret: …)
+        t = re.sub(r"(?i)(?<![A-Za-z0-9])([\w-]*?(?:password|passwd|pass|secret|token|api[_-]?key|access[_-]?key|"
+                   r"account[_-]?(?:id|key)|key)\w*)(['\"]?\s*[=:]\s*)(['\"]?)[^\s'\"]{3,}", r"\1\2\3<hidden>", t)
         t = re.sub(r"(?i)\b(AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|B2_ACCOUNT_KEY|B2_ACCOUNT_ID|RESTIC_PASSWORD|"
-                   r"BORG_PASSPHRASE|KOPIA_PASSWORD|RCLONE_CONFIG_PASS|AZURE_ACCOUNT_KEY)=(?:'[^']*'|\"[^\"]*\"|\S+)",
-                   r"\1=<hidden>", t)
+                   r"BORG_PASSPHRASE|KOPIA_PASSWORD|RCLONE_CONFIG_PASS|AZURE_ACCOUNT_KEY)(\s*[=:]\s*)"
+                   r"(?:'[^']*'|\"[^\"]*\"|\S+)", r"\1\2<hidden>", t)
+        t = re.sub(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}", r"\1 <hidden>", t)
         t = re.sub(r"\b[A-Za-z0-9+/_=-]{32,}\b", "<secret>", t)
         t = re.sub(r"\bssh-(?:ed25519|rsa|ecdsa)[^\n]*", "<ssh-public-key>", t)
         t = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b", lambda m: self.ph("email", m.group(0)), t)
         t = re.sub(r"(?<![<\w])([A-Za-z_][\w.-]{0,31})@(?=[\w<\[])", "<login>@", t)   # user@host in addresses
         # where things are: addresses, names, buckets
-        t = re.sub(r"(?<![\w:])[0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:]*(?![\w:])", self._ipv6, t)
+        # bounded groups (no runaway backtracking on long hex:colon runs); an IPv4 tail (::ffff:10.1.2.3) included
+        t = re.sub(r"(?<![\w:.])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f]{0,4})(?![\w:])",
+                   self._ipv6, t)
         t = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
                    lambda m: m.group(0) if m.group(0).startswith(("127.", "0.")) else self.ph("ip", m.group(0)), t)
         t = re.sub(r"(?i)\b([a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|de|uk|us|ca|eu|cloud|dev|app|me|"
@@ -114,8 +121,12 @@ class Redactor:
             if len(r) >= 2:
                 t = re.sub(rf"(?<![\w/-]){re.escape(r)}(?=:)", self.ph("remote", r), t)
         for w in sorted(self.words, key=len, reverse=True):
-            t = re.sub(re.escape(w), self.ph("name", w) if w not in (getpass_user(),) else "<user>", t,
-                       flags=re.IGNORECASE)
+            if w.lower() in self.OWN_WORDS:   # would break this report's own <placeholders>
+                continue
+            # whole words only: an alias "backup" mustn't turn backupmanager into <name-1>manager
+            # (a "-" or "_" still counts as a break: host names inside unit names stay hidden)
+            t = re.sub(rf"(?<![A-Za-z0-9]){re.escape(w)}(?![A-Za-z0-9])", self.ph("name", w) if w not in (getpass_user(),)
+                       else "<user>", t, flags=re.IGNORECASE)
         return t
 
 
@@ -461,6 +472,9 @@ def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
            if k not in ("extra_repos", "check", "drill", "restore_pref", "pre_steps")}
     new.update({"name": name, "repo": r["repo"], "password_file": r.get("password_file") or job.get("password_file", ""),
                 "import_existing": True, "extra_repos": []})
+    # the first destination's login file and append-only flag belong to that repository, not to this one
+    new.pop("env_file", None)
+    new.pop("append_only", None)
     for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_last", "append_only", "env_file"):
         if k in r:
             new[k] = r[k]

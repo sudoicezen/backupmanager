@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.08.85"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.09.86"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -4567,7 +4567,22 @@ def ssh_ports() -> list[str]:
     ports: list[str] = []
     rc, out = _sudo_out("sshd", "-T")
     if rc == 0:
-        ports += re.findall(r"(?m)^port\s+(\d+)", out)
+        # a ListenAddress with its own port wins over Port (sshd -T still prints "port 22" then)
+        listen = re.findall(r"(?m)^listenaddress\s+\S*:(\d+)\s*$", out)
+        ports += listen or re.findall(r"(?m)^port\s+(\d+)", out)
+    # what really listens: sshd itself, or systemd for it (ssh.socket, e.g. Ubuntu 22.10+)
+    rc, out = _sudo_out("ss", "-Hltnp")
+    if rc == 0:
+        for ln in out.splitlines():
+            f = ln.split()
+            if len(f) >= 4 and '"sshd' in ln:
+                m = re.search(r":(\d+)$", f[3])
+                if m:
+                    ports.append(m.group(1))
+    for unit in ("ssh.socket", "sshd.socket"):
+        rc, out = _run_quiet(["systemctl", "show", unit, "-p", "Listen", "-p", "ActiveState"], timeout=10)
+        if rc == 0 and "ActiveState=active" in out:
+            ports += re.findall(r":(\d+) \(Stream\)", out)
     conn = (os.environ.get("SSH_CONNECTION") or "").split()
     if len(conn) == 4 and conn[3].isdigit():
         ports.append(conn[3])
@@ -7345,7 +7360,8 @@ give_back() {
         if [[ "$ROOT_RUN" == 1 && ( "$f" == /var/lib/backupmanager/* || "$f" == /var/log/backupmanager/* || "$f" == /run/backupmanager* ) ]]; then
             continue
         fi
-        chown "$OWNER" "$f" 2>/dev/null
+        # -h: never follow a symlink (a link the user put in place of the file would hand them its target)
+        chown -h "$OWNER" "$f" 2>/dev/null
     done
     return 0
 }
@@ -7724,6 +7740,7 @@ run_job() {
 POLL_PID=""
 on_exit() {
     [[ -n "$POLL_PID" ]] && kill "$POLL_PID" 2>/dev/null
+    [[ -n "${INW_PID:-}" ]] && kill "$INW_PID" 2>/dev/null
     local KIDS
     KIDS=$(jobs -rp)
     [[ -n "$KIDS" ]] && kill $KIDS 2>/dev/null
@@ -7830,23 +7847,28 @@ fi
 watch_id() { stat -c '%d:%i' "$1" 2>/dev/null || echo gone; }
 WATCH_IDS=()
 for W in "${WATCH_LOCAL[@]}"; do WATCH_IDS+=("$(watch_id "$W")"); done
+# inotifywait runs on its own (not in a pipeline) so the check below can stop it: when it ends, the loop
+# reading it ends and the script exits non-zero - systemd (Restart=always) then starts a fresh watcher.
+exec 3< <(exec inotifywait -m -r -q -e modify,create,delete,move --exclude '/\.(sync|backupmanager-crumb\.json)$' --format '%w%f' "${WATCH_LOCAL[@]}")
+INW_PID=$!
 (
     while sleep 60; do
+        kill -0 "$INW_PID" 2>/dev/null || exit 0
         for i in "${!WATCH_LOCAL[@]}"; do
             if [[ "$(watch_id "${WATCH_LOCAL[$i]}")" != "${WATCH_IDS[$i]}" ]]; then
                 log_msg "${WATCH_LOCAL[$i]} was unmounted or replaced - restarting the watcher so it sees changes again."
-                kill -TERM $$ 2>/dev/null
+                kill -TERM "$INW_PID" 2>/dev/null
                 exit 0
             fi
         done
     done
 ) &
+WATCHDOG_PID=$!
 
-inotifywait -m -r -q -e modify,create,delete,move --exclude '/\.(sync|backupmanager-crumb\.json)$' --format '%w%f' "${WATCH_LOCAL[@]}" |
-while read -r FIRST_CHANGED; do
+while read -r -u 3 FIRST_CHANGED; do
     log_msg "Change detected ($FIRST_CHANGED). Waiting ${SETTLE_SECONDS}s for it to settle..."
     START=$SECONDS
-    while read -r -t "$SETTLE_SECONDS" _; do
+    while read -r -u 3 -t "$SETTLE_SECONDS" _; do
         if (( SECONDS - START >= MAX_WAIT_SECONDS )); then
             log_msg "Max wait (${MAX_WAIT_SECONDS}s) reached - syncing now."
             break
@@ -7854,6 +7876,9 @@ while read -r FIRST_CHANGED; do
     done
     run_job 0
 done
+kill "$WATCHDOG_PID" 2>/dev/null
+log_msg "The watcher stopped - exiting so it is started again."
+exit 75
 '''
 
 
@@ -8887,9 +8912,9 @@ def oneway_jobs_from(state: dict, location: str) -> list[str]:
             if j.get("mode", "oneway") == "oneway" and j["source"] == location]
 
 
-def reset_bisync_baselines(state: dict, location: str) -> int:
+def reset_bisync_baselines(state: dict, location: str, errors: list[str] | None = None) -> int:
     """Two-way jobs touching a re-established location rebuild their baseline (--resync never deletes)
-    instead of treating every file missing from it as deleted."""
+    instead of treating every file missing from it as deleted. What couldn't be reset goes into errors."""
     n = 0
     for j in state.get("syncs", []):
         if j.get("mode") != "bisync":
@@ -8897,14 +8922,23 @@ def reset_bisync_baselines(state: dict, location: str) -> int:
         for d in sync_dests(j):
             if location in (j["source"], d):
                 h = hashlib.md5(f"{j['source']}|{d}".encode()).hexdigest()
-                for suffix in (".init", ".root.init"):
-                    f = sync_run_dirs(j)["bisync"] / f"bisync_{h}{suffix}"
-                    if f.exists():
-                        if os.access(f.parent, os.W_OK):
+                files = [sync_run_dirs(j)["bisync"] / f"bisync_{h}{suffix}" for suffix in (".init", ".root.init")]
+                folder = files[0].parent
+                if not folder.exists() or os.access(folder, os.R_OK | os.W_OK | os.X_OK):
+                    for f in files:
+                        if f.exists():
                             f.unlink(missing_ok=True)
-                        else:   # a root-cron sync's state lives in a root-owned folder
-                            subprocess.run(["sudo", "-n", "rm", "-f", str(f)], capture_output=True)
-                        n += 1
+                            n += 1
+                    continue
+                # a root-cron sync's state lives in a root-owned folder: only root can see and remove it
+                r = subprocess.run(["sudo", "-n", "sh", "-c",
+                                    'n=0; for f; do if [ -e "$f" ]; then rm -f -- "$f" && n=$((n+1)); fi; done; '
+                                    'echo "$n"', "sh", *map(str, files)], capture_output=True, text=True)
+                if r.returncode == 0 and r.stdout.strip().isdigit():
+                    n += int(r.stdout.strip())
+                elif errors is not None:
+                    errors.append(f"{j.get('label') or j['id']}: couldn't reset its two-way baseline (needs sudo) "
+                                  "— run it once with --resync before its next run, or it may carry deletions over")
     return n
 
 
@@ -8952,11 +8986,27 @@ check_marker() {
 }
 # First sighting of a marker that isn't recorded yet: record it (an empty .sync from an older version
 # gets an id first, so a later `touch .sync` in an empty folder can be told apart from it).
+# Write stdin to a file in a folder the user owns. Running as root, the write is done as that user (OWNER =
+# uid:gid), so a symlink the user put there can never aim root's write at another file.
+bm_owner_write() {
+    if [[ $EUID -eq 0 ]]; then
+        [[ -n "${OWNER:-}" ]] && command -v setpriv >/dev/null 2>&1 || return 1
+        setpriv --reuid="${OWNER%%:*}" --regid="${OWNER##*:}" --clear-groups -- sh -c 'cat > "$1"' sh "$1"
+    else
+        cat > "$1"
+    fi
+}
+bm_owner_mkdir() {
+    if [[ $EUID -eq 0 ]]; then
+        [[ -n "${OWNER:-}" ]] && command -v setpriv >/dev/null 2>&1 || return 1
+        setpriv --reuid="${OWNER%%:*}" --regid="${OWNER##*:}" --clear-groups -- mkdir -p -- "$1"
+    else
+        mkdir -p -- "$1"
+    fi
+}
 pin_marker() {
-    local P="$1" MF="$2" MID="$3" TEXT="$4" PINF NOW CREATED
+    local P="$1" MF="$2" MID="$3" TEXT="$4" PINF NOW CREATED D
     PINF=$(marker_pin_file "$P")
-    # running as root: never write through a symlink (it could point root's write at any file)
-    if [[ $EUID -eq 0 ]] && [[ -L "$PINF" || -L "$MARKER_PIN_DIR" || -L "$MF" ]]; then return 0; fi
     NOW=$(date -Iseconds)
     CREATED=$(marker_field created <<< "$TEXT")
     if [[ -z "$MID" ]]; then
@@ -8976,14 +9026,19 @@ location=$P"
             printf '%s\n' "$TEXT" | rclone rcat "$MF" 2>/dev/null || return 0
             declare -F give_back >/dev/null && give_back "$RCLONE_CONFIG"
         else
-            { printf '%s\n' "$TEXT" > "$MF"; } 2>/dev/null || return 0
-            declare -F give_back >/dev/null && give_back "$MF"
+            D="${MF%/*}"
+            if [[ $EUID -eq 0 && "$(stat -L -c %u "$D" 2>/dev/null)" == 0 && -z "$(find -L "$D" -maxdepth 0 -perm /022 2>/dev/null)" ]]; then
+                # a folder only root can write to: nobody else can have put a link there
+                [[ -L "$MF" ]] && return 0
+                { printf '%s\n' "$TEXT" > "$MF"; } 2>/dev/null || return 0
+            else
+                printf '%s\n' "$TEXT" | bm_owner_write "$MF" 2>/dev/null || return 0
+            fi
         fi
     fi
-    mkdir -p "$MARKER_PIN_DIR" 2>/dev/null || return 0
-    { printf 'id=%s\ncreated=%s\ngeneration=1\nhost=%s\nlocation=%s\npinned=%s\n' \
-        "$MID" "${CREATED:-$NOW}" "$(hostname)" "$P" "$NOW" > "$PINF"; } 2>/dev/null
-    declare -F give_back >/dev/null && give_back "$MARKER_PIN_DIR" "$PINF"
+    bm_owner_mkdir "$MARKER_PIN_DIR" 2>/dev/null || return 0
+    printf 'id=%s\ncreated=%s\ngeneration=1\nhost=%s\nlocation=%s\npinned=%s\n' \
+        "$MID" "${CREATED:-$NOW}" "$(hostname)" "$P" "$NOW" | bm_owner_write "$PINF" 2>/dev/null
     return 0
 }
 """
@@ -9270,19 +9325,21 @@ def opposing_sync_problem(res: dict, syncs: list[dict], mounts: list[dict], edit
     """Two syncs pointing in opposite directions over the same folders (A→B and B→A, or a mirror next to a two-way
     sync of the same pair): each run deletes or overwrites what the other just brought over."""
     mode = res.get("mode", "oneway")
-    if mode == "copy":
-        return None
     ep = lambda loc: resolve_sync_endpoint(loc, mounts)  # noqa: E731
     def meets(a: str, b: str) -> bool:
         x, y = ep(a), ep(b)
         return x[0] == y[0] and _paths_overlap(x[1], y[1])
     for j in syncs:
-        if j is editing or j.get("mode", "oneway") == "copy":
+        jmode = j.get("mode", "oneway")
+        # two copies never delete anything; a copy against a mirror going the other way does lose files (the
+        # mirror deletes what's new on its side before the copy brings it over)
+        if j is editing or (jmode == "copy" and mode == "copy"):
             continue
+        any_copy = "copy" in (jmode, mode)
         for d in sync_dests(res):
             for jd in sync_dests(j):
                 forward = meets(res["source"], jd) and meets(d, j["source"])           # A→B and B→A
-                same_pair = j.get("mode") == "bisync" or mode == "bisync"
+                same_pair = (jmode == "bisync" or mode == "bisync") and not any_copy
                 same_pair = same_pair and meets(res["source"], j["source"]) and meets(d, jd)
                 if forward or same_pair:
                     name = j.get("label") or j["id"]
@@ -12243,21 +12300,35 @@ zfs list -H -t snapshot -o name -s creation -d 1 "$SRC" | grep "@{REP_PREFIX}-" 
 mkdir -p "$SNAPDIR"
 btrfs subvolume snapshot -r "$SRC" "$SNAPDIR/$NOW" >/dev/null || fail "couldn't snapshot $SRC"
 sync
-# the newest snapshot that is on BOTH machines (a run that failed leaves one here that never got there —
-# using that one as the base would force a full copy)
-THERE=$("${{R[@]}}" "ls -1 $DST" 2>/dev/null | grep "^{REP_PREFIX}-")
-PREV=$(ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" | sort | grep -v "^$NOW$" | grep -Fxf <(printf '%s\n' "$THERE") | tail -1)
+# the newest snapshot that is on BOTH machines and was received completely (a run that failed or was killed
+# can leave one here that never got there, or a half-received one there; using either as the base breaks every
+# later run). Completed sends are listed in .sent-ok; older setups without that list trust the names.
+QDST=$(printf '%q' "$DST")
+OKLIST="$SNAPDIR/.sent-ok"
+cleanup_failed() {{
+    "${{R[@]}}" "{rs}btrfs subvolume delete $QDST/$NOW" >/dev/null 2>&1
+    btrfs subvolume delete "$SNAPDIR/$NOW" >/dev/null 2>&1
+}}
+THERE=$("${{R[@]}}" "ls -1 $QDST" 2>/dev/null | grep "^{REP_PREFIX}-")
+PREV=$(ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" | sort | grep -v "^$NOW$" | grep -Fxf <(printf '%s\\n' "$THERE") |
+       {{ if [ -f "$OKLIST" ]; then grep -Fxf "$OKLIST"; else cat; fi; }} | tail -1)
 if [ -n "$PREV" ]; then
     echo "incremental: $PREV → $NOW"
-    btrfs send -q -p "$SNAPDIR/$PREV" "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $DST" || fail "send/receive failed"
+    btrfs send -q -p "$SNAPDIR/$PREV" "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}
 else
     echo "full copy of $NOW"
-    btrfs send -q "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $DST" || fail "send/receive failed"
+    btrfs send -q "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}
 fi
+echo "$NOW" >> "$OKLIST"
 ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" | sort | head -n -"$KEEP" | \\
     while read -r s; do btrfs subvolume delete -c "$SNAPDIR/$s" >/dev/null; done
-"${{R[@]}}" "ls -1 $DST | grep '^{REP_PREFIX}-' | sort | head -n -$KEEP | \\
-    while read -r s; do {rs}btrfs subvolume delete $DST/\\$s >/dev/null; done" || echo "(couldn't prune on {job['host']})"
+# forget the ones pruned here
+if ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" > "$OKLIST.new"; then
+    grep -Fxf "$OKLIST.new" "$OKLIST" > "$OKLIST.tmp"; mv -f "$OKLIST.tmp" "$OKLIST"
+fi
+rm -f "$OKLIST.new"
+"${{R[@]}}" "ls -1 $QDST | grep '^{REP_PREFIX}-' | sort | head -n -$KEEP | \\
+    while read -r s; do {rs}btrfs subvolume delete $QDST/\\$s >/dev/null; done" || echo "(couldn't prune on {job['host']})"
 """
     return head + body + 'echo "=== done: $NOW is on the other machine"\n'
 
@@ -17588,9 +17659,12 @@ def save_notify_secrets(d: dict) -> None:
 
 
 def send_notifications(state: dict, title: str, text: str, ok: bool = False, discord: bool = True,
-                       is_success_event: bool = False, source: str = "", detail: str = "") -> list[str]:
+                       is_success_event: bool = False, source: str = "", detail: str = "",
+                       report: dict | None = None) -> list[str]:
     """Send to every configured channel. Returns what went wrong (empty = all fine). 'source' names the part of
-    backupmanager that's reporting (shown as the sender / subject prefix)."""
+    backupmanager that's reporting (shown as the sender / subject prefix). report["sent"] = how many arrived."""
+    report = report if report is not None else {}
+    report["sent"] = 0
     source = source or "backupmanager"
     detail = detail or socket.gethostname()
     tagged = f"[{source}] {title}" if source != "backupmanager" else title
@@ -17603,6 +17677,7 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
     def post(url: str, data: bytes, headers: dict) -> None:
         req = urllib.request.Request(url, data=data, headers={"User-Agent": "backupmanager", **headers})
         urllib.request.urlopen(req, timeout=20).read()
+        report["sent"] += 1
 
     if discord and default_webhook(state):
         try:
@@ -17646,6 +17721,7 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
             if cfg.get("smtp_user"):
                 srv.login(cfg["smtp_user"], sec.get("smtp_pass", ""))
             srv.send_message(m)
+            report["sent"] += 1
             srv.quit()
         except Exception as e:
             errors.append(f"email: {e}")
@@ -17670,6 +17746,8 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
                                    capture_output=True, text=True, timeout=60)
                 if r.returncode != 0:
                     errors.append(f"Apprise: {(r.stderr or r.stdout).strip()[-200:]}")
+                else:
+                    report["sent"] += 1
             except (OSError, subprocess.TimeoutExpired) as e:
                 errors.append(f"Apprise: {e}")
             finally:
@@ -18456,9 +18534,9 @@ TEXT=$(printf '%s\\n' "${{MSG[@]}}" | head -c 1800)
 SENT=0
 # email / ntfy / other services set up on the Notifications page (as you, like every other alert)
 if [ -f {shlex.quote(str(CFGBAK_JOB_BIN))} ] && id -u {shlex.quote(_dh_user())} >/dev/null 2>&1; then
-    sudo -u {shlex.quote(_dh_user())} -H env BM_CHECKIN=0 {shlex.quote(_dh_py())} {shlex.quote(str(CFGBAK_JOB_BIN))} --notify \\
-        "🩺 Disk health problem on $(hostname)" 15158332 "$TEXT" "Disk health" "$(hostname)" >/dev/null 2>&1
-    [ -z "$WEBHOOK" ] && SENT=1   # no Discord: email / ntfy is all there is (it can't tell us whether it arrived)
+    # exit 0 only when at least one of them really got it (none set up, or all failed: exit 3)
+    sudo -u {shlex.quote(_dh_user())} -H env BM_CHECKIN=0 BM_NOTIFY_STRICT=1 {shlex.quote(_dh_py())} {shlex.quote(str(CFGBAK_JOB_BIN))} --notify \\
+        "🩺 Disk health problem on $(hostname)" 15158332 "$TEXT" "Disk health" "$(hostname)" >/dev/null 2>&1 && SENT=1
 fi
 if [ -n "$WEBHOOK" ]; then
     P=$(python3 -c 'import json,sys; print(json.dumps({{"embeds":[{{"title":"🩺 Disk health problem on '"$(hostname)"'","description":sys.stdin.buffer.read().decode("utf-8","replace"),"color":15158332}}]}}))' <<< "$TEXT")
@@ -26360,6 +26438,8 @@ def debug_note(cmd, rc: int, out: str = "") -> None:
 class Redactor:
     """Takes everything personal out of text, replacing it with consistent placeholders (the same bucket is
     'bucket-1' everywhere), so the report still shows what's the same and what's different."""
+    OWN_WORDS = {"hidden", "secret", "login", "ip", "email", "domain", "bucket", "remote", "name", "user",
+                 "ssh-public-key", "discord-webhook"}
     KEEP_DOMAINS = {"github.com", "githubusercontent.com", "rclone.org", "restic.net", "backblazeb2.com",
                     "amazonaws.com", "localhost", "example.com", "hc-ping.com", "ntfy.sh", "debian.org", "ubuntu.com"}
 
@@ -26403,17 +26483,22 @@ class Redactor:
         t = re.sub(r"https://(?:\w+\.)?discord(?:app)?\.com/api/webhooks/\S+", "<discord-webhook>", t)
         t = re.sub(r"(?i)(https?|rest|s3|ftp|sftp|smb|webdav)://([^/\s:@]+):([^@\s/]+)@", r"\1://<login>@", t)
         # key=value, key: value and JSON-style "key": "value"
-        t = re.sub(r"(?i)\b(password|passwd|pass|secret|token|api[_-]?key|access[_-]?key|account[_-]?(?:id|key)|key)"
-                   r"(['\"]?\s*[=:]\s*)(['\"]?)[^\s'\"]{3,}", r"\1\2\3<hidden>", t)
+        # key=value, key: value and JSON-style "key": "value" — also with a prefix / suffix on the key
+        # (password2=, secret_access_key =, RCLONE_CONFIG_NAS_PASS=, client_secret: …)
+        t = re.sub(r"(?i)(?<![A-Za-z0-9])([\w-]*?(?:password|passwd|pass|secret|token|api[_-]?key|access[_-]?key|"
+                   r"account[_-]?(?:id|key)|key)\w*)(['\"]?\s*[=:]\s*)(['\"]?)[^\s'\"]{3,}", r"\1\2\3<hidden>", t)
         t = re.sub(r"(?i)\b(AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|B2_ACCOUNT_KEY|B2_ACCOUNT_ID|RESTIC_PASSWORD|"
-                   r"BORG_PASSPHRASE|KOPIA_PASSWORD|RCLONE_CONFIG_PASS|AZURE_ACCOUNT_KEY)=(?:'[^']*'|\"[^\"]*\"|\S+)",
-                   r"\1=<hidden>", t)
+                   r"BORG_PASSPHRASE|KOPIA_PASSWORD|RCLONE_CONFIG_PASS|AZURE_ACCOUNT_KEY)(\s*[=:]\s*)"
+                   r"(?:'[^']*'|\"[^\"]*\"|\S+)", r"\1\2<hidden>", t)
+        t = re.sub(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}", r"\1 <hidden>", t)
         t = re.sub(r"\b[A-Za-z0-9+/_=-]{32,}\b", "<secret>", t)
         t = re.sub(r"\bssh-(?:ed25519|rsa|ecdsa)[^\n]*", "<ssh-public-key>", t)
         t = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b", lambda m: self.ph("email", m.group(0)), t)
         t = re.sub(r"(?<![<\w])([A-Za-z_][\w.-]{0,31})@(?=[\w<\[])", "<login>@", t)   # user@host in addresses
         # where things are: addresses, names, buckets
-        t = re.sub(r"(?<![\w:])[0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:]*(?![\w:])", self._ipv6, t)
+        # bounded groups (no runaway backtracking on long hex:colon runs); an IPv4 tail (::ffff:10.1.2.3) included
+        t = re.sub(r"(?<![\w:.])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f]{0,4})(?![\w:])",
+                   self._ipv6, t)
         t = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
                    lambda m: m.group(0) if m.group(0).startswith(("127.", "0.")) else self.ph("ip", m.group(0)), t)
         t = re.sub(r"(?i)\b([a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|de|uk|us|ca|eu|cloud|dev|app|me|"
@@ -26428,8 +26513,12 @@ class Redactor:
             if len(r) >= 2:
                 t = re.sub(rf"(?<![\w/-]){re.escape(r)}(?=:)", self.ph("remote", r), t)
         for w in sorted(self.words, key=len, reverse=True):
-            t = re.sub(re.escape(w), self.ph("name", w) if w not in (getpass_user(),) else "<user>", t,
-                       flags=re.IGNORECASE)
+            if w.lower() in self.OWN_WORDS:   # would break this report's own <placeholders>
+                continue
+            # whole words only: an alias "backup" mustn't turn backupmanager into <name-1>manager
+            # (a "-" or "_" still counts as a break: host names inside unit names stay hidden)
+            t = re.sub(rf"(?<![A-Za-z0-9]){re.escape(w)}(?![A-Za-z0-9])", self.ph("name", w) if w not in (getpass_user(),)
+                       else "<user>", t, flags=re.IGNORECASE)
         return t
 
 
@@ -26775,6 +26864,9 @@ def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
            if k not in ("extra_repos", "check", "drill", "restore_pref", "pre_steps")}
     new.update({"name": name, "repo": r["repo"], "password_file": r.get("password_file") or job.get("password_file", ""),
                 "import_existing": True, "extra_repos": []})
+    # the first destination's login file and append-only flag belong to that repository, not to this one
+    new.pop("env_file", None)
+    new.pop("append_only", None)
     for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_last", "append_only", "env_file"):
         if k in r:
             new[k] = r[k]
@@ -30296,8 +30388,10 @@ class BackupManagerApp(App):
         if problem:
             return problem
         if res.get("mode", "oneway") in ("oneway", "copy"):
+            # (only while Path 2 stays the same too: a new Path 2 full of files would be emptied by the first run)
             same = editing is not None and editing.get("source") == res["source"] and \
-                editing.get("mode", "oneway") == res.get("mode", "oneway")
+                editing.get("mode", "oneway") == res.get("mode", "oneway") and \
+                set(sync_dests(editing)) == set(sync_dests(res))
             # a job you already run with an empty Path 1 (an inbox that gets emptied) isn't stopped from being edited
             why = sync_source_problem(res["source"], "copy" if same else res.get("mode", "oneway"))
             if why:
@@ -30444,6 +30538,10 @@ class BackupManagerApp(App):
 
         def handle(chosen: list[tuple[str, bool]] | None) -> None:
             if chosen:
+                locs = {loc for loc, _m in chosen}
+                if any(j.get("mode") == "bisync" and j.get("trigger") == "cron-root"
+                       and locs & {j["source"], *sync_dests(j)} for j in self.state.get("syncs", [])):
+                    self._prime_sudo()   # a root job's baseline lives in a root-only folder
                 self.set_status(f"⏳ Re-establishing {len(chosen)} .sync marker(s)…")
                 self._reestablish_worker(chosen)
 
@@ -30459,7 +30557,7 @@ class BackupManagerApp(App):
                 ok, err = reestablish_marker(loc, self.state.get("mounts", []), allow_moved=allow_moved)
             if ok:
                 done.append(loc)
-                baselines += reset_bisync_baselines(self.state, loc)
+                baselines += reset_bisync_baselines(self.state, loc, errs)
             else:
                 errs.append(f"{loc}: {err}")
         self.call_from_thread(self._reestablished, done, errs, baselines)
@@ -31527,6 +31625,10 @@ class BackupManagerApp(App):
             # checks, drills, crumbs, markers…) and the timer as it was; only what the editor shows changes.
             job_entry = {**json.loads(json.dumps(previous)), **job_entry,
                          "timer_enabled": previous.get("timer_enabled", True)}
+            if previous.get("repo") != res["repo"]:
+                # a new main location: the old one's login file and append-only flag don't belong to it
+                job_entry.pop("env_file", None)
+                job_entry.pop("append_only", None)
         if "auto_unlock" in res:
             lim = job_entry.setdefault("limits", {})
             if bool(lim.get("auto_unlock")) != bool(res["auto_unlock"]):
@@ -37327,11 +37429,21 @@ class BackupManagerApp(App):
             # one of them ran on its schedule: the merged plan does too (a paused duplicate mustn't pause all)
             keep["timer_enabled"] = bool(keep.get("timer_enabled", True) or other.get("timer_enabled", True))
             unlock_on = merge_auto_unlock(keep, other)
+            # both plans' pre-backup steps (a database dump…) run before the merged plan
+            have = {_step_key(x) for x in keep.get("pre_steps") or []}
+            for st in other.get("pre_steps") or []:
+                if _step_key(st) not in have:
+                    keep.setdefault("pre_steps", []).append(st)
+                    have.add(_step_key(st))
             ok, msg = install_br_job(keep, None)
+            if ok and keep.get("pre_steps") != before.get("pre_steps"):
+                ok, msg = install_pre_hook("backrest", keep)
+                msg = "" if ok else msg
             if not ok:
                 keep.clear()
                 keep.update(before)
                 install_br_job(keep, None)
+                install_pre_hook("backrest", keep)
                 return False, msg
             if unlock_on:
                 install_limits("backrest", keep)
@@ -39796,7 +39908,13 @@ class BackupManagerApp(App):
             self.set_status("🐞 Writing the debug report…")
 
             def w() -> None:
-                txt = debug_report(self.state, extra, root)
+                try:
+                    txt = debug_report(self.state, extra, root)
+                except Exception as e:  # noqa: BLE001 — a report problem must never close the app
+                    self.call_from_thread(self._result, "🐞 Debug report", False,
+                                          f"The report couldn't be made: {type(e).__name__}: {e}")
+                    self.call_from_thread(self.set_status, "🐞 The debug report failed.")
+                    return
                 f = Path.home() / f"backupmanager-debug-{time.strftime('%Y-%m-%d_%H%M')}.txt"
                 fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(fd, "w") as fh:
@@ -42811,7 +42929,12 @@ class BackupManagerApp(App):
             return
 
         def do(key: str) -> None:
-            row = next(x for x in rows if x[1] == key)
+            row = preset if preset and preset[1] == key and kind != "ufw" else \
+                next((x for x in rows if x[1] == key), None)
+            if row is None:
+                self._result("Delete a rule", False, "That rule isn't in the list any more — nothing was deleted.")
+                self.refresh_fw_page(False)
+                return
             if kind == "ufw":
                 title, cmd = f"Delete ufw rule {row[1]}?", [["ufw", "--force", "delete", row[1]]]
             else:
@@ -42822,7 +42945,17 @@ class BackupManagerApp(App):
                     os.environ.get("SSH_CONNECTION"):
                 warn = "\n\n[bold red]⚠️ This looks like the SSH rule and you're connected over SSH — deleting it " \
                        "can lock you out.[/bold red]"
-            self._confirm(title, f"{row[2]}{warn}", "Delete Rule", lambda: self._fw_run(f"delete {kind} rule", cmd))
+            def checked(rep: dict) -> None:
+                # ufw deletes by number: read the rules again right before, so a rule added in the meantime (fail2ban,
+                # another admin) can't shift the numbers and make this delete a different rule — the SSH one, say
+                if kind == "ufw" and (row[1], row[2]) not in {(n, t) for n, t in rep.get("ufw_rules") or []}:
+                    self._result("Delete a rule", False, "The rules changed while you were deciding — nothing was "
+                                 "deleted. The page is refreshed; pick the rule again.")
+                    self.refresh_fw_page(False)
+                    return
+                self._fw_run(f"delete {kind} rule", cmd)
+            self._confirm(title, f"{row[2]}{warn}", "Delete Rule",
+                          lambda: self._fw_need(checked, ufw=True) if kind == "ufw" else checked({}))
         if preset:
             do(preset[1])
             return
@@ -51696,9 +51829,10 @@ if __name__ == "__main__":
         _st = load_state()
         _ok = _a[1] == str(COLOR_OK)
         # Discord already got it from the script itself; send to the other channels
+        _rep: dict = {"sent": 0}
         if os.environ.get("BM_EXTRAS") != "0":   # the job may send to Discord only
             send_notifications(_st, _a[0], _a[2], ok=_ok, discord=False, is_success_event=_ok, source=_a[3],
-                               detail=_a[4])
+                               detail=_a[4], report=_rep)
         if os.environ.get("BM_CHECKIN") != "0":
             checkin_send("ok" if _ok else "fail" if _a[1] == "15158332" else "", _a[3],
                          re.sub(r" on \S+$", "", _a[4]))
@@ -51710,7 +51844,8 @@ if __name__ == "__main__":
             if _hit:
                 with contextlib.suppress(Exception):
                     ai_auto_explain(_st, _hit[1].get("plan_id") or _hit[1]["name"], ai_job_context(*_hit))
-        sys.exit(0)
+        # BM_NOTIFY_STRICT=1: the caller wants to know whether the alert reached anyone (exit 3 = it didn't)
+        sys.exit(3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not _rep["sent"] else 0)
     if "--run-config-backup" in sys.argv[1:]:
         _i = sys.argv.index("--run-config-backup")
         sys.exit(run_scheduled_config_backup(sys.argv[_i + 1] if len(sys.argv) > _i + 1 else ""))

@@ -365,6 +365,26 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.86
+Fixes from a second full review (the most serious ones):
+- **Splitting a Restic job** no longer gives the new job the first destination's login file (it could back up to the
+  wrong repository). Changing a job's main location in the editor drops the old location's login file too.
+- **Real-time syncs restart properly** when a drive or mount comes back: the watcher now really stops and systemd
+  starts a fresh one (before, it kept running but saw nothing).
+- **Root cron syncs never hand files over through a symlink**, and write markers in your folders as you, not as root.
+- **Disk health alerts aren't lost** when no alert channel works: the problem is only marked as reported once
+  something really arrived (otherwise the check fails, and tries again tomorrow).
+- **Debug report:** hides more secrets (`password2=`, `secret_access_key`, `…_PASS=`, `KEY: value`, Bearer tokens,
+  IPv4-in-IPv6), can no longer hang on long lines, no longer garbles words that contain a host name, and a problem
+  while making it shows a message instead of closing the app.
+- **Merging Backrest plans** keeps both plans' pre-backup steps (a database dump, for example).
+- **Mirror safety:** editing a mirror onto a new Path 2 checks for an empty Path 1 again; a Copy job against a mirror
+  going the other way is refused; resetting a root job's two-way baseline says so when it couldn't.
+- **Btrfs replication** cleans up after a failed send, and only uses snapshots that really arrived as the base, so
+  one failed run no longer blocks every later one.
+- **Firewall:** SSH ports set on a `ListenAddress` line (or by ssh.socket) are found, and a ufw rule is checked again
+  right before it's deleted, so a rule added meanwhile can't make it delete a different one.
+
 ### 2026.12.08.85
 - **The firewall page and file copies no longer freeze the screen.** Reading the firewall (about ten sudo /
   systemctl / sshd commands) before Turn On, Add / Delete Rule, Defaults, Reset, iptables and Restore now happens

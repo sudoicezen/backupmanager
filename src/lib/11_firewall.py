@@ -58,7 +58,22 @@ def ssh_ports() -> list[str]:
     ports: list[str] = []
     rc, out = _sudo_out("sshd", "-T")
     if rc == 0:
-        ports += re.findall(r"(?m)^port\s+(\d+)", out)
+        # a ListenAddress with its own port wins over Port (sshd -T still prints "port 22" then)
+        listen = re.findall(r"(?m)^listenaddress\s+\S*:(\d+)\s*$", out)
+        ports += listen or re.findall(r"(?m)^port\s+(\d+)", out)
+    # what really listens: sshd itself, or systemd for it (ssh.socket, e.g. Ubuntu 22.10+)
+    rc, out = _sudo_out("ss", "-Hltnp")
+    if rc == 0:
+        for ln in out.splitlines():
+            f = ln.split()
+            if len(f) >= 4 and '"sshd' in ln:
+                m = re.search(r":(\d+)$", f[3])
+                if m:
+                    ports.append(m.group(1))
+    for unit in ("ssh.socket", "sshd.socket"):
+        rc, out = _run_quiet(["systemctl", "show", unit, "-p", "Listen", "-p", "ActiveState"], timeout=10)
+        if rc == 0 and "ActiveState=active" in out:
+            ports += re.findall(r":(\d+) \(Stream\)", out)
     conn = (os.environ.get("SSH_CONNECTION") or "").split()
     if len(conn) == 4 and conn[3].isdigit():
         ports.append(conn[3])

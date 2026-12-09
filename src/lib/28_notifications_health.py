@@ -420,10 +420,33 @@ def last_backup_results(kind: str, job: dict) -> dict:
     return res
 
 
+_INTERVAL_CACHE: dict[str, float | None] = {}
+
+
 def expected_interval_days(schedule: str) -> float | None:
-    sc = (schedule or "").lower()
-    if not sc or sc == "manual":
+    """The longest gap between two runs of this schedule, in days (None = runs only by hand). Worked out by
+    systemd itself, so every-N-days, weekday-only, twice-a-month and monthly-on-the-10th schedules are right."""
+    sc = (schedule or "").strip()
+    if not sc or sc.lower() == "manual":
         return None
+    if sc in _INTERVAL_CACHE:
+        return _INTERVAL_CACHE[sc]
+    val = None
+    if shutil.which("systemd-analyze"):
+        rc, out = _run_quiet(["systemd-analyze", "calendar", "--iterations=12", sc], timeout=10)
+        stamps = re.findall(r"(?:Next elapse|Iter(?:ation|\.) #\d+):\s+\w+ (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", out) if rc == 0 else []
+        ts = [time.mktime(time.strptime(s, "%Y-%m-%d %H:%M:%S")) for s in stamps]
+        gaps = [b - a for a, b in zip(ts, ts[1:]) if b > a]
+        if gaps:
+            val = max(gaps) / 86400
+    if val is None:
+        val = _interval_guess(sc.lower())
+    _INTERVAL_CACHE[sc] = val
+    return val
+
+
+def _interval_guess(sc: str) -> float:
+    """Without systemd-analyze: a rough guess from the words."""
     if "monthly" in sc or re.search(r"\*-\*-0?1\b", sc):
         return 32
     if "weekly" in sc or re.search(r"\b(mon|tue|wed|thu|fri|sat|sun)\b", sc):

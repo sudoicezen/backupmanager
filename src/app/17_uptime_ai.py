@@ -71,7 +71,9 @@
         def go(v: dict | None) -> None:
             if not v:
                 return
-            new = {"id": (m or {}).get("id") or secrets.token_hex(4), "type": v["type"], "name": v["name"].strip(),
+            # starts from the monitor as it was: what the form doesn't show (podman vs docker, user scope, …) stays
+            new = {**(m or {}), "id": (m or {}).get("id") or secrets.token_hex(4), "type": v["type"],
+                   "name": v["name"].strip(),
                    "target": v["target"].strip(), "grace_min": float(v["grace"]), "repeat_h": float(v["repeat"]),
                    "every_min": max(1, int(float(v["every"]))), "codes": v["codes"].strip() or "200-399",
                    "keyword": v["keyword"].strip(), "verify_tls": bool(v["tls"]), "enabled": (m or {}).get("enabled", True)}

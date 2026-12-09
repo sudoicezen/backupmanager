@@ -51,7 +51,9 @@ def copy_place(dest: str, source: str) -> str:
 def _log_time(kind: str, job: dict, prefix: str) -> float | None:
     log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
     try:
-        logs = sorted(Path(log_dir).glob(f"{prefix}-{job_stem(kind, job)}-*.log"), key=lambda q: q.stat().st_mtime)
+        stem = f"{prefix}-{job_stem(kind, job)}"
+        logs = sorted((q for q in Path(log_dir).glob(f"{stem}-*.log") if job_log_name_ok(stem, q.name)),
+                      key=lambda q: q.stat().st_mtime)
         if not logs:
             return None
         t = logs[-1].read_text(errors="replace")
@@ -60,6 +62,21 @@ def _log_time(kind: str, job: dict, prefix: str) -> float | None:
         return logs[-1].stat().st_mtime if ok else None
     except OSError:
         return None
+
+
+def cron_max_gap_days(expr: str) -> float:
+    """Roughly the longest wait between two runs of a cron line (minute hour day-of-month month day-of-week)."""
+    f = (expr or "").split()
+    if len(f) != 5:
+        return 1
+    dom, mon, dow = f[2], f[3], f[4]
+    if mon != "*":
+        return 366 if "," not in mon and "/" not in mon and "-" not in mon else 92
+    if dom != "*":
+        return 31
+    if dow != "*":
+        return 7
+    return 1
 
 
 def _sync_last_ok(job: dict) -> float | None:
@@ -119,12 +136,19 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
     for j in state.get("syncs", []):
         if j.get("mode") not in ("oneway", "copy"):
             continue
+        last = _sync_last_ok(j)
+        # how long without a successful run counts as stale: real-time syncs run on every change (2 days of
+        # silence = something's wrong), scheduled ones by their schedule; a sync only run by hand never goes stale
+        trig = j.get("trigger") or ""
+        limit = 2 if trig == "realtime" else (None if trig == "manual" else
+                                              cron_max_gap_days(j.get("schedule") or "") + 1)
+        stale = limit is not None and (last is None or now - last > limit * 86400)
         for d in sync_dests(j):
             if d.startswith(("/", "~")):
                 repo_dirs.add(_norm(d))
             add(j["source"], {"kind": "rsync" if j.get("tool") == "rsync" else "sync", "name": j.get("label") or j["id"],
                               "dest": d, "place": copy_place(d, j["source"]), "versioned": False,
-                              "last": _sync_last_ok(j), "stale": False, "failed": False, "drill": None, "check": None})
+                              "last": last, "stale": stale, "failed": False, "drill": None, "check": None})
     # a folder inside another protected folder is in that one's copies too (unless that job excludes it):
     # a sync of photos/library still has the versioned, drilled backup of photos behind it
     own = {k: list(r["copies"]) for k, r in rows.items()}

@@ -461,7 +461,7 @@ for D in $(seq 0 $((NDEST - 1))); do
     if [ $RC -eq 3 ]; then
         echo "Some files couldn't be read - the snapshot was still saved."
         echo "⚠️ $WHERE: some files couldn't be read${{DONE:+ ($DONE)}}" >> "$RES"
-        exit 3
+        RES_RC=3   # the snapshot was saved: old ones are still cleaned up below (else the repository only grows)
     elif [ $RC -ne 0 ]; then
         echo "!!! backup failed (exit $RC)"
         {{ echo "❌ $WHERE: FAILED (exit $RC)"; grep -v '^\\[' "$DLOG" | tail -n 3 | sed 's/^/      /'; }} >> "$RES"

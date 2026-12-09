@@ -105,7 +105,7 @@ append_log_file() {
 
 json_escape() {
     if command -v python3 >/dev/null 2>&1; then
-        printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read())[1:-1])'
+        printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
     else
         printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{printf "%s\\n", $0}' | sed 's/\\n$//'
     fi
@@ -144,8 +144,8 @@ send_discord_error() {
     "title": "⚠️ Sync Failed ($MODE, job $JOB_ID) on $HOST",
     "color": 15158332,
     "fields": [
-      { "name": "Path 1", "value": "\`$SRC\`", "inline": false },
-      { "name": "Path 2", "value": "\`$DST\`", "inline": false },
+      { "name": "Path 1", "value": "\`$(json_escape "$SRC")\`", "inline": false },
+      { "name": "Path 2", "value": "\`$(json_escape "$DST")\`", "inline": false },
       { "name": "Exit Code", "value": "\`$CODE\`", "inline": true },
       { "name": "Last Error", "value": "\`\`\`$LAST_ERR\`\`\`", "inline": false }
     ],
@@ -179,7 +179,7 @@ send_discord_missing_marker() {
     "color": 15105570,
     "description": "Job $JOB_ID didn't run because of the \`.sync\` safety marker in $SIDE: $WHY (protects against syncing an unmounted drive or wrong folder).",
     "fields": [
-      { "name": "Location", "value": "\`$WHERE\`", "inline": false }
+      { "name": "Location", "value": "\`$(json_escape "$WHERE")\`", "inline": false }
     ],
     "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   }]
@@ -210,8 +210,8 @@ send_discord_success() {
     "title": "✅ Sync Completed ($MODE, job $JOB_ID) on $HOST",
     "color": 3066993,
     "fields": [
-      { "name": "Path 1", "value": "\`$SRC\`", "inline": false },
-      { "name": "Path 2", "value": "\`$DST\`", "inline": false },
+      { "name": "Path 1", "value": "\`$(json_escape "$SRC")\`", "inline": false },
+      { "name": "Path 2", "value": "\`$(json_escape "$DST")\`", "inline": false },
       { "name": "Transferred Files ($TOTAL)", "value": "\`\`\`$SAFE\`\`\`", "inline": false }
     ],
     "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -530,6 +530,24 @@ if (( ${#WATCH_LOCAL[@]} == 0 )); then
     wait "$POLL_PID"
     exit $?
 fi
+
+# inotify follows the folders it started on. When a drive or rclone mount is unplugged and comes back, the folder
+# here is a different one and no change would ever be seen again (while the service still looks fine): notice
+# that and restart, so systemd starts watching the real folder again.
+watch_id() { stat -c '%d:%i' "$1" 2>/dev/null || echo gone; }
+WATCH_IDS=()
+for W in "${WATCH_LOCAL[@]}"; do WATCH_IDS+=("$(watch_id "$W")"); done
+(
+    while sleep 60; do
+        for i in "${!WATCH_LOCAL[@]}"; do
+            if [[ "$(watch_id "${WATCH_LOCAL[$i]}")" != "${WATCH_IDS[$i]}" ]]; then
+                log_msg "${WATCH_LOCAL[$i]} was unmounted or replaced - restarting the watcher so it sees changes again."
+                kill -TERM $$ 2>/dev/null
+                exit 0
+            fi
+        done
+    done
+) &
 
 inotifywait -m -r -q -e modify,create,delete,move --exclude '/\.(sync|backupmanager-crumb\.json)$' --format '%w%f' "${WATCH_LOCAL[@]}" |
 while read -r FIRST_CHANGED; do

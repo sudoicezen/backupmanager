@@ -88,7 +88,7 @@ fi
 [[ ${#MSG[@]} -eq 0 ]] && exit 0
 TEXT=$(printf '%s\n' "${MSG[@]}" | head -c 1800)
 if [[ -n "$WEBHOOK" ]]; then
-    PAYLOAD=$(python3 -c 'import json,sys; t=sys.stdin.read(); print(json.dumps({"embeds":[{"title":"🚨 OS alert on '"$HOST"'","description":t,"color":15158332}]}))' <<< "$TEXT")
+    PAYLOAD=$(python3 -c 'import json,sys; t=sys.stdin.buffer.read().decode("utf-8","replace"); print(json.dumps({"embeds":[{"title":"🚨 OS alert on '"$HOST"'","description":t,"color":15158332}]}))' <<< "$TEXT")
     curl -fsS -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" "$WEBHOOK" >/dev/null
 fi
 # ntfy / Gotify / email too (whatever is set up under Notifications)
@@ -468,6 +468,8 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
             continue
         if j.get("pre_steps") or root:
             install_pre_hook("sync", j)   # a root-cron sync's steps move to a root-owned file
+    if any(m.get("enabled", True) for m in state.get("monitors", [])):
+        install_watch_timer(state)   # e.g. a longer time limit for a round of uptime checks
     if n:
         notes.append(f"Rewrote {n} limits / restore-drill file(s).")
     if skipped:

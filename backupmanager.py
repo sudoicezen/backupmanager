@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.08.82"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.08.83"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3451,7 +3451,7 @@ for D in $(seq 0 $((NDEST - 1))); do
     if [ $RC -eq 3 ]; then
         echo "Some files couldn't be read - the snapshot was still saved."
         echo "⚠️ $WHERE: some files couldn't be read${{DONE:+ ($DONE)}}" >> "$RES"
-        exit 3
+        RES_RC=3   # the snapshot was saved: old ones are still cleaned up below (else the repository only grows)
     elif [ $RC -ne 0 ]; then
         echo "!!! backup failed (exit $RC)"
         {{ echo "❌ $WHERE: FAILED (exit $RC)"; grep -v '^\\[' "$DLOG" | tail -n 3 | sed 's/^/      /'; }} >> "$RES"
@@ -7361,7 +7361,7 @@ append_log_file() {
 
 json_escape() {
     if command -v python3 >/dev/null 2>&1; then
-        printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read())[1:-1])'
+        printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
     else
         printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{printf "%s\\n", $0}' | sed 's/\\n$//'
     fi
@@ -7400,8 +7400,8 @@ send_discord_error() {
     "title": "⚠️ Sync Failed ($MODE, job $JOB_ID) on $HOST",
     "color": 15158332,
     "fields": [
-      { "name": "Path 1", "value": "\`$SRC\`", "inline": false },
-      { "name": "Path 2", "value": "\`$DST\`", "inline": false },
+      { "name": "Path 1", "value": "\`$(json_escape "$SRC")\`", "inline": false },
+      { "name": "Path 2", "value": "\`$(json_escape "$DST")\`", "inline": false },
       { "name": "Exit Code", "value": "\`$CODE\`", "inline": true },
       { "name": "Last Error", "value": "\`\`\`$LAST_ERR\`\`\`", "inline": false }
     ],
@@ -7435,7 +7435,7 @@ send_discord_missing_marker() {
     "color": 15105570,
     "description": "Job $JOB_ID didn't run because of the \`.sync\` safety marker in $SIDE: $WHY (protects against syncing an unmounted drive or wrong folder).",
     "fields": [
-      { "name": "Location", "value": "\`$WHERE\`", "inline": false }
+      { "name": "Location", "value": "\`$(json_escape "$WHERE")\`", "inline": false }
     ],
     "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   }]
@@ -7466,8 +7466,8 @@ send_discord_success() {
     "title": "✅ Sync Completed ($MODE, job $JOB_ID) on $HOST",
     "color": 3066993,
     "fields": [
-      { "name": "Path 1", "value": "\`$SRC\`", "inline": false },
-      { "name": "Path 2", "value": "\`$DST\`", "inline": false },
+      { "name": "Path 1", "value": "\`$(json_escape "$SRC")\`", "inline": false },
+      { "name": "Path 2", "value": "\`$(json_escape "$DST")\`", "inline": false },
       { "name": "Transferred Files ($TOTAL)", "value": "\`\`\`$SAFE\`\`\`", "inline": false }
     ],
     "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -7786,6 +7786,24 @@ if (( ${#WATCH_LOCAL[@]} == 0 )); then
     wait "$POLL_PID"
     exit $?
 fi
+
+# inotify follows the folders it started on. When a drive or rclone mount is unplugged and comes back, the folder
+# here is a different one and no change would ever be seen again (while the service still looks fine): notice
+# that and restart, so systemd starts watching the real folder again.
+watch_id() { stat -c '%d:%i' "$1" 2>/dev/null || echo gone; }
+WATCH_IDS=()
+for W in "${WATCH_LOCAL[@]}"; do WATCH_IDS+=("$(watch_id "$W")"); done
+(
+    while sleep 60; do
+        for i in "${!WATCH_LOCAL[@]}"; do
+            if [[ "$(watch_id "${WATCH_LOCAL[$i]}")" != "${WATCH_IDS[$i]}" ]]; then
+                log_msg "${WATCH_LOCAL[$i]} was unmounted or replaced - restarting the watcher so it sees changes again."
+                kill -TERM $$ 2>/dev/null
+                exit 0
+            fi
+        done
+    done
+) &
 
 inotifywait -m -r -q -e modify,create,delete,move --exclude '/\.(sync|backupmanager-crumb\.json)$' --format '%w%f' "${WATCH_LOCAL[@]}" |
 while read -r FIRST_CHANGED; do
@@ -9228,6 +9246,12 @@ def read_env_file(path: str) -> dict:
     return out
 
 
+def restic_literal(path: str) -> str:
+    """A real file / folder name for restic's --include (a pattern there): [ ] * ? and \\ match themselves.
+    Without this, restoring '/media/Movie (2020) [1080p]' matched nothing — and restic still said OK."""
+    return re.sub(r"([\[\]*?\\])", r"\\\1", path)
+
+
 def restic_repos(job: dict) -> list[dict]:
     """The job's repositories: the main one first, then any extra destinations."""
     main = {"repo": job["repo"], "password_file": job.get("password_file", ""),
@@ -9323,7 +9347,7 @@ log_line() {{
 
 json_escape() {{
     if command -v python3 >/dev/null 2>&1; then
-        printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read())[1:-1])'
+        printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
     else
         printf '%s' "$1" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' | awk '{{printf "%s\\\\n", $0}}' | sed 's/\\\\n$//'
     fi
@@ -9905,7 +9929,7 @@ log_line() {{
 
 json_escape() {{
     if command -v python3 >/dev/null 2>&1; then
-        printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read())[1:-1])'
+        printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
     else
         printf '%s' "$1" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' | awk '{{printf "%s\\\\n", $0}}' | sed 's/\\\\n$//'
     fi
@@ -12123,8 +12147,11 @@ zfs list -H -t snapshot -o name -s creation -d 1 "$SRC" | grep "@{REP_PREFIX}-" 
 mkdir -p "$SNAPDIR"
 btrfs subvolume snapshot -r "$SRC" "$SNAPDIR/$NOW" >/dev/null || fail "couldn't snapshot $SRC"
 sync
-PREV=$(ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" | sort | grep -v "^$NOW$" | tail -1)
-if [ -n "$PREV" ] && "${{R[@]}}" "test -d $DST/$PREV"; then
+# the newest snapshot that is on BOTH machines (a run that failed leaves one here that never got there —
+# using that one as the base would force a full copy)
+THERE=$("${{R[@]}}" "ls -1 $DST" 2>/dev/null | grep "^{REP_PREFIX}-")
+PREV=$(ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" | sort | grep -v "^$NOW$" | grep -Fxf <(printf '%s\n' "$THERE") | tail -1)
+if [ -n "$PREV" ]; then
     echo "incremental: $PREV → $NOW"
     btrfs send -q -p "$SNAPDIR/$PREV" "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $DST" || fail "send/receive failed"
 else
@@ -14191,7 +14218,11 @@ def autostart_apply(mode: str, ask: bool, script: str) -> tuple[bool, str]:
         if AUTOSTART_BEGIN in t:
             i = t.index(AUTOSTART_BEGIN)
             j = t.find(AUTOSTART_END, i)
-            j = len(t) if j < 0 else j + len(AUTOSTART_END)
+            if j < 0:   # its end line was edited away: changing it would cut off everything after it
+                return False, (f"The backupmanager block in {f} has lost its last line ({AUTOSTART_END}), so it "
+                               "wasn't changed. Put that line back at the end of the block, or delete the block, "
+                               "then try again.")
+            j += len(AUTOSTART_END)
             t = (t[:i].rstrip("\n") + "\n" + t[j:].lstrip("\n")) if t[:i].strip() else t[j:].lstrip("\n")
         elif mode == "off":
             continue
@@ -14231,7 +14262,9 @@ def autostart_refresh(script: str) -> bool:
             continue
         i = t.index(AUTOSTART_BEGIN)
         j = t.find(AUTOSTART_END, i)
-        if j < 0 or t[i:j + len(AUTOSTART_END)] + "\n" != want:
+        if j < 0:
+            return False   # damaged block: left for you to fix (see Open Automatically)
+        if t[i:j + len(AUTOSTART_END)] + "\n" != want:
             return autostart_apply(st["mode"], st["ask"], script)[0]
     return False
 
@@ -17325,7 +17358,9 @@ def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
 def last_check_result(kind: str, job: dict) -> str:
     log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
     try:
-        logs = sorted(Path(log_dir).glob(f"check-{job_stem(kind, job)}-*.log"))
+        stem = f"check-{job_stem(kind, job)}"   # never another job whose name starts the same
+        logs = sorted((p for p in Path(log_dir).glob(f"{stem}-*.log") if job_log_name_ok(stem, p.name)),
+                      key=lambda p: p.stat().st_mtime)
     except OSError:
         return ""
     if not logs:
@@ -17764,10 +17799,33 @@ def last_backup_results(kind: str, job: dict) -> dict:
     return res
 
 
+_INTERVAL_CACHE: dict[str, float | None] = {}
+
+
 def expected_interval_days(schedule: str) -> float | None:
-    sc = (schedule or "").lower()
-    if not sc or sc == "manual":
+    """The longest gap between two runs of this schedule, in days (None = runs only by hand). Worked out by
+    systemd itself, so every-N-days, weekday-only, twice-a-month and monthly-on-the-10th schedules are right."""
+    sc = (schedule or "").strip()
+    if not sc or sc.lower() == "manual":
         return None
+    if sc in _INTERVAL_CACHE:
+        return _INTERVAL_CACHE[sc]
+    val = None
+    if shutil.which("systemd-analyze"):
+        rc, out = _run_quiet(["systemd-analyze", "calendar", "--iterations=12", sc], timeout=10)
+        stamps = re.findall(r"(?:Next elapse|Iter(?:ation|\.) #\d+):\s+\w+ (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", out) if rc == 0 else []
+        ts = [time.mktime(time.strptime(s, "%Y-%m-%d %H:%M:%S")) for s in stamps]
+        gaps = [b - a for a, b in zip(ts, ts[1:]) if b > a]
+        if gaps:
+            val = max(gaps) / 86400
+    if val is None:
+        val = _interval_guess(sc.lower())
+    _INTERVAL_CACHE[sc] = val
+    return val
+
+
+def _interval_guess(sc: str) -> float:
+    """Without systemd-analyze: a rough guess from the words."""
     if "monthly" in sc or re.search(r"\*-\*-0?1\b", sc):
         return 32
     if "weekly" in sc or re.search(r"\b(mon|tue|wed|thu|fri|sat|sun)\b", sc):
@@ -17858,7 +17916,9 @@ def copy_place(dest: str, source: str) -> str:
 def _log_time(kind: str, job: dict, prefix: str) -> float | None:
     log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
     try:
-        logs = sorted(Path(log_dir).glob(f"{prefix}-{job_stem(kind, job)}-*.log"), key=lambda q: q.stat().st_mtime)
+        stem = f"{prefix}-{job_stem(kind, job)}"
+        logs = sorted((q for q in Path(log_dir).glob(f"{stem}-*.log") if job_log_name_ok(stem, q.name)),
+                      key=lambda q: q.stat().st_mtime)
         if not logs:
             return None
         t = logs[-1].read_text(errors="replace")
@@ -17867,6 +17927,21 @@ def _log_time(kind: str, job: dict, prefix: str) -> float | None:
         return logs[-1].stat().st_mtime if ok else None
     except OSError:
         return None
+
+
+def cron_max_gap_days(expr: str) -> float:
+    """Roughly the longest wait between two runs of a cron line (minute hour day-of-month month day-of-week)."""
+    f = (expr or "").split()
+    if len(f) != 5:
+        return 1
+    dom, mon, dow = f[2], f[3], f[4]
+    if mon != "*":
+        return 366 if "," not in mon and "/" not in mon and "-" not in mon else 92
+    if dom != "*":
+        return 31
+    if dow != "*":
+        return 7
+    return 1
 
 
 def _sync_last_ok(job: dict) -> float | None:
@@ -17926,12 +18001,19 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
     for j in state.get("syncs", []):
         if j.get("mode") not in ("oneway", "copy"):
             continue
+        last = _sync_last_ok(j)
+        # how long without a successful run counts as stale: real-time syncs run on every change (2 days of
+        # silence = something's wrong), scheduled ones by their schedule; a sync only run by hand never goes stale
+        trig = j.get("trigger") or ""
+        limit = 2 if trig == "realtime" else (None if trig == "manual" else
+                                              cron_max_gap_days(j.get("schedule") or "") + 1)
+        stale = limit is not None and (last is None or now - last > limit * 86400)
         for d in sync_dests(j):
             if d.startswith(("/", "~")):
                 repo_dirs.add(_norm(d))
             add(j["source"], {"kind": "rsync" if j.get("tool") == "rsync" else "sync", "name": j.get("label") or j["id"],
                               "dest": d, "place": copy_place(d, j["source"]), "versioned": False,
-                              "last": _sync_last_ok(j), "stale": False, "failed": False, "drill": None, "check": None})
+                              "last": last, "stale": stale, "failed": False, "drill": None, "check": None})
     # a folder inside another protected folder is in that one's copies too (unless that job excludes it):
     # a sync of photos/library still has the versioned, drilled backup of photos behind it
     own = {k: list(r["copies"]) for k, r in rows.items()}
@@ -18265,12 +18347,29 @@ SIG=$(printf '%s\\n' "${{MSG[@]}}" | md5sum | cut -c1-12)
 [ "$1" = "--dry-run" ] && {{ printf '%s\\n' "${{MSG[@]:-All disks look healthy.}}"; exit 0; }}
 [ ${{#MSG[@]}} -eq 0 ] && {{ rm -f "$STATE/disk-health.sig"; exit 0; }}
 [ "$SIG" = "$(cat "$STATE/disk-health.sig" 2>/dev/null)" ] && exit 0      # already reported
-echo "$SIG" > "$STATE/disk-health.sig"
-[ -z "$WEBHOOK" ] && {{ printf '%s\\n' "${{MSG[@]}}"; exit 1; }}
 TEXT=$(printf '%s\\n' "${{MSG[@]}}" | head -c 1800)
-P=$(python3 -c 'import json,sys; print(json.dumps({{"embeds":[{{"title":"🩺 Disk health problem on '"$(hostname)"'","description":sys.stdin.read(),"color":15158332}}]}}))' <<< "$TEXT")
-curl -fsS -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$P")" "$WEBHOOK" >/dev/null
+SENT=0
+# email / ntfy / other services set up on the Notifications page (as you, like every other alert)
+if [ -f {shlex.quote(str(CFGBAK_JOB_BIN))} ] && id -u {shlex.quote(_dh_user())} >/dev/null 2>&1; then
+    sudo -u {shlex.quote(_dh_user())} -H env BM_CHECKIN=0 {shlex.quote(_dh_py())} {shlex.quote(str(CFGBAK_JOB_BIN))} --notify \\
+        "🩺 Disk health problem on $(hostname)" 15158332 "$TEXT" "Disk health" "$(hostname)" >/dev/null 2>&1
+    [ -z "$WEBHOOK" ] && SENT=1   # no Discord: email / ntfy is all there is (it can't tell us whether it arrived)
+fi
+if [ -n "$WEBHOOK" ]; then
+    P=$(python3 -c 'import json,sys; print(json.dumps({{"embeds":[{{"title":"🩺 Disk health problem on '"$(hostname)"'","description":sys.stdin.buffer.read().decode("utf-8","replace"),"color":15158332}}]}}))' <<< "$TEXT")
+    curl -fsS -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$P")" "$WEBHOOK" >/dev/null && SENT=1
+fi
+# remembered only once it really went out: a network or Discord outage today means it's sent again tomorrow
+if [ "$SENT" = 1 ]; then echo "$SIG" > "$STATE/disk-health.sig"; else printf '%s\\n' "${{MSG[@]}}"; exit 1; fi
 """
+
+
+def _dh_user() -> str:
+    return getpass_user()
+
+
+def _dh_py() -> str:
+    return str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3"
 
 
 # =========================================================================================
@@ -18891,6 +18990,9 @@ def watch_step(m: dict, st: dict, up: bool, detail: str, ms: float | None, now: 
     return out
 
 
+WATCH_DEADLINE = 45   # seconds for one round of checks (the unit may run for 110)
+
+
 def run_watch() -> int:
     """One round of checks (the timer runs this every minute)."""
     state = load_state()
@@ -18898,13 +19000,32 @@ def run_watch() -> int:
     ws = load_watch_state()
     now = time.time()
     alerts = []
+    due = []
     for m in mons:
         st = ws.setdefault(m["id"], {})
         every = max(1, int(m.get("every_min", 1))) * 60
         if now - st.get("last_check", 0) < every - 5:
             continue
-        up, detail, ms = watch_check(m)
-        alerts += watch_step(m, st, up, detail, ms, now)
+        due.append(m)
+    # All checks at once, with one deadline: when several targets are down (exactly when alerts matter), checking
+    # them one after another took longer than the run may last — it was stopped before saving or alerting anything.
+    if due:
+        import concurrent.futures as cf
+        pool = cf.ThreadPoolExecutor(max_workers=min(16, len(due)))
+        futs = {pool.submit(watch_check, m): m for m in due}
+        try:
+            for f in cf.as_completed(futs, timeout=WATCH_DEADLINE):
+                m = futs[f]
+                try:
+                    up, detail, ms = f.result()
+                except Exception as e:  # noqa: BLE001
+                    up, detail, ms = False, f"check failed: {e}", None
+                alerts += watch_step(m, ws[m["id"]], up, detail, ms, now)
+        except cf.TimeoutError:
+            for f, m in futs.items():
+                if not f.done():   # no answer at all within the deadline: that's down too
+                    alerts += watch_step(m, ws[m["id"]], False, f"no answer within {WATCH_DEADLINE} s", None, now)
+        pool.shutdown(wait=False, cancel_futures=True)
     for k in [k for k in ws if k not in {m["id"] for m in state.get("monitors", [])}]:
         ws.pop(k)
     try:
@@ -18948,7 +19069,7 @@ def install_watch_timer(state: dict) -> tuple[bool, str]:
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     (SYSTEMD_USER_DIR / f"{WATCH_UNIT}.service").write_text(
         "[Unit]\nDescription=backupmanager: uptime monitor (containers, VMs, services, hosts, web pages)\n\n"
-        f"[Service]\nType=oneshot\nExecStart={py} {CFGBAK_JOB_BIN} --watch\nTimeoutStartSec=50\n")
+        f"[Service]\nType=oneshot\nExecStart={py} {CFGBAK_JOB_BIN} --watch\nTimeoutStartSec=110\n")
     (SYSTEMD_USER_DIR / f"{WATCH_UNIT}.timer").write_text(
         "[Unit]\nDescription=backupmanager uptime monitor — every minute\n\n[Timer]\nOnBootSec=1min\n"
         "OnUnitActiveSec=1min\nAccuracySec=5s\n\n[Install]\nWantedBy=timers.target\n")
@@ -19563,10 +19684,13 @@ def job_log_tail(kind: str, job: dict, lines: int = 80) -> tuple[str, str]:
     except OSError:
         pass
     if kind == "backrest":
-        rc, out = _run_quiet(["sudo", "-n", "sh", "-c", f"tail -n {lines} \"$(ls -1t {shlex.quote(str(log_dir))}/"
-                              f"{slug}-*.log | head -1)\""], timeout=15)
-        if rc == 0:
-            return "(newest Backrest log)", out
+        rc, out = _run_quiet(["sudo", "-n", "sh", "-c", f"ls -1t {shlex.quote(str(log_dir))}/{slug}-*.log"],
+                             timeout=15)
+        mine = [x for x in out.split() if job_log_name_ok(slug, os.path.basename(x))] if rc == 0 else []
+        if mine:
+            rc, out = _run_quiet(["sudo", "-n", "tail", "-n", str(lines), mine[0]], timeout=15)
+            if rc == 0:
+                return mine[0], out
     return "", ""
 
 
@@ -20754,7 +20878,7 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
             tgt = os.path.join(td, f"f{ok + changed + bad}")
             os.makedirs(tgt, exist_ok=True)
             if ctx["kind"] == "restic":
-                rc, out = _run_quiet(restic_ctx_cmd(ctx, "restore", snap["id"], "--target", tgt, "--include", p), timeout=1800)
+                rc, out = _run_quiet(restic_ctx_cmd(ctx, "restore", snap["id"], "--target", tgt, "--include", restic_literal(p)), timeout=1800)
             else:
                 cmd, env = snap_restore_cmd(ctx, snap, p, tgt, False)
                 r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=1800)
@@ -20831,7 +20955,9 @@ def install_drill_timer(kind: str, job: dict) -> tuple[bool, str]:
 def last_drill_result(kind: str, job: dict) -> str:
     log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
     try:
-        logs = sorted(Path(log_dir).glob(f"drill-{job_stem(kind, job)}-*.log"), key=lambda p: p.stat().st_mtime)
+        stem = f"drill-{job_stem(kind, job)}"   # never another job whose name starts the same
+        logs = sorted((p for p in Path(log_dir).glob(f"{stem}-*.log") if job_log_name_ok(stem, p.name)),
+                      key=lambda p: p.stat().st_mtime)
     except OSError:
         return ""
     if not logs:
@@ -21076,7 +21202,7 @@ fi
 [[ ${#MSG[@]} -eq 0 ]] && exit 0
 TEXT=$(printf '%s\n' "${MSG[@]}" | head -c 1800)
 if [[ -n "$WEBHOOK" ]]; then
-    PAYLOAD=$(python3 -c 'import json,sys; t=sys.stdin.read(); print(json.dumps({"embeds":[{"title":"🚨 OS alert on '"$HOST"'","description":t,"color":15158332}]}))' <<< "$TEXT")
+    PAYLOAD=$(python3 -c 'import json,sys; t=sys.stdin.buffer.read().decode("utf-8","replace"); print(json.dumps({"embeds":[{"title":"🚨 OS alert on '"$HOST"'","description":t,"color":15158332}]}))' <<< "$TEXT")
     curl -fsS -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" "$WEBHOOK" >/dev/null
 fi
 # ntfy / Gotify / email too (whatever is set up under Notifications)
@@ -21456,6 +21582,8 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
             continue
         if j.get("pre_steps") or root:
             install_pre_hook("sync", j)   # a root-cron sync's steps move to a root-owned file
+    if any(m.get("enabled", True) for m in state.get("monitors", [])):
+        install_watch_timer(state)   # e.g. a longer time limit for a round of uptime checks
     if n:
         notes.append(f"Rewrote {n} limits / restore-drill file(s).")
     if skipped:
@@ -26627,7 +26755,7 @@ def _sched_runs_per_week(schedule: str) -> float:
     if shutil.which("systemd-analyze"):
         rc, out = _run_quiet(["systemd-analyze", "calendar", "--iterations=400", sc], timeout=15)
         if rc == 0:
-            times = re.findall(r"(?:Next elapse|Iter\. #\d+):\s+\w+ (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", out)
+            times = re.findall(r"(?:Next elapse|Iter(?:ation|\.) #\d+):\s+\w+ (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", out)
             if len(times) >= 2:
                 try:
                     ts = [time.mktime(time.strptime(t, "%Y-%m-%d %H:%M:%S")) for t in times]
@@ -27201,10 +27329,17 @@ _OUR_SCRIPT_GLOBS = ("restic-backup-*.sh", "borg-backup-*.sh", "kopia-backup-*.s
 def uninstall_plan(state: dict) -> dict:
     """What a clean uninstall removes, and what it leaves alone. Reads only."""
     user_units, root_units, files, root_files = set(), set(), set(), set()
+    kept = []
     for kind, job in all_jobs(state):
         try:
             a = job_artifacts(state, kind, job)
         except Exception:  # noqa: BLE001
+            continue
+        if kind == "mount" and not (job.get("unit_name") or f"rclone-mount-{job['name']}.service").startswith(
+                "rclone-mount-"):
+            # a mount unit you wrote yourself that backupmanager only found and shows: not ours to delete
+            kept.append(f"Your own mount unit {job.get('unit_path') or job.get('unit_name')} (backupmanager only "
+                        "showed it)")
             continue
         for x in a["files"]:
             if x["secret"]:
@@ -27232,16 +27367,19 @@ def uninstall_plan(state: dict) -> dict:
         files.update(str(p) for p in SCRIPTS_DIR.glob(g)) if SCRIPTS_DIR.is_dir() else None
     cron_user = [ln for ln in (crontab_read(False)[1] if shutil.which("crontab") else "").splitlines()
                  if CRON_MARK in ln]
-    autostart = [str(f) for f in autostart_rc_files() if f.exists() and AUTOSTART_BEGIN in f.read_text(errors="replace")]
+    # only whole blocks (begin AND end line): a range with no end would delete the rest of the file
+    autostart = [str(f) for f in autostart_rc_files() if f.exists() and
+                 AUTOSTART_BEGIN in (s := f.read_text(errors="replace")) and AUTOSTART_END in s.split(AUTOSTART_BEGIN, 1)[1]]
     keep = ["Every backup, repository, archive and snapshot — wherever they are",
             "rclone's remotes (~/.config/rclone/rclone.conf) and your SSH keys",
             "Lines in /etc/fstab (your disk / share mounts) — they're ordinary system settings",
-            f"Logs in {SCRIPTS_DIR / 'logs'}", "Anything on other machines (rest-server, replicas, the lab)"]
+            f"Logs in {SCRIPTS_DIR / 'logs'}", "Anything on other machines (rest-server, replicas, the lab)", *kept]
     return {"user_units": sorted(user_units), "root_units": sorted(root_units),
             "files": sorted(f for f in files if os.path.exists(f) or f.endswith((".timer", ".service"))),
             "root_files": sorted(root_files | ({str(ROOT_LIB_DIR)} if ROOT_LIB_DIR.exists() else set())),
             "cron_user": cron_user, "autostart": autostart, "keep": keep,
-            "path_rc": [str(f) for f in autostart_rc_files() if f.exists() and PATH_BEGIN in f.read_text(errors="replace")]}
+            "path_rc": [str(f) for f in autostart_rc_files() if f.exists() and
+                        PATH_BEGIN in (s := f.read_text(errors="replace")) and PATH_END in s.split(PATH_BEGIN, 1)[1]]}
 
 
 def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path: str = "") -> str:
@@ -35027,7 +35165,7 @@ class BackupManagerApp(App):
             cmds: list[list[str]] = []
             if v["where"] == "folder":
                 t = os.path.expanduser(v["target"].strip())
-                c = ["restore", sid, "--target", t] + (["--include", path] if path else []) + ow
+                c = ["restore", sid, "--target", t] + (["--include", restic_literal(path)] if path else []) + ow
                 cmds.append(restic_ctx_cmd(ctx, *c))
                 if ctx["sudo"] and v.get("mine"):
                     cmds.append(["sudo", "-n", "chown", "-R", f"{os.getuid()}:{os.getgid()}", t])
@@ -35037,7 +35175,7 @@ class BackupManagerApp(App):
             else:
                 for p in guard_paths:
                     for src, inc, tgt in host_targets(p):
-                        c = ["restore", src, "--target", tgt] + (["--include", inc] if inc else []) + ow
+                        c = ["restore", src, "--target", tgt] + (["--include", restic_literal(inc)] if inc else []) + ow
                         if src == sid and path is None:
                             c = ["restore", sid, "--target", "/"] + ow
                         cmds.append(restic_ctx_cmd(ctx, *c))
@@ -37439,7 +37577,7 @@ class BackupManagerApp(App):
         lines = ["set -o pipefail", f"echo 'Stopping {s['name']}'", f"{cmp} down"]
         if kind == "restic":
             lines.append(shlex.join(restic_ctx_cmd(ctx, "restore", snap["id"], "--target", "/",
-                                                   *[a for f in covered for a in ("--include", f)])) + " || RC=$?")
+                                                   *[a for f in covered for a in ("--include", restic_literal(f))])) + " || RC=$?")
         else:
             env = ["env"] + [f"{k}={v}" for k, v in ctx.get("envd", {}).items()]
             lines.append("cd / && " + shlex.join(env + ["borg", "extract", f"{ctx['repo']}::{snap['id']}",
@@ -39012,7 +39150,9 @@ class BackupManagerApp(App):
         def go(v: dict | None) -> None:
             if not v:
                 return
-            new = {"id": (m or {}).get("id") or secrets.token_hex(4), "type": v["type"], "name": v["name"].strip(),
+            # starts from the monitor as it was: what the form doesn't show (podman vs docker, user scope, …) stays
+            new = {**(m or {}), "id": (m or {}).get("id") or secrets.token_hex(4), "type": v["type"],
+                   "name": v["name"].strip(),
                    "target": v["target"].strip(), "grace_min": float(v["grace"]), "repeat_h": float(v["repeat"]),
                    "every_min": max(1, int(float(v["every"]))), "codes": v["codes"].strip() or "200-399",
                    "keyword": v["keyword"].strip(), "verify_tls": bool(v["tls"]), "enabled": (m or {}).get("enabled", True)}
@@ -40964,10 +41104,15 @@ class BackupManagerApp(App):
                     def stop_then_unlock(hard: bool) -> None:
                         def work_() -> None:
                             stop_busy(self.state, busy, hard)
+                            still = True
                             for _ in range(12):
                                 if not repo_activity(self.state, job_repo_set(self.state, kind, job)):
+                                    still = False
                                     break
                                 time.sleep(5)
+                            if still:   # it hasn't stopped (yet): never pull the lock from under a running job
+                                self.call_from_thread(anyway)
+                                return
                             self.call_from_thread(go, {**v, "_force": True, "_agreed": True})
                         self.set_status("⏹ Stopping it, then breaking the lock…" if not hard else
                                         "💥 Killing it, then breaking the lock…")
@@ -46456,6 +46601,9 @@ class BackupManagerApp(App):
                 for k in ("keep_daily", "keep_weekly", "keep_monthly"):
                     kept.pop(k, None)
             job = {**kept, **job, "timer_enabled": previous.get("timer_enabled", True)}
+            if not job.get("password_file") and previous.get("password_file"):
+                # encryption switched off: older archives are still encrypted and need this key to restore
+                job["password_file"] = previous["password_file"]
         if "auto_unlock" in v and engine == "borg":
             lim = job.setdefault("limits", {})
             if bool(lim.get("auto_unlock")) != bool(v["auto_unlock"]):
@@ -51330,7 +51478,9 @@ if __name__ == "__main__":
         sys.exit(run_restore_drill(_a[0], _a[1]))
     if "--notify" in sys.argv[1:]:
         _i = sys.argv.index("--notify")
-        _a = sys.argv[_i + 1:] + ["", "", "", "", ""]
+        # text cut in the middle of a character (cut / head count bytes) must not make the alert fail
+        _a = [x.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+              for x in sys.argv[_i + 1:]] + ["", "", "", "", ""]
         _st = load_state()
         _ok = _a[1] == str(COLOR_OK)
         # Discord already got it from the script itself; send to the other channels

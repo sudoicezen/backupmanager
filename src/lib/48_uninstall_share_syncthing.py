@@ -10,10 +10,17 @@ _OUR_SCRIPT_GLOBS = ("restic-backup-*.sh", "borg-backup-*.sh", "kopia-backup-*.s
 def uninstall_plan(state: dict) -> dict:
     """What a clean uninstall removes, and what it leaves alone. Reads only."""
     user_units, root_units, files, root_files = set(), set(), set(), set()
+    kept = []
     for kind, job in all_jobs(state):
         try:
             a = job_artifacts(state, kind, job)
         except Exception:  # noqa: BLE001
+            continue
+        if kind == "mount" and not (job.get("unit_name") or f"rclone-mount-{job['name']}.service").startswith(
+                "rclone-mount-"):
+            # a mount unit you wrote yourself that backupmanager only found and shows: not ours to delete
+            kept.append(f"Your own mount unit {job.get('unit_path') or job.get('unit_name')} (backupmanager only "
+                        "showed it)")
             continue
         for x in a["files"]:
             if x["secret"]:
@@ -41,16 +48,19 @@ def uninstall_plan(state: dict) -> dict:
         files.update(str(p) for p in SCRIPTS_DIR.glob(g)) if SCRIPTS_DIR.is_dir() else None
     cron_user = [ln for ln in (crontab_read(False)[1] if shutil.which("crontab") else "").splitlines()
                  if CRON_MARK in ln]
-    autostart = [str(f) for f in autostart_rc_files() if f.exists() and AUTOSTART_BEGIN in f.read_text(errors="replace")]
+    # only whole blocks (begin AND end line): a range with no end would delete the rest of the file
+    autostart = [str(f) for f in autostart_rc_files() if f.exists() and
+                 AUTOSTART_BEGIN in (s := f.read_text(errors="replace")) and AUTOSTART_END in s.split(AUTOSTART_BEGIN, 1)[1]]
     keep = ["Every backup, repository, archive and snapshot — wherever they are",
             "rclone's remotes (~/.config/rclone/rclone.conf) and your SSH keys",
             "Lines in /etc/fstab (your disk / share mounts) — they're ordinary system settings",
-            f"Logs in {SCRIPTS_DIR / 'logs'}", "Anything on other machines (rest-server, replicas, the lab)"]
+            f"Logs in {SCRIPTS_DIR / 'logs'}", "Anything on other machines (rest-server, replicas, the lab)", *kept]
     return {"user_units": sorted(user_units), "root_units": sorted(root_units),
             "files": sorted(f for f in files if os.path.exists(f) or f.endswith((".timer", ".service"))),
             "root_files": sorted(root_files | ({str(ROOT_LIB_DIR)} if ROOT_LIB_DIR.exists() else set())),
             "cron_user": cron_user, "autostart": autostart, "keep": keep,
-            "path_rc": [str(f) for f in autostart_rc_files() if f.exists() and PATH_BEGIN in f.read_text(errors="replace")]}
+            "path_rc": [str(f) for f in autostart_rc_files() if f.exists() and
+                        PATH_BEGIN in (s := f.read_text(errors="replace")) and PATH_END in s.split(PATH_BEGIN, 1)[1]]}
 
 
 def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path: str = "") -> str:

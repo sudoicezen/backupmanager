@@ -556,7 +556,7 @@ def _sched_runs_per_week(schedule: str) -> float:
     if shutil.which("systemd-analyze"):
         rc, out = _run_quiet(["systemd-analyze", "calendar", "--iterations=400", sc], timeout=15)
         if rc == 0:
-            times = re.findall(r"(?:Next elapse|Iter\. #\d+):\s+\w+ (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", out)
+            times = re.findall(r"(?:Next elapse|Iter(?:ation|\.) #\d+):\s+\w+ (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", out)
             if len(times) >= 2:
                 try:
                     ts = [time.mktime(time.strptime(t, "%Y-%m-%d %H:%M:%S")) for t in times]

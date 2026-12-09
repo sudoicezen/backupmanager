@@ -597,10 +597,15 @@
                     def stop_then_unlock(hard: bool) -> None:
                         def work_() -> None:
                             stop_busy(self.state, busy, hard)
+                            still = True
                             for _ in range(12):
                                 if not repo_activity(self.state, job_repo_set(self.state, kind, job)):
+                                    still = False
                                     break
                                 time.sleep(5)
+                            if still:   # it hasn't stopped (yet): never pull the lock from under a running job
+                                self.call_from_thread(anyway)
+                                return
                             self.call_from_thread(go, {**v, "_force": True, "_agreed": True})
                         self.set_status("⏹ Stopping it, then breaking the lock…" if not hard else
                                         "💥 Killing it, then breaking the lock…")

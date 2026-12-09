@@ -133,7 +133,9 @@ if __name__ == "__main__":
         sys.exit(run_restore_drill(_a[0], _a[1]))
     if "--notify" in sys.argv[1:]:
         _i = sys.argv.index("--notify")
-        _a = sys.argv[_i + 1:] + ["", "", "", "", ""]
+        # text cut in the middle of a character (cut / head count bytes) must not make the alert fail
+        _a = [x.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+              for x in sys.argv[_i + 1:]] + ["", "", "", "", ""]
         _st = load_state()
         _ok = _a[1] == str(COLOR_OK)
         # Discord already got it from the script itself; send to the other channels

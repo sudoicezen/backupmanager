@@ -183,6 +183,9 @@
                 for k in ("keep_daily", "keep_weekly", "keep_monthly"):
                     kept.pop(k, None)
             job = {**kept, **job, "timer_enabled": previous.get("timer_enabled", True)}
+            if not job.get("password_file") and previous.get("password_file"):
+                # encryption switched off: older archives are still encrypted and need this key to restore
+                job["password_file"] = previous["password_file"]
         if "auto_unlock" in v and engine == "borg":
             lim = job.setdefault("limits", {})
             if bool(lim.get("auto_unlock")) != bool(v["auto_unlock"]):

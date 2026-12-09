@@ -353,7 +353,7 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
             tgt = os.path.join(td, f"f{ok + changed + bad}")
             os.makedirs(tgt, exist_ok=True)
             if ctx["kind"] == "restic":
-                rc, out = _run_quiet(restic_ctx_cmd(ctx, "restore", snap["id"], "--target", tgt, "--include", p), timeout=1800)
+                rc, out = _run_quiet(restic_ctx_cmd(ctx, "restore", snap["id"], "--target", tgt, "--include", restic_literal(p)), timeout=1800)
             else:
                 cmd, env = snap_restore_cmd(ctx, snap, p, tgt, False)
                 r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=1800)
@@ -430,7 +430,9 @@ def install_drill_timer(kind: str, job: dict) -> tuple[bool, str]:
 def last_drill_result(kind: str, job: dict) -> str:
     log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
     try:
-        logs = sorted(Path(log_dir).glob(f"drill-{job_stem(kind, job)}-*.log"), key=lambda p: p.stat().st_mtime)
+        stem = f"drill-{job_stem(kind, job)}"   # never another job whose name starts the same
+        logs = sorted((p for p in Path(log_dir).glob(f"{stem}-*.log") if job_log_name_ok(stem, p.name)),
+                      key=lambda p: p.stat().st_mtime)
     except OSError:
         return ""
     if not logs:

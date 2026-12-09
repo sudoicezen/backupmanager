@@ -132,12 +132,29 @@ SIG=$(printf '%s\\n' "${{MSG[@]}}" | md5sum | cut -c1-12)
 [ "$1" = "--dry-run" ] && {{ printf '%s\\n' "${{MSG[@]:-All disks look healthy.}}"; exit 0; }}
 [ ${{#MSG[@]}} -eq 0 ] && {{ rm -f "$STATE/disk-health.sig"; exit 0; }}
 [ "$SIG" = "$(cat "$STATE/disk-health.sig" 2>/dev/null)" ] && exit 0      # already reported
-echo "$SIG" > "$STATE/disk-health.sig"
-[ -z "$WEBHOOK" ] && {{ printf '%s\\n' "${{MSG[@]}}"; exit 1; }}
 TEXT=$(printf '%s\\n' "${{MSG[@]}}" | head -c 1800)
-P=$(python3 -c 'import json,sys; print(json.dumps({{"embeds":[{{"title":"🩺 Disk health problem on '"$(hostname)"'","description":sys.stdin.read(),"color":15158332}}]}}))' <<< "$TEXT")
-curl -fsS -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$P")" "$WEBHOOK" >/dev/null
+SENT=0
+# email / ntfy / other services set up on the Notifications page (as you, like every other alert)
+if [ -f {shlex.quote(str(CFGBAK_JOB_BIN))} ] && id -u {shlex.quote(_dh_user())} >/dev/null 2>&1; then
+    sudo -u {shlex.quote(_dh_user())} -H env BM_CHECKIN=0 {shlex.quote(_dh_py())} {shlex.quote(str(CFGBAK_JOB_BIN))} --notify \\
+        "🩺 Disk health problem on $(hostname)" 15158332 "$TEXT" "Disk health" "$(hostname)" >/dev/null 2>&1
+    [ -z "$WEBHOOK" ] && SENT=1   # no Discord: email / ntfy is all there is (it can't tell us whether it arrived)
+fi
+if [ -n "$WEBHOOK" ]; then
+    P=$(python3 -c 'import json,sys; print(json.dumps({{"embeds":[{{"title":"🩺 Disk health problem on '"$(hostname)"'","description":sys.stdin.buffer.read().decode("utf-8","replace"),"color":15158332}}]}}))' <<< "$TEXT")
+    curl -fsS -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$P")" "$WEBHOOK" >/dev/null && SENT=1
+fi
+# remembered only once it really went out: a network or Discord outage today means it's sent again tomorrow
+if [ "$SENT" = 1 ]; then echo "$SIG" > "$STATE/disk-health.sig"; else printf '%s\\n' "${{MSG[@]}}"; exit 1; fi
 """
+
+
+def _dh_user() -> str:
+    return getpass_user()
+
+
+def _dh_py() -> str:
+    return str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3"
 
 
 # =========================================================================================

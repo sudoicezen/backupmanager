@@ -229,7 +229,7 @@
         lines = ["set -o pipefail", f"echo 'Stopping {s['name']}'", f"{cmp} down"]
         if kind == "restic":
             lines.append(shlex.join(restic_ctx_cmd(ctx, "restore", snap["id"], "--target", "/",
-                                                   *[a for f in covered for a in ("--include", f)])) + " || RC=$?")
+                                                   *[a for f in covered for a in ("--include", restic_literal(f))])) + " || RC=$?")
         else:
             env = ["env"] + [f"{k}={v}" for k, v in ctx.get("envd", {}).items()]
             lines.append("cd / && " + shlex.join(env + ["borg", "extract", f"{ctx['repo']}::{snap['id']}",

@@ -223,6 +223,68 @@ async def test_detached_task_runs_and_is_watchable():
     assert BM.task_start("t", ["bash", "-c", "sudo -n true"], {}, {}) is None
 
 
+def test_tier2_silent_failures(tmp_path, monkeypatch):
+    """Uptime checks run in parallel with a deadline (a hung check is 'down', the rest still alert); overdue
+    limits come from systemd's own calendar; check results never come from a look-alike job; a sync copy can go
+    stale; damaged autostart blocks are left alone; plus script-level fixes."""
+    import time as _t
+    # --- uptime monitor
+    mons = [{"id": f"m{i}", "type": "tcp", "name": f"n{i}", "target": "x", "grace_min": 0, "repeat_h": 6,
+             "every_min": 1, "enabled": True} for i in range(3)]
+    BM.save_state({"monitors": mons})
+    def check(m):
+        if m["id"] == "m2":
+            _t.sleep(3)
+        return (m["id"] == "m0"), "refused", None
+    sent = []
+    monkeypatch.setattr(BM, "watch_check", check)
+    monkeypatch.setattr(BM, "WATCH_DEADLINE", 1)
+    monkeypatch.setattr(BM, "send_notifications", lambda st, title, text, **k: sent.append(title))
+    BM.WATCH_STATE.unlink(missing_ok=True)
+    BM.run_watch()
+    ws = BM.load_watch_state()
+    assert ws["m1"]["status"] == "down" and ws["m2"]["status"] == "down" and ws["m0"].get("status") != "down"
+    assert any("n1" in s for s in sent) and any("n2" in s for s in sent)
+    # --- overdue limits from systemd
+    if BM.shutil.which("systemd-analyze"):
+        assert 2.9 < BM.expected_interval_days("Mon..Fri *-*-* 02:00:00") < 3.1      # Friday → Monday
+        assert 27 < BM.expected_interval_days("*-*-10 03:00:00") < 32               # monthly on the 10th
+        assert BM.expected_interval_days("*-*-01,15 02:00:00") <= 17                 # twice a month (not 32)
+        assert BM.expected_interval_days("daily") == 1
+    assert BM.expected_interval_days("manual") is None
+    # --- check results: never a look-alike job's
+    BM.RESTIC_LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    a = BM.RESTIC_LOGS_DIR / "check-restic-backup-pics-2026-12-01_01-00-00.log"
+    b = BM.RESTIC_LOGS_DIR / "check-restic-backup-pics-cloud-2026-12-02_01-00-00.log"
+    a.write_text("=== RESULT: all repositories OK ===\n")
+    b.write_text("=== RESULT: problems in x ===\n")
+    try:
+        assert "OK" in BM.last_check_result("restic", {"name": "pics"}) or "✅" in BM.last_check_result("restic", {"name": "pics"})
+    finally:
+        a.unlink(); b.unlink()
+    # --- a sync copy goes stale
+    assert BM.cron_max_gap_days("0 * * * *") == 1 and BM.cron_max_gap_days("0 2 * * 0") == 7
+    # --- damaged autostart block: nothing cut off
+    rc = BM.HOME / ".bashrc"
+    rc.write_text(f"# mine\n{BM.AUTOSTART_BEGIN} (x)\nrun\n# my important line\n")
+    try:
+        ok, msg = BM.autostart_apply("all", True, "/x/backupmanager.py")
+        assert not ok and "lost its last line" in msg and "# my important line" in rc.read_text()
+        assert BM.uninstall_plan(BM.load_state())["autostart"] == []
+    finally:
+        rc.unlink()
+    # --- scripts
+    assert BM.restic_literal("/m/Movie [1080p]*?.mkv") == "/m/Movie \\[1080p\\]\\*\\?.mkv"
+    dh = BM.disk_health_script({})
+    assert dh.index("curl -fsS") < dh.index('echo "$SIG" > "$STATE/disk-health.sig"')
+    br = BM.br_script(_br_plan("p", "/r"))
+    assert "RES_RC=3   # the snapshot was saved" in br
+    rep = BM.rep_script({"name": "r", "fs": "btrfs", "source": "/data", "host": "h", "user": "u", "target": "/t",
+                         "key_file": "/k"})
+    assert "grep -Fxf" in rep
+
+
+
 def test_tier1_ssh_firewall_fstab_cfgbak(tmp_path, monkeypatch):
     """SSH port from the live connection (no guessing 22); SSH rules recognised; the shared-connection socket is
     never in /tmp; an fstab edit made from an outdated copy is refused; Backrest secrets come back on restore."""

@@ -40,6 +40,12 @@ def read_env_file(path: str) -> dict:
     return out
 
 
+def restic_literal(path: str) -> str:
+    """A real file / folder name for restic's --include (a pattern there): [ ] * ? and \\ match themselves.
+    Without this, restoring '/media/Movie (2020) [1080p]' matched nothing — and restic still said OK."""
+    return re.sub(r"([\[\]*?\\])", r"\\\1", path)
+
+
 def restic_repos(job: dict) -> list[dict]:
     """The job's repositories: the main one first, then any extra destinations."""
     main = {"repo": job["repo"], "password_file": job.get("password_file", ""),
@@ -135,7 +141,7 @@ log_line() {{
 
 json_escape() {{
     if command -v python3 >/dev/null 2>&1; then
-        printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read())[1:-1])'
+        printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8","replace"))[1:-1])'
     else
         printf '%s' "$1" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g' | awk '{{printf "%s\\\\n", $0}}' | sed 's/\\\\n$//'
     fi

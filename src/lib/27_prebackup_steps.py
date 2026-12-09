@@ -679,7 +679,9 @@ def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
 def last_check_result(kind: str, job: dict) -> str:
     log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
     try:
-        logs = sorted(Path(log_dir).glob(f"check-{job_stem(kind, job)}-*.log"))
+        stem = f"check-{job_stem(kind, job)}"   # never another job whose name starts the same
+        logs = sorted((p for p in Path(log_dir).glob(f"{stem}-*.log") if job_log_name_ok(stem, p.name)),
+                      key=lambda p: p.stat().st_mtime)
     except OSError:
         return ""
     if not logs:

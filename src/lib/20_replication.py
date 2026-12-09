@@ -60,8 +60,11 @@ zfs list -H -t snapshot -o name -s creation -d 1 "$SRC" | grep "@{REP_PREFIX}-" 
 mkdir -p "$SNAPDIR"
 btrfs subvolume snapshot -r "$SRC" "$SNAPDIR/$NOW" >/dev/null || fail "couldn't snapshot $SRC"
 sync
-PREV=$(ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" | sort | grep -v "^$NOW$" | tail -1)
-if [ -n "$PREV" ] && "${{R[@]}}" "test -d $DST/$PREV"; then
+# the newest snapshot that is on BOTH machines (a run that failed leaves one here that never got there —
+# using that one as the base would force a full copy)
+THERE=$("${{R[@]}}" "ls -1 $DST" 2>/dev/null | grep "^{REP_PREFIX}-")
+PREV=$(ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" | sort | grep -v "^$NOW$" | grep -Fxf <(printf '%s\n' "$THERE") | tail -1)
+if [ -n "$PREV" ]; then
     echo "incremental: $PREV → $NOW"
     btrfs send -q -p "$SNAPDIR/$PREV" "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $DST" || fail "send/receive failed"
 else

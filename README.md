@@ -365,6 +365,33 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.83 — no more silent failures
+After updating, run **🩺 Setup Doctor › 🔄 Rewrite All Job Files** once.
+
+- **Uptime monitor:** all checks now run at the same time with one time limit. When several things were down at
+  once — exactly when you need the alert — checking them one by one ran past the time limit and nothing was saved
+  or sent. A check that doesn't answer at all now counts as down.
+- **Disk health:** a problem is only marked "reported" once the alert really went out (a network or Discord outage
+  no longer swallows it), and it now also goes to email / ntfy / the other services.
+- **Overdue backups:** "how long is too long" now comes from systemd itself, so every-N-days, weekdays-only,
+  twice-a-month and monthly-on-the-10th schedules are judged right (before, some waited 33 days before warning).
+  This also fixes "the most frequent schedule" when merging jobs on newer systemd versions.
+- Repository-check, drill and AI-explain results no longer come from another job whose name starts the same.
+- Recovery Scorecard: a sync copy now goes stale when the sync hasn't succeeded for longer than its schedule.
+- Backrest plans: when restic reports unreadable files (the snapshot is still saved), old snapshots are now still
+  cleaned up — before, the repository grew forever.
+- Btrfs replication continues from the newest snapshot both machines have, instead of sending everything again
+  after one failed run.
+- Real-time syncs restart their watcher when a drive or mount comes back, so changes are seen again.
+- Restoring a file or folder whose name has [ ] * ? in it works (it restored nothing and said OK).
+- Switching Tar encryption off keeps the key, so older encrypted archives can still be restored.
+- "Stop that job, then break the lock" never breaks the lock while the job is still running — it asks again.
+- 🧹 Uninstall leaves rclone mount units you wrote yourself alone.
+- Editing an uptime monitor keeps settings the form doesn't show (podman vs docker).
+- Alerts no longer fail when text is cut in the middle of a non-English character, and sync alerts work for paths
+  with quotes in them.
+- A damaged backupmanager block in ~/.bashrc is left alone instead of cutting off everything after it.
+
 ### 2026.12.08.82 — safety fixes from a full review
 After updating, run **🩺 Setup Doctor › 🔄 Rewrite All Job Files** once so your existing jobs get these fixes.
 

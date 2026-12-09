@@ -129,6 +129,9 @@ def watch_step(m: dict, st: dict, up: bool, detail: str, ms: float | None, now: 
     return out
 
 
+WATCH_DEADLINE = 45   # seconds for one round of checks (the unit may run for 110)
+
+
 def run_watch() -> int:
     """One round of checks (the timer runs this every minute)."""
     state = load_state()
@@ -136,13 +139,32 @@ def run_watch() -> int:
     ws = load_watch_state()
     now = time.time()
     alerts = []
+    due = []
     for m in mons:
         st = ws.setdefault(m["id"], {})
         every = max(1, int(m.get("every_min", 1))) * 60
         if now - st.get("last_check", 0) < every - 5:
             continue
-        up, detail, ms = watch_check(m)
-        alerts += watch_step(m, st, up, detail, ms, now)
+        due.append(m)
+    # All checks at once, with one deadline: when several targets are down (exactly when alerts matter), checking
+    # them one after another took longer than the run may last — it was stopped before saving or alerting anything.
+    if due:
+        import concurrent.futures as cf
+        pool = cf.ThreadPoolExecutor(max_workers=min(16, len(due)))
+        futs = {pool.submit(watch_check, m): m for m in due}
+        try:
+            for f in cf.as_completed(futs, timeout=WATCH_DEADLINE):
+                m = futs[f]
+                try:
+                    up, detail, ms = f.result()
+                except Exception as e:  # noqa: BLE001
+                    up, detail, ms = False, f"check failed: {e}", None
+                alerts += watch_step(m, ws[m["id"]], up, detail, ms, now)
+        except cf.TimeoutError:
+            for f, m in futs.items():
+                if not f.done():   # no answer at all within the deadline: that's down too
+                    alerts += watch_step(m, ws[m["id"]], False, f"no answer within {WATCH_DEADLINE} s", None, now)
+        pool.shutdown(wait=False, cancel_futures=True)
     for k in [k for k in ws if k not in {m["id"] for m in state.get("monitors", [])}]:
         ws.pop(k)
     try:
@@ -186,7 +208,7 @@ def install_watch_timer(state: dict) -> tuple[bool, str]:
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     (SYSTEMD_USER_DIR / f"{WATCH_UNIT}.service").write_text(
         "[Unit]\nDescription=backupmanager: uptime monitor (containers, VMs, services, hosts, web pages)\n\n"
-        f"[Service]\nType=oneshot\nExecStart={py} {CFGBAK_JOB_BIN} --watch\nTimeoutStartSec=50\n")
+        f"[Service]\nType=oneshot\nExecStart={py} {CFGBAK_JOB_BIN} --watch\nTimeoutStartSec=110\n")
     (SYSTEMD_USER_DIR / f"{WATCH_UNIT}.timer").write_text(
         "[Unit]\nDescription=backupmanager uptime monitor — every minute\n\n[Timer]\nOnBootSec=1min\n"
         "OnUnitActiveSec=1min\nAccuracySec=5s\n\n[Install]\nWantedBy=timers.target\n")
@@ -801,10 +823,13 @@ def job_log_tail(kind: str, job: dict, lines: int = 80) -> tuple[str, str]:
     except OSError:
         pass
     if kind == "backrest":
-        rc, out = _run_quiet(["sudo", "-n", "sh", "-c", f"tail -n {lines} \"$(ls -1t {shlex.quote(str(log_dir))}/"
-                              f"{slug}-*.log | head -1)\""], timeout=15)
-        if rc == 0:
-            return "(newest Backrest log)", out
+        rc, out = _run_quiet(["sudo", "-n", "sh", "-c", f"ls -1t {shlex.quote(str(log_dir))}/{slug}-*.log"],
+                             timeout=15)
+        mine = [x for x in out.split() if job_log_name_ok(slug, os.path.basename(x))] if rc == 0 else []
+        if mine:
+            rc, out = _run_quiet(["sudo", "-n", "tail", "-n", str(lines), mine[0]], timeout=15)
+            if rc == 0:
+                return mine[0], out
     return "", ""
 
 

@@ -115,7 +115,7 @@
             cmds: list[list[str]] = []
             if v["where"] == "folder":
                 t = os.path.expanduser(v["target"].strip())
-                c = ["restore", sid, "--target", t] + (["--include", path] if path else []) + ow
+                c = ["restore", sid, "--target", t] + (["--include", restic_literal(path)] if path else []) + ow
                 cmds.append(restic_ctx_cmd(ctx, *c))
                 if ctx["sudo"] and v.get("mine"):
                     cmds.append(["sudo", "-n", "chown", "-R", f"{os.getuid()}:{os.getgid()}", t])
@@ -125,7 +125,7 @@
             else:
                 for p in guard_paths:
                     for src, inc, tgt in host_targets(p):
-                        c = ["restore", src, "--target", tgt] + (["--include", inc] if inc else []) + ow
+                        c = ["restore", src, "--target", tgt] + (["--include", restic_literal(inc)] if inc else []) + ow
                         if src == sid and path is None:
                             c = ["restore", sid, "--target", "/"] + ow
                         cmds.append(restic_ctx_cmd(ctx, *c))

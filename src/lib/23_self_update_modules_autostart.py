@@ -405,7 +405,11 @@ def autostart_apply(mode: str, ask: bool, script: str) -> tuple[bool, str]:
         if AUTOSTART_BEGIN in t:
             i = t.index(AUTOSTART_BEGIN)
             j = t.find(AUTOSTART_END, i)
-            j = len(t) if j < 0 else j + len(AUTOSTART_END)
+            if j < 0:   # its end line was edited away: changing it would cut off everything after it
+                return False, (f"The backupmanager block in {f} has lost its last line ({AUTOSTART_END}), so it "
+                               "wasn't changed. Put that line back at the end of the block, or delete the block, "
+                               "then try again.")
+            j += len(AUTOSTART_END)
             t = (t[:i].rstrip("\n") + "\n" + t[j:].lstrip("\n")) if t[:i].strip() else t[j:].lstrip("\n")
         elif mode == "off":
             continue
@@ -445,7 +449,9 @@ def autostart_refresh(script: str) -> bool:
             continue
         i = t.index(AUTOSTART_BEGIN)
         j = t.find(AUTOSTART_END, i)
-        if j < 0 or t[i:j + len(AUTOSTART_END)] + "\n" != want:
+        if j < 0:
+            return False   # damaged block: left for you to fix (see Open Automatically)
+        if t[i:j + len(AUTOSTART_END)] + "\n" != want:
             return autostart_apply(st["mode"], st["ask"], script)[0]
     return False
 

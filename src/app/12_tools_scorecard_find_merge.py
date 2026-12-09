@@ -178,8 +178,8 @@
                                                                    + (" (it's on now — untick to turn it off)" if on else "")},
         ]
         if not default_channel(self.state):
-            fields.append({"kind": "note", "value": "[yellow]No default Discord channel is set (Notifications → "
-                                                    "💬 Discord Channels) — problems are only written to the journal."
+            fields.append({"kind": "note", "value": "[yellow]No universal Discord webhook is set (Notifications → "
+                                                    "💬 Discord Webhooks) — problems are only written to the journal."
                                                     "[/yellow]"})
 
         def go(v: dict | None) -> None:

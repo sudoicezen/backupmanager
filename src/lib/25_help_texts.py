@@ -362,8 +362,8 @@ the operating system reports a problem.
 - Everything found in one check goes into **one** message. A systemd user timer runs the check.
 - Reading the whole system log needs your user in the `systemd-journal` group (Debian/Ubuntu also accept
   `adm`): `sudo usermod -aG systemd-journal $USER`, then log out and in. The page tells you if that's needed.
-- **Check Now (preview)** shows what would be sent without sending it; **Send Test Message** checks the Discord channel.
-- Where they go: pick a Discord channel (or the default) and whether email / ntfy get them too.
+- **Check Now (preview)** shows what would be sent without sending it; **Send Test Message** checks the Discord webhook.
+- Where they go: the universal Discord webhook, a webhook of their own, or off — and whether email / ntfy get them too.
 """,
     "view-rsync": """
 **rsync jobs** copy folders between this computer, other disks and SSH hosts.
@@ -451,22 +451,24 @@ read-only archive, scripts, container data, SSH folder repair — or your own ow
 
 Where backupmanager sends news about your backups. Everything is set up here, once:
 
-- **💬 Discord Channels** — add each Discord channel you want alerts in (in Discord: the channel's ⚙ Edit
-  Channel › Integrations › Webhooks › New Webhook › Copy Webhook URL) under a short name like `backups` or
-  `urgent`. One is the ⭐ **default**.
+- **💬 Discord Webhooks** — add your Discord webhook (in Discord: the channel's ⚙ Edit Channel › Integrations ›
+  Webhooks › New Webhook › Copy Webhook URL) under a short name like `backups`. The first one is the ⭐
+  **universal** webhook: every job sends to it. A Discord webhook always posts to one channel, so add more
+  webhooks only if some alerts should go to another channel.
 - **📋 Who Alerts Where** — one list of every job (syncs, backups, Backrest plans, config backups, OS alerts):
-  *Use the default*, *Off*, or a channel of its own — and whether it also goes to email / ntfy / the others.
-  Each job's own editor has the same two settings.
+  *Use the universal webhook* (the normal case), *Off* (no alerts for that job at all, whatever the global
+  settings say), or *a webhook of its own* — and whether it also goes to email / ntfy / the others. Each
+  job's own editor has the same two settings.
 - The webhook addresses are kept in private files in `~/.config/backupmanager/discord-channels/`; the backup
-  scripts read them when they run, so no address is written into a script. Changing the default or a
-  channel's address takes effect at once.
+  scripts read them when they run, so no address is written into a script. Changing the universal webhook or
+  a webhook's address takes effect at once.
 - **ntfy** (ntfy.sh or your own server — phone push), **Gotify**, and **email** (any SMTP server).
 - Every backup failure (and, if you want, every success) goes to all of them — except for jobs where you
   unticked *other services*. Sync jobs that run as root (root cron) send to Discord only.
 - **Overdue-backup alerts**: once a day, any scheduled job whose last *successful* backup is older than expected
   (daily jobs: more than ~2 days) is reported — this catches a timer that silently stopped.
 - **Weekly summary**: every job's last success, repository check result and size.
-- **🧪 Send Test** checks every channel; **📰 Send Summary Now** sends the summary immediately.
+- **🧪 Send Test** checks every webhook and service; **📰 Send Summary Now** sends the summary immediately.
 
 Tokens and the SMTP password are kept readable only by you in `~/.config/backupmanager/notify-secrets.json`.
 """,
@@ -642,7 +644,7 @@ The table at the bottom shows rclone transfers running right now (speed, ETA), w
 
 Defaults for every sync job (each job can override the timing ones in its editor):
 
-- Discord and other alerts are set up on **🔔 Notifications** (💬 Discord Channels, 📋 Who Alerts Where).
+- Discord and other alerts are set up on **🔔 Notifications** (💬 Discord Webhooks, 📋 Who Alerts Where).
 - **Wait after the last local change** — how long a folder must be quiet before syncing.
 - **Sync anyway after** — upper limit while files keep changing.
 - **Remote check interval** — how often watched remote sides are checked.
@@ -918,7 +920,7 @@ it back after reinstalling your OS or moving to a new computer.
   local folders (USB drive, second disk). A folder on a separate drive is skipped while that drive
   isn't mounted. The passphrase is stored readable only by you in
   `~/.config/backupmanager/cfgbak-passwords/`, because a timer can't ask for it. Failures go to the
-  job's Discord channel (or the default one).
+  job's Discord webhook (or the universal one).
 - **Rotation:** each schedule keeps the newest N archives per destination and/or deletes ones older
   than N days; only that schedule's own archives are touched, and the newest always survives.
   **🧹 Prune Old Backups…** does the same by hand for the folder above (backups of other computers

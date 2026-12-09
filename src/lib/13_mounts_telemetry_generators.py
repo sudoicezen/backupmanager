@@ -949,8 +949,8 @@ def audit_sync_setup(state: dict) -> list[dict]:
     if not default_channel(state):
         findings.append({
             "severity": "LOW",
-            "issue": "No default Discord channel (sync errors & missing-drive alerts won't notify you).",
-            "fix": "Add one under 🔔 Notifications › 💬 Discord Channels.",
+            "issue": "No universal Discord webhook (sync errors & missing-drive alerts won't notify you).",
+            "fix": "Add one under 🔔 Notifications › 💬 Discord Webhooks.",
         })
 
     if state.get("settle_seconds", 30) < 10:

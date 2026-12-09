@@ -221,7 +221,7 @@
         self._when_mounted(sel, lambda: (sel.set_options(af["options"]), setattr(sel, "value", af["value"])))
         if not job_channel(self.state, cfg):
             parts.append(f"sent to: {', '.join(others)}" if others else
-                         "[yellow]nowhere to send them yet — set up a channel under 🔔 Notifications[/yellow]")
+                         "[yellow]nowhere to send them yet — set up a webhook under 🔔 Notifications[/yellow]")
         elif others:
             parts.append(f"also sent to: {', '.join(others)}")
         if cfg["journal"] and not journal_readable():
@@ -257,7 +257,7 @@
             self.refresh_osalerts_page()
         elif bid in ("btn-osa-preview", "btn-osa-test"):
             if bid == "btn-osa-test" and not job_channel(self.state, cfg):
-                self.set_status("Pick a Discord channel first (add one under 🔔 Notifications › 💬 Discord Channels).")
+                self.set_status("Pick a Discord webhook first (add one under 🔔 Notifications › 💬 Discord Webhooks).")
                 return True
             self.state["os_alerts"] = cfg
             save_state(self.state)

@@ -394,7 +394,7 @@
                            "label": f"Password for repository '{rid}' ({uri}):", "value": ""})
         af = alert_fields(self.state, None, "these plans")
         if any(vw.get("webhook") for vw in views):
-            af[0]["options"].insert(0, ("Keep each plan's own Discord webhook from Backrest (saved as a channel)",
+            af[0]["options"].insert(0, ("Keep each plan's own Discord webhook from Backrest",
                                         "_own"))
             af[0]["value"] = "_own"
         fields += af + [

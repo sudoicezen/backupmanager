@@ -213,8 +213,8 @@
         chans = discord_channels(self.state)
         dflt = default_channel(self.state)
         lines = [
-            "Discord channels:     " + (", ".join(("⭐ #" if c == dflt else "#") + c for c in chans) if chans else
-                                        "— (add one with 💬 Discord Channels)")
+            "Discord webhooks:     " + (", ".join(("⭐ " if c == dflt else "") + c for c in chans) if chans else
+                                        "— (add one with 💬 Discord Webhooks)")
             + f" — sends: {', '.join(cfg['discord_levels']) or 'nothing'}",
             f"ntfy:                 {cfg['ntfy_url'] or '—'}" + (" (token set)" if sec.get("ntfy_token") else ""),
             f"Gotify:               {cfg['gotify_url'] or '—'}" + (" (token set)" if sec.get("gotify_token") else ""),
@@ -365,13 +365,13 @@
              "options": [("STARTTLS (port 587)", "starttls"), ("SSL/TLS (port 465)", "ssl"), ("None", "none")]},
             {"kind": "input", "id": "smtp_user", "label": "SMTP user:", "value": cfg["smtp_user"]},
             {"kind": "input", "id": "smtp_pass", "label": "SMTP password (blank = keep):", "value": "", "password": True},
-            {"kind": "note", "value": "[bold]Discord[/bold] — channels are added on 💬 Discord Channels; each job "
-                                      "picks one on 📋 Who Alerts Where (or uses the default)."},
-            {"kind": "select", "id": "default_channel", "label": "Default channel (for jobs set to 'use the default', "
+            {"kind": "note", "value": "[bold]Discord[/bold] — webhooks are added on 💬 Discord Webhooks; every job uses the "
+                                      "universal one unless it's switched off or given its own (📋 Who Alerts Where)."},
+            {"kind": "select", "id": "default_channel", "label": "Universal webhook (every job that has no webhook of its own, "
                                                                  "health checks, disk checks, tests):",
              "value": default_channel(self.state),
-             "options": [("None — only jobs that pick a channel send to Discord", "")]
-             + [(f"#{c}", c) for c in discord_channels(self.state)]},
+             "options": [("None — only jobs given their own webhook send to Discord", "")]
+             + [(c, c) for c in discord_channels(self.state)]},
             {"kind": "note", "value": "[dim]Every alert says which system sent it: on Discord the sender reads "
                                       "'backupmanager · Restic backup' (or Sync job, Backrest plan, OS error alerts…) "
                                       "with the job and computer above the message; email / ntfy / Gotify put "
@@ -463,7 +463,7 @@
         def work_() -> None:
             notes = rewrite_all_job_files(self.state, root_ok)
             self.call_from_thread(self._result, "🔔 Notifications", True, prefix + " ".join(notes) +
-                                  "\n\nEvery job now sends to the channel chosen on 📋 Who Alerts Where.")
+                                  "\n\nEvery job now sends to the webhook chosen on 📋 Who Alerts Where.")
         self.run_worker(work_, thread=True, group="notify-apply")
 
     def _doctor_rewrite_all(self) -> None:
@@ -489,39 +489,40 @@
                       "(*.hand-edited-<date>), or put back if you chose to keep your version. Backrest plans and "
                       "root syncs need your sudo password.", "🔄 Rewrite Them", go, variant="primary")
 
-    # ----- 💬 Discord channels & 📋 who alerts where -----
+    # ----- 💬 Discord webhooks & 📋 who alerts where -----
     def _discord_channels(self) -> None:
-        """One place for Discord: each channel is a name + its webhook (one webhook per Discord channel)."""
+        """One place for Discord: each webhook has a short name (a Discord webhook posts to one channel)."""
         dflt = default_channel(self.state)
-        items = [(("⭐ " if c == dflt else "💬 ") + f"#{c}" + ("  (the default)" if c == dflt else ""),
+        items = [(("⭐ " if c == dflt else "💬 ") + c + ("  (the universal one)" if c == dflt else ""),
                   (lambda c=c: self._discord_channel_menu(c))) for c in discord_channels(self.state)]
-        self._menu_fns("💬 Discord Channels — one webhook per channel; jobs pick one on 📋 Who Alerts Where",
-                       items + [("➕ Add a channel…", self._discord_channel_add),
+        self._menu_fns("💬 Discord Webhooks — the ⭐ universal one is used by every job; a job can get its own "
+                       "on 📋 Who Alerts Where",
+                       items + [("➕ Add a webhook…", self._discord_channel_add),
                                 ("📋 Who alerts where…", self._alerts_who_where)])
 
     def _discord_channel_form(self, name: str = "") -> None:
         fields = [
             {"kind": "note", "value": "In Discord: the channel's ⚙ Edit Channel › Integrations › Webhooks › New "
-                                      "Webhook › Copy Webhook URL. The URL is kept in a private file only you can "
+                                      "Webhook › Copy Webhook URL (a webhook always posts to that one channel). The URL is kept in a private file only you can "
                                       "read; the backup scripts read it from there when they run."},
-            {"kind": "input", "id": "name", "label": "A short name for it (e.g. backups, urgent, family):",
+            {"kind": "input", "id": "name", "label": "A short name for this webhook (e.g. backups, urgent, family):",
              "value": name, "disabled": bool(name)},
             {"kind": "input", "id": "url", "label": "Webhook URL" + (" (blank = keep the current one):" if name else ":"),
              "value": "", "password": True, "placeholder": "https://discord.com/api/webhooks/…"},
         ]
         if not name:
             fields.append({"kind": "checkbox", "id": "make_default", "value": not default_channel(self.state),
-                           "label": "⭐ Make it the default channel (jobs set to 'use the default' send here)"})
+                           "label": "⭐ Make it the universal webhook (every job without its own sends here)"})
 
         def validate(v: dict) -> str | None:
             nm = name or channel_slug(v.get("name", ""))
             if not nm:
-                return "Give the channel a name (letters, digits, - or _)."
+                return "Give the webhook a name (letters, digits, - or _)."
             if not name and nm in discord_channels(self.state):
-                return f"There's already a channel called #{nm}."
+                return f"There's already a webhook called '{nm}'."
             url = v.get("url", "").strip()
             if not url and not name:
-                return "Paste the channel's webhook URL."
+                return "Paste the webhook URL."
             return webhook_problem(url)
 
         def go(v: dict | None) -> None:
@@ -534,12 +535,12 @@
                 write_default_channel_file(self.state)
                 _remember_state(self.state)
             save_state(self.state)
-            log_activity("Notifications", f"Discord channel #{nm} {'changed' if name else 'added'}")
+            log_activity("Notifications", f"Discord webhook '{nm}' {'changed' if name else 'added'}")
             self._notify_show()
-            self._menu_fns(f"💬 #{nm} saved", [("🧪 Send a test message to it", lambda: self._discord_channel_test(nm)),
+            self._menu_fns(f"💬 Webhook '{nm}' saved", [("🧪 Send a test message to it", lambda: self._discord_channel_test(nm)),
                                                ("📋 Choose which jobs send to it…", self._alerts_who_where),
                                                ("✅ Done", lambda: None)])
-        self.push_screen(FormModal("💬 " + (f"Change #{name}" if name else "Add a Discord channel"), fields, "Save",
+        self.push_screen(FormModal("💬 " + (f"Change webhook '{name}'" if name else "Add a Discord webhook"), fields, "Save",
                                    "success", validate), go)
 
     def _discord_channel_add(self) -> None:
@@ -557,41 +558,42 @@
                 _remember_state(self.state)
                 save_state(self.state)
                 self._notify_show()
-                self.set_status(f"⭐ #{name} is the default channel now.")
-            items.append(("⭐ Make it the default channel", make_default))
+                self.set_status(f"⭐ '{name}' is the universal webhook now.")
+            items.append(("⭐ Make it the universal webhook", make_default))
 
         def remove() -> None:
             moved = remove_channel(self.state, name)
             save_state(self.state)
-            log_activity("Notifications", f"Discord channel #{name} removed")
+            log_activity("Notifications", f"Discord webhook '{name}' removed")
             self._notify_show()
             if moved:
-                self._notify_apply_all(f"#{name} removed: {moved} job(s) went back to the default channel. ")
+                self._notify_apply_all(f"'{name}' removed: {moved} job(s) went back to the universal webhook. ")
             else:
-                self.set_status(f"🗑 #{name} removed.")
-        items.append(("🗑 Remove this channel…", lambda: self._confirm(
-            f"🗑 Remove #{name}?", "backupmanager forgets its webhook (the channel in Discord stays). "
-            + (f"These send to it now and go back to the default: {', '.join(users)}." if users else
+                self.set_status(f"🗑 Webhook '{name}' removed.")
+        items.append(("🗑 Remove this webhook…", lambda: self._confirm(
+            f"🗑 Remove webhook '{name}'?", "backupmanager forgets this webhook (the channel in Discord stays). "
+            + (f"These send to it now and go back to the universal webhook: {', '.join(users)}." if users else
                "No job sends to it."), "Remove", remove, "warning")))
-        self._menu_fns(f"💬 #{name}" + (f" — used by {len(users)} job(s)" if users else ""), items)
+        self._menu_fns(f"💬 Webhook '{name}'" + (f" — used by {len(users)} job(s)" if users else ""), items)
 
     def _discord_channel_test(self, name: str) -> None:
         url = channel_url(name)
 
         def work_() -> None:
             _post_discord(url, f"🧪 Test from backupmanager on {socket.gethostname()}",
-                          f"If you can read this, alerts sent to #{name} arrive here.", True, source="Test")
-            self.call_from_thread(self.set_status, f"🧪 Test sent to #{name} — check that channel in Discord.")
+                          f"If you can read this, alerts sent to webhook '{name}' arrive here.", True, source="Test")
+            self.call_from_thread(self.set_status, f"🧪 Test sent to webhook '{name}' — check its channel in Discord.")
         self.run_worker(work_, thread=True, group="notify")
 
     def _alerts_who_where(self) -> None:
-        """Every job on one form: which Discord channel it alerts, and whether email / ntfy… get it too."""
+        """Every job on one form: which Discord webhook it alerts, and whether email / ntfy… get it too."""
         targets = alert_targets(self.state)
         if not targets:
             self._result("📋 Who Alerts Where", False, "There are no jobs yet.")
             return
-        fields = [{"kind": "note", "value": "For each job: where its alerts go. 'Use the default' follows the "
-                                            "default channel (⚙️ Configure), so changing that later moves them all. "
+        fields = [{"kind": "note", "value": "For each job: where its alerts go. 'Use the universal webhook' follows the "
+                                            "universal webhook (⚙️ Configure), so changing that later moves them all. "
+                                            "'Off' silences the job completely, whatever the global settings say. "
                                             "Untick 'other services' to keep a job off email / ntfy / Apprise."}]
         for i, (_k, label, j) in enumerate(targets):
             af = alert_fields(self.state, j)
@@ -628,18 +630,18 @@
                 notes = regenerate_alert_scripts(self.state, False)
             except Exception as e:  # noqa: BLE001
                 notes = [f"⚠️ {e}"]
-            self.call_from_thread(self.set_status, "💬 Discord webhooks are named channels now (🔔 Notifications). "
+            self.call_from_thread(self.set_status, "💬 Discord webhooks now live under 🔔 Notifications › 💬 Discord Webhooks. "
                                   + " ".join(notes))
         self.run_worker(work_, thread=True, group="notify-apply")
 
     def _notify_test(self) -> None:
-        self.set_status("🧪 Sending a test to every channel…")
+        self.set_status("🧪 Sending a test everywhere alerts go…")
 
         def work_() -> None:
             errs = send_notifications(self.state, f"🧪 Test from backupmanager on {socket.gethostname()}",
                                       "If you can read this, notifications work.", ok=True, source="Test")
             self.call_from_thread(self._show_text, "🧪 Test notifications",
-                                  "Sent to every configured channel." if not errs else "Problems:\n" + "\n".join(errs))
+                                  "Sent to every configured webhook and service." if not errs else "Problems:\n" + "\n".join(errs))
 
         self.run_worker(work_, thread=True, group="notify")
 
@@ -658,7 +660,7 @@
                     errs = send_notifications(self.state, title, text, ok=not nbad, source="Monthly report")
                     self.call_from_thread(self.set_status, "🗓 Report sent." if not errs else "⚠️ " + "; ".join(errs))
                 self.run_worker(w, thread=True, group="notify")
-            self._menu_fns("🗓 Monthly report", [("📤 Send it to my notification channels now", send),
+            self._menu_fns("🗓 Monthly report", [("📤 Send it to my notifications now", send),
                                                 ("Close", lambda: None)])
         self.call_from_thread(self.push_screen, ResticSnapshotsModal(title, text + note), after)
 

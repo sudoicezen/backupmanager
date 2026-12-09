@@ -136,7 +136,7 @@
         self.push_screen(FormModal(f"🛡 Back up {r['name']}", fields, "Next ›", "success"), go)
 
     def _vm_offer_read_access(self, r: dict, dirs: list[str], then) -> None:
-        user = getpass.getuser()
+        user = getpass_user()
         cmds = [["sudo", "setfacl", "-m", f"u:{user}:rx", d] for d in dirs] + \
                [["sudo", "setfacl", "-d", "-m", f"u:{user}:r", d] for d in dirs] + \
                [["sudo", "setfacl", "-m", f"u:{user}:r", x["path"]] for x in r["disks"]]

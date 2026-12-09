@@ -365,6 +365,14 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.81
+- **Discord: "webhooks", not "channels".** backupmanager posts through Discord webhooks (no bot), and a webhook
+  always posts to one channel, so the wording now says what it is: 🔔 Notifications › **💬 Discord Webhooks**.
+  - The first webhook is the ⭐ **universal** one: every job sends to it unless it's switched off or given its own.
+  - Per job (its editor, or 📋 Who Alerts Where): *Use the universal webhook* (the normal case), *Off* (no alerts
+    for that job at all, whatever the global settings say), or *its own webhook* if you've added another one.
+  - Nothing changes in how alerts are sent; existing settings stay as they are.
+
 ### 2026.12.08.80
 - **🩺 Setup Doctor › 🔄 Rewrite All Job Files…** writes every job's script, timer, check, restore-drill timer and
   limits file again from its current settings. Use it after updating backupmanager so fixes reach the jobs you made

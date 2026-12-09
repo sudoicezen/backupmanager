@@ -1092,7 +1092,7 @@ class BackupManagerApp(App):
                 yield DataTable(id="active-jobs-table")
 
             with LazyPane(id="view-settings", classes="view-pane"):
-                yield Label("[dim]Discord and other alerts: 🔔 Notifications (💬 Discord Channels, 📋 Who Alerts "
+                yield Label("[dim]Discord and other alerts: 🔔 Notifications (💬 Discord Webhooks, 📋 Who Alerts "
                             "Where).[/dim]")
                 yield Label("Default wait after the last local change before syncing, seconds (jobs can override):")
                 yield Input(value=str(self.state["settle_seconds"]), id="cfg-settle")
@@ -1459,10 +1459,10 @@ class BackupManagerApp(App):
                 yield DataTable(id="mods-table")
             with LazyPane(id="view-notify", classes="view-pane"):
                 yield Label("Notifications for backup failures, overdue backups and a weekly summary. Add your "
-                            "Discord channels once (💬), then choose per job where its alerts go (📋) — or let "
-                            "them all use the default channel.", classes="hint")
+                            "Discord webhook once (💬) — every job uses it. A job can be switched off, or given its own "
+                            "webhook (📋).", classes="hint")
                 with Horizontal(classes="toolbar"):
-                    yield Button("💬 Discord Channels…", variant="success", id="btn-notify-channels")
+                    yield Button("💬 Discord Webhooks…", variant="success", id="btn-notify-channels")
                     yield Button("📋 Who Alerts Where…", variant="primary", id="btn-notify-routes")
                     yield Button("⚙️ Configure…", variant="primary", id="btn-notify-config")
                     yield Button("🧪 Send Test", id="btn-notify-test")

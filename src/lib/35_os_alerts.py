@@ -142,7 +142,7 @@ def apply_os_alerts(state: dict) -> tuple[bool, str]:
     nc = notify_cfg(state)
     if not (job_channel(state, cfg) or (job_extras(state, cfg) and (
             nc.get("ntfy_url") or nc.get("gotify_url") or nc.get("email_to") or notify_secrets().get("webhook_url")))):
-        return False, ("Set up somewhere to send them first: a Discord channel or ntfy / Gotify / email under "
+        return False, ("Set up somewhere to send them first: a Discord webhook or ntfy / Gotify / email under "
                        "🔔 Notifications — and pick it here.")
     write_os_alerts_script(state)
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
@@ -306,15 +306,16 @@ def alert_choice_label(state: dict, job: dict) -> str:
     if a == "off":
         return "🔕 off"
     ch = job_channel(state, job)
-    where = f"#{ch}" if ch else "no Discord"
+    where = f"webhook '{ch}'" if ch else "no Discord webhook"
     return (where if a and a in discord_channels(state) else f"default ({where})") + \
         (" + other services" if job_extras(state, job) else "")
 
 
 def alert_options(state: dict) -> list[tuple[str, str]]:
     d = default_channel(state)
-    return ([(f"Use the default ({'#' + d if d else 'no Discord channel yet'})", ""), ("🔕 Off — no alerts", "off")]
-            + [(f"💬 Discord #{c}", c) for c in discord_channels(state)])
+    return ([(f"Use the universal webhook ({repr(d) if d else 'none set up yet'})", ""),
+             ("🔕 Off — no alerts for this job at all (overrides the global settings)", "off")]
+            + [(f"💬 Its own webhook: '{c}'", c) for c in discord_channels(state) if c != d])
 
 
 def alert_fields(state: dict, job: dict | None, what: str = "this job") -> list[dict]:
@@ -322,9 +323,11 @@ def alert_fields(state: dict, job: dict | None, what: str = "this job") -> list[
     job = job or {}
     cur = job.get("alert", "")
     return [
-        {"kind": "select", "id": "alert", "label": f"Alerts for {what} (Discord channels are set up on "
-                                                   "🔔 Notifications › 💬 Discord Channels):",
-         "options": alert_options(state), "value": cur if cur in ("", "off") + tuple(discord_channels(state)) else ""},
+        {"kind": "select", "id": "alert", "label": f"Alerts for {what} (Discord webhooks are set up on "
+                                                   "🔔 Notifications › 💬 Discord Webhooks):",
+         "options": alert_options(state),
+         "value": cur if cur in ("off",) + tuple(c for c in discord_channels(state) if c != default_channel(state))
+         else ""},
         {"kind": "checkbox", "id": "alert_extras", "value": job.get("alert_extras", True) is not False,
          "label": "Also send to email / ntfy / other services — the ones set up on the Notifications page"},
     ]

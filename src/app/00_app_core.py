@@ -1101,6 +1101,9 @@ class BackupManagerApp(App):
                 yield Label("Default remote check interval for real-time jobs that watch a remote side, seconds "
                             "(e.g. 900 = 15m, 0 = never; jobs can override):")
                 yield Input(value=str(self.state.get("bisync_poll_seconds", 900)), id="cfg-bisync-poll")
+                yield Label("One-way mirrors stop before deleting more than this many files in Path 2 in one run "
+                            "(protects against an emptied Path 1; 0 = no limit):")
+                yield Input(value=str(self.state.get("max_delete", SYNC_MAX_DELETE_DEFAULT)), id="cfg-maxdel")
                 yield Label("Max Concurrent Rclone Jobs:")
                 yield Input(value=str(self.state["max_concurrent_jobs"]), id="cfg-jobs")
                 yield Checkbox(

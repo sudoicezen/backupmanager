@@ -508,9 +508,12 @@ def reset_bisync_baselines(state: dict, location: str) -> int:
             if location in (j["source"], d):
                 h = hashlib.md5(f"{j['source']}|{d}".encode()).hexdigest()
                 for suffix in (".init", ".root.init"):
-                    f = BISYNC_STATE_DIR / f"bisync_{h}{suffix}"
+                    f = sync_run_dirs(j)["bisync"] / f"bisync_{h}{suffix}"
                     if f.exists():
-                        f.unlink(missing_ok=True)
+                        if os.access(f.parent, os.W_OK):
+                            f.unlink(missing_ok=True)
+                        else:   # a root-cron sync's state lives in a root-owned folder
+                            subprocess.run(["sudo", "-n", "rm", "-f", str(f)], capture_output=True)
                         n += 1
     return n
 
@@ -562,6 +565,8 @@ check_marker() {
 pin_marker() {
     local P="$1" MF="$2" MID="$3" TEXT="$4" PINF NOW CREATED
     PINF=$(marker_pin_file "$P")
+    # running as root: never write through a symlink (it could point root's write at any file)
+    if [[ $EUID -eq 0 ]] && [[ -L "$PINF" || -L "$MARKER_PIN_DIR" || -L "$MF" ]]; then return 0; fi
     NOW=$(date -Iseconds)
     CREATED=$(marker_field created <<< "$TEXT")
     if [[ -z "$MID" ]]; then
@@ -869,3 +874,29 @@ def sync_loop_problem(source: str, dests: list[str], mounts: list[dict]) -> str 
     return None
 
 
+
+
+def opposing_sync_problem(res: dict, syncs: list[dict], mounts: list[dict], editing: dict | None = None) -> str | None:
+    """Two syncs pointing in opposite directions over the same folders (A→B and B→A, or a mirror next to a two-way
+    sync of the same pair): each run deletes or overwrites what the other just brought over."""
+    mode = res.get("mode", "oneway")
+    if mode == "copy":
+        return None
+    ep = lambda loc: resolve_sync_endpoint(loc, mounts)  # noqa: E731
+    def meets(a: str, b: str) -> bool:
+        x, y = ep(a), ep(b)
+        return x[0] == y[0] and _paths_overlap(x[1], y[1])
+    for j in syncs:
+        if j is editing or j.get("mode", "oneway") == "copy":
+            continue
+        for d in sync_dests(res):
+            for jd in sync_dests(j):
+                forward = meets(res["source"], jd) and meets(d, j["source"])           # A→B and B→A
+                same_pair = j.get("mode") == "bisync" or mode == "bisync"
+                same_pair = same_pair and meets(res["source"], j["source"]) and meets(d, jd)
+                if forward or same_pair:
+                    name = j.get("label") or j["id"]
+                    return (f"Sync job '{name}' already syncs {j['source']} → {jd}. With this one going the other "
+                            "way over the same folders, each run would delete or overwrite what the other one just "
+                            "copied, and files get lost. Use one two-way sync instead, or Copy mode (never deletes).")
+    return None

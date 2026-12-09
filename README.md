@@ -365,6 +365,30 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.84 — more safety nets
+After updating, run **🩺 Setup Doctor › 🔄 Rewrite All Job Files** once.
+
+- **One-way mirrors have a deletion limit:** a mirror stops before deleting more than 1000 files in Path 2 in one
+  run (an emptied or wrong Path 1 can't wipe the copy). Change it under Settings (0 = no limit); the job's alert
+  says when it stopped.
+- Two syncs that mirror against each other (A→B and B→A, or a mirror next to a two-way sync of the same folders)
+  are refused — each run would delete what the other just copied.
+- Prune-only and repository checks skip destinations that are switched off or append-only, and prune checks the
+  destination drive is the right one.
+- Syncs run by root's cron keep their logs, status and locks in root-owned folders (/var/log/backupmanager/sync,
+  /var/lib/backupmanager/root-sync), and never write through a symlink as root.
+- The debug report also hides IPv6 addresses, JSON-style passwords ("password": "…"), more kinds of domain names,
+  and your SSH hosts' and monitors' single-word names.
+- Database dumps made during a restore are kept in a private folder instead of readable by everyone in /tmp.
+- Restore kit: timers that run backupmanager work before the app has been opened once on the new machine, and
+  a new home folder name no longer changes look-alike paths (/home/alex vs /home/alexander).
+- An older Textual is upgraded when this version needs a newer one.
+- The every-minute uptime check keeps a compiled copy of the program (about a second of CPU less per minute).
+- rclone's own package is checked against rclone's published checksums before it's installed.
+- The "open automatically" block and the SSH-login block no longer both open backupmanager on one login.
+- Deploying WireGuard with 🌍 Everything to your hosts asks you to confirm — it can make an internet-reached host
+  unreachable.
+
 ### 2026.12.08.83 — no more silent failures
 After updating, run **🩺 Setup Doctor › 🔄 Rewrite All Job Files** once.
 

@@ -594,7 +594,9 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                      f"FAILED+=({q(d['uri'])}); fi"]
         repos = []
     else:
-        repos = [(r["repo"], r.get("password_file")) for r in restic_repos(job)]
+        repos = [(r["repo"], r.get("password_file")) for r in restic_repos(job) if not r.get("disabled")]
+        body += [f"echo; echo \">>> {r['repo']}: switched off — not checked\""
+                 for r in restic_repos(job) if r.get("disabled")]
     envf = {r["repo"]: r.get("env_file", "") for r in restic_repos(job)} if kind != "backrest" else {}
     for repo, pf in repos:
         if envf.get(repo):

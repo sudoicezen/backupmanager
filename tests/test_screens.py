@@ -223,6 +223,53 @@ async def test_detached_task_runs_and_is_watchable():
     assert BM.task_start("t", ["bash", "-c", "sudo -n true"], {}, {}) is None
 
 
+def test_tier3_improvements(tmp_path, monkeypatch):
+    """Mirror deletion limit; opposing syncs refused; root-cron syncs keep their run files in root-owned folders;
+    redaction catches IPv6 / JSON passwords / host names; the every-minute timer keeps its compiled copy; the rclone
+    package is checksum-checked; both autostart blocks respect each other."""
+    import subprocess
+    st = {"syncs": [], "mounts": [], "max_delete": 250}
+    job = {"id": "m", "source": str(tmp_path), "dest": "gd:x", "mode": "oneway", "trigger": "manual"}
+    sh = BM.build_sync_script(st, job) if hasattr(BM, "build_sync_script") else None
+    if sh is None:
+        BM.apply_sync_job(st, job)
+        sh = BM.sync_script_path(st, job).read_text()
+    assert "MAX_DELETE=250" in sh and '--max-delete "$MAX_DELETE"' in sh and "--max-delete=" in sh
+    a = {"id": "ab", "source": "/data/a", "dest": "/data/b", "mode": "oneway"}
+    assert "already syncs" in BM.opposing_sync_problem({"source": "/data/b", "dest": "/data/a", "mode": "oneway"},
+                                                       [a], [])
+    assert BM.opposing_sync_problem({"source": "/data/b", "dest": "/data/a", "mode": "copy"}, [a], []) is None
+    root = {"id": "r", "trigger": "cron-root"}
+    assert str(BM.sync_run_dirs(root)["log"]).startswith("/var/log/backupmanager")
+    assert str(BM.sync_run_dirs(root)["status"]).startswith("/var/lib/backupmanager")
+    assert BM.sync_run_dirs({"id": "u", "trigger": "manual"})["status"] == BM.SYNC_STATUS_DIR
+    red = BM.Redactor([])
+    out = red('dial tcp [2a02:810d:4b40:1a00::1]:443 "password": "hunter22" ftp to NAS.EXAMPLE.ARPA at 12:34:56')
+    assert "2a02:810d" not in out and "hunter22" not in out and "NAS.EXAMPLE.ARPA" not in out and "12:34:56" in out
+    assert "nas-box" in BM.state_private_words({"ssh_hosts": [{"host": "nas-box"}]})
+    ex = BM.watch_exec("/usr/bin/python3")
+    assert "spec_from_file_location('__main__'" in ex and "--watch" in ex
+    # rclone package: checked against SHA256SUMS before installing
+    steps = BM.rclone_upstream_package_steps("debian")
+    if steps:
+        fake = tmp_path / "bin"
+        fake.mkdir()
+        (fake / "curl").write_text(
+            "#!/bin/bash\nout=''; url=''\nwhile [ $# -gt 0 ]; do case $1 in -o) out=$2; shift;; -*) ;; *) url=$1;; esac; shift; done\n"
+            "case $url in *version.txt) echo 'rclone v1.2.3';; *SHA256SUMS) printf '%s  rclone-v1.2.3-linux-amd64.deb\\n' "
+            "\"$(printf GOOD | sha256sum | cut -d' ' -f1)\" > $out;; *.deb) printf \"$PAYLOAD\" > $out;; esac\n")
+        (fake / "curl").chmod(0o755)
+        cmd = steps[0][2].replace("sudo apt-get install -y", "echo INSTALLED").replace("linux-arm64", "linux-amd64")
+        env = {**BM.os.environ, "PATH": f"{fake}:{BM.os.environ['PATH']}"}
+        if "amd64" in cmd:
+            good = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env={**env, "PAYLOAD": "GOOD"})
+            bad = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env={**env, "PAYLOAD": "EVIL"})
+            assert "INSTALLED" in good.stdout, good.stdout + good.stderr
+            assert "INSTALLED" not in bad.stdout and bad.returncode != 0
+    assert "BACKUPMANAGER_RUNNING" in BM.autostart_block("all", True, "/x/backupmanager.py")
+
+
+
 def test_tier2_silent_failures(tmp_path, monkeypatch):
     """Uptime checks run in parallel with a deadline (a hung check is 'down', the rest still alert); overdue
     limits come from systemd's own calendar; check results never come from a look-alike job; a sync copy can go

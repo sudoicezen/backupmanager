@@ -105,6 +105,9 @@
             why = sync_source_problem(res["source"], "copy" if same else res.get("mode", "oneway"))
             if why:
                 return why
+        why = opposing_sync_problem(res, self.state.get("syncs", []), self.state.get("mounts", []), editing)
+        if why:
+            return why
         for j in self.state.get("syncs", []):
             if j is editing:
                 continue

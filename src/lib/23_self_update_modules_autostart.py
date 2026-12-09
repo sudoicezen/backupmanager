@@ -57,7 +57,7 @@ MODULE_INDEX: dict[str, dict] = {
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "3c215428680be6046902a9ca3d3074423a98ae4bc655471973a016a17bcf3292", "requires": [],
+                  "sha256": "2b98c881e2c5cd954f471660b430d4a36d34f29cb3622fdae6ce616835e4b749", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
@@ -370,9 +370,9 @@ def autostart_block(mode: str, ask: bool, script: str) -> str:
             "this block. Skip once with: BM_NOAUTO=1)\n"
             '# Only for a person at an interactive shell: never for scripts, scp / rsync / sftp, tmux / screen panes,\n'
             '# or shells started from inside backupmanager itself.\n'
-            'if [[ $- == *i* ]] && [ -t 0 ] && [ -t 1 ] && [ -z "${BM_AUTOSTARTED:-}${BM_NOAUTO:-}${BM_INSIDE:-}" ] \\\n'
+            'if [[ $- == *i* ]] && [ -t 0 ] && [ -t 1 ] && [ -z "${BM_AUTOSTARTED:-}${BM_NOAUTO:-}${BM_INSIDE:-}${BACKUPMANAGER_RUNNING:-}" ] \\\n'
             f'        && [ -z "${{TMUX:-}}${{STY:-}}" ] && {where} && [ -f {q(script)} ]; then\n'
-            "    export BM_AUTOSTARTED=1\n"
+            "    export BM_AUTOSTARTED=1 BACKUPMANAGER_RUNNING=1   # the SSH-login block won't open it a second time\n"
             f"    {launch}\n"
             "fi\n"
             f"{AUTOSTART_END}\n")

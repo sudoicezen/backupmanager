@@ -50,6 +50,7 @@ SETTLE_SECONDS=@@SETTLE@@
 MAX_WAIT_SECONDS=@@MAXWAIT@@
 BISYNC_POLL_SECONDS=@@POLL@@
 MAX_CONCURRENT_JOBS=@@JOBS@@
+MAX_DELETE=@@MAXDEL@@   # a mirror stops before deleting more than this many files in Path 2 (0 = no limit)
 STATUS_FILE="@@STATUS_DIR@@/$JOB_ID.last"   # read by backupmanager's "Last Run" column
 OWNER="@@OWNER@@"   # files this script creates while running as root are handed back to this user
 export RCLONE_CONFIG="@@RCLONE_CONFIG@@"
@@ -59,8 +60,17 @@ export PATH="@@PATH@@:/usr/local/bin:/usr/bin:/bin:$PATH"
 umask 022
 mkdir -p "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
 
+ROOT_RUN=@@ROOT_RUN@@   # 1 = run by root's cron: its logs / status / locks live in root-owned folders
 give_back() {
-    [[ $EUID -eq 0 ]] && chown "$OWNER" "$@" 2>/dev/null
+    [[ $EUID -eq 0 ]] || return 0
+    local f
+    for f in "$@"; do
+        # root's own run folders stay root's: handing them to a user would let that user aim root's writes elsewhere
+        if [[ "$ROOT_RUN" == 1 && ( "$f" == /var/lib/backupmanager/* || "$f" == /var/log/backupmanager/* || "$f" == /run/backupmanager* ) ]]; then
+            continue
+        fi
+        chown "$OWNER" "$f" 2>/dev/null
+    done
     return 0
 }
 give_back "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
@@ -291,6 +301,7 @@ sync_worker() {
                          --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude "*.tmp" --exclude "*.part"
                          --exclude "*~")
             [[ "$SYNC_MODE" == "oneway" ]] && ROPTS+=(--delete)
+            [[ "$SYNC_MODE" == "oneway" ]] && (( MAX_DELETE > 0 )) && ROPTS+=(--max-delete="$MAX_DELETE")
             log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
             rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
             EXIT_CODE=$?
@@ -354,7 +365,9 @@ sync_worker() {
             EXIT_CODE=$?
         else
             log_msg "One-way syncing $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
-            rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" --log-file="$RUN_LOG"
+            local MD=()
+            (( MAX_DELETE > 0 )) && MD=(--max-delete "$MAX_DELETE")
+            rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${MD[@]}" --log-file="$RUN_LOG"
             EXIT_CODE=$?
         fi
         give_back "$RCLONE_CONFIG"   # rclone may rewrite it (token refresh) while running as root
@@ -366,6 +379,10 @@ sync_worker() {
             echo "$(grep -cE "INFO +: .*: (Multi-thread )?(Copied|Deleted|Moved|Updated)" "$RUN_LOG") ${C1:-0} ${C2:-0}" >> "$COUNT_FILE"
         fi
         append_log_file "$RUN_LOG"
+        if [ $EXIT_CODE -ne 0 ] && grep -qiE "max.delete|max-delete" "$RUN_LOG"; then
+            log_msg "STOPPED: more than $MAX_DELETE files would have been deleted in $DEST - nothing more was deleted. If that's really what you want, raise the deletion limit (backupmanager › Settings) or run it once by hand."
+            echo "ERROR: deletion limit ($MAX_DELETE files) reached - the mirror stopped instead of deleting more in $DEST" >> "$RUN_LOG"
+        fi
         if [ $EXIT_CODE -ne 0 ]; then
             log_msg "ERROR syncing ($SYNC_MODE) $SOURCE <-> $DEST (exit code $EXIT_CODE)"
             grep -E "ERROR|Failed" "$RUN_LOG" | tail -n 3 >&2
@@ -639,6 +656,21 @@ SYNC_WATCH_CHOICES = {
 }
 
 
+ROOT_SYNC_LOGS_DIR = Path("/var/log/backupmanager/sync")
+ROOT_SYNC_STATE_DIR = Path("/var/lib/backupmanager/root-sync")
+
+
+def sync_run_dirs(job: dict) -> dict[str, Path]:
+    """Where a sync's script keeps its logs, status, locks and two-way state. Root-cron syncs use root-owned folders
+    (readable by everyone, writable by root only): root writing into folders your user owns could be tricked into
+    overwriting any file on the system."""
+    if job.get("trigger") == "cron-root":
+        return {"log": ROOT_SYNC_LOGS_DIR, "lock": Path("/run/backupmanager-sync-locks"),
+                "status": ROOT_SYNC_STATE_DIR / "status", "bisync": ROOT_SYNC_STATE_DIR / "bisync"}
+    return {"log": SYNC_LOGS_DIR, "lock": SYNC_LOCK_DIR, "status": SYNC_STATUS_DIR, "bisync": BISYNC_STATE_DIR}
+
+
+SYNC_MAX_DELETE_DEFAULT = 1000   # files a mirror may delete in one run before it stops (Settings; 0 = no limit)
 SYNC_TIMING_DEFAULTS = {"settle_seconds": 30, "max_wait_seconds": 300, "bisync_poll_seconds": 900}
 
 
@@ -725,14 +757,17 @@ def render_sync_script(state: dict, job: dict) -> str:
         # Root cron jobs run as root, whose settings aren't yours: they send to Discord only.
         "EXTRAS": (notify_hook_line(job_extras(state, job), checkin=False)
                    if job.get("trigger") != "cron-root" and job_extras(state, job) else ":   # (off for this job)"),
-        "LOG_DIR": str(SYNC_LOGS_DIR),
-        "LOCK_DIR": str(SYNC_LOCK_DIR),
-        "STATUS_DIR": str(SYNC_STATUS_DIR),
-        "BISYNC_DIR": str(BISYNC_STATE_DIR),
+        "LOG_DIR": str(sync_run_dirs(job)["log"]),
+        "LOCK_DIR": str(sync_run_dirs(job)["lock"]),
+        "STATUS_DIR": str(sync_run_dirs(job)["status"]),
+        "BISYNC_DIR": str(sync_run_dirs(job)["bisync"]),
+        "ROOT_RUN": "1" if job.get("trigger") == "cron-root" else "0",
         "SETTLE": str(sync_timing(state, job, "settle_seconds")),
         "MAXWAIT": str(sync_timing(state, job, "max_wait_seconds")),
         "POLL": str(sync_timing(state, job, "bisync_poll_seconds")),
         "JOBS": str(max(1, int(state.get("max_concurrent_jobs", 4)))),
+        "MAXDEL": str(max(0, int(job.get("max_delete") if job.get("max_delete") not in (None, "")
+                                 else state.get("max_delete", SYNC_MAX_DELETE_DEFAULT)))),
         "OWNER": f"{os.getuid()}:{os.getgid()}",
         "RCLONE_CONFIG": str(rclone_config_path()),
         "PATH": extra_path or "/usr/bin",
@@ -985,7 +1020,7 @@ def remove_sync_job(job: dict) -> list[str]:
 def sync_last_run(job: dict) -> str:
     """Human summary of the job's last run, from the status line its script writes."""
     try:
-        raw = (SYNC_STATUS_DIR / f"{job['id']}.last").read_text().strip()
+        raw = (sync_run_dirs(job)["status"] / f"{job['id']}.last").read_text().strip()
         ts, state, count, detail = (raw.split("|", 3) + ["", "", "", ""])[:4]
         when_ts = int(ts)
     except (OSError, ValueError):
@@ -1007,7 +1042,7 @@ def sync_last_run(job: dict) -> str:
     nxt = ""
     if job.get("trigger") == "realtime":
         try:
-            due = int((SYNC_STATUS_DIR / f"{job['id']}.last.next").read_text().strip())
+            due = int((sync_run_dirs(job)["status"] / f"{job['id']}.last.next").read_text().strip())
             if due > time.time():
                 nxt = f" · next remote check {time.strftime('%H:%M:%S', time.localtime(due))}"
         except (OSError, ValueError):

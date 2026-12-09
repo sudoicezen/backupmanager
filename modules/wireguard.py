@@ -1066,11 +1066,19 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             {"kind": "input", "id": "iface", "label": "Interface name on the hosts:", "value": t["name"]},
             {"kind": "checkbox", "id": "install", "value": True, "label": "Install wireguard-tools there if missing"},
             {"kind": "checkbox", "id": "start", "value": True, "label": "Start it there and enable it at boot"},
+            {"kind": "checkbox", "id": "full_ok", "value": False,
+             "label": "With 🌍 Everything: I understand a host I reach over the internet can become unreachable"},
         ]
 
         def validate(v: dict) -> str | None:
             if not any(v.get(f"h{i}") for i in range(len(hosts))):
                 return "Tick at least one host."
+            if v.get("route") == "full" and v.get("start") and not v.get("full_ok"):
+                # all of the host's traffic, its SSH replies too, would leave through the tunnel: a server you
+                # reach over the internet (a VPS) drops off the network, and stays off after a reboot
+                return ("🌍 Everything sends ALL of each host's traffic through this tunnel — its SSH replies too. "
+                        "A host you reach over the internet would become unreachable (also after a reboot). "
+                        "Pick 'Only the tunnel network' or '+ LAN' for servers, or tick the 'I understand' box.")
             return wg_iface_problem(v["iface"].strip()) or self._wg_endpoint_problem(v["endpoint"])
 
         def go(v: dict | None) -> None:

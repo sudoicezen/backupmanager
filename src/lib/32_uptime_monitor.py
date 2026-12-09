@@ -194,6 +194,16 @@ def run_watch() -> int:
     return 0
 
 
+def watch_exec(py: str) -> str:
+    """The every-minute command. Run as a plain script, Python compiles all of backupmanager again every time (about
+    a second of CPU, every minute, all day); loaded like this it keeps the compiled copy in __pycache__."""
+    b = str(CFGBAK_JOB_BIN)
+    code = (f"import importlib.util as u, sys; sys.argv = [{b!r}, '--watch']; "
+            f"s = u.spec_from_file_location('__main__', {b!r}); m = u.module_from_spec(s); "
+            "sys.modules['__main__'] = m; s.loader.exec_module(m)")
+    return f'{py} -c "{code}"'
+
+
 def install_watch_timer(state: dict) -> tuple[bool, str]:
     on = any(m.get("enabled", True) for m in state.get("monitors", []))
     if not on:
@@ -208,7 +218,7 @@ def install_watch_timer(state: dict) -> tuple[bool, str]:
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     (SYSTEMD_USER_DIR / f"{WATCH_UNIT}.service").write_text(
         "[Unit]\nDescription=backupmanager: uptime monitor (containers, VMs, services, hosts, web pages)\n\n"
-        f"[Service]\nType=oneshot\nExecStart={py} {CFGBAK_JOB_BIN} --watch\nTimeoutStartSec=110\n")
+        f"[Service]\nType=oneshot\nExecStart={watch_exec(py)}\nTimeoutStartSec=110\n")
     (SYSTEMD_USER_DIR / f"{WATCH_UNIT}.timer").write_text(
         "[Unit]\nDescription=backupmanager uptime monitor — every minute\n\n[Timer]\nOnBootSec=1min\n"
         "OnUnitActiveSec=1min\nAccuracySec=5s\n\n[Install]\nWantedBy=timers.target\n")

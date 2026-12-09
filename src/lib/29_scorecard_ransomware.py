@@ -81,7 +81,7 @@ def cron_max_gap_days(expr: str) -> float:
 
 def _sync_last_ok(job: dict) -> float | None:
     try:
-        ts, st = (SYNC_STATUS_DIR / f"{job['id']}.last").read_text().strip().split("|")[:2]
+        ts, st = (sync_run_dirs(job)["status"] / f"{job['id']}.last").read_text().strip().split("|")[:2]
         return float(ts) if st == "ok" else None
     except (OSError, ValueError):
         return None

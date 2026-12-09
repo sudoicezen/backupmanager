@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.08.83"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.08.84"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -46,15 +47,21 @@ def _confirm(prompt: str) -> bool:
         return False
 
 
+MIN_TEXTUAL = (8, 0, 0)   # the oldest Textual this version works with (an older one is upgraded at start)
+_TEXTUAL_CHECK = ("from textual import work; from textual.widgets import Select, TextArea; import textual, re, sys; "
+                  "v = tuple(int(x) for x in re.findall(r'\\d+', textual.__version__)[:3]); "
+                  f"sys.exit(0 if v >= {MIN_TEXTUAL!r} else 3)")
+
+
 def _has_modern_textual(python_bin: str) -> bool:
-    res = subprocess.run(
-        [
-            python_bin,
-            "-c",
-            "from textual import work; from textual.widgets import Select, TextArea",
-        ],
-        capture_output=True,
-    )
+    res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
+    if res.returncode == 3 and Path(python_bin) == VENV_PYTHON:   # ours, but too old for this version: upgrade it
+        print("Updating the 'textual' TUI library for this version of backupmanager…", flush=True)
+        subprocess.run([python_bin, "-m", "pip", "install", "--quiet", "--upgrade", "textual"])
+        res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
+        if res.returncode == 3:   # offline? an older one is better than none: try it
+            print("  (couldn't update it — trying the installed one)", flush=True)
+            return True
     return res.returncode == 0
 
 
@@ -82,7 +89,11 @@ def _bootstrap_textual() -> None:
     try:
         from textual import work  # noqa: F401
         from textual.widgets import Select, TextArea  # noqa: F401
-        return
+        import textual as _tx
+        if tuple(int(x) for x in re.findall(r"\d+", _tx.__version__)[:3]) >= MIN_TEXTUAL or \
+                "--bootstrapped" in sys.argv:
+            return
+        # an older Textual (e.g. the system's): use our own, newer one instead
     except Exception:
         pass
 

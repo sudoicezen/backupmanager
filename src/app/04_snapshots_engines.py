@@ -153,6 +153,7 @@
 
     def _setup_extra_tables(self) -> None:
         os.environ["BM_INSIDE"] = "1"   # shells started from here don't auto-open another backupmanager
+        os.environ["BACKUPMANAGER_RUNNING"] = "1"   # (the SSH-login block checks this one)
         self.set_timer(6, self._autostart_offer)
         self.set_timer(2, self._central_startup)
         self.run_worker(lambda: gen_seed(self.state), thread=True, group="gen-seed")

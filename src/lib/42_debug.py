@@ -62,6 +62,16 @@ class Redactor:
         except Exception:  # noqa: BLE001
             pass
 
+    def _ipv6(self, m: re.Match) -> str:
+        """An IPv6 address (a real one: times like 12:34:56 and MAC addresses aren't valid IPv6)."""
+        s = m.group(0)
+        try:
+            a = ipaddress.IPv6Address(s.strip(":") if s.count("::") == 0 and (s.startswith(":") or s.endswith(":"))
+                                      else s)
+        except ValueError:
+            return s
+        return s if a.is_loopback or a.is_unspecified else self.ph("ip", s)
+
     def ph(self, kind: str, value: str) -> str:
         key = f"{kind}:{value}"
         if key not in self.map:
@@ -78,20 +88,25 @@ class Redactor:
         # secrets first
         t = re.sub(r"https://(?:\w+\.)?discord(?:app)?\.com/api/webhooks/\S+", "<discord-webhook>", t)
         t = re.sub(r"(?i)(https?|rest|s3|ftp|sftp|smb|webdav)://([^/\s:@]+):([^@\s/]+)@", r"\1://<login>@", t)
+        # key=value, key: value and JSON-style "key": "value"
         t = re.sub(r"(?i)\b(password|passwd|pass|secret|token|api[_-]?key|access[_-]?key|account[_-]?(?:id|key)|key)"
-                   r"(\s*[=:]\s*)(['\"]?)[^\s'\"]{3,}", r"\1\2\3<hidden>", t)
+                   r"(['\"]?\s*[=:]\s*)(['\"]?)[^\s'\"]{3,}", r"\1\2\3<hidden>", t)
         t = re.sub(r"(?i)\b(AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|B2_ACCOUNT_KEY|B2_ACCOUNT_ID|RESTIC_PASSWORD|"
-                   r"BORG_PASSPHRASE|KOPIA_PASSWORD|RCLONE_CONFIG_PASS|AZURE_ACCOUNT_KEY)=\S+", r"\1=<hidden>", t)
+                   r"BORG_PASSPHRASE|KOPIA_PASSWORD|RCLONE_CONFIG_PASS|AZURE_ACCOUNT_KEY)=(?:'[^']*'|\"[^\"]*\"|\S+)",
+                   r"\1=<hidden>", t)
         t = re.sub(r"\b[A-Za-z0-9+/_=-]{32,}\b", "<secret>", t)
         t = re.sub(r"\bssh-(?:ed25519|rsa|ecdsa)[^\n]*", "<ssh-public-key>", t)
         t = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b", lambda m: self.ph("email", m.group(0)), t)
         t = re.sub(r"(?<![<\w])([A-Za-z_][\w.-]{0,31})@(?=[\w<\[])", "<login>@", t)   # user@host in addresses
         # where things are: addresses, names, buckets
+        t = re.sub(r"(?<![\w:])[0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:]*(?![\w:])", self._ipv6, t)
         t = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
                    lambda m: m.group(0) if m.group(0).startswith(("127.", "0.")) else self.ph("ip", m.group(0)), t)
-        t = re.sub(r"\b([a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|de|uk|us|ca|eu|cloud|dev|app|me|"
-                   r"info|biz|lan|local|home|internal|tech|xyz|online|site|nl|fr|au|ch|se|no|fi|it|es|pl|be))\b",
-                   lambda m: m.group(0) if any(m.group(0) == d or m.group(0).endswith("." + d)
+        t = re.sub(r"(?i)\b([a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|de|uk|us|ca|eu|cloud|dev|app|me|"
+                   r"info|biz|lan|local|home|internal|tech|xyz|online|site|nl|fr|au|ch|se|no|fi|it|es|pl|be|arpa|co|"
+                   r"at|dk|cz|ru|jp|br|in|nz|ie|pt|gr|hu|ro|sk|lt|lv|ee|is|tv|cc|ws|one|link|host|space|club|world|"
+                   r"network|email|services|systems|fr|gay|lol|zone))\b",
+                   lambda m: m.group(0) if any(m.group(0).lower() == d or m.group(0).lower().endswith("." + d)
                                                for d in self.KEEP_DOMAINS) else self.ph("domain", m.group(0)), t)
         t = re.sub(r"\b(b2|s3|gs|azure|swift):([A-Za-z0-9._-]+)", lambda m: f"{m.group(1)}:{self.ph('bucket', m.group(2))}", t)
         t = re.sub(r"(s3:<(?:domain|bucket)-\d+>)/([A-Za-z0-9._-]+)", lambda m: f"{m.group(1)}/{self.ph('bucket', m.group(2))}", t)
@@ -151,7 +166,10 @@ def sync_log_summary(job_id: str, days: int = 14) -> dict:
     run, and how many runs failed vs finished."""
     out = {"last": "", "last_ok": "", "last_bad": "", "bad_detail": [], "ok_runs": 0, "bad_runs": 0, "files": 0}
     try:
-        files = sorted(SYNC_LOGS_DIR.glob("sync-*.log"))[-days:]
+        files = []
+        for d in (SYNC_LOGS_DIR, ROOT_SYNC_LOGS_DIR):   # your syncs, and root-cron ones (root-owned, readable)
+            files += sorted(d.glob("sync-*.log"))[-days:] if d.is_dir() else []
+        files.sort(key=lambda f: f.name)
     except OSError:
         files = []
     for f in files:                       # oldest first, so later lines win
@@ -181,8 +199,26 @@ def sync_log_summary(job_id: str, days: int = 14) -> dict:
     return out
 
 
+def state_private_words(state: dict) -> list[str]:
+    """Host names and targets from the settings that a pattern can't recognise (single words like 'nas')."""
+    out = []
+    for h in state.get("ssh_hosts", []) or []:
+        out += [h.get("host", ""), h.get("alias", "")]
+    for j in state.get("replications", []) or []:
+        out.append(j.get("host", ""))
+    for m in state.get("monitors", []) or []:
+        tg = str(m.get("target", ""))
+        if m.get("type") in ("ping", "tcp", "ssh") and tg:
+            out.append(tg.split(":")[0])
+    for j in state.get("pbs_jobs", []) or []:
+        rp = str(j.get("repository", ""))
+        if "@" in rp:
+            out.append(rp.split("@", 1)[1].split(":")[0])
+    return [w for w in dict.fromkeys(x.strip() for x in out) if len(w) >= 3 and w not in ("localhost",)]
+
+
 def debug_report(state: dict, extra_words: list[str] | None = None, root_ok: bool = False) -> str:
-    red = Redactor(extra_words)
+    red = Redactor(list(extra_words or []) + state_private_words(state))
     L: list[str] = []
 
     def sec(title: str) -> None:

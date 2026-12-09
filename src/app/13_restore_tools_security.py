@@ -82,7 +82,8 @@
             self.call_from_thread(self._result, "🗄 Restore a database", False,
                                   f"That backup has no dump of {st['container']} in {folder}." + (f"\n{err}" if err else ""))
             return
-        tmp = f"/tmp/bm-dbrestore-{os.getpid()}.sql.gz"
+        # a private folder (only you can read it): a database dump is all of that database's data
+        tmp = os.path.join(tempfile.mkdtemp(prefix="bm-dbrestore-"), "dump.sql.gz")
 
         def extract(n: dict) -> list[str]:
             if kind == "restic":
@@ -235,7 +236,7 @@
             lines.append("cd / && " + shlex.join(env + ["borg", "extract", f"{ctx['repo']}::{snap['id']}",
                                                        *[f.lstrip("/") for f in covered]]) + " || RC=$?")
         for st, path, svc in dbs:
-            tmp = f"/tmp/bm-stackdb-{dump_prefix(st['container'])}.sql.gz"
+            tmp = os.path.join(tempfile.mkdtemp(prefix="bm-stackdb-"), f"{dump_prefix(st['container'])}.sql.gz")
             if kind == "restic":
                 lines.append(shlex.join(restic_ctx_cmd(ctx, "dump", snap["id"], path)) + f" > {q(tmp)}")
             else:

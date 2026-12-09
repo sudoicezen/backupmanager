@@ -1836,6 +1836,7 @@
                 self.state["max_wait_seconds"] = int(self.query_one("#cfg-maxwait", Input).value)
                 self.state["bisync_poll_seconds"] = int(self.query_one("#cfg-bisync-poll", Input).value)
                 self.state["max_concurrent_jobs"] = int(self.query_one("#cfg-jobs", Input).value)
+                self.state["max_delete"] = max(0, int(self.query_one("#cfg-maxdel", Input).value or 0))
             except ValueError:
                 self.set_status("Error: Timers, poll interval, and job counts must be integers.")
                 return

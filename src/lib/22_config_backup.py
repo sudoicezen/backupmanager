@@ -351,7 +351,14 @@ while IFS=$'\t' read -r member dest mode root cat; do
     src="$X/$member"; [ -f "$src" ] || continue
     # files from another home folder (new username): fix the paths inside text files
     if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ] && [[ "$cat" != secrets && "$cat" != sshkeys ]] && grep -Iq . "$src" 2>/dev/null; then
-        sed -i "s#${OLDHOME}#${HOME}#g" "$src"
+        # whole folder names only: /home/alex must not turn /home/alexander into /home/<new>ander
+        sed -i -E "s#${OLDHOME}(/|\"|'|[[:space:]]|$)#${HOME}\1#g" "$src"
+    fi
+    # timers and services that run backupmanager's own Python: until the app has been opened once here, that
+    # Python doesn't exist yet — use the system's python3 so they work right away
+    VPY="$HOME/.config/backupmanager/venv/bin/python3"
+    if [[ "$cat" != secrets && "$cat" != sshkeys ]] && [ ! -x "$VPY" ] && grep -qF "$VPY" "$src" 2>/dev/null; then
+        sed -i "s#${VPY}#$(command -v python3 || echo /usr/bin/python3)#g" "$src"
     fi
     if [ "$root" = 1 ]; then
         if $SUDO test -f "$dest" && ! $SUDO cmp -s "$src" "$dest"; then asroot cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi

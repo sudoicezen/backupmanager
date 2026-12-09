@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.08.83"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.08.84"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -46,15 +47,21 @@ def _confirm(prompt: str) -> bool:
         return False
 
 
+MIN_TEXTUAL = (8, 0, 0)   # the oldest Textual this version works with (an older one is upgraded at start)
+_TEXTUAL_CHECK = ("from textual import work; from textual.widgets import Select, TextArea; import textual, re, sys; "
+                  "v = tuple(int(x) for x in re.findall(r'\\d+', textual.__version__)[:3]); "
+                  f"sys.exit(0 if v >= {MIN_TEXTUAL!r} else 3)")
+
+
 def _has_modern_textual(python_bin: str) -> bool:
-    res = subprocess.run(
-        [
-            python_bin,
-            "-c",
-            "from textual import work; from textual.widgets import Select, TextArea",
-        ],
-        capture_output=True,
-    )
+    res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
+    if res.returncode == 3 and Path(python_bin) == VENV_PYTHON:   # ours, but too old for this version: upgrade it
+        print("Updating the 'textual' TUI library for this version of backupmanager…", flush=True)
+        subprocess.run([python_bin, "-m", "pip", "install", "--quiet", "--upgrade", "textual"])
+        res = subprocess.run([python_bin, "-c", _TEXTUAL_CHECK], capture_output=True)
+        if res.returncode == 3:   # offline? an older one is better than none: try it
+            print("  (couldn't update it — trying the installed one)", flush=True)
+            return True
     return res.returncode == 0
 
 
@@ -82,7 +89,11 @@ def _bootstrap_textual() -> None:
     try:
         from textual import work  # noqa: F401
         from textual.widgets import Select, TextArea  # noqa: F401
-        return
+        import textual as _tx
+        if tuple(int(x) for x in re.findall(r"\d+", _tx.__version__)[:3]) >= MIN_TEXTUAL or \
+                "--bootstrapped" in sys.argv:
+            return
+        # an older Textual (e.g. the system's): use our own, newer one instead
     except Exception:
         pass
 
@@ -1752,8 +1763,17 @@ def rclone_upstream_package_steps(family: str) -> list[list[str]]:
     else:
         return []
     ext = url.rsplit(".", 1)[1]
-    return [["bash", "-c", f'set -e; T=$(mktemp -d); curl -fL -o "$T/rclone.{ext}" {url}; '
-                           f'{inst} "$T/rclone.{ext}"; rm -rf "$T"']]
+    # the exact release, checked against rclone's published SHA256SUMS before anything is installed as root
+    base = "https://downloads.rclone.org"
+    return [["bash", "-c",
+             f'set -eo pipefail; T=$(mktemp -d); trap \'rm -rf "$T"\' EXIT; '
+             f'V=$(curl -fsS {base}/version.txt | awk \'{{print $2}}\'); '
+             f'[[ "$V" =~ ^v[0-9.]+$ ]] || {{ echo "Couldn\'t read rclone\'s current version."; exit 1; }}; '
+             f'F="rclone-$V-linux-{arch}.{ext}"; '
+             f'curl -fL -o "$T/$F" "{base}/$V/$F"; curl -fsS -o "$T/SHA256SUMS" "{base}/$V/SHA256SUMS"; '
+             f'(cd "$T" && grep -E " \\*?$F$" SHA256SUMS | sed "s/ \\*/  /" | sha256sum -c -) || '
+             f'{{ echo "❌ The download doesn\'t match rclone\'s published checksum — not installed."; exit 1; }}; '
+             f'{inst} "$T/$F"']]
 
 
 def tool_update_plan(rows: list[dict], family: str, pm: str | None,
@@ -7306,6 +7326,7 @@ SETTLE_SECONDS=@@SETTLE@@
 MAX_WAIT_SECONDS=@@MAXWAIT@@
 BISYNC_POLL_SECONDS=@@POLL@@
 MAX_CONCURRENT_JOBS=@@JOBS@@
+MAX_DELETE=@@MAXDEL@@   # a mirror stops before deleting more than this many files in Path 2 (0 = no limit)
 STATUS_FILE="@@STATUS_DIR@@/$JOB_ID.last"   # read by backupmanager's "Last Run" column
 OWNER="@@OWNER@@"   # files this script creates while running as root are handed back to this user
 export RCLONE_CONFIG="@@RCLONE_CONFIG@@"
@@ -7315,8 +7336,17 @@ export PATH="@@PATH@@:/usr/local/bin:/usr/bin:/bin:$PATH"
 umask 022
 mkdir -p "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
 
+ROOT_RUN=@@ROOT_RUN@@   # 1 = run by root's cron: its logs / status / locks live in root-owned folders
 give_back() {
-    [[ $EUID -eq 0 ]] && chown "$OWNER" "$@" 2>/dev/null
+    [[ $EUID -eq 0 ]] || return 0
+    local f
+    for f in "$@"; do
+        # root's own run folders stay root's: handing them to a user would let that user aim root's writes elsewhere
+        if [[ "$ROOT_RUN" == 1 && ( "$f" == /var/lib/backupmanager/* || "$f" == /var/log/backupmanager/* || "$f" == /run/backupmanager* ) ]]; then
+            continue
+        fi
+        chown "$OWNER" "$f" 2>/dev/null
+    done
     return 0
 }
 give_back "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
@@ -7547,6 +7577,7 @@ sync_worker() {
                          --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude "*.tmp" --exclude "*.part"
                          --exclude "*~")
             [[ "$SYNC_MODE" == "oneway" ]] && ROPTS+=(--delete)
+            [[ "$SYNC_MODE" == "oneway" ]] && (( MAX_DELETE > 0 )) && ROPTS+=(--max-delete="$MAX_DELETE")
             log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
             rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
             EXIT_CODE=$?
@@ -7610,7 +7641,9 @@ sync_worker() {
             EXIT_CODE=$?
         else
             log_msg "One-way syncing $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
-            rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" --log-file="$RUN_LOG"
+            local MD=()
+            (( MAX_DELETE > 0 )) && MD=(--max-delete "$MAX_DELETE")
+            rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${MD[@]}" --log-file="$RUN_LOG"
             EXIT_CODE=$?
         fi
         give_back "$RCLONE_CONFIG"   # rclone may rewrite it (token refresh) while running as root
@@ -7622,6 +7655,10 @@ sync_worker() {
             echo "$(grep -cE "INFO +: .*: (Multi-thread )?(Copied|Deleted|Moved|Updated)" "$RUN_LOG") ${C1:-0} ${C2:-0}" >> "$COUNT_FILE"
         fi
         append_log_file "$RUN_LOG"
+        if [ $EXIT_CODE -ne 0 ] && grep -qiE "max.delete|max-delete" "$RUN_LOG"; then
+            log_msg "STOPPED: more than $MAX_DELETE files would have been deleted in $DEST - nothing more was deleted. If that's really what you want, raise the deletion limit (backupmanager › Settings) or run it once by hand."
+            echo "ERROR: deletion limit ($MAX_DELETE files) reached - the mirror stopped instead of deleting more in $DEST" >> "$RUN_LOG"
+        fi
         if [ $EXIT_CODE -ne 0 ]; then
             log_msg "ERROR syncing ($SYNC_MODE) $SOURCE <-> $DEST (exit code $EXIT_CODE)"
             grep -E "ERROR|Failed" "$RUN_LOG" | tail -n 3 >&2
@@ -7895,6 +7932,21 @@ SYNC_WATCH_CHOICES = {
 }
 
 
+ROOT_SYNC_LOGS_DIR = Path("/var/log/backupmanager/sync")
+ROOT_SYNC_STATE_DIR = Path("/var/lib/backupmanager/root-sync")
+
+
+def sync_run_dirs(job: dict) -> dict[str, Path]:
+    """Where a sync's script keeps its logs, status, locks and two-way state. Root-cron syncs use root-owned folders
+    (readable by everyone, writable by root only): root writing into folders your user owns could be tricked into
+    overwriting any file on the system."""
+    if job.get("trigger") == "cron-root":
+        return {"log": ROOT_SYNC_LOGS_DIR, "lock": Path("/run/backupmanager-sync-locks"),
+                "status": ROOT_SYNC_STATE_DIR / "status", "bisync": ROOT_SYNC_STATE_DIR / "bisync"}
+    return {"log": SYNC_LOGS_DIR, "lock": SYNC_LOCK_DIR, "status": SYNC_STATUS_DIR, "bisync": BISYNC_STATE_DIR}
+
+
+SYNC_MAX_DELETE_DEFAULT = 1000   # files a mirror may delete in one run before it stops (Settings; 0 = no limit)
 SYNC_TIMING_DEFAULTS = {"settle_seconds": 30, "max_wait_seconds": 300, "bisync_poll_seconds": 900}
 
 
@@ -7981,14 +8033,17 @@ def render_sync_script(state: dict, job: dict) -> str:
         # Root cron jobs run as root, whose settings aren't yours: they send to Discord only.
         "EXTRAS": (notify_hook_line(job_extras(state, job), checkin=False)
                    if job.get("trigger") != "cron-root" and job_extras(state, job) else ":   # (off for this job)"),
-        "LOG_DIR": str(SYNC_LOGS_DIR),
-        "LOCK_DIR": str(SYNC_LOCK_DIR),
-        "STATUS_DIR": str(SYNC_STATUS_DIR),
-        "BISYNC_DIR": str(BISYNC_STATE_DIR),
+        "LOG_DIR": str(sync_run_dirs(job)["log"]),
+        "LOCK_DIR": str(sync_run_dirs(job)["lock"]),
+        "STATUS_DIR": str(sync_run_dirs(job)["status"]),
+        "BISYNC_DIR": str(sync_run_dirs(job)["bisync"]),
+        "ROOT_RUN": "1" if job.get("trigger") == "cron-root" else "0",
         "SETTLE": str(sync_timing(state, job, "settle_seconds")),
         "MAXWAIT": str(sync_timing(state, job, "max_wait_seconds")),
         "POLL": str(sync_timing(state, job, "bisync_poll_seconds")),
         "JOBS": str(max(1, int(state.get("max_concurrent_jobs", 4)))),
+        "MAXDEL": str(max(0, int(job.get("max_delete") if job.get("max_delete") not in (None, "")
+                                 else state.get("max_delete", SYNC_MAX_DELETE_DEFAULT)))),
         "OWNER": f"{os.getuid()}:{os.getgid()}",
         "RCLONE_CONFIG": str(rclone_config_path()),
         "PATH": extra_path or "/usr/bin",
@@ -8241,7 +8296,7 @@ def remove_sync_job(job: dict) -> list[str]:
 def sync_last_run(job: dict) -> str:
     """Human summary of the job's last run, from the status line its script writes."""
     try:
-        raw = (SYNC_STATUS_DIR / f"{job['id']}.last").read_text().strip()
+        raw = (sync_run_dirs(job)["status"] / f"{job['id']}.last").read_text().strip()
         ts, state, count, detail = (raw.split("|", 3) + ["", "", "", ""])[:4]
         when_ts = int(ts)
     except (OSError, ValueError):
@@ -8263,7 +8318,7 @@ def sync_last_run(job: dict) -> str:
     nxt = ""
     if job.get("trigger") == "realtime":
         try:
-            due = int((SYNC_STATUS_DIR / f"{job['id']}.last.next").read_text().strip())
+            due = int((sync_run_dirs(job)["status"] / f"{job['id']}.last.next").read_text().strip())
             if due > time.time():
                 nxt = f" · next remote check {time.strftime('%H:%M:%S', time.localtime(due))}"
         except (OSError, ValueError):
@@ -8843,9 +8898,12 @@ def reset_bisync_baselines(state: dict, location: str) -> int:
             if location in (j["source"], d):
                 h = hashlib.md5(f"{j['source']}|{d}".encode()).hexdigest()
                 for suffix in (".init", ".root.init"):
-                    f = BISYNC_STATE_DIR / f"bisync_{h}{suffix}"
+                    f = sync_run_dirs(j)["bisync"] / f"bisync_{h}{suffix}"
                     if f.exists():
-                        f.unlink(missing_ok=True)
+                        if os.access(f.parent, os.W_OK):
+                            f.unlink(missing_ok=True)
+                        else:   # a root-cron sync's state lives in a root-owned folder
+                            subprocess.run(["sudo", "-n", "rm", "-f", str(f)], capture_output=True)
                         n += 1
     return n
 
@@ -8897,6 +8955,8 @@ check_marker() {
 pin_marker() {
     local P="$1" MF="$2" MID="$3" TEXT="$4" PINF NOW CREATED
     PINF=$(marker_pin_file "$P")
+    # running as root: never write through a symlink (it could point root's write at any file)
+    if [[ $EUID -eq 0 ]] && [[ -L "$PINF" || -L "$MARKER_PIN_DIR" || -L "$MF" ]]; then return 0; fi
     NOW=$(date -Iseconds)
     CREATED=$(marker_field created <<< "$TEXT")
     if [[ -z "$MID" ]]; then
@@ -9204,6 +9264,32 @@ def sync_loop_problem(source: str, dests: list[str], mounts: list[dict]) -> str 
     return None
 
 
+
+
+def opposing_sync_problem(res: dict, syncs: list[dict], mounts: list[dict], editing: dict | None = None) -> str | None:
+    """Two syncs pointing in opposite directions over the same folders (A→B and B→A, or a mirror next to a two-way
+    sync of the same pair): each run deletes or overwrites what the other just brought over."""
+    mode = res.get("mode", "oneway")
+    if mode == "copy":
+        return None
+    ep = lambda loc: resolve_sync_endpoint(loc, mounts)  # noqa: E731
+    def meets(a: str, b: str) -> bool:
+        x, y = ep(a), ep(b)
+        return x[0] == y[0] and _paths_overlap(x[1], y[1])
+    for j in syncs:
+        if j is editing or j.get("mode", "oneway") == "copy":
+            continue
+        for d in sync_dests(res):
+            for jd in sync_dests(j):
+                forward = meets(res["source"], jd) and meets(d, j["source"])           # A→B and B→A
+                same_pair = j.get("mode") == "bisync" or mode == "bisync"
+                same_pair = same_pair and meets(res["source"], j["source"]) and meets(d, jd)
+                if forward or same_pair:
+                    name = j.get("label") or j["id"]
+                    return (f"Sync job '{name}' already syncs {j['source']} → {jd}. With this one going the other "
+                            "way over the same folders, each run would delete or overwrite what the other one just "
+                            "copied, and files get lost. Use one two-way sync instead, or Copy mode (never deletes).")
+    return None
 # --- RESTIC BACKUP SCRIPT & SYSTEMD TIMER GENERATORS ---
 def ensure_restic_password_file(
     slug: str, custom_pass_file: str = "", raw_password: str = "", generate_if_missing: bool = True
@@ -9452,10 +9538,20 @@ if [[ "$1" == "--restore" ]]; then
     exit $?
 fi
 
+{crumb_bash("restic", job)}
 if [[ "$1" == "--prune-only" ]]; then
     RC_ALL=0
     for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
+        if [[ "${{ENABLED[$i]:-1}}" != 1 || "${{APPEND_ONLY[$i]:-0}}" == 1 ]]; then
+            log_line "Skipping ${{REPOS[$i]}} — $( [[ "${{APPEND_ONLY[$i]:-0}}" == 1 ]] && echo "append-only: nothing can be deleted there" || echo "switched off")"
+            continue
+        fi
         use_repo "$i"
+        if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then
+            log_line "SKIPPED $RESTIC_REPOSITORY: $CRUMB_INFO"
+            RC_ALL=1
+            continue
+        fi
         ensure_repo prune || {{ RC_ALL=1; continue; }}
 {stale_unlock_bash(str(HOOKS_DIR / f"restic-backup-{slug}.unlock"), "restic", "        ")}
         log_line "Running manual forget & prune for '{slug}' on $RESTIC_REPOSITORY..."
@@ -9468,7 +9564,6 @@ if [[ "$1" == "--prune-only" ]]; then
 fi
 
 {marker_check_bash()}
-{crumb_bash("restic", job)}
 # Every source folder must exist and carry its recorded .sync marker, or nothing is backed up.
 for S in "${{SOURCE_DIRS[@]}}"; do
     if [[ ! -d "$S" ]]; then
@@ -10991,7 +11086,8 @@ lines = [BEGIN, f"# BM_LOGIN_MODE={mode}",
 if mode in ("ask", "always"):
     # Only for an interactive SSH login with a terminal: never for scp/rsync/sftp, commands run over
     # ssh (backupmanager's own checks and copies), tmux/screen panes, or a shell opened inside it.
-    lines += ['if [ -n "$SSH_TTY" ] && [ -t 0 ] && [ -z "$BACKUPMANAGER_RUNNING" ] && [ -z "$TMUX$STY" ] \\',
+    lines += ['if [ -n "$SSH_TTY" ] && [ -t 0 ] && [ -z "$BACKUPMANAGER_RUNNING$BM_AUTOSTARTED$BM_INSIDE" ] \\',
+              '   && [ -z "$TMUX$STY" ] \\',
               '   && [ -f "$HOME/.local/bin/backupmanager.py" ] && command -v python3 >/dev/null 2>&1; then',
               '  case $- in *i*)']
     if mode == "ask":
@@ -12737,7 +12833,14 @@ while IFS=$'\t' read -r member dest mode root cat; do
     src="$X/$member"; [ -f "$src" ] || continue
     # files from another home folder (new username): fix the paths inside text files
     if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ] && [[ "$cat" != secrets && "$cat" != sshkeys ]] && grep -Iq . "$src" 2>/dev/null; then
-        sed -i "s#${OLDHOME}#${HOME}#g" "$src"
+        # whole folder names only: /home/alex must not turn /home/alexander into /home/<new>ander
+        sed -i -E "s#${OLDHOME}(/|\"|'|[[:space:]]|$)#${HOME}\1#g" "$src"
+    fi
+    # timers and services that run backupmanager's own Python: until the app has been opened once here, that
+    # Python doesn't exist yet — use the system's python3 so they work right away
+    VPY="$HOME/.config/backupmanager/venv/bin/python3"
+    if [[ "$cat" != secrets && "$cat" != sshkeys ]] && [ ! -x "$VPY" ] && grep -qF "$VPY" "$src" 2>/dev/null; then
+        sed -i "s#${VPY}#$(command -v python3 || echo /usr/bin/python3)#g" "$src"
     fi
     if [ "$root" = 1 ]; then
         if $SUDO test -f "$dest" && ! $SUDO cmp -s "$src" "$dest"; then asroot cp -p "$dest" "$dest.before-restore-$STAMP"; KEPT=$((KEPT+1)); fi
@@ -13870,7 +13973,7 @@ MODULE_INDEX: dict[str, dict] = {
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "3c215428680be6046902a9ca3d3074423a98ae4bc655471973a016a17bcf3292", "requires": [],
+                  "sha256": "2b98c881e2c5cd954f471660b430d4a36d34f29cb3622fdae6ce616835e4b749", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
@@ -14183,9 +14286,9 @@ def autostart_block(mode: str, ask: bool, script: str) -> str:
             "this block. Skip once with: BM_NOAUTO=1)\n"
             '# Only for a person at an interactive shell: never for scripts, scp / rsync / sftp, tmux / screen panes,\n'
             '# or shells started from inside backupmanager itself.\n'
-            'if [[ $- == *i* ]] && [ -t 0 ] && [ -t 1 ] && [ -z "${BM_AUTOSTARTED:-}${BM_NOAUTO:-}${BM_INSIDE:-}" ] \\\n'
+            'if [[ $- == *i* ]] && [ -t 0 ] && [ -t 1 ] && [ -z "${BM_AUTOSTARTED:-}${BM_NOAUTO:-}${BM_INSIDE:-}${BACKUPMANAGER_RUNNING:-}" ] \\\n'
             f'        && [ -z "${{TMUX:-}}${{STY:-}}" ] && {where} && [ -f {q(script)} ]; then\n'
-            "    export BM_AUTOSTARTED=1\n"
+            "    export BM_AUTOSTARTED=1 BACKUPMANAGER_RUNNING=1   # the SSH-login block won't open it a second time\n"
             f"    {launch}\n"
             "fi\n"
             f"{AUTOSTART_END}\n")
@@ -17273,7 +17376,9 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                      f"FAILED+=({q(d['uri'])}); fi"]
         repos = []
     else:
-        repos = [(r["repo"], r.get("password_file")) for r in restic_repos(job)]
+        repos = [(r["repo"], r.get("password_file")) for r in restic_repos(job) if not r.get("disabled")]
+        body += [f"echo; echo \">>> {r['repo']}: switched off — not checked\""
+                 for r in restic_repos(job) if r.get("disabled")]
     envf = {r["repo"]: r.get("env_file", "") for r in restic_repos(job)} if kind != "backrest" else {}
     for repo, pf in repos:
         if envf.get(repo):
@@ -17946,7 +18051,7 @@ def cron_max_gap_days(expr: str) -> float:
 
 def _sync_last_ok(job: dict) -> float | None:
     try:
-        ts, st = (SYNC_STATUS_DIR / f"{job['id']}.last").read_text().strip().split("|")[:2]
+        ts, st = (sync_run_dirs(job)["status"] / f"{job['id']}.last").read_text().strip().split("|")[:2]
         return float(ts) if st == "ok" else None
     except (OSError, ValueError):
         return None
@@ -19055,6 +19160,16 @@ def run_watch() -> int:
     return 0
 
 
+def watch_exec(py: str) -> str:
+    """The every-minute command. Run as a plain script, Python compiles all of backupmanager again every time (about
+    a second of CPU, every minute, all day); loaded like this it keeps the compiled copy in __pycache__."""
+    b = str(CFGBAK_JOB_BIN)
+    code = (f"import importlib.util as u, sys; sys.argv = [{b!r}, '--watch']; "
+            f"s = u.spec_from_file_location('__main__', {b!r}); m = u.module_from_spec(s); "
+            "sys.modules['__main__'] = m; s.loader.exec_module(m)")
+    return f'{py} -c "{code}"'
+
+
 def install_watch_timer(state: dict) -> tuple[bool, str]:
     on = any(m.get("enabled", True) for m in state.get("monitors", []))
     if not on:
@@ -19069,7 +19184,7 @@ def install_watch_timer(state: dict) -> tuple[bool, str]:
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
     (SYSTEMD_USER_DIR / f"{WATCH_UNIT}.service").write_text(
         "[Unit]\nDescription=backupmanager: uptime monitor (containers, VMs, services, hosts, web pages)\n\n"
-        f"[Service]\nType=oneshot\nExecStart={py} {CFGBAK_JOB_BIN} --watch\nTimeoutStartSec=110\n")
+        f"[Service]\nType=oneshot\nExecStart={watch_exec(py)}\nTimeoutStartSec=110\n")
     (SYSTEMD_USER_DIR / f"{WATCH_UNIT}.timer").write_text(
         "[Unit]\nDescription=backupmanager uptime monitor — every minute\n\n[Timer]\nOnBootSec=1min\n"
         "OnUnitActiveSec=1min\nAccuracySec=5s\n\n[Install]\nWantedBy=timers.target\n")
@@ -26261,6 +26376,16 @@ class Redactor:
         except Exception:  # noqa: BLE001
             pass
 
+    def _ipv6(self, m: re.Match) -> str:
+        """An IPv6 address (a real one: times like 12:34:56 and MAC addresses aren't valid IPv6)."""
+        s = m.group(0)
+        try:
+            a = ipaddress.IPv6Address(s.strip(":") if s.count("::") == 0 and (s.startswith(":") or s.endswith(":"))
+                                      else s)
+        except ValueError:
+            return s
+        return s if a.is_loopback or a.is_unspecified else self.ph("ip", s)
+
     def ph(self, kind: str, value: str) -> str:
         key = f"{kind}:{value}"
         if key not in self.map:
@@ -26277,20 +26402,25 @@ class Redactor:
         # secrets first
         t = re.sub(r"https://(?:\w+\.)?discord(?:app)?\.com/api/webhooks/\S+", "<discord-webhook>", t)
         t = re.sub(r"(?i)(https?|rest|s3|ftp|sftp|smb|webdav)://([^/\s:@]+):([^@\s/]+)@", r"\1://<login>@", t)
+        # key=value, key: value and JSON-style "key": "value"
         t = re.sub(r"(?i)\b(password|passwd|pass|secret|token|api[_-]?key|access[_-]?key|account[_-]?(?:id|key)|key)"
-                   r"(\s*[=:]\s*)(['\"]?)[^\s'\"]{3,}", r"\1\2\3<hidden>", t)
+                   r"(['\"]?\s*[=:]\s*)(['\"]?)[^\s'\"]{3,}", r"\1\2\3<hidden>", t)
         t = re.sub(r"(?i)\b(AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|B2_ACCOUNT_KEY|B2_ACCOUNT_ID|RESTIC_PASSWORD|"
-                   r"BORG_PASSPHRASE|KOPIA_PASSWORD|RCLONE_CONFIG_PASS|AZURE_ACCOUNT_KEY)=\S+", r"\1=<hidden>", t)
+                   r"BORG_PASSPHRASE|KOPIA_PASSWORD|RCLONE_CONFIG_PASS|AZURE_ACCOUNT_KEY)=(?:'[^']*'|\"[^\"]*\"|\S+)",
+                   r"\1=<hidden>", t)
         t = re.sub(r"\b[A-Za-z0-9+/_=-]{32,}\b", "<secret>", t)
         t = re.sub(r"\bssh-(?:ed25519|rsa|ecdsa)[^\n]*", "<ssh-public-key>", t)
         t = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b", lambda m: self.ph("email", m.group(0)), t)
         t = re.sub(r"(?<![<\w])([A-Za-z_][\w.-]{0,31})@(?=[\w<\[])", "<login>@", t)   # user@host in addresses
         # where things are: addresses, names, buckets
+        t = re.sub(r"(?<![\w:])[0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:]*(?![\w:])", self._ipv6, t)
         t = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
                    lambda m: m.group(0) if m.group(0).startswith(("127.", "0.")) else self.ph("ip", m.group(0)), t)
-        t = re.sub(r"\b([a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|de|uk|us|ca|eu|cloud|dev|app|me|"
-                   r"info|biz|lan|local|home|internal|tech|xyz|online|site|nl|fr|au|ch|se|no|fi|it|es|pl|be))\b",
-                   lambda m: m.group(0) if any(m.group(0) == d or m.group(0).endswith("." + d)
+        t = re.sub(r"(?i)\b([a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|de|uk|us|ca|eu|cloud|dev|app|me|"
+                   r"info|biz|lan|local|home|internal|tech|xyz|online|site|nl|fr|au|ch|se|no|fi|it|es|pl|be|arpa|co|"
+                   r"at|dk|cz|ru|jp|br|in|nz|ie|pt|gr|hu|ro|sk|lt|lv|ee|is|tv|cc|ws|one|link|host|space|club|world|"
+                   r"network|email|services|systems|fr|gay|lol|zone))\b",
+                   lambda m: m.group(0) if any(m.group(0).lower() == d or m.group(0).lower().endswith("." + d)
                                                for d in self.KEEP_DOMAINS) else self.ph("domain", m.group(0)), t)
         t = re.sub(r"\b(b2|s3|gs|azure|swift):([A-Za-z0-9._-]+)", lambda m: f"{m.group(1)}:{self.ph('bucket', m.group(2))}", t)
         t = re.sub(r"(s3:<(?:domain|bucket)-\d+>)/([A-Za-z0-9._-]+)", lambda m: f"{m.group(1)}/{self.ph('bucket', m.group(2))}", t)
@@ -26350,7 +26480,10 @@ def sync_log_summary(job_id: str, days: int = 14) -> dict:
     run, and how many runs failed vs finished."""
     out = {"last": "", "last_ok": "", "last_bad": "", "bad_detail": [], "ok_runs": 0, "bad_runs": 0, "files": 0}
     try:
-        files = sorted(SYNC_LOGS_DIR.glob("sync-*.log"))[-days:]
+        files = []
+        for d in (SYNC_LOGS_DIR, ROOT_SYNC_LOGS_DIR):   # your syncs, and root-cron ones (root-owned, readable)
+            files += sorted(d.glob("sync-*.log"))[-days:] if d.is_dir() else []
+        files.sort(key=lambda f: f.name)
     except OSError:
         files = []
     for f in files:                       # oldest first, so later lines win
@@ -26380,8 +26513,26 @@ def sync_log_summary(job_id: str, days: int = 14) -> dict:
     return out
 
 
+def state_private_words(state: dict) -> list[str]:
+    """Host names and targets from the settings that a pattern can't recognise (single words like 'nas')."""
+    out = []
+    for h in state.get("ssh_hosts", []) or []:
+        out += [h.get("host", ""), h.get("alias", "")]
+    for j in state.get("replications", []) or []:
+        out.append(j.get("host", ""))
+    for m in state.get("monitors", []) or []:
+        tg = str(m.get("target", ""))
+        if m.get("type") in ("ping", "tcp", "ssh") and tg:
+            out.append(tg.split(":")[0])
+    for j in state.get("pbs_jobs", []) or []:
+        rp = str(j.get("repository", ""))
+        if "@" in rp:
+            out.append(rp.split("@", 1)[1].split(":")[0])
+    return [w for w in dict.fromkeys(x.strip() for x in out) if len(w) >= 3 and w not in ("localhost",)]
+
+
 def debug_report(state: dict, extra_words: list[str] | None = None, root_ok: bool = False) -> str:
-    red = Redactor(extra_words)
+    red = Redactor(list(extra_words or []) + state_private_words(state))
     L: list[str] = []
 
     def sec(title: str) -> None:
@@ -28869,6 +29020,9 @@ class BackupManagerApp(App):
                 yield Label("Default remote check interval for real-time jobs that watch a remote side, seconds "
                             "(e.g. 900 = 15m, 0 = never; jobs can override):")
                 yield Input(value=str(self.state.get("bisync_poll_seconds", 900)), id="cfg-bisync-poll")
+                yield Label("One-way mirrors stop before deleting more than this many files in Path 2 in one run "
+                            "(protects against an emptied Path 1; 0 = no limit):")
+                yield Input(value=str(self.state.get("max_delete", SYNC_MAX_DELETE_DEFAULT)), id="cfg-maxdel")
                 yield Label("Max Concurrent Rclone Jobs:")
                 yield Input(value=str(self.state["max_concurrent_jobs"]), id="cfg-jobs")
                 yield Checkbox(
@@ -30148,6 +30302,9 @@ class BackupManagerApp(App):
             why = sync_source_problem(res["source"], "copy" if same else res.get("mode", "oneway"))
             if why:
                 return why
+        why = opposing_sync_problem(res, self.state.get("syncs", []), self.state.get("mounts", []), editing)
+        if why:
+            return why
         for j in self.state.get("syncs", []):
             if j is editing:
                 continue
@@ -31556,6 +31713,7 @@ class BackupManagerApp(App):
 
     def _setup_extra_tables(self) -> None:
         os.environ["BM_INSIDE"] = "1"   # shells started from here don't auto-open another backupmanager
+        os.environ["BACKUPMANAGER_RUNNING"] = "1"   # (the SSH-login block checks this one)
         self.set_timer(6, self._autostart_offer)
         self.set_timer(2, self._central_startup)
         self.run_worker(lambda: gen_seed(self.state), thread=True, group="gen-seed")
@@ -37430,7 +37588,8 @@ class BackupManagerApp(App):
             self.call_from_thread(self._result, "🗄 Restore a database", False,
                                   f"That backup has no dump of {st['container']} in {folder}." + (f"\n{err}" if err else ""))
             return
-        tmp = f"/tmp/bm-dbrestore-{os.getpid()}.sql.gz"
+        # a private folder (only you can read it): a database dump is all of that database's data
+        tmp = os.path.join(tempfile.mkdtemp(prefix="bm-dbrestore-"), "dump.sql.gz")
 
         def extract(n: dict) -> list[str]:
             if kind == "restic":
@@ -37583,7 +37742,7 @@ class BackupManagerApp(App):
             lines.append("cd / && " + shlex.join(env + ["borg", "extract", f"{ctx['repo']}::{snap['id']}",
                                                        *[f.lstrip("/") for f in covered]]) + " || RC=$?")
         for st, path, svc in dbs:
-            tmp = f"/tmp/bm-stackdb-{dump_prefix(st['container'])}.sql.gz"
+            tmp = os.path.join(tempfile.mkdtemp(prefix="bm-stackdb-"), f"{dump_prefix(st['container'])}.sql.gz")
             if kind == "restic":
                 lines.append(shlex.join(restic_ctx_cmd(ctx, "dump", snap["id"], path)) + f" > {q(tmp)}")
             else:
@@ -50554,6 +50713,7 @@ class BackupManagerApp(App):
                 self.state["max_wait_seconds"] = int(self.query_one("#cfg-maxwait", Input).value)
                 self.state["bisync_poll_seconds"] = int(self.query_one("#cfg-bisync-poll", Input).value)
                 self.state["max_concurrent_jobs"] = int(self.query_one("#cfg-jobs", Input).value)
+                self.state["max_delete"] = max(0, int(self.query_one("#cfg-maxdel", Input).value or 0))
             except ValueError:
                 self.set_status("Error: Timers, poll interval, and job counts must be integers.")
                 return

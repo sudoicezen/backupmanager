@@ -352,7 +352,8 @@ lines = [BEGIN, f"# BM_LOGIN_MODE={mode}",
 if mode in ("ask", "always"):
     # Only for an interactive SSH login with a terminal: never for scp/rsync/sftp, commands run over
     # ssh (backupmanager's own checks and copies), tmux/screen panes, or a shell opened inside it.
-    lines += ['if [ -n "$SSH_TTY" ] && [ -t 0 ] && [ -z "$BACKUPMANAGER_RUNNING" ] && [ -z "$TMUX$STY" ] \\',
+    lines += ['if [ -n "$SSH_TTY" ] && [ -t 0 ] && [ -z "$BACKUPMANAGER_RUNNING$BM_AUTOSTARTED$BM_INSIDE" ] \\',
+              '   && [ -z "$TMUX$STY" ] \\',
               '   && [ -f "$HOME/.local/bin/backupmanager.py" ] && command -v python3 >/dev/null 2>&1; then',
               '  case $- in *i*)']
     if mode == "ask":

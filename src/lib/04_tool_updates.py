@@ -441,8 +441,17 @@ def rclone_upstream_package_steps(family: str) -> list[list[str]]:
     else:
         return []
     ext = url.rsplit(".", 1)[1]
-    return [["bash", "-c", f'set -e; T=$(mktemp -d); curl -fL -o "$T/rclone.{ext}" {url}; '
-                           f'{inst} "$T/rclone.{ext}"; rm -rf "$T"']]
+    # the exact release, checked against rclone's published SHA256SUMS before anything is installed as root
+    base = "https://downloads.rclone.org"
+    return [["bash", "-c",
+             f'set -eo pipefail; T=$(mktemp -d); trap \'rm -rf "$T"\' EXIT; '
+             f'V=$(curl -fsS {base}/version.txt | awk \'{{print $2}}\'); '
+             f'[[ "$V" =~ ^v[0-9.]+$ ]] || {{ echo "Couldn\'t read rclone\'s current version."; exit 1; }}; '
+             f'F="rclone-$V-linux-{arch}.{ext}"; '
+             f'curl -fL -o "$T/$F" "{base}/$V/$F"; curl -fsS -o "$T/SHA256SUMS" "{base}/$V/SHA256SUMS"; '
+             f'(cd "$T" && grep -E " \\*?$F$" SHA256SUMS | sed "s/ \\*/  /" | sha256sum -c -) || '
+             f'{{ echo "❌ The download doesn\'t match rclone\'s published checksum — not installed."; exit 1; }}; '
+             f'{inst} "$T/$F"']]
 
 
 def tool_update_plan(rows: list[dict], family: str, pm: str | None,

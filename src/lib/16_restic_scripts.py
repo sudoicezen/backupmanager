@@ -246,10 +246,20 @@ if [[ "$1" == "--restore" ]]; then
     exit $?
 fi
 
+{crumb_bash("restic", job)}
 if [[ "$1" == "--prune-only" ]]; then
     RC_ALL=0
     for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
+        if [[ "${{ENABLED[$i]:-1}}" != 1 || "${{APPEND_ONLY[$i]:-0}}" == 1 ]]; then
+            log_line "Skipping ${{REPOS[$i]}} — $( [[ "${{APPEND_ONLY[$i]:-0}}" == 1 ]] && echo "append-only: nothing can be deleted there" || echo "switched off")"
+            continue
+        fi
         use_repo "$i"
+        if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then
+            log_line "SKIPPED $RESTIC_REPOSITORY: $CRUMB_INFO"
+            RC_ALL=1
+            continue
+        fi
         ensure_repo prune || {{ RC_ALL=1; continue; }}
 {stale_unlock_bash(str(HOOKS_DIR / f"restic-backup-{slug}.unlock"), "restic", "        ")}
         log_line "Running manual forget & prune for '{slug}' on $RESTIC_REPOSITORY..."
@@ -262,7 +272,6 @@ if [[ "$1" == "--prune-only" ]]; then
 fi
 
 {marker_check_bash()}
-{crumb_bash("restic", job)}
 # Every source folder must exist and carry its recorded .sync marker, or nothing is backed up.
 for S in "${{SOURCE_DIRS[@]}}"; do
     if [[ ! -d "$S" ]]; then

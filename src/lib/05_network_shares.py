@@ -177,8 +177,11 @@ def apply_fstab(new_text: str, based_on: str | None = None, whole_file: bool = F
         return False, "Couldn't read /etc/fstab, so nothing was written (an edit can't be made safely without it)."
     # a safety net: an edit adds, changes or removes ONE entry — never most of the file (an edit made from an
     # empty or unreadable copy would otherwise wipe every other mount)
-    entries = lambda s: [ln.strip() for ln in s.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]  # noqa: E731
-    gone = [ln for ln in entries(current) if ln not in entries(new_text)]
+    # compared by their fields (however the line is written: spacing, the two optional last fields, a comment after
+    # it); an entry switched off — kept with our #bm-off# prefix — isn't gone: removing a pool may switch off several
+    key = lambda e: (e["spec"], e["file"], e["type"], e["options"], e["dump"], e["pass"])  # noqa: E731
+    kept = {key(e) for e in parse_fstab(new_text)}
+    gone = [e for e in parse_fstab(current) if not e["disabled"] and key(e) not in kept]
     if len(gone) > 1 and not whole_file:   # (whole_file: putting a saved copy back)
         return False, (f"This change would remove {len(gone)} lines of /etc/fstab at once, so nothing was written "
                        "(an edit changes one entry). Reload the page and make the change again.")

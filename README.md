@@ -365,6 +365,18 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.96
+Step 1 of the tenth review: fixes for mistakes in .95.
+- **Encrypted rclone config:** adding a remote with a password no longer breaks an encrypted rclone.conf.
+  backupmanager now leaves an encrypted file alone and asks you to add the remote with `rclone config`.
+- **Removing a ZFS pool:** switching off several of its fstab entries works again. The entries are found again in
+  the file as it is now, and an fstab you can't read is reported instead of crashing.
+- **📮 Outbox:** each note is remembered as soon as it's sent, so a delivery that's stopped halfway never sends it
+  again. The every-minute uptime check gives the outbox at most 15 seconds, so it can't crowd out the checks.
+- **Restoring Backrest files to their original location:** a container path that no folder mapping covers is
+  refused again (.95 put it under / on this computer). The same restore is never run twice.
+- **Tests:** commands that tests block or fake (sudo, rclone, docker…) are now checked for marked secrets too.
+
 ### 2026.12.09.95
 The ninth review: fixes for the redesign and the open items.
 - **📮 Outbox:**

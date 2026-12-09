@@ -3341,7 +3341,10 @@ def _root_world(monkeypatch, tmp_path):
     files: dict[str, str] = {}
     sudo_argv: list[list[str]] = []
 
+    from conftest import note_argv
+
     def fake_run(cmd, *a, **k):
+        note_argv(cmd)   # (faked commands are checked for marked secrets too)
         if isinstance(cmd, list) and cmd and cmd[0] in ("sudo", "systemctl", "crontab"):
             sudo_argv.append([str(x) for x in cmd])
             if cmd[:3] == ["sudo", "-n", "test"]:
@@ -3866,3 +3869,56 @@ def test_review8_fixes(monkeypatch, tmp_path):
     assert "env RESTIC_REPOSITORY" not in c and "export RESTIC_REPOSITORY=" in c and "-K <(printf" in c
     # config backups keep the outbox units
     assert BM._cfgbak_allowed_dest("system", BM.Path(f"/etc/systemd/system/backupmanager-outbox-{BM.os.getuid()}.path"))
+
+
+def test_review9_step1(monkeypatch, tmp_path):
+    """Tenth review, step 1 (mistakes in .95): an encrypted rclone.conf is never written to; removing a pool may
+    switch off several fstab entries; the outbox remembers each note as soon as it's sent (a delivery stopped half-way
+    never sends it again) and keeps to a time budget."""
+    import subprocess
+    conf = tmp_path / "rclone.conf"
+    conf.write_text("# Encrypted rclone configuration File\n\nRCLONE_ENCRYPT_V0:\nAbCd==\n")
+    monkeypatch.setattr(BM, "rclone_config_path", lambda: conf)
+    ok, msg = BM.rclone_conf_put("x", {"pass": ("p", False)}, rtype="sftp")
+    assert not ok and "encrypted" in msg and "[x]" not in conf.read_text()
+    # fstab: several entries switched off at once is allowed (they're kept, with our prefix)
+    fst = tmp_path / "fstab"
+    # (short forms too: no dump / pass fields, a comment after the entry)
+    fst.write_text("UUID=a / ext4 defaults 0 1\ntank/a /mnt/a zfs defaults\ntank/b /mnt/b zfs defaults 0 0 # mine\n")
+    monkeypatch.setattr(BM, "FSTAB_PATH", fst)
+    monkeypatch.setattr(BM, "fstab_verify", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(BM, "_sudo_install_bytes", lambda data, dest, mode, keep_bak="": (dest.write_bytes(data), (True, ""))[1])
+    monkeypatch.setattr(BM.subprocess, "run", lambda *a, **k: BM.subprocess.CompletedProcess(a, 0, "", ""))
+    text = fst.read_text()
+    for e in sorted((x for x in BM.parse_fstab(text) if x["file"].startswith("/mnt/")), key=lambda x: -x["line"]):
+        text = BM.fstab_with(text, None, e["line"], disabled=True)
+    ok, msg = BM.apply_fstab(text, fst.read_text())
+    assert ok, msg
+    monkeypatch.undo()
+    # outbox: stopped after the first note — the first is remembered, never sent again
+    monkeypatch.setattr(BM, "OUTBOX_BASE", tmp_path / "outbox")
+    monkeypatch.setattr(BM, "OUTBOX_SEEN", tmp_path / "seen.json")
+    box = BM.outbox_dir()
+    box.mkdir(parents=True)
+    sh = BM.outbox_bash("backrest", "p", "Backrest plan")
+    for i in range(3):
+        assert subprocess.run(["bash", "-c", sh + f'\nbm_outbox "T{i}" 15158332 ""'], capture_output=True).returncode == 0
+    sent = []
+
+    def send(st, title, text, **k):
+        if len(sent) == 1:
+            raise KeyboardInterrupt   # (the service stopped mid-run)
+        sent.append(title)
+        (k.get("report") or {}).update(sent=1)
+        return []
+    monkeypatch.setattr(BM, "send_notifications", send)
+    monkeypatch.setattr(BM, "checkin_send", lambda *a: None)
+    try:
+        BM.deliver_outbox({"backrest_jobs": []})
+    except KeyboardInterrupt:
+        pass
+    monkeypatch.setattr(BM, "send_notifications", lambda st, title, text, **k: (
+        sent.append(title), (k.get("report") or {}).update(sent=1), [])[2])
+    BM.deliver_outbox({"backrest_jobs": []})
+    assert sorted(sent) == ["T0", "T1", "T2"]   # each once
+    assert BM.deliver_outbox({"backrest_jobs": []}, budget=-1) == 0

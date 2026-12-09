@@ -88,8 +88,11 @@
                 if sm.startswith(p.rstrip("/") + "/") or p == "/":
                     out.append((f"{sid}:{sm}", "", m["host"]))
             # a real path (a plan switched to 🔁 real paths: its newer backups hold the folders as they are on this
-            # computer): it goes back exactly where it was
-            return out or [(sid, p, "/")]
+            # computer): it goes back exactly where it was. Only then — a container path no mapping covers has no
+            # place on this computer (it would land in / here)
+            if not out and (ctx.get("br_job") or {}).get("real_paths") and p != "/":
+                return [(sid, p, "/")]
+            return out
 
         def validate(v: dict) -> str | None:
             if v["where"] == "folder":
@@ -147,6 +150,7 @@
                     if not maps and path is None:
                         break
                 dest = "the original location"
+            cmds = [c for i, c in enumerate(cmds) if c not in cmds[:i]]   # (the same restore once, never twice)
             if not cmds:
                 self.set_status("Nothing to restore.")
                 return

@@ -43,13 +43,24 @@ def write_state(bm) -> None:
     bm.save_state(st)
 
 
+ARGV_LEAKS: list[str] = []   # commands that only pretend to run (blocked or faked in tests) are checked here
+
+
+def note_argv(cmd) -> None:
+    """Any command a test blocks or fakes still goes through the secret check (they're the ones most likely to carry
+    one: sudo env …, rclone config …)."""
+    flat = " ".join(map(str, cmd)) if isinstance(cmd, (list, tuple)) else str(cmd)
+    if "bmS3cr3tMark" in flat:
+        ARGV_LEAKS.append(flat[:300])
+
+
 @pytest.fixture()
 def bm(monkeypatch):
     mod = load_bm()
     write_state(mod)
     App = mod.BackupManagerApp
     monkeypatch.setattr(App, "_prime_sudo", lambda self: False)            # no sudo in tests
-    monkeypatch.setattr(App, "_run_terminal_steps", lambda self, steps, intro="": False)
+    monkeypatch.setattr(App, "_run_terminal_steps", lambda self, steps, intro="": [note_argv(s) for s in steps] and False)
 
     @contextlib.contextmanager
     def no_suspend(self):
@@ -64,6 +75,7 @@ def bm(monkeypatch):
     def guarded_run(cmd, *a, **k):
         # never run anything that asks for a password or touches disks / firewalls for real
         c = cmd if isinstance(cmd, list) else [str(cmd)]
+        note_argv(c)
         first = os.path.basename(str(c[0])) if c else ""
         if first in ("sudo", "ssh", "scp", "rclone", "parted", "wipefs", "dd", "mkfs.ext4", "zpool", "ufw",
                      "iptables", "cryptsetup", "blkdiscard", "docker", "podman"):
@@ -101,6 +113,7 @@ SECRET_MARK = "bmS3cr3tMark"
 def _no_secret_leaves_by_argv_or_log(monkeypatch):
     import subprocess
     leaked: list[str] = []
+    ARGV_LEAKS.clear()
     orig = subprocess.Popen.__init__
 
     def init(self, args, *a, **k):
@@ -114,4 +127,5 @@ def _no_secret_leaves_by_argv_or_log(monkeypatch):
     log = getattr(mod, "ACTIVITY_LOG", None) if mod else None
     if log is not None and Path(log).exists():
         assert SECRET_MARK not in Path(log).read_text(), "a secret reached the activity log"
+    leaked += ARGV_LEAKS
     assert not leaked, "a secret was put on a command line:\n" + "\n".join(leaked)

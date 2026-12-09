@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.09.95"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.09.96"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -2054,8 +2054,11 @@ def apply_fstab(new_text: str, based_on: str | None = None, whole_file: bool = F
         return False, "Couldn't read /etc/fstab, so nothing was written (an edit can't be made safely without it)."
     # a safety net: an edit adds, changes or removes ONE entry — never most of the file (an edit made from an
     # empty or unreadable copy would otherwise wipe every other mount)
-    entries = lambda s: [ln.strip() for ln in s.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]  # noqa: E731
-    gone = [ln for ln in entries(current) if ln not in entries(new_text)]
+    # compared by their fields (however the line is written: spacing, the two optional last fields, a comment after
+    # it); an entry switched off — kept with our #bm-off# prefix — isn't gone: removing a pool may switch off several
+    key = lambda e: (e["spec"], e["file"], e["type"], e["options"], e["dump"], e["pass"])  # noqa: E731
+    kept = {key(e) for e in parse_fstab(new_text)}
+    gone = [e for e in parse_fstab(current) if not e["disabled"] and key(e) not in kept]
     if len(gone) > 1 and not whole_file:   # (whole_file: putting a saved copy back)
         return False, (f"This change would remove {len(gone)} lines of /etc/fstab at once, so nothing was written "
                        "(an edit changes one entry). Reload the page and make the change again.")
@@ -19036,7 +19039,7 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True) -> bool:
     return bool(rep.get("sent")) or not errors
 
 
-def deliver_outbox(state: dict) -> int:
+def deliver_outbox(state: dict, budget: float | None = None) -> int:
     """Send on every note not sent yet (--deliver-outbox: the service that runs as you; also every --watch run).
     Returns how many were sent. One delivery at a time (a lock: two at once would send a note twice); notes that
     arrive while it runs are picked up before it ends. Notes stay in root's folder (you can't remove them): what's
@@ -19059,6 +19062,16 @@ def deliver_outbox(state: dict) -> int:
         if raw and "done" not in raw:   # (the older format: name → time, all of them sent)
             raw = {"done": raw, "ck": dict(raw)}
         done, ck = dict(raw.get("done") or {}), dict(raw.get("ck") or {})
+        started = time.monotonic()
+
+        def save() -> None:   # after every note: a delivery stopped half-way never sends what it already sent
+            try:
+                fd, tmp = tempfile.mkstemp(dir=str(CONFIG_DIR), prefix=".outbox-seen-")
+                with os.fdopen(fd, "w") as fh:
+                    json.dump({"done": done, "ck": ck}, fh)
+                os.replace(tmp, OUTBOX_SEEN)
+            except OSError:
+                pass
         n = 0
         tried: set[str] = set()
         for _round in range(5):   # (notes that arrive meanwhile are picked up; each one is tried once a run)
@@ -19071,6 +19084,8 @@ def deliver_outbox(state: dict) -> int:
                 break
             now = time.time()
             for f in todo:
+                if budget is not None and time.monotonic() - started > budget:
+                    break   # (the uptime check's turn: the outbox service and its timer send the rest)
                 tried.add(f.name)
                 try:
                     note = json.loads(f.read_text()[:20000])
@@ -19088,7 +19103,9 @@ def deliver_outbox(state: dict) -> int:
                 if ok:
                     done[f.name] = now
                     n += 1
+                    save()
                     continue
+                save()
                 try:
                     old = now - f.stat().st_mtime > OUTBOX_GIVE_UP
                 except OSError:
@@ -19097,16 +19114,14 @@ def deliver_outbox(state: dict) -> int:
                     done[f.name] = now
                     log_activity("Alerts", "Couldn't send an alert for two days — dropped: "
                                  f"{str(note.get('title'))[:120]}")
+            if budget is not None and time.monotonic() - started > budget:
+                break
         names = {p.name for p in outbox_dir().glob("*.json")} if outbox_dir().is_dir() else set()
-        done = {k: v for k, v in done.items() if k in names}   # root removed the old notes: forget them too
-        ck = {k: v for k, v in ck.items() if k in names}
-        try:
-            fd, tmp = tempfile.mkstemp(dir=str(CONFIG_DIR), prefix=".outbox-seen-")
-            with os.fdopen(fd, "w") as fh:
-                json.dump({"done": done, "ck": ck}, fh)
-            os.replace(tmp, OUTBOX_SEEN)
-        except OSError:
-            pass
+        for k in [k for k in done if k not in names]:   # root removed the old notes: forget them too
+            done.pop(k)
+        for k in [k for k in ck if k not in names]:
+            ck.pop(k)
+        save()
         return n
     finally:
         lock.close()
@@ -20280,7 +20295,7 @@ def run_watch() -> int:
     """One round of checks (the timer runs this every minute)."""
     state = load_state()
     with contextlib.suppress(Exception):   # notes from root's jobs the outbox service hasn't sent yet
-        deliver_outbox(state)
+        deliver_outbox(state, budget=15)   # (a short turn: the outbox service has its own timer)
     mons = [m for m in state.get("monitors", []) if m.get("enabled", True)]
     ws = load_watch_state()
     now = time.time()
@@ -24141,9 +24156,13 @@ def rclone_conf_put(name: str, values: dict[str, tuple[str, bool]], rtype: str =
         out[k] = v
     path = rclone_config_path()
     try:
-        lines = path.read_text().splitlines() if path.exists() else []
+        raw = path.read_text() if path.exists() else ""
     except OSError as e:
         return False, f"Couldn't read {path}: {e.strerror or e}"
+    if rclone_conf_encrypted(raw):   # (adding plain text to an encrypted file would break every remote in it)
+        return False, (f"Your rclone config ({path}) is encrypted, so backupmanager can't add to it. Add the remote "
+                       f"with `rclone config` in a terminal (it asks for the config password), then come back.")
+    lines = raw.splitlines()
     try:
         start = next(i for i, ln in enumerate(lines) if ln.strip() == f"[{name}]")
     except StopIteration:
@@ -35541,7 +35560,8 @@ class BackupManagerApp(App):
                     "  2. Reboot. A pool whose disk is gone isn't imported again at boot, so it simply disappears",
                     "     (you may see one failed import message in the boot log).",
                     "",
-                    "The fstab / snapshot-schedule cleanup you ticked has been done now, so the reboot is clean.",
+                    "The fstab / snapshot-schedule cleanup you ticked is shown below — once it's done, the reboot "
+                    "is clean.",
                 ]))
                 ok = False
             else:
@@ -35558,11 +35578,21 @@ class BackupManagerApp(App):
                     f"Removing ZFS pool {name} ({health}).")
             notes = []
             if v.get("fstab") and users["fstab"]:
-                text = base = FSTAB_PATH.read_text()
-                for e in sorted(users["fstab"], key=lambda e: e["line"], reverse=True):
-                    text = fstab_with(text, None, e["line"], disabled=True)
-                good, msg = apply_fstab(text, base)
-                notes.append(f"Disabled {len(users['fstab'])} fstab entr{'y' if len(users['fstab']) == 1 else 'ies'}."
+                base = read_fstab()
+                if base is None:
+                    notes.append("⚠️ fstab not changed: couldn't read /etc/fstab")
+                    good, msg = False, ""
+                else:
+                    # the entries found again in the file as it is now (line numbers from when this dialog opened
+                    # could point at other lines if fstab changed meanwhile)
+                    want = {(e["spec"], e["file"]) for e in users["fstab"]}
+                    text = base
+                    found = [x for x in parse_fstab(base) if (x["spec"], x["file"]) in want and not x["disabled"]]
+                    for e in sorted(found, key=lambda x: x["line"], reverse=True):
+                        text = fstab_with(text, None, e["line"], disabled=True)
+                    good, msg = apply_fstab(text, base) if found else (True, "")
+            if v.get("fstab") and users["fstab"] and base is not None:
+                notes.append(f"Disabled {len(found)} fstab entr{'y' if len(found) == 1 else 'ies'}."
                              if good else f"⚠️ fstab not changed: {msg[:200]}")
             if v.get("snaps") and users["snapshots"]:
                 for j in users["snapshots"]:
@@ -37127,8 +37157,11 @@ class BackupManagerApp(App):
                 if sm.startswith(p.rstrip("/") + "/") or p == "/":
                     out.append((f"{sid}:{sm}", "", m["host"]))
             # a real path (a plan switched to 🔁 real paths: its newer backups hold the folders as they are on this
-            # computer): it goes back exactly where it was
-            return out or [(sid, p, "/")]
+            # computer): it goes back exactly where it was. Only then — a container path no mapping covers has no
+            # place on this computer (it would land in / here)
+            if not out and (ctx.get("br_job") or {}).get("real_paths") and p != "/":
+                return [(sid, p, "/")]
+            return out
 
         def validate(v: dict) -> str | None:
             if v["where"] == "folder":
@@ -37186,6 +37219,7 @@ class BackupManagerApp(App):
                     if not maps and path is None:
                         break
                 dest = "the original location"
+            cmds = [c for i, c in enumerate(cmds) if c not in cmds[:i]]   # (the same restore once, never twice)
             if not cmds:
                 self.set_status("Nothing to restore.")
                 return

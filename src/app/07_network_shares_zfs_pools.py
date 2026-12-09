@@ -116,7 +116,8 @@
                     "  2. Reboot. A pool whose disk is gone isn't imported again at boot, so it simply disappears",
                     "     (you may see one failed import message in the boot log).",
                     "",
-                    "The fstab / snapshot-schedule cleanup you ticked has been done now, so the reboot is clean.",
+                    "The fstab / snapshot-schedule cleanup you ticked is shown below — once it's done, the reboot "
+                    "is clean.",
                 ]))
                 ok = False
             else:
@@ -133,11 +134,21 @@
                     f"Removing ZFS pool {name} ({health}).")
             notes = []
             if v.get("fstab") and users["fstab"]:
-                text = base = FSTAB_PATH.read_text()
-                for e in sorted(users["fstab"], key=lambda e: e["line"], reverse=True):
-                    text = fstab_with(text, None, e["line"], disabled=True)
-                good, msg = apply_fstab(text, base)
-                notes.append(f"Disabled {len(users['fstab'])} fstab entr{'y' if len(users['fstab']) == 1 else 'ies'}."
+                base = read_fstab()
+                if base is None:
+                    notes.append("⚠️ fstab not changed: couldn't read /etc/fstab")
+                    good, msg = False, ""
+                else:
+                    # the entries found again in the file as it is now (line numbers from when this dialog opened
+                    # could point at other lines if fstab changed meanwhile)
+                    want = {(e["spec"], e["file"]) for e in users["fstab"]}
+                    text = base
+                    found = [x for x in parse_fstab(base) if (x["spec"], x["file"]) in want and not x["disabled"]]
+                    for e in sorted(found, key=lambda x: x["line"], reverse=True):
+                        text = fstab_with(text, None, e["line"], disabled=True)
+                    good, msg = apply_fstab(text, base) if found else (True, "")
+            if v.get("fstab") and users["fstab"] and base is not None:
+                notes.append(f"Disabled {len(found)} fstab entr{'y' if len(found) == 1 else 'ies'}."
                              if good else f"⚠️ fstab not changed: {msg[:200]}")
             if v.get("snaps") and users["snapshots"]:
                 for j in users["snapshots"]:

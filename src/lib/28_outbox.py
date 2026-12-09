@@ -138,7 +138,7 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True) -> bool:
     return bool(rep.get("sent")) or not errors
 
 
-def deliver_outbox(state: dict) -> int:
+def deliver_outbox(state: dict, budget: float | None = None) -> int:
     """Send on every note not sent yet (--deliver-outbox: the service that runs as you; also every --watch run).
     Returns how many were sent. One delivery at a time (a lock: two at once would send a note twice); notes that
     arrive while it runs are picked up before it ends. Notes stay in root's folder (you can't remove them): what's
@@ -161,6 +161,16 @@ def deliver_outbox(state: dict) -> int:
         if raw and "done" not in raw:   # (the older format: name → time, all of them sent)
             raw = {"done": raw, "ck": dict(raw)}
         done, ck = dict(raw.get("done") or {}), dict(raw.get("ck") or {})
+        started = time.monotonic()
+
+        def save() -> None:   # after every note: a delivery stopped half-way never sends what it already sent
+            try:
+                fd, tmp = tempfile.mkstemp(dir=str(CONFIG_DIR), prefix=".outbox-seen-")
+                with os.fdopen(fd, "w") as fh:
+                    json.dump({"done": done, "ck": ck}, fh)
+                os.replace(tmp, OUTBOX_SEEN)
+            except OSError:
+                pass
         n = 0
         tried: set[str] = set()
         for _round in range(5):   # (notes that arrive meanwhile are picked up; each one is tried once a run)
@@ -173,6 +183,8 @@ def deliver_outbox(state: dict) -> int:
                 break
             now = time.time()
             for f in todo:
+                if budget is not None and time.monotonic() - started > budget:
+                    break   # (the uptime check's turn: the outbox service and its timer send the rest)
                 tried.add(f.name)
                 try:
                     note = json.loads(f.read_text()[:20000])
@@ -190,7 +202,9 @@ def deliver_outbox(state: dict) -> int:
                 if ok:
                     done[f.name] = now
                     n += 1
+                    save()
                     continue
+                save()
                 try:
                     old = now - f.stat().st_mtime > OUTBOX_GIVE_UP
                 except OSError:
@@ -199,16 +213,14 @@ def deliver_outbox(state: dict) -> int:
                     done[f.name] = now
                     log_activity("Alerts", "Couldn't send an alert for two days — dropped: "
                                  f"{str(note.get('title'))[:120]}")
+            if budget is not None and time.monotonic() - started > budget:
+                break
         names = {p.name for p in outbox_dir().glob("*.json")} if outbox_dir().is_dir() else set()
-        done = {k: v for k, v in done.items() if k in names}   # root removed the old notes: forget them too
-        ck = {k: v for k, v in ck.items() if k in names}
-        try:
-            fd, tmp = tempfile.mkstemp(dir=str(CONFIG_DIR), prefix=".outbox-seen-")
-            with os.fdopen(fd, "w") as fh:
-                json.dump({"done": done, "ck": ck}, fh)
-            os.replace(tmp, OUTBOX_SEEN)
-        except OSError:
-            pass
+        for k in [k for k in done if k not in names]:   # root removed the old notes: forget them too
+            done.pop(k)
+        for k in [k for k in ck if k not in names]:
+            ck.pop(k)
+        save()
         return n
     finally:
         lock.close()

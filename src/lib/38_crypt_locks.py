@@ -60,9 +60,13 @@ def rclone_conf_put(name: str, values: dict[str, tuple[str, bool]], rtype: str =
         out[k] = v
     path = rclone_config_path()
     try:
-        lines = path.read_text().splitlines() if path.exists() else []
+        raw = path.read_text() if path.exists() else ""
     except OSError as e:
         return False, f"Couldn't read {path}: {e.strerror or e}"
+    if rclone_conf_encrypted(raw):   # (adding plain text to an encrypted file would break every remote in it)
+        return False, (f"Your rclone config ({path}) is encrypted, so backupmanager can't add to it. Add the remote "
+                       f"with `rclone config` in a terminal (it asks for the config password), then come back.")
+    lines = raw.splitlines()
     try:
         start = next(i for i, ln in enumerate(lines) if ln.strip() == f"[{name}]")
     except StopIteration:

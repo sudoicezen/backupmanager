@@ -172,7 +172,7 @@ def run_watch() -> int:
     """One round of checks (the timer runs this every minute)."""
     state = load_state()
     with contextlib.suppress(Exception):   # notes from root's jobs the outbox service hasn't sent yet
-        deliver_outbox(state)
+        deliver_outbox(state, budget=15)   # (a short turn: the outbox service has its own timer)
     mons = [m for m in state.get("monitors", []) if m.get("enabled", True)]
     ws = load_watch_state()
     now = time.time()

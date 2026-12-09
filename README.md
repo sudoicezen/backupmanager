@@ -365,6 +365,18 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.79
+- **Restore drills test every destination.** A job with several destinations (merged, made with "Also back up to", or a
+  merged Backrest plan) used to drill only the first one. Now each switched-on destination restores its own sample of
+  files and gets its own line in the log; an alert names the destination that failed. Destinations that receive
+  *copies* of the first one's snapshots are tested too. To save downloads from paid cloud storage, untick "Test every
+  destination" in 🧪 Restore Drill.
+- **Merged Backrest plans: the repository check covers every destination**, each with its own password, login file,
+  rclone config and flags (before: only the first).
+- **Leftover check and drill timers of plans merged into another** are removed the next time the plan is installed
+  (✏️ Edit › Save, or 🔄 Apply to All Jobs Now). Their drills would have failed ("No backrest job called …").
+- The Recovery Scorecard counts the merged plan's own drill and check for every destination.
+
 ### 2026.12.08.78
 - **Fixed: saving a backup job in its editor lost settings the editor doesn't show.** Editing a Restic, Borg, Kopia or
   Tar job rebuilt it from the form alone, dropping its Limits & Conditions (including 🔁 Always unlock), its alert

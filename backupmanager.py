@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.08.78"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.08.79"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3490,8 +3490,21 @@ echo "=== done $(date) ==="
 """
 
 
+def br_remove_side_units(plan: dict) -> None:
+    """A plan merged into another one: its own check and drill timers go (the merged plan's check and drill cover
+    every destination now; its drill would only fail — that name isn't a plan of its own any more)."""
+    for b in (check_unit_base("backrest", plan), drill_unit_base("backrest", plan)):
+        if not any(Path(f"/etc/systemd/system/{b}.{x}").exists() for x in ("timer", "service")):
+            continue
+        subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{b}.timer"], capture_output=True)
+        subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{b}.timer", f"/etc/systemd/system/{b}.service",
+                        str(ROOT_LIB_DIR / f"{b}.sh")], capture_output=True)
+
+
 def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     """Root files: secrets (0600), script, service, timer. Needs cached sudo."""
+    for d in job.get("merged_plans") or []:
+        br_remove_side_units(d)
     base = br_unit_base(job)
     secret = BR_SECRET_DIR / job["name"]
     subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(BR_SECRET_DIR)], capture_output=True)
@@ -17069,12 +17082,28 @@ def check_script(kind: str, job: dict, state: dict) -> str:
     ]
     body: list[str] = []
     if kind == "backrest":
-        secret = BR_SECRET_DIR / job["name"]
-        body += [f"export RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')} RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}",
-                 f"[ -f {q(str(secret) + '.env')} ] && {{ set -a; . {q(str(secret) + '.env')}; set +a; }}"]
-        if job.get("rclone_conf"):
-            body.append(f"export RCLONE_CONFIG={q(job['rclone_conf'])}")
-        repos = [(job["uri"], None)]
+        # every destination of a merged plan, each with its own password, login file, rclone config and flags;
+        # each in its own subshell so one destination's settings never leak into the next
+        flag = str(unlock_flag_path(kind, job))
+        for d in br_dests(job):
+            if d.get("disabled"):
+                body.append(f"echo; echo \">>> {d['uri']}: switched off — not checked\"")
+                continue
+            secret = BR_SECRET_DIR / d["name"]
+            rflags = " ".join(q(f) for f in d.get("repo_flags") or [])
+            cmd = f"restic {rflags} check".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
+            body += [f"echo; echo \">>> {d['uri']}\"",
+                     "if (",
+                     f"    export RESTIC_REPOSITORY={q(d['uri'])} RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')} "
+                     f"RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}",
+                     "    unset RCLONE_CONFIG",
+                     f"    if [ -f {q(str(secret) + '.env')} ]; then set -a; . {q(str(secret) + '.env')}; set +a; fi",
+                     (f"    export RCLONE_CONFIG={q(d['rclone_conf'])}" if d.get("rclone_conf") else "    :"),
+                     stale_unlock_bash(flag, f"restic {rflags}".rstrip(), "    "),
+                     f"    {cmd}",
+                     f"); then echo \"✅ {d['uri']}: OK\"; else echo \"❌ {d['uri']}: PROBLEMS FOUND\"; "
+                     f"FAILED+=({q(d['uri'])}); fi"]
+        repos = []
     else:
         repos = [(r["repo"], r.get("password_file")) for r in restic_repos(job)]
     envf = {r["repo"]: r.get("env_file", "") for r in restic_repos(job)} if kind != "backrest" else {}
@@ -17749,6 +17778,9 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
                 if r and r.startswith(("/", "~")):
                     repo_dirs.add(_norm(r))
             drill, check = _log_time(kind, owner, "drill"), _log_time(kind, owner, "check")
+            if owner is not j:   # a merged destination: the plan's own drill and check cover it now
+                drill = max(drill or 0, _log_time(kind, j, "drill") or 0) or None
+                check = max(check or 0, _log_time(kind, j, "check") or 0) or None
             excl = [_norm(e) for e in job_excluded_dirs(kind, owner)]
             for src in sources:
                 for r in repos:
@@ -20403,42 +20435,78 @@ def add_stale_unlock_to_scripts() -> int:
 
 
 # --- restore drills: restore a few random files and compare them with the live copies ---
-def _drill_ctx(state: dict, kind: str, name: str) -> tuple[dict | None, dict | None]:
+def _br_drill_ctx(d: dict, plan: dict) -> dict:
+    """One Backrest destination: its own repository, password, login file, rclone config, host and tags."""
+    env = dict(d.get("env", {}))
+    if d.get("rclone_conf"):
+        env["RCLONE_CONFIG"] = d["rclone_conf"]
+    env["RESTIC_CACHE_DIR"] = BR_CACHE_DIR
+    return {"kind": "restic", "repo": d["uri"], "pass_file": str(BR_SECRET_DIR / d["name"]) + ".pass",
+            "sudo": os.geteuid() != 0, "env": env, "flags": list(d.get("repo_flags", [])),
+            "filter": (["--host", d["host"]] if d.get("host") else []) + (["--tag", d["tags"][0]] if d.get("tags") else []),
+            "maps": [] if d.get("real_paths") else (d.get("maps") or plan.get("maps") or [])}
+
+
+def _drill_ctxs(state: dict, kind: str, name: str) -> tuple[dict | None, list[dict]]:
+    """The job and one drill context per switched-on destination (only the first one when the job's drill is set
+    to 'first destination only'). A Backrest name that was merged into another plan finds that destination."""
     if kind == "backrest":
-        job = next((j for j in state.get("backrest_jobs", []) if j["name"] == name), None)
-        if not job:
-            return None, None
-        env = dict(job.get("env", {}))
-        if job.get("rclone_conf"):
-            env["RCLONE_CONFIG"] = job["rclone_conf"]
-        env["RESTIC_CACHE_DIR"] = BR_CACHE_DIR
-        return job, {"kind": "restic", "repo": job["uri"], "pass_file": str(BR_SECRET_DIR / job["name"]) + ".pass",
-                     "sudo": os.geteuid() != 0, "env": env, "flags": list(job.get("repo_flags", [])),
-                     "filter": (["--host", job["host"]] if job.get("host") else []) +
-                               (["--tag", job["tags"][0]] if job.get("tags") else []), "maps": job.get("maps", [])}
+        for plan in state.get("backrest_jobs", []):
+            dests = br_dests(plan)
+            hit = [d for d in dests if d["name"] == name]
+            if plan["name"] == name or hit:
+                use = hit if plan["name"] != name else [d for d in dests if not d.get("disabled")]
+                if plan["name"] == name and not (plan.get("drill") or {}).get("all_dests", True):
+                    use = use[:1]
+                return plan, [_br_drill_ctx(d, plan) for d in use]
+        return None, []
     if kind == "restic":
         job = next((j for j in state.get("restic_jobs", []) if j["name"] == name), None)
         if not job:
-            return None, None
-        r = restic_repos(job)[0]
-        return job, {"kind": "restic", "repo": r["repo"], "pass_file": r["password_file"], "sudo": False,
-                     "env": read_env_file(r.get("env_file", "")),
-                     "flags": [], "filter": ["--tag", job_tag(job)], "maps": []}
-    job = next((j for j in state.get("backup_jobs", []) if j["name"] == name and j.get("engine") == kind), None)
-    if not job:
-        return None, None
-    r = restic_repos(job)[0]
-    srcs = [x.rstrip("/") for x in job_sources(job)]
-    envd = {}
-    if kind == "borg":
-        envd = {"BORG_REPO": r["repo"], "BORG_RSH": "ssh -o BatchMode=yes", "BORG_RELOCATED_REPO_ACCESS_IS_OK": "yes",
-                "BORG_PASSCOMMAND": f"cat {shlex.quote(r['password_file'])}"}
-    elif kind == "kopia":
-        envd = {"KOPIA_CONFIG_PATH": str(kopia_config_path(job, r["repo"])),
-                "KOPIA_PASSWORD": Path(r["password_file"]).read_text().strip(), "KOPIA_CHECK_FOR_UPDATES": "false"}
-    return job, {"kind": kind, "repo": r["repo"], "pass_file": r.get("password_file", ""), "envd": envd,
-                 "script": str(backup_script_path(kind, job["name"])), "repo_index": 1, "sources": srcs,
-                 "tar_base": os.path.dirname(srcs[0]) if len(srcs) == 1 else "/", "maps": []}
+            return None, []
+        repos = restic_repos(job)
+        tags = [r.get("tag") or job_tag(job) for r in repos]
+        out = []
+        for i, r in enumerate(repos):
+            if r.get("disabled"):
+                continue
+            copy = i > 0 and r.get("mode") == "copy" and not repos[0].get("disabled")   # holds repository 1's snapshots
+            out.append({"kind": "restic", "repo": r["repo"], "pass_file": r["password_file"], "sudo": False,
+                        "env": read_env_file(r.get("env_file", "")), "flags": [],
+                        "filter": ["--tag", tags[0] if copy else tags[i]], "maps": []})
+    else:
+        job = next((j for j in state.get("backup_jobs", []) if j["name"] == name and j.get("engine") == kind), None)
+        if not job:
+            return None, []
+        srcs = [x.rstrip("/") for x in job_sources(job)]
+        out = []
+        for i, r in enumerate(restic_repos(job)):
+            if r.get("disabled"):
+                continue
+            envd = {}
+            if kind == "borg":
+                envd = {"BORG_REPO": r["repo"], "BORG_RSH": "ssh -o BatchMode=yes",
+                        "BORG_RELOCATED_REPO_ACCESS_IS_OK": "yes",
+                        "BORG_PASSCOMMAND": f"cat {shlex.quote(r['password_file'])}"}
+            elif kind == "kopia":
+                try:
+                    pw = Path(r["password_file"]).read_text().strip()
+                except OSError:
+                    pw = ""
+                envd = {"KOPIA_CONFIG_PATH": str(kopia_config_path(job, r["repo"])), "KOPIA_PASSWORD": pw,
+                        "KOPIA_CHECK_FOR_UPDATES": "false"}
+            out.append({"kind": kind, "repo": r["repo"], "pass_file": r.get("password_file", ""), "envd": envd,
+                        "script": str(backup_script_path(kind, job["name"])), "repo_index": i + 1, "sources": srcs,
+                        "tar_base": os.path.dirname(srcs[0]) if len(srcs) == 1 else "/", "maps": []})
+    if not (job.get("drill") or {}).get("all_dests", True):
+        out = out[:1]
+    return job, out
+
+
+def _drill_ctx(state: dict, kind: str, name: str) -> tuple[dict | None, dict | None]:
+    """The first destination's drill context (kept for callers that test one repository)."""
+    job, ctxs = _drill_ctxs(state, kind, name)
+    return job, (ctxs[0] if ctxs else None)
 
 
 def _drill_live_path(ctx: dict, path: str) -> str:
@@ -20464,19 +20532,48 @@ def _sha256_file(path: str, sudo: bool) -> str | None:
 
 
 def run_restore_drill(kind: str, name: str, n_files: int = 20, max_mb: int = 200, log=print) -> int:
-    """Restore N random files from the newest backup into a temporary folder and compare each with the live
-    file. Exit 0 = everything restored (and matched where the live file hasn't changed since)."""
-    import random
+    """Restore N random files from the newest backup in every destination into a temporary folder and compare each
+    with the live file. Exit 0 = everything restored everywhere (and matched where the live file hasn't changed)."""
     state = load_state()
-    job, ctx = _drill_ctx(state, kind, name)
+    job, ctxs = _drill_ctxs(state, kind, name)
     if not job:
         log(f"No {kind} job called {name}.")
         return 2
-    log(f"=== {time.strftime('%Y-%m-%d %H:%M')} — restore drill for {kind} job '{job.get('plan_id') or name}' ===")
+    title = job.get("plan_id") or name
+    log(f"=== {time.strftime('%Y-%m-%d %H:%M')} — restore drill for {kind} job '{title}' "
+        f"({len(ctxs)} destination{'s' if len(ctxs) != 1 else ''}) ===")
+    if not ctxs:
+        log("❌ Every destination is switched off — nothing to test.")
+        log("=== RESULT: 0 identical, 0 changed since the backup, 1 failed ===")
+        return 1
+    tot_ok = tot_changed = tot_bad = 0
+    summary, failed = [], []
+    for i, ctx in enumerate(ctxs, 1):
+        if len(ctxs) > 1:
+            log(f"\n--- destination {i}/{len(ctxs)}: {ctx['repo']}")
+        ok, changed, bad = _drill_one(ctx, n_files, max_mb, log)
+        tot_ok, tot_changed, tot_bad = tot_ok + ok, tot_changed + changed, tot_bad + bad
+        line = f"{'❌' if bad else '✅'} {ctx['repo']}: {ok} identical, {changed} changed since the backup, {bad} failed"
+        summary.append(line)
+        if bad:
+            failed.append(ctx["repo"])
+    if len(ctxs) > 1:
+        log("\n" + "\n".join(summary))
+    log(f"=== RESULT: {tot_ok} identical, {tot_changed} changed since the backup, {tot_bad} failed ===")
+    if tot_bad:
+        send_notifications(state, f"❌ Restore drill failed — {title} on {socket.gethostname()}",
+                           "Couldn't restore correctly from: " + ", ".join(failed) + ". See the drill log.",
+                           source="Restore drill", detail=f"{name} on {socket.gethostname()}")
+    return 1 if tot_bad else 0
+
+
+def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int]:
+    """One destination: (identical, changed since the backup, failed). Can't list or find files = 1 failure."""
+    import random
     snaps, err = snap_list(ctx)
     if not snaps:
         log(f"❌ Couldn't list the backups: {(err or 'none found').strip()[-300:]}")
-        return 1
+        return 0, 0, 1
     snap = snaps[0]
     log(f"Newest backup: {snap.get('short_id', '')} from {snap.get('time', '')[:16].replace('T', ' ')}")
     files: list[dict] = []
@@ -20505,7 +20602,7 @@ def run_restore_drill(kind: str, name: str, n_files: int = 20, max_mb: int = 200
                 cur = random.choice(ds)["path"]
     if not files:
         log("❌ No files to test in the newest backup.")
-        return 1
+        return 0, 0, 1
     pick = random.sample(files, min(n_files, len(files)))
     log(f"Testing {len(pick)} random file(s) (of {len(files)} candidates)…")
     snap_time = 0.0
@@ -20552,12 +20649,7 @@ def run_restore_drill(kind: str, name: str, n_files: int = 20, max_mb: int = 200
                     log(f"  ❌ {p} — restored copy differs from the unchanged live file!")
         if sudo:
             subprocess.run(["sudo", "-n", "rm", "-rf", td], capture_output=True)
-    log(f"=== RESULT: {ok} identical, {changed} changed since the backup, {bad} failed ===")
-    if bad:
-        send_notifications(state, f"❌ Restore drill failed — {job.get('plan_id') or name} on {socket.gethostname()}",
-                           f"{bad} of {len(pick)} test files could not be restored correctly. See the drill log.",
-                           source="Restore drill", detail=f"{name} on {socket.gethostname()}")
-    return 1 if bad else 0
+    return ok, changed, bad
 
 
 def drill_unit_base(kind: str, job: dict) -> str:
@@ -40691,12 +40783,20 @@ class BackupManagerApp(App):
             {"kind": "select", "id": "sched-preset", "label": "Schedule:", "value": "CUSTOM", "options": SCHEDULE_PRESETS},
             {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar:", "value": d.get("schedule") or "*-*-15 04:10:00"},
         ]
+        n_dest = len(br_dests(job)) if kind == "backrest" else len(restic_repos(job))
+        if n_dest > 1:
+            fields.append({"kind": "checkbox", "id": "all_dests", "value": bool(d.get("all_dests", True)),
+                           "label": f"Test every destination ({n_dest}) — each restores its own sample of files. "
+                                    "Untick to test only the first one (less downloading from paid cloud storage)."})
 
         def go(v: dict | None) -> None:
             if not v:
                 return
             if kind == "backrest" and not self._prime_sudo():
                 return
+            if "all_dests" in v and bool(v["all_dests"]) != bool(d.get("all_dests", True)):
+                d["all_dests"] = bool(v["all_dests"])
+                save_state(self.state)
             if v["action"] == "schedule":
                 d["enabled"], d["schedule"] = True, v["sched-custom"].strip()
             elif v["action"] == "off":

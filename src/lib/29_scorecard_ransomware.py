@@ -106,6 +106,9 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
                 if r and r.startswith(("/", "~")):
                     repo_dirs.add(_norm(r))
             drill, check = _log_time(kind, owner, "drill"), _log_time(kind, owner, "check")
+            if owner is not j:   # a merged destination: the plan's own drill and check cover it now
+                drill = max(drill or 0, _log_time(kind, j, "drill") or 0) or None
+                check = max(check or 0, _log_time(kind, j, "check") or 0) or None
             excl = [_norm(e) for e in job_excluded_dirs(kind, owner)]
             for src in sources:
                 for r in repos:

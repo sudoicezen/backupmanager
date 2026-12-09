@@ -507,8 +507,21 @@ echo "=== done $(date) ==="
 """
 
 
+def br_remove_side_units(plan: dict) -> None:
+    """A plan merged into another one: its own check and drill timers go (the merged plan's check and drill cover
+    every destination now; its drill would only fail — that name isn't a plan of its own any more)."""
+    for b in (check_unit_base("backrest", plan), drill_unit_base("backrest", plan)):
+        if not any(Path(f"/etc/systemd/system/{b}.{x}").exists() for x in ("timer", "service")):
+            continue
+        subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{b}.timer"], capture_output=True)
+        subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{b}.timer", f"/etc/systemd/system/{b}.service",
+                        str(ROOT_LIB_DIR / f"{b}.sh")], capture_output=True)
+
+
 def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     """Root files: secrets (0600), script, service, timer. Needs cached sudo."""
+    for d in job.get("merged_plans") or []:
+        br_remove_side_units(d)
     base = br_unit_base(job)
     secret = BR_SECRET_DIR / job["name"]
     subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(BR_SECRET_DIR)], capture_output=True)

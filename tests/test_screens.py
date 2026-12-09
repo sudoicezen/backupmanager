@@ -926,6 +926,58 @@ def test_scorecard_counts_every_merged_destination_and_parent_folders(tmp_path):
 
 
 
+def test_checks_and_drills_cover_every_destination(tmp_path, monkeypatch):
+    """A merged Backrest plan's check checks every destination with its own settings; restore drills test every
+    switched-on destination (copy destinations by the first one's tag), or only the first when asked."""
+    import subprocess
+    plans = [_br_plan(f"p{i}", f"/repos/r{i}") for i in range(3)]
+    plans[1]["rclone_conf"] = "/conf/two.conf"
+    keep = dict(plans[0], merged_plans=[dict(p) for p in plans[1:]])
+    keep["merged_plans"][1]["disabled"] = True
+    sh = BM.check_script("backrest", keep, {})
+    assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
+    assert ">>> /repos/r0" in sh and ">>> /repos/r1" in sh and "/repos/r2: switched off" in sh
+    assert "RCLONE_CONFIG=/conf/two.conf" in sh and str(BM.BR_SECRET_DIR / "p1") + ".pass" in sh
+    # run it with a stand-in restic: r1 is broken
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "restic").write_text('#!/bin/sh\necho "restic $* @ $RESTIC_REPOSITORY"\n'
+                                 '[ "$RESTIC_REPOSITORY" = /repos/r1 ] && exit 1; exit 0\n')
+    (fake / "restic").chmod(0o755)
+    import os
+    r = subprocess.run(["bash", "-c", sh.replace(f'LOG_DIR={BM.BR_LOG_DIR}', f'LOG_DIR={tmp_path}')],
+                       capture_output=True, text=True, env={**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"})
+    assert "check --read-data-subset=5% @ /repos/r0" in r.stdout and "@ /repos/r1" in r.stdout and "@ /repos/r2" not in r.stdout
+    assert "❌ /repos/r1: PROBLEMS FOUND" in r.stdout and "✅ /repos/r0: OK" in r.stdout and r.returncode == 1
+    # drills: one context per switched-on destination
+    st = {"backrest_jobs": [keep], "restic_jobs": [], "backup_jobs": []}
+    job, ctxs = BM._drill_ctxs(st, "backrest", "p0")
+    assert [c["repo"] for c in ctxs] == ["/repos/r0", "/repos/r1"]
+    assert ctxs[1]["env"]["RCLONE_CONFIG"] == "/conf/two.conf" and ctxs[1]["pass_file"].endswith("/p1.pass")
+    assert [c["repo"] for c in BM._drill_ctxs(st, "backrest", "p1")[1]] == ["/repos/r1"]   # a merged plan's name
+    rj = {"name": "multi", "source": "/tmp", "sources": ["/tmp"], "repo": "/r/a", "password_file": "/pa",
+          "extra_repos": [{"repo": "/r/b", "password_file": "/pb", "mode": "copy"},
+                          {"repo": "/r/c", "password_file": "/pc", "tag": "oldjob"},
+                          {"repo": "/r/d", "password_file": "/pd", "disabled": True}]}
+    st = {"restic_jobs": [rj], "backup_jobs": [], "backrest_jobs": []}
+    _j, ctxs = BM._drill_ctxs(st, "restic", "multi")
+    assert [(c["repo"], c["filter"][1]) for c in ctxs] == [("/r/a", "multi"), ("/r/b", "multi"), ("/r/c", "oldjob")]
+    rj["drill"] = {"all_dests": False}
+    assert [c["repo"] for c in BM._drill_ctxs(st, "restic", "multi")[1]] == ["/r/a"]
+    rj["drill"] = {}
+    BM.save_state(st)
+    seen = []
+    monkeypatch.setattr(BM, "_drill_one", lambda ctx, n, m, log: (seen.append(ctx["repo"]) or
+                                                                   ((3, 0, 0) if ctx["repo"] != "/r/b" else (1, 0, 2))))
+    monkeypatch.setattr(BM, "send_notifications", lambda *a, **k: seen.append(("alert", a[2])))
+    out = []
+    assert BM.run_restore_drill("restic", "multi", log=out.append) == 1
+    assert seen[:3] == ["/r/a", "/r/b", "/r/c"] and "/r/b" in seen[3][1] and "/r/a" not in seen[3][1]
+    text = "\n".join(out)
+    assert "RESULT: 7 identical, 0 changed since the backup, 2 failed" in text and "❌ /r/b: 1 identical" in text
+
+
+
 def test_merged_backrest_alert_lists_every_destination(tmp_path):
     """A merged plan sends ONE alert that names every destination and how it went (not only the first plan's)."""
     import json as _json

@@ -691,12 +691,20 @@
             {"kind": "select", "id": "sched-preset", "label": "Schedule:", "value": "CUSTOM", "options": SCHEDULE_PRESETS},
             {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar:", "value": d.get("schedule") or "*-*-15 04:10:00"},
         ]
+        n_dest = len(br_dests(job)) if kind == "backrest" else len(restic_repos(job))
+        if n_dest > 1:
+            fields.append({"kind": "checkbox", "id": "all_dests", "value": bool(d.get("all_dests", True)),
+                           "label": f"Test every destination ({n_dest}) — each restores its own sample of files. "
+                                    "Untick to test only the first one (less downloading from paid cloud storage)."})
 
         def go(v: dict | None) -> None:
             if not v:
                 return
             if kind == "backrest" and not self._prime_sudo():
                 return
+            if "all_dests" in v and bool(v["all_dests"]) != bool(d.get("all_dests", True)):
+                d["all_dests"] = bool(v["all_dests"])
+                save_state(self.state)
             if v["action"] == "schedule":
                 d["enabled"], d["schedule"] = True, v["sched-custom"].strip()
             elif v["action"] == "off":

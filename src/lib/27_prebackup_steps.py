@@ -553,12 +553,28 @@ def check_script(kind: str, job: dict, state: dict) -> str:
     ]
     body: list[str] = []
     if kind == "backrest":
-        secret = BR_SECRET_DIR / job["name"]
-        body += [f"export RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')} RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}",
-                 f"[ -f {q(str(secret) + '.env')} ] && {{ set -a; . {q(str(secret) + '.env')}; set +a; }}"]
-        if job.get("rclone_conf"):
-            body.append(f"export RCLONE_CONFIG={q(job['rclone_conf'])}")
-        repos = [(job["uri"], None)]
+        # every destination of a merged plan, each with its own password, login file, rclone config and flags;
+        # each in its own subshell so one destination's settings never leak into the next
+        flag = str(unlock_flag_path(kind, job))
+        for d in br_dests(job):
+            if d.get("disabled"):
+                body.append(f"echo; echo \">>> {d['uri']}: switched off — not checked\"")
+                continue
+            secret = BR_SECRET_DIR / d["name"]
+            rflags = " ".join(q(f) for f in d.get("repo_flags") or [])
+            cmd = f"restic {rflags} check".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
+            body += [f"echo; echo \">>> {d['uri']}\"",
+                     "if (",
+                     f"    export RESTIC_REPOSITORY={q(d['uri'])} RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')} "
+                     f"RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}",
+                     "    unset RCLONE_CONFIG",
+                     f"    if [ -f {q(str(secret) + '.env')} ]; then set -a; . {q(str(secret) + '.env')}; set +a; fi",
+                     (f"    export RCLONE_CONFIG={q(d['rclone_conf'])}" if d.get("rclone_conf") else "    :"),
+                     stale_unlock_bash(flag, f"restic {rflags}".rstrip(), "    "),
+                     f"    {cmd}",
+                     f"); then echo \"✅ {d['uri']}: OK\"; else echo \"❌ {d['uri']}: PROBLEMS FOUND\"; "
+                     f"FAILED+=({q(d['uri'])}); fi"]
+        repos = []
     else:
         repos = [(r["repo"], r.get("password_file")) for r in restic_repos(job)]
     envf = {r["repo"]: r.get("env_file", "") for r in restic_repos(job)} if kind != "backrest" else {}

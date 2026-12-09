@@ -58,6 +58,18 @@ def uninstall_plan(state: dict) -> dict:
     if Path(f"/etc/systemd/system/{ob}.path").exists():
         root_units.update({f"{ob}.path", f"{ob}.service", f"{ob}.timer"})
         root_files.update({f"/etc/systemd/system/{ob}.{x}" for x in ("path", "service", "timer")})
+    # the daily disk health check and its scrub timers (exact names of ours — never anything else in that folder)
+    machine = []
+    for p in [Path(f"/etc/systemd/system/{DISK_HEALTH_UNIT}.{x}") for x in ("service", "timer")] + \
+            list(Path("/etc/systemd/system").glob(f"{DISK_HEALTH_UNIT}-scrub-*")):
+        if p.exists():
+            root_units.add(p.name)
+            root_files.add(str(p))
+            if not machine:
+                machine.append("the daily disk health check and its scrub timers — they cover the whole computer: "
+                               "set them up again if others here rely on them")
+    if (ROOT_LIB_DIR / f"{DISK_HEALTH_UNIT}.sh").exists() or root_units & {f"{DISK_HEALTH_UNIT}.timer"}:
+        root_files.add(str(ROOT_LIB_DIR / f"{DISK_HEALTH_UNIT}.sh"))
     if Path(ROOT_RCLONE_CONFIG).exists():   # root's copy of your rclone config (root-scheduled syncs)
         root_files.add(str(ROOT_RCLONE_CONFIG))
     root_files.update(str(p) for p in Path(ROOT_SYNC_STATE_DIR).glob(f"rclone-{os.getuid()}-*"))   # (its key files)
@@ -94,7 +106,7 @@ def uninstall_plan(state: dict) -> dict:
             "files": sorted(f for f in files if os.path.exists(f) or f.endswith((".timer", ".service"))),
             "root_files": sorted(root_files),   # (only this user's: ROOT_LIB_DIR may hold other users' jobs)
             "cron_root_ids": [j["id"] for j in state.get("syncs", []) if j.get("trigger") == "cron-root"],
-            "cron_user": cron_user, "autostart": autostart, "keep": keep,
+            "cron_user": cron_user, "autostart": autostart, "keep": keep, "machine_wide": machine,
             "path_rc": [str(f) for f in autostart_rc_files() if f.exists() and
                         _whole_blocks(f.read_text(errors="replace"), PATH_BEGIN, PATH_END)]}
 

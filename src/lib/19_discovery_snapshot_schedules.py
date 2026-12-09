@@ -518,9 +518,11 @@ DS="{_bash_dq(job['target'])}"
 PREFIX="auto-{slug}-"
 KEEP={keep}
 MAX_DAYS={days}
+{outbox_bash("snapshot", job['name'], "Snapshot schedule")}
+snap_fail() {{ echo "$1"; bm_outbox "❌ Snapshot schedule {slug} failed on $(hostname)" 15158332 "$1" fail; exit 1; }}
 if [[ "$1" != "--prune-only" ]]; then
     SNAP="$DS@${{PREFIX}}$(date +%Y-%m-%d_%H%M%S)"
-    zfs snapshot {rflag} "$SNAP" || {{ echo "Snapshot of $DS failed"; exit 1; }}
+    zfs snapshot {rflag} "$SNAP" || snap_fail "Snapshot of $DS failed"
     echo "Created $SNAP"
 fi
 NOW=$(date +%s)
@@ -535,9 +537,12 @@ for (( i=0; i<N-1; i++ )); do
     S="${{SNAPS[$i]%%$'\t'*}}"
     C="${{SNAPS[$i]##*$'\t'}}"
     if (( N - i > KEEP )) || (( MAX_DAYS > 0 && NOW - C > MAX_DAYS * 86400 )); then
-        zfs destroy {rflag} "$S" && echo "Destroyed $S"
+        if zfs destroy {rflag} "$S"; then echo "Destroyed $S"; else PF=1; fi
     fi
 done
+# the check-in only when everything worked; an old snapshot that couldn't go still makes the run fail
+{{ [[ -z "${{PF:-}}" && "$1" != "--prune-only" ]] && bm_outbox "" "" "" ok; }} || true
+exit "${{PF:-0}}"
 """
     return f"""#!/bin/bash
 # backupmanager automatic Btrfs snapshot job: {slug}
@@ -568,9 +573,12 @@ for (( i=0; i<N-1; i++ )); do
     TS="${{S#"$PREFIX"}}"
     C=$(date -d "${{TS%_*}} ${{TS:11:2}}:${{TS:13:2}}:${{TS:15:2}}" +%s 2>/dev/null || echo "$NOW")
     if (( N - i > KEEP )) || (( MAX_DAYS > 0 && NOW - C > MAX_DAYS * 86400 )); then
-        [[ -L "./$S" ]] || btrfs subvolume delete "./$S"
+        [[ -L "./$S" ]] || btrfs subvolume delete "./$S" || PF=1
     fi
 done
+# the check-in only when everything worked; an old snapshot that couldn't go still makes the run fail
+{{ [[ -z "${{PF:-}}" && "$1" != "--prune-only" ]] && bm_outbox "" "" "" ok; }} || true
+exit "${{PF:-0}}"
 """
 
 
@@ -603,7 +611,7 @@ def generate_snapshot_job(job: dict) -> tuple[bool, str]:
             pass
         except OSError:
             pass
-        install_outbox()   # a failed run sends an alert (📮 outbox)
+    install_outbox()   # a failed run sends an alert, a good one checks in (📮 outbox)
     job.setdefault("unit_base", f"backupmanager-snap-{job['name']}")
     base = snapshot_unit_base(job)
     script_dest = _snapshot_lib_dir(base) / f"{base}.sh"

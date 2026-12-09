@@ -355,8 +355,11 @@
             {"kind": "note", "value": (f"Removes what backupmanager set up: {n} timers / services, "
                                        f"{len(plan['files']) + len(plan['root_files'])} scripts and unit files, "
                                        f"{len(plan['cron_user'])} cron line(s)"
-                                       + (", the terminal autostart" if plan["autostart"] else "") +
-                                       ".\n\n[bold]Left alone:[/bold]\n" + "\n".join(f"  • {k}" for k in plan["keep"]))},
+                                       + (", the terminal autostart" if plan["autostart"] else "") + "." +
+                                       ("\n\n[bold yellow]Also removed, for the whole computer:[/bold yellow]\n" +
+                                        "\n".join(f"  • {k}" for k in plan.get("machine_wide") or [])
+                                        if plan.get("machine_wide") else "") +
+                                       "\n\n[bold]Left alone:[/bold]\n" + "\n".join(f"  • {k}" for k in plan["keep"]))},
             {"kind": "checkbox", "id": "cfg", "value": False,
              "label": f"Also delete the settings folder {CONFIG_DIR} — it holds the PASSWORD FILES of your "
                       "repositories (save them first, or your backups can't be opened)"},

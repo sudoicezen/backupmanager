@@ -153,8 +153,13 @@ if __name__ == "__main__":
         # root's drills and replication); send to the other channels
         _rep: dict = {"sent": 0}
         if os.environ.get("BM_EXTRAS") != "0":   # the job may send to Discord only
+            _hook = None
+            if os.environ.get("BM_DISCORD") == "1":   # (sent here: the message types ticked for Discord apply)
+                _lv = notify_cfg(_st).get("discord_levels")
+                _kind = _color_level(int(_a[1]) if _a[1].isdigit() else 15158332)
+                _hook = default_webhook(_st) if _kind in (["error", "warning", "success"] if _lv is None else _lv) else ""
             send_notifications(_st, _a[0], _a[2], ok=_ok, discord=os.environ.get("BM_DISCORD") == "1",
-                               is_success_event=_ok, source=_a[3], detail=_a[4], report=_rep)
+                               is_success_event=_ok, source=_a[3], detail=_a[4], report=_rep, webhook=_hook)
         # BM_NOTIFY_STRICT=1: the caller wants to know whether the alert reached anyone (exit 3 = it didn't) —
         # decided now: nothing below (extras that may fail) can change that answer
         _rc = 3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not _rep["sent"] else 0

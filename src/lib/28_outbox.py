@@ -128,7 +128,8 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True) -> bool:
         color = 15158332
     ok = color == COLOR_OK
     hook = job_webhook(state, job) if job is not None else default_webhook(state)
-    if _color_level(color) not in (notify_cfg(state).get("discord_levels") or ["error", "warning", "success"]):
+    levels = notify_cfg(state).get("discord_levels")   # (an empty list: every kind switched off — none sent)
+    if _color_level(color) not in (["error", "warning", "success"] if levels is None else levels):
         hook = ""
     rep: dict = {}
     errors = send_notifications(state, title, str(note.get("detail") or ""), ok=ok, is_success_event=ok,

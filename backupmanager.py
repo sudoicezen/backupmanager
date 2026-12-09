@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.09.99"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.09.100"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -12873,9 +12873,11 @@ DS="{_bash_dq(job['target'])}"
 PREFIX="auto-{slug}-"
 KEEP={keep}
 MAX_DAYS={days}
+{outbox_bash("snapshot", job['name'], "Snapshot schedule")}
+snap_fail() {{ echo "$1"; bm_outbox "❌ Snapshot schedule {slug} failed on $(hostname)" 15158332 "$1" fail; exit 1; }}
 if [[ "$1" != "--prune-only" ]]; then
     SNAP="$DS@${{PREFIX}}$(date +%Y-%m-%d_%H%M%S)"
-    zfs snapshot {rflag} "$SNAP" || {{ echo "Snapshot of $DS failed"; exit 1; }}
+    zfs snapshot {rflag} "$SNAP" || snap_fail "Snapshot of $DS failed"
     echo "Created $SNAP"
 fi
 NOW=$(date +%s)
@@ -12890,9 +12892,12 @@ for (( i=0; i<N-1; i++ )); do
     S="${{SNAPS[$i]%%$'\t'*}}"
     C="${{SNAPS[$i]##*$'\t'}}"
     if (( N - i > KEEP )) || (( MAX_DAYS > 0 && NOW - C > MAX_DAYS * 86400 )); then
-        zfs destroy {rflag} "$S" && echo "Destroyed $S"
+        if zfs destroy {rflag} "$S"; then echo "Destroyed $S"; else PF=1; fi
     fi
 done
+# the check-in only when everything worked; an old snapshot that couldn't go still makes the run fail
+{{ [[ -z "${{PF:-}}" && "$1" != "--prune-only" ]] && bm_outbox "" "" "" ok; }} || true
+exit "${{PF:-0}}"
 """
     return f"""#!/bin/bash
 # backupmanager automatic Btrfs snapshot job: {slug}
@@ -12923,9 +12928,12 @@ for (( i=0; i<N-1; i++ )); do
     TS="${{S#"$PREFIX"}}"
     C=$(date -d "${{TS%_*}} ${{TS:11:2}}:${{TS:13:2}}:${{TS:15:2}}" +%s 2>/dev/null || echo "$NOW")
     if (( N - i > KEEP )) || (( MAX_DAYS > 0 && NOW - C > MAX_DAYS * 86400 )); then
-        [[ -L "./$S" ]] || btrfs subvolume delete "./$S"
+        [[ -L "./$S" ]] || btrfs subvolume delete "./$S" || PF=1
     fi
 done
+# the check-in only when everything worked; an old snapshot that couldn't go still makes the run fail
+{{ [[ -z "${{PF:-}}" && "$1" != "--prune-only" ]] && bm_outbox "" "" "" ok; }} || true
+exit "${{PF:-0}}"
 """
 
 
@@ -12958,7 +12966,7 @@ def generate_snapshot_job(job: dict) -> tuple[bool, str]:
             pass
         except OSError:
             pass
-        install_outbox()   # a failed run sends an alert (📮 outbox)
+    install_outbox()   # a failed run sends an alert, a good one checks in (📮 outbox)
     job.setdefault("unit_base", f"backupmanager-snap-{job['name']}")
     base = snapshot_unit_base(job)
     script_dest = _snapshot_lib_dir(base) / f"{base}.sh"
@@ -19141,7 +19149,8 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True) -> bool:
         color = 15158332
     ok = color == COLOR_OK
     hook = job_webhook(state, job) if job is not None else default_webhook(state)
-    if _color_level(color) not in (notify_cfg(state).get("discord_levels") or ["error", "warning", "success"]):
+    levels = notify_cfg(state).get("discord_levels")   # (an empty list: every kind switched off — none sent)
+    if _color_level(color) not in (["error", "warning", "success"] if levels is None else levels):
         hook = ""
     rep: dict = {}
     errors = send_notifications(state, title, str(note.get("detail") or ""), ok=ok, is_success_event=ok,
@@ -29371,6 +29380,18 @@ def uninstall_plan(state: dict) -> dict:
     if Path(f"/etc/systemd/system/{ob}.path").exists():
         root_units.update({f"{ob}.path", f"{ob}.service", f"{ob}.timer"})
         root_files.update({f"/etc/systemd/system/{ob}.{x}" for x in ("path", "service", "timer")})
+    # the daily disk health check and its scrub timers (exact names of ours — never anything else in that folder)
+    machine = []
+    for p in [Path(f"/etc/systemd/system/{DISK_HEALTH_UNIT}.{x}") for x in ("service", "timer")] + \
+            list(Path("/etc/systemd/system").glob(f"{DISK_HEALTH_UNIT}-scrub-*")):
+        if p.exists():
+            root_units.add(p.name)
+            root_files.add(str(p))
+            if not machine:
+                machine.append("the daily disk health check and its scrub timers — they cover the whole computer: "
+                               "set them up again if others here rely on them")
+    if (ROOT_LIB_DIR / f"{DISK_HEALTH_UNIT}.sh").exists() or root_units & {f"{DISK_HEALTH_UNIT}.timer"}:
+        root_files.add(str(ROOT_LIB_DIR / f"{DISK_HEALTH_UNIT}.sh"))
     if Path(ROOT_RCLONE_CONFIG).exists():   # root's copy of your rclone config (root-scheduled syncs)
         root_files.add(str(ROOT_RCLONE_CONFIG))
     root_files.update(str(p) for p in Path(ROOT_SYNC_STATE_DIR).glob(f"rclone-{os.getuid()}-*"))   # (its key files)
@@ -29407,7 +29428,7 @@ def uninstall_plan(state: dict) -> dict:
             "files": sorted(f for f in files if os.path.exists(f) or f.endswith((".timer", ".service"))),
             "root_files": sorted(root_files),   # (only this user's: ROOT_LIB_DIR may hold other users' jobs)
             "cron_root_ids": [j["id"] for j in state.get("syncs", []) if j.get("trigger") == "cron-root"],
-            "cron_user": cron_user, "autostart": autostart, "keep": keep,
+            "cron_user": cron_user, "autostart": autostart, "keep": keep, "machine_wide": machine,
             "path_rc": [str(f) for f in autostart_rc_files() if f.exists() and
                         _whole_blocks(f.read_text(errors="replace"), PATH_BEGIN, PATH_END)]}
 
@@ -40731,8 +40752,11 @@ class BackupManagerApp(App):
             {"kind": "note", "value": (f"Removes what backupmanager set up: {n} timers / services, "
                                        f"{len(plan['files']) + len(plan['root_files'])} scripts and unit files, "
                                        f"{len(plan['cron_user'])} cron line(s)"
-                                       + (", the terminal autostart" if plan["autostart"] else "") +
-                                       ".\n\n[bold]Left alone:[/bold]\n" + "\n".join(f"  • {k}" for k in plan["keep"]))},
+                                       + (", the terminal autostart" if plan["autostart"] else "") + "." +
+                                       ("\n\n[bold yellow]Also removed, for the whole computer:[/bold yellow]\n" +
+                                        "\n".join(f"  • {k}" for k in plan.get("machine_wide") or [])
+                                        if plan.get("machine_wide") else "") +
+                                       "\n\n[bold]Left alone:[/bold]\n" + "\n".join(f"  • {k}" for k in plan["keep"]))},
             {"kind": "checkbox", "id": "cfg", "value": False,
              "label": f"Also delete the settings folder {CONFIG_DIR} — it holds the PASSWORD FILES of your "
                       "repositories (save them first, or your backups can't be opened)"},
@@ -54015,8 +54039,13 @@ if __name__ == "__main__":
         # root's drills and replication); send to the other channels
         _rep: dict = {"sent": 0}
         if os.environ.get("BM_EXTRAS") != "0":   # the job may send to Discord only
+            _hook = None
+            if os.environ.get("BM_DISCORD") == "1":   # (sent here: the message types ticked for Discord apply)
+                _lv = notify_cfg(_st).get("discord_levels")
+                _kind = _color_level(int(_a[1]) if _a[1].isdigit() else 15158332)
+                _hook = default_webhook(_st) if _kind in (["error", "warning", "success"] if _lv is None else _lv) else ""
             send_notifications(_st, _a[0], _a[2], ok=_ok, discord=os.environ.get("BM_DISCORD") == "1",
-                               is_success_event=_ok, source=_a[3], detail=_a[4], report=_rep)
+                               is_success_event=_ok, source=_a[3], detail=_a[4], report=_rep, webhook=_hook)
         # BM_NOTIFY_STRICT=1: the caller wants to know whether the alert reached anyone (exit 3 = it didn't) —
         # decided now: nothing below (extras that may fail) can change that answer
         _rc = 3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not _rep["sent"] else 0

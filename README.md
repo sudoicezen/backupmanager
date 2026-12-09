@@ -365,6 +365,15 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.100
+Step 5 of the tenth review: alerts.
+- **Discord message types:** if you untick every type, root's jobs send nothing to Discord too (before, they then
+  sent everything). PBS jobs now follow the ticked types.
+- **Snapshot schedules:**
+  - ZFS and Btrfs schedules check in after a good run, so a check that went "down" after one failure comes back up.
+  - A failed ZFS snapshot now sends an alert, as Btrfs ones already did.
+- **Uninstall** also removes the daily disk health check and its scrub timers.
+
 ### 2026.12.09.99
 Step 4 of the tenth review: the last two root items.
 - **Long tasks that run as root** (repairs and checks started with sudo):

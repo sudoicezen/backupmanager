@@ -4066,3 +4066,27 @@ def test_review9_step4(monkeypatch, tmp_path):
     two = BM.root_rclone_conf_copy(f"[a b]\nkey_file = {key}\n[a_b]\nkey_file = {key}\n".encode(),
                                    BM.Path("/var/lib/x"), "t")[1]
     assert two[0][1] != two[1][1]   # (two remotes never share one copy)
+
+
+def test_review9_step5(monkeypatch, tmp_path):
+    """Step 5, alerts: unticking every Discord message type means none (root's jobs too); snapshot schedules check in
+    after a good run and ZFS ones alert when they fail; uninstall takes the disk health check along."""
+    import subprocess
+    monkeypatch.setattr(BM, "OUTBOX_BASE", tmp_path / "outbox")
+    hooks = []
+    monkeypatch.setattr(BM, "send_notifications", lambda st, title, text, **k: (
+        hooks.append(k.get("webhook")), (k.get("report") or {}).update(sent=1), [])[2])
+    monkeypatch.setattr(BM, "default_webhook", lambda st=None: "https://discord.example/x")
+    st = {"notify": {"discord_levels": []}, "backrest_jobs": []}
+    BM.deliver_outbox_note(st, {"title": "t", "color": "15158332", "kind": "disk-health", "job": ""})
+    assert hooks == [""]   # nothing to Discord (the other services still get it)
+    for fs, extra in (("zfs", {"target": "tank/d"}), ("btrfs", {"target": "/srv/d", "dest_dir": "/srv/.snaps"})):
+        sh = BM._snapshot_script({"name": "s", "fs": fs, "keep": 3, **extra})
+        assert 'bm_outbox "" "" "" ok' in sh and "snap_fail" in sh, fs
+        assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0, fs
+    plan = BM.uninstall_plan({"syncs": [], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []})
+    assert isinstance(plan["root_units"], list)   # (the disk health units are listed when they're installed)
+    assert "machine_wide" in plan
+    # snapshot scripts: a delete that fails still fails the run (and there's no check-in then)
+    zsh = BM._snapshot_script({"name": "s", "fs": "zfs", "keep": 3, "target": "tank/d"})
+    assert "PF=1" in zsh and 'exit "${PF:-0}"' in zsh

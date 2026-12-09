@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.09.96"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.09.97"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -14790,7 +14790,7 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "cf0e48ae16e067d3107c6c229d7c21d597a66abfe2a55f47b349062c46f8b011", "requires": [], "view": "",
+              "sha256": "8aea16c2648edd1a197551a757806be6a0a1f9466b2daa7fd3026cfea8b708e0", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
@@ -17941,8 +17941,9 @@ bm_mkdir() {   # made as the owner of the nearest folder above it that exists
     while [[ -n "$P" && ! -d "$P" ]]; do P="${P%/*}"; done
     bm_in "${P:-/}" mkdir -p -- "$1"
 }
-bm_keep() {   # bm_keep DIR PREFIX SUFFIX N: only the newest N dumps stay
-    bm_in "$1" sh -c 'ls -1t -- "$1/$2"*"$3" 2>/dev/null | tail -n +"$4" | xargs -r rm -f --' sh "$1" "$2" "$3" "$(( $4 + 1 ))"
+bm_keep() {   # bm_keep DIR PREFIX SUFFIX N: only the newest N dumps stay — this one's only (PREFIX<date>SUFFIX:
+    # never another container's db-old-… for db-, never a before-restore safety copy)
+    bm_in "$1" sh -c 'ls -1t -- "$1/$2"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]"$3" 2>/dev/null | tail -n +"$4" | while IFS= read -r f; do rm -f -- "$f"; done' sh "$1" "$2" "$3" "$(( $4 + 1 ))"
 }"""
 
 
@@ -24420,11 +24421,19 @@ def dump_prefix(container: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", container)
 
 
+def is_dump_of(name: str, container: str, safety: bool = True) -> bool:
+    """Is this file one of this container's dumps: <prefix>-<date>.sql.gz (safety: also the <prefix>-before-restore-
+    <date> copies)? Exactly — a container called db-old must never count as db's (db-old-2026… starts with db-)."""
+    pre = re.escape(dump_prefix(container))
+    return bool(re.fullmatch(pre + (r"-(?:before-restore-)?" if safety else "-") + r"\d{4}-\d\d-\d\d_\d{6}\.sql\.gz",
+                             os.path.basename(name)))
+
+
 def dumps_on_disk(step: dict) -> list[Path]:
     d = Path(os.path.expanduser(step.get("folder", "")))
     try:
-        return sorted(d.glob(f"{dump_prefix(step['container'])}-*.sql.gz"), key=lambda p: p.stat().st_mtime,
-                      reverse=True)
+        return sorted((p for p in d.glob(f"{dump_prefix(step['container'])}-*.sql.gz")
+                       if is_dump_of(p.name, step["container"])), key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:
         return []
 
@@ -39475,9 +39484,8 @@ class BackupManagerApp(App):
     def _db_restore_in_snap(self, kind: str, ctx: dict, st: dict, cli: list[str], snap: dict) -> None:
         folder = os.path.expanduser(st["folder"]).rstrip("/")
         nodes, err = snap_ls(ctx, snap, folder)
-        pre = dump_prefix(st["container"]) + "-"
-        files = sorted([n for n in nodes or [] if n["type"] == "file" and os.path.basename(n["path"]).startswith(pre)
-                        and n["path"].endswith(".sql.gz")], key=lambda n: n["path"], reverse=True)
+        files = sorted([n for n in nodes or [] if n["type"] == "file" and is_dump_of(n["path"], st["container"])],
+                       key=lambda n: n["path"], reverse=True)
         if not files:
             self.call_from_thread(self._result, "🗄 Restore a database", False,
                                   f"That backup has no dump of {st['container']} in {folder}." + (f"\n{err}" if err else ""))
@@ -39626,10 +39634,8 @@ class BackupManagerApp(App):
             if st["container"] in names:
                 folder = os.path.expanduser(st["folder"]).rstrip("/")
                 nodes, _e = snap_ls(ctx, snap, folder)
-                pre = dump_prefix(st["container"]) + "-"
                 fs = sorted([n["path"] for n in nodes or [] if n["type"] == "file" and
-                             os.path.basename(n["path"]).startswith(pre) and n["path"].endswith(".sql.gz") and
-                             "before-restore" not in n["path"]], reverse=True)
+                             is_dump_of(n["path"], st["container"], safety=False)], reverse=True)
                 if fs:
                     dbs.append((st, fs[0], names[st["container"]]))
         self.call_from_thread(self._stack_restore_confirm, s, cli, compose, covered, missing, kind, ctx, snap, dbs)
@@ -39690,6 +39696,51 @@ class BackupManagerApp(App):
                          "Something went wrong — see the terminal output above.")
         self._confirm(f"♻ Restore {s['name']} to {when}?", body.replace("[bold]", "").replace("[/bold]", ""),
                       "♻ Restore it", run)
+
+    def _also_new_password(self, kind: str, repo: str, new: str, done_files: set[str]) -> list[str]:
+        """Other jobs on the SAME repository with a password file of their own (a second job, an imported one): they
+        get the new password too — with the old one removed from the repository, they'd stop working. Returns notes."""
+        notes = []
+        for k2, j2 in all_jobs(self.state):
+            if k2 != kind:
+                continue
+            for r2 in restic_repos(j2):
+                f2 = os.path.expanduser(r2.get("password_file") or "")
+                if not f2 or f2 in done_files or repo_key(r2["repo"]) != repo_key(repo):
+                    continue
+                done_files.add(f2)
+                other = [job_title(k3, j3) for k3, j3 in all_jobs(self.state) if k3 in ("restic", "borg", "kopia")
+                         for r3 in restic_repos(j3) if os.path.expanduser(r3.get("password_file") or "") == f2
+                         and repo_key(r3["repo"]) != repo_key(repo)]
+                if other:   # the same file opens another repository too: changing it would lock that one out
+                    notes.append(f"⚠️ {job_title(k2, j2)} uses the same repository, but its password file {f2} also "
+                                 f"opens another repository ({', '.join(dict.fromkeys(other))}) — not changed. Give "
+                                 f"{job_title(k2, j2)} a password file of its own with the new password.")
+                    continue
+                try:
+                    if os.path.exists(f2):
+                        keep = f"{f2}.old-{time.strftime('%Y%m%d-%H%M%S')}"
+                        shutil.copy2(f2, keep)
+                        os.chmod(keep, 0o600)
+                    fd = os.open(f2, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "w") as fh:
+                        fh.write(new + "\n")
+                    notes.append(f"✅ {job_title(k2, j2)} uses the same repository: its password file {f2} updated too")
+                except OSError as e:
+                    notes.append(f"⚠️ {job_title(k2, j2)} uses the same repository, but {f2} couldn't be updated "
+                                 f"({e.strerror or e}) — put the new password in it yourself")
+        if kind == "restic":   # Backrest plans on it (root's password files)
+            for plan in self.state.get("backrest_jobs", []):
+                for d in br_dests(plan):
+                    f2 = str(BR_SECRET_DIR / d["name"]) + ".pass"
+                    if f2 in done_files or repo_key(d.get("uri", "")) != repo_key(repo):
+                        continue
+                    done_files.add(f2)
+                    ok, err = _sudo_install_bytes((new + "\n").encode(), Path(f2), 0o600)
+                    notes.append(f"✅ Backrest plan {d.get('plan_id') or d['name']} uses it too: {f2} updated" if ok else
+                                 f"⚠️ Backrest plan {d.get('plan_id') or d['name']} uses it too, but {f2} couldn't be "
+                                 f"updated ({err}) — ⚙️ change its password there")
+        return notes
 
     # ----- 🔒 immutable / append-only cloud copies -----
     def _immutable_pick(self) -> None:
@@ -39932,6 +39983,9 @@ class BackupManagerApp(App):
                 # password file)
                 plans = [d2 for j2 in self.state.get("backrest_jobs", []) for d2 in br_dests(j2)
                          if d2.get("uri") == job["uri"]]
+                # your own restic jobs on it (the plans' own files are updated just below)
+                log += self._also_new_password("restic", job["uri"], new,
+                                               {str(BR_SECRET_DIR / d2["name"]) + ".pass" for d2 in plans})
                 for j2 in plans:
                     f2 = Path(str(BR_SECRET_DIR / j2["name"]) + ".pass")
                     subprocess.run(["sudo", "-n", "cp", "-p", str(f2), f"{f2}.old-{stamp}"], capture_output=True)
@@ -39967,6 +40021,7 @@ class BackupManagerApp(App):
                 fh.write(new + "\n")
             log.append(f"✅ password file updated: {target}" + (f" (its own now — {', '.join(shared)} keep(s) {pf})"
                                                                 if shared else ""))
+            log += self._also_new_password(kind, r["repo"], new, {pf, target})
             log_activity("Security", f"Password changed for {_no_login(r['repo'])} ({job_title(kind, job)})")
             done(True, (f"New password for {r['repo']}:\n\n    {new}\n\nSave it NOW (password manager or paper) — "
                         "the old one no longer opens this repository.\n" if show else

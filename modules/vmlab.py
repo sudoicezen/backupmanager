@@ -3852,7 +3852,9 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                     it["action"] = "scratch"
             plan["items"] += items
         dumps = [{"container": st_["container"], "type": st_["type"], "user": st_.get("user") or "",
-                  "globs": [os.path.expanduser(st_["folder"]).rstrip("/") + f"/{dump_prefix(st_['container'])}-*.sql.gz"]}
+                  # this container's own dated dumps only (never db-old's for db, never a before-restore copy)
+                  "globs": [os.path.expanduser(st_["folder"]).rstrip("/") + f"/{dump_prefix(st_['container'])}-"
+                            "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9].sql.gz"]}
                  for _k, _j, st_ in dump_steps]
         for st in plan["stacks"]:
             st["dumps"] = dumps

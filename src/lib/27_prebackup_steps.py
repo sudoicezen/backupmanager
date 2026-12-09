@@ -308,8 +308,9 @@ bm_mkdir() {   # made as the owner of the nearest folder above it that exists
     while [[ -n "$P" && ! -d "$P" ]]; do P="${P%/*}"; done
     bm_in "${P:-/}" mkdir -p -- "$1"
 }
-bm_keep() {   # bm_keep DIR PREFIX SUFFIX N: only the newest N dumps stay
-    bm_in "$1" sh -c 'ls -1t -- "$1/$2"*"$3" 2>/dev/null | tail -n +"$4" | xargs -r rm -f --' sh "$1" "$2" "$3" "$(( $4 + 1 ))"
+bm_keep() {   # bm_keep DIR PREFIX SUFFIX N: only the newest N dumps stay — this one's only (PREFIX<date>SUFFIX:
+    # never another container's db-old-… for db-, never a before-restore safety copy)
+    bm_in "$1" sh -c 'ls -1t -- "$1/$2"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]"$3" 2>/dev/null | tail -n +"$4" | while IFS= read -r f; do rm -f -- "$f"; done' sh "$1" "$2" "$3" "$(( $4 + 1 ))"
 }"""
 
 

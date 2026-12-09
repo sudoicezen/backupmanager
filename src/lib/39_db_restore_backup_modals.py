@@ -13,11 +13,19 @@ def dump_prefix(container: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", container)
 
 
+def is_dump_of(name: str, container: str, safety: bool = True) -> bool:
+    """Is this file one of this container's dumps: <prefix>-<date>.sql.gz (safety: also the <prefix>-before-restore-
+    <date> copies)? Exactly — a container called db-old must never count as db's (db-old-2026… starts with db-)."""
+    pre = re.escape(dump_prefix(container))
+    return bool(re.fullmatch(pre + (r"-(?:before-restore-)?" if safety else "-") + r"\d{4}-\d\d-\d\d_\d{6}\.sql\.gz",
+                             os.path.basename(name)))
+
+
 def dumps_on_disk(step: dict) -> list[Path]:
     d = Path(os.path.expanduser(step.get("folder", "")))
     try:
-        return sorted(d.glob(f"{dump_prefix(step['container'])}-*.sql.gz"), key=lambda p: p.stat().st_mtime,
-                      reverse=True)
+        return sorted((p for p in d.glob(f"{dump_prefix(step['container'])}-*.sql.gz")
+                       if is_dump_of(p.name, step["container"])), key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:
         return []
 

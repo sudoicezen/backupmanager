@@ -365,6 +365,19 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.97
+Step 2 of the tenth review.
+- **Database dumps are told apart exactly:**
+  - Before, a container called `db-old` counted as one of `db`'s. `db`'s step could delete `db-old`'s dumps, and a
+    restore of `db` could load `db-old`'s newest dump.
+  - Only names made of the container's name plus a date count now.
+  - Safety copies made before a restore (`…-before-restore-…`) are never pruned.
+- **Changing a repository's password** also updates the other jobs that use that same repository with a password
+  file of their own: a second job, an imported one, a Backrest plan. Before, they kept the old password and failed
+  once it was removed. A password file that also opens a different repository is left alone, with a note.
+- **Old dumps are pruned again in folders with a space in their name** (before, nothing was removed there).
+- **The recovery rehearsal** picks each container's own newest dump too.
+
 ### 2026.12.09.96
 Step 1 of the tenth review: fixes for mistakes in .95.
 - **Encrypted rclone config:** adding a remote with a password no longer breaks an encrypted rclone.conf.

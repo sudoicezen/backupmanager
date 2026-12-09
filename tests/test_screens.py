@@ -1024,8 +1024,8 @@ def test_db_restore_helpers(tmp_path):
     sh = BM.db_load_bash(["podman"], "wiki db", "mariadb", "root", "/tmp/x y.sql.gz")
     assert "mariadb" in sh and subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
     assert BM.dump_prefix("my db/1") == "my_db_1"
-    (tmp_path / "app-db-2026.sql.gz").write_text("x")
-    assert BM.dumps_on_disk({"folder": str(tmp_path), "container": "app-db"})[0].name == "app-db-2026.sql.gz"
+    (tmp_path / "app-db-2026-01-02_030405.sql.gz").write_text("x")
+    assert BM.dumps_on_disk({"folder": str(tmp_path), "container": "app-db"})[0].name == "app-db-2026-01-02_030405.sql.gz"
 
 
 def test_append_only_skips_prune(tmp_path):
@@ -3922,3 +3922,56 @@ def test_review9_step1(monkeypatch, tmp_path):
     BM.deliver_outbox({"backrest_jobs": []})
     assert sorted(sent) == ["T0", "T1", "T2"]   # each once
     assert BM.deliver_outbox({"backrest_jobs": []}, budget=-1) == 0
+
+
+def test_review9_step2(monkeypatch, tmp_path):
+    """Step 2: a container's dumps are told apart exactly (db vs db-old; the before-restore safety copies are never
+    pruned); changing a repository's password also updates the other jobs on that same repository."""
+    import subprocess
+    import time as _t
+    assert BM.is_dump_of("/x/db-2026-12-09_101010.sql.gz", "db")
+    assert not BM.is_dump_of("/x/db-old-2026-12-09_101010.sql.gz", "db")
+    assert BM.is_dump_of("db-before-restore-2026-12-09_101010.sql.gz", "db")
+    assert not BM.is_dump_of("db-before-restore-2026-12-09_101010.sql.gz", "db", safety=False)
+    out = tmp_path / "dumps"
+    out.mkdir()
+    for n in ("db-old-2000-01-01_000000.sql.gz", "db-old-2000-01-02_000000.sql.gz",
+              "db-before-restore-2000-01-03_000000.sql.gz"):
+        (out / n).write_text("x")
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "docker").write_text("#!/bin/sh\necho 'CREATE TABLE x;'\n")
+    (fake / "docker").chmod(0o755)
+    sh = BM.pre_hook_script([{"type": "postgres", "container": "db", "folder": str(out), "keep": 1}], "docker")
+    for _ in range(2):
+        assert subprocess.run(["bash", "-c", sh], env={**BM.os.environ, "PATH": f"{fake}:/usr/bin:/bin"},
+                              capture_output=True).returncode == 0
+        _t.sleep(1.1)
+    names = sorted(p.name for p in out.iterdir())
+    assert len([n for n in names if BM.is_dump_of(n, "db", safety=False)]) == 1
+    assert "db-old-2000-01-01_000000.sql.gz" in names and "db-before-restore-2000-01-03_000000.sql.gz" in names
+    # the same repository, another job with its own password file: it gets the new password too
+    p1, p2 = tmp_path / "a.pass", tmp_path / "b.pass"
+    p1.write_text("old\n")
+    p2.write_text("old\n")
+    app = BM.BackupManagerApp()
+    app.state = {"restic_jobs": [{"name": "a", "repo": "/repos/x", "password_file": str(p1)},
+                                 {"name": "b", "repo": "/repos/x/", "password_file": str(p2)},
+                                 {"name": "c", "repo": "/repos/other", "password_file": str(tmp_path / "c.pass")}],
+                 "backup_jobs": [], "backrest_jobs": [], "syncs": []}
+    notes = app._also_new_password("restic", "/repos/x", "NEW", {str(p1)})
+    assert p2.read_text() == "NEW\n" and p1.read_text() == "old\n" and len(notes) == 1
+    assert not (tmp_path / "c.pass").exists()
+    # a password file that also opens ANOTHER repository is left alone (it would lock that one out)
+    p2.write_text("old\n")
+    app.state["restic_jobs"][2]["password_file"] = str(p2)
+    notes = app._also_new_password("restic", "/repos/x", "NEW", {str(p1)})
+    assert p2.read_text() == "old\n" and "not changed" in notes[0]
+    # pruning works in a folder with a space in its name
+    sp = tmp_path / "d x"
+    sp.mkdir()
+    for d in ("01", "02", "03"):
+        (sp / f"db-2000-01-{d}_000000.sql.gz").write_text("x")
+        _t.sleep(0.05)
+    r = subprocess.run(["bash", "-c", BM.PRESTEP_WRITE_BASH + f'\nbm_keep "{sp}" db- .sql.gz 1'], capture_output=True, text=True)
+    assert r.returncode == 0 and [p.name for p in sp.iterdir()] == ["db-2000-01-03_000000.sql.gz"], r.stderr

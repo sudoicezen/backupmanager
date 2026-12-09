@@ -365,6 +365,22 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.101
+Step 6 of the tenth review: the debug report's redaction.
+- **No longer shown:**
+  - base64 keys with `/` in them
+  - ntfy topics and Healthchecks ping addresses
+  - webhook addresses (n8n and the like)
+  - notification-service addresses (Apprise `tgram://`, `pover://`…)
+  - passwords given as command arguments (`curl -u`, `sshpass -p`, `mysql -p…`, `--pass …`, `rclone obscure …`)
+  - whole private-key blocks
+  - password commands (`BORG_PASSCOMMAND`)
+- **No longer hidden:**
+  - the command after `PGPASSWORD=… pg_dump`
+  - systemd unit names with escapes
+  - version numbers that look like IP addresses
+  - the other settings after a secret in a URL (`?api_key=…&user=…`)
+
 ### 2026.12.09.100
 Step 5 of the tenth review: alerts.
 - **Discord message types:** if you untick every type, root's jobs send nothing to Discord too (before, they then

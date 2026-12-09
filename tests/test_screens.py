@@ -4090,3 +4090,55 @@ def test_review9_step5(monkeypatch, tmp_path):
     # snapshot scripts: a delete that fails still fails the run (and there's no check-in then)
     zsh = BM._snapshot_script({"name": "s", "fs": "zfs", "keep": 3, "target": "tank/d"})
     assert "PF=1" in zsh and 'exit "${PF:-0}"' in zsh
+
+
+def test_review9_step6_redaction():
+    """Step 6: the debug report's redaction — leaks closed and readable things kept."""
+    r = BM.Redactor([])
+    hidden = {  # input → a piece that must not survive
+        "yAnz5TF+lXXJte14tji/zlMNq+hd2rYUIgJBgB3fBmk=": "lXXJte14",
+        "url: https://ntfy.sh/my-secret-topic-xyz": "my-secret-topic",
+        "HC_URL=https://hc-ping.com/5f4e3d2c-1b0a-4c9d-8e7f-6a5b4c3d2e1f": "5f4e3d2c",
+        "https://n8n.example.org/webhook/5f4e3d2c-1b0a-4c9d-8e7f-6a5b4c3d2e1f": "5f4e3d2c",
+        "pover://uQiRzpo4abc@azGDORePK8gMaC0QOYAMyEEuzJnyUi/": "azGDOR",
+        "curl -u alex:hunter2 https://x.org": "hunter2", "sshpass -p hunter2 ssh h": "hunter2",
+        "mysql -u root -phunter2 db": "hunter2", "restic --pass hunter2 x": "hunter2",
+        "rclone obscure hunter2": "hunter2", "rclone config create nas sftp host h pass hunter2": "hunter2",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\nQyNTUxOQAAACBq\n-----END OPENSSH PRIVATE KEY-----": "QyNTU",
+        "PGPASSWORD=hunter2 pg_dump -h db mydb": "hunter2", "?api_key=abc123def&user=x": "abc123",
+    }
+    for inp, piece in hidden.items():
+        assert piece not in r(inp), (inp, r(inp))
+    kept = ["systemd-fsck@dev-disk-by\\x2duuid-3E2F.service", "version 1.2.3.4", "ssh -p 2222 host",
+            "rsync -a src/ dst/", "zfs-scrub-monthly@tank.timer", "tank/data@snap-1", "--password-file=/etc/x",
+            "https://github.com/restic/restic/releases"]
+    for k in kept:
+        assert r(k) == k, (k, r(k))
+    assert "pg_dump" in r("PGPASSWORD=hunter2 pg_dump -h db mydb") and "&user=" in r("?api_key=abc123def&user=x")
+    assert r("/mnt/backup/abcdefghij1234567890abcdefghijk/data") == "/mnt/backup/<secret>/data"
+    # (the review of this step: no new leaks or lost information)
+    assert r("BORG_PASSPHRASE=correct horse battery staple") == "BORG_PASSPHRASE=<hidden>"
+    assert r("password=abc&def") == "password=<hidden>"
+    for k in ("INFO  : Documents/Taxes2023/Receipts/scan_0042.pdf: Copied (replaced existing)",
+              "docker run -u 1000:1000 alpine", "unix:///var/run/docker.sock",
+              "https://docs.github.com/en/webhooks/using-webhooks/creating-webhooks",
+              "docker build --secret id=npmrc,src=x ."):
+        assert r(k) == k, (k, r(k))
+    assert "failed" in r("x -----BEGIN OPENSSH PRIVATE KEY-----\n" + "A" * 70 + "\nthe run failed")
+    # (later review rounds of this step)
+    for inp, piece in {"RESTIC_PASSWORD=my restic backup pass": "backup pass", "mysql -uroot -p'hun ter2' x": "ter2",
+                       "curl -ualex:hunter2 https://x.org": "hunter2", "docker login -u a -p hunter2 r": "hunter2",
+                       "https://hooks.slack.com/services/T0/B0/abcdefghijklmnopqrstuvwx": "abcdefghijkl",
+                       "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nlQOYBGXabcdefQQjX8\n-----END PGP PRIVATE KEY BLOCK-----": "QQjX8",
+                       "scp a.timer bob@nas:~/.config/systemd/user/a.timer": "bob@"}.items():
+        assert piece not in r(inp), (inp, r(inp))
+    for k in ("virsh -c qemu:///system list --all", "~/Thesis2024-Final-Version-Drafts-Archive",
+              "/mnt/backup/Photos+Videos/Holiday2023Italy-Summer-Trip", "https://example.com/webhooks/v2/setup",
+              "docker compose exec -u www-data:www-data nextcloud php occ", "mysqldump appdb | ssh -p2222 nas",
+              "rsync -u nas:/srv/photos/ /mnt/photos/"):
+        assert r(k) == k, (k, r(k))
+    import time as _t
+    t0 = _t.time()
+    r("mysql " * 33000)
+    r("rclone config create " * 10000)
+    assert _t.time() - t0 < 5

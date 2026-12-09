@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.09.100"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.09.101"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -28138,8 +28138,12 @@ class Redactor:
             return s
         return s if a.is_loopback or a.is_unspecified else self.ph("ip", s)
 
+    COMMANDS = {"pg_dump", "pg_dumpall", "pg_restore", "psql", "mysql", "mysqldump", "mariadb", "mariadb-dump",
+                "mongodump", "mongorestore", "redis-cli", "restic", "borg", "kopia", "rclone", "rsync", "curl",
+                "wget", "docker", "podman", "python3"}   # (NAME=value COMMAND …: the command stays)
     SECRET_PARTS = {"password", "passwd", "pass", "passphrase", "pw", "pwd", "secret", "token", "apikey", "key",
-                    "credential", "credentials", "auth", "authorization", "salt", "sas", "sig", "signature"}
+                    "credential", "credentials", "auth", "authorization", "salt", "sas", "sig", "signature",
+                    "passcommand"}
     SAFE_LAST = {"file", "files", "path", "dir", "folder", "name", "type", "mode", "method",
                  "length", "len", "size", "count", "algorithms", "checking", "authentication", "environment", "ref",
                  "list", "ttl", "expiry", "expires", "url_file"}
@@ -28148,7 +28152,7 @@ class Redactor:
     # for the log — is hidden up to the end of the line)
     KV_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z][\w-]{0,60})(['\"]?\s*[=:]\s*)"
                        # (unquoted: runs through , and ; unless they start the next name=value)
-                       r"(\"(?:[^\"\\\n]|\\.){2,500}\"?|'[^'\n]{2,500}'?|(?:[^\s'\",;]|[,;](?![A-Za-z][\w-]{0,60}=)){2,})")
+                       r"(\"(?:[^\"\\\n]|\\.){2,500}\"?|'[^'\n]{2,500}'?|(?:[^\s'\",;&]|[,;&](?![A-Za-z][\w-]{0,60}=)){2,})")
 
     @classmethod
     def secret_name(cls, name: str) -> bool:
@@ -28183,16 +28187,38 @@ class Redactor:
         """A long run without spaces: a key / token when it looks random (a long piece, or upper + lower case + digits
         mixed in one piece) — not a path or a unit name made of words (backupmanager-replicate-photos.sh)."""
         pieces = [p for p in re.split(r"[/._=+-]+", m.group(0)) if p]
-        if "/" in m.group(0):   # a path: only a random-looking piece goes, the folder names around it stay
+        run = m.group(0)
+        b64 = re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", run) and ("+" in run or run.endswith("=")) and \
+            len(re.findall(r"[A-Z]", run)) >= 3 and len(re.findall(r"\d", run)) >= 2
+        after_path = m.start() > 0 and m.string[m.start() - 1] in "/~"
+        if not b64 and ("/" in run or after_path):
+            # a path (Documents/Taxes2023/Receipts…, ~/Thesis2024-Final…, a Docker volume id): only a long
+            # random-looking piece goes, the folder names around it stay
             return re.sub(r"[A-Za-z0-9]{21,}", lambda q: "<secret>" if re.search(r"\d", q.group(0)) and
-                          re.search(r"[A-Za-z]", q.group(0)) else q.group(0), m.group(0))
-        if m.start() > 0 and m.string[m.start() - 1] in "/~":
-            # part of a path: folder names like Expansion5TB or Thesis2024 aren't keys — only a very long piece is
-            return "<secret>" if any(len(p) > 20 and re.search(r"\d", p) and re.search(r"[A-Za-z]", p)
-                                     for p in pieces) else m.group(0)
+                          re.search(r"[A-Za-z]", q.group(0)) else q.group(0), run)
+        if b64:
+            return "<secret>"
         random = any(len(p) > 20 for p in pieces) or any(
             re.search(r"[A-Z]", p) and re.search(r"[a-z]", p) and re.search(r"\d", p) for p in pieces)
         return "<secret>" if random else m.group(0)
+
+    @staticmethod
+    def _private_keys(t: str) -> str:
+        """Whole private-key blocks: BEGIN … END (or, cut off, BEGIN and the key lines that follow it)."""
+        out, i = [], 0
+        while True:
+            m = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----").search(t, i)
+            if not m:
+                out.append(t[i:])
+                return "".join(out)
+            out.append(t[i:m.start()] + "<private-key>")
+            end_at = t.find("-----END", m.end(), m.end() + 20000)
+            close = t.find("-----", end_at + 8, end_at + 80) if end_at >= 0 else -1
+            if end_at >= 0 and close >= 0:
+                i = close + 5
+            else:   # no end line: the header and key lines right after it
+                k = re.compile(r"(?:\r?\n(?:[A-Za-z0-9+/=]{16,200}|[A-Za-z][\w-]{1,30}: [^\r\n]{0,200}|)\r?(?=\n|$)){0,400}")
+                i = k.match(t, m.end()).end()
 
     def ph(self, kind: str, value: str) -> str:
         key = f"{kind}:{value}"
@@ -28209,6 +28235,32 @@ class Redactor:
             t = t.replace(a, b)
         # secrets first
         t = re.sub(r"https://(?:\w+\.)?discord(?:app)?\.com/api/webhooks/\S+", "<discord-webhook>", t)
+        # private keys: the whole block
+        t = self._private_keys(t)
+        # an address whose path IS the secret: ping / push / webhook URLs (hc-ping, ntfy topics, n8n, Gotify…)
+        t = re.sub(r"(?i)(https?://(?:[\w-]+\.)*(?:hc-ping\.com|ntfy\.sh|hooks\.slack\.com)/)[^\s\"'<>]+",
+                   r"\1<secret>", t)
+        t = re.sub(r"(?i)(https?://[^/\s\"'<>]+/(?:[^\s/\"'<>]+/){0,8}?(?:webhooks?|hooks|api/push|ping)/)"
+                   r"(?=[^\s/\"'<>?]{10,}(?:[/?\s\"'<>]|$))(?=[^\s/\"'<>?]*\d|(?-i:[^\s/\"'<>?]*[A-Z][^\s/\"'<>?]*[a-z])|"
+                   r"[^\s/\"'<>?]{20,})[^\s\"'<>]+", r"\1<secret>", t)
+        # notification-service addresses (Apprise: tgram://, pover://, gotify://, mailtos:// …): everything after
+        # the scheme is tokens and logins — only well-known transfer schemes keep their address
+        t = re.sub(r"(?i)(?<![\w+.-])((?!(?:https?|ftps?|sftp|ssh|smb|cifs|nfs|rest|s3|b2|gs|azure|swift|file|rclone|"
+                   r"webdavs?|davs?|rsync|git|ws|wss|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|ldaps?|"
+                   r"http\+unix|unix|tcp|udp|docker|oci|docker-daemon|containers-storage|mqtts?|amqps?|ircs?|ldapi|"
+                   r"nats|kafka|grpcs?|ipfs|qemu(?:\+\w+)?|git(?:\+ssh)?|svn(?:\+ssh)?|xen|lxc|vnc|spice)://)[a-z][a-z0-9+.-]{1,15})://[^\s\"'<>]+", r"\1://<hidden>", t)
+        # passwords given as command arguments
+        t = re.sub(r"(\b(?:curl|wget)\b[^\n|;]{0,300}?\s(?:-u|--user|--http-user)(?:[\s=]+|(?=[^\s-])))"
+                   r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"':]+:(?:\"[^\"\n]*\"|'[^'\n]*'|\S+))", r"\1<login>", t)
+        t = re.sub(r"(\bsshpass\s+-p\s*)(\S+)", r"\1<hidden>", t)
+        t = re.sub(r"((?:^|(?<=[\s|;&\"']))(?:\S*/)?(?:mysql|mysqldump|mariadb|mariadb-dump|mysqladmin)"
+                   r"(?:\s+(?!-p)[^\s|;&]+){0,20}\s-p)(?:'[^'\n]*'|\"[^\"\n]*\"|[^\s\"']+)", r"\1<hidden>", t, flags=re.M)
+        t = re.sub(r"(\bdocker\s+login\b[^\n|;]{0,200}?\s(?:-p|--password)[\s=]+)(\S+)", r"\1<hidden>", t)
+        t = re.sub(r"(?im)^((?:(?!\b(?:mysql|mysqldump|mariadb|mariadb-dump|mysqladmin)\b)[^\n]){0,400}?"
+                   r"\s--?(?:pass|password|passwd|passphrase|token|api[-_]?key)\s+)(?!-)(\S+)", r"\1<hidden>", t)
+        t = re.sub(r"(\brclone\s+obscure\s+)(?!-)(\S+)", r"\1<hidden>", t)
+        t = re.sub(r"(\brclone\s+config\s+(?:create|update)\b[^\n]{0,300}?\s(?:pass|password2?|client_secret|token|key)\s+)"
+                   r"(\S+)", r"\1<hidden>", t)
         # user:password@ in any address (https, rest, postgres, mailtos, smb…)
         t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{1,64}):([^@\s]{1,200})@", r"\1<login>@", t)
         # a user name alone in an address (sftp://bob@nas, rest:https://bob@host:8000/)
@@ -28221,11 +28273,19 @@ class Redactor:
         t = re.sub(r"(?i)\b(bearer|basic|token|digest)\s+[A-Za-z0-9._~+/=-]{8,}", r"\1 <hidden>", t)
         # YAML / prose "password: correct horse battery staple": the whole rest of the line
         # (also "password = correct horse battery staple" — a name that says secret, not password_file =)
-        t = re.sub(r"(?im)^([ \t-]*[\w-]{0,40}(?:password|passphrase|passwd|secret|token)[\w-]{0,20}[ \t]*:[ \t]+)"
+        t = re.sub(r"(?im)^([ \t-]*[\w-]{0,40}(?:password|passphrase|passwd|secret|token|passcommand)[\w-]{0,20}[ \t]*:[ \t]+)"
                    r"(?![\"'<])([^\n]+)$", r"\1<hidden>", t)
+        def _line(m: re.Match) -> str:
+            if not self.secret_name(m.group(2)):
+                return m.group(0)
+            if m.group(3).strip() == "=" and m.group(3) == "=":   # NAME=first rest…: a command after it?
+                words = m.group(4).split()
+                nxt, after = (words[1:2] or [""])[0], (words[2:3] or [""])[0]
+                if os.path.basename(nxt) in self.COMMANDS and (not after or after.startswith(("-", "/"))):
+                    return m.group(0)   # (the value is hidden by the name=value rule below; the command stays)
+            return m.group(1) + m.group(2) + m.group(3) + "<hidden>"
         t = re.sub(r"(?m)^([ \t]*(?:export[ \t]+)?)([A-Za-z][\w-]{0,60})([ \t]*=[ \t]*)(?![\"'<])([^\n]*[ \t][^\n]*)$",
-                   lambda m: m.group(1) + m.group(2) + m.group(3) + "<hidden>" if self.secret_name(m.group(2))
-                   else m.group(0), t)
+                   _line, t)
         # mount options: username=alex,password=hun ter,uid=1000 — a value runs to the next comma
         t = re.sub(r"(?<=,)([A-Za-z][\w-]{0,40})=([^,\n]*)",
                    lambda m: m.group(1) + "=<hidden>" if self.secret_name(m.group(1)) else m.group(0), t)
@@ -28243,12 +28303,12 @@ class Redactor:
         units = r"(?:service|timer|socket|mount|automount|path|target|slice|scope|swap|device)"
         t = re.sub(r"(?<![\w.+-])[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){0,8}\.[a-z]{2,}\b",
                    lambda m: m.group(0) if re.search(rf"\.{units}$", m.group(0)) else self.ph("email", m.group(0)), t)
-        t = re.sub(rf"(?<![<\w/])([A-Za-z_][\w.-]{{0,31}})@(?=[\w<\[])(?![\w.-]*\.{units}\b)", "<login>@", t)   # (not pool/dataset@snap)   # user@host in addresses
+        t = re.sub(rf"(?<![<\w/])([A-Za-z_][\w.-]{{0,31}})@(?=[\w<\[])(?![^\s@:/]*\.{units}\b)", "<login>@", t)   # (not pool/dataset@snap)   # user@host in addresses
         # where things are: addresses, names, buckets
         # bounded groups (no runaway backtracking on long hex:colon runs); an IPv4 tail (::ffff:10.1.2.3) included
         t = re.sub(r"(?<![\w:.])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f]{0,4})(?![\w:])",
                    self._ipv6, t)
-        t = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
+        t = re.sub(r"(?i)(?<!version )(?<!version: )(?<!v)\b(?:\d{1,3}\.){3}\d{1,3}\b",
                    lambda m: m.group(0) if m.group(0).startswith(("127.", "0.")) else self.ph("ip", m.group(0)), t)
         t = re.sub(r"(?i)(?<![a-z0-9.-])([a-z0-9][a-z0-9-]{0,62}(?:\.[a-z0-9-]{1,63}){0,10}\.(?:com|net|org|io|de|uk|us|ca|eu|cloud|dev|app|me|"
                    r"info|biz|lan|local|home|internal|tech|xyz|online|site|nl|fr|au|ch|se|no|fi|it|es|pl|be|arpa|co|"

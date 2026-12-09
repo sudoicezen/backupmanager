@@ -109,17 +109,20 @@ def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: s
           '    [[ "$($V domstate "$VM")" == "shut off" ]] || { echo "It did not shut down — stop it yourself, then run this again."; exit 1; }',
           "fi", "", "# 4. Put the disks back (the current ones are kept as .before-restore)"]
     for d in disks:
-        bak = q(d + ".before-restore")
+        part = q(d + ".restore-part")
         L += [f'if ask {q("Replace " + d + " with the restored copy?")}; then',
               f"    sudo mkdir -p {q(os.path.dirname(d))}",
-              # the copy from before is made once: run again after a failed copy (disk full…), the half-copied file
-              # must not replace it — the half copy is simply overwritten below
-              f"    if [[ -e {q(d)} && ! -e {bak} ]]; then sudo mv {q(d)} {bak}; fi",
-              f'    sudo cp --sparse=always "$R"{q(d)} {q(d)}', "fi"]
+              # copied next to it first: a copy that fails (disk full…) never touches the current disk; the current
+              # one is then kept under a name of its own for every restore (an older safety copy is never replaced)
+              f'    if ! sudo cp --sparse=always "$R"{q(d)} {part}; then',
+              f'        echo {q("Couldn't copy " + d + " — the current disk was not changed (delete the half copy " + d + ".restore-part when you're done).")}; exit 1',
+              "    fi",
+              f'    if [[ -e {q(d)} ]]; then sudo mv -- {q(d)} {q(d + ".before-restore-")}"$(date +%Y%m%d-%H%M%S)"; fi',
+              f"    sudo mv -- {part} {q(d)}", "fi"]
     L += ["", "# 5. Re-create the VM from its saved definition, and start it",
           f'ask "Define $VM from the saved definition?" && $V define "$R"{q(xml)}',
           'ask "Start $VM now?" && $V start "$VM"',
-          'echo "Done. When it works, delete the .before-restore files to free the space."', ""]
+          'echo "Done. When it works, delete the .before-restore-* files to free the space."', ""]
     return "\n".join(L)
 
 

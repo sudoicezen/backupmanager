@@ -29,8 +29,11 @@ DST={q(job['target'])}
 KEEP={int(job.get('keep', 7))}
 NOW={REP_PREFIX}-$(date +%Y%m%d-%H%M%S)
 {owner_bash()}
+SNAP_MADE=""
 fail() {{
     echo "REPLICATION FAILED: $*"
+    # (ZFS) the snapshot this run made never got there: removed, so failed runs don't pile up and pin deleted data
+    [ -n "$SNAP_MADE" ] && zfs destroy "$SNAP_MADE" >/dev/null 2>&1
     [ -f {q(str(CFGBAK_JOB_BIN))} ] && bm_as_owner env BM_DISCORD=1 {q(py)} {q(str(CFGBAK_JOB_BIN))} --notify \\
         "❌ Replication {job['name']} failed on $(hostname)" 15158332 "$*" "Replication" {q(job['name'])} >/dev/null 2>&1
     exit 1
@@ -39,6 +42,7 @@ echo "=== $(date) — replicating $SRC to {job['host']}:$DST"
 """
     if job["fs"] == "zfs":
         body = f"""zfs snapshot "$SRC@$NOW" || fail "couldn't snapshot $SRC"
+SNAP_MADE="$SRC@$NOW"
 LAST=$("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>/dev/null" | \\
        sed -n "s|^$DST@\\({REP_PREFIX}-.*\\)$|\\1|p" | tail -1)
 if [ -n "$LAST" ] && zfs list -H "$SRC@$LAST" >/dev/null 2>&1; then
@@ -50,6 +54,7 @@ else
     echo "first run: full copy of $SRC@$NOW"
     zfs send -c "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u $DST" || fail "the first full send failed"
 fi
+SNAP_MADE=""   # it's there now: the base for the next run
 # keep the newest $KEEP on both sides (never the one just sent)
 zfs list -H -t snapshot -o name -s creation -d 1 "$SRC" | grep "@{REP_PREFIX}-" | head -n -"$KEEP" | \\
     while read -r s; do zfs destroy "$s"; done
@@ -111,7 +116,8 @@ def rep_remote_prep(job: dict) -> str:
                 f"(The pool there must exist; {job['target']} itself is created by the first run.)")
     return (f"On {job['host']}, once — the target folder must be on Btrfs, and {u} needs to run btrfs receive / "
             f"delete with sudo, no password:\n    sudo mkdir -p {job['target']}\n"
-            f"    echo '{u} ALL=(root) NOPASSWD: /usr/bin/btrfs receive *, /usr/bin/btrfs subvolume delete *' | "
+            f"    B=$(PATH=\"$PATH:/usr/sbin:/sbin\" command -v btrfs)   # /usr/bin/btrfs on most systems, /usr/sbin/btrfs on some\n"
+            f"    echo \"{u} ALL=(root) NOPASSWD: $B receive *, $B subvolume delete *\" | "
             f"sudo tee /etc/sudoers.d/backupmanager-replicate\n    sudo chmod 440 /etc/sudoers.d/backupmanager-replicate")
 
 

@@ -362,7 +362,7 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
                 r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=1800)
                 rc, out = r.returncode, r.stdout + r.stderr
             restored = os.path.join(tgt, p.lstrip("/")) if ctx["kind"] != "tar" else \
-                os.path.join(tgt, ctx.get("tar_base", "/").lstrip("/"), os.path.relpath(p, ctx.get("tar_base", "/")))
+                os.path.join(tgt, tar_snap_base(ctx, snap["id"]).lstrip("/"), os.path.relpath(p, tar_snap_base(ctx, snap["id"])))
             h_rest = _sha256_file(restored, sudo)
             if rc != 0 or h_rest is None:
                 bad += 1

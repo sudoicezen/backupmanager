@@ -158,7 +158,7 @@ def test_signed_release_verification(tmp_path, monkeypatch):
     subprocess.run("sha256sum backupmanager.py > SHA256SUMS", shell=True, cwd=tmp_path, check=True)
     subprocess.run(["ssh-keygen", "-Y", "sign", "-f", "k", "-n", BM.RELEASE_NAMESPACE, "SHA256SUMS"], cwd=tmp_path,
                    check=True, capture_output=True)
-    monkeypatch.setattr(BM, "_update_url", lambda p: p)
+    monkeypatch.setattr(BM, "_update_url", lambda p, ref=None: p)
     monkeypatch.setattr(BM, "_http_get", lambda u, timeout=0, max_bytes=None: (tmp_path / u).read_bytes())
     good = (tmp_path / "k.pub").read_text().strip()
     bad = (tmp_path / "other.pub").read_text().strip()
@@ -635,9 +635,9 @@ def test_review5_fixes(tmp_path, monkeypatch):
     d = {"name": "p", "rclone_conf": str(BM.HOME / ".config" / "rclone" / "rclone.conf")}
     assert BM.br_rclone_conf(d) == str(BM.BR_SECRET_DIR / "p.rclone.conf")
     assert BM.br_rclone_conf({"name": "p", "rclone_conf": "/etc/backrest/rclone.conf"}) == "/etc/backrest/rclone.conf"
-    # VM restore: run again after a failed copy, the copy from before stays
+    # VM restore: the copy goes next to the disk first; the current disk is kept under a name of its own each time
     vm = BM.vm_restore_script("web", ["/var/lib/libvirt/images/web.qcow2"], "/etc/libvirt/qemu/web.xml", "/tmp/r")
-    assert "! -e /var/lib/libvirt/images/web.qcow2.before-restore" in vm
+    assert "web.qcow2.restore-part" in vm and "web.qcow2.before-restore-\"$(date" in vm
     assert subprocess.run(["bash", "-n", "-c", vm]).returncode == 0
     # restore commands: login settings come from the login file, not the command line
     env = tmp_path / "rest.env"
@@ -3523,3 +3523,102 @@ def test_own_sync_job_run_with_sudo_runs_as_you():
     assert '[[ $EUID -eq 0 && "0" != 1 ]]' in head
     root = BM.render_sync_script(st, {**mine, "trigger": "cron-root"})
     assert '[[ $EUID -eq 0 && "1" != 1 ]]' in root   # never true: root's own jobs stay root
+
+
+def test_review6_fixes(tmp_path, monkeypatch):
+    """Sixth review: VM restore copies first and keeps every safety copy; a firewall rule that blocks your SSH
+    asks first; config restore copes with root-only folders; redaction of usernames in addresses, SAS tokens,
+    S3 endpoints, cut and spaced passwords; uptime state written whole; status codes checked; a tar archive's base
+    survives a reopened browser; settle time ≥ 1; backup locks out of /tmp; tool exit codes 3/4 aren't 'skipped';
+    ZFS cleans a failed run's snapshot; updates use one commit; the restore kit never wipes a crontab."""
+    import subprocess
+    # VM restore
+    vm = BM.vm_restore_script("web", ["/vm/web.qcow2"], "/etc/libvirt/qemu/web.xml", "/tmp/r")
+    i, j = vm.index("cp --sparse=always"), vm.index("before-restore-")
+    assert i < j and "the current disk was not changed" in vm
+    assert subprocess.run(["bash", "-n", "-c", vm]).returncode == 0
+    # SSH-blocking firewall rules
+    assert BM.rule_blocks_ssh("22", "tcp", "", ["22"], "10.0.0.5")
+    assert BM.rule_blocks_ssh("20:30", "tcp", "", ["22"], "10.0.0.5")
+    assert BM.rule_blocks_ssh("OpenSSH", "tcp", "", ["22"], "10.0.0.5")
+    assert not BM.rule_blocks_ssh("8000:8100", "tcp", "", ["22"], "10.0.0.5")
+    assert not BM.rule_blocks_ssh("22", "udp", "", ["22"], "10.0.0.5")
+    assert not BM.rule_blocks_ssh("22", "tcp", "192.168.1.0/24", ["22"], "10.0.0.5")
+    assert BM.rule_blocks_ssh("22", "tcp", "10.0.0.0/8", ["22"], "10.0.0.5")
+    # a folder you can't open: counted as there (never a crash)
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "f.pass").write_text("x")
+    locked.chmod(0)
+    try:
+        if not BM.os.access(locked, BM.os.X_OK):   # (root ignores the mode)
+            assert BM.path_exists(locked / "f.pass") is True
+    finally:
+        locked.chmod(0o700)
+    assert BM.path_exists(tmp_path / "nope") is False
+    # redaction
+    r = BM.Redactor([])
+    assert r("sftp://bob@nas.lan/x").startswith("sftp://<login>@")
+    assert "bob" not in r("rest:https://bob@host:8000/")
+    assert "Xk3" not in r("AZURE_ACCOUNT_SAS=sv=2022-11-02&sig=Xk3%2Bq9Lm%2FAbc12Def34Ghi56Jkl%3D")
+    s3 = r("s3:https://minio.lan:9000/family-photos/restic")
+    assert s3.startswith("s3:https://<domain-") and "family-photos" not in s3
+    assert r("s3:s3.amazonaws.com/my-bucket").startswith("s3:s3.amazonaws.com/<bucket-")
+    for leak in ('password="correct horse batt', "password = correct horse battery staple",
+                 "username=alex,password=hun ter,uid=1000", '{"password": "ab\\"cd efgh ijkl"}'):
+        out = r(leak)
+        assert "horse" not in out and "ter," not in out and "efgh" not in out, (leak, out)
+    assert r("RESTIC_PASSWORD_FILE=/etc/x.pass") == "RESTIC_PASSWORD_FILE=/etc/x.pass"
+    assert r("tank/data@snap-1") == "tank/data@snap-1"
+    # uptime: status codes, state written whole
+    assert BM.valid_status_codes("200-399") and BM.valid_status_codes("200, 301,302-308")
+    assert not BM.valid_status_codes("2xx") and not BM.valid_status_codes("200;301")
+    monkeypatch.setattr(BM, "WATCH_STATE", tmp_path / "watch-state.json")
+    BM._save_watch_state({"m1": {"status": "down"}})
+    assert json.loads((tmp_path / "watch-state.json").read_text()) == {"m1": {"status": "down"}}
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".watch-state-")] == []
+    # tar: the base worked out at listing time is known to a new context too
+    BM._TAR_BASES["tar|/repo|snap1"] = "/home/alex"
+    assert BM.tar_snap_base({"repo": "/repo", "tar_base": "/"}, "snap1") == "/home/alex"
+    assert BM.tar_snap_base({"repo": "/repo", "tar_base": "/"}, "other") == "/"
+    # settle time never 0
+    assert BM.sync_timing({"settle_seconds": 0}, {}, "settle_seconds") == 1
+    assert BM.sync_timing({}, {"settle_seconds": "0"}, "settle_seconds") == 1
+    # sync: rclone / rsync exit 3 and 4 aren't the script's own skipped / busy
+    sh = BM.render_sync_script({"syncs": [], "mounts": []}, {"id": "x", "source": "/a", "dest": "/b", "mode": "oneway",
+                                                              "trigger": "manual"})
+    assert "tool_exit $EXIT_CODE" in sh and "exit $EXIT_CODE" not in sh.replace("tool_exit $EXIT_CODE", "")
+    # restic / engine locks in your own folder, a lock that can't be opened is an error
+    job = {"name": "lk", "repo": "/r", "password_file": "/p", "sources": ["/a"], "schedule": "daily"}
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
+    rs = (BM.SCRIPTS_DIR / "restic-backup-lk.sh").read_text()
+    assert "/tmp/restic-backup" not in rs and 'if ! exec 200>"$LOCK_FILE"' in rs
+    assert 'LOCK_FILE="$LOG_DIR/.restic-backup-lk.lock"' in rs
+    # ZFS: a failed run removes the snapshot it made; Btrfs sudoers names the real btrfs
+    rep = {"name": "z", "fs": "zfs", "source": "tank/d", "user": "me", "host": "nas", "port": 22, "key_file": "/k",
+           "target": "b/d", "schedule": "hourly", "keep": 7}
+    zs = BM.rep_script(rep)
+    assert 'SNAP_MADE="$SRC@$NOW"' in zs and 'zfs destroy "$SNAP_MADE"' in zs
+    assert subprocess.run(["bash", "-n", "-c", zs]).returncode == 0
+    assert "command -v btrfs" in BM.rep_remote_prep({**rep, "fs": "btrfs"})
+    # the restore kit never writes back a crontab it couldn't read
+    assert "no crontab" in BM.RESTORE_KIT_SH and 'CRC=$?' in BM.RESTORE_KIT_SH
+    # updates: the file, its checksums and their signature come from one commit
+    refs = iter(f"{i:040x}" for i in range(1, 99))
+    monkeypatch.setattr(BM, "_update_ref", lambda: next(refs))
+    urls = []
+
+    def fake_get(url, timeout=0, max_bytes=0):
+        urls.append(url)
+        if url.endswith(BM.UPDATE_SCRIPT_NAME):
+            return b'APP_VERSION = "2099.01.01.1"\n'
+        if url.endswith("SHA256SUMS"):
+            return f"{BM._sha256_bytes(b'APP_VERSION = \"2099.01.01.1\"' + bytes([10]))}  {BM.UPDATE_SCRIPT_NAME}\n".encode()
+        raise OSError("no signature")
+    monkeypatch.setattr(BM, "_http_get", fake_get)
+    ok, msg, _b = BM.install_update("2099.01.01.1", ["ssh-ed25519 AAAA test"])
+    assert not ok and len(urls) >= 2
+    assert len({u.split("/")[-2] for u in urls}) == 1, urls
+    # the copy the timers run takes the new version's bytes
+    BM.install_job_script_copy(b"# new version\n")
+    assert BM.CFGBAK_JOB_BIN.read_bytes() == b"# new version\n"

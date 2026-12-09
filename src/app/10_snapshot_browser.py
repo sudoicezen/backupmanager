@@ -116,7 +116,22 @@
                 c = ["restore", sid, "--target", t] + (["--include", restic_literal(path)] if path else []) + ow
                 cmds.append(restic_ctx_cmd(ctx, *c))
                 if ctx["sudo"] and v.get("mine"):
-                    cmds.append(["sudo", "-n", "chown", "-R", f"{os.getuid()}:{os.getgid()}", t])
+                    # only what was restored becomes yours (and the folders made to hold it, in a new folder) —
+                    # never everything else already in a folder you picked (a service's /srv/media, say)
+                    owner = f"{os.getuid()}:{os.getgid()}"
+                    got = [os.path.join(t, x.lstrip("/")) for x in ([path] if path else (snap.get("paths") or []))]
+                    if got:
+                        cmds.append(["sudo", "-n", "chown", "-R", "-h", owner, "--", *got])
+                    elif not os.path.exists(t):   # (a backup that doesn't list its folders: the new folder, all of it)
+                        cmds.append(["sudo", "-n", "chown", "-R", "-h", owner, "--", t])
+                    if got and not os.path.exists(t):
+                        dirs = {t}
+                        for g in got:
+                            d = os.path.dirname(g)
+                            while len(d) > len(t):
+                                dirs.add(d)
+                                d = os.path.dirname(d)
+                        cmds.append(["sudo", "-n", "chown", "-h", owner, "--", *sorted(dirs)])
                 elif not ctx["sudo"]:
                     Path(t).mkdir(parents=True, exist_ok=True)
                 dest = t

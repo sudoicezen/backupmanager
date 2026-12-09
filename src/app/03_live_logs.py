@@ -387,7 +387,9 @@
                 if promoted:
                     # its snapshots carry its own tag: keep using (and pruning) that one
                     # (one without a tag of its own got the job's name as its tag, as in split)
-                    job_entry["tag"] = promoted.get("tag") or res["name"]
+                    # (a copy-mode destination holds copies of the main destination's snapshots: their tag)
+                    job_entry["tag"] = promoted.get("tag") or (job_tag(previous) if promoted.get("mode") == "copy"
+                                                               else res["name"])
                     pt = sorted(set(promoted.get("prune_tags") or []) - {job_entry.get("tag")})
                     if pt:
                         job_entry["prune_tags"] = pt

@@ -405,7 +405,14 @@ for who in user root; do
     if ! command -v crontab >/dev/null 2>&1; then
         need crontab cron || need crontab cronie || { warn "No crontab here — add these $who lines by hand:"; sed 's/^/    /' "$CT"; continue; }
     fi
-    if [ "$who" = root ]; then CUR=$($SUDO crontab -l 2>/dev/null); else CUR=$(crontab -l 2>/dev/null); fi
+    # "no crontab yet" is fine; any other failure (a wrong sudo password, Ctrl-C) skips it: writing back
+    # what we read would otherwise replace the whole crontab with just these lines
+    if [ "$who" = root ]; then CUR=$($SUDO crontab -l 2>"$WORK/ct-err"); CRC=$?; else CUR=$(crontab -l 2>"$WORK/ct-err"); CRC=$?; fi
+    if [ $CRC -ne 0 ]; then
+        if grep -qi "no crontab" "$WORK/ct-err" 2>/dev/null; then CUR=""
+        else warn "Couldn't read the $who crontab ($(head -c 200 "$WORK/ct-err")) - left as it is. Add these lines by hand:"
+             sed 's/^/    /' "$CT"; continue; fi
+    fi
     ADD=$(grep -vE '^\s*(#|$)' "$CT" | while IFS= read -r l; do grep -qxF -- "$l" <<<"$CUR" || printf '%s\n' "$l"; done)
     [ -n "$ADD" ] || continue
     say "Missing from the $who crontab:"; say "$ADD" | sed 's/^/    /'
@@ -636,6 +643,20 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
         if e["unit"]:
             e["enabled"] = _cfgbak_unit_enabled(e["unit"], system=e["root"])
     return items
+
+
+def path_exists(p: Path, root: bool = False) -> bool:
+    """Is it there? A file in a folder you can't open: asked with sudo (root=True), else counted as there.
+    (Path.exists raises PermissionError on older Pythons and says False on newer ones — both wrong here.)"""
+    try:
+        os.stat(p)
+        return True
+    except PermissionError:
+        if root:
+            return subprocess.run(["sudo", "-n", "test", "-e", str(p)], capture_output=True).returncode == 0
+        return True
+    except OSError:
+        return False
 
 
 def _read_file_bytes(path: str, root: bool) -> bytes:
@@ -1039,11 +1060,12 @@ def cfgbak_dest_label(d: dict) -> str:
     return d["folder"] if d["source"] == LOCAL_SOURCE else source_location(d["source"], d["folder"])
 
 
-def install_job_script_copy() -> tuple[bool, str]:
-    """Keep a copy of this script where the scheduled jobs expect it (the downloaded copy may move)."""
+def install_job_script_copy(data: bytes | None = None) -> tuple[bool, str]:
+    """Keep a copy of this script where the scheduled jobs expect it (the downloaded copy may move). data: a new
+    version just installed (an update), else the running script."""
     try:
-        src = running_script_path()
-        data = src.read_bytes()
+        if data is None:
+            data = running_script_path().read_bytes()
         CFGBAK_JOB_BIN.parent.mkdir(parents=True, exist_ok=True)
         if CFGBAK_JOB_BIN.exists() and CFGBAK_JOB_BIN.read_bytes() == data:
             return True, ""
@@ -1332,12 +1354,14 @@ def plan_config_restore(manifest: dict, blobs: dict[str, bytes]) -> list[dict]:
         elif not _cfgbak_allowed_dest(f["cat"], dest):
             item["status"] = "refused"
         else:
+            # (Backrest's private files sit in a folder only root can open: asked with sudo, never a crash — and
+            # one that's there but can't be read counts as changed, so its backup copy is still made)
+            there = path_exists(dest, f.get("root", False))
             try:
-                cur = _read_file_bytes(str(dest), f.get("root", False)) if dest.exists() else None
+                cur = _read_file_bytes(str(dest), f.get("root", False)) if there else None
             except Exception:
                 cur = None
-            item["status"] = "new" if cur is None and not dest.exists() else (
-                "same" if cur == data else "changed")
+            item["status"] = "new" if not there else ("same" if cur == data else "changed")
         plan.append(item)
     return plan
 
@@ -1348,7 +1372,7 @@ def _sudo_install_bytes(data: bytes, dest: Path, mode: int, keep_bak: str = "") 
         tmp.write(data)
         tmp_path = tmp.name
     try:
-        if keep_bak and dest.exists():
+        if keep_bak and path_exists(dest, True):
             subprocess.run(["sudo", "-n", "cp", "-p", str(dest), f"{dest}{keep_bak}"], capture_output=True)
         if str(dest).startswith(str(BR_SECRET_DIR) + "/"):   # Backrest's secrets: the folder stays root-only too
             subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", str(BR_SECRET_DIR)], capture_output=True)

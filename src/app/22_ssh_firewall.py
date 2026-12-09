@@ -654,7 +654,7 @@
         self._result(title, rc == 0, (out.strip()[-2500:] or ("Done." if rc == 0 else f"exit {rc}"))
                      + f"\n\nThe rules from before are saved in {backup} (🕘 Restore Rules… puts them back).")
 
-    def _fw_run(self, title: str, cmds: list[list[str]]) -> None:
+    def _fw_run(self, title: str, cmds: list[list[str]], no_backup: bool = False) -> None:
         """Make the change in the background (a backup of the rules first, then each command — up to a minute
         each): the screen stays usable meanwhile."""
         if getattr(self, "_fw_busy", False):
@@ -662,13 +662,25 @@
             return
         self._fw_busy = True
         self.set_status(f"⏳ Firewall: {title}…")
-        self._fw_run_worker(title, cmds)
+        self._fw_run_worker(title, cmds, no_backup)
+
+    def _fw_no_backup(self, title: str, cmds: list[list[str]], why: str) -> None:
+        self._fw_busy = False
+        self.set_status("")
+        self._confirm("⚠️ The current rules couldn't be saved",
+                      f"Before changing the firewall, its rules are saved so 🕘 Restore Rules… can put them back. "
+                      f"That didn't work:\n{why}\n\nNothing was changed. Change it anyway, with no way back?",
+                      "Change it anyway", lambda: self._fw_run(title, cmds, no_backup=True), "warning")
 
     @work(thread=True, group="fw-run")
-    def _fw_run_worker(self, title: str, cmds: list[list[str]]) -> None:
+    def _fw_run_worker(self, title: str, cmds: list[list[str]], no_backup: bool = False) -> None:
         backup, outs, rc = "", [], 0
         try:
-            backup = fw_backup(title)
+            if not no_backup:
+                backup = fw_backup(title)
+                if backup.startswith("("):   # no copy to go back to: asked first, nothing changed yet
+                    self.call_from_thread(self._fw_no_backup, title, cmds, backup)
+                    return
             for c in cmds:
                 rc, out = _sudo_out(*c, timeout=60)
                 outs.append(f"$ {shlex.join(c)}\n{out.strip()}")
@@ -703,19 +715,29 @@
 
     def _fw_backup_now(self) -> None:
         if self._prime_sudo():
-            d = fw_backup("manual")
-            self._result("💾 Firewall rules", not d.startswith("("), f"Saved to {d}")
+            self.set_status("⏳ Saving the firewall rules…")
+            self._fw_backup_worker()
+
+    @work(thread=True, group="fw-read")
+    def _fw_backup_worker(self) -> None:   # (sudo commands: never on the screen's thread)
+        d = fw_backup("manual")
+        self.call_from_thread(self._result, "💾 Firewall rules", not d.startswith("("),
+                              f"Saved to {d}" if not d.startswith("(") else d.strip("()"))
 
     def _fw_show_all(self) -> None:
-        if not self._prime_sudo():
-            return
+        if self._prime_sudo():
+            self.set_status("⏳ Reading every firewall rule…")
+            self._fw_show_all_worker()
+
+    @work(thread=True, group="fw-read")
+    def _fw_show_all_worker(self) -> None:
         parts = []
         if shutil.which("ufw"):
             parts.append("=== ufw status verbose ===\n" + _sudo_out("ufw", "status", "verbose")[1])
         parts.append("=== iptables -S ===\n" + _sudo_out("iptables", "-S")[1])
         if shutil.which("nft"):
             parts.append("=== nft list ruleset ===\n" + _sudo_out("nft", "list", "ruleset", timeout=30)[1])
-        self._show_text("📜 All firewall rules", "\n\n".join(parts)[-60000:])
+        self.call_from_thread(self._show_text, "📜 All firewall rules", "\n\n".join(parts)[-60000:])
 
     # -- ufw
     def _ufw_on(self, r: dict | None = None) -> None:
@@ -814,9 +836,20 @@
         ]
         if r["ufw"] != "active":
             fields.insert(0, {"kind": "note", "value": "ufw is off — the rule is stored and works once ufw is on."})
+        over_ssh = bool(os.environ.get("SSH_CONNECTION"))
+        sshp = r.get("ssh_ports") or [ssh_port()]
+        if over_ssh:
+            fields += [{"kind": "note", "value": f"[bold yellow]⚠️ You're connected over SSH (port "
+                                                 f"{', '.join(sshp)}). Denying or rejecting that port stops new SSH "
+                                                 "logins to this computer.[/bold yellow]"},
+                       {"kind": "checkbox", "id": "agree", "value": False,
+                        "label": "I understand — I may block my own SSH logins"}]
 
         def validate(v: dict) -> str | None:
             pt = v["port"].strip()
+            if over_ssh and v["action"] in ("deny", "reject") and not v.get("agree") and \
+                    rule_blocks_ssh(pt, v["proto"], v["src"], sshp):
+                return "This rule blocks SSH — the way you're connected. Tick 'I understand' to add it anyway."
             if not re.fullmatch(r"\d{1,5}(:\d{1,5})?|[A-Za-z][A-Za-z0-9 ._-]*", pt):
                 return "Port: a number, a range like 8000:8100, or a service name like samba."
             if ":" in pt and v["proto"] == "any":
@@ -921,10 +954,21 @@
                                                        "instead.[/bold yellow]"})
             fields.append({"kind": "checkbox", "id": "anyway", "value": False,
                            "label": f"Add it with iptables anyway — I understand it's outside {manager}"})
+        over_ssh = bool(os.environ.get("SSH_CONNECTION"))
+        sshp = r.get("ssh_ports") or [ssh_port()]
+        if over_ssh:
+            fields += [{"kind": "note", "value": f"[bold red]⚠️ You're connected over SSH (port {', '.join(sshp)}). "
+                                                 "A DROP or REJECT rule for that port goes before everything else — "
+                                                 "it cuts this session off at once.[/bold red]"},
+                       {"kind": "checkbox", "id": "agree", "value": False,
+                        "label": "I understand — I may lose this SSH session"}]
 
         def validate(v: dict) -> str | None:
             if not re.fullmatch(r"\d{1,5}(:\d{1,5})?", v["port"].strip()):
                 return "Port: a number or a range like 8000:8100."
+            if over_ssh and v["target"] != "ACCEPT" and not v.get("agree") and \
+                    rule_blocks_ssh(v["port"].strip(), v["proto"], v["src"], sshp):
+                return "This rule blocks SSH — the session you're using. Tick 'I understand' to add it anyway."
             if v["src"].strip():
                 try:
                     ipaddress.ip_network(v["src"].strip(), strict=False)

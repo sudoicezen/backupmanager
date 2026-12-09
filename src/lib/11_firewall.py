@@ -112,6 +112,29 @@ def _ufw_rule_is_ssh(text: str, ports: list[str]) -> bool:
         any(re.search(rf"(?<![\d.]){re.escape(p)}(/tcp)?\b", text) for p in ports)
 
 
+def rule_blocks_ssh(port: str, proto: str, src: str, ports: list[str], client: str | None = None) -> bool:
+    """Would a block rule (deny / reject / DROP) for this port, protocol and source hit the SSH connection you're
+    using? port: a number, a range (8000:8100) or a ufw service name. client: your SSH client's address
+    (from SSH_CONNECTION); a rule only for other addresses doesn't touch it."""
+    if proto == "udp":
+        return False
+    pt = (port or "").strip()
+    if re.fullmatch(r"\d{1,5}(:\d{1,5})?", pt):
+        lo, _, hi = pt.partition(":")
+        hit = any(int(lo) <= int(p) <= int(hi or lo) for p in ports if str(p).isdigit())
+    else:
+        hit = pt.lower() in ("ssh", "openssh")
+    if not hit:
+        return False
+    client = client if client is not None else (os.environ.get("SSH_CONNECTION") or "").split(" ")[0]
+    if src.strip() and client:
+        try:
+            return ipaddress.ip_address(client) in ipaddress.ip_network(src.strip(), strict=False)
+        except ValueError:
+            return True
+    return True
+
+
 def ssh_port() -> str:
     return (ssh_ports() or ["22"])[0]
 
@@ -201,12 +224,16 @@ def fw_backup(label: str) -> str:
     try:
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(FW_BACKUP_DIR, 0o700)
+        saved, failed = 0, []
         for name, cmd in (("iptables.rules", ["iptables-save"]), ("ip6tables.rules", ["ip6tables-save"]),
                           ("nft.ruleset", ["nft", "list", "ruleset"])):
-            if shutil.which(cmd[0]):
+            if shutil.which(cmd[0]) or shutil.which(cmd[0], path="/usr/sbin:/sbin"):
                 rc, out = _sudo_out(*cmd, timeout=30)
                 if rc == 0:
                     (d / name).write_text(out)
+                    saved += 1
+                else:
+                    failed.append(cmd[0])
         for f in ("/etc/ufw/user.rules", "/etc/ufw/user6.rules", "/etc/ufw/before.rules", "/etc/ufw/after.rules",
                   "/etc/ufw/before6.rules", "/etc/ufw/after6.rules", "/etc/ufw/ufw.conf", "/etc/default/ufw"):
             rc, out = _sudo_out("cat", f)
@@ -216,6 +243,9 @@ def fw_backup(label: str) -> str:
         for f in d.rglob("*"):
             if f.is_file():
                 os.chmod(f, 0o600)
+        if failed and not saved:   # nothing could be read: there's nothing to go back to
+            shutil.rmtree(d, ignore_errors=True)
+            return f"(couldn't save a backup: {', '.join(failed)} failed — is sudo still active?)"
         olds = sorted(FW_BACKUP_DIR.iterdir())
         for o in olds[:-30]:
             shutil.rmtree(o, ignore_errors=True)

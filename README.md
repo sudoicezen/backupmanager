@@ -365,6 +365,49 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.92
+The rest of the sixth review.
+- **VM restore:** the restored disk is copied next to the current one first, so a failed copy never touches the
+  current disk. The current disk is then kept as `.before-restore-<date>` every time, and an older safety copy is
+  never overwritten.
+- **Stack restore:**
+  - It stops if the stack couldn't be stopped.
+  - It only loads a database dump that came out of the backup whole.
+  - It no longer says "running" when the stack didn't start.
+- **Single database restore:** a damaged or cut-off dump is refused before anything changes.
+- **Firewall:**
+  - Adding a deny / DROP rule for the SSH port you're connected through now asks first.
+  - If the current rules can't be saved before a change, you're asked before going on.
+  - "Back up now" and "Show all rules" no longer freeze the screen.
+- **SMB shares:** the wizard tests with a temporary login file. A typo no longer overwrites a working share's
+  saved login, and adding a second mount of the same share gets its own login file.
+- **Config restore:** restoring a backup that holds Backrest's private files no longer crashes on Python 3.12 and
+  older, and those files still get their backup copy.
+- **Debug report:**
+  - User names in addresses (`sftp://user@…`), Azure SAS tokens and signatures are hidden.
+  - So are passwords with spaces, cut-off quoted passwords and passwords in mount options.
+  - S3 addresses now hide the bucket and keep the endpoint.
+- **Uptime:**
+  - The state file is always written whole, so the timer and Check now can't break it.
+  - A typo in "OK status codes" is caught in the form.
+- **Snapshots and drills:**
+  - A tar archive's starting folder is remembered when the browser is opened again.
+  - Drills now use the right starting folder.
+  - "Make files mine" only changes what was restored.
+- **Updates:**
+  - The program, its checksums and their signature come from the same commit.
+  - The copy the timers run is updated too.
+- **Restore kit:** if your crontab can't be read, it's left alone instead of being replaced.
+- **Smaller fixes:**
+  - rclone / rsync exit codes 3 and 4 show as failures.
+  - Settle time is at least 1 second.
+  - Backup locks moved out of `/tmp`.
+  - A failed ZFS replication removes its snapshot.
+  - The Btrfs sudoers line names the real `btrfs`.
+  - Autostart keeps the copy it already opens.
+  - The uninstall script gets a private temporary file.
+  - Promoting a copy-mode destination keeps the right tag.
+
 ### 2026.12.09.91
 One rule for everything that runs as root, so the same kind of hole can't come back: **root never runs or reads a
 file your user can change.** Before, several root jobs used files in your home folder, and anything running as you

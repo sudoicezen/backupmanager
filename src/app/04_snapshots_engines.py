@@ -158,7 +158,7 @@
         self.set_timer(2, self._central_startup)
         self.run_worker(lambda: gen_seed(self.state), thread=True, group="gen-seed")
         self.set_timer(3, self._tasks_notice)   # a restore / repair from earlier (or another window) still going?
-        if self.state.get("cfgbak_jobs") or CHECKIN_BIN.exists():
+        if self.state.get("cfgbak_jobs") or CHECKIN_BIN.exists() or CFGBAK_JOB_BIN.exists():
             install_job_script_copy()   # the timers run this copy; keep it current with the running version
         self.discovery_results: list[dict] = []
         self._disc_progress: dict = {}

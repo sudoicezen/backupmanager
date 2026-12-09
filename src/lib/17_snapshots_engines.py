@@ -273,7 +273,7 @@ SOURCE_DIRS=({_bash_array(sources)})
 SOURCE_DIR="${{SOURCE_DIRS[*]}}"   # for messages
 TARGET_DISPLAY="{_bash_dq(target_display)}"
 LOG_DIR="{log_dir}"
-LOCK_FILE="${{XDG_RUNTIME_DIR:-/tmp}}/{unit_base}.lock"
+LOCK_FILE="$LOG_DIR/.{unit_base}.lock"   # in your folder: one in /tmp could be made by anyone to block backups
 DISCORD_WEBHOOK={discord_webhook}
 
 mkdir -p "$LOG_DIR"
@@ -322,7 +322,11 @@ EOF
     curl -s --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" "$DISCORD_WEBHOOK" >/dev/null 2>&1
 }}
 
-exec 200>"$LOCK_FILE"
+if ! exec 200>"$LOCK_FILE"; then
+    log_line "ERROR: couldn't open the lock file $LOCK_FILE - not backing up."
+    notify_discord "⚠️ Backup Didn't Run" 15158332 "Couldn't open its lock file $LOCK_FILE."
+    exit 1
+fi
 if ! flock -n 200; then
     log_line "SKIPPED: Another run of '{slug}' is already in progress."
     exit 0

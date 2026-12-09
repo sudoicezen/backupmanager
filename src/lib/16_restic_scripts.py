@@ -126,7 +126,7 @@ APPEND_ONLY=({" ".join("1" if r.get("append_only") else "0" for r in repos)})   
 SOURCE_DIRS=({_bash_array(sources)})
 SOURCE_DIR="${{SOURCE_DIRS[*]}}"   # for messages
 LOG_DIR="{RESTIC_LOGS_DIR}"
-LOCK_FILE="/tmp/restic-backup-{slug}.lock"
+LOCK_FILE="$LOG_DIR/.restic-backup-{slug}.lock"   # in your folder: one in /tmp could be made by anyone to block backups
 export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log (every 10 s) for the app
 DISCORD_WEBHOOK={discord_webhook}
 KEEP_DAILY={keep_daily}
@@ -224,7 +224,11 @@ ensure_repo() {{
     return 1
 }}
 
-exec 200>"$LOCK_FILE"
+if ! exec 200>"$LOCK_FILE"; then
+    log_line "ERROR: couldn't open the lock file $LOCK_FILE - not backing up."
+    notify_discord "⚠️ Backup Didn't Run" 15158332 "Couldn't open its lock file $LOCK_FILE."
+    exit 1
+fi
 if ! flock -n 200; then
     log_line "SKIPPED: Another backup for '{slug}' is already running."
     exit 0

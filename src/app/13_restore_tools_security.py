@@ -117,7 +117,10 @@
             q = shlex.quote
             cl = " ".join(q(x) for x in cli)
             folder = os.path.expanduser(st.get("folder") or "~")
-            lines = ["set -o pipefail"]
+            # a dump cut short (the connection dropped) would drop the databases and then load only part of them
+            lines = ["set -o pipefail",
+                     f"gzip -t {q(dump)} 2>/dev/null || {{ echo '!!! The dump is damaged or incomplete — nothing was "
+                     "changed.'; exit 1; }}"]
             if v.get("safety"):
                 user = st.get("user") or ("postgres" if st["type"] == "postgres" else "root")
                 if st["type"] == "postgres":
@@ -227,7 +230,9 @@
         q = shlex.quote
         cmp = " ".join(q(x) for x in compose)
         cl = " ".join(q(x) for x in cli)
-        lines = ["set -o pipefail", f"echo 'Stopping {s['name']}'", f"{cmp} down"]
+        lines = ["set -o pipefail", f"echo 'Stopping {s['name']}'",
+                 # still running (a hung container, no permission): restoring under a live database can damage it
+                 f"{cmp} down || {{ echo " + q(f"❌ Couldn't stop {s['name']} — nothing was restored.") + "; exit 1; }"]
         # files only half restored (no permission on a database folder, disk full…): the stack stays stopped —
         # starting a database on a mix of old and new files can damage it
         stop = (" || { echo " + q(f"❌ Restoring the files failed — {s['name']} stays stopped (its folders may be half "
@@ -242,17 +247,23 @@
         for st, path, svc in dbs:
             tmp = os.path.join(tempfile.mkdtemp(prefix="bm-stackdb-"), f"{dump_prefix(st['container'])}.sql.gz")
             if kind == "restic":
-                lines.append(shlex.join(restic_ctx_cmd(ctx, "dump", snap["id"], path)) + f" > {q(tmp)}")
+                get = shlex.join(restic_ctx_cmd(ctx, "dump", snap["id"], path)) + f" > {q(tmp)}"
             else:
                 env = ["env"] + [f"{k}={v}" for k, v in ctx.get("envd", {}).items()]
-                lines.append(shlex.join(env + ["borg", "extract", "--stdout", f"{ctx['repo']}::{snap['id']}",
-                                               path.lstrip("/")]) + f" > {q(tmp)}")
+                get = shlex.join(env + ["borg", "extract", "--stdout", f"{ctx['repo']}::{snap['id']}",
+                                        path.lstrip("/")]) + f" > {q(tmp)}"
+            # only a dump that came out whole is loaded (a cut-off one would drop the databases, then load part)
+            lines += [f"if {get} && gzip -t {q(tmp)} 2>/dev/null; then"]
             if svc:
-                lines += [f"echo 'Starting only the database ({svc}) to load its dump'", f"{cmp} up -d {q(svc)}",
-                          "sleep 15"]
-            lines += [db_load_bash(cli, st["container"], st["type"], st.get("user") or "", tmp) + " || RC=$?",
+                lines += [f"    echo 'Starting only the database ({svc}) to load its dump'",
+                          f"    {cmp} up -d {q(svc)} || RC=$?", "    sleep 15"]
+            lines += ["    " + db_load_bash(cli, st["container"], st["type"], st.get("user") or "", tmp) + " || RC=$?",
+                      "else",
+                      "    echo " + q(f"❌ Couldn't get {st['container']}'s dump out of the backup whole — its database "
+                                    "was not loaded (the restored files are in place).") + "; RC=1",
+                      "fi",
                       f"rm -f {q(tmp)}"]
-        lines += [f"echo 'Starting {s['name']}'", f"{cmp} up -d", 'exit "${RC:-0}"']
+        lines += [f"echo 'Starting {s['name']}'", f"{cmp} up -d || RC=$?", 'exit "${RC:-0}"']
         body = (f"Puts [bold]{s['name']}[/bold] back the way it was on [bold]{when}[/bold]:\n"
                 f"1. stops it ({' '.join(compose[:2])} down)\n"
                 f"2. restores {len(covered)} folder(s) from that backup:\n" + "\n".join(f"     {f}" for f in covered) +

@@ -341,7 +341,14 @@ for who in user root; do
     if ! command -v crontab >/dev/null 2>&1; then
         need crontab cron || need crontab cronie || { warn "No crontab here — add these $who lines by hand:"; sed 's/^/    /' "$CT"; continue; }
     fi
-    if [ "$who" = root ]; then CUR=$($SUDO crontab -l 2>/dev/null); else CUR=$(crontab -l 2>/dev/null); fi
+    # "no crontab yet" is fine; any other failure (a wrong sudo password, Ctrl-C) skips it: writing back
+    # what we read would otherwise replace the whole crontab with just these lines
+    if [ "$who" = root ]; then CUR=$($SUDO crontab -l 2>"$WORK/ct-err"); CRC=$?; else CUR=$(crontab -l 2>"$WORK/ct-err"); CRC=$?; fi
+    if [ $CRC -ne 0 ]; then
+        if grep -qi "no crontab" "$WORK/ct-err" 2>/dev/null; then CUR=""
+        else warn "Couldn't read the $who crontab ($(head -c 200 "$WORK/ct-err")) - left as it is. Add these lines by hand:"
+             sed 's/^/    /' "$CT"; continue; fi
+    fi
     ADD=$(grep -vE '^\s*(#|$)' "$CT" | while IFS= read -r l; do grep -qxF -- "$l" <<<"$CUR" || printf '%s\n' "$l"; done)
     [ -n "$ADD" ] || continue
     say "Missing from the $who crontab:"; say "$ADD" | sed 's/^/    /'

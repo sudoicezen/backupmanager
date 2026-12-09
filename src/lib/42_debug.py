@@ -41,12 +41,14 @@ def debug_note(cmd, rc: int, out: str = "") -> None:
             _DEBUG_SEEN.clear()
         if DEBUG_LOG.exists() and DEBUG_LOG.stat().st_size > 2_000_000:
             DEBUG_LOG.replace(DEBUG_LOG.with_suffix(".log.1"))
-        tail = " | ".join((out or "").strip().splitlines()[-3:])[:300]
-        line = f"rc={rc} {c[:600]}" + (f"  → {tail}" if tail else "") + rep
+        tail = " | ".join((out or "").strip().splitlines()[-3:])[-3000:]
         if _DEBUG_REDACT is None:
             _DEBUG_REDACT = Redactor([])
+        # hidden first, then shortened (a secret cut in half — its closing quote gone — must still be found)
+        c, tail = _DEBUG_REDACT(c[:4000])[:600], _DEBUG_REDACT(tail)[:300]
+        line = f"rc={rc} {c}" + (f"  → {tail}" if tail else "") + rep
         with open(DEBUG_LOG, "a") as fh:
-            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {_DEBUG_REDACT(line)}\n")
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
     except Exception:  # noqa: BLE001
         pass
 
@@ -83,13 +85,15 @@ class Redactor:
         return s if a.is_loopback or a.is_unspecified else self.ph("ip", s)
 
     SECRET_PARTS = {"password", "passwd", "pass", "passphrase", "pw", "pwd", "secret", "token", "apikey", "key",
-                    "credential", "credentials", "auth", "authorization", "salt"}
+                    "credential", "credentials", "auth", "authorization", "salt", "sas", "sig", "signature"}
     SAFE_LAST = {"file", "files", "path", "dir", "folder", "name", "type", "mode", "method",
                  "length", "len", "size", "count", "algorithms", "checking", "authentication", "environment", "ref",
                  "list", "ttl", "expiry", "expires", "url_file"}
     # name = value (also --name=value, "name": "value"); the name may start after - or -- but not inside a word
+    # (a quoted value: escaped quotes inside count, and one cut off before its closing quote — a line shortened
+    # for the log — is hidden up to the end of the line)
     KV_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z][\w-]{0,60})(['\"]?\s*[=:]\s*)"
-                       r"(\"[^\"\n]{3,500}\"|'[^'\n]{3,500}'|[^\s'\",;]{3,})")
+                       r"(\"(?:[^\"\\\n]|\\.){3,500}\"?|'[^'\n]{3,500}'?|[^\s'\",;]{3,})")
 
     @classmethod
     def secret_name(cls, name: str) -> bool:
@@ -147,11 +151,20 @@ class Redactor:
         t = re.sub(r"https://(?:\w+\.)?discord(?:app)?\.com/api/webhooks/\S+", "<discord-webhook>", t)
         # user:password@ in any address (https, rest, postgres, mailtos, smb…)
         t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{1,64}):([^@\s/]{1,200})@", r"\1<login>@", t)
+        # a user name alone in an address (sftp://bob@nas, rest:https://bob@host:8000/)
+        t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@<]{1,64})@", r"\1<login>@", t)
         # key=value, key: value and JSON-style "key": "value"
         t = re.sub(r"(?i)\b(bearer|basic|token|digest)\s+[A-Za-z0-9._~+/=-]{8,}", r"\1 <hidden>", t)
         # YAML / prose "password: correct horse battery staple": the whole rest of the line
+        # (also "password = correct horse battery staple" — a name that says secret, not password_file =)
         t = re.sub(r"(?im)^([ \t-]*[\w-]{0,40}(?:password|passphrase|passwd|secret|token)[\w-]{0,20}[ \t]*:[ \t]+)"
                    r"(?![\"'<])([^\n]+)$", r"\1<hidden>", t)
+        t = re.sub(r"(?m)^([ \t]*(?:export[ \t]+)?)([A-Za-z][\w-]{0,60})([ \t]*=[ \t]*)(?![\"'<])([^\n]*[ \t][^\n]*)$",
+                   lambda m: m.group(1) + m.group(2) + m.group(3) + "<hidden>" if self.secret_name(m.group(2))
+                   else m.group(0), t)
+        # mount options: username=alex,password=hun ter,uid=1000 — a value runs to the next comma
+        t = re.sub(r"(?<=,)([A-Za-z][\w-]{0,40})=([^,\n]*)",
+                   lambda m: m.group(1) + "=<hidden>" if self.secret_name(m.group(1)) else m.group(0), t)
         # key=value, key: value and JSON-style "key": "value" — the name is split at _ and -, and a value is hidden
         # when one of its parts says secret (password2=, secret_access_key =, RCLONE_CONFIG_NAS_PASS=,
         # client_secret: …) — but not where the name says it's a file / setting about keys (key_file=,
@@ -178,8 +191,12 @@ class Redactor:
                    r"network|email|services|systems|fr|gay|lol|zone))\b",
                    lambda m: m.group(0) if any(m.group(0).lower() == d or m.group(0).lower().endswith("." + d)
                                                for d in self.KEEP_DOMAINS) else self.ph("domain", m.group(0)), t)
-        t = re.sub(r"\b(b2|s3|gs|azure|swift):([A-Za-z0-9._-]+)", lambda m: f"{m.group(1)}:{self.ph('bucket', m.group(2))}", t)
-        t = re.sub(r"(s3:<(?:domain|bucket)-\d+>)/([A-Za-z0-9._-]+)", lambda m: f"{m.group(1)}/{self.ph('bucket', m.group(2))}", t)
+        # buckets: b2:name, s3:name — but s3:https://host:9000/bucket and s3:s3.amazonaws.com/bucket name an
+        # endpoint first (kept, or hidden as an address above), then the bucket
+        t = re.sub(r"\b(b2|s3|gs|azure|swift):(?!https?://)(?![A-Za-z0-9.-]+\.[A-Za-z]{2,}(?::\d+)?/)([A-Za-z0-9._-]+)",
+                   lambda m: f"{m.group(1)}:{self.ph('bucket', m.group(2))}", t)
+        t = re.sub(r"\b(s3:(?:https?://)?(?:<(?:domain|ip)-\d+>|[A-Za-z0-9.-]+\.[A-Za-z]{2,})(?::\d+)?)/([A-Za-z0-9._-]+)",
+                   lambda m: f"{m.group(1)}/{self.ph('bucket', m.group(2))}", t)
         for r in sorted(self.remotes, key=len, reverse=True):
             if len(r) >= 2:
                 t = re.sub(rf"(?<![\w/-]){re.escape(r)}(?=:)", self.ph("remote", r), t)
@@ -298,8 +315,9 @@ def debug_report(state: dict, extra_words: list[str] | None = None, root_ok: boo
     def sec(title: str) -> None:
         L.extend(["", "=" * 78, f"== {title}", "=" * 78])
 
-    def add(text: str) -> None:
-        L.append(red(text))
+    def add(text: str, cut: int = 0) -> None:
+        # hidden first, then shortened: a secret cut in half (its closing quote gone) must still be found
+        L.append(red(text)[:cut] if cut else red(text))
 
     def root_read(p: Path) -> str:
         try:
@@ -427,7 +445,7 @@ def debug_report(state: dict, extra_words: list[str] | None = None, root_ok: boo
         if r["last_bad"]:
             add(f"  newest failure: {r['last_bad']}")
             for x in r["bad_detail"]:
-                add(f"      {x[:300]}")
+                add(f"      {x[:2000]}", cut=306)
     failed_units = []
     try:
         doctor = doctor_checks(state)
@@ -450,7 +468,7 @@ def debug_report(state: dict, extra_words: list[str] | None = None, root_ok: boo
                 rc, out = _run_quiet(["sudo", "-n"] + cmd, timeout=20)
             add(f"--- [{scope}] {unit}")
             for ln in (out.strip().splitlines() or ["(nothing in the journal)"])[-30:]:
-                add("    " + ln[:400])
+                add("    " + ln[:2000], cut=404)
     sec("setup doctor")
     for d in doctor:
         add(f"  {d.get('sev', '')} {d.get('job', '')}: {d.get('what', d.get('problem', ''))}")
@@ -464,7 +482,7 @@ def debug_report(state: dict, extra_words: list[str] | None = None, root_ok: boo
     sec("activity (last 40)")
     try:
         for ln in ACTIVITY_LOG.read_text(errors="replace").splitlines()[-40:]:
-            add("  " + ln[:400])
+            add("  " + ln[:2000], cut=402)
     except OSError:
         add("  (none)")
     sec("debug log (last 200 commands)" if debug_on() or DEBUG_LOG.exists() else "debug log: debug mode is off")

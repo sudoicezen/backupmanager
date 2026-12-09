@@ -223,7 +223,7 @@
             if st["installed"]:
                 autostart_refresh(str(CENTRAL_SCRIPT))
             else:
-                autostart_refresh(st["me"])     # only the wait time, if it's an older block
+                autostart_refresh(st["me"], keep_script=True)     # the wait time; the copy it opens stays
             if note:
                 self.call_from_thread(self.notify, "📌 Also updated the `backupmanager` command: " + note,
                                       timeout=12)

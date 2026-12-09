@@ -103,6 +103,14 @@ def _tar_pipeline(ctx: dict, name: str) -> str:
 
 
 _SNAP_TREE_CACHE: dict[str, dict] = {}
+_TAR_BASES: dict[str, str] = {}   # same keys: where each listed tar archive's paths start
+
+
+def tar_snap_base(ctx: dict, snap_id: str) -> str:
+    """Where a tar archive's paths start: worked out when it was listed (kept as long as its listing is, so a
+    browser opened again — a new context — still knows), else the job's current base."""
+    key = f"tar|{ctx.get('repo')}|{snap_id}"
+    return (ctx.get("tar_bases") or {}).get(snap_id) or _TAR_BASES.get(key) or ctx.get("tar_base", "/")
 
 
 def snap_ls(ctx: dict, snap: dict, path: str) -> tuple[list[dict], str]:
@@ -159,11 +167,14 @@ def snap_ls(ctx: dict, snap: dict, path: str) -> tuple[list[dict], str]:
             # changed since it was made — one folder is stored as <name>/…, several by their full path)
             base = tar_archive_base([r[0] for r in raw], ctx.get("sources") or [], ctx.get("tar_base", "/"))
             ctx.setdefault("tar_bases", {})[snap["id"]] = base
+            _TAR_BASES[key] = base
             for name, t, size, when in raw:
                 entries.append((os.path.join(base, name.rstrip("/")), "dir" if t == "d" else
                                 "link" if t in ("l", "h") else "file", int(size), when))
         _SNAP_TREE_CACHE[key] = _tree_from_entries(entries)
     tree = _SNAP_TREE_CACHE[key]
+    if key in _TAR_BASES:
+        ctx.setdefault("tar_bases", {})[snap["id"]] = _TAR_BASES[key]
     return tree.get(path.rstrip("/") or "/", []), ""
 
 

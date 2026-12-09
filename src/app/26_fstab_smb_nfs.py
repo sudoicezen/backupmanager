@@ -286,17 +286,38 @@
 
     @work(thread=True, group="fstab")
     def _fs_netmount_worker(self, entry: dict, x: dict, cred: Path | None) -> None:
+        test_opts = entry["options"]
+        tcred = None
         if cred is not None:
-            ok, err = _sudo_install_bytes(cifs_credentials_text(x["user"], x["password"], x.get("domain", "")).encode(),
-                                          cred, 0o600)
-            if not ok:
-                self.call_from_thread(self._fs_saved, False, f"Couldn't write {cred}: {err}", "", "")
-                return
+            data = cifs_credentials_text(x["user"], x["password"], x.get("domain", "")).encode()
+            try:
+                in_use = str(cred) in FSTAB_PATH.read_text()
+            except OSError:
+                in_use = False
+            if in_use:   # another mount already uses this login file: changing it would change that one's login
+                cred = cred.with_name(f"{cred.stem}-{secrets.token_hex(3)}.cred")
+                entry = {**entry, "options": cifs_options(x, str(cred))}
+            if x.get("test"):   # tested with a login file of its own: a typo never touches a saved one
+                tcred = cred.with_name(f".test-{secrets.token_hex(4)}.cred")
+                ok, err = _sudo_install_bytes(data, tcred, 0o600)
+                if not ok:
+                    self.call_from_thread(self._fs_saved, False, f"Couldn't write {tcred}: {err}", "", "")
+                    return
+                test_opts = cifs_options(x, str(tcred))
         if x.get("test"):
-            ok, msg = test_mount(entry["spec"], entry["type"], entry["options"])
+            try:
+                ok, msg = test_mount(entry["spec"], entry["type"], test_opts)
+            finally:
+                if tcred is not None:
+                    subprocess.run(["sudo", "-n", "rm", "-f", "--", str(tcred)], capture_output=True)
             if not ok:
                 self.call_from_thread(self._fs_saved, False,
                                       f"The test connection failed, so fstab wasn't changed:\n\n{msg}", "", "")
+                return
+        if cred is not None:
+            ok, err = _sudo_install_bytes(data, cred, 0o600)
+            if not ok:
+                self.call_from_thread(self._fs_saved, False, f"Couldn't write {cred}: {err}", "", "")
                 return
         base = FSTAB_PATH.read_text()
         text = fstab_with(base, entry)

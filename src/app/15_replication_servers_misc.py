@@ -367,8 +367,11 @@
             if not v:
                 return
             sh = uninstall_script(plan, bool(v["cfg"]), bool(v["app"]), str(running_script_path()))
-            path = Path(tempfile.gettempdir()) / f"backupmanager-uninstall-{os.getpid()}.sh"
-            path.write_text(sh)
+            # a new private file (a fixed name in /tmp could be put there first by another user)
+            fd, name = tempfile.mkstemp(prefix="backupmanager-uninstall-", suffix=".sh")
+            with os.fdopen(fd, "w") as fh:
+                fh.write(sh)
+            path = Path(name)
             path.chmod(0o700)
 
             def run() -> None:

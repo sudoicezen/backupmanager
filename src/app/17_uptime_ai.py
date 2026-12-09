@@ -66,6 +66,8 @@
                 return "A web page starts with http:// or https://"
             if v["type"] == "tcp" and not re.match(r"^.+:\d+$", v["target"].strip()):
                 return "host:port, e.g. 192.168.1.10:22"
+            if v["codes"].strip() and not valid_status_codes(v["codes"]):
+                return "OK status codes: numbers and ranges, like 200-399 or 200,301,302."
             return None
 
         def go(v: dict | None) -> None:

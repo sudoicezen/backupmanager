@@ -69,7 +69,7 @@ def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, origi
         return ["kopia", "snapshot", "restore", *flags, snap["root"] + rel, dest], env
     if kind == "tar":
         # the base this archive was made with (worked out when it was listed), else the job's current one
-        base = (ctx.get("tar_bases") or {}).get(snap["id"], ctx.get("tar_base", "/"))
+        base = tar_snap_base(ctx, snap["id"])
         member = os.path.relpath(path, base) if path else ""
         dest = base if original else os.path.join(target, base.lstrip("/"))
         keep = " --keep-old-files" if overwrite == "never" else ""

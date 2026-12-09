@@ -355,7 +355,7 @@ sync_worker() {
                 send_discord_success "$SOURCE" "$DEST" "rsync $SYNC_MODE" "$RUN_LOG"
             fi
             rm -f "$RUN_LOG"
-            exit $EXIT_CODE
+            tool_exit $EXIT_CODE
         elif [[ "$SYNC_MODE" == "bisync" ]]; then
             # --max-lock: rclone renews its lock while running, so a lock left by a run that was
             # killed part-way expires after 2 minutes instead of blocking this pair forever.
@@ -430,9 +430,13 @@ sync_worker() {
             send_discord_success "$SOURCE" "$DEST" "$SYNC_MODE" "$RUN_LOG"
         fi
         rm -f "$RUN_LOG"
-        exit $EXIT_CODE
+        tool_exit $EXIT_CODE
     ) 200>>"$PAIR_LOCK"
 }
+
+# rclone / rsync exit 3 and 4 (directory or file not found, …) are failures — not this script's own 3 (skipped:
+# no .sync marker) and 4 (busy): moved out of their way
+tool_exit() { local c="$1"; if [[ $c -eq 3 || $c -eq 4 ]]; then c=$((c + 100)); fi; exit "$c"; }
 
 COUNT_FILE=""
 run_job() {
@@ -769,13 +773,17 @@ SYNC_TIMING_DEFAULTS = {"settle_seconds": 30, "max_wait_seconds": 300, "bisync_p
 
 def sync_timing(state: dict, job: dict, key: str) -> int:
     """A job's own timing if it has one, else the global setting (Global Sync Settings)."""
+    low = 1 if key == "settle_seconds" else 0   # a settle time of 0 makes the watcher spin (read -t 0 never waits)
     val = job.get(key)
     if val not in (None, ""):
         try:
-            return max(0, int(val))
+            return max(low, int(val))
         except (TypeError, ValueError):
             pass
-    return int(state.get(key, SYNC_TIMING_DEFAULTS[key]))
+    try:
+        return max(low, int(state.get(key, SYNC_TIMING_DEFAULTS[key])))
+    except (TypeError, ValueError):
+        return SYNC_TIMING_DEFAULTS[key]
 
 
 def parse_duration(text: str) -> int | None:

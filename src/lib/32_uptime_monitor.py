@@ -60,6 +60,8 @@ def watch_check(m: dict) -> tuple[bool, str, float | None]:
                 code, body = e.code, ""
             el = ms()
             ok_codes = m.get("codes") or "200-399"
+            if not valid_status_codes(ok_codes):
+                ok_codes = "200-399"   # a typo in the setting mustn't make a working site 'down' forever
             good = any((int(a) <= code <= int(b)) if "-" in part else code == int(part)
                        for part in ok_codes.split(",") if part.strip()
                        for a, _x, b in [part.strip().partition("-")])
@@ -129,16 +131,31 @@ def watch_step(m: dict, st: dict, up: bool, detail: str, ms: float | None, now: 
     return out
 
 
+def valid_status_codes(text: str) -> bool:
+    """'200-399' or '200,301,302' or '200-299, 401': whole status codes (100–599) and ranges."""
+    return bool(re.fullmatch(r"\s*[1-5]\d\d(\s*-\s*[1-5]\d\d)?(\s*,\s*[1-5]\d\d(\s*-\s*[1-5]\d\d)?)*\s*", text or ""))
+
+
 WATCH_DEADLINE = 45   # seconds for one round of checks (the unit may run for 110)
 
 
 def _save_watch_state(ws: dict) -> None:
+    """Written whole or not at all: each save goes through a temporary file of its own (the timer and the app's
+    Check now may save at the same moment — a shared one could end up half one, half the other, and a broken file
+    means forgotten alerts: a monitor that's still down alerts again, its 'is back' never comes)."""
+    tmp = None
     try:
-        tmp = WATCH_STATE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(ws))
-        tmp.replace(WATCH_STATE)
+        fd, tmp = tempfile.mkstemp(dir=str(WATCH_STATE.parent), prefix=".watch-state-", suffix=".tmp")
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(ws))
+        os.replace(tmp, WATCH_STATE)
+        tmp = None
     except OSError:
         pass
+    finally:
+        if tmp:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
 
 
 WATCH_HUNG: list[str] = []   # checks still stuck after the deadline (--watch then exits without waiting for them)
@@ -253,8 +270,7 @@ def run_watch() -> int:
                     subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             elif st.get("status") == "up":
                 st.pop("ai_done", None)
-        with contextlib.suppress(OSError):
-            WATCH_STATE.write_text(json.dumps(ws))
+        _save_watch_state(ws)
     return 0
 
 

@@ -234,8 +234,8 @@ def load_namespace_modules(state: dict, also: tuple[str, ...] = ()) -> list[str]
     return probs
 
 
-def _update_url(path: str) -> str:
-    return f"https://raw.githubusercontent.com/{UPDATE_REPO}/{_update_ref()}/{path}"
+def _update_url(path: str, ref: str | None = None) -> str:
+    return f"https://raw.githubusercontent.com/{UPDATE_REPO}/{ref or _update_ref()}/{path}"
 
 
 def version_tuple(v: str) -> tuple[int, ...]:
@@ -301,11 +301,12 @@ def release_signers(state: dict) -> list[str]:
     return [k.strip() for k in RELEASE_SIGNERS + [state.get("update_signer") or ""] if k.strip()]
 
 
-def verify_release(data: bytes, name: str, signers: list[str]) -> tuple[str, str]:
+def verify_release(data: bytes, name: str, signers: list[str], ref: str | None = None) -> tuple[str, str]:
     """Is the downloaded file the one the maintainer signed? ('signed' | 'unsigned' | 'bad', why).
-    Without a trusted key nothing is enforced ('unsigned')."""
+    Without a trusted key nothing is enforced ('unsigned'). ref: the commit the file came from — the checksums and
+    signature must come from that same one (a push in between would otherwise look like a bad signature)."""
     try:
-        sums = _http_get(_update_url(SUMS_NAME), timeout=20, max_bytes=65536)
+        sums = _http_get(_update_url(SUMS_NAME, ref), timeout=20, max_bytes=65536)
     except Exception:  # noqa: BLE001
         sums = None
     if sums is None:
@@ -322,7 +323,7 @@ def verify_release(data: bytes, name: str, signers: list[str]) -> tuple[str, str
     if not shutil.which("ssh-keygen"):
         return "bad", "ssh-keygen (openssh-client) isn't installed, so the signature can't be checked."
     try:
-        sig = _http_get(_update_url(SUMS_NAME + ".sig"), timeout=20, max_bytes=65536)
+        sig = _http_get(_update_url(SUMS_NAME + ".sig", ref), timeout=20, max_bytes=65536)
     except Exception:  # noqa: BLE001
         return "bad", "SHA256SUMS isn't signed (no SHA256SUMS.sig)."
     with tempfile.TemporaryDirectory(prefix="bm-verify-") as td:
@@ -436,12 +437,24 @@ def running_script_path() -> Path:
     return Path(os.path.realpath(sys.argv[0] if sys.argv and sys.argv[0].endswith(".py") else __file__))
 
 
-def autostart_refresh(script: str) -> bool:
+def autostart_refresh(script: str, keep_script: bool = False) -> bool:
     """An autostart block that's on but out of date (an older wait time, or it opens another copy): rewrite it
-    with the same choices. True if it changed something."""
+    with the same choices. True if it changed something. keep_script: keep opening the copy the block already
+    names while it's still there (a copy started once from a USB stick mustn't take autostart over)."""
     st = autostart_status()
     if st["mode"] == "off":
         return False
+    if keep_script:
+        for f in st["files"]:
+            try:
+                m = re.search(r"\[ -f ('[^']+'|\S+) \]", Path(f).read_text())
+            except OSError:
+                continue
+            if m:
+                old = shlex.split(m.group(1))[0] if m.group(1) else ""
+                if old and os.path.isfile(old):
+                    script = old
+                break
     want = autostart_block(st["mode"], st["ask"], script)
     for f in st["files"]:
         try:
@@ -561,19 +574,23 @@ def install_update(expected_version: str, signers: list[str] | None = None) -> t
     changes; the old script is kept next to it as <name>.bak-<old version>.
     """
     target = running_script_path()
+    ref = _update_ref()   # one commit for the file, its checksums and their signature
     try:
-        data = _http_get(_update_url(UPDATE_SCRIPT_NAME), timeout=60)
+        data = _http_get(_update_url(UPDATE_SCRIPT_NAME, ref), timeout=60)
     except Exception as e:
         return False, f"Download failed: {getattr(e, 'reason', None) or e}", ""
     text = data.decode("utf-8", "replace")
     got = _version_in(text)
-    if not got or (expected_version and got != expected_version):
+    def vt(v: str) -> tuple:
+        return tuple(int(x) for x in re.findall(r"\d+", v))
+    # (a newer one than the check saw — a release in between — is fine; an older or unreadable one isn't)
+    if not got or (expected_version and vt(got) < vt(expected_version)):
         return False, f"The downloaded file reports version '{got or '?'}', expected {expected_version}.", ""
     try:
         compile(text, str(target), "exec")
     except SyntaxError as e:
         return False, f"The downloaded file isn't valid Python (line {e.lineno}); nothing was changed.", ""
-    sig_state, sig_msg = verify_release(data, UPDATE_SCRIPT_NAME, list(signers or []))
+    sig_state, sig_msg = verify_release(data, UPDATE_SCRIPT_NAME, list(signers or []), ref)
     if signers and sig_state != "signed":
         return False, ("🔏 Not installed — this computer only accepts updates signed by a key it trusts.\n"
                        f"{sig_msg}\nNothing was changed. (Updates page › 🔏 Signed Updates… to change this.)"), ""
@@ -594,6 +611,10 @@ def install_update(expected_version: str, signers: list[str] | None = None) -> t
     except OSError as e:
         return False, f"Couldn't replace {target}: {e.strerror or e}", ""
     notes = update_installed_modules(text, target.parent)
+    if CFGBAK_JOB_BIN.exists():   # the copy the timers run: the new version too (its modules were just updated)
+        ok, err = install_job_script_copy(data)
+        if not ok:
+            notes.append(err)
     return True, (f"Updated {target.name} to {got}. {sig_msg}" + ("\n" + "\n".join(notes) if notes else "")), \
         str(backup)
 

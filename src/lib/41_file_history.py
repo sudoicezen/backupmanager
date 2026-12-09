@@ -55,6 +55,15 @@ def _fh_index_path() -> Path:
     return fh_dir() / "index.json"
 
 
+def fh_secret_path(path: str) -> bool:
+    """Passwords, logins, keys and root's private copies: never copied into the history (it lives in your home
+    folder and goes into config backups — a root-only secret would end up readable by your user)."""
+    p = str(path)
+    dirs = (BR_SECRET_DIR, CRED_DIR, ROOT_REP_DIR, WG_DIR, ROOT_SYNC_STATE_DIR, OUTBOX_BASE)
+    return any(p.startswith(str(d).rstrip("/") + "/") for d in dirs) or \
+        p.endswith((".pass", ".env", ".cred", ".key", ".repo", ".psk", ".rclone.conf"))
+
+
 def fh_load() -> dict:
     try:
         idx = json.loads(_fh_index_path().read_text())
@@ -63,6 +72,16 @@ def fh_load() -> dict:
     idx.setdefault("files", {})
     idx.setdefault("versions", [])
     vdir = fh_dir() / "v"
+    if any(fh_secret_path(v.get("path", "")) for v in idx["versions"]) or any(fh_secret_path(k) for k in idx["files"]):
+        # copies of secrets an older version kept: removed
+        for v in idx["versions"]:
+            if fh_secret_path(v.get("path", "")) and v.get("stored"):
+                with contextlib.suppress(OSError):
+                    (vdir / v["stored"]).unlink()
+        idx["versions"] = [v for v in idx["versions"] if not fh_secret_path(v.get("path", ""))]
+        idx["files"] = {k: r for k, r in idx["files"].items() if not fh_secret_path(k)}
+        with contextlib.suppress(Exception):
+            fh_save(idx)
     idx["versions"] = [v for v in idx["versions"] if v.get("stored") is None or (vdir / v["stored"]).exists()]
     return idx
 
@@ -186,6 +205,8 @@ def _fh_keep(path: str, why: str, new) -> str:
     if path.startswith(str(fh_dir()) + "/") or any(x in name for x in (".old-", ".hand-edited-", ".bak", ".tmp",
                                                                        ".restore-tmp")):
         return ""                 # copies of copies: no
+    if fh_secret_path(path):
+        return ""                 # secrets: never copied into your home folder
     data = fh_read(path)
     with FH_LOCK:
         idx = fh_load()

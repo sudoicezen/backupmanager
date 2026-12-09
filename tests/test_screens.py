@@ -358,7 +358,7 @@ def test_review2_tier1(tmp_path, monkeypatch):
     BM.send_notifications({}, "t", "x", discord=False, report=rep)
     assert rep["sent"] == 0
     dh = BM.disk_health_script({})
-    assert "BM_NOTIFY_STRICT=1" in dh and '"$(hostname)" >/dev/null 2>&1 && SENT=1' in dh
+    assert 'bm_outbox "🩺 Disk health problem on $(hostname)"' in dh and "SENT=1" in dh   # (handed to the outbox)
     # 5 + 6. redaction
     red = BM.Redactor(["backup", "hidden"])
     for leak in ("password2=SaltyS4lt", "secret_access_key = abcd1234", "RCLONE_CONFIG_NAS_PASS=s3cr3t",
@@ -740,7 +740,7 @@ def test_tier2_silent_failures(tmp_path, monkeypatch):
     # --- scripts
     assert BM.restic_literal("/m/Movie [1080p]*?.mkv") == "/m/Movie \\[1080p\\]\\*\\?.mkv"
     dh = BM.disk_health_script({})
-    assert dh.index("curl -fsS") < dh.index('echo "$SIG" > "$STATE/disk-health.sig"')
+    assert dh.index('bm_outbox "🩺') < dh.index('echo "$SIG" > "$STATE/disk-health.sig"')
     br = BM.br_script(_br_plan("p", "/r"))
     assert "RES_RC=3   # the snapshot was saved" in br
     rep = BM.rep_script({"name": "r", "fs": "btrfs", "source": "/data", "host": "h", "user": "u", "target": "/t",
@@ -1691,20 +1691,21 @@ def test_merged_backrest_alert_lists_every_destination(tmp_path):
     (bin_ / "restic").write_text("#!/bin/bash\ncase \"$RESTIC_REPOSITORY\" in /repos/r1) echo 'Fatal: repository "
                                  "is locked'; exit 1 ;; esac\n[ \"$1\" = backup ] && { echo 'Added to the repository:"
                                  " 1.5 MiB'; echo \"snapshot ab${RESTIC_REPOSITORY: -1}cd saved\"; }\nexit 0\n")
-    (bin_ / "curl").write_text(f"#!/bin/bash\nwhile [ $# -gt 0 ]; do [ \"$1\" = -d ] && printf '%s' \"$2\" "
-                               f">> {tmp_path}/sent; shift; done\n")
-    for f in ("restic", "curl"):
-        (bin_ / f).chmod(0o755)
+    box = tmp_path / "box"   # the alert goes into the outbox (your backupmanager sends it on)
+    box.mkdir()
+    t = t.replace(str(BM.outbox_dir()), str(box))
     (tmp_path / "s.sh").write_text(t)
+    for f in ("restic",):
+        (bin_ / f).chmod(0o755)
     (tmp_path / "tmp").mkdir()
     env = dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}", TMPDIR=str(tmp_path / "tmp"))
     r = subprocess.run(["bash", str(tmp_path / "s.sh")], env=env, capture_output=True, text=True, timeout=60)
     assert r.returncode == 1, r.stdout + r.stderr
-    sent = (tmp_path / "sent").read_text()
-    assert sent.count('"embeds"') == 1                              # one alert, not one per destination
-    msg = _json.loads(sent[sent.index("{"):])["embeds"][0]
-    assert "1 of 4 destinations" in msg["title"]
-    d = msg["description"]
+    notes = sorted(box.glob("*.json"))
+    assert len(notes) == 1                                          # one alert, not one per destination
+    msg = _json.loads(notes[0].read_text())
+    assert "1 of 4 destinations" in msg["title"] and msg["checkin"] == "fail"
+    d = msg["detail"]
     assert "✅ p0 → /repos/r0: snapshot ab0cd, added 1.5 MiB" in d and "✅ p2 → /repos/r2" in d
     assert "❌ p1 → /repos/r1: FAILED" in d and "repository is locked" in d
     assert "⏸ p3 → /repos/r3: switched off" in d
@@ -3358,7 +3359,8 @@ def _root_world(monkeypatch, tmp_path):
         return True, ""
     monkeypatch.setattr(BM, "_sudo_install_file", inst_file)
     monkeypatch.setattr(BM, "_sudo_install_bytes", inst_bytes)
-    monkeypatch.setattr(BM, "install_job_script_copy", lambda: (True, ""))
+    monkeypatch.setattr(BM, "install_job_script_copy", lambda *a: (True, ""))
+    monkeypatch.setattr(BM, "_OUTBOX_READY", [])   # (set up again in every test that installs root jobs)
     cron: list[str] = []
     monkeypatch.setattr(BM, "crontab_set_entry", lambda jid, line, root=False: (cron.append(line or ""), (True, ""))[1])
     return files, sudo_argv, cron
@@ -3386,10 +3388,13 @@ def test_root_never_runs_or_reads_your_files(monkeypatch, tmp_path):
     BM._remember_state(st)
     plan = dict(_br_plan("rootplan", "rest:https://alex:pw-123@nas:8000/alex/"), rclone_conf=str(conf),
                 check={"enabled": True}, drill={"enabled": True, "schedule": "*-*-15 04:10:00"},
-                pre_steps=[{"type": "command", "command": "true"}])
+                pre_steps=[{"type": "postgres", "container": "db", "folder": "/srv/dumps", "keep": 3},
+                           {"type": "sqlite", "path": "/srv/app/app.db", "folder": "/srv/dumps", "keep": 3},
+                           {"type": "vm", "vm": "web", "folder": "/srv/vm-defs", "mode": "snapshot"}])
     st["backrest_jobs"] = [plan]
     assert BM.install_br_job(plan, "pw")[0]
     assert BM.install_check("backrest", plan, st)[0]
+    assert BM.install_pre_hook("backrest", plan)[0]
     for fs in ("zfs", "btrfs"):
         rep = {"name": f"rep-{fs}", "fs": fs, "source": "tank/data" if fs == "zfs" else "/srv/data", "user": "me",
                "host": "nas", "port": 22, "key_file": str(key), "target": "backup/data", "schedule": "hourly",
@@ -3410,32 +3415,42 @@ def test_root_never_runs_or_reads_your_files(monkeypatch, tmp_path):
                  ".key", ".known_hosts", "disk-health", "rootsnap"):
         assert want in kinds, (want, kinds)
     assert all(home not in c for c in cron), cron
-    # lines that may name a file of yours: running something as you, or saying who you are
-    as_owner = _re.compile(r"bm_as_owner|bm_owner_(read|write|mkdir)|^\s*BM_OWNER_|^\s*MARKER_PIN_DIR=|"
-                           r"^\s*CFG = json\.loads\(")
+    # nothing root runs mentions your home folder at all (alerts go through the outbox) — the only exception: the
+    # outbox service, which runs as you (User=)
     bad = []
     for path, text in files.items():
         if path.endswith((".rclone.conf", ".key", ".known_hosts", ".repo", ".pass", ".env")):
             continue   # data copied for root, not something that runs
+        if path.endswith(".service") and f"\nUser={BM.os.getuid()}\n" in text and BM.os.getuid() != 0:
+            continue
         for line in text.splitlines():
-            if home in line and not as_owner.search(line):
+            if home in line:
                 bad.append(f"{path}: {line.strip()[:160]}")
-    assert not bad, "root uses a file in your home folder:\n" + "\n".join(bad)
-    for path, text in files.items():
-        if path.endswith((".service", ".timer")):
-            assert home not in text, (path, text)
-    # the drill's restic commands use root's files only (your paths are only in its 'send the alert as you' part)
+    assert not bad, "root uses something in your home folder:\n" + "\n".join(bad)
     drill = next(t for p, t in files.items() if p.endswith(".py"))
     cfg = json.loads(eval(_re.search(r"CFG = json\.loads\((.*)\)\n", drill).group(1)))
-    assert home not in json.dumps(cfg["dests"]) and "pw-123" not in json.dumps(cfg["dests"])
+    assert "pw-123" not in json.dumps(cfg["dests"])
     assert cfg["dests"][0]["show"] == "rest:https://nas:8000/alex/"
     assert any(x.startswith("RESTIC_REPOSITORY_FILE=") for x in cfg["dests"][0]["cmd"])
+    assert cfg["outbox"]["dir"] == str(BM.outbox_dir())
     # root's copies of the rclone config and of the login address were made
     assert files[str(BM.BR_SECRET_DIR / "rootplan.rclone.conf")] == conf.read_text()
     assert "pw-123" in files[str(BM.BR_SECRET_DIR / "rootplan.repo")]
+    # every root job alerts through the outbox — no webhook, no curl to Discord, nothing of yours run
     sync_text = files[str(BM.ROOT_LIB_DIR / "rclone-sync-rootsync.sh")]
-    assert 'bm_as_owner cat' in sync_text and 'ckin() { [[ -x' in sync_text and 'bm_as_owner "' in sync_text
-    assert "--proto =https" in sync_text
+    assert 'DISCORD_WEBHOOK=""' in sync_text and 'bm_outbox "$TITLE" "$COLOR" "$DETAIL"' in sync_text
+    assert 'ckin() { bm_outbox "" "" "" "$1"' in sync_text and f'MARKER_PIN_DIR="{BM.ROOT_MARKER_PIN_DIR}"' in sync_text
+    for path, text in files.items():
+        if path.startswith(str(BM.ROOT_LIB_DIR)) and path.endswith(".sh") and not path.endswith(".pre.sh") and \
+                "snap" not in path:
+            assert "bm_outbox" in text, path
+            assert "--notify" not in text and "bm_as_owner" not in text, path
+    # pre-steps root runs write into dump folders as the folder's owner
+    pre = files[str(BM.BR_SECRET_DIR / "rootplan.pre.sh")]
+    assert "bm_put \"$OUT\" \"$F.part\"" in pre and "> \"$F.part\"" not in pre and "bm_mkdir" in pre
+    # the outbox service runs as you; its path unit watches only root's outbox folder
+    units = {p: t for p, t in files.items() if "backupmanager-outbox" in p}
+    assert any(p.endswith(".path") and f"PathChanged={BM.outbox_dir()}" in t for p, t in units.items()), units
     # the scripts are valid bash, and the drill valid Python
     for path, text in files.items():
         if path.endswith(".sh"):
@@ -3650,3 +3665,98 @@ def test_review7_regressions(monkeypatch, tmp_path):
     st = {"backrest_jobs": [plan], "restic_jobs": [], "backup_jobs": [], "syncs": []}
     cmd = BM.restic_ctx_cmd(BM._br_drill_ctx(plan, plan), "unlock")
     assert BM._norm_repo(plan["uri"]) in BM.repos_of_command(st, cmd)
+
+
+def test_outbox_notes_are_sent_on_as_you(monkeypatch, tmp_path):
+    """Root's jobs leave a note in the outbox; the service that runs as you sends it on — to the job's own Discord
+    channel and the other services, not at all for a job set to 'off' — does the check-in, and never twice."""
+    import subprocess
+    monkeypatch.setattr(BM, "OUTBOX_BASE", tmp_path / "outbox")
+    monkeypatch.setattr(BM, "OUTBOX_SEEN", tmp_path / "seen.json")
+    box = BM.outbox_dir()
+    box.mkdir(parents=True)
+    sent, checkins = [], []
+    monkeypatch.setattr(BM, "send_notifications", lambda st, title, text, **k: (
+        sent.append((title, text, k.get("webhook"), k.get("extras"))), (k.get("report") or {}).update(sent=1), [])[2])
+    monkeypatch.setattr(BM, "checkin_send", lambda mode, src, name: checkins.append((mode, name)))
+    monkeypatch.setattr(BM, "channel_url", lambda name: f"https://discord.example/{name}")
+    st = {"backrest_jobs": [dict(_br_plan("plan-a", "/r"), alert="photos"),
+                            dict(_br_plan("plan-off", "/r2"), alert="off")],
+          "syncs": [], "replications": [], "notify": {"channels": ["photos"], "default_channel": "main"}}
+    for name in ("plan-a", "plan-off"):
+        sh = BM.outbox_bash("backrest", name, "Backrest plan")
+        r = subprocess.run(["bash", "-c", sh + f'\nbm_outbox "❌ {name} failed" 15158332 "details here" fail'],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+    notes = sorted(box.glob("*.json"))
+    assert len(notes) == 2 and oct(notes[0].stat().st_mode & 0o777) == "0o640"
+    assert BM.deliver_outbox(st) == 2
+    assert [s[0] for s in sent] == ["❌ plan-a failed"]            # the 'off' job: no alert …
+    assert sent[0][2] == "https://discord.example/photos"          # … the other one: its own channel
+    assert sorted(checkins) == [("fail", "plan-a"), ("fail", "plan-off")]   # (check-ins always)
+    assert BM.deliver_outbox(st) == 0 and len(sent) == 1           # never twice
+    # the drill script's alert lands in the outbox too
+    plan = dict(_br_plan("drilled", str(tmp_path / "repo")), maps=[])
+    py = BM.br_drill_script(plan)
+    ns = {"__name__": "drill"}
+    exec(compile(py.replace("sys.exit(main())", ""), "drill.py", "exec"), ns)
+    ns["alert"](["/repo"])
+    assert BM.deliver_outbox(st) == 1 and "Restore drill failed" in sent[-1][0]
+
+
+def test_root_prestep_writes_and_dirs(tmp_path):
+    """Dump steps write through bm_put / bm_in (as the folder's owner when root runs them), keep the newest N, and a
+    Btrfs snapshot folder that isn't root's own is refused."""
+    import subprocess
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "docker").write_text("#!/bin/sh\necho 'CREATE TABLE x;'\n")
+    (fake / "docker").chmod(0o755)
+    out = tmp_path / "dumps" / "new"
+    sh = BM.pre_hook_script([{"type": "postgres", "container": "db", "folder": str(out), "keep": 1}], "docker")
+    env = {**BM.os.environ, "PATH": f"{fake}:/usr/bin:/bin"}
+    for _ in range(2):
+        r = subprocess.run(["bash", "-c", sh], capture_output=True, text=True, env=env)
+        assert r.returncode == 0, r.stdout + r.stderr
+        import time as _t
+        _t.sleep(1.1)
+    dumps = sorted(out.glob("db-*.sql.gz"))
+    assert len(dumps) == 1 and not list(out.glob("*.part"))
+    # the Btrfs guard: your own folder, or a link, is refused (root works only in root's own folders)
+    mine = tmp_path / "snaps"
+    mine.mkdir()
+    (tmp_path / "link").symlink_to(mine)
+    for d in (mine, tmp_path / "link"):
+        r = subprocess.run(["bash", "-c", BM.ROOT_DIR_GUARD_BASH + f'\nbm_enter_root_dir "{d}" 700 || exit 7'],
+                           capture_output=True, text=True)
+        assert r.returncode == 7, (d, r.stdout)
+
+
+def test_marked_secrets_never_reach_argv_or_the_log(monkeypatch, tmp_path):
+    """Secrets marked with SECRET_MARK go through every path that used to put them on a command line or into the
+    activity log: the conftest guard fails the test if one shows up (real commands), the sudo capture below checks
+    the ones that are only built."""
+    from conftest import SECRET_MARK
+    _files, argv, _cron = _root_world(monkeypatch, tmp_path)
+    monkeypatch.setattr(BM.os, "geteuid", lambda: 1000)
+    uri = f"rest:https://alex:{SECRET_MARK}@nas:8000/alex/"
+    plan = dict(_br_plan("mk", uri), env={"AWS_SECRET_ACCESS_KEY": SECRET_MARK + "k"})
+    ctx = BM._br_drill_ctx(plan, plan)
+    for args in (("snapshots",), ("restore", "s1", "--target", "/t")):
+        assert SECRET_MARK not in " ".join(BM.restic_ctx_cmd({**ctx, "sudo": True}, *args))
+    assert SECRET_MARK not in json.dumps({k: v for k, v in ctx.items() if k not in ("repo_id", "br_job", "env")})
+    BM.measure_repo_size("backrest", plan)
+    BM.br_probe({**plan, "plan_id": "mk"}, SECRET_MARK)
+    BM.restic_key_op(uri, "/x.pass", "passwd", SECRET_MARK + "new", sudo=True, env=plan["env"])
+    BM.restic_key_op(uri, "/x.pass", "list", sudo=False, env=plan["env"])   # (runs restic for real: the guard checks)
+    BM.br_test_repo(dict(plan, uri="rclone:b2:bucket"))
+    st = {"backrest_jobs": [plan]}
+    rc = BM.dr_ctx(st, {"kind": "backrest", "job": "mk", "idx": 1}) if hasattr(BM, "dr_ctx") else None
+    if rc:
+        assert SECRET_MARK not in " ".join(BM.restic_ctx_cmd(rc, "snapshots"))
+    assert not [a for a in argv if SECRET_MARK in " ".join(a)], argv
+    BM.log_activity("Security", f"Password changed for {uri}", f"detail {uri}")
+    assert SECRET_MARK not in BM.ACTIVITY_LOG.read_text()
+    # secrets are never copied into the file history
+    assert BM.fh_secret_path(str(BM.BR_SECRET_DIR / "mk.pass")) and BM.fh_secret_path("/etc/x/y.cred")
+    assert not BM.fh_secret_path(str(BM.HOME / ".bashrc"))

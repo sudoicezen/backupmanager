@@ -98,9 +98,7 @@ def disk_health_units(script: Path) -> tuple[str, str]:
 def disk_health_script(state: dict) -> str:
     return f"""#!/usr/bin/env bash
 # backupmanager: daily disk health check (SMART, ZFS, Btrfs) — alerts when something changes
-{owner_bash()}
-WEBHOOK={default_webhook_bash(root=True)}   # the default Discord channel (🔔 Notifications), read as you
-{bm_tag_bash("Disk health", "SMART, ZFS & Btrfs")}
+{outbox_bash("disk-health", "", "Disk health")}
 STATE=/var/lib/backupmanager; mkdir -p "$STATE"
 MSG=()
 for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{{print $1}}'); do
@@ -135,25 +133,12 @@ SIG=$(printf '%s\\n' "${{MSG[@]}}" | md5sum | cut -c1-12)
 [ "$SIG" = "$(cat "$STATE/disk-health.sig" 2>/dev/null)" ] && exit 0      # already reported
 TEXT=$(printf '%s\\n' "${{MSG[@]}}" | head -c 1800)
 SENT=0
-# email / ntfy / other services set up on the Notifications page (as you, like every other alert)
-# exit 0 only when at least one of them really got it (none set up, all failed or no backupmanager: not sent)
-bm_as_owner env BM_CHECKIN=0 BM_NOTIFY_STRICT=1 {shlex.quote(_dh_py())} {shlex.quote(str(CFGBAK_JOB_BIN))} --notify \\
-    "🩺 Disk health problem on $(hostname)" 15158332 "$TEXT" "Disk health" "$(hostname)" >/dev/null 2>&1 && SENT=1
-if [ -n "$WEBHOOK" ]; then
-    P=$(python3 -c 'import json,sys; print(json.dumps({{"embeds":[{{"title":"🩺 Disk health problem on '"$(hostname)"'","description":sys.stdin.buffer.read().decode("utf-8","replace"),"color":15158332}}]}}))' <<< "$TEXT")
-    curl -fsS --proto =https --proto-redir =https -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$P")" "$WEBHOOK" >/dev/null && SENT=1
-fi
-# remembered only once it really went out: a network or Discord outage today means it's sent again tomorrow
+# handed to your backupmanager (📮 outbox): it sends it on as you — Discord and the other services — and keeps
+# trying for two days if they can't be reached
+bm_outbox "🩺 Disk health problem on $(hostname)" 15158332 "$TEXT" && [ -n "$(ls -A "$BM_OUTBOX" 2>/dev/null)" ] && SENT=1
+# remembered once it's handed over (not handed over — no outbox yet: tried again tomorrow)
 if [ "$SENT" = 1 ]; then echo "$SIG" > "$STATE/disk-health.sig"; else printf '%s\\n' "${{MSG[@]}}"; exit 1; fi
 """
-
-
-def _dh_user() -> str:
-    return getpass_user()
-
-
-def _dh_py() -> str:
-    return str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3"
 
 
 # =========================================================================================

@@ -72,6 +72,22 @@ to run or restore their backups.
 - **Guide, don't own:** generate plain scripts/units/cron lines the user can read and run without the app.
 - User-facing text: plain words, short, beginner-friendly; explain the idea before the command.
 
+## Root and secrets (the owner chose this design — keep it)
+
+- **Root jobs are sealed.** Anything root runs on a schedule (Backrest plans + checks + drills, root-cron syncs,
+  replication, snapshot schedules, disk health) never runs, reads or writes anything under your home folder at run
+  time — not even by switching to your user. Everything it needs is copied into root-owned places when the job is
+  saved (`br_ensure_root_files`, `install_root_rclone_config`, `install_rep_root_files`, root marker records).
+- **Alerts from root go through the 📮 outbox** (`src/lib/28_outbox.py`): `bm_outbox` writes a note into
+  `/var/lib/backupmanager/outbox/<uid>/` (root-owned, your group may read); a system service with `User=<you>`
+  (started by a path unit) runs `--deliver-outbox` and sends it on, honouring the job's alert setting.
+- Root writing into a folder that isn't root's (dump folders) does it as that folder's owner (`bm_in`/`bm_put`);
+  root deleting snapshots works only inside a root-owned folder it `cd -P`'d into (`ROOT_DIR_GUARD_BASH`).
+- **Secrets never on a command line** (`ps`, sudo's log) or in the activity log: use `restic_env_run`,
+  `RESTIC_REPOSITORY_FILE`, env vars / stdin. Never copied into file history (`fh_secret_path`).
+- Tests enforce this: `test_root_never_runs_or_reads_your_files` (no home path in any root script/unit) and the
+  autouse `SECRET_MARK` guard in `tests/conftest.py` (no marked secret in any command a test starts).
+
 ## UI patterns (Textual)
 
 - Forms: `FormModal(title, fields, ok_label, variant, validate)`; fields are dicts (`input`, `select`,

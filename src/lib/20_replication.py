@@ -17,7 +17,6 @@ def rep_script(job: dict, user: str | None = None) -> str:
            "-o", f"UserKnownHostsFile={known}", "-o", "StrictHostKeyChecking=accept-new",
            "-o", "IdentitiesOnly=yes", f"{job['user']}@{job['host']}"]
     rs = "sudo -n " if job.get("remote_sudo") else ""
-    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3"
     head = f"""#!/usr/bin/env bash
 # backupmanager: replicate {job['fs']} {job['source']} → {job['user']}@{job['host']}:{job['target']}
 # Runs as root (zfs/btrfs send need it); talks to the other machine with root's copy of {user}'s SSH key. Plain script —
@@ -28,14 +27,13 @@ SRC={q(job['source'])}
 DST={q(job['target'])}
 KEEP={int(job.get('keep', 7))}
 NOW={REP_PREFIX}-$(date +%Y%m%d-%H%M%S)
-{owner_bash()}
+{outbox_bash("replication", job['name'], "Replication")}
 SNAP_MADE=""
 fail() {{
     echo "REPLICATION FAILED: $*"
     # (ZFS) the snapshot this run made never got there: removed, so failed runs don't pile up and pin deleted data
     [ -n "$SNAP_MADE" ] && zfs destroy "$SNAP_MADE" >/dev/null 2>&1
-    [ -f {q(str(CFGBAK_JOB_BIN))} ] && bm_as_owner env BM_DISCORD=1 {q(py)} {q(str(CFGBAK_JOB_BIN))} --notify \\
-        "❌ Replication {job['name']} failed on $(hostname)" 15158332 "$*" "Replication" {q(job['name'])} >/dev/null 2>&1
+    bm_outbox "❌ Replication {job['name']} failed on $(hostname)" 15158332 "$*"   # sent on as you (📮 outbox)
     exit 1
 }}
 echo "=== $(date) — replicating $SRC to {job['host']}:$DST"
@@ -63,8 +61,10 @@ zfs list -H -t snapshot -o name -s creation -d 1 "$SRC" | grep "@{REP_PREFIX}-" 
 """
     else:
         body = f"""SNAPDIR="$(dirname "$SRC")/.{REP_PREFIX}-$(basename "$SRC")"
-mkdir -p "$SNAPDIR"
-btrfs subvolume snapshot -r "$SRC" "$SNAPDIR/$NOW" >/dev/null || fail "couldn't snapshot $SRC"
+{ROOT_DIR_GUARD_BASH}
+# root's own folder, worked in by name only (./…): nothing in a folder your user owns can aim its deletes elsewhere
+bm_enter_root_dir "$SNAPDIR" 700 || fail "can't use $SNAPDIR safely"
+btrfs subvolume snapshot -r "$SRC" "./$NOW" >/dev/null || fail "couldn't snapshot $SRC"
 sync
 # the newest snapshot that is on BOTH machines and was received completely (a run that failed or was killed
 # can leave one here that never got there, or a half-received one there; using either as the base breaks every
@@ -72,31 +72,31 @@ sync
 # quoted for the other machine's shell (sh, dash, bash…: plain single quotes); ~/x is relative to its home anyway
 RDST="$DST"; case "$RDST" in "~") RDST=. ;; "~/"*) RDST="${{RDST:2}}" ;; esac
 QDST="'$RDST'"   # (a target can't contain quotes or spaces: the form refuses them)
-OKLIST="$SNAPDIR/.sent-ok"
+OKLIST="./.sent-ok"
 cleanup_failed() {{
     "${{R[@]}}" "{rs}btrfs subvolume delete $QDST/$NOW" >/dev/null 2>&1
-    btrfs subvolume delete "$SNAPDIR/$NOW" >/dev/null 2>&1
+    btrfs subvolume delete "./$NOW" >/dev/null 2>&1
 }}
 THERE=$("${{R[@]}}" "ls -1 $QDST" 2>/dev/null | grep "^{REP_PREFIX}-")
-PREV=$(ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" | sort | grep -v "^$NOW$" | grep -Fxf <(printf '%s\\n' "$THERE") |
+PREV=$(ls -1 . | grep "^{REP_PREFIX}-" | sort | grep -v "^$NOW$" | grep -Fxf <(printf '%s\\n' "$THERE") |
        {{ if [ -f "$OKLIST" ]; then grep -Fxf "$OKLIST"; else cat; fi; }} | tail -1)
 if [ -n "$PREV" ]; then
     echo "incremental: $PREV → $NOW"
-    if ! btrfs send -q -p "$SNAPDIR/$PREV" "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST"; then
+    if ! btrfs send -q -p "./$PREV" "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST"; then
         # the base there may be damaged (a half-received copy from an older version): once more, as a full copy
         echo "incremental failed - trying a full copy of $NOW instead"
         "${{R[@]}}" "{rs}btrfs subvolume delete $QDST/$NOW" >/dev/null 2>&1
-        btrfs send -q "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}
+        btrfs send -q "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}
     fi
 else
     echo "full copy of $NOW"
-    btrfs send -q "$SNAPDIR/$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}
+    btrfs send -q "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}
 fi
 echo "$NOW" >> "$OKLIST"
-ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" | sort | head -n -"$KEEP" | \\
-    while read -r s; do btrfs subvolume delete -c "$SNAPDIR/$s" >/dev/null; done
+ls -1 . | grep "^{REP_PREFIX}-" | sort | head -n -"$KEEP" | \\
+    while read -r s; do [ -L "./$s" ] || btrfs subvolume delete -c "./$s" >/dev/null; done
 # forget the ones pruned here
-if ls -1 "$SNAPDIR" | grep "^{REP_PREFIX}-" > "$OKLIST.new"; then
+if ls -1 . | grep "^{REP_PREFIX}-" > "$OKLIST.new"; then
     grep -Fxf "$OKLIST.new" "$OKLIST" > "$OKLIST.tmp"; mv -f "$OKLIST.tmp" "$OKLIST"
 fi
 rm -f "$OKLIST.new"
@@ -157,6 +157,7 @@ def install_replication(job: dict) -> tuple[bool, str]:
     ok, err = install_rep_root_files(job)
     if not ok:
         return False, err
+    install_outbox()   # its alerts are sent on by your backupmanager (📮 outbox)
     steps = [(rep_script(job), script, "0700"),
              (f"[Unit]\nDescription=backupmanager: replicate {job['source']} to {job['host']}\n"
               "After=network-online.target\nWants=network-online.target\n\n"

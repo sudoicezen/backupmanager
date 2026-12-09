@@ -55,6 +55,13 @@ def uninstall_plan(state: dict) -> dict:
     for j in state.get("replications", []):
         b = rep_unit_base(j)
         root_units.update({f"{b}.timer", f"{b}.service"})
+        root_files.update(str(x) for x in rep_root_files(j))   # root's copies of your SSH key and known_hosts
+    ob = f"{OUTBOX_UNIT}-{os.getuid()}"   # the 📮 outbox: its units and root's folder of notes for you
+    if Path(f"/etc/systemd/system/{ob}.path").exists():
+        root_units.update({f"{ob}.path", f"{ob}.service"})
+        root_files.update({f"/etc/systemd/system/{ob}.path", f"/etc/systemd/system/{ob}.service"})
+    if outbox_dir().exists():
+        root_files.add(str(outbox_dir()))
     for j in state.get("pbs_jobs", []):
         b = pbs_unit_base(j)
         user_units.update({f"{b}.timer", f"{b}.service"})
@@ -76,7 +83,10 @@ def uninstall_plan(state: dict) -> dict:
                 kept.append(f"{f}: a backupmanager block there has no end line — remove it by hand (from the line "
                             f"'{b}')")
     keep = ["Every backup, repository, archive and snapshot — wherever they are",
-            "rclone's remotes (~/.config/rclone/rclone.conf) and your SSH keys",
+            "rclone's remotes (~/.config/rclone/rclone.conf) and your SSH keys (root's copies of them for "
+            "replication ARE removed)",
+            "Passwords and logins in /etc/backupmanager (Backrest plans, network shares): needed to open those "
+            "backups — remove that folder yourself when you're sure",
             "Lines in /etc/fstab (your disk / share mounts) — they're ordinary system settings",
             f"Logs in {SCRIPTS_DIR / 'logs'}", "Anything on other machines (rest-server, replicas, the lab)", *kept]
     return {"user_units": sorted(user_units), "root_units": sorted(root_units),

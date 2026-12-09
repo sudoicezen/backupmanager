@@ -11,17 +11,12 @@ DISCORD_LEVELS_FILE = CONFIG_DIR / "discord-levels"   # read by the backup scrip
 DISCORD_LEVELS = ("error", "warning", "success")
 
 
-def discord_levels_bash(color_var: str, root: bool = False) -> str:
-    """Bash for a notify function: return early when this kind of message is switched off for Discord. root=True:
-    your settings file is read as you (bm_as_owner), never by root."""
+def discord_levels_bash(color_var: str) -> str:
+    """Bash for a notify function: return early when this kind of message is switched off for Discord."""
     f = shlex.quote(str(DISCORD_LEVELS_FILE))
-    if root:
-        test = f'_L=$(bm_as_owner cat {f} 2>/dev/null) && ! grep -qw "$_LVL" <<< "$_L"'
-    else:
-        test = f'[ -f {f} ] && ! grep -qw "$_LVL" {f}'
     return (f'case "{color_var}" in 3066993) _LVL=success ;; 15105570|16753920|16776960) _LVL=warning ;; '
             f'*) _LVL=error ;; esac\n'
-            f'    if {test}; then return 0; fi   # discord-levels')
+            f'    if [ -f {f} ] && ! grep -qw "$_LVL" {f}; then return 0; fi   # discord-levels')
 
 
 def write_discord_levels(levels: list[str]) -> None:
@@ -54,8 +49,7 @@ def regenerate_br_scripts_for_levels(state: dict) -> int:
     n = 0
     for job in state.get("backrest_jobs", []):
         rc, t = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")], timeout=10)
-        if rc == 0 and ("discord-levels" not in t or "bm-stale-unlock" not in t or "bm-checkin" not in t
-                         or "bm-dest-results" not in t or "bm_as_owner" not in t):
+        if rc == 0 and ("bm-stale-unlock" not in t or "bm-dest-results" not in t or "bm_outbox" not in t):
             ok, _m = install_br_job(job, None)
             n += ok
     return n
@@ -110,9 +104,13 @@ def save_notify_secrets(d: dict) -> None:
 
 def send_notifications(state: dict, title: str, text: str, ok: bool = False, discord: bool = True,
                        is_success_event: bool = False, source: str = "", detail: str = "",
-                       report: dict | None = None) -> list[str]:
+                       report: dict | None = None, webhook: str | None = None, color: int | None = None,
+                       extras: bool = True) -> list[str]:
     """Send to every configured channel. Returns what went wrong (empty = all fine). 'source' names the part of
-    backupmanager that's reporting (shown as the sender / subject prefix). report["sent"] = how many arrived."""
+    backupmanager that's reporting (shown as the sender / subject prefix). report["sent"] = how many arrived.
+    webhook: the Discord channel to use (None = the default one); color: the Discord colour (else red / green);
+    extras=False: Discord only (a job set to send there only). A success goes to the other services only when
+    'on success' is set there — to Discord it goes, as the scripts' own messages always did."""
     report = report if report is not None else {}
     report["sent"] = 0
     source = source or "backupmanager"
@@ -121,21 +119,27 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
     import urllib.request
     cfg, sec = notify_cfg(state), notify_secrets()
     if is_success_event and not cfg.get("on_success"):
-        return []
+        if webhook is None:
+            return []
+        extras = False   # (a job's own success message: Discord only, like its script would have sent it)
     errors = []
+    hook = default_webhook(state) if webhook is None else webhook
 
     def post(url: str, data: bytes, headers: dict) -> None:
         req = urllib.request.Request(url, data=data, headers={"User-Agent": "backupmanager", **headers})
         urllib.request.urlopen(req, timeout=20).read()
         report["sent"] += 1
 
-    if discord and default_webhook(state):
+    if discord and hook and hook.startswith("https://"):
         try:
-            post(default_webhook(state), json.dumps(tag_payload(
-                {"embeds": [{"title": title, "description": text[:3800], "color": COLOR_OK if ok else 15158332}]},
+            post(hook, json.dumps(tag_payload(
+                {"embeds": [{"title": title, "description": text[:3800],
+                             "color": color if color is not None else (COLOR_OK if ok else 15158332)}]},
                 source, detail)).encode(), {"Content-Type": "application/json"})
         except Exception as e:
             errors.append(f"Discord: {e}")
+    if not extras:
+        return errors
     if cfg.get("ntfy_url"):
         try:
             h = {"Title": tagged.encode("ascii", "ignore").decode().strip() or "backupmanager",
@@ -162,12 +166,14 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
             m["From"] = cfg.get("email_from") or cfg.get("smtp_user") or f"backupmanager@{socket.gethostname()}"
             m.set_content(f"From: {source} · {detail}\n\n{text}")
             port = int(cfg.get("smtp_port") or 587)
-            if cfg.get("smtp_security") == "ssl":
-                srv = smtplib.SMTP_SSL(cfg["smtp_host"], port, timeout=30)
+            import ssl
+            tls = ssl.create_default_context()   # the server's certificate is checked (else anyone in between
+            if cfg.get("smtp_security") == "ssl":   # could read the login)
+                srv = smtplib.SMTP_SSL(cfg["smtp_host"], port, timeout=30, context=tls)
             else:
                 srv = smtplib.SMTP(cfg["smtp_host"], port, timeout=30)
                 if cfg.get("smtp_security") == "starttls":
-                    srv.starttls()
+                    srv.starttls(context=tls)
             if cfg.get("smtp_user"):
                 srv.login(cfg["smtp_user"], sec.get("smtp_pass", ""))
             srv.send_message(m)
@@ -348,11 +354,10 @@ def checkin_send(mode: str, source: str, name: str) -> None:
         pass
 
 
-def checkin_bash(source: str, name_expr: str, root: bool = False) -> str:  # name_expr: the job's name
-    """Bash for scripts that report results themselves (syncs, Backrest plans): ckin ok|fail. root=True: a script
-    root runs starts the helper as you (bm_as_owner) — it's your file, so it never runs with root's rights."""
-    run = "bm_as_owner " if root else ""
-    return (f'ckin() {{ [[ -x "{CHECKIN_BIN}" ]] && ( {run}"{CHECKIN_BIN}" "$1" "{_bash_dq(source)}" '
+def checkin_bash(source: str, name_expr: str) -> str:  # name_expr: the job's name (quoted for bash here)
+    """Bash for your scripts that report results themselves (syncs): ckin ok|fail. (Root's jobs check in through
+    the 📮 outbox.)"""
+    return (f'ckin() {{ [[ -x "{CHECKIN_BIN}" ]] && ( "{CHECKIN_BIN}" "$1" "{_bash_dq(source)}" '
             f'"{_bash_dq(name_expr)}" >/dev/null 2>&1 & ); return 0; }}   # bm-checkin')
 
 

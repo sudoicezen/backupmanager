@@ -398,7 +398,7 @@ BR_DRILL_PY = r'''#!/usr/bin/env python3
 # backupmanager: restore drill for Backrest plan @@TITLE@@ (runs as root). Generated: change the drill in
 # backupmanager, not here. Restores a few random files from the newest backup in every destination into a temporary
 # folder and compares each with the live file. A plain script (Python's standard library only): it works without
-# backupmanager, and it never runs anything of your user's as root (an alert is sent as you).
+# backupmanager, and it never touches anything of your user's (an alert goes into the outbox for you to send on).
 import hashlib, json, os, random, re, shutil, socket, subprocess, sys, tempfile, time
 CFG = json.loads(@@CFG@@)
 
@@ -500,16 +500,23 @@ def one(d):
 
 
 def alert(failed):
-    """Sent as you (never as root): backupmanager passes it to Discord and your other services."""
-    o = CFG["owner"]
-    if not os.path.isfile(o["bin"]) or not shutil.which("setpriv"):
+    """A note in the 📮 outbox (root-owned, readable by your group only): your backupmanager sends it on as you."""
+    o = CFG["outbox"]
+    if not os.path.isdir(o["dir"]) or os.path.islink(o["dir"]):
         return
     host = socket.gethostname()
-    run(["setpriv", f"--reuid={o['uid']}", f"--regid={o['gid']}", "--init-groups", "--", "env",
-         f"HOME={o['home']}", f"USER={o['name']}", f"LOGNAME={o['name']}", "BM_DISCORD=1", "BM_CHECKIN=0",
-         o["py"], o["bin"], "--notify", f"❌ Restore drill failed — {CFG['title']} on {host}", "15158332",
-         "Couldn't restore correctly from: " + ", ".join(failed) + ". See the drill log.", "Restore drill",
-         f"{CFG['name']} on {host}"], 120)
+    note = {"title": f"❌ Restore drill failed — {CFG['title']} on {host}", "color": "15158332",
+            "detail": "Couldn't restore correctly from: " + ", ".join(failed) + ". See the drill log.",
+            "checkin": "", "kind": "drill", "job": CFG["name"], "source": "Restore drill", "time": str(int(time.time()))}
+    f = os.path.join(o["dir"], f"{time.time_ns()}-{os.getpid()}-{random.randint(0, 99999)}")
+    try:
+        with open(f + ".tmp", "w") as fh:
+            json.dump(note, fh)
+        os.chmod(f + ".tmp", 0o640)
+        os.chown(f + ".tmp", -1, o["gid"])
+        os.replace(f + ".tmp", f + ".json")
+    except OSError:
+        pass
 
 
 def main():
@@ -545,20 +552,13 @@ sys.exit(main())
 
 def br_drill_script(plan: dict) -> str:
     """The drill a Backrest plan's timer runs as root: a root-owned script with everything it needs written into it
-    (its restic commands use root's own password, login and rclone files). It never runs your copy of backupmanager
-    or your Python as root — a file your user can change would let anything running as you become root."""
-    import pwd
+    (its restic commands use root's own password, login and rclone files). It never touches anything of yours: a
+    failure goes into the 📮 outbox, and your backupmanager sends the alert on as you."""
     _job, ctxs = _drill_ctxs({"backrest_jobs": [plan]}, "backrest", plan["name"])
-    try:
-        pw = pwd.getpwuid(os.getuid())
-        name, home = pw.pw_name, pw.pw_dir
-    except KeyError:
-        name, home = getpass_user(), str(HOME)
     cfg = {"title": plan.get("plan_id") or plan["name"], "name": plan["name"], "n_files": 20, "max_mb": 200,
            "dests": [{"show": c["repo"], "cmd": restic_ctx_cmd({**c, "sudo": False}), "filter": c.get("filter", []),
                       "maps": c.get("maps") or []} for c in ctxs],
-           "owner": {"uid": os.getuid(), "gid": os.getgid(), "name": name, "home": home,
-                     "py": str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3", "bin": str(CFGBAK_JOB_BIN)}}
+           "outbox": {"dir": str(outbox_dir()), "gid": os.getgid()}}
     return BR_DRILL_PY.replace("@@TITLE@@", re.sub(r"[\r\n]", " ", cfg["title"])).replace(
         "@@CFG@@", repr(json.dumps(cfg)))
 
@@ -580,6 +580,7 @@ def install_drill_timer(kind: str, job: dict) -> tuple[bool, str]:
         # root's own drill script, run by the system's python3 (-I: nothing from the folder or your settings)
         drill_py = ROOT_LIB_DIR / f"{base}.py"
         br_ensure_root_files(job)
+        install_outbox()
         ok, err = _sudo_install_file(br_drill_script(job), drill_py, "0700")
         if not ok:
             return False, f"Couldn't install {drill_py}: {err}"

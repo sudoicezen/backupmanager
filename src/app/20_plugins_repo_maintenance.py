@@ -719,17 +719,31 @@
                 save_state(self.state)
                 self.set_status(("✅ " if ok else "❌ ") + msg)
                 return
-            ok, err = install_job_script_copy()
-            if not ok:
-                self.set_status(f"❌ {err}")
-                return
-            py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
             log_dir = BR_LOG_DIR if kind == "backrest" else (RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind))
-            inner = shlex.join([py, str(CFGBAK_JOB_BIN), "--restore-drill", kind, job["name"]])
+            if kind == "backrest":
+                # root runs the plan's own root-owned drill script with the system's python3 — never your copy of
+                # backupmanager or your Python (anything running as you could change those)
+                if not self._prime_sudo():
+                    return
+                br_ensure_root_files(job)
+                install_outbox()
+                drill_py = ROOT_LIB_DIR / f"{drill_unit_base(kind, job)}.py"
+                ok, err = _sudo_install_file(br_drill_script(job), drill_py, "0700")
+                if not ok:
+                    self.set_status(f"❌ Couldn't install {drill_py}: {err}")
+                    return
+                inner = shlex.join([root_python(), "-I", str(drill_py)])
+            else:
+                ok, err = install_job_script_copy()
+                if not ok:
+                    self.set_status(f"❌ {err}")
+                    return
+                py = str(VENV_PYTHON) if VENV_PYTHON.exists() else (shutil.which("python3") or sys.executable)
+                inner = shlex.join([py, str(CFGBAK_JOB_BIN), "--restore-drill", kind, job["name"]])
             line = (f"mkdir -p {shlex.quote(str(log_dir))} && {inner} 2>&1 | tee "
                     f"{shlex.quote(str(log_dir))}/drill-{job_stem(kind, job)}-$(date +%Y-%m-%d_%H-%M-%S).log; "
                     "exit ${PIPESTATUS[0]}")
-            cmd = (["sudo", "-n", "env", f"HOME={HOME}", "bash", "-c", line] if kind == "backrest" else ["bash", "-c", line])
+            cmd = (["sudo", "-n", "bash", "-c", line] if kind == "backrest" else ["bash", "-c", line])
             self._check_run(f"🧪 Restore drill — {job.get('plan_id') or job['name']}", cmd, Path(tempfile.gettempdir()),
                             "no-log-for-drills", "restored correctly")
 

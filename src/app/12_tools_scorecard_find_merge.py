@@ -191,6 +191,7 @@
                 self._result("🔔 Disk health alerts", True, "The daily check is off.")
                 self._dh_refresh(prompt=False)
                 return
+            install_outbox()   # its alerts are sent on by your backupmanager (📮 outbox)
             ok, err = _sudo_install_file(disk_health_script(self.state), script, "0700")
             svc, tmr = disk_health_units(script)
             ok2, _ = _sudo_install_file(svc, Path(f"/etc/systemd/system/{DISK_HEALTH_UNIT}.service"), "0644")

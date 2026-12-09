@@ -547,27 +547,39 @@ DEST="{_bash_dq(job['dest_dir'])}"
 PREFIX="auto-{slug}-"
 KEEP={keep}
 MAX_DAYS={days}
-mkdir -p "$DEST" || exit 1
+{ROOT_DIR_GUARD_BASH}
+bm_enter_root_dir "$DEST" 755 || exit 1   # from here on: names inside it only (./…), never a path through others' folders
 if [[ "$1" != "--prune-only" ]]; then
     NAME="${{PREFIX}}$(date +%Y-%m-%d_%H%M%S)"
-    btrfs subvolume snapshot -r "$SRC" "$DEST/$NAME" || {{ echo "Snapshot of $SRC failed"; exit 1; }}
+    btrfs subvolume snapshot -r "$SRC" "./$NAME" || {{ echo "Snapshot of $SRC failed"; exit 1; }}
 fi
 NOW=$(date +%s)
 # names carry the timestamp, so sorting by name = oldest first
 SNAPS=()
 while IFS= read -r L; do
     [[ "$L" =~ ^"$PREFIX"[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}_[0-9]{{6}}$ ]] && SNAPS+=("$L")
-done < <(find "$DEST" -mindepth 1 -maxdepth 1 -name "${{PREFIX}}*" -printf '%f\\n' | sort)
+done < <(find . -mindepth 1 -maxdepth 1 -type d -name "${{PREFIX}}*" -printf '%f\\n' | sort)
 N=${{#SNAPS[@]}}
 for (( i=0; i<N-1; i++ )); do
     S="${{SNAPS[$i]}}"
     TS="${{S#"$PREFIX"}}"
     C=$(date -d "${{TS%_*}} ${{TS:11:2}}:${{TS:13:2}}:${{TS:15:2}}" +%s 2>/dev/null || echo "$NOW")
     if (( N - i > KEEP )) || (( MAX_DAYS > 0 && NOW - C > MAX_DAYS * 86400 )); then
-        btrfs subvolume delete "$DEST/$S"
+        [[ -L "./$S" ]] || btrfs subvolume delete "./$S"
     fi
 done
 """
+
+
+ROOT_DIR_GUARD_BASH = r"""bm_enter_root_dir() {   # bm_enter_root_dir DIR MODE: work only inside a folder that only root can change
+    [[ -L "$1" ]] && { echo "$1 is a link — refusing to work through it"; return 1; }
+    mkdir -p -m "$2" -- "$1" || return 1
+    cd -P -- "$1" || return 1
+    # (a folder your user owns, or one others may write to, could hold links that aim root's deletes elsewhere)
+    [[ "$(stat -c %u .)" == 0 ]] || { echo "$1 isn't root's own folder — make it root's (sudo chown root: $1) or pick another"; return 1; }
+    chmod go-w . 2>/dev/null
+    [[ -z "$(find . -maxdepth 0 -perm /022)" ]] || { echo "others may write in $1 — refusing"; return 1; }
+}"""
 
 
 def generate_snapshot_job(job: dict) -> tuple[bool, str]:

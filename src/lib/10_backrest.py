@@ -371,7 +371,6 @@ def br_script(job: dict) -> str:
        KEEP=({keep})
        PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
-    webhook = job_webhook_bash(_NOTIFY_STATE, job, root=True)   # the channel's private file, read as you at run time
     backup_cmd = ('if [ "$REAL" = 1 ]; then\n'
                   '        restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
                   '"${BFLAGS[@]}" "${PATHS[@]}"   # real folders (bm-realpaths)\n'
@@ -397,22 +396,11 @@ use_dest() {{   # the repository, password and settings of destination N
   esac
 }}
 :   # (rclone configs in your home folder are used through root's own copies — nothing of yours is changed)
-{owner_bash()}
-WEBHOOK={webhook}
-{bm_tag_bash("Backrest plan (restic)", job['name'])}
-{checkin_bash("Backrest plan", job['name'], root=True)}
-notify() {{   # notify TITLE COLOR [DETAIL]
-    case "$2" in 3066993) ckin ok ;; 15158332) ckin fail ;; esac
-    [ -z "$WEBHOOK" ] && return 0
-    {discord_levels_bash("$2", root=True)}
-    command -v curl >/dev/null 2>&1 || return 0
-    local T="$1 - restic plan {job['name']} on $(hostname)" P
-    if command -v python3 >/dev/null 2>&1; then
-        P=$(python3 -c 'import json,sys; print(json.dumps({{"embeds": [{{"title": sys.argv[1], "color": int(sys.argv[2]), "description": sys.argv[3][-3500:]}}]}}))' "$T" "$2" "${{3:-}}")
-    else
-        P="{{\\"embeds\\":[{{\\"title\\":\\"$T\\",\\"color\\":$2}}]}}"
-    fi
-    curl -s --proto =https --proto-redir =https -m 20 -H 'Content-Type: application/json' -X POST "$WEBHOOK" -d "$(bm_tag "$P")" >/dev/null 2>&1
+{outbox_bash("backrest", job['name'], "Backrest plan")}
+notify() {{   # notify TITLE COLOR [DETAIL]: your backupmanager sends it on (📮 outbox — nothing of yours runs as root)
+    local C=""
+    case "$2" in 3066993) C=ok ;; 15158332) C=fail ;; esac
+    bm_outbox "$1 - restic plan {job['name']} on $(hostname)" "$2" "${{3:-}}" "$C"
 }}
 notify_discord() {{ notify "$@"; }}   # used by the pre-backup steps
 repo_show() {{   # the repository without a password in it (rest:https://user:pw@host/x → rest:https://host/x)
@@ -594,6 +582,10 @@ def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     """Root files: secrets (0600), script, service, timer — and the drill script, which has the plan's destinations
     written into it. Needs cached sudo."""
     ok, msg = _install_br_job(job, password)
+    if ok:
+        oko, err = install_outbox()   # its messages are sent on by your backupmanager (📮 outbox)
+        if not oko:
+            msg += f"\n⚠️ Alerts from it can't be sent on yet: {err}"
     if ok and job.get("drill"):
         install_drill_timer("backrest", job)
     return ok, msg
@@ -795,6 +787,11 @@ _ACT_AREAS = {"mounts": "Mount", "syncs": "Sync job", "restic_jobs": "Restic job
               "backrest_jobs": "Backrest job", "ssh_hosts": "SSH host", "clonezilla_locations": "Clonezilla location"}
 
 
+def _strip_logins(text: str) -> str:
+    """scheme://user:password@host → scheme://host, anywhere in a text (also inside rest:https://…)."""
+    return re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)[^/@\s]{1,200}@", r"\1", text or "")
+
+
 def log_activity(area: str, what: str, detail: str = "", links: list[dict] | None = None,
                  merge_secs: int = 0) -> None:
     """Add one line to the activity log. links: [{"type": "trash"|"fw"|"file"|"state", "path": ..., ...}].
@@ -802,6 +799,8 @@ def log_activity(area: str, what: str, detail: str = "", links: list[dict] | Non
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         lines = ACTIVITY_LOG.read_text().splitlines() if ACTIVITY_LOG.exists() else []
+        # a repository address with its login (rest:https://user:pw@…) never goes into the log
+        what, detail = _strip_logins(what), _strip_logins(detail)
         rec = {"t": time.time(), "area": area, "what": what, "detail": detail[:4000], "links": links or []}
         if merge_secs and lines:
             try:

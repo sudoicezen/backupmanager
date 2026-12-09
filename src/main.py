@@ -87,6 +87,7 @@ if __name__ == "__main__":
         BR_LOG_DIR = HOME / "var-log-backupmanager"       # root folders: inside the demo home too
         BR_SECRET_DIR = HOME / "etc-backupmanager"
         ROOT_LIB_DIR = HOME / "usr-local-lib-backupmanager"
+        OUTBOX_BASE = HOME / "var-lib-backupmanager-outbox"
         demo_seed()
         install_demo_fakes()
         if "--screenshots" in sys.argv[1:]:
@@ -131,6 +132,9 @@ if __name__ == "__main__":
                                                                     + [""])[0]), None)
         if _m:
             ai_auto_explain(_st, f"{_m['name']} is down", ai_monitor_context(_m))
+        sys.exit(0)
+    if "--deliver-outbox" in sys.argv[1:]:   # the outbox service (runs as you): send on what root's jobs reported
+        deliver_outbox(load_state())
         sys.exit(0)
     if "--health-alerts" in sys.argv[1:]:
         sys.exit(run_health_alerts())

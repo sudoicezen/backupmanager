@@ -510,9 +510,10 @@
                 log.append("✅ passphrase changed" + (" and tested" if ok else " (⚠️ the test with it failed)"))
             else:
                 ctx = self._engine_ctx("kopia", job, idx)
-                env = {**os.environ, **ctx.get("envd", {})}
-                res = subprocess.run(["kopia", "repository", "change-password", "--new-password", new],
-                                     capture_output=True, text=True, env=env, timeout=600)
+                # the new password through the environment (KOPIA_NEW_PASSWORD), never on the command line
+                env = {**os.environ, **ctx.get("envd", {}), "KOPIA_NEW_PASSWORD": new}
+                res = subprocess.run(["kopia", "repository", "change-password"],
+                                     capture_output=True, text=True, env=env, timeout=600, stdin=subprocess.DEVNULL)
                 if res.returncode != 0:
                     return done(False, f"kopia couldn't change it — nothing changed:\n{(res.stderr or '')[-400:]}")
                 log.append("✅ password changed")
@@ -524,7 +525,7 @@
                     subprocess.run(["sudo", "-n", "cp", "-p", str(f2), f"{f2}.old-{stamp}"], capture_output=True)
                     ok2, err2 = _sudo_install_bytes((new + "\n").encode(), f2, 0o600)
                     log.append(f"✅ password file updated: {f2}" if ok2 else f"❌ {f2}: {err2}")
-                log_activity("Security", f"Password changed for {r['repo']} ({job_title(kind, job)})")
+                log_activity("Security", f"Password changed for {_no_login(r['repo'])} ({job_title(kind, job)})")
                 return done(True, (f"New password for {r['repo']}:\n\n    {new}\n\nSave it NOW (password manager or "
                                    "paper).\n" if show else f"{r['repo']} now uses your new password.\n") +
                             (f"{len(plans)} migrated plan(s) on this repository use it now. " if len(plans) > 1 else "") +
@@ -554,7 +555,7 @@
                 fh.write(new + "\n")
             log.append(f"✅ password file updated: {target}" + (f" (its own now — {', '.join(shared)} keep(s) {pf})"
                                                                 if shared else ""))
-            log_activity("Security", f"Password changed for {r['repo']} ({job_title(kind, job)})")
+            log_activity("Security", f"Password changed for {_no_login(r['repo'])} ({job_title(kind, job)})")
             done(True, (f"New password for {r['repo']}:\n\n    {new}\n\nSave it NOW (password manager or paper) — "
                         "the old one no longer opens this repository.\n" if show else
                         f"{r['repo']} now uses your new password.\n") +

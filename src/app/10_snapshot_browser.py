@@ -12,7 +12,7 @@
         if len(dests) == 1:
             then(self._restic_ctx_for_br(job))
             return
-        self._menu_fns(title, [(f"{n}. {d.get('plan_id', '?')} → {d['uri']}   —   {dest_kind_label(d['uri'])[0]}",
+        self._menu_fns(title, [(f"{n}. {d.get('plan_id', '?')} → {_no_login(d['uri'])}   —   {dest_kind_label(d['uri'])[0]}",
                                 (lambda d=d: then(self._restic_ctx_for_br({**job, **d, "maps": d.get("maps") or
                                                                             job.get("maps") or []}))))
                                for n, d in enumerate(dests, 1)])

@@ -90,3 +90,28 @@ def pytest_terminal_summary(terminalreporter):
         st = terminalreporter.stats
         print(f"\n::notice title=screen tests::{len(st.get('passed', []))} passed, "
               f"{len(st.get('failed', []))} failed, {len(st.get('error', []))} errors")
+
+
+# Secrets in tests carry this mark. Whatever a test does, no command it starts may have one on its command line
+# (`ps` shows it to every user, sudo writes it to its log), and none may reach the activity log.
+SECRET_MARK = "bmS3cr3tMark"
+
+
+@pytest.fixture(autouse=True)
+def _no_secret_leaves_by_argv_or_log(monkeypatch):
+    import subprocess
+    leaked: list[str] = []
+    orig = subprocess.Popen.__init__
+
+    def init(self, args, *a, **k):
+        flat = " ".join(map(str, args)) if isinstance(args, (list, tuple)) else str(args)
+        if SECRET_MARK in flat:
+            leaked.append(flat[:300])
+        return orig(self, args, *a, **k)
+    monkeypatch.setattr(subprocess.Popen, "__init__", init)
+    yield leaked
+    mod = sys.modules.get("bm_under_test")
+    log = getattr(mod, "ACTIVITY_LOG", None) if mod else None
+    if log is not None and Path(log).exists():
+        assert SECRET_MARK not in Path(log).read_text(), "a secret reached the activity log"
+    assert not leaked, "a secret was put on a command line:\n" + "\n".join(leaked)

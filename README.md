@@ -365,6 +365,37 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.94
+**A new design for everything that runs as root**, so the root and secrets problems can't keep coming back.
+- **Root jobs are sealed.** Backrest plans with their checks and drills, root-scheduled syncs, replication,
+  snapshot schedules and the disk health check never touch your home folder while they run. Everything they need
+  is copied into root's own folders when you save the job.
+- **📮 Alerts from root jobs go through an outbox.** A root job only leaves a short note in a folder that only
+  root can write to and only your group can read.
+  - A small service that runs as you sends it on the moment it arrives. It goes to Discord and your other
+    services, as the job's alert setting says: its own channel, or nothing for jobs set to "off".
+  - The service also does the check-in.
+  - Your webhook addresses and tokens never leave your user.
+  - Root-scheduled syncs and drills now reach email, ntfy, Gotify and the rest too, not only Discord.
+- **Pre-backup steps run by root** (database dumps, VM definitions) write into your folders as you, and a database
+  file given through a link is refused.
+- **Btrfs snapshot schedules and Btrfs replication** only work inside a folder that only root can change, so a
+  link put in their folder can't redirect a delete.
+- **"Run drill now" for a Backrest plan** runs the plan's root-owned drill script, never your copy of backupmanager.
+- **Secrets:**
+  - The recovery rehearsal no longer puts a rest-server login on a command line.
+  - kopia's new password goes through the environment.
+  - Logins are stripped from the activity log.
+  - Passwords and keys are never copied into your file history (copies an older version kept are removed).
+- **Email alerts check the mail server's certificate.**
+- **Smaller fixes:** PBS alerts reach Discord; OS alerts no longer create a check-in that stays failed; uninstall
+  removes root's copies of your SSH keys and the outbox.
+- **Tests:** every root script and unit is checked for any mention of your home folder, and every command any test
+  starts is checked for marked secrets on its command line.
+
+After updating, run **🩺 Setup Doctor › 🔄 Rewrite All Job Files** once and enter your sudo password. It sets up
+the outbox and rewrites the root jobs. Root jobs rewritten by it send their alerts through the outbox.
+
 ### 2026.12.09.93
 Fixes for mistakes in the last two releases (found by the seventh review):
 - **Autostart (Fedora / RHEL):** it could be rewritten to run `python3 /etc/bashrc`, because a line from the rest of

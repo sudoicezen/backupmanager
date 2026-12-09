@@ -92,7 +92,7 @@ if [[ -n "$WEBHOOK" ]]; then
     curl -fsS --proto =https --proto-redir =https -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" "$WEBHOOK" >/dev/null
 fi
 # ntfy / Gotify / email too (whatever is set up under Notifications)
-@@EXTRAS@@[[ -f "@@BMBIN@@" ]] && "@@BMPY@@" "@@BMBIN@@" --notify "🚨 OS alert on $HOST" 15158332 "$TEXT" "OS error alerts" "$HOST" >/dev/null 2>&1
+@@EXTRAS@@[[ -f "@@BMBIN@@" ]] && BM_CHECKIN=0 "@@BMPY@@" "@@BMBIN@@" --notify "🚨 OS alert on $HOST" 15158332 "$TEXT" "OS error alerts" "$HOST" >/dev/null 2>&1
 exit 0
 """
 
@@ -279,23 +279,22 @@ def job_webhook(state: dict, job: dict) -> str:
     return channel_url(job_channel(state, job))
 
 
-def job_webhook_bash(state: dict, job: dict, root: bool = False) -> str:
-    """For a generated script: reads the channel's URL from its private file when the script runs. root=True: a
-    script root runs reads it as you (bm_as_owner, from owner_bash) — never as root, or a link put in its place
-    would hand root's files to the webhook sender."""
+def job_webhook_bash(state: dict, job: dict) -> str:
+    """For a generated script (one of yours — root's jobs use the 📮 outbox): reads the channel's URL from its
+    private file when the script runs."""
     a = (job.get("alert") or "").strip()
     if a == "off":
         return '""'
     f = channel_file(a) if a and a in discord_channels(state) else DEFAULT_CHANNEL_FILE
-    return f'"$({"bm_as_owner " if root else ""}cat {shlex.quote(str(f))} 2>/dev/null)"'
+    return f'"$(cat {shlex.quote(str(f))} 2>/dev/null)"'
 
 
 def default_webhook(state: dict | None = None) -> str:
     return channel_url(default_channel(state))
 
 
-def default_webhook_bash(root: bool = False) -> str:
-    return f'"$({"bm_as_owner " if root else ""}cat {shlex.quote(str(DEFAULT_CHANNEL_FILE))} 2>/dev/null)"'
+def default_webhook_bash() -> str:
+    return f'"$(cat {shlex.quote(str(DEFAULT_CHANNEL_FILE))} 2>/dev/null)"'
 
 
 def job_extras(state: dict, job: dict) -> bool:
@@ -432,6 +431,7 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
             n += ok
         dh = ROOT_LIB_DIR / f"{DISK_HEALTH_UNIT}.sh"
         if subprocess.run(["sudo", "-n", "test", "-f", str(dh)], capture_output=True).returncode == 0:
+            install_outbox()
             ok, _m = _sudo_install_file(disk_health_script(state), dh, "0700")
             n += ok
     else:

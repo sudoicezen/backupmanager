@@ -859,14 +859,13 @@ def dr_ctx(state: dict, src: dict) -> dict | None:
         if not job:
             return None
         d = br_dests(job)[min(idx, len(br_dests(job))) - 1]
-        env = dict(d.get("env") or {})
-        if d.get("rclone_conf"):
-            env["RCLONE_CONFIG"] = br_rclone_conf(d)
-        env["RESTIC_CACHE_DIR"] = str(BR_CACHE_DIR)
-        return {"kind": "restic", "repo": d["uri"], "pass_file": str(BR_SECRET_DIR / d["name"]) + ".pass", "sudo": True,
-                "env": env, "env_file": str(BR_SECRET_DIR / d["name"]) + ".env", "flags": list(d.get("repo_flags") or []),
-                "filter": (["--host", d["host"]] if d.get("host") else []) + (["--tag", d["tags"][0]] if d.get("tags") else []),
-                "maps": d.get("maps") or job.get("maps") or [], "name": d["name"], "label": f"{job['plan_id']} (Backrest)"}
+        # root's own files (rclone copy, the address with its login): nothing secret on the command line
+        with contextlib.suppress(Exception):
+            br_ensure_root_files(d)   # (a plan from an older version: root's copies first)
+        ctx = _br_drill_ctx(d, job)
+        ctx.update(sudo=True, maps=d.get("maps") or job.get("maps") or [], name=d["name"],
+                   label=f"{job['plan_id']} (Backrest)")
+        return ctx
     if kind == "restic":
         job = next((j for j in state.get("restic_jobs", []) if j["name"] == name), None)
         if not job:

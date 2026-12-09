@@ -724,6 +724,7 @@ ROOT_SYNC_STATE_DIR = Path("/var/lib/backupmanager/root-sync")
 
 
 ROOT_RCLONE_CONFIG = ROOT_SYNC_STATE_DIR / "rclone.conf"
+ROOT_MARKER_PIN_DIR = ROOT_SYNC_STATE_DIR / "sync-markers"   # root-cron syncs' .sync marker records (readable by all)
 
 
 def root_safe_dir(d: str) -> bool:
@@ -865,6 +866,7 @@ def _owner_vals() -> dict[str, str]:
 
 
 def render_sync_script(state: dict, job: dict) -> str:
+    root = job.get("trigger") == "cron-root"
     rclone_bin = shutil.which("rclone")
     tool_dirs = [str(Path(b).parent) for b in (rclone_bin, shutil.which("inotifywait"), shutil.which("flock")) if b]
     if job.get("trigger") == "cron-root":
@@ -878,10 +880,12 @@ def render_sync_script(state: dict, job: dict) -> str:
         "TOOL": "rsync" if job.get("tool") == "rsync" else "rclone",
         "WATCH": sync_watch_sides(job),
         "BISYNC_EXTRA": '"--compare" "size,checksum" "--download-hash"' if job.get("download_hash") else "",
-        "WEBHOOK": job_webhook_bash(state, job, root=job.get("trigger") == "cron-root"),
-        # Root cron jobs run as root, whose settings aren't yours: they send to Discord only.
-        "EXTRAS": (notify_hook_line(job_extras(state, job), checkin=False)
-                   if job.get("trigger") != "cron-root" and job_extras(state, job) else ":   # (off for this job)"),
+        # root's jobs never read your settings: every message goes into the 📮 outbox and your backupmanager sends
+        # it on as you (to Discord and the other services, as the job's alert setting says)
+        "WEBHOOK": '""' if root else job_webhook_bash(state, job),
+        "EXTRAS": ('bm_outbox "$TITLE" "$COLOR" "$DETAIL"' if root else
+                   notify_hook_line(job_extras(state, job), checkin=False) if job_extras(state, job)
+                   else ":   # (off for this job)"),
         "LOG_DIR": str(sync_run_dirs(job)["log"]),
         "LOCK_DIR": str(sync_run_dirs(job)["lock"]),
         "STATUS_DIR": str(sync_run_dirs(job)["status"]),
@@ -898,12 +902,15 @@ def render_sync_script(state: dict, job: dict) -> str:
         "PATH": extra_path or "/usr/bin",
         "PRE_HOOK": str(pre_hook_path("sync", job)),   # root cron: a root-owned file (never one your user can edit)
         "RESUME_BASH": RESUME_BASH,
-        "CHECKIN_FN": checkin_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
-                                   job.get("label") or job["id"], root=job.get("trigger") == "cron-root"),
-        "OWNER_FN": owner_bash(),
+        "CHECKIN_FN": ('ckin() { bm_outbox "" "" "" "$1"; return 0; }   # bm-checkin (sent on by the outbox)' if root
+                       else checkin_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
+                                         job.get("label") or job["id"])),
+        "OWNER_FN": (outbox_bash("sync", job["id"], "rsync job" if job.get("tool") == "rsync" else "Sync job")
+                     if root else ":"),
         **_owner_vals(),
     }
-    out = SYNC_SCRIPT_TEMPLATE.replace("@@MARKER_FUNCS@@", marker_check_bash()).replace(
+    # root's runs keep their .sync marker records in root's own folder (never in yours)
+    out = SYNC_SCRIPT_TEMPLATE.replace("@@MARKER_FUNCS@@", marker_check_bash(ROOT_MARKER_PIN_DIR if root else None)).replace(
         "@@BMTAG@@", bm_tag_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
@@ -1109,6 +1116,8 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
                 return False, f"Couldn't give root its own copy of the rclone config: {err}"
             notes.append("root uses its own copy of your rclone config — after changing a remote, save this job "
                          "again to copy it over")
+        copy_pins_for_root([job["source"], *sync_dests(job)])   # root keeps its own .sync marker records
+        install_outbox()   # its messages are sent on by your backupmanager (📮 outbox)
         ok, err = _sudo_install_bytes(content.encode(), script, 0o755)
         if not ok:
             return False, f"Couldn't install {script} as root: {err}"

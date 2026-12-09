@@ -27,6 +27,7 @@ lib/25_help_texts.py	# --- PER-PAGE HELP (❓ Help button / F1) ---
 lib/26_session_long_jobs.py	# --- LOCAL OR REMOTE SESSION (shown in the top bar) ---
 lib/27_prebackup_steps.py	# --- PRE-BACKUP STEPS (database dumps…) and REPOSITORY CHECKS ---
 lib/28_notifications_health.py	# --- NOTIFICATIONS (Discord, ntfy, Gotify, email), BACKUP HEALTH, REPOSITORY SIZES ---
+lib/28_outbox.py	# --- 📮 OUTBOX: what root's jobs have to say, sent on by you ---
 lib/29_scorecard_ransomware.py	# --- 🛟 RECOVERY SCORECARD (3-2-1) & UNPROTECTED-DATA FINDER ---
 lib/30_disk_health_schedule.py	# --- 🩺 DISK HEALTH: SMART, scrubs and a daily check with alerts ---
 lib/31_all_backups.py	# --- 📋 ALL MY BACKUPS: every job of every kind in one table ---

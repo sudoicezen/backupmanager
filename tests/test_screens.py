@@ -1905,12 +1905,14 @@ async def test_lab_build_button_builds(bm):
         await close_popups(app, pilot)
         app._switch_to_view("view-lab")
         await pilot.pause(0.3)
+        await close_popups(app, pilot)          # a start-up notice can pop up late on a slow machine
         btn = app.query_one("#btn-lab-up", bm.Button)
         assert btn.display                                               # pinned, not hidden in ≡ Actions
         for pid, bid in (("view-lab", "btn-lab-info"), ("view-lab", "btn-lab-down"), ("view-uptime", "btn-up-start"),
                          ("view-findfile", "btn-ff-stop")):
             assert not app._needs_row_pick(pid, app.query_one(f"#{bid}", bm.Button)), bid
         assert not app._needs_row_pick("view-lab", btn)
+        await close_popups(app, pilot)
         await pilot.click("#btn-lab-up")
         await pilot.pause(0.5)
         assert isinstance(app.screen, bm.FormModal), type(app.screen)

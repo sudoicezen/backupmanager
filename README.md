@@ -361,6 +361,12 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.74
+- **Merging jobs keeps "Always unlock".** If either job had 🔁 Always unlock on, the merged job has it too (the merge summary says so). Before, only the kept job's setting survived.
+- **Always unlock now reaches every destination:** restic destinations that get *copies* of the first one's snapshots are unlocked before the copy, and merged Backrest plans unlock each repository just before backing it up (before, only the first).
+- **🔓 Unlock now on a merged Backrest plan** unlocks all of its repositories, and the "is it busy?" check looks at all of them.
+- Backrest plans pick up the change after 🔄 Apply to All Jobs Now; restic jobs update on their own.
+
 ### 2026.12.08.73
 
 - **You choose where database dumps go.** 🔍 Detect databases now asks, for each database you tick, which

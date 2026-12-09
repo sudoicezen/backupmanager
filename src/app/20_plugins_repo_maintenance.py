@@ -660,7 +660,7 @@
                               f"{q(env + ['borg', 'info'])} >/dev/null 2>&1 && echo 'The repository opens fine now.' "
                               "|| echo 'borg info still fails — see the error above.'"]
             else:
-                ctxs = [self._restic_ctx_for_br(job)] if kind == "backrest" else \
+                ctxs = [self._restic_ctx_for_br(d) for d in br_dests(job)] if kind == "backrest" else \
                     [self._restic_ctx_for_job(job, i) for i in range(1, len(restic_repos(job)) + 1)]
                 extra = ["--remove-all"] if v["action"] == "all" else []
                 for ctx in ctxs:

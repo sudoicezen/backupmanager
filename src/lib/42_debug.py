@@ -350,6 +350,9 @@ def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, 
                                                               else f"  ('{a['name']}'s rules)"),
               "Pre-backup steps: both jobs' steps, each database dumped once per run.",
               "Notifications and limits: '" + a["name"] + "'s settings."]
+    if (a.get("limits") or {}).get("auto_unlock") or (b.get("limits") or {}).get("auto_unlock"):
+        lines.append("Always unlock: on — stale locks are removed on every destination before it's backed up"
+                     + ("" if (a.get("limits") or {}).get("auto_unlock") else f" ('{b['name']}' had it on)") + ".")
     if kind == "tar" and (a.get("compression") != b.get("compression")):
         lines.append(f"Compression: '{a['name']}'s ({a.get('compression', 'zstd')}) from now on — old archives keep "
                      "theirs and still restore.")
@@ -383,6 +386,16 @@ def merge_jobs(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind:
         if _step_key(st) not in have:
             a.setdefault("pre_steps", []).append(st)
             have.add(_step_key(st))
+    merge_auto_unlock(a, b)
+
+
+def merge_auto_unlock(a: dict, b: dict) -> bool:
+    """'Always unlock' was on for the job folded in: keep it on for the merged job (now for every destination).
+    True when that turned it on."""
+    if (b.get("limits") or {}).get("auto_unlock") and not (a.get("limits") or {}).get("auto_unlock"):
+        a.setdefault("limits", {})["auto_unlock"] = True
+        return True
+    return False
 
 
 def sync_merge_candidates(state: dict) -> list[dict]:
@@ -524,6 +537,8 @@ def merge_group_plan(g: dict, sched_rule: str, excl_mode: str) -> tuple[dict, li
         notes.append("each destination keeps its own repository, password, tags, excludes and retention")
     elif excl_mode == "common" and len({tuple(sorted(_excl(j))) for j in jobs}) > 1:
         notes.append("exclude rules: only those every job had (so nothing is skipped that one of them backed up)")
+    if any((j.get("limits") or {}).get("auto_unlock") for j in jobs):
+        notes.append("always unlock: on — stale locks removed on every destination before it's backed up")
     return keep, others, sched, notes
 
 

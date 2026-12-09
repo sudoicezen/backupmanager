@@ -41,7 +41,7 @@ def limits_script(kind: str, lim: dict, job: dict | None = None) -> str:
     unlock = bool(lim.get("auto_unlock"))
     if kind == "restic" and (up or down or unlock):
         lines += ['restic() {',
-                  '    if [[ "$1" == backup && "${BM_UNLOCKED:-}" != "$RESTIC_REPOSITORY" ]]; then   # always unlock' if unlock
+                  RESTIC_UNLOCK_IF if unlock
                   else '    if false; then',
                   '        BM_UNLOCKED="$RESTIC_REPOSITORY"',
                   '        log_line "Removing stale locks on $RESTIC_REPOSITORY (restic unlock)…"',
@@ -52,10 +52,8 @@ def limits_script(kind: str, lim: dict, job: dict | None = None) -> str:
     if kind == "backrest":
         if up or down:
             lines.append('restic() { command restic $BM_RESTIC_FLAGS "$@"; }')
-        if unlock:   # sourced just before the backup starts, with the plan's repository settings loaded
-            rflags = " ".join(shlex.quote(f) for f in (job or {}).get("repo_flags", []))
-            lines += ['echo "$(date): removing stale locks (restic unlock)…"   # always unlock',
-                      f'command restic {rflags} unlock 2>&1 | tail -n 3']
+        # always unlock: the plan's script unlocks each destination itself, just before backing it up
+        # (the .unlock flag file) — this file is sourced once, with only the first destination loaded
     if kind == "borg" and (up or unlock):
         rl = f"--upload-ratelimit {up} " if up else ""
         lines += ['borg() {']
@@ -66,6 +64,27 @@ def limits_script(kind: str, lim: dict, job: dict | None = None) -> str:
                       '    fi']
         lines += [f'    command borg {rl}"$@"', '}']
     return "\n".join(lines) + "\n"
+
+
+# the restic() wrapper's test: before each destination's backup — and its 'restic copy' (a destination that gets
+# copies of the first one's snapshots) — remove stale locks, once per repository
+RESTIC_UNLOCK_IF = ('    if [[ ( "$1" == backup || "$1" == copy ) && "${BM_UNLOCKED:-}" != "$RESTIC_REPOSITORY" ]]; '
+                    'then   # always unlock')
+_OLD_RESTIC_UNLOCK_IF = '    if [[ "$1" == backup && "${BM_UNLOCKED:-}" != "$RESTIC_REPOSITORY" ]]; then   # always unlock'
+
+
+def upgrade_unlock_limits() -> int:
+    """Existing limits files: 'always unlock' also before a restic copy (destinations that get copies)."""
+    n = 0
+    for f in HOOKS_DIR.glob("*.limits.sh") if HOOKS_DIR.is_dir() else []:
+        try:
+            t = f.read_text()
+        except OSError:
+            continue
+        if _OLD_RESTIC_UNLOCK_IF in t:
+            f.write_text(t.replace(_OLD_RESTIC_UNLOCK_IF, RESTIC_UNLOCK_IF))
+            n += 1
+    return n
 
 
 def install_limits(kind: str, job: dict) -> tuple[bool, str]:

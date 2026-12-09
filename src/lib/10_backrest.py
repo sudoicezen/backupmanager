@@ -450,6 +450,7 @@ for D in $(seq 0 $((NDEST - 1))); do
         echo "    switched off in backupmanager (✏️ Edit) — skipped"
         echo "⏸ $WHERE: switched off, skipped" >> "$RES"; exit 0
     fi
+{stale_unlock_bash(str(unlock_flag_path("backrest", job)), 'restic "${FLAGS[@]}"', "    ")}
     DLOG="$RES.d$D"
     {{ {backup_cmd}
     }} 2>&1 | tee "$DLOG"

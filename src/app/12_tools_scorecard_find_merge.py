@@ -942,12 +942,15 @@
             keep["schedule"] = schedule or keep.get("schedule", "")
             # one of them ran on its schedule: the merged plan does too (a paused duplicate mustn't pause all)
             keep["timer_enabled"] = bool(keep.get("timer_enabled", True) or other.get("timer_enabled", True))
+            unlock_on = merge_auto_unlock(keep, other)
             ok, msg = install_br_job(keep, None)
             if not ok:
                 keep.clear()
                 keep.update(before)
                 install_br_job(keep, None)
                 return False, msg
+            if unlock_on:
+                install_limits("backrest", keep)
             br_unschedule(other)
             self.state["backrest_jobs"].remove(other)
             return True, ""
@@ -968,6 +971,8 @@
             return False, msg
         if keep.get("pre_steps"):
             install_pre_hook(kind, keep)
+        if (keep.get("limits") or {}).get("auto_unlock") and not (before.get("limits") or {}).get("auto_unlock"):
+            install_limits(kind, keep)   # 'always unlock' came with the job folded in: flag file + restic() wrapper
         pool.remove(other)
         if kind == "restic":
             remove_restic_job_files(other["name"], other)

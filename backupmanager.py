@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.08.73"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.08.74"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3433,6 +3433,7 @@ for D in $(seq 0 $((NDEST - 1))); do
         echo "    switched off in backupmanager (✏️ Edit) — skipped"
         echo "⏸ $WHERE: switched off, skipped" >> "$RES"; exit 0
     fi
+{stale_unlock_bash(str(unlock_flag_path("backrest", job)), 'restic "${FLAGS[@]}"', "    ")}
     DLOG="$RES.d$D"
     {{ {backup_cmd}
     }} 2>&1 | tee "$DLOG"
@@ -20105,7 +20106,7 @@ def limits_script(kind: str, lim: dict, job: dict | None = None) -> str:
     unlock = bool(lim.get("auto_unlock"))
     if kind == "restic" and (up or down or unlock):
         lines += ['restic() {',
-                  '    if [[ "$1" == backup && "${BM_UNLOCKED:-}" != "$RESTIC_REPOSITORY" ]]; then   # always unlock' if unlock
+                  RESTIC_UNLOCK_IF if unlock
                   else '    if false; then',
                   '        BM_UNLOCKED="$RESTIC_REPOSITORY"',
                   '        log_line "Removing stale locks on $RESTIC_REPOSITORY (restic unlock)…"',
@@ -20116,10 +20117,8 @@ def limits_script(kind: str, lim: dict, job: dict | None = None) -> str:
     if kind == "backrest":
         if up or down:
             lines.append('restic() { command restic $BM_RESTIC_FLAGS "$@"; }')
-        if unlock:   # sourced just before the backup starts, with the plan's repository settings loaded
-            rflags = " ".join(shlex.quote(f) for f in (job or {}).get("repo_flags", []))
-            lines += ['echo "$(date): removing stale locks (restic unlock)…"   # always unlock',
-                      f'command restic {rflags} unlock 2>&1 | tail -n 3']
+        # always unlock: the plan's script unlocks each destination itself, just before backing it up
+        # (the .unlock flag file) — this file is sourced once, with only the first destination loaded
     if kind == "borg" and (up or unlock):
         rl = f"--upload-ratelimit {up} " if up else ""
         lines += ['borg() {']
@@ -20130,6 +20129,27 @@ def limits_script(kind: str, lim: dict, job: dict | None = None) -> str:
                       '    fi']
         lines += [f'    command borg {rl}"$@"', '}']
     return "\n".join(lines) + "\n"
+
+
+# the restic() wrapper's test: before each destination's backup — and its 'restic copy' (a destination that gets
+# copies of the first one's snapshots) — remove stale locks, once per repository
+RESTIC_UNLOCK_IF = ('    if [[ ( "$1" == backup || "$1" == copy ) && "${BM_UNLOCKED:-}" != "$RESTIC_REPOSITORY" ]]; '
+                    'then   # always unlock')
+_OLD_RESTIC_UNLOCK_IF = '    if [[ "$1" == backup && "${BM_UNLOCKED:-}" != "$RESTIC_REPOSITORY" ]]; then   # always unlock'
+
+
+def upgrade_unlock_limits() -> int:
+    """Existing limits files: 'always unlock' also before a restic copy (destinations that get copies)."""
+    n = 0
+    for f in HOOKS_DIR.glob("*.limits.sh") if HOOKS_DIR.is_dir() else []:
+        try:
+            t = f.read_text()
+        except OSError:
+            continue
+        if _OLD_RESTIC_UNLOCK_IF in t:
+            f.write_text(t.replace(_OLD_RESTIC_UNLOCK_IF, RESTIC_UNLOCK_IF))
+            n += 1
+    return n
 
 
 def install_limits(kind: str, job: dict) -> tuple[bool, str]:
@@ -21943,7 +21963,7 @@ def _norm_repo(r: str) -> str:
 
 def job_repo_set(state: dict, kind: str, job: dict) -> set[str]:
     if kind == "backrest":
-        return {_norm_repo(job.get("uri", ""))} - {""}
+        return {_norm_repo(d.get("uri", "")) for d in [job] + list(job.get("merged_plans") or [])} - {""}
     return {_norm_repo(r["repo"]) for r in restic_repos(job)} - {""}
 
 
@@ -25913,6 +25933,9 @@ def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, 
                                                               else f"  ('{a['name']}'s rules)"),
               "Pre-backup steps: both jobs' steps, each database dumped once per run.",
               "Notifications and limits: '" + a["name"] + "'s settings."]
+    if (a.get("limits") or {}).get("auto_unlock") or (b.get("limits") or {}).get("auto_unlock"):
+        lines.append("Always unlock: on — stale locks are removed on every destination before it's backed up"
+                     + ("" if (a.get("limits") or {}).get("auto_unlock") else f" ('{b['name']}' had it on)") + ".")
     if kind == "tar" and (a.get("compression") != b.get("compression")):
         lines.append(f"Compression: '{a['name']}'s ({a.get('compression', 'zstd')}) from now on — old archives keep "
                      "theirs and still restore.")
@@ -25946,6 +25969,16 @@ def merge_jobs(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind:
         if _step_key(st) not in have:
             a.setdefault("pre_steps", []).append(st)
             have.add(_step_key(st))
+    merge_auto_unlock(a, b)
+
+
+def merge_auto_unlock(a: dict, b: dict) -> bool:
+    """'Always unlock' was on for the job folded in: keep it on for the merged job (now for every destination).
+    True when that turned it on."""
+    if (b.get("limits") or {}).get("auto_unlock") and not (a.get("limits") or {}).get("auto_unlock"):
+        a.setdefault("limits", {})["auto_unlock"] = True
+        return True
+    return False
 
 
 def sync_merge_candidates(state: dict) -> list[dict]:
@@ -26087,6 +26120,8 @@ def merge_group_plan(g: dict, sched_rule: str, excl_mode: str) -> tuple[dict, li
         notes.append("each destination keeps its own repository, password, tags, excludes and retention")
     elif excl_mode == "common" and len({tuple(sorted(_excl(j))) for j in jobs}) > 1:
         notes.append("exclude rules: only those every job had (so nothing is skipped that one of them backed up)")
+    if any((j.get("limits") or {}).get("auto_unlock") for j in jobs):
+        notes.append("always unlock: on — stale locks removed on every destination before it's backed up")
     return keep, others, sched, notes
 
 
@@ -28567,6 +28602,7 @@ class BackupManagerApp(App):
         threading.Thread(target=add_pre_hook_to_scripts, daemon=True).start()
         threading.Thread(target=add_discord_levels_to_scripts, daemon=True).start()
         threading.Thread(target=add_stale_unlock_to_scripts, daemon=True).start()
+        threading.Thread(target=upgrade_unlock_limits, daemon=True).start()
         self.set_timer(3.0, self._br_conf_startup_check)
         self.set_timer(5.0, self._cfgbak_orphan_check)
         self.call_after_refresh(self._modules_startup)
@@ -36335,12 +36371,15 @@ class BackupManagerApp(App):
             keep["schedule"] = schedule or keep.get("schedule", "")
             # one of them ran on its schedule: the merged plan does too (a paused duplicate mustn't pause all)
             keep["timer_enabled"] = bool(keep.get("timer_enabled", True) or other.get("timer_enabled", True))
+            unlock_on = merge_auto_unlock(keep, other)
             ok, msg = install_br_job(keep, None)
             if not ok:
                 keep.clear()
                 keep.update(before)
                 install_br_job(keep, None)
                 return False, msg
+            if unlock_on:
+                install_limits("backrest", keep)
             br_unschedule(other)
             self.state["backrest_jobs"].remove(other)
             return True, ""
@@ -36361,6 +36400,8 @@ class BackupManagerApp(App):
             return False, msg
         if keep.get("pre_steps"):
             install_pre_hook(kind, keep)
+        if (keep.get("limits") or {}).get("auto_unlock") and not (before.get("limits") or {}).get("auto_unlock"):
+            install_limits(kind, keep)   # 'always unlock' came with the job folded in: flag file + restic() wrapper
         pool.remove(other)
         if kind == "restic":
             remove_restic_job_files(other["name"], other)
@@ -40326,7 +40367,7 @@ class BackupManagerApp(App):
                               f"{q(env + ['borg', 'info'])} >/dev/null 2>&1 && echo 'The repository opens fine now.' "
                               "|| echo 'borg info still fails — see the error above.'"]
             else:
-                ctxs = [self._restic_ctx_for_br(job)] if kind == "backrest" else \
+                ctxs = [self._restic_ctx_for_br(d) for d in br_dests(job)] if kind == "backrest" else \
                     [self._restic_ctx_for_job(job, i) for i in range(1, len(restic_repos(job)) + 1)]
                 extra = ["--remove-all"] if v["action"] == "all" else []
                 for ctx in ctxs:

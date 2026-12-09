@@ -74,7 +74,7 @@ def _norm_repo(r: str) -> str:
 
 def job_repo_set(state: dict, kind: str, job: dict) -> set[str]:
     if kind == "backrest":
-        return {_norm_repo(job.get("uri", ""))} - {""}
+        return {_norm_repo(d.get("uri", "")) for d in [job] + list(job.get("merged_plans") or [])} - {""}
     return {_norm_repo(r["repo"]) for r in restic_repos(job)} - {""}
 
 

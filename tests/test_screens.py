@@ -871,6 +871,37 @@ def test_backrest_plans_merge_and_split():
     assert "NDEST=1" in single and subprocess.run(["bash", "-n", "-c", single]).returncode == 0
 
 
+def test_always_unlock_survives_a_merge_and_covers_every_destination(tmp_path):
+    """Merging keeps 'always unlock' if either job had it; it then reaches copy destinations and every Backrest plan."""
+    import subprocess
+    a = {"name": "keep", "source": "/tmp", "sources": ["/tmp"], "repo": "/tmp/r1", "password_file": "/tmp/p"}
+    b = {"name": "other", "source": "/tmp", "sources": ["/tmp"], "repo": "/tmp/r2", "password_file": "/tmp/p",
+         "limits": {"auto_unlock": True}}
+    assert "Always unlock: on" in BM.merge_plan_text(a, b, "daily", "keep", "copy")
+    BM.merge_jobs(a, b, "daily", "keep", "copy")
+    assert a["limits"]["auto_unlock"] is True
+    # the restic() wrapper unlocks each repository once, before a backup AND before a restic copy
+    lim = BM.limits_script("restic", {"auto_unlock": True}, a)
+    log = tmp_path / "calls"
+    sh = (f"BM_MANUAL=1\n{lim}\ncommand() {{ shift; echo \"$RESTIC_REPOSITORY $*\" >> {log}; }}\n"
+          "RESTIC_REPOSITORY=/r1; restic backup /x; restic forget --prune\n"
+          "RESTIC_REPOSITORY=/r2; restic copy --from-repo /r1; restic forget --prune\n")
+    assert subprocess.run(["bash", "-c", sh]).returncode == 0
+    calls = log.read_text().split("\n")
+    assert calls[:3] == ["/r1 unlock", "/r1 backup /x", "/r1 forget --prune"], calls
+    assert calls[3:5] == ["/r2 unlock", "/r2 copy --from-repo /r1"], calls
+    # Backrest: the plan's script unlocks each destination just before backing it up (not only the first)
+    assert " unlock" not in BM.limits_script("backrest", {"auto_unlock": True}, {"repo_flags": []})
+    plans = [_br_plan(f"p{i}", f"/repos/r{i}") for i in range(3)]
+    keep = dict(plans[0], merged_plans=[dict(p) for p in plans[1:]])
+    t = BM.br_script(keep)
+    assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    loop = t[t.index("for D in $(seq 0"):]
+    assert loop.index('use_dest "$D"') < loop.index("bm-stale-unlock") < loop.index("RC=${PIPESTATUS[0]}")
+    assert BM.job_repo_set({}, "backrest", keep) == {BM._norm_repo(f"/repos/r{i}") for i in range(3)}
+
+
+
 def test_merged_backrest_alert_lists_every_destination(tmp_path):
     """A merged plan sends ONE alert that names every destination and how it went (not only the first plan's)."""
     import json as _json

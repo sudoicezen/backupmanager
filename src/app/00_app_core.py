@@ -1584,6 +1584,7 @@ class BackupManagerApp(App):
         threading.Thread(target=add_pre_hook_to_scripts, daemon=True).start()
         threading.Thread(target=add_discord_levels_to_scripts, daemon=True).start()
         threading.Thread(target=add_stale_unlock_to_scripts, daemon=True).start()
+        threading.Thread(target=upgrade_unlock_limits, daemon=True).start()
         self.set_timer(3.0, self._br_conf_startup_check)
         self.set_timer(5.0, self._cfgbak_orphan_check)
         self.call_after_refresh(self._modules_startup)

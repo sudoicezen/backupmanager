@@ -621,6 +621,7 @@
                 "keep_monthly": res["keep_monthly"], "excludes": res["excludes"],
                 "password_file": res.get("custom_pass_file", ""), "import_existing": True,
                 "pre_steps": res.get("pre_steps") or [], "pre_strict": bool(res.get("pre_strict")),
+                "limits": {"auto_unlock": bool(res.get("auto_unlock"))},
             }
 
             def handle(again: dict | None) -> None:
@@ -684,6 +685,7 @@
                 "pre_steps": v.get("pre_steps") or [], "pre_strict": bool(v.get("pre_strict")),
                 "password_file": v.get("passfile", ""), "import_existing": True,
                 "compression": v.get("compression", "zstd"), "encrypt": encrypt,
+                "limits": {"auto_unlock": bool(v.get("auto_unlock"))},
             }
             for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_last"):
                 if k in v:

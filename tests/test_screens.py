@@ -1206,6 +1206,50 @@ async def test_uptime_page(bm):
         assert any("Pause" in x[0] for x in app._up_row_menu())
 
 
+async def test_editing_a_job_keeps_its_other_settings_and_sets_always_unlock(bm, tmp_path):
+    """Saving the job editor used to rebuild the job and drop what it doesn't show (limits, always unlock, alert
+    channel, tag, checks…). It keeps them now, and the editor has the 🔓 Always unlock box."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        src = tmp_path / "src"
+        src.mkdir()
+        pw = tmp_path / "p"
+        pw.write_text("pw\n")
+        job = {"name": "keepme", "source": str(src), "sources": [str(src)], "repo": str(tmp_path / "repo"),
+               "password_file": str(pw), "schedule": "daily", "limits": {"auto_unlock": False, "up_kib": 500},
+               "alert": "ops", "tag": "oldtag", "check": {"every": "monthly"}, "timer_enabled": False}
+        app.state["restic_jobs"] = [job]
+        app.push_screen(bm.ResticJobModal(existing=job))
+        await pilot.pause(0.3)
+        assert app.screen.query_one("#r-unlock").value is False
+        app.pop_screen()
+        app._commit_restic_entry({"name": "keepme", "source": str(src), "sources": [str(src)],
+                                  "repo": str(tmp_path / "repo"), "schedule": "hourly", "keep_daily": 9,
+                                  "keep_weekly": 4, "keep_monthly": 6, "excludes": "", "custom_pass_file": str(pw),
+                                  "auto_unlock": True})
+        j = app.state["restic_jobs"][0]
+        assert j["schedule"] == "hourly" and j["keep_daily"] == 9                       # what the editor shows
+        assert j["alert"] == "ops" and j["tag"] == "oldtag" and j["check"] == {"every": "monthly"}
+        assert j["limits"] == {"auto_unlock": True, "up_kib": 500} and j["timer_enabled"] is False
+        assert bm.unlock_flag_path("restic", j).exists()
+        borg = {"engine": "borg", "name": "bk", "source": str(src), "sources": [str(src)], "repo": str(tmp_path / "b"),
+                "password_file": str(pw), "schedule": "daily", "tag": "bk-old", "alert": "ops",
+                "limits": {"window": "22-6"}}
+        app.state["backup_jobs"] = [borg]
+        fields = {f.get("id"): f for f in app._backup_job_fields("borg", borg, True)}
+        assert fields["auto_unlock"]["value"] is False
+        app._commit_backup_entry("borg", {"name": "bk", "source": [str(src)], "repo": str(tmp_path / "b"),
+                                          "sched-custom": "daily", "excludes": "", "keep_daily": "7",
+                                          "keep_weekly": "4", "keep_monthly": "6", "passfile": str(pw),
+                                          "auto_unlock": True}, borg)
+        b = app.state["backup_jobs"][0]
+        assert b["tag"] == "bk-old" and b["alert"] == "ops"
+        assert b["limits"] == {"window": "22-6", "auto_unlock": True}
+
+
+
 def test_backupmanager_command_install_refresh_and_autostart(monkeypatch):
     """📌 One installed copy in ~/.local/bin with a `backupmanager` command; an older installed copy is brought up to
     date, a newer one is kept; autostart is rewritten to open the installed copy and wait 30 s; uninstall removes it."""

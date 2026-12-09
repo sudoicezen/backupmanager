@@ -522,6 +522,9 @@ class ResticJobModal(ModalScreen[dict | None]):
             )
             yield Label("[dim]   Never initialises a new repository; enter the repository's existing password above.[/dim]")
             yield Checkbox("Ensure a .sync safety marker exists in every source folder", value=True, id="r-marker")
+            yield Checkbox("🔓 Always remove stale locks before each backup, prune and check (safe: only locks whose "
+                           "process is gone or that are older than 30 minutes) — on every destination",
+                           value=bool((j.get("limits") or {}).get("auto_unlock")), id="r-unlock")
 
             if self.existing and len(restic_repos(self.existing)) > 1:
                 yield Label("[bold]Destinations[/bold] — untick one to stop backing up there for now (its backups and "
@@ -648,6 +651,7 @@ class ResticJobModal(ModalScreen[dict | None]):
                 "raw_pass": raw_pass,
                 "create_marker": create_marker,
                 "import_existing": import_existing,
+                "auto_unlock": self.query_one("#r-unlock", Checkbox).value,
                 "pre_steps": self.draft["pre_steps"],
                 "pre_strict": self.draft["pre_strict"],
                 "extra_new": [] if self.existing else [

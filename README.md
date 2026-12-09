@@ -365,6 +365,15 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.08.78
+- **Fixed: saving a backup job in its editor lost settings the editor doesn't show.** Editing a Restic, Borg, Kopia or
+  Tar job rebuilt it from the form alone, dropping its Limits & Conditions (including 🔁 Always unlock), its alert
+  channel, its snapshot tag, and its check and drill settings, and switching its timer back on. A job that had been
+  renamed or merged also lost the tag that keeps its old snapshots under retention. Now only what the editor shows
+  changes. If you edited a job recently, check those settings once.
+- **🔓 Always unlock is now in the editors** of Restic jobs, Borg jobs and Backrest plans (it's still under
+  ≡ Actions › 🔓 Unlock Repository too).
+
 ### 2026.12.08.77
 - **📌 A `backupmanager` command.** backupmanager now has one installed place, `~/.local/bin/backupmanager.py`, with
   a `backupmanager` command next to it. It's the same place 🛰️ Manage Remote System already used on other computers.

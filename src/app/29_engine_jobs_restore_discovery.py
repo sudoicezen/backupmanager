@@ -77,6 +77,10 @@
             {"kind": "checkbox", "id": "marker", "label": "Ensure a .sync safety marker exists in every source folder",
              "value": True},
         ]
+        if engine == "borg":
+            fields.append({"kind": "checkbox", "id": "auto_unlock", "value": bool((j.get("limits") or {}).get("auto_unlock")),
+                           "label": "🔓 Always break a leftover lock before each backup, prune and check (only when "
+                                    "no other borg runs on this computer)"})
         return fields
 
     def _open_backup_job_modal(self, engine: str, existing: dict | None = None, prefill: dict | None = None,
@@ -171,6 +175,19 @@
 
         jobs = self.state.setdefault("backup_jobs", [])
         previous = next((j for j in jobs if j.get("engine") == engine and j["name"] == name), None)
+        if previous:
+            # Editing keeps everything the editor doesn't show (limits & always unlock, alert channel, tag,
+            # checks, drills, crumbs…) and the timer as it was; only what the editor shows changes.
+            kept = json.loads(json.dumps(previous))
+            if not eng["dwm"]:
+                for k in ("keep_daily", "keep_weekly", "keep_monthly"):
+                    kept.pop(k, None)
+            job = {**kept, **job, "timer_enabled": previous.get("timer_enabled", True)}
+        if "auto_unlock" in v and engine == "borg":
+            lim = job.setdefault("limits", {})
+            if bool(lim.get("auto_unlock")) != bool(v["auto_unlock"]):
+                lim["auto_unlock"] = bool(v["auto_unlock"])
+                install_limits(engine, job)
         if previous and previous.get("extra_repos"):
             # Editing must keep the job's extra destinations (managed under 🗂️ Destinations).
             job["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != repo]

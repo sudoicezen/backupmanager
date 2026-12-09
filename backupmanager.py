@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.08.77"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.08.78"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -14786,6 +14786,9 @@ class ResticJobModal(ModalScreen[dict | None]):
             )
             yield Label("[dim]   Never initialises a new repository; enter the repository's existing password above.[/dim]")
             yield Checkbox("Ensure a .sync safety marker exists in every source folder", value=True, id="r-marker")
+            yield Checkbox("🔓 Always remove stale locks before each backup, prune and check (safe: only locks whose "
+                           "process is gone or that are older than 30 minutes) — on every destination",
+                           value=bool((j.get("limits") or {}).get("auto_unlock")), id="r-unlock")
 
             if self.existing and len(restic_repos(self.existing)) > 1:
                 yield Label("[bold]Destinations[/bold] — untick one to stop backing up there for now (its backups and "
@@ -14912,6 +14915,7 @@ class ResticJobModal(ModalScreen[dict | None]):
                 "raw_pass": raw_pass,
                 "create_marker": create_marker,
                 "import_existing": import_existing,
+                "auto_unlock": self.query_one("#r-unlock", Checkbox).value,
                 "pre_steps": self.draft["pre_steps"],
                 "pre_strict": self.draft["pre_strict"],
                 "extra_new": [] if self.existing else [
@@ -30881,6 +30885,16 @@ class BackupManagerApp(App):
             "import_existing": bool(res.get("import_existing")),
         }
         previous = next((j for j in self.state.get("restic_jobs", []) if j["name"] == res["name"]), None)
+        if previous:
+            # Editing keeps everything the editor doesn't show (limits & always unlock, alert channel, tag,
+            # checks, drills, crumbs, markers…) and the timer as it was; only what the editor shows changes.
+            job_entry = {**json.loads(json.dumps(previous)), **job_entry,
+                         "timer_enabled": previous.get("timer_enabled", True)}
+        if "auto_unlock" in res:
+            lim = job_entry.setdefault("limits", {})
+            if bool(lim.get("auto_unlock")) != bool(res["auto_unlock"]):
+                lim["auto_unlock"] = bool(res["auto_unlock"])
+                install_limits("restic", job_entry)
         if previous and previous.get("extra_repos"):
             # Editing the job must keep its extra destinations (managed under 🗂️ Destinations).
             job_entry["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != res["repo"]]
@@ -40908,6 +40922,8 @@ class BackupManagerApp(App):
              "value": ", ".join(job.get("excludes", []))},
             *alert_fields(self.state, job, "this plan"),
             {"kind": "checkbox", "id": "prune", "value": job.get("prune_weekly", True), "label": "Prune weekly (Sunday)"},
+            {"kind": "checkbox", "id": "auto_unlock", "value": bool((job.get("limits") or {}).get("auto_unlock")),
+             "label": "🔓 Always remove stale locks before each backup and prune — on every destination"},
         ]
         if len(br_dests(job)) > 1:
             fields.append({"kind": "note", "value": "[bold]Destinations[/bold] — untick one to stop backing up there for "
@@ -40951,6 +40967,10 @@ class BackupManagerApp(App):
                 for i, d in enumerate(br_dests(job)):
                     d["disabled"] = not v.get(f"dest{i}")
             job["pre_steps"], job["pre_strict"] = draft["pre_steps"], draft["pre_strict"]
+            lim = job.setdefault("limits", {})
+            if bool(lim.get("auto_unlock")) != bool(v.get("auto_unlock")):
+                lim["auto_unlock"] = bool(v.get("auto_unlock"))
+                install_limits("backrest", job)
             install_pre_hook("backrest", job)
             ok, msg = install_br_job(job, None)
             save_state(self.state)
@@ -45914,6 +45934,10 @@ class BackupManagerApp(App):
             {"kind": "checkbox", "id": "marker", "label": "Ensure a .sync safety marker exists in every source folder",
              "value": True},
         ]
+        if engine == "borg":
+            fields.append({"kind": "checkbox", "id": "auto_unlock", "value": bool((j.get("limits") or {}).get("auto_unlock")),
+                           "label": "🔓 Always break a leftover lock before each backup, prune and check (only when "
+                                    "no other borg runs on this computer)"})
         return fields
 
     def _open_backup_job_modal(self, engine: str, existing: dict | None = None, prefill: dict | None = None,
@@ -46008,6 +46032,19 @@ class BackupManagerApp(App):
 
         jobs = self.state.setdefault("backup_jobs", [])
         previous = next((j for j in jobs if j.get("engine") == engine and j["name"] == name), None)
+        if previous:
+            # Editing keeps everything the editor doesn't show (limits & always unlock, alert channel, tag,
+            # checks, drills, crumbs…) and the timer as it was; only what the editor shows changes.
+            kept = json.loads(json.dumps(previous))
+            if not eng["dwm"]:
+                for k in ("keep_daily", "keep_weekly", "keep_monthly"):
+                    kept.pop(k, None)
+            job = {**kept, **job, "timer_enabled": previous.get("timer_enabled", True)}
+        if "auto_unlock" in v and engine == "borg":
+            lim = job.setdefault("limits", {})
+            if bool(lim.get("auto_unlock")) != bool(v["auto_unlock"]):
+                lim["auto_unlock"] = bool(v["auto_unlock"])
+                install_limits(engine, job)
         if previous and previous.get("extra_repos"):
             # Editing must keep the job's extra destinations (managed under 🗂️ Destinations).
             job["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != repo]
@@ -47209,6 +47246,7 @@ class BackupManagerApp(App):
                 "keep_monthly": res["keep_monthly"], "excludes": res["excludes"],
                 "password_file": res.get("custom_pass_file", ""), "import_existing": True,
                 "pre_steps": res.get("pre_steps") or [], "pre_strict": bool(res.get("pre_strict")),
+                "limits": {"auto_unlock": bool(res.get("auto_unlock"))},
             }
 
             def handle(again: dict | None) -> None:
@@ -47272,6 +47310,7 @@ class BackupManagerApp(App):
                 "pre_steps": v.get("pre_steps") or [], "pre_strict": bool(v.get("pre_strict")),
                 "password_file": v.get("passfile", ""), "import_existing": True,
                 "compression": v.get("compression", "zstd"), "encrypt": encrypt,
+                "limits": {"auto_unlock": bool(v.get("auto_unlock"))},
             }
             for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_last"):
                 if k in v:

@@ -19,6 +19,8 @@
              "value": ", ".join(job.get("excludes", []))},
             *alert_fields(self.state, job, "this plan"),
             {"kind": "checkbox", "id": "prune", "value": job.get("prune_weekly", True), "label": "Prune weekly (Sunday)"},
+            {"kind": "checkbox", "id": "auto_unlock", "value": bool((job.get("limits") or {}).get("auto_unlock")),
+             "label": "🔓 Always remove stale locks before each backup and prune — on every destination"},
         ]
         if len(br_dests(job)) > 1:
             fields.append({"kind": "note", "value": "[bold]Destinations[/bold] — untick one to stop backing up there for "
@@ -62,6 +64,10 @@
                 for i, d in enumerate(br_dests(job)):
                     d["disabled"] = not v.get(f"dest{i}")
             job["pre_steps"], job["pre_strict"] = draft["pre_steps"], draft["pre_strict"]
+            lim = job.setdefault("limits", {})
+            if bool(lim.get("auto_unlock")) != bool(v.get("auto_unlock")):
+                lim["auto_unlock"] = bool(v.get("auto_unlock"))
+                install_limits("backrest", job)
             install_pre_hook("backrest", job)
             ok, msg = install_br_job(job, None)
             save_state(self.state)

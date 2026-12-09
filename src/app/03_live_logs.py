@@ -365,6 +365,16 @@
             "import_existing": bool(res.get("import_existing")),
         }
         previous = next((j for j in self.state.get("restic_jobs", []) if j["name"] == res["name"]), None)
+        if previous:
+            # Editing keeps everything the editor doesn't show (limits & always unlock, alert channel, tag,
+            # checks, drills, crumbs, markers…) and the timer as it was; only what the editor shows changes.
+            job_entry = {**json.loads(json.dumps(previous)), **job_entry,
+                         "timer_enabled": previous.get("timer_enabled", True)}
+        if "auto_unlock" in res:
+            lim = job_entry.setdefault("limits", {})
+            if bool(lim.get("auto_unlock")) != bool(res["auto_unlock"]):
+                lim["auto_unlock"] = bool(res["auto_unlock"])
+                install_limits("restic", job_entry)
         if previous and previous.get("extra_repos"):
             # Editing the job must keep its extra destinations (managed under 🗂️ Destinations).
             job_entry["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != res["repo"]]

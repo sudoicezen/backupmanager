@@ -5625,6 +5625,72 @@ async def test_wireguard_device_and_tunnel_settings(bm, tmp_path, monkeypatch):
         await close_popups(app, pilot)
 
 
+async def test_vm_power_menu(bm, monkeypatch):
+    """2026.12.10.141: a VM's own menu turns it on and off — start, shut down (asks the system inside), force off
+    (typed "I agree": like pulling the plug), start with the computer on / off."""
+    ran = []
+
+    def fake(cmd, **k):
+        ran.append(cmd)
+        if "dominfo" in cmd:
+            return (0, "Name:           web\nAutostart:      disable\n")
+        if "domblklist" in cmd:
+            return (0, " vda   /var/lib/libvirt/images/web.qcow2\n")
+        return (0, "")
+    monkeypatch.setattr(bm, "_run_quiet", fake)
+    monkeypatch.setattr(bm.shutil, "which", lambda x, *a, **k: "/usr/bin/" + x)
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        vm = {"name": "web", "state": "running", "disks": [], "prot": [], "mark": "✅", "why": ""}
+        monkeypatch.setattr(app, "_vm_selected", lambda: vm)
+        labels = [l for l, _f in app._vm_row_menu()]
+        assert any("Shut it down" in l for l in labels) and any("Force it off" in l for l in labels)
+        assert any("off — turn on" in l for l in labels) and not any(l.startswith("▶ Start it") for l in labels)
+        app._vm_power(vm, "destroy")
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, bm.AgreeModal)                 # (pulling the plug: typed confirmation)
+        await close_popups(app, pilot)
+        assert not any("destroy" in c for c in ran)
+        app._vm_power(vm, "autostart")
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if any(c[-2:] == ["autostart", "web"] for c in ran):
+                break
+        assert any(c[-2:] == ["autostart", "web"] for c in ran)
+        await close_popups(app, pilot)
+        vm["state"] = "shut off"
+        assert any(l.startswith("▶ Start it") for l, _f in app._vm_row_menu())
+        vm["state"] = "paused"                                     # (review: resume, not start)
+        assert any(l.startswith("▶ Resume it") for l, _f in app._vm_row_menu())
+        # review: a backup that has moved its disks onto a temporary layer → asked first (typed)
+        monkeypatch.setattr(bm, "_run_quiet", lambda cmd, **k: (0, " vda /x/web.bm-backup\n") if "domblklist" in cmd
+                            else fake(cmd))
+        vm["state"] = "running"
+        app._vm_power(vm, "shutdown")
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, bm.AgreeModal)
+        await close_popups(app, pilot)
+
+
+def test_certificate_expiry_alerts():
+    """2026.12.10.141: the uptime monitor checks https pages' certificates once a day — an alert at 14, 7, 3 and 1
+    day(s) left (once per step), "has expired" after; a renewed certificate starts again."""
+    st = {}
+    assert BM.cert_alert("site", "https://x", 40, st) is None and st["cert_days"] == 40
+    a = BM.cert_alert("site", "https://x", 13.5, st)
+    assert a and "13 day" in a[0] and st["cert_level"] == 14
+    assert BM.cert_alert("site", "https://x", 12, st) is None                      # (same step: once)
+    assert "6 day" in BM.cert_alert("site", "https://x", 6.2, st)[0]
+    assert "EXPIRED" in BM.cert_alert("site", "https://x", -1, st)[0]
+    assert BM.cert_alert("site", "https://x", 90, st) is None and "cert_level" not in st   # renewed
+    assert BM.cert_days_left("http://example.org") is None                       # (not https: nothing to check)
+    rows = BM.monitor_rows({"monitors": [{"id": "m", "name": "site", "type": "http", "target": "https://x"}]},
+                           {"m": {"status": "up", "detail": "HTTP 200", "cert_days": 6.2}})
+    assert "6 day(s) left" in rows[0]["detail"]
+
+
 def test_review11_secrets_group():
     """Review 11 #7A/#19/#20: secret files go under 🔒 passwords in config backups (never the private run files);
     passwords holding @ or spaces are hidden everywhere; redactor gaps closed without eating normal text."""

@@ -42,9 +42,77 @@
         r = self._vm_selected()
         if not r:
             return []
-        return [("🛡 Back it up / fix its backup…", lambda: self._vm_protect(r)),
-                ("♻️ Restore it from a backup…", lambda: self._vm_restore(r)),
-                ("🔍 Details: disks and protecting jobs", lambda: self._vm_details(r))]
+        st = r.get("state") or ""
+        if st == "running":
+            power = [("⏻ Shut it down (asks the system inside to stop)", lambda: self._vm_power(r, "shutdown")),
+                     ("⛔ Force it off (like pulling the plug)…", lambda: self._vm_power(r, "destroy"))]
+        elif st == "paused":
+            power = [("▶ Resume it", lambda: self._vm_power(r, "resume")),
+                     ("⛔ Force it off (like pulling the plug)…", lambda: self._vm_power(r, "destroy"))]
+        elif st in ("shut off", "crashed"):
+            power = [("▶ Start it", lambda: self._vm_power(r, "start"))]
+        else:      # (in shutdown, suspended…: only a force-off can change it now)
+            power = [("⛔ Force it off (like pulling the plug)…", lambda: self._vm_power(r, "destroy"))]
+        auto = None
+        if shutil.which("virsh"):
+            mm = re.search(r"^Autostart:\s+(\w+)", _run_quiet(["virsh", "-c", VM_URI, "dominfo", r["name"]],
+                                                              timeout=5)[1], re.M)
+            auto = (mm.group(1).lower() == "enable") if mm else None
+        if auto is not None:
+            power.append(("🔁 Start it when the computer starts: " + ("on — turn off" if auto else "off — turn on"),
+                          lambda: self._vm_power(r, "noautostart" if auto else "autostart")))
+        return power + [("🛡 Back it up / fix its backup…", lambda: self._vm_protect(r)),
+                        ("♻️ Restore it from a backup…", lambda: self._vm_restore(r)),
+                        ("🔍 Details: disks and protecting jobs", lambda: self._vm_details(r))]
+
+    def _vm_power(self, r: dict, what: str) -> None:
+        """Start / resume / shut down / force off / autostart a VM with virsh (as you; with sudo if libvirt asks)."""
+        name = r["name"]
+        args = {"start": ["start", name], "resume": ["resume", name], "shutdown": ["shutdown", name],
+                "destroy": ["destroy", name], "autostart": ["autostart", name],
+                "noautostart": ["autostart", "--disable", name]}[what]
+        done_text = {"start": "is starting", "resume": "runs again", "shutdown": "was asked to shut down (the system "
+                     "inside does it — it can take a minute)", "destroy": "was switched off",
+                     "autostart": "starts when the computer starts", "noautostart": "no longer starts with the computer"}
+
+        def work(sudo: bool) -> None:
+            rc, out = _run_quiet((["sudo", "-n"] if sudo else []) + ["virsh", "-c", VM_URI] + args, timeout=60)
+            self.call_from_thread(after, rc, out, sudo)
+
+        def run(sudo: bool = False) -> None:
+            if not shutil.which("virsh"):
+                self._result("⏻ VM", False, "virsh isn't installed (libvirt-clients).")
+                return
+            if sudo and not self._prime_sudo():
+                return
+            self.run_worker(lambda: work(sudo), thread=True, group="vm-power")
+
+        def after(rc: int, out: str, sudo: bool) -> None:
+            if rc != 0 and not sudo and re.search(r"permission|authenticat|access denied|polkit", out, re.I):
+                run(sudo=True)                   # (libvirt wants root here: asks for your password, then again)
+                return
+            log_activity("VM", f"{name}: {' '.join(args[:-1])}", out.strip()[-200:])
+            self._result("⏻ VM", rc == 0, f"{name} {done_text[what]}." if rc == 0 else out.strip()[-500:])
+            self.set_timer(3, self._vm_refresh)
+
+        def ask() -> None:
+            if what == "destroy":
+                self._confirm(f"Force {name} off?", "It stops at once, like pulling the plug: whatever the system "
+                              "inside hasn't saved yet is lost, and its disks can be left in a messy state (usually "
+                              "fine with a journaling filesystem, not always for databases). Prefer ⏻ Shut it down if "
+                              "it still answers.", "Force It Off", run, variant="error")
+            else:
+                run()
+        # a backup working on this VM right now (its disks moved onto a temporary .bm-backup layer)?
+        busy = what in ("start", "shutdown", "destroy") and ".bm-backup" in _run_quiet(
+            ["virsh", "-c", VM_URI, "domblklist", name], timeout=10)[1] if shutil.which("virsh") else False
+        if busy:
+            self._confirm(f"A backup is using {name} right now", "A backup has moved its disks onto a temporary layer "
+                          "and merges them back when it's done — that needs the VM running. Stopping (or starting) it "
+                          "now can leave it on that layer, and its next backups fail until that's cleaned up. Better: "
+                          "wait for the backup to finish.", "Do It Anyway", ask, variant="error")
+        else:
+            ask()
 
     def _vm_details(self, r: dict) -> None:
         lines = [f"{r['mark']} {r['name']}  ({r['state']})", "", "Disks:"]

@@ -488,6 +488,23 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.141
+
+- **Virtual machines: turn them on and off from their row** (Enter on a VM): ▶ Start, ⏻ Shut down (asks the system
+  inside to stop cleanly), ⛔ Force off, and 🔁 start with the computer on / off. *Why force-off asks you to type "I
+  agree":* it's like pulling the plug, so whatever the system inside hasn't saved is lost. Shut down is offered
+  first. It runs `virsh` as you, and with sudo when libvirt asks for it. Each action is written to the activity
+  log.
+- From review: if a backup is using the VM right now (it has moved the VM's disks onto a temporary layer it merges
+  back afterwards), stopping or starting it asks first, with a typed "I agree". Stopping it then can leave the
+  layer behind, and its next backups fail. A paused VM gets ▶ Resume instead of Start. When libvirt needs sudo, the
+  app asks for your password properly.
+- **The uptime monitor watches HTTPS certificates.** Every web check of an https address also looks at the site's
+  certificate, once a day. When it's about to expire you get an alert at 14, 7, 3 and 1 day(s) left (once per
+  step), and "has expired" after. The monitor's table shows the days left once it's within 30. A renewed
+  certificate starts over. *Why:* an expired certificate stops a site working for everyone, and automatic renewal
+  quietly breaking is a common way to find out too late.
+
 ### 2026.12.10.140
 
 - **WireGuard: a device's own menu (Enter on a device).** While the device's config file still exists,
@@ -544,20 +561,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   exported (a destination that moved counts as not exported). Changing the password brings the reminder back,
   because the old export needs the old password. The file is always private, even if one with that name existed.
   An unencrypted repository says it has no key, instead of failing.
-
-### 2026.12.10.136
-
-- **Tiered snapshot rotation for ZFS and Btrfs schedules.** A schedule can now keep the newest snapshot of each of
-  the last H hours, D days, W weeks and M months, the way restic and Borg keep backups. For example 24,7,4,6 reaches
-  back about half a year with roughly 40 snapshots. Before, "keep the newest 24" on an hourly schedule reached back
-  only one day: a mistake noticed three days later had no snapshot left to undo it from. *Why it's the default for
-  new schedules only:* existing schedules keep "newest N" until you choose tiered (✏️ Edit). Switching deletes the
-  snapshots that don't fit the new rule at the next run, so it's your call. The newest snapshot always survives,
-  and manual snapshots are never touched. The schedules table shows "tiered 24h/7d/4w/6m".
-- From review: tier numbers are capped and written plainly. A huge number would have wrapped around inside the
-  script and kept *nothing*, and "08" was read as octal. The "also delete older than N days" limit applies to
-  tiered schedules too. Changing an existing schedule's rule asks first, and says that whatever doesn't fit is
-  deleted at the next run.
 <!-- recent-changes:end -->
 
 ## License

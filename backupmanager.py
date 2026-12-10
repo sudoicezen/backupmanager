@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.140"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.141"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -21212,6 +21212,45 @@ def watch_check(m: dict) -> tuple[bool, str, float | None]:
     return False, f"unknown type {t}", None
 
 
+CERT_WARN_DAYS = (14, 7, 3, 1)       # alerts as a site's certificate gets close to expiring
+
+
+def cert_days_left(url: str, timeout: float = 10) -> float | None:
+    """Days until an https site's certificate expires (None: not https, or it couldn't be read)."""
+    import ssl
+    import urllib.parse
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https" or not u.hostname:
+        return None
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((u.hostname, u.port or 443), timeout=timeout) as s:
+            with ctx.wrap_socket(s, server_hostname=u.hostname) as tls:
+                na = (tls.getpeercert() or {}).get("notAfter")
+        return (ssl.cert_time_to_seconds(na) - time.time()) / 86400 if na else None
+    except Exception:  # noqa: BLE001 — a broken certificate already makes the web check itself fail
+        return None
+
+
+def cert_alert(name: str, url: str, days: float | None, st: dict) -> tuple[str, str] | None:
+    """An alert when the certificate crossed the next warning step (14, 7, 3, 1 days) — once per step; a renewed
+    certificate starts again. Updates st."""
+    if days is None:
+        return None
+    st["cert_days"] = round(days, 1)
+    if days > CERT_WARN_DAYS[0]:
+        st.pop("cert_level", None)
+        return None
+    step = min(x for x in CERT_WARN_DAYS if days <= x)
+    if st.get("cert_level") is not None and st["cert_level"] <= step:
+        return None
+    st["cert_level"] = step
+    when = "has EXPIRED" if days <= 0 else f"expires in {max(1, int(days))} day(s)"
+    return (f"🔒 Certificate of {name} {when}",
+            f"{url}: its HTTPS certificate {when}. After that, browsers and apps refuse the site. Renew it (e.g. "
+            "certbot renew, or check that automatic renewal runs).")
+
+
 def _fmt_dur(sec: float) -> str:
     sec = int(sec)
     if sec < 90:
@@ -21354,6 +21393,20 @@ def run_watch() -> int:
                     WATCH_HUNG.append(m["id"])
                 # never started (more due than workers, the first ones slow): nothing recorded — due next minute
         pool.shutdown(wait=False, cancel_futures=True)
+    # 🔒 certificates of https pages: once a day each (a few per round), alerts at 14 / 7 / 3 / 1 days
+    budget = 3
+    for m in mons:
+        st = ws.get(m["id"]) or {}
+        if m.get("type") != "http" or not m.get("verify_tls", True) or not str(m.get("target", "")).startswith("https"):
+            continue
+        if budget <= 0 or now - st.get("cert_checked", 0) < 86400 or time.monotonic() - run_start > 60:
+            continue
+        budget -= 1
+        st["cert_checked"] = now
+        a = cert_alert(m["name"], m["target"], cert_days_left(m["target"]), st)
+        if a:
+            alerts.append((m["id"], dict(st), (a[0], a[1], False)))
+        ws[m["id"]] = st
     for k in [k for k in ws if k not in {m["id"] for m in state.get("monitors", [])}]:
         ws.pop(k)
     for mid, bp in back_pending.items():
@@ -21483,7 +21536,9 @@ def monitor_rows(state: dict, ws: dict | None = None) -> list[dict]:
         out.append({"name": m["name"], "type": m["type"],
                     "type_label": WATCH_TYPES.get(m["type"], m["type"]).split(" ", 1)[-1], "target": m["target"],
                     "status": (st.get("status") or "unknown") if on else "paused", "enabled": on,
-                    "detail": st.get("detail") or "", "ms": st.get("ms"),
+                    "detail": (st.get("detail") or "") + (f" · 🔒 certificate: {int(st['cert_days'])} day(s) left"
+                                                          if st.get("cert_days") is not None and st["cert_days"] < 30
+                                                          else ""), "ms": st.get("ms"),
                     "uptime": round(100 * hist.count("1") / len(hist), 2) if hist else None,
                     "for_s": round(now - since) if since and on else None, "last_check": st.get("last_check")})
     return out
@@ -54255,9 +54310,77 @@ class BackupManagerApp(App):
         r = self._vm_selected()
         if not r:
             return []
-        return [("🛡 Back it up / fix its backup…", lambda: self._vm_protect(r)),
-                ("♻️ Restore it from a backup…", lambda: self._vm_restore(r)),
-                ("🔍 Details: disks and protecting jobs", lambda: self._vm_details(r))]
+        st = r.get("state") or ""
+        if st == "running":
+            power = [("⏻ Shut it down (asks the system inside to stop)", lambda: self._vm_power(r, "shutdown")),
+                     ("⛔ Force it off (like pulling the plug)…", lambda: self._vm_power(r, "destroy"))]
+        elif st == "paused":
+            power = [("▶ Resume it", lambda: self._vm_power(r, "resume")),
+                     ("⛔ Force it off (like pulling the plug)…", lambda: self._vm_power(r, "destroy"))]
+        elif st in ("shut off", "crashed"):
+            power = [("▶ Start it", lambda: self._vm_power(r, "start"))]
+        else:      # (in shutdown, suspended…: only a force-off can change it now)
+            power = [("⛔ Force it off (like pulling the plug)…", lambda: self._vm_power(r, "destroy"))]
+        auto = None
+        if shutil.which("virsh"):
+            mm = re.search(r"^Autostart:\s+(\w+)", _run_quiet(["virsh", "-c", VM_URI, "dominfo", r["name"]],
+                                                              timeout=5)[1], re.M)
+            auto = (mm.group(1).lower() == "enable") if mm else None
+        if auto is not None:
+            power.append(("🔁 Start it when the computer starts: " + ("on — turn off" if auto else "off — turn on"),
+                          lambda: self._vm_power(r, "noautostart" if auto else "autostart")))
+        return power + [("🛡 Back it up / fix its backup…", lambda: self._vm_protect(r)),
+                        ("♻️ Restore it from a backup…", lambda: self._vm_restore(r)),
+                        ("🔍 Details: disks and protecting jobs", lambda: self._vm_details(r))]
+
+    def _vm_power(self, r: dict, what: str) -> None:
+        """Start / resume / shut down / force off / autostart a VM with virsh (as you; with sudo if libvirt asks)."""
+        name = r["name"]
+        args = {"start": ["start", name], "resume": ["resume", name], "shutdown": ["shutdown", name],
+                "destroy": ["destroy", name], "autostart": ["autostart", name],
+                "noautostart": ["autostart", "--disable", name]}[what]
+        done_text = {"start": "is starting", "resume": "runs again", "shutdown": "was asked to shut down (the system "
+                     "inside does it — it can take a minute)", "destroy": "was switched off",
+                     "autostart": "starts when the computer starts", "noautostart": "no longer starts with the computer"}
+
+        def work(sudo: bool) -> None:
+            rc, out = _run_quiet((["sudo", "-n"] if sudo else []) + ["virsh", "-c", VM_URI] + args, timeout=60)
+            self.call_from_thread(after, rc, out, sudo)
+
+        def run(sudo: bool = False) -> None:
+            if not shutil.which("virsh"):
+                self._result("⏻ VM", False, "virsh isn't installed (libvirt-clients).")
+                return
+            if sudo and not self._prime_sudo():
+                return
+            self.run_worker(lambda: work(sudo), thread=True, group="vm-power")
+
+        def after(rc: int, out: str, sudo: bool) -> None:
+            if rc != 0 and not sudo and re.search(r"permission|authenticat|access denied|polkit", out, re.I):
+                run(sudo=True)                   # (libvirt wants root here: asks for your password, then again)
+                return
+            log_activity("VM", f"{name}: {' '.join(args[:-1])}", out.strip()[-200:])
+            self._result("⏻ VM", rc == 0, f"{name} {done_text[what]}." if rc == 0 else out.strip()[-500:])
+            self.set_timer(3, self._vm_refresh)
+
+        def ask() -> None:
+            if what == "destroy":
+                self._confirm(f"Force {name} off?", "It stops at once, like pulling the plug: whatever the system "
+                              "inside hasn't saved yet is lost, and its disks can be left in a messy state (usually "
+                              "fine with a journaling filesystem, not always for databases). Prefer ⏻ Shut it down if "
+                              "it still answers.", "Force It Off", run, variant="error")
+            else:
+                run()
+        # a backup working on this VM right now (its disks moved onto a temporary .bm-backup layer)?
+        busy = what in ("start", "shutdown", "destroy") and ".bm-backup" in _run_quiet(
+            ["virsh", "-c", VM_URI, "domblklist", name], timeout=10)[1] if shutil.which("virsh") else False
+        if busy:
+            self._confirm(f"A backup is using {name} right now", "A backup has moved its disks onto a temporary layer "
+                          "and merges them back when it's done — that needs the VM running. Stopping (or starting) it "
+                          "now can leave it on that layer, and its next backups fail until that's cleaned up. Better: "
+                          "wait for the backup to finish.", "Do It Anyway", ask, variant="error")
+        else:
+            ask()
 
     def _vm_details(self, r: dict) -> None:
         lines = [f"{r['mark']} {r['name']}  ({r['state']})", "", "Disks:"]

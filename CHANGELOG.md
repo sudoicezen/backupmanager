@@ -4,6 +4,23 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.141
+
+- **Virtual machines: turn them on and off from their row** (Enter on a VM): ▶ Start, ⏻ Shut down (asks the system
+  inside to stop cleanly), ⛔ Force off, and 🔁 start with the computer on / off. *Why force-off asks you to type "I
+  agree":* it's like pulling the plug, so whatever the system inside hasn't saved is lost. Shut down is offered
+  first. It runs `virsh` as you, and with sudo when libvirt asks for it. Each action is written to the activity
+  log.
+- From review: if a backup is using the VM right now (it has moved the VM's disks onto a temporary layer it merges
+  back afterwards), stopping or starting it asks first, with a typed "I agree". Stopping it then can leave the
+  layer behind, and its next backups fail. A paused VM gets ▶ Resume instead of Start. When libvirt needs sudo, the
+  app asks for your password properly.
+- **The uptime monitor watches HTTPS certificates.** Every web check of an https address also looks at the site's
+  certificate, once a day. When it's about to expire you get an alert at 14, 7, 3 and 1 day(s) left (once per
+  step), and "has expired" after. The monitor's table shows the days left once it's within 30. A renewed
+  certificate starts over. *Why:* an expired certificate stops a site working for everyone, and automatic renewal
+  quietly breaking is a common way to find out too late.
+
 ### 2026.12.10.140
 
 - **WireGuard: a device's own menu (Enter on a device).** While the device's config file still exists,

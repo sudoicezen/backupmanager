@@ -274,14 +274,18 @@ def run_watch() -> int:
             continue
         budget -= 1
         st["cert_checked"] = now
+        import concurrent.futures as cf
+        cpool = cf.ThreadPoolExecutor(max_workers=1)
         try:
-            import concurrent.futures as cf
-            cpool = cf.ThreadPoolExecutor(max_workers=1)
             days = cpool.submit(cert_days_left, m["target"]).result(timeout=12)
-            cpool.shutdown(wait=False)
             a = cert_alert(m["name"], m["target"], days, st)
+            if days is None:
+                st.pop("cert_days", None)      # (couldn't be read: no old figure shown)
         except Exception:  # noqa: BLE001 — (slow or broken: tried again tomorrow)
             a = None
+            WATCH_HUNG.append(m["id"])         # (a stuck check: --watch leaves without waiting for it)
+        finally:
+            cpool.shutdown(wait=False)
         if a:
             alerts.append((m["id"], dict(st), (a[0], a[1], False)))
         ws[m["id"]] = st

@@ -488,6 +488,12 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.143
+
+- From review of .142: a certificate check that hangs no longer holds the uptime monitor's run open until systemd
+  stops it. It's noted as stuck, and the run ends on time. A certificate that couldn't be read no longer shows an
+  old day count. Removing a replication from its row on the own-servers page updates the table straight away.
+
 ### 2026.12.10.142
 
 - **Fixed (found in review of .141): a mistyped https address in the uptime monitor could stop every check.**
@@ -556,15 +562,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   only the user or port changed. A host that only exists as an rclone SFTP remote says to edit that remote
   instead. A new address's host key is trusted on first contact, as when adding a host, so the test doesn't
   always fail.
-
-### 2026.12.10.138
-
-- **Yearly retention for restic, Borg and Kopia jobs.** Next to daily, weekly and monthly, a job can now keep one
-  backup per year ("Keep Yearly", in the job's editor), for example the last 5 years for photos or documents. It
-  appears in the tables ("7d / 4w / 6m / 5y"), the retention preview and each destination's own settings. *Existing
-  jobs:* 0, so nothing changes until you set it. Both restic and Borg were checked to accept 0 as "none".
-- From review: in the restic job editor, a typo in any "Keep" box now stops the save with a message. Before, a bad
-  value quietly reset all four to their defaults, and the next run could delete backups the old values kept.
 <!-- recent-changes:end -->
 
 ## License

@@ -27,6 +27,7 @@
             self.state["replications"] = [x for x in self.state.get("replications", []) if x is not j]
             save_state(self.state)
             log_activity("Replication", f"Removed replication {j['name']}")
+            self._srv_show()
             self._result("🔁 Removed", True, f"{j['name']} won't run again. The snapshots already sent stay on "
                          f"{j['host']} (and the {REP_PREFIX}-… ones here); delete them yourself if you don't want them.")
         return [

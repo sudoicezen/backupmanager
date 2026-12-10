@@ -4,6 +4,12 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.143
+
+- From review of .142: a certificate check that hangs no longer holds the uptime monitor's run open until systemd
+  stops it. It's noted as stuck, and the run ends on time. A certificate that couldn't be read no longer shows an
+  old day count. Removing a replication from its row on the own-servers page updates the table straight away.
+
 ### 2026.12.10.142
 
 - **Fixed (found in review of .141): a mistyped https address in the uptime monitor could stop every check.**

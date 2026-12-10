@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.142"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.143"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -21406,14 +21406,18 @@ def run_watch() -> int:
             continue
         budget -= 1
         st["cert_checked"] = now
+        import concurrent.futures as cf
+        cpool = cf.ThreadPoolExecutor(max_workers=1)
         try:
-            import concurrent.futures as cf
-            cpool = cf.ThreadPoolExecutor(max_workers=1)
             days = cpool.submit(cert_days_left, m["target"]).result(timeout=12)
-            cpool.shutdown(wait=False)
             a = cert_alert(m["name"], m["target"], days, st)
+            if days is None:
+                st.pop("cert_days", None)      # (couldn't be read: no old figure shown)
         except Exception:  # noqa: BLE001 — (slow or broken: tried again tomorrow)
             a = None
+            WATCH_HUNG.append(m["id"])         # (a stuck check: --watch leaves without waiting for it)
+        finally:
+            cpool.shutdown(wait=False)
         if a:
             alerts.append((m["id"], dict(st), (a[0], a[1], False)))
         ws[m["id"]] = st
@@ -42432,6 +42436,7 @@ class BackupManagerApp(App):
             self.state["replications"] = [x for x in self.state.get("replications", []) if x is not j]
             save_state(self.state)
             log_activity("Replication", f"Removed replication {j['name']}")
+            self._srv_show()
             self._result("🔁 Removed", True, f"{j['name']} won't run again. The snapshots already sent stay on "
                          f"{j['host']} (and the {REP_PREFIX}-… ones here); delete them yourself if you don't want them.")
         return [

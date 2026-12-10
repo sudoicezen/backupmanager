@@ -488,6 +488,28 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.132
+
+- **The old fix-ups that patched job scripts from older versions are gone.** That's seven of them (alert hooks,
+  pre-backup steps, progress lines, message levels, stale-lock handling, unlock limits, Backrest message types),
+  about 180 lines that ran at every start. Today's code writes everything they used to add.
+- **Settings from an older version** (from before 2026.12.10.130, the "bridge-1" release kept in git) are asked
+  once: "rewrite your job files with this version?" Your jobs, settings and backups stay exactly as they are; a
+  file you edited by hand is kept as a copy next to it. Only when every file was written cleanly are the settings
+  marked as up to date. If one failed, or root jobs needed a sudo password you didn't give, the Setup Doctor keeps a
+  ⚠️ with the same button until it's done. The same question comes after restoring an old config backup.
+- *Why rewriting instead of downloading the bridge version first, as first planned:* writing the files fresh with
+  today's code covers everything the old patches did, and more, without a download or a second program to run.
+- *What stays on purpose:* the conversions of old settings (alert channels, the old single sync service, old
+  mount names, plugin and SSH-hardening settings). They change settings, not scripts. The old single sync service
+  matters most: a rewrite alone would leave it running next to the new per-job syncs, and files would be synced
+  twice.
+- Rewriting all job files now reports every script it couldn't write (as a ⚠️ line) instead of only counting the
+  ones it could.
+- From review: settings that were unreadable and replaced, while old job scripts are still on disk, aren't marked
+  up to date. A pre-backup-steps file that couldn't be written counts as a failure. The question says that
+  running real-time syncs restart. Demo mode doesn't show the reminder.
+
 ### 2026.12.10.131
 
 - **Config backups when your home folder is already backed up.** They stay, and the config backup page now says
@@ -580,22 +602,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   repository that was never set up says so.
 - *Existing jobs* get the clearer messages when their scripts are next written (editing the job, or 🩺 Setup Doctor
   › 🔄 Rewrite All Job Files). Nothing else about them changes.
-
-### 2026.12.10.127
-
-- **The daily health check also warns before a sync destination fills up.** When a place your syncs copy to has
-  less than 10% free, you get "💾 A place your syncs use is almost full" (one line per disk or remote). Drives that
-  aren't plugged in are left alone. Syncs keep no size history, so the plain level is what counts.
-- **Cloud backup destinations are watched too**, where the provider reports its free space (Google Drive,
-  OneDrive, Dropbox, SFTP…): "fills up in about N days" now covers them, not only local disks.
-- *Why there's no daily "spending guard" for Backblaze B2 / S3:* finding out how much is stored there means listing
-  the bucket, and that listing is billed too, every day. The monthly report already shows each backup
-  repository's size from its own statistics, at no cost.
-- Turned on with "Overdue-backup alerts" (Notifications), like the space forecast it joins.
-- From review: the provider is asked for free space only when a job's growth gives something to forecast, and only
-  once per remote. restic's own addresses (`azure:`, `gs:`, `swift:`…) and Borg / SSH logins (`me@nas:repo`) are
-  never sent to rclone, where a same-named remote would give the wrong numbers. Each part of the daily check runs on
-  its own, so a surprise in one can't stop the digest or the monthly report.
 <!-- recent-changes:end -->
 
 ## License

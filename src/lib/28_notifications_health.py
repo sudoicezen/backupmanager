@@ -25,42 +25,6 @@ def write_discord_levels(levels: list[str]) -> None:
     DISCORD_LEVELS_FILE.chmod(0o644)
 
 
-def add_discord_levels_to_scripts() -> int:
-    """Existing user scripts: honour the Discord message-type setting."""
-    n = 0
-    old = '    [[ -z "$DISCORD_WEBHOOK" ]] && return\n'
-    for f in SCRIPTS_DIR.glob("*.sh"):
-        try:
-            t = f.read_text()
-        except OSError as _e:
-            FIXUP_SKIPS.append(f"add_discord_levels_to_scripts: {_e}")
-            continue
-        if "discord-levels" in t or "notify_discord() {" not in t or old not in t:
-            continue
-        i = t.index("notify_discord() {")
-        j = t.index(old, i) + len(old)
-        f.write_text(t[:j] + "    " + discord_levels_bash("$COLOR") + "\n" + t[j:])
-        gen_rehash(f, t)
-        n += 1
-    return n
-
-
-def regenerate_br_scripts_for_levels(state: dict) -> int:
-    """Backrest plan scripts from before message types: rebuild them (needs cached sudo)."""
-    n = 0
-    for job in state.get("backrest_jobs", []):
-        rc, t = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")], timeout=10)
-        if rc != 0:
-            FIXUP_SKIPS.append(f"regenerate_br_scripts_for_levels: can't read {br_unit_base(job)}.sh")
-            continue
-        if "bm-stale-unlock" not in t or "bm-dest-results" not in t or "bm_outbox" not in t:
-            ok, _m = install_br_job(job, None)
-            if not ok:
-                FIXUP_SKIPS.append(f"regenerate_br_scripts_for_levels: {_m}")
-            n += ok
-    return n
-
-
 BM_TAG_FN = r"""bm_tag() {   # adds which system sent the alert (Discord sender name + header line)
     command -v python3 >/dev/null 2>&1 || { printf '%s' "$1"; return; }
     python3 -c 'import json,sys
@@ -230,24 +194,6 @@ def notify_hook_line(extras: bool = True, checkin: bool = True) -> str:
     the check-in, metrics and unusual-backup checks). extras=False: this job doesn't send to those services."""
     env = ("" if extras else "BM_EXTRAS=0 ") + ("" if checkin else "BM_CHECKIN=0 ")   # (sync jobs check in themselves)
     return alert_send_bash(env)   # (bm-alert.py: works without backupmanager)
-
-
-def add_notify_hook_to_scripts() -> int:
-    """Existing user scripts: forward their messages to the extra channels too."""
-    n = 0
-    old = 'local TITLE="$1" COLOR="$2" DETAIL="$3"\n'
-    for f in SCRIPTS_DIR.glob("*.sh"):
-        try:
-            t = f.read_text()
-        except OSError as _e:
-            FIXUP_SKIPS.append(f"add_notify_hook_to_scripts: {_e}")
-            continue
-        if old not in t or "--notify" in t:
-            continue
-        f.write_text(t.replace(old, old + "    " + notify_hook_line() + "\n"))
-        gen_rehash(f, t)
-        n += 1
-    return n
 
 
 # --- backup health ---

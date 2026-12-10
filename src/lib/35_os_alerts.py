@@ -351,16 +351,24 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
             continue
         ok, _m = apply_sync_job(state, j)
         n += ok
+        if not ok:
+            notes.append(f"⚠️ {_m}")
     for j in state.get("restic_jobs", []):
         ok, _m = generate_restic_backup_files(j, state)
         n += ok
+        if not ok:
+            notes.append(f"⚠️ {_m}")
     for j in state.get("backup_jobs", []):
         ok, _m = generate_engine_backup_files(j, state)
         n += ok
+        if not ok:
+            notes.append(f"⚠️ {_m}")
     for j in state.get("restic_jobs", []):
         if j.get("check"):
             ok, _m, _p = install_check("restic", j, state)
             n += ok
+            if not ok:
+                notes.append(f"⚠️ {_m}")
     for j in state.get("backrest_jobs", []):
         if j.get("check"):
             if not root_ok:
@@ -368,22 +376,32 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
                 continue
             ok, _m, _p = install_check("backrest", j, state)
             n += ok
+            if not ok:
+                notes.append(f"⚠️ {_m}")
     for j in state.get("backup_jobs", []):
         if j.get("check"):
             ok, _m, _p = install_check(j.get("engine", "borg"), j, state)
             n += ok
+            if not ok:
+                notes.append(f"⚠️ {_m}")
     if root_ok:
         for j in state.get("backrest_jobs", []):
             ok, _m = install_br_job(j, None)
             n += ok
+            if not ok:
+                notes.append(f"⚠️ {_m}")
         for j in state.get("replications", []):   # root's own copies of the SSH key and known_hosts
             ok, _m = install_replication(j)
             n += ok
+            if not ok:
+                notes.append(f"⚠️ {_m}")
         dh = ROOT_LIB_DIR / f"{DISK_HEALTH_UNIT}.sh"
         if subprocess.run(["sudo", "-n", "test", "-f", str(dh)], capture_output=True).returncode == 0:
             install_outbox()
             ok, _m = _sudo_install_file(disk_health_script(state), dh, "0700")
             n += ok
+            if not ok:
+                notes.append(f"⚠️ {_m}")
     else:
         skipped += len(state.get("backrest_jobs", []))
     if OS_ALERTS_SCRIPT.exists():
@@ -446,17 +464,25 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
         if j.get("limits"):
             ok, _m = install_limits(kind, j)
             n += ok
+            if not ok:
+                notes.append(f"⚠️ {_m}")
         if j.get("drill"):
             ok, _m = install_drill_timer(kind, j)
             n += ok
+            if not ok:
+                notes.append(f"⚠️ {_m}")
         if not root and j.get("pre_steps"):
-            install_pre_hook(kind, j)
+            ok, _m = install_pre_hook(kind, j)
+            if not ok:
+                notes.append(f"⚠️ {_m}")
     for j in state.get("syncs", []):
         root = j.get("trigger") == "cron-root"
         if root and not root_ok:
             continue
         if j.get("pre_steps") or root:
-            install_pre_hook("sync", j)   # a root-cron sync's steps move to a root-owned file
+            ok, _m = install_pre_hook("sync", j)   # a root-cron sync's steps move to a root-owned file
+            if not ok:
+                notes.append(f"⚠️ {_m}")
     if any(m.get("enabled", True) for m in state.get("monitors", [])):
         install_watch_timer(state)   # e.g. a longer time limit for a round of uptime checks
     if root_ok:

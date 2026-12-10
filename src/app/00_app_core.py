@@ -980,35 +980,46 @@ class BackupManagerApp(App):
             yield Button(f"📦 Install the {MODULE_INDEX[mid]['title']} module…", variant="success",
                          id=f"btn-mod-install-{pid}")
 
-    # ----- old setups: the fix-ups that bring them up to date (this release is the "bridge-1": it still has them all) --
-    _FILE_FIXUPS = ("add_notify_hook_to_scripts", "add_progress_to_restic_scripts", "add_pre_hook_to_scripts",
-                    "add_discord_levels_to_scripts", "add_stale_unlock_to_scripts", "upgrade_unlock_limits")
-
-    def _startup_file_fixups(self) -> None:
-        """Scripts written by older versions get what newer ones have (one after another, never two writing the
-        same script at once). When every fix-up has run cleanly, the settings are stamped as format 1."""
-        ok = True
-        start = len(FIXUP_SKIPS)
-        for name in self._FILE_FIXUPS:
-            try:
-                globals()[name]()
-            except Exception as e:  # noqa: BLE001 — one fix-up failing must not stop the others, nor the app
-                ok = False
-                print(f"{name}: {e}", file=sys.stderr)
-        self._file_fixups_ok = ok and len(FIXUP_SKIPS) == start   # (a script it couldn't read / write: next start)
-        with contextlib.suppress(Exception):
-            self.call_from_thread(self._stamp_settings_format)
-
-    def _stamp_settings_format(self) -> None:
-        if not (getattr(self, "_settings_fixups_done", False) and getattr(self, "_file_fixups_ok", False)):
+    # ----- settings from an older version: their job files are written again by this one (2026.12.10.132) -----
+    # The patches that once updated old job scripts in place are gone (the last version with them is the git tag
+    # bridge-1): today's generators write everything they used to add. An older setup is asked once to rewrite its
+    # job files; when that went through cleanly, the settings are stamped with the current format.
+    def _settings_format_check(self, after_restore: bool = False) -> None:
+        if DEMO or int(self.state.get("settings_format") or 0) >= SETTINGS_FORMAT or not all_jobs(self.state):
+            if not DEMO and not all_jobs(self.state) and int(self.state.get("settings_format") or 0) < SETTINGS_FORMAT \
+                    and not job_scripts_on_disk():
+                self.state["settings_format"] = SETTINGS_FORMAT     # (no jobs, no old job scripts: nothing to rewrite)
+                save_state(self.state)
             return
-        if self.state.get("backrest_jobs") and not getattr(self, "_root_fixups_ok", False):
-            return      # root's copies of the Backrest scripts are only put right with sudo (_root_scripts_progress)
-        if int(self.state.get("settings_format") or 0) < SETTINGS_FORMAT and not DEMO:
-            self.state["settings_format"] = SETTINGS_FORMAT
+        self._confirm("📦 Settings from an older version",
+                      ("The restored settings" if after_restore else "Your settings") +
+                      " come from an older backupmanager. Its job scripts and timers are written again with this "
+                      "version, so every fix since then reaches them — your jobs, settings and backups stay exactly as "
+                      "they are (a file you edited by hand is kept as a copy next to it). Real-time syncs restart "
+                      "(a copy that's running stops and goes on at the next change).\n\nUntil then, older job "
+                      "scripts keep running as they are; the 🩺 Setup Doctor reminds you."
+                      + ("\n\nBackrest plans and root syncs need your sudo password." if state_has_root_jobs(
+                          self.state) else ""), "🔄 Rewrite Them Now", self._settings_format_rewrite, "primary")
+
+    def _settings_format_rewrite(self) -> None:
+        root = state_has_root_jobs(self.state)
+        root_ok = self._prime_sudo() if root else True
+        self.set_status("🔄 Writing every job's files with this version…")
+
+        def work() -> None:
+            notes = rewrite_all_job_files(self.state, root_ok if root else False)
+            clean = root_ok and not any(x.startswith("⚠️") for x in notes)
+            self.call_from_thread(done, clean, notes)
+
+        def done(clean: bool, notes: list[str]) -> None:
+            if clean:
+                self.state["settings_format"] = SETTINGS_FORMAT
+                log_activity("Settings", f"Job files rewritten; settings at format {SETTINGS_FORMAT}", " ".join(notes))
             save_state(self.state)
-            log_activity("Settings", f"Settings brought up to format {SETTINGS_FORMAT}",
-                         "every fix-up for settings and scripts from older versions has run")
+            self._result("🔄 Job files from an older version", clean, " ".join(notes) + (
+                "" if clean else "\n\nNot everything went through — 🩺 Setup Doctor › 🔄 Rewrite All Job Files tries "
+                "again (sudo is needed for root jobs)."))
+        self.run_worker(work, thread=True, group="format-rewrite")
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -1615,7 +1626,6 @@ class BackupManagerApp(App):
             self.set_timer(1.5, self._firstrun_maybe_offer)
         self.set_interval(2.0, self._restic_live_tick)
         self.set_interval(2.0, self._engine_live_tick)
-        threading.Thread(target=self._startup_file_fixups, daemon=True).start()
         self.set_timer(3.0, self._br_conf_startup_check)
         self.set_timer(5.0, self._cfgbak_orphan_check)
         self.call_after_refresh(self._modules_startup)
@@ -1660,8 +1670,8 @@ class BackupManagerApp(App):
         self.set_interval(0.25, self._flush_log_entries)
         self._start_freeze_watchdog()
         self._startup_sync_and_mount_fixes()
-        self._settings_fixups_done = True
-        self._stamp_settings_format()
+        if not LAB_MODE:
+            self.set_timer(2.5, self._settings_format_check)
         self._setup_themes()
         self._maybe_auto_check_updates()
         self._watch_script_file()

@@ -5195,54 +5195,53 @@ def test_two_way_baseline_keeps_the_older_copy(tmp_path):
     assert kept == ["the other computer's list"], kept                 # the older copy wasn't lost
 
 
-async def test_settings_format_bridge_stamp(bm):
-    """Step 6 (2026.12.10.130, the "bridge-1" release): settings carry a format number. Settings from before it say
-    nothing (format 0); once every fix-up for older settings and scripts has run cleanly, they're stamped format 1 —
-    so a later version without those fix-ups can tell an old setup and send it through the bridge first. A new
-    setup starts at the current format."""
+async def test_settings_format_bridge_stamp(bm, monkeypatch):
+    """Step 6: settings carry a format number (2026.12.10.130 = git tag bridge-1, the last version that patched old
+    job scripts in place). 2026.12.10.132 removed those patches: settings from an older version (no number) with
+    jobs are asked once to have their job files written again by this version — stamped only when that went through
+    cleanly (a failed script or no sudo for root jobs: not stamped, the Doctor keeps reminding). A new setup, or one
+    without jobs, is at the current format."""
     import json
+    for gone in ("add_pre_hook_to_scripts", "add_notify_hook_to_scripts", "upgrade_unlock_limits",
+                 "regenerate_br_scripts_for_levels", "FIXUP_SKIPS"):
+        assert not hasattr(bm, gone), gone
     st = json.loads(bm.STATE_FILE.read_text())
     st.pop("settings_format", None)
+    st["restic_jobs"] = [{"name": "old", "source": "/srv", "sources": ["/srv"], "repo": "/mnt/r", "password_file": "/p"}]
     bm.STATE_FILE.write_text(json.dumps(st))
     bm.load_state()
     assert bm.LOADED_SETTINGS_FORMAT == 0
+    rows = bm.doctor_checks(bm.load_state())
+    assert any(r["action"] == "rewrite-all" for r in rows)
+    calls = []
+    monkeypatch.setattr(bm, "rewrite_all_job_files", lambda state, root_ok: calls.append(root_ok) or
+                        (["⚠️ restic-backup-old: timer enable failed"] if len(calls) == 1 else ["Rewrote 1 script(s)."]))
     app = bm.BackupManagerApp()
     async with app.run_test(size=(180, 55)) as pilot:
-        for _ in range(60):
+        for _ in range(50):
             await pilot.pause(0.1)
-            if app.state.get("settings_format") == bm.SETTINGS_FORMAT:
+            if isinstance(app.screen, bm.ModalScreen) and "older version" in str(getattr(app.screen, "title", "")) + \
+                    str(app.screen.query(bm.Label).first().render() if app.screen.query(bm.Label) else ""):
                 break
         await close_popups(app, pilot)
-    assert app.state.get("settings_format") == bm.SETTINGS_FORMAT
-    assert json.loads(bm.STATE_FILE.read_text())["settings_format"] == bm.SETTINGS_FORMAT
+        app._settings_format_rewrite()                     # 1st try: a script failed → not stamped
+        await pilot.pause(0.6)
+        await close_popups(app, pilot)
+        assert "settings_format" not in app.state or app.state["settings_format"] < bm.SETTINGS_FORMAT
+        app._settings_format_rewrite()                     # 2nd try went through → stamped
+        await pilot.pause(0.6)
+        await close_popups(app, pilot)
+        assert app.state["settings_format"] == bm.SETTINGS_FORMAT and len(calls) == 2
     bm.STATE_FILE.unlink()
     for g in ("*-backup-*.sh", "rclone-sync-*.sh"):          # (job scripts other tests left in this test home)
         for f in bm.SCRIPTS_DIR.glob(g):
             f.unlink()
     assert bm.load_state()["settings_format"] == bm.SETTINGS_FORMAT     # a new setup
-    # review: a bad value never crashes; a broken settings file (old scripts still there) isn't "a new setup"
     bm.STATE_FILE.write_text(json.dumps({**st, "settings_format": "x"}))
     bm.load_state()
-    assert bm.LOADED_SETTINGS_FORMAT == 0
+    assert bm.LOADED_SETTINGS_FORMAT == 0                                # a bad value never crashes
     bm.STATE_FILE.write_text("{ broken")
-    assert "settings_format" not in bm.load_state()
-    # review: a fix-up that couldn't read or write a script → not stamped (tried again next start)
-    bm.STATE_FILE.write_text(json.dumps(st))
-    app = bm.BackupManagerApp()
-    async with app.run_test(size=(180, 55)) as pilot:
-        await pilot.pause(0.3)
-        app._file_fixups_ok = False
-        bm.FIXUP_SKIPS.append("add_pre_hook_to_scripts: Permission denied")
-        app.state.pop("settings_format", None)
-        app._stamp_settings_format()
-        assert "settings_format" not in app.state
-        app._file_fixups_ok, app._settings_fixups_done = True, True
-        app.state["backrest_jobs"] = [{"name": "b", "plan_id": "b"}]           # root's copies not put right yet
-        app._stamp_settings_format()
-        assert "settings_format" not in app.state
-        app.state["backrest_jobs"] = []
-        await close_popups(app, pilot)
-    bm.FIXUP_SKIPS.clear()
+    assert "settings_format" not in bm.load_state()                      # an unreadable file isn't a new setup
 
 
 def test_config_backup_lockin_warned(tmp_path):

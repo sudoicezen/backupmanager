@@ -80,6 +80,12 @@ def private_config_dir() -> None:
         pass
 
 
+def job_scripts_on_disk() -> bool:
+    """Job scripts an older version wrote (settings that lost their jobs — an unreadable file — still have them)."""
+    return any(True for g in ("restic-backup-*.sh", "borg-backup-*.sh", "kopia-backup-*.sh", "tar-backup-*.sh",
+                              "rclone-sync-*.sh") for _f in SCRIPTS_DIR.glob(g))
+
+
 def load_state() -> dict:
     private_config_dir()
     scrub_activity_log()
@@ -109,9 +115,7 @@ def load_state() -> dict:
     fresh = copy.deepcopy(DEFAULT_STATE)
     # a new setup has nothing old to put right — but one whose settings file was unreadable still has the scripts
     # and units older versions wrote: that one isn't stamped (it goes through the fix-ups like any old setup)
-    jobs_on_disk = any(f for g in ("restic-backup-*.sh", "borg-backup-*.sh", "kopia-backup-*.sh", "tar-backup-*.sh",
-                                   "rclone-sync-*.sh") for f in SCRIPTS_DIR.glob(g))
-    if not list(CONFIG_DIR.glob("state.corrupt-*.json")) and not jobs_on_disk:
+    if not list(CONFIG_DIR.glob("state.corrupt-*.json")) and not job_scripts_on_disk():
         fresh["settings_format"] = SETTINGS_FORMAT
     return _remember_state(fresh)
 

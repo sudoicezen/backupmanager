@@ -325,7 +325,11 @@
         n_sync = len(self.state.get("syncs", []))
         n_br = 0
         if self.state.get("backrest_jobs") and self._prime_sudo():
-            n_br = regenerate_br_scripts_for_levels(self.state)
+            for bj in self.state.get("backrest_jobs", []):    # (written again by today's generator)
+                ok_br, m_br = install_br_job(bj, None)
+                n_br += ok_br
+                if not ok_br:
+                    notes.append(f"⚠️ Backrest plan {bj.get('plan_id') or bj.get('name')}: {m_br}")
         self._result("📡 Check-ins", not notes,
                      f"Updated {n_sync - len(notes)} sync job(s) and {n_br} Backrest plan(s)." +
                      ("\n" + "\n".join(notes) if notes else ""))
@@ -450,8 +454,6 @@
             save_state(self.state)
             write_prom_metrics(self.state)
             ok, msg = install_health_timer(self.state)
-            threading.Thread(target=add_notify_hook_to_scripts, daemon=True).start()
-            threading.Thread(target=add_discord_levels_to_scripts, daemon=True).start()
             self._notify_show()
             self.set_status(("✅ Saved. " if ok else "⚠️ Saved, but: ") + msg)
 

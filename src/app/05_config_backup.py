@@ -460,6 +460,7 @@
         if "app" in cats and any(p.startswith(_portable_path(STATE_FILE)) for p in rep["written"]):
             self.state = cfgbak_keep_secrets(load_state(), self.state)
             save_state(self.state)
+            self.set_timer(3.0, lambda: self._settings_format_check(after_restore=True))
             # Crontab lines aren't files we can restore, so re-create every sync job's trigger.
             jobs = [j for j in self.state.get("syncs", []) if j.get("trigger") != "cron-root"]
             for j in jobs:

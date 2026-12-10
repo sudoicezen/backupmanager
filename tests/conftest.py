@@ -39,7 +39,8 @@ def load_bm():
 def write_state(bm) -> None:
     st = json.loads(json.dumps(bm.DEFAULT_STATE))
     st.update({"update_check": False, "tool_update_check": False, "plugins_enabled": sorted(bm.PLUGINS),
-               "plugins_known": sorted(bm.PLUGINS), "modules_enabled": []})
+               "plugins_known": sorted(bm.PLUGINS), "modules_enabled": [],
+               "settings_format": bm.SETTINGS_FORMAT})     # (a current setup: not asked to rewrite older job files)
     bm.save_state(st)
 
 

@@ -150,6 +150,9 @@
         if act == "zfsunlock":
             self._zfs_unlock()
             return
+        if act == "rewrite-all":
+            self._settings_format_rewrite()
+            return
         if act == "markers":
             self._job_markers(kind, job)
             return

@@ -553,51 +553,6 @@ def install_pre_hook(kind: str, job: dict) -> tuple[bool, str]:
     return True, f"Saved {len(steps)} step(s)."
 
 
-def add_pre_hook_to_scripts(sudo: bool = False) -> int:
-    """Older generated scripts don't call pre-backup steps yet: add the call (it does nothing without steps)."""
-    n = 0
-    if not sudo:
-        for f in list(SCRIPTS_DIR.glob("restic-backup-*.sh")) + [x for e in ("borg", "kopia", "tar")
-                                                                  for x in SCRIPTS_DIR.glob(f"{e}-backup-*.sh")]:
-            try:
-                t = f.read_text()
-                if "\nOK_REPOS=()\n" not in t or "LIMITS=" in t:
-                    continue
-                if "PRE_HOOK=" in t:   # an earlier version added only the pre-backup steps
-                    i = t.index("# Steps that run before the backup")
-                    lim = str(HOOKS_DIR / f"{f.stem}.limits.sh")
-                    f.write_text(t[:i] + f'LIMITS="{lim}"\nif [[ -f "$LIMITS" ]]; then . "$LIMITS"; fi\n' + t[i:])
-                    gen_rehash(f, t)
-                    n += 1
-                    continue
-                snippet = pre_hook_bash(str(HOOKS_DIR / f"{f.stem}.pre.sh"))
-                i = t.index("\nOK_REPOS=()\n") + 1
-                f.write_text(t[:i] + snippet + "\n" + t[i:])
-                gen_rehash(f, t)
-                n += 1
-            except (OSError, ValueError) as _e:
-                FIXUP_SKIPS.append(f"add_pre_hook_to_scripts: {_e}")
-                continue
-        return n
-    for f in ROOT_LIB_DIR.glob("backupmanager-backrest-*.sh") if ROOT_LIB_DIR.is_dir() else []:
-        rc, t = _run_quiet(["sudo", "-n", "cat", str(f)], timeout=10)
-        marker = "\nunshare --mount"
-        if rc != 0:
-            FIXUP_SKIPS.append(f"add_pre_hook_to_scripts: can't read {f}")
-            continue
-        if "PRE_HOOK=" in t or marker not in t:
-            continue
-        name = f.stem[len("backupmanager-backrest-"):]
-        snippet = pre_hook_bash(str(BR_SECRET_DIR / f"{name}.pre.sh")).replace(
-            'log_line "', 'echo "$(date): ').replace("log_line '", "echo '")
-        i = t.index(marker) + 1
-        ok, _e = _sudo_install_file(t[:i] + snippet + "\n" + t[i:], f, "0700")
-        if not ok:
-            FIXUP_SKIPS.append(f"add_pre_hook_to_scripts: {_e}")
-        n += ok
-    return n
-
-
 # --- repository checks ---
 CHECK_DEFAULT_SCHEDULE = "*-*-01 03:30:00"   # monthly, like Backrest's default
 

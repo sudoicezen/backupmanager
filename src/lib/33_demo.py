@@ -294,7 +294,8 @@ def demo_seed() -> None:
              "pre_steps": [{"type": "vm", "vm": "homeassistant", "mode": "snapshot", "uri": "qemu:///system",
                             "folder": f"{home}/vm-definitions",
                             "label": "VM homeassistant: live snapshot during the backup"}]}]
-    st = {**DEFAULT_STATE, "restic_jobs": jobs, "first_run_done": True, "welcome_done": True,
+    st = {**DEFAULT_STATE, "settings_format": SETTINGS_FORMAT, "restic_jobs": jobs, "first_run_done": True,
+          "welcome_done": True,
           "backup_jobs": [{"name": "home-to-nas", "engine": "borg", "source": home, "sources": [home],
                            "repo": "ssh://backup@nas.local/./borg/home", "password_file": str(RESTIC_SECRETS_DIR / "borg.pass"),
                            "schedule": "*-*-* 03:00:00", "timer_enabled": True}],

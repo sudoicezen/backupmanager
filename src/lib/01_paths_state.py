@@ -18,11 +18,10 @@ BISYNC_STATE_DIR = CONFIG_DIR / "bisync-initialized"
 SSH_DIR = HOME / ".ssh"
 
 # The settings' format: raised when a version needs settings or files written by older versions put right first.
-# Format 1 = every fix-up up to the "bridge-1" release (2026.12.10.130) has run. Settings without the number come
-# from before it; a later version that no longer carries those fix-ups sends them through the bridge first.
+# Format 1 = the job files were written by 2026.12.10.130 or newer (the git tag "bridge-1" is the last version that
+# still patched older scripts in place). Settings below it: their job files are written again (_settings_format_check).
 SETTINGS_FORMAT = 1
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
-FIXUP_SKIPS: list[str] = []    # scripts a fix-up couldn't read / write this run: then the format isn't stamped yet
 
 DEFAULT_STATE = {
     "settle_seconds": 30,

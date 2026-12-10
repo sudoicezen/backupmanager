@@ -70,24 +70,6 @@ def limits_script(kind: str, lim: dict, job: dict | None = None) -> str:
 # copies of the first one's snapshots) — remove stale locks, once per repository
 RESTIC_UNLOCK_IF = ('    if [[ ( "$1" == backup || "$1" == copy ) && "${BM_UNLOCKED:-}" != "$RESTIC_REPOSITORY" ]]; '
                     'then   # always unlock')
-_OLD_RESTIC_UNLOCK_IF = '    if [[ "$1" == backup && "${BM_UNLOCKED:-}" != "$RESTIC_REPOSITORY" ]]; then   # always unlock'
-
-
-def upgrade_unlock_limits() -> int:
-    """Existing limits files: 'always unlock' also before a restic copy (destinations that get copies)."""
-    n = 0
-    for f in HOOKS_DIR.glob("*.limits.sh") if HOOKS_DIR.is_dir() else []:
-        try:
-            t = f.read_text()
-        except OSError as _e:
-            FIXUP_SKIPS.append(f"upgrade_unlock_limits: {_e}")
-            continue
-        if _OLD_RESTIC_UNLOCK_IF in t:
-            f.write_text(t.replace(_OLD_RESTIC_UNLOCK_IF, RESTIC_UNLOCK_IF))
-            n += 1
-    return n
-
-
 def install_limits(kind: str, job: dict) -> tuple[bool, str]:
     lim = job.get("limits") or {}
     path = limits_path(kind, job)
@@ -141,33 +123,6 @@ def borg_unlock_bash(flag: str, borg_cmd: str = "borg", indent: str = "", raw: b
             f'{indent}    echo "$(date): no other borg is running here — breaking any leftover lock"\n'
             f'{indent}    {borg_cmd} break-lock 2>&1 | tail -n 3\n'
             f'{indent}fi')
-
-
-def add_stale_unlock_to_scripts() -> int:
-    """Existing user scripts: remove stale locks before a manual / scheduled prune when asked."""
-    n = 0
-    for f in SCRIPTS_DIR.glob("*-backup-*.sh"):
-        try:
-            t = f.read_text()
-        except OSError as _e:
-            FIXUP_SKIPS.append(f"add_stale_unlock_to_scripts: {_e}")
-            continue
-        if "bm-stale-unlock" in t:
-            continue
-        t0 = t
-        flag = str(HOOKS_DIR / f"{f.stem}.unlock")
-        a = "        ensure_repo prune || { RC_ALL=1; continue; }\n"
-        b = "            repo_ready || { RC_ALL=1; continue; }\n"
-        if a in t:
-            t = t.replace(a, a + stale_unlock_bash(flag, "restic", "        ") + "\n", 1)
-        elif b in t and f.name.startswith("borg-"):
-            t = t.replace(b, b + borg_unlock_bash(flag, "borg", "            ") + "\n", 1)
-        else:
-            continue
-        f.write_text(t)
-        gen_rehash(f, t0)
-        n += 1
-    return n
 
 
 # --- restore drills: restore a few random files and compare them with the live copies ---
@@ -744,8 +699,6 @@ def wipe_command(loc: str) -> list[str]:
         host, path = ssh_location_parts(loc)
         return ["ssh", "-o", "ConnectTimeout=15", host, f"rm -rf -- {shlex.quote(path)}"]
     return ["rclone", "purge", "-v", loc]
-
-
 
 
 # --- a deleted job takes everything of its own with it (else its check / drill timers keep running, and a new job

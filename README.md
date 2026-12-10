@@ -365,6 +365,24 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.109
+Eleventh review, step 4: lockouts and root safety.
+- **WireGuard › Routing "Everything" over SSH:** a new box (ticked) keeps this SSH connection direct, adding your
+  address to the networks that skip the tunnel. Unticked, or on an IPv6 session it can't keep out, it needs an
+  "I understand" tick first. Importing a config that sends everything gets the same choice when you start it.
+- **Recovery rehearsal:** root's move of a restored file is now race-free. Each end is entered and checked, then
+  held open, and the move goes by the held folders, so a link swapped in after the check can't aim it elsewhere.
+- **Firewall › ufw Defaults:** an SSH rule counts as "SSH allowed" only if it lets your address in (its source
+  network and IPv4/IPv6). A rule for another network no longer hides the lockout warning.
+- **SSH key checks** before copying files or hardening run in the background, so an unreachable host no longer
+  freezes the screen for up to 20 seconds.
+- **Why these directions:**
+  - *Keep the SSH session direct by default, rather than only warning.* A warning still leaves a beginner one
+    Enter away from losing a remote machine; excluding one address from "Everything" costs nothing they'd notice.
+    The tick box stays, for people who really want every packet in the tunnel.
+  - *Held folders instead of a better check.* Any "check, then act" leaves a gap; going through the opened folder
+    closes it outright. It's a few lines of plain bash, readable in the rehearsal's own files.
+
 ### 2026.12.10.108
 Eleventh review, step 3: restoring a config backup.
 - **The restore kit only writes where a config backup belongs:**

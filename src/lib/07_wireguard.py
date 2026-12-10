@@ -116,6 +116,32 @@ def exclude_networks(base: str, holes: list[str]) -> list[str]:
     return [str(n) for n in sorted(nets, key=lambda n: (n.version, n.network_address))]
 
 
+def wg_ssh_client() -> str:
+    """The address the SSH session you're using comes from ("" when you're not on SSH)."""
+    c = (os.environ.get("SSH_CONNECTION") or "").split(" ")[0].split("%")[0]
+    try:
+        return str(ipaddress.ip_address(c))
+    except ValueError:
+        return ""
+
+
+def wg_ssh_cut_off(routing: dict, client: str) -> bool:
+    """Would this routing send the replies to your SSH session into the tunnel (cutting it off)? 'Everything' for
+    everyone, with your address not in the networks kept direct."""
+    if not client or routing.get("mode") != "full" or routing.get("users"):
+        return False
+    ip = ipaddress.ip_address(client)
+    if ip.version == 6:
+        return True   # (IPv6 'everything' has no exclusion list here)
+    for n in routing.get("exclude") or []:
+        try:
+            if ip in ipaddress.ip_network(n, strict=False):
+                return False
+        except ValueError:
+            pass
+    return True
+
+
 def wg_allowed_ips(routing: dict, tunnel_net: str) -> str:
     """AllowedIPs for the client side: what goes through the tunnel."""
     mode = routing.get("mode", "tunnel")

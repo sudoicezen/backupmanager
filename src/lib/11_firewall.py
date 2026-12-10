@@ -135,6 +135,26 @@ def rule_blocks_ssh(port: str, proto: str, src: str, ports: list[str], client: s
     return True
 
 
+def ufw_rule_lets_client(text: str, client: str | None = None) -> bool:
+    """Does a ufw rule ('22/tcp  ALLOW IN  192.168.1.0/24', 'OpenSSH (v6)  ALLOW IN  Anywhere (v6)', or an added
+    'ufw allow from 10.0.0.0/8 to any port 22') let this SSH client's address in? No client known: any rule counts."""
+    client = client if client is not None else (os.environ.get("SSH_CONNECTION") or "").split(" ")[0].split("%")[0]
+    try:
+        ip = ipaddress.ip_address(client)
+    except ValueError:
+        return True
+    if ("(v6)" in text) != (ip.version == 6) and "(v6)" in text:
+        return False
+    m = re.search(r"\bfrom\s+(\S+)", text) or re.search(r"\bALLOW(?:\s+IN)?\s+(\S+)", text, re.I)
+    src = (m.group(1) if m else "any").strip()
+    if src.lower() in ("any", "anywhere"):
+        return "(v6)" in text or ip.version == 4 or "from" in text
+    try:
+        return ip in ipaddress.ip_network(src, strict=False)
+    except ValueError:
+        return True   # (a name we can't check: not a reason to warn)
+
+
 def session_ssh_ports(r: dict) -> list[str]:
     """The SSH ports to protect: the ones read from sshd, else the one this SSH session came in on (from
     SSH_CONNECTION — never a guess, and nothing run on the screen's thread)."""

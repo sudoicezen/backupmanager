@@ -4630,3 +4630,42 @@ def test_review11_step3_review_fixes(tmp_path):
     assert not BM._cfgbak_allowed_dest("sshkeys", BM.HOME / ".bashrc")
     assert BM.state_has_root_jobs({"replications": [{"name": "r"}]})
     assert not BM.state_has_root_jobs({"syncs": [{"trigger": "cron-user"}]})
+
+
+def test_review11_lockouts_and_root_moves(tmp_path, monkeypatch):
+    """Review 11 #9/#11/#23/#24: WireGuard 'Everything' keeps an SSH session direct (or needs 'I understand');
+    the rehearsal's root move goes by held folders (a link swapped in is refused); a ufw SSH rule only for other
+    addresses doesn't count; the key-login checks run off the screen's thread."""
+    import inspect
+    import os
+    import subprocess
+    if "wireguard" in BM.NS_LOADED or hasattr(BM, "wg_ssh_cut_off"):
+        assert BM.wg_ssh_cut_off({"mode": "full", "exclude": []}, "203.0.113.9")
+        assert not BM.wg_ssh_cut_off({"mode": "full", "exclude": ["203.0.113.9/32"]}, "203.0.113.9")
+        assert not BM.wg_ssh_cut_off({"mode": "full", "users": ["torrent"]}, "203.0.113.9")
+        assert BM.wg_ssh_cut_off({"mode": "full"}, "2001:db8::5")
+        monkeypatch.setenv("SSH_CONNECTION", "203.0.113.9 50000 10.0.0.2 22")
+        assert BM.wg_ssh_client() == "203.0.113.9"
+    # race-free move: a destination folder swapped for a link to somewhere else is refused
+    tree, restore, outside = tmp_path / "tree", tmp_path / "restore", tmp_path / "outside"
+    (restore / "x").mkdir(parents=True)
+    tree.mkdir()
+    outside.mkdir()
+    (restore / "x" / "f").write_text("data")
+    (tree / "a").symlink_to(outside)
+    r = subprocess.run(["bash", "-c", BM.DR_MOVE_BASH, "m", str(tree / "a"), "f", os.path.realpath(tree),
+                        str(restore / "x"), "f", os.path.realpath(restore)])
+    assert r.returncode != 0 and not list(outside.iterdir())
+    (tree / "a").unlink()
+    (tree / "a").mkdir()
+    r = subprocess.run(["bash", "-c", BM.DR_MOVE_BASH, "m", str(tree / "a"), "f", os.path.realpath(tree),
+                        str(restore / "x"), "f", os.path.realpath(restore)])
+    assert r.returncode == 0 and (tree / "a" / "f").read_text() == "data"
+    # ufw: an SSH rule only for another network doesn't count for this client
+    assert not BM.ufw_rule_lets_client("22/tcp  ALLOW IN  192.168.1.0/24", "203.0.113.9")
+    assert BM.ufw_rule_lets_client("22/tcp  ALLOW IN  192.168.1.0/24", "192.168.1.40")
+    assert BM.ufw_rule_lets_client("22/tcp  ALLOW IN  Anywhere", "203.0.113.9")
+    assert not BM.ufw_rule_lets_client("22/tcp (v6)  ALLOW IN  Anywhere (v6)", "203.0.113.9")
+    assert BM.ufw_rule_lets_client("ufw allow from 10.0.0.0/8 to any port 22", "10.1.2.3")
+    src = inspect.getsource(BM.BackupManagerApp)
+    assert src.count("self._in_background(lambda: ssh_host_problem(h)") >= 2

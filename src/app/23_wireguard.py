@@ -320,6 +320,13 @@
             {"kind": "note", "value": "[dim]The private key goes into /etc/wireguard/<name>.key (root only). Delete "
                                       "the downloaded file afterwards.[/dim]"},
         ]
+        client = wg_ssh_client()
+        if client:
+            fields += [
+                {"kind": "checkbox", "id": "keep_ssh", "value": ":" not in client,
+                 "label": f"If it sends everything through the tunnel: keep this SSH connection ({client}) direct"},
+                {"kind": "checkbox", "id": "agree_ssh", "value": False,
+                 "label": "I understand — starting a config that sends everything may cut off this SSH session"}]
         names = {t["name"] for t in self._wg_tunnels()}
 
         def validate(v: dict) -> str | None:
@@ -331,7 +338,16 @@
             if bad or name in names:
                 return bad or f"A tunnel named {name} exists — type another interface name."
             conf, err = parse_wg_conf(f.read_text(errors="replace"))
-            return err or None
+            if err:
+                return err
+            full = any("0.0.0.0/0" in p.get("allowed_ips", "") or "::/0" in p.get("allowed_ips", "")
+                       for p in conf["peers"])
+            keep = v.get("keep_ssh") and ":" not in client
+            if client and full and (v["start"] or v["boot"]) and not keep and not v.get("agree_ssh"):
+                return (f"You're connected over SSH from {client}, and this config sends everything through the "
+                        "tunnel — starting it would cut you off. Keep this SSH connection direct, or tick "
+                        "'I understand'.")
+            return None
 
         def go(v: dict | None) -> None:
             if not v:
@@ -350,6 +366,13 @@
                  "routing": {"mode": "full" if full else "imported"}}
             for i, p in enumerate(t["peers"]):
                 p.setdefault("name", "server" if i == 0 else f"peer{i + 1}")
+            if full and client and v.get("keep_ssh") and ":" not in client and t["peers"]:
+                # 'Everything' except this SSH session (and the server itself, or the packets would loop)
+                host = t["peers"][0].get("endpoint", "").rsplit(":", 1)[0].strip("[]")
+                ips, _err = resolve_targets(host)
+                t["routing"] = {"mode": "full", "nets": [], "users": [], "full_except_lan": False,
+                                "exclude": [f"{client}/32"] + [x for x in ips if ":" not in x]}
+                t["peers"][0]["allowed_ips"] = wg_allowed_ips(t["routing"], wg_network(t["address"]))
             self._wg_finish_new(t, priv, v["start"], v["boot"], [], f"Imported from {f}. You can delete that file now.")
 
         self.push_screen(FormModal("📥 Import a WireGuard config", fields, "Import", "success", validate), go)
@@ -387,8 +410,27 @@
                       "until you turn it off here)"},
             {"kind": "input", "id": "dns", "label": "DNS server through the tunnel (optional):", "value": t.get("dns", "")},
         ]
+        client = wg_ssh_client()
+        if client:
+            fields += [
+                {"kind": "checkbox", "id": "keep_ssh", "value": ":" not in client,
+                 "label": f"Keep this SSH connection direct ({client} skips the tunnel)" if ":" not in client else
+                 f"(your SSH session comes over IPv6 from {client} — it can't be kept out of 'Everything')"},
+                {"kind": "checkbox", "id": "agree_ssh", "value": False,
+                 "label": "I understand — 'Everything' without that may cut off this SSH session (and after a "
+                          "reboot too, if the tunnel starts at boot)"}]
+
+        def routing_of(v: dict) -> dict:
+            ex = lan if (v["mode"] == "full" and v["lan"]) else []
+            if client and v.get("keep_ssh") and ":" not in client and v["mode"] == "full":
+                ex = ex + [f"{client}/32"]
+            users, _ = parse_user_list(v["users"])
+            return {"mode": v["mode"], "users": users, "exclude": ex}
 
         def validate(v: dict) -> str | None:
+            if client and wg_ssh_cut_off(routing_of(v), client) and not v.get("agree_ssh"):
+                return (f"You're connected over SSH from {client}. 'Everything' would send this session's replies "
+                        "into the tunnel and cut you off. Keep this SSH connection direct, or tick 'I understand'.")
             nets, err = resolve_targets(v["nets"])
             if err:
                 return err
@@ -415,7 +457,7 @@
             nets, _ = resolve_targets(v["nets"])
             users, _ = parse_user_list(v["users"])
             routing = {"mode": v["mode"], "nets": nets, "users": users, "killswitch": bool(v["kill"]) and bool(users),
-                       "full_except_lan": bool(v["lan"]), "exclude": lan if (v["mode"] == "full" and v["lan"]) else []}
+                       "full_except_lan": bool(v["lan"]), "exclude": routing_of(v)["exclude"]}
             # a host route to the server itself must never go into the tunnel
             if t["peers"] and routing["exclude"] and v["mode"] == "full":
                 # with an exclusion list wg-quick can't use its fwmark trick, so the server itself must stay

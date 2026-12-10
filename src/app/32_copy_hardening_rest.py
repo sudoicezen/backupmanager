@@ -134,31 +134,34 @@
         if not h:
             return
         target = f"{h['user']}@{h['host']}"
-        why = ssh_host_problem(h)
-        if why:
-            self._result("SSH key required", False, f"Hardening {target} needs a key login first (hardening turns "
-                                                    f"password logins off). {why}")
-            return
 
-        def answer(v: dict | None) -> None:
-            if v is None:
-                self.set_status("SSH hardening cancelled — nothing was changed.")
-            else:
-                self._harden_login_and_open(h)
+        def checked(why: str | None) -> None:
+            if why:
+                self._result("SSH key required", False, f"Hardening {target} needs a key login first (hardening "
+                                                        f"turns password logins off). {why}")
+                return
 
-        self.push_screen(FormModal(f"🛡️ Harden SSH on {target}", [
-            {"kind": "note", "value":
-                f"To show the hardening options, backupmanager first needs to [bold]log in to {target}[/bold] and "
-                "read its current SSH settings, so the options can start from what the host has now."},
-            {"kind": "note", "value":
-                "What happens next:\n"
-                f"  1. It logs in with your SSH key (port {h['port']}).\n"
-                f"  2. The screen switches to the terminal — enter [bold]{h['user']}'s sudo password on {h['host']}"
-                "[/bold] if asked. That's needed to read the SSH server's settings.\n"
-                "  3. You're brought back here with the options: password login, root login, whitelisted / "
-                "blacklisted IPs and whitelisted / blacklisted users.\n\n"
-                "[dim]Nothing is changed on the host until you review a preview and press Apply.[/dim]"},
-        ], "Log In & Continue", "primary"), answer)
+            def answer(v: dict | None) -> None:
+                if v is None:
+                    self.set_status("SSH hardening cancelled — nothing was changed.")
+                else:
+                    self._harden_login_and_open(h)
+
+            self.push_screen(FormModal(f"🛡️ Harden SSH on {target}", [
+                {"kind": "note", "value":
+                    f"To show the hardening options, backupmanager first needs to [bold]log in to {target}[/bold] and "
+                    "read its current SSH settings, so the options can start from what the host has now."},
+                {"kind": "note", "value":
+                    "What happens next:\n"
+                    f"  1. It logs in with your SSH key (port {h['port']}).\n"
+                    f"  2. The screen switches to the terminal — enter [bold]{h['user']}'s sudo password on {h['host']}"
+                    "[/bold] if asked. That's needed to read the SSH server's settings.\n"
+                    "  3. You're brought back here with the options: password login, root login, whitelisted / "
+                    "blacklisted IPs and whitelisted / blacklisted users.\n\n"
+                    "[dim]Nothing is changed on the host until you review a preview and press Apply.[/dim]"},
+            ], "Log In & Continue", "primary"), answer)
+
+        self._in_background(lambda: ssh_host_problem(h), checked, f"Checking the key login to {h['host']}…")
 
     def _harden_login_and_open(self, h: dict) -> None:
         target = f"{h['user']}@{h['host']}"

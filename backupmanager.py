@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.108"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.109"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -4881,6 +4881,26 @@ def rule_blocks_ssh(port: str, proto: str, src: str, ports: list[str], client: s
         except ValueError:
             return True
     return True
+
+
+def ufw_rule_lets_client(text: str, client: str | None = None) -> bool:
+    """Does a ufw rule ('22/tcp  ALLOW IN  192.168.1.0/24', 'OpenSSH (v6)  ALLOW IN  Anywhere (v6)', or an added
+    'ufw allow from 10.0.0.0/8 to any port 22') let this SSH client's address in? No client known: any rule counts."""
+    client = client if client is not None else (os.environ.get("SSH_CONNECTION") or "").split(" ")[0].split("%")[0]
+    try:
+        ip = ipaddress.ip_address(client)
+    except ValueError:
+        return True
+    if ("(v6)" in text) != (ip.version == 6) and "(v6)" in text:
+        return False
+    m = re.search(r"\bfrom\s+(\S+)", text) or re.search(r"\bALLOW(?:\s+IN)?\s+(\S+)", text, re.I)
+    src = (m.group(1) if m else "any").strip()
+    if src.lower() in ("any", "anywhere"):
+        return "(v6)" in text or ip.version == 4 or "from" in text
+    try:
+        return ip in ipaddress.ip_network(src, strict=False)
+    except ValueError:
+        return True   # (a name we can't check: not a reason to warn)
 
 
 def session_ssh_ports(r: dict) -> list[str]:
@@ -15165,12 +15185,12 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "7ad23f0cfc2a56a0726d03dd87eae9175dd2638eb6331d4227d5478ad280a2aa", "requires": [], "view": "",
+              "sha256": "dac4f4843de31dd46f3630082482233a9375ce625b74171e1e44da4fef9c2392", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "2b98c881e2c5cd954f471660b430d4a36d34f29cb3622fdae6ce616835e4b749", "requires": [],
+                  "sha256": "264dfeda469e90965ad9eaca5c1328700ef187caa718f5a5c6651eca20aee778", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
@@ -44808,12 +44828,14 @@ class BackupManagerApp(App):
             if not v:
                 return
             h = hosts[int(v["h"])]
-            why = ssh_host_problem(h)
-            if why:   # same rule as every other SSH feature: key login only
-                self._result("SSH key required", False, f"Copying files needs a key login to "
-                             f"{self._scp_target(h)}. {why}")
-                return
-            self._scp_form(h, direction)
+
+            def checked(why: str | None) -> None:
+                if why:   # same rule as every other SSH feature: key login only
+                    self._result("SSH key required", False, f"Copying files needs a key login to "
+                                 f"{self._scp_target(h)}. {why}")
+                    return
+                self._scp_form(h, direction)
+            self._in_background(lambda: ssh_host_problem(h), checked, f"Checking the key login to {h['host']}…")
         self.push_screen(FormModal("⬆ Upload to which host?" if direction == "up" else "⬇ Download from which host?",
                                    [{"kind": "select", "id": "h", "label": "Host:", "options": opts,
                                      "value": opts[0][1]}], "Next ›", "primary"), picked)
@@ -45451,7 +45473,8 @@ class BackupManagerApp(App):
         # the rules in force (ufw on) or the ones it will use when turned on (ufw off)
         texts = [t for _n, t in r.get("ufw_rules") or []] + list(r.get("ufw_added") or [])
         ssh_ok = any(_ufw_rule_is_ssh(text, r.get("ssh_ports") or []) and
-                     not re.search(r"\b(deny|reject|limit-?out|out)\b", text, re.I) for text in texts)
+                     not re.search(r"\b(deny|reject|limit-?out|out)\b", text, re.I) and
+                     ufw_rule_lets_client(text) for text in texts)   # (a rule only for other addresses doesn't)
         if over_ssh and not ssh_ok:
             fields += [{"kind": "note", "value": "[bold red]⚠️ You're connected over SSH and no ufw rule allows SSH. "
                                                  "With incoming 'deny' or 'reject' (and ufw on), new SSH logins stop "
@@ -51969,31 +51992,34 @@ class BackupManagerApp(App):
         if not h:
             return
         target = f"{h['user']}@{h['host']}"
-        why = ssh_host_problem(h)
-        if why:
-            self._result("SSH key required", False, f"Hardening {target} needs a key login first (hardening turns "
-                                                    f"password logins off). {why}")
-            return
 
-        def answer(v: dict | None) -> None:
-            if v is None:
-                self.set_status("SSH hardening cancelled — nothing was changed.")
-            else:
-                self._harden_login_and_open(h)
+        def checked(why: str | None) -> None:
+            if why:
+                self._result("SSH key required", False, f"Hardening {target} needs a key login first (hardening "
+                                                        f"turns password logins off). {why}")
+                return
 
-        self.push_screen(FormModal(f"🛡️ Harden SSH on {target}", [
-            {"kind": "note", "value":
-                f"To show the hardening options, backupmanager first needs to [bold]log in to {target}[/bold] and "
-                "read its current SSH settings, so the options can start from what the host has now."},
-            {"kind": "note", "value":
-                "What happens next:\n"
-                f"  1. It logs in with your SSH key (port {h['port']}).\n"
-                f"  2. The screen switches to the terminal — enter [bold]{h['user']}'s sudo password on {h['host']}"
-                "[/bold] if asked. That's needed to read the SSH server's settings.\n"
-                "  3. You're brought back here with the options: password login, root login, whitelisted / "
-                "blacklisted IPs and whitelisted / blacklisted users.\n\n"
-                "[dim]Nothing is changed on the host until you review a preview and press Apply.[/dim]"},
-        ], "Log In & Continue", "primary"), answer)
+            def answer(v: dict | None) -> None:
+                if v is None:
+                    self.set_status("SSH hardening cancelled — nothing was changed.")
+                else:
+                    self._harden_login_and_open(h)
+
+            self.push_screen(FormModal(f"🛡️ Harden SSH on {target}", [
+                {"kind": "note", "value":
+                    f"To show the hardening options, backupmanager first needs to [bold]log in to {target}[/bold] and "
+                    "read its current SSH settings, so the options can start from what the host has now."},
+                {"kind": "note", "value":
+                    "What happens next:\n"
+                    f"  1. It logs in with your SSH key (port {h['port']}).\n"
+                    f"  2. The screen switches to the terminal — enter [bold]{h['user']}'s sudo password on {h['host']}"
+                    "[/bold] if asked. That's needed to read the SSH server's settings.\n"
+                    "  3. You're brought back here with the options: password login, root login, whitelisted / "
+                    "blacklisted IPs and whitelisted / blacklisted users.\n\n"
+                    "[dim]Nothing is changed on the host until you review a preview and press Apply.[/dim]"},
+            ], "Log In & Continue", "primary"), answer)
+
+        self._in_background(lambda: ssh_host_problem(h), checked, f"Checking the key login to {h['host']}…")
 
     def _harden_login_and_open(self, h: dict) -> None:
         target = f"{h['user']}@{h['host']}"

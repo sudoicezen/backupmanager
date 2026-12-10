@@ -1871,6 +1871,19 @@ The VM and {stage} hold copies of your data and passwords: ./rehearse.sh down wh
 DR_VM_PORT = 8900      # in the VM: rest:http://127.0.0.1:8900+N/ (an ssh tunnel from this computer)
 
 
+
+# Moving one restored item into the rehearsal's tree (as root when the stage is root's): each end is entered with
+# cd -P and checked to really be inside its folder, then held open — the move goes by the held folders, so a link
+# swapped in afterwards can't aim it elsewhere (no check-then-act window). Never into an existing folder (-T).
+DR_MOVE_BASH = r"""
+inside() { case "$1/" in "$2"/*) return 0 ;; esac; return 1; }
+cd -P -- "$1" 2>/dev/null && inside "$(pwd -P)" "$3" || exit 3
+exec 3<. || exit 3
+cd -P -- "$4" 2>/dev/null && inside "$(pwd -P)" "$6" || exit 3
+[ -L "/proc/self/fd/3/$2" ] && exit 3
+exec mv -T -- "./$5" "/proc/self/fd/3/$2"
+"""
+
 def dr_rclone_target(repo: str, env: dict) -> tuple[str | None, dict, str | None]:
     """A restic repository → (what `rclone serve restic` should serve, rclone's environment, or a REST URL).
     The cloud keys come from the job's own settings and only ever go to rclone on this computer."""
@@ -2151,17 +2164,11 @@ def dr_stage(folder: Path) -> int:
                     try:
                         os.replace(got, dest)
                     except OSError:
-                        # (as root: only when both ends really are inside the stage's own folders — no link on the
-                        # way — and never into an existing folder: -T)
-                        inside = os.path.realpath(dest.parent).startswith(os.path.realpath(tree) + os.sep) or \
-                            os.path.realpath(dest.parent) == os.path.realpath(tree)
-                        # (got itself may be a link — mv -T moves the link, so only its folder must be inside)
-                        inside = inside and os.path.join(os.path.realpath(got.parent), got.name).startswith(
-                            os.path.realpath(restore) + os.sep)
-                        if inside and not dest.is_symlink():
-                            subprocess.run((["sudo", "-n"] if (stage / ".root").exists() else []) +
-                                           ["mv", "-T", "--", str(got), str(dest)])
-                        else:
+                        rc = subprocess.run((["sudo", "-n"] if (stage / ".root").exists() else []) +
+                                            ["bash", "-c", DR_MOVE_BASH, "dr-move", str(dest.parent), dest.name,
+                                             os.path.realpath(tree), str(got.parent), got.name,
+                                             os.path.realpath(restore)]).returncode
+                        if rc:
                             notes.append(f"⚠️ {p}: not moved — a link on the way leads out of the rehearsal's folder")
         big = [it for it in items if it["action"] == "share"]
         if big:

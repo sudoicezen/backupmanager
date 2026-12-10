@@ -256,12 +256,14 @@
             if not v:
                 return
             h = hosts[int(v["h"])]
-            why = ssh_host_problem(h)
-            if why:   # same rule as every other SSH feature: key login only
-                self._result("SSH key required", False, f"Copying files needs a key login to "
-                             f"{self._scp_target(h)}. {why}")
-                return
-            self._scp_form(h, direction)
+
+            def checked(why: str | None) -> None:
+                if why:   # same rule as every other SSH feature: key login only
+                    self._result("SSH key required", False, f"Copying files needs a key login to "
+                                 f"{self._scp_target(h)}. {why}")
+                    return
+                self._scp_form(h, direction)
+            self._in_background(lambda: ssh_host_problem(h), checked, f"Checking the key login to {h['host']}…")
         self.push_screen(FormModal("⬆ Upload to which host?" if direction == "up" else "⬇ Download from which host?",
                                    [{"kind": "select", "id": "h", "label": "Host:", "options": opts,
                                      "value": opts[0][1]}], "Next ›", "primary"), picked)
@@ -899,7 +901,8 @@
         # the rules in force (ufw on) or the ones it will use when turned on (ufw off)
         texts = [t for _n, t in r.get("ufw_rules") or []] + list(r.get("ufw_added") or [])
         ssh_ok = any(_ufw_rule_is_ssh(text, r.get("ssh_ports") or []) and
-                     not re.search(r"\b(deny|reject|limit-?out|out)\b", text, re.I) for text in texts)
+                     not re.search(r"\b(deny|reject|limit-?out|out)\b", text, re.I) and
+                     ufw_rule_lets_client(text) for text in texts)   # (a rule only for other addresses doesn't)
         if over_ssh and not ssh_ok:
             fields += [{"kind": "note", "value": "[bold red]⚠️ You're connected over SSH and no ufw rule allows SSH. "
                                                  "With incoming 'deny' or 'reject' (and ufw on), new SSH logins stop "

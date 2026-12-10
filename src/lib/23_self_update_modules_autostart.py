@@ -52,12 +52,12 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "7ad23f0cfc2a56a0726d03dd87eae9175dd2638eb6331d4227d5478ad280a2aa", "requires": [], "view": "",
+              "sha256": "dac4f4843de31dd46f3630082482233a9375ce625b74171e1e44da4fef9c2392", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "2b98c881e2c5cd954f471660b430d4a36d34f29cb3622fdae6ce616835e4b749", "requires": [],
+                  "sha256": "264dfeda469e90965ad9eaca5c1328700ef187caa718f5a5c6651eca20aee778", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "

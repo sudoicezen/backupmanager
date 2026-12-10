@@ -3292,6 +3292,11 @@ def test_root_systemd_units_pass_systemd_analyze(monkeypatch, tmp_path):
     for kind, target, esc in (("zfs", "tank", "tank"), ("btrfs", "/srv/50% full", "srv-50\\x25\\x20full")):
         base, svc, tmr = BM.scrub_units(kind, target, f"{target} (pool)", esc)   # the monthly scrub (menu audit)
         assert "%%" in svc or "%" not in target
+        prog = svc.split("ExecStart=", 1)[1].split()[0]
+        if not os.path.exists(prog):               # (no ZFS / Btrfs tools on this machine: a stand-in)
+            (scripts / os.path.basename(prog)).write_text("#!/bin/sh\n")
+            (scripts / os.path.basename(prog)).chmod(0o755)
+            svc = svc.replace(prog, str(scripts / os.path.basename(prog)))
         (units / f"{base}.service").write_text(svc)
         (units / f"{base}.timer").write_text(tmr)
     made = sorted(units.iterdir())

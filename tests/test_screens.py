@@ -4927,6 +4927,64 @@ def test_backup_overlaps_are_said_never_changed(tmp_path):
     assert not BM.backup_overlaps(st, "borg", bb)                       # different folders: nothing to say
 
 
+async def test_size_and_space_check(bm, tmp_path):
+    """Core feature (2026.12.10.126): before a new job's first run — how big is what it copies, how much changes a
+    day (from modification times, nothing read), does it fit where it goes. Skip lists are respected; a destination
+    that's too small or left under 10% free is a warning; pay-per-use storage gets its catches, not a price."""
+    import os
+    import time as _t
+    src = tmp_path / "src"
+    (src / "node_modules").mkdir(parents=True)
+    (src / "old.bin").write_bytes(b"x" * 4000)
+    (src / "new.bin").write_bytes(b"y" * 1000)
+    (src / "node_modules" / "big.js").write_bytes(b"z" * 50000)
+    old = _t.time() - 30 * 86400
+    os.utime(src / "old.bin", (old, old))
+    m = bm.measure_tree([str(src)], ["node_modules   # rebuilt"])
+    assert m["bytes"] == 5000 and m["files"] == 2 and m["changed_bytes"] == 1000 and not m["partial"]
+    assert bm.measure_tree([str(src)])["bytes"] == 55000
+    free, total = bm.dest_space(str(tmp_path / "not" / "made" / "yet"))      # (the disk it would be on)
+    assert free and total and free <= total
+    # review: a folder only root may enter doesn't crash it; an unplugged drive isn't measured as the system disk;
+    # /proc isn't walked (its sizes are made up); hard links count once
+    locked = tmp_path / "locked"
+    (locked / "in").mkdir(parents=True)
+    locked.chmod(0o000)
+    try:
+        bm.dest_space(str(locked / "in" / "x"))
+    finally:
+        locked.chmod(0o755)
+    assert bm.dest_not_mounted("/media/nobody-here/usb/backups") and not bm.dest_not_mounted(str(tmp_path))
+    assert "/proc" in bm._pseudo_mounts()
+    (src / "link.bin").hardlink_to(src / "new.bin")
+    assert bm.measure_tree([str(src)], ["node_modules"])["bytes"] == 5000
+    sev, text = bm.size_check("sync", m, [("/media/x/usb", None, None, "unmounted")])
+    assert "isn't plugged in" in text
+    sev, text = bm.size_check("restic", m, [("/mnt/usb", 10 ** 12, 2 * 10 ** 12, "")])
+    assert sev == "ok" and "free" in text and "a day" in text
+    sev, text = bm.size_check("restic", {**m, "bytes": 10 ** 12}, [("/mnt/usb", 5 * 10 ** 11, 10 ** 12, "")])
+    assert sev == "warn" and "may not fit" in text and "usually smaller" in text
+    sev, text = bm.size_check("sync", {**m, "bytes": 10 ** 12}, [("/mnt/usb", 5 * 10 ** 11, 10 ** 12, "")])
+    assert sev == "warn" and "won't fit" in text
+    sev, text = bm.size_check("sync", {**m, "bytes": 95 * 10 ** 10}, [("/mnt/usb", 10 ** 12, 10 ** 12, "")])
+    assert sev == "warn" and "10%" in text
+    sev, text = bm.size_check("sync", m, [("b2:bucket", None, None, "b2")])
+    assert sev == "ok" and "pay-per-use" in text and "lifecycle" in text and "$" not in text
+    sev, text = bm.size_check("tar", {**m, "partial": True}, [("/mnt/usb", 10 ** 12, 2 * 10 ** 12, "")])
+    assert "at least" in text and "every run" in text
+    # the app runs it in the background after a new job is saved, and says it
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app._size_check("sync", {"id": "s", "source": str(src), "dest": str(tmp_path / "dst"), "skip": []})
+        for _ in range(50):
+            await pilot.pause(0.1)
+            if any("📏" in (n.title or "") for n in app._notifications):
+                break
+        assert any("📏" in (n.title or "") for n in app._notifications)
+
+
 def test_review11_secrets_group():
     """Review 11 #7A/#19/#20: secret files go under 🔒 passwords in config backups (never the private run files);
     passwords holding @ or spaces are hidden everywhere; redactor gaps closed without eating normal text."""

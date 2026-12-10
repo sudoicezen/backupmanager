@@ -920,12 +920,51 @@
                                ("No — leave them as they are", lambda: None)])
 
     # ----- 🔀 merge jobs that back up the same folders to different places -----
+    def _size_check(self, kind: str, job: dict) -> None:
+        """A new job: how big is what it copies, how fast it changes, will it fit where it goes — measured in the
+        background (≤ 30 s), told once. Nothing is changed."""
+        if kind == "sync":
+            srcs = [job["source"]] if not is_remote_location(job.get("source", "")) and \
+                not is_ssh_location(job.get("source", "")) else []
+            places, skip = sync_dests(job), job.get("skip") or []
+        else:
+            srcs, skip = job_sources(job), []
+            places = [r["repo"] for r in restic_repos(job) if not r.get("disabled")]
+        if not srcs:
+            return
+        name = job.get("label") or job.get("name") or job.get("id")
+
+        def work() -> None:
+            try:
+                m = measure_tree(srcs, skip)
+                dests = []
+                for p in places:
+                    bare = p.removeprefix("rclone:")
+                    if dest_not_mounted(p):
+                        dests.append((p, None, None, "unmounted"))
+                        continue
+                    free, total = dest_space(p)
+                    dests.append((p, free, total, remote_type(bare) if is_rclone_remote(bare) else ""))
+                sev, text = size_check(kind, m, dests)
+            except Exception as e:  # noqa: BLE001 — only a heads-up: never take the app down
+                sev, text = "ok", f"(couldn't measure it: {e})"
+            self.call_from_thread(show, sev, text)
+
+        def show(sev: str, text: str) -> None:
+            if sev == "warn":
+                self._result(f"📏 '{name}': check the space first", False, text)
+            else:
+                self.notify(text, title=f"📏 '{name}'", timeout=20)
+        self.run_worker(work, thread=True, group="size-check")
+
     def _overlap_notice(self, kind: str, name: str) -> None:
         """A new backup job covering folders another job backs up: said once, as a note (nothing is changed)."""
         pool = self.state.get("restic_jobs", []) if kind == "restic" else \
             [j for j in self.state.get("backup_jobs", []) if j.get("engine", "borg") == kind]
         job = next((j for j in pool if j.get("name") == name), None)
         notes = backup_overlaps(self.state, kind, job) if job else []
+        if job:
+            self.set_timer(1.5, lambda: self._size_check(kind, job))
         if notes:
             self.notify("\n".join(notes[:3]), title=f"'{name}' and your other backups",
                         severity="warning" if any(n.startswith("⚠️") for n in notes) else "information", timeout=20)

@@ -636,6 +636,8 @@ Each mount needs its own service name and its own empty mount point.
   never deleted on the other side either. For a new job it suggests what to leave out, each with its reason
   (drives mounted inside, folders another sync job handles, caches, the trash); delete any line you want
   synced. Network and cloud drives mounted inside a folder are always left out, at every run.
+- **📏 After you add a job** it measures (in the background) how much it copies, how much changes a day, and
+  whether that fits where it goes — a warning if it won't fit or leaves less than 10% free.
 - **Last Run** shows what each job did last; **Status** shows its service/cron state.
 - **Rebuild Two-Way Baseline** is a repair tool — it restores files missing on either side, so
   recent deletions come back. Use it only when the log asks for `--resync`.

@@ -488,6 +488,29 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.126
+
+- **📏 Will it fit? After you add a sync or backup job, the app measures it in the background** (up to 30 seconds,
+  from file sizes and modification dates; no file is read) and tells you once:
+  - how much it copies;
+  - how much changes a day (from the last 7 days);
+  - how much is free where it goes (the disk, or the provider's figure when the provider gives one).
+- If the first copy won't fit, or would leave less than 10% free, you get a clear warning with what to do (a
+  bigger place, skip or exclude big folders, keep fewer old backups). Nothing is changed for you. The job's skip
+  list and drives mounted inside are left out of the count.
+- **Pay-per-use storage** (Backblaze B2, S3, Azure, Google Cloud Storage…) has no "free space", so the check says
+  what's billed instead: the stored size, the fact that every request is billed (many small files cost more), and
+  that B2 keeps old file versions unless a lifecycle rule removes them. For syncs and tar it adds that each run
+  copies whole changed files, while restic stores only the changed pieces. *Why no prices:* they change, and a
+  wrong figure in a backup tool is worse than none.
+- tar jobs are reminded that every run writes the full size.
+- From review: a destination in a folder only root may open no longer crashes the app (the check runs in the
+  background, so any error there is caught). A backup of `/` isn't measured through `/proc`, where one file claims
+  to be 128 TB; kernel and memory file systems inside are skipped. An unplugged USB drive says "isn't mounted, the
+  space can't be checked" instead of reporting the system disk's space. Hard links count once. The 30-second limit
+  is kept inside big folders too. `rclone:` destinations get their pay-per-use notes. For restic, Borg and Kopia, a
+  "may not fit" warning says the real first backup is usually smaller.
+
 ### 2026.12.10.125
 
 - **Backups that cover the same folders are explained, never changed.** When you add a backup job that covers
@@ -581,24 +604,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   bytes.
 - Fixed: .120 kept "🛠 Take Over Management" in ≡ Actions as a whole-page action, but it works on the highlighted
   tunnel. It's in the tunnel's menu now.
-
-### 2026.12.10.121
-
-- **Menus, step 2: pages with two tables.** On ZFS (pools + datasets), Btrfs, ZFS / Btrfs snapshots (snapshots +
-  schedules) and Clonezilla, each table's rows now have their own menu: only what works on *that* item. Then
-  ≡ Actions on those pages, and on SSH Hosts & Keys, sync jobs, config backups and the recovery scorecard (whose
-  rows already had their own menus), follows the rule from .120: whole-page actions only.
-- **Fixed:** a ZFS **pool** row's menu offered "Edit Properties", which edited whichever **dataset** happened to be
-  highlighted in the other table. The same went for a Btrfs filesystem row and the subvolume table. A pool's menu
-  now has 🩺 Status and 🧹 Remove this pool, which it never offered before.
-- A sync job's menu now reaches "🧷 Its .sync markers" (see, check, put back). Before, that was only in ≡ Actions.
-- An SSH key's menu no longer lists "Add a host" and "Generate another key"; those are whole-page actions in
-  ≡ Actions.
-- From review: per-item actions whose names don't sound like it (🧹 Remove this pool, the SQL tuning preset, send /
-  clone a snapshot, open an SSH session…) are out of ≡ Actions on those pages too. A row with nothing of its own
-  (a Btrfs filesystem, a Clonezilla image) still offers "📋 Copy this row" on Enter.
-- Still to do: the restic page and WireGuard (their main tables still use the mixed list), then grouping long row
-  menus.
 <!-- recent-changes:end -->
 
 ## License

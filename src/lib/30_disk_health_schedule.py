@@ -430,11 +430,11 @@ def _free_bytes(dest: str) -> int | None:
     if d.startswith("/"):
         p = Path(d)
         for q in [p, *p.parents]:
-            if q.exists():
-                try:
+            try:
+                if q.exists():
                     return shutil.disk_usage(q).free
-                except OSError:
-                    return None
+            except OSError:
+                return None
         return None
     m = re.match(r"^(?:rclone:)?([A-Za-z0-9_.@ -]+):", d)
     if m and shutil.which("rclone") and not d.startswith(("sftp:", "rest:", "s3:", "b2:", "ssh://")):
@@ -444,6 +444,175 @@ def _free_bytes(dest: str) -> int | None:
         except (ValueError, TypeError):
             return None
     return None
+
+
+# ----- 📏 how big is it, how fast does it change, will it fit? -----
+# per-use storage (no fixed size to fill): what the provider charges by, and its catches
+PAY_PER_USE_TYPES = {"b2", "s3", "azureblob", "gcs", "swift", "oos", "storj", "qingstor", "cloudinary"}
+
+
+def dest_space(dest: str) -> tuple[int | None, int | None]:
+    """(free, total) bytes where a destination lives — a local disk, or a remote whose provider reports it
+    (rclone about). (None, None) when it can't be known (most per-use storage)."""
+    d = os.path.expanduser(dest or "")
+    if d.startswith("/"):
+        for q in [Path(d), *Path(d).parents]:
+            try:
+                if q.exists():
+                    u = shutil.disk_usage(q)
+                    return u.free, u.total
+            except OSError:          # (a folder only root may look into)
+                return None, None
+        return None, None
+    m = re.match(r"^(?:rclone:)?([A-Za-z0-9_.@ -]+):", d)
+    if m and shutil.which("rclone") and not d.startswith(("sftp:", "rest:", "s3:", "b2:", "ssh://")):
+        rc, out = _run_quiet(["rclone", "about", "--json", f"{m.group(1)}:"], timeout=40)
+        try:
+            info = json.loads(out) if rc == 0 else {}
+            free, total = info.get("free"), info.get("total")
+            return (int(free) if free is not None else None), (int(total) if total is not None else None)
+        except (ValueError, TypeError, AttributeError):
+            return None, None
+    return None, None
+
+
+def dest_not_mounted(dest: str) -> bool:
+    """A local destination under /media, /mnt or /run/media whose drive isn't mounted right now (its space would be
+    the system disk's, not the drive's)."""
+    d = os.path.realpath(os.path.expanduser(dest or ""))
+    if not d.startswith(("/media/", "/mnt/", "/run/media/")):
+        return False
+    q = d
+    while q not in ("/", ""):
+        try:
+            if os.path.ismount(q):
+                return q in ("/media", "/mnt", "/run/media", "/run")
+        except OSError:
+            return False
+        q = os.path.dirname(q)
+    return True
+
+
+# kernel / memory file systems: never copied, and their sizes are made up (/proc/kcore says 128 TB)
+PSEUDO_FS = {"proc", "sysfs", "devtmpfs", "tmpfs", "devpts", "cgroup", "cgroup2", "securityfs", "debugfs", "tracefs",
+             "pstore", "bpf", "mqueue", "hugetlbfs", "configfs", "fusectl", "efivarfs", "autofs", "binfmt_misc", "ramfs",
+             "nsfs", "rpc_pipefs", "squashfs", "overlay"}
+
+
+def _pseudo_mounts() -> set[str]:
+    out = set()
+    try:
+        for ln in Path("/proc/mounts").read_text().splitlines():
+            f = ln.split()
+            if len(f) >= 3 and f[2] in PSEUDO_FS:
+                out.add(re.sub(r"\\([0-7]{3})", lambda x: chr(int(x.group(1), 8)), f[1]))
+    except OSError:
+        pass
+    return out
+
+
+def measure_tree(paths: list[str], skip: list[str] | None = None, budget: float = 30.0, cancel=None) -> dict:
+    """One walk of the folders a job copies: total size and files, and what changed in the last 7 days (by
+    modification time — nothing is read). Network / cloud drives mounted inside and the job's "Skip these" names
+    are left out. {bytes, files, changed_bytes, changed_files, partial} — partial: stopped at the time budget."""
+    deadline, week = time.time() + budget, time.time() - 7 * 86400
+    out = {"bytes": 0, "files": 0, "changed_bytes": 0, "changed_files": 0, "partial": False}
+    pats = [p for p in skip_patterns({"skip": skip or []})]
+    for top in paths:
+        top = os.path.realpath(os.path.expanduser(top))
+        if not os.path.isdir(top):
+            continue
+        net_only = {m for m, _t in net_mounts_inside(os.path.dirname(top) or "/")}
+        if top in net_only:
+            out["partial"] = True       # (the folder itself is a network drive: not walked)
+            continue
+        # skipped INSIDE the walk (never the job's own folder — /tmp or a container's / can be one of these)
+        nets = {m for m, _t in net_mounts_inside(top)} | {x for x in _pseudo_mounts() if x != top}
+        seen_inodes: set[tuple[int, int]] = set()
+
+        def skipped(rel: str, name: str) -> bool:
+            for p in pats:
+                if p.endswith("/**"):
+                    continue
+                if p.startswith("/") and fnmatch.fnmatch("/" + rel, p):
+                    return True
+                if not p.startswith("/") and (fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel, p)):
+                    return True
+            return False
+        for root, dirs, files in os.walk(top, onerror=lambda e: None):
+            if (cancel and cancel.is_set()) or time.time() > deadline:
+                out["partial"] = True
+                return out
+            rel_root = os.path.relpath(root, top)
+            rel_root = "" if rel_root == "." else rel_root
+            dirs[:] = [d for d in dirs if os.path.join(root, d) not in nets and
+                       not skipped(os.path.join(rel_root, d), d) and not os.path.islink(os.path.join(root, d))]
+            for i, f in enumerate(files):
+                if i % 2000 == 1999 and time.time() > deadline:
+                    out["partial"] = True
+                    return out
+                if skipped(os.path.join(rel_root, f), f):
+                    continue
+                try:
+                    st = os.lstat(os.path.join(root, f))
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if st.st_nlink > 1:            # a hard link: counted once
+                    if (st.st_dev, st.st_ino) in seen_inodes:
+                        continue
+                    seen_inodes.add((st.st_dev, st.st_ino))
+                out["bytes"] += st.st_size
+                out["files"] += 1
+                if st.st_mtime >= week:
+                    out["changed_bytes"] += st.st_size
+                    out["changed_files"] += 1
+    return out
+
+
+def size_check(kind: str, m: dict, dests: list[tuple[str, int | None, int | None, str]]) -> tuple[str, str]:
+    """What to tell you about a job's size before it runs: ('ok' | 'warn', text). dests: (place, free, total,
+    rclone type or ''). Backups with single copies (restic, Borg, Kopia) store changes only; tar and syncs copy
+    whole files."""
+    at_least = "at least " if m.get("partial") else ""
+    per_day = m["changed_bytes"] / 7
+    lines = [f"📏 {at_least}{human_size(m['bytes'])} in {m['files']:,} files; about {human_size(per_day)} a day changes "
+             f"(last 7 days: {m['changed_files']:,} files)."]
+    sev = "ok"
+    first = m["bytes"]
+    for place, free, total, rtype in dests:
+        if free is not None:
+            left = free - first
+            pct = (left / total * 100) if total else None
+            dedup = kind in ("restic", "borg", "kopia", "backrest")
+            if left < 0:
+                sev = "warn"
+                lines.append(f"⚠️ {place}: only {human_size(free)} free — the first copy ({at_least}{human_size(first)}) "
+                             + ("may not fit (it's usually smaller: compressed, identical data stored once, your "
+                                "excludes left out — but check). " if dedup else "won't fit. ") +
+                             "Choose a bigger place, skip / exclude big folders, or free space there first.")
+            elif pct is not None and pct < 10:
+                sev = "warn"
+                lines.append(f"⚠️ {place}: {human_size(free)} free — after the first copy less than 10% is left "
+                             f"({human_size(left)}). It fills up soon; keep fewer old backups or pick a bigger place.")
+            else:
+                lines.append(f"✅ {place}: {human_size(free)} free" + (f" of {human_size(total)}" if total else "") + ".")
+        elif rtype in PAY_PER_USE_TYPES:
+            lines.append(f"💳 {place}: pay-per-use storage — about {human_size(first)} stored to start with, plus what "
+                         "changes. Every upload and download is a billed request there too, so many small files cost "
+                         "more than few big ones." + (" Old file versions are kept (and billed) unless a lifecycle "
+                                                     "rule removes them." if rtype == "b2" else "") +
+                         (" Each run copies whole changed files (a backup with restic stores only the changed "
+                          "pieces, packed — usually much cheaper there)." if kind in ("sync", "tar") else ""))
+        elif rtype == "unmounted":
+            lines.append(f"❔ {place}: its drive isn't plugged in / mounted right now — the space can't be checked.")
+        else:
+            lines.append(f"❔ {place}: its free space can't be read from here.")
+    if kind == "tar" and dests:
+        lines.append(f"ℹ️ tar writes the whole {at_least}{human_size(first)} at every run (no single copies) — "
+                     "keep that in mind for how many runs you keep.")
+    return sev, "\n".join(lines)
 
 
 def disk_forecast(state: dict, remote: bool = False) -> list[dict]:

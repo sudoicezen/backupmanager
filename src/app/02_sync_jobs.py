@@ -216,9 +216,10 @@
                              "two-way sync only notices new, deleted or resized files there (and 'newer wins' "
                              "can't apply). Edit the job and tick 'compare files by checksum' to catch every edit.")
                     break
-        self.call_from_thread(self._sync_saved, job, ok, msg, marker_errs, note, cron_warn)
+        self.call_from_thread(self._sync_saved, job, ok, msg, marker_errs, note, cron_warn, old is None)
 
-    def _sync_saved(self, job: dict, ok: bool, msg: str, marker_errs: list[str], note: str, cron_warn: bool) -> None:
+    def _sync_saved(self, job: dict, ok: bool, msg: str, marker_errs: list[str], note: str, cron_warn: bool,
+                    new: bool = False) -> None:
         save_state(self.state)
         self.refresh_all()
         self._check_sync_markers()
@@ -235,6 +236,8 @@
             self._verify_unit_started(sync_unit_name(job))
         if ok:
             self._job_markers("sync", job, after_save=True)   # a side without its .sync marker: say so now
+        if ok and new:
+            self.set_timer(2.0, lambda: self._size_check("sync", job))
 
     # --- LOST / REPLACED .sync MARKERS ---
     def _open_lost_markers(self) -> None:

@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.147"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.148"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -26182,8 +26182,9 @@ class JobChecklistModal(ModalScreen[list[str] | None]):
 
     def __init__(self, title: str, items: list[tuple[str, str]], preselected: set[str] | None = None,
                  hint: str = "Tick the jobs to run — they run one after another, each in the progress window.",
-                 ok_label: str = "▶ Run Selected", all_label: str | None = "▶▶ Run All"):
+                 ok_label: str = "▶ Run Selected", all_label: str | None = "▶▶ Run All", allow_empty: bool = False):
         super().__init__()
+        self.allow_empty = allow_empty      # (nothing ticked is a valid answer: "just the one I started with")
         self.title_text = title
         self.items = items
         self.pre = preselected or set()
@@ -26218,7 +26219,7 @@ class JobChecklistModal(ModalScreen[list[str] | None]):
             self.dismiss([k for _l, k in self.items])
         else:
             chosen = [self.items[i][1] for i, cb in enumerate(self.query(Checkbox)) if cb.value]
-            if not chosen:
+            if not chosen and not self.allow_empty:
                 self.app.notify("Tick at least one.", severity="warning")
                 return
             self.dismiss(chosen)
@@ -48120,7 +48121,8 @@ class BackupManagerApp(App):
             return
         self.push_screen(JobChecklistModal(title, [(self._disk_label(x), x["path"]) for x in free], set(),
                                            "Tick the other devices to use too (everything on them is erased). "
-                                           "Leave all unticked to use just this one.", "Next ›", None),
+                                           "Leave all unticked to use just this one.", "Next ›", None,
+                                           allow_empty=True),
                          lambda ch: then([x for x in free if x["path"] in (ch or [])]) if ch is not None else None)
 
     # ----- ZFS -----

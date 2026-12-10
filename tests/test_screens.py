@@ -1076,6 +1076,22 @@ async def test_zpool_destroy_and_stable_names(bm, monkeypatch):
         assert "already uses stable names" in results[-1]
 
 
+async def test_single_disk_pool_extra_step(bm):
+    """2026.12.10.148: 'More devices for this pool?' — leaving everything unticked means just this one disk (it said
+    'Tick at least one.' and wouldn't go on, so a one-disk pool couldn't be made when other disks were free)."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        got = []
+        app.push_screen(bm.JobChecklistModal("More?", [("sdb", "/dev/sdb")], set(), "hint", "Next ›", None,
+                                             allow_empty=True), lambda r: got.append(r))
+        await pilot.pause(0.2)
+        await pilot.click("#jc-run")
+        await pilot.pause(0.2)
+        assert got == [[]]
+
+
 def test_crypt_helpers_and_restore_sources(tmp_path):
     assert BM.crypt_switch_spec("gdrive:Photos/2024", "gdrive-crypt") == "gdrive-crypt:Photos/2024"
     assert BM.crypt_switch_spec("rclone:gdrive:restic", "gdrive-crypt") == "rclone:gdrive-crypt:restic"

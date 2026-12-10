@@ -488,6 +488,12 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.148
+
+- **A one-disk ZFS pool (or Btrfs filesystem) can be made again when other disks are free.** The "More devices for
+  this pool?" step says "leave all unticked to use just this one", but pressing Next with nothing ticked only said
+  "Tick at least one." Now nothing ticked means just the disk you started with.
+
 ### 2026.12.10.147
 
 **ZFS: destroy a pool, and stable disk names everywhere.**
@@ -580,12 +586,6 @@ Fixes from the 12th full review (five reviewers, one area each, real restic / Bo
   patterns are refused; SSH user / address can't start with "-".
 
 Not changed, on purpose: Kopia's first-run ignore cleanup (Kopia is still untested here — next time it's installed).
-
-### 2026.12.10.143
-
-- From review of .142: a certificate check that hangs no longer holds the uptime monitor's run open until systemd
-  stops it. It's noted as stuck, and the run ends on time. A certificate that couldn't be read no longer shows an
-  old day count. Removing a replication from its row on the own-servers page updates the table straight away.
 <!-- recent-changes:end -->
 
 ## License

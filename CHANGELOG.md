@@ -4,6 +4,12 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.148
+
+- **A one-disk ZFS pool (or Btrfs filesystem) can be made again when other disks are free.** The "More devices for
+  this pool?" step says "leave all unticked to use just this one", but pressing Next with nothing ticked only said
+  "Tick at least one." Now nothing ticked means just the disk you started with.
+
 ### 2026.12.10.147
 
 **ZFS: destroy a pool, and stable disk names everywhere.**

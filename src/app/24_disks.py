@@ -807,6 +807,7 @@
             return
         self.push_screen(JobChecklistModal(title, [(self._disk_label(x), x["path"]) for x in free], set(),
                                            "Tick the other devices to use too (everything on them is erased). "
-                                           "Leave all unticked to use just this one.", "Next ›", None),
+                                           "Leave all unticked to use just this one.", "Next ›", None,
+                                           allow_empty=True),
                          lambda ch: then([x for x in free if x["path"] in (ch or [])]) if ch is not None else None)
 

@@ -4,6 +4,27 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.145
+
+**Storage: one home for each kind of storage.** ZFS was spread over four places — making a pool was only on Disks &
+Partitions, snapshots on their own page, the scrub on Disk Health, replication under Backup Tools.
+
+- **💾 Storage menu grouped**: 🗄 ZFS (pools & datasets, snapshots), 🌳 Btrfs, 💽 Disks (partitions, health),
+  📂 Mounts & permissions, 🤝 Sharing.
+- **🗄 New Pool… on the ZFS page** (and 🌳 New Btrfs Filesystem… on the Btrfs page) — the same guided steps as on
+  Disks & Partitions, which keeps them too (that's where you start with a new drive). No pools yet → the page says so.
+- **Enter on a pool / dataset / Btrfs filesystem or subvolume offers the next step from there**: schedule snapshots of
+  it (the form starts on it), see its snapshots, replicate it to another machine, back up its files, its scrub
+  schedule. A sick pool shows its repair (replace a disk) first. A ZFS volume that's a VM's disk points to Virtual
+  Machines.
+- **Disks & Partitions**: a disk that's already something (part of a pool, Btrfs, a ZFS volume, encrypted) offers its
+  own page first; an empty disk offers what people usually make of it first (a pool, Btrfs, guided partitioning).
+  Destructive tools stay last.
+
+Why shortcuts rather than moving things: each feature still lives in one place (one version of the code to keep safe);
+the other pages just jump there, already on the right pool or dataset. Disk Health stays its own page (SMART is for
+every disk) and replication stays a backup tool (it sends to another machine) — both reachable from the pool now.
+
 ### 2026.12.10.144
 
 Fixes from the 12th full review (five reviewers, one area each, real restic / Borg / rclone / tar runs).

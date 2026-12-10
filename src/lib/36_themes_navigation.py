@@ -196,7 +196,11 @@ class NavMenuModal(ModalScreen[str | None]):
                 with Vertical(id=f"navtools-{cat_id}", classes="nav-level hidden"):
                     yield NavBackItem(cat_id)
                     yield Label(cat_label, classes="nav-title")
+                    heads, last = MENU_GROUPS.get(cat_id, {}), None
                     for label, view_id in utils[cat_id]:
+                        if heads.get(view_id) and heads[view_id] != last:
+                            last = heads[view_id]
+                            yield Label(f"[b]{last}[/b]", classes="nav-group")
                         yield NavToolItem(short_tool_label(cat_label, label), view_id, cat_id,
                                           view_id == self.current_view and cat_id == self.current_cat,
                                           view_id in self.favs)

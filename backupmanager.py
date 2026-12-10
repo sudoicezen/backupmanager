@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.144"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.145"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -357,6 +357,14 @@ MENU_CATEGORIES: list[tuple[str, str]] = [
     ("🧩 Plugins", "cat-plugins"),
 ]
 
+# headings inside a category's list: one home per kind of storage (a heading shows before the first page of its group
+# that's on — a module that's off hides its pages, and a group with none left shows no heading)
+MENU_GROUPS: dict[str, dict[str, str]] = {
+    "cat-fs": {"view-zfs": "🗄 ZFS", "view-zfs-snap": "🗄 ZFS", "view-btrfs": "🌳 Btrfs", "view-btrfs-snap": "🌳 Btrfs",
+               "view-disks": "💽 Disks", "view-diskhealth": "💽 Disks", "view-fstab": "📂 Mounts & permissions",
+               "view-perms": "📂 Mounts & permissions", "view-smbshares": "🤝 Sharing", "view-nfsexports": "🤝 Sharing"},
+}
+
 CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     "cat-home": [
         ("Welcome & Overview", "view-home"),
@@ -398,12 +406,12 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     "cat-fs": [
         ("ZFS: Pools, Datasets & Volumes", "view-zfs"),
         ("ZFS: Snapshots & Schedules", "view-zfs-snap"),
-        ("Btrfs: Subvolumes & Mounts", "view-btrfs"),
+        ("Btrfs: Filesystems & Subvolumes", "view-btrfs"),
         ("Btrfs: Snapshots & Schedules", "view-btrfs-snap"),
-        ("Disks & Partitions (zvols, USB, new drives)", "view-disks"),
+        ("Disks & Partitions (new drives, USB, wipe)", "view-disks"),
+        ("🩺 Disk Health: SMART & Scrubs", "view-diskhealth"),
         ("fstab: Mounts & Network Drives", "view-fstab"),
         ("Ownership & Permissions", "view-perms"),
-        ("🩺 Disk Health: SMART & Scrubs", "view-diskhealth"),
         ("SMB: Share a Folder (Samba)", "view-smbshares"),
         ("NFS: Share a Folder (exports)", "view-nfsexports"),
     ],
@@ -17651,14 +17659,19 @@ repositories, Clonezilla images and tar archives — so you can use them here.
     "view-zfs": """
 # ZFS: Pools, Datasets & Volumes
 
-Shows your pools and datasets/zvols with their key properties.
+Shows your pools and datasets/zvols with their key properties. This is ZFS's home: making a pool, protecting it
+(snapshots, replication, scrubs), repairing it and removing it all start here — **🗄 New Pool…** uses the same
+guided steps as Disks & Partitions.
 
-**Enter on a pool** — its own menu: 🩺 Status · 🧽 **Scrub now** (reads every block and repairs it from the
+**Enter on a pool** — its own menu, the usual next step first (a sick pool: its repair): 🩺 Status ·
+📸 **schedule snapshots of it** / see its snapshots · 🔁 **replicate it** to another machine · 🧽 **Scrub now** (reads every block and repairs it from the
 redundant copy) · 🔁 **Replace a disk** (a failing or missing one first; the new disk is checked like when making a
 pool and you type its name to confirm; ZFS then copies the data onto it) · 🧹 Clear error counts (after the cause is
 fixed) · 🗓 the monthly scrub schedule · remove the pool.
 
-**Enter on a dataset** — ✏️ properties · 📏 **space limits** (quota: the most it may use; reservation: space kept
+**Enter on a dataset** — 📸 schedule snapshots / see them · 🔁 replicate it · 🛟 **back up its files** (into a new or
+existing restic / Borg / Kopia / tar job) · a volume that's a VM's disk points to Virtual Machines · ✏️ properties ·
+📏 **space limits** (quota: the most it may use; reservation: space kept
 free for it) · ✏️ rename (warns which jobs use its folder) · 🗑 **delete** (says what goes — data, datasets inside,
 snapshots, jobs using it — and you type its name; a protected folder needs an override). A pool's own top dataset is
 the pool itself: remove that from the pool's menu.
@@ -17688,9 +17701,12 @@ Changes run with `sudo`; you'll be asked for your password in the terminal.
   new snapshot.
 """,
     "view-btrfs": """
-# Btrfs: Subvolumes & Mounts
+# Btrfs: Filesystems & Subvolumes
 
-Lists Btrfs filesystems and subvolumes.
+Lists Btrfs filesystems and subvolumes — Btrfs's home. **🌳 New Btrfs Filesystem…** makes one from a free disk.
+
+**Enter on a filesystem** — 📸 snapshots & schedules · 🗓 its monthly scrub · ➕ a new subvolume · 💽 add a disk.
+**Enter on a subvolume** — 📸 schedule snapshots of it · 🔁 replicate it · 🛟 back up its files · ✏️ properties.
 
 - **+ Create Subvolume**, **Edit Properties / Mountpoint / Tune** (compression, nodatacow, …),
   **SQL OLTP Tune Preset**.
@@ -24537,7 +24553,11 @@ class NavMenuModal(ModalScreen[str | None]):
                 with Vertical(id=f"navtools-{cat_id}", classes="nav-level hidden"):
                     yield NavBackItem(cat_id)
                     yield Label(cat_label, classes="nav-title")
+                    heads, last = MENU_GROUPS.get(cat_id, {}), None
                     for label, view_id in utils[cat_id]:
+                        if heads.get(view_id) and heads[view_id] != last:
+                            last = heads[view_id]
+                            yield Label(f"[b]{last}[/b]", classes="nav-group")
                         yield NavToolItem(short_tool_label(cat_label, label), view_id, cat_id,
                                           view_id == self.current_view and cat_id == self.current_cat,
                                           view_id in self.favs)
@@ -31514,6 +31534,12 @@ class BackupManagerApp(App):
     .nav-level.hidden {
         display: none;
     }
+    .nav-group {
+        width: 100%;
+        padding: 0 1;
+        margin-top: 1;
+        color: $text-muted;
+    }
     .nav-title {
         width: 100%;
         padding: 0 1;
@@ -32622,24 +32648,30 @@ class BackupManagerApp(App):
                     yield Button("SQL OLTP Tune Preset", variant="warning", id="btn-zfs-tune-sql")
                     yield Button("Refresh ZFS", id="btn-zfs-refresh")
                 with Horizontal(classes="toolbar"):
+                    yield Button("🗄 New Pool…", variant="success", id="btn-zfs-newpool")
                     yield Button("🩺 Pool Status", id="btn-zfs-pstatus")
                     yield Button("🧹 Remove Missing / Unwanted Pool…", variant="error", id="btn-zfs-pexport")
                     yield Button("📥 Import a Pool…", variant="primary", id="btn-zfs-pimport")
                     yield Button("🔓 Unlock Encrypted…", variant="warning", id="btn-zfs-unlock")
-                yield Label("ZFS Pools (select one for Status / Remove):", classes="section-header")
+                yield Label("ZFS Pools — Enter on one: status, snapshots, replicate, scrub, replace a disk:",
+                            classes="section-header", id="zfs-pools-label")
                 yield DataTable(id="zfs-pools-table")
-                yield Label("ZFS Filesystems & Volumes:", classes="section-header")
+                yield Label("ZFS Filesystems & Volumes — Enter on one: snapshots, replicate, back it up, limits:",
+                            classes="section-header")
                 yield DataTable(id="zfs-datasets-table")
 
             with LazyPane(id="view-btrfs", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
+                    yield Button("🌳 New Btrfs Filesystem…", variant="success", id="btn-btrfs-newfs")
                     yield Button("+ Create Subvolume", variant="success", id="btn-btrfs-create")
                     yield Button("Edit Properties / Mountpoint / Tune", variant="primary", id="btn-btrfs-edit")
                     yield Button("SQL OLTP Tune Preset", variant="warning", id="btn-btrfs-tune-sql")
                     yield Button("Refresh Btrfs", id="btn-btrfs-refresh")
-                yield Label("Btrfs Filesystems:", classes="section-header")
+                yield Label("Btrfs Filesystems — Enter on one: snapshots, scrub schedule, new subvolume:",
+                            classes="section-header", id="btrfs-fs-label")
                 yield DataTable(id="btrfs-fs-table")
-                yield Label("Btrfs Subvolumes & Mountpoints:", classes="section-header")
+                yield Label("Btrfs Subvolumes & Mountpoints — Enter on one: snapshots, replicate, back it up:",
+                            classes="section-header")
                 yield DataTable(id="btrfs-subvols-table")
 
             yield from self._compose_ssh_pane()
@@ -32994,6 +33026,8 @@ class BackupManagerApp(App):
         self.module_row_menus["dh-disks"] = self._dh_disk_menu
         self.module_row_menus["zfs-pools-table"] = self._zpool_row_menu
         self.module_row_menus["zfs-datasets-table"] = self._zds_row_menu
+        self.module_row_menus["btrfs-fs-table"] = self._bfs_row_menu
+        self.module_row_menus["btrfs-subvols-table"] = self._bsv_row_menu
         self.module_row_menus["srv-table"] = self._srv_row_menu
         self.module_row_menus["st-table"] = self._st_row_menu
         self.module_row_menus["health-table"] = self._health_row_menu
@@ -33447,6 +33481,9 @@ class BackupManagerApp(App):
         data = scan_zfs_pools_and_datasets()
         self.zfs_pools = data["pools"]
         self.zfs_datasets = data["datasets"]
+        self.query_one("#zfs-pools-label", Label).update(
+            "ZFS Pools — Enter on one: status, snapshots, replicate, scrub, replace a disk:" if self.zfs_pools else
+            "ZFS Pools — none yet: 🗄 New Pool… makes one from free disks (📥 Import brings in an existing one).")
 
         for p in self.zfs_pools:
             h = p["health"]
@@ -33480,6 +33517,9 @@ class BackupManagerApp(App):
 
         for f in self.btrfs_filesystems:
             bft.add_row(f["uuid"], f["total"], f["used"], f["devices"])
+        self.query_one("#btrfs-fs-label", Label).update(
+            "Btrfs Filesystems — Enter on one: snapshots, scrub schedule, new subvolume:" if self.btrfs_filesystems else
+            "Btrfs Filesystems — none yet: 🌳 New Btrfs Filesystem… makes one from a free disk.")
 
         for sv in self.btrfs_subvolumes:
             bst.add_row(
@@ -37345,15 +37385,22 @@ class BackupManagerApp(App):
             return []
         name = pool["name"]
         bad = pool["health"] != "ONLINE"
-        items = [("🩺 Status (disks, errors, last scrub)", lambda: self._handle_zfs_pool_status(pool)),
-                 ("🧽 Scrub now — read every block, repair from the redundant copy", lambda: self._zpool_scrub(name))]
-        items.append(("🔁 Replace a disk" + (" (one is failing / missing)" if bad else "") + "…",
-                      lambda: self._zpool_replace(name)))
-        items += [("🧹 Clear its error counts (after the cause is fixed)", lambda: self._zpool_clear(name)),
-                  ("🗓 Monthly scrub schedule (Disk Health)", lambda: self._switch_to_view("view-diskhealth")),
-                  ("🧹 Remove this pool from this computer…", lambda: self._zpool_remove(pool))]
+        status = ("🩺 Status (disks, errors, last scrub)", lambda: self._handle_zfs_pool_status(pool))
+        replace = ("🔁 Replace a disk" + (" (one is failing / missing)" if bad else "") + "…",
+                   lambda: self._zpool_replace(name))
+        # the usual next step first: a sick pool → its repair; a healthy one → protecting it
+        items = [status, replace] if bad else [status]
         if pool.get("locked"):
-            items.insert(2, ("🔓 Unlock its encrypted data…", self._zfs_unlock))
+            items.append(("🔓 Unlock its encrypted data…", self._zfs_unlock))
+        items += [("📸 Schedule automatic snapshots of it…", lambda: self._sched_add("zfs", target=name)),
+                  ("📸 Its snapshots (roll back, clone, send)", lambda: self._switch_to_view("view-zfs-snap")),
+                  ("🔁 Replicate it to another machine…", lambda: self._rep_new("zfs", source=name)),
+                  ("🗓 Monthly scrub schedule (Disk Health)", lambda: self._switch_to_view("view-diskhealth")),
+                  ("🧽 Scrub now — read every block, repair from the redundant copy", lambda: self._zpool_scrub(name))]
+        if not bad:
+            items.append(replace)
+        items += [("🧹 Clear its error counts (after the cause is fixed)", lambda: self._zpool_clear(name)),
+                  ("🧹 Remove this pool from this computer…", lambda: self._zpool_remove(pool))]
         return items
 
     # ----- ZFS datasets: a dataset's own menu (Enter on it) -----
@@ -37365,13 +37412,65 @@ class BackupManagerApp(App):
         def press(bid: str) -> None:
             b = self.query_one(f"#{bid}", Button)
             b.post_message(Button.Pressed(b))
-        items = [("✏️ Edit properties / mountpoint / tune…", lambda: press("btn-zfs-edit")),
-                 ("📏 Space kept free for it (reservation)…" if ds["type"] == "volume" else
-                  "📏 Space limits (quota / reservation)…", lambda: self._zds_limits(ds))]
-        if ds["type"] != "volume":
+        name, vol = ds["name"], ds["type"] == "volume"
+        mp = ds.get("mountpoint") or ""
+        items: list = []
+        vms = [v["name"] for v in getattr(self, "vm_items", []) or []
+               if any(str(d.get("path", "")) == f"/dev/zvol/{name}" for d in v.get("disks", []) or [])]
+        if vms:
+            items.append((f"🖥 The disk of VM {', '.join(vms)} — open Virtual Machines (backs it up the right way)",
+                          lambda: self._switch_to_view("view-vms")))
+        items += [("📸 Schedule automatic snapshots of it…", lambda: self._sched_add("zfs", target=name)),
+                  ("📸 Its snapshots (roll back, clone, send)", lambda: self._switch_to_view("view-zfs-snap")),
+                  ("🔁 Replicate it to another machine…", lambda: self._rep_new("zfs", source=name))]
+        if not vol and mp.startswith("/"):
+            items.append(("🛟 Back up its files (restic / Borg / Kopia / tar)…",
+                          lambda: self._offer_backup_for([mp], name.rsplit("/", 1)[-1])))
+        items += [("✏️ Edit properties / mountpoint / tune…", lambda: press("btn-zfs-edit")),
+                  ("📏 Space kept free for it (reservation)…" if vol else
+                   "📏 Space limits (quota / reservation)…", lambda: self._zds_limits(ds))]
+        if not vol:
             items.append(("🗄 SQL OLTP tuning preset", lambda: press("btn-zfs-tune-sql")))
         if "/" in ds["name"]:              # (a pool's own top dataset: that's the pool — Remove it from the pool row)
             items += [("✏️ Rename…", lambda: self._zds_rename(ds)), ("🗑 Delete…", lambda: self._zds_delete(ds))]
+        return items
+
+    # ----- Btrfs: a filesystem's / a subvolume's own menu (Enter on it) -----
+    def _bfs_row_menu(self) -> list:
+        fs = self._table_row("btrfs-fs-table", getattr(self, "btrfs_filesystems", []) or [])
+        if not fs:
+            return []
+
+        def press(bid: str) -> None:
+            b = self.query_one(f"#{bid}", Button)
+            b.post_message(Button.Pressed(b))
+        return [("📸 Snapshots & schedules", lambda: self._switch_to_view("view-btrfs-snap")),
+                ("🗓 Monthly scrub schedule (Disk Health)", lambda: self._switch_to_view("view-diskhealth")),
+                ("➕ Create a subvolume on it…", lambda: press("btn-btrfs-create")),
+                ("💽 Add a disk to it (Disks & Partitions — Enter on a free disk)",
+                 lambda: self._switch_to_view("view-disks"))]
+
+    def _bsv_row_menu(self) -> list:
+        sv = self._table_row("btrfs-subvols-table", getattr(self, "btrfs_subvolumes", []) or [])
+        if not sv or sv.get("error"):
+            return []
+
+        def press(bid: str) -> None:
+            b = self.query_one(f"#{bid}", Button)
+            b.post_message(Button.Pressed(b))
+        try:
+            mp = self._btrfs_subvol_path(sv)      # (where it really is — most aren't mounted on their own)
+        except Exception:  # noqa: BLE001
+            mp = sv.get("mountpoint") or ""
+        items: list = []
+        if mp.startswith("/"):
+            items += [("📸 Schedule automatic snapshots of it…", lambda: self._sched_add("btrfs", target=mp)),
+                      ("🔁 Replicate it to another machine…", lambda: self._rep_new("btrfs", source=mp)),
+                      ("🛟 Back up its files (restic / Borg / Kopia / tar)…",
+                       lambda: self._offer_backup_for([mp], os.path.basename(mp.rstrip("/")) or "data"))]
+        items += [("📸 Its snapshots", lambda: self._switch_to_view("view-btrfs-snap")),
+                  ("✏️ Edit properties / mountpoint / tune…", lambda: press("btn-btrfs-edit")),
+                  ("🗄 SQL OLTP tuning preset", lambda: press("btn-btrfs-tune-sql"))]
         return items
 
     def _zds_limits(self, ds: dict) -> None:
@@ -42561,7 +42660,7 @@ class BackupManagerApp(App):
                 f"Remove replication {j['name']}?", "Its timer and script are removed. Nothing that was already "
                 "sent is deleted.", "Remove", remove, variant="warning"))]
 
-    def _rep_new(self, fs: str) -> None:
+    def _rep_new(self, fs: str, source: str = "") -> None:
         hosts = [h for h in self.state.get("ssh_hosts", []) if h.get("key_file")]
         if not hosts:
             self._result("🔁 Replication", False, "Replication needs key login to the other machine (Remote & Security › SSH: "
@@ -42570,13 +42669,13 @@ class BackupManagerApp(App):
         if fs == "zfs":
             names = [x for x in _run_quiet(["zfs", "list", "-H", "-o", "name", "-t", "filesystem,volume"],
                                            timeout=20)[1].split() if x]
+            first = source if source in names else (names[0] if names else "")
             src_field = {"kind": "select", "id": "source", "label": "Dataset to replicate:",
-                         "options": [(n, n) for n in names] or [("(no datasets found)", "")],
-                         "value": names[0] if names else ""}
-            tgt_hint = "backup/" + (names[0].split("/")[-1] if names else "data")
+                         "options": [(n, n) for n in names] or [("(no datasets found)", "")], "value": first}
+            tgt_hint = "backup/" + (first.split("/")[-1] if first else "data")
         else:
             src_field = {"kind": "input", "id": "source", "label": "Btrfs subvolume to replicate (path):",
-                         "value": "/home"}
+                         "value": source or "/home"}
             tgt_hint = "/srv/backup/replicas"
         fields = [
             {"kind": "note", "value": "Every run takes a snapshot here and sends only what changed since the last "
@@ -47758,28 +47857,40 @@ class BackupManagerApp(App):
         family_mounts = [m for x in rows if x["path"] == d["path"] or x.get("parent") == d["path"] for m in x["mounts"]]
         prot = getattr(self, "disk_protected", {}).get(d["path"])
         fs = d["fstype"] or ""
-        it: list = [("ℹ️ Details", lambda: self._disk_info(d))]
+        it: list = []
+        # what it already is comes first: its home page (pool, Btrfs, VM disk, encrypted) — then setting it up,
+        # then the destructive tools last
+        if fs == "zfs_member":
+            it.append(("🗄 It's part of a ZFS pool — open ZFS Pools", lambda: self._switch_to_view("view-zfs")))
+        if d["type"] == "zvol":
+            it.append(("🗄 It's a ZFS volume — open ZFS datasets (snapshots, replicate, limits)",
+                       lambda: self._switch_to_view("view-zfs")))
+        if fs == "btrfs":
+            it.append(("🌳 It's Btrfs — open Btrfs (snapshots, subvolumes)", lambda: self._switch_to_view("view-btrfs")))
+        if fs == "crypto_LUKS":
+            it.append(("🔓 Unlock it (encrypted — asks for the passphrase)…", lambda: self._disk_luks_open(d)))
+        it.append(("ℹ️ Details", lambda: self._disk_info(d)))
         if fs and fs not in NOT_MOUNTABLE_FS and not d["mounts"]:
             it.append(("📂 Mount it (fstab)…", lambda: self._fs_local_form(rows, self.disk_protected, d["path"])))
         if family_mounts:
             it.append((f"⏏ In use ({', '.join(family_mounts)[:50]}) — unmount it on the fstab page",
                        lambda: self._switch_to_view("view-fstab")))
-        if fs == "crypto_LUKS":
-            it.append(("🔓 Unlock it (encrypted — asks for the passphrase)…", lambda: self._disk_luks_open(d)))
-        if fs == "zfs_member":
-            it.append(("🗄 It's part of a ZFS pool — open ZFS Pools", lambda: self._switch_to_view("view-zfs")))
-        if fs == "btrfs":
-            it.append(("🌳 It's Btrfs — open Btrfs Subvolumes", lambda: self._switch_to_view("view-btrfs")))
         if not family_mounts:
+            blank = not fs and d["type"] != "zvol" and (part or (whole and not d["children"]))
+            make = [("🗄 Create a ZFS pool on it…", lambda: self._disk_zfs_pool(d)),
+                    ("🌳 Create a Btrfs filesystem on it…", lambda: self._disk_btrfs_new(d))]
+            if blank:                     # an empty drive: what people usually make of it, first
+                it += make + [("🧭 Guided partitioning…" if whole else "🧹 Format…",
+                               (lambda: self._disk_guided(d)) if whole else (lambda: self._disk_format(d)))]
             if whole:
-                it += [("🧭 Guided partitioning…", lambda: self._disk_guided(d)),
-                       ("🧩 New partition table…", lambda: self._disk_new_table(d))]
-                it.append(("➕ Add a partition…", lambda: self._disk_add_partition(d)))
-            if part or (whole and not d["children"]):
+                if not blank:
+                    it.append(("🧭 Guided partitioning…", lambda: self._disk_guided(d)))
+                it += [("🧩 New partition table…", lambda: self._disk_new_table(d)),
+                       ("➕ Add a partition…", lambda: self._disk_add_partition(d))]
+            if (part or (whole and not d["children"])) and not blank:
+                it += [("🧹 Format…", lambda: self._disk_format(d))] + make
+            elif blank and whole:
                 it.append(("🧹 Format…", lambda: self._disk_format(d)))
-            if part or (whole and not d["children"]):
-                it += [("🗄 Create a ZFS pool on it…", lambda: self._disk_zfs_pool(d)),
-                       ("🌳 Create a Btrfs filesystem on it…", lambda: self._disk_btrfs_new(d))]
             if whole or part:
                 it += [("🗄 Add it to a ZFS pool as a mirror…", lambda: self._disk_zfs_attach(d)),
                        ("🌳 Add it to a mounted Btrfs filesystem…", lambda: self._disk_btrfs_add(d))]
@@ -51198,7 +51309,7 @@ class BackupManagerApp(App):
             t.add_row(j["name"], j["target"], third, j["schedule"], rot,
                       f"● {state}" if state == "active" else f"○ {state}")
 
-    def _sched_add(self, fs: str) -> None:
+    def _sched_add(self, fs: str, target: str = "") -> None:
         if fs == "zfs":
             targets = self._zfs_dataset_names()
         else:
@@ -51214,7 +51325,7 @@ class BackupManagerApp(App):
                                       "never touched."},
             {"kind": "input", "id": "name", "label": "Schedule name (slug):", "value": ""},
             {"kind": "select", "id": "target", "label": "Dataset:" if fs == "zfs" else "Subvolume:",
-             "options": [(x, x) for x in targets]},
+             "options": [(x, x) for x in targets], **({"value": target} if target in targets else {})},
         ]
         if fs == "btrfs":
             fields.append({"kind": "input", "id": "dest", "label": "Snapshot folder (blank = <subvolume>/.snapshots):",
@@ -53001,7 +53112,9 @@ class BackupManagerApp(App):
         "btn-zfs-pexport": "view-zfs",
         "btn-zfs-pimport": "view-zfs",
         "btn-zfs-unlock": "view-zfs",
+        "btn-zfs-newpool": "view-zfs",
         "btn-btrfs-create": "view-btrfs",
+        "btn-btrfs-newfs": "view-btrfs",
         "btn-btrfs-edit": "view-btrfs",
         "btn-btrfs-tune-sql": "view-btrfs",
     }
@@ -53219,7 +53332,7 @@ class BackupManagerApp(App):
     # ≡ Actions and are left out of a row's own menu. (btn-trash-open-* — ♻ Restore Deleted — counts too.)
     PAGE_WIDE = {"btn-cfgbak-prune", "btn-cfgbak-kit", "btn-fw-restore", "btn-fs-restore", "btn-nfs-info",
                  "btn-smb-info", "btn-smb-pass", "btn-rec-costs", "btn-rec-forecast", "btn-rec-passwords",
-                 "btn-sshc-other", "btn-sshc-deploy", "btn-zfs-unlock",
+                 "btn-sshc-other", "btn-sshc-deploy", "btn-zfs-unlock", "btn-zfs-newpool", "btn-btrfs-newfs",
                  "btn-fw-ufw-del", "btn-fw-ipt-del"}      # (these two read the rules and offer a pick themselves)
 
     def _page_wide(self, bid: str) -> bool:
@@ -53234,6 +53347,7 @@ class BackupManagerApp(App):
                             ("🧹 Remove this pool from this computer…", "btn-zfs-pexport")],
         "zfs-datasets-table": [("✏️ Edit properties / mountpoint / tune…", "btn-zfs-edit"),
                                ("🗄 SQL OLTP tuning preset", "btn-zfs-tune-sql")],
+        # (their row menus are hand-made now — module_row_menus wins — but these keep the per-row buttons out of ≡ Actions)
         "btrfs-fs-table": [],
         "btrfs-subvols-table": [("✏️ Edit properties / mountpoint / tune…", "btn-btrfs-edit"),
                                 ("🗄 SQL OLTP tuning preset", "btn-btrfs-tune-sql")],
@@ -54262,6 +54376,9 @@ class BackupManagerApp(App):
                 self.set_status("Select a Restic backup job row first.")
 
         # --- ZFS MANAGER ---
+        elif bid in ("btn-zfs-newpool", "btn-btrfs-newfs"):      # (the same guided steps as on Disks & Partitions)
+            self._disk_pick(*self._disk_actions()["btn-disk-zpool" if bid == "btn-zfs-newpool" else "btn-disk-mkbtrfs"])
+
         elif bid in ("btn-zfs-pstatus", "btn-zfs-pexport", "btn-zfs-pimport"):
             if not shutil.which("zpool"):
                 self.check_utility_dependencies("view-zfs", silent_if_ok=False)

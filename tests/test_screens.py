@@ -939,6 +939,50 @@ async def test_favorites_in_menu(bm):
         app.pop_screen()
 
 
+async def test_storage_homes(bm):
+    """2026.12.10.145: one home per kind of storage. The Storage menu is grouped (ZFS / Btrfs / Disks / Mounts /
+    Sharing headings); a pool, dataset or Btrfs row offers the next step from there (snapshots, replicate, back up)
+    — a sick pool its repair first; an empty disk offers what's usually made of it first; New Pool on the ZFS page."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.push_screen(bm.NavMenuModal("view-zfs"))
+        await pilot.pause(0.3)
+        heads = [str(x.render()) for x in app.screen.query_one("#navtools-cat-fs").query(".nav-group")]
+        assert heads[:2] == ["🗄 ZFS", "🌳 Btrfs"] and "💽 Disks" in heads
+        app.pop_screen()
+        await pilot.pause(0.1)
+        app._switch_to_view("view-zfs")
+        await pilot.pause(0.3)
+        pool = {"name": "tank", "health": "ONLINE", "size": "1T", "alloc": "1G", "free": "1T"}
+        app.zfs_pools = [pool]
+        t = app.query_one("#zfs-pools-table", bm.DataTable)
+        t.clear()
+        t.add_row(*["x"] * len(t.columns))
+        labels = [lbl for lbl, _f in app._zpool_row_menu()]
+        assert labels[0].startswith("🩺") and labels[1].startswith("📸") and labels[-1].startswith("🧹 Remove")
+        assert any("Replicate" in x for x in labels)
+        app.zfs_pools = [{**pool, "health": "DEGRADED"}]
+        assert "Replace a disk" in [lbl for lbl, _f in app._zpool_row_menu()][1]      # (sick: repair first)
+        seen = []
+        app._sched_add = lambda fs, target="": seen.append((fs, target))
+        dict(app._zpool_row_menu())["📸 Schedule automatic snapshots of it…"]()
+        assert seen == [("zfs", "tank")]
+        assert app.query_one("#btn-zfs-newpool", bm.Button)
+        app.disk_rows, app.disk_protected = [], {}
+        blank = {"path": "/dev/sdz", "type": "disk", "fstype": "", "children": [], "mounts": [], "parent": "",
+                 "tran": "sata", "removable": False}
+        app.disk_rows = [blank]
+        app._table_row = lambda tid, rows: blank
+        labels = [lbl for lbl, _f in app._disk_row_menu()]
+        assert labels[0] == "ℹ️ Details" and labels[1].startswith("🗄 Create a ZFS pool") and labels[-1].startswith("☢")
+        assert sum("Format" in x for x in labels) == 1
+        member = {**blank, "fstype": "zfs_member"}
+        app._table_row = lambda tid, rows: member
+        assert app._disk_row_menu()[0][0].startswith("🗄 It's part of a ZFS pool")
+
+
 def test_crypt_helpers_and_restore_sources(tmp_path):
     assert BM.crypt_switch_spec("gdrive:Photos/2024", "gdrive-crypt") == "gdrive-crypt:Photos/2024"
     assert BM.crypt_switch_spec("rclone:gdrive:restic", "gdrive-crypt") == "rclone:gdrive-crypt:restic"

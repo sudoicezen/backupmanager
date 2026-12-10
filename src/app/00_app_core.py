@@ -93,6 +93,12 @@ class BackupManagerApp(App):
     .nav-level.hidden {
         display: none;
     }
+    .nav-group {
+        width: 100%;
+        padding: 0 1;
+        margin-top: 1;
+        color: $text-muted;
+    }
     .nav-title {
         width: 100%;
         padding: 0 1;
@@ -1201,24 +1207,30 @@ class BackupManagerApp(App):
                     yield Button("SQL OLTP Tune Preset", variant="warning", id="btn-zfs-tune-sql")
                     yield Button("Refresh ZFS", id="btn-zfs-refresh")
                 with Horizontal(classes="toolbar"):
+                    yield Button("🗄 New Pool…", variant="success", id="btn-zfs-newpool")
                     yield Button("🩺 Pool Status", id="btn-zfs-pstatus")
                     yield Button("🧹 Remove Missing / Unwanted Pool…", variant="error", id="btn-zfs-pexport")
                     yield Button("📥 Import a Pool…", variant="primary", id="btn-zfs-pimport")
                     yield Button("🔓 Unlock Encrypted…", variant="warning", id="btn-zfs-unlock")
-                yield Label("ZFS Pools (select one for Status / Remove):", classes="section-header")
+                yield Label("ZFS Pools — Enter on one: status, snapshots, replicate, scrub, replace a disk:",
+                            classes="section-header", id="zfs-pools-label")
                 yield DataTable(id="zfs-pools-table")
-                yield Label("ZFS Filesystems & Volumes:", classes="section-header")
+                yield Label("ZFS Filesystems & Volumes — Enter on one: snapshots, replicate, back it up, limits:",
+                            classes="section-header")
                 yield DataTable(id="zfs-datasets-table")
 
             with LazyPane(id="view-btrfs", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
+                    yield Button("🌳 New Btrfs Filesystem…", variant="success", id="btn-btrfs-newfs")
                     yield Button("+ Create Subvolume", variant="success", id="btn-btrfs-create")
                     yield Button("Edit Properties / Mountpoint / Tune", variant="primary", id="btn-btrfs-edit")
                     yield Button("SQL OLTP Tune Preset", variant="warning", id="btn-btrfs-tune-sql")
                     yield Button("Refresh Btrfs", id="btn-btrfs-refresh")
-                yield Label("Btrfs Filesystems:", classes="section-header")
+                yield Label("Btrfs Filesystems — Enter on one: snapshots, scrub schedule, new subvolume:",
+                            classes="section-header", id="btrfs-fs-label")
                 yield DataTable(id="btrfs-fs-table")
-                yield Label("Btrfs Subvolumes & Mountpoints:", classes="section-header")
+                yield Label("Btrfs Subvolumes & Mountpoints — Enter on one: snapshots, replicate, back it up:",
+                            classes="section-header")
                 yield DataTable(id="btrfs-subvols-table")
 
             yield from self._compose_ssh_pane()
@@ -1573,6 +1585,8 @@ class BackupManagerApp(App):
         self.module_row_menus["dh-disks"] = self._dh_disk_menu
         self.module_row_menus["zfs-pools-table"] = self._zpool_row_menu
         self.module_row_menus["zfs-datasets-table"] = self._zds_row_menu
+        self.module_row_menus["btrfs-fs-table"] = self._bfs_row_menu
+        self.module_row_menus["btrfs-subvols-table"] = self._bsv_row_menu
         self.module_row_menus["srv-table"] = self._srv_row_menu
         self.module_row_menus["st-table"] = self._st_row_menu
         self.module_row_menus["health-table"] = self._health_row_menu

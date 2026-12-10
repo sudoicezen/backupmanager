@@ -129,6 +129,9 @@
         data = scan_zfs_pools_and_datasets()
         self.zfs_pools = data["pools"]
         self.zfs_datasets = data["datasets"]
+        self.query_one("#zfs-pools-label", Label).update(
+            "ZFS Pools — Enter on one: status, snapshots, replicate, scrub, replace a disk:" if self.zfs_pools else
+            "ZFS Pools — none yet: 🗄 New Pool… makes one from free disks (📥 Import brings in an existing one).")
 
         for p in self.zfs_pools:
             h = p["health"]
@@ -162,6 +165,9 @@
 
         for f in self.btrfs_filesystems:
             bft.add_row(f["uuid"], f["total"], f["used"], f["devices"])
+        self.query_one("#btrfs-fs-label", Label).update(
+            "Btrfs Filesystems — Enter on one: snapshots, scrub schedule, new subvolume:" if self.btrfs_filesystems else
+            "Btrfs Filesystems — none yet: 🌳 New Btrfs Filesystem… makes one from a free disk.")
 
         for sv in self.btrfs_subvolumes:
             bst.add_row(

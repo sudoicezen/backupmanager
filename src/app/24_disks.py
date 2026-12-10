@@ -742,28 +742,40 @@
         family_mounts = [m for x in rows if x["path"] == d["path"] or x.get("parent") == d["path"] for m in x["mounts"]]
         prot = getattr(self, "disk_protected", {}).get(d["path"])
         fs = d["fstype"] or ""
-        it: list = [("ℹ️ Details", lambda: self._disk_info(d))]
+        it: list = []
+        # what it already is comes first: its home page (pool, Btrfs, VM disk, encrypted) — then setting it up,
+        # then the destructive tools last
+        if fs == "zfs_member":
+            it.append(("🗄 It's part of a ZFS pool — open ZFS Pools", lambda: self._switch_to_view("view-zfs")))
+        if d["type"] == "zvol":
+            it.append(("🗄 It's a ZFS volume — open ZFS datasets (snapshots, replicate, limits)",
+                       lambda: self._switch_to_view("view-zfs")))
+        if fs == "btrfs":
+            it.append(("🌳 It's Btrfs — open Btrfs (snapshots, subvolumes)", lambda: self._switch_to_view("view-btrfs")))
+        if fs == "crypto_LUKS":
+            it.append(("🔓 Unlock it (encrypted — asks for the passphrase)…", lambda: self._disk_luks_open(d)))
+        it.append(("ℹ️ Details", lambda: self._disk_info(d)))
         if fs and fs not in NOT_MOUNTABLE_FS and not d["mounts"]:
             it.append(("📂 Mount it (fstab)…", lambda: self._fs_local_form(rows, self.disk_protected, d["path"])))
         if family_mounts:
             it.append((f"⏏ In use ({', '.join(family_mounts)[:50]}) — unmount it on the fstab page",
                        lambda: self._switch_to_view("view-fstab")))
-        if fs == "crypto_LUKS":
-            it.append(("🔓 Unlock it (encrypted — asks for the passphrase)…", lambda: self._disk_luks_open(d)))
-        if fs == "zfs_member":
-            it.append(("🗄 It's part of a ZFS pool — open ZFS Pools", lambda: self._switch_to_view("view-zfs")))
-        if fs == "btrfs":
-            it.append(("🌳 It's Btrfs — open Btrfs Subvolumes", lambda: self._switch_to_view("view-btrfs")))
         if not family_mounts:
+            blank = not fs and d["type"] != "zvol" and (part or (whole and not d["children"]))
+            make = [("🗄 Create a ZFS pool on it…", lambda: self._disk_zfs_pool(d)),
+                    ("🌳 Create a Btrfs filesystem on it…", lambda: self._disk_btrfs_new(d))]
+            if blank:                     # an empty drive: what people usually make of it, first
+                it += make + [("🧭 Guided partitioning…" if whole else "🧹 Format…",
+                               (lambda: self._disk_guided(d)) if whole else (lambda: self._disk_format(d)))]
             if whole:
-                it += [("🧭 Guided partitioning…", lambda: self._disk_guided(d)),
-                       ("🧩 New partition table…", lambda: self._disk_new_table(d))]
-                it.append(("➕ Add a partition…", lambda: self._disk_add_partition(d)))
-            if part or (whole and not d["children"]):
+                if not blank:
+                    it.append(("🧭 Guided partitioning…", lambda: self._disk_guided(d)))
+                it += [("🧩 New partition table…", lambda: self._disk_new_table(d)),
+                       ("➕ Add a partition…", lambda: self._disk_add_partition(d))]
+            if (part or (whole and not d["children"])) and not blank:
+                it += [("🧹 Format…", lambda: self._disk_format(d))] + make
+            elif blank and whole:
                 it.append(("🧹 Format…", lambda: self._disk_format(d)))
-            if part or (whole and not d["children"]):
-                it += [("🗄 Create a ZFS pool on it…", lambda: self._disk_zfs_pool(d)),
-                       ("🌳 Create a Btrfs filesystem on it…", lambda: self._disk_btrfs_new(d))]
             if whole or part:
                 it += [("🗄 Add it to a ZFS pool as a mirror…", lambda: self._disk_zfs_attach(d)),
                        ("🌳 Add it to a mounted Btrfs filesystem…", lambda: self._disk_btrfs_add(d))]

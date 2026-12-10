@@ -492,7 +492,9 @@
         "btn-zfs-pexport": "view-zfs",
         "btn-zfs-pimport": "view-zfs",
         "btn-zfs-unlock": "view-zfs",
+        "btn-zfs-newpool": "view-zfs",
         "btn-btrfs-create": "view-btrfs",
+        "btn-btrfs-newfs": "view-btrfs",
         "btn-btrfs-edit": "view-btrfs",
         "btn-btrfs-tune-sql": "view-btrfs",
     }
@@ -710,7 +712,7 @@
     # ≡ Actions and are left out of a row's own menu. (btn-trash-open-* — ♻ Restore Deleted — counts too.)
     PAGE_WIDE = {"btn-cfgbak-prune", "btn-cfgbak-kit", "btn-fw-restore", "btn-fs-restore", "btn-nfs-info",
                  "btn-smb-info", "btn-smb-pass", "btn-rec-costs", "btn-rec-forecast", "btn-rec-passwords",
-                 "btn-sshc-other", "btn-sshc-deploy", "btn-zfs-unlock",
+                 "btn-sshc-other", "btn-sshc-deploy", "btn-zfs-unlock", "btn-zfs-newpool", "btn-btrfs-newfs",
                  "btn-fw-ufw-del", "btn-fw-ipt-del"}      # (these two read the rules and offer a pick themselves)
 
     def _page_wide(self, bid: str) -> bool:
@@ -725,6 +727,7 @@
                             ("🧹 Remove this pool from this computer…", "btn-zfs-pexport")],
         "zfs-datasets-table": [("✏️ Edit properties / mountpoint / tune…", "btn-zfs-edit"),
                                ("🗄 SQL OLTP tuning preset", "btn-zfs-tune-sql")],
+        # (their row menus are hand-made now — module_row_menus wins — but these keep the per-row buttons out of ≡ Actions)
         "btrfs-fs-table": [],
         "btrfs-subvols-table": [("✏️ Edit properties / mountpoint / tune…", "btn-btrfs-edit"),
                                 ("🗄 SQL OLTP tuning preset", "btn-btrfs-tune-sql")],
@@ -1753,6 +1756,9 @@
                 self.set_status("Select a Restic backup job row first.")
 
         # --- ZFS MANAGER ---
+        elif bid in ("btn-zfs-newpool", "btn-btrfs-newfs"):      # (the same guided steps as on Disks & Partitions)
+            self._disk_pick(*self._disk_actions()["btn-disk-zpool" if bid == "btn-zfs-newpool" else "btn-disk-mkbtrfs"])
+
         elif bid in ("btn-zfs-pstatus", "btn-zfs-pexport", "btn-zfs-pimport"):
             if not shutil.which("zpool"):
                 self.check_utility_dependencies("view-zfs", silent_if_ok=False)

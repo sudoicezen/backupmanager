@@ -39,7 +39,7 @@
                 f"Remove replication {j['name']}?", "Its timer and script are removed. Nothing that was already "
                 "sent is deleted.", "Remove", remove, variant="warning"))]
 
-    def _rep_new(self, fs: str) -> None:
+    def _rep_new(self, fs: str, source: str = "") -> None:
         hosts = [h for h in self.state.get("ssh_hosts", []) if h.get("key_file")]
         if not hosts:
             self._result("🔁 Replication", False, "Replication needs key login to the other machine (Remote & Security › SSH: "
@@ -48,13 +48,13 @@
         if fs == "zfs":
             names = [x for x in _run_quiet(["zfs", "list", "-H", "-o", "name", "-t", "filesystem,volume"],
                                            timeout=20)[1].split() if x]
+            first = source if source in names else (names[0] if names else "")
             src_field = {"kind": "select", "id": "source", "label": "Dataset to replicate:",
-                         "options": [(n, n) for n in names] or [("(no datasets found)", "")],
-                         "value": names[0] if names else ""}
-            tgt_hint = "backup/" + (names[0].split("/")[-1] if names else "data")
+                         "options": [(n, n) for n in names] or [("(no datasets found)", "")], "value": first}
+            tgt_hint = "backup/" + (first.split("/")[-1] if first else "data")
         else:
             src_field = {"kind": "input", "id": "source", "label": "Btrfs subvolume to replicate (path):",
-                         "value": "/home"}
+                         "value": source or "/home"}
             tgt_hint = "/srv/backup/replicas"
         fields = [
             {"kind": "note", "value": "Every run takes a snapshot here and sends only what changed since the last "

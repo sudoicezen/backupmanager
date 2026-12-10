@@ -67,15 +67,22 @@
             return []
         name = pool["name"]
         bad = pool["health"] != "ONLINE"
-        items = [("🩺 Status (disks, errors, last scrub)", lambda: self._handle_zfs_pool_status(pool)),
-                 ("🧽 Scrub now — read every block, repair from the redundant copy", lambda: self._zpool_scrub(name))]
-        items.append(("🔁 Replace a disk" + (" (one is failing / missing)" if bad else "") + "…",
-                      lambda: self._zpool_replace(name)))
-        items += [("🧹 Clear its error counts (after the cause is fixed)", lambda: self._zpool_clear(name)),
-                  ("🗓 Monthly scrub schedule (Disk Health)", lambda: self._switch_to_view("view-diskhealth")),
-                  ("🧹 Remove this pool from this computer…", lambda: self._zpool_remove(pool))]
+        status = ("🩺 Status (disks, errors, last scrub)", lambda: self._handle_zfs_pool_status(pool))
+        replace = ("🔁 Replace a disk" + (" (one is failing / missing)" if bad else "") + "…",
+                   lambda: self._zpool_replace(name))
+        # the usual next step first: a sick pool → its repair; a healthy one → protecting it
+        items = [status, replace] if bad else [status]
         if pool.get("locked"):
-            items.insert(2, ("🔓 Unlock its encrypted data…", self._zfs_unlock))
+            items.append(("🔓 Unlock its encrypted data…", self._zfs_unlock))
+        items += [("📸 Schedule automatic snapshots of it…", lambda: self._sched_add("zfs", target=name)),
+                  ("📸 Its snapshots (roll back, clone, send)", lambda: self._switch_to_view("view-zfs-snap")),
+                  ("🔁 Replicate it to another machine…", lambda: self._rep_new("zfs", source=name)),
+                  ("🗓 Monthly scrub schedule (Disk Health)", lambda: self._switch_to_view("view-diskhealth")),
+                  ("🧽 Scrub now — read every block, repair from the redundant copy", lambda: self._zpool_scrub(name))]
+        if not bad:
+            items.append(replace)
+        items += [("🧹 Clear its error counts (after the cause is fixed)", lambda: self._zpool_clear(name)),
+                  ("🧹 Remove this pool from this computer…", lambda: self._zpool_remove(pool))]
         return items
 
     # ----- ZFS datasets: a dataset's own menu (Enter on it) -----
@@ -87,13 +94,65 @@
         def press(bid: str) -> None:
             b = self.query_one(f"#{bid}", Button)
             b.post_message(Button.Pressed(b))
-        items = [("✏️ Edit properties / mountpoint / tune…", lambda: press("btn-zfs-edit")),
-                 ("📏 Space kept free for it (reservation)…" if ds["type"] == "volume" else
-                  "📏 Space limits (quota / reservation)…", lambda: self._zds_limits(ds))]
-        if ds["type"] != "volume":
+        name, vol = ds["name"], ds["type"] == "volume"
+        mp = ds.get("mountpoint") or ""
+        items: list = []
+        vms = [v["name"] for v in getattr(self, "vm_items", []) or []
+               if any(str(d.get("path", "")) == f"/dev/zvol/{name}" for d in v.get("disks", []) or [])]
+        if vms:
+            items.append((f"🖥 The disk of VM {', '.join(vms)} — open Virtual Machines (backs it up the right way)",
+                          lambda: self._switch_to_view("view-vms")))
+        items += [("📸 Schedule automatic snapshots of it…", lambda: self._sched_add("zfs", target=name)),
+                  ("📸 Its snapshots (roll back, clone, send)", lambda: self._switch_to_view("view-zfs-snap")),
+                  ("🔁 Replicate it to another machine…", lambda: self._rep_new("zfs", source=name))]
+        if not vol and mp.startswith("/"):
+            items.append(("🛟 Back up its files (restic / Borg / Kopia / tar)…",
+                          lambda: self._offer_backup_for([mp], name.rsplit("/", 1)[-1])))
+        items += [("✏️ Edit properties / mountpoint / tune…", lambda: press("btn-zfs-edit")),
+                  ("📏 Space kept free for it (reservation)…" if vol else
+                   "📏 Space limits (quota / reservation)…", lambda: self._zds_limits(ds))]
+        if not vol:
             items.append(("🗄 SQL OLTP tuning preset", lambda: press("btn-zfs-tune-sql")))
         if "/" in ds["name"]:              # (a pool's own top dataset: that's the pool — Remove it from the pool row)
             items += [("✏️ Rename…", lambda: self._zds_rename(ds)), ("🗑 Delete…", lambda: self._zds_delete(ds))]
+        return items
+
+    # ----- Btrfs: a filesystem's / a subvolume's own menu (Enter on it) -----
+    def _bfs_row_menu(self) -> list:
+        fs = self._table_row("btrfs-fs-table", getattr(self, "btrfs_filesystems", []) or [])
+        if not fs:
+            return []
+
+        def press(bid: str) -> None:
+            b = self.query_one(f"#{bid}", Button)
+            b.post_message(Button.Pressed(b))
+        return [("📸 Snapshots & schedules", lambda: self._switch_to_view("view-btrfs-snap")),
+                ("🗓 Monthly scrub schedule (Disk Health)", lambda: self._switch_to_view("view-diskhealth")),
+                ("➕ Create a subvolume on it…", lambda: press("btn-btrfs-create")),
+                ("💽 Add a disk to it (Disks & Partitions — Enter on a free disk)",
+                 lambda: self._switch_to_view("view-disks"))]
+
+    def _bsv_row_menu(self) -> list:
+        sv = self._table_row("btrfs-subvols-table", getattr(self, "btrfs_subvolumes", []) or [])
+        if not sv or sv.get("error"):
+            return []
+
+        def press(bid: str) -> None:
+            b = self.query_one(f"#{bid}", Button)
+            b.post_message(Button.Pressed(b))
+        try:
+            mp = self._btrfs_subvol_path(sv)      # (where it really is — most aren't mounted on their own)
+        except Exception:  # noqa: BLE001
+            mp = sv.get("mountpoint") or ""
+        items: list = []
+        if mp.startswith("/"):
+            items += [("📸 Schedule automatic snapshots of it…", lambda: self._sched_add("btrfs", target=mp)),
+                      ("🔁 Replicate it to another machine…", lambda: self._rep_new("btrfs", source=mp)),
+                      ("🛟 Back up its files (restic / Borg / Kopia / tar)…",
+                       lambda: self._offer_backup_for([mp], os.path.basename(mp.rstrip("/")) or "data"))]
+        items += [("📸 Its snapshots", lambda: self._switch_to_view("view-btrfs-snap")),
+                  ("✏️ Edit properties / mountpoint / tune…", lambda: press("btn-btrfs-edit")),
+                  ("🗄 SQL OLTP tuning preset", lambda: press("btn-btrfs-tune-sql"))]
         return items
 
     def _zds_limits(self, ds: dict) -> None:

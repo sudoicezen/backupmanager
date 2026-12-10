@@ -11,6 +11,14 @@ MENU_CATEGORIES: list[tuple[str, str]] = [
     ("🧩 Plugins", "cat-plugins"),
 ]
 
+# headings inside a category's list: one home per kind of storage (a heading shows before the first page of its group
+# that's on — a module that's off hides its pages, and a group with none left shows no heading)
+MENU_GROUPS: dict[str, dict[str, str]] = {
+    "cat-fs": {"view-zfs": "🗄 ZFS", "view-zfs-snap": "🗄 ZFS", "view-btrfs": "🌳 Btrfs", "view-btrfs-snap": "🌳 Btrfs",
+               "view-disks": "💽 Disks", "view-diskhealth": "💽 Disks", "view-fstab": "📂 Mounts & permissions",
+               "view-perms": "📂 Mounts & permissions", "view-smbshares": "🤝 Sharing", "view-nfsexports": "🤝 Sharing"},
+}
+
 CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     "cat-home": [
         ("Welcome & Overview", "view-home"),
@@ -52,12 +60,12 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     "cat-fs": [
         ("ZFS: Pools, Datasets & Volumes", "view-zfs"),
         ("ZFS: Snapshots & Schedules", "view-zfs-snap"),
-        ("Btrfs: Subvolumes & Mounts", "view-btrfs"),
+        ("Btrfs: Filesystems & Subvolumes", "view-btrfs"),
         ("Btrfs: Snapshots & Schedules", "view-btrfs-snap"),
-        ("Disks & Partitions (zvols, USB, new drives)", "view-disks"),
+        ("Disks & Partitions (new drives, USB, wipe)", "view-disks"),
+        ("🩺 Disk Health: SMART & Scrubs", "view-diskhealth"),
         ("fstab: Mounts & Network Drives", "view-fstab"),
         ("Ownership & Permissions", "view-perms"),
-        ("🩺 Disk Health: SMART & Scrubs", "view-diskhealth"),
         ("SMB: Share a Folder (Samba)", "view-smbshares"),
         ("NFS: Share a Folder (exports)", "view-nfsexports"),
     ],

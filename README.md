@@ -488,6 +488,27 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.145
+
+**Storage: one home for each kind of storage.** ZFS was spread over four places — making a pool was only on Disks &
+Partitions, snapshots on their own page, the scrub on Disk Health, replication under Backup Tools.
+
+- **💾 Storage menu grouped**: 🗄 ZFS (pools & datasets, snapshots), 🌳 Btrfs, 💽 Disks (partitions, health),
+  📂 Mounts & permissions, 🤝 Sharing.
+- **🗄 New Pool… on the ZFS page** (and 🌳 New Btrfs Filesystem… on the Btrfs page) — the same guided steps as on
+  Disks & Partitions, which keeps them too (that's where you start with a new drive). No pools yet → the page says so.
+- **Enter on a pool / dataset / Btrfs filesystem or subvolume offers the next step from there**: schedule snapshots of
+  it (the form starts on it), see its snapshots, replicate it to another machine, back up its files, its scrub
+  schedule. A sick pool shows its repair (replace a disk) first. A ZFS volume that's a VM's disk points to Virtual
+  Machines.
+- **Disks & Partitions**: a disk that's already something (part of a pool, Btrfs, a ZFS volume, encrypted) offers its
+  own page first; an empty disk offers what people usually make of it first (a pool, Btrfs, guided partitioning).
+  Destructive tools stay last.
+
+Why shortcuts rather than moving things: each feature still lives in one place (one version of the code to keep safe);
+the other pages just jump there, already on the right pool or dataset. Disk Health stays its own page (SMART is for
+every disk) and replication stays a backup tool (it sends to another machine) — both reachable from the pool now.
+
 ### 2026.12.10.144
 
 Fixes from the 12th full review (five reviewers, one area each, real restic / Borg / rclone / tar runs).
@@ -561,27 +582,6 @@ Not changed, on purpose: Kopia's first-run ignore cleanup (Kopia is still untest
   step), and "has expired" after. The monitor's table shows the days left once it's within 30. A renewed
   certificate starts over. *Why:* an expired certificate stops a site working for everyone, and automatic renewal
   quietly breaking is a common way to find out too late.
-
-### 2026.12.10.140
-
-- **WireGuard: a device's own menu (Enter on a device).** While the device's config file still exists,
-  **📱 Show its config / QR code again**. **🔁 Re-issue it** gives it new keys and a fresh config (its address stays),
-  and its old config stops working. That's the step for a lost phone, or for a device whose config file you deleted
-  as advised. *Why not just "show the QR again" always:* the device's private key is deliberately not kept once you
-  delete its file, so a new QR means new keys.
-- **⚙ Connection settings for a tunnel:** its MTU, and for a tunnel to a server, that server's address (when it
-  moved) and the keep-alive. Before, changing those meant making the tunnel again. If applying fails, the tunnel
-  and its record stay as they were.
-- From review:
-  - A device set up on another computer by 📦 Deploy isn't re-keyed here, since that computer would be cut off. Use
-    Deploy again, which re-keys it and sends the new config there.
-  - Re-issuing drops an old preshared key the new config doesn't have, and is only offered on tunnels this
-    computer serves.
-  - The new device config is swapped in only once the tunnel took the new key. A failed apply puts the tunnel back
-    as it was, on disk too.
-  - Changing the server address with "Everything" routing keeps the new server outside the tunnel, as 🧭 Routing
-    does; otherwise the tunnel would swallow its own packets.
-  - When your SSH session runs through the tunnel, you have to tick "I understand" first.
 <!-- recent-changes:end -->
 
 ## License

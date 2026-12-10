@@ -348,7 +348,7 @@
             t.add_row(j["name"], j["target"], third, j["schedule"], rot,
                       f"● {state}" if state == "active" else f"○ {state}")
 
-    def _sched_add(self, fs: str) -> None:
+    def _sched_add(self, fs: str, target: str = "") -> None:
         if fs == "zfs":
             targets = self._zfs_dataset_names()
         else:
@@ -364,7 +364,7 @@
                                       "never touched."},
             {"kind": "input", "id": "name", "label": "Schedule name (slug):", "value": ""},
             {"kind": "select", "id": "target", "label": "Dataset:" if fs == "zfs" else "Subvolume:",
-             "options": [(x, x) for x in targets]},
+             "options": [(x, x) for x in targets], **({"value": target} if target in targets else {})},
         ]
         if fs == "btrfs":
             fields.append({"kind": "input", "id": "dest", "label": "Snapshot folder (blank = <subvolume>/.snapshots):",

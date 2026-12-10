@@ -851,14 +851,19 @@ repositories, Clonezilla images and tar archives — so you can use them here.
     "view-zfs": """
 # ZFS: Pools, Datasets & Volumes
 
-Shows your pools and datasets/zvols with their key properties.
+Shows your pools and datasets/zvols with their key properties. This is ZFS's home: making a pool, protecting it
+(snapshots, replication, scrubs), repairing it and removing it all start here — **🗄 New Pool…** uses the same
+guided steps as Disks & Partitions.
 
-**Enter on a pool** — its own menu: 🩺 Status · 🧽 **Scrub now** (reads every block and repairs it from the
+**Enter on a pool** — its own menu, the usual next step first (a sick pool: its repair): 🩺 Status ·
+📸 **schedule snapshots of it** / see its snapshots · 🔁 **replicate it** to another machine · 🧽 **Scrub now** (reads every block and repairs it from the
 redundant copy) · 🔁 **Replace a disk** (a failing or missing one first; the new disk is checked like when making a
 pool and you type its name to confirm; ZFS then copies the data onto it) · 🧹 Clear error counts (after the cause is
 fixed) · 🗓 the monthly scrub schedule · remove the pool.
 
-**Enter on a dataset** — ✏️ properties · 📏 **space limits** (quota: the most it may use; reservation: space kept
+**Enter on a dataset** — 📸 schedule snapshots / see them · 🔁 replicate it · 🛟 **back up its files** (into a new or
+existing restic / Borg / Kopia / tar job) · a volume that's a VM's disk points to Virtual Machines · ✏️ properties ·
+📏 **space limits** (quota: the most it may use; reservation: space kept
 free for it) · ✏️ rename (warns which jobs use its folder) · 🗑 **delete** (says what goes — data, datasets inside,
 snapshots, jobs using it — and you type its name; a protected folder needs an override). A pool's own top dataset is
 the pool itself: remove that from the pool's menu.
@@ -888,9 +893,12 @@ Changes run with `sudo`; you'll be asked for your password in the terminal.
   new snapshot.
 """,
     "view-btrfs": """
-# Btrfs: Subvolumes & Mounts
+# Btrfs: Filesystems & Subvolumes
 
-Lists Btrfs filesystems and subvolumes.
+Lists Btrfs filesystems and subvolumes — Btrfs's home. **🌳 New Btrfs Filesystem…** makes one from a free disk.
+
+**Enter on a filesystem** — 📸 snapshots & schedules · 🗓 its monthly scrub · ➕ a new subvolume · 💽 add a disk.
+**Enter on a subvolume** — 📸 schedule snapshots of it · 🔁 replicate it · 🛟 back up its files · ✏️ properties.
 
 - **+ Create Subvolume**, **Edit Properties / Mountpoint / Tune** (compression, nodatacow, …),
   **SQL OLTP Tune Preset**.

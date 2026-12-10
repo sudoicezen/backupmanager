@@ -858,6 +858,11 @@ redundant copy) · 🔁 **Replace a disk** (a failing or missing one first; the 
 pool and you type its name to confirm; ZFS then copies the data onto it) · 🧹 Clear error counts (after the cause is
 fixed) · 🗓 the monthly scrub schedule · remove the pool.
 
+**Enter on a dataset** — ✏️ properties · 📏 **space limits** (quota: the most it may use; reservation: space kept
+free for it) · ✏️ rename (warns which jobs use its folder) · 🗑 **delete** (says what goes — data, datasets inside,
+snapshots, jobs using it — and you type its name; a protected folder needs an override). A pool's own top dataset is
+the pool itself: remove that from the pool's menu.
+
 - **+ Create Dataset / Zvol** — with optional tuning presets.
 - **Edit Properties / Mountpoint / Tune** — compression, recordsize, atime, mountpoint, …
 - **SQL OLTP Tune Preset** — settings suited to databases.

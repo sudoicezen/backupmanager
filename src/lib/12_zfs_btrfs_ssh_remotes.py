@@ -190,6 +190,67 @@ def zpool_member_disks(status_texts: list[str], rows: list[dict]) -> set[str]:
     return disks
 
 
+ZFS_SIZE_RE = re.compile(r"^(none|\d+(\.\d+)?[KMGTP]?)$", re.I)
+
+
+def zfs_dataset_users(state: dict, ds: dict, mounts: list[str] | None = None) -> list[str]:
+    """What uses a dataset (its folder or its name): backup / sync jobs, snapshot schedules, replications. mounts:
+    every folder involved (the datasets inside it too, when it's deleted)."""
+    name = ds["name"]
+    out = []
+    for mp in (mounts if mounts is not None else [_real_mount(name, ds.get("mountpoint") or "")]):
+        if not mp.startswith("/"):
+            continue
+        under = lambda p: bool(p) and (os.path.realpath(os.path.expanduser(p)) == mp or      # noqa: E731
+                                       os.path.realpath(os.path.expanduser(p)).startswith(mp.rstrip("/") + "/"))
+        for kind, j in all_jobs(state):
+            places = []
+            if kind in ("restic", "borg", "kopia", "tar"):
+                places = job_sources(j) + [r["repo"] for r in restic_repos(j)]
+            elif kind == "backrest":
+                places = list(j.get("paths") or [])
+            elif kind == "sync":
+                places = [j.get("source", "")] + sync_dests(j)
+            if any(under(p) for p in places if isinstance(p, str) and p.startswith(("/", "~"))):
+                who = f"{kind} job '{j.get('plan_id') or j.get('name') or j.get('label') or j.get('id')}' (by folder)"
+                if who not in out:
+                    out.append(who)
+    for j in state.get("snapshot_jobs", []):
+        if j.get("target") == name or str(j.get("target", "")).startswith(name + "/"):
+            out.append(f"snapshot schedule '{j.get('name')}' (by name)")
+    for j in state.get("replications", []):
+        if j.get("source") == name or str(j.get("source", "")).startswith(name + "/"):
+            out.append(f"replication '{j.get('name')}' (by name)")
+    return out
+
+
+def _real_mount(name: str, mp: str) -> str:
+    """Where a dataset is really mounted: its mountpoint, or for 'legacy' the folder /proc/self/mounts names."""
+    if mp.startswith("/"):
+        return mp
+    try:
+        for ln in Path("/proc/self/mounts").read_text().splitlines():
+            f = ln.split()
+            if len(f) >= 3 and f[0] == name and f[2] == "zfs":
+                return re.sub(r"\\([0-7]{3})", lambda x: chr(int(x.group(1), 8)), f[1])
+    except OSError:
+        pass
+    return ""
+
+
+def zfs_destroy_plan(name: str) -> dict:
+    """What deleting a dataset takes with it (`zfs destroy -r`): every dataset inside it (with the folder each is
+    really mounted at) and its snapshots. counted=False when it couldn't be read — then the screen says so."""
+    rc, out = _run_quiet(["zfs", "list", "-H", "-r", "-o", "name,mountpoint", "-t", "filesystem,volume", name],
+                         timeout=120)
+    rc2, out2 = _run_quiet(["zfs", "list", "-H", "-r", "-o", "name", "-t", "snapshot", name], timeout=120)
+    sets = [ln.split("\t") for ln in out.splitlines() if "\t" in ln] if rc == 0 else []
+    return {"children": [n for n, _m in sets if n != name],
+            "mounts": [m for m in (_real_mount(n, mp) for n, mp in sets) if m],
+            "snapshots": len([x for x in out2.splitlines() if x.strip()]) if rc2 == 0 else 0,
+            "counted": rc == 0 and rc2 == 0}
+
+
 def get_zfs_dataset_properties(dataset_name: str) -> dict[str, str]:
     if not shutil.which("zfs"):
         return {}

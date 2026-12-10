@@ -2988,7 +2988,7 @@ async def test_actions_menu_is_page_wide_row_menu_is_the_item(bm):
         app._switch_to_view("view-zfs")
         await pilot.pause(0.3)
         for table, want, never in (("zfs-pools-table", set(), "btn-zfs-edit"),      # (its own menu since .133)
-                                   ("zfs-datasets-table", {"btn-zfs-edit", "btn-zfs-tune-sql"}, "btn-zfs-pstatus")):
+                                   ("zfs-datasets-table", set(), "btn-zfs-pstatus")):        # (own menu since .134)
             app._open_actions_menu("view-zfs", title="≡ a row", extra=[("📋 Copy this row", "__copyrow__")],
                                    table_id=table)
             await pilot.pause(0.2)
@@ -5327,6 +5327,45 @@ errors: No known data errors
         assert any("Scrub now" in x for x in labels) and any("Replace a disk (one is failing" in x for x in labels)
         assert any("Clear" in x for x in labels) and any("Remove this pool" in x for x in labels)
         assert app.module_row_menus["zfs-pools-table"] == app._zpool_row_menu
+
+
+async def test_zfs_dataset_menu(bm, tmp_path, monkeypatch):
+    """ZFS tools (2026.12.10.134): a dataset's own menu — properties, space limits (quota / reservation), rename,
+    delete. A pool's own top dataset has no rename / delete (that's the pool). Delete says what goes (children,
+    snapshots, jobs that use it), needs the name typed, and an override for a protected folder."""
+    mp = str(tmp_path / "tank" / "photos")
+    ds = {"name": "tank/photos", "type": "filesystem", "used": "10G", "avail": "1T", "mountpoint": mp}
+    st = {"restic_jobs": [{"name": "pics", "source": mp + "/2024", "sources": [mp + "/2024"], "repo": "b2:x"}],
+          "snapshot_jobs": [{"name": "hourly", "target": "tank/photos"}]}
+    users = bm.zfs_dataset_users(st, ds)
+    assert "restic job 'pics' (by folder)" in users and "snapshot schedule 'hourly' (by name)" in users
+    assert bm.ZFS_SIZE_RE.match("500G") and bm.ZFS_SIZE_RE.match("none") and not bm.ZFS_SIZE_RE.match("lots")
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.zfs_datasets = [{**ds, "name": "tank", "mountpoint": "/tank"}]
+        monkeypatch.setattr(app, "_table_row", lambda tid, rows: rows[0] if rows else None)
+        labels = [lbl for lbl, _f in app._zds_row_menu()]
+        assert any("Space limits" in x for x in labels) and not any("Delete" in x or "Rename" in x for x in labels)
+        app.zfs_datasets = [ds]
+        labels = [lbl for lbl, _f in app._zds_row_menu()]
+        assert any("Delete" in x for x in labels) and any("Rename" in x for x in labels)
+        app.state.update(st)
+        monkeypatch.setattr(bm, "zfs_destroy_plan", lambda n: {"children": ["tank/photos/raw"], "snapshots": 12,
+                                                               "mounts": [mp, "/home"], "counted": True})
+        app._zds_delete(ds)
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if isinstance(app.screen, bm.FormModal):
+                break
+        m = app.screen
+        assert isinstance(m, bm.FormModal)
+        text = " ".join(str(x.render()) for x in m.query(bm.Label))
+        assert "12 snapshot" in text and "tank/photos/raw" in text and "restic job 'pics'" in text
+        assert "PROTECTED" in text and "/home" in text          # (review: a dataset inside it is mounted at /home)
+        assert m.validate({"confirm": "tank/photos"}) and not m.validate({"confirm": "tank/photos", "override": True})
+        await close_popups(app, pilot)
 
 
 def test_review11_secrets_group():

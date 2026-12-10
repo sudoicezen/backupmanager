@@ -488,6 +488,25 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.134
+
+- **ZFS: a dataset's own menu (Enter on a dataset).**
+  - **📏 Space limits:** a *quota* (the most it may use, snapshots and datasets inside it included, so one folder
+    can't fill the whole pool) and a *reservation* (space kept free for it, whatever else fills up).
+  - **✏️ Rename** within its pool. It first lists the backup and sync jobs, snapshot schedules and replications
+    that use it, because they'd look in the old folder until edited.
+  - **🗑 Delete** says exactly what goes: its data, the datasets inside it, its snapshots, and the jobs that use
+    it. You type its name to confirm, and a dataset holding a protected system folder needs an override too.
+    There's no undo, and the screen says so.
+  - A pool's own top dataset has no rename or delete: that's the pool itself (remove it from the pool's menu).
+- From review: delete checks **every** dataset it would take with it, not only the one you picked. A dataset inside
+  it mounted at `/` or `/home` (or through fstab, "legacy") needs the override, and the jobs using any of them are
+  listed. What goes is counted in the background with a longer time limit, so the screen doesn't freeze. If it
+  can't be counted, it says so. A delete that stops part-way says it may be partly done (snapshots and datasets
+  inside go first). Volumes only get a reservation (a quota doesn't apply to them). The rename warning now says
+  which jobs use the folder (they keep looking in the old one) and which use the name (snapshot schedules and
+  replications fail until edited).
+
 ### 2026.12.10.133
 
 - **ZFS: a pool's own menu (Enter on a pool).** Next to Status and Remove, it now has:
@@ -560,44 +579,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   again. With Backrest plans, it also waits until root's copies of their scripts are put right (that needs sudo
   once). A settings file that was unreadable and replaced isn't treated as a new setup, because the old job
   scripts are still there. A malformed format number can't stop the app from starting.
-
-### 2026.12.10.129
-
-- **📁 Same folders on all my computers** (Sync page › ≡ Actions): your Documents, Pictures, Videos and Music,
-  kept the same on every computer you use, through one place you choose (Seafile, Nextcloud, OneDrive, Google
-  Drive, your own server…), like OneDrive. Run it on each computer: the first fills the place, the next ones join
-  it, and their first run merges both sides without deleting anything.
-  - It uses your desktop's own folder names (`Dokumente`, `Images`…). Desktop and Downloads are optional and kept
-    **per computer** (`machines/<name>/…`), so one laptop's desktop doesn't land on another's.
-  - Each folder becomes an ordinary two-way sync job that you can edit or remove like any other. Its "Skip these"
-    list starts with what's best left out, each with its reason: drives mounted inside, caches, other jobs'
-    folders, and the lock files of open documents (`~$*.docx`, `.~lock.*#`), which only make conflicts between
-    computers.
-  - **Asked once for all the folders:** 🔐 encrypt, 🏠 "I trust it" (plain files you can edit in its web page), or
-    plain. A place another computer already uses with plain files is joined as it is: encrypting would need the
-    same encrypted remote and passwords on every computer, and the guide says so.
-  - **Old versions:** if the place keeps its own history (Seafile, Nextcloud, OneDrive, Dropbox, Google Drive…),
-    the guide names it as your undo. Either way it ends by offering a backup of the folders. *Why:* a sync is not a
-    backup, because a deletion or a scrambled file reaches every computer.
-- **From review, for every two-way sync job:** a first run, or a rebuilt baseline, settles a file that differs
-  on the two sides by keeping the newer copy. Until now the other copy was simply overwritten. It's now kept in a
-  dated `.backupmanager-kept` folder beside that side (a remote) or with the job's own state (this computer).
-  That's done with rclone's backup-folder options, so it needs rclone 1.66 or newer; older rclone works as
-  before. Existing two-way jobs get this when their scripts are rewritten.
-  Kept copies stay as private as the files were (even for jobs root runs). Absolute paths on a remote stay
-  absolute. Every job skips `.backupmanager-kept` folders, so a job that syncs a parent folder doesn't copy them
-  around.
-- From review, for the guide: the shared folders get the same name on every computer (`Documents`, `Pictures`…),
-  whatever each computer calls them locally, so a German and an English computer meet. You give this computer a
-  name for its own Desktop / Downloads, and you're asked if that name is already used there (fresh installs are
-  often all called `ubuntu`). If the place already holds encrypted folders from another computer, you're asked to
-  set up the encrypted remote with the SAME passwords. A new key, or plain copies next to them, would split or
-  undo them. A chosen folder inside another (Downloads in Documents) is skipped by the outer job.
-- **Fixed (owner's report): the Setup Doctor said a Backrest plan's password file was missing while its backups
-  worked.** Backrest plans keep their passwords in a folder only root may open. When sudo needed your password,
-  the check couldn't look, and reported that as "missing". Now not knowing is said as such ("🔒 not checked: only
-  root may look there"). A file that's really missing, in a folder you may look into, is still ❌. "What this job
-  made" shows the same.
 <!-- recent-changes:end -->
 
 ## License

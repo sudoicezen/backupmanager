@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.133"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.134"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -5284,6 +5284,67 @@ def zpool_member_disks(status_texts: list[str], rows: list[dict]) -> set[str]:
                 d = by_path[d["parent"]]
             disks.add(d["path"] if d else k)
     return disks
+
+
+ZFS_SIZE_RE = re.compile(r"^(none|\d+(\.\d+)?[KMGTP]?)$", re.I)
+
+
+def zfs_dataset_users(state: dict, ds: dict, mounts: list[str] | None = None) -> list[str]:
+    """What uses a dataset (its folder or its name): backup / sync jobs, snapshot schedules, replications. mounts:
+    every folder involved (the datasets inside it too, when it's deleted)."""
+    name = ds["name"]
+    out = []
+    for mp in (mounts if mounts is not None else [_real_mount(name, ds.get("mountpoint") or "")]):
+        if not mp.startswith("/"):
+            continue
+        under = lambda p: bool(p) and (os.path.realpath(os.path.expanduser(p)) == mp or      # noqa: E731
+                                       os.path.realpath(os.path.expanduser(p)).startswith(mp.rstrip("/") + "/"))
+        for kind, j in all_jobs(state):
+            places = []
+            if kind in ("restic", "borg", "kopia", "tar"):
+                places = job_sources(j) + [r["repo"] for r in restic_repos(j)]
+            elif kind == "backrest":
+                places = list(j.get("paths") or [])
+            elif kind == "sync":
+                places = [j.get("source", "")] + sync_dests(j)
+            if any(under(p) for p in places if isinstance(p, str) and p.startswith(("/", "~"))):
+                who = f"{kind} job '{j.get('plan_id') or j.get('name') or j.get('label') or j.get('id')}' (by folder)"
+                if who not in out:
+                    out.append(who)
+    for j in state.get("snapshot_jobs", []):
+        if j.get("target") == name or str(j.get("target", "")).startswith(name + "/"):
+            out.append(f"snapshot schedule '{j.get('name')}' (by name)")
+    for j in state.get("replications", []):
+        if j.get("source") == name or str(j.get("source", "")).startswith(name + "/"):
+            out.append(f"replication '{j.get('name')}' (by name)")
+    return out
+
+
+def _real_mount(name: str, mp: str) -> str:
+    """Where a dataset is really mounted: its mountpoint, or for 'legacy' the folder /proc/self/mounts names."""
+    if mp.startswith("/"):
+        return mp
+    try:
+        for ln in Path("/proc/self/mounts").read_text().splitlines():
+            f = ln.split()
+            if len(f) >= 3 and f[0] == name and f[2] == "zfs":
+                return re.sub(r"\\([0-7]{3})", lambda x: chr(int(x.group(1), 8)), f[1])
+    except OSError:
+        pass
+    return ""
+
+
+def zfs_destroy_plan(name: str) -> dict:
+    """What deleting a dataset takes with it (`zfs destroy -r`): every dataset inside it (with the folder each is
+    really mounted at) and its snapshots. counted=False when it couldn't be read — then the screen says so."""
+    rc, out = _run_quiet(["zfs", "list", "-H", "-r", "-o", "name,mountpoint", "-t", "filesystem,volume", name],
+                         timeout=120)
+    rc2, out2 = _run_quiet(["zfs", "list", "-H", "-r", "-o", "name", "-t", "snapshot", name], timeout=120)
+    sets = [ln.split("\t") for ln in out.splitlines() if "\t" in ln] if rc == 0 else []
+    return {"children": [n for n, _m in sets if n != name],
+            "mounts": [m for m in (_real_mount(n, mp) for n, mp in sets) if m],
+            "snapshots": len([x for x in out2.splitlines() if x.strip()]) if rc2 == 0 else 0,
+            "counted": rc == 0 and rc2 == 0}
 
 
 def get_zfs_dataset_properties(dataset_name: str) -> dict[str, str]:
@@ -17414,6 +17475,11 @@ Shows your pools and datasets/zvols with their key properties.
 redundant copy) · 🔁 **Replace a disk** (a failing or missing one first; the new disk is checked like when making a
 pool and you type its name to confirm; ZFS then copies the data onto it) · 🧹 Clear error counts (after the cause is
 fixed) · 🗓 the monthly scrub schedule · remove the pool.
+
+**Enter on a dataset** — ✏️ properties · 📏 **space limits** (quota: the most it may use; reservation: space kept
+free for it) · ✏️ rename (warns which jobs use its folder) · 🗑 **delete** (says what goes — data, datasets inside,
+snapshots, jobs using it — and you type its name; a protected folder needs an override). A pool's own top dataset is
+the pool itself: remove that from the pool's menu.
 
 - **+ Create Dataset / Zvol** — with optional tuning presets.
 - **Edit Properties / Mountpoint / Tune** — compression, recordsize, atime, mountpoint, …
@@ -32568,6 +32634,7 @@ class BackupManagerApp(App):
         self.module_row_menus["lab-table"] = lambda: self._lab_row_menu() if "vmlab" in NS_LOADED else []
         self.module_row_menus["dh-disks"] = self._dh_disk_menu
         self.module_row_menus["zfs-pools-table"] = self._zpool_row_menu
+        self.module_row_menus["zfs-datasets-table"] = self._zds_row_menu
         self.module_row_menus["dh-scrubs"] = self._dh_scrub_menu
         rt = self.query_one("#remotes-table", DataTable)
         rt.add_columns("Remote Name", "Type", "Used In")
@@ -36895,6 +36962,137 @@ class BackupManagerApp(App):
         if pool.get("locked"):
             items.insert(2, ("🔓 Unlock its encrypted data…", self._zfs_unlock))
         return items
+
+    # ----- ZFS datasets: a dataset's own menu (Enter on it) -----
+    def _zds_row_menu(self) -> list:
+        ds = self._table_row("zfs-datasets-table", getattr(self, "zfs_datasets", []) or [])
+        if not ds:
+            return []
+
+        def press(bid: str) -> None:
+            b = self.query_one(f"#{bid}", Button)
+            b.post_message(Button.Pressed(b))
+        items = [("✏️ Edit properties / mountpoint / tune…", lambda: press("btn-zfs-edit")),
+                 ("📏 Space kept free for it (reservation)…" if ds["type"] == "volume" else
+                  "📏 Space limits (quota / reservation)…", lambda: self._zds_limits(ds))]
+        if ds["type"] != "volume":
+            items.append(("🗄 SQL OLTP tuning preset", lambda: press("btn-zfs-tune-sql")))
+        if "/" in ds["name"]:              # (a pool's own top dataset: that's the pool — Remove it from the pool row)
+            items += [("✏️ Rename…", lambda: self._zds_rename(ds)), ("🗑 Delete…", lambda: self._zds_delete(ds))]
+        return items
+
+    def _zds_limits(self, ds: dict) -> None:
+        name = ds["name"]
+        cur = dict(ln.split("\t", 1) for ln in _quiet_out(["zfs", "get", "-H", "-o", "property,value",
+                                                           "quota,reservation,used,available", name]).splitlines()
+                   if "\t" in ln)
+        vol = ds["type"] == "volume"              # (a volume has a fixed size: no quota, only a reservation)
+        keys = ("reservation",) if vol else ("quota", "reservation")
+        clean = lambda x: "none" if x in ("", "-") else x      # noqa: E731
+        fields = [{"kind": "note", "value": (
+            f"[bold]{name}[/bold] — uses {cur.get('used', '?')}, {cur.get('available', '?')} available.\n" +
+            ("" if vol else "[bold]Quota[/bold]: the most it may use (its snapshots and child datasets included) — "
+                            "e.g. so one folder can't fill the whole pool. ") +
+            "[bold]Reservation[/bold]: space kept free for it, whatever else fills up. Sizes like 500G or 2T; "
+            "none = no limit.")}]
+        fields += [{"kind": "input", "id": k, "label": f"{k.capitalize()}:", "value": clean(cur.get(k, "none"))}
+                   for k in keys]
+
+        def validate(v: dict) -> str | None:
+            for k in keys:
+                if not ZFS_SIZE_RE.match(v[k].strip() or "none"):
+                    return f"{k.capitalize()}: a size like 500G or 2T, or none."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            # (a lower quota first would clash with a higher reservation: reservation first then)
+            new = {k: (v[k].strip() or "none") for k in keys}
+            ok, msg = apply_zfs_properties(name, dict(sorted(new.items(), key=lambda kv: kv[0] != "reservation")))
+            self.refresh_zfs_tables()
+            self._result("📏 Space limits", ok, msg)
+        self.push_screen(FormModal(f"📏 Space limits of {name}", fields, "Apply", "primary", validate), go)
+
+    def _zds_rename(self, ds: dict) -> None:
+        name = ds["name"]
+        pool = name.split("/", 1)[0]
+        users = zfs_dataset_users(self.state, ds)
+        fields = [{"kind": "note", "value": f"Renames [bold]{name}[/bold] (within the pool {pool}). If its folder "
+                                            "comes from its name (the usual), the folder moves too."},
+                  {"kind": "input", "id": "new", "label": "New name:", "value": name}]
+        if users:
+            fields.append({"kind": "note", "value": "[bold yellow]⚠️ In use by:[/bold yellow] " + ", ".join(users) +
+                           ".\nJobs that use it [bold]by folder[/bold] keep looking in the old folder (a sync would make it "
+                           "again on the disk underneath); those that use it [bold]by name[/bold] (snapshot schedules, "
+                           "replications) fail until you edit them to the new name."})
+
+        def validate(v: dict) -> str | None:
+            new = v["new"].strip()
+            if not new.startswith(pool + "/") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]*", new) or \
+                    "//" in new or new.endswith("/"):
+                return f"Keep it in the pool: {pool}/… (letters, digits, _ . : - and / for children)."
+            if new == name:
+                return "That's its current name."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            rc, out = _run_quiet(["sudo", "-n", "zfs", "rename", name, v["new"].strip()], timeout=60)
+            self.refresh_zfs_tables()
+            self._result("✏️ Rename", rc == 0, f"{name} is now {v['new'].strip()}." if rc == 0 else out.strip()[-500:])
+        self.push_screen(FormModal(f"✏️ Rename {name}", fields, "Rename", "warning", validate), go)
+
+    def _zds_delete(self, ds: dict) -> None:
+        """Counted in the background (a pool with thousands of snapshots takes a while), then asked."""
+        self.set_status(f"⏳ Looking at what deleting {ds['name']} would take with it…")
+
+        def work() -> None:
+            plan = zfs_destroy_plan(ds["name"])
+            users = zfs_dataset_users(self.state, ds, plan["mounts"])
+            self.call_from_thread(self._zds_delete_ask, ds, plan, users)
+        self.run_worker(work, thread=True, group="zfs-delete")
+
+    def _zds_delete_ask(self, ds: dict, plan: dict, users: list[str]) -> None:
+        name = ds["name"]
+        guards = [f"{m}: {g}" for m in plan["mounts"] for g in [path_guard(m)] if g]
+        guard = "; ".join(guards) or None
+        what = [f"[bold red]Deletes {name} for good[/bold red] — {ds.get('used', '?')} of data"
+                + (f", {len(plan['children'])} dataset(s) inside it" if plan["children"] else "")
+                + (f" and {plan['snapshots']} snapshot(s)" if plan["snapshots"] else "")
+                + ("" if plan["counted"] else " (what's inside couldn't be counted — it all goes)") +
+                ". There's no undo: only a backup brings it back."]
+        if plan["children"]:
+            what.append("Inside it: " + ", ".join(plan["children"][:8]) + (" …" if len(plan["children"]) > 8 else ""))
+        if users:
+            what.append("[bold yellow]⚠️ In use by:[/bold yellow] " + ", ".join(users))
+        fields: list[dict] = [{"kind": "note", "value": "\n".join(what)}]
+        if guard:
+            fields += [{"kind": "note", "value": f"[bold red]🛡 PROTECTED: {guard}.[/bold red]"},
+                       {"kind": "checkbox", "id": "override", "value": False,
+                        "label": "Override the protection — I know what's in it and have a backup"}]
+        fields.append({"kind": "input", "id": "confirm", "label": f"Type {name} to confirm:", "value": ""})
+
+        def validate(v: dict) -> str | None:
+            if guard and not v.get("override"):
+                return "This dataset holds a protected folder — tick the override box if you really mean it."
+            if v.get("confirm", "").strip() != name:
+                return f"Type {name} exactly to confirm."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            cmd = ["sudo", "zfs", "destroy"] + (["-r"] if plan["children"] or plan["snapshots"] or
+                                                  not plan["counted"] else []) + [name]
+            ok = self._run_terminal_steps([cmd], f"Deleting the ZFS dataset {name}.")
+            log_activity("ZFS", f"Deleted dataset {name}", "" if ok else "failed")
+            self.refresh_zfs_tables()
+            self.set_status(f"🗑 {name} deleted." if ok else "⚠️ Stopped — see the terminal output. It may be PARTLY "
+                            "deleted (snapshots and datasets inside go first): look at the table. Usual causes: a "
+                            "clone made from one of its snapshots, a hold on a snapshot, or a folder still in use.")
+        self.push_screen(FormModal(f"🗑 Delete {name}", fields, "Delete for Good", "error", validate), go)
 
     def _handle_zfs_pool_status(self, pool: dict) -> None:
         self._show_text(f"🩺 zpool status {pool['name']}", zpool_status_text(pool["name"]))

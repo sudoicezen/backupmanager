@@ -4,6 +4,25 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.134
+
+- **ZFS: a dataset's own menu (Enter on a dataset).**
+  - **📏 Space limits:** a *quota* (the most it may use, snapshots and datasets inside it included, so one folder
+    can't fill the whole pool) and a *reservation* (space kept free for it, whatever else fills up).
+  - **✏️ Rename** within its pool. It first lists the backup and sync jobs, snapshot schedules and replications
+    that use it, because they'd look in the old folder until edited.
+  - **🗑 Delete** says exactly what goes: its data, the datasets inside it, its snapshots, and the jobs that use
+    it. You type its name to confirm, and a dataset holding a protected system folder needs an override too.
+    There's no undo, and the screen says so.
+  - A pool's own top dataset has no rename or delete: that's the pool itself (remove it from the pool's menu).
+- From review: delete checks **every** dataset it would take with it, not only the one you picked. A dataset inside
+  it mounted at `/` or `/home` (or through fstab, "legacy") needs the override, and the jobs using any of them are
+  listed. What goes is counted in the background with a longer time limit, so the screen doesn't freeze. If it
+  can't be counted, it says so. A delete that stops part-way says it may be partly done (snapshots and datasets
+  inside go first). Volumes only get a reservation (a quota doesn't apply to them). The rename warning now says
+  which jobs use the folder (they keep looking in the old one) and which use the name (snapshot schedules and
+  replications fail until edited).
+
 ### 2026.12.10.133
 
 - **ZFS: a pool's own menu (Enter on a pool).** Next to Status and Remove, it now has:

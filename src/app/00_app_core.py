@@ -1572,6 +1572,7 @@ class BackupManagerApp(App):
         self.module_row_menus["lab-table"] = lambda: self._lab_row_menu() if "vmlab" in NS_LOADED else []
         self.module_row_menus["dh-disks"] = self._dh_disk_menu
         self.module_row_menus["zfs-pools-table"] = self._zpool_row_menu
+        self.module_row_menus["zfs-datasets-table"] = self._zds_row_menu
         self.module_row_menus["dh-scrubs"] = self._dh_scrub_menu
         rt = self.query_one("#remotes-table", DataTable)
         rt.add_columns("Remote Name", "Type", "Used In")

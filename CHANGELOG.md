@@ -4,6 +4,25 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.125
+
+- **Backups that cover the same folders are explained, never changed.** When you add a backup job that covers
+  folders another job already backs up, a note says what that means:
+  - *same repository:* stored only once (restic, Borg and Kopia keep identical data once), so almost no extra
+    space;
+  - *somewhere else:* an extra copy in another place, which is the 3-2-1 rule;
+  - *tar into the same place:* stored twice.
+- *Why nothing is left out automatically, and nothing is merged:* leaving a folder out of one job because another
+  job covers it makes the first depend on the second. Remove or pause that job, and the folder isn't backed up
+  anywhere. Merging two jobs with different folders into one would change how their existing snapshots are grouped
+  and cleaned up. Your existing backups and repositories stay exactly as they are. (Jobs with *identical* folders
+  going to different places still get the merge offer they always had.)
+- **The Setup Doctor flags the overlaps that cost something:** two Borg jobs writing into the same repository on
+  the same schedule (Borg lets only one in at a time, so one fails every run), and tar jobs that store the same
+  folder twice in one place. Jobs that run only by hand, or whose timer is paused, aren't flagged. *Why a warning
+  and not a fix:* making Borg wait for its lock would mean rewriting your existing job scripts.
+- Destinations you've switched off don't count as "the same repository".
+
 ### 2026.12.10.124
 
 - **A new sync to a cloud remote asks about encryption *before* it's saved.** Before, it asked a moment after

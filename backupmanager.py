@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.124"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.125"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -29485,6 +29485,55 @@ def merge_group_plan(g: dict, sched_rule: str, excl_mode: str) -> tuple[dict, li
 
 
 
+def _backup_jobs_of(state: dict) -> list[tuple[str, dict]]:
+    return [("restic", j) for j in state.get("restic_jobs", [])] + \
+        [(j.get("engine", "borg"), j) for j in state.get("backup_jobs", [])]
+
+
+def _inside_pairs(mine: tuple, theirs: tuple) -> list[str]:
+    """The folders two jobs both cover: for each pair where one holds the other, the inner one."""
+    out = []
+    for a in mine:
+        for b in theirs:
+            if a == b or b.startswith(a.rstrip("/") + "/"):
+                out.append(b)
+            elif a.startswith(b.rstrip("/") + "/"):
+                out.append(a)
+    return sorted(set(out))
+
+
+def _live_repos(job: dict) -> set[str]:
+    """The destinations a job really writes to (switched-off ones don't count)."""
+    return {repo_key(r["repo"]) for r in restic_repos(job) if not r.get("disabled")}
+
+
+def backup_overlaps(state: dict, kind: str, job: dict) -> list[str]:
+    """For a job just saved: other backup jobs that cover some of the same folders, said plainly — nothing is left
+    out or changed (your existing backups stay exactly as they are). Same repository: stored once (restic, Borg and
+    Kopia keep identical data only once); a different place: an extra copy (the 3-2-1 rule); tar into the same place:
+    a full second copy."""
+    mine, my_repos = _norm_sources(job), _live_repos(job)
+    out = []
+    for k, other in _backup_jobs_of(state):
+        if other is job or (k == kind and other.get("name") == job.get("name")):
+            continue
+        both = _inside_pairs(mine, _norm_sources(other))
+        if not both or (k == kind and _norm_sources(other) == mine and not my_repos & _live_repos(other)):
+            continue         # (the same folders somewhere else: the merge offer covers that)
+        what = ", ".join(both[:3]) + (f" and {len(both) - 3} more" if len(both) > 3 else "")
+        same = k == kind and bool(my_repos & _live_repos(other))
+        if same and kind == "tar":
+            out.append(f"⚠️ {what} is also in tar job '{other['name']}', in the same place — tar keeps no single "
+                       "copies, so it's stored twice there. Fine if that's on purpose; otherwise leave it out of one.")
+        elif same:
+            out.append(f"ℹ️ {what} is also backed up by {k} job '{other['name']}' into the same repository — stored "
+                       f"only once, so it costs almost no extra space.")
+        else:
+            out.append(f"ℹ️ {what} is also backed up by {k} job '{other['name']}', somewhere else — an extra copy in "
+                       "another place is good (the 3-2-1 rule).")
+    return out
+
+
 def overlap_notes(state: dict) -> list[tuple[str, dict, str]]:
     """Heads-ups (never merged): (kind, job, note)."""
     out = []
@@ -29500,6 +29549,24 @@ def overlap_notes(state: dict) -> list[tuple[str, dict, str]]:
             others = ", ".join(f"{k2} job '{j2['name']}'" for k2, j2 in grp[1:] if k2 != k)
             out.append((k, j, f"the same folders are also backed up by {others} — fine if it's on purpose (two "
                               "different tools protect against one tool's bug)"))
+    # Borg locks its repository: two jobs writing into the same one at the same time — one of them fails every run
+    borgs = [j for k, j in jobs if k == "borg"]
+    for i, a in enumerate(borgs):
+        for b in borgs[i + 1:]:
+            timed = lambda j: (j.get("schedule") or "manual") != "manual" and j.get("timer_enabled", True)
+            if timed(a) and timed(b) and a.get("schedule") == b.get("schedule") and \
+                    _live_repos(a) & _live_repos(b):
+                out.append(("borg", b, f"backs up into the same Borg repository as '{a['name']}' on the same schedule "
+                                       "— Borg lets only one job in at a time, so one of them fails. Give one of "
+                                       "them another time"))
+    # tar into the same place: overlapping folders are stored twice
+    tars = [j for k, j in jobs if k == "tar"]
+    for i, a in enumerate(tars):
+        for b in tars[i + 1:]:
+            both = _inside_pairs(_norm_sources(a), _norm_sources(b))
+            if both and _live_repos(a) & _live_repos(b):
+                out.append(("tar", b, f"{both[0]} is in this job and in '{a['name']}', in the same place — tar stores "
+                                      "it twice there"))
     remote = lambda loc: (loc.split(":", 1)[0] if re.match(r"^[A-Za-z0-9_.@ -]+:", loc or "") and not  # noqa: E731
                           (loc or "").startswith(("/", "~")) else "")
     for s in state.get("syncs", []):
@@ -29618,7 +29685,10 @@ def doctor_checks(state: dict) -> list[dict]:
         add("🔀", "sync", c["a"], f"copies the same folder as sync '{sync_name(c['b'])}' (to a different place)",
             "Merge into one sync with both destinations", f"msync:{c['b']['id']}")
     for k, j, note in overlap_notes(state):
-        add("ℹ️", k, j, note, "Just so you know", "")
+        if "only one job in at a time" in note:     # a real failure, not a heads-up
+            add("⚠️", k, j, note, "Give one of the two jobs another time (Borg page › Enter on the job › ✏️ Edit)", "")
+        else:
+            add("ℹ️", k, j, note, "Just so you know", "")
     try:
         for sev, kind, job, problem, fix in marker_doctor_rows(state):
             add(sev, kind, job, problem, fix, "markers")
@@ -40022,6 +40092,16 @@ class BackupManagerApp(App):
                                ("No — leave them as they are", lambda: None)])
 
     # ----- 🔀 merge jobs that back up the same folders to different places -----
+    def _overlap_notice(self, kind: str, name: str) -> None:
+        """A new backup job covering folders another job backs up: said once, as a note (nothing is changed)."""
+        pool = self.state.get("restic_jobs", []) if kind == "restic" else \
+            [j for j in self.state.get("backup_jobs", []) if j.get("engine", "borg") == kind]
+        job = next((j for j in pool if j.get("name") == name), None)
+        notes = backup_overlaps(self.state, kind, job) if job else []
+        if notes:
+            self.notify("\n".join(notes[:3]), title=f"'{name}' and your other backups",
+                        severity="warning" if any(n.startswith("⚠️") for n in notes) else "information", timeout=20)
+
     def _offer_merge(self, name: str, kind: str = "restic") -> None:
         for c in merge_candidates(self.state):
             if c["kind"] == kind and name in (c["a"]["name"], c["b"]["name"]):
@@ -50001,6 +50081,7 @@ class BackupManagerApp(App):
             self._apply_draft_presteps("restic", res["name"], res)
             if existing is None:   # a new job that copies the same folders as another one, somewhere else?
                 self.set_timer(1.0, lambda: self._offer_merge(res["name"]))
+                self.set_timer(1.2, lambda: self._overlap_notice("restic", res["name"]))
                 nj = next((j for j in self.state.get("restic_jobs", []) if j["name"] == res["name"]), None)
                 if nj:
                     self.set_timer(2.0, lambda: self._crypt_offer_backup("restic", nj))
@@ -50050,6 +50131,8 @@ class BackupManagerApp(App):
             self._apply_draft_presteps(engine, name, v)
             if existing is None and engine in ("borg", "tar"):
                 self.set_timer(1.0, lambda: self._offer_merge(name, engine))
+            if existing is None:
+                self.set_timer(1.2, lambda: self._overlap_notice(engine, name))
             if existing is None and engine == "tar":
                 nj = next((j for j in self.state.get("backup_jobs", []) if j["name"] == name and
                            j.get("engine") == "tar"), None)

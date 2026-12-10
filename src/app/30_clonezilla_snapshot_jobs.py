@@ -618,6 +618,7 @@
             self._apply_draft_presteps("restic", res["name"], res)
             if existing is None:   # a new job that copies the same folders as another one, somewhere else?
                 self.set_timer(1.0, lambda: self._offer_merge(res["name"]))
+                self.set_timer(1.2, lambda: self._overlap_notice("restic", res["name"]))
                 nj = next((j for j in self.state.get("restic_jobs", []) if j["name"] == res["name"]), None)
                 if nj:
                     self.set_timer(2.0, lambda: self._crypt_offer_backup("restic", nj))
@@ -667,6 +668,8 @@
             self._apply_draft_presteps(engine, name, v)
             if existing is None and engine in ("borg", "tar"):
                 self.set_timer(1.0, lambda: self._offer_merge(name, engine))
+            if existing is None:
+                self.set_timer(1.2, lambda: self._overlap_notice(engine, name))
             if existing is None and engine == "tar":
                 nj = next((j for j in self.state.get("backup_jobs", []) if j["name"] == name and
                            j.get("engine") == "tar"), None)

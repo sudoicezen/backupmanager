@@ -488,6 +488,25 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.125
+
+- **Backups that cover the same folders are explained, never changed.** When you add a backup job that covers
+  folders another job already backs up, a note says what that means:
+  - *same repository:* stored only once (restic, Borg and Kopia keep identical data once), so almost no extra
+    space;
+  - *somewhere else:* an extra copy in another place, which is the 3-2-1 rule;
+  - *tar into the same place:* stored twice.
+- *Why nothing is left out automatically, and nothing is merged:* leaving a folder out of one job because another
+  job covers it makes the first depend on the second. Remove or pause that job, and the folder isn't backed up
+  anywhere. Merging two jobs with different folders into one would change how their existing snapshots are grouped
+  and cleaned up. Your existing backups and repositories stay exactly as they are. (Jobs with *identical* folders
+  going to different places still get the merge offer they always had.)
+- **The Setup Doctor flags the overlaps that cost something:** two Borg jobs writing into the same repository on
+  the same schedule (Borg lets only one in at a time, so one fails every run), and tar jobs that store the same
+  folder twice in one place. Jobs that run only by hand, or whose timer is paused, aren't flagged. *Why a warning
+  and not a fix:* making Borg wait for its lock would mean rewriting your existing job scripts.
+- Destinations you've switched off don't count as "the same repository".
+
 ### 2026.12.10.124
 
 - **A new sync to a cloud remote asks about encryption *before* it's saved.** Before, it asked a moment after
@@ -580,23 +599,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   (a Btrfs filesystem, a Clonezilla image) still offers "📋 Copy this row" on Enter.
 - Still to do: the restic page and WireGuard (their main tables still use the mixed list), then grouping long row
   menus.
-
-### 2026.12.10.120
-
-- **Menus, step 1: ≡ Actions is for the whole page, Enter on a row is for that item.** On pages with one table,
-  ≡ Actions now lists only what works on the whole page (add, find, import, restore deleted…). What you do with
-  one job, disk, rule or share is in that row's own menu: select it and press Enter. A tip in the status bar says
-  so when Actions leaves something out.
-- Whole-page actions that only *sound* like row actions (♻ Restore Deleted, 🕘 Backups / Restore, Connect to Another
-  Host, Samba Password, How to Connect, Unlock Encrypted…) stay in ≡ Actions and no longer clutter every row's menu.
-- *Why one-table pages first:* pages with two tables (ZFS pools + datasets, SSH hosts + keys, WireGuard tunnels +
-  devices, snapshots + schedules…) still mix both tables' actions in a row's menu. On some of them, a pool row's
-  "Edit" even acts on the highlighted dataset. Those pages get their own row menus next, and only then follow the
-  same rule. Taking the actions out of their ≡ Actions before that would leave only the broken way in.
-- A host's own menu (SSH sessions) now has "🧹 Remove backupmanager from this host…". "📦 Deploy to Hosts" and the
-  firewall's "Delete a Rule" buttons stay in ≡ Actions: they ask what to work on themselves, even before the table
-  has been filled.
-- The practice lab's pre-backup-step exercise now points to where that setting really is (the job's ✏️ Edit form).
 <!-- recent-changes:end -->
 
 ## License

@@ -920,6 +920,16 @@
                                ("No — leave them as they are", lambda: None)])
 
     # ----- 🔀 merge jobs that back up the same folders to different places -----
+    def _overlap_notice(self, kind: str, name: str) -> None:
+        """A new backup job covering folders another job backs up: said once, as a note (nothing is changed)."""
+        pool = self.state.get("restic_jobs", []) if kind == "restic" else \
+            [j for j in self.state.get("backup_jobs", []) if j.get("engine", "borg") == kind]
+        job = next((j for j in pool if j.get("name") == name), None)
+        notes = backup_overlaps(self.state, kind, job) if job else []
+        if notes:
+            self.notify("\n".join(notes[:3]), title=f"'{name}' and your other backups",
+                        severity="warning" if any(n.startswith("⚠️") for n in notes) else "information", timeout=20)
+
     def _offer_merge(self, name: str, kind: str = "restic") -> None:
         for c in merge_candidates(self.state):
             if c["kind"] == kind and name in (c["a"]["name"], c["b"]["name"]):

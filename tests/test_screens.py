@@ -4892,6 +4892,41 @@ async def test_new_cloud_sync_asks_before_saving(bm, tmp_path, monkeypatch):
         assert not any("plain files" in r.get("what", "") for r in rows), rows
 
 
+def test_backup_overlaps_are_said_never_changed(tmp_path):
+    """Core feature (2026.12.10.125): a backup job covering folders another job backs up is told plainly — same
+    repository: stored once; another place: an extra copy (3-2-1); tar into the same place: stored twice. Nothing is
+    excluded or changed (existing backups stay as they are). The Doctor flags only what costs something: Borg jobs
+    sharing a repository on one schedule (Borg's lock makes one fail) and tar overlaps in one place."""
+    home, photos = str(tmp_path / "home"), str(tmp_path / "home" / "Photos")
+    rp = {"name": "photos", "source": photos, "sources": [photos], "repo": "/mnt/usb/restic"}
+    rh = {"name": "home", "source": home, "sources": [home], "repo": "/mnt/usb/restic"}
+    st = {"restic_jobs": [rp, rh], "backup_jobs": []}
+    notes = BM.backup_overlaps(st, "restic", rh)
+    assert len(notes) == 1 and "Photos" in notes[0] and "only once" in notes[0]
+    rh2 = {**rh, "repo": "b2:bucket/home"}
+    st = {"restic_jobs": [rp, rh2], "backup_jobs": []}
+    assert "3-2-1" in BM.backup_overlaps(st, "restic", rh2)[0]
+    before = json.dumps(st, sort_keys=True)
+    BM.backup_overlaps(st, "restic", rh2)
+    assert json.dumps(st, sort_keys=True) == before                     # nothing changed
+    ta = {"name": "ta", "engine": "tar", "source": home, "sources": [home], "repo": "/mnt/usb/tar"}
+    tb = {"name": "tb", "engine": "tar", "source": photos, "sources": [photos], "repo": "/mnt/usb/tar"}
+    st = {"restic_jobs": [], "backup_jobs": [ta, tb]}
+    assert "twice" in BM.backup_overlaps(st, "tar", tb)[0]
+    assert any(k == "tar" and "twice" in n for k, _j, n in BM.overlap_notes(st))
+    ba = {"name": "ba", "engine": "borg", "source": home, "sources": [home], "repo": "/mnt/usb/borg", "schedule": "daily"}
+    bb = {"name": "bb", "engine": "borg", "source": "/srv", "sources": ["/srv"], "repo": "/mnt/usb/borg",
+          "schedule": "daily"}
+    st = {"restic_jobs": [], "backup_jobs": [ba, bb]}
+    assert any(k == "borg" and "only one job" in n for k, _j, n in BM.overlap_notes(st))
+    for other in ({**bb, "schedule": "weekly"}, {**bb, "schedule": "manual"}, {**bb, "timer_enabled": False}):
+        assert not any("only one job" in n for _k, _j, n in      # (review: run by hand / paused: no false alarm)
+                       BM.overlap_notes({"restic_jobs": [], "backup_jobs": [{**ba, "schedule": other["schedule"]}
+                                                                            if other["schedule"] == "manual" else ba,
+                                                                            other]}))
+    assert not BM.backup_overlaps(st, "borg", bb)                       # different folders: nothing to say
+
+
 def test_review11_secrets_group():
     """Review 11 #7A/#19/#20: secret files go under 🔒 passwords in config backups (never the private run files);
     passwords holding @ or spaces are hidden everywhere; redactor gaps closed without eating normal text."""

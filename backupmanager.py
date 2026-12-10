@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.134"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.135"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -7125,7 +7125,7 @@ def audit_sync_setup(state: dict) -> list[dict]:
         if j.get("trigger") != "cron-root" and not script.exists():
             findings.append({"severity": "HIGH", "issue": f"{name}: its script {script} is missing.",
                              "fix": "Apply fixes to regenerate it."})
-        trig = j.get("trigger")
+        trig = "manual" if j.get("paused") else j.get("trigger")     # (⏸ paused: no watcher / cron line on purpose)
         if trig == "realtime":
             _, active = run_systemctl_user("is-active", sync_unit_name(j))
             if active != "active":
@@ -8811,6 +8811,13 @@ SYNC_TORN_DOWN: set[str] = set()   # jobs whose last apply_sync_job took the old
 def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[bool, str]:
     """(Re)write the job's script and install its trigger; cleans up whatever the old setup used."""
     SYNC_TORN_DOWN.discard(job.get("id", ""))
+    if job.get("paused"):
+        # ⏸ paused: only what starts it (watcher / cron line) is taken away — no check or rewrite that could refuse
+        # and leave the trigger running; the script stays as it is (Resume writes it again)
+        script = Path(job.get("script_path") or sync_script_path(state, job))
+        notes = teardown_sync_job(old or job, keep_trigger="manual", keep_script=script)
+        SYNC_TORN_DOWN.add(job["id"])
+        return True, "; ".join(["⏸ paused — it runs only when you start it (▶ Resume brings its trigger back)"] + notes)
     try:
         ensure_job_crumbs("sync", job)   # 🧭 so a moved source / destination can be found again
     except Exception:  # noqa: BLE001
@@ -8863,11 +8870,12 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
             _write_user_script(script, content)
         except OSError as e:
             return False, f"Couldn't write {script}: {e.strerror or e}"
-    notes = teardown_sync_job(old or job, keep_trigger=trigger, keep_script=script) + notes
+    live = trigger
+    notes = teardown_sync_job(old or job, keep_trigger=live, keep_script=script) + notes
     SYNC_TORN_DOWN.add(job["id"])   # (from here on a failure can't be "nothing changed")
     job["script_path"] = str(script)
 
-    if trigger == "realtime":
+    if live == "realtime":
         problem = realtime_watch_problem(job, sync_timing(state, job, "bisync_poll_seconds"))
         if problem:
             return False, problem
@@ -8895,7 +8903,7 @@ WantedBy=default.target
         if not ok:
             return False, f"Saved, but {unit} didn't start: {out}"
         notes.insert(0, f"{unit} running")
-    elif trigger in ("cron-user", "cron-root"):
+    elif live in ("cron-user", "cron-root"):
         expr = job.get("schedule", "0 * * * *")
         if not valid_cron_expr(expr):
             return False, f"'{expr}' isn't a valid cron schedule."
@@ -8954,6 +8962,8 @@ def sync_last_run(job: dict) -> str:
 
 
 def sync_job_status(job: dict) -> str:
+    if job.get("paused"):
+        return "⏸ paused"
     trig = job.get("trigger", "manual")
     if trig == "realtime":
         _, active = run_systemctl_user("is-active", sync_unit_name(job))
@@ -19944,7 +19954,7 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
         # how long without a successful run counts as stale: scheduled syncs by their schedule; a sync only run by
         # hand (or @reboot) never goes stale. Real-time syncs only run when something changes — a quiet folder
         # isn't a problem, a watcher that isn't running is.
-        trig = j.get("trigger") or ""
+        trig = "manual" if j.get("paused") else (j.get("trigger") or "")    # (⏸ paused: runs by hand only)
         if trig == "realtime":
             stale = last is None or not _sync_watcher_active(j)
         else:
@@ -28091,7 +28101,7 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
         script = sync_script_path(state, job)
         trig = job.get("trigger", "manual")
         f(script, "the sync script", root=trig == "cron-root")
-        if trig == "realtime":
+        if trig == "realtime" and not job.get("paused"):
             u = sync_unit_name(job)
             f(SYSTEMD_USER_DIR / u, "systemd user service (watches for changes)", unit=u, scope="user")
         for root in ((False, True) if trig.startswith("cron") else ()):
@@ -29797,6 +29807,8 @@ def sync_merge_candidates(state: dict) -> list[dict]:
                 continue
             if {_norm_loc(d) for d in sync_dests(a)} & {_norm_loc(d) for d in sync_dests(b)}:
                 continue
+            if a.get("paused") or b.get("paused"):
+                continue        # (a paused one's destination would start running — or the other's would stop)
             if sorted(skip_patterns(a)) != sorted(skip_patterns(b)):
                 continue        # they leave out different things: one job would change what the other copies
             out.append({"a": a, "b": b, "same_trigger": (a.get("trigger"), a.get("schedule")) ==
@@ -30037,6 +30049,46 @@ def overlap_notes(state: dict) -> list[tuple[str, dict, str]]:
     return out
 
 
+def failed_dests_in_log(text: str) -> list[str]:
+    """Which destinations failed in a job's LAST run, from its log — [] when that can't be told (the run stopped
+    before any destination, or the log doesn't say): Backrest plans ("--- destination 2/4: <plan> → <where>" then
+    "!!! backup failed", within the last "=== … ===" run), restic / Borg / Kopia / tar (the "✗ <where> - why" lines of
+    the last "finished with errors" summary)."""
+    if "--- destination" in text:
+        last = text.split("=== ")[-1]
+        out, cur = [], None
+        for ln in last.splitlines():
+            m = re.search(r"--- destination \d+/\d+: (.+)$", ln)
+            if m:
+                cur = m.group(1).strip()
+            elif "!!! backup failed" in ln and cur and cur not in out:
+                out.append(cur)
+        return out
+    i = text.rfind("finished with errors")
+    if i < 0 or re.search(r"Completed \S+ backup '", text[i:]):
+        return []                  # (no failed run — or a later run went through)
+    out = []
+    for ln in text[i:].splitlines()[1:]:
+        m = re.search(r"✗ (.+?)(?: - | \(|$)", ln)
+        if m:
+            out.append(m.group(1).strip())
+        elif not re.search(r"✓ |⚠️ ", ln):
+            break
+    return out
+
+
+def _dest_off_now(kind: str, job: dict, where: str) -> bool:
+    """Is the destination named in a log line switched off in the job's settings now? (exact names only)"""
+    if kind == "backrest":
+        plan = where.split(" → ", 1)[0].strip()
+        return any((d.get("plan_id") or d.get("name")) == plan and d.get("disabled") for d in br_dests(job))
+    return any(r["repo"] == where and r.get("disabled") for r in restic_repos(job))
+
+
+def _any_dest_on(kind: str, job: dict) -> bool:
+    return any(not d.get("disabled") for d in (br_dests(job) if kind == "backrest" else restic_repos(job)))
+
+
 def doctor_checks(state: dict) -> list[dict]:
     """Is everything still consistent? One item per problem: {sev, job, problem, fix, kind, job_ref, action}."""
     out: list[dict] = []
@@ -30102,8 +30154,19 @@ def doctor_checks(state: dict) -> list[dict]:
             if x["unit"].endswith(".service"):
                 en, ac = unit_state(x["unit"], x["scope"])
                 if ac == "failed":
-                    add("❌", kind, job, f"its last run failed ({x['unit']})", "Show the log",
-                        f"log:{x['scope']}:{x['unit']}")
+                    failed = []
+                    if kind in ("restic", "borg", "kopia", "tar", "backrest"):
+                        pre = ["journalctl"] + (["--user"] if x["scope"] == "user" else [])
+                        failed = failed_dests_in_log(_quiet_out(pre + ["-u", x["unit"], "-n", "2000", "-o", "cat",
+                                                                       "--no-pager"], timeout=20))
+                    if failed and all(_dest_off_now(kind, job, w) for w in failed) and _any_dest_on(kind, job):
+                        add("ℹ️", kind, job, f"its last run failed only at {', '.join(failed)} — switched off "
+                            "since, so the next run should pass", "Run it now to check (or wait for the next run)",
+                            f"log:{x['scope']}:{x['unit']}")
+                    else:
+                        add("❌", kind, job, f"its last run failed ({x['unit']})" + (
+                            f" at {', '.join(failed)}" if failed else ""), "Show the log",
+                            f"log:{x['scope']}:{x['unit']}")
                 if kind == "mount" and ac != "active" and job.get("enabled", True):
                     add("⚠️", kind, job, f"the mount isn't running ({ac or 'stopped'})", "Start it",
                         f"start:{x['scope']}:{x['unit']}")
@@ -30125,7 +30188,7 @@ def doctor_checks(state: dict) -> list[dict]:
             mp = os.path.expanduser(job.get("mount_point", ""))
             if mp and not os.path.isdir(mp):
                 add("⚠️", kind, job, f"its mount point {mp} doesn't exist", "Create the folder", f"mkdir:{mp}")
-        if kind == "sync" and job.get("trigger", "").startswith("cron") and not a["cron"]:
+        if kind == "sync" and job.get("trigger", "").startswith("cron") and not a["cron"] and not job.get("paused"):
             add("⚠️", kind, job, "it's meant to run from cron, but its crontab line is missing",
                 "Rewrite the job's files", "regen")
     for c in merge_candidates(state):
@@ -33408,6 +33471,8 @@ class BackupManagerApp(App):
                          f"{fmt_duration(sync_timing(self.state, j, 'settle_seconds'))} delay)")
             if j.get("trigger", "").startswith("cron-"):
                 runs += f" {j.get('schedule', '')}"
+            if j.get("paused"):
+                runs = "⏸ PAUSED · was " + runs
             st.add_row(j.get("label") or j["id"], sync_tool_label(j), mode_label, j["source"], j["dest"], runs,
                        sync_job_status(j), sync_last_run(j), self._marker_cell(j))
         if prev is not None and 0 <= prev < len(self.state.get("syncs", [])):
@@ -33595,6 +33660,33 @@ class BackupManagerApp(App):
                     break
         self.call_from_thread(self._sync_saved, job, ok, msg, marker_errs, note, cron_warn, old is None)
 
+    def _sync_pause_toggle(self) -> None:
+        """⏸ Pause / ▶ Resume a sync job: its watcher or cron line goes away (or comes back); the job, its script and
+        every setting stay as they are. Sync now still works by hand."""
+        job = self._selected_sync_job()
+        if not job:
+            return
+        if job.get("trigger") == "cron-root" and not self._prime_sudo():
+            return
+        old = json.loads(json.dumps(job))
+        job["paused"] = not job.get("paused")
+        if not job["paused"]:
+            job.pop("paused")
+        ok, msg = apply_sync_job(self.state, job, old)
+        if not ok:
+            job.clear()
+            job.update(old)
+            apply_sync_job(self.state, job)
+        save_state(self.state)
+        if ok:
+            log_activity("Sync", f"{'Paused' if job.get('paused') else 'Resumed'} sync job "
+                         f"{job.get('label') or job['id']}", msg)
+        self.refresh_all()
+        self._result("⏸ Paused" if job.get("paused") else "▶ Resumed", ok,
+                     (f"'{job.get('label') or job['id']}' is paused: it runs only when you start it (▶ Sync now). "
+                      "Its settings are kept — Resume brings its watcher / schedule back." if job.get("paused") else
+                      f"'{job.get('label') or job['id']}' runs again as set up.") if ok else msg)
+
     def _sync_saved(self, job: dict, ok: bool, msg: str, marker_errs: list[str], note: str, cron_warn: bool,
                     new: bool = False) -> None:
         save_state(self.state)
@@ -33609,7 +33701,7 @@ class BackupManagerApp(App):
             extra += (" ⚠️ No cron daemon is running, so the schedule won't fire — start it with "
                       "'sudo systemctl enable --now cron' (or crond).")
         self.set_status((f"✅ Saved {job['id']}: {msg}" if ok else f"⚠️ {job['id']}: {msg}") + note + extra)
-        if ok and job.get("trigger") == "realtime":
+        if ok and job.get("trigger") == "realtime" and not job.get("paused"):
             self._verify_unit_started(sync_unit_name(job))
         if ok:
             self._job_markers("sync", job, after_save=True)   # a side without its .sync marker: say so now
@@ -35602,7 +35694,7 @@ class BackupManagerApp(App):
                 ok, msg = apply_sync_job(self.state, j, dict(j))
                 if not ok:
                     rep["enable_failed"].append(f"sync job {j['id']}: {msg}")
-                elif j.get("trigger") in ("realtime", "cron-user"):
+                elif j.get("trigger") in ("realtime", "cron-user") and not j.get("paused"):
                     rep["enabled"].append(f"sync job {j['id']} ({SYNC_TRIGGER_SHORT[j['trigger']]})")
             if any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])):
                 rep["skipped_enable"].append("root-scheduled sync jobs: open each one with Edit and Save "
@@ -52651,7 +52743,9 @@ class BackupManagerApp(App):
         job = self._selected_sync_job(quiet=True)
         if not job:
             return []
-        items = [("▶ Sync this job now", "btn-sync-now"), ("✏️ Edit this job", "btn-edit-sync")]
+        items = [("▶ Sync this job now", "btn-sync-now"), ("✏️ Edit this job", "btn-edit-sync"),
+                 (("▶ Resume it (its watcher / schedule comes back)" if job.get("paused") else
+                   "⏸ Pause it (keeps everything — runs only when you start it)"), "__sync:pause")]
         if job.get("trigger") == "realtime":
             items.append(("🔄 Restart its real-time service", "btn-restart-sync"))
         if job.get("mode") == "bisync":
@@ -52667,7 +52761,9 @@ class BackupManagerApp(App):
     # labels in a job's own menu (Enter on a row)
     ROW_LABELS = {"btn-run-restic": "▶ Back up this job now", "btn-edit-restic": "✏️ Edit this job",
                   "btn-del-restic": "🗑 Remove this job", "del": "🗑 Remove this job",
-                  "run": "▶ Back up this job now", "edit": "✏️ Edit this job"}
+                  "run": "▶ Back up this job now", "edit": "✏️ Edit this job",
+                  "btn-toggle-restic-timer": "⏯ Pause / resume its schedule (the job stays)",
+                  "timer": "⏯ Pause / resume its schedule (the job stays)"}
     ROW_ALWAYS = {"btn-borg-list", "btn-kopia-list", "btn-tar-list"}
 
     def _is_row_action(self, b: Button, label: str) -> bool:
@@ -52869,6 +52965,9 @@ class BackupManagerApp(App):
                 return
             if bid.startswith("__rc:"):
                 self._rclone_row_action(bid[5:])
+                return
+            if bid == "__sync:pause":
+                self._sync_pause_toggle()
                 return
             if bid.startswith("__fn:"):
                 fns = getattr(self, "_row_fns", [])

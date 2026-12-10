@@ -31,6 +31,8 @@
                          f"{fmt_duration(sync_timing(self.state, j, 'settle_seconds'))} delay)")
             if j.get("trigger", "").startswith("cron-"):
                 runs += f" {j.get('schedule', '')}"
+            if j.get("paused"):
+                runs = "⏸ PAUSED · was " + runs
             st.add_row(j.get("label") or j["id"], sync_tool_label(j), mode_label, j["source"], j["dest"], runs,
                        sync_job_status(j), sync_last_run(j), self._marker_cell(j))
         if prev is not None and 0 <= prev < len(self.state.get("syncs", [])):
@@ -218,6 +220,33 @@
                     break
         self.call_from_thread(self._sync_saved, job, ok, msg, marker_errs, note, cron_warn, old is None)
 
+    def _sync_pause_toggle(self) -> None:
+        """⏸ Pause / ▶ Resume a sync job: its watcher or cron line goes away (or comes back); the job, its script and
+        every setting stay as they are. Sync now still works by hand."""
+        job = self._selected_sync_job()
+        if not job:
+            return
+        if job.get("trigger") == "cron-root" and not self._prime_sudo():
+            return
+        old = json.loads(json.dumps(job))
+        job["paused"] = not job.get("paused")
+        if not job["paused"]:
+            job.pop("paused")
+        ok, msg = apply_sync_job(self.state, job, old)
+        if not ok:
+            job.clear()
+            job.update(old)
+            apply_sync_job(self.state, job)
+        save_state(self.state)
+        if ok:
+            log_activity("Sync", f"{'Paused' if job.get('paused') else 'Resumed'} sync job "
+                         f"{job.get('label') or job['id']}", msg)
+        self.refresh_all()
+        self._result("⏸ Paused" if job.get("paused") else "▶ Resumed", ok,
+                     (f"'{job.get('label') or job['id']}' is paused: it runs only when you start it (▶ Sync now). "
+                      "Its settings are kept — Resume brings its watcher / schedule back." if job.get("paused") else
+                      f"'{job.get('label') or job['id']}' runs again as set up.") if ok else msg)
+
     def _sync_saved(self, job: dict, ok: bool, msg: str, marker_errs: list[str], note: str, cron_warn: bool,
                     new: bool = False) -> None:
         save_state(self.state)
@@ -232,7 +261,7 @@
             extra += (" ⚠️ No cron daemon is running, so the schedule won't fire — start it with "
                       "'sudo systemctl enable --now cron' (or crond).")
         self.set_status((f"✅ Saved {job['id']}: {msg}" if ok else f"⚠️ {job['id']}: {msg}") + note + extra)
-        if ok and job.get("trigger") == "realtime":
+        if ok and job.get("trigger") == "realtime" and not job.get("paused"):
             self._verify_unit_started(sync_unit_name(job))
         if ok:
             self._job_markers("sync", job, after_save=True)   # a side without its .sync marker: say so now

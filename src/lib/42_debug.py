@@ -740,6 +740,8 @@ def sync_merge_candidates(state: dict) -> list[dict]:
                 continue
             if {_norm_loc(d) for d in sync_dests(a)} & {_norm_loc(d) for d in sync_dests(b)}:
                 continue
+            if a.get("paused") or b.get("paused"):
+                continue        # (a paused one's destination would start running — or the other's would stop)
             if sorted(skip_patterns(a)) != sorted(skip_patterns(b)):
                 continue        # they leave out different things: one job would change what the other copies
             out.append({"a": a, "b": b, "same_trigger": (a.get("trigger"), a.get("schedule")) ==
@@ -980,6 +982,46 @@ def overlap_notes(state: dict) -> list[tuple[str, dict, str]]:
     return out
 
 
+def failed_dests_in_log(text: str) -> list[str]:
+    """Which destinations failed in a job's LAST run, from its log — [] when that can't be told (the run stopped
+    before any destination, or the log doesn't say): Backrest plans ("--- destination 2/4: <plan> → <where>" then
+    "!!! backup failed", within the last "=== … ===" run), restic / Borg / Kopia / tar (the "✗ <where> - why" lines of
+    the last "finished with errors" summary)."""
+    if "--- destination" in text:
+        last = text.split("=== ")[-1]
+        out, cur = [], None
+        for ln in last.splitlines():
+            m = re.search(r"--- destination \d+/\d+: (.+)$", ln)
+            if m:
+                cur = m.group(1).strip()
+            elif "!!! backup failed" in ln and cur and cur not in out:
+                out.append(cur)
+        return out
+    i = text.rfind("finished with errors")
+    if i < 0 or re.search(r"Completed \S+ backup '", text[i:]):
+        return []                  # (no failed run — or a later run went through)
+    out = []
+    for ln in text[i:].splitlines()[1:]:
+        m = re.search(r"✗ (.+?)(?: - | \(|$)", ln)
+        if m:
+            out.append(m.group(1).strip())
+        elif not re.search(r"✓ |⚠️ ", ln):
+            break
+    return out
+
+
+def _dest_off_now(kind: str, job: dict, where: str) -> bool:
+    """Is the destination named in a log line switched off in the job's settings now? (exact names only)"""
+    if kind == "backrest":
+        plan = where.split(" → ", 1)[0].strip()
+        return any((d.get("plan_id") or d.get("name")) == plan and d.get("disabled") for d in br_dests(job))
+    return any(r["repo"] == where and r.get("disabled") for r in restic_repos(job))
+
+
+def _any_dest_on(kind: str, job: dict) -> bool:
+    return any(not d.get("disabled") for d in (br_dests(job) if kind == "backrest" else restic_repos(job)))
+
+
 def doctor_checks(state: dict) -> list[dict]:
     """Is everything still consistent? One item per problem: {sev, job, problem, fix, kind, job_ref, action}."""
     out: list[dict] = []
@@ -1045,8 +1087,19 @@ def doctor_checks(state: dict) -> list[dict]:
             if x["unit"].endswith(".service"):
                 en, ac = unit_state(x["unit"], x["scope"])
                 if ac == "failed":
-                    add("❌", kind, job, f"its last run failed ({x['unit']})", "Show the log",
-                        f"log:{x['scope']}:{x['unit']}")
+                    failed = []
+                    if kind in ("restic", "borg", "kopia", "tar", "backrest"):
+                        pre = ["journalctl"] + (["--user"] if x["scope"] == "user" else [])
+                        failed = failed_dests_in_log(_quiet_out(pre + ["-u", x["unit"], "-n", "2000", "-o", "cat",
+                                                                       "--no-pager"], timeout=20))
+                    if failed and all(_dest_off_now(kind, job, w) for w in failed) and _any_dest_on(kind, job):
+                        add("ℹ️", kind, job, f"its last run failed only at {', '.join(failed)} — switched off "
+                            "since, so the next run should pass", "Run it now to check (or wait for the next run)",
+                            f"log:{x['scope']}:{x['unit']}")
+                    else:
+                        add("❌", kind, job, f"its last run failed ({x['unit']})" + (
+                            f" at {', '.join(failed)}" if failed else ""), "Show the log",
+                            f"log:{x['scope']}:{x['unit']}")
                 if kind == "mount" and ac != "active" and job.get("enabled", True):
                     add("⚠️", kind, job, f"the mount isn't running ({ac or 'stopped'})", "Start it",
                         f"start:{x['scope']}:{x['unit']}")
@@ -1068,7 +1121,7 @@ def doctor_checks(state: dict) -> list[dict]:
             mp = os.path.expanduser(job.get("mount_point", ""))
             if mp and not os.path.isdir(mp):
                 add("⚠️", kind, job, f"its mount point {mp} doesn't exist", "Create the folder", f"mkdir:{mp}")
-        if kind == "sync" and job.get("trigger", "").startswith("cron") and not a["cron"]:
+        if kind == "sync" and job.get("trigger", "").startswith("cron") and not a["cron"] and not job.get("paused"):
             add("⚠️", kind, job, "it's meant to run from cron, but its crontab line is missing",
                 "Rewrite the job's files", "regen")
     for c in merge_candidates(state):

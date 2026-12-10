@@ -5368,6 +5368,65 @@ async def test_zfs_dataset_menu(bm, tmp_path, monkeypatch):
         await close_popups(app, pilot)
 
 
+def test_doctor_failed_run_at_switched_off_destination():
+    """Owner's report (2026.12.10.135): a Backrest plan's last run failed only at a destination switched off since
+    — the Doctor said ❌ until the next run. Now it says which destination failed, and when every failed one is off
+    now, it's an ℹ️ "the next run should pass"."""
+    log = """=== Wed 10 Dec 02:01 - backing up /srv (Backrest plan home) ===
+--- destination 1/3: home → rclone:b2:bucket/x
+snapshot 1a2b saved
+--- destination 2/3: friend-server → rclone:friend:backups
+Fatal: unable to open repository at rclone:friend:backups: error talking HTTP to rclone: exit status 1
+!!! backup failed (exit 1)
+--- destination 3/3: pcloud → rclone:pc:/backup
+snapshot 3c4d saved
+!!! 1 of 3 destination(s) failed
+"""
+    assert BM.failed_dests_in_log(log) == ["friend-server → rclone:friend:backups"]
+    plan = {"plan_id": "home", "name": "home", "uri": "rclone:b2:bucket/x",
+            "merged_plans": [{"plan_id": "friend-server", "uri": "rclone:friend:backups", "disabled": True},
+                             {"plan_id": "pcloud", "uri": "rclone:pc:/backup"}]}
+    assert BM._dest_off_now("backrest", plan, "friend-server → rclone:friend:backups")
+    assert not BM._dest_off_now("backrest", plan, "pcloud → rclone:pc:/backup")
+    summary = "Restic backup 'docs' finished with errors: Backed up to 1 of 2 repositories.\n✓ /mnt/usb/r\n" \
+              "✗ b2:bucket/docs - login rejected - it may have expired"
+    assert BM.failed_dests_in_log(summary) == ["b2:bucket/docs"]
+    job = {"name": "docs", "repo": "/mnt/usb/r", "extra_repos": [{"repo": "b2:bucket/docs", "disabled": True}]}
+    assert BM._dest_off_now("restic", job, "b2:bucket/docs")
+    # review: exact names only; only the LAST run counts; a run that stopped before any destination says nothing
+    job2 = {"name": "x", "repo": "/mnt/usb/r", "extra_repos": [{"repo": "/mnt/usb/r-old", "disabled": True}]}
+    assert not BM._dest_off_now("restic", job2, "/mnt/usb/r")
+    assert BM.failed_dests_in_log("finished with errors: x\n✓ a\n✗ /mnt/my disk/r - no space left there") == \
+        ["/mnt/my disk/r"]
+    older = summary + "\nCompleted Restic backup 'docs': Backed up to 2 of 2 repositories."
+    assert BM.failed_dests_in_log(older) == []                         # a later run went through
+    assert BM.failed_dests_in_log("=== run 1 ===\n--- destination 1/1: p1 → x\n!!! backup failed\n"
+                                  "=== run 2 ===\npre-backup step failed\n") == []
+
+
+def test_sync_pause_and_resume(tmp_path, monkeypatch):
+    """Owner's question (2026.12.10.135): a sync job can be paused — its watcher / cron line goes away, the job, its
+    script and every setting stay; Resume brings the trigger back; the Doctor doesn't call the paused job broken."""
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a: (True, ""))      # (no real systemd here)
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    job = {"id": "pz", "source": str(a), "dest": str(b), "mode": "oneway", "trigger": "realtime", "watch": "path1"}
+    st = {"syncs": [job], "mounts": []}
+    assert BM.apply_sync_job(st, job)[0]
+    unit = BM.SYSTEMD_USER_DIR / BM.sync_unit_name(job)
+    assert unit.exists()
+    job["paused"] = True
+    ok, msg = BM.apply_sync_job(st, job, dict(job, paused=False))
+    assert ok and "paused" in msg and not unit.exists() and BM.Path(job["script_path"]).exists()
+    assert not any(x["unit"] == BM.sync_unit_name(job) for x in BM.job_artifacts(st, "sync", job)["files"])
+    assert job["trigger"] == "realtime"                                  # (its setting is kept)
+    other = {"id": "o2", "source": str(a), "dest": str(tmp_path / "c"), "mode": "oneway", "trigger": "manual"}
+    assert not BM.sync_merge_candidates({"syncs": [job, other]})      # (review: a paused job is never merged)
+    job.pop("paused")
+    assert BM.apply_sync_job(st, job, dict(job, paused=True))[0] and unit.exists()
+
+
 def test_review11_secrets_group():
     """Review 11 #7A/#19/#20: secret files go under 🔒 passwords in config backups (never the private run files);
     passwords holding @ or spaces are hidden everywhere; redactor gaps closed without eating normal text."""

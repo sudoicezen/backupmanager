@@ -488,6 +488,27 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.135
+
+- **⏸ Pause / ▶ Resume for sync jobs** (Enter on a job). Pausing takes away only what starts it (its watcher or
+  cron line). The job, its script and every setting stay, and ▶ Sync now still works by hand. The table shows
+  "⏸ PAUSED · was …", and Resume brings back exactly what it had. For example, a sync to a computer that's away
+  for a while can be paused instead of failing at every change. *Why a separate switch:* changing "When" to
+  Manual meant remembering the old setting later. Before this, sync jobs had no pause at all, even though one was
+  suggested here earlier. Backup jobs had one already, and their row menus now call it the same: "⏯ Pause /
+  resume its schedule".
+- **The Setup Doctor and a destination you've switched off since a failed run** (owner's report). A Backrest plan
+  whose last run failed only at a destination you've since switched off is no longer a ❌ until the next run. It's
+  an ℹ️ "failed only at dads-server — switched off since, so the next run should pass". When a run failed at a
+  destination that's still on, the ❌ now names it.
+- From review: pausing only takes the trigger away, so no other check can refuse it and leave the watcher
+  running. A paused job is never offered for merging, where its destination could start running again. The sync
+  check, the recovery scorecard, the status column and the config-restore report treat a paused job as paused,
+  not broken. Saving an edited paused job no longer warns that its watcher "didn't start". The Doctor's reading of
+  a run is exact (`/mnt/usb/r` isn't `/mnt/usb/r-old`, and paths may contain spaces). It only reads the last run:
+  if that went through, or stopped before any destination, or every destination is off, there's no "should pass"
+  note.
+
 ### 2026.12.10.134
 
 - **ZFS: a dataset's own menu (Enter on a dataset).**
@@ -562,23 +583,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
 - From review: the lock-in warning appears only when the archive really holds that repository's password (the
   categories you chose). A sync or tar job that copies the archives off the disk counts as a copy elsewhere, and a
   repository on this same disk doesn't count as leaving it. Enter on the row opens the config backup page.
-
-### 2026.12.10.130 — bridge-1
-
-- **Settings now carry a format number, and this release is the "bridge".** Over time backupmanager has collected
-  many small fix-ups that update settings and job scripts written by older versions (alert channels, the old
-  single sync service, hooks added to old scripts…). Every start runs them all, even on setups that never needed
-  them. From now on, once they've all run cleanly, your settings are stamped "format 1". A new setup starts there.
-- *Why:* a later release can then remove the old fix-up code, keeping the program smaller and easier to keep safe,
-  without leaving anyone behind. A setup that hasn't been through this release is recognised, nothing is changed,
-  and you're offered to run this version (the bridge, kept in git as `bridge-1`) once before going on. This release
-  removes nothing. The fix-ups that patch scripts now run one after another, so two never write the same script at
-  the same time.
-- From review, the stamp is strict, because a wrong one could later skip a fix-up your setup still needs. Every
-  fix-up now records any script it couldn't read or write; then nothing is stamped, and the next start tries
-  again. With Backrest plans, it also waits until root's copies of their scripts are put right (that needs sudo
-  once). A settings file that was unreadable and replaced isn't treated as a new setup, because the old job
-  scripts are still there. A malformed format number can't stop the app from starting.
 <!-- recent-changes:end -->
 
 ## License

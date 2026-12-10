@@ -807,7 +807,9 @@
         job = self._selected_sync_job(quiet=True)
         if not job:
             return []
-        items = [("▶ Sync this job now", "btn-sync-now"), ("✏️ Edit this job", "btn-edit-sync")]
+        items = [("▶ Sync this job now", "btn-sync-now"), ("✏️ Edit this job", "btn-edit-sync"),
+                 (("▶ Resume it (its watcher / schedule comes back)" if job.get("paused") else
+                   "⏸ Pause it (keeps everything — runs only when you start it)"), "__sync:pause")]
         if job.get("trigger") == "realtime":
             items.append(("🔄 Restart its real-time service", "btn-restart-sync"))
         if job.get("mode") == "bisync":
@@ -823,7 +825,9 @@
     # labels in a job's own menu (Enter on a row)
     ROW_LABELS = {"btn-run-restic": "▶ Back up this job now", "btn-edit-restic": "✏️ Edit this job",
                   "btn-del-restic": "🗑 Remove this job", "del": "🗑 Remove this job",
-                  "run": "▶ Back up this job now", "edit": "✏️ Edit this job"}
+                  "run": "▶ Back up this job now", "edit": "✏️ Edit this job",
+                  "btn-toggle-restic-timer": "⏯ Pause / resume its schedule (the job stays)",
+                  "timer": "⏯ Pause / resume its schedule (the job stays)"}
     ROW_ALWAYS = {"btn-borg-list", "btn-kopia-list", "btn-tar-list"}
 
     def _is_row_action(self, b: Button, label: str) -> bool:
@@ -1025,6 +1029,9 @@
                 return
             if bid.startswith("__rc:"):
                 self._rclone_row_action(bid[5:])
+                return
+            if bid == "__sync:pause":
+                self._sync_pause_toggle()
                 return
             if bid.startswith("__fn:"):
                 fns = getattr(self, "_row_fns", [])

@@ -469,7 +469,7 @@
                 ok, msg = apply_sync_job(self.state, j, dict(j))
                 if not ok:
                     rep["enable_failed"].append(f"sync job {j['id']}: {msg}")
-                elif j.get("trigger") in ("realtime", "cron-user"):
+                elif j.get("trigger") in ("realtime", "cron-user") and not j.get("paused"):
                     rep["enabled"].append(f"sync job {j['id']} ({SYNC_TRIGGER_SHORT[j['trigger']]})")
             if any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])):
                 rep["skipped_enable"].append("root-scheduled sync jobs: open each one with Edit and Save "

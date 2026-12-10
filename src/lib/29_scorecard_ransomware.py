@@ -154,7 +154,7 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
         # how long without a successful run counts as stale: scheduled syncs by their schedule; a sync only run by
         # hand (or @reboot) never goes stale. Real-time syncs only run when something changes — a quiet folder
         # isn't a problem, a watcher that isn't running is.
-        trig = j.get("trigger") or ""
+        trig = "manual" if j.get("paused") else (j.get("trigger") or "")    # (⏸ paused: runs by hand only)
         if trig == "realtime":
             stale = last is None or not _sync_watcher_active(j)
         else:

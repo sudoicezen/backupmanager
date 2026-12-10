@@ -1434,6 +1434,13 @@ SYNC_TORN_DOWN: set[str] = set()   # jobs whose last apply_sync_job took the old
 def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[bool, str]:
     """(Re)write the job's script and install its trigger; cleans up whatever the old setup used."""
     SYNC_TORN_DOWN.discard(job.get("id", ""))
+    if job.get("paused"):
+        # ⏸ paused: only what starts it (watcher / cron line) is taken away — no check or rewrite that could refuse
+        # and leave the trigger running; the script stays as it is (Resume writes it again)
+        script = Path(job.get("script_path") or sync_script_path(state, job))
+        notes = teardown_sync_job(old or job, keep_trigger="manual", keep_script=script)
+        SYNC_TORN_DOWN.add(job["id"])
+        return True, "; ".join(["⏸ paused — it runs only when you start it (▶ Resume brings its trigger back)"] + notes)
     try:
         ensure_job_crumbs("sync", job)   # 🧭 so a moved source / destination can be found again
     except Exception:  # noqa: BLE001
@@ -1486,11 +1493,12 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
             _write_user_script(script, content)
         except OSError as e:
             return False, f"Couldn't write {script}: {e.strerror or e}"
-    notes = teardown_sync_job(old or job, keep_trigger=trigger, keep_script=script) + notes
+    live = trigger
+    notes = teardown_sync_job(old or job, keep_trigger=live, keep_script=script) + notes
     SYNC_TORN_DOWN.add(job["id"])   # (from here on a failure can't be "nothing changed")
     job["script_path"] = str(script)
 
-    if trigger == "realtime":
+    if live == "realtime":
         problem = realtime_watch_problem(job, sync_timing(state, job, "bisync_poll_seconds"))
         if problem:
             return False, problem
@@ -1518,7 +1526,7 @@ WantedBy=default.target
         if not ok:
             return False, f"Saved, but {unit} didn't start: {out}"
         notes.insert(0, f"{unit} running")
-    elif trigger in ("cron-user", "cron-root"):
+    elif live in ("cron-user", "cron-root"):
         expr = job.get("schedule", "0 * * * *")
         if not valid_cron_expr(expr):
             return False, f"'{expr}' isn't a valid cron schedule."
@@ -1577,6 +1585,8 @@ def sync_last_run(job: dict) -> str:
 
 
 def sync_job_status(job: dict) -> str:
+    if job.get("paused"):
+        return "⏸ paused"
     trig = job.get("trigger", "manual")
     if trig == "realtime":
         _, active = run_systemctl_user("is-active", sync_unit_name(job))

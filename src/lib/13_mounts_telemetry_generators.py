@@ -914,7 +914,7 @@ def audit_sync_setup(state: dict) -> list[dict]:
         if j.get("trigger") != "cron-root" and not script.exists():
             findings.append({"severity": "HIGH", "issue": f"{name}: its script {script} is missing.",
                              "fix": "Apply fixes to regenerate it."})
-        trig = j.get("trigger")
+        trig = "manual" if j.get("paused") else j.get("trigger")     # (⏸ paused: no watcher / cron line on purpose)
         if trig == "realtime":
             _, active = run_systemctl_user("is-active", sync_unit_name(j))
             if active != "active":

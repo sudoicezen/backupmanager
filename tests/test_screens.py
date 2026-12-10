@@ -5686,9 +5686,49 @@ def test_certificate_expiry_alerts():
     assert "EXPIRED" in BM.cert_alert("site", "https://x", -1, st)[0]
     assert BM.cert_alert("site", "https://x", 90, st) is None and "cert_level" not in st   # renewed
     assert BM.cert_days_left("http://example.org") is None                       # (not https: nothing to check)
+    assert BM.cert_days_left("https://[fe80::1") is None                         # (review: a typo never raises)
     rows = BM.monitor_rows({"monitors": [{"id": "m", "name": "site", "type": "http", "target": "https://x"}]},
                            {"m": {"status": "up", "detail": "HTTP 200", "cert_days": 6.2}})
     assert "6 day(s) left" in rows[0]["detail"]
+
+
+async def test_server_syncthing_health_row_menus(bm, monkeypatch):
+    """2026.12.10.142: the last tables without their own menus — own servers (a replication's / Proxmox job's / a
+    rest-server's actions), Syncthing folders (pause / resume here, share), the health monitor (check now, SSH
+    session, stop watching)."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        for tid in ("srv-table", "st-table", "health-table"):
+            assert tid in app.module_row_menus
+        rep = {"name": "r1", "fs": "zfs", "source": "tank/a", "host": "nas", "target": "b/a", "schedule": "hourly",
+               "user": "me", "port": 22}
+        app._srv_rows = [("rep", rep)]
+        monkeypatch.setattr(app, "_table_row", lambda tid, rows: rows[0] if rows else None)
+        labels = [l for l, _f in app._srv_row_menu()]
+        assert any("Run it now" in l for l in labels) and any("Remove this replication" in l for l in labels)
+        app._srv_rows = [("rest", {"host": "nas", "port": 8000, "data": "/srv/restic", "jobs": ["home"]})]
+        assert any("Check it answers" in l for l, _f in app._srv_row_menu())
+        ran = []
+        monkeypatch.setattr(bm, "syncthing_cli", lambda *a, **k: ran.append(a) or (0, ""))
+        monkeypatch.setattr(app, "_st_refresh", lambda: None)
+        app._st_rows = [("folder", {"id": "abc-123", "label": "Photos", "paused": False})]
+        items = app._st_row_menu()
+        assert items[0][0].startswith("⏸ Pause")
+        items[0][1]()
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if ran:
+                break
+        assert ran[0] == ("config", "folders", "abc-123", "paused", "set", "true")
+        await close_popups(app, pilot)
+        app.health_rows = [("me@nas:22", "nas", {"user": "me", "host": "nas", "port": "22"})]
+        app.state["health"] = {"hosts": ["me@nas:22"]}
+        labels = [l for l, _f in app._health_row_menu()]
+        assert any("Open an SSH session" in l for l in labels) and any("Stop watching" in l for l in labels)
+        dict(app._health_row_menu())["🙈 Stop watching it"]()
+        assert app.state["health"]["hosts"] == []
 
 
 def test_review11_secrets_group():

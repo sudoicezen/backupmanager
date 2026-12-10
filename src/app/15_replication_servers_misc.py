@@ -9,6 +9,9 @@
                        "machine, sent incrementally (only what changed)", items)
 
     def _rep_actions(self, j: dict) -> None:
+        self._menu_fns(f"🔁 {j['name']}", self._rep_items(j))
+
+    def _rep_items(self, j: dict) -> list:
         base = rep_unit_base(j)
 
         def run() -> None:
@@ -26,14 +29,14 @@
             log_activity("Replication", f"Removed replication {j['name']}")
             self._result("🔁 Removed", True, f"{j['name']} won't run again. The snapshots already sent stay on "
                          f"{j['host']} (and the {REP_PREFIX}-… ones here); delete them yourself if you don't want them.")
-        self._menu_fns(f"🔁 {j['name']}", [
+        return [
             ("▶ Run it now (shows the output)", run),
             ("📄 Show the script", lambda: self._show_text(f"🔁 {base}.sh", rep_script(j))),
             ("🖥 What the other machine needs (once)", lambda: self._show_text("🔁 Prepare " + j["host"],
                                                                               rep_remote_prep(j))),
             ("🗑 Remove this replication…", lambda: self._confirm(
                 f"Remove replication {j['name']}?", "Its timer and script are removed. Nothing that was already "
-                "sent is deleted.", "Remove", remove, variant="warning"))])
+                "sent is deleted.", "Remove", remove, variant="warning"))]
 
     def _rep_new(self, fs: str) -> None:
         hosts = [h for h in self.state.get("ssh_hosts", []) if h.get("key_file")]
@@ -120,6 +123,9 @@
         except Exception:
             return
         t.clear()
+        self._srv_rows = ([("rest", s) for s in self.state.get("rest_servers", [])] +
+                          [("pbs", j) for j in self.state.get("pbs_jobs", [])] +
+                          [("rep", j) for j in self.state.get("replications", [])])
         for s in self.state.get("rest_servers", []):
             t.add_row("🏠 rest-server", f"{s['host']}:{s['port']}", s["data"],
                       "append-only" if s.get("append_only") else "normal", ", ".join(s.get("jobs", [])) or "—")
@@ -221,6 +227,69 @@
             self._result("🏠 Your own backup server", True, msg)
         self.push_screen(FormModal("🏠 Set up your own backup server (restic rest-server)", fields, "Set it up",
                                    "success", validate), go)
+
+    def _st_row_menu(self) -> list:
+        row = self._table_row("st-table", getattr(self, "_st_rows", []) or [])
+        if not row:
+            return []
+        kind, x = row
+
+        def press(bid: str) -> None:
+            b = self.query_one(f"#{bid}", Button)
+            b.post_message(Button.Pressed(b))
+        if kind == "device":
+            return [("🌐 Manage it in Syncthing's web page", lambda: press("btn-st-web"))]
+        paused = bool(x.get("paused"))
+
+        def toggle() -> None:
+            def work() -> None:
+                rc, out = syncthing_cli("config", "folders", x["id"], "paused", "set", "false" if paused else "true")
+                self.call_from_thread(self._result, "🔄 Syncthing", rc == 0,
+                                      (f"'{x.get('label') or x['id']}' " + ("syncs again." if paused else
+                                       "is paused here — nothing is sent or received for it until you resume it."))
+                                      if rc == 0 else out.strip()[-400:])
+                self.call_from_thread(self._st_refresh)
+            self.run_worker(work, thread=True, group="st-folder")
+        return [(("▶ Resume syncing this folder" if paused else "⏸ Pause syncing this folder (here)"), toggle),
+                ("➕ Share it with another device…", lambda: press("btn-st-share")),
+                ("🌐 More (versions, ignore patterns…) in Syncthing's web page", lambda: press("btn-st-web"))]
+
+    def _srv_row_menu(self) -> list:
+        row = self._table_row("srv-table", getattr(self, "_srv_rows", []) or [])
+        if not row:
+            return []
+        kind, j = row
+        if kind == "rep":
+            return self._rep_items(j)
+        if kind == "pbs":
+            return self._pbs_items(j)
+
+        def check() -> None:
+            def work() -> None:
+                try:
+                    with socket.create_connection((j["host"], int(j["port"])), timeout=8):
+                        ok, why = True, "it answers"
+                except OSError as e:
+                    ok, why = False, f"no answer: {e.strerror or e}"
+                self.call_from_thread(self._result, "🏠 rest-server", ok, f"{j['host']}:{j['port']} — {why}.")
+            self.run_worker(work, thread=True, group="srv-check")
+        return [("🧪 Check it answers", check),
+                ("📄 Details (data folder, mode, jobs using it)", lambda: self._show_text(
+                    f"🏠 rest-server {j['host']}:{j['port']}",
+                    f"Data folder on {j['host']}: {j['data']}\nMode: {'append-only (nothing can be deleted through it)' if j.get('append_only') else 'normal'}"
+                    f"\nUsed by: {', '.join(j.get('jobs', [])) or 'no job yet'}\n\nIt runs on that machine; this "
+                    "computer only uses it. Its own settings: rest-server's service there."))]
+
+    def _pbs_items(self, j: dict) -> list:
+        base = pbs_unit_base(j)
+        return [("▶ Run it now", lambda: self._run_terminal_steps([["bash", str(SCRIPTS_DIR / f"{base}.sh")]],
+                                                                   f"📦 {j['name']}")),
+                ("📄 Show the script", lambda: self._show_text(base, pbs_script(j))),
+                ("🗑 Remove it…", lambda: self._confirm(
+                    f"Remove {j['name']}?", "Its script and timer go; the backups on the server stay.", "Remove",
+                    lambda: (remove_pbs_job(j), self.state.__setitem__(
+                        "pbs_jobs", [x for x in self.state.get("pbs_jobs", []) if x is not j]),
+                        save_state(self.state), self._srv_show()), variant="warning"))]
 
     def _srv_pbs_menu(self) -> None:
         items = [("➕ New Proxmox Backup Server job…", self._srv_pbs_new)]
@@ -414,11 +483,13 @@
                     f"✅ Running · this device's ID: {st['id']}"))
         t.clear()
         names = {d["deviceID"]: d.get("name") or d["deviceID"][:7] for d in st["devices"]}
+        self._st_rows = [("folder", f) for f in st["folders"]] + [("device", d) for d in st["devices"]]
         for f in st["folders"]:
             shared = [names.get(d.get("deviceID"), d.get("deviceID", "")[:7]) for d in f.get("devices") or []
                       if d.get("deviceID") != st["id"]]
             ver = (f.get("versioning") or {}).get("type") or "—"
-            t.add_row("📁", f.get("label") or f["id"], f.get("path", ""), ", ".join(shared) or "(not shared yet)", ver)
+            t.add_row("⏸" if f.get("paused") else "📁", f.get("label") or f["id"], f.get("path", ""),
+                      ", ".join(shared) or "(not shared yet)", ver)
         for d in st["devices"]:
             t.add_row("💻", d.get("name") or "", d["deviceID"], ", ".join(d.get("addresses") or []), "")
         if not t.row_count:

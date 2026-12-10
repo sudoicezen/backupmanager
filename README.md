@@ -488,6 +488,23 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.142
+
+- **Fixed (found in review of .141): a mistyped https address in the uptime monitor could stop every check.**
+  The new certificate check crashed on an address like `https://[fe80::1` before the round was saved, so no monitor
+  was checked or alerted, every minute. If you're on .141 and use the uptime monitor, update. Certificate checks
+  also run only in calm rounds now: no alerts waiting to go out, the site up, and a hard time limit each. "Is
+  down" / "is back" alerts always come first, and a certificate alert can't swallow a pending "is back". An
+  expired certificate shows "EXPIRED" (not "-3 days left"), and the figure is cleared when it's no longer
+  checked.
+- **The last tables get their own row menus** (Enter on a row):
+  - **Own servers & providers:** a replication's actions (run now, show the script, what the other machine
+    needs, remove), a Proxmox Backup job's (run now, script, remove), and a rest-server's (check it answers,
+    details).
+  - **Syncthing:** a folder can be ⏸ paused or ▶ resumed on this computer, or shared with another device; a device
+    opens Syncthing's own page.
+  - **The health monitor:** check now, open an SSH session, or stop watching that host.
+
 ### 2026.12.10.141
 
 - **Virtual machines: turn them on and off from their row** (Enter on a VM): ▶ Start, ⏻ Shut down (asks the system
@@ -548,19 +565,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   jobs:* 0, so nothing changes until you set it. Both restic and Borg were checked to accept 0 as "none".
 - From review: in the restic job editor, a typo in any "Keep" box now stops the save with a message. Before, a bad
   value quietly reset all four to their defaults, and the next run could delete backups the old values kept.
-
-### 2026.12.10.137
-
-- **Borg: 📤 Export the repository key** (Enter on a Borg job › ⚙ Settings › 🔑 Password & keys). Borg keeps its
-  encryption key inside the repository. If that part of the repository is ever damaged, the backups can't be
-  opened, even with the right password. The export saves a paper copy (`borg key export --paper`) as a file only you
-  can read. Print it or put it in your password manager, somewhere other than this computer and the backup drive.
-  The key is protected by your password, so it's useless to anyone without it.
-- The Setup Doctor reminds you (ℹ️) for each Borg job that has backed up but whose key was never exported.
-- From review: each destination of a job has its own key, so its own file, and the reminder stays until each is
-  exported (a destination that moved counts as not exported). Changing the password brings the reminder back,
-  because the old export needs the old password. The file is always private, even if one with that name existed.
-  An unencrypted repository says it has no key, instead of failing.
 <!-- recent-changes:end -->
 
 ## License

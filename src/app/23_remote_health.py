@@ -122,6 +122,29 @@
                 pass
         self._health_detail()
 
+    def _health_row_menu(self) -> list:
+        rows = getattr(self, "health_rows", []) or []
+        row = self._table_row("health-table", rows)
+        if not row:
+            return []
+        key, label, h = row
+
+        def forget() -> None:
+            cfg = self._health_cfg()
+            cfg["hosts"] = [k for k in cfg["hosts"] if k != key]
+            save_state(self.state)
+            self._health_render()
+            self.set_status(f"🙈 {label} isn't watched any more (✅ Choose Hosts to Monitor… brings it back).")
+
+        def press(bid: str) -> None:
+            b = self.query_one(f"#{bid}", Button)
+            b.post_message(Button.Pressed(b))
+        items = [("🔄 Check now", lambda: press("btn-health-refresh"))]
+        if h:
+            items.append(("🖥 Open an SSH session", lambda: self._ssh_open_session(h, "")))
+        items.append(("🙈 Stop watching it", forget))
+        return items
+
     def _health_detail(self) -> None:
         try:
             t = self.query_one("#health-table", DataTable)

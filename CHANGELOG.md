@@ -4,6 +4,23 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.142
+
+- **Fixed (found in review of .141): a mistyped https address in the uptime monitor could stop every check.**
+  The new certificate check crashed on an address like `https://[fe80::1` before the round was saved, so no monitor
+  was checked or alerted, every minute. If you're on .141 and use the uptime monitor, update. Certificate checks
+  also run only in calm rounds now: no alerts waiting to go out, the site up, and a hard time limit each. "Is
+  down" / "is back" alerts always come first, and a certificate alert can't swallow a pending "is back". An
+  expired certificate shows "EXPIRED" (not "-3 days left"), and the figure is cleared when it's no longer
+  checked.
+- **The last tables get their own row menus** (Enter on a row):
+  - **Own servers & providers:** a replication's actions (run now, show the script, what the other machine
+    needs, remove), a Proxmox Backup job's (run now, script, remove), and a rest-server's (check it answers,
+    details).
+  - **Syncthing:** a folder can be ⏸ paused or ▶ resumed on this computer, or shared with another device; a device
+    opens Syncthing's own page.
+  - **The health monitor:** check now, open an SSH session, or stop watching that host.
+
 ### 2026.12.10.141
 
 - **Virtual machines: turn them on and off from their row** (Enter on a VM): ▶ Start, ⏻ Shut down (asks the system

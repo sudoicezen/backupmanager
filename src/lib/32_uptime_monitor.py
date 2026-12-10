@@ -87,10 +87,10 @@ def cert_days_left(url: str, timeout: float = 10) -> float | None:
     """Days until an https site's certificate expires (None: not https, or it couldn't be read)."""
     import ssl
     import urllib.parse
-    u = urllib.parse.urlsplit(url)
-    if u.scheme != "https" or not u.hostname:
-        return None
-    try:
+    try:                    # (a mistyped address must never take the whole round down)
+        u = urllib.parse.urlsplit(url)
+        if u.scheme != "https" or not u.hostname:
+            return None
         ctx = ssl.create_default_context()
         with socket.create_connection((u.hostname, u.port or 443), timeout=timeout) as s:
             with ctx.wrap_socket(s, server_hostname=u.hostname) as tls:
@@ -261,17 +261,27 @@ def run_watch() -> int:
                     WATCH_HUNG.append(m["id"])
                 # never started (more due than workers, the first ones slow): nothing recorded — due next minute
         pool.shutdown(wait=False, cancel_futures=True)
-    # 🔒 certificates of https pages: once a day each (a few per round), alerts at 14 / 7 / 3 / 1 days
-    budget = 3
+    # 🔒 certificates of https pages: once a day each, only in a calm round (no alerts waiting to go out, plenty of
+    # time left) and each with a hard time limit — up / down alerts always come first
+    budget = 0 if alerts else 2
     for m in mons:
         st = ws.get(m["id"]) or {}
         if m.get("type") != "http" or not m.get("verify_tls", True) or not str(m.get("target", "")).startswith("https"):
+            st.pop("cert_days", None)        # (no longer checked: no old figure shown)
             continue
-        if budget <= 0 or now - st.get("cert_checked", 0) < 86400 or time.monotonic() - run_start > 60:
+        if budget <= 0 or st.get("status") != "up" or now - st.get("cert_checked", 0) < 86400 or \
+                time.monotonic() - run_start > 25:
             continue
         budget -= 1
         st["cert_checked"] = now
-        a = cert_alert(m["name"], m["target"], cert_days_left(m["target"]), st)
+        try:
+            import concurrent.futures as cf
+            cpool = cf.ThreadPoolExecutor(max_workers=1)
+            days = cpool.submit(cert_days_left, m["target"]).result(timeout=12)
+            cpool.shutdown(wait=False)
+            a = cert_alert(m["name"], m["target"], days, st)
+        except Exception:  # noqa: BLE001 — (slow or broken: tried again tomorrow)
+            a = None
         if a:
             alerts.append((m["id"], dict(st), (a[0], a[1], False)))
         ws[m["id"]] = st
@@ -279,7 +289,7 @@ def run_watch() -> int:
         ws.pop(k)
     for mid, bp in back_pending.items():
         st = ws.get(mid) or {}
-        if st.get("status") == "up" and not any(a[0] == mid for a in alerts):
+        if st.get("status") == "up" and not any(a[0] == mid and a[2][2] for a in alerts):
             alerts.append((mid, dict(st), (bp[0], bp[1], True)))
     # saved first (alerts counted as sent), so a run stopped while sending never makes the next one send it all again
     _save_watch_state(ws)
@@ -404,7 +414,8 @@ def monitor_rows(state: dict, ws: dict | None = None) -> list[dict]:
         out.append({"name": m["name"], "type": m["type"],
                     "type_label": WATCH_TYPES.get(m["type"], m["type"]).split(" ", 1)[-1], "target": m["target"],
                     "status": (st.get("status") or "unknown") if on else "paused", "enabled": on,
-                    "detail": (st.get("detail") or "") + (f" · 🔒 certificate: {int(st['cert_days'])} day(s) left"
+                    "detail": (st.get("detail") or "") + ((" · 🔒 certificate EXPIRED" if st["cert_days"] <= 0 else
+                                                           f" · 🔒 certificate: {int(st['cert_days'])} day(s) left")
                                                           if st.get("cert_days") is not None and st["cert_days"] < 30
                                                           else ""), "ms": st.get("ms"),
                     "uptime": round(100 * hist.count("1") / len(hist), 2) if hist else None,

@@ -76,6 +76,8 @@
                     notes.append(f"🛡 {protected[d['path']]}")
                 if d["stable_kind"] == "kernel" and d["type"] not in ("part",):
                     notes.append("no stable id")
+                elif d["stable_kind"] == "by-path" and d["type"] not in ("part",):
+                    notes.append("no serial: named by its slot")
                 if d["removable"]:
                     notes.append("removable")
                 if d["model"]:
@@ -724,7 +726,10 @@
         p = getattr(self, "disk_protected", {}).get(d["path"])
         self._show_text(d["stable"], "\n".join(filter(None, [
             f"Stable name:  {d['stable']}" + ("  (no by-id name exists — the kernel name can change!)"
-                                              if d["stable_kind"] == "kernel" else ""),
+                                              if d["stable_kind"] == "kernel" else
+                                              "  (no serial number, so named by the port / slot it's on: stable "
+                                              "unless it's moved to another one)" if d["stable_kind"] == "by-path"
+                                              else ""),
             f"Kernel name:  {d['path']}", f"Size:         {human_size(d['size'])} ({d['size']} bytes)",
             f"Type:         {d['type']}", f"Filesystem:   {d['fstype'] or '—'}", f"Label:        {d['label']}",
             f"UUID:         {d['uuid']}", f"Model:        {d['model']}", f"Serial:       {d['serial']}",

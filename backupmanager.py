@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.146"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.147"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -2199,9 +2199,10 @@ MKFS_TYPES: list[tuple[str, str, str]] = [
 
 
 def _device_links() -> dict[str, list[str]]:
-    """real device path → its /dev/zvol/… and /dev/disk/by-id/… names."""
+    """real device path → its /dev/zvol/…, /dev/disk/by-id/… names — and, for a disk without a serial number (most
+    virtual disks), its /dev/disk/by-partuuid/… (partitions) or /dev/disk/by-path/… (the port / slot) names."""
     out: dict[str, list[str]] = {}
-    roots = [Path("/dev/zvol"), Path("/dev/disk/by-id")]
+    roots = [Path("/dev/zvol"), Path("/dev/disk/by-id"), Path("/dev/disk/by-partuuid"), Path("/dev/disk/by-path")]
     for root in roots:
         if not root.is_dir():
             continue
@@ -2223,6 +2224,10 @@ def _link_rank(link: str) -> tuple:
     name = link.rsplit("/", 1)[-1]
     if link.startswith("/dev/zvol/"):
         return (0, len(link))
+    if link.startswith("/dev/disk/by-partuuid/"):
+        return (6, len(name))               # (only when there's no by-id name: a partition's own id)
+    if link.startswith("/dev/disk/by-path/"):
+        return (7, len(name))               # (last: it stays the same unless the disk moves to another port / slot)
     if name.startswith("dm-name-"):
         return (1, len(name))
     if name.startswith(("dm-uuid-", "lvm-pv-uuid-", "md-uuid-")):
@@ -2232,15 +2237,20 @@ def _link_rank(link: str) -> tuple:
     return (2, len(name))
 
 
-def stable_device_path(kpath: str, links: dict[str, list[str]] | None = None) -> tuple[str, str]:
+def stable_device_path(kpath: str, links: dict[str, list[str]] | None = None,
+                       by_path: bool = True) -> tuple[str, str]:
     """The name to use in fstab and commands: /dev/zvol/<pool>/<vol> for zvols, /dev/disk/by-id/… for
     everything else. These don't change when disks are added or reordered (sda / vdb can). Returns
-    (path, kind) with kind 'zvol', 'by-id' or 'kernel' (no stable name exists — e.g. a VM disk without a
-    serial number)."""
+    (path, kind) with kind 'zvol', 'by-id', 'by-partuuid', 'by-path' (a disk without a serial number — most virtual
+    disks: named by the port / slot it's on) or 'kernel' (nothing stable exists)."""
     links = links if links is not None else _device_links()
-    cands = sorted(links.get(kpath, []), key=_link_rank)
+    # by_path=False: a USB / removable drive — its port name follows the port, not the drive
+    cands = sorted((x for x in links.get(kpath, []) if by_path or not x.startswith("/dev/disk/by-path/")),
+                   key=_link_rank)
     if cands:
-        return cands[0], ("zvol" if cands[0].startswith("/dev/zvol/") else "by-id")
+        c = cands[0]
+        return c, ("zvol" if c.startswith("/dev/zvol/") else "by-partuuid" if c.startswith("/dev/disk/by-partuuid/")
+                   else "by-path" if c.startswith("/dev/disk/by-path/") else "by-id")
     return kpath, "kernel"
 
 
@@ -2280,7 +2290,7 @@ def list_block_devices() -> tuple[list[dict], str]:
     flat: list[dict] = []
     seen: set[str] = set()
 
-    def walk(nodes: list[dict], depth: int, parent: str) -> None:
+    def walk(nodes: list[dict], depth: int, parent: str, portable: bool = False) -> None:
         for n in nodes or []:
             kname = n.get("kname") or n.get("name") or ""
             key = f"{kname}|{parent}"
@@ -2291,7 +2301,8 @@ def list_block_devices() -> tuple[list[dict], str]:
             if kname in swaps and "[SWAP]" not in mps:
                 mps.append("[SWAP]")
             dtype = n.get("type") or ""
-            stable, kind = stable_device_path(kname, links)
+            portable = portable or (n.get("tran") or "") == "usb" or bool(n.get("rm"))
+            stable, kind = stable_device_path(kname, links, by_path=not portable)
             if kname.startswith("/dev/zd"):
                 dtype = "zvol" if dtype == "disk" else dtype
             flat.append({
@@ -2302,7 +2313,7 @@ def list_block_devices() -> tuple[list[dict], str]:
                 "tran": n.get("tran") or "", "depth": depth, "stable": stable, "stable_kind": kind,
                 "children": [c.get("kname") or c.get("name") for c in n.get("children") or []],
             })
-            walk(n.get("children") or [], depth + 1, kname)
+            walk(n.get("children") or [], depth + 1, kname, portable)
 
     walk(data.get("blockdevices") or [], 0, "")
     # zram / loop / rom devices are never what you want to partition or mount here
@@ -17667,7 +17678,14 @@ guided steps as Disks & Partitions.
 📸 **schedule snapshots of it** / see its snapshots · 🔁 **replicate it** to another machine · 🧽 **Scrub now** (reads every block and repairs it from the
 redundant copy) · 🔁 **Replace a disk** (a failing or missing one first; the new disk is checked like when making a
 pool and you type its name to confirm; ZFS then copies the data onto it) · 🧹 Clear error counts (after the cause is
-fixed) · 🗓 the monthly scrub schedule · remove the pool.
+fixed) · 🗓 the monthly scrub schedule · 🏷 **use stable disk names** (a pool made with /dev/sdb-style names is
+re-imported from /dev/disk/by-id — the data isn't touched) · 🧹 **remove** it (detach: the data stays, 📥 Import
+brings it back) · 💥 **destroy** it (erases everything on it; you type DESTROY and its name).
+
+**Disk names**: pools are made with /dev/disk/by-id names (model + serial), which don't change when disks are added
+or reordered. A disk without a serial number (most virtual disks) is named by its port / slot (/dev/disk/by-path) —
+for a VM, give each virtual disk a serial number. One disk is enough for a pool (no redundancy); 2+ disks make a
+mirror, 3+ / 4+ / 5+ RAID-Z1 / Z2 / Z3.
 
 **Enter on a dataset** — 📸 schedule snapshots / see them · 🔁 replicate it · 🛟 **back up its files** (into a new or
 existing restic / Borg / Kopia / tar job) · a volume that's a VM's disk points to Virtual Machines · ✏️ properties ·
@@ -37396,11 +37414,13 @@ class BackupManagerApp(App):
                   ("📸 Its snapshots (roll back, clone, send)", lambda: self._switch_to_view("view-zfs-snap")),
                   ("🔁 Replicate it to another machine…", lambda: self._rep_new("zfs", source=name)),
                   ("🗓 Monthly scrub schedule (Disk Health)", lambda: self._switch_to_view("view-diskhealth")),
+                  ("🏷 Use stable disk names (instead of /dev/sdb, /dev/vdb…)…", lambda: self._zpool_rename_disks(name)),
                   ("🧽 Scrub now — read every block, repair from the redundant copy", lambda: self._zpool_scrub(name))]
         if not bad:
             items.append(replace)
         items += [("🧹 Clear its error counts (after the cause is fixed)", lambda: self._zpool_clear(name)),
-                  ("🧹 Remove this pool from this computer…", lambda: self._zpool_remove(pool))]
+                  ("🧹 Remove this pool from this computer (keeps its data)…", lambda: self._zpool_remove(pool)),
+                  ("💥 Destroy this pool — erase all its data…", lambda: self._zpool_destroy(pool))]
         return items
 
     # ----- ZFS datasets: a dataset's own menu (Enter on it) -----
@@ -37776,31 +37796,7 @@ class BackupManagerApp(App):
                              "output. Nothing else was changed (its fstab entries and snapshot schedules stay).")
 
         def finish(ok: bool, v: dict) -> None:
-            notes = []
-            if v.get("fstab") and users["fstab"]:
-                base = read_fstab()
-                if base is None:
-                    notes.append("⚠️ fstab not changed: couldn't read /etc/fstab")
-                    good, msg = False, ""
-                else:
-                    # the entries found again in the file as it is now (line numbers from when this dialog opened
-                    # could point at other lines if fstab changed meanwhile)
-                    want = {(e["spec"], e["file"]) for e in users["fstab"]}
-                    text = base
-                    found = [x for x in parse_fstab(base) if (x["spec"], x["file"]) in want and not x["disabled"]]
-                    for e in sorted(found, key=lambda x: x["line"], reverse=True):
-                        text = fstab_with(text, None, e["line"], disabled=True)
-                    good, msg = apply_fstab(text, base) if found else (True, "")
-            if v.get("fstab") and users["fstab"] and base is not None:
-                notes.append(f"Disabled {len(found)} fstab entr{'y' if len(found) == 1 else 'ies'}."
-                             if good else f"⚠️ fstab not changed: {msg[:200]}")
-            if v.get("snaps") and users["snapshots"]:
-                for j in users["snapshots"]:
-                    remove_snapshot_job(j)
-                self.state["snapshot_jobs"] = [j for j in self.state.get("snapshot_jobs", [])
-                                               if j not in users["snapshots"]]
-                save_state(self.state)
-                notes.append(f"Removed {len(users['snapshots'])} snapshot schedule(s).")
+            notes = self._zpool_forget_users(users, v)
             self.refresh_zfs_tables()
             still = any(p["name"] == name for p in self.zfs_pools)
             self.set_status(("⚠️ " if still else "✅ ") + (
@@ -37809,6 +37805,176 @@ class BackupManagerApp(App):
                 + (" " + " ".join(notes) if notes else ""))
 
         self.push_screen(FormModal(f"🧹 Remove ZFS pool '{name}'", fields, "Remove Pool", "error", validate), go)
+
+    def _zpool_rename_disks(self, name: str) -> None:
+        """A pool made with kernel names (/dev/sdb) shows — and is repaired — by those, which can point at another disk
+        after a reboot or a new disk. Exporting it and importing it from /dev/disk/by-id (or by-path for disks without
+        a serial number) makes ZFS remember the stable names. The data isn't touched."""
+        rc, st = _run_quiet(["zpool", "status", "-P", name], timeout=20)     # (-P: the full device paths)
+        if rc != 0:
+            rc, st = _run_quiet(["sudo", "-n", "zpool", "status", "-P", name], timeout=20)
+        if rc != 0:
+            self._result("🏷 Stable disk names", False, f"Couldn't read {name}'s disks (zpool status): {st.strip()[-300:]}")
+            return
+        kern = sorted(set(re.findall(r"(?m)^\s+(/dev/(?:sd|vd|xvd|hd|nvme|mmcblk)[a-z0-9]+)\s", st)))
+        if not kern:
+            self._result("🏷 Stable disk names", True, f"{name} already uses stable names for its disks — nothing to "
+                         "do.")
+            return
+        q = shlex.quote(name)
+
+        def go() -> None:
+            if not self._prime_sudo():
+                return
+            # -l: encrypted data asks for its passphrase again (else it stays locked); mount -a -t zfs: datasets fstab
+            # mounts (mountpoint=legacy) come back too. Exit 3 = imported again, but with the old names.
+            ok = self._run_terminal_steps([["sudo", "sh", "-c",
+                                            f"zpool export {q} || exit 1; "
+                                            f"if zpool import -l -d /dev/disk/by-id -d /dev/disk/by-path {q}; then "
+                                            f"mount -a -t zfs; exit 0; fi; "
+                                            f"echo 'Importing with stable names failed — importing it as before.'; "
+                                            f"zpool import -l {q} && mount -a -t zfs; exit 3"],
+                                           ["sudo", "zpool", "status", "-P", name]],
+                                          f"Re-importing {name} with stable disk names.")
+            self.refresh_zfs_tables()
+            back = any(p["name"] == name for p in self.zfs_pools)
+            rc2, st2 = _run_quiet(["sudo", "-n", "zpool", "status", "-P", name], timeout=20)
+            left = re.findall(r"(?m)^\s+(/dev/(?:sd|vd|xvd|hd|nvme|mmcblk)[a-z0-9]+)\s", st2) if rc2 == 0 else kern
+            done = ok and back and not left
+            self._result("🏷 Stable disk names", done, f"{name} now uses stable disk names (see the terminal)."
+                         if done else "⚠️ It didn't go through — see the terminal. " + (
+                             f"The pool is back, still with {', '.join(left)}." if back else
+                             f"{name} is exported: 📥 Import a Pool… brings it back."))
+        self._confirm(f"🏷 Stable disk names for {name}?", f"{name} refers to "
+                      + ", ".join(kern) + " — kernel names that can point at another disk after a reboot or when a "
+                      "disk is added (ZFS itself still finds its disks by their labels, but 🩺 Status and 🔁 Replace "
+                      "show these names, so the wrong disk could be pulled). This detaches the pool for a moment and "
+                      "imports it again from /dev/disk/by-id (by-path for disks without a serial number). The data "
+                      "isn't touched. Meanwhile its folders are unmounted — close programs using the pool first (if "
+                      "one does, nothing happens) and don't run it during a backup. Encrypted data asks for its "
+                      "passphrase again in the terminal.",
+                      "Switch Names", go)
+
+    # ----- 💥 Destroy a pool: everything on it goes (zpool destroy) -----
+    def _zpool_destroy(self, pool: dict) -> None:
+        name = pool["name"]
+        if pool["health"] not in ("ONLINE", "DEGRADED"):
+            self._show_text(f"💥 Destroy {name}", f"{name} is {pool['health']}: its disks are missing, so ZFS can't "
+                            "write to them to destroy it (the command would hang). Instead:\n\n"
+                            "  1. 🧹 Remove this pool from this computer (it forgets the pool).\n"
+                            "  2. On 💽 Disks & Partitions, Enter on each of its disks that's still there → 🧨 Wipe "
+                            "(or make a new pool on it — that erases it too).")
+            return
+        block, warn = zpool_protection(name)
+        if block:
+            self._show_text("Can't destroy this pool", block)
+            return
+        self.set_status(f"⏳ Looking at what destroying {name} would take with it…")
+
+        def work() -> None:
+            plan = zfs_destroy_plan(name)
+            ds = next((d for d in getattr(self, "zfs_datasets", []) or [] if d["name"] == name), {"name": name})
+            users = zfs_dataset_users(self.state, ds, plan["mounts"])
+            self.call_from_thread(self._zpool_destroy_ask, pool, plan, users, zpool_users(self.state, name), warn)
+        self.run_worker(work, thread=True, group="zfs-delete")
+
+    def _zpool_destroy_ask(self, pool: dict, plan: dict, used_by: list[str], users: dict, warn: str | None) -> None:
+        name = pool["name"]
+        guards = [f"{m}: {g}" for m in plan["mounts"] for g in [path_guard(m)] if g] + ([warn] if warn else [])
+        what = [f"[bold red]Destroys the pool {name} and ERASES EVERYTHING ON IT[/bold red] — "
+                f"{pool.get('alloc', '?')} of data"
+                + (f", {len(plan['children'])} dataset(s) / volume(s)" if plan["children"] else "")
+                + (f" and {plan['snapshots']} snapshot(s)" if plan["snapshots"] else "")
+                + ("" if plan["counted"] else " (what's inside couldn't be counted — it all goes)") +
+                ". There's no undo: only a backup elsewhere brings it back. Its disks are free afterwards.",
+                "[dim]Only want it off this computer (moving the disks, keeping the data)? Cancel, and use 🧹 Remove "
+                "this pool instead.[/dim]"]
+        if used_by:
+            what.append("[bold yellow]⚠️ In use by:[/bold yellow] " + ", ".join(used_by) +
+                        " — those jobs fail until you change or remove them.")
+        fields: list[dict] = [{"kind": "note", "value": "\n".join(what)}]
+        if users["fstab"]:
+            fields += [{"kind": "note", "value": "fstab entries using this pool:\n" + "\n".join(
+                           f"  {e['spec']} → {e['file']}" for e in users["fstab"])},
+                       {"kind": "checkbox", "id": "fstab", "value": True,
+                        "label": "Disable those fstab entries (so boot doesn't wait for them)"}]
+        if users["snapshots"]:
+            fields += [{"kind": "checkbox", "id": "snaps", "value": True,
+                        "label": "Remove its snapshot schedules too: " + ", ".join(j["name"] for j in users["snapshots"])}]
+        if guards:
+            fields += [{"kind": "note", "value": "[bold red]🛡 PROTECTED: " + "; ".join(guards) + ".[/bold red]"},
+                       {"kind": "checkbox", "id": "override", "value": False,
+                        "label": "Override the protection — I know what's on it and have a backup"}]
+        fields.append({"kind": "input", "id": "confirm", "label": f"Type DESTROY {name} to confirm:", "value": ""})
+
+        def validate(v: dict) -> str | None:
+            if guards and not v.get("override"):
+                return "This pool holds a protected folder — tick the override box if you really mean it."
+            if v.get("confirm", "").strip() != f"DESTROY {name}":
+                return f"Type DESTROY {name} exactly to confirm."
+            return None
+
+        def done(v: dict) -> None:
+            log_activity("ZFS", f"Destroyed pool {name}", "")
+            notes = self._zpool_forget_users(users, v)
+            self.refresh_zfs_tables()
+            self.set_status(f"💥 Pool {name} destroyed — its disks are free to reuse."
+                            + (" " + " ".join(notes) if notes else ""))
+
+        def forced(v: dict) -> None:
+            if self._run_terminal_steps([["sudo", "zpool", "destroy", "-f", name]], f"Forcing the destroy of {name}."):
+                done(v)
+            else:
+                self._result("💥 Destroy pool", False, f"Even the forced destroy of {name} failed — see the "
+                             "terminal output. Its fstab entries and snapshot schedules were left as they are.")
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            # a plain destroy first: it refuses while a program still uses the pool
+            if self._run_terminal_steps([["sudo", "zpool", "destroy", name]],
+                                        f"Destroying ZFS pool {name} — everything on it is erased."):
+                done(v)
+                return
+            self.refresh_zfs_tables()
+            if not any(p["name"] == name for p in self.zfs_pools):
+                done(v)
+                return
+            self.set_status(f"⚠️ {name} wasn't destroyed: it's still in use. Nothing was changed.")
+            self._confirm(f"{name} is still in use", "zpool destroy refused: a program (a shell, a file manager, a "
+                          "container, a share) still uses it — the terminal said which folder. Best: close it and "
+                          "try again. Forcing it erases the pool anyway and cuts that program off.", "Force It",
+                          lambda: forced(v), variant="error")
+        self.push_screen(FormModal(f"💥 Destroy ZFS pool '{name}'", fields, "Destroy Pool", "error", validate), go)
+
+    def _zpool_forget_users(self, users: dict, v: dict) -> list[str]:
+        """A pool that's gone: its fstab entries disabled, its snapshot schedules removed (as ticked)."""
+        notes = []
+        if v.get("fstab") and users["fstab"]:
+            base = read_fstab()
+            if base is None:
+                notes.append("⚠️ fstab not changed: couldn't read /etc/fstab")
+                good, msg = False, ""
+            else:
+                # the entries found again in the file as it is now (line numbers from when this dialog opened
+                # could point at other lines if fstab changed meanwhile)
+                want = {(e["spec"], e["file"]) for e in users["fstab"]}
+                text = base
+                found = [x for x in parse_fstab(base) if (x["spec"], x["file"]) in want and not x["disabled"]]
+                for e in sorted(found, key=lambda x: x["line"], reverse=True):
+                    text = fstab_with(text, None, e["line"], disabled=True)
+                good, msg = apply_fstab(text, base) if found else (True, "")
+        if v.get("fstab") and users["fstab"] and base is not None:
+            notes.append(f"Disabled {len(found)} fstab entr{'y' if len(found) == 1 else 'ies'}."
+                         if good else f"⚠️ fstab not changed: {msg[:200]}")
+        if v.get("snaps") and users["snapshots"]:
+            for j in users["snapshots"]:
+                remove_snapshot_job(j)
+            self.state["snapshot_jobs"] = [j for j in self.state.get("snapshot_jobs", [])
+                                           if j not in users["snapshots"]]
+            save_state(self.state)
+            notes.append(f"Removed {len(users['snapshots'])} snapshot schedule(s).")
+        return notes
 
     def _zfs_unlock(self) -> None:
         """🔓 Unlock encrypted ZFS data after a restart: its passphrase, typed in the terminal (never stored here)."""
@@ -47223,6 +47389,8 @@ class BackupManagerApp(App):
                     notes.append(f"🛡 {protected[d['path']]}")
                 if d["stable_kind"] == "kernel" and d["type"] not in ("part",):
                     notes.append("no stable id")
+                elif d["stable_kind"] == "by-path" and d["type"] not in ("part",):
+                    notes.append("no serial: named by its slot")
                 if d["removable"]:
                     notes.append("removable")
                 if d["model"]:
@@ -47871,7 +48039,10 @@ class BackupManagerApp(App):
         p = getattr(self, "disk_protected", {}).get(d["path"])
         self._show_text(d["stable"], "\n".join(filter(None, [
             f"Stable name:  {d['stable']}" + ("  (no by-id name exists — the kernel name can change!)"
-                                              if d["stable_kind"] == "kernel" else ""),
+                                              if d["stable_kind"] == "kernel" else
+                                              "  (no serial number, so named by the port / slot it's on: stable "
+                                              "unless it's moved to another one)" if d["stable_kind"] == "by-path"
+                                              else ""),
             f"Kernel name:  {d['path']}", f"Size:         {human_size(d['size'])} ({d['size']} bytes)",
             f"Type:         {d['type']}", f"Filesystem:   {d['fstype'] or '—'}", f"Label:        {d['label']}",
             f"UUID:         {d['uuid']}", f"Model:        {d['model']}", f"Serial:       {d['serial']}",
@@ -47970,8 +48141,18 @@ class BackupManagerApp(App):
                 layouts.append(("RAID-Z2 — survives 2 failed disks", "raidz2"))
             if n >= 5:
                 layouts.append(("RAID-Z3 — survives 3 failed disks", "raidz3"))
+            weak = [x for x in devs if x.get("stable_kind") in ("by-path", "kernel")]
             fields = [
-                {"kind": "note", "value": "Devices: " + ", ".join(x["stable"].rsplit("/", 1)[-1] for x in devs)},
+                {"kind": "note", "value": "The pool will use these names (they don't change when disks are added or "
+                                          "reordered, unlike /dev/sdb or /dev/vdb):\n" +
+                                          "\n".join(f"  {x['stable']}  ({x['path']})" for x in devs)},
+                *([{"kind": "note", "value": "[yellow]⚠️ " + ", ".join(x["path"] for x in weak) + " has no serial "
+                                             "number (usual for virtual disks), so " + (
+                    "it's named by the port / slot it's on — stable as long as it stays there." if all(
+                        x["stable_kind"] == "by-path" for x in weak) else "no stable name exists; the kernel name is "
+                    "used.") + " ZFS still finds its disks by their own labels if names change — this only "
+                    "affects how they're shown. For a VM: give each virtual disk a serial number (libvirt: "
+                    "<serial>…</serial>) and it gets a /dev/disk/by-id name.[/yellow]"}] if weak else []),
                 {"kind": "input", "id": "name", "label": "Pool name:", "value": "tank"},
                 {"kind": "select", "id": "layout", "label": "Layout:", "options": layouts, "value": layouts[0][1]},
                 {"kind": "input", "id": "mp", "label": "Mount it at (blank = /<pool name>):", "value": ""},
@@ -48010,8 +48191,9 @@ class BackupManagerApp(App):
                 self.refresh_disks_page()
 
             self._disk_guarded(d, "🗄 Create a ZFS pool", "[bold red]Erases everything on "
-                               + ("these devices" if n > 1 else "this device") + "[/bold red] and makes a ZFS pool "
-                               "(stable /dev/disk/by-id names are used, so it survives disks being reordered).",
+                               + ("these devices" if n > 1 else "this device") + "[/bold red] and makes a ZFS pool. "
+                               "One disk is fine (no redundancy: a failed disk loses the pool — scrubs still find "
+                               "damage); 2+ make a mirror, 3+ / 4+ / 5+ RAID-Z1 / Z2 / Z3.",
                                fields, "Erase & Create Pool", go, validate_extra=check)
 
         self._disk_extra_devices(d, "🗄 More devices for this pool? (for a mirror or RAID-Z)", with_extra)
@@ -48223,13 +48405,14 @@ class BackupManagerApp(App):
         base = re.sub(r"[^A-Za-z0-9._-]+", "-", pre["label"] or pre["path"].rsplit("/", 1)[-1]).strip("-") or "disk"
         fields = [
             {"kind": "note", "value": "fstab gets a [bold]stable name[/bold] — /dev/zvol/… for ZFS volumes, "
-                                      "/dev/disk/by-id/… for other drives — because names like sda or vdb can "
-                                      "change when a disk is added or removed. The kernel name and size are shown "
-                                      "to help you pick the right one."},
+                                      "/dev/disk/by-id/… for other drives, the filesystem's UUID for a drive without "
+                                      "a serial number — because names like sda or vdb can change when a disk is "
+                                      "added or removed. The kernel name and size are shown to help you pick the "
+                                      "right one."},
             {"kind": "select", "id": "dev", "label": "Drive / partition:", "value": pre["path"],
              "options": [(opt_label(d), d["path"]) for d in cands]},
             {"kind": "select", "id": "refer", "label": "Refer to it in fstab by:", "value": "stable",
-             "options": [("Stable device name (/dev/disk/by-id or /dev/zvol) — recommended", "stable"),
+             "options": [("Stable name (by-id / zvol; no serial number: its UUID) — recommended", "stable"),
                          ("Filesystem UUID (UUID=…) — survives moving the data to another disk", "uuid"),
                          ("Kernel name (/dev/sdX) — not recommended, can change", "kernel")]},
             {"kind": "input", "id": "mp", "label": "Mount point (folder):", "value": f"/mnt/{base}"},
@@ -48267,16 +48450,24 @@ class BackupManagerApp(App):
             d = by_path[v["dev"]]
             mp = os.path.expanduser(v["mp"].strip()).rstrip("/")
             fstype = v["type"].strip() or d["fstype"]
-            spec = {"stable": d["stable"], "uuid": f"UUID={d['uuid']}", "kernel": d["path"]}[v["refer"]]
+            # a drive without a serial number has no by-id name: its port name (by-path) would mount whatever disk is
+            # plugged in there next — its filesystem's UUID is the stable name then
+            weak = d.get("stable_kind") in ("by-path", "kernel") and d["uuid"]
+            spec = {"stable": f"UUID={d['uuid']}" if weak else d["stable"], "uuid": f"UUID={d['uuid']}",
+                    "kernel": d["path"]}[v["refer"]]
             entry = {"spec": spec, "file": mp, "type": fstype,
                      "options": v["options"].strip() or default_mount_options(fstype), "dump": "0",
                      "pass": "2" if fstype in ("ext4", "ext3", "ext2") else "0",
                      "label": f"{d['label'] or d['path'].rsplit('/', 1)[-1]} ({human_size(d['size'])}) — added by backupmanager"}
             notes = [f"{fstab_line(entry)}", "",
                      f"{d['stable']} = {d['path']}, {human_size(d['size'])}, {d['fstype']}"]
-            if v["refer"] == "stable" and d["stable_kind"] == "kernel":
-                notes.append("⚠️ This device has no /dev/disk/by-id name (common for VM disks without a serial "
-                             "number), so the kernel name is used — consider UUID instead.")
+            if v["refer"] == "stable" and weak:
+                notes.append("ℹ️ This drive has no serial number (no /dev/disk/by-id name), so its filesystem's "
+                             "UUID is used.")
+            elif v["refer"] == "stable" and d.get("stable_kind") in ("by-path", "kernel"):
+                notes.append("⚠️ This device has no /dev/disk/by-id name and no UUID, so " + (
+                    "its port name is used — it mounts whatever disk is plugged in there." if d["stable_kind"] ==
+                    "by-path" else "the kernel name is used — it can change."))
             try:
                 if os.path.isdir(mp) and not os.path.ismount(mp) and any(os.scandir(mp)):
                     notes.append(f"⚠️ {mp} isn't empty — its current contents will be hidden while the drive is "

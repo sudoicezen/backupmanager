@@ -78,11 +78,13 @@
                   ("📸 Its snapshots (roll back, clone, send)", lambda: self._switch_to_view("view-zfs-snap")),
                   ("🔁 Replicate it to another machine…", lambda: self._rep_new("zfs", source=name)),
                   ("🗓 Monthly scrub schedule (Disk Health)", lambda: self._switch_to_view("view-diskhealth")),
+                  ("🏷 Use stable disk names (instead of /dev/sdb, /dev/vdb…)…", lambda: self._zpool_rename_disks(name)),
                   ("🧽 Scrub now — read every block, repair from the redundant copy", lambda: self._zpool_scrub(name))]
         if not bad:
             items.append(replace)
         items += [("🧹 Clear its error counts (after the cause is fixed)", lambda: self._zpool_clear(name)),
-                  ("🧹 Remove this pool from this computer…", lambda: self._zpool_remove(pool))]
+                  ("🧹 Remove this pool from this computer (keeps its data)…", lambda: self._zpool_remove(pool)),
+                  ("💥 Destroy this pool — erase all its data…", lambda: self._zpool_destroy(pool))]
         return items
 
     # ----- ZFS datasets: a dataset's own menu (Enter on it) -----
@@ -458,31 +460,7 @@
                              "output. Nothing else was changed (its fstab entries and snapshot schedules stay).")
 
         def finish(ok: bool, v: dict) -> None:
-            notes = []
-            if v.get("fstab") and users["fstab"]:
-                base = read_fstab()
-                if base is None:
-                    notes.append("⚠️ fstab not changed: couldn't read /etc/fstab")
-                    good, msg = False, ""
-                else:
-                    # the entries found again in the file as it is now (line numbers from when this dialog opened
-                    # could point at other lines if fstab changed meanwhile)
-                    want = {(e["spec"], e["file"]) for e in users["fstab"]}
-                    text = base
-                    found = [x for x in parse_fstab(base) if (x["spec"], x["file"]) in want and not x["disabled"]]
-                    for e in sorted(found, key=lambda x: x["line"], reverse=True):
-                        text = fstab_with(text, None, e["line"], disabled=True)
-                    good, msg = apply_fstab(text, base) if found else (True, "")
-            if v.get("fstab") and users["fstab"] and base is not None:
-                notes.append(f"Disabled {len(found)} fstab entr{'y' if len(found) == 1 else 'ies'}."
-                             if good else f"⚠️ fstab not changed: {msg[:200]}")
-            if v.get("snaps") and users["snapshots"]:
-                for j in users["snapshots"]:
-                    remove_snapshot_job(j)
-                self.state["snapshot_jobs"] = [j for j in self.state.get("snapshot_jobs", [])
-                                               if j not in users["snapshots"]]
-                save_state(self.state)
-                notes.append(f"Removed {len(users['snapshots'])} snapshot schedule(s).")
+            notes = self._zpool_forget_users(users, v)
             self.refresh_zfs_tables()
             still = any(p["name"] == name for p in self.zfs_pools)
             self.set_status(("⚠️ " if still else "✅ ") + (
@@ -491,6 +469,176 @@
                 + (" " + " ".join(notes) if notes else ""))
 
         self.push_screen(FormModal(f"🧹 Remove ZFS pool '{name}'", fields, "Remove Pool", "error", validate), go)
+
+    def _zpool_rename_disks(self, name: str) -> None:
+        """A pool made with kernel names (/dev/sdb) shows — and is repaired — by those, which can point at another disk
+        after a reboot or a new disk. Exporting it and importing it from /dev/disk/by-id (or by-path for disks without
+        a serial number) makes ZFS remember the stable names. The data isn't touched."""
+        rc, st = _run_quiet(["zpool", "status", "-P", name], timeout=20)     # (-P: the full device paths)
+        if rc != 0:
+            rc, st = _run_quiet(["sudo", "-n", "zpool", "status", "-P", name], timeout=20)
+        if rc != 0:
+            self._result("🏷 Stable disk names", False, f"Couldn't read {name}'s disks (zpool status): {st.strip()[-300:]}")
+            return
+        kern = sorted(set(re.findall(r"(?m)^\s+(/dev/(?:sd|vd|xvd|hd|nvme|mmcblk)[a-z0-9]+)\s", st)))
+        if not kern:
+            self._result("🏷 Stable disk names", True, f"{name} already uses stable names for its disks — nothing to "
+                         "do.")
+            return
+        q = shlex.quote(name)
+
+        def go() -> None:
+            if not self._prime_sudo():
+                return
+            # -l: encrypted data asks for its passphrase again (else it stays locked); mount -a -t zfs: datasets fstab
+            # mounts (mountpoint=legacy) come back too. Exit 3 = imported again, but with the old names.
+            ok = self._run_terminal_steps([["sudo", "sh", "-c",
+                                            f"zpool export {q} || exit 1; "
+                                            f"if zpool import -l -d /dev/disk/by-id -d /dev/disk/by-path {q}; then "
+                                            f"mount -a -t zfs; exit 0; fi; "
+                                            f"echo 'Importing with stable names failed — importing it as before.'; "
+                                            f"zpool import -l {q} && mount -a -t zfs; exit 3"],
+                                           ["sudo", "zpool", "status", "-P", name]],
+                                          f"Re-importing {name} with stable disk names.")
+            self.refresh_zfs_tables()
+            back = any(p["name"] == name for p in self.zfs_pools)
+            rc2, st2 = _run_quiet(["sudo", "-n", "zpool", "status", "-P", name], timeout=20)
+            left = re.findall(r"(?m)^\s+(/dev/(?:sd|vd|xvd|hd|nvme|mmcblk)[a-z0-9]+)\s", st2) if rc2 == 0 else kern
+            done = ok and back and not left
+            self._result("🏷 Stable disk names", done, f"{name} now uses stable disk names (see the terminal)."
+                         if done else "⚠️ It didn't go through — see the terminal. " + (
+                             f"The pool is back, still with {', '.join(left)}." if back else
+                             f"{name} is exported: 📥 Import a Pool… brings it back."))
+        self._confirm(f"🏷 Stable disk names for {name}?", f"{name} refers to "
+                      + ", ".join(kern) + " — kernel names that can point at another disk after a reboot or when a "
+                      "disk is added (ZFS itself still finds its disks by their labels, but 🩺 Status and 🔁 Replace "
+                      "show these names, so the wrong disk could be pulled). This detaches the pool for a moment and "
+                      "imports it again from /dev/disk/by-id (by-path for disks without a serial number). The data "
+                      "isn't touched. Meanwhile its folders are unmounted — close programs using the pool first (if "
+                      "one does, nothing happens) and don't run it during a backup. Encrypted data asks for its "
+                      "passphrase again in the terminal.",
+                      "Switch Names", go)
+
+    # ----- 💥 Destroy a pool: everything on it goes (zpool destroy) -----
+    def _zpool_destroy(self, pool: dict) -> None:
+        name = pool["name"]
+        if pool["health"] not in ("ONLINE", "DEGRADED"):
+            self._show_text(f"💥 Destroy {name}", f"{name} is {pool['health']}: its disks are missing, so ZFS can't "
+                            "write to them to destroy it (the command would hang). Instead:\n\n"
+                            "  1. 🧹 Remove this pool from this computer (it forgets the pool).\n"
+                            "  2. On 💽 Disks & Partitions, Enter on each of its disks that's still there → 🧨 Wipe "
+                            "(or make a new pool on it — that erases it too).")
+            return
+        block, warn = zpool_protection(name)
+        if block:
+            self._show_text("Can't destroy this pool", block)
+            return
+        self.set_status(f"⏳ Looking at what destroying {name} would take with it…")
+
+        def work() -> None:
+            plan = zfs_destroy_plan(name)
+            ds = next((d for d in getattr(self, "zfs_datasets", []) or [] if d["name"] == name), {"name": name})
+            users = zfs_dataset_users(self.state, ds, plan["mounts"])
+            self.call_from_thread(self._zpool_destroy_ask, pool, plan, users, zpool_users(self.state, name), warn)
+        self.run_worker(work, thread=True, group="zfs-delete")
+
+    def _zpool_destroy_ask(self, pool: dict, plan: dict, used_by: list[str], users: dict, warn: str | None) -> None:
+        name = pool["name"]
+        guards = [f"{m}: {g}" for m in plan["mounts"] for g in [path_guard(m)] if g] + ([warn] if warn else [])
+        what = [f"[bold red]Destroys the pool {name} and ERASES EVERYTHING ON IT[/bold red] — "
+                f"{pool.get('alloc', '?')} of data"
+                + (f", {len(plan['children'])} dataset(s) / volume(s)" if plan["children"] else "")
+                + (f" and {plan['snapshots']} snapshot(s)" if plan["snapshots"] else "")
+                + ("" if plan["counted"] else " (what's inside couldn't be counted — it all goes)") +
+                ". There's no undo: only a backup elsewhere brings it back. Its disks are free afterwards.",
+                "[dim]Only want it off this computer (moving the disks, keeping the data)? Cancel, and use 🧹 Remove "
+                "this pool instead.[/dim]"]
+        if used_by:
+            what.append("[bold yellow]⚠️ In use by:[/bold yellow] " + ", ".join(used_by) +
+                        " — those jobs fail until you change or remove them.")
+        fields: list[dict] = [{"kind": "note", "value": "\n".join(what)}]
+        if users["fstab"]:
+            fields += [{"kind": "note", "value": "fstab entries using this pool:\n" + "\n".join(
+                           f"  {e['spec']} → {e['file']}" for e in users["fstab"])},
+                       {"kind": "checkbox", "id": "fstab", "value": True,
+                        "label": "Disable those fstab entries (so boot doesn't wait for them)"}]
+        if users["snapshots"]:
+            fields += [{"kind": "checkbox", "id": "snaps", "value": True,
+                        "label": "Remove its snapshot schedules too: " + ", ".join(j["name"] for j in users["snapshots"])}]
+        if guards:
+            fields += [{"kind": "note", "value": "[bold red]🛡 PROTECTED: " + "; ".join(guards) + ".[/bold red]"},
+                       {"kind": "checkbox", "id": "override", "value": False,
+                        "label": "Override the protection — I know what's on it and have a backup"}]
+        fields.append({"kind": "input", "id": "confirm", "label": f"Type DESTROY {name} to confirm:", "value": ""})
+
+        def validate(v: dict) -> str | None:
+            if guards and not v.get("override"):
+                return "This pool holds a protected folder — tick the override box if you really mean it."
+            if v.get("confirm", "").strip() != f"DESTROY {name}":
+                return f"Type DESTROY {name} exactly to confirm."
+            return None
+
+        def done(v: dict) -> None:
+            log_activity("ZFS", f"Destroyed pool {name}", "")
+            notes = self._zpool_forget_users(users, v)
+            self.refresh_zfs_tables()
+            self.set_status(f"💥 Pool {name} destroyed — its disks are free to reuse."
+                            + (" " + " ".join(notes) if notes else ""))
+
+        def forced(v: dict) -> None:
+            if self._run_terminal_steps([["sudo", "zpool", "destroy", "-f", name]], f"Forcing the destroy of {name}."):
+                done(v)
+            else:
+                self._result("💥 Destroy pool", False, f"Even the forced destroy of {name} failed — see the "
+                             "terminal output. Its fstab entries and snapshot schedules were left as they are.")
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            # a plain destroy first: it refuses while a program still uses the pool
+            if self._run_terminal_steps([["sudo", "zpool", "destroy", name]],
+                                        f"Destroying ZFS pool {name} — everything on it is erased."):
+                done(v)
+                return
+            self.refresh_zfs_tables()
+            if not any(p["name"] == name for p in self.zfs_pools):
+                done(v)
+                return
+            self.set_status(f"⚠️ {name} wasn't destroyed: it's still in use. Nothing was changed.")
+            self._confirm(f"{name} is still in use", "zpool destroy refused: a program (a shell, a file manager, a "
+                          "container, a share) still uses it — the terminal said which folder. Best: close it and "
+                          "try again. Forcing it erases the pool anyway and cuts that program off.", "Force It",
+                          lambda: forced(v), variant="error")
+        self.push_screen(FormModal(f"💥 Destroy ZFS pool '{name}'", fields, "Destroy Pool", "error", validate), go)
+
+    def _zpool_forget_users(self, users: dict, v: dict) -> list[str]:
+        """A pool that's gone: its fstab entries disabled, its snapshot schedules removed (as ticked)."""
+        notes = []
+        if v.get("fstab") and users["fstab"]:
+            base = read_fstab()
+            if base is None:
+                notes.append("⚠️ fstab not changed: couldn't read /etc/fstab")
+                good, msg = False, ""
+            else:
+                # the entries found again in the file as it is now (line numbers from when this dialog opened
+                # could point at other lines if fstab changed meanwhile)
+                want = {(e["spec"], e["file"]) for e in users["fstab"]}
+                text = base
+                found = [x for x in parse_fstab(base) if (x["spec"], x["file"]) in want and not x["disabled"]]
+                for e in sorted(found, key=lambda x: x["line"], reverse=True):
+                    text = fstab_with(text, None, e["line"], disabled=True)
+                good, msg = apply_fstab(text, base) if found else (True, "")
+        if v.get("fstab") and users["fstab"] and base is not None:
+            notes.append(f"Disabled {len(found)} fstab entr{'y' if len(found) == 1 else 'ies'}."
+                         if good else f"⚠️ fstab not changed: {msg[:200]}")
+        if v.get("snaps") and users["snapshots"]:
+            for j in users["snapshots"]:
+                remove_snapshot_job(j)
+            self.state["snapshot_jobs"] = [j for j in self.state.get("snapshot_jobs", [])
+                                           if j not in users["snapshots"]]
+            save_state(self.state)
+            notes.append(f"Removed {len(users['snapshots'])} snapshot schedule(s).")
+        return notes
 
     def _zfs_unlock(self) -> None:
         """🔓 Unlock encrypted ZFS data after a restart: its passphrase, typed in the terminal (never stored here)."""

@@ -961,7 +961,8 @@ async def test_storage_homes(bm):
         t.clear()
         t.add_row(*["x"] * len(t.columns))
         labels = [lbl for lbl, _f in app._zpool_row_menu()]
-        assert labels[0].startswith("🩺") and labels[1].startswith("📸") and labels[-1].startswith("🧹 Remove")
+        assert labels[0].startswith("🩺") and labels[1].startswith("📸") and labels[-2].startswith("🧹 Remove") \
+            and labels[-1].startswith("💥 Destroy")
         assert any("Replicate" in x for x in labels)
         app.zfs_pools = [{**pool, "health": "DEGRADED"}]
         assert "Replace a disk" in [lbl for lbl, _f in app._zpool_row_menu()][1]      # (sick: repair first)
@@ -1016,6 +1017,63 @@ async def test_zpool_remove_healthy_no_force(bm, monkeypatch):
         app._zpool_remove({"name": "old", "health": "UNAVAIL"})
         got["cb"]({"confirm": "old", "snaps": True})
         assert "zpool export -f" in ran[0][0][-1] and cleaned       # (missing disk: forced, cleanup done)
+
+
+async def test_zpool_destroy_and_stable_names(bm, monkeypatch):
+    """2026.12.10.147: 💥 Destroy a pool — typed "DESTROY <pool>", a plain `zpool destroy` first (refuses while in
+    use; Force only after a typed confirm), cleanup only once it's gone; a pool with missing disks is sent to Remove +
+    Wipe instead (destroy would hang). Disks without a serial number get by-path / by-partuuid names (not /dev/vdb);
+    a pool made with kernel names can switch to stable ones."""
+    links = {"/dev/vdb": ["/dev/disk/by-path/pci-0000:08:00.0"],
+             "/dev/vdb1": ["/dev/disk/by-path/pci-0000:08:00.0-part1", "/dev/disk/by-partuuid/ab-12"],
+             "/dev/sda": ["/dev/disk/by-path/pci-0000:00:17.0-ata-1", "/dev/disk/by-id/ata-DISK_SN1",
+                          "/dev/disk/by-id/wwn-0x5000"]}
+    assert bm.stable_device_path("/dev/vdb", links) == ("/dev/disk/by-path/pci-0000:08:00.0", "by-path")
+    assert bm.stable_device_path("/dev/vdb1", links) == ("/dev/disk/by-partuuid/ab-12", "by-partuuid")
+    assert bm.stable_device_path("/dev/sda", links) == ("/dev/disk/by-id/ata-DISK_SN1", "by-id")
+    assert bm.stable_device_path("/dev/vdz", links) == ("/dev/vdz", "kernel")
+    # a USB / removable drive: never its port name (that follows the port, not the drive)
+    assert bm.stable_device_path("/dev/vdb", links, by_path=False) == ("/dev/vdb", "kernel")
+    assert bm.stable_device_path("/dev/vdb1", links, by_path=False)[1] == "by-partuuid"
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        ran, cleaned, asked, shown = [], [], [], []
+        monkeypatch.setattr(bm, "zpool_users", lambda st, n: {"fstab": [], "snapshots": [{"name": "s"}]})
+        monkeypatch.setattr(bm, "remove_snapshot_job", lambda j: cleaned.append(j))
+        app._prime_sudo = lambda *a, **k: True
+        app.refresh_zfs_tables = lambda: None
+        app._show_text = lambda title, text: shown.append(title)
+        app._zpool_destroy({"name": "gone", "health": "UNAVAIL"})
+        assert shown == ["💥 Destroy gone"] and not ran                  # (missing disks: not destroyed — explained)
+        app._run_terminal_steps = lambda steps, intro="": ran.append(steps) or False
+        app._confirm = lambda title, text, ok, fn, variant="": asked.append((title, variant, fn))
+        app.zfs_pools = [{"name": "tank", "health": "ONLINE"}]
+        got = {}
+        app.push_screen = lambda screen, cb=None: got.update(screen=screen, cb=cb)
+        plan = {"children": ["tank/a"], "snapshots": 3, "counted": True, "mounts": ["/tank", "/tank/a"]}
+        app._zpool_destroy_ask({"name": "tank", "health": "ONLINE", "alloc": "5G"}, plan, [],
+                               {"fstab": [], "snapshots": [{"name": "s"}]}, None)
+        assert got["screen"].validate({"confirm": "tank"}) and got["screen"].validate({"confirm": "DESTROY tank"}) is None
+        got["cb"]({"confirm": "DESTROY tank", "snaps": True})
+        assert ran == [[["sudo", "zpool", "destroy", "tank"]]] and cleaned == []          # refused: nothing cleaned
+        assert asked and asked[0][1] == "error"
+        app._run_terminal_steps = lambda steps, intro="": ran.append(steps) or True
+        asked[0][2]()
+        assert ran[-1] == [["sudo", "zpool", "destroy", "-f", "tank"]] and cleaned        # forced → cleaned up
+        # a pool made with kernel names → switch offered; one with stable names → nothing to do
+        results = []
+        app._result = lambda title, ok, text: results.append(text)
+        monkeypatch.setattr(bm, "_run_quiet", lambda cmd, timeout=0: (0, "\ttank\n\t  mirror-0\n\t    /dev/vdb1  ONLINE 0 0 0\n"))
+        asked.clear()
+        app._confirm = lambda title, text, ok, fn, variant="": asked.append(text)
+        app._zpool_rename_disks("tank")
+        assert asked and "/dev/vdb1" in asked[0]
+        monkeypatch.setattr(bm, "_run_quiet",
+                            lambda cmd, timeout=0: (0, "\ttank\n\t    /dev/disk/by-id/ata-X-part1  ONLINE 0 0 0\n"))
+        app._zpool_rename_disks("tank")
+        assert "already uses stable names" in results[-1]
 
 
 def test_crypt_helpers_and_restore_sources(tmp_path):

@@ -4,6 +4,30 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.147
+
+**ZFS: destroy a pool, and stable disk names everywhere.**
+
+- **💥 Destroy this pool** (Enter on a pool): erases everything on it. It says what goes (datasets, snapshots, the
+  jobs using it, protected folders) and you type `DESTROY <pool>`. A plain `zpool destroy` runs first — it refuses
+  while a program still uses the pool; forcing is offered only after that, with a typed "I agree". fstab entries and
+  snapshot schedules are cleaned up only once it's really gone. A pool whose disks are missing can't be destroyed
+  (the command would hang): you're shown how to remove it and wipe the disks instead. 🧹 Remove now says it keeps
+  the data.
+- **Disks without a serial number (most virtual disks) no longer end up in a pool as /dev/vdb.** They had no
+  /dev/disk/by-id name, so the kernel name was used — and that can point at another disk after a reboot or when a
+  disk is added. They now get /dev/disk/by-path (their port / slot) or, for partitions, /dev/disk/by-partuuid. The
+  pool form lists the exact names it will use and says when a disk has no serial (for a VM: give it one).
+- **🏷 Use stable disk names** (Enter on a pool): a pool made with /dev/sdb-style names is re-imported from
+  /dev/disk/by-id (by-path for disks without a serial). The data isn't touched. Why it matters even though ZFS finds
+  its disks by their own labels: 🩺 Status and 🔁 Replace show those names, so the wrong disk could be pulled.
+- **fstab and drives without a serial number**: "stable name" now uses the filesystem's UUID for them (a port name
+  would mount whatever disk is plugged into that port next). USB / removable drives never get a port name.
+- 🏷 Stable names re-imports encrypted pools with their passphrase asked in the terminal and mounts fstab-mounted
+  datasets again; it only says "done" when the pool really uses the new names.
+- The pool form says plainly that one disk is fine (no redundancy), and how many disks a mirror / RAID-Z1 / Z2 / Z3
+  needs.
+
 ### 2026.12.10.146
 
 **Removing a healthy ZFS pool no longer forces it.** It used `zpool export -f` for every pool, which unmounts the

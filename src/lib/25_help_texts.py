@@ -859,7 +859,14 @@ guided steps as Disks & Partitions.
 📸 **schedule snapshots of it** / see its snapshots · 🔁 **replicate it** to another machine · 🧽 **Scrub now** (reads every block and repairs it from the
 redundant copy) · 🔁 **Replace a disk** (a failing or missing one first; the new disk is checked like when making a
 pool and you type its name to confirm; ZFS then copies the data onto it) · 🧹 Clear error counts (after the cause is
-fixed) · 🗓 the monthly scrub schedule · remove the pool.
+fixed) · 🗓 the monthly scrub schedule · 🏷 **use stable disk names** (a pool made with /dev/sdb-style names is
+re-imported from /dev/disk/by-id — the data isn't touched) · 🧹 **remove** it (detach: the data stays, 📥 Import
+brings it back) · 💥 **destroy** it (erases everything on it; you type DESTROY and its name).
+
+**Disk names**: pools are made with /dev/disk/by-id names (model + serial), which don't change when disks are added
+or reordered. A disk without a serial number (most virtual disks) is named by its port / slot (/dev/disk/by-path) —
+for a VM, give each virtual disk a serial number. One disk is enough for a pool (no redundancy); 2+ disks make a
+mirror, 3+ / 4+ / 5+ RAID-Z1 / Z2 / Z3.
 
 **Enter on a dataset** — 📸 schedule snapshots / see them · 🔁 replicate it · 🛟 **back up its files** (into a new or
 existing restic / Borg / Kopia / tar job) · a volume that's a VM's disk points to Virtual Machines · ✏️ properties ·

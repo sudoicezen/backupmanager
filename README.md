@@ -488,6 +488,30 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.147
+
+**ZFS: destroy a pool, and stable disk names everywhere.**
+
+- **💥 Destroy this pool** (Enter on a pool): erases everything on it. It says what goes (datasets, snapshots, the
+  jobs using it, protected folders) and you type `DESTROY <pool>`. A plain `zpool destroy` runs first — it refuses
+  while a program still uses the pool; forcing is offered only after that, with a typed "I agree". fstab entries and
+  snapshot schedules are cleaned up only once it's really gone. A pool whose disks are missing can't be destroyed
+  (the command would hang): you're shown how to remove it and wipe the disks instead. 🧹 Remove now says it keeps
+  the data.
+- **Disks without a serial number (most virtual disks) no longer end up in a pool as /dev/vdb.** They had no
+  /dev/disk/by-id name, so the kernel name was used — and that can point at another disk after a reboot or when a
+  disk is added. They now get /dev/disk/by-path (their port / slot) or, for partitions, /dev/disk/by-partuuid. The
+  pool form lists the exact names it will use and says when a disk has no serial (for a VM: give it one).
+- **🏷 Use stable disk names** (Enter on a pool): a pool made with /dev/sdb-style names is re-imported from
+  /dev/disk/by-id (by-path for disks without a serial). The data isn't touched. Why it matters even though ZFS finds
+  its disks by their own labels: 🩺 Status and 🔁 Replace show those names, so the wrong disk could be pulled.
+- **fstab and drives without a serial number**: "stable name" now uses the filesystem's UUID for them (a port name
+  would mount whatever disk is plugged into that port next). USB / removable drives never get a port name.
+- 🏷 Stable names re-imports encrypted pools with their passphrase asked in the terminal and mounts fstab-mounted
+  datasets again; it only says "done" when the pool really uses the new names.
+- The pool form says plainly that one disk is fine (no redundancy), and how many disks a mirror / RAID-Z1 / Z2 / Z3
+  needs.
+
 ### 2026.12.10.146
 
 **Removing a healthy ZFS pool no longer forces it.** It used `zpool export -f` for every pool, which unmounts the
@@ -562,23 +586,6 @@ Not changed, on purpose: Kopia's first-run ignore cleanup (Kopia is still untest
 - From review of .142: a certificate check that hangs no longer holds the uptime monitor's run open until systemd
   stops it. It's noted as stuck, and the run ends on time. A certificate that couldn't be read no longer shows an
   old day count. Removing a replication from its row on the own-servers page updates the table straight away.
-
-### 2026.12.10.142
-
-- **Fixed (found in review of .141): a mistyped https address in the uptime monitor could stop every check.**
-  The new certificate check crashed on an address like `https://[fe80::1` before the round was saved, so no monitor
-  was checked or alerted, every minute. If you're on .141 and use the uptime monitor, update. Certificate checks
-  also run only in calm rounds now: no alerts waiting to go out, the site up, and a hard time limit each. "Is
-  down" / "is back" alerts always come first, and a certificate alert can't swallow a pending "is back". An
-  expired certificate shows "EXPIRED" (not "-3 days left"), and the figure is cleared when it's no longer
-  checked.
-- **The last tables get their own row menus** (Enter on a row):
-  - **Own servers & providers:** a replication's actions (run now, show the script, what the other machine
-    needs, remove), a Proxmox Backup job's (run now, script, remove), and a rest-server's (check it answers,
-    details).
-  - **Syncthing:** a folder can be ⏸ paused or ▶ resumed on this computer, or shared with another device; a device
-    opens Syncthing's own page.
-  - **The health monitor:** check now, open an SSH session, or stop watching that host.
 <!-- recent-changes:end -->
 
 ## License

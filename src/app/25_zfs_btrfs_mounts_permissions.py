@@ -16,8 +16,18 @@
                 layouts.append(("RAID-Z2 — survives 2 failed disks", "raidz2"))
             if n >= 5:
                 layouts.append(("RAID-Z3 — survives 3 failed disks", "raidz3"))
+            weak = [x for x in devs if x.get("stable_kind") in ("by-path", "kernel")]
             fields = [
-                {"kind": "note", "value": "Devices: " + ", ".join(x["stable"].rsplit("/", 1)[-1] for x in devs)},
+                {"kind": "note", "value": "The pool will use these names (they don't change when disks are added or "
+                                          "reordered, unlike /dev/sdb or /dev/vdb):\n" +
+                                          "\n".join(f"  {x['stable']}  ({x['path']})" for x in devs)},
+                *([{"kind": "note", "value": "[yellow]⚠️ " + ", ".join(x["path"] for x in weak) + " has no serial "
+                                             "number (usual for virtual disks), so " + (
+                    "it's named by the port / slot it's on — stable as long as it stays there." if all(
+                        x["stable_kind"] == "by-path" for x in weak) else "no stable name exists; the kernel name is "
+                    "used.") + " ZFS still finds its disks by their own labels if names change — this only "
+                    "affects how they're shown. For a VM: give each virtual disk a serial number (libvirt: "
+                    "<serial>…</serial>) and it gets a /dev/disk/by-id name.[/yellow]"}] if weak else []),
                 {"kind": "input", "id": "name", "label": "Pool name:", "value": "tank"},
                 {"kind": "select", "id": "layout", "label": "Layout:", "options": layouts, "value": layouts[0][1]},
                 {"kind": "input", "id": "mp", "label": "Mount it at (blank = /<pool name>):", "value": ""},
@@ -56,8 +66,9 @@
                 self.refresh_disks_page()
 
             self._disk_guarded(d, "🗄 Create a ZFS pool", "[bold red]Erases everything on "
-                               + ("these devices" if n > 1 else "this device") + "[/bold red] and makes a ZFS pool "
-                               "(stable /dev/disk/by-id names are used, so it survives disks being reordered).",
+                               + ("these devices" if n > 1 else "this device") + "[/bold red] and makes a ZFS pool. "
+                               "One disk is fine (no redundancy: a failed disk loses the pool — scrubs still find "
+                               "damage); 2+ make a mirror, 3+ / 4+ / 5+ RAID-Z1 / Z2 / Z3.",
                                fields, "Erase & Create Pool", go, validate_extra=check)
 
         self._disk_extra_devices(d, "🗄 More devices for this pool? (for a mirror or RAID-Z)", with_extra)
@@ -269,13 +280,14 @@
         base = re.sub(r"[^A-Za-z0-9._-]+", "-", pre["label"] or pre["path"].rsplit("/", 1)[-1]).strip("-") or "disk"
         fields = [
             {"kind": "note", "value": "fstab gets a [bold]stable name[/bold] — /dev/zvol/… for ZFS volumes, "
-                                      "/dev/disk/by-id/… for other drives — because names like sda or vdb can "
-                                      "change when a disk is added or removed. The kernel name and size are shown "
-                                      "to help you pick the right one."},
+                                      "/dev/disk/by-id/… for other drives, the filesystem's UUID for a drive without "
+                                      "a serial number — because names like sda or vdb can change when a disk is "
+                                      "added or removed. The kernel name and size are shown to help you pick the "
+                                      "right one."},
             {"kind": "select", "id": "dev", "label": "Drive / partition:", "value": pre["path"],
              "options": [(opt_label(d), d["path"]) for d in cands]},
             {"kind": "select", "id": "refer", "label": "Refer to it in fstab by:", "value": "stable",
-             "options": [("Stable device name (/dev/disk/by-id or /dev/zvol) — recommended", "stable"),
+             "options": [("Stable name (by-id / zvol; no serial number: its UUID) — recommended", "stable"),
                          ("Filesystem UUID (UUID=…) — survives moving the data to another disk", "uuid"),
                          ("Kernel name (/dev/sdX) — not recommended, can change", "kernel")]},
             {"kind": "input", "id": "mp", "label": "Mount point (folder):", "value": f"/mnt/{base}"},
@@ -313,16 +325,24 @@
             d = by_path[v["dev"]]
             mp = os.path.expanduser(v["mp"].strip()).rstrip("/")
             fstype = v["type"].strip() or d["fstype"]
-            spec = {"stable": d["stable"], "uuid": f"UUID={d['uuid']}", "kernel": d["path"]}[v["refer"]]
+            # a drive without a serial number has no by-id name: its port name (by-path) would mount whatever disk is
+            # plugged in there next — its filesystem's UUID is the stable name then
+            weak = d.get("stable_kind") in ("by-path", "kernel") and d["uuid"]
+            spec = {"stable": f"UUID={d['uuid']}" if weak else d["stable"], "uuid": f"UUID={d['uuid']}",
+                    "kernel": d["path"]}[v["refer"]]
             entry = {"spec": spec, "file": mp, "type": fstype,
                      "options": v["options"].strip() or default_mount_options(fstype), "dump": "0",
                      "pass": "2" if fstype in ("ext4", "ext3", "ext2") else "0",
                      "label": f"{d['label'] or d['path'].rsplit('/', 1)[-1]} ({human_size(d['size'])}) — added by backupmanager"}
             notes = [f"{fstab_line(entry)}", "",
                      f"{d['stable']} = {d['path']}, {human_size(d['size'])}, {d['fstype']}"]
-            if v["refer"] == "stable" and d["stable_kind"] == "kernel":
-                notes.append("⚠️ This device has no /dev/disk/by-id name (common for VM disks without a serial "
-                             "number), so the kernel name is used — consider UUID instead.")
+            if v["refer"] == "stable" and weak:
+                notes.append("ℹ️ This drive has no serial number (no /dev/disk/by-id name), so its filesystem's "
+                             "UUID is used.")
+            elif v["refer"] == "stable" and d.get("stable_kind") in ("by-path", "kernel"):
+                notes.append("⚠️ This device has no /dev/disk/by-id name and no UUID, so " + (
+                    "its port name is used — it mounts whatever disk is plugged in there." if d["stable_kind"] ==
+                    "by-path" else "the kernel name is used — it can change."))
             try:
                 if os.path.isdir(mp) and not os.path.ismount(mp) and any(os.scandir(mp)):
                     notes.append(f"⚠️ {mp} isn't empty — its current contents will be hidden while the drive is "

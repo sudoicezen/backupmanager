@@ -22,9 +22,10 @@ MKFS_TYPES: list[tuple[str, str, str]] = [
 
 
 def _device_links() -> dict[str, list[str]]:
-    """real device path → its /dev/zvol/… and /dev/disk/by-id/… names."""
+    """real device path → its /dev/zvol/…, /dev/disk/by-id/… names — and, for a disk without a serial number (most
+    virtual disks), its /dev/disk/by-partuuid/… (partitions) or /dev/disk/by-path/… (the port / slot) names."""
     out: dict[str, list[str]] = {}
-    roots = [Path("/dev/zvol"), Path("/dev/disk/by-id")]
+    roots = [Path("/dev/zvol"), Path("/dev/disk/by-id"), Path("/dev/disk/by-partuuid"), Path("/dev/disk/by-path")]
     for root in roots:
         if not root.is_dir():
             continue
@@ -46,6 +47,10 @@ def _link_rank(link: str) -> tuple:
     name = link.rsplit("/", 1)[-1]
     if link.startswith("/dev/zvol/"):
         return (0, len(link))
+    if link.startswith("/dev/disk/by-partuuid/"):
+        return (6, len(name))               # (only when there's no by-id name: a partition's own id)
+    if link.startswith("/dev/disk/by-path/"):
+        return (7, len(name))               # (last: it stays the same unless the disk moves to another port / slot)
     if name.startswith("dm-name-"):
         return (1, len(name))
     if name.startswith(("dm-uuid-", "lvm-pv-uuid-", "md-uuid-")):
@@ -55,15 +60,20 @@ def _link_rank(link: str) -> tuple:
     return (2, len(name))
 
 
-def stable_device_path(kpath: str, links: dict[str, list[str]] | None = None) -> tuple[str, str]:
+def stable_device_path(kpath: str, links: dict[str, list[str]] | None = None,
+                       by_path: bool = True) -> tuple[str, str]:
     """The name to use in fstab and commands: /dev/zvol/<pool>/<vol> for zvols, /dev/disk/by-id/… for
     everything else. These don't change when disks are added or reordered (sda / vdb can). Returns
-    (path, kind) with kind 'zvol', 'by-id' or 'kernel' (no stable name exists — e.g. a VM disk without a
-    serial number)."""
+    (path, kind) with kind 'zvol', 'by-id', 'by-partuuid', 'by-path' (a disk without a serial number — most virtual
+    disks: named by the port / slot it's on) or 'kernel' (nothing stable exists)."""
     links = links if links is not None else _device_links()
-    cands = sorted(links.get(kpath, []), key=_link_rank)
+    # by_path=False: a USB / removable drive — its port name follows the port, not the drive
+    cands = sorted((x for x in links.get(kpath, []) if by_path or not x.startswith("/dev/disk/by-path/")),
+                   key=_link_rank)
     if cands:
-        return cands[0], ("zvol" if cands[0].startswith("/dev/zvol/") else "by-id")
+        c = cands[0]
+        return c, ("zvol" if c.startswith("/dev/zvol/") else "by-partuuid" if c.startswith("/dev/disk/by-partuuid/")
+                   else "by-path" if c.startswith("/dev/disk/by-path/") else "by-id")
     return kpath, "kernel"
 
 
@@ -103,7 +113,7 @@ def list_block_devices() -> tuple[list[dict], str]:
     flat: list[dict] = []
     seen: set[str] = set()
 
-    def walk(nodes: list[dict], depth: int, parent: str) -> None:
+    def walk(nodes: list[dict], depth: int, parent: str, portable: bool = False) -> None:
         for n in nodes or []:
             kname = n.get("kname") or n.get("name") or ""
             key = f"{kname}|{parent}"
@@ -114,7 +124,8 @@ def list_block_devices() -> tuple[list[dict], str]:
             if kname in swaps and "[SWAP]" not in mps:
                 mps.append("[SWAP]")
             dtype = n.get("type") or ""
-            stable, kind = stable_device_path(kname, links)
+            portable = portable or (n.get("tran") or "") == "usb" or bool(n.get("rm"))
+            stable, kind = stable_device_path(kname, links, by_path=not portable)
             if kname.startswith("/dev/zd"):
                 dtype = "zvol" if dtype == "disk" else dtype
             flat.append({
@@ -125,7 +136,7 @@ def list_block_devices() -> tuple[list[dict], str]:
                 "tran": n.get("tran") or "", "depth": depth, "stable": stable, "stable_kind": kind,
                 "children": [c.get("kname") or c.get("name") for c in n.get("children") or []],
             })
-            walk(n.get("children") or [], depth + 1, kname)
+            walk(n.get("children") or [], depth + 1, kname, portable)
 
     walk(data.get("blockdevices") or [], 0, "")
     # zram / loop / rom devices are never what you want to partition or mount here

@@ -365,6 +365,19 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.105
+Step 10 of the tenth review: the remaining small fixes.
+- **Firewall › Restore Rules over SSH:** the check that the saved rules still let you in is now precise.
+  - It reads only the incoming rules. The `nat` table's INPUT policy, FORWARD and Docker's chains no longer count.
+  - A rule only for other addresses doesn't count either.
+  - It checks the IPv6 rules when your SSH session came in over IPv6.
+- **Sharing over firewalld** with an IPv6 network now writes an IPv6 rule.
+- **Disk health:** a test alert no longer makes a real problem get reported a second time.
+- **Email alerts:** the connection is closed even when the login is refused.
+- **Config backups:** earlier versions of your rclone.conf in file history go along only when you back up your
+  rclone remotes.
+- **Logs, alerts and debug reports:** repository passwords that contain spaces are now hidden too.
+
 ### 2026.12.09.104
 Step 9 of the tenth review: secrets kept off command lines (where `ps` shows them to everyone on the computer).
 - **Your restic jobs:** a repository address with a login in it, or cloud keys, now go to restic through a

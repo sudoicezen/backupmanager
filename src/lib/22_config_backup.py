@@ -553,6 +553,13 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
                       "root": root, "unit": unit, "readable": os.access(p, os.R_OK)}
 
     skip_dirs = {"venv", "bisync-initialized", "__pycache__"}
+    # 🗂 earlier versions of your rclone.conf (its passwords and tokens) go along only when your rclone remotes do
+    try:
+        rc_path = str(rclone_conf or rclone_config_path())
+        rclone_versions = {str(fh_dir() / "v" / v["stored"]) for v in fh_load()["versions"]
+                           if v.get("stored") and v.get("path") in (rc_path, str(rclone_config_path()))}
+    except Exception:  # noqa: BLE001
+        rclone_versions = set()
     if CONFIG_DIR.is_dir():
         for dirpath, dirnames, filenames in os.walk(CONFIG_DIR):
             rel_parts = Path(dirpath).relative_to(CONFIG_DIR).parts
@@ -564,6 +571,8 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
                 cat = {"restic-secrets": "secrets", "kopia": "kopia", "file-history": "history"}.get(top, "app")
                 if top == "" and fn.endswith(".pass"):
                     cat = "secrets"
+                if str(Path(dirpath) / fn) in rclone_versions:
+                    cat = "rclone"
                 add(cat, Path(dirpath) / fn)
 
     add("rclone", rclone_conf or rclone_config_path())
@@ -571,7 +580,7 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
     if fhd.is_dir() and not str(fhd).startswith(str(CONFIG_DIR) + "/"):
         for p in fhd.rglob("*"):
             if not p.name.startswith("restore-") and not p.name.endswith(".tmp"):
-                add("history", p)
+                add("rclone" if str(p) in rclone_versions else "history", p)
 
     unit_patterns = ("rclone-mount-*.service", "rclone-sync.service", "rclone-copy*.service",
                      "rclone-copy*.timer", "*-backup-*.service", "*-backup-*.timer", "rclone-sync-*.service",

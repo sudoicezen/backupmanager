@@ -4268,3 +4268,36 @@ def test_review9_step9_busy_check_reads_private_file(tmp_path):
     cmd = BM.restic_ctx_cmd(ctx, "restore", "latest", "--target", "/t")
     assert BM.repos_of_command({}, ["sh", "-c", " ".join(cmd)]) == {BM._norm_repo(ctx["repo"])}
     assert BM.repos_of_command({}, cmd) == {BM._norm_repo(ctx["repo"])}
+
+
+def test_review9_step10_tier3():
+    """Step 10: the saved-rules SSH check reads only the filter table's incoming rules, for your address and IP
+    version; firewalld rules for IPv6 networks; a disk-health test keeps the last real report; logins with spaces."""
+    nat_only = "*nat\n:INPUT ACCEPT [0:0]\nCOMMIT\n*filter\n:INPUT DROP [0:0]\n-A INPUT -p tcp --dport 80 -j ACCEPT\nCOMMIT\n"
+    assert not BM.backup_allows_ssh(nat_only, ["22"], client="10.0.0.5")
+    other_src = "*filter\n:INPUT DROP [0:0]\n-A INPUT -s 192.168.9.0/24 -p tcp --dport 22 -j ACCEPT\nCOMMIT\n"
+    assert not BM.backup_allows_ssh(other_src, ["22"], client="10.0.0.5")
+    assert BM.backup_allows_ssh(other_src, ["22"], client="192.168.9.7")
+    fwd = "*filter\n:INPUT DROP [0:0]\n-A FORWARD -p tcp --dport 22 -j ACCEPT\nCOMMIT\n"
+    assert not BM.backup_allows_ssh(fwd, ["22"], client="10.0.0.5")
+    drop_first = "*filter\n:INPUT ACCEPT [0:0]\n-A INPUT -p tcp --dport 22 -j DROP\n-A INPUT -p tcp --dport 22 -j ACCEPT\nCOMMIT\n"
+    assert not BM.backup_allows_ssh(drop_first, ["22"], client="10.0.0.5")
+    assert BM.backup_allows_ssh("*filter\n:INPUT ACCEPT [0:0]\nCOMMIT\n", ["22"], client="10.0.0.5")
+    steps = BM.firewall_steps("firewalld", "samba", ["445/tcp"], "fd00::/64")
+    assert 'family="ipv6"' in steps[0][-1]
+    assert 'family="ipv4"' in BM.firewall_steps("firewalld", "samba", ["445/tcp"], "10.0.0.0/24")[0][-1]
+    assert '[ "$SIG" = test ] || echo "$SIG"' in BM.disk_health_script({})
+    u = "rest:https://alex:pa ss word@host:8000/repo"
+    assert BM._no_login(u) == "rest:https://host:8000/repo"
+    assert "pa ss" not in BM._strip_logins("failed: " + u) and "pa ss" not in BM.Redactor()(u)
+
+
+def test_review9_step10_review_cases():
+    """Step 10 review: a port isn't mistaken for a password with spaces; a conditional DROP doesn't decide."""
+    for s in ("Backed up to rest:http://nas:8000 — alert mailed to alex@example.org",
+              "rsync rsync://nas:873 to alex@nas"):
+        assert BM._strip_logins(s) == s
+    assert "nas:8000" in BM.Redactor()('"url": "http://nas:8000", "email": "alex@example.org"')
+    r = ("*filter\n:INPUT DROP [0:0]\n-A INPUT -p tcp -m tcp --dport 22 -m conntrack --ctstate NEW -m recent "
+         "--update --seconds 60 -j DROP\n-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT\nCOMMIT\n")
+    assert BM.backup_allows_ssh(r, ["22"], client="10.0.0.5")

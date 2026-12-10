@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.09.104"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.09.105"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3875,7 +3875,8 @@ _ACT_AREAS = {"mounts": "Mount", "syncs": "Sync job", "restic_jobs": "Restic job
 
 def _strip_logins(text: str) -> str:
     """scheme://user:password@host → scheme://host, anywhere in a text (also inside rest:https://…)."""
-    return re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)[^/@\s]{1,200}@", r"\1", text or "")
+    return re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)(?:[^/@\s:]{0,100}:(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]{1,200}|[^/@\s]{1,200})@", r"\1",
+                  text or "")   # (a password may hold spaces)
 
 
 def log_activity(area: str, what: str, detail: str = "", links: list[dict] | None = None,
@@ -4832,16 +4833,45 @@ def session_ssh_ports(r: dict) -> list[str]:
     return list(dict.fromkeys([*(r.get("ssh_ports") or []), *here]))
 
 
-def backup_allows_ssh(text: str, ports: list[str]) -> bool:
-    """Does a saved rule set (iptables-save / ufw user.rules) let SSH in on one of these ports?"""
+def backup_allows_ssh(text: str, ports: list[str], client: str | None = None) -> bool:
+    """Does a saved rule set (iptables-save / ufw user.rules) let SSH in on one of these ports — for this client
+    address (from SSH_CONNECTION)? Only the filter table's incoming rules count (not nat's INPUT, nor FORWARD or
+    Docker's chains), and a rule only for other addresses doesn't."""
     if not ports:
         return False
+    client = client if client is not None else (os.environ.get("SSH_CONNECTION") or "").split(" ")[0]
     alt = "|".join(map(re.escape, ports))
-    accept = re.compile(rf"--dports? (?:\S*,)?(?:{alt})\b.*-j (?:ACCEPT|ufw-user-limit-accept|ufw-user-limit)")
-    if any(accept.search(ln) for ln in text.splitlines()):
-        return True
-    blocked = re.compile(rf"--dports? (?:\S*,)?(?:{alt})\b.*-j (?:DROP|REJECT)")
-    return bool(re.search(r"^:INPUT ACCEPT", text, re.M)) and not any(blocked.search(ln) for ln in text.splitlines())
+    port_re = re.compile(rf"--dports? (?:\S*,)?(?:{alt})\b")
+    incoming = re.compile(r"^-A (?:INPUT|ufw6?-user-input|ufw6?-user-limit-accept)\s")
+
+    def for_client(ln: str) -> bool:
+        m = re.search(r"(?:^|\s)(!\s+)?-s\s+(\S+)", ln)
+        if not m or not client:
+            return not m or not m.group(1)
+        try:
+            inside = ipaddress.ip_address(client) in ipaddress.ip_network(m.group(2), strict=False)
+        except ValueError:
+            return False
+        return inside != bool(m.group(1))
+
+    table, policy_accept, rules = "filter", False, []
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if ln.startswith("*"):
+            table = ln[1:].strip()
+        elif table == "filter" and ln.startswith(":INPUT "):
+            policy_accept = ln.split()[1:2] == ["ACCEPT"]
+        elif table == "filter" and incoming.match(ln) and port_re.search(ln) and " -p udp" not in ln:
+            rules.append(ln)
+    for ln in rules:   # (in order: the first rule that matches this client decides)
+        if not for_client(ln):
+            continue
+        if re.search(r"-j (?:ACCEPT|ufw6?-user-limit-accept|ufw6?-user-limit)\b", ln):
+            return True
+        if re.search(r"-j (?:DROP|REJECT)\b", ln) and \
+                not re.search(r"-m (?:recent|limit|hashlimit|connlimit|conntrack|state)\b", ln):
+            return False   # (a DROP only under extra conditions — brute-force limits, INVALID packets — doesn't decide)
+    return policy_accept
 
 
 def ssh_port() -> str:
@@ -5134,7 +5164,8 @@ def firewall_steps(kind: str, service: str, ports: list[str], subnet: str = "") 
     if kind == "firewalld":
         if subnet:
             return [["sudo", "firewall-cmd", "--permanent",
-                     f'--add-rich-rule=rule family="ipv4" source address="{subnet}" service name="{service}" accept'],
+                     f'--add-rich-rule=rule family="{"ipv6" if ":" in subnet else "ipv4"}" source address="{subnet}" '
+                     f'service name="{service}" accept'],
                     ["sudo", "firewall-cmd", "--reload"]]
         return [["sudo", "firewall-cmd", "--permanent", f"--add-service={service}"],
                 ["sudo", "firewall-cmd", "--reload"]]
@@ -10146,7 +10177,7 @@ mkdir -p "$LOG_DIR"
 RUN_LOG="$LOG_DIR/{slug}-$(date +%Y-%m-%d_%H-%M-%S).log"
 
 # A rest-server login (rest:http://user:PASSWORD@host/…) never goes into a log or an alert.
-bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):[^/@ ]+@#\\1:***@#g'; }}
+bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/@ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"]*)@#\\1:***@#g'; }}
 
 log_line() {{
     echo "$(date): $1" | bm_hide_pw | tee -a "$RUN_LOG"
@@ -13921,6 +13952,13 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
                       "root": root, "unit": unit, "readable": os.access(p, os.R_OK)}
 
     skip_dirs = {"venv", "bisync-initialized", "__pycache__"}
+    # 🗂 earlier versions of your rclone.conf (its passwords and tokens) go along only when your rclone remotes do
+    try:
+        rc_path = str(rclone_conf or rclone_config_path())
+        rclone_versions = {str(fh_dir() / "v" / v["stored"]) for v in fh_load()["versions"]
+                           if v.get("stored") and v.get("path") in (rc_path, str(rclone_config_path()))}
+    except Exception:  # noqa: BLE001
+        rclone_versions = set()
     if CONFIG_DIR.is_dir():
         for dirpath, dirnames, filenames in os.walk(CONFIG_DIR):
             rel_parts = Path(dirpath).relative_to(CONFIG_DIR).parts
@@ -13932,6 +13970,8 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
                 cat = {"restic-secrets": "secrets", "kopia": "kopia", "file-history": "history"}.get(top, "app")
                 if top == "" and fn.endswith(".pass"):
                     cat = "secrets"
+                if str(Path(dirpath) / fn) in rclone_versions:
+                    cat = "rclone"
                 add(cat, Path(dirpath) / fn)
 
     add("rclone", rclone_conf or rclone_config_path())
@@ -13939,7 +13979,7 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
     if fhd.is_dir() and not str(fhd).startswith(str(CONFIG_DIR) + "/"):
         for p in fhd.rglob("*"):
             if not p.name.startswith("restore-") and not p.name.endswith(".tmp"):
-                add("history", p)
+                add("rclone" if str(p) in rclone_versions else "history", p)
 
     unit_patterns = ("rclone-mount-*.service", "rclone-sync.service", "rclone-copy*.service",
                      "rclone-copy*.timer", "*-backup-*.service", "*-backup-*.timer", "rclone-sync-*.service",
@@ -18446,7 +18486,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
 
 def _no_login(uri: str) -> str:
     """A repository as it may be shown in logs and alerts: rest:https://user:pw@host/x → rest:https://host/x."""
-    return re.sub(r"^((?:[a-z0-9+]+:)?[a-z0-9+]+://)[^/@\s]+@", r"\1", uri or "", flags=re.I)
+    return re.sub(r"^((?:[a-z0-9+]+:)?[a-z0-9+]+://)(?:[^/@\s:]*:(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]+|[^/@\s]+)@", r"\1", uri or "", flags=re.I)
 
 
 def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
@@ -18694,13 +18734,16 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
                 srv = smtplib.SMTP_SSL(cfg["smtp_host"], port, timeout=30, context=tls)
             else:
                 srv = smtplib.SMTP(cfg["smtp_host"], port, timeout=30)
+            try:   # (closed whatever happens: a refused login doesn't leave the connection open)
                 if cfg.get("smtp_security") == "starttls":
                     srv.starttls(context=tls)
-            if cfg.get("smtp_user"):
-                srv.login(cfg["smtp_user"], sec.get("smtp_pass", ""))
-            srv.send_message(m)
-            report["sent"] += 1
-            srv.quit()
+                if cfg.get("smtp_user"):
+                    srv.login(cfg["smtp_user"], sec.get("smtp_pass", ""))
+                srv.send_message(m)
+                report["sent"] += 1
+                srv.quit()
+            finally:
+                srv.close()
         except Exception as e:
             errors.append(f"email: {e}")
     if sec.get("webhook_url"):      # n8n, Home Assistant, Node-RED, Zapier, Make…: plain JSON
@@ -19766,7 +19809,8 @@ SENT=0
 # trying for two days if they can't be reached
 bm_outbox "🩺 Disk health problem on $(hostname)" 15158332 "$TEXT" && SENT=1
 # remembered once it's handed over (not handed over — no outbox yet: tried again tomorrow)
-if [ "$SENT" = 1 ]; then echo "$SIG" > "$STATE/disk-health.sig"; else printf '%s\\n' "${{MSG[@]}}"; exit 1; fi
+# (a test never replaces what was last reported: a real problem isn't sent again because of it)
+if [ "$SENT" = 1 ]; then [ "$SIG" = test ] || echo "$SIG" > "$STATE/disk-health.sig"; else printf '%s\\n' "${{MSG[@]}}"; exit 1; fi
 """
 
 
@@ -28379,7 +28423,7 @@ class Redactor:
         t = re.sub(r"(\brclone\s+config\s+(?:create|update)\b[^\n]{0,300}?\s(?:pass|password2?|client_secret|token|key)\s+)"
                    r"(\S+)", r"\1<hidden>", t)
         # user:password@ in any address (https, rest, postgres, mailtos, smb…)
-        t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{1,64}):([^@\s]{1,200})@", r"\1<login>@", t)
+        t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{1,64}):([^@\s]{1,200}|(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]{1,200})@", r"\1<login>@", t)   # (spaces too)
         # a user name alone in an address (sftp://bob@nas, rest:https://bob@host:8000/)
         t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@<]{1,64})@", r"\1<login>@", t)
         # "NAME=value with spaces" in quotes (systemd Environment=, docker -e): the value up to the closing quote
@@ -45283,9 +45327,14 @@ class BackupManagerApp(App):
                        {"kind": "checkbox", "id": "agree_ssh", "value": False,
                         "label": "I understand — I may lose this SSH session"}]
 
+        v6 = ":" in (os.environ.get("SSH_CONNECTION") or "").split(" ")[0]   # (this session came in over IPv6)
+
         def saved_text(v: dict) -> str:
             d = Path(v["dir"])
-            files = [d / "iptables.rules"] if v["what"] != "ufw" else list((d / "ufw").glob("*user*.rules"))
+            if v["what"] != "ufw":
+                files = [d / ("ip6tables.rules" if v6 else "iptables.rules")]
+            else:
+                files = [f for f in (d / "ufw").glob("*user*.rules") if ("user6" in f.name) == v6]
             try:
                 return "\n".join(f.read_text(errors="replace") for f in files if f.exists())
             except OSError:

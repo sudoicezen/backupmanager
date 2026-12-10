@@ -137,7 +137,8 @@ SENT=0
 # trying for two days if they can't be reached
 bm_outbox "🩺 Disk health problem on $(hostname)" 15158332 "$TEXT" && SENT=1
 # remembered once it's handed over (not handed over — no outbox yet: tried again tomorrow)
-if [ "$SENT" = 1 ]; then echo "$SIG" > "$STATE/disk-health.sig"; else printf '%s\\n' "${{MSG[@]}}"; exit 1; fi
+# (a test never replaces what was last reported: a real problem isn't sent again because of it)
+if [ "$SENT" = 1 ]; then [ "$SIG" = test ] || echo "$SIG" > "$STATE/disk-health.sig"; else printf '%s\\n' "${{MSG[@]}}"; exit 1; fi
 """
 
 

@@ -137,7 +137,7 @@ mkdir -p "$LOG_DIR"
 RUN_LOG="$LOG_DIR/{slug}-$(date +%Y-%m-%d_%H-%M-%S).log"
 
 # A rest-server login (rest:http://user:PASSWORD@host/…) never goes into a log or an alert.
-bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):[^/@ ]+@#\\1:***@#g'; }}
+bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/@ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"]*)@#\\1:***@#g'; }}
 
 log_line() {{
     echo "$(date): $1" | bm_hide_pw | tee -a "$RUN_LOG"

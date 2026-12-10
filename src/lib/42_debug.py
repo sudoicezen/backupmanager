@@ -209,7 +209,7 @@ class Redactor:
         t = re.sub(r"(\brclone\s+config\s+(?:create|update)\b[^\n]{0,300}?\s(?:pass|password2?|client_secret|token|key)\s+)"
                    r"(\S+)", r"\1<hidden>", t)
         # user:password@ in any address (https, rest, postgres, mailtos, smb…)
-        t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{1,64}):([^@\s]{1,200})@", r"\1<login>@", t)
+        t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{1,64}):([^@\s]{1,200}|(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]{1,200})@", r"\1<login>@", t)   # (spaces too)
         # a user name alone in an address (sftp://bob@nas, rest:https://bob@host:8000/)
         t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@<]{1,64})@", r"\1<login>@", t)
         # "NAME=value with spaces" in quotes (systemd Environment=, docker -e): the value up to the closing quote

@@ -1108,9 +1108,14 @@
                        {"kind": "checkbox", "id": "agree_ssh", "value": False,
                         "label": "I understand — I may lose this SSH session"}]
 
+        v6 = ":" in (os.environ.get("SSH_CONNECTION") or "").split(" ")[0]   # (this session came in over IPv6)
+
         def saved_text(v: dict) -> str:
             d = Path(v["dir"])
-            files = [d / "iptables.rules"] if v["what"] != "ufw" else list((d / "ufw").glob("*user*.rules"))
+            if v["what"] != "ufw":
+                files = [d / ("ip6tables.rules" if v6 else "iptables.rules")]
+            else:
+                files = [f for f in (d / "ufw").glob("*user*.rules") if ("user6" in f.name) == v6]
             try:
                 return "\n".join(f.read_text(errors="replace") for f in files if f.exists())
             except OSError:

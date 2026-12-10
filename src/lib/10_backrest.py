@@ -796,7 +796,8 @@ _ACT_AREAS = {"mounts": "Mount", "syncs": "Sync job", "restic_jobs": "Restic job
 
 def _strip_logins(text: str) -> str:
     """scheme://user:password@host → scheme://host, anywhere in a text (also inside rest:https://…)."""
-    return re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)[^/@\s]{1,200}@", r"\1", text or "")
+    return re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)(?:[^/@\s:]{0,100}:(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]{1,200}|[^/@\s]{1,200})@", r"\1",
+                  text or "")   # (a password may hold spaces)
 
 
 def log_activity(area: str, what: str, detail: str = "", links: list[dict] | None = None,

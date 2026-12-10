@@ -174,13 +174,16 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
                 srv = smtplib.SMTP_SSL(cfg["smtp_host"], port, timeout=30, context=tls)
             else:
                 srv = smtplib.SMTP(cfg["smtp_host"], port, timeout=30)
+            try:   # (closed whatever happens: a refused login doesn't leave the connection open)
                 if cfg.get("smtp_security") == "starttls":
                     srv.starttls(context=tls)
-            if cfg.get("smtp_user"):
-                srv.login(cfg["smtp_user"], sec.get("smtp_pass", ""))
-            srv.send_message(m)
-            report["sent"] += 1
-            srv.quit()
+                if cfg.get("smtp_user"):
+                    srv.login(cfg["smtp_user"], sec.get("smtp_pass", ""))
+                srv.send_message(m)
+                report["sent"] += 1
+                srv.quit()
+            finally:
+                srv.close()
         except Exception as e:
             errors.append(f"email: {e}")
     if sec.get("webhook_url"):      # n8n, Home Assistant, Node-RED, Zapier, Make…: plain JSON

@@ -143,16 +143,45 @@ def session_ssh_ports(r: dict) -> list[str]:
     return list(dict.fromkeys([*(r.get("ssh_ports") or []), *here]))
 
 
-def backup_allows_ssh(text: str, ports: list[str]) -> bool:
-    """Does a saved rule set (iptables-save / ufw user.rules) let SSH in on one of these ports?"""
+def backup_allows_ssh(text: str, ports: list[str], client: str | None = None) -> bool:
+    """Does a saved rule set (iptables-save / ufw user.rules) let SSH in on one of these ports — for this client
+    address (from SSH_CONNECTION)? Only the filter table's incoming rules count (not nat's INPUT, nor FORWARD or
+    Docker's chains), and a rule only for other addresses doesn't."""
     if not ports:
         return False
+    client = client if client is not None else (os.environ.get("SSH_CONNECTION") or "").split(" ")[0]
     alt = "|".join(map(re.escape, ports))
-    accept = re.compile(rf"--dports? (?:\S*,)?(?:{alt})\b.*-j (?:ACCEPT|ufw-user-limit-accept|ufw-user-limit)")
-    if any(accept.search(ln) for ln in text.splitlines()):
-        return True
-    blocked = re.compile(rf"--dports? (?:\S*,)?(?:{alt})\b.*-j (?:DROP|REJECT)")
-    return bool(re.search(r"^:INPUT ACCEPT", text, re.M)) and not any(blocked.search(ln) for ln in text.splitlines())
+    port_re = re.compile(rf"--dports? (?:\S*,)?(?:{alt})\b")
+    incoming = re.compile(r"^-A (?:INPUT|ufw6?-user-input|ufw6?-user-limit-accept)\s")
+
+    def for_client(ln: str) -> bool:
+        m = re.search(r"(?:^|\s)(!\s+)?-s\s+(\S+)", ln)
+        if not m or not client:
+            return not m or not m.group(1)
+        try:
+            inside = ipaddress.ip_address(client) in ipaddress.ip_network(m.group(2), strict=False)
+        except ValueError:
+            return False
+        return inside != bool(m.group(1))
+
+    table, policy_accept, rules = "filter", False, []
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if ln.startswith("*"):
+            table = ln[1:].strip()
+        elif table == "filter" and ln.startswith(":INPUT "):
+            policy_accept = ln.split()[1:2] == ["ACCEPT"]
+        elif table == "filter" and incoming.match(ln) and port_re.search(ln) and " -p udp" not in ln:
+            rules.append(ln)
+    for ln in rules:   # (in order: the first rule that matches this client decides)
+        if not for_client(ln):
+            continue
+        if re.search(r"-j (?:ACCEPT|ufw6?-user-limit-accept|ufw6?-user-limit)\b", ln):
+            return True
+        if re.search(r"-j (?:DROP|REJECT)\b", ln) and \
+                not re.search(r"-m (?:recent|limit|hashlimit|connlimit|conntrack|state)\b", ln):
+            return False   # (a DROP only under extra conditions — brute-force limits, INVALID packets — doesn't decide)
+    return policy_accept
 
 
 def ssh_port() -> str:
@@ -445,7 +474,8 @@ def firewall_steps(kind: str, service: str, ports: list[str], subnet: str = "") 
     if kind == "firewalld":
         if subnet:
             return [["sudo", "firewall-cmd", "--permanent",
-                     f'--add-rich-rule=rule family="ipv4" source address="{subnet}" service name="{service}" accept'],
+                     f'--add-rich-rule=rule family="{"ipv6" if ":" in subnet else "ipv4"}" source address="{subnet}" '
+                     f'service name="{service}" accept'],
                     ["sudo", "firewall-cmd", "--reload"]]
         return [["sudo", "firewall-cmd", "--permanent", f"--add-service={service}"],
                 ["sudo", "firewall-cmd", "--reload"]]

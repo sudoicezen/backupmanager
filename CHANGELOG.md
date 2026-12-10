@@ -4,6 +4,19 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.137
+
+- **Borg: 📤 Export the repository key** (Enter on a Borg job › ⚙ Settings › 🔑 Password & keys). Borg keeps its
+  encryption key inside the repository. If that part of the repository is ever damaged, the backups can't be
+  opened, even with the right password. The export saves a paper copy (`borg key export --paper`) as a file only you
+  can read. Print it or put it in your password manager, somewhere other than this computer and the backup drive.
+  The key is protected by your password, so it's useless to anyone without it.
+- The Setup Doctor reminds you (ℹ️) for each Borg job that has backed up but whose key was never exported.
+- From review: each destination of a job has its own key, so its own file, and the reminder stays until each is
+  exported (a destination that moved counts as not exported). Changing the password brings the reminder back,
+  because the old export needs the old password. The file is always private, even if one with that name existed.
+  An unencrypted repository says it has no key, instead of failing.
+
 ### 2026.12.10.136
 
 - **Tiered snapshot rotation for ZFS and Btrfs schedules.** A schedule can now keep the newest snapshot of each of

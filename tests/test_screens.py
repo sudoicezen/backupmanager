@@ -5461,6 +5461,47 @@ def test_snapshot_tiered_rotation(tmp_path):
         assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0, fs
 
 
+async def test_borg_key_export(bm, tmp_path, monkeypatch):
+    """2026.12.10.137: Borg keeps its key inside the repository — 📤 Export the repository key saves a paper copy
+    (private file), remembers it, and the Doctor's reminder goes away. Checked with the real borg."""
+    import os
+    import shutil
+    import stat as _st
+    import subprocess
+    import pytest
+    if not shutil.which("borg"):
+        pytest.skip("borg isn't installed")
+    repo, pw = tmp_path / "repo", tmp_path / "pw"
+    pw.write_text("test-only-pass")
+    env = {**os.environ, "BORG_REPO": str(repo), "BORG_PASSCOMMAND": f"cat {pw}", "BORG_BASE_DIR": str(tmp_path / "b")}
+    assert subprocess.run(["borg", "init", "--encryption=repokey-blake2"], env=env, capture_output=True).returncode == 0
+    job = {"name": "docs", "engine": "borg", "repo": str(repo), "password_file": str(pw), "source": "/srv"}
+    monkeypatch.setattr(bm, "last_backup_results", lambda k, j: {"last_success": 1})
+    assert any("has no copy outside" in r["problem"] for r in bm.doctor_checks({"backup_jobs": [job]}))
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.state["backup_jobs"] = [job]
+        monkeypatch.setattr(app, "_engine_ctx", lambda e, j, i=1: {"repo": str(repo), "envd": {
+            "BORG_REPO": str(repo), "BORG_PASSCOMMAND": f"cat {pw}", "BORG_BASE_DIR": str(tmp_path / "b")}})
+        app._borg_key_export(job)
+        for _ in range(60):
+            await pilot.pause(0.1)
+            if job.get("key_exported"):
+                break
+        await close_popups(app, pilot)
+    saved = list(bm.Path.home().glob("backupmanager-borg-key-docs-*.txt"))
+    assert saved and "BORG PAPER KEY" in saved[0].read_text()
+    assert _st.S_IMODE(saved[0].stat().st_mode) == 0o600
+    assert not any("has no copy outside" in r["problem"] for r in bm.doctor_checks({"backup_jobs": [job]}))
+    # review: per destination (a second one still needs its own export); a moved destination counts as not exported
+    two = {**job, "extra_repos": [{"repo": str(tmp_path / "repo2"), "password_file": str(pw)}]}
+    assert any("repo2" in r["problem"] for r in bm.doctor_checks({"backup_jobs": [two]}))
+    moved = {**job, "repo": str(tmp_path / "elsewhere")}
+    assert any("has no copy outside" in r["problem"] for r in bm.doctor_checks({"backup_jobs": [moved]}))
+
+
 def test_review11_secrets_group():
     """Review 11 #7A/#19/#20: secret files go under 🔒 passwords in config backups (never the private run files);
     passwords holding @ or spaces are hidden everywhere; redactor gaps closed without eating normal text."""

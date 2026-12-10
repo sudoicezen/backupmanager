@@ -488,6 +488,19 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.137
+
+- **Borg: 📤 Export the repository key** (Enter on a Borg job › ⚙ Settings › 🔑 Password & keys). Borg keeps its
+  encryption key inside the repository. If that part of the repository is ever damaged, the backups can't be
+  opened, even with the right password. The export saves a paper copy (`borg key export --paper`) as a file only you
+  can read. Print it or put it in your password manager, somewhere other than this computer and the backup drive.
+  The key is protected by your password, so it's useless to anyone without it.
+- The Setup Doctor reminds you (ℹ️) for each Borg job that has backed up but whose key was never exported.
+- From review: each destination of a job has its own key, so its own file, and the reminder stays until each is
+  exported (a destination that moved counts as not exported). Changing the password brings the reminder back,
+  because the old export needs the old password. The file is always private, even if one with that name existed.
+  An unencrypted repository says it has no key, instead of failing.
+
 ### 2026.12.10.136
 
 - **Tiered snapshot rotation for ZFS and Btrfs schedules.** A schedule can now keep the newest snapshot of each of
@@ -560,28 +573,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   replaced right now), and a pool with a number for a name isn't mistaken for a disk. A disk that isn't mirrored
   is marked so: if it failed, the screen says its data can only come from a backup. A failed replace says the new
   disk may already have been erased.
-
-### 2026.12.10.132
-
-- **The old fix-ups that patched job scripts from older versions are gone.** That's seven of them (alert hooks,
-  pre-backup steps, progress lines, message levels, stale-lock handling, unlock limits, Backrest message types),
-  about 180 lines that ran at every start. Today's code writes everything they used to add.
-- **Settings from an older version** (from before 2026.12.10.130, the "bridge-1" release kept in git) are asked
-  once: "rewrite your job files with this version?" Your jobs, settings and backups stay exactly as they are; a
-  file you edited by hand is kept as a copy next to it. Only when every file was written cleanly are the settings
-  marked as up to date. If one failed, or root jobs needed a sudo password you didn't give, the Setup Doctor keeps a
-  ⚠️ with the same button until it's done. The same question comes after restoring an old config backup.
-- *Why rewriting instead of downloading the bridge version first, as first planned:* writing the files fresh with
-  today's code covers everything the old patches did, and more, without a download or a second program to run.
-- *What stays on purpose:* the conversions of old settings (alert channels, the old single sync service, old
-  mount names, plugin and SSH-hardening settings). They change settings, not scripts. The old single sync service
-  matters most: a rewrite alone would leave it running next to the new per-job syncs, and files would be synced
-  twice.
-- Rewriting all job files now reports every script it couldn't write (as a ⚠️ line) instead of only counting the
-  ones it could.
-- From review: settings that were unreadable and replaced, while old job scripts are still on disk, aren't marked
-  up to date. A pre-backup-steps file that couldn't be written counts as a failure. The question says that
-  running real-time syncs restart. Demo mode doesn't show the reminder.
 <!-- recent-changes:end -->
 
 ## License

@@ -1025,7 +1025,12 @@
                 self._diff_backups(*made)
                 return
             if bid == "__pw" and made:
-                self._change_repo_password(*made)
+                if made[0] == "borg":
+                    self._menu_fns(f"🔑 {made[1]['name']}: password & key", [
+                        ("🔑 Change the password…", lambda: self._change_repo_password(*made)),
+                        ("📤 Export the repository key (keep a copy elsewhere)…", lambda: self._borg_key_export(made[1]))])
+                else:
+                    self._change_repo_password(*made)
                 return
             if bid.startswith("__rc:"):
                 self._rclone_row_action(bid[5:])

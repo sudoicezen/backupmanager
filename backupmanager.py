@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.136"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.137"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -30299,6 +30299,14 @@ def doctor_checks(state: dict) -> list[dict]:
         out.append({"sev": "⚠️", "job": "Everything", "problem": "job files written by an older backupmanager — fixes "
                     "since then don't reach them", "fix": "Rewrite All Job Files (your jobs and backups stay as they "
                     "are)", "kind": "all", "ref": {}, "action": "rewrite-all"})
+    for j in state.get("backup_jobs", []):
+        marks = j.get("key_exported") if isinstance(j.get("key_exported"), dict) else {}
+        missing = [r["repo"] for i, r in enumerate(restic_repos(j), 1) if not r.get("disabled") and
+                   (marks.get(str(i)) or {}).get("repo") != r["repo"]] if j.get("engine") == "borg" else []
+        if missing and (last_backup_results("borg", j) or {}).get("last_success"):
+            add("ℹ️", "borg", j, f"the key of {', '.join(missing)} has no copy outside the repository — if that part "
+                "of the repository is damaged, the backups can't be opened even with the right password",
+                "Enter on the job › ⚙ Settings › 🔑 Password & keys › 📤 Export the repository key", "")
     seen = set()
     for kind, job in unchecked:
         if id(job) not in seen:
@@ -41826,6 +41834,60 @@ class BackupManagerApp(App):
         self.call_from_thread(self._show_text, "🔍 What changed", head + (body or "No differences."))
 
     # ----- 🔑 change a repository's password -----
+    def _borg_key_export(self, job: dict) -> None:
+        """Borg keeps its key inside the repository: if that part is damaged, the backups can't be opened even with
+        the right password. A copy elsewhere (it's protected by the password) prevents that."""
+        def go(idx: int) -> None:
+            ctx = self._engine_ctx("borg", job, idx)
+            repo = ctx["repo"]
+            self.set_status(f"⏳ Exporting the key of {repo}…")
+
+            def work() -> None:
+                env = {**os.environ, **ctx["envd"]}
+                try:
+                    r = subprocess.run(["borg", "key", "export", "--paper", "::"], capture_output=True, text=True,
+                                       timeout=120, env=env)
+                    out, rc = (r.stdout or r.stderr), r.returncode
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    out, rc = str(e), 1
+                self.call_from_thread(done, rc, out, repo, idx)
+            self.run_worker(work, thread=True, group="borg-key")
+
+        def done(rc: int, out: str, repo: str, idx: int) -> None:
+            marks = job.get("key_exported") if isinstance(job.get("key_exported"), dict) else {}
+            if rc != 0 and "unencrypted" in out.lower():
+                marks[str(idx)] = {"repo": repo, "unencrypted": True}
+                job["key_exported"] = marks
+                save_state(self.state)
+                self._result("📤 Borg key", True, f"{repo} isn't encrypted, so it has no key to export.")
+                return
+            if rc != 0:
+                self._result("📤 Borg key", False, Redactor()(out.strip()[-600:]))
+                return
+            many = len(restic_repos(job)) > 1
+            path = Path.home() / (f"backupmanager-borg-key-{job['name']}" + (f"-{idx}" if many else "") +
+                                  f"-{time.strftime('%Y-%m-%d')}.txt")
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                os.fchmod(fd, 0o600)               # (an existing file keeps its old mode otherwise)
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(f"Borg repository key for {repo} (job {job['name']}), exported "
+                             f"{time.strftime('%Y-%m-%d')}.\nRestore it with:  borg key import --paper <repository>\n"
+                             "It's protected by the repository password — keep both, apart.\n\n" + out)
+            except OSError as e:
+                self._result("📤 Borg key", False, f"Couldn't save it: {e}")
+                return
+            marks[str(idx)] = {"repo": repo, "date": time.strftime("%Y-%m-%d")}
+            job["key_exported"] = marks
+            save_state(self.state)
+            log_activity("Backup", f"Exported the Borg key of {job['name']}", str(path))
+            self._result("📤 Borg key", True,
+                         f"Saved to {path} (only you can read it).\n\nPrint it or put it in your password manager, "
+                         "and keep it somewhere other than this computer and the backup drive. If the repository's "
+                         "own copy of the key is ever damaged, 'borg key import --paper' with this text and your "
+                         "password opens the backups again.")
+        self._pick_restic_repo(job, "Export the key of which repository?", go)
+
     def _change_repo_password(self, kind: str, job: dict) -> None:
         if kind not in ("restic", "borg", "kopia", "backrest"):
             self._result("🔑 Change password", False, "This works for restic, borg, kopia and Backrest jobs.")
@@ -41922,6 +41984,8 @@ class BackupManagerApp(App):
                 env2.pop("BORG_PASSCOMMAND", None)
                 ok = subprocess.run(["borg", "info", ctx["repo"]], capture_output=True, env=env2, timeout=600).returncode == 0
                 log.append("✅ passphrase changed" + (" and tested" if ok else " (⚠️ the test with it failed)"))
+                if isinstance(job.get("key_exported"), dict):      # an exported key needs the OLD password now
+                    job["key_exported"].pop(str(idx), None)
             else:
                 ctx = self._engine_ctx("kopia", job, idx)
                 # the new password through the environment (KOPIA_NEW_PASSWORD), never on the command line
@@ -53043,7 +53107,12 @@ class BackupManagerApp(App):
                 self._diff_backups(*made)
                 return
             if bid == "__pw" and made:
-                self._change_repo_password(*made)
+                if made[0] == "borg":
+                    self._menu_fns(f"🔑 {made[1]['name']}: password & key", [
+                        ("🔑 Change the password…", lambda: self._change_repo_password(*made)),
+                        ("📤 Export the repository key (keep a copy elsewhere)…", lambda: self._borg_key_export(made[1]))])
+                else:
+                    self._change_repo_password(*made)
                 return
             if bid.startswith("__rc:"):
                 self._rclone_row_action(bid[5:])

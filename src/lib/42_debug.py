@@ -1181,6 +1181,14 @@ def doctor_checks(state: dict) -> list[dict]:
         out.append({"sev": "⚠️", "job": "Everything", "problem": "job files written by an older backupmanager — fixes "
                     "since then don't reach them", "fix": "Rewrite All Job Files (your jobs and backups stay as they "
                     "are)", "kind": "all", "ref": {}, "action": "rewrite-all"})
+    for j in state.get("backup_jobs", []):
+        marks = j.get("key_exported") if isinstance(j.get("key_exported"), dict) else {}
+        missing = [r["repo"] for i, r in enumerate(restic_repos(j), 1) if not r.get("disabled") and
+                   (marks.get(str(i)) or {}).get("repo") != r["repo"]] if j.get("engine") == "borg" else []
+        if missing and (last_backup_results("borg", j) or {}).get("last_success"):
+            add("ℹ️", "borg", j, f"the key of {', '.join(missing)} has no copy outside the repository — if that part "
+                "of the repository is damaged, the backups can't be opened even with the right password",
+                "Enter on the job › ⚙ Settings › 🔑 Password & keys › 📤 Export the repository key", "")
     seen = set()
     for kind, job in unchecked:
         if id(job) not in seen:

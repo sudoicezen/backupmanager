@@ -167,12 +167,17 @@ def demo_answer(cmd) -> tuple[int, str]:
     if p == "ping":
         return 0, "rtt min/avg/max/mdev = 0.4/0.6/0.9/0.1 ms\n"
     if p == "lsblk":
+        if "-b" in rest:     # sizes in bytes, as numbers (the Disks page asks for those)
+            tb = 1000 ** 4
+            sz = {"1.8T": int(1.8 * tb), "8T": 8 * tb, "4T": 4 * tb}
+        else:
+            sz = {}
         return 0, json.dumps({"blockdevices": [
-            {"name": "nvme0n1", "size": "1.8T", "type": "disk", "model": "Samsung 990 Pro", "mountpoints": [None],
-             "children": [{"name": "nvme0n1p2", "size": "1.8T", "type": "part", "mountpoints": ["/"], "fstype": "ext4"}]},
-            {"name": "sda", "size": "8T", "type": "disk", "model": "WDC WD80EFZZ", "mountpoints": [None], "fstype": "zfs_member"},
-            {"name": "sdb", "size": "8T", "type": "disk", "model": "WDC WD80EFZZ", "mountpoints": [None], "fstype": "zfs_member"},
-            {"name": "sdc", "size": "4T", "type": "disk", "model": "Seagate Expansion", "tran": "usb",
+            {"name": "nvme0n1", "size": sz.get("1.8T", "1.8T"), "type": "disk", "model": "Samsung 990 Pro", "mountpoints": [None],
+             "children": [{"name": "nvme0n1p2", "size": sz.get("1.8T", "1.8T"), "type": "part", "mountpoints": ["/"], "fstype": "ext4"}]},
+            {"name": "sda", "size": sz.get("8T", "8T"), "type": "disk", "model": "WDC WD80EFZZ", "mountpoints": [None], "fstype": "zfs_member"},
+            {"name": "sdb", "size": sz.get("8T", "8T"), "type": "disk", "model": "WDC WD80EFZZ", "mountpoints": [None], "fstype": "zfs_member"},
+            {"name": "sdc", "size": sz.get("4T", "4T"), "type": "disk", "model": "Seagate Expansion", "tran": "usb",
              "mountpoints": ["/mnt/usb-backup"], "fstype": "ext4"}]})
     return 0, ""
 

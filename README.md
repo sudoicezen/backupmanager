@@ -488,6 +488,29 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.122
+
+- **Menus, step 3: long menus are grouped.** A backup job's own menu (restic, Borg, Kopia, tar: about 25
+  entries) now keeps what you do most at the top: back up now, restore, look at snapshots, progress, what
+  changed, edit, remove. The rest opens in three sub-menus: **⚙ Settings ›** (destinations, password & keys, timer,
+  limits, rename), **🛠 Upkeep & repository ›** (restore drill, repository check, unlock, prune, repair) and
+  **… More ›** (.sync markers, what the job made, copy to another computer). *Why restore stays at the top:*
+  getting files back is why backups exist, so it should never be hidden in a sub-menu.
+- **The restic page and WireGuard follow the menu rule now.** ≡ Actions is whole-page only (add, find, import,
+  measure sizes, restore deleted…). A WireGuard tunnel's own menu has up / down, start at boot, status, config,
+  add a device, deploy, routing, take over and remove. A device's menu has remove. Before, a device row's menu
+  offered "Remove Tunnel".
+- The monthly scrub timer (Disk Health › a pool's menu) is now written by one tested function. It finds `zpool`
+  where your system keeps it (it assumed `/sbin`), and a Btrfs mount point with a `%` in its name no longer breaks
+  the unit.
+- "🔁 Backrest Plan: Switch to Real Paths…" is in a migrated Backrest job's own menu now. Before, from ≡ Actions it
+  worked on whichever job row happened to be highlighted.
+- A row's menu title names the item, not its status mark (All Backups showed "≡ ✅").
+- Demo mode: the Disks page no longer fails. The pretend drive list gave sizes as "1.8T" where the page asks for
+  bytes.
+- Fixed: .120 kept "🛠 Take Over Management" in ≡ Actions as a whole-page action, but it works on the highlighted
+  tunnel. It's in the tunnel's menu now.
+
 ### 2026.12.10.121
 
 - **Menus, step 2: pages with two tables.** On ZFS (pools + datasets), Btrfs, ZFS / Btrfs snapshots (snapshots +
@@ -555,15 +578,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
 - *Why this and not deleting it:* the firewall helper protects you while you open ports for sharing or SSH, so it
   stays available. But most people never need it, and it shouldn't be in the code everyone runs. Sharing pages
   still open their own ports without the module: those few helpers stay in the main file.
-
-### 2026.12.10.117
-
-- **What the app is for, written down.** The README now says what's at its heart: backups, getting files back,
-  syncing, snapshots and alerts, plus what keeps them trustworthy. Everything else is an optional extra.
-- **A rule for new features:** a new feature has to make backing up or restoring safer or easier, or replace
-  something that's already there. *Why:* every review so far found its risks in parts far from backups (firewall,
-  disk tools, VMs). Each part has to be kept safe for as long as it exists, so a smaller core is safer for your
-  data. Next, those non-core pages become optional modules, off unless you turn them on. Nothing is deleted.
 <!-- recent-changes:end -->
 
 ## License

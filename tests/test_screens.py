@@ -1770,6 +1770,63 @@ async def test_repositories_table(bm, tmp_path):
         assert any("Password & keys" in x for x in labels)
 
 
+async def test_long_row_menu_is_grouped(bm, tmp_path):
+    """Menus step 3 (2026.12.10.122): a backup job's own menu (~25 entries) keeps run / look / remove at the top;
+    settings, upkeep and the rest open as sub-menus. The restic page's ≡ Actions is whole-page only."""
+    pw = tmp_path / "p"
+    pw.write_text("x\n")
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.5)
+        await close_popups(app, pilot)
+        app.state["restic_jobs"] = [{"name": "rj", "source": str(tmp_path), "sources": [str(tmp_path)],
+                                     "repo": str(tmp_path / "r1"), "password_file": str(pw)}]
+        app._switch_to_view("view-restic")
+        app.refresh_all()
+        await pilot.pause(0.5)
+        app.query_one("#restic-table").move_cursor(row=0)
+        app._open_actions_menu("view-restic", title="≡ rj", extra=[("📋 Copy this row", "__copyrow__")],
+                               table_id="restic-table")
+        await pilot.pause(0.2)
+        top = app.screen.items
+        vals = [v for _l, v in top]
+        print("TOP", [l for l, _v in top])
+        assert len(top) <= 16, [l for l, _v in top]
+        assert "btn-run-restic" in vals and "btn-del-restic" in vals and "btn-restic-restore" in vals
+        assert "__grp:change" in vals
+        app.screen.dismiss("__grp:change")
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, bm.ActionMenuModal)
+        sub = [v for _l, v in app.screen.items]
+        print("SETTINGS", [l for l, _v in app.screen.items])
+        assert "btn-edit-restic" in sub or "btn-restic-key" in sub
+        await close_popups(app, pilot)
+        for g in ("maint", "more"):
+            app._open_actions_menu("view-restic", title="≡ rj", table_id="restic-table")
+            await pilot.pause(0.2)
+            app.screen.dismiss(f"__grp:{g}")
+            await pilot.pause(0.3)
+            print(g.upper(), [l for l, _v in app.screen.items])
+            await close_popups(app, pilot)
+        await close_popups(app, pilot)
+        app._open_actions_menu("view-restic")
+        await pilot.pause(0.2)
+        vals = [v for _l, v in app.screen.items]
+        print("ACTIONS", [l for l, _v in app.screen.items])
+        assert "btn-del-restic" not in vals and "btn-trash-open-restic" in vals and "btn-restic-find" in vals
+        await close_popups(app, pilot)
+
+
+def test_demo_lsblk_sizes_in_bytes(bm):
+    """Menu audit: the demo's Disks page crashed — its fake lsblk said "1.8T" where the page asks for bytes (-b)."""
+    import json
+    rc, out = bm.demo_answer(["lsblk", "-J", "-b", "-p", "-o", "NAME,SIZE"])
+    d = json.loads(out)["blockdevices"]
+    assert all(isinstance(x["size"], int) for x in d), d
+    rc, out = bm.demo_answer(["lsblk", "-J"])
+    assert json.loads(out)["blockdevices"][0]["size"] == "1.8T"
+
+
 def test_backrest_merge_with_different_container_paths_and_switches():
     import subprocess
     a = _br_plan("pa", "/repos/a")
@@ -3232,6 +3289,11 @@ def test_root_systemd_units_pass_systemd_analyze(monkeypatch, tmp_path):
         (units / name).write_text(content)
     (scripts / f"{BM.DISK_HEALTH_UNIT}.sh").write_text("#!/bin/sh\n")
     (scripts / f"{BM.DISK_HEALTH_UNIT}.sh").chmod(0o755)
+    for kind, target, esc in (("zfs", "tank", "tank"), ("btrfs", "/srv/50% full", "srv-50\\x25\\x20full")):
+        base, svc, tmr = BM.scrub_units(kind, target, f"{target} (pool)", esc)   # the monthly scrub (menu audit)
+        assert "%%" in svc or "%" not in target
+        (units / f"{base}.service").write_text(svc)
+        (units / f"{base}.timer").write_text(tmr)
     made = sorted(units.iterdir())
     kinds = " ".join(f.name for f in made)
     for want in ("backrest", "check", "drill", "replicate", "snap", "disk-health"):

@@ -705,12 +705,12 @@
     ROW_PICK_RE = re.compile(r"selected|\bjob\b|remove|delete|edit|toggle|timer|snapshots|restore|prune|run now|"
                              r"backup now|start|stop|details|status|last log|last run|destinations|password|\bkey\b|"
                              r"\bmount\b|unmount|rename|test|enable|disable|show config|routing|wipe|forget|"
-                             r"connect|deploy|harden|manage|view script|pre-backup|repository check|retention preview|limits|drill|unlock|repair|this computer's rclone", re.I)
+                             r"connect|deploy|harden|manage|view script|pre-backup|repository check|retention preview|limits|drill|unlock|repair|this computer's rclone|real paths", re.I)
     # Whole-page actions whose label sounds like a row action ("restore", "connect", "password"…): they stay in
     # ≡ Actions and are left out of a row's own menu. (btn-trash-open-* — ♻ Restore Deleted — counts too.)
     PAGE_WIDE = {"btn-cfgbak-prune", "btn-cfgbak-kit", "btn-fw-restore", "btn-fs-restore", "btn-nfs-info",
                  "btn-smb-info", "btn-smb-pass", "btn-rec-costs", "btn-rec-forecast", "btn-rec-passwords",
-                 "btn-sshc-other", "btn-sshc-deploy", "btn-wg-takeover", "btn-zfs-unlock",
+                 "btn-sshc-other", "btn-sshc-deploy", "btn-zfs-unlock",
                  "btn-fw-ufw-del", "btn-fw-ipt-del"}      # (these two read the rules and offer a pick themselves)
 
     def _page_wide(self, bid: str) -> bool:
@@ -744,7 +744,15 @@
         "cz-locs-table": [("💽 Launch Clonezilla on this location", "btn-cz-launch"),
                           ("- Remove this location", "btn-cz-del-loc")],
         "cz-images-table": [],
+        "wg-table": [("▶ Bring it up", "btn-wg-up"), ("⏹ Take it down", "btn-wg-down"),
+                     ("⏯ Start at boot on / off", "btn-wg-boot"), ("📊 Status", "btn-wg-status"),
+                     ("📄 Show its config", "btn-wg-show"), ("➕ Add a device to it…", "btn-wg-peer"),
+                     ("📦 Deploy it to hosts…", "btn-wg-deploy"), ("🧭 Routing…", "btn-wg-routing"),
+                     ("🛠 Take over its management…", "btn-wg-takeover"), ("🗑 Remove this tunnel…", "btn-wg-del")],
+        "wg-peers-table": [("🗑 Remove this device…", "btn-wg-delpeer")],
     }
+    # long row menus: these groups open as sub-menus (see _open_actions_menu)
+    ROW_SUBMENUS = {"change": "⚙ Settings ›", "maint": "🛠 Upkeep & repository ›", "more": "… More ›"}
     # per-item buttons whose label doesn't sound like one (their row's hand-written menu has them)
     ROW_ONLY = {"btn-ssh-open", "btn-ssh-mkremote", "btn-ssh-resetup"}
     # tables whose row menu is listed by hand in _custom_row_items
@@ -752,7 +760,7 @@
                          "remotes-table", "syncs-table"}
 
     def _table_has_own_menu(self, table_id: str) -> bool:
-        return (table_id in self.TABLE_ACTIONS or table_id in self.CUSTOM_ROW_TABLES or
+        return (table_id == "restic-table" or table_id in self.TABLE_ACTIONS or table_id in self.CUSTOM_ROW_TABLES or
                 table_id in getattr(self, "module_row_menus", {}))
 
     def _custom_row_items(self, table_id: str) -> list[tuple[str, str]] | None:
@@ -964,8 +972,35 @@
             except Exception:
                 pass
 
+        # A long row menu (a backup job has ~25 entries): what you do most stays at the top (run, look, remove);
+        # settings, upkeep and the rest open as sub-menus.
+        subs: dict[str, list[tuple[str, str]]] = {}
+        if from_row and custom is None and len(items) > 12:
+            regroup = {"__made": "more", "__copy": "more", "__rename": "change", "__split": "change",
+                       "__pw": "change", "__diff": "view"}
+            items = [(regroup.get(bid, g), lbl, bid) for g, lbl, bid in items]
+            # getting files back is a main action (not upkeep); markers and drills are occasional
+            items = [("run" if re.search(r"\brestore\b", lbl, re.I) and not re.search(r"drill|deleted", lbl, re.I)
+                      else "more" if re.search(r"markers", lbl, re.I) else
+                      "maint" if re.search(r"\bdrill\b|\bunlock\b|repository check", lbl, re.I) else
+                      "change" if re.search(r"limits", lbl, re.I) else
+                      "view" if lbl.startswith("✏️ Edit this job") else g, lbl, bid) for g, lbl, bid in items]
+            for g, lbl, bid in items:
+                if g in self.ROW_SUBMENUS:
+                    subs.setdefault(g, []).append((lbl, bid))
+            subs = {g: v for g, v in subs.items() if len(v) > 1}
+            top = [it for it in items if it[0] not in subs]
+            rank = ["run", "view", "add", "", *self.ROW_SUBMENUS, "remove"]
+            top += [(g, self.ROW_SUBMENUS[g], f"__grp:{g}") for g in self.ROW_SUBMENUS if g in subs]
+            items = sorted(top, key=lambda it: rank.index(it[0]) if it[0] in rank else len(rank))
+
         def chosen(bid: str | None) -> None:
             if not bid:
+                return
+            if bid.startswith("__grp:"):
+                g = bid[6:]
+                self.push_screen(ActionMenuModal(subs.get(g, []), None,
+                                                 f"{title} › {self.ROW_SUBMENUS.get(g, '').rstrip(' ›')}"), chosen)
                 return
             if bid == "__copyrow__":
                 self._copy_text_with_feedback(row_text, "selected table row")

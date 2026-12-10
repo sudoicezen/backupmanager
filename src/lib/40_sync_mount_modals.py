@@ -1103,7 +1103,10 @@ class AgreeModal(ModalScreen[bool]):
                 yield Button("Cancel", variant="primary", id="agree-cancel")
 
     def on_mount(self) -> None:
-        self.query_one("#agree-input", Input).focus()
+        try:
+            self.query_one("#agree-input", Input).focus()
+        except Exception:   # closed again before it finished opening
+            pass
 
     @staticmethod
     def _ok(text: str) -> bool:

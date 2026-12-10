@@ -1745,7 +1745,9 @@ class BackupManagerApp(App):
         pane = next((a for a in event.data_table.ancestors if "view-pane" in getattr(a, "classes", ())), None)
         if pane is not None and (pane.id in getattr(self, "action_menus", {}) or
                                  event.data_table.id in getattr(self, "module_row_menus", {})):
-            first = re.sub(r"\s+", " ", str(row_vals[0])).strip() if row_vals else "this row"
+            # the menu's title names the item: the first cell with words in it (a status mark like ✅ isn't a name)
+            names = (re.sub(r"^[^\w/~.(\[]+", "", re.sub(r"\s+", " ", str(v))).strip() for v in row_vals)
+            first = next((n for n in names if n), "this row")
             self._open_actions_menu(pane.id, title=f"≡ {first[:60]}", extra=[("📋 Copy this row", "__copyrow__")],
                                     row_text=row_text, table_id=event.data_table.id or "")
             return

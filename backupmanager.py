@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.121"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.122"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -19928,6 +19928,20 @@ def disk_health_units(script: Path) -> tuple[str, str]:
     return svc, tmr
 
 
+def scrub_units(kind: str, target: str, name: str, esc: str) -> tuple[str, str, str]:
+    """A monthly scrub of a ZFS pool / Btrfs filesystem (installed as root): (unit base name, service, timer).
+    `esc` is the target as `systemd-escape -p` wrote it (Btrfs mount points) — the pool name for ZFS."""
+    base = f"{DISK_HEALTH_UNIT}-scrub-{kind}-{esc}"
+    cmd = (f"{shutil.which('zpool') or '/sbin/zpool'} scrub {shlex.quote(target)}" if kind == "zfs" else
+           f"{shutil.which('btrfs') or '/usr/bin/btrfs'} scrub start -B {shlex.quote(target)}")
+    pct = lambda s: s.replace("%", "%%")       # systemd reads % as a placeholder
+    svc = (f"[Unit]\nDescription=backupmanager: scrub {pct(name)}\n\n[Service]\nType=oneshot\nNice=19\n"
+           f"IOSchedulingClass=idle\nExecStart={pct(cmd)}\n")
+    tmr = (f"[Unit]\nDescription=Monthly scrub of {pct(name)}\n\n[Timer]\nOnCalendar=*-*-01 03:00:00\n"
+           "RandomizedDelaySec=2h\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n")
+    return base, svc, tmr
+
+
 def disk_health_script(state: dict) -> str:
     return f"""#!/usr/bin/env bash
 # backupmanager: daily disk health check (SMART, ZFS, Btrfs) — alerts when something changes
@@ -21913,12 +21927,17 @@ def demo_answer(cmd) -> tuple[int, str]:
     if p == "ping":
         return 0, "rtt min/avg/max/mdev = 0.4/0.6/0.9/0.1 ms\n"
     if p == "lsblk":
+        if "-b" in rest:     # sizes in bytes, as numbers (the Disks page asks for those)
+            tb = 1000 ** 4
+            sz = {"1.8T": int(1.8 * tb), "8T": 8 * tb, "4T": 4 * tb}
+        else:
+            sz = {}
         return 0, json.dumps({"blockdevices": [
-            {"name": "nvme0n1", "size": "1.8T", "type": "disk", "model": "Samsung 990 Pro", "mountpoints": [None],
-             "children": [{"name": "nvme0n1p2", "size": "1.8T", "type": "part", "mountpoints": ["/"], "fstype": "ext4"}]},
-            {"name": "sda", "size": "8T", "type": "disk", "model": "WDC WD80EFZZ", "mountpoints": [None], "fstype": "zfs_member"},
-            {"name": "sdb", "size": "8T", "type": "disk", "model": "WDC WD80EFZZ", "mountpoints": [None], "fstype": "zfs_member"},
-            {"name": "sdc", "size": "4T", "type": "disk", "model": "Seagate Expansion", "tran": "usb",
+            {"name": "nvme0n1", "size": sz.get("1.8T", "1.8T"), "type": "disk", "model": "Samsung 990 Pro", "mountpoints": [None],
+             "children": [{"name": "nvme0n1p2", "size": sz.get("1.8T", "1.8T"), "type": "part", "mountpoints": ["/"], "fstype": "ext4"}]},
+            {"name": "sda", "size": sz.get("8T", "8T"), "type": "disk", "model": "WDC WD80EFZZ", "mountpoints": [None], "fstype": "zfs_member"},
+            {"name": "sdb", "size": sz.get("8T", "8T"), "type": "disk", "model": "WDC WD80EFZZ", "mountpoints": [None], "fstype": "zfs_member"},
+            {"name": "sdc", "size": sz.get("4T", "4T"), "type": "disk", "model": "Seagate Expansion", "tran": "usb",
              "mountpoints": ["/mnt/usb-backup"], "fstype": "ext4"}]})
     return 0, ""
 
@@ -27172,7 +27191,10 @@ class AgreeModal(ModalScreen[bool]):
                 yield Button("Cancel", variant="primary", id="agree-cancel")
 
     def on_mount(self) -> None:
-        self.query_one("#agree-input", Input).focus()
+        try:
+            self.query_one("#agree-input", Input).focus()
+        except Exception:   # closed again before it finished opening
+            pass
 
     @staticmethod
     def _ok(text: str) -> bool:
@@ -32012,7 +32034,9 @@ class BackupManagerApp(App):
         pane = next((a for a in event.data_table.ancestors if "view-pane" in getattr(a, "classes", ())), None)
         if pane is not None and (pane.id in getattr(self, "action_menus", {}) or
                                  event.data_table.id in getattr(self, "module_row_menus", {})):
-            first = re.sub(r"\s+", " ", str(row_vals[0])).strip() if row_vals else "this row"
+            # the menu's title names the item: the first cell with words in it (a status mark like ✅ isn't a name)
+            names = (re.sub(r"^[^\w/~.(\[]+", "", re.sub(r"\s+", " ", str(v))).strip() for v in row_vals)
+            first = next((n for n in names if n), "this row")
             self._open_actions_menu(pane.id, title=f"≡ {first[:60]}", extra=[("📋 Copy this row", "__copyrow__")],
                                     row_text=row_text, table_id=event.data_table.id or "")
             return
@@ -39029,13 +39053,7 @@ class BackupManagerApp(App):
                 return
             esc = _run_quiet(["systemd-escape", "-p", x["target"]], timeout=5)[1].strip() if x["kind"] == "btrfs" \
                 else x["target"]
-            base = f"{DISK_HEALTH_UNIT}-scrub-{x['kind']}-{esc}"
-            cmd = f"/sbin/zpool scrub {shlex.quote(x['target'])}" if x["kind"] == "zfs" else \
-                f"{shutil.which('btrfs') or '/usr/bin/btrfs'} scrub start -B {shlex.quote(x['target'])}"
-            svc = f"[Unit]\nDescription=backupmanager: scrub {x['name']}\n\n[Service]\nType=oneshot\nNice=19\n" \
-                  f"IOSchedulingClass=idle\nExecStart={cmd}\n"
-            tmr = f"[Unit]\nDescription=Monthly scrub of {x['name']}\n\n[Timer]\nOnCalendar=*-*-01 03:00:00\n" \
-                  "RandomizedDelaySec=2h\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
+            base, svc, tmr = scrub_units(x["kind"], x["target"], x["name"], esc)
             ok1, e1 = _sudo_install_file(svc, Path(f"/etc/systemd/system/{base}.service"), "0644")
             ok2, e2 = _sudo_install_file(tmr, Path(f"/etc/systemd/system/{base}.timer"), "0644")
             _run_quiet(["sudo", "-n", "systemctl", "daemon-reload"], timeout=30)
@@ -51343,12 +51361,12 @@ class BackupManagerApp(App):
     ROW_PICK_RE = re.compile(r"selected|\bjob\b|remove|delete|edit|toggle|timer|snapshots|restore|prune|run now|"
                              r"backup now|start|stop|details|status|last log|last run|destinations|password|\bkey\b|"
                              r"\bmount\b|unmount|rename|test|enable|disable|show config|routing|wipe|forget|"
-                             r"connect|deploy|harden|manage|view script|pre-backup|repository check|retention preview|limits|drill|unlock|repair|this computer's rclone", re.I)
+                             r"connect|deploy|harden|manage|view script|pre-backup|repository check|retention preview|limits|drill|unlock|repair|this computer's rclone|real paths", re.I)
     # Whole-page actions whose label sounds like a row action ("restore", "connect", "password"…): they stay in
     # ≡ Actions and are left out of a row's own menu. (btn-trash-open-* — ♻ Restore Deleted — counts too.)
     PAGE_WIDE = {"btn-cfgbak-prune", "btn-cfgbak-kit", "btn-fw-restore", "btn-fs-restore", "btn-nfs-info",
                  "btn-smb-info", "btn-smb-pass", "btn-rec-costs", "btn-rec-forecast", "btn-rec-passwords",
-                 "btn-sshc-other", "btn-sshc-deploy", "btn-wg-takeover", "btn-zfs-unlock",
+                 "btn-sshc-other", "btn-sshc-deploy", "btn-zfs-unlock",
                  "btn-fw-ufw-del", "btn-fw-ipt-del"}      # (these two read the rules and offer a pick themselves)
 
     def _page_wide(self, bid: str) -> bool:
@@ -51382,7 +51400,15 @@ class BackupManagerApp(App):
         "cz-locs-table": [("💽 Launch Clonezilla on this location", "btn-cz-launch"),
                           ("- Remove this location", "btn-cz-del-loc")],
         "cz-images-table": [],
+        "wg-table": [("▶ Bring it up", "btn-wg-up"), ("⏹ Take it down", "btn-wg-down"),
+                     ("⏯ Start at boot on / off", "btn-wg-boot"), ("📊 Status", "btn-wg-status"),
+                     ("📄 Show its config", "btn-wg-show"), ("➕ Add a device to it…", "btn-wg-peer"),
+                     ("📦 Deploy it to hosts…", "btn-wg-deploy"), ("🧭 Routing…", "btn-wg-routing"),
+                     ("🛠 Take over its management…", "btn-wg-takeover"), ("🗑 Remove this tunnel…", "btn-wg-del")],
+        "wg-peers-table": [("🗑 Remove this device…", "btn-wg-delpeer")],
     }
+    # long row menus: these groups open as sub-menus (see _open_actions_menu)
+    ROW_SUBMENUS = {"change": "⚙ Settings ›", "maint": "🛠 Upkeep & repository ›", "more": "… More ›"}
     # per-item buttons whose label doesn't sound like one (their row's hand-written menu has them)
     ROW_ONLY = {"btn-ssh-open", "btn-ssh-mkremote", "btn-ssh-resetup"}
     # tables whose row menu is listed by hand in _custom_row_items
@@ -51390,7 +51416,7 @@ class BackupManagerApp(App):
                          "remotes-table", "syncs-table"}
 
     def _table_has_own_menu(self, table_id: str) -> bool:
-        return (table_id in self.TABLE_ACTIONS or table_id in self.CUSTOM_ROW_TABLES or
+        return (table_id == "restic-table" or table_id in self.TABLE_ACTIONS or table_id in self.CUSTOM_ROW_TABLES or
                 table_id in getattr(self, "module_row_menus", {}))
 
     def _custom_row_items(self, table_id: str) -> list[tuple[str, str]] | None:
@@ -51602,8 +51628,35 @@ class BackupManagerApp(App):
             except Exception:
                 pass
 
+        # A long row menu (a backup job has ~25 entries): what you do most stays at the top (run, look, remove);
+        # settings, upkeep and the rest open as sub-menus.
+        subs: dict[str, list[tuple[str, str]]] = {}
+        if from_row and custom is None and len(items) > 12:
+            regroup = {"__made": "more", "__copy": "more", "__rename": "change", "__split": "change",
+                       "__pw": "change", "__diff": "view"}
+            items = [(regroup.get(bid, g), lbl, bid) for g, lbl, bid in items]
+            # getting files back is a main action (not upkeep); markers and drills are occasional
+            items = [("run" if re.search(r"\brestore\b", lbl, re.I) and not re.search(r"drill|deleted", lbl, re.I)
+                      else "more" if re.search(r"markers", lbl, re.I) else
+                      "maint" if re.search(r"\bdrill\b|\bunlock\b|repository check", lbl, re.I) else
+                      "change" if re.search(r"limits", lbl, re.I) else
+                      "view" if lbl.startswith("✏️ Edit this job") else g, lbl, bid) for g, lbl, bid in items]
+            for g, lbl, bid in items:
+                if g in self.ROW_SUBMENUS:
+                    subs.setdefault(g, []).append((lbl, bid))
+            subs = {g: v for g, v in subs.items() if len(v) > 1}
+            top = [it for it in items if it[0] not in subs]
+            rank = ["run", "view", "add", "", *self.ROW_SUBMENUS, "remove"]
+            top += [(g, self.ROW_SUBMENUS[g], f"__grp:{g}") for g in self.ROW_SUBMENUS if g in subs]
+            items = sorted(top, key=lambda it: rank.index(it[0]) if it[0] in rank else len(rank))
+
         def chosen(bid: str | None) -> None:
             if not bid:
+                return
+            if bid.startswith("__grp:"):
+                g = bid[6:]
+                self.push_screen(ActionMenuModal(subs.get(g, []), None,
+                                                 f"{title} › {self.ROW_SUBMENUS.get(g, '').rstrip(' ›')}"), chosen)
                 return
             if bid == "__copyrow__":
                 self._copy_text_with_feedback(row_text, "selected table row")

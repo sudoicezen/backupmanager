@@ -145,13 +145,7 @@
                 return
             esc = _run_quiet(["systemd-escape", "-p", x["target"]], timeout=5)[1].strip() if x["kind"] == "btrfs" \
                 else x["target"]
-            base = f"{DISK_HEALTH_UNIT}-scrub-{x['kind']}-{esc}"
-            cmd = f"/sbin/zpool scrub {shlex.quote(x['target'])}" if x["kind"] == "zfs" else \
-                f"{shutil.which('btrfs') or '/usr/bin/btrfs'} scrub start -B {shlex.quote(x['target'])}"
-            svc = f"[Unit]\nDescription=backupmanager: scrub {x['name']}\n\n[Service]\nType=oneshot\nNice=19\n" \
-                  f"IOSchedulingClass=idle\nExecStart={cmd}\n"
-            tmr = f"[Unit]\nDescription=Monthly scrub of {x['name']}\n\n[Timer]\nOnCalendar=*-*-01 03:00:00\n" \
-                  "RandomizedDelaySec=2h\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
+            base, svc, tmr = scrub_units(x["kind"], x["target"], x["name"], esc)
             ok1, e1 = _sudo_install_file(svc, Path(f"/etc/systemd/system/{base}.service"), "0644")
             ok2, e2 = _sudo_install_file(tmr, Path(f"/etc/systemd/system/{base}.timer"), "0644")
             _run_quiet(["sudo", "-n", "systemctl", "daemon-reload"], timeout=30)

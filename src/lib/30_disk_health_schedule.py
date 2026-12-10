@@ -95,6 +95,20 @@ def disk_health_units(script: Path) -> tuple[str, str]:
     return svc, tmr
 
 
+def scrub_units(kind: str, target: str, name: str, esc: str) -> tuple[str, str, str]:
+    """A monthly scrub of a ZFS pool / Btrfs filesystem (installed as root): (unit base name, service, timer).
+    `esc` is the target as `systemd-escape -p` wrote it (Btrfs mount points) — the pool name for ZFS."""
+    base = f"{DISK_HEALTH_UNIT}-scrub-{kind}-{esc}"
+    cmd = (f"{shutil.which('zpool') or '/sbin/zpool'} scrub {shlex.quote(target)}" if kind == "zfs" else
+           f"{shutil.which('btrfs') or '/usr/bin/btrfs'} scrub start -B {shlex.quote(target)}")
+    pct = lambda s: s.replace("%", "%%")       # systemd reads % as a placeholder
+    svc = (f"[Unit]\nDescription=backupmanager: scrub {pct(name)}\n\n[Service]\nType=oneshot\nNice=19\n"
+           f"IOSchedulingClass=idle\nExecStart={pct(cmd)}\n")
+    tmr = (f"[Unit]\nDescription=Monthly scrub of {pct(name)}\n\n[Timer]\nOnCalendar=*-*-01 03:00:00\n"
+           "RandomizedDelaySec=2h\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n")
+    return base, svc, tmr
+
+
 def disk_health_script(state: dict) -> str:
     return f"""#!/usr/bin/env bash
 # backupmanager: daily disk health check (SMART, ZFS, Btrfs) — alerts when something changes

@@ -7,3 +7,8 @@ venv/
 # personal notes for Claude Code — never commit
 CLAUDE.local.md
 .venv-tests/
+
+# copies the app keeps of itself (self-update rollback, half-finished downloads, restore-kit safety copies)
+*.bak-*
+*.part
+*.before-restore-*

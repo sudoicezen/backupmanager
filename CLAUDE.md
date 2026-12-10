@@ -57,7 +57,9 @@ to run or restore their backups.
 ## Release routine (every change)
 
 1. Bump `APP_VERSION` in `src/lib/00_header_bootstrap.py` — format `YYYY.MM.DD.N`, N keeps counting up.
-2. Add a changelog entry at the top of the README's changelog (`### YYYY.MM.DD.N`), plain language.
+2. Add a changelog entry at the top of `CHANGELOG.md` (`### YYYY.MM.DD.N`), plain language; for a tough call,
+   say why. `tools/build.py` copies the newest 5 into the README (older installs read their update notes
+   there); `--check` fails if they differ.
 3. `python3 tools/build.py`, run the tests, commit, push, check CI went green.
 4. Keep the practice lab (exercises, `@@MENU:view-…@@` tokens) and demo mode in step with menu/feature changes.
 

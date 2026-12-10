@@ -93,22 +93,36 @@ def zfs_locked_roots() -> list[str]:
     schedules that use it fail) until it's unlocked with its passphrase."""
     if not shutil.which("zfs"):
         return []
-    rc, out = _run_quiet(["zfs", "get", "-H", "-o", "name,value", "-t", "filesystem,volume", "keystatus"],
-                         timeout=20)
-    roots = []
+    return list(zfs_locked_info())
+
+
+def zfs_locked_info() -> dict[str, list[str]]:
+    """{locked encryption root: the mount points of its datasets} — one zfs call for everything."""
+    if not shutil.which("zfs"):
+        return {}
+    rc, out = _run_quiet(["zfs", "get", "-H", "-o", "name,property,value", "-t", "filesystem,volume",
+                          "keystatus,encryptionroot,mountpoint"], timeout=20)
+    props: dict[str, dict[str, str]] = {}
     for line in out.splitlines() if rc == 0 else []:
-        name, _, val = line.partition("\t")
-        if val.strip() == "unavailable":
-            rc2, er = _run_quiet(["zfs", "get", "-H", "-o", "value", "encryptionroot", name], timeout=10)
-            root = er.strip() if rc2 == 0 and er.strip() not in ("", "-") else name
-            if root not in roots:
-                roots.append(root)
+        parts = line.split("\t")
+        if len(parts) >= 3:
+            props.setdefault(parts[0], {})[parts[1]] = parts[2]
+    roots: dict[str, list[str]] = {}
+    for name, p in props.items():
+        if p.get("keystatus") == "unavailable":
+            root = p.get("encryptionroot") if p.get("encryptionroot") not in (None, "", "-") else name
+            mp = p.get("mountpoint", "")
+            roots.setdefault(root, [])
+            if mp.startswith("/"):
+                roots[root].append(mp)
     return roots
 
 
 def zfs_unlock_steps(roots: list[str]) -> list[list[str]]:
     """Unlock these encryption roots (each asks for its passphrase in the terminal), then mount what's in them."""
-    return [["sudo", "zfs", "load-key", r] for r in roots] + [["sudo", "zfs", "mount", "-a"]]
+    script = ('for r in "$@"; do echo "🔓 $r"; zfs load-key -- "$r" || echo "   (not unlocked — wrong passphrase, '
+              'or already unlocked)"; done; zfs mount -a')
+    return [["sudo", "bash", "-c", script, "unlock", *roots]]
 
 
 def get_zfs_dataset_properties(dataset_name: str) -> dict[str, str]:

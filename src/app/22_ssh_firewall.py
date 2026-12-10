@@ -653,9 +653,26 @@
     def _fw_after(self, title: str, rc: int, out: str, backup: str) -> None:
         self._fw_busy = False
         self.refresh_fw_page(prompt=False)
+
         self._result(title, rc == 0, (out.strip()[-2500:] or ("Done." if rc == 0 else f"exit {rc}"))
                      + (f"\n\nThe rules from before are saved in {backup} (🕘 Restore Rules… puts them back)."
                         if backup and os.path.isdir(backup) else "\n\nNo copy of the rules from before was saved."))
+        if getattr(self, "_fw_armed", False):
+            self._fw_armed = False
+
+            def keep() -> None:
+                self._in_background(lambda: fw_revert_disarm(False), lambda r: self.set_status(
+                    "✅ New firewall rules kept." if r[0] else f"⚠️ {r[1]}"))
+
+            def undo() -> None:
+                self._in_background(lambda: fw_revert_disarm(True), lambda r: (self.refresh_fw_page(prompt=False),
+                                    self.set_status("↩️ The rules from before are back." if r[0] else
+                                                    f"⚠️ Couldn't undo: {r[1][-200:]}")))
+            self._menu_fns(f"🛟 Can you still reach this computer? (no answer = undone in {FW_REVERT_MINUTES} min)", [
+                ("✅ Yes — keep the new rules", keep),
+                ("↩️ Undo now — put the rules from before back", undo)])
+            self.set_status(f"🛟 Firewall changed over SSH: it's undone by itself in {FW_REVERT_MINUTES} minutes "
+                            "unless you choose Keep.")
 
     def _fw_run(self, title: str, cmds: list[list[str]], no_backup: bool = False) -> None:
         """Make the change in the background (a backup of the rules first, then each command — up to a minute
@@ -684,11 +701,25 @@
                 if backup.startswith("("):   # no copy to go back to: asked first, nothing changed yet
                     self.call_from_thread(self._fw_no_backup, title, cmds, backup)
                     return
+            armed = False
+            ufw = any(c and c[0] == "ufw" for c in cmds)
+            if os.environ.get("SSH_CONNECTION") and backup and os.path.isdir(backup) and \
+                    (ufw or any(c and c[0] in ("iptables", "ip6tables", "iptables-restore", "ip6tables-restore")
+                                for c in cmds)):
+                # 🛟 over SSH: the rules from before come back by themselves unless you confirm you can still connect
+                armed, why = fw_revert_arm(backup, ufw)
+                if not armed:
+                    outs.append(f"(the automatic undo couldn't be set up: {why})")
             for c in cmds:
                 rc, out = _sudo_out(*c, timeout=60)
                 outs.append(f"$ {shlex.join(c)}\n{out.strip()}")
                 if rc != 0:
                     break
+            if armed and rc != 0:   # (the change failed: nothing new to keep — the undo puts back what was there)
+                _run_quiet(["sudo", "-n", "/bin/bash", str(fw_revert_path()), "failed"], timeout=60)
+                _run_quiet(["sudo", "-n", "systemctl", "stop", f"{fw_revert_unit()}.timer"], timeout=20)
+                armed = False
+            self._fw_armed = armed
             log_activity("Firewall", f"{title}" + ("" if rc == 0 else " (failed)"),
                          "\n".join(shlex.join(c) for c in cmds),
                          [{"type": "fw", "path": backup}] if backup and os.path.isdir(backup) else [])

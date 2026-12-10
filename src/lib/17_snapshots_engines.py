@@ -473,7 +473,7 @@ exit 0
 def _borg_script_body(job: dict) -> str:
     slug = job["name"]
     excludes = [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
-    exclude_flags = "".join(f'        --exclude "{_bash_dq(ex if "/" in ex or ex.startswith("*") else "*/" + ex)}" \\\n'
+    exclude_flags = "".join(f'        --exclude "{_bash_dq(ex if "/" in ex or ex.startswith("*") or re.match(r"(fm|sh|re|pp|pf):", ex) else "*/" + ex)}" \\\n'
                             for ex in excludes)   # (borg matches whole paths: a bare name, anywhere)
     repos = restic_repos(job)
     prefixes = [r.get("tag") or slug for r in repos]   # a merged-in repository keeps its old job's archive names

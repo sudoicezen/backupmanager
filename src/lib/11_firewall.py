@@ -295,6 +295,91 @@ def run_systemctl_system_enabled(unit: str) -> bool:
         return False
 
 
+FW_REVERT_MINUTES = 3
+
+
+def fw_revert_unit() -> str:
+    return f"backupmanager-fw-revert-{os.getuid()}"
+
+
+def fw_revert_path() -> Path:
+    return Path("/var/lib/backupmanager") / f"fw-revert-{os.getuid()}.sh"
+
+
+def fw_revert_script(backup_dir: str | Path, ufw: bool) -> str:
+    """A root script that puts the firewall back exactly as it was before a change made over SSH — run by a timer
+    a few minutes later unless you say "keep". The rules saved before the change are written inside it, so root
+    reads nothing in your home folder (sealed root jobs)."""
+    import secrets as _s
+    d = Path(backup_dir)
+    lines = ["#!/usr/bin/env bash",
+             "# backupmanager: undo a firewall change made over SSH that wasn't confirmed in time (you may have",
+             "# been cut off). Puts back the rules saved just before the change. Remove this file to cancel.",
+             "set -u", outbox_bash("firewall", "", "Firewall")]
+
+    def here(text: str) -> str:
+        tag = "BM_RULES_" + _s.token_hex(6)
+        return f"<<'{tag}'\n{text.rstrip(chr(10))}\n{tag}"
+    if ufw and (d / "ufw").is_dir():
+        for f in sorted((d / "ufw").iterdir()):
+            dest = "/" + f.name.replace("_", "/", 2)   # (etc_ufw_user.rules → /etc/ufw/user.rules)
+            if not re.fullmatch(r"/etc/(ufw/[\w.-]+|default/ufw)", dest):
+                continue
+            lines.append(f"cat > {shlex.quote(dest)} {here(f.read_text(errors='replace'))}")
+        lines.append("if grep -q '^ENABLED=no' /etc/ufw/ufw.conf 2>/dev/null; then ufw --force disable; "
+                     "else ufw --force enable; fi   # (enable also reloads an active ufw)")
+    else:
+        for name, tool in (("iptables.rules", "iptables-restore"), ("ip6tables.rules", "ip6tables-restore")):
+            if (d / name).is_file():
+                lines.append(f"{tool} {here((d / name).read_text(errors='replace'))}")
+    lines += ['logger -t backupmanager "firewall change undone: it was not confirmed in time" 2>/dev/null',
+              'case "${1:-timeout}" in',
+              '  now) WHY="you chose Undo now" ;;',
+              '  failed) WHY="the change itself failed part-way" ;;',
+              '  *) WHY="it was not confirmed within ' + str(FW_REVERT_MINUTES) + ' minutes (the SSH session may have '
+              'been cut off)" ;;',
+              'esac',
+              'bm_outbox "🛡 Firewall change undone" 15105570 "A firewall change made over SSH was undone — $WHY. '
+              'The rules from just before it are back." ""   # (an alert only: no check-in)',
+              f"rm -f -- {shlex.quote(str(fw_revert_path()))}"]
+    return "\n".join(lines) + "\n"
+
+
+def fw_revert_arm(backup_dir: str | Path, ufw: bool) -> tuple[bool, str]:
+    """Save the revert script (root-only) and start its timer. Needs cached sudo."""
+    _run_quiet(["sudo", "-n", "systemctl", "stop", f"{fw_revert_unit()}.timer", f"{fw_revert_unit()}.service"],
+               timeout=20)   # (an older change still waiting: you're connected, so it's confirmed)
+    _run_quiet(["sudo", "-n", "systemctl", "reset-failed", f"{fw_revert_unit()}.timer", f"{fw_revert_unit()}.service"],
+               timeout=20)   # (a finished or failed earlier one would block reusing the name)
+    script = fw_revert_script(backup_dir, ufw)
+    if "cat > /etc/" not in script and "-restore <<" not in script:
+        return False, "the rules from before couldn't be saved in a form that can be put back"
+    _run_quiet(["sudo", "-n", "install", "-d", "-m", "755", "/var/lib/backupmanager"], timeout=20)
+    install_outbox()   # (the "undone" note needs it, also for people with no root jobs)
+    ok, err = _sudo_install_bytes(script.encode(), fw_revert_path(), 0o700)
+    if not ok:
+        return False, err
+    rc, out = _run_quiet(["sudo", "-n", "systemd-run", f"--unit={fw_revert_unit()}",
+                          f"--on-active={FW_REVERT_MINUTES * 60}", "--timer-property=AccuracySec=1s",
+                          "/bin/bash", str(fw_revert_path())], timeout=30)
+    return rc == 0, out.strip()
+
+
+def fw_revert_disarm(undo_now: bool = False) -> tuple[bool, str]:
+    """Keep the new rules (stop the timer, remove the script) — or undo them right now."""
+    if _run_quiet(["sudo", "-n", "test", "-e", str(fw_revert_path())], timeout=20)[0] != 0:
+        return False, "already undone (the 3 minutes had passed, or sudo needs your password again)"
+    if undo_now:
+        rc, out = _run_quiet(["sudo", "-n", "/bin/bash", str(fw_revert_path()), "now"], timeout=60)
+        _run_quiet(["sudo", "-n", "systemctl", "stop", f"{fw_revert_unit()}.timer"], timeout=20)
+    else:
+        rc, out = _run_quiet(["sudo", "-n", "systemctl", "stop", f"{fw_revert_unit()}.timer"], timeout=20)
+        if rc != 0:
+            return False, f"the automatic undo couldn't be stopped ({out.strip()[-200:]}) — it still runs"
+    _run_quiet(["sudo", "-n", "rm", "-f", "--", str(fw_revert_path())], timeout=20)
+    return rc == 0, out.strip()
+
+
 def fw_backup(label: str) -> str:
     """Save the current rules (ufw files, iptables-save, nft ruleset) before a change. Needs cached sudo."""
     d = FW_BACKUP_DIR / f"{time.strftime('%Y-%m-%d_%H%M%S')}-{re.sub(r'[^A-Za-z0-9_-]', '_', label)[:30]}"

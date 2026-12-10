@@ -178,7 +178,7 @@
         def go(v: dict | None) -> None:
             if not v or not self._prime_sudo():
                 return
-            pick = [r for r in roots if v.get("r-" + r)]
+            pick = [r for i, r in enumerate(roots) if v.get(f"r{i}")]
             if not pick:
                 return
             ok = self._run_terminal_steps(zfs_unlock_steps(pick), "Unlocking " + ", ".join(pick) + " — type each "
@@ -188,7 +188,7 @@
         fields = [{"kind": "note", "value": "These hold encrypted data whose key isn't loaded (after a restart, ZFS "
                                             "asks for the passphrase before anything can read or write there — "
                                             "backups and snapshot schedules that use it fail until then):"}] + [
-            {"kind": "checkbox", "id": "r-" + r, "value": True, "label": f"🔒 {r}"} for r in roots]
+            {"kind": "checkbox", "id": f"r{i}", "value": True, "label": f"🔒 {r}"} for i, r in enumerate(roots)]
         self.push_screen(FormModal("🔓 Unlock encrypted ZFS data", fields, "Unlock", "primary"), go)
 
     def _zpool_import(self) -> None:

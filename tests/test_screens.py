@@ -4773,20 +4773,44 @@ def test_data_safety_net_mounts_and_kopia(tmp_path, monkeypatch):
 
 
 def test_data_safety_zfs_unlock(monkeypatch):
-    """Data safety: locked encrypted ZFS data is found (scan, pools table, Setup Doctor) and the unlock asks for
-    the passphrase in the terminal (never stored), then mounts."""
-    answers = {("zfs", "get", "-H", "-o", "name,value", "-t", "filesystem,volume", "keystatus"):
-               "tank\tavailable\ntank/secret\tunavailable\ntank/secret/docs\tunavailable\n",
-               ("zfs", "get", "-H", "-o", "value", "encryptionroot", "tank/secret"): "tank/secret\n",
-               ("zfs", "get", "-H", "-o", "value", "encryptionroot", "tank/secret/docs"): "tank/secret\n"}
+    """Data safety: locked encrypted ZFS data is found with one zfs call; unlock asks each passphrase in turn (a
+    wrong one doesn't skip the rest) and always mounts; the Doctor says ❌ only when a job uses it."""
+    out = ("tank\tkeystatus\tavailable\ntank\tencryptionroot\ttank\ntank\tmountpoint\t/tank\n"
+           "tank/secret\tkeystatus\tunavailable\ntank/secret\tencryptionroot\ttank/secret\n"
+           "tank/secret\tmountpoint\t/tank/secret\n"
+           "tank/secret/docs\tkeystatus\tunavailable\ntank/secret/docs\tencryptionroot\ttank/secret\n"
+           "tank/secret/docs\tmountpoint\t/tank/secret/docs\n"
+           "backup/raw\tkeystatus\tunavailable\nbackup/raw\tencryptionroot\tbackup/raw\n"
+           "backup/raw\tmountpoint\t/backup/raw\n")
     monkeypatch.setattr(BM.shutil, "which", lambda n, *a, **k: "/usr/sbin/" + n)
-    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, timeout=None, **k: (0, answers.get(tuple(cmd), "")))
-    assert BM.zfs_locked_roots() == ["tank/secret"]
-    steps = BM.zfs_unlock_steps(["tank/secret"])
-    assert steps[0] == ["sudo", "zfs", "load-key", "tank/secret"] and steps[-1] == ["sudo", "zfs", "mount", "-a"]
-    probs = [c for c in BM.doctor_checks({}) if c["job"] == "ZFS tank/secret"]
-    assert probs and "Unlock" in probs[0]["fix"]
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, timeout=None, **k: (0, out if cmd[:2] == ["zfs", "get"] else ""))
+    assert BM.zfs_locked_roots() == ["tank/secret", "backup/raw"]
+    steps = BM.zfs_unlock_steps(["tank/secret", "backup/raw"])
+    assert len(steps) == 1 and steps[0][-2:] == ["tank/secret", "backup/raw"] and "zfs mount -a" in steps[0][3]
+    st = {"restic_jobs": [{"name": "docs", "source": "/tank/secret/docs", "sources": ["/tank/secret/docs"],
+                           "repo": "/mnt/usb/r"}]}
+    sev = {c["job"]: c["sev"] for c in BM.doctor_checks(st) if c["job"].startswith("ZFS ")}
+    assert sev == {"ZFS tank/secret": "❌", "ZFS backup/raw": "ℹ️"}, sev
 
+
+async def test_zfs_unlock_dialog_with_nested_names(bm, monkeypatch):
+    """.114 review: the Unlock dialog opened for 'pool/dataset' names (a / isn't allowed in a widget id) — it must
+    open, and the Doctor's ZFS row must offer the unlock without crashing."""
+    monkeypatch.setattr(bm, "zfs_locked_roots", lambda: ["tank/secret", "pool.a:b/c"])
+    monkeypatch.setattr(bm.shutil, "which", lambda n, *a, **k: "/usr/sbin/" + n)
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.5)
+        await close_popups(app, pilot)
+        app._zfs_unlock()
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, bm.FormModal)
+        await close_popups(app, pilot)
+        app._doctor_rows = [{"sev": "❌", "job": "ZFS tank/secret", "problem": "x", "fix": "ZFS page › 🔓 Unlock",
+                             "kind": "zfs", "ref": {}, "action": "zfsunlock"}]
+        monkeypatch.setattr(app, "_table_row", lambda *a, **k: app._doctor_rows[0])
+        items = app._doctor_row_menu()
+        assert [lbl for lbl, _fn in items] == ["🔧 ZFS page › 🔓 Unlock"]
 
 def test_data_safety_backrest_net_mounts_and_borg_names():
     """.113 review: Backrest plans backing up real folders leave network mounts out too; borg's bare-name
@@ -4794,5 +4818,40 @@ def test_data_safety_backrest_net_mounts_and_borg_names():
     import inspect
     assert "bm_net_mounts \"${PATHS[@]}\"" in inspect.getsource(BM.br_script) or \
         "bm_net_mounts" in inspect.getsource(BM)
-    body = BM._borg_script_body({"name": "b", "source": "/s", "repo": "/r", "excludes": "build, *.tmp, a/b"})
+    body = BM._borg_script_body({"name": "b", "source": "/s", "repo": "/r",
+                                 "excludes": "build, *.tmp, a/b, re:\\.bak$, sh:**/cache"})
     assert '--exclude "*/build"' in body and '--exclude "*.tmp"' in body and '--exclude "a/b"' in body
+    assert '"*/re:' not in body and '--exclude "re:' in body and '--exclude "sh:**/cache"' in body   # (kept as written)
+
+
+def test_data_safety_firewall_auto_revert(tmp_path):
+    """Data safety: a firewall change over SSH can undo itself — the revert script carries the saved rules inside
+    it (root reads nothing of yours), puts ufw files or iptables rules back, says so through the outbox, and
+    removes itself."""
+    import subprocess
+    d = tmp_path / "backup"
+    (d / "ufw").mkdir(parents=True)
+    (d / "ufw" / "etc_ufw_user.rules").write_text("*filter\n-A ufw-user-input -p tcp --dport 22 -j ACCEPT\nCOMMIT\n")
+    (d / "ufw" / "etc_ufw_ufw.conf").write_text("ENABLED=yes\n")
+    (d / "ufw" / "etc_evil").write_text("x")
+    (d / "iptables.rules").write_text("*filter\n:INPUT ACCEPT [0:0]\nCOMMIT\n")
+    s = BM.fw_revert_script(d, ufw=True)
+    assert "cat > /etc/ufw/user.rules <<'BM_RULES_" in s and "--dport 22" in s and "ufw --force enable" in s
+    assert "/etc/evil" not in s and str(BM.HOME) not in s and "bm_outbox" in s
+    assert subprocess.run(["bash", "-n", "-c", s]).returncode == 0
+    s2 = BM.fw_revert_script(d, ufw=False)
+    assert "iptables-restore <<'BM_RULES_" in s2 and "/etc/ufw/user.rules" not in s2
+    assert subprocess.run(["bash", "-n", "-c", s2]).returncode == 0
+
+
+def test_changelog_moved_but_update_notes_still_found():
+    """The changelog lives in CHANGELOG.md; the README keeps the newest 5 (older installs read their update notes
+    there). The updater finds the notes in either layout."""
+    root = BM.Path(__file__).resolve().parents[1]
+    log = (root / "CHANGELOG.md").read_text()
+    readme = (root / "README.md").read_text()
+    newest = [ln for ln in log.splitlines() if ln.startswith("### ")][:5]
+    assert all(h in readme for h in newest) and readme.count("\n### 20") == 5
+    assert BM.changelog_since(log, "2026.12.10.100").count("### ") >= 10
+    assert BM.changelog_since(readme, "2026.12.10.100").count("### ") == 5
+    assert BM.changelog_since("# Changelog\n\n### 2099.01.01.1\n- new\n", "2026.01.01.1").startswith("### 2099")

@@ -276,8 +276,11 @@ def _version_in(text: str) -> str:
 
 
 def changelog_since(readme: str, current: str) -> str:
-    """The README's changelog entries for versions newer than `current`."""
+    """The changelog entries for versions newer than `current` — from CHANGELOG.md (the whole file) or a README's
+    "## Changelog" section (older layout; the README still carries the newest releases)."""
     m = re.search(r"^## Changelog\s*$(.*?)(?=^## |\Z)", readme, re.MULTILINE | re.DOTALL)
+    if not m and re.match(r"\s*# Changelog", readme):
+        m = re.match(r"(.*)", readme, re.DOTALL)
     if not m:
         return ""
     cur = version_tuple(current)
@@ -306,11 +309,14 @@ def check_for_update() -> dict:
         result["latest"] = latest
         result["newer"] = version_tuple(latest) > version_tuple(APP_VERSION)
         if result["newer"]:
-            try:
-                readme = _http_get(_update_url("README.md")).decode("utf-8", "replace")
-                result["changelog"] = changelog_since(readme, APP_VERSION)
-            except Exception:
-                pass
+            for name in ("CHANGELOG.md", "README.md"):   # (the full history, else the README's newest releases)
+                try:
+                    result["changelog"] = changelog_since(_http_get(_update_url(name)).decode("utf-8", "replace"),
+                                                          APP_VERSION)
+                except Exception:
+                    continue
+                if result["changelog"]:
+                    break
     except Exception as e:
         result["error"] = getattr(e, "reason", None) and str(e.reason) or str(e)
     return result

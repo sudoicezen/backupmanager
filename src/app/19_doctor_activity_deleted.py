@@ -129,7 +129,8 @@
         if act:
             items.append(((f"🔀 {r['fix']}…" if act.startswith(("merge:", "msync:", "markers")) else f"🔧 {r['fix']}"),
                           lambda: self._doctor_fix(kind, job, act)))
-        items.append(("📄 What this job made — files & how to run it by hand", lambda: self._show_made(kind, job)))
+        if isinstance(job, dict) and job:   # (a finding about the computer, not a job: nothing it "made")
+            items.append(("📄 What this job made — files & how to run it by hand", lambda: self._show_made(kind, job)))
         if act != "regen" and kind in ("restic", "borg", "kopia", "tar", "sync", "backrest", "snapshot", "cfgbak"):
             items.append(("🔄 Rewrite all of this job's files from its settings", lambda: self._doctor_fix(kind, job, "regen")))
         return items
@@ -145,6 +146,9 @@
             return
         if act == "crumbfind":
             self._crumb_find()
+            return
+        if act == "zfsunlock":
+            self._zfs_unlock()
             return
         if act == "markers":
             self._job_markers(kind, job)

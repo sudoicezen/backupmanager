@@ -93,6 +93,24 @@ def fix_fingerprints(index_src: str, module_texts: dict[str, str]) -> str:
     return re.sub(r'"file": "([A-Za-z0-9_.-]+\.py)",(\s*)"sha256": "[0-9a-f]{64}"', repl, index_src)
 
 
+def readme_text() -> str | None:
+    """README.md with its "newest releases" filled in from CHANGELOG.md (older installs read their update notes
+    from the README's changelog section, so it keeps the newest ones)."""
+    readme, log = ROOT / "README.md", ROOT / "CHANGELOG.md"
+    if not readme.is_file() or not log.is_file():
+        return None
+    text = readme.read_text(encoding="utf-8")
+    a, b = "<!-- recent-changes:start -->", "<!-- recent-changes:end -->"
+    if a not in text or b not in text:
+        return None
+    blocks = re.split(r"(?m)^(?=### 20\d\d\.)", log.read_text(encoding="utf-8"))   # (a release heading only)
+    recent = [blk.strip() for blk in blocks if blk.startswith("### ")][:5]
+    if any(a in blk or b in blk for blk in recent):
+        raise SystemExit("❌ a CHANGELOG.md entry contains a README marker (<!-- recent-changes:… -->)")
+    i = text.index(a) + len(a)
+    return text[:i] + "\n" + "\n\n".join(recent) + "\n" + text[text.index(b, i):]
+
+
 def outputs() -> tuple[dict[Path, str], str]:
     """Every built file's text, and MODULE_INDEX's piece with up-to-date fingerprints."""
     secs = sections()
@@ -101,6 +119,9 @@ def outputs() -> tuple[dict[Path, str], str]:
     main = "".join(index_piece if p == INDEX_PIECE else read(p) for p, _ in secs[MAIN])
     files = {TARGET: main}
     files.update({MODULES / f"{name}.py": text for name, text in mods.items()})
+    rd = readme_text()
+    if rd is not None:
+        files[ROOT / "README.md"] = rd
     return files, index_piece
 
 

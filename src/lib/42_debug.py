@@ -1024,10 +1024,25 @@ def doctor_checks(state: dict) -> list[dict]:
                         "rewritten)", "Rewrite the job's files", "regen")
             except OSError:
                 pass
-    for r in zfs_locked_roots():   # encrypted ZFS data still locked (after a restart): jobs using it fail
-        out.append({"sev": "❌", "job": f"ZFS {r}", "problem": "encrypted and locked — nothing can read or write it "
-                    "until it's unlocked (backups and snapshot schedules that use it fail)",
-                    "fix": "ZFS page › 🔓 Unlock Encrypted…", "kind": "zfs", "ref": None, "action": ""})
+    def _used(k: str, j: dict) -> list[str]:
+        ps = list(job_sources(j)) + list(j.get("paths") or [])
+        if k in ("restic", "borg", "kopia", "tar"):
+            ps += [r.get("repo", "") for r in restic_repos(j)]
+        if k == "sync":
+            ps += [j.get("source", ""), *sync_dests(j)]
+        if k == "mount":
+            ps += [j.get("mount_point", "")]
+        return [p for p in ps if isinstance(p, str) and p.startswith(("/", "~"))]
+    used = [os.path.realpath(os.path.expanduser(p)) for _k, j in all_jobs(state) if isinstance(j, dict)
+            for p in _used(_k, j)]
+    snapds = {j.get("target", "") for j in state.get("snapshot_jobs", [])}
+    for r, mps in zfs_locked_info().items():   # encrypted ZFS data still locked (after a restart)
+        hit = any(m == u or u.startswith(m.rstrip("/") + "/") for m in mps for u in used) or \
+            any(d == r or d.startswith(r + "/") for d in snapds if d)
+        out.append({"sev": "❌" if hit else "ℹ️", "job": f"ZFS {r}",
+                    "problem": ("encrypted and locked — jobs that use it fail until it's unlocked" if hit else
+                                "encrypted and locked (fine if it's a backup copy kept locked on purpose)"),
+                    "fix": "ZFS page › 🔓 Unlock Encrypted…", "kind": "zfs", "ref": {}, "action": "zfsunlock"})
     for j in state.get("backrest_jobs", []):    # root scripts: only when sudo needs no password right now
         rc, t = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(j)}.sh")], timeout=10)
         if rc == 0 and t.strip() and t.strip() != br_script(j).strip():

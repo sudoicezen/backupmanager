@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.114"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.115"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -5089,6 +5089,91 @@ def run_systemctl_system_enabled(unit: str) -> bool:
         return False
 
 
+FW_REVERT_MINUTES = 3
+
+
+def fw_revert_unit() -> str:
+    return f"backupmanager-fw-revert-{os.getuid()}"
+
+
+def fw_revert_path() -> Path:
+    return Path("/var/lib/backupmanager") / f"fw-revert-{os.getuid()}.sh"
+
+
+def fw_revert_script(backup_dir: str | Path, ufw: bool) -> str:
+    """A root script that puts the firewall back exactly as it was before a change made over SSH — run by a timer
+    a few minutes later unless you say "keep". The rules saved before the change are written inside it, so root
+    reads nothing in your home folder (sealed root jobs)."""
+    import secrets as _s
+    d = Path(backup_dir)
+    lines = ["#!/usr/bin/env bash",
+             "# backupmanager: undo a firewall change made over SSH that wasn't confirmed in time (you may have",
+             "# been cut off). Puts back the rules saved just before the change. Remove this file to cancel.",
+             "set -u", outbox_bash("firewall", "", "Firewall")]
+
+    def here(text: str) -> str:
+        tag = "BM_RULES_" + _s.token_hex(6)
+        return f"<<'{tag}'\n{text.rstrip(chr(10))}\n{tag}"
+    if ufw and (d / "ufw").is_dir():
+        for f in sorted((d / "ufw").iterdir()):
+            dest = "/" + f.name.replace("_", "/", 2)   # (etc_ufw_user.rules → /etc/ufw/user.rules)
+            if not re.fullmatch(r"/etc/(ufw/[\w.-]+|default/ufw)", dest):
+                continue
+            lines.append(f"cat > {shlex.quote(dest)} {here(f.read_text(errors='replace'))}")
+        lines.append("if grep -q '^ENABLED=no' /etc/ufw/ufw.conf 2>/dev/null; then ufw --force disable; "
+                     "else ufw --force enable; fi   # (enable also reloads an active ufw)")
+    else:
+        for name, tool in (("iptables.rules", "iptables-restore"), ("ip6tables.rules", "ip6tables-restore")):
+            if (d / name).is_file():
+                lines.append(f"{tool} {here((d / name).read_text(errors='replace'))}")
+    lines += ['logger -t backupmanager "firewall change undone: it was not confirmed in time" 2>/dev/null',
+              'case "${1:-timeout}" in',
+              '  now) WHY="you chose Undo now" ;;',
+              '  failed) WHY="the change itself failed part-way" ;;',
+              '  *) WHY="it was not confirmed within ' + str(FW_REVERT_MINUTES) + ' minutes (the SSH session may have '
+              'been cut off)" ;;',
+              'esac',
+              'bm_outbox "🛡 Firewall change undone" 15105570 "A firewall change made over SSH was undone — $WHY. '
+              'The rules from just before it are back." ""   # (an alert only: no check-in)',
+              f"rm -f -- {shlex.quote(str(fw_revert_path()))}"]
+    return "\n".join(lines) + "\n"
+
+
+def fw_revert_arm(backup_dir: str | Path, ufw: bool) -> tuple[bool, str]:
+    """Save the revert script (root-only) and start its timer. Needs cached sudo."""
+    _run_quiet(["sudo", "-n", "systemctl", "stop", f"{fw_revert_unit()}.timer", f"{fw_revert_unit()}.service"],
+               timeout=20)   # (an older change still waiting: you're connected, so it's confirmed)
+    _run_quiet(["sudo", "-n", "systemctl", "reset-failed", f"{fw_revert_unit()}.timer", f"{fw_revert_unit()}.service"],
+               timeout=20)   # (a finished or failed earlier one would block reusing the name)
+    script = fw_revert_script(backup_dir, ufw)
+    if "cat > /etc/" not in script and "-restore <<" not in script:
+        return False, "the rules from before couldn't be saved in a form that can be put back"
+    _run_quiet(["sudo", "-n", "install", "-d", "-m", "755", "/var/lib/backupmanager"], timeout=20)
+    install_outbox()   # (the "undone" note needs it, also for people with no root jobs)
+    ok, err = _sudo_install_bytes(script.encode(), fw_revert_path(), 0o700)
+    if not ok:
+        return False, err
+    rc, out = _run_quiet(["sudo", "-n", "systemd-run", f"--unit={fw_revert_unit()}",
+                          f"--on-active={FW_REVERT_MINUTES * 60}", "--timer-property=AccuracySec=1s",
+                          "/bin/bash", str(fw_revert_path())], timeout=30)
+    return rc == 0, out.strip()
+
+
+def fw_revert_disarm(undo_now: bool = False) -> tuple[bool, str]:
+    """Keep the new rules (stop the timer, remove the script) — or undo them right now."""
+    if _run_quiet(["sudo", "-n", "test", "-e", str(fw_revert_path())], timeout=20)[0] != 0:
+        return False, "already undone (the 3 minutes had passed, or sudo needs your password again)"
+    if undo_now:
+        rc, out = _run_quiet(["sudo", "-n", "/bin/bash", str(fw_revert_path()), "now"], timeout=60)
+        _run_quiet(["sudo", "-n", "systemctl", "stop", f"{fw_revert_unit()}.timer"], timeout=20)
+    else:
+        rc, out = _run_quiet(["sudo", "-n", "systemctl", "stop", f"{fw_revert_unit()}.timer"], timeout=20)
+        if rc != 0:
+            return False, f"the automatic undo couldn't be stopped ({out.strip()[-200:]}) — it still runs"
+    _run_quiet(["sudo", "-n", "rm", "-f", "--", str(fw_revert_path())], timeout=20)
+    return rc == 0, out.strip()
+
+
 def fw_backup(label: str) -> str:
     """Save the current rules (ufw files, iptables-save, nft ruleset) before a change. Needs cached sudo."""
     d = FW_BACKUP_DIR / f"{time.strftime('%Y-%m-%d_%H%M%S')}-{re.sub(r'[^A-Za-z0-9_-]', '_', label)[:30]}"
@@ -5750,22 +5835,36 @@ def zfs_locked_roots() -> list[str]:
     schedules that use it fail) until it's unlocked with its passphrase."""
     if not shutil.which("zfs"):
         return []
-    rc, out = _run_quiet(["zfs", "get", "-H", "-o", "name,value", "-t", "filesystem,volume", "keystatus"],
-                         timeout=20)
-    roots = []
+    return list(zfs_locked_info())
+
+
+def zfs_locked_info() -> dict[str, list[str]]:
+    """{locked encryption root: the mount points of its datasets} — one zfs call for everything."""
+    if not shutil.which("zfs"):
+        return {}
+    rc, out = _run_quiet(["zfs", "get", "-H", "-o", "name,property,value", "-t", "filesystem,volume",
+                          "keystatus,encryptionroot,mountpoint"], timeout=20)
+    props: dict[str, dict[str, str]] = {}
     for line in out.splitlines() if rc == 0 else []:
-        name, _, val = line.partition("\t")
-        if val.strip() == "unavailable":
-            rc2, er = _run_quiet(["zfs", "get", "-H", "-o", "value", "encryptionroot", name], timeout=10)
-            root = er.strip() if rc2 == 0 and er.strip() not in ("", "-") else name
-            if root not in roots:
-                roots.append(root)
+        parts = line.split("\t")
+        if len(parts) >= 3:
+            props.setdefault(parts[0], {})[parts[1]] = parts[2]
+    roots: dict[str, list[str]] = {}
+    for name, p in props.items():
+        if p.get("keystatus") == "unavailable":
+            root = p.get("encryptionroot") if p.get("encryptionroot") not in (None, "", "-") else name
+            mp = p.get("mountpoint", "")
+            roots.setdefault(root, [])
+            if mp.startswith("/"):
+                roots[root].append(mp)
     return roots
 
 
 def zfs_unlock_steps(roots: list[str]) -> list[list[str]]:
     """Unlock these encryption roots (each asks for its passphrase in the terminal), then mount what's in them."""
-    return [["sudo", "zfs", "load-key", r] for r in roots] + [["sudo", "zfs", "mount", "-a"]]
+    script = ('for r in "$@"; do echo "🔓 $r"; zfs load-key -- "$r" || echo "   (not unlocked — wrong passphrase, '
+              'or already unlocked)"; done; zfs mount -a')
+    return [["sudo", "bash", "-c", script, "unlock", *roots]]
 
 
 def get_zfs_dataset_properties(dataset_name: str) -> dict[str, str]:
@@ -11218,7 +11317,7 @@ exit 0
 def _borg_script_body(job: dict) -> str:
     slug = job["name"]
     excludes = [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
-    exclude_flags = "".join(f'        --exclude "{_bash_dq(ex if "/" in ex or ex.startswith("*") else "*/" + ex)}" \\\n'
+    exclude_flags = "".join(f'        --exclude "{_bash_dq(ex if "/" in ex or ex.startswith("*") or re.match(r"(fm|sh|re|pp|pf):", ex) else "*/" + ex)}" \\\n'
                             for ex in excludes)   # (borg matches whole paths: a bare name, anywhere)
     repos = restic_repos(job)
     prefixes = [r.get("tag") or slug for r in repos]   # a merged-in repository keeps its old job's archive names
@@ -15588,8 +15687,11 @@ def _version_in(text: str) -> str:
 
 
 def changelog_since(readme: str, current: str) -> str:
-    """The README's changelog entries for versions newer than `current`."""
+    """The changelog entries for versions newer than `current` — from CHANGELOG.md (the whole file) or a README's
+    "## Changelog" section (older layout; the README still carries the newest releases)."""
     m = re.search(r"^## Changelog\s*$(.*?)(?=^## |\Z)", readme, re.MULTILINE | re.DOTALL)
+    if not m and re.match(r"\s*# Changelog", readme):
+        m = re.match(r"(.*)", readme, re.DOTALL)
     if not m:
         return ""
     cur = version_tuple(current)
@@ -15618,11 +15720,14 @@ def check_for_update() -> dict:
         result["latest"] = latest
         result["newer"] = version_tuple(latest) > version_tuple(APP_VERSION)
         if result["newer"]:
-            try:
-                readme = _http_get(_update_url("README.md")).decode("utf-8", "replace")
-                result["changelog"] = changelog_since(readme, APP_VERSION)
-            except Exception:
-                pass
+            for name in ("CHANGELOG.md", "README.md"):   # (the full history, else the README's newest releases)
+                try:
+                    result["changelog"] = changelog_since(_http_get(_update_url(name)).decode("utf-8", "replace"),
+                                                          APP_VERSION)
+                except Exception:
+                    continue
+                if result["changelog"]:
+                    break
     except Exception as e:
         result["error"] = getattr(e, "reason", None) and str(e.reason) or str(e)
     return result
@@ -29831,10 +29936,25 @@ def doctor_checks(state: dict) -> list[dict]:
                         "rewritten)", "Rewrite the job's files", "regen")
             except OSError:
                 pass
-    for r in zfs_locked_roots():   # encrypted ZFS data still locked (after a restart): jobs using it fail
-        out.append({"sev": "❌", "job": f"ZFS {r}", "problem": "encrypted and locked — nothing can read or write it "
-                    "until it's unlocked (backups and snapshot schedules that use it fail)",
-                    "fix": "ZFS page › 🔓 Unlock Encrypted…", "kind": "zfs", "ref": None, "action": ""})
+    def _used(k: str, j: dict) -> list[str]:
+        ps = list(job_sources(j)) + list(j.get("paths") or [])
+        if k in ("restic", "borg", "kopia", "tar"):
+            ps += [r.get("repo", "") for r in restic_repos(j)]
+        if k == "sync":
+            ps += [j.get("source", ""), *sync_dests(j)]
+        if k == "mount":
+            ps += [j.get("mount_point", "")]
+        return [p for p in ps if isinstance(p, str) and p.startswith(("/", "~"))]
+    used = [os.path.realpath(os.path.expanduser(p)) for _k, j in all_jobs(state) if isinstance(j, dict)
+            for p in _used(_k, j)]
+    snapds = {j.get("target", "") for j in state.get("snapshot_jobs", [])}
+    for r, mps in zfs_locked_info().items():   # encrypted ZFS data still locked (after a restart)
+        hit = any(m == u or u.startswith(m.rstrip("/") + "/") for m in mps for u in used) or \
+            any(d == r or d.startswith(r + "/") for d in snapds if d)
+        out.append({"sev": "❌" if hit else "ℹ️", "job": f"ZFS {r}",
+                    "problem": ("encrypted and locked — jobs that use it fail until it's unlocked" if hit else
+                                "encrypted and locked (fine if it's a backup copy kept locked on purpose)"),
+                    "fix": "ZFS page › 🔓 Unlock Encrypted…", "kind": "zfs", "ref": {}, "action": "zfsunlock"})
     for j in state.get("backrest_jobs", []):    # root scripts: only when sudo needs no password right now
         rc, t = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(j)}.sh")], timeout=10)
         if rc == 0 and t.strip() and t.strip() != br_script(j).strip():
@@ -36601,7 +36721,7 @@ class BackupManagerApp(App):
         def go(v: dict | None) -> None:
             if not v or not self._prime_sudo():
                 return
-            pick = [r for r in roots if v.get("r-" + r)]
+            pick = [r for i, r in enumerate(roots) if v.get(f"r{i}")]
             if not pick:
                 return
             ok = self._run_terminal_steps(zfs_unlock_steps(pick), "Unlocking " + ", ".join(pick) + " — type each "
@@ -36611,7 +36731,7 @@ class BackupManagerApp(App):
         fields = [{"kind": "note", "value": "These hold encrypted data whose key isn't loaded (after a restart, ZFS "
                                             "asks for the passphrase before anything can read or write there — "
                                             "backups and snapshot schedules that use it fail until then):"}] + [
-            {"kind": "checkbox", "id": "r-" + r, "value": True, "label": f"🔒 {r}"} for r in roots]
+            {"kind": "checkbox", "id": f"r{i}", "value": True, "label": f"🔒 {r}"} for i, r in enumerate(roots)]
         self.push_screen(FormModal("🔓 Unlock encrypted ZFS data", fields, "Unlock", "primary"), go)
 
     def _zpool_import(self) -> None:
@@ -42990,7 +43110,8 @@ class BackupManagerApp(App):
         if act:
             items.append(((f"🔀 {r['fix']}…" if act.startswith(("merge:", "msync:", "markers")) else f"🔧 {r['fix']}"),
                           lambda: self._doctor_fix(kind, job, act)))
-        items.append(("📄 What this job made — files & how to run it by hand", lambda: self._show_made(kind, job)))
+        if isinstance(job, dict) and job:   # (a finding about the computer, not a job: nothing it "made")
+            items.append(("📄 What this job made — files & how to run it by hand", lambda: self._show_made(kind, job)))
         if act != "regen" and kind in ("restic", "borg", "kopia", "tar", "sync", "backrest", "snapshot", "cfgbak"):
             items.append(("🔄 Rewrite all of this job's files from its settings", lambda: self._doctor_fix(kind, job, "regen")))
         return items
@@ -43006,6 +43127,9 @@ class BackupManagerApp(App):
             return
         if act == "crumbfind":
             self._crumb_find()
+            return
+        if act == "zfsunlock":
+            self._zfs_unlock()
             return
         if act == "markers":
             self._job_markers(kind, job)
@@ -45518,9 +45642,26 @@ class BackupManagerApp(App):
     def _fw_after(self, title: str, rc: int, out: str, backup: str) -> None:
         self._fw_busy = False
         self.refresh_fw_page(prompt=False)
+
         self._result(title, rc == 0, (out.strip()[-2500:] or ("Done." if rc == 0 else f"exit {rc}"))
                      + (f"\n\nThe rules from before are saved in {backup} (🕘 Restore Rules… puts them back)."
                         if backup and os.path.isdir(backup) else "\n\nNo copy of the rules from before was saved."))
+        if getattr(self, "_fw_armed", False):
+            self._fw_armed = False
+
+            def keep() -> None:
+                self._in_background(lambda: fw_revert_disarm(False), lambda r: self.set_status(
+                    "✅ New firewall rules kept." if r[0] else f"⚠️ {r[1]}"))
+
+            def undo() -> None:
+                self._in_background(lambda: fw_revert_disarm(True), lambda r: (self.refresh_fw_page(prompt=False),
+                                    self.set_status("↩️ The rules from before are back." if r[0] else
+                                                    f"⚠️ Couldn't undo: {r[1][-200:]}")))
+            self._menu_fns(f"🛟 Can you still reach this computer? (no answer = undone in {FW_REVERT_MINUTES} min)", [
+                ("✅ Yes — keep the new rules", keep),
+                ("↩️ Undo now — put the rules from before back", undo)])
+            self.set_status(f"🛟 Firewall changed over SSH: it's undone by itself in {FW_REVERT_MINUTES} minutes "
+                            "unless you choose Keep.")
 
     def _fw_run(self, title: str, cmds: list[list[str]], no_backup: bool = False) -> None:
         """Make the change in the background (a backup of the rules first, then each command — up to a minute
@@ -45549,11 +45690,25 @@ class BackupManagerApp(App):
                 if backup.startswith("("):   # no copy to go back to: asked first, nothing changed yet
                     self.call_from_thread(self._fw_no_backup, title, cmds, backup)
                     return
+            armed = False
+            ufw = any(c and c[0] == "ufw" for c in cmds)
+            if os.environ.get("SSH_CONNECTION") and backup and os.path.isdir(backup) and \
+                    (ufw or any(c and c[0] in ("iptables", "ip6tables", "iptables-restore", "ip6tables-restore")
+                                for c in cmds)):
+                # 🛟 over SSH: the rules from before come back by themselves unless you confirm you can still connect
+                armed, why = fw_revert_arm(backup, ufw)
+                if not armed:
+                    outs.append(f"(the automatic undo couldn't be set up: {why})")
             for c in cmds:
                 rc, out = _sudo_out(*c, timeout=60)
                 outs.append(f"$ {shlex.join(c)}\n{out.strip()}")
                 if rc != 0:
                     break
+            if armed and rc != 0:   # (the change failed: nothing new to keep — the undo puts back what was there)
+                _run_quiet(["sudo", "-n", "/bin/bash", str(fw_revert_path()), "failed"], timeout=60)
+                _run_quiet(["sudo", "-n", "systemctl", "stop", f"{fw_revert_unit()}.timer"], timeout=20)
+                armed = False
+            self._fw_armed = armed
             log_activity("Firewall", f"{title}" + ("" if rc == 0 else " (failed)"),
                          "\n".join(shlex.join(c) for c in cmds),
                          [{"type": "fw", "path": backup}] if backup and os.path.isdir(backup) else [])

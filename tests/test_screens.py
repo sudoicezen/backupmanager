@@ -2823,7 +2823,7 @@ async def test_firewall_is_a_built_module(bm):
     core = (root / "backupmanager.py").read_text()
     for gone in ("def firewall_report(", "def fw_revert_arm(", "def _handle_fw_button(", "def _ufw_add("):
         assert gone not in core, gone
-    for kept in ("def run_systemctl_system_enabled(", "def share_firewall_steps(", "def save_state("):
+    for kept in ("def run_systemctl_system_enabled(", "def check_runtime_environment(", "def save_state("):
         assert kept in core, kept                                      # shared helpers stay in the core
     assert bm.PLUGINS["firewall"]["module"] == "firewall"
     app = bm.BackupManagerApp()
@@ -2850,6 +2850,55 @@ async def test_firewall_is_a_built_module(bm):
         finally:
             bm.NS_LOADED.add("firewall")
         assert app._ns_page_ready("view-firewall")
+        await pilot.pause(0.3)
+        for row in app.query_one("#view-firewall").query(".toolbar"):     # rows ≡ Actions emptied stay hidden
+            btns = [c for c in row.children if isinstance(c, bm.Button)]
+            if btns and row.display:
+                assert any(c.display and not c.has_class("hidden") for c in btns), "an empty toolbar row shows"
+
+
+async def test_sharing_is_a_built_module(bm):
+    """Consolidation step 3 (2026.12.10.119): Samba / NFS sharing *from* this computer is modules/sharing.py;
+    mounting someone else's share (fstab page) and Syncthing stay core. Without it both pages offer to install it."""
+    import hashlib
+    root = bm.Path(bm.__file__).parent
+    data = (root / "modules" / "sharing.py").read_bytes()
+    assert bm.MODULE_INDEX["sharing"]["sha256"] == hashlib.sha256(data).hexdigest()
+    core = (root / "backupmanager.py").read_text()
+    for gone in ("def smb_share_section(", "def share_firewall_steps(", "def _smb_wizard(", "def _nfs_review("):
+        assert gone not in core, gone
+    for kept in ("def _fs_wizard_smb(", "def _fs_wizard_nfs(", "def syncthing_status(", "def _st_refresh("):
+        assert kept in core, kept
+    assert bm.PLUGINS["shares"]["module"] == "sharing"
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        bm.NS_LOADED.discard("sharing")
+        try:
+            for view, bid in (("view-smbshares", "btn-smb-add"), ("view-nfsexports", "btn-nfs-add")):
+                bm.NS_LOADED.discard("sharing")      # (the offer just before may have installed it from modules/)
+                app._switch_to_view(view)
+                await pilot.pause(0.4)
+                pane = app.query_one(f"#{view}")
+                assert all(w.display for w in pane.query(".ns-install"))
+                assert not any(w.display for w in pane.query(".ns-needs"))
+                assert app._handle_share_button_or_offer(bid) is True     # offers the module, doesn't crash
+                await pilot.pause(0.3)
+                await close_popups(app, pilot)
+            assert app._handle_share_button_or_offer("btn-fs-add") is False
+            # installed from the page: its buttons and table show at once, not only after leaving and coming back
+            bm.NS_LOADED.discard("sharing")
+            app._switch_to_view("view-smbshares")
+            await pilot.pause(0.3)
+            assert app._module_activate("sharing", True)
+            await pilot.pause(0.4)
+            pane = app.query_one("#view-smbshares")
+            assert not any(w.display for w in pane.query(".ns-install"))
+            assert app.query_one("#smb-table").display
+        finally:
+            bm.NS_LOADED.add("sharing")
+        assert app._ns_page_ready("view-smbshares")
 
 
 async def test_form_browse_with_notes_and_scan_select(bm):

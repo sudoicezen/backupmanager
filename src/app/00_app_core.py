@@ -1673,6 +1673,8 @@ class BackupManagerApp(App):
             return
         self.current_view = view_id
         self._build_view(view_id)
+        if PLUGINS.get(PLUGIN_OF_VIEW.get(view_id, ""), {}).get("module"):
+            self._ns_page_ready(view_id)     # module page: its own widgets, or the "install the module" note
         self.query_one("#content-switcher", ContentSwitcher).current = view_id
 
         self.query_one("#nav-location", Label).update(nav_location(view_id, getattr(self, "nav_cat", None)))

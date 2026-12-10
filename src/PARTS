@@ -9,7 +9,7 @@ lib/06_disks.py	# --- DISKS & DEVICES: stable device paths, boot/home protection
 lib/08_remote_health.py	# --- REMOTE HEALTH MONITOR (CPU, memory, disks, network, GPU over SSH) ---
 lib/09_rclone_config.py	# --- RCLONE CONFIG SCREENS (built from `rclone config providers`) ---
 lib/10_backrest.py	# --- BACKREST → RESTIC MIGRATION ---
-lib/11_firewall.py	# --- SHARED HELPERS: settings file, systemctl, clipboard, Samba/NFS text (the firewall page itself is the 'firewall' module) ---
+lib/11_firewall.py	# --- SHARED HELPERS: settings file, systemctl, clipboard, (the firewall page and Samba/NFS sharing are modules) ---
 lib/12_zfs_btrfs_ssh_remotes.py	# --- ZFS SCANNING & MANAGEMENT HELPERS ---
 lib/13_mounts_telemetry_generators.py	# --- STALE & DUPLICATE MOUNT SCANNER, CLEANER & ROOT-CAUSE DIAGNOSTICS ---
 lib/14_sync_jobs.py	# --- SYNC JOBS: one script per job, run manually, in real time (systemd) or from cron ---
@@ -101,3 +101,6 @@ app/23_wireguard.py	    # ----- WireGuard -----
 @module firewall the firewall page (ufw, iptables, nftables: rules, backups, undo over SSH)
 lib/11b_firewall_rules.py	# --- FIREWALL: ufw, iptables & nftables — what's active, what collides, and changes with a backup first ---
 app/22b_firewall.py	    # ----- 🔥 Firewall -----
+@module sharing sharing folders from this computer (Samba shares, NFS exports)
+lib/11c_sharing.py	# --- 📡 SHARING: Samba shares & NFS exports from this computer (the text, checks and firewall steps) ---
+app/26b_sharing.py	    # ---------------- SMB shares (server) ----------------

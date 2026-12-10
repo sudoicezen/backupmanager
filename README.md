@@ -89,7 +89,7 @@ What backupmanager adds on top of the tools it drives:
   rule on the receiving side.
 - **Real-time sync.** `inotifywait` watchers with settle delays for local folders, polling for remotes, a shared
   limit on parallel transfers, and live progress.
-- **Verified updates and modules.** Optional pages (practice lab, WireGuard, firewall, Docker, Podman) are downloaded as
+- **Verified updates and modules.** Optional pages (practice lab, WireGuard, firewall, Samba/NFS sharing, Docker, Podman) are downloaded as
   modules pinned by SHA-256 and run only if the fingerprint matches; the self-updater checks what it downloads
   before swapping the one-file script.
 - **One file, many pieces.** `backupmanager.py` is a single file you can copy to a rescue machine and run; it's
@@ -464,7 +464,7 @@ methods of `BackupManagerApp` (so they start indented). Tests: `cd tests && pyth
 
 **Built modules.** Big features nobody needs on a rescue machine are kept out of the one file. The pieces after an
 `@module <name>` line in `src/PARTS` are built into `modules/<name>.py` instead. Today that's `vmlab` (the practice
-lab and the recovery rehearsal), `wireguard` and `firewall`. The build writes each module's SHA-256 into `MODULE_INDEX`. The app downloads a
+lab and the recovery rehearsal), `wireguard`, `firewall` and `sharing`. The build writes each module's SHA-256 into `MODULE_INDEX`. The app downloads a
 module from this repository only when you turn on a plugin that uses it, and runs it only if its fingerprint
 matches. The pages' layout stays in the main file, so without the module they show an "📦 Install" button. A
 `modules/` folder next to the script (a git checkout) is used as it is, with no download.
@@ -487,6 +487,26 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.119
+
+- **Sharing folders from this computer (Samba shares, NFS exports) is now an optional module**
+  (`modules/sharing.py`), downloaded and fingerprint-checked only when the 📡 SMB & NFS shares plugin is on. The
+  main file is about 800 lines smaller. If you use those pages, press "📦 Install the Sharing module" once. Shares
+  you've already set up keep working; they're your own Samba / NFS settings.
+- *What stays built in, and why:* **mounting** another computer's share (the fstab page's SMB / NFS wizards) stays,
+  because a NAS is a common backup destination. **Syncthing** stays too: it's a way of syncing, which is core. It's
+  small, and the practice lab uses it. The original plan listed Syncthing with sharing; this is the middle ground.
+- **The end of moving pages out, and what stayed on purpose.** After the firewall and sharing, two more were planned,
+  and both stay built in:
+  - *Virtual machines:* that page is about backing VMs up and restoring them. The recovery scorecard uses it to
+    warn you when a VM isn't backed up. As a download, that warning would disappear for anyone without it.
+  - *Disk tools* (guided partitioning, bootable USB, secure wipe): you make a rescue USB *during* a recovery,
+    possibly from an offline copy of the app that can't download anything. The wipe is still behind the safety
+    checks and a typed "I agree".
+- Fixes for .118's firewall module (found in review): after you install a module from its page, the page shows its
+  buttons straight away, instead of the install note until you left and came back. Toolbar rows that the
+  ≡ Actions menu had emptied no longer come back as blank space.
+
 ### 2026.12.10.118
 
 - **The firewall page is now an optional module** (the first step in moving the extras out of the main file).
@@ -580,29 +600,6 @@ Data safety, part 3: firewall changes over SSH can undo themselves.
   - *The saved rules live inside the root-only script*, so root never reads your home folder (sealed root jobs).
   - *A second change cancels the first undo.* You're plainly still connected, and two undos racing each other
     could leave a mix of both.
-
-### 2026.12.10.114
-Data safety, part 2: encrypted ZFS data, and fixes to .113.
-- **Encrypted ZFS data after a restart:** ZFS keeps it locked until its passphrase is typed, and nothing used to
-  say so; backups and snapshot schedules using it simply failed. Now:
-  - the ZFS page shows "🔒 locked" next to the pool;
-  - **🔓 Unlock Encrypted…** asks for the passphrase in the terminal (never stored) and mounts it;
-  - 🩺 Setup Doctor lists locked data as a problem, with the fix.
-- **Fixes to .113 (network mounts left out of backups):**
-  - Backrest plans that back up the real folders now leave network and cloud mounts out too (a root-run plan can
-    read NFS/SMB shares under your home).
-  - More mount types are recognised: VirtualBox and VMware shared folders, virtiofs, smbfs, GNOME/KDE network
-    folders, Azure/S3/JuiceFS FUSE mounts, AFS, Lustre. A source reached through a link is checked by its real path.
-  - Kopia: a mount is only left out of the folder it's really in (a folder called `data2` no longer counts as inside
-    `data`), a backup of `/` leaves them out too, names with `[`, `*` or `?` are written as Kopia reads them, and the
-    list of rules it added is only updated once Kopia accepted every change.
-  - The "left out" note no longer leaked into the exclude lists.
-- **Borg:** a skip entry without a slash (`build`) now matches that name in any folder, as with restic, Kopia and tar;
-  before, it never matched anything.
-- **Why these directions:**
-  - *Unlock by hand, not a stored key file.* Keeping the passphrase on the same computer would unlock the data for
-    anyone who takes the computer, which defeats the encryption; typing it after a restart is the honest price.
-    (A key file for unattended unlock can come later as an Advanced option, with that trade-off spelled out.)
 <!-- recent-changes:end -->
 
 ## License

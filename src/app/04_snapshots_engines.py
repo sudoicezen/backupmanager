@@ -269,9 +269,11 @@
         elif view_id == "view-osalerts":
             self.refresh_osalerts_page()
         elif view_id == "view-smbshares":
-            self.refresh_smbshares_page()
+            if self._ns_page_ready(view_id):
+                self.refresh_smbshares_page()
         elif view_id == "view-nfsexports":
-            self.refresh_nfsexports_page()
+            if self._ns_page_ready(view_id):
+                self.refresh_nfsexports_page()
         elif view_id == "view-toolupdates":
             self.refresh_toolupdates_page()
             if not getattr(self, "tool_report", None) and not getattr(self, "tool_checking", False):

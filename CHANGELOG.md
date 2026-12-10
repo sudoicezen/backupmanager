@@ -4,6 +4,26 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.119
+
+- **Sharing folders from this computer (Samba shares, NFS exports) is now an optional module**
+  (`modules/sharing.py`), downloaded and fingerprint-checked only when the 📡 SMB & NFS shares plugin is on. The
+  main file is about 800 lines smaller. If you use those pages, press "📦 Install the Sharing module" once. Shares
+  you've already set up keep working; they're your own Samba / NFS settings.
+- *What stays built in, and why:* **mounting** another computer's share (the fstab page's SMB / NFS wizards) stays,
+  because a NAS is a common backup destination. **Syncthing** stays too: it's a way of syncing, which is core. It's
+  small, and the practice lab uses it. The original plan listed Syncthing with sharing; this is the middle ground.
+- **The end of moving pages out, and what stayed on purpose.** After the firewall and sharing, two more were planned,
+  and both stay built in:
+  - *Virtual machines:* that page is about backing VMs up and restoring them. The recovery scorecard uses it to
+    warn you when a VM isn't backed up. As a download, that warning would disappear for anyone without it.
+  - *Disk tools* (guided partitioning, bootable USB, secure wipe): you make a rescue USB *during* a recovery,
+    possibly from an offline copy of the app that can't download anything. The wipe is still behind the safety
+    checks and a typed "I agree".
+- Fixes for .118's firewall module (found in review): after you install a module from its page, the page shows its
+  buttons straight away, instead of the install note until you left and came back. Toolbar rows that the
+  ≡ Actions menu had emptied no longer come back as blank space.
+
 ### 2026.12.10.118
 
 - **The firewall page is now an optional module** (the first step in moving the extras out of the main file).

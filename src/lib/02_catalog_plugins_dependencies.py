@@ -126,6 +126,7 @@ PLUGINS: dict[str, dict] = {
               "views": ["view-disks", "view-fstab", "view-perms", "view-diskhealth"],
               "group": "💽 Storage", "goal": "Disks: new drives, partitions, mounts, permissions and disk health (SMART)"},
     "shares": {"title": "SMB & NFS shares", "tools": ["samba", "nfs-server"], "views": ["view-smbshares", "view-nfsexports"],
+               "module": "sharing",
                "group": "💽 Storage", "goal": "Share folders on my network (Samba / NFS)"},
     "ssh": {"title": "SSH: keys, hosts, sessions & health monitor", "tools": ["ssh"],
             "views": ["view-ssh", "view-ssh-connect", "view-scp", "view-health"], "sense": False,

@@ -196,7 +196,7 @@
                 (self.notify(f"Module {info['title']} is off: {why}", severity="warning", timeout=10) if quiet
                  else self._result(f"Module {info['title']}", False, f"Couldn't start it: {why}"))
             elif self.current_view in {v for p in info.get("plugins", []) for v in PLUGINS[p]["views"]}:
-                self._module_view_opened(self.current_view)
+                self._switch_to_view(self.current_view)     # show its buttons now (not the install note) and fill it
             return ok
         try:
             for dep in info["requires"]:
@@ -332,6 +332,10 @@
         try:
             pane = self.query_one(f"#{view_id}")
             for w in pane.query(".ns-needs"):
+                kids = list(w.children)
+                if ready and kids and all(isinstance(c, Button) and (not c.display or c.has_class("hidden"))
+                                          for c in kids):
+                    continue        # a toolbar row ≡ Actions emptied: it stays hidden
                 w.display = ready
             for w in pane.query(".ns-install"):
                 w.display = not ready
@@ -350,6 +354,14 @@
         if not bid.startswith("btn-fw-"):
             return False
         return self._handle_fw_button(bid) if self._ns_offer("firewall") else True
+
+    def _handle_share_button_or_offer(self, bid: str) -> bool:
+        """Samba / NFS sharing buttons: handled by the sharing module, or an offer to install it."""
+        if not bid.startswith(("btn-smb-", "btn-nfs-")):
+            return False
+        if not self._ns_offer("sharing"):
+            return True
+        return self._handle_smb_button(bid) or self._handle_nfs_button(bid)
 
     def _ns_offer(self, mid: str) -> bool:
         """True if the module is loaded; otherwise offer to install it."""

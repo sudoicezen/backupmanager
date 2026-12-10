@@ -18,7 +18,8 @@ to run or restore their backups.
 - **Built modules:** pieces after `@module <name> …` in `src/PARTS` go into `modules/<name>.py`. Today: `vmlab`
   (lib 44–47 lab/rehearsal pieces + app/14, app/18_rehearsal) `wireguard` (lib/07 + app/23_wireguard; the page
   layout is in app/22, remote health stays core in app/23_remote_health) and `firewall` (lib/11b + app/22b; the
-  shared helpers — settings file, systemctl, clipboard, Samba/NFS text, `share_firewall_steps` — stay core in lib/11). They're "namespace" modules: exec'd in the main
+  shared helpers — settings file, systemctl, clipboard — stay core in lib/11) and `sharing` (lib/11c + app/26b: Samba shares / NFS exports from
+  this computer; mounting other computers' shares (fstab page) and Syncthing stay core). They're "namespace" modules: exec'd in the main
   script's globals after the SHA-256 check (`load_namespace_module`), their app/ methods copied onto
   BackupManagerApp. Page *layouts* stay in core (`src/app/00_app_core.py`; WireGuard's and the firewall's in
   `src/app/22_ssh_firewall.py`), with `ns-needs` / `ns-install` classes and `_ns_page_ready`; core code calling into a module must check `"vmlab" in NS_LOADED` (or `self._ns_offer`).
@@ -87,8 +88,11 @@ to run or restore their backups.
   drills, the recovery scorecard and ransomware check, the uptime monitor (its timer must not depend on a
   download), remote logins (SSH keys) and the disks page's read-only views.
 - **Everything else is an optional module, off by default** (built modules, turned on under 🧩 Plugins): firewall,
-  WireGuard, virtual machines, sharing (Samba/NFS/Syncthing), Docker/Podman, the practice lab and rehearsal, and
-  "disk tools" (partitioning, bootable USB, secure wipe — kept, because they help recovery and retiring drives).
+  WireGuard, sharing folders from this computer (Samba/NFS), Docker/Podman, the practice lab and rehearsal.
+- **Stayed core after weighing it (2026.12.10.119):** the Virtual machines page (it's VM *backup & restore*, and the
+  recovery scorecard warns about unprotected VMs with its code), Syncthing (a way of syncing, small, used by the lab),
+  mounting other computers' shares (a common backup destination) and the disk tools (guided partitioning, bootable
+  USB, secure wipe: a rescue USB is made *during* a recovery, maybe from an offline copy that can't download a module).
 - **Feature budget:** a new feature must make backing up or restoring safer or easier, or replace something that
   exists. Anything else — and "Advanced" options — is added only when the owner asks for it. Before adding, ask:
   does it serve the core? what does it cost to keep safe? could an existing page do it?

@@ -20,25 +20,27 @@
             yield DataTable(id="fs-table")
         with LazyPane(id="view-smbshares", classes="view-pane"):
             yield Label("Share folders from this computer with Windows, macOS and Linux (Samba).", classes="hint")
-            yield Label("", id="smb-status")
-            with Horizontal(classes="toolbar"):
+            yield from self._ns_install_note("shares")
+            yield Label("", id="smb-status", classes="ns-needs")
+            with Horizontal(classes="toolbar ns-needs"):
                 yield Button("➕ Share a Folder…", variant="success", id="btn-smb-add")
                 yield Button("✏️ Edit…", variant="primary", id="btn-smb-edit")
                 yield Button("🗑 Stop Sharing", variant="error", id="btn-smb-del")
                 yield Button("👤 Samba Password…", id="btn-smb-pass")
                 yield Button("🔗 How to Connect", id="btn-smb-info")
                 yield Button("🔄 Refresh", id="btn-smb-refresh")
-            yield DataTable(id="smb-table")
+            yield DataTable(id="smb-table", classes="ns-needs")
         with LazyPane(id="view-nfsexports", classes="view-pane"):
             yield Label("Share folders from this computer with other Linux machines over NFS.", classes="hint")
-            yield Label("", id="nfs-status")
-            with Horizontal(classes="toolbar"):
+            yield from self._ns_install_note("shares")
+            yield Label("", id="nfs-status", classes="ns-needs")
+            with Horizontal(classes="toolbar ns-needs"):
                 yield Button("➕ Share a Folder…", variant="success", id="btn-nfs-add")
                 yield Button("✏️ Edit…", variant="primary", id="btn-nfs-edit")
                 yield Button("🗑 Stop Sharing", variant="error", id="btn-nfs-del")
                 yield Button("🔗 How to Connect", id="btn-nfs-info")
                 yield Button("🔄 Refresh", id="btn-nfs-refresh")
-            yield DataTable(id="nfs-table")
+            yield DataTable(id="nfs-table", classes="ns-needs")
 
     def _run_terminal_steps(self, steps: list[list[str]], intro: str = "") -> bool:
         """Run root commands in the real terminal (the user sees output and can answer prompts)."""

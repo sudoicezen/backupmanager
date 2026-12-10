@@ -68,6 +68,12 @@ MODULE_INDEX: dict[str, dict] = {
                  "about": "See which firewall is active and its rules, turn ufw on or off, allow or close ports — "
                           "every change saves the current rules first, and over SSH undoes itself after "
                           "3 minutes unless you keep it. Rules you've already set keep working without it."},
+    "sharing": {"title": "Sharing", "file": "sharing.py",
+                "sha256": "3a51b71561bfc2ba32fdc99141e0b92f025b4c041d004f38fe7d8761cf5ffe76", "requires": [],
+                "view": "", "kind": "namespace", "plugins": ["shares"],
+                "about": "Share folders from this computer with Windows, macOS and Linux (Samba) or other Linux "
+                         "machines (NFS) — with the firewall and SELinux steps shown first. Shares you've already "
+                         "set up keep working without it; mounting a share from another computer is built in."},
 }
 NS_LOADED: set[str] = set()      # namespace modules that are loaded (their functions and page methods exist)
 

@@ -1,7 +1,7 @@
 # --- 🧪 PRACTICE LAB (core part): lab mode, the lab password, and the check that this is a lab VM ---
 LAB_MARKER = Path("/etc/backupmanager-lab")
 LAB_MODE = False          # set by --lab (backupmanager-lab) after lab_env_ok() passed
-LAB_VIEWS = {"view-home", "view-ssh", "view-remotes", "view-mounts", "view-syncs", "view-everywhere", "view-disks", "view-fstab",
+LAB_VIEWS = {"view-home", "view-ssh", "view-remotes", "view-mounts", "view-syncs", "view-disks", "view-fstab",
              "view-zfs", "view-zfs-snap", "view-btrfs", "view-btrfs-snap", "view-restic", "view-borg",
              "view-docker", "view-modules", "view-recovery", "view-seccheck", "view-ransom", "view-cfgbak",
              "view-doctor", "view-notify", "view-logs", "view-activity", "view-findfile", "view-schedule",

@@ -1208,26 +1208,6 @@ def test_remote_names_without_their_colon(monkeypatch):
     assert BM.lab_check("remote:lab-sftp", {})
 
 
-async def test_folders_everywhere_page(bm, monkeypatch):
-    """2026.12.10.153: 'Same folders on all my computers' has its own page (top of Sync & Cloud, and on Home): the
-    folders set up that way with how each is doing; Enter → sync now / pause / open on the sync jobs page."""
-    app = bm.BackupManagerApp()
-    async with app.run_test(size=(180, 55)) as pilot:
-        await pilot.pause(0.3)
-        await close_popups(app, pilot)
-        assert ("📁 Same Folders on All My Computers", "view-everywhere") in bm.CATEGORY_UTILITIES["cat-cloud"]
-        job = {"id": "e1", "label": "Documents everywhere", "source": "/home/alex/Documents",
-               "dest": "hub:my-folders/Documents", "mode": "bisync", "trigger": "manual", "everywhere": "my-folders"}
-        app.state["syncs"] = [job, {"id": "o", "label": "other", "source": "/a", "dest": "b:c", "mode": "oneway"}]
-        monkeypatch.setattr(bm, "sync_last_run", lambda j: "ok 2 min ago")
-        app._switch_to_view("view-everywhere")
-        await pilot.pause(0.6)
-        t = app.query_one("#ev-table", bm.DataTable)
-        assert t.row_count == 1 and "hub" in str(app.query_one("#ev-summary", bm.Label).render())
-        labels = [lbl for lbl, _f in app._ev_row_menu()]
-        assert labels[0].startswith("▶ Sync it now") and any("Pause" in x for x in labels)
-
-
 def test_two_way_sync_with_an_empty_side(tmp_path):
     """2026.12.10.154 (owner's report): rclone's two-way sync refuses to run when a side lists no files at all
     ("Empty current Path1 listing") — every run of a folder that's empty on both sides failed, and a computer joining
@@ -1302,17 +1282,6 @@ def test_two_way_sync_with_an_empty_side(tmp_path):
     assert run() == 0
     os.remove(a / "three.txt")
     assert run() == 0 and not (b / "three.txt").exists()
-
-
-def test_everywhere_checksum_choice():
-    """2026.12.10.154: a place that can't tell when a file changed (Seafile): the guide offers checksums — for the
-    small, edited folders (Documents, Desktop) by default — and the jobs carry it."""
-    folders = [{"key": "DOCUMENTS", "label": "Documents", "path": "/home/alex/Documents", "scope": "shared"},
-               {"key": "PICTURES", "label": "Pictures", "path": "/home/alex/Pictures", "scope": "shared"}]
-    jobs = BM.folders_everywhere_jobs({}, "hub", "f", folders, "homeserver", checksum={"DOCUMENTS"})
-    assert [j["download_hash"] for j in jobs] == [True, False]
-    jobs[0]["id"] = "docs"
-    assert '"--compare" "size,modtime,checksum" "--download-hash"' in BM.render_sync_script({"syncs": jobs}, jobs[0])
 
 
 def test_crypt_helpers_and_restore_sources(tmp_path):
@@ -5476,67 +5445,6 @@ def test_doctor_root_only_files_not_called_missing(tmp_path, monkeypatch):
                                                             for ln in text.splitlines())
     finally:
         locked.chmod(0o755)
-
-
-async def test_folders_everywhere_guide(bm, tmp_path, monkeypatch):
-    """Core feature (2026.12.10.129): "📁 Same folders on all my computers" — the desktop's own folder names
-    (user-dirs.dirs), shared folders meet at <hub>:<base>/<name>, Desktop / Downloads per computer; each job is an
-    ordinary two-way sync with a skip list that names its reasons (lock files of open documents…); a trusted hub
-    asks nothing more; the hub's own history is named; it ends by offering a backup (a sync is not one)."""
-    home = tmp_path / "h"
-    (home / ".config").mkdir(parents=True)
-    (home / ".config" / "user-dirs.dirs").write_text('XDG_DOCUMENTS_DIR="$HOME/Dokumente"\nXDG_DESKTOP_DIR="$HOME"\n')
-    for d in ("Dokumente", "Pictures", "Downloads"):
-        (home / d).mkdir()
-    fl = {f["key"]: f for f in bm.home_folders(str(home))}
-    assert fl["DOCUMENTS"]["label"] == "Dokumente" and fl["DOCUMENTS"]["exists"] and fl["DOCUMENTS"]["on"]
-    assert "DESKTOP" not in fl                                   # (points at home itself: never all of home)
-    assert fl["DOWNLOAD"]["scope"] == "machine" and not fl["DOWNLOAD"]["on"] and not fl["VIDEOS"]["exists"]
-    chosen = [fl["DOCUMENTS"], fl["PICTURES"], fl["DOWNLOAD"]]
-    jobs = bm.folders_everywhere_jobs({"syncs": []}, "sea", "my-folders", chosen, "laptop")
-    assert [j["dest"] for j in jobs] == ["sea:my-folders/Documents", "sea:my-folders/Pictures",   # (review: the
-                                         "sea:my-folders/machines/laptop/Downloads"]          # same on every computer)
-    nested = {**fl["DOWNLOAD"], "path": str(home / "Dokumente" / "Downloads")}
-    (home / "Dokumente" / "Downloads").mkdir()
-    j2 = bm.folders_everywhere_jobs({"syncs": []}, "sea", "my-folders", [fl["DOCUMENTS"], nested], "laptop")
-    assert any(s.startswith("/Downloads/") and "own job" in s for s in j2[0]["skip"])
-    assert all(j["mode"] == "bisync" and j["create_marker"] for j in jobs)
-    assert any(s.startswith("~$*") and "#" in s for s in jobs[0]["skip"])
-    monkeypatch.setattr(bm, "rclone_config_dump", lambda: {"sea": {"type": "seafile"}})
-    app = bm.BackupManagerApp()
-    async with app.run_test(size=(200, 60)) as pilot:
-        await pilot.pause(0.3)
-        await close_popups(app, pilot)
-        app.state["remote_trust"] = {"sea": "trusted"}
-        saved = []
-        monkeypatch.setattr(app, "_save_sync_job", lambda res, existing: saved.append(res))
-        monkeypatch.setattr(app, "_validate_sync_job", lambda res, editing: None)
-        app._everywhere_protect("sea", "my-folders", chosen, "realtime", False)   # trusted: no question
-        await pilot.pause(0.3)
-        assert isinstance(app.screen, bm.ResticSnapshotsModal)
-        text = str(app.screen.query(bm.TextArea).first().text) if app.screen.query(bm.TextArea) else ""
-        await pilot.pause(4.5)
-        assert len(saved) == 3 and all(r["_crypt_asked"] == ["sea"] for r in saved)
-        assert "Seafile keeps every file's history" in text or not text
-        await close_popups(app, pilot)
-        # an untrusted public cloud with files already there (another computer): no encrypt offer, it joins plain
-        monkeypatch.setattr(bm, "rclone_config_dump", lambda: {"gd": {"type": "drive"}})
-        app._everywhere_protect("gd", "my-folders", chosen, "realtime", True)
-        await pilot.pause(0.3)
-        labels = [l for l, _v in app.screen.items]
-        assert not any(l.startswith("🔐") for l in labels) and "already used by another computer" in \
-            app.screen.title_text
-        await close_popups(app, pilot)
-        # review: encrypted folders from another computer → the SAME passwords, never a new key or plain copies
-        app._everywhere_protect("gd", "my-folders", chosen, "realtime", False, True, "laptop", False)
-        await pilot.pause(0.3)
-        assert "SAME two passwords" in app.screen.title_text and not any("Plain" in l for l, _v in app.screen.items)
-        await close_popups(app, pilot)
-        # review: a computer name already used there → asked before anything is set up
-        app._everywhere_protect("gd", "my-folders", chosen, "realtime", False, False, "ubuntu", True)
-        await pilot.pause(0.3)
-        assert "already has its own folders" in app.screen.title_text
-        await close_popups(app, pilot)
 
 
 def test_two_way_baseline_keeps_the_older_copy(tmp_path):

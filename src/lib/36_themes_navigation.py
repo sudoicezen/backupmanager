@@ -246,7 +246,7 @@ class NavMenuModal(ModalScreen[str | None]):
                 item.label = cur + item.base_label + ("  ★" if now else "")
         try:
             self.query_one("#navcat-cat-fav", NavCategoryItem).label = \
-                f"  ⭐ Favorites ({len(self.app.state.get('favorites', []))})  ›"
+                f"  ⭐ Favorites ({len([v for v in self.app.state.get('favorites', []) if v in VIEW_TO_CATEGORY])})  ›"
         except Exception:  # noqa: BLE001
             pass
 

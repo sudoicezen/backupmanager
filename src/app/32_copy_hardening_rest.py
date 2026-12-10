@@ -1632,12 +1632,6 @@
         elif bid == "btn-sync-lost":
             self._open_lost_markers()
 
-        elif bid in ("btn-sync-everywhere", "btn-ev-setup"):
-            self._everywhere()
-
-        elif bid == "btn-ev-refresh":
-            self._ev_refresh()
-
         elif bid == "btn-sync-viewscript":
             job = self._selected_sync_job()
             if job:

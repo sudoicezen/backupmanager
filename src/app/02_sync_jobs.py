@@ -242,8 +242,6 @@
             log_activity("Sync", f"{'Paused' if job.get('paused') else 'Resumed'} sync job "
                          f"{job.get('label') or job['id']}", msg)
         self.refresh_all()
-        if getattr(self, "current_view", "") == "view-everywhere":
-            self._ev_refresh()
         self._result("⏸ Paused" if job.get("paused") else "▶ Resumed", ok,
                      (f"'{job.get('label') or job['id']}' is paused: it runs only when you start it (▶ Sync now). "
                       "Its settings are kept — Resume brings its watcher / schedule back." if job.get("paused") else

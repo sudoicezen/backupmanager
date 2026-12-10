@@ -23,7 +23,7 @@ working even if you remove backupmanager.
 |---|---|---|
 | 💾 **Backups** | Saves dated copies of your folders, encrypted, and keeps a sensible history (last 7 days, 4 weeks, 6 months…). Uses restic, Borg, Kopia or plain tar archives. | Every night, copy `~/Documents` and `~/Pictures` to a USB drive *and* to the cloud. |
 | ♻️ **Getting files back** | Browse any backup like a folder, find a file by name across all of them, and put back one file or everything. | "I deleted last week's spreadsheet" → find it, restore it. |
-| ☁️ **Cloud & syncing** | Connects to about 60 cloud and storage services through rclone, and keeps folders in step — one way, both ways, or as soon as something changes. **Same folders on all your computers**, through a place you choose (a cloud account or your own server). | Keep Documents and Pictures the same on your laptop and desktop. |
+| ☁️ **Cloud & syncing** | Connects to about 60 cloud and storage services through rclone, and keeps folders in step — one way, both ways, or as soon as something changes. | Mirror Photos to a NAS; keep a folder the same on two machines. |
 | 📂 **Cloud drives as folders** | Opens a cloud drive or another computer's files as a normal folder on your computer. | Your cloud storage appears under `~/mounts/cloud`. |
 | 📸 **Snapshots** | On ZFS and Btrfs disks, takes instant "photos" of a folder you can roll back to, and can copy them to a second machine. | Undo a bad update in seconds. |
 | 🩺 **Health & alerts** | Watches your disks for early signs of failure, checks backups really can be restored, and sends alerts (Discord, email, ntfy, Gotify, webhooks). | A message on your phone if last night's backup failed. |
@@ -488,6 +488,19 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.156
+
+**"Same Folders on All My Computers" is gone** (the owner's call). A two-way rclone sync on a schedule can't be what
+a provider's own sync app is — those follow every change as it happens on a server built for it, and handle
+conflicts, empty folders and mass deletions themselves. This week kept running into exactly those gaps, so the guide,
+its page, its menu entry and its Home / sync-page buttons are removed.
+
+- **Two-way sync jobs stay**, with this week's fixes: a folder that's empty on a side no longer fails, "everything
+  deleted on one side" is held for you to decide, and places without file times can be checked by content.
+- **Jobs made by the guide keep running** as ordinary two-way sync jobs — nothing was stopped or changed. Pause or
+  remove them on ☁️ Sync & Cloud › Rclone: Real-Time Sync & Jobs if you don't want them (removing a job never
+  deletes files).
+
 ### 2026.12.10.155
 
 **Deleting everything in a synced folder is held for you to decide** (owner's report: deletes didn't reach the
@@ -578,21 +591,6 @@ job files** (the settings format went up — why: without it, every existing two
   file (you browse to its folder; the file name is kept).
 - **The same double-colon mix-up, in two more places**: the 🐞 debug report didn't hide rclone remote names (they
   often contain a person's name) — it does now; and the practice lab never ticked its "make a remote" steps.
-
-### 2026.12.10.151
-
-**Browse what you back up, and where it goes.**
-
-- **📂 Browse & Add Folders** (restic, Borg, Kopia and tar jobs, config backup, folders to share): a browser that
-  shows the files too, with their sizes, so you see what's in a folder before you pick it — and **ticks several
-  folders at once** (Space), even in different places. Files are shown but not ticked: a backup takes whole folders
-  (each gets its .sync safety marker) — leave things out with the job's skip / exclude list.
-- **Destinations show what's already there**: choosing a folder or a cloud remote for a backup, a sync's two sides,
-  the config backup's place and "find existing backups" now list the files in each folder (dimmed, with sizes) next
-  to the folders you can pick.
-- **📂 Browse on the plain folder boxes**: restore targets, mount points (fstab, network shares), the Btrfs snapshot
-  folder, the changed-files copies folder, the guided first backup, Syncthing's folder. The Clonezilla location,
-  which takes a folder here or remote:path, asks where first — this computer or one of your rclone remotes.
 <!-- recent-changes:end -->
 
 ## License

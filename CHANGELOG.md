@@ -4,6 +4,19 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.156
+
+**"Same Folders on All My Computers" is gone** (the owner's call). A two-way rclone sync on a schedule can't be what
+a provider's own sync app is — those follow every change as it happens on a server built for it, and handle
+conflicts, empty folders and mass deletions themselves. This week kept running into exactly those gaps, so the guide,
+its page, its menu entry and its Home / sync-page buttons are removed.
+
+- **Two-way sync jobs stay**, with this week's fixes: a folder that's empty on a side no longer fails, "everything
+  deleted on one side" is held for you to decide, and places without file times can be checked by content.
+- **Jobs made by the guide keep running** as ordinary two-way sync jobs — nothing was stopped or changed. Pause or
+  remove them on ☁️ Sync & Cloud › Rclone: Real-Time Sync & Jobs if you don't want them (removing a job never
+  deletes files).
+
 ### 2026.12.10.155
 
 **Deleting everything in a synced folder is held for you to decide** (owner's report: deletes didn't reach the

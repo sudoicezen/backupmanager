@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.155"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.156"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -372,8 +372,7 @@ MENU_GROUPS: dict[str, dict[str, str]] = {
                                                      "view-clonezilla")},
                   **{v: "🌍 Where backups go" for v in ("view-servers", "view-discover")},
                   "view-exclude": "🧹 Tune"},
-    "cat-cloud": {"view-everywhere": "📁 Your folders everywhere",
-                  **{v: "☁ Rclone" for v in ("view-remotes", "view-syncs", "view-mounts", "view-settings")},
+    "cat-cloud": {**{v: "☁ Rclone" for v in ("view-remotes", "view-syncs", "view-mounts", "view-settings")},
                   **{v: "🔄 Other ways to sync" for v in ("view-rsync", "view-syncthing")}},
     "cat-system": {**{v: "🔔 Alerts & monitoring" for v in ("view-notify", "view-osalerts", "view-uptime")},
                    **{v: "🩺 Health & logs" for v in ("view-doctor", "view-syscheck", "view-logs", "view-activity",
@@ -413,7 +412,6 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("🧹 Exclude Advisor: Smaller, Faster Backups", "view-exclude"),
     ],
     "cat-cloud": [
-        ("📁 Same Folders on All My Computers", "view-everywhere"),
         ("Rclone: Remotes & Discovery", "view-remotes"),
         ("Rclone: Real-Time Sync & Jobs", "view-syncs"),
         ("Rclone: Systemd Mounts", "view-mounts"),
@@ -482,9 +480,9 @@ PLUGINS: dict[str, dict] = {
                 "goal": "Run my own backup server, use Proxmox Backup Server, or copy ZFS/Btrfs snapshots to another "
                         "machine"},
     "rclone": {"title": "rclone: remotes, mounts & sync jobs", "tools": ["rclone", "fuse", "inotifywait"],
-               "views": ["view-everywhere", "view-remotes", "view-mounts", "view-syncs", "view-settings"],
+               "views": ["view-remotes", "view-mounts", "view-syncs", "view-settings"],
                "group": "☁️ Cloud & sync", "goal": "Connect cloud storage, mount it as a folder, keep folders in sync "
-                                                   "— or the same folders on all my computers (rclone)"},
+                                                   "(rclone)"},
     "rsync": {"title": "rsync: sync & copy jobs", "tools": ["rsync"], "views": ["view-rsync"], "sense": False,
               "group": "☁️ Cloud & sync", "goal": "Copy or mirror folders to a drive or another machine (rsync)"},
     "syncthing": {"title": "Syncthing: two-way sync between devices", "tools": ["syncthing"],
@@ -663,7 +661,6 @@ VIEW_TO_DEPS: dict[str, list[str]] = {
     "view-vms": ["libvirt"],
     "view-rehearsal": ["libvirt", "virtinst", "qemu-img", "curl", "ssh", "rsync"],
     "view-syncthing": ["syncthing"],
-    "view-everywhere": ["rclone"],
     "view-remotes": ["rclone"],
     "view-docker": ["docker"],
     "view-podman": ["podman"],
@@ -8627,87 +8624,6 @@ def suggest_skips(state: dict, job: dict) -> list[str]:
             seen.add(key)
             uniq.append(line)
     return uniq
-
-
-# ----- 📁 "My folders everywhere": the same home folders on every computer, through one place (the hub) -----
-# (XDG name, default name, ticked by default, shared by all computers or kept per computer)
-HOME_FOLDERS = [("DOCUMENTS", "Documents", True, "shared"), ("PICTURES", "Pictures", True, "shared"),
-                ("VIDEOS", "Videos", True, "shared"), ("MUSIC", "Music", True, "shared"),
-                ("DESKTOP", "Desktop", False, "machine"), ("DOWNLOAD", "Downloads", False, "machine")]
-# a place that can't tell when a file changed (no modification times — Seafile, for one): these folders are small and
-# edited in place, so comparing their files by content (checksums: the files are downloaded at each check) is worth it
-CHECKSUM_FOLDERS = {"DOCUMENTS", "DESKTOP"}
-# files programs keep open or half-written: in a two-way sync between computers they only make conflicts
-LIVE_FILE_SKIPS = ["~$*   # Office: the lock file of a document that's open right now",
-                   ".~lock.*#   # LibreOffice: the lock file of a document that's open right now",
-                   "*.crdownload   # a browser download that hasn't finished",
-                   ".*.swp   # an editor's working copy of an open file",
-                   "Thumbs.db   # Windows picture previews (rebuilt)", ".DS_Store   # macOS folder settings",
-                   "__pycache__   # Python's compiled cache (rebuilt by itself)",
-                   "node_modules   # a program's downloaded packages (reinstalled from its package list)",
-                   ".venv   # a Python environment (recreated; thousands of files, tied to this computer)"]
-# what the provider itself keeps of old / deleted files (so no second set of versions is needed there)
-PROVIDER_HISTORY = {"seafile": "Seafile keeps every file's history and a trash (how long is set on the server)",
-                    "webdav": "Nextcloud / ownCloud keep versions and a trash (if the server has them turned on)",
-                    "onedrive": "OneDrive keeps old versions and a recycle bin (about 30 days)",
-                    "dropbox": "Dropbox keeps old versions and deleted files (30 days, longer on paid plans)",
-                    "drive": "Google Drive keeps old versions and a trash (30 days)",
-                    "pcloud": "pCloud keeps old versions and a trash (15–30 days)",
-                    "box": "Box keeps old versions and a trash",
-                    "koofr": "Koofr keeps a trash", "mega": "MEGA keeps old versions and a rubbish bin"}
-
-
-def home_folders(home: str | None = None) -> list[dict]:
-    """Your usual home folders, with the names your desktop uses (~/.config/user-dirs.dirs: 'Dokumente', 'Images'…).
-    [{key, label, path, exists, on, scope}]"""
-    home = home or str(Path.home())
-    names = {}
-    try:
-        for ln in Path(home, ".config", "user-dirs.dirs").read_text().splitlines():
-            m = re.match(r'^XDG_([A-Z]+)_DIR="(.*)"', ln.strip())
-            if m:
-                names[m.group(1)] = m.group(2).replace("$HOME", home)
-    except OSError:
-        pass
-    out = []
-    for key, default, on, scope in HOME_FOLDERS:
-        path = names.get(key) or os.path.join(home, default)
-        if os.path.realpath(path) == os.path.realpath(home):
-            continue                    # (an unset XDG folder points at home itself: never sync all of home here)
-        out.append({"key": key, "label": os.path.basename(path.rstrip("/")) or default, "path": path,
-                    "hub": default,    # the name in the shared place: the same on every computer, whatever its language
-                    "exists": os.path.isdir(path), "on": on, "scope": scope})
-    return out
-
-
-def folders_everywhere_jobs(state: dict, hub: str, base: str, folders: list[dict], host: str,
-                            trigger: str = "realtime", checksum: set[str] | None = None) -> list[dict]:
-    """The two-way sync jobs for "my folders everywhere": shared folders meet at <hub>:<base>/<name>; per-computer
-    ones (Desktop, Downloads) at <hub>:<base>/machines/<computer>/<name>. Each starts with a skip list (with
-    reasons): drives mounted inside, other jobs' folders, caches, and lock / half-written files."""
-    hub, base = hub.rstrip(":"), base.strip().strip("/")
-    jobs = []
-    for f in folders:
-        name = f.get("hub") or f["label"]
-        sub = name if f["scope"] == "shared" else f"machines/{host}/{name}"
-        dest = f"{hub}:{base}/{sub}" if base else f"{hub}:{sub}"
-        probe = {"id": None, "source": f["path"], "dest": dest}
-        skip = suggest_skips(state, probe)
-        keys = {s.split("#", 1)[0].strip() for s in skip}
-        skip += [s for s in LIVE_FILE_SKIPS if s.split("#", 1)[0].strip() not in keys]
-        root = os.path.realpath(f["path"]).rstrip("/")
-        for g in folders:          # another chosen folder inside this one (Downloads in Documents): its own job does it
-            gp = os.path.realpath(g["path"])
-            if g is not f and gp.startswith(root + "/"):
-                rel = "/" + os.path.relpath(gp, root) + "/"
-                if rel not in keys:
-                    skip.append(f"{rel}   # has its own job here ({g['label']} everywhere)")
-        jobs.append({"label": f"{f['label']} everywhere", "source": f["path"], "dest": dest, "mode": "bisync",
-                     "tool": "rclone", "trigger": trigger, "schedule": "*/15 * * * *", "watch": "both",
-                     "create_marker": True, "download_hash": f["key"] in (checksum or set()), "alert": "",
-                     "alert_extras": True,
-                     "pre_steps": [], "pre_strict": False, "skip": skip, "everywhere": base or hub})
-    return jobs
 
 
 def watch_exclude_regex(job: dict) -> str:
@@ -17572,25 +17488,6 @@ and **Inspect Crash Reasons**.
 
 Each mount needs its own service name and its own empty mount point.
 """,
-    "view-everywhere": """
-# 📁 Same Folders on All My Computers
-
-Your Documents, Pictures, Music, Videos, Desktop and Downloads kept the same on every computer you use, through one
-place they all reach — a cloud account or your own server (one with a web page lets you open the files in a browser
-too).
-
-- **📁 Set Up / Add Folders / Join Another Computer** — pick the place and the folders. Run it on each computer: the
-  first one fills the place, the next ones join it (their first run merges both sides: where the same file differs,
-  the newer one is kept and the other is saved aside — nothing is thrown away). Desktop and Downloads stay per
-  computer (not mixed with the others').
-- Each folder is an ordinary **two-way sync job** — edit it, see its skip list and logs on the sync jobs page (☁️ Sync & Cloud).
-  Caches, drives mounted inside and half-written files are skipped automatically (each with its reason).
-- **Enter on a folder** — sync it now, pause / resume it, open it on the sync jobs page.
-- Unless you trust the place (your own server), the guide asks about **encrypting** what's stored there.
-
-A sync is **not a backup**: a deletion or a ransomware-encrypted file reaches every computer. The guide offers a
-backup too (and a place with its own file history covers mistakes for a while).
-""",
     "view-syncs": """
 # Rclone: Real-Time Sync & Jobs
 
@@ -17612,9 +17509,9 @@ backup too (and a place with its own file history covers mistakes for a while).
   never deleted on the other side either. For a new job it suggests what to leave out, each with its reason
   (drives mounted inside, folders another sync job handles, caches, the trash); delete any line you want
   synced. Network and cloud drives mounted inside a folder are always left out, at every run.
-- **📁 Same Folders on All My Computers…** (≡ Actions): Documents, Pictures, Videos, Music (and, kept per
-  computer, Desktop / Downloads) on every computer you use, through one remote (a cloud account or your own server). Run it on each
-  computer; each folder becomes an ordinary two-way job. It asks once about encryption / trust and offers a backup.
+- **Two-way** keeps two places in step (for example a folder here and the same folder on your own server). It's
+  not a replacement for a provider's own sync app: when every file on one side is deleted it holds the sync and asks
+  you (apply it on the other side — moved aside there, not destroyed — or bring the files back).
 - **📏 After you add a job** it measures (in the background) how much it copies, how much changes a day, and
   whether that fits where it goes — a warning if it won't fit or leaves less than 10% free.
 - **Last Run** shows what each job did last; **Status** shows its service/cron state.
@@ -23071,9 +22968,8 @@ def demo_seed() -> None:
                                             "/srv/stacks/immich/dumps", "label": "dump immich_postgres"}]}],
           "syncs": [{"id": "music", "label": "music-to-nas", "source": "/srv/media/music", "dest": "nas-sftp:music",
                      "mode": "oneway", "schedule": "hourly", "enabled": True},
-                    {"id": "notes", "label": "Documents everywhere", "source": f"{home}/Documents",
-                     "dest": "gdrive:my-folders/Documents", "mode": "bisync", "realtime": True, "enabled": True,
-                     "everywhere": "my-folders"}],
+                    {"id": "notes", "label": "notes-two-way", "source": f"{home}/Notes", "dest": "gdrive:Notes",
+                     "mode": "bisync", "realtime": True, "enabled": True}],
           "mounts": [{"name": "nas", "remote": "nas-sftp:", "mount_point": f"{home}/mounts/nas", "enabled": True},
                      {"name": "gdrive", "remote": "gdrive:", "mount_point": f"{home}/mounts/gdrive", "enabled": True}],
           "snapshot_jobs": [{"name": "tank-data-hourly", "fs": "zfs", "kind": "zfs", "target": "tank/data",
@@ -23158,7 +23054,7 @@ SCREENSHOTS = [
     ("uptime-monitor", "view-uptime", None), ("restic", "view-restic", None),
     ("snapshot-browser", "view-restic", "snapshots"), ("rclone-remotes", "view-remotes", None),
     ("sync-jobs", "view-syncs", None), ("zfs-snapshots", "view-zfs-snap", None),
-    ("folders-everywhere", "view-everywhere", None), ("docker", "view-docker", None),
+    ("docker", "view-docker", None),
     ("practice-lab", "view-lab", None), ("setup-doctor", "view-doctor", None), ("notifications", "view-notify", None),
     ("home-windows95", "view-home", "win95"), ("virtual-machines", "view-vms", None),
     ("changed-files", "view-files", None),
@@ -24780,7 +24676,7 @@ class NavMenuModal(ModalScreen[str | None]):
                 item.label = cur + item.base_label + ("  ★" if now else "")
         try:
             self.query_one("#navcat-cat-fav", NavCategoryItem).label = \
-                f"  ⭐ Favorites ({len(self.app.state.get('favorites', []))})  ›"
+                f"  ⭐ Favorites ({len([v for v in self.app.state.get('favorites', []) if v in VIEW_TO_CATEGORY])})  ›"
         except Exception:  # noqa: BLE001
             pass
 
@@ -31173,7 +31069,7 @@ To undo: rclone config → s → u (remove the password)."""
 # --- 🧪 PRACTICE LAB (core part): lab mode, the lab password, and the check that this is a lab VM ---
 LAB_MARKER = Path("/etc/backupmanager-lab")
 LAB_MODE = False          # set by --lab (backupmanager-lab) after lab_env_ok() passed
-LAB_VIEWS = {"view-home", "view-ssh", "view-remotes", "view-mounts", "view-syncs", "view-everywhere", "view-disks", "view-fstab",
+LAB_VIEWS = {"view-home", "view-ssh", "view-remotes", "view-mounts", "view-syncs", "view-disks", "view-fstab",
              "view-zfs", "view-zfs-snap", "view-btrfs", "view-btrfs-snap", "view-restic", "view-borg",
              "view-docker", "view-modules", "view-recovery", "view-seccheck", "view-ransom", "view-cfgbak",
              "view-doctor", "view-notify", "view-logs", "view-activity", "view-findfile", "view-schedule",
@@ -32851,7 +32747,6 @@ class BackupManagerApp(App):
                     yield DataTable(id="home-remotes")
                 with Horizontal(classes="toolbar"):
                     yield Button("🚀 Set Up My First Backup…", id="btn-home-firstrun")
-                    yield Button("📁 Same Folders on All My Computers…", id="btn-home-everywhere")
                     yield Button("🔔 Notifications & Alerts…", id="btn-home-notify")
                     yield Button("🎨 Change Theme", id="btn-home-theme")
             with LazyPane(id="view-remotes", classes="view-pane"):
@@ -32887,7 +32782,6 @@ class BackupManagerApp(App):
             with LazyPane(id="view-syncs", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Button("+ Add Sync Job", variant="success", id="btn-add-sync")
-                    yield Button("📁 Same Folders on All My Computers…", id="btn-sync-everywhere")
                     yield Button("Edit Job", variant="primary", id="btn-edit-sync")
                     yield Button("- Remove Job", variant="error", id="btn-del-sync")
                     yield Button("🧨 Remove & Wipe Remote…", variant="error", id="btn-sync-wipe")
@@ -33164,17 +33058,6 @@ class BackupManagerApp(App):
                     yield Button("🔀 Merge Duplicates…", id="btn-hub-merge")
                     yield Button("🔄 Refresh", id="btn-hub-refresh")
                 yield DataTable(id="hub-table")
-            with LazyPane(id="view-everywhere", classes="view-pane"):
-                yield Label("[bold]📁 Same folders on all my computers[/bold] — your Documents, Pictures, Desktop… "
-                            "kept the same on every computer you use, through one place they all reach (a cloud "
-                            "account or your own server). Each folder is an ordinary two-way sync job. A sync is not a "
-                            "backup — a deletion reaches every computer: the guide offers a backup too.",
-                            classes="hint")
-                yield Label("", id="ev-summary")
-                with Horizontal(classes="toolbar"):
-                    yield Button("📁 Set Up / Add Folders / Join Another Computer…", variant="success", id="btn-ev-setup")
-                    yield Button("🔄 Refresh", id="btn-ev-refresh")
-                yield DataTable(id="ev-table")
             with LazyPane(id="view-syncthing", classes="view-pane"):
                 yield Label("[bold]🔄 Syncthing[/bold] keeps folders the same on several devices (computers, phones, "
                             "a NAS) all the time, directly between them — no server, no cloud. It's sync, not backup: "
@@ -33377,7 +33260,6 @@ class BackupManagerApp(App):
         self.module_row_menus["btrfs-subvols-table"] = self._bsv_row_menu
         self.module_row_menus["srv-table"] = self._srv_row_menu
         self.module_row_menus["st-table"] = self._st_row_menu
-        self.module_row_menus["ev-table"] = self._ev_row_menu
         self.module_row_menus["health-table"] = self._health_row_menu
         self.module_row_menus["wg-peers-table"] = lambda: self._wg_peer_row_menu() if "wireguard" in NS_LOADED else []
         self.module_row_menus["dh-scrubs"] = self._dh_scrub_menu
@@ -34370,8 +34252,6 @@ class BackupManagerApp(App):
             log_activity("Sync", f"{'Paused' if job.get('paused') else 'Resumed'} sync job "
                          f"{job.get('label') or job['id']}", msg)
         self.refresh_all()
-        if getattr(self, "current_view", "") == "view-everywhere":
-            self._ev_refresh()
         self._result("⏸ Paused" if job.get("paused") else "▶ Resumed", ok,
                      (f"'{job.get('label') or job['id']}' is paused: it runs only when you start it (▶ Sync now). "
                       "Its settings are kept — Resume brings its watcher / schedule back." if job.get("paused") else
@@ -35870,7 +35750,6 @@ class BackupManagerApp(App):
             "restic-repos-table": ("Repository", "Used by", "Runs as", "Last check (of the job)", "Notes"),
             "srv-table": ("What", "Where", "Data / folders", "Mode / schedule", "Used by"),
             "st-table": ("", "Name", "Folder / device ID", "Shared with / addresses", "Versioning"),
-            "ev-table": ("", "Folder", "On this computer", "Meets at", "Running", "Last run"),
             "lab-table": ("", "#", "Exercise", "Where"),
             "sched-table": ("", "Next run", "What", "Kind", "Schedule", "Usually takes", "Clash"),
             "dh-disks": ("", "Disk", "Model", "Temp", "Age (power-on)", "Last self-test", "Problems"),
@@ -39786,9 +39665,6 @@ class BackupManagerApp(App):
         m = re.match(r"^btn-(borg|kopia|tar)-sizes$", bid)
         if m:
             self._measure_sizes((m.group(1),))
-            return True
-        if bid == "btn-home-everywhere":
-            self._switch_to_view("view-everywhere")
             return True
         if bid == "btn-home-firstrun":
             self._firstrun_guide()
@@ -46051,8 +45927,6 @@ class BackupManagerApp(App):
             self._srv_show()
         if view_id == "view-syncthing":
             self._st_refresh()
-        if view_id == "view-everywhere":
-            self._ev_refresh()
         if view_id == "view-lab" and self._ns_page_ready(view_id):
             self._lab_show()
         if view_id == "view-schedule":
@@ -54952,12 +54826,6 @@ class BackupManagerApp(App):
         elif bid == "btn-sync-lost":
             self._open_lost_markers()
 
-        elif bid in ("btn-sync-everywhere", "btn-ev-setup"):
-            self._everywhere()
-
-        elif bid == "btn-ev-refresh":
-            self._ev_refresh()
-
         elif bid == "btn-sync-viewscript":
             job = self._selected_sync_job()
             if job:
@@ -56165,276 +56033,6 @@ class BackupManagerApp(App):
             job = self._table_row(f"{kind}-table", self._engine_jobs(kind))
         if job:
             self._job_markers("sync" if kind == "rsync" else kind, job)
-    # ----- 📁 my folders everywhere: the same home folders on every computer, through one place -----
-    def _everywhere(self) -> None:
-        """Step 1: where they meet (the hub) and which folders. Each folder becomes an ordinary two-way sync job."""
-        remotes = [r for r in getattr(self, "remotes_list", None) or get_rclone_remotes_detailed()
-                   if r.get("type") not in ("alias", "union", "combine", "local")]
-        if not remotes:
-            self._result("📁 My folders everywhere", False,
-                         "First connect the place your computers will share — a cloud service or your own server — "
-                         "under ☁️ Remotes (➕ Add a remote). Then come back here.")
-            return
-        folders = home_folders()
-        opts = [(f"{r['name'].rstrip(':')}  ({r.get('type', '?')})", r["name"].rstrip(":")) for r in remotes]
-        fields = [
-            {"kind": "note", "value": (
-                "Keep the same folders on every computer you use, through one place they all reach — a cloud "
-                "account or your own server, your choice. Run this on each computer: the first one fills the place, the "
-                "next ones join it (their first run merges both sides: where the same file differs, the newer one is "
-                "kept and the other is saved aside — nothing is thrown away).\n"
-                "[dim]Each folder becomes an ordinary two-way sync job (you can edit or remove it like any other). "
-                "A sync is not a backup: a deletion reaches every computer — the guide offers a backup too.[/dim]")},
-            {"kind": "select", "id": "hub", "label": "The place they meet (an rclone remote):", "options": opts,
-             "value": opts[0][1]},
-            {"kind": "input", "id": "base", "label": "Folder there:", "value": "my-folders",
-             "browse": browse_on_remote("hub")},
-            {"kind": "input", "id": "machine", "label": "This computer's name (for its own Desktop / Downloads):",
-             "value": re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname()) or "this-computer"},
-        ]
-        for f in folders:
-            where = "" if f["scope"] == "shared" else "  — this computer's own (not mixed with the others')"
-            fields.append({"kind": "checkbox", "id": f"f-{f['key']}", "value": f["on"] and f["exists"],
-                           "label": f"{f['label']}  ({f['path']}){where}" + ("" if f["exists"] else "  — not here")})
-        fields.append({"kind": "select", "id": "trigger", "label": "When:", "value": "realtime", "options": [
-            ("As soon as something changes (watched)", "realtime"), ("Every 15 minutes", "cron-user")]})
-
-        def validate(v: dict) -> str | None:
-            if not any(v.get(f"f-{f['key']}") for f in folders):
-                return "Tick at least one folder."
-            if not re.match(r"^[A-Za-z0-9 _.-]*$", v["base"].strip().strip("/")) or ".." in v["base"]:
-                return "Use letters, digits, spaces, - _ . for the folder name."
-            if not re.match(r"^[A-Za-z0-9._-]+$", v["machine"].strip()) or v["machine"].strip() in (".", ".."):
-                return "Give this computer a name: letters, digits, - _ . (no spaces)."
-            missing = [f["label"] for f in folders if v.get(f"f-{f['key']}") and not f["exists"]]
-            if missing:
-                return f"{', '.join(missing)} doesn't exist on this computer — make it first, or untick it."
-            return None
-
-        def go(v: dict | None) -> None:
-            if not v:
-                return
-            chosen = [f for f in folders if v.get(f"f-{f['key']}")]
-            need = ["rclone"] + (["inotifywait"] if v["trigger"] == "realtime" else ["cron"])
-            if not self.require_dep_ids(need, "My folders everywhere"):
-                return
-            self._everywhere_look(v["hub"], v["base"].strip().strip("/"), chosen, v["trigger"], v["machine"].strip())
-        self.push_screen(FormModal("📁 My folders everywhere", fields, "Next ›", "primary", validate), go)
-
-    def _everywhere_look(self, hub: str, base: str, chosen: list[dict], trigger: str, machine: str = "") -> None:
-        """Step 2 (in the background): is the place already used by another computer (so this one joins) — plain,
-        or encrypted (then this computer needs the SAME encrypted remote, not a new one)? Is this computer's name
-        already taken there?"""
-        self.set_status(f"⏳ Looking at {hub}:{base}…")
-        sub = lambda p: f"{p}/{base}" if base else p          # noqa: E731
-
-        def has(loc: str) -> bool:
-            rc, out = _run_quiet(["rclone", "lsf", "--max-depth", "1", loc], timeout=60)
-            return rc == 0 and bool(out.strip())
-
-        def work() -> None:
-            joining = has(f"{hub}:{base}")
-            c = crypt_for(hub)
-            enc = has(f"{c}:{base}") if c else has(f"{hub}:encrypted")     # (encrypted by a computer set up earlier)
-            taken = any(f["scope"] == "machine" for f in chosen) and has(f"{hub}:{sub('machines')}/{machine}")
-            # (can it tell when a file changed? — kept per place: a later run of the guide may pick another one)
-            self._everywhere_times = {**getattr(self, "_everywhere_times", {}),
-                                      hub: remote_compare_limits(f"{hub}:")["modtime"]}
-            self.call_from_thread(self._everywhere_protect, hub, base, chosen, trigger, joining, enc, machine, taken)
-        self.run_worker(work, thread=True, group="everywhere")
-
-    def _everywhere_protect(self, hub: str, base: str, chosen: list[dict], trigger: str, joining: bool,
-                            enc: bool = False, machine: str = "", taken: bool = False) -> None:
-        """Step 3: encrypted, trusted or plain — asked once for all the folders."""
-        if taken and not getattr(self, "_everywhere_name_ok", False):
-            def same() -> None:
-                self._everywhere_name_ok = True
-                self._everywhere_protect(hub, base, chosen, trigger, joining, enc, machine, taken)
-            self._menu_fns(f"💻 '{machine}' already has its own folders on {hub} (machines/{machine}). Is that THIS "
-                           "computer (set up before)? If it's another computer with the same name, their Desktop / "
-                           "Downloads would be mixed with this one's — go back and give this one another name.", [
-                               ("✅ Yes, that's this computer", same),
-                               ("✖ Go back — I'll pick another name", self._everywhere)])
-            return
-        self._everywhere_name_ok = False
-
-        def finish(where: str, how: str) -> None:
-            if getattr(self, "_everywhere_times", {}).get(hub, True):
-                self._everywhere_save(where, base, chosen, trigger, joining, how, machine)
-                return
-            # the place can't tell rclone when a file changed: an edit that keeps a file's size would go unnoticed
-            keys = {f["key"] for f in chosen}
-            small = sorted(f["label"] for f in chosen if f["key"] in CHECKSUM_FOLDERS)
-            save = lambda cs: self._everywhere_save(where, base, chosen, trigger, joining, how, machine,  # noqa: E731
-                                                    checksum=cs)
-            items = []
-            if small:
-                items.append((f"🔍 Check {' & '.join(small)} by content (recommended) — catches every edit; their "
-                              "files are downloaded at each check (small folders)", lambda: save(keys & CHECKSUM_FOLDERS)))
-            items += [("🔍 Check every folder by content — catches every edit, but downloads Pictures, Videos… at "
-                       "each check (a lot of data)", lambda: save(keys)),
-                      ("📏 Size only — fastest; an edit that keeps a file's exact size isn't noticed", lambda: save(set()))]
-            self._menu_fns(f"🔍 {hub} can't tell when a file was changed (it doesn't keep modification times), so "
-                           "edits are noticed by size alone — and 'the newer one wins' can't apply (when both "
-                           "computers change a file, both copies are kept). Checking by content catches every edit.",
-                           items)
-        c = crypt_for(hub)
-        if enc and c:           # this computer already has the encrypted remote the other computers use
-            finish(c, "encrypted")
-            return
-        if enc:
-            self._menu_fns(
-                f"🔐 {hub} already holds ENCRYPTED folders from another computer. To join them this computer needs the "
-                "same encrypted remote with the SAME two passwords as your first computer (on the next screen choose "
-                "'I'll type my own'). A new encrypted remote with new passwords couldn't read them — and plain copies "
-                "next to them would undo the encryption.", [
-                    ("🔐 Set up the encrypted remote with my passwords…", lambda: self._crypt_setup(
-                        hub, lambda cr: finish(cr, "encrypted"), "Use the SAME two passwords as your other computer.",
-                        on_cancel=lambda: self.set_status("My folders everywhere: nothing was set up."),
-                        typed=True)),
-                    ("✖ Cancel", lambda: self.set_status("My folders everywhere: nothing was set up."))])
-            return
-        if not plain_cloud_remote(hub + ":") or remote_trusted(self.state, hub):
-            finish(hub, "as set up")
-            return
-        own = remote_type(hub) in SELF_HOSTED_TYPES
-        head = (f"📁 Your folders will be kept on {hub} as they are." +
-                (" Is it your own server, or one you trust? Then plain files are fine — and you can open and edit them "
-                 "in its web page and apps." if own else f" {hub}'s provider can read them."))
-        if joining:
-            head += ("\n(It's already used by another computer with plain files — so this one joins as plain files. "
-                     "To encrypt, every computer would need the same encrypted remote and passwords.)")
-        items = []
-        if not joining:
-            def encrypt() -> None:
-                c = crypt_for(hub)
-                if c:
-                    finish(c, "encrypted")
-                else:
-                    self._crypt_setup(hub, lambda c: finish(c, "encrypted"),
-                                      "For My folders everywhere. On your other computers, make the same encrypted "
-                                      "remote with the SAME two passwords (they're shown next — keep them).",
-                                      on_cancel=lambda: self.set_status("My folders everywhere: nothing was set up."))
-            items.append((f"🔐 Encrypt them on {hub} (you can't open them in its web page then)", encrypt))
-
-        def trust() -> None:
-            self.state.setdefault("remote_trust", {})[hub] = "trusted"
-            save_state(self.state)
-            finish(hub, "trusted")
-        items += [(f"🏠 I trust {hub} — plain files (my own server / I want to edit them in its web page)", trust),
-                  ("Plain files, just for these folders", lambda: finish(hub, "plain")),
-                  ("✖ Cancel", lambda: self.set_status("My folders everywhere: nothing was set up."))]
-        fns = [fn for _l, fn in items]
-        self.push_screen(ActionMenuModal([(lbl, str(i)) for i, (lbl, _f) in enumerate(items)], title=head),
-                         lambda x: fns[int(x)]() if x is not None else
-                         self.set_status("My folders everywhere: nothing was set up."))
-
-    def _everywhere_save(self, hub: str, base: str, chosen: list[dict], trigger: str, joining: bool, how: str,
-                         machine: str = "", checksum: set[str] | None = None) -> None:
-        """Step 4: one two-way sync job per folder (each checked like any job you add), then the backup question."""
-        jobs = folders_everywhere_jobs(self.state, hub, base, chosen, machine or socket.gethostname(), trigger,
-                                       checksum)
-        ok_jobs, problems = [], []
-        for j in jobs:
-            why = self._validate_sync_job(j, None)
-            (problems.append(f"• {j['label']}: {why}") if why else ok_jobs.append(j))
-        for n, j in enumerate(ok_jobs):    # one after another (each saves, writes its script, starts its watcher)
-            self.set_timer(0.4 + 1.2 * n, lambda j=j: self._save_sync_job({**j, "_crypt_asked": [hub]}, None))
-        hist = PROVIDER_HISTORY.get(remote_type(hub), "")
-        lines = [f"{'Joining' if joining else 'Setting up'} {len(ok_jobs)} folder(s) on {hub}:{base} ({how}):"]
-        lines += [f"• {j['source']}  ⇄  {j['dest']}" for j in ok_jobs]
-        if problems:
-            lines += ["", "Not set up:"] + problems
-        lines += ["", "Each one's skip list is filled with what's best left out (open the job to see why each line is "
-                      "there). Lock files of open documents, caches and mounted drives aren't synced."]
-        if joining:
-            lines += ["", "Joining: the first run merges both sides. Where the same file differs, the newer one is kept "
-                          "everywhere and the other copy is saved in a dated .backupmanager-kept folder (rclone 1.66 "
-                          "or newer) — nothing is thrown away."]
-        if hist:
-            lines += ["", f"🕘 Old versions: {hist} — that's your undo for mistakes that reach every computer."]
-        log_activity("Sync", f"My folders everywhere: {len(ok_jobs)} folder(s) on {hub}:{base}", how)
-
-        def then() -> None:
-            paths = [j["source"] for j in ok_jobs]
-            if not paths:
-                return
-            self._menu_fns(
-                "🛡 A sync is not a backup: a deletion or a scrambled file reaches every computer." +
-                ("" if hist else f" {hub} doesn't keep old versions by itself.") +
-                "\nBack these folders up too (encrypted, with old versions kept)?",
-                [("🛡 Yes — back them up…", lambda: self._offer_backup_for(paths, "my folders")),
-                 ("Not now", lambda: None)])
-        self.push_screen(ResticSnapshotsModal("📁 My folders everywhere", "\n".join(lines)),
-                         lambda _r=None: self.set_timer(0.5 + 1.2 * len(ok_jobs), then))
-
-    # ----- 📁 the page: which folders are kept the same everywhere, and how they're doing -----
-    def _ev_jobs(self) -> list[dict]:
-        return [j for j in self.state.get("syncs", []) if j.get("everywhere")]
-
-    def _ev_refresh(self) -> None:
-        jobs = self._ev_jobs()
-
-        def w() -> None:
-            rows = [(j, sync_job_status(j), ("⏸ everything deleted " + ("here" if sync_emptied(j) == 1 else "there") +
-                                             " — Enter to decide") if sync_emptied(j) else sync_last_run(j))
-                    for j in jobs]
-            self.call_from_thread(self._ev_show, rows)
-        self.run_worker(w, thread=True, exclusive=True, group="everywhere")
-
-    def _ev_show(self, rows: list) -> None:
-        self.ev_rows = [j for j, _s, _l in rows]
-        try:
-            t = self.query_one("#ev-table", DataTable)
-        except Exception:  # noqa: BLE001
-            return
-        t.clear()
-        for j, status, last in rows:
-            bad = status.startswith("○") or "fail" in last.lower() or "error" in last.lower()
-            mark = "⏸" if j.get("paused") or last.startswith("⏸") else ("⚠️" if bad else "✅")
-            t.add_row(mark, (j.get("label") or j["id"]).replace(" everywhere", "")
-                      + ("  🔍" if j.get("download_hash") else ""), j["source"], j["dest"], status, last)
-        places = sorted({j["dest"].split(":", 1)[0] for j, _s, _l in rows})
-        self.query_one("#ev-summary", Label).update(
-            f"{len(rows)} folder(s) kept the same everywhere, through {', '.join(places)}. Enter on one: sync it now, "
-            "pause it, see it on the sync jobs page." if rows else
-            "Nothing set up yet. 📁 Set Up picks the place (a cloud account or your own server) and the folders; run "
-            "it on each computer — the first fills the place, the next ones join it.")
-
-    def _ev_row_menu(self) -> list:
-        j = self._table_row("ev-table", getattr(self, "ev_rows", []))
-        if not j:
-            return []
-
-        def now() -> None:
-            if j.get("trigger") == "cron-root" and not self._prime_sudo():
-                return
-            self.trigger_manual_sync(j, force_resync=False)
-
-        def on_syncs() -> None:
-            self._switch_to_view("view-syncs")
-            try:
-                i = self.state.get("syncs", []).index(j)
-                self.query_one("#syncs-table", DataTable).move_cursor(row=i)
-            except Exception:  # noqa: BLE001
-                pass
-        def checksum() -> None:
-            self._save_sync_job({**json.loads(json.dumps(j)), "download_hash": not j.get("download_hash")}, j)
-            self.set_timer(1.5, self._ev_refresh)
-        gone = sync_emptied(j)
-        held = ([("🗑 Everything was deleted " + ("on this computer" if gone == 1 else f"on {j['dest'].split(':')[0]}")
-                  + " — delete it on the other side too (moved aside there, not destroyed)…",
-                  lambda: self._sync_emptied_apply(j)),
-                 ("↩ Bring the files back from the other side", lambda: self._sync_emptied_back(j))] if gone else [])
-        return held + [("▶ Sync it now", now),
-                ("🔍 Stop checking it by content (back to size + file times)" if j.get("download_hash") else
-                 "🔍 Check it by content (checksums) — catches every edit where the place can't tell file times; "
-                 "downloads its files at each check", checksum),
-                ("▶ Resume it (its watcher / schedule comes back)" if j.get("paused") else
-                 "⏸ Pause it (stays set up; runs only when you start it)", lambda: self._sync_pause_toggle(j)),
-                ("📋 Open it on the sync jobs page (edit, skip list, logs)", on_syncs),
-                ("📁 Add more folders / join another computer…", self._everywhere)]
-
 def run_self_test() -> int:
     """Start the app invisibly, open every page, menu and Actions list, and report anything that breaks.
     Changes nothing: no job is run and nothing is saved."""

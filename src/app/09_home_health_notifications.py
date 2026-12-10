@@ -821,9 +821,6 @@
         if m:
             self._measure_sizes((m.group(1),))
             return True
-        if bid == "btn-home-everywhere":
-            self._switch_to_view("view-everywhere")
-            return True
         if bid == "btn-home-firstrun":
             self._firstrun_guide()
             return True

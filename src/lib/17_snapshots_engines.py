@@ -569,6 +569,12 @@ def kopia_config_path(job: dict, repo: str) -> Path:
     return CONFIG_DIR / "kopia" / f"{job['name']}--{slugify(repo, 'repo')}.config"
 
 
+def _kopia_keep(v) -> int:
+    """A keep number for kopia: -1 (keep all) as a number far beyond any real count."""
+    n = int(v or 0)
+    return 100000 if n < 0 else n
+
+
 def _kopia_script_body(job: dict) -> str:
     slug = job["name"]
     excludes = [".sync", CRUMB_NAME] + [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
@@ -625,8 +631,8 @@ backup_current() {{
     mapfile -t NETS < <(net_mount_note)
     for S in "${{SOURCE_DIRS[@]}}"; do   # Kopia keeps a policy and snapshot history per folder
         kopia policy set "$S" --keep-latest 1 --keep-hourly 0 \\
-            --keep-daily {int(job.get('keep_daily', 7))} --keep-weekly {int(job.get('keep_weekly', 4))} \\
-            --keep-monthly {int(job.get('keep_monthly', 6))} --keep-annual {int(job.get('keep_yearly', 0) or 0)} \\
+            --keep-daily {_kopia_keep(job.get('keep_daily', 7))} --keep-weekly {_kopia_keep(job.get('keep_weekly', 4))} \\
+            --keep-monthly {_kopia_keep(job.get('keep_monthly', 6))} --keep-annual {_kopia_keep(job.get('keep_yearly', 0))} \\
             --compression={job.get('kopia_compression') or 'zstd'} >>"$RUN_LOG" 2>&1
         # ignore rules: only the ones this job added are changed (rules you set yourself in kopia stay); one
         # taken out of the job is removed again, so nothing stays left out by mistake
@@ -803,15 +809,15 @@ backup_current() {{
     fi
     TAR_ERR=$(mktemp)
     if is_remote; then
-        tar {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
+        tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
             | $COMPRESS_CMD | encrypt_stream | rclone rcat "$TARGET" 2>>"$RUN_LOG"
         RCS=("${{PIPESTATUS[@]}}")
     else
-        tar {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
+        tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
             | $COMPRESS_CMD | encrypt_stream > "$TARGET.partial"
         RCS=("${{PIPESTATUS[@]}}")
     fi
-    cat "$TAR_ERR" >> "$RUN_LOG"; rm -f "$TAR_ERR"
+    cat "$TAR_ERR" >> "$RUN_LOG"; rm -f "$TAR_ERR"   # (unreadable files: named after the run, like restic / borg)
     TAR_RC=${{RCS[0]}}
     PIPE_FAIL=0
     for R in "${{RCS[@]:1}}"; do (( R != 0 )) && PIPE_FAIL=1; done

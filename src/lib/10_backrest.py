@@ -393,6 +393,8 @@ def br_script(job: dict) -> str:
 set -o pipefail
 {NET_MOUNTS_BASH}
 {WHY_BASH}
+# a login in a repository address (rest:https://user:PASSWORD@host/…) never goes into a result line or an alert
+bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"]*)@#\\1:***@#g'; }}
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
 export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log for the app
 NDEST={len(dests)}
@@ -475,7 +477,7 @@ for D in $(seq 0 $((NDEST - 1))); do
         RES_RC=3   # the snapshot was saved: old ones are still cleaned up below (else the repository only grows)
     elif [ $RC -ne 0 ]; then
         echo "!!! backup failed (exit $RC): $(bm_why "$DLOG")"
-        {{ echo "❌ $WHERE: FAILED (exit $RC) - $(bm_why "$DLOG")"; grep -v '^\\[' "$DLOG" | tail -n 3 | sed 's/^/      /'; }} >> "$RES"
+        {{ echo "❌ $WHERE: FAILED (exit $RC) - $(bm_why "$DLOG")"; grep -v '^\\[' "$DLOG" | tail -n 3 | bm_hide_pw | sed 's/^/      /'; }} >> "$RES"
         exit 1
     else
         echo "✅ $WHERE${{DONE:+: $DONE}}" >> "$RES"

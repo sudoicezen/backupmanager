@@ -122,9 +122,8 @@
         def go(v: dict | None) -> None:
             if not v or not self._prime_sudo():
                 return
-            # (a lower quota first would clash with a higher reservation: reservation first then)
             new = {k: (v[k].strip() or "none") for k in keys}
-            ok, msg = apply_zfs_properties(name, dict(sorted(new.items(), key=lambda kv: kv[0] != "reservation")))
+            ok, msg = apply_zfs_properties(name, dict(zfs_limits_order(cur.get("quota", "none"), new)))
             self.refresh_zfs_tables()
             self._result("📏 Space limits", ok, msg)
         self.push_screen(FormModal(f"📏 Space limits of {name}", fields, "Apply", "primary", validate), go)

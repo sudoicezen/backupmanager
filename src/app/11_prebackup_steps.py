@@ -561,10 +561,13 @@
                                  *(["--tag", job["tags"][0]] if job.get("tags") else []), "--group-by", "", *keep)
         else:
             ctx = self._restic_ctx_for_job(job, 1)
+
+            def _k(v) -> str:     # -1 = keep all: 'unlimited' to restic 0.16+ (which refuses -1)
+                n = int(v or 0)
+                return "unlimited" if n < 0 and restic_version() >= (0, 16, 0) else str(n)
             cmd = restic_ctx_cmd(ctx, "forget", "--dry-run", "--tag", job_tag(job), "--group-by", "host,tags",
-                                 f"--keep-daily={job.get('keep_daily', 7)}", f"--keep-weekly={job.get('keep_weekly', 4)}",
-                                 f"--keep-monthly={job.get('keep_monthly', 6)}",
-                                 f"--keep-yearly={int(job.get('keep_yearly', 0) or 0)}")
+                                 *(f"--keep-{w}={_k(job.get(f'keep_{w}', d))}"
+                                   for w, d in (("daily", 7), ("weekly", 4), ("monthly", 6), ("yearly", 0))))
         self.set_status("🗓 Working out what retention would remove…")
 
         def work_() -> None:

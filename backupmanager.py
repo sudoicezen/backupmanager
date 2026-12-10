@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.143"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.144"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3522,6 +3522,8 @@ def br_script(job: dict) -> str:
 set -o pipefail
 {NET_MOUNTS_BASH}
 {WHY_BASH}
+# a login in a repository address (rest:https://user:PASSWORD@host/…) never goes into a result line or an alert
+bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"]*)@#\\1:***@#g'; }}
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
 export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log for the app
 NDEST={len(dests)}
@@ -3604,7 +3606,7 @@ for D in $(seq 0 $((NDEST - 1))); do
         RES_RC=3   # the snapshot was saved: old ones are still cleaned up below (else the repository only grows)
     elif [ $RC -ne 0 ]; then
         echo "!!! backup failed (exit $RC): $(bm_why "$DLOG")"
-        {{ echo "❌ $WHERE: FAILED (exit $RC) - $(bm_why "$DLOG")"; grep -v '^\\[' "$DLOG" | tail -n 3 | sed 's/^/      /'; }} >> "$RES"
+        {{ echo "❌ $WHERE: FAILED (exit $RC) - $(bm_why "$DLOG")"; grep -v '^\\[' "$DLOG" | tail -n 3 | bm_hide_pw | sed 's/^/      /'; }} >> "$RES"
         exit 1
     else
         echo "✅ $WHERE${{DONE:+: $DONE}}" >> "$RES"
@@ -5233,7 +5235,8 @@ def zpool_members(status_text: str) -> list[tuple[str, str, bool]]:
     in_config = False
     pool_indent = None
     section = "data"
-    vdev_indent, vdev_kind = None, None
+    open_vdevs: list[tuple[int, str]] = []
+    vdev_kind = None
     for line in status_text.splitlines():
         if line.strip().startswith("config:"):
             in_config = True
@@ -5254,13 +5257,15 @@ def zpool_members(status_text: str) -> list[tuple[str, str, bool]]:
             continue
         if section in ("logs", "cache", "special", "spares", "dedup"):
             continue
+        while open_vdevs and indent <= open_vdevs[-1][0]:     # (left a mirror / replacing-N …)
+            open_vdevs.pop()
         if re.match(r"^(mirror|raidz[123]?|draid\S*|replacing|spare)-?\d*", name) and not name.startswith("/"):
-            vdev_indent, vdev_kind = indent, name
+            open_vdevs.append((indent, name))
             continue
-        if vdev_indent is not None and indent <= vdev_indent:
-            vdev_indent, vdev_kind = None, None
-        if vdev_kind and vdev_kind.startswith(("replacing", "spare")):
+        kinds = [k for _i, k in open_vdevs]
+        if any(k.startswith(("replacing", "spare")) for k in kinds):
             continue                            # (being replaced right now, or a spare standing in)
+        vdev_kind = next((k for k in kinds if not k.startswith(("replacing", "spare"))), None)
         m = re.match(r"\s+(/dev/\S+|\d{6,})\s+(ONLINE|FAULTED|UNAVAIL|REMOVED|DEGRADED|OFFLINE)\b(.*)", line)
         if not m:
             continue
@@ -5287,6 +5292,23 @@ def zpool_member_disks(status_texts: list[str], rows: list[dict]) -> set[str]:
 
 
 ZFS_SIZE_RE = re.compile(r"^(none|\d+(\.\d+)?[KMGTP]?)$", re.I)
+
+
+def zfs_size_bytes(s: str) -> float:
+    """'500G' → bytes; 'none' / '-' / '' → infinity (no limit)."""
+    s = (s or "").strip().upper().rstrip("B").replace("I", "")
+    if s in ("", "NONE", "-"):
+        return float("inf")
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGTP]?)", s)
+    return float(m.group(1)) * 1024 ** " KMGTP".index(m.group(2) or " ") if m else float("inf")
+
+
+def zfs_limits_order(cur_quota: str, new: dict) -> list[tuple[str, str]]:
+    """The order ZFS accepts: a reservation can't go above the quota — so a quota that grows goes first, one that
+    shrinks goes last (after the reservation came down)."""
+    items = list(new.items())
+    grows = zfs_size_bytes(new.get("quota", cur_quota)) >= zfs_size_bytes(cur_quota)
+    return sorted(items, key=lambda kv: (kv[0] == "quota") != grows)
 
 
 def zfs_dataset_users(state: dict, ds: dict, mounts: list[str] | None = None) -> list[str]:
@@ -5317,6 +5339,13 @@ def zfs_dataset_users(state: dict, ds: dict, mounts: list[str] | None = None) ->
     for j in state.get("replications", []):
         if j.get("source") == name or str(j.get("source", "")).startswith(name + "/"):
             out.append(f"replication '{j.get('name')}' (by name)")
+    try:                      # a volume that's a virtual machine's disk (/dev/zvol/<dataset>)
+        for vm in vm_inventory():
+            if any(str(d.get("path", "")) == f"/dev/zvol/{name}" or str(d.get("path", "")).startswith(f"/dev/zvol/{name}/")
+                   for d in vm.get("disks", [])):
+                out.append(f"virtual machine '{vm['name']}' (its disk)")
+    except Exception:  # noqa: BLE001
+        pass
     return out
 
 
@@ -7709,13 +7738,12 @@ sync_worker() {
         acquire_slot
         # network / cloud drives mounted inside a local side are left out (a mirror would delete what's on them, a
         # two-way sync would copy a whole cloud drive) — found at every run, so a drive mounted later counts too
-        local NETX=() NM NS NR
+        local NETX=() NM NS
         for NS in "$SOURCE" "$DEST"; do
             [[ "$NS" == /* ]] || continue
-            NR=$(realpath -m -- "$NS" 2>/dev/null || printf '%s' "$NS"); NR="${NR%/}"
             while IFS= read -r NM; do
                 [[ -n "$NM" ]] || continue
-                NETX+=(--exclude "$(bm_glob_literal "${NM#"$NR"}")/**")
+                NETX+=(--exclude "$(bm_glob_literal "${NM#"${NS%/}"}")/**")   # (named under the folder as given)
                 log_msg "Leaving out $NM (a network / cloud drive mounted inside $NS)"
             done < <(bm_net_mounts "$NS")
         done
@@ -7798,9 +7826,20 @@ sync_worker() {
                 FILTER_SIG=$(printf '%s\n' "${OWN_EXCL[@]}" "${SKIP_EXCL[@]}" "${NETX[@]}" | md5sum | cut -c1-12)
             [[ -f "$BISYNC_MARKER" && "$(cat "$BISYNC_MARKER" 2>/dev/null)" != "$FILTER_SIG" ]] && SIG_CHANGED=1
             if [[ "$FORCE_RESYNC" == "1" || ! -f "$BISYNC_MARKER" ]]; then
-                log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT}) - files that differ keep the newer copy; the other is kept in ${KD1:-?} / ${KD2:-?}"
+                if [[ -n "${KD1:-}${KD2:-}" ]]; then
+                    log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT}) - files that differ keep the newer copy; the other is kept in ${KD1:-(not kept)} / ${KD2:-(not kept)}"
+                else
+                    log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT}) - files that differ keep the newer copy (this rclone can't keep the other one: 1.66+ can)"
+                fi
                 rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                 EXIT_CODE=$?
+                if [ $EXIT_CODE -ne 0 ] && grep -q "backupmanager-kept" "$RUN_LOG"; then
+                    # the folder for kept copies can't be made there (a read-only parent, a bucket…): without it, as
+                    # before — said in the log, so it's known that differing files keep only the newer copy
+                    log_msg "Couldn't make the folder for kept copies (${KD1:-} ${KD2:-}) - running the baseline without it: files that differ keep only the newer copy"
+                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
+                    EXIT_CODE=$?
+                fi
             else
                 log_msg "Two-way bisync $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT})"
                 rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --log-file="$RUN_LOG"
@@ -8399,7 +8438,7 @@ def skip_patterns(job: dict) -> list[str]:
     note. A plain name or path means that file or folder and everything in it; a leading / means from the top."""
     out = []
     for line in job.get("skip") or []:
-        pat = re.split(r"(?:^|\s)#", str(line), maxsplit=1)[0].strip()
+        pat = re.split(r"(?:^|\s)#(?:\s|$)", str(line), maxsplit=1)[0].strip()
         if not pat:
             continue
         if any(c in pat for c in "*?[{"):
@@ -8413,8 +8452,8 @@ def skip_patterns(job: dict) -> list[str]:
 def skip_problem(lines: list[str]) -> str | None:
     """A "Skip these" line that would leave out everything (or can't be a pattern) — refused with the reason."""
     for line in lines:
-        pat = re.split(r"(?:^|\s)#", line, maxsplit=1)[0].strip()
-        if pat in ("/", "*", "**", "/*", "/**", "./", "."):
+        pat = re.split(r"(?:^|\s)#(?:\s|$)", line, maxsplit=1)[0].strip()
+        if pat in ("/", "*", "**", "/*", "/**", "./", ".", "**/*", "*/", "?*", "*/**", "/**/*", "/?*", "*/*"):
             return f"'{pat}' would skip everything in the job — name the folders or patterns to leave out instead."
         if re.match(r"^(!|[+-][ _,])", pat) or pat in ("+", "-"):
             return (f"'{pat}': a line can't start with '+ ', '- ' or '!' (rsync would read it as a rule, not a "
@@ -8812,11 +8851,27 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
     """(Re)write the job's script and install its trigger; cleans up whatever the old setup used."""
     SYNC_TORN_DOWN.discard(job.get("id", ""))
     if job.get("paused"):
-        # ⏸ paused: only what starts it (watcher / cron line) is taken away — no check or rewrite that could refuse
-        # and leave the trigger running; the script stays as it is (Resume writes it again)
-        script = Path(job.get("script_path") or sync_script_path(state, job))
+        # ⏸ paused: what starts it (watcher / cron line) is taken away FIRST — nothing can refuse that and leave it
+        # running; then its script is written with the job's current settings, so ▶ Sync now never runs an old
+        # setup (a destination or mode you changed while it was paused)
+        script = sync_script_path(state, job)
         notes = teardown_sync_job(old or job, keep_trigger="manual", keep_script=script)
         SYNC_TORN_DOWN.add(job["id"])
+        try:
+            content = render_sync_script(state, job)
+            if job.get("trigger") == "cron-root":
+                if job.get("tool") != "rsync":
+                    install_root_rclone_config()
+                copy_pins_for_root([job["source"], *sync_dests(job)])
+                install_outbox()
+                ok_w, err_w = _sudo_install_bytes(content.encode(), script, 0o755)
+                if not ok_w:
+                    raise OSError(err_w)
+            else:
+                _write_user_script(script, content)
+            job["script_path"] = str(script)
+        except Exception as e:  # noqa: BLE001
+            notes.append(f"⚠️ its script couldn't be written ({e}) — save the job again before ▶ Sync now")
         return True, "; ".join(["⏸ paused — it runs only when you start it (▶ Resume brings its trigger back)"] + notes)
     try:
         ensure_job_crumbs("sync", job)   # 🧭 so a moved source / destination can be found again
@@ -10108,12 +10163,17 @@ bm_net_mounts() {   # bm_net_mounts FOLDER… → network / cloud mounts inside 
             *) continue ;;
         esac
         for S in "$@"; do
+            local G="${S%/}"
             S=$(realpath -m -- "$S" 2>/dev/null || printf '%s' "$S"); S="${S%/}"   # (findmnt names real paths)
-            [[ "$M" == "$S"/* ]] && printf '%s\n' "$M"
+            # …but the backup walks the folder as you gave it (a symlinked source): name it that way
+            [[ "$M" == "$S"/* ]] && printf '%s\n' "$G${M#"$S"}"
         done
     done | sort -u
 }
 bm_literal() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }   # a path as a restic pattern that means only itself
+bm_k() {   # a "keep" number for restic: -1 (keep all) is 'unlimited' to restic 0.16+, which refuses -1
+    if [[ "$1" == -1 ]] && restic forget --help 2>&1 | grep -q unlimited; then echo unlimited; else echo "${1:-0}"; fi
+}
 """
 
 
@@ -10155,7 +10215,7 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
 bm_unreadable() {   # bm_unreadable LOGFILE [FIRST_LINE] → "N file(s) couldn't be read - e.g. …" (or nothing)
     local E
     mapfile -t E < <(tail -n +"${2:-1}" "$1" 2>/dev/null |
-        grep -E '^error: (open|lstat|read|readdir|opendir|Readdirnames)|\[Errno [0-9]+\]|^E [^ ]+: .*(denied|error)' | head -n 200)
+        grep -E '^error: (open|lstat|read|readdir|opendir|Readdirnames)|\[Errno [0-9]+\]|^E [^ ]+: .*(denied|error)|^tar: .*: (Warning: )?Cannot (open|stat|read|opendir|savedir)' | head -n 200)
     (( ${#E[@]} == 0 )) && return 0
     echo "${#E[@]} file(s) couldn't be read - e.g. $(printf '%s' "${E[0]}" | sed -E 's/^error: //' | cut -c1-150)"
 }
@@ -10393,7 +10453,7 @@ if [[ "$1" == "--prune-only" ]]; then
         log_line "Running manual forget & prune for '{slug}' on $RESTIC_REPOSITORY..."
         read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
         for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do
-            restic forget --prune --tag "$T" --group-by host,tags --keep-daily "$KD" --keep-weekly "$KW" --keep-monthly "$KM" --keep-yearly "${{KY:-0}}" >>"$RUN_LOG" 2>&1 || RC_ALL=1
+            restic forget --prune --tag "$T" --group-by host,tags --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || RC_ALL=1
         done
     done
     exit $RC_ALL
@@ -10497,10 +10557,10 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     for T in $PT; do
         restic forget --prune \\
             --tag "$T" --group-by host,tags \\
-            --keep-daily "$KD" \\
-            --keep-weekly "$KW" \\
-            --keep-monthly "$KM" \\
-            --keep-yearly "${{KY:-0}}" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
+            --keep-daily "$(bm_k "$KD")" \\
+            --keep-weekly "$(bm_k "$KW")" \\
+            --keep-monthly "$(bm_k "$KM")" \\
+            --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
     done
     (( PRUNE_RC != 0 )) && log_line "WARNING: forget/prune on $RESTIC_REPOSITORY exited $PRUNE_RC (the backup itself succeeded)."
     [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -f "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
@@ -11175,6 +11235,12 @@ def kopia_config_path(job: dict, repo: str) -> Path:
     return CONFIG_DIR / "kopia" / f"{job['name']}--{slugify(repo, 'repo')}.config"
 
 
+def _kopia_keep(v) -> int:
+    """A keep number for kopia: -1 (keep all) as a number far beyond any real count."""
+    n = int(v or 0)
+    return 100000 if n < 0 else n
+
+
 def _kopia_script_body(job: dict) -> str:
     slug = job["name"]
     excludes = [".sync", CRUMB_NAME] + [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
@@ -11231,8 +11297,8 @@ backup_current() {{
     mapfile -t NETS < <(net_mount_note)
     for S in "${{SOURCE_DIRS[@]}}"; do   # Kopia keeps a policy and snapshot history per folder
         kopia policy set "$S" --keep-latest 1 --keep-hourly 0 \\
-            --keep-daily {int(job.get('keep_daily', 7))} --keep-weekly {int(job.get('keep_weekly', 4))} \\
-            --keep-monthly {int(job.get('keep_monthly', 6))} --keep-annual {int(job.get('keep_yearly', 0) or 0)} \\
+            --keep-daily {_kopia_keep(job.get('keep_daily', 7))} --keep-weekly {_kopia_keep(job.get('keep_weekly', 4))} \\
+            --keep-monthly {_kopia_keep(job.get('keep_monthly', 6))} --keep-annual {_kopia_keep(job.get('keep_yearly', 0))} \\
             --compression={job.get('kopia_compression') or 'zstd'} >>"$RUN_LOG" 2>&1
         # ignore rules: only the ones this job added are changed (rules you set yourself in kopia stay); one
         # taken out of the job is removed again, so nothing stays left out by mistake
@@ -11409,15 +11475,15 @@ backup_current() {{
     fi
     TAR_ERR=$(mktemp)
     if is_remote; then
-        tar {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
+        tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
             | $COMPRESS_CMD | encrypt_stream | rclone rcat "$TARGET" 2>>"$RUN_LOG"
         RCS=("${{PIPESTATUS[@]}}")
     else
-        tar {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
+        tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
             | $COMPRESS_CMD | encrypt_stream > "$TARGET.partial"
         RCS=("${{PIPESTATUS[@]}}")
     fi
-    cat "$TAR_ERR" >> "$RUN_LOG"; rm -f "$TAR_ERR"
+    cat "$TAR_ERR" >> "$RUN_LOG"; rm -f "$TAR_ERR"   # (unreadable files: named after the run, like restic / borg)
     TAR_RC=${{RCS[0]}}
     PIPE_FAIL=0
     for R in "${{RCS[@]:1}}"; do (( R != 0 )) && PIPE_FAIL=1; done
@@ -15317,7 +15383,7 @@ MODULE_INDEX: dict[str, dict] = {
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "5966cb347954ca7ef900df57d46c68d4d172e133cff1bff629a7f14d244995a7", "requires": [],
+                  "sha256": "08ce6d659224e45b0c916f466fde6e7e901945102c5ff483f253803c9564a755", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
@@ -20368,12 +20434,23 @@ def disk_health_units(script: Path) -> tuple[str, str]:
     return svc, tmr
 
 
+def root_tool(name: str) -> str:
+    """A program root may run: from a root-owned system folder only (never the first one in YOUR program path —
+    something running as you could put a fake zpool in ~/.local/bin). The bare name otherwise: systemd then looks
+    in its own fixed path."""
+    for d in ("/usr/sbin", "/sbin", "/usr/bin", "/bin"):
+        p = Path(d, name)
+        if p.is_file() and os.access(p, os.X_OK) and root_safe_dir(d):
+            return str(p)
+    return name
+
+
 def scrub_units(kind: str, target: str, name: str, esc: str) -> tuple[str, str, str]:
     """A monthly scrub of a ZFS pool / Btrfs filesystem (installed as root): (unit base name, service, timer).
     `esc` is the target as `systemd-escape -p` wrote it (Btrfs mount points) — the pool name for ZFS."""
     base = f"{DISK_HEALTH_UNIT}-scrub-{kind}-{esc}"
-    cmd = (f"{shutil.which('zpool') or '/sbin/zpool'} scrub {shlex.quote(target)}" if kind == "zfs" else
-           f"{shutil.which('btrfs') or '/usr/bin/btrfs'} scrub start -B {shlex.quote(target)}")
+    cmd = (f"{root_tool('zpool')} scrub {shlex.quote(target)}" if kind == "zfs" else
+           f"{root_tool('btrfs')} scrub start -B {shlex.quote(target)}")
     pct = lambda s: s.replace("%", "%%")       # systemd reads % as a placeholder
     svc = (f"[Unit]\nDescription=backupmanager: scrub {pct(name)}\n\n[Service]\nType=oneshot\nNice=19\n"
            f"IOSchedulingClass=idle\nExecStart={pct(cmd)}\n")
@@ -21408,6 +21485,7 @@ def run_watch() -> int:
         st["cert_checked"] = now
         import concurrent.futures as cf
         cpool = cf.ThreadPoolExecutor(max_workers=1)
+        level_before = st.get("cert_level")
         try:
             days = cpool.submit(cert_days_left, m["target"]).result(timeout=12)
             a = cert_alert(m["name"], m["target"], days, st)
@@ -21419,7 +21497,7 @@ def run_watch() -> int:
         finally:
             cpool.shutdown(wait=False)
         if a:
-            alerts.append((m["id"], dict(st), (a[0], a[1], False)))
+            alerts.append((m["id"], {**st, "_cert_before": level_before}, (a[0], a[1], False)))
         ws[m["id"]] = st
     for k in [k for k in ws if k not in {m["id"] for m in state.get("monitors", [])}]:
         ws.pop(k)
@@ -21454,6 +21532,13 @@ def run_watch() -> int:
             if not lost:
                 continue
             st = ws.get(mid, {})
+            if "_cert_before" in prev:      # a certificate warning that reached nobody: that step again next round
+                if prev["_cert_before"] is None:
+                    st.pop("cert_level", None)
+                else:
+                    st["cert_level"] = prev["_cert_before"]
+                st.pop("cert_checked", None)
+                continue
             if ok:      # "is back" reached nobody: try it again next run
                 st["back_pending"] = [title, text]
             else:       # "is down" / "still down" reached nobody: not marked as sent, so the next run tries again
@@ -30245,11 +30330,16 @@ def failed_dests_in_log(text: str) -> list[str]:
     if i < 0 or re.search(r"Completed \S+ backup '", text[i:]):
         return []                  # (no failed run — or a later run went through)
     out = []
-    for ln in text[i:].splitlines()[1:]:
+    rest = text[i:].splitlines()[1:]
+    for n, ln in enumerate(rest):
         m = re.search(r"✗ (.+?)(?: - | \(|$)", ln)
         if m:
             out.append(m.group(1).strip())
         elif not re.search(r"✓ |⚠️ ", ln):
+            # anything after the summary is a newer run (stopped before its own summary — a missing source, a
+            # marker abort…): what that one did isn't known, so no "the next run should pass"
+            if any(re.match(r"^\w{3} .*\d{2}:\d{2}:\d{2}.*?: ", x) for x in rest[n:]):
+                return []
             break
     return out
 
@@ -31256,6 +31346,27 @@ def vm_rows(state: dict) -> list[dict]:
                 last = max(last or 0, t or 0) or last
         out.append({**vm, "mark": mark, "why": why, "prot": prot, "last": last})
     return out
+
+
+def vm_backup_running(state: dict, vm: str) -> str:
+    """A backup job with a step for this VM (it stops / pauses / snapshots it) that's running right now: its title
+    ("" = none). Read from the jobs' own services, so every mode of the step counts."""
+    try:
+        return _vm_backup_running(state, vm)
+    except Exception:  # noqa: BLE001  (it only decides whether to ask first)
+        return ""
+
+
+def _vm_backup_running(state: dict, vm: str) -> str:
+    for kind, j in all_jobs(state):
+        if kind == "sync" or not any(st.get("type") == "vm" and st.get("vm") == vm for st in j.get("pre_steps") or []):
+            continue
+        for x in job_artifacts(state, kind, j)["files"]:
+            if x["unit"].endswith(".service") and not re.search(r"check|drill|verify|watch", x["unit"]):
+                pre = ["systemctl"] + (["--user"] if x["scope"] == "user" else [])
+                if _run_quiet(pre + ["is-active", x["unit"]], timeout=10)[1].strip() in ("active", "activating"):
+                    return job_title(kind, j)
+    return ""
 
 
 def vm_unprotected(state: dict) -> list[dict]:
@@ -34228,7 +34339,7 @@ class BackupManagerApp(App):
             if not ok:
                 self.set_status(f"❌ Couldn't create the job's script: {msg}")
                 return
-            script = Path(job["script_path"])
+            script = Path(job.get("script_path") or sync_script_path(self.state, job))
         cmd = [str(script)] + (["--resync"] if force_resync else [])
         if job.get("trigger") == "cron-root":
             cmd = ["sudo", "-n"] + cmd
@@ -37289,9 +37400,8 @@ class BackupManagerApp(App):
         def go(v: dict | None) -> None:
             if not v or not self._prime_sudo():
                 return
-            # (a lower quota first would clash with a higher reservation: reservation first then)
             new = {k: (v[k].strip() or "none") for k in keys}
-            ok, msg = apply_zfs_properties(name, dict(sorted(new.items(), key=lambda kv: kv[0] != "reservation")))
+            ok, msg = apply_zfs_properties(name, dict(zfs_limits_order(cur.get("quota", "none"), new)))
             self.refresh_zfs_tables()
             self._result("📏 Space limits", ok, msg)
         self.push_screen(FormModal(f"📏 Space limits of {name}", fields, "Apply", "primary", validate), go)
@@ -40009,10 +40119,13 @@ class BackupManagerApp(App):
                                  *(["--tag", job["tags"][0]] if job.get("tags") else []), "--group-by", "", *keep)
         else:
             ctx = self._restic_ctx_for_job(job, 1)
+
+            def _k(v) -> str:     # -1 = keep all: 'unlimited' to restic 0.16+ (which refuses -1)
+                n = int(v or 0)
+                return "unlimited" if n < 0 and restic_version() >= (0, 16, 0) else str(n)
             cmd = restic_ctx_cmd(ctx, "forget", "--dry-run", "--tag", job_tag(job), "--group-by", "host,tags",
-                                 f"--keep-daily={job.get('keep_daily', 7)}", f"--keep-weekly={job.get('keep_weekly', 4)}",
-                                 f"--keep-monthly={job.get('keep_monthly', 6)}",
-                                 f"--keep-yearly={int(job.get('keep_yearly', 0) or 0)}")
+                                 *(f"--keep-{w}={_k(job.get(f'keep_{w}', d))}"
+                                   for w, d in (("daily", 7), ("weekly", 4), ("monthly", 6), ("yearly", 0))))
         self.set_status("🗓 Working out what retention would remove…")
 
         def work_() -> None:
@@ -51235,7 +51348,7 @@ class BackupManagerApp(App):
             self._confirm("Change how many snapshots are kept?",
                           f"Now: {before}.\nNew: {after}.\n\nAt its next run (or 🧹 Prune Now) every automatic "
                           "snapshot that doesn't fit the new rule is deleted — for good. The newest one always stays; "
-                          "manual snapshots are never touched.", "Change It", lambda: apply(new), "warning")
+                          "manual snapshots are never touched.", "Change It", lambda: apply(new), "error")
 
         self.push_screen(FormModal(f"✏️ Edit Snapshot Schedule '{j['name']}'", fields, "Save", "success", validate),
                          go)
@@ -52029,12 +52142,12 @@ class BackupManagerApp(App):
             return
 
         def validate(v: dict) -> str | None:
-            if not v["host"].strip() or " " in v["host"].strip() or "@" in v["host"]:
+            if not v["host"].strip() or " " in v["host"].strip() or "@" in v["host"] or v["host"].strip().startswith("-"):
                 return "The address: an IP like 192.168.1.50 or a name like nas.local (the user goes below)."
             if not v["port"].strip().isdigit() or not 1 <= int(v["port"]) <= 65535:
                 return "The port is a number from 1 to 65535 (SSH's usual one is 22)."
-            if not v["user"].strip():
-                return "Type the user name to log in as on that host."
+            if not v["user"].strip() or v["user"].strip().startswith("-") or " " in v["user"].strip():
+                return "Type the user name to log in as on that host (no spaces, not starting with -)."
             return None
 
         def go(v: dict | None) -> None:
@@ -52121,8 +52234,8 @@ class BackupManagerApp(App):
                 return "Type the host's address: an IP like 192.168.1.50, or a name like nas.local."
             if not v["port"].strip().isdigit() or not 1 <= int(v["port"]) <= 65535:
                 return "The port is a number from 1 to 65535 (SSH's usual one is 22)."
-            if not v["user"].strip():
-                return "Type the user name to log in as on that host."
+            if not v["user"].strip() or v["user"].strip().startswith("-") or " " in v["user"].strip():
+                return "Type the user name to log in as on that host (no spaces, not starting with -)."
             return None
 
         def go(v: dict | None) -> None:
@@ -54484,14 +54597,17 @@ class BackupManagerApp(App):
                               "it still answers.", "Force It Off", run, variant="error")
             else:
                 run()
-        # a backup working on this VM right now (its disks moved onto a temporary .bm-backup layer)?
-        busy = what in ("start", "shutdown", "destroy") and ".bm-backup" in _run_quiet(
-            ["virsh", "-c", VM_URI, "domblklist", name], timeout=10)[1] if shutil.which("virsh") else False
+        # a backup working on this VM right now? (its job's service is running — whichever way its step handles the
+        # VM: a temporary disk layer, paused, or shut down for the copy)
+        busy = vm_backup_running(self.state, name) if what in ("start", "resume", "shutdown", "destroy") else ""
+        if not busy and what in ("start", "resume", "shutdown", "destroy") and shutil.which("virsh") and \
+                ".bm-backup" in _run_quiet(["virsh", "-c", VM_URI, "domblklist", name], timeout=10)[1]:
+            busy = "a backup"
         if busy:
-            self._confirm(f"A backup is using {name} right now", "A backup has moved its disks onto a temporary layer "
-                          "and merges them back when it's done — that needs the VM running. Stopping (or starting) it "
-                          "now can leave it on that layer, and its next backups fail until that's cleaned up. Better: "
-                          "wait for the backup to finish.", "Do It Anyway", ask, variant="error")
+            self._confirm(f"{busy} is backing up {name} right now", "The backup has stopped, paused or snapshotted "
+                          "it for a consistent copy and puts it back when it's done. Starting or stopping it now can "
+                          "make this copy inconsistent, or leave it on a temporary disk layer so its next backups "
+                          "fail. Better: wait for the backup to finish.", "Do It Anyway", ask, variant="error")
         else:
             ask()
 

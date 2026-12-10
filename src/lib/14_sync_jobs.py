@@ -332,13 +332,12 @@ sync_worker() {
         acquire_slot
         # network / cloud drives mounted inside a local side are left out (a mirror would delete what's on them, a
         # two-way sync would copy a whole cloud drive) — found at every run, so a drive mounted later counts too
-        local NETX=() NM NS NR
+        local NETX=() NM NS
         for NS in "$SOURCE" "$DEST"; do
             [[ "$NS" == /* ]] || continue
-            NR=$(realpath -m -- "$NS" 2>/dev/null || printf '%s' "$NS"); NR="${NR%/}"
             while IFS= read -r NM; do
                 [[ -n "$NM" ]] || continue
-                NETX+=(--exclude "$(bm_glob_literal "${NM#"$NR"}")/**")
+                NETX+=(--exclude "$(bm_glob_literal "${NM#"${NS%/}"}")/**")   # (named under the folder as given)
                 log_msg "Leaving out $NM (a network / cloud drive mounted inside $NS)"
             done < <(bm_net_mounts "$NS")
         done
@@ -421,9 +420,20 @@ sync_worker() {
                 FILTER_SIG=$(printf '%s\n' "${OWN_EXCL[@]}" "${SKIP_EXCL[@]}" "${NETX[@]}" | md5sum | cut -c1-12)
             [[ -f "$BISYNC_MARKER" && "$(cat "$BISYNC_MARKER" 2>/dev/null)" != "$FILTER_SIG" ]] && SIG_CHANGED=1
             if [[ "$FORCE_RESYNC" == "1" || ! -f "$BISYNC_MARKER" ]]; then
-                log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT}) - files that differ keep the newer copy; the other is kept in ${KD1:-?} / ${KD2:-?}"
+                if [[ -n "${KD1:-}${KD2:-}" ]]; then
+                    log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT}) - files that differ keep the newer copy; the other is kept in ${KD1:-(not kept)} / ${KD2:-(not kept)}"
+                else
+                    log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT}) - files that differ keep the newer copy (this rclone can't keep the other one: 1.66+ can)"
+                fi
                 rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                 EXIT_CODE=$?
+                if [ $EXIT_CODE -ne 0 ] && grep -q "backupmanager-kept" "$RUN_LOG"; then
+                    # the folder for kept copies can't be made there (a read-only parent, a bucket…): without it, as
+                    # before — said in the log, so it's known that differing files keep only the newer copy
+                    log_msg "Couldn't make the folder for kept copies (${KD1:-} ${KD2:-}) - running the baseline without it: files that differ keep only the newer copy"
+                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
+                    EXIT_CODE=$?
+                fi
             else
                 log_msg "Two-way bisync $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT})"
                 rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --log-file="$RUN_LOG"
@@ -1022,7 +1032,7 @@ def skip_patterns(job: dict) -> list[str]:
     note. A plain name or path means that file or folder and everything in it; a leading / means from the top."""
     out = []
     for line in job.get("skip") or []:
-        pat = re.split(r"(?:^|\s)#", str(line), maxsplit=1)[0].strip()
+        pat = re.split(r"(?:^|\s)#(?:\s|$)", str(line), maxsplit=1)[0].strip()
         if not pat:
             continue
         if any(c in pat for c in "*?[{"):
@@ -1036,8 +1046,8 @@ def skip_patterns(job: dict) -> list[str]:
 def skip_problem(lines: list[str]) -> str | None:
     """A "Skip these" line that would leave out everything (or can't be a pattern) — refused with the reason."""
     for line in lines:
-        pat = re.split(r"(?:^|\s)#", line, maxsplit=1)[0].strip()
-        if pat in ("/", "*", "**", "/*", "/**", "./", "."):
+        pat = re.split(r"(?:^|\s)#(?:\s|$)", line, maxsplit=1)[0].strip()
+        if pat in ("/", "*", "**", "/*", "/**", "./", ".", "**/*", "*/", "?*", "*/**", "/**/*", "/?*", "*/*"):
             return f"'{pat}' would skip everything in the job — name the folders or patterns to leave out instead."
         if re.match(r"^(!|[+-][ _,])", pat) or pat in ("+", "-"):
             return (f"'{pat}': a line can't start with '+ ', '- ' or '!' (rsync would read it as a rule, not a "
@@ -1435,11 +1445,27 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
     """(Re)write the job's script and install its trigger; cleans up whatever the old setup used."""
     SYNC_TORN_DOWN.discard(job.get("id", ""))
     if job.get("paused"):
-        # ⏸ paused: only what starts it (watcher / cron line) is taken away — no check or rewrite that could refuse
-        # and leave the trigger running; the script stays as it is (Resume writes it again)
-        script = Path(job.get("script_path") or sync_script_path(state, job))
+        # ⏸ paused: what starts it (watcher / cron line) is taken away FIRST — nothing can refuse that and leave it
+        # running; then its script is written with the job's current settings, so ▶ Sync now never runs an old
+        # setup (a destination or mode you changed while it was paused)
+        script = sync_script_path(state, job)
         notes = teardown_sync_job(old or job, keep_trigger="manual", keep_script=script)
         SYNC_TORN_DOWN.add(job["id"])
+        try:
+            content = render_sync_script(state, job)
+            if job.get("trigger") == "cron-root":
+                if job.get("tool") != "rsync":
+                    install_root_rclone_config()
+                copy_pins_for_root([job["source"], *sync_dests(job)])
+                install_outbox()
+                ok_w, err_w = _sudo_install_bytes(content.encode(), script, 0o755)
+                if not ok_w:
+                    raise OSError(err_w)
+            else:
+                _write_user_script(script, content)
+            job["script_path"] = str(script)
+        except Exception as e:  # noqa: BLE001
+            notes.append(f"⚠️ its script couldn't be written ({e}) — save the job again before ▶ Sync now")
         return True, "; ".join(["⏸ paused — it runs only when you start it (▶ Resume brings its trigger back)"] + notes)
     try:
         ensure_job_crumbs("sync", job)   # 🧭 so a moved source / destination can be found again

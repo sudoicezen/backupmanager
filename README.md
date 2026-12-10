@@ -488,6 +488,40 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.144
+
+Fixes from the 12th full review (five reviewers, one area each, real restic / Borg / rclone / tar runs).
+
+- **Security — the monthly scrub could be made to run a fake program as root.** It looked up `zpool` / `btrfs` in *your*
+  program path, so something running as you could put a fake one in `~/.local/bin` and root would run it. Now root only
+  takes them from root-owned system folders.
+- **A paused sync that you edited kept its old script**: ▶ Sync now still synced the old place (in its old mode).
+  Pausing now still writes the script with the current settings; only what starts it is taken away.
+- **"Keep all" (-1) stopped restic from ever pruning**: restic 0.16+ refuses -1 and wants "unlimited". The script now
+  says it the way your restic understands (the retention preview too); Kopia gets a very large number.
+- **A WireGuard change that failed could leave the tunnel down** (a server's devices, or SSH through it, cut off). It
+  now puts the old settings back *and* starts the tunnel again, and says plainly if it couldn't. With "Everything"
+  routing, a new server name that can't be looked up is refused instead of making a tunnel that swallows itself.
+  Re-issuing a device keeps how it routed.
+- **Two-way first runs on a remote whose parent folder isn't writable (or a whole bucket)** failed every time: the
+  folder for kept copies couldn't be made. It now goes ahead without it and says so in the log.
+- **tar**: one unreadable file failed the whole archive and blamed the destination. Now the archive is made and the
+  file is named as unreadable, like restic and Borg do.
+- **A symlinked backup folder with a network drive inside**: the log said the drive was left out but it was backed
+  up. The drive is now named the way the backup walks it, so it really is left out.
+- **Doctor**: no longer says "the next run should pass" when a newer run stopped early (a missing source drive).
+- **Uptime monitor**: a certificate warning that reached nobody is sent again next time.
+- **VMs**: starting, resuming or stopping a VM while a backup is working on it asks first in every backup mode
+  (it only noticed the snapshot mode before).
+- **Snapshot rotation**: a change that keeps fewer asks for a typed "I agree" (it deletes snapshots for good).
+- **ZFS**: deleting a volume that's a VM's disk lists that VM; raising quota and reservation together works; the
+  replace dialog reads mirrors with a disk being replaced correctly.
+- Smaller: Backrest alerts hide passwords inside addresses; WireGuard only ever deletes old key files inside
+  /etc/wireguard; skip lines may contain "#" in a name (a note needs a space after it); more "skip everything"
+  patterns are refused; SSH user / address can't start with "-".
+
+Not changed, on purpose: Kopia's first-run ignore cleanup (Kopia is still untested here — next time it's installed).
+
 ### 2026.12.10.143
 
 - From review of .142: a certificate check that hangs no longer holds the uptime monitor's run open until systemd
@@ -548,20 +582,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   - Changing the server address with "Everything" routing keeps the new server outside the tunnel, as 🧭 Routing
     does; otherwise the tunnel would swallow its own packets.
   - When your SSH session runs through the tunnel, you have to tick "I understand" first.
-
-### 2026.12.10.139
-
-- **SSH: ✏️ Edit the connection** (Enter on a host). Change its address, user, port or key file without forgetting
-  the host and adding it again. The new settings are tried with your key first. If the login doesn't work, you're
-  asked before anything is saved. Jobs and remotes that keep their own copy of the old address (rsync and sync
-  jobs, SFTP or REST backup repositories, replications, the health monitor, rclone SFTP remotes) are listed
-  afterwards, so you can update each. *Why they aren't changed for you:* changing a job's destination behind your
-  back could make it write to the wrong place. Listing them keeps you in charge.
-- From review: editing keeps everything else stored with the host (its hardening record, its name on the recovery
-  sheet). The health monitor's own watch list follows the edit. The list of jobs to update also appears when
-  only the user or port changed. A host that only exists as an rclone SFTP remote says to edit that remote
-  instead. A new address's host key is trusted on first contact, as when adding a host, so the test doesn't
-  always fail.
 <!-- recent-changes:end -->
 
 ## License

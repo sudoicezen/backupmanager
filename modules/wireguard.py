@@ -532,6 +532,21 @@ def apply_wg_tunnel(t: dict, priv: str = "") -> tuple[bool, str]:
     return True, f"Saved {conf}."
 
 
+def wg_restore_tunnel(before: dict, was_up: bool) -> tuple[bool, str]:
+    """A change that failed: the old settings back on disk AND the tunnel up again if it was (a failed restart leaves
+    it down — a server's devices, or an SSH session through it, would be cut off)."""
+    apply_wg_tunnel(before)
+    if not was_up or wg_iface_up(before["name"]):
+        return True, "the previous settings are back"
+    unit = f"wg-quick@{before['name']}"
+    rc, out = (_run_quiet(["sudo", "-n", "systemctl", "restart", unit], timeout=60)
+               if run_systemctl_system_enabled(unit) or run_systemctl_system_active(unit) else
+               _run_quiet(["sudo", "-n", "wg-quick", "up", before["name"]], timeout=60))
+    if rc == 0 and wg_iface_up(before["name"]):
+        return True, "the previous settings are back and the tunnel is up again"
+    return False, f"⚠️ the tunnel is DOWN and couldn't be started again: {out.strip()[-200:]}"
+
+
 WG_REMOTE_INSTALL = r"""
 S=; [ "$(id -u)" = 0 ] || S=sudo
 IF="$1"; START="$2"; INSTALL="$3"
@@ -1059,17 +1074,17 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
 
         self.push_screen(FormModal(f"🧭 Routing for {t['name']}", fields, "Apply", "success", validate), go)
 
-    def _wg_peer_fields(self, t: dict, name: str = "") -> list[dict]:
+    def _wg_peer_fields(self, t: dict, name: str = "", route: str = "tunnel", dns: str = "") -> list[dict]:
         lan = local_lan_networks()
         return [
             {"kind": "select", "id": "route", "label": "What should the device send through the tunnel?",
-             "value": "tunnel",
+             "value": route,
              "options": [("🔒 Only the tunnel network (reach this server and other devices)", "tunnel"),
                          (f"🏠 Tunnel + this server's LAN ({', '.join(lan) or 'none found'})", "lan"),
                          ("🌍 Everything (all its internet traffic — needs NAT on this server)", "full")]},
             {"kind": "input", "id": "endpoint", "label": "Server address devices connect to (host:port):",
              "value": f"{t.get('endpoint_host') or ''}:{t.get('listen_port', 51820)}"},
-            {"kind": "input", "id": "dns", "label": "DNS for the device (optional):", "value": ""},
+            {"kind": "input", "id": "dns", "label": "DNS for the device (optional):", "value": dns},
         ]
 
     def _wg_make_peer(self, t: dict, name: str, v: dict, behind: str = "", host_key: str = "") -> tuple[dict, str]:
@@ -1080,7 +1095,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         nets = lan if v["route"] == "lan" else []
         routing = {"mode": "full" if v["route"] == "full" else "split", "nets": nets, "dns": v.get("dns", "").strip()}
         peer = {"name": name, "public_key": pub, "allowed_ips": ", ".join([addr] + ([behind] if behind else [])),
-                "host_key": host_key}
+                "host_key": host_key, "route": v["route"], "dns": v.get("dns", "").strip()}
         conf = wg_client_conf(t, peer, priv, v["endpoint"].strip(), routing)
         t.setdefault("peers", []).append(peer)
         WG_CLIENT_DIR.mkdir(parents=True, exist_ok=True)
@@ -1132,6 +1147,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             if not v or not self._prime_sudo():
                 return
             before = json.loads(json.dumps(t))
+            was_up = wg_iface_up(t["name"])
             t["mtu"] = v["mtu"].strip()
             if client:
                 old_host = srv.get("endpoint", "").rsplit(":", 1)[0].strip("[]")
@@ -1143,13 +1159,21 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                     # the old server's addresses out, the new one's in, or the tunnel would swallow its own packets
                     old_ips, _e = resolve_targets(old_host)
                     new_ips, _e = resolve_targets(srv["endpoint"].rsplit(":", 1)[0].strip("[]"))
+                    if not new_ips:
+                        t.clear()
+                        t.update(before)
+                        self._result("⚙ Connection settings", False, f"{srv.get('endpoint')} can't be looked up right "
+                                     "now — with 'Everything' routing the server must be kept out of the tunnel, so "
+                                     "nothing was changed. Try again when the name resolves (or use its IP).")
+                        return
                     r["exclude"] = [x for x in r["exclude"] if x not in old_ips] + [x for x in new_ips if ":" not in x]
                     srv["allowed_ips"] = wg_allowed_ips(r, wg_network(t["address"]))
             ok, msg = apply_wg_tunnel(t)
             if not ok:
                 t.clear()
                 t.update(before)
-                apply_wg_tunnel(t)                # (put it back the way it was on disk too)
+                _ok, back = wg_restore_tunnel(t, was_up)   # (the old settings back — and the tunnel up again)
+                msg += f"\n{back}"
             save_state(self.state)
             self.refresh_wg_page()
             self._result("⚙ Connection settings", ok, msg)
@@ -1189,6 +1213,20 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         else:
             self._show_text(f"📱 {p['name']}", text + "\n(Install qrencode for a QR code for phones.)")
 
+    @staticmethod
+    def _wg_peer_route(p: dict) -> str:
+        """How a device was set up to route (remembered since .144; older ones: read from its config if it's still
+        there) — a re-issue keeps it instead of quietly dropping 'Everything'."""
+        if p.get("route") in ("tunnel", "lan", "full"):
+            return p["route"]
+        try:
+            m = re.search(r"(?mi)^\s*AllowedIPs\s*=\s*(.+)$", Path(p.get("conf_file", "")).read_text(errors="replace"))
+        except OSError:
+            m = None
+        if m and "0.0.0.0/0" in m.group(1):
+            return "full"
+        return "lan" if m and len([x for x in m.group(1).split(",") if x.strip()]) > 1 else "tunnel"
+
     def _wg_peer_reissue(self, t: dict, p: dict) -> None:
         """New keys for a device (its address stays): the old config stops working — a lost phone is locked out."""
         if p.get("host_key"):
@@ -1198,17 +1236,20 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             return
         fields = [{"kind": "note", "value": f"[bold]{p['name']}[/bold] gets new keys; its address "
                                             f"({p['allowed_ips']}) stays. [bold]Its old config stops working[/bold] — "
-                                            "install the new one on the device."}, *self._wg_peer_fields(t)]
+                                            "install the new one on the device."},
+                  *self._wg_peer_fields(t, route=self._wg_peer_route(p), dns=p.get("dns", ""))]
 
         def go(v: dict | None) -> None:
             if not v or not self._prime_sudo():
                 return
             priv, pub = wg_genkey()
             before = json.loads(json.dumps(t))
+            was_up = wg_iface_up(t["name"])
             p["public_key"] = pub
             psk = p.pop("psk_file", None)        # (a preshared key from a taken-over setup: the new config has none)
             routing = {"mode": "full" if v["route"] == "full" else "split",
                        "nets": local_lan_networks() if v["route"] == "lan" else [], "dns": v.get("dns", "").strip()}
+            p["route"], p["dns"] = v["route"], v.get("dns", "").strip()
             conf = wg_client_conf(t, p, priv, v["endpoint"].strip(), routing)
             WG_CLIENT_DIR.mkdir(parents=True, exist_ok=True)
             os.chmod(WG_CLIENT_DIR, 0o700)
@@ -1222,13 +1263,14 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             if ok:
                 os.replace(tmp, f)
                 p["conf_file"] = str(f)
-                if psk:
-                    _run_quiet(["sudo", "-n", "rm", "-f", psk], timeout=10)
+                if psk and os.path.dirname(os.path.realpath(psk)) == str(WG_DIR):
+                    _run_quiet(["sudo", "-n", "rm", "-f", "--", psk], timeout=10)   # (only ever inside /etc/wireguard)
             else:
                 tmp.unlink(missing_ok=True)
                 t.clear()
                 t.update(before)
-                apply_wg_tunnel(t)               # (put the tunnel back the way it was on disk too)
+                _ok, back = wg_restore_tunnel(t, was_up)   # (the old settings back — and the tunnel up again)
+                msg += f"\n{back}"
             save_state(self.state)
             log_activity("WireGuard", f"Re-issued device {p['name']} on {t['name']}", msg)
             self.refresh_wg_page()

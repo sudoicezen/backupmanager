@@ -524,6 +524,21 @@ def apply_wg_tunnel(t: dict, priv: str = "") -> tuple[bool, str]:
     return True, f"Saved {conf}."
 
 
+def wg_restore_tunnel(before: dict, was_up: bool) -> tuple[bool, str]:
+    """A change that failed: the old settings back on disk AND the tunnel up again if it was (a failed restart leaves
+    it down — a server's devices, or an SSH session through it, would be cut off)."""
+    apply_wg_tunnel(before)
+    if not was_up or wg_iface_up(before["name"]):
+        return True, "the previous settings are back"
+    unit = f"wg-quick@{before['name']}"
+    rc, out = (_run_quiet(["sudo", "-n", "systemctl", "restart", unit], timeout=60)
+               if run_systemctl_system_enabled(unit) or run_systemctl_system_active(unit) else
+               _run_quiet(["sudo", "-n", "wg-quick", "up", before["name"]], timeout=60))
+    if rc == 0 and wg_iface_up(before["name"]):
+        return True, "the previous settings are back and the tunnel is up again"
+    return False, f"⚠️ the tunnel is DOWN and couldn't be started again: {out.strip()[-200:]}"
+
+
 WG_REMOTE_INSTALL = r"""
 S=; [ "$(id -u)" = 0 ] || S=sudo
 IF="$1"; START="$2"; INSTALL="$3"

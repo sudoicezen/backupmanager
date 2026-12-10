@@ -4767,6 +4767,10 @@ def test_sync_skip_list_never_copies_never_deletes(tmp_path):
     for bad in ("+ *", "!", "- cache", "+_x", "-,s x"):
         assert BM.skip_problem([bad]), bad
     assert not BM.skip_problem(["-notes.txt", "+plus"])          # (a name that only starts with - or +)
+    # review 12: '#' inside a name isn't a note; near-"everything" patterns refused
+    assert BM.skip_patterns({"skip": ["My #1 Folder   # its note"]})[:1] == ["My #1 Folder"]
+    for bad in ("**/*", "*/", "?*"):
+        assert BM.skip_problem([bad]), bad
     # the job's own protections come before the list; drives mounted inside count in the two-way signature
     assert sh.index('"${NETX[@]}"') < sh.index('"${SKIP_EXCL[@]}"\n')
     assert '"${SKIP_EXCL[@]}" "${NETX[@]}" | md5sum' in sh
@@ -5171,7 +5175,9 @@ def test_two_way_baseline_keeps_the_older_copy(tmp_path):
                                      '\nbm_kept_dir "$@"', "x", *a], capture_output=True, text=True).stdout
     assert run("/home/a/Documents", "1", "T") == "/state/kept/abcdef012345-path1/T"
     assert run("hub:my-folders/Documents", "2", "T") == "hub:my-folders/.backupmanager-kept/Documents/T"
-    assert run("hub:Docs", "2", "T") == "hub:.backupmanager-kept/Docs/T" and run("hub:", "2", "T") == ""
+    assert run("hub:Docs/x", "2", "T") == "hub:Docs/.backupmanager-kept/x/T" and run("hub:", "2", "T") == ""
+    assert run("gdrive:Documents", "2", "T") == "gdrive:.backupmanager-kept/Documents/T"   # (top folders keep theirs)
+    assert "running the baseline without it" in sh                   # (a kept folder that can't be made: without)
     assert run("nas:/srv/x", "2", "T") == "nas:/srv/.backupmanager-kept/x/T"          # (review: stays absolute)
     assert 'mkdir -p -m 700 "$BISYNC_STATE_DIR/kept"' in sh and '--exclude ".backupmanager-kept/**"' in sh
     rclone = shutil.which("rclone")
@@ -5314,6 +5320,20 @@ errors: No known data errors
     m = bm.zpool_members(odd)
     assert [x[0].rsplit("/", 1)[-1] for x in m] == ["ata-SOLO-part1", "ata-A-part1"], m
     assert m[0][2] is False and m[1][2] is True
+    # review 12: disks after a replacing-N inside a mirror are still mirrored; quota / reservation in an order ZFS takes
+    rep = """config:
+
+        NAME          STATE     READ WRITE CKSUM
+        tank          DEGRADED     0     0     0
+          mirror-0    DEGRADED     0     0     0
+            replacing-0  DEGRADED  0     0     0
+              /dev/disk/by-id/ata-OLD-part1  OFFLINE  0 0 0
+              /dev/disk/by-id/ata-NEW-part1  ONLINE   0 0 0
+            /dev/disk/by-id/ata-B-part1  ONLINE   0 0 0
+"""
+    assert bm.zpool_members(rep) == [("/dev/disk/by-id/ata-B-part1", "ONLINE", True)]
+    assert [k for k, _v in bm.zfs_limits_order("100G", {"reservation": "150G", "quota": "200G"})] == ["quota", "reservation"]
+    assert [k for k, _v in bm.zfs_limits_order("100G", {"reservation": "10G", "quota": "50G"})] == ["reservation", "quota"]
     rows = [{"path": "/dev/sda", "parent": ""}, {"path": "/dev/sda1", "parent": "/dev/sda"},
             {"path": "/dev/sda2", "parent": "/dev/sda"}]
     assert bm.zpool_member_disks(["  /dev/sda1  ONLINE 0 0 0"], rows) == {"/dev/sda"}   # (sda2 sits on it too)
@@ -5400,6 +5420,11 @@ snapshot 3c4d saved
         ["/mnt/my disk/r"]
     older = summary + "\nCompleted Restic backup 'docs': Backed up to 2 of 2 repositories."
     assert BM.failed_dests_in_log(older) == []                         # a later run went through
+    # review 12: a newer run that stopped before its summary (a missing source) → nothing is claimed
+    assert BM.failed_dests_in_log(summary + "\nThu Dec 10 02:00:00 UTC 2026: ABORTED: the source folder /srv/photos "
+                                  "is missing") == []
+    # …but an engine's own summary lines ("<dest>: created …") are still part of that summary
+    assert BM.failed_dests_in_log(summary + "\n/mnt/a: created d.tar.zst\n") == BM.failed_dests_in_log(summary)
     assert BM.failed_dests_in_log("=== run 1 ===\n--- destination 1/1: p1 → x\n!!! backup failed\n"
                                   "=== run 2 ===\npre-backup step failed\n") == []
 
@@ -5421,6 +5446,11 @@ def test_sync_pause_and_resume(tmp_path, monkeypatch):
     assert ok and "paused" in msg and not unit.exists() and BM.Path(job["script_path"]).exists()
     assert not any(x["unit"] == BM.sync_unit_name(job) for x in BM.job_artifacts(st, "sync", job)["files"])
     assert job["trigger"] == "realtime"                                  # (its setting is kept)
+    # review 12: edited while paused → the script has the NEW settings (Sync now must never run the old setup)
+    edited = dict(job, dest=str(tmp_path / "newD"), mode="copy")
+    assert BM.apply_sync_job(st, edited, dict(job))[0]
+    sh = BM.Path(edited["script_path"]).read_text()
+    assert "newD" in sh and 'SYNC_MODE="copy"' in sh
     other = {"id": "o2", "source": str(a), "dest": str(tmp_path / "c"), "mode": "oneway", "trigger": "manual"}
     assert not BM.sync_merge_candidates({"syncs": [job, other]})      # (review: a paused job is never merged)
     job.pop("paused")
@@ -5512,7 +5542,7 @@ def test_yearly_retention(tmp_path):
            "password_file": str(pw), "keep_yearly": 5}
     BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
     sh = (BM.SCRIPTS_DIR / "restic-backup-y.sh").read_text()
-    assert 'KEEPS=("7 4 6 5")' in sh and '--keep-yearly "${KY:-0}"' in sh
+    assert 'KEEPS=("7 4 6 5")' in sh and '--keep-yearly "$(bm_k "${KY:-0}")"' in sh
     assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
     old = {**job, "name": "o"}
     old.pop("keep_yearly")
@@ -5729,6 +5759,50 @@ async def test_server_syncthing_health_row_menus(bm, monkeypatch):
         assert any("Open an SSH session" in l for l in labels) and any("Stop watching" in l for l in labels)
         dict(app._health_row_menu())["🙈 Stop watching it"]()
         assert app.state["health"]["hosts"] == []
+
+
+def test_review12_root_tools_and_tunnel_restore(tmp_path, monkeypatch):
+    """Review 12: (1) root's monthly scrub never runs a zpool / btrfs found first in YOUR program path (something
+    running as you could plant one in ~/.local/bin) — only root-owned system folders, else the bare name for
+    systemd's own path; (2) a WireGuard change that failed brings the old settings back AND the tunnel up again."""
+    import os
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    for n in ("zpool", "btrfs"):
+        (fake / n).write_text("#!/bin/sh\n")
+        (fake / n).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake}:{os.environ.get('PATH', '')}")
+    for kind in ("zfs", "btrfs"):
+        _b, svc, _t = BM.scrub_units(kind, "tank" if kind == "zfs" else "/mnt/data", "x", "x")
+        assert str(fake) not in svc, svc
+    calls = []
+    up = {"v": False}
+    monkeypatch.setattr(BM, "apply_wg_tunnel", lambda t, priv="": calls.append("apply") or (True, "ok"))
+    monkeypatch.setattr(BM, "wg_iface_up", lambda name: up["v"])
+    monkeypatch.setattr(BM, "run_systemctl_system_enabled", lambda u: True)
+    monkeypatch.setattr(BM, "run_systemctl_system_active", lambda u: False)
+
+    def start(cmd, **k):
+        calls.append(cmd)
+        up["v"] = True
+        return 0, ""
+    monkeypatch.setattr(BM, "_run_quiet", start)
+    ok, msg = BM.wg_restore_tunnel({"name": "wg0"}, was_up=True)
+    assert ok and "up again" in msg and ["sudo", "-n", "systemctl", "restart", "wg-quick@wg0"] in calls
+    calls.clear()
+    assert BM.wg_restore_tunnel({"name": "wg0"}, was_up=False)[0] and calls == ["apply"]   # (it was down: stays)
+
+
+def test_review12_reissue_keeps_routing(tmp_path):
+    """Review 12: re-issuing a device keeps how it routed ('Everything' isn't quietly dropped)."""
+    App = BM.BackupManagerApp
+    assert App._wg_peer_route({"route": "lan"}) == "lan"
+    c = tmp_path / "phone.conf"
+    c.write_text("[Peer]\nAllowedIPs = 0.0.0.0/0, ::/0\n")
+    assert App._wg_peer_route({"conf_file": str(c)}) == "full"
+    c.write_text("[Peer]\nAllowedIPs = 10.8.0.0/24\n")
+    assert App._wg_peer_route({"conf_file": str(c)}) == "tunnel"
+    assert App._wg_peer_route({"conf_file": str(tmp_path / "gone.conf")}) == "tunnel"
 
 
 def test_review11_secrets_group():

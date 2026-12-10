@@ -137,7 +137,8 @@ def zpool_members(status_text: str) -> list[tuple[str, str, bool]]:
     in_config = False
     pool_indent = None
     section = "data"
-    vdev_indent, vdev_kind = None, None
+    open_vdevs: list[tuple[int, str]] = []
+    vdev_kind = None
     for line in status_text.splitlines():
         if line.strip().startswith("config:"):
             in_config = True
@@ -158,13 +159,15 @@ def zpool_members(status_text: str) -> list[tuple[str, str, bool]]:
             continue
         if section in ("logs", "cache", "special", "spares", "dedup"):
             continue
+        while open_vdevs and indent <= open_vdevs[-1][0]:     # (left a mirror / replacing-N …)
+            open_vdevs.pop()
         if re.match(r"^(mirror|raidz[123]?|draid\S*|replacing|spare)-?\d*", name) and not name.startswith("/"):
-            vdev_indent, vdev_kind = indent, name
+            open_vdevs.append((indent, name))
             continue
-        if vdev_indent is not None and indent <= vdev_indent:
-            vdev_indent, vdev_kind = None, None
-        if vdev_kind and vdev_kind.startswith(("replacing", "spare")):
+        kinds = [k for _i, k in open_vdevs]
+        if any(k.startswith(("replacing", "spare")) for k in kinds):
             continue                            # (being replaced right now, or a spare standing in)
+        vdev_kind = next((k for k in kinds if not k.startswith(("replacing", "spare"))), None)
         m = re.match(r"\s+(/dev/\S+|\d{6,})\s+(ONLINE|FAULTED|UNAVAIL|REMOVED|DEGRADED|OFFLINE)\b(.*)", line)
         if not m:
             continue
@@ -191,6 +194,23 @@ def zpool_member_disks(status_texts: list[str], rows: list[dict]) -> set[str]:
 
 
 ZFS_SIZE_RE = re.compile(r"^(none|\d+(\.\d+)?[KMGTP]?)$", re.I)
+
+
+def zfs_size_bytes(s: str) -> float:
+    """'500G' → bytes; 'none' / '-' / '' → infinity (no limit)."""
+    s = (s or "").strip().upper().rstrip("B").replace("I", "")
+    if s in ("", "NONE", "-"):
+        return float("inf")
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGTP]?)", s)
+    return float(m.group(1)) * 1024 ** " KMGTP".index(m.group(2) or " ") if m else float("inf")
+
+
+def zfs_limits_order(cur_quota: str, new: dict) -> list[tuple[str, str]]:
+    """The order ZFS accepts: a reservation can't go above the quota — so a quota that grows goes first, one that
+    shrinks goes last (after the reservation came down)."""
+    items = list(new.items())
+    grows = zfs_size_bytes(new.get("quota", cur_quota)) >= zfs_size_bytes(cur_quota)
+    return sorted(items, key=lambda kv: (kv[0] == "quota") != grows)
 
 
 def zfs_dataset_users(state: dict, ds: dict, mounts: list[str] | None = None) -> list[str]:
@@ -221,6 +241,13 @@ def zfs_dataset_users(state: dict, ds: dict, mounts: list[str] | None = None) ->
     for j in state.get("replications", []):
         if j.get("source") == name or str(j.get("source", "")).startswith(name + "/"):
             out.append(f"replication '{j.get('name')}' (by name)")
+    try:                      # a volume that's a virtual machine's disk (/dev/zvol/<dataset>)
+        for vm in vm_inventory():
+            if any(str(d.get("path", "")) == f"/dev/zvol/{name}" or str(d.get("path", "")).startswith(f"/dev/zvol/{name}/")
+                   for d in vm.get("disks", [])):
+                out.append(f"virtual machine '{vm['name']}' (its disk)")
+    except Exception:  # noqa: BLE001
+        pass
     return out
 
 

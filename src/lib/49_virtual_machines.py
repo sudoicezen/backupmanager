@@ -76,6 +76,27 @@ def vm_rows(state: dict) -> list[dict]:
     return out
 
 
+def vm_backup_running(state: dict, vm: str) -> str:
+    """A backup job with a step for this VM (it stops / pauses / snapshots it) that's running right now: its title
+    ("" = none). Read from the jobs' own services, so every mode of the step counts."""
+    try:
+        return _vm_backup_running(state, vm)
+    except Exception:  # noqa: BLE001  (it only decides whether to ask first)
+        return ""
+
+
+def _vm_backup_running(state: dict, vm: str) -> str:
+    for kind, j in all_jobs(state):
+        if kind == "sync" or not any(st.get("type") == "vm" and st.get("vm") == vm for st in j.get("pre_steps") or []):
+            continue
+        for x in job_artifacts(state, kind, j)["files"]:
+            if x["unit"].endswith(".service") and not re.search(r"check|drill|verify|watch", x["unit"]):
+                pre = ["systemctl"] + (["--user"] if x["scope"] == "user" else [])
+                if _run_quiet(pre + ["is-active", x["unit"]], timeout=10)[1].strip() in ("active", "activating"):
+                    return job_title(kind, j)
+    return ""
+
+
 def vm_unprotected(state: dict) -> list[dict]:
     """For the Recovery Scorecard: VMs no job protects properly."""
     return [{"path": f"🖥 VM {r['name']}", "why": "a virtual machine — " + r["why"], "partly": [],

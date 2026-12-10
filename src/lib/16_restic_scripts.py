@@ -72,12 +72,17 @@ bm_net_mounts() {   # bm_net_mounts FOLDER… → network / cloud mounts inside 
             *) continue ;;
         esac
         for S in "$@"; do
+            local G="${S%/}"
             S=$(realpath -m -- "$S" 2>/dev/null || printf '%s' "$S"); S="${S%/}"   # (findmnt names real paths)
-            [[ "$M" == "$S"/* ]] && printf '%s\n' "$M"
+            # …but the backup walks the folder as you gave it (a symlinked source): name it that way
+            [[ "$M" == "$S"/* ]] && printf '%s\n' "$G${M#"$S"}"
         done
     done | sort -u
 }
 bm_literal() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }   # a path as a restic pattern that means only itself
+bm_k() {   # a "keep" number for restic: -1 (keep all) is 'unlimited' to restic 0.16+, which refuses -1
+    if [[ "$1" == -1 ]] && restic forget --help 2>&1 | grep -q unlimited; then echo unlimited; else echo "${1:-0}"; fi
+}
 """
 
 
@@ -119,7 +124,7 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
 bm_unreadable() {   # bm_unreadable LOGFILE [FIRST_LINE] → "N file(s) couldn't be read - e.g. …" (or nothing)
     local E
     mapfile -t E < <(tail -n +"${2:-1}" "$1" 2>/dev/null |
-        grep -E '^error: (open|lstat|read|readdir|opendir|Readdirnames)|\[Errno [0-9]+\]|^E [^ ]+: .*(denied|error)' | head -n 200)
+        grep -E '^error: (open|lstat|read|readdir|opendir|Readdirnames)|\[Errno [0-9]+\]|^E [^ ]+: .*(denied|error)|^tar: .*: (Warning: )?Cannot (open|stat|read|opendir|savedir)' | head -n 200)
     (( ${#E[@]} == 0 )) && return 0
     echo "${#E[@]} file(s) couldn't be read - e.g. $(printf '%s' "${E[0]}" | sed -E 's/^error: //' | cut -c1-150)"
 }
@@ -357,7 +362,7 @@ if [[ "$1" == "--prune-only" ]]; then
         log_line "Running manual forget & prune for '{slug}' on $RESTIC_REPOSITORY..."
         read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
         for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do
-            restic forget --prune --tag "$T" --group-by host,tags --keep-daily "$KD" --keep-weekly "$KW" --keep-monthly "$KM" --keep-yearly "${{KY:-0}}" >>"$RUN_LOG" 2>&1 || RC_ALL=1
+            restic forget --prune --tag "$T" --group-by host,tags --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || RC_ALL=1
         done
     done
     exit $RC_ALL
@@ -461,10 +466,10 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     for T in $PT; do
         restic forget --prune \\
             --tag "$T" --group-by host,tags \\
-            --keep-daily "$KD" \\
-            --keep-weekly "$KW" \\
-            --keep-monthly "$KM" \\
-            --keep-yearly "${{KY:-0}}" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
+            --keep-daily "$(bm_k "$KD")" \\
+            --keep-weekly "$(bm_k "$KW")" \\
+            --keep-monthly "$(bm_k "$KM")" \\
+            --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
     done
     (( PRUNE_RC != 0 )) && log_line "WARNING: forget/prune on $RESTIC_REPOSITORY exited $PRUNE_RC (the backup itself succeeded)."
     [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -f "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \

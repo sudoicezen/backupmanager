@@ -276,6 +276,7 @@ def run_watch() -> int:
         st["cert_checked"] = now
         import concurrent.futures as cf
         cpool = cf.ThreadPoolExecutor(max_workers=1)
+        level_before = st.get("cert_level")
         try:
             days = cpool.submit(cert_days_left, m["target"]).result(timeout=12)
             a = cert_alert(m["name"], m["target"], days, st)
@@ -287,7 +288,7 @@ def run_watch() -> int:
         finally:
             cpool.shutdown(wait=False)
         if a:
-            alerts.append((m["id"], dict(st), (a[0], a[1], False)))
+            alerts.append((m["id"], {**st, "_cert_before": level_before}, (a[0], a[1], False)))
         ws[m["id"]] = st
     for k in [k for k in ws if k not in {m["id"] for m in state.get("monitors", [])}]:
         ws.pop(k)
@@ -322,6 +323,13 @@ def run_watch() -> int:
             if not lost:
                 continue
             st = ws.get(mid, {})
+            if "_cert_before" in prev:      # a certificate warning that reached nobody: that step again next round
+                if prev["_cert_before"] is None:
+                    st.pop("cert_level", None)
+                else:
+                    st["cert_level"] = prev["_cert_before"]
+                st.pop("cert_checked", None)
+                continue
             if ok:      # "is back" reached nobody: try it again next run
                 st["back_pending"] = [title, text]
             else:       # "is down" / "still down" reached nobody: not marked as sent, so the next run tries again

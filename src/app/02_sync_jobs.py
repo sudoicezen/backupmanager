@@ -599,7 +599,7 @@
             if not ok:
                 self.set_status(f"❌ Couldn't create the job's script: {msg}")
                 return
-            script = Path(job["script_path"])
+            script = Path(job.get("script_path") or sync_script_path(self.state, job))
         cmd = [str(script)] + (["--resync"] if force_resync else [])
         if job.get("trigger") == "cron-root":
             cmd = ["sudo", "-n"] + cmd

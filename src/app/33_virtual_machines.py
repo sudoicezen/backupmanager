@@ -103,14 +103,17 @@
                               "it still answers.", "Force It Off", run, variant="error")
             else:
                 run()
-        # a backup working on this VM right now (its disks moved onto a temporary .bm-backup layer)?
-        busy = what in ("start", "shutdown", "destroy") and ".bm-backup" in _run_quiet(
-            ["virsh", "-c", VM_URI, "domblklist", name], timeout=10)[1] if shutil.which("virsh") else False
+        # a backup working on this VM right now? (its job's service is running — whichever way its step handles the
+        # VM: a temporary disk layer, paused, or shut down for the copy)
+        busy = vm_backup_running(self.state, name) if what in ("start", "resume", "shutdown", "destroy") else ""
+        if not busy and what in ("start", "resume", "shutdown", "destroy") and shutil.which("virsh") and \
+                ".bm-backup" in _run_quiet(["virsh", "-c", VM_URI, "domblklist", name], timeout=10)[1]:
+            busy = "a backup"
         if busy:
-            self._confirm(f"A backup is using {name} right now", "A backup has moved its disks onto a temporary layer "
-                          "and merges them back when it's done — that needs the VM running. Stopping (or starting) it "
-                          "now can leave it on that layer, and its next backups fail until that's cleaned up. Better: "
-                          "wait for the backup to finish.", "Do It Anyway", ask, variant="error")
+            self._confirm(f"{busy} is backing up {name} right now", "The backup has stopped, paused or snapshotted "
+                          "it for a consistent copy and puts it back when it's done. Starting or stopping it now can "
+                          "make this copy inconsistent, or leave it on a temporary disk layer so its next backups "
+                          "fail. Better: wait for the backup to finish.", "Do It Anyway", ask, variant="error")
         else:
             ask()
 

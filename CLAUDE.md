@@ -62,7 +62,10 @@ to run or restore their backups.
 2. Add a changelog entry at the top of `CHANGELOG.md` (`### YYYY.MM.DD.N`), plain language; for a tough call,
    say why. `tools/build.py` copies the newest 5 into the README (older installs read their update notes
    there); `--check` fails if they differ.
-3. `python3 tools/build.py`, run the tests, commit, push, check CI went green.
+3. `python3 tools/build.py`, run the tests, commit, then tag the release commit
+   (`git tag -a vYYYY.MM.DD.N -m "Release YYYY.MM.DD.N"`) and push both (`git push && git push origin vYYYY.MM.DD.N`);
+   check CI went green. Every release since the first has a `v…` tag (backfilled 2026-12-10; a version number used
+   twice got the newer commit). No GitHub release pages (the owner's choice: CHANGELOG.md is the notes).
 4. Keep the practice lab (exercises, `@@MENU:view-…@@` tokens) and demo mode in step with menu/feature changes.
 
 ## Settings format and the bridge (decided 2026-12-10)

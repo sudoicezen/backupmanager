@@ -498,7 +498,7 @@
             self._confirm("Change how many snapshots are kept?",
                           f"Now: {before}.\nNew: {after}.\n\nAt its next run (or 🧹 Prune Now) every automatic "
                           "snapshot that doesn't fit the new rule is deleted — for good. The newest one always stays; "
-                          "manual snapshots are never touched.", "Change It", lambda: apply(new), "warning")
+                          "manual snapshots are never touched.", "Change It", lambda: apply(new), "error")
 
         self.push_screen(FormModal(f"✏️ Edit Snapshot Schedule '{j['name']}'", fields, "Save", "success", validate),
                          go)

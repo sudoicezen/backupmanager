@@ -1002,11 +1002,16 @@ def failed_dests_in_log(text: str) -> list[str]:
     if i < 0 or re.search(r"Completed \S+ backup '", text[i:]):
         return []                  # (no failed run — or a later run went through)
     out = []
-    for ln in text[i:].splitlines()[1:]:
+    rest = text[i:].splitlines()[1:]
+    for n, ln in enumerate(rest):
         m = re.search(r"✗ (.+?)(?: - | \(|$)", ln)
         if m:
             out.append(m.group(1).strip())
         elif not re.search(r"✓ |⚠️ ", ln):
+            # anything after the summary is a newer run (stopped before its own summary — a missing source, a
+            # marker abort…): what that one did isn't known, so no "the next run should pass"
+            if any(re.match(r"^\w{3} .*\d{2}:\d{2}:\d{2}.*?: ", x) for x in rest[n:]):
+                return []
             break
     return out
 

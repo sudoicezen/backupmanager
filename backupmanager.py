@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.09.102"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.09.103"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -14893,7 +14893,7 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "94666fe83048c6ea14fc1be47f174fabd487e3b259cb0776a2eb09739de9e9ac", "requires": [], "view": "",
+              "sha256": "fb5b6c4947808ef279b5e7784bc002d190fe9edc3066e960582c8e00ee6ab1c6", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
@@ -18043,8 +18043,15 @@ def presteps_summary(steps: list[dict], strict: bool = False) -> str:
 PRESTEP_WRITE_BASH = r"""# Dump folders: when root runs these steps (Backrest plans, root-scheduled syncs), everything in a folder that isn't
 # root's is done as that folder's owner — a link put there can never aim root's writes or deletes at another file.
 bm_in() {   # bm_in DIR CMD…
-    local D="$1" U; shift
+    local D="$1" U R; shift
     U=$(stat -L -c %u:%g -- "$D" 2>/dev/null) || return 1
+    R=$(realpath -e -- "$D" 2>/dev/null) || return 1
+    local N; N=$(printf '%s' "$D" | tr -s /); [[ "$N" != / ]] && N="${N%/}"   # (/x/ or //x: the same folder)
+    if [[ $EUID -eq 0 && "$R" != "$N" && "${U%%:*}" == 0 ]]; then
+        # through a link into a folder root owns: whoever made the link could aim root's writes there
+        echo "    $D leads (through a link) into $R, a folder root owns — not written as root; give the real path"
+        return 1
+    fi
     if [[ $EUID -ne 0 ]]; then "$@"
     elif [[ "${U%%:*}" != 0 ]]; then
         command -v setpriv >/dev/null 2>&1 || { echo "    setpriv is missing: not writing into $D"; return 1; }
@@ -24628,6 +24635,42 @@ def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, origi
                 f" | tar -x{keep} -C {q(dest)} -f -" + (f" {q(member)}" if member else "")], env
     raise ValueError(kind)
 
+
+def mine_restore_cmd(ctx: dict, sid: str, path: str | None, is_dir: bool, t: str, ovw: str = "always") -> list[str]:
+    """A root-run restore whose files become yours: root only READS the backup (restic dump); the files are written
+    by you — root never writes into your folder (a link put there mid-restore could aim its writes elsewhere), and
+    nothing already in the folder changes owner. ovw: never / if-newer / always (if-changed counts as always)."""
+    q = shlex.quote
+    keep = {"never": " --skip-old-files", "if-newer": " --keep-newer-files"}.get(ovw, "")
+    if path and not is_dir:
+        # one item: its parent folder's dump, only this member (keeps a link a link, its mode and
+        # date). A plain file is dumped by itself when it may simply be replaced (no need to stream
+        # the whole folder) — into a .part file first: a failed restore never empties the old one
+        dst = os.path.join(t, path.lstrip("/"))
+        member = path.lstrip("/")
+        parent = os.path.dirname(path.rstrip("/")) or "/"
+        from_parent = (shlex.join(restic_ctx_cmd(ctx, "dump", "--archive", "tar", sid, parent)) +
+                       f" | tar -x{keep} -C {q(t)} -f - -- {q(member)}")
+        script = ["set -o pipefail", f"D={q(dst)}", 'mkdir -p -- "$(dirname -- "$D")" || exit 1']
+        if ovw == "never":
+            script.append('{ [ -e "$D" ] || [ -L "$D" ]; } && exit 0')
+        if ovw == "if-newer":
+            script.append(from_parent)
+        else:
+            script += ['E=$(mktemp) || exit 1',
+                       f'if {shlex.join(restic_ctx_cmd(ctx, "dump", sid, path))} > "$D.part" 2>"$E"; then',
+                       '    mv -f -- "$D.part" "$D"; R=$?',
+                       'elif grep -qi "symlink" "$E"; then   # a link: from its folder',
+                       f'    rm -f -- "$D.part"; {from_parent}; R=$?',
+                       'else', '    R=1; rm -f -- "$D.part"; cat "$E" >&2', 'fi',
+                       'rm -f -- "$E"', 'exit $R']
+        return (["bash", "-c", "\n".join(script)])
+    else:
+        return (["bash", "-c", "set -o pipefail; " +
+                     shlex.join(restic_ctx_cmd(ctx, "dump", "--archive", "tar", sid, path or "/")) +
+                     f" | tar -x{keep} -C {q(t)} -f -" +
+                     # (an empty folder has no entry of its own in the dump: made here)
+                     (f" && mkdir -p -- {q(os.path.join(t, path.lstrip('/')))}" if path else "")])
 
 RESTIC_CTX_PLAIN_ENV = ("RCLONE_CONFIG", "RESTIC_CACHE_DIR", "RESTIC_PROGRESS_FPS")
 
@@ -37410,26 +37453,16 @@ class BackupManagerApp(App):
             cmds: list[list[str]] = []
             if v["where"] == "folder":
                 t = os.path.expanduser(v["target"].strip())
-                c = ["restore", sid, "--target", t] + (["--include", restic_literal(path)] if path else []) + ow
-                cmds.append(restic_ctx_cmd(ctx, *c))
                 if ctx["sudo"] and v.get("mine"):
-                    # only what was restored becomes yours (and the folders made to hold it, in a new folder) —
-                    # never everything else already in a folder you picked (a service's /srv/media, say)
-                    owner = f"{os.getuid()}:{os.getgid()}"
-                    got = [os.path.join(t, x.lstrip("/")) for x in ([path] if path else (snap.get("paths") or []))]
-                    if got:
-                        cmds.append(["sudo", "-n", "chown", "-R", "-h", owner, "--", *got])
-                    elif not os.path.exists(t):   # (a backup that doesn't list its folders: the new folder, all of it)
-                        cmds.append(["sudo", "-n", "chown", "-R", "-h", owner, "--", t])
-                    if got and not os.path.exists(t):
-                        dirs = {t}
-                        for g in got:
-                            d = os.path.dirname(g)
-                            while len(d) > len(t):
-                                dirs.add(d)
-                                d = os.path.dirname(d)
-                        cmds.append(["sudo", "-n", "chown", "-h", owner, "--", *sorted(dirs)])
-                elif not ctx["sudo"]:
+                    # root only READS the backup (restic dump); the files are written by you, as yours — root never
+                    # writes into your folder (a link put there mid-restore could aim its writes elsewhere), and
+                    # nothing already in the folder changes owner
+                    Path(t).mkdir(parents=True, exist_ok=True)
+                    cmds.append(mine_restore_cmd(ctx, sid, path, is_dir, t, v.get("overwrite") or "always"))
+                else:
+                    c = ["restore", sid, "--target", t] + (["--include", restic_literal(path)] if path else []) + ow
+                    cmds.append(restic_ctx_cmd(ctx, *c))
+                if not ctx["sudo"]:
                     Path(t).mkdir(parents=True, exist_ok=True)
                 dest = t
             else:

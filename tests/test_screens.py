@@ -4180,3 +4180,61 @@ def test_review9_step7_filters(tmp_path):
     finally:
         BM.subprocess.run = real
     assert "home-[0-9][0-9][0-9][0-9]-*" in calls[0] and "--glob-archives" not in calls[1]
+
+
+def test_review9_step8_link_races():
+    """Step 8: 'make the files mine' restores never write as root (root only reads the backup: restic dump, unpacked
+    by you); a dump folder reached through a link into a root-owned folder isn't written as root."""
+    import inspect
+    import subprocess
+    src = inspect.getsource(BM.BackupManagerApp._snapshot_restore)
+    assert "mine_restore_cmd(" in src and '"chown", "-R"' not in src
+    assert '"dump", "--archive", "tar"' in inspect.getsource(BM.mine_restore_cmd)
+    assert 'a folder root owns — not written as root' in BM.PRESTEP_WRITE_BASH
+    assert subprocess.run(["bash", "-n", "-c", BM.PRESTEP_WRITE_BASH]).returncode == 0
+
+
+def test_review9_step8_restore_as_you(tmp_path):
+    """Step 8: 'make the files mine' restores (root only reads, you unpack) — checked with real restic: a folder, an
+    empty folder, a file, a link, every overwrite choice, and a failed restore that must not empty the old file."""
+    import shutil
+    import subprocess
+    import pytest
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    import os
+    src, pw = tmp_path / "src", tmp_path / "pw"
+    (src / "dir" / "empty").mkdir(parents=True)
+    (src / "dir" / "a [1].txt").write_text("backup")
+    os.symlink("a [1].txt", src / "dir" / "link")
+    pw.write_text("p\n")
+    repo = tmp_path / "repo"
+    env = {**os.environ, "RESTIC_REPOSITORY": str(repo), "RESTIC_PASSWORD_FILE": str(pw)}
+    assert subprocess.run(["restic", "init"], env=env, capture_output=True).returncode == 0
+    assert subprocess.run(["restic", "backup", str(src)], env=env, capture_output=True).returncode == 0
+    ctx = {"repo": str(repo), "pass_file": str(pw), "sudo": False, "env": {}, "flags": []}
+    run = lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=120)  # noqa: E731
+    t = tmp_path / "t"
+    t.mkdir()
+    rp = lambda p: t / str(p).lstrip("/")  # noqa: E731
+    # a folder (with its empty folder)
+    assert run(BM.mine_restore_cmd(ctx, "latest", str(src / "dir"), True, str(t))).returncode == 0
+    assert rp(src / "dir" / "a [1].txt").read_text() == "backup" and rp(src / "dir" / "empty").is_dir()
+    # a link stays a link
+    shutil.rmtree(t)
+    t.mkdir()
+    assert run(BM.mine_restore_cmd(ctx, "latest", str(src / "dir" / "link"), False, str(t))).returncode == 0
+    assert os.readlink(rp(src / "dir" / "link")) == "a [1].txt"
+    # a file: never keeps the local one; if-newer keeps a newer local one; always replaces it
+    f = rp(src / "dir" / "a [1].txt")
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("local")
+    os.utime(f, (2_000_000_000, 2_000_000_000))   # (2033: newer than the backup)
+    for ovw, want in (("never", "local"), ("if-newer", "local"), ("always", "backup")):
+        assert run(BM.mine_restore_cmd(ctx, "latest", str(src / "dir" / "a [1].txt"), False, str(t), ovw)).returncode == 0
+        assert f.read_text() == want, ovw
+    # a restore that fails leaves the old file as it was (no empty file)
+    f.write_text("PRECIOUS")
+    bad = {**ctx, "pass_file": str(tmp_path / "missing")}
+    assert run(BM.mine_restore_cmd(bad, "latest", str(src / "dir" / "a [1].txt"), False, str(t))).returncode != 0
+    assert f.read_text() == "PRECIOUS" and not list(f.parent.glob("*.part"))

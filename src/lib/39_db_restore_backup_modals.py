@@ -86,6 +86,42 @@ def snap_restore_cmd(ctx: dict, snap: dict, path: str | None, target: str, origi
     raise ValueError(kind)
 
 
+def mine_restore_cmd(ctx: dict, sid: str, path: str | None, is_dir: bool, t: str, ovw: str = "always") -> list[str]:
+    """A root-run restore whose files become yours: root only READS the backup (restic dump); the files are written
+    by you — root never writes into your folder (a link put there mid-restore could aim its writes elsewhere), and
+    nothing already in the folder changes owner. ovw: never / if-newer / always (if-changed counts as always)."""
+    q = shlex.quote
+    keep = {"never": " --skip-old-files", "if-newer": " --keep-newer-files"}.get(ovw, "")
+    if path and not is_dir:
+        # one item: its parent folder's dump, only this member (keeps a link a link, its mode and
+        # date). A plain file is dumped by itself when it may simply be replaced (no need to stream
+        # the whole folder) — into a .part file first: a failed restore never empties the old one
+        dst = os.path.join(t, path.lstrip("/"))
+        member = path.lstrip("/")
+        parent = os.path.dirname(path.rstrip("/")) or "/"
+        from_parent = (shlex.join(restic_ctx_cmd(ctx, "dump", "--archive", "tar", sid, parent)) +
+                       f" | tar -x{keep} -C {q(t)} -f - -- {q(member)}")
+        script = ["set -o pipefail", f"D={q(dst)}", 'mkdir -p -- "$(dirname -- "$D")" || exit 1']
+        if ovw == "never":
+            script.append('{ [ -e "$D" ] || [ -L "$D" ]; } && exit 0')
+        if ovw == "if-newer":
+            script.append(from_parent)
+        else:
+            script += ['E=$(mktemp) || exit 1',
+                       f'if {shlex.join(restic_ctx_cmd(ctx, "dump", sid, path))} > "$D.part" 2>"$E"; then',
+                       '    mv -f -- "$D.part" "$D"; R=$?',
+                       'elif grep -qi "symlink" "$E"; then   # a link: from its folder',
+                       f'    rm -f -- "$D.part"; {from_parent}; R=$?',
+                       'else', '    R=1; rm -f -- "$D.part"; cat "$E" >&2', 'fi',
+                       'rm -f -- "$E"', 'exit $R']
+        return (["bash", "-c", "\n".join(script)])
+    else:
+        return (["bash", "-c", "set -o pipefail; " +
+                     shlex.join(restic_ctx_cmd(ctx, "dump", "--archive", "tar", sid, path or "/")) +
+                     f" | tar -x{keep} -C {q(t)} -f -" +
+                     # (an empty folder has no entry of its own in the dump: made here)
+                     (f" && mkdir -p -- {q(os.path.join(t, path.lstrip('/')))}" if path else "")])
+
 RESTIC_CTX_PLAIN_ENV = ("RCLONE_CONFIG", "RESTIC_CACHE_DIR", "RESTIC_PROGRESS_FPS")
 
 

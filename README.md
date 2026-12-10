@@ -365,6 +365,18 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.103
+Step 8 of the tenth review: root and links.
+- **Restoring with "make the files mine":** root now only reads the backup (`restic dump`), and the files are
+  unpacked by you, as yours. Root never writes into your folder, so a link put there mid-restore can't redirect
+  it, and nothing already in the folder changes owner. A single file goes to a temporary name first, so a
+  failed restore never empties the old one. Links stay links, and "only if newer" and "never replace" are
+  respected.
+- **Recovery rehearsal:** root moves a restored file into the rehearsal's folder only when both ends really are
+  inside it (no link on the way).
+- **Pre-backup dumps run by root:** a dump folder that leads through a link into a folder root owns is refused,
+  with a note to give the real path.
+
 ### 2026.12.09.102
 Step 7 of the tenth review: shared repositories.
 - **Recovery rehearsal:** on a restic repository shared with other jobs or computers, it now rebuilds this job's own

@@ -291,8 +291,15 @@ def presteps_summary(steps: list[dict], strict: bool = False) -> str:
 PRESTEP_WRITE_BASH = r"""# Dump folders: when root runs these steps (Backrest plans, root-scheduled syncs), everything in a folder that isn't
 # root's is done as that folder's owner — a link put there can never aim root's writes or deletes at another file.
 bm_in() {   # bm_in DIR CMD…
-    local D="$1" U; shift
+    local D="$1" U R; shift
     U=$(stat -L -c %u:%g -- "$D" 2>/dev/null) || return 1
+    R=$(realpath -e -- "$D" 2>/dev/null) || return 1
+    local N; N=$(printf '%s' "$D" | tr -s /); [[ "$N" != / ]] && N="${N%/}"   # (/x/ or //x: the same folder)
+    if [[ $EUID -eq 0 && "$R" != "$N" && "${U%%:*}" == 0 ]]; then
+        # through a link into a folder root owns: whoever made the link could aim root's writes there
+        echo "    $D leads (through a link) into $R, a folder root owns — not written as root; give the real path"
+        return 1
+    fi
     if [[ $EUID -ne 0 ]]; then "$@"
     elif [[ "${U%%:*}" != 0 ]]; then
         command -v setpriv >/dev/null 2>&1 || { echo "    setpriv is missing: not writing into $D"; return 1; }

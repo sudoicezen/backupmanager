@@ -2151,7 +2151,18 @@ def dr_stage(folder: Path) -> int:
                     try:
                         os.replace(got, dest)
                     except OSError:
-                        subprocess.run((["sudo", "-n"] if (stage / ".root").exists() else []) + ["mv", str(got), str(dest)])
+                        # (as root: only when both ends really are inside the stage's own folders — no link on the
+                        # way — and never into an existing folder: -T)
+                        inside = os.path.realpath(dest.parent).startswith(os.path.realpath(tree) + os.sep) or \
+                            os.path.realpath(dest.parent) == os.path.realpath(tree)
+                        # (got itself may be a link — mv -T moves the link, so only its folder must be inside)
+                        inside = inside and os.path.join(os.path.realpath(got.parent), got.name).startswith(
+                            os.path.realpath(restore) + os.sep)
+                        if inside and not dest.is_symlink():
+                            subprocess.run((["sudo", "-n"] if (stage / ".root").exists() else []) +
+                                           ["mv", "-T", "--", str(got), str(dest)])
+                        else:
+                            notes.append(f"⚠️ {p}: not moved — a link on the way leads out of the rehearsal's folder")
         big = [it for it in items if it["action"] == "share"]
         if big:
             mp = mnt / f"src{si}"

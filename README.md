@@ -496,7 +496,8 @@ Btrfs single / RAID1 / RAID1C3 / RAID10) and tick its disks on the same screen. 
 Only free disks are listed (nothing mounted or holding the system); a protected one only when you started from it,
 with the override. It replaces the two-step "pick a disk, then more devices?" (which is where the "Tick at least
 one" dead end was). Opens the same from the ZFS / Btrfs pages, the Disks page button, and Enter on a disk (that disk
-comes ticked).
+comes ticked). The final "I agree" names exactly which disks are erased (their stable names and sizes); a
+protected disk is listed with 🛡 and needs the override when ticked.
 
 ### 2026.12.10.148
 

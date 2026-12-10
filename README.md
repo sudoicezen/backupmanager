@@ -488,6 +488,21 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.131
+
+- **Config backups when your home folder is already backed up.** They stay, and the config backup page now says
+  why: they're tiny, and they hold the passwords that open your other backups. After a disk failure they're what you
+  restore first.
+- **The security check warns about a config backup that would lock you out.** That's when its copies all stay on
+  this computer's own disk and leave it only inside a backup repository (say your home backup to B2) whose
+  password is kept in those very archives. You'd need the password to get the password. The fix: also send it to a
+  USB drive or a cloud remote (encrypted), or keep the repository passwords in a password manager or on the
+  printable password page. A config backup that only stays on this computer's own disk, covered by no backup, is
+  flagged too: it would be lost together with the disk it's meant to rebuild.
+- From review: the lock-in warning appears only when the archive really holds that repository's password (the
+  categories you chose). A sync or tar job that copies the archives off the disk counts as a copy elsewhere, and a
+  repository on this same disk doesn't count as leaving it. Enter on the row opens the config backup page.
+
 ### 2026.12.10.130 — bridge-1
 
 - **Settings now carry a format number, and this release is the "bridge".** Over time backupmanager has collected
@@ -581,29 +596,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   once per remote. restic's own addresses (`azure:`, `gs:`, `swift:`…) and Borg / SSH logins (`me@nas:repo`) are
   never sent to rclone, where a same-named remote would give the wrong numbers. Each part of the daily check runs on
   its own, so a surprise in one can't stop the digest or the monthly report.
-
-### 2026.12.10.126
-
-- **📏 Will it fit? After you add a sync or backup job, the app measures it in the background** (up to 30 seconds,
-  from file sizes and modification dates; no file is read) and tells you once:
-  - how much it copies;
-  - how much changes a day (from the last 7 days);
-  - how much is free where it goes (the disk, or the provider's figure when the provider gives one).
-- If the first copy won't fit, or would leave less than 10% free, you get a clear warning with what to do (a
-  bigger place, skip or exclude big folders, keep fewer old backups). Nothing is changed for you. The job's skip
-  list and drives mounted inside are left out of the count.
-- **Pay-per-use storage** (Backblaze B2, S3, Azure, Google Cloud Storage…) has no "free space", so the check says
-  what's billed instead: the stored size, the fact that every request is billed (many small files cost more), and
-  that B2 keeps old file versions unless a lifecycle rule removes them. For syncs and tar it adds that each run
-  copies whole changed files, while restic stores only the changed pieces. *Why no prices:* they change, and a
-  wrong figure in a backup tool is worse than none.
-- tar jobs are reminded that every run writes the full size.
-- From review: a destination in a folder only root may open no longer crashes the app (the check runs in the
-  background, so any error there is caught). A backup of `/` isn't measured through `/proc`, where one file claims
-  to be 128 TB; kernel and memory file systems inside are skipped. An unplugged USB drive says "isn't mounted, the
-  space can't be checked" instead of reporting the system disk's space. Hard links count once. The 30-second limit
-  is kept inside big folders too. `rclone:` destinations get their pay-per-use notes. For restic, Borg and Kopia, a
-  "may not fit" warning says the real first backup is usually smaller.
 <!-- recent-changes:end -->
 
 ## License

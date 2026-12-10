@@ -5245,6 +5245,35 @@ async def test_settings_format_bridge_stamp(bm):
     bm.FIXUP_SKIPS.clear()
 
 
+def test_config_backup_lockin_warned(tmp_path):
+    """2026.12.10.131 (owner agreed): a config backup is needed even when home is backed up — it holds the passwords
+    that open the other backups. The security check warns when its copies all stay on this computer's disk, and
+    especially when they leave it only inside a backup repository opened with a password kept in those archives."""
+    home = str(BM.Path.home())
+    folder = str(BM.Path.home() / "backupmanager-config-backups")
+    cj = {"name": "nightly", "dests": [{"source": BM.LOCAL_SOURCE, "folder": folder}], "cats": ["app", "secrets"]}
+    home_job = {"name": "home", "source": home, "sources": [home], "repo": "b2:bucket/home"}
+    found = BM.cfgbak_lockins({"cfgbak_jobs": [cj], "restic_jobs": [home_job]})
+    assert len(found) == 1 and "only inside restic 'home'" in found[0][1][0]
+    assert "password to get the password" in found[0][1][1]
+    found = BM.cfgbak_lockins({"cfgbak_jobs": [cj], "restic_jobs": []})
+    assert found and "own disk" in found[0][1][0]
+    usb = {**cj, "dests": cj["dests"] + [{"source": BM.LOCAL_SOURCE, "folder": "/media/usb/cfg", "mount": "/media/usb"}]}
+    assert not BM.cfgbak_lockins({"cfgbak_jobs": [usb], "restic_jobs": [home_job]})
+    cloud = {**cj, "dests": [{"source": "gd", "folder": "cfg"}]}
+    assert not BM.cfgbak_lockins({"cfgbak_jobs": [cloud], "restic_jobs": [home_job]})
+    rows = BM.sec_checks({"cfgbak_jobs": [cj], "restic_jobs": [home_job]})
+    assert any("only inside" in r["what"] for r in rows)
+    # review: no password in the archive → not a lock-in, just a copy elsewhere; a sync to the cloud is a copy too;
+    # a repository on this same disk doesn't count as leaving it
+    assert not BM.cfgbak_lockins({"cfgbak_jobs": [{**cj, "cats": ["app"]}], "restic_jobs": [home_job]})
+    sync = {"id": "s", "source": home, "dest": "gd:home", "mode": "copy"}
+    assert not BM.cfgbak_lockins({"cfgbak_jobs": [cj], "restic_jobs": [], "syncs": [sync]})
+    same_disk = {**home_job, "repo": str(tmp_path / "repo")}
+    found = BM.cfgbak_lockins({"cfgbak_jobs": [cj], "restic_jobs": [same_disk]})
+    assert found and "own disk" in found[0][1][0]
+
+
 def test_review11_secrets_group():
     """Review 11 #7A/#19/#20: secret files go under 🔒 passwords in config backups (never the private run files);
     passwords holding @ or spaces are hidden everywhere; redactor gaps closed without eating normal text."""

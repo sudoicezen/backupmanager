@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.130"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.131"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -30230,6 +30230,61 @@ def _is_local_dest(d: str) -> bool:
     return (d or "").startswith(("/", "~"))
 
 
+def cfgbak_lockins(state: dict) -> list[tuple[dict, tuple[str, str, str]]]:
+    """Scheduled config backups whose copies all stay on this computer's own disk: lost with the disk — or worse,
+    leaving it only inside a backup repository whose password is in those very archives (you'd need the password
+    to get the password). (job, (what, why, fix))"""
+    out = []
+    home_dev = _dev_of(str(Path.home()))
+    for cj in state.get("cfgbak_jobs", []):
+        dests = cj.get("dests") or []
+        if not dests:
+            continue
+        here = []
+        for d in dests:
+            if d.get("source") != LOCAL_SOURCE or d.get("mount"):
+                break                               # a remote or a drive of its own: a copy off this disk
+            if _dev_of(d.get("folder", "")) not in (home_dev, _dev_of("/")):
+                break
+            here.append(os.path.realpath(os.path.expanduser(d.get("folder", ""))))
+        else:
+            cats = set(cj.get("cats") or [])
+            pw_cat = {"restic": {"secrets"}, "borg": {"secrets"}, "kopia": {"kopia", "secrets"}, "backrest": {"system"}}
+
+            def off_disk(d: str) -> bool:      # a copy that leaves this computer's own disk
+                d = (d or "").removeprefix("rclone:")
+                return not _is_local_dest(d) or _dev_of(d) not in (home_dev, _dev_of("/"))
+            copies = []                         # (what, is it a lock-in)
+            for k, j in all_jobs(state):
+                if k in ("restic", "borg", "kopia", "tar"):
+                    srcs, places = job_sources(j), [r["repo"] for r in restic_repos(j) if not r.get("disabled")]
+                elif k == "backrest":
+                    srcs, places = j.get("paths") or [], [d.get("uri", "") for d in br_dests(j)]
+                elif k == "sync":
+                    srcs, places = [j.get("source", "")], sync_dests(j)
+                else:
+                    continue
+                srcs = [os.path.realpath(os.path.expanduser(s)) for s in srcs if _is_local_dest(s)]
+                if not srcs or not all(any(h == s or h.startswith(s.rstrip("/") + "/") for s in srcs) for h in here):
+                    continue
+                if not any(off_disk(x) for x in places):
+                    continue
+                # a lock-in only if the archive holds the password that opens that repository
+                copies.append((f"{k} '{j.get('plan_id') or j.get('name') or j.get('label') or j.get('id')}'",
+                               bool(pw_cat.get(k, set()) & cats)))
+            if not copies:
+                out.append((cj, ("its archives stay on this computer's own disk",
+                                 "They'd be lost together with the disk they're meant to rebuild.",
+                                 "Add a USB drive or a cloud remote as a destination (✏️ Edit the schedule)")))
+            elif all(lock for _w, lock in copies):
+                out.append((cj, (f"its archives leave this computer only inside {copies[0][0]}",
+                                 "That repository is opened with a password kept in these very archives — after a "
+                                 "disk failure you'd need the password to get the password.",
+                                 "Also send it somewhere else (a USB drive, or a cloud remote — encrypted), or keep "
+                                 "the repository passwords in a password manager / on 🔑 the printable password page")))
+    return out
+
+
 def sec_checks(state: dict) -> list[dict]:
     """Recommended safeguards that are missing. Each: {sev, job, kind, ref, what, why, fix, action}.
     action: something this program can do by itself (no cloud-account changes) — or "" for advice only."""
@@ -30354,6 +30409,8 @@ def sec_checks(state: dict) -> list[dict]:
         add("⚠️", "", None, "backupmanager's own settings aren't backed up",
             "After a reinstall you'd rebuild every job, remote and password path by hand.",
             "Schedule a config backup (to a different place than this computer)", "cfgbak")
+    for cj, why in cfgbak_lockins(state):
+        add("⚠️", "cfgbak", cj, why[0], why[1], why[2], "cfgbak")
     if all_jobs(state) and not list(Path.home().glob("backupmanager-recovery-sheet-*.html")):
         add("ℹ️", "", None, "No disaster-recovery sheet made yet",
             "If this computer is gone, you need to know where the backups are and how to open them.",
@@ -35111,7 +35168,9 @@ class BackupManagerApp(App):
                 "Save everything backupmanager set up or relies on — rclone remotes, mounts, sync & backup jobs and "
                 "their passwords, SSH keys & hosts, snapshot schedules — into one archive, and put it back after "
                 "reinstalling your OS. Keep the archive OFF this computer (USB drive or a cloud remote) and encrypt "
-                "it: it holds passwords and private keys.", classes="hint",
+                "it: it holds passwords and private keys. Needed even if your home folder is backed up: it's small, "
+                "and it holds the passwords that open those backups — so keep a copy you can reach without them.",
+                classes="hint",
             )
             with Horizontal(classes="toolbar"):
                 yield Button("💾 Back Up Config Now…", variant="success", id="btn-cfgbak-create")

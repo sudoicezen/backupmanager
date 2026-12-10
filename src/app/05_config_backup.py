@@ -14,7 +14,9 @@
                 "Save everything backupmanager set up or relies on — rclone remotes, mounts, sync & backup jobs and "
                 "their passwords, SSH keys & hosts, snapshot schedules — into one archive, and put it back after "
                 "reinstalling your OS. Keep the archive OFF this computer (USB drive or a cloud remote) and encrypt "
-                "it: it holds passwords and private keys.", classes="hint",
+                "it: it holds passwords and private keys. Needed even if your home folder is backed up: it's small, "
+                "and it holds the passwords that open those backups — so keep a copy you can reach without them.",
+                classes="hint",
             )
             with Horizontal(classes="toolbar"):
                 yield Button("💾 Back Up Config Now…", variant="success", id="btn-cfgbak-create")

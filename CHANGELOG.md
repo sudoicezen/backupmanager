@@ -4,6 +4,21 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.131
+
+- **Config backups when your home folder is already backed up.** They stay, and the config backup page now says
+  why: they're tiny, and they hold the passwords that open your other backups. After a disk failure they're what you
+  restore first.
+- **The security check warns about a config backup that would lock you out.** That's when its copies all stay on
+  this computer's own disk and leave it only inside a backup repository (say your home backup to B2) whose
+  password is kept in those very archives. You'd need the password to get the password. The fix: also send it to a
+  USB drive or a cloud remote (encrypted), or keep the repository passwords in a password manager or on the
+  printable password page. A config backup that only stays on this computer's own disk, covered by no backup, is
+  flagged too: it would be lost together with the disk it's meant to rebuild.
+- From review: the lock-in warning appears only when the archive really holds that repository's password (the
+  categories you chose). A sync or tar job that copies the archives off the disk counts as a copy elsewhere, and a
+  repository on this same disk doesn't count as leaving it. Enter on the row opens the config backup page.
+
 ### 2026.12.10.130 — bridge-1
 
 - **Settings now carry a format number, and this release is the "bridge".** Over time backupmanager has collected

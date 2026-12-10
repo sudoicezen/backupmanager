@@ -13,6 +13,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r tests/requirements.txt
+      - name: Real tools for the real-run tests (restic, borg, rclone)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq restic borgbackup rclone
       - run: python -m py_compile backupmanager.py modules/*.py
       - name: backupmanager.py matches src/
         run: python tools/build.py --check
@@ -22,7 +24,7 @@ jobs:
             sha256sum -c --quiet SHA256SUMS || echo "::warning::SHA256SUMS is out of date - run tools/sign-release.sh and commit SHA256SUMS + SHA256SUMS.sig, or computers that trust your key won't update"
           fi
       - name: Every page, button, row menu and dialog (headless)
-        run: cd tests && python -m pytest -q -p no:cacheprovider --timeout=180 -rf
+        run: cd tests && python -m pytest -q -p no:cacheprovider --timeout=180 -rfs -n auto
   screenshots:
     # 🎬 the demo mode's screenshots, refreshed on every push to main (kept on the 'screenshots' branch)
     needs: screens

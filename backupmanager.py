@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.110"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.111"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -8803,7 +8803,8 @@ def render_sync_script(state: dict, job: dict) -> str:
         "OWN_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in own_run_excludes(job)),
         "OWNER_FN": (outbox_bash("sync", job["id"], "rsync job" if job.get("tool") == "rsync" else "Sync job",
                                  job.get("label") or job["id"]) if root else ":"),
-        **_owner_vals(),
+        # (root's own schedule: the run-as-you branch is never taken — your home folder isn't written into it)
+        **({**_owner_vals(), "OWNER_HOME": "/nonexistent"} if job.get("trigger") == "cron-root" else _owner_vals()),
     }
     # root's runs keep their .sync marker records in root's own folder (never in yours)
     out = SYNC_SCRIPT_TEMPLATE.replace("@@MARKER_FUNCS@@", marker_check_bash(ROOT_MARKER_PIN_DIR if root else None)).replace(

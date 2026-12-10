@@ -377,6 +377,16 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.111
+Eleventh review, step 6: tests and CI.
+- **CI now runs the real-tool tests** (restic, borg, rclone are installed there); before, they were quietly
+  skipped. Any test that is skipped is listed in the CI log.
+- **Tests run in parallel** (about 2 minutes instead of 6, locally and in CI).
+- **Root jobs never name your home folder:** a root-scheduled sync script no longer contains your home path even
+  in the run-as-you part it never uses, and the guard test now also looks for your real home folder (the tests run
+  with a temporary one).
+- **Why:** a test that is silently skipped protects nothing — the two real-restic tests had never run in CI.
+
 ### 2026.12.10.110
 Eleventh review, step 5: the rest, plus a compatibility list.
 - **New ZFS pool and every other erase on the Disks page:**

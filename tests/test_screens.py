@@ -3377,6 +3377,8 @@ def test_root_never_runs_or_reads_your_files(monkeypatch, tmp_path):
     import re as _re
     files, _argv, cron = _root_world(monkeypatch, tmp_path)
     home = str(BM.HOME)
+    import pwd
+    real_home = pwd.getpwuid(BM.os.getuid()).pw_dir   # (scripts may take it from the password database)
     st = {**json.loads(json.dumps(BM.DEFAULT_STATE)), "notify": {}}
     BM.save_channel(st, "main", "https://discord.com/api/webhooks/1/x")
     BM.CHECKIN_BIN.parent.mkdir(parents=True, exist_ok=True)
@@ -3427,7 +3429,7 @@ def test_root_never_runs_or_reads_your_files(monkeypatch, tmp_path):
         if path.endswith(".service") and f"\nUser={BM.os.getuid()}\n" in text and BM.os.getuid() != 0:
             continue
         for line in text.splitlines():
-            if home in line:
+            if home in line or (real_home not in ("/", "/root") and real_home + "/" in line + "/"):
                 bad.append(f"{path}: {line.strip()[:160]}")
     assert not bad, "root uses something in your home folder:\n" + "\n".join(bad)
     drill = next(t for p, t in files.items() if p.endswith(".py"))
@@ -4449,6 +4451,8 @@ def test_review11_rclone_sensitive_settings_off_argv(tmp_path, monkeypatch):
     real = shutil.which("rclone")
     provs = {b["Name"]: b for b in json.loads(subprocess.run([real, "config", "providers"], capture_output=True,
                                                              text=True, timeout=60).stdout)}
+    if not any(o.get("Sensitive") for b in provs.values() for o in b.get("Options", [])):
+        pytest.skip("this rclone is older than its 'sensitive' mark (1.63)")
     conf = tmp_path / "rclone.conf"
     conf.write_text("")
     monkeypatch.setenv("RCLONE_CONFIG", str(conf))

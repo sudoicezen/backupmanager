@@ -33,7 +33,8 @@ to run or restore their backups.
 
 - **Test environment:** the system python has no pytest. Use the project's git-ignored venv `.venv-tests/`
   (make it if missing: `python3 -m venv .venv-tests && .venv-tests/bin/pip install -r tests/requirements.txt`).
-  Run: `cd tests && ../.venv-tests/bin/python -m pytest -q -p no:cacheprovider --timeout=180` (~5 min).
+  Run: `cd tests && ../.venv-tests/bin/python -m pytest -q -p no:cacheprovider --timeout=180 -n 4` (~2 min with
+  pytest-xdist; each worker gets its own throw-away HOME from conftest.py, so tests must never share fixed paths).
 - **Versions are pinned** in `tests/requirements.txt` (Textual 8.2.8 today); CI installs the same file. Write
   code for that Textual version — check its API in `.venv-tests` rather than guessing. Users get the newest
   Textual (`_bootstrap_textual`), so after a Textual release bump the pin, run the tests and fix what changed.

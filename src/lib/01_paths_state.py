@@ -20,7 +20,8 @@ SSH_DIR = HOME / ".ssh"
 # The settings' format: raised when a version needs settings or files written by older versions put right first.
 # Format 1 = the job files were written by 2026.12.10.130 or newer (the git tag "bridge-1" is the last version that
 # still patched older scripts in place). Settings below it: their job files are written again (_settings_format_check).
-SETTINGS_FORMAT = 1
+# Format 2 (2026.12.10.154): two-way sync scripts handle a side with no files (rclone refuses to run on one).
+SETTINGS_FORMAT = 2
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

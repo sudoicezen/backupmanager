@@ -70,6 +70,9 @@
             c = crypt_for(hub)
             enc = has(f"{c}:{base}") if c else has(f"{hub}:encrypted")     # (encrypted by a computer set up earlier)
             taken = any(f["scope"] == "machine" for f in chosen) and has(f"{hub}:{sub('machines')}/{machine}")
+            # (can it tell when a file changed? — kept per place: a later run of the guide may pick another one)
+            self._everywhere_times = {**getattr(self, "_everywhere_times", {}),
+                                      hub: remote_compare_limits(f"{hub}:")["modtime"]}
             self.call_from_thread(self._everywhere_protect, hub, base, chosen, trigger, joining, enc, machine, taken)
         self.run_worker(work, thread=True, group="everywhere")
 
@@ -89,7 +92,25 @@
         self._everywhere_name_ok = False
 
         def finish(where: str, how: str) -> None:
-            self._everywhere_save(where, base, chosen, trigger, joining, how, machine)
+            if getattr(self, "_everywhere_times", {}).get(hub, True):
+                self._everywhere_save(where, base, chosen, trigger, joining, how, machine)
+                return
+            # the place can't tell rclone when a file changed: an edit that keeps a file's size would go unnoticed
+            keys = {f["key"] for f in chosen}
+            small = sorted(f["label"] for f in chosen if f["key"] in CHECKSUM_FOLDERS)
+            save = lambda cs: self._everywhere_save(where, base, chosen, trigger, joining, how, machine,  # noqa: E731
+                                                    checksum=cs)
+            items = []
+            if small:
+                items.append((f"🔍 Check {' & '.join(small)} by content (recommended) — catches every edit; their "
+                              "files are downloaded at each check (small folders)", lambda: save(keys & CHECKSUM_FOLDERS)))
+            items += [("🔍 Check every folder by content — catches every edit, but downloads Pictures, Videos… at "
+                       "each check (a lot of data)", lambda: save(keys)),
+                      ("📏 Size only — fastest; an edit that keeps a file's exact size isn't noticed", lambda: save(set()))]
+            self._menu_fns(f"🔍 {hub} can't tell when a file was changed (it doesn't keep modification times), so "
+                           "edits are noticed by size alone — and 'the newer one wins' can't apply (when both "
+                           "computers change a file, both copies are kept). Checking by content catches every edit.",
+                           items)
         c = crypt_for(hub)
         if enc and c:           # this computer already has the encrypted remote the other computers use
             finish(c, "encrypted")
@@ -142,9 +163,10 @@
                          self.set_status("My folders everywhere: nothing was set up."))
 
     def _everywhere_save(self, hub: str, base: str, chosen: list[dict], trigger: str, joining: bool, how: str,
-                         machine: str = "") -> None:
+                         machine: str = "", checksum: set[str] | None = None) -> None:
         """Step 4: one two-way sync job per folder (each checked like any job you add), then the backup question."""
-        jobs = folders_everywhere_jobs(self.state, hub, base, chosen, machine or socket.gethostname(), trigger)
+        jobs = folders_everywhere_jobs(self.state, hub, base, chosen, machine or socket.gethostname(), trigger,
+                                       checksum)
         ok_jobs, problems = [], []
         for j in jobs:
             why = self._validate_sync_job(j, None)
@@ -201,8 +223,8 @@
         for j, status, last in rows:
             bad = status.startswith("○") or "fail" in last.lower() or "error" in last.lower()
             mark = "⏸" if j.get("paused") else ("⚠️" if bad else "✅")
-            t.add_row(mark, (j.get("label") or j["id"]).replace(" everywhere", ""), j["source"], j["dest"],
-                      status, last)
+            t.add_row(mark, (j.get("label") or j["id"]).replace(" everywhere", "")
+                      + ("  🔍" if j.get("download_hash") else ""), j["source"], j["dest"], status, last)
         places = sorted({j["dest"].split(":", 1)[0] for j, _s, _l in rows})
         self.query_one("#ev-summary", Label).update(
             f"{len(rows)} folder(s) kept the same everywhere, through {', '.join(places)}. Enter on one: sync it now, "
@@ -227,7 +249,13 @@
                 self.query_one("#syncs-table", DataTable).move_cursor(row=i)
             except Exception:  # noqa: BLE001
                 pass
+        def checksum() -> None:
+            self._save_sync_job({**json.loads(json.dumps(j)), "download_hash": not j.get("download_hash")}, j)
+            self.set_timer(1.5, self._ev_refresh)
         return [("▶ Sync it now", now),
+                ("🔍 Stop checking it by content (back to size + file times)" if j.get("download_hash") else
+                 "🔍 Check it by content (checksums) — catches every edit where the place can't tell file times; "
+                 "downloads its files at each check", checksum),
                 ("▶ Resume it (its watcher / schedule comes back)" if j.get("paused") else
                  "⏸ Pause it (stays set up; runs only when you start it)", lambda: self._sync_pause_toggle(j)),
                 ("📋 Open it on the sync jobs page (edit, skip list, logs)", on_syncs),

@@ -419,6 +419,10 @@ sync_worker() {
             (( ${#OWN_EXCL[@]} + ${#SKIP_EXCL[@]} + ${#NETX[@]} > 0 )) && \
                 FILTER_SIG=$(printf '%s\n' "${OWN_EXCL[@]}" "${SKIP_EXCL[@]}" "${NETX[@]}" | md5sum | cut -c1-12)
             [[ -f "$BISYNC_MARKER" && "$(cat "$BISYNC_MARKER" 2>/dev/null)" != "$FILTER_SIG" ]] && SIG_CHANGED=1
+            # how files are compared (checksums on / off): kept apart, so only a change of THAT may rebuild the baseline
+            # when rclone then sees every file as changed
+            local CMP_SIG="${BISYNC_EXTRA[*]}" CMP_CHANGED=0
+            [[ -f "$BISYNC_MARKER" && "$(cat "$BISYNC_MARKER.compare" 2>/dev/null)" != "$CMP_SIG" ]] && CMP_CHANGED=1
             if [[ "$FORCE_RESYNC" == "1" || ! -f "$BISYNC_MARKER" ]]; then
                 if [[ -n "${KD1:-}${KD2:-}" ]]; then
                     log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT}) - files that differ keep the newer copy; the other is kept in ${KD1:-(not kept)} / ${KD2:-(not kept)}"
@@ -453,6 +457,11 @@ sync_worker() {
                         log_msg "Bisync lock is held by another running rclone bisync of these paths - try again when it finishes"
                     fi
                 fi
+                if [ $EXIT_CODE -ne 0 ] && [[ $CMP_CHANGED == 1 ]] && grep -qi "all files were changed" "$RUN_LOG"; then
+                    log_msg "How files are compared changed (checksums on / off) - rebuilding the two-way baseline once (nothing is deleted; where a file differs, one copy stays and the other is kept aside)"
+                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                    EXIT_CODE=$?
+                fi
                 if [ $EXIT_CODE -ne 0 ] && [[ $SIG_CHANGED == 1 ]] && grep -qi "too many deletes" "$RUN_LOG"; then
                     log_msg "The folders this job leaves out changed - rebuilding the two-way baseline once (nothing is deleted; files deleted since the last run come back - delete them again)"
                     rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
@@ -463,10 +472,52 @@ sync_worker() {
                     rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                     EXIT_CODE=$?
                 fi
+                if [ $EXIT_CODE -ne 0 ] && grep -qiE "empty (prior|current) path[12] listing" "$RUN_LOG"; then
+                    # rclone won't run two ways when a side lists no files at all (it can't tell "never had any" from
+                    # "everything was just deleted"). Both empty: nothing to do yet. One empty: its files come over
+                    # with a baseline - that never deletes anything (where both have a file, the newer one stays and
+                    # the other is kept aside). A side that can't be read: left alone, the error stays.
+                    local FILT=(--exclude "*.tmp" --exclude "*.part" --exclude "*~" --exclude ".sync"
+                                --exclude ".backupmanager-crumb.json" --exclude ".backupmanager-kept/**"
+                                "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
+                    local F1="" F2=""
+                    if rclone lsf --max-depth 1 "$SOURCE" >/dev/null 2>&1 && rclone lsf --max-depth 1 "$DEST" >/dev/null 2>&1; then
+                        F1=$(rclone lsf -R --files-only "${FILT[@]}" "$SOURCE" 2>/dev/null | head -n 1)
+                        F2=$(rclone lsf -R --files-only "${FILT[@]}" "$DEST" 2>/dev/null | head -n 1)
+                        # (an empty answer only counts when the whole listing went through - not a listing that failed)
+                        local OKL=1
+                        [[ -z "$F1" ]] && ! rclone lsf -R --files-only "${FILT[@]}" "$SOURCE" >/dev/null 2>&1 && OKL=0
+                        [[ -z "$F2" ]] && ! rclone lsf -R --files-only "${FILT[@]}" "$DEST" >/dev/null 2>&1 && OKL=0
+                        if (( OKL == 0 )); then
+                            log_msg "A side couldn't be listed completely - nothing was changed (it's tried again next time)"
+                        elif [[ -z "$F1" && -z "$F2" ]]; then
+                            log_msg "Nothing to sync yet - both sides are empty (two-way sync starts by itself once either side has a file)"
+                            EXIT_CODE=0
+                        else
+                            if [[ -z "$F1" ]]; then
+                                log_msg "Path 1 ($SOURCE) has no files and Path 2 has - copying them over with a fresh baseline (nothing is deleted)"
+                            elif [[ -z "$F2" ]]; then
+                                log_msg "Path 2 ($DEST) has no files and Path 1 has - copying them over with a fresh baseline (nothing is deleted)"
+                            else
+                                log_msg "The last baseline had no files and both sides have some now - a fresh baseline (nothing is deleted; where a file differs, one copy stays and the other is kept in ${KD1:-(not kept)} / ${KD2:-(not kept)})"
+                            fi
+                            rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                            EXIT_CODE=$?
+                            if [ $EXIT_CODE -ne 0 ] && grep -q "backupmanager-kept" "$RUN_LOG"; then
+                                log_msg "Couldn't make the folder for kept copies - running the baseline without it"
+                                rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
+                                EXIT_CODE=$?
+                            fi
+                        fi
+                    else
+                        log_msg "A side can't be read right now - nothing was changed (it's tried again next time)"
+                    fi
+                fi
             fi
             if [ $EXIT_CODE -eq 0 ]; then
                 printf '%s' "$FILTER_SIG" > "$BISYNC_MARKER"
-                give_back "$BISYNC_MARKER"
+                printf '%s' "$CMP_SIG" > "$BISYNC_MARKER.compare"
+                give_back "$BISYNC_MARKER"; give_back "$BISYNC_MARKER.compare"
             fi
         elif [[ "$SYNC_MODE" == "copy" ]]; then
             log_msg "One-way copying (never deletes) $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
@@ -1122,6 +1173,9 @@ def suggest_skips(state: dict, job: dict) -> list[str]:
 HOME_FOLDERS = [("DOCUMENTS", "Documents", True, "shared"), ("PICTURES", "Pictures", True, "shared"),
                 ("VIDEOS", "Videos", True, "shared"), ("MUSIC", "Music", True, "shared"),
                 ("DESKTOP", "Desktop", False, "machine"), ("DOWNLOAD", "Downloads", False, "machine")]
+# a place that can't tell when a file changed (no modification times — Seafile, for one): these folders are small and
+# edited in place, so comparing their files by content (checksums: the files are downloaded at each check) is worth it
+CHECKSUM_FOLDERS = {"DOCUMENTS", "DESKTOP"}
 # files programs keep open or half-written: in a two-way sync between computers they only make conflicts
 LIVE_FILE_SKIPS = ["~$*   # Office: the lock file of a document that's open right now",
                    ".~lock.*#   # LibreOffice: the lock file of a document that's open right now",
@@ -1163,7 +1217,7 @@ def home_folders(home: str | None = None) -> list[dict]:
 
 
 def folders_everywhere_jobs(state: dict, hub: str, base: str, folders: list[dict], host: str,
-                            trigger: str = "realtime") -> list[dict]:
+                            trigger: str = "realtime", checksum: set[str] | None = None) -> list[dict]:
     """The two-way sync jobs for "my folders everywhere": shared folders meet at <hub>:<base>/<name>; per-computer
     ones (Desktop, Downloads) at <hub>:<base>/machines/<computer>/<name>. Each starts with a skip list (with
     reasons): drives mounted inside, other jobs' folders, caches, and lock / half-written files."""
@@ -1186,7 +1240,8 @@ def folders_everywhere_jobs(state: dict, hub: str, base: str, folders: list[dict
                     skip.append(f"{rel}   # has its own job here ({g['label']} everywhere)")
         jobs.append({"label": f"{f['label']} everywhere", "source": f["path"], "dest": dest, "mode": "bisync",
                      "tool": "rclone", "trigger": trigger, "schedule": "*/15 * * * *", "watch": "both",
-                     "create_marker": True, "download_hash": False, "alert": "", "alert_extras": True,
+                     "create_marker": True, "download_hash": f["key"] in (checksum or set()), "alert": "",
+                     "alert_extras": True,
                      "pre_steps": [], "pre_strict": False, "skip": skip, "everywhere": base or hub})
     return jobs
 
@@ -1229,7 +1284,9 @@ def render_sync_script(state: dict, job: dict) -> str:
         "MODE": job.get("mode", "oneway"),
         "TOOL": "rsync" if job.get("tool") == "rsync" else "rclone",
         "WATCH": sync_watch_sides(job),
-        "BISYNC_EXTRA": '"--compare" "size,checksum" "--download-hash"' if job.get("download_hash") else "",
+        # (modtime stays in: where the place keeps file times, "the newer one wins" still works — rclone ignores
+        # it with a warning where it doesn't)
+        "BISYNC_EXTRA": '"--compare" "size,modtime,checksum" "--download-hash"' if job.get("download_hash") else "",
         # root's jobs never read your settings: every message goes into the 📮 outbox and your backupmanager sends
         # it on as you (to Discord and the other services, as the job's alert setting says)
         "WEBHOOK": '""' if root else job_webhook_bash(state, job),

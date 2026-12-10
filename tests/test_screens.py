@@ -1228,6 +1228,64 @@ async def test_folders_everywhere_page(bm, monkeypatch):
         assert labels[0].startswith("▶ Sync it now") and any("Pause" in x for x in labels)
 
 
+def test_two_way_sync_with_an_empty_side(tmp_path):
+    """2026.12.10.154 (owner's report): rclone's two-way sync refuses to run when a side lists no files at all
+    ("Empty current Path1 listing") — every run of a folder that's empty on both sides failed, and a computer joining
+    with an empty Documents never got the files the other one put there. Both empty → "nothing to sync yet" (ok);
+    one empty → its files come over with a baseline (nothing deleted). Real rclone, two local folders."""
+    import os
+    import shutil
+    import subprocess
+    import pytest
+    real = shutil.which("rclone", path="/usr/bin:/usr/local/bin:/snap/bin")
+    if not real:
+        pytest.skip("rclone isn't installed here")
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    st = {"syncs": []}
+    job = {"id": "e1", "label": "e1", "source": str(a), "dest": str(b), "mode": "bisync", "trigger": "manual",
+           "create_marker": True, "tool": "rclone"}
+    st["syncs"].append(job)
+    for loc in (str(a), str(b)):
+        assert BM.write_marker(loc, BM.new_marker_info(loc))[0]
+    assert BM.apply_sync_job(st, job, None)[0]
+    env = dict(os.environ, PATH=os.path.dirname(real) + ":" + os.environ["PATH"])
+
+    def run() -> int:
+        return subprocess.run(["bash", job["script_path"]], env=env, capture_output=True, text=True,
+                              timeout=120).returncode
+    assert run() == 0                                   # the first run: the baseline
+    assert run() == 0                                   # both sides empty: not an error any more
+    log = "\n".join(p.read_text() for p in BM.HOME.rglob("sync-*.log"))
+    assert "Nothing to sync yet - both sides are empty" in log
+    (b / "doc.txt").write_text("hello")                 # the other computer put a file there
+    assert run() == 0
+    assert (a / "doc.txt").read_text() == "hello" and (b / "doc.txt").exists()
+    # switching to checksum comparison (a place without file times): rclone stops with "all files were changed" —
+    # the script rebuilds the baseline once (nothing deleted) and the next runs are normal
+    new = dict(job, download_hash=True)
+    assert BM.apply_sync_job(st, new, job)[0]
+    job.update(new)
+    (a / "doc.txt").write_text("hello again")
+    assert run() == 0
+    assert run() == 0
+    assert (b / "doc.txt").read_text() == "hello again"
+    log = "\n".join(p.read_text() for p in BM.HOME.rglob("sync-*.log"))
+    assert "How files are compared changed" in log
+
+
+def test_everywhere_checksum_choice():
+    """2026.12.10.154: a place that can't tell when a file changed (Seafile): the guide offers checksums — for the
+    small, edited folders (Documents, Desktop) by default — and the jobs carry it."""
+    folders = [{"key": "DOCUMENTS", "label": "Documents", "path": "/home/alex/Documents", "scope": "shared"},
+               {"key": "PICTURES", "label": "Pictures", "path": "/home/alex/Pictures", "scope": "shared"}]
+    jobs = BM.folders_everywhere_jobs({}, "hub", "f", folders, "homeserver", checksum={"DOCUMENTS"})
+    assert [j["download_hash"] for j in jobs] == [True, False]
+    jobs[0]["id"] = "docs"
+    assert '"--compare" "size,modtime,checksum" "--download-hash"' in BM.render_sync_script({"syncs": jobs}, jobs[0])
+
+
 def test_crypt_helpers_and_restore_sources(tmp_path):
     assert BM.crypt_switch_spec("gdrive:Photos/2024", "gdrive-crypt") == "gdrive-crypt:Photos/2024"
     assert BM.crypt_switch_spec("rclone:gdrive:restic", "gdrive-crypt") == "rclone:gdrive-crypt:restic"

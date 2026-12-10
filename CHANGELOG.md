@@ -4,6 +4,40 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.154
+
+**Two-way syncs with an empty folder no longer fail** (owner's report: "Empty current Path1 listing … Bisync
+aborted"). rclone's two-way sync refuses to run when a side has no files at all — it can't tell "never had any"
+from "everything was just deleted". So a folder that's empty on both sides (an empty Music or Videos) failed every
+run, and a computer that joined "same folders on all my computers" with an empty Documents never received the files
+the other computer put there.
+
+- **Both sides empty**: "Nothing to sync yet" — a normal, successful run. It starts by itself once either side has
+  a file.
+- **One side empty, the other has files**: they're copied over with a fresh baseline — it never deletes anything;
+  where both have a file, the newer one stays and the other is kept aside. (If you emptied one side on purpose,
+  the files come back from the other — delete them again once it's in step; losing nothing is the safer mistake.)
+- **A side that can't be read** (drive or server not there): nothing is changed and the error stays.
+
+**Places that can't tell when a file changed (Seafile, for one) — check by content.** rclone warned "Modtime compare
+was requested but at least one remote does not support it": such a place keeps no modification times, so a
+two-way sync notices edits by size alone (an edit that keeps a file's exact size is missed) and "the newer one wins"
+can't apply (when both computers change a file, both copies are kept).
+
+- **📁 Same folders on all my computers** asks, for such a place: check **Documents & Desktop by content**
+  (recommended — small folders, edited in place), **every folder** (catches everything, but downloads Pictures,
+  Videos… at each check), or **size only**.
+- **Its page**: Enter on a folder → 🔍 check it by content / stop (🔍 in the list marks the ones that do). Every
+  sync job's own form already had "compare files by checksum".
+- Checking by content keeps file times in the comparison too, so where a place does keep them "the newer one wins"
+  still works (a review caught that checksums alone switch that off — then an older copy from a computer that
+  joins could replace a newer one).
+- Switching it on or off can make rclone see every file as changed and stop ("all files were changed"): the script
+  then rebuilds the baseline once — only when the comparison itself changed (nothing is deleted).
+
+Existing sync jobs need their script written again: on its first start this version asks once to **rewrite your
+job files** (the settings format went up — why: without it, every existing two-way sync keeps the old script).
+
 ### 2026.12.10.153
 
 **📁 Same Folders on All My Computers has its own page** — it was a button deep on the sync jobs page.

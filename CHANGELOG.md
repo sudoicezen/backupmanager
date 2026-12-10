@@ -4,6 +4,24 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.152
+
+**🚀 First backup: 📂 Browse follows what you picked** (owner's report).
+
+- Step 2's Browse opened this computer's folders even with a cloud account (Seafile) picked above it. It now opens
+  **the place picked**: the cloud account's folders, the drive, or this computer — and the backup gets its own
+  `<computer>-restic` folder inside the one you choose.
+- Step 1 had the same trap: a folder you browsed to was ignored unless the menu above said "A folder I'll type". A
+  folder filled in is now what's backed up (and step 2's, where it goes).
+- **Fixed: a cloud backup made by this guide got a broken address** — `rclone:seafile::backups/…` (two colons:
+  rclone lists remotes as `seafile:` and the guide added another). It's `rclone:seafile:backups/…` now.
+- **Every form checked for the same mistake.** The ones that pick a place and browse already followed it; three
+  boxes that take a folder on a remote had no Browse at all and now browse the remote picked beside them: the config
+  backup's "folder on the remote", the folders-everywhere hub's "folder there", and a snapshot send's destination
+  file (you browse to its folder; the file name is kept).
+- **The same double-colon mix-up, in two more places**: the 🐞 debug report didn't hide rclone remote names (they
+  often contain a person's name) — it does now; and the practice lab never ticked its "make a remote" steps.
+
 ### 2026.12.10.151
 
 **Browse what you back up, and where it goes.**

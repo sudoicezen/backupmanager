@@ -488,6 +488,24 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.152
+
+**🚀 First backup: 📂 Browse follows what you picked** (owner's report).
+
+- Step 2's Browse opened this computer's folders even with a cloud account (Seafile) picked above it. It now opens
+  **the place picked**: the cloud account's folders, the drive, or this computer — and the backup gets its own
+  `<computer>-restic` folder inside the one you choose.
+- Step 1 had the same trap: a folder you browsed to was ignored unless the menu above said "A folder I'll type". A
+  folder filled in is now what's backed up (and step 2's, where it goes).
+- **Fixed: a cloud backup made by this guide got a broken address** — `rclone:seafile::backups/…` (two colons:
+  rclone lists remotes as `seafile:` and the guide added another). It's `rclone:seafile:backups/…` now.
+- **Every form checked for the same mistake.** The ones that pick a place and browse already followed it; three
+  boxes that take a folder on a remote had no Browse at all and now browse the remote picked beside them: the config
+  backup's "folder on the remote", the folders-everywhere hub's "folder there", and a snapshot send's destination
+  file (you browse to its folder; the file name is kept).
+- **The same double-colon mix-up, in two more places**: the 🐞 debug report didn't hide rclone remote names (they
+  often contain a person's name) — it does now; and the practice lab never ticked its "make a remote" steps.
+
 ### 2026.12.10.151
 
 **Browse what you back up, and where it goes.**
@@ -533,30 +551,6 @@ protected disk is listed with 🛡 and needs the override when ticked.
 - **A one-disk ZFS pool (or Btrfs filesystem) can be made again when other disks are free.** The "More devices for
   this pool?" step says "leave all unticked to use just this one", but pressing Next with nothing ticked only said
   "Tick at least one." Now nothing ticked means just the disk you started with.
-
-### 2026.12.10.147
-
-**ZFS: destroy a pool, and stable disk names everywhere.**
-
-- **💥 Destroy this pool** (Enter on a pool): erases everything on it. It says what goes (datasets, snapshots, the
-  jobs using it, protected folders) and you type `DESTROY <pool>`. A plain `zpool destroy` runs first — it refuses
-  while a program still uses the pool; forcing is offered only after that, with a typed "I agree". fstab entries and
-  snapshot schedules are cleaned up only once it's really gone. A pool whose disks are missing can't be destroyed
-  (the command would hang): you're shown how to remove it and wipe the disks instead. 🧹 Remove now says it keeps
-  the data.
-- **Disks without a serial number (most virtual disks) no longer end up in a pool as /dev/vdb.** They had no
-  /dev/disk/by-id name, so the kernel name was used — and that can point at another disk after a reboot or when a
-  disk is added. They now get /dev/disk/by-path (their port / slot) or, for partitions, /dev/disk/by-partuuid. The
-  pool form lists the exact names it will use and says when a disk has no serial (for a VM: give it one).
-- **🏷 Use stable disk names** (Enter on a pool): a pool made with /dev/sdb-style names is re-imported from
-  /dev/disk/by-id (by-path for disks without a serial). The data isn't touched. Why it matters even though ZFS finds
-  its disks by their own labels: 🩺 Status and 🔁 Replace show those names, so the wrong disk could be pulled.
-- **fstab and drives without a serial number**: "stable name" now uses the filesystem's UUID for them (a port name
-  would mount whatever disk is plugged into that port next). USB / removable drives never get a port name.
-- 🏷 Stable names re-imports encrypted pools with their passphrase asked in the terminal and mounts fstab-mounted
-  datasets again; it only says "done" when the pool really uses the new names.
-- The pool form says plainly that one disk is fine (no redundancy), and how many disks a mirror / RAID-Z1 / Z2 / Z3
-  needs.
 <!-- recent-changes:end -->
 
 ## License

@@ -1176,7 +1176,26 @@ class FolderBrowserModal(ModalScreen):
             self.dismiss(None)
 
 
-def browse_location(screen, inp) -> None:
+def browse_on_remote(select_id: str):
+    """A FormModal "browse" for a folder box that's ON the remote picked in another field (select_id): browses
+    that remote's folders, starting at what's typed; fills in the folder (relative to the remote)."""
+    def browse(modal, inp) -> None:
+        remote = str(modal.collect().get(select_id) or "").strip()
+        if not remote:
+            modal.app.notify("Pick the remote first.", timeout=5)
+            return
+        remote = remote.rstrip(":") + ":"
+
+        def chosen(path) -> None:
+            if path is not None:
+                inp.value = path.strip("/")
+        modal.app.push_screen(FolderBrowserModal(remote, remote.rstrip(":"), inp.value.strip().strip("/"),
+                                                 title=f"☁️ Choose a folder on {remote.rstrip(':')}", show_files=True),
+                              chosen)
+    return browse
+
+
+def browse_location(screen, inp, keep_name: bool = False) -> None:
     """📂 Browse for a field that takes a folder here OR on an rclone remote (remote:path): pick where, then the
     folder (its files are shown too, so you see what's there). Starts where the typed value points."""
     typed = inp.value.strip()
@@ -1186,15 +1205,20 @@ def browse_location(screen, inp) -> None:
     bare = typed[len("rclone:"):] if typed.startswith("rclone:") else typed
     cur_remote = next((r for r in remotes if bare.startswith(r)), None)
 
+    name = typed.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1] if keep_name else ""
+
     def on(src: str, start: str) -> None:
         def chosen(path) -> None:
             if path is not None:
+                if name:                          # (a FILE box: the folder is browsed, the file name is kept)
+                    path = os.path.join(path, name) if src == LOCAL_SOURCE else "/".join(
+                        p for p in (path.strip("/"), name) if p)
                 inp.value = path if src == LOCAL_SOURCE else source_location(src, path)
         screen.app.push_screen(FolderBrowserModal(src, "This computer" if src == LOCAL_SOURCE else src, start,
                                                   title="📂 Choose a Folder", show_files=True), chosen)
 
     def local_start() -> str:
-        t = os.path.expanduser(typed)
+        t = os.path.expanduser(os.path.dirname(typed) if keep_name else typed)
         return t if t and os.path.isdir(t) else (os.path.dirname(t) if t and os.path.isdir(os.path.dirname(t))
                                                  else str(HOME))
     if not remotes:
@@ -1202,7 +1226,7 @@ def browse_location(screen, inp) -> None:
         return
     items = [("💻 This computer (a folder, a second disk, a USB drive)", lambda: on(LOCAL_SOURCE, local_start()))]
     for r in remotes:
-        start = bare[len(r):].strip("/") if r == cur_remote else ""
+        start = (bare[len(r):].rsplit("/", 1)[0] if keep_name else bare[len(r):]).strip("/") if r == cur_remote else ""
         items.append((f"☁️ {r.rstrip(':')}" + ("  (where it points now)" if r == cur_remote else ""),
                       lambda r=r, start=start: on(r, start)))
     if cur_remote:                       # (where it points now first)
@@ -1426,8 +1450,11 @@ class FormModal(ModalScreen[dict | None]):
         if bid.startswith("f-") and bid.endswith("-browse"):
             inp = self.query_one(f"#{bid[:-7]}", Input)
             f = next((f for f in self.fields if f"f-{f.get('id')}" == bid[:-7]), {})
-            if f.get("browse") == "location":
-                browse_location(self, inp)
+            if f.get("browse") in ("location", "location-file"):
+                browse_location(self, inp, keep_name=f.get("browse") == "location-file")
+                return
+            if callable(f.get("browse")):        # (where to browse depends on the form's other answers)
+                f["browse"](self, inp)
                 return
             typed = os.path.expanduser(inp.value.strip())
             folder = f.get("browse") == "folder"

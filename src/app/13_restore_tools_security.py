@@ -714,12 +714,47 @@
                               f"{mp.rstrip('/')}/backups/{host}-restic"))
         remotes = sorted(get_rclone_remotes_detailed(), key=lambda r: r["type"] != "crypt")
         for r in remotes:
-            dests.append((f"☁️ {r['name']} ({r['type']}{' — encrypted' if r['type'] == 'crypt' else ''})",
-                          f"rclone:{r['name']}:backups/{host}-restic"))
+            rn = r["name"].rstrip(":")          # (rclone lists remotes as "name:" — one colon, not two)
+            dests.append((f"☁️ {rn} ({r['type']}{' — encrypted' if r['type'] == 'crypt' else ''})",
+                          f"rclone:{rn}:backups/{host}-restic"))
         dests.append(("📁 A folder I'll type", "__custom"))
         if not any(v.startswith("rclone:") for _l, v in dests):
             dests.insert(-1, ("☁️ A cloud account — set one up first (opens ☁️ Remotes)", "__newremote"))
         home = str(Path.home())
+        sub = f"{host}-restic"
+
+        def browse_where(modal, inp) -> None:
+            """📂 Browse follows step 2: a cloud account → its folders; a drive → that drive; 'a folder I'll type'
+            → this computer. The backup gets its own '<host>-restic' folder inside the one picked."""
+            where = modal.collect().get("where", "")
+            if where.startswith("rclone:"):
+                remote = where[len("rclone:"):].split(":", 1)[0] + ":"
+
+                def chosen(path) -> None:
+                    if path is not None:
+                        inp.value = "rclone:" + source_location(remote, "/".join(p for p in (path.strip("/"), sub) if p))
+                typed = inp.value.strip()
+                at = typed[len("rclone:" + remote):].strip("/") if typed.startswith("rclone:" + remote) else ""
+                at = at.rsplit("/", 1)[0] if at.endswith(sub) else at
+                self.push_screen(FolderBrowserModal(remote, remote.rstrip(":"), at,
+                                                    title=f"☁️ Choose a folder on {remote.rstrip(':')} — a '{sub}' "
+                                                          "folder is made inside it", show_files=True), chosen)
+                return
+            if where == "__newremote":
+                self.notify("Set up the cloud account first (Create it takes you there) — then browse it.", timeout=6)
+                return
+            typed = os.path.expanduser(inp.value.strip())
+            start = os.path.dirname(typed.rstrip("/")) if typed.startswith("/") and os.path.isdir(
+                os.path.dirname(typed.rstrip("/"))) else where.rsplit("/backups/", 1)[0] if where.startswith("/") else \
+                next((d for d in (f"/media/{getpass_user()}", "/mnt", "/media") if os.path.isdir(d)), home)
+
+            def chosen_local(path) -> None:
+                if path:
+                    inp.value = os.path.join(path, sub)
+            self.push_screen(FolderBrowserModal(LOCAL_SOURCE, "This computer", start,
+                                                title=f"📂 Choose a folder — a '{sub}' folder is made inside it",
+                                                show_files=True), chosen_local)
+
         fields = [
             {"kind": "note", "value": "Three questions and you have a working, scheduled, encrypted backup (restic). "
                                       "Everything it makes is a plain script + systemd timer you can read and run "
@@ -728,22 +763,28 @@
              "options": [(f"🏠 My whole home folder ({home}) — caches skipped", "home"),
                          ("📄 Documents, Pictures, Desktop, Music, Videos", "docs"),
                          ("📁 A folder I'll type", "custom")]},
-            {"kind": "input", "browse": "folder", "id": "what_path", "label": "   folder (if typing):", "value": ""},
+            {"kind": "input", "browse": "folder", "id": "what_path",
+             "label": "   …or a folder (📂 Browse or type — this is what's backed up when filled in):", "value": ""},
             {"kind": "select", "id": "where", "label": "2. Where should the backup go?", "value": dests[0][1],
              "options": dests},
-            {"kind": "input", "browse": "folder", "id": "where_path", "label": "   folder (if typing — best on another disk):", "value": ""},
+            {"kind": "input", "browse": browse_where, "id": "where_path",
+             "label": "   …exactly where on it (optional — 📂 Browse opens the place picked above):", "value": ""},
             {"kind": "select", "id": "when", "label": "3. How often?", "value": "*-*-* 02:00:00",
              "options": [("Every night at 2:00", "*-*-* 02:00:00"), ("Every 6 hours", "*-*-* 00/6:00:00"),
                          ("Every hour", "hourly"), ("Once a week (Sunday 3:00)", "Sun *-*-* 03:00:00")]},
         ]
 
         def validate(v: dict) -> str | None:
+            if v["what_path"].strip():
+                v["what"] = "custom"                  # (a folder filled in is what's backed up)
             if v["what"] == "custom" and not Path(os.path.expanduser(v["what_path"].strip() or "/nonexistent")).is_dir():
                 return "That folder to back up doesn't exist."
-            if v["where"] == "__custom":
+            if v["where_path"].strip() or v["where"] == "__custom":
                 w = os.path.expanduser(v["where_path"].strip())
+                if w.startswith("rclone:"):
+                    return None
                 if not w.startswith("/"):
-                    return "Type a full path for the backup folder (e.g. /mnt/backup/mine)."
+                    return "Type a full path for the backup folder (e.g. /mnt/backup/mine), or 📂 Browse."
                 src = os.path.expanduser(v["what_path"].strip()) if v["what"] == "custom" else home
                 if w == src or w.startswith(src.rstrip("/") + "/"):
                     return "The backup can't go inside the folder it backs up — pick another disk or folder."
@@ -752,7 +793,9 @@
         def go(v: dict | None) -> None:
             if not v:
                 return
-            if v["where"] == "__newremote":
+            if v["what_path"].strip():
+                v["what"] = "custom"
+            if v["where"] == "__newremote" and not v["where_path"].strip():
                 self._switch_to_view("view-remotes")
                 self._result("🚀 First backup", True, "Add your cloud account here (⚙️ Remote Setup) — choose "
                              "'encrypt it' when asked. Then press 🚀 Set Up My First Backup on the Home page again.")
@@ -769,7 +812,8 @@
                        if (Path(home) / d).is_dir()] or [home]
         else:
             sources = [os.path.expanduser(v["what_path"].strip()).rstrip("/") or "/"]
-        repo = os.path.expanduser(v["where_path"].strip()) if v["where"] == "__custom" else v["where"]
+        repo = os.path.expanduser(v["where_path"].strip()) if v["where_path"].strip() or v["where"] == "__custom" \
+            else v["where"]
         names = taken_job_names(self.state)
         name = "my-files"
         n = 2

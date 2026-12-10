@@ -20,7 +20,8 @@
                 "A sync is not a backup: a deletion reaches every computer — the guide offers a backup too.[/dim]")},
             {"kind": "select", "id": "hub", "label": "The place they meet (an rclone remote):", "options": opts,
              "value": opts[0][1]},
-            {"kind": "input", "id": "base", "label": "Folder there:", "value": "my-folders"},
+            {"kind": "input", "id": "base", "label": "Folder there:", "value": "my-folders",
+             "browse": browse_on_remote("hub")},
             {"kind": "input", "id": "machine", "label": "This computer's name (for its own Desktop / Downloads):",
              "value": re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname()) or "this-computer"},
         ]

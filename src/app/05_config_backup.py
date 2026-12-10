@@ -963,7 +963,8 @@
         if remotes:
             fields += [{"kind": "select", "id": "remote", "label": "Remote:", "options": [(r, r) for r in remotes],
                         "value": remotes[0]},
-                       {"kind": "input", "id": "rpath", "label": "Folder on the remote:", "value": CFGBAK_REMOTE_FOLDER},
+                       {"kind": "input", "id": "rpath", "label": "Folder on the remote:", "value": CFGBAK_REMOTE_FOLDER,
+                        "browse": browse_on_remote("remote")},
                        {"kind": "select", "id": "when", "label": "When:", "options": scheds, "value": after}]
         else:
             fields.append({"kind": "note", "value": "[dim]No rclone remotes yet — set one up on Remotes & Discovery "

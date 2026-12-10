@@ -48,7 +48,7 @@
                                                         title=f"☁️ Choose a folder on {rm['name']} — a "
                                                               f"'{sub}' folder is made inside it", show_files=True),
                                      chosen)
-                items.append((f"☁️ {rm['name']}  ({rm['type']})…", cloud))
+                items.append((f"☁️ {rm['name'].rstrip(':')}  ({rm['type']})…", cloud))
         if kind in ("restic", "borg"):
             for h in (getattr(self, "ssh_hosts_view", None) or [])[:20]:
                 host, user = h.get("host") or h.get("name"), h.get("user") or getpass_user()

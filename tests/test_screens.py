@@ -1172,6 +1172,42 @@ async def test_browse_sources_and_destinations(bm, tmp_path, monkeypatch):
         app.push_screen = real
 
 
+async def test_first_backup_browse_follows_the_choice(bm, monkeypatch):
+    """2026.12.10.152 (owner's report): in 🚀 first backup, step 2's 📂 Browse opened this computer's folders even
+    with a cloud account (Seafile) picked above it. It now browses the place picked: the remote's folders (the backup
+    gets its own '<host>-restic' folder inside), a drive, or this computer; a folder filled in is what's used."""
+    monkeypatch.setattr(bm, "list_block_devices", lambda: ([], ""))
+    monkeypatch.setattr(bm, "get_rclone_remotes_detailed", lambda: [{"name": "seafile:", "type": "seafile"}])
+    monkeypatch.setattr(bm.socket, "gethostname", lambda: "homeserver")
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app._firstrun_dests()
+        await pilot.pause(0.5)
+        form = app.screen
+        assert isinstance(form, bm.FormModal)
+        assert form.collect()["where"] == "rclone:seafile:backups/homeserver-restic"     # (one colon: it had two)
+        await pilot.click("#f-where_path-browse")
+        await pilot.pause(0.4)
+        fb = app.screen
+        assert isinstance(fb, bm.FolderBrowserModal) and not fb.local and fb.source == "seafile:"
+        fb.dismiss("My Library/backups")
+        await pilot.pause(0.2)
+        assert form.query_one("#f-where_path", bm.Input).value == "rclone:seafile:My Library/backups/homeserver-restic"
+        v = form.collect()
+        assert form.validate(v) is None
+
+
+def test_remote_names_without_their_colon(monkeypatch):
+    """2026.12.10.152: rclone lists remotes as 'nas:'. The debug report's hiding of remote names looked for 'nas::'
+    (so a remote named after a person stayed in the report), and the practice lab never ticked 'make a remote'."""
+    monkeypatch.setattr(BM, "get_rclone_remotes_detailed", lambda: [{"name": "johnsdrive:", "type": "drive"}])
+    assert "johnsdrive" not in BM.Redactor()("rclone sync johnsdrive:Photos /x")
+    monkeypatch.setattr(BM, "get_rclone_remotes_detailed", lambda: [{"name": "lab-sftp:", "type": "sftp"}])
+    assert BM.lab_check("remote:lab-sftp", {})
+
+
 def test_crypt_helpers_and_restore_sources(tmp_path):
     assert BM.crypt_switch_spec("gdrive:Photos/2024", "gdrive-crypt") == "gdrive-crypt:Photos/2024"
     assert BM.crypt_switch_spec("rclone:gdrive:restic", "gdrive-crypt") == "rclone:gdrive-crypt:restic"
@@ -4545,8 +4581,10 @@ def test_review9_step5(monkeypatch, tmp_path):
     assert "PF=1" in zsh and 'exit "${PF:-0}"' in zsh
 
 
-def test_review9_step6_redaction():
-    """Step 6: the debug report's redaction — leaks closed and readable things kept."""
+def test_review9_step6_redaction(monkeypatch):
+    """Step 6: the debug report's redaction — leaks closed and readable things kept. (No rclone remotes here:
+    a remote's own name IS hidden — test_remote_names_without_their_colon.)"""
+    monkeypatch.setattr(BM, "get_rclone_remotes_detailed", lambda: [])
     r = BM.Redactor([])
     hidden = {  # input → a piece that must not survive
         "yAnz5TF+lXXJte14tji/zlMNq+hd2rYUIgJBgB3fBmk=": "lXXJte14",

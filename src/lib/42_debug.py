@@ -71,7 +71,7 @@ class Redactor:
                       if w and len(w) >= 2]
         self.remotes: set[str] = set()
         try:
-            self.remotes = {r["name"] for r in get_rclone_remotes_detailed()}
+            self.remotes = {r["name"].rstrip(":") for r in get_rclone_remotes_detailed()}   # (listed as "nas:")
         except Exception:  # noqa: BLE001
             pass
 

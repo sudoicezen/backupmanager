@@ -619,7 +619,7 @@ def lab_check(cid: str, state: dict) -> bool:
         if kind == "ssh":
             return ssh_ok(arg)
         if kind == "remote":
-            return arg in {r["name"] for r in get_rclone_remotes_detailed()}
+            return arg in {r["name"].rstrip(":") for r in get_rclone_remotes_detailed()}
         if kind == "crypt":
             return any(t.startswith(arg + ":") for t in crypt_wrappers().values())
         if kind == "sftp":     # an SFTP remote to this lab VM, whatever it was named

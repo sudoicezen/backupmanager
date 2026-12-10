@@ -328,7 +328,8 @@
         self.push_screen(FormModal(f"📤 Send {snap_id}", [
             {"kind": "note", "value": f"Streams a full send of the snapshot, compressed with zstd.\n"
                                       f"[dim]Restore later with: {restore_hint}[/dim]"},
-            {"kind": "input", "id": "dest", "label": "Destination file (local path or rclone remote:path/file):",
+            {"kind": "input", "browse": "location-file", "id": "dest",
+             "label": "Destination file (local path or rclone remote:path/file):",
              "value": str(HOME / f"{short}.{ext}")},
         ], "Send", "primary"), handle)
 

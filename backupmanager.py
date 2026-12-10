@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.151"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.152"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -15411,7 +15411,7 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "e4cce6291e3783039a679c7ecbc8c559a98749d5ca9d587693888d43da59a37c", "requires": [], "view": "",
+              "sha256": "4b833d2e41a2700133eeffad74e6e0dffe688380da63780c6121fb6306851f95", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
@@ -28139,7 +28139,26 @@ class FolderBrowserModal(ModalScreen):
             self.dismiss(None)
 
 
-def browse_location(screen, inp) -> None:
+def browse_on_remote(select_id: str):
+    """A FormModal "browse" for a folder box that's ON the remote picked in another field (select_id): browses
+    that remote's folders, starting at what's typed; fills in the folder (relative to the remote)."""
+    def browse(modal, inp) -> None:
+        remote = str(modal.collect().get(select_id) or "").strip()
+        if not remote:
+            modal.app.notify("Pick the remote first.", timeout=5)
+            return
+        remote = remote.rstrip(":") + ":"
+
+        def chosen(path) -> None:
+            if path is not None:
+                inp.value = path.strip("/")
+        modal.app.push_screen(FolderBrowserModal(remote, remote.rstrip(":"), inp.value.strip().strip("/"),
+                                                 title=f"☁️ Choose a folder on {remote.rstrip(':')}", show_files=True),
+                              chosen)
+    return browse
+
+
+def browse_location(screen, inp, keep_name: bool = False) -> None:
     """📂 Browse for a field that takes a folder here OR on an rclone remote (remote:path): pick where, then the
     folder (its files are shown too, so you see what's there). Starts where the typed value points."""
     typed = inp.value.strip()
@@ -28149,15 +28168,20 @@ def browse_location(screen, inp) -> None:
     bare = typed[len("rclone:"):] if typed.startswith("rclone:") else typed
     cur_remote = next((r for r in remotes if bare.startswith(r)), None)
 
+    name = typed.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1] if keep_name else ""
+
     def on(src: str, start: str) -> None:
         def chosen(path) -> None:
             if path is not None:
+                if name:                          # (a FILE box: the folder is browsed, the file name is kept)
+                    path = os.path.join(path, name) if src == LOCAL_SOURCE else "/".join(
+                        p for p in (path.strip("/"), name) if p)
                 inp.value = path if src == LOCAL_SOURCE else source_location(src, path)
         screen.app.push_screen(FolderBrowserModal(src, "This computer" if src == LOCAL_SOURCE else src, start,
                                                   title="📂 Choose a Folder", show_files=True), chosen)
 
     def local_start() -> str:
-        t = os.path.expanduser(typed)
+        t = os.path.expanduser(os.path.dirname(typed) if keep_name else typed)
         return t if t and os.path.isdir(t) else (os.path.dirname(t) if t and os.path.isdir(os.path.dirname(t))
                                                  else str(HOME))
     if not remotes:
@@ -28165,7 +28189,7 @@ def browse_location(screen, inp) -> None:
         return
     items = [("💻 This computer (a folder, a second disk, a USB drive)", lambda: on(LOCAL_SOURCE, local_start()))]
     for r in remotes:
-        start = bare[len(r):].strip("/") if r == cur_remote else ""
+        start = (bare[len(r):].rsplit("/", 1)[0] if keep_name else bare[len(r):]).strip("/") if r == cur_remote else ""
         items.append((f"☁️ {r.rstrip(':')}" + ("  (where it points now)" if r == cur_remote else ""),
                       lambda r=r, start=start: on(r, start)))
     if cur_remote:                       # (where it points now first)
@@ -28389,8 +28413,11 @@ class FormModal(ModalScreen[dict | None]):
         if bid.startswith("f-") and bid.endswith("-browse"):
             inp = self.query_one(f"#{bid[:-7]}", Input)
             f = next((f for f in self.fields if f"f-{f.get('id')}" == bid[:-7]), {})
-            if f.get("browse") == "location":
-                browse_location(self, inp)
+            if f.get("browse") in ("location", "location-file"):
+                browse_location(self, inp, keep_name=f.get("browse") == "location-file")
+                return
+            if callable(f.get("browse")):        # (where to browse depends on the form's other answers)
+                f["browse"](self, inp)
                 return
             typed = os.path.expanduser(inp.value.strip())
             folder = f.get("browse") == "folder"
@@ -29582,7 +29609,7 @@ class Redactor:
                       if w and len(w) >= 2]
         self.remotes: set[str] = set()
         try:
-            self.remotes = {r["name"] for r in get_rclone_remotes_detailed()}
+            self.remotes = {r["name"].rstrip(":") for r in get_rclone_remotes_detailed()}   # (listed as "nas:")
         except Exception:  # noqa: BLE001
             pass
 
@@ -36692,7 +36719,8 @@ class BackupManagerApp(App):
         if remotes:
             fields += [{"kind": "select", "id": "remote", "label": "Remote:", "options": [(r, r) for r in remotes],
                         "value": remotes[0]},
-                       {"kind": "input", "id": "rpath", "label": "Folder on the remote:", "value": CFGBAK_REMOTE_FOLDER},
+                       {"kind": "input", "id": "rpath", "label": "Folder on the remote:", "value": CFGBAK_REMOTE_FOLDER,
+                        "browse": browse_on_remote("remote")},
                        {"kind": "select", "id": "when", "label": "When:", "options": scheds, "value": after}]
         else:
             fields.append({"kind": "note", "value": "[dim]No rclone remotes yet — set one up on Remotes & Discovery "
@@ -42774,12 +42802,47 @@ class BackupManagerApp(App):
                               f"{mp.rstrip('/')}/backups/{host}-restic"))
         remotes = sorted(get_rclone_remotes_detailed(), key=lambda r: r["type"] != "crypt")
         for r in remotes:
-            dests.append((f"☁️ {r['name']} ({r['type']}{' — encrypted' if r['type'] == 'crypt' else ''})",
-                          f"rclone:{r['name']}:backups/{host}-restic"))
+            rn = r["name"].rstrip(":")          # (rclone lists remotes as "name:" — one colon, not two)
+            dests.append((f"☁️ {rn} ({r['type']}{' — encrypted' if r['type'] == 'crypt' else ''})",
+                          f"rclone:{rn}:backups/{host}-restic"))
         dests.append(("📁 A folder I'll type", "__custom"))
         if not any(v.startswith("rclone:") for _l, v in dests):
             dests.insert(-1, ("☁️ A cloud account — set one up first (opens ☁️ Remotes)", "__newremote"))
         home = str(Path.home())
+        sub = f"{host}-restic"
+
+        def browse_where(modal, inp) -> None:
+            """📂 Browse follows step 2: a cloud account → its folders; a drive → that drive; 'a folder I'll type'
+            → this computer. The backup gets its own '<host>-restic' folder inside the one picked."""
+            where = modal.collect().get("where", "")
+            if where.startswith("rclone:"):
+                remote = where[len("rclone:"):].split(":", 1)[0] + ":"
+
+                def chosen(path) -> None:
+                    if path is not None:
+                        inp.value = "rclone:" + source_location(remote, "/".join(p for p in (path.strip("/"), sub) if p))
+                typed = inp.value.strip()
+                at = typed[len("rclone:" + remote):].strip("/") if typed.startswith("rclone:" + remote) else ""
+                at = at.rsplit("/", 1)[0] if at.endswith(sub) else at
+                self.push_screen(FolderBrowserModal(remote, remote.rstrip(":"), at,
+                                                    title=f"☁️ Choose a folder on {remote.rstrip(':')} — a '{sub}' "
+                                                          "folder is made inside it", show_files=True), chosen)
+                return
+            if where == "__newremote":
+                self.notify("Set up the cloud account first (Create it takes you there) — then browse it.", timeout=6)
+                return
+            typed = os.path.expanduser(inp.value.strip())
+            start = os.path.dirname(typed.rstrip("/")) if typed.startswith("/") and os.path.isdir(
+                os.path.dirname(typed.rstrip("/"))) else where.rsplit("/backups/", 1)[0] if where.startswith("/") else \
+                next((d for d in (f"/media/{getpass_user()}", "/mnt", "/media") if os.path.isdir(d)), home)
+
+            def chosen_local(path) -> None:
+                if path:
+                    inp.value = os.path.join(path, sub)
+            self.push_screen(FolderBrowserModal(LOCAL_SOURCE, "This computer", start,
+                                                title=f"📂 Choose a folder — a '{sub}' folder is made inside it",
+                                                show_files=True), chosen_local)
+
         fields = [
             {"kind": "note", "value": "Three questions and you have a working, scheduled, encrypted backup (restic). "
                                       "Everything it makes is a plain script + systemd timer you can read and run "
@@ -42788,22 +42851,28 @@ class BackupManagerApp(App):
              "options": [(f"🏠 My whole home folder ({home}) — caches skipped", "home"),
                          ("📄 Documents, Pictures, Desktop, Music, Videos", "docs"),
                          ("📁 A folder I'll type", "custom")]},
-            {"kind": "input", "browse": "folder", "id": "what_path", "label": "   folder (if typing):", "value": ""},
+            {"kind": "input", "browse": "folder", "id": "what_path",
+             "label": "   …or a folder (📂 Browse or type — this is what's backed up when filled in):", "value": ""},
             {"kind": "select", "id": "where", "label": "2. Where should the backup go?", "value": dests[0][1],
              "options": dests},
-            {"kind": "input", "browse": "folder", "id": "where_path", "label": "   folder (if typing — best on another disk):", "value": ""},
+            {"kind": "input", "browse": browse_where, "id": "where_path",
+             "label": "   …exactly where on it (optional — 📂 Browse opens the place picked above):", "value": ""},
             {"kind": "select", "id": "when", "label": "3. How often?", "value": "*-*-* 02:00:00",
              "options": [("Every night at 2:00", "*-*-* 02:00:00"), ("Every 6 hours", "*-*-* 00/6:00:00"),
                          ("Every hour", "hourly"), ("Once a week (Sunday 3:00)", "Sun *-*-* 03:00:00")]},
         ]
 
         def validate(v: dict) -> str | None:
+            if v["what_path"].strip():
+                v["what"] = "custom"                  # (a folder filled in is what's backed up)
             if v["what"] == "custom" and not Path(os.path.expanduser(v["what_path"].strip() or "/nonexistent")).is_dir():
                 return "That folder to back up doesn't exist."
-            if v["where"] == "__custom":
+            if v["where_path"].strip() or v["where"] == "__custom":
                 w = os.path.expanduser(v["where_path"].strip())
+                if w.startswith("rclone:"):
+                    return None
                 if not w.startswith("/"):
-                    return "Type a full path for the backup folder (e.g. /mnt/backup/mine)."
+                    return "Type a full path for the backup folder (e.g. /mnt/backup/mine), or 📂 Browse."
                 src = os.path.expanduser(v["what_path"].strip()) if v["what"] == "custom" else home
                 if w == src or w.startswith(src.rstrip("/") + "/"):
                     return "The backup can't go inside the folder it backs up — pick another disk or folder."
@@ -42812,7 +42881,9 @@ class BackupManagerApp(App):
         def go(v: dict | None) -> None:
             if not v:
                 return
-            if v["where"] == "__newremote":
+            if v["what_path"].strip():
+                v["what"] = "custom"
+            if v["where"] == "__newremote" and not v["where_path"].strip():
                 self._switch_to_view("view-remotes")
                 self._result("🚀 First backup", True, "Add your cloud account here (⚙️ Remote Setup) — choose "
                              "'encrypt it' when asked. Then press 🚀 Set Up My First Backup on the Home page again.")
@@ -42829,7 +42900,8 @@ class BackupManagerApp(App):
                        if (Path(home) / d).is_dir()] or [home]
         else:
             sources = [os.path.expanduser(v["what_path"].strip()).rstrip("/") or "/"]
-        repo = os.path.expanduser(v["where_path"].strip()) if v["where"] == "__custom" else v["where"]
+        repo = os.path.expanduser(v["where_path"].strip()) if v["where_path"].strip() or v["where"] == "__custom" \
+            else v["where"]
         names = taken_job_names(self.state)
         name = "my-files"
         n = 2
@@ -51698,7 +51770,8 @@ class BackupManagerApp(App):
         self.push_screen(FormModal(f"📤 Send {snap_id}", [
             {"kind": "note", "value": f"Streams a full send of the snapshot, compressed with zstd.\n"
                                       f"[dim]Restore later with: {restore_hint}[/dim]"},
-            {"kind": "input", "id": "dest", "label": "Destination file (local path or rclone remote:path/file):",
+            {"kind": "input", "browse": "location-file", "id": "dest",
+             "label": "Destination file (local path or rclone remote:path/file):",
              "value": str(HOME / f"{short}.{ext}")},
         ], "Send", "primary"), handle)
 
@@ -55752,7 +55825,7 @@ class BackupManagerApp(App):
                                                         title=f"☁️ Choose a folder on {rm['name']} — a "
                                                               f"'{sub}' folder is made inside it", show_files=True),
                                      chosen)
-                items.append((f"☁️ {rm['name']}  ({rm['type']})…", cloud))
+                items.append((f"☁️ {rm['name'].rstrip(':')}  ({rm['type']})…", cloud))
         if kind in ("restic", "borg"):
             for h in (getattr(self, "ssh_hosts_view", None) or [])[:20]:
                 host, user = h.get("host") or h.get("name"), h.get("user") or getpass_user()
@@ -55883,7 +55956,8 @@ class BackupManagerApp(App):
                 "A sync is not a backup: a deletion reaches every computer — the guide offers a backup too.[/dim]")},
             {"kind": "select", "id": "hub", "label": "The place they meet (an rclone remote):", "options": opts,
              "value": opts[0][1]},
-            {"kind": "input", "id": "base", "label": "Folder there:", "value": "my-folders"},
+            {"kind": "input", "id": "base", "label": "Folder there:", "value": "my-folders",
+             "browse": browse_on_remote("hub")},
             {"kind": "input", "id": "machine", "label": "This computer's name (for its own Desktop / Downloads):",
              "value": re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname()) or "this-computer"},
         ]

@@ -1063,6 +1063,7 @@ class BackupManagerApp(App):
             with LazyPane(id="view-syncs", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Button("+ Add Sync Job", variant="success", id="btn-add-sync")
+                    yield Button("📁 Same Folders on All My Computers…", id="btn-sync-everywhere")
                     yield Button("Edit Job", variant="primary", id="btn-edit-sync")
                     yield Button("- Remove Job", variant="error", id="btn-del-sync")
                     yield Button("🧨 Remove & Wipe Remote…", variant="error", id="btn-sync-wipe")

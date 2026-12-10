@@ -664,7 +664,7 @@
         return items
 
     # ----- 🔐 rclone crypt: guided -----
-    def _crypt_setup(self, remote: str, then=None, intro: str = "", on_cancel=None) -> None:
+    def _crypt_setup(self, remote: str, then=None, intro: str = "", on_cancel=None, typed: bool = False) -> None:
         """Create '<remote>-crypt': everything put there is encrypted (contents and names) before it leaves."""
         r = remote.rstrip(":")
         fields = [
@@ -678,7 +678,7 @@
              "options": [(f"A folder of its own on {r} (recommended)", "folder"),
                          (f"The whole of {r} (not recommended: encrypted and plain files get mixed)", "root")]},
             {"kind": "input", "id": "folder", "label": "Folder name:", "value": "encrypted"},
-            {"kind": "select", "id": "pw", "label": "Passwords:", "value": "gen",
+            {"kind": "select", "id": "pw", "label": "Passwords:", "value": "mine" if typed else "gen",
              "options": [("Make strong ones for me (shown once — save them)", "gen"), ("I'll type my own", "mine")]},
             {"kind": "input", "id": "pw1", "label": "Password (if typing your own — 12+ characters):", "value": "",
              "password": True},

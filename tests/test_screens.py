@@ -5066,6 +5066,135 @@ def test_failure_reasons_in_plain_words(tmp_path):
     assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
 
 
+def test_doctor_root_only_files_not_called_missing(tmp_path, monkeypatch):
+    """Owner's report (2026.12.10.129): the Setup Doctor said a Backrest plan's backblaze.pass was missing while the
+    backups worked — the file is in a root-only folder, and when sudo needs your password the check couldn't look,
+    which was reported as "missing". Not knowing is now said as such (🔒, never ❌); a really missing file in a
+    folder you may look into is still ❌."""
+    locked = tmp_path / "etc-backupmanager"
+    locked.mkdir()
+    (locked / "backblaze.pass").write_text("x")
+    locked.chmod(0o000)
+    try:
+        monkeypatch.setattr(BM, "_run_quiet", lambda cmd, **k: (1, "sudo: a password is required") if cmd[:1] ==
+                            ["sudo"] else (0, ""))
+        assert BM._file_there(str(locked / "backblaze.pass"), True, []) is None
+        assert BM._file_there(str(tmp_path / "gone.pass"), True, []) is False       # its folder is readable
+        assert BM._file_there(str(tmp_path / "gone.pass"), False, []) is False
+        monkeypatch.setattr(BM, "BR_SECRET_DIR", locked)
+        monkeypatch.setattr(BM, "ROOT_LIB_DIR", locked)
+        plan = {"name": "backblaze", "plan_id": "backblaze", "uri": "b2:bucket/x", "paths": ["/srv"]}
+        rows = BM.doctor_checks({"backrest_jobs": [plan]})
+        mine = [r for r in rows if r["kind"] == "backrest"]
+        assert not any("backblaze.pass" in r["problem"] or ".sh is missing" in r["problem"] for r in mine), mine
+        assert any(r["sev"] == "🔒" and "weren't checked" in r["problem"] for r in mine), mine
+        text = BM.artifacts_text({"backrest_jobs": [plan]}, "backrest", plan)
+        assert "root only, not checked" in text and not any("❌ missing" in ln and ".pass" in ln
+                                                            for ln in text.splitlines())
+    finally:
+        locked.chmod(0o755)
+
+
+async def test_folders_everywhere_guide(bm, tmp_path, monkeypatch):
+    """Core feature (2026.12.10.129): "📁 Same folders on all my computers" — the desktop's own folder names
+    (user-dirs.dirs), shared folders meet at <hub>:<base>/<name>, Desktop / Downloads per computer; each job is an
+    ordinary two-way sync with a skip list that names its reasons (lock files of open documents…); a trusted hub
+    asks nothing more; the hub's own history is named; it ends by offering a backup (a sync is not one)."""
+    home = tmp_path / "h"
+    (home / ".config").mkdir(parents=True)
+    (home / ".config" / "user-dirs.dirs").write_text('XDG_DOCUMENTS_DIR="$HOME/Dokumente"\nXDG_DESKTOP_DIR="$HOME"\n')
+    for d in ("Dokumente", "Pictures", "Downloads"):
+        (home / d).mkdir()
+    fl = {f["key"]: f for f in bm.home_folders(str(home))}
+    assert fl["DOCUMENTS"]["label"] == "Dokumente" and fl["DOCUMENTS"]["exists"] and fl["DOCUMENTS"]["on"]
+    assert "DESKTOP" not in fl                                   # (points at home itself: never all of home)
+    assert fl["DOWNLOAD"]["scope"] == "machine" and not fl["DOWNLOAD"]["on"] and not fl["VIDEOS"]["exists"]
+    chosen = [fl["DOCUMENTS"], fl["PICTURES"], fl["DOWNLOAD"]]
+    jobs = bm.folders_everywhere_jobs({"syncs": []}, "sea", "my-folders", chosen, "laptop")
+    assert [j["dest"] for j in jobs] == ["sea:my-folders/Documents", "sea:my-folders/Pictures",   # (review: the
+                                         "sea:my-folders/machines/laptop/Downloads"]          # same on every computer)
+    nested = {**fl["DOWNLOAD"], "path": str(home / "Dokumente" / "Downloads")}
+    (home / "Dokumente" / "Downloads").mkdir()
+    j2 = bm.folders_everywhere_jobs({"syncs": []}, "sea", "my-folders", [fl["DOCUMENTS"], nested], "laptop")
+    assert any(s.startswith("/Downloads/") and "own job" in s for s in j2[0]["skip"])
+    assert all(j["mode"] == "bisync" and j["create_marker"] for j in jobs)
+    assert any(s.startswith("~$*") and "#" in s for s in jobs[0]["skip"])
+    monkeypatch.setattr(bm, "rclone_config_dump", lambda: {"sea": {"type": "seafile"}})
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.state["remote_trust"] = {"sea": "trusted"}
+        saved = []
+        monkeypatch.setattr(app, "_save_sync_job", lambda res, existing: saved.append(res))
+        monkeypatch.setattr(app, "_validate_sync_job", lambda res, editing: None)
+        app._everywhere_protect("sea", "my-folders", chosen, "realtime", False)   # trusted: no question
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, bm.ResticSnapshotsModal)
+        text = str(app.screen.query(bm.TextArea).first().text) if app.screen.query(bm.TextArea) else ""
+        await pilot.pause(4.5)
+        assert len(saved) == 3 and all(r["_crypt_asked"] == ["sea"] for r in saved)
+        assert "Seafile keeps every file's history" in text or not text
+        await close_popups(app, pilot)
+        # an untrusted public cloud with files already there (another computer): no encrypt offer, it joins plain
+        monkeypatch.setattr(bm, "rclone_config_dump", lambda: {"gd": {"type": "drive"}})
+        app._everywhere_protect("gd", "my-folders", chosen, "realtime", True)
+        await pilot.pause(0.3)
+        labels = [l for l, _v in app.screen.items]
+        assert not any(l.startswith("🔐") for l in labels) and "already used by another computer" in \
+            app.screen.title_text
+        await close_popups(app, pilot)
+        # review: encrypted folders from another computer → the SAME passwords, never a new key or plain copies
+        app._everywhere_protect("gd", "my-folders", chosen, "realtime", False, True, "laptop", False)
+        await pilot.pause(0.3)
+        assert "SAME two passwords" in app.screen.title_text and not any("Plain" in l for l, _v in app.screen.items)
+        await close_popups(app, pilot)
+        # review: a computer name already used there → asked before anything is set up
+        app._everywhere_protect("gd", "my-folders", chosen, "realtime", False, False, "ubuntu", True)
+        await pilot.pause(0.3)
+        assert "already has its own folders" in app.screen.title_text
+        await close_popups(app, pilot)
+
+
+def test_two_way_baseline_keeps_the_older_copy(tmp_path):
+    """Review of 2026.12.10.129 (all two-way jobs): a first run / rebuilt baseline keeps the newer copy of a file that
+    differs on both sides — the other copy is now kept in a dated folder beside its side, not overwritten (checked
+    with the real rclone, 1.66+). Whole remotes and older rclone simply get no kept folder."""
+    import os
+    import shutil
+    import subprocess
+    import time as _t
+    import pytest
+    sh = BM.SYNC_SCRIPT_TEMPLATE
+    fn = sh[sh.index("bm_kept_dir() {"):sh.index("bm_glob_literal() {")]
+    run = lambda *a: subprocess.run(["bash", "-c", 'BISYNC_STATE_DIR=/state; PAIR_HASH=abcdef0123456789\n' + fn +
+                                     '\nbm_kept_dir "$@"', "x", *a], capture_output=True, text=True).stdout
+    assert run("/home/a/Documents", "1", "T") == "/state/kept/abcdef012345-path1/T"
+    assert run("hub:my-folders/Documents", "2", "T") == "hub:my-folders/.backupmanager-kept/Documents/T"
+    assert run("hub:Docs", "2", "T") == "hub:.backupmanager-kept/Docs/T" and run("hub:", "2", "T") == ""
+    assert run("nas:/srv/x", "2", "T") == "nas:/srv/.backupmanager-kept/x/T"          # (review: stays absolute)
+    assert 'mkdir -p -m 700 "$BISYNC_STATE_DIR/kept"' in sh and '--exclude ".backupmanager-kept/**"' in sh
+    rclone = shutil.which("rclone")
+    if not rclone or "--backup-dir1" not in subprocess.run([rclone, "bisync", "--help"], capture_output=True,
+                                                          text=True).stdout:
+        pytest.skip("this rclone is older than bisync's backup folders (1.66)")
+    a, b, k1, k2 = (tmp_path / x for x in ("a", "b", "k1", "k2"))
+    for d in (a, b):
+        d.mkdir()
+    (b / "todo.txt").write_text("the other computer's list")
+    old = _t.time() - 3600
+    os.utime(b / "todo.txt", (old, old))
+    (a / "todo.txt").write_text("this computer's newer list")
+    env = {**BM.os.environ, "RCLONE_CONFIG": "/dev/null", "XDG_CACHE_HOME": str(tmp_path / "cache")}
+    r = subprocess.run([rclone, "bisync", str(a), str(b), "--resync", "--resync-mode", "newer",
+                        "--backup-dir1", str(k1), "--backup-dir2", str(k2)], capture_output=True, text=True,
+                       timeout=120, env=env)
+    assert r.returncode == 0, r.stderr
+    assert (b / "todo.txt").read_text() == "this computer's newer list"
+    kept = [p.read_text() for p in k2.rglob("*") if p.is_file()]
+    assert kept == ["the other computer's list"], kept                 # the older copy wasn't lost
+
+
 def test_review11_secrets_group():
     """Review 11 #7A/#19/#20: secret files go under 🔒 passwords in config backups (never the private run files);
     passwords holding @ or spaces are hidden everywhere; redactor gaps closed without eating normal text."""

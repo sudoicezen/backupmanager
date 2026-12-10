@@ -130,10 +130,31 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
                     if (d / f"{b}.{ext}").exists():
                         f(d / f"{b}.{ext}", f"{what} {ext}", root=root, unit=f"{b}.{ext}",
                           scope="system" if root else "user", main=False)
+    sudo_ok: list[bool] = []
     for x in files:
-        x["exists"] = os.path.exists(x["path"]) if not x["root"] else (
-            os.path.exists(x["path"]) or _run_quiet(["sudo", "-n", "test", "-e", x["path"]], timeout=5)[0] == 0)
+        x["exists"] = _file_there(x["path"], x["root"], sudo_ok)
     return {"files": files, "cron": cron, "run": run, "logs": logs}
+
+
+def _file_there(path: str, root: bool, sudo_ok: list[bool]) -> bool | None:
+    """Is the file there? True / False — or None when only root may look (a root-only folder) and sudo would need
+    your password right now: not knowing isn't "missing" (Backrest plans keep their passwords in such a folder)."""
+    if os.path.exists(path):
+        return True
+    if not root:
+        return False
+    parent = os.path.dirname(path) or "/"
+    try:
+        return os.path.basename(path) in os.listdir(parent)   # we may list its folder (even if not enter it)
+    except FileNotFoundError:
+        pass                                 # (the folder itself is gone: root's answer is the same, but ask)
+    except OSError:
+        pass
+    if not sudo_ok:
+        sudo_ok.append(_run_quiet(["sudo", "-n", "true"], timeout=5)[0] == 0)
+    if not sudo_ok[0]:
+        return None
+    return _run_quiet(["sudo", "-n", "test", "-e", path], timeout=5)[0] == 0
 
 
 def artifacts_text(state: dict, kind: str, job: dict) -> str:
@@ -143,7 +164,8 @@ def artifacts_text(state: dict, kind: str, job: dict) -> str:
     for x in a["files"]:
         if not x["exists"] and "pre-backup" in x["what"]:
             continue
-        mark = "❌ missing  " if not x["exists"] else ("✋ edited   " if _hand_edited(x["path"], db) else "")
+        mark = ("🔒 root only, not checked  " if x["exists"] is None else "❌ missing  " if not x["exists"] else
+                ("✋ edited   " if _hand_edited(x["path"], db) else ""))
         lines.append(f"  {mark}{x['path']}" + ("   (root)" if x["root"] else ""))
         lines.append(f"      {x['what']}" + ("  — keep it private (chmod 600)" if x["secret"] else ""))
     if job.get("crumbs"):

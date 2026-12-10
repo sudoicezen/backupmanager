@@ -636,6 +636,9 @@ Each mount needs its own service name and its own empty mount point.
   never deleted on the other side either. For a new job it suggests what to leave out, each with its reason
   (drives mounted inside, folders another sync job handles, caches, the trash); delete any line you want
   synced. Network and cloud drives mounted inside a folder are always left out, at every run.
+- **📁 Same Folders on All My Computers…** (≡ Actions): Documents, Pictures, Videos, Music (and, kept per
+  computer, Desktop / Downloads) on every computer you use, through one remote — like OneDrive. Run it on each
+  computer; each folder becomes an ordinary two-way job. It asks once about encryption / trust and offers a backup.
 - **📏 After you add a job** it measures (in the background) how much it copies, how much changes a day, and
   whether that fits where it goes — a warning if it won't fit or leaves less than 10% free.
 - **Last Run** shows what each job did last; **Status** shows its service/cron state.

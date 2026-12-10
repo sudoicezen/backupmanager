@@ -55,6 +55,22 @@ BISYNC_EXTRA=(@@BISYNC_EXTRA@@)   # e.g. checksum comparison for remotes without
 OWN_EXCL=(@@OWN_EXCL@@)   # this job's own logs / status / state inside a synced folder: never synced (they'd set it off again)
 SKIP_EXCL=(@@SKIP_EXCL@@)   # the job's "Skip these" list (left alone on both sides: never copied, never deleted)
 @@NET_MOUNTS_FN@@
+# where a two-way baseline keeps the copy of a file it settled the other way (a dated folder next to that side —
+# never inside it): a local side keeps it with the job's own state, a remote side in .backupmanager-kept beside it
+bm_kept_dir() {   # bm_kept_dir SIDE 1|2 TAG → the folder (nothing for a whole remote, which has no "beside")
+    local S="$1" R P D B
+    if [[ "$S" == /* ]]; then
+        printf '%s' "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path$2/$3"
+        return
+    fi
+    local A=""
+    R="${S%%:*}"; P="${S#*:}"; P="${P%/}"
+    [[ "$P" == /* ]] && A="/"                  # (an absolute path on the remote stays absolute: nas:/srv/x)
+    P="${P#/}"
+    [[ -n "$P" && "$S" == *:* ]] || return 0
+    D=$(dirname -- "$P"); B=$(basename -- "$P"); [[ "$D" == "." ]] && D=""
+    printf '%s' "$R:$A${D:+$D/}.backupmanager-kept/$B/$3"
+}
 bm_glob_literal() { printf '%s' "$1" | sed 's/[][*?{}\\]/\\&/g'; }   # a path as a filter pattern meaning only itself
 DISCORD_WEBHOOK=@@WEBHOOK@@   # read from the Discord channel's private file
 LOG_DIR="@@LOG_DIR@@"
@@ -338,6 +354,7 @@ sync_worker() {
             --exclude "*~"
             --exclude ".sync"
             --exclude ".backupmanager-crumb.json"
+            --exclude ".backupmanager-kept/**"
             "${OWN_EXCL[@]}"
             "${NETX[@]}"
             "${SKIP_EXCL[@]}"
@@ -385,6 +402,16 @@ sync_worker() {
             # A baseline (--resync) never deletes anything; "newer" keeps the newest copy of files
             # that differ instead of letting Path 1 always win.
             local RESYNC_OPTS=(--resync --resync-mode newer)
+            # a baseline settles files that differ on the two sides by keeping the newer one — the other one is kept
+            # in a dated folder beside its side, never just overwritten (rclone 1.66+; older ones can't)
+            if rclone bisync --help 2>/dev/null | grep -q -- "--backup-dir1"; then
+                local KTAG KD1 KD2
+                KTAG=$(date +%Y-%m-%d_%H%M%S)
+                mkdir -p -m 700 "$BISYNC_STATE_DIR/kept" 2>/dev/null   # (kept copies of private files stay private)
+                KD1=$(bm_kept_dir "$SOURCE" 1 "$KTAG"); KD2=$(bm_kept_dir "$DEST" 2 "$KTAG")
+                [[ -n "$KD1" ]] && RESYNC_OPTS+=(--backup-dir1 "$KD1")
+                [[ -n "$KD2" ]] && RESYNC_OPTS+=(--backup-dir2 "$KD2")
+            fi
             # the baseline records which of the job's own folders are left out: when that changes, files now left
             # out look deleted on both sides. A normal run copes with that (and keeps your recent deletions); only
             # if it stops at its "too many deletes" safety check is the baseline rebuilt (that never deletes)
@@ -394,7 +421,7 @@ sync_worker() {
                 FILTER_SIG=$(printf '%s\n' "${OWN_EXCL[@]}" "${SKIP_EXCL[@]}" "${NETX[@]}" | md5sum | cut -c1-12)
             [[ -f "$BISYNC_MARKER" && "$(cat "$BISYNC_MARKER" 2>/dev/null)" != "$FILTER_SIG" ]] && SIG_CHANGED=1
             if [[ "$FORCE_RESYNC" == "1" || ! -f "$BISYNC_MARKER" ]]; then
-                log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT})"
+                log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT}) - files that differ keep the newer copy; the other is kept in ${KD1:-?} / ${KD2:-?}"
                 rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                 EXIT_CODE=$?
             else
@@ -1078,6 +1105,80 @@ def suggest_skips(state: dict, job: dict) -> list[str]:
             seen.add(key)
             uniq.append(line)
     return uniq
+
+
+# ----- 📁 "My folders everywhere": the same home folders on every computer, through one place (the hub) -----
+# (XDG name, default name, ticked by default, shared by all computers or kept per computer)
+HOME_FOLDERS = [("DOCUMENTS", "Documents", True, "shared"), ("PICTURES", "Pictures", True, "shared"),
+                ("VIDEOS", "Videos", True, "shared"), ("MUSIC", "Music", True, "shared"),
+                ("DESKTOP", "Desktop", False, "machine"), ("DOWNLOAD", "Downloads", False, "machine")]
+# files programs keep open or half-written: in a two-way sync between computers they only make conflicts
+LIVE_FILE_SKIPS = ["~$*   # Office: the lock file of a document that's open right now",
+                   ".~lock.*#   # LibreOffice: the lock file of a document that's open right now",
+                   "*.crdownload   # a browser download that hasn't finished",
+                   ".*.swp   # an editor's working copy of an open file",
+                   "Thumbs.db   # Windows picture previews (rebuilt)", ".DS_Store   # macOS folder settings"]
+# what the provider itself keeps of old / deleted files (so no second set of versions is needed there)
+PROVIDER_HISTORY = {"seafile": "Seafile keeps every file's history and a trash (how long is set on the server)",
+                    "webdav": "Nextcloud / ownCloud keep versions and a trash (if the server has them turned on)",
+                    "onedrive": "OneDrive keeps old versions and a recycle bin (about 30 days)",
+                    "dropbox": "Dropbox keeps old versions and deleted files (30 days, longer on paid plans)",
+                    "drive": "Google Drive keeps old versions and a trash (30 days)",
+                    "pcloud": "pCloud keeps old versions and a trash (15–30 days)",
+                    "box": "Box keeps old versions and a trash",
+                    "koofr": "Koofr keeps a trash", "mega": "MEGA keeps old versions and a rubbish bin"}
+
+
+def home_folders(home: str | None = None) -> list[dict]:
+    """Your usual home folders, with the names your desktop uses (~/.config/user-dirs.dirs: 'Dokumente', 'Images'…).
+    [{key, label, path, exists, on, scope}]"""
+    home = home or str(Path.home())
+    names = {}
+    try:
+        for ln in Path(home, ".config", "user-dirs.dirs").read_text().splitlines():
+            m = re.match(r'^XDG_([A-Z]+)_DIR="(.*)"', ln.strip())
+            if m:
+                names[m.group(1)] = m.group(2).replace("$HOME", home)
+    except OSError:
+        pass
+    out = []
+    for key, default, on, scope in HOME_FOLDERS:
+        path = names.get(key) or os.path.join(home, default)
+        if os.path.realpath(path) == os.path.realpath(home):
+            continue                    # (an unset XDG folder points at home itself: never sync all of home here)
+        out.append({"key": key, "label": os.path.basename(path.rstrip("/")) or default, "path": path,
+                    "hub": default,    # the name in the shared place: the same on every computer, whatever its language
+                    "exists": os.path.isdir(path), "on": on, "scope": scope})
+    return out
+
+
+def folders_everywhere_jobs(state: dict, hub: str, base: str, folders: list[dict], host: str,
+                            trigger: str = "realtime") -> list[dict]:
+    """The two-way sync jobs for "my folders everywhere": shared folders meet at <hub>:<base>/<name>; per-computer
+    ones (Desktop, Downloads) at <hub>:<base>/machines/<computer>/<name>. Each starts with a skip list (with
+    reasons): drives mounted inside, other jobs' folders, caches, and lock / half-written files."""
+    hub, base = hub.rstrip(":"), base.strip().strip("/")
+    jobs = []
+    for f in folders:
+        name = f.get("hub") or f["label"]
+        sub = name if f["scope"] == "shared" else f"machines/{host}/{name}"
+        dest = f"{hub}:{base}/{sub}" if base else f"{hub}:{sub}"
+        probe = {"id": None, "source": f["path"], "dest": dest}
+        skip = suggest_skips(state, probe)
+        keys = {s.split("#", 1)[0].strip() for s in skip}
+        skip += [s for s in LIVE_FILE_SKIPS if s.split("#", 1)[0].strip() not in keys]
+        root = os.path.realpath(f["path"]).rstrip("/")
+        for g in folders:          # another chosen folder inside this one (Downloads in Documents): its own job does it
+            gp = os.path.realpath(g["path"])
+            if g is not f and gp.startswith(root + "/"):
+                rel = "/" + os.path.relpath(gp, root) + "/"
+                if rel not in keys:
+                    skip.append(f"{rel}   # has its own job here ({g['label']} everywhere)")
+        jobs.append({"label": f"{f['label']} everywhere", "source": f["path"], "dest": dest, "mode": "bisync",
+                     "tool": "rclone", "trigger": trigger, "schedule": "*/15 * * * *", "watch": "both",
+                     "create_marker": True, "download_hash": False, "alert": "", "alert_extras": True,
+                     "pre_steps": [], "pre_strict": False, "skip": skip, "everywhere": base or hub})
+    return jobs
 
 
 def watch_exclude_regex(job: dict) -> str:

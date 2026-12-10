@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.128"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.129"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -7283,6 +7283,22 @@ BISYNC_EXTRA=(@@BISYNC_EXTRA@@)   # e.g. checksum comparison for remotes without
 OWN_EXCL=(@@OWN_EXCL@@)   # this job's own logs / status / state inside a synced folder: never synced (they'd set it off again)
 SKIP_EXCL=(@@SKIP_EXCL@@)   # the job's "Skip these" list (left alone on both sides: never copied, never deleted)
 @@NET_MOUNTS_FN@@
+# where a two-way baseline keeps the copy of a file it settled the other way (a dated folder next to that side —
+# never inside it): a local side keeps it with the job's own state, a remote side in .backupmanager-kept beside it
+bm_kept_dir() {   # bm_kept_dir SIDE 1|2 TAG → the folder (nothing for a whole remote, which has no "beside")
+    local S="$1" R P D B
+    if [[ "$S" == /* ]]; then
+        printf '%s' "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path$2/$3"
+        return
+    fi
+    local A=""
+    R="${S%%:*}"; P="${S#*:}"; P="${P%/}"
+    [[ "$P" == /* ]] && A="/"                  # (an absolute path on the remote stays absolute: nas:/srv/x)
+    P="${P#/}"
+    [[ -n "$P" && "$S" == *:* ]] || return 0
+    D=$(dirname -- "$P"); B=$(basename -- "$P"); [[ "$D" == "." ]] && D=""
+    printf '%s' "$R:$A${D:+$D/}.backupmanager-kept/$B/$3"
+}
 bm_glob_literal() { printf '%s' "$1" | sed 's/[][*?{}\\]/\\&/g'; }   # a path as a filter pattern meaning only itself
 DISCORD_WEBHOOK=@@WEBHOOK@@   # read from the Discord channel's private file
 LOG_DIR="@@LOG_DIR@@"
@@ -7566,6 +7582,7 @@ sync_worker() {
             --exclude "*~"
             --exclude ".sync"
             --exclude ".backupmanager-crumb.json"
+            --exclude ".backupmanager-kept/**"
             "${OWN_EXCL[@]}"
             "${NETX[@]}"
             "${SKIP_EXCL[@]}"
@@ -7613,6 +7630,16 @@ sync_worker() {
             # A baseline (--resync) never deletes anything; "newer" keeps the newest copy of files
             # that differ instead of letting Path 1 always win.
             local RESYNC_OPTS=(--resync --resync-mode newer)
+            # a baseline settles files that differ on the two sides by keeping the newer one — the other one is kept
+            # in a dated folder beside its side, never just overwritten (rclone 1.66+; older ones can't)
+            if rclone bisync --help 2>/dev/null | grep -q -- "--backup-dir1"; then
+                local KTAG KD1 KD2
+                KTAG=$(date +%Y-%m-%d_%H%M%S)
+                mkdir -p -m 700 "$BISYNC_STATE_DIR/kept" 2>/dev/null   # (kept copies of private files stay private)
+                KD1=$(bm_kept_dir "$SOURCE" 1 "$KTAG"); KD2=$(bm_kept_dir "$DEST" 2 "$KTAG")
+                [[ -n "$KD1" ]] && RESYNC_OPTS+=(--backup-dir1 "$KD1")
+                [[ -n "$KD2" ]] && RESYNC_OPTS+=(--backup-dir2 "$KD2")
+            fi
             # the baseline records which of the job's own folders are left out: when that changes, files now left
             # out look deleted on both sides. A normal run copes with that (and keeps your recent deletions); only
             # if it stops at its "too many deletes" safety check is the baseline rebuilt (that never deletes)
@@ -7622,7 +7649,7 @@ sync_worker() {
                 FILTER_SIG=$(printf '%s\n' "${OWN_EXCL[@]}" "${SKIP_EXCL[@]}" "${NETX[@]}" | md5sum | cut -c1-12)
             [[ -f "$BISYNC_MARKER" && "$(cat "$BISYNC_MARKER" 2>/dev/null)" != "$FILTER_SIG" ]] && SIG_CHANGED=1
             if [[ "$FORCE_RESYNC" == "1" || ! -f "$BISYNC_MARKER" ]]; then
-                log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT})"
+                log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT}) - files that differ keep the newer copy; the other is kept in ${KD1:-?} / ${KD2:-?}"
                 rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                 EXIT_CODE=$?
             else
@@ -8306,6 +8333,80 @@ def suggest_skips(state: dict, job: dict) -> list[str]:
             seen.add(key)
             uniq.append(line)
     return uniq
+
+
+# ----- 📁 "My folders everywhere": the same home folders on every computer, through one place (the hub) -----
+# (XDG name, default name, ticked by default, shared by all computers or kept per computer)
+HOME_FOLDERS = [("DOCUMENTS", "Documents", True, "shared"), ("PICTURES", "Pictures", True, "shared"),
+                ("VIDEOS", "Videos", True, "shared"), ("MUSIC", "Music", True, "shared"),
+                ("DESKTOP", "Desktop", False, "machine"), ("DOWNLOAD", "Downloads", False, "machine")]
+# files programs keep open or half-written: in a two-way sync between computers they only make conflicts
+LIVE_FILE_SKIPS = ["~$*   # Office: the lock file of a document that's open right now",
+                   ".~lock.*#   # LibreOffice: the lock file of a document that's open right now",
+                   "*.crdownload   # a browser download that hasn't finished",
+                   ".*.swp   # an editor's working copy of an open file",
+                   "Thumbs.db   # Windows picture previews (rebuilt)", ".DS_Store   # macOS folder settings"]
+# what the provider itself keeps of old / deleted files (so no second set of versions is needed there)
+PROVIDER_HISTORY = {"seafile": "Seafile keeps every file's history and a trash (how long is set on the server)",
+                    "webdav": "Nextcloud / ownCloud keep versions and a trash (if the server has them turned on)",
+                    "onedrive": "OneDrive keeps old versions and a recycle bin (about 30 days)",
+                    "dropbox": "Dropbox keeps old versions and deleted files (30 days, longer on paid plans)",
+                    "drive": "Google Drive keeps old versions and a trash (30 days)",
+                    "pcloud": "pCloud keeps old versions and a trash (15–30 days)",
+                    "box": "Box keeps old versions and a trash",
+                    "koofr": "Koofr keeps a trash", "mega": "MEGA keeps old versions and a rubbish bin"}
+
+
+def home_folders(home: str | None = None) -> list[dict]:
+    """Your usual home folders, with the names your desktop uses (~/.config/user-dirs.dirs: 'Dokumente', 'Images'…).
+    [{key, label, path, exists, on, scope}]"""
+    home = home or str(Path.home())
+    names = {}
+    try:
+        for ln in Path(home, ".config", "user-dirs.dirs").read_text().splitlines():
+            m = re.match(r'^XDG_([A-Z]+)_DIR="(.*)"', ln.strip())
+            if m:
+                names[m.group(1)] = m.group(2).replace("$HOME", home)
+    except OSError:
+        pass
+    out = []
+    for key, default, on, scope in HOME_FOLDERS:
+        path = names.get(key) or os.path.join(home, default)
+        if os.path.realpath(path) == os.path.realpath(home):
+            continue                    # (an unset XDG folder points at home itself: never sync all of home here)
+        out.append({"key": key, "label": os.path.basename(path.rstrip("/")) or default, "path": path,
+                    "hub": default,    # the name in the shared place: the same on every computer, whatever its language
+                    "exists": os.path.isdir(path), "on": on, "scope": scope})
+    return out
+
+
+def folders_everywhere_jobs(state: dict, hub: str, base: str, folders: list[dict], host: str,
+                            trigger: str = "realtime") -> list[dict]:
+    """The two-way sync jobs for "my folders everywhere": shared folders meet at <hub>:<base>/<name>; per-computer
+    ones (Desktop, Downloads) at <hub>:<base>/machines/<computer>/<name>. Each starts with a skip list (with
+    reasons): drives mounted inside, other jobs' folders, caches, and lock / half-written files."""
+    hub, base = hub.rstrip(":"), base.strip().strip("/")
+    jobs = []
+    for f in folders:
+        name = f.get("hub") or f["label"]
+        sub = name if f["scope"] == "shared" else f"machines/{host}/{name}"
+        dest = f"{hub}:{base}/{sub}" if base else f"{hub}:{sub}"
+        probe = {"id": None, "source": f["path"], "dest": dest}
+        skip = suggest_skips(state, probe)
+        keys = {s.split("#", 1)[0].strip() for s in skip}
+        skip += [s for s in LIVE_FILE_SKIPS if s.split("#", 1)[0].strip() not in keys]
+        root = os.path.realpath(f["path"]).rstrip("/")
+        for g in folders:          # another chosen folder inside this one (Downloads in Documents): its own job does it
+            gp = os.path.realpath(g["path"])
+            if g is not f and gp.startswith(root + "/"):
+                rel = "/" + os.path.relpath(gp, root) + "/"
+                if rel not in keys:
+                    skip.append(f"{rel}   # has its own job here ({g['label']} everywhere)")
+        jobs.append({"label": f"{f['label']} everywhere", "source": f["path"], "dest": dest, "mode": "bisync",
+                     "tool": "rclone", "trigger": trigger, "schedule": "*/15 * * * *", "watch": "both",
+                     "create_marker": True, "download_hash": False, "alert": "", "alert_extras": True,
+                     "pre_steps": [], "pre_strict": False, "skip": skip, "everywhere": base or hub})
+    return jobs
 
 
 def watch_exclude_regex(job: dict) -> str:
@@ -17004,6 +17105,9 @@ Each mount needs its own service name and its own empty mount point.
   never deleted on the other side either. For a new job it suggests what to leave out, each with its reason
   (drives mounted inside, folders another sync job handles, caches, the trash); delete any line you want
   synced. Network and cloud drives mounted inside a folder are always left out, at every run.
+- **📁 Same Folders on All My Computers…** (≡ Actions): Documents, Pictures, Videos, Music (and, kept per
+  computer, Desktop / Downloads) on every computer you use, through one remote — like OneDrive. Run it on each
+  computer; each folder becomes an ordinary two-way job. It asks once about encryption / trust and offers a backup.
 - **📏 After you add a job** it measures (in the background) how much it copies, how much changes a day, and
   whether that fits where it goes — a warning if it won't fit or leaves less than 10% free.
 - **Last Run** shows what each job did last; **Status** shows its service/cron state.
@@ -28005,10 +28109,31 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
                     if (d / f"{b}.{ext}").exists():
                         f(d / f"{b}.{ext}", f"{what} {ext}", root=root, unit=f"{b}.{ext}",
                           scope="system" if root else "user", main=False)
+    sudo_ok: list[bool] = []
     for x in files:
-        x["exists"] = os.path.exists(x["path"]) if not x["root"] else (
-            os.path.exists(x["path"]) or _run_quiet(["sudo", "-n", "test", "-e", x["path"]], timeout=5)[0] == 0)
+        x["exists"] = _file_there(x["path"], x["root"], sudo_ok)
     return {"files": files, "cron": cron, "run": run, "logs": logs}
+
+
+def _file_there(path: str, root: bool, sudo_ok: list[bool]) -> bool | None:
+    """Is the file there? True / False — or None when only root may look (a root-only folder) and sudo would need
+    your password right now: not knowing isn't "missing" (Backrest plans keep their passwords in such a folder)."""
+    if os.path.exists(path):
+        return True
+    if not root:
+        return False
+    parent = os.path.dirname(path) or "/"
+    try:
+        return os.path.basename(path) in os.listdir(parent)   # we may list its folder (even if not enter it)
+    except FileNotFoundError:
+        pass                                 # (the folder itself is gone: root's answer is the same, but ask)
+    except OSError:
+        pass
+    if not sudo_ok:
+        sudo_ok.append(_run_quiet(["sudo", "-n", "true"], timeout=5)[0] == 0)
+    if not sudo_ok[0]:
+        return None
+    return _run_quiet(["sudo", "-n", "test", "-e", path], timeout=5)[0] == 0
 
 
 def artifacts_text(state: dict, kind: str, job: dict) -> str:
@@ -28018,7 +28143,8 @@ def artifacts_text(state: dict, kind: str, job: dict) -> str:
     for x in a["files"]:
         if not x["exists"] and "pre-backup" in x["what"]:
             continue
-        mark = "❌ missing  " if not x["exists"] else ("✋ edited   " if _hand_edited(x["path"], db) else "")
+        mark = ("🔒 root only, not checked  " if x["exists"] is None else "❌ missing  " if not x["exists"] else
+                ("✋ edited   " if _hand_edited(x["path"], db) else ""))
         lines.append(f"  {mark}{x['path']}" + ("   (root)" if x["root"] else ""))
         lines.append(f"      {x['what']}" + ("  — keep it private (chmod 600)" if x["secret"] else ""))
     if job.get("crumbs"):
@@ -29907,9 +30033,13 @@ def doctor_checks(state: dict) -> list[dict]:
     def add(sev, kind, job, problem, fix, action=""):
         out.append({"sev": sev, "job": job_title(kind, job), "problem": problem, "fix": fix, "kind": kind,
                     "ref": job, "action": action})
+    unchecked = []
     for kind, job in all_jobs(state):
         a = job_artifacts(state, kind, job)
         for x in a["files"]:
+            if x["exists"] is None:          # only root may look, and sudo needs your password: not "missing"
+                unchecked.append((kind, job))
+                continue
             if "pre-backup" in x["what"] and not x["exists"]:
                 continue
             if not x["exists"]:
@@ -30025,6 +30155,13 @@ def doctor_checks(state: dict) -> list[dict]:
         if rc == 0 and t.strip() and t.strip() != br_script(j).strip():
             add("⚠️", "backrest", j, "its script was written by an older version (newer ones fix things, e.g. "
                 "excludes on destinations that read the real folders)", "Rewrite it with this version", "regen")
+    seen = set()
+    for kind, job in unchecked:
+        if id(job) not in seen:
+            seen.add(id(job))
+            add("🔒", kind, job, "its root-only files (password, script) weren't checked: only root may look in their "
+                "folder, and sudo would need your password", "Fine if its runs succeed — to check them too, open the "
+                "Doctor after a sudo action (or run sudo -v first)", "")
     return out
 
 
@@ -31901,6 +32038,7 @@ class BackupManagerApp(App):
             with LazyPane(id="view-syncs", classes="view-pane"):
                 with Horizontal(classes="toolbar"):
                     yield Button("+ Add Sync Job", variant="success", id="btn-add-sync")
+                    yield Button("📁 Same Folders on All My Computers…", id="btn-sync-everywhere")
                     yield Button("Edit Job", variant="primary", id="btn-edit-sync")
                     yield Button("- Remove Job", variant="error", id="btn-del-sync")
                     yield Button("🧨 Remove & Wipe Remote…", variant="error", id="btn-sync-wipe")
@@ -40134,7 +40272,7 @@ class BackupManagerApp(App):
         return items
 
     # ----- 🔐 rclone crypt: guided -----
-    def _crypt_setup(self, remote: str, then=None, intro: str = "", on_cancel=None) -> None:
+    def _crypt_setup(self, remote: str, then=None, intro: str = "", on_cancel=None, typed: bool = False) -> None:
         """Create '<remote>-crypt': everything put there is encrypted (contents and names) before it leaves."""
         r = remote.rstrip(":")
         fields = [
@@ -40148,7 +40286,7 @@ class BackupManagerApp(App):
              "options": [(f"A folder of its own on {r} (recommended)", "folder"),
                          (f"The whole of {r} (not recommended: encrypted and plain files get mixed)", "root")]},
             {"kind": "input", "id": "folder", "label": "Folder name:", "value": "encrypted"},
-            {"kind": "select", "id": "pw", "label": "Passwords:", "value": "gen",
+            {"kind": "select", "id": "pw", "label": "Passwords:", "value": "mine" if typed else "gen",
              "options": [("Make strong ones for me (shown once — save them)", "gen"), ("I'll type my own", "mine")]},
             {"kind": "input", "id": "pw1", "label": "Password (if typing your own — 12+ characters):", "value": "",
              "password": True},
@@ -52953,6 +53091,9 @@ class BackupManagerApp(App):
         elif bid == "btn-sync-lost":
             self._open_lost_markers()
 
+        elif bid == "btn-sync-everywhere":
+            self._everywhere()
+
         elif bid == "btn-sync-viewscript":
             job = self._selected_sync_job()
             if job:
@@ -54084,6 +54225,185 @@ class BackupManagerApp(App):
             job = self._table_row(f"{kind}-table", self._engine_jobs(kind))
         if job:
             self._job_markers("sync" if kind == "rsync" else kind, job)
+    # ----- 📁 my folders everywhere: the same home folders on every computer, through one place -----
+    def _everywhere(self) -> None:
+        """Step 1: where they meet (the hub) and which folders. Each folder becomes an ordinary two-way sync job."""
+        remotes = [r for r in getattr(self, "remotes_list", None) or get_rclone_remotes_detailed()
+                   if r.get("type") not in ("alias", "union", "combine", "local")]
+        if not remotes:
+            self._result("📁 My folders everywhere", False,
+                         "First connect the place your computers will share — a cloud service or your own server — "
+                         "under ☁️ Remotes (➕ Add a remote). Then come back here.")
+            return
+        folders = home_folders()
+        opts = [(f"{r['name'].rstrip(':')}  ({r.get('type', '?')})", r["name"].rstrip(":")) for r in remotes]
+        fields = [
+            {"kind": "note", "value": (
+                "Keep the same folders on every computer you use, through one place they all reach — like OneDrive, "
+                "but with your own choice of place. Run this on each computer: the first one fills the place, the "
+                "next ones join it (their first run merges both sides: where the same file differs, the newer one is "
+                "kept and the other is saved aside — nothing is thrown away).\n"
+                "[dim]Each folder becomes an ordinary two-way sync job (you can edit or remove it like any other). "
+                "A sync is not a backup: a deletion reaches every computer — the guide offers a backup too.[/dim]")},
+            {"kind": "select", "id": "hub", "label": "The place they meet (an rclone remote):", "options": opts,
+             "value": opts[0][1]},
+            {"kind": "input", "id": "base", "label": "Folder there:", "value": "my-folders"},
+            {"kind": "input", "id": "machine", "label": "This computer's name (for its own Desktop / Downloads):",
+             "value": re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname()) or "this-computer"},
+        ]
+        for f in folders:
+            where = "" if f["scope"] == "shared" else "  — this computer's own (not mixed with the others')"
+            fields.append({"kind": "checkbox", "id": f"f-{f['key']}", "value": f["on"] and f["exists"],
+                           "label": f"{f['label']}  ({f['path']}){where}" + ("" if f["exists"] else "  — not here")})
+        fields.append({"kind": "select", "id": "trigger", "label": "When:", "value": "realtime", "options": [
+            ("As soon as something changes (watched)", "realtime"), ("Every 15 minutes", "cron-user")]})
+
+        def validate(v: dict) -> str | None:
+            if not any(v.get(f"f-{f['key']}") for f in folders):
+                return "Tick at least one folder."
+            if not re.match(r"^[A-Za-z0-9 _.-]*$", v["base"].strip().strip("/")) or ".." in v["base"]:
+                return "Use letters, digits, spaces, - _ . for the folder name."
+            if not re.match(r"^[A-Za-z0-9._-]+$", v["machine"].strip()) or v["machine"].strip() in (".", ".."):
+                return "Give this computer a name: letters, digits, - _ . (no spaces)."
+            missing = [f["label"] for f in folders if v.get(f"f-{f['key']}") and not f["exists"]]
+            if missing:
+                return f"{', '.join(missing)} doesn't exist on this computer — make it first, or untick it."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            chosen = [f for f in folders if v.get(f"f-{f['key']}")]
+            need = ["rclone"] + (["inotifywait"] if v["trigger"] == "realtime" else ["cron"])
+            if not self.require_dep_ids(need, "My folders everywhere"):
+                return
+            self._everywhere_look(v["hub"], v["base"].strip().strip("/"), chosen, v["trigger"], v["machine"].strip())
+        self.push_screen(FormModal("📁 My folders everywhere", fields, "Next ›", "primary", validate), go)
+
+    def _everywhere_look(self, hub: str, base: str, chosen: list[dict], trigger: str, machine: str = "") -> None:
+        """Step 2 (in the background): is the place already used by another computer (so this one joins) — plain,
+        or encrypted (then this computer needs the SAME encrypted remote, not a new one)? Is this computer's name
+        already taken there?"""
+        self.set_status(f"⏳ Looking at {hub}:{base}…")
+        sub = lambda p: f"{p}/{base}" if base else p          # noqa: E731
+
+        def has(loc: str) -> bool:
+            rc, out = _run_quiet(["rclone", "lsf", "--max-depth", "1", loc], timeout=60)
+            return rc == 0 and bool(out.strip())
+
+        def work() -> None:
+            joining = has(f"{hub}:{base}")
+            c = crypt_for(hub)
+            enc = has(f"{c}:{base}") if c else has(f"{hub}:encrypted")     # (encrypted by a computer set up earlier)
+            taken = any(f["scope"] == "machine" for f in chosen) and has(f"{hub}:{sub('machines')}/{machine}")
+            self.call_from_thread(self._everywhere_protect, hub, base, chosen, trigger, joining, enc, machine, taken)
+        self.run_worker(work, thread=True, group="everywhere")
+
+    def _everywhere_protect(self, hub: str, base: str, chosen: list[dict], trigger: str, joining: bool,
+                            enc: bool = False, machine: str = "", taken: bool = False) -> None:
+        """Step 3: encrypted, trusted or plain — asked once for all the folders."""
+        if taken and not getattr(self, "_everywhere_name_ok", False):
+            def same() -> None:
+                self._everywhere_name_ok = True
+                self._everywhere_protect(hub, base, chosen, trigger, joining, enc, machine, taken)
+            self._menu_fns(f"💻 '{machine}' already has its own folders on {hub} (machines/{machine}). Is that THIS "
+                           "computer (set up before)? If it's another computer with the same name, their Desktop / "
+                           "Downloads would be mixed with this one's — go back and give this one another name.", [
+                               ("✅ Yes, that's this computer", same),
+                               ("✖ Go back — I'll pick another name", self._everywhere)])
+            return
+        self._everywhere_name_ok = False
+
+        def finish(where: str, how: str) -> None:
+            self._everywhere_save(where, base, chosen, trigger, joining, how, machine)
+        c = crypt_for(hub)
+        if enc and c:           # this computer already has the encrypted remote the other computers use
+            finish(c, "encrypted")
+            return
+        if enc:
+            self._menu_fns(
+                f"🔐 {hub} already holds ENCRYPTED folders from another computer. To join them this computer needs the "
+                "same encrypted remote with the SAME two passwords as your first computer (on the next screen choose "
+                "'I'll type my own'). A new encrypted remote with new passwords couldn't read them — and plain copies "
+                "next to them would undo the encryption.", [
+                    ("🔐 Set up the encrypted remote with my passwords…", lambda: self._crypt_setup(
+                        hub, lambda cr: finish(cr, "encrypted"), "Use the SAME two passwords as your other computer.",
+                        on_cancel=lambda: self.set_status("My folders everywhere: nothing was set up."),
+                        typed=True)),
+                    ("✖ Cancel", lambda: self.set_status("My folders everywhere: nothing was set up."))])
+            return
+        if not plain_cloud_remote(hub + ":") or remote_trusted(self.state, hub):
+            finish(hub, "as set up")
+            return
+        own = remote_type(hub) in SELF_HOSTED_TYPES
+        head = (f"📁 Your folders will be kept on {hub} as they are." +
+                (" Is it your own server, or one you trust? Then plain files are fine — and you can open and edit them "
+                 "in its web page and apps, like OneDrive." if own else f" {hub}'s provider can read them."))
+        if joining:
+            head += ("\n(It's already used by another computer with plain files — so this one joins as plain files. "
+                     "To encrypt, every computer would need the same encrypted remote and passwords.)")
+        items = []
+        if not joining:
+            def encrypt() -> None:
+                c = crypt_for(hub)
+                if c:
+                    finish(c, "encrypted")
+                else:
+                    self._crypt_setup(hub, lambda c: finish(c, "encrypted"),
+                                      "For My folders everywhere. On your other computers, make the same encrypted "
+                                      "remote with the SAME two passwords (they're shown next — keep them).",
+                                      on_cancel=lambda: self.set_status("My folders everywhere: nothing was set up."))
+            items.append((f"🔐 Encrypt them on {hub} (you can't open them in its web page then)", encrypt))
+
+        def trust() -> None:
+            self.state.setdefault("remote_trust", {})[hub] = "trusted"
+            save_state(self.state)
+            finish(hub, "trusted")
+        items += [(f"🏠 I trust {hub} — plain files (my own server / I want to edit them in its web page)", trust),
+                  ("Plain files, just for these folders", lambda: finish(hub, "plain")),
+                  ("✖ Cancel", lambda: self.set_status("My folders everywhere: nothing was set up."))]
+        fns = [fn for _l, fn in items]
+        self.push_screen(ActionMenuModal([(lbl, str(i)) for i, (lbl, _f) in enumerate(items)], title=head),
+                         lambda x: fns[int(x)]() if x is not None else
+                         self.set_status("My folders everywhere: nothing was set up."))
+
+    def _everywhere_save(self, hub: str, base: str, chosen: list[dict], trigger: str, joining: bool, how: str,
+                         machine: str = "") -> None:
+        """Step 4: one two-way sync job per folder (each checked like any job you add), then the backup question."""
+        jobs = folders_everywhere_jobs(self.state, hub, base, chosen, machine or socket.gethostname(), trigger)
+        ok_jobs, problems = [], []
+        for j in jobs:
+            why = self._validate_sync_job(j, None)
+            (problems.append(f"• {j['label']}: {why}") if why else ok_jobs.append(j))
+        for n, j in enumerate(ok_jobs):    # one after another (each saves, writes its script, starts its watcher)
+            self.set_timer(0.4 + 1.2 * n, lambda j=j: self._save_sync_job({**j, "_crypt_asked": [hub]}, None))
+        hist = PROVIDER_HISTORY.get(remote_type(hub), "")
+        lines = [f"{'Joining' if joining else 'Setting up'} {len(ok_jobs)} folder(s) on {hub}:{base} ({how}):"]
+        lines += [f"• {j['source']}  ⇄  {j['dest']}" for j in ok_jobs]
+        if problems:
+            lines += ["", "Not set up:"] + problems
+        lines += ["", "Each one's skip list is filled with what's best left out (open the job to see why each line is "
+                      "there). Lock files of open documents, caches and mounted drives aren't synced."]
+        if joining:
+            lines += ["", "Joining: the first run merges both sides. Where the same file differs, the newer one is kept "
+                          "everywhere and the other copy is saved in a dated .backupmanager-kept folder (rclone 1.66 "
+                          "or newer) — nothing is thrown away."]
+        if hist:
+            lines += ["", f"🕘 Old versions: {hist} — that's your undo for mistakes that reach every computer."]
+        log_activity("Sync", f"My folders everywhere: {len(ok_jobs)} folder(s) on {hub}:{base}", how)
+
+        def then() -> None:
+            paths = [j["source"] for j in ok_jobs]
+            if not paths:
+                return
+            self._menu_fns(
+                "🛡 A sync is not a backup: a deletion or a scrambled file reaches every computer." +
+                ("" if hist else f" {hub} doesn't keep old versions by itself.") +
+                "\nBack these folders up too (encrypted, with old versions kept)?",
+                [("🛡 Yes — back them up…", lambda: self._offer_backup_for(paths, "my folders")),
+                 ("Not now", lambda: None)])
+        self.push_screen(ResticSnapshotsModal("📁 My folders everywhere", "\n".join(lines)),
+                         lambda _r=None: self.set_timer(0.5 + 1.2 * len(ok_jobs), then))
 def run_self_test() -> int:
     """Start the app invisibly, open every page, menu and Actions list, and report anything that breaks.
     Changes nothing: no job is run and nothing is saved."""

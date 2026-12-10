@@ -23,7 +23,7 @@ working even if you remove backupmanager.
 |---|---|---|
 | 💾 **Backups** | Saves dated copies of your folders, encrypted, and keeps a sensible history (last 7 days, 4 weeks, 6 months…). Uses restic, Borg, Kopia or plain tar archives. | Every night, copy `~/Documents` and `~/Pictures` to a USB drive *and* to the cloud. |
 | ♻️ **Getting files back** | Browse any backup like a folder, find a file by name across all of them, and put back one file or everything. | "I deleted last week's spreadsheet" → find it, restore it. |
-| ☁️ **Cloud & syncing** | Connects to about 60 cloud and storage services through rclone, and keeps folders in step — one way, both ways, or as soon as something changes. | Keep a laptop folder and a cloud folder identical. |
+| ☁️ **Cloud & syncing** | Connects to about 60 cloud and storage services through rclone, and keeps folders in step — one way, both ways, or as soon as something changes. **Same folders on all your computers**, like OneDrive, through a place you choose. | Keep Documents and Pictures the same on your laptop and desktop. |
 | 📂 **Cloud drives as folders** | Opens a cloud drive or another computer's files as a normal folder on your computer. | Your cloud storage appears under `~/mounts/cloud`. |
 | 📸 **Snapshots** | On ZFS and Btrfs disks, takes instant "photos" of a folder you can roll back to, and can copy them to a second machine. | Undo a bad update in seconds. |
 | 🩺 **Health & alerts** | Watches your disks for early signs of failure, checks backups really can be restored, and sends alerts (Discord, email, ntfy, Gotify, webhooks). | A message on your phone if last night's backup failed. |
@@ -488,6 +488,44 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.129
+
+- **📁 Same folders on all my computers** (Sync page › ≡ Actions): your Documents, Pictures, Videos and Music,
+  kept the same on every computer you use, through one place you choose (Seafile, Nextcloud, OneDrive, Google
+  Drive, your own server…), like OneDrive. Run it on each computer: the first fills the place, the next ones join
+  it, and their first run merges both sides without deleting anything.
+  - It uses your desktop's own folder names (`Dokumente`, `Images`…). Desktop and Downloads are optional and kept
+    **per computer** (`machines/<name>/…`), so one laptop's desktop doesn't land on another's.
+  - Each folder becomes an ordinary two-way sync job that you can edit or remove like any other. Its "Skip these"
+    list starts with what's best left out, each with its reason: drives mounted inside, caches, other jobs'
+    folders, and the lock files of open documents (`~$*.docx`, `.~lock.*#`), which only make conflicts between
+    computers.
+  - **Asked once for all the folders:** 🔐 encrypt, 🏠 "I trust it" (plain files you can edit in its web page), or
+    plain. A place another computer already uses with plain files is joined as it is: encrypting would need the
+    same encrypted remote and passwords on every computer, and the guide says so.
+  - **Old versions:** if the place keeps its own history (Seafile, Nextcloud, OneDrive, Dropbox, Google Drive…),
+    the guide names it as your undo. Either way it ends by offering a backup of the folders. *Why:* a sync is not a
+    backup, because a deletion or a scrambled file reaches every computer.
+- **From review, for every two-way sync job:** a first run, or a rebuilt baseline, settles a file that differs
+  on the two sides by keeping the newer copy. Until now the other copy was simply overwritten. It's now kept in a
+  dated `.backupmanager-kept` folder beside that side (a remote) or with the job's own state (this computer).
+  That's done with rclone's backup-folder options, so it needs rclone 1.66 or newer; older rclone works as
+  before. Existing two-way jobs get this when their scripts are rewritten.
+  Kept copies stay as private as the files were (even for jobs root runs). Absolute paths on a remote stay
+  absolute. Every job skips `.backupmanager-kept` folders, so a job that syncs a parent folder doesn't copy them
+  around.
+- From review, for the guide: the shared folders get the same name on every computer (`Documents`, `Pictures`…),
+  whatever each computer calls them locally, so a German and an English computer meet. You give this computer a
+  name for its own Desktop / Downloads, and you're asked if that name is already used there (fresh installs are
+  often all called `ubuntu`). If the place already holds encrypted folders from another computer, you're asked to
+  set up the encrypted remote with the SAME passwords. A new key, or plain copies next to them, would split or
+  undo them. A chosen folder inside another (Downloads in Documents) is skipped by the outer job.
+- **Fixed (owner's report): the Setup Doctor said a Backrest plan's password file was missing while its backups
+  worked.** Backrest plans keep their passwords in a folder only root may open. When sudo needed your password,
+  the check couldn't look, and reported that as "missing". Now not knowing is said as such ("🔒 not checked: only
+  root may look there"). A file that's really missing, in a folder you may look into, is still ❌. "What this job
+  made" shows the same.
+
 ### 2026.12.10.128
 
 - **When a job with several destinations fails, the log and the alert now say which one, and why, in plain
@@ -568,32 +606,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   folder twice in one place. Jobs that run only by hand, or whose timer is paused, aren't flagged. *Why a warning
   and not a fix:* making Borg wait for its lock would mean rewriting your existing job scripts.
 - Destinations you've switched off don't count as "the same repository".
-
-### 2026.12.10.124
-
-- **A new sync to a cloud remote asks about encryption *before* it's saved.** Before, it asked a moment after
-  saving, so a real-time or scheduled job could already have uploaded plain files while the question said "nothing
-  has been copied yet".
-- **Two-way syncs are asked too** (they weren't). If the folder on the remote already has files, the app doesn't
-  offer an encrypted folder: one would start empty and hide what's there. It tells you instead.
-- **New answer: "🏠 I trust it"**, for your own server or one you want to use like OneDrive (for example Seafile or
-  Nextcloud, editing files in its web page). It's remembered for that remote: no more questions, the security check
-  stops flagging plain files there, and the remotes table shows 🏠 (encrypted remotes show 🔐). Self-hosted kinds
-  (Seafile, WebDAV, SFTP, SMB, FTP) are asked "your own server?"; public clouds are told the provider can read the
-  files.
-- **The question says what encryption costs:** you can't open, edit or share the files in the provider's web
-  page or app, and it can't search or preview them. Lose the encryption password and nobody can read them (it's on
-  the printable password page). *Why the choice stays yours:* for a trusted server, plain files are what make the
-  "edit anywhere" experience work. Encrypting them there would take that away without making them safer.
-- From review: the question now comes before every other check when saving. That means a root job's "writes in
-  folders others control" warning and the "saved as manual, install what's missing" note each appear once. A job
-  with several cloud destinations is asked about each one. After switching to an encrypted folder, the job is
-  checked again, since another job may already use that place. Cancelling (including Escape, or cancelling the
-  encrypted-folder setup) says the job wasn't saved, instead of dropping it silently.
-- Encrypting an existing job (from the security check) now says that the files already copied stay there,
-  unencrypted, until you delete them.
-- Fixed: the remote-type lookup had two versions, and the one in use ignored a path (`seafile:Library/x`). That
-  meant creating a folder inside a Seafile library never used its library workaround.
 <!-- recent-changes:end -->
 
 ## License

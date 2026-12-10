@@ -1002,9 +1002,13 @@ def doctor_checks(state: dict) -> list[dict]:
     def add(sev, kind, job, problem, fix, action=""):
         out.append({"sev": sev, "job": job_title(kind, job), "problem": problem, "fix": fix, "kind": kind,
                     "ref": job, "action": action})
+    unchecked = []
     for kind, job in all_jobs(state):
         a = job_artifacts(state, kind, job)
         for x in a["files"]:
+            if x["exists"] is None:          # only root may look, and sudo needs your password: not "missing"
+                unchecked.append((kind, job))
+                continue
             if "pre-backup" in x["what"] and not x["exists"]:
                 continue
             if not x["exists"]:
@@ -1120,6 +1124,13 @@ def doctor_checks(state: dict) -> list[dict]:
         if rc == 0 and t.strip() and t.strip() != br_script(j).strip():
             add("⚠️", "backrest", j, "its script was written by an older version (newer ones fix things, e.g. "
                 "excludes on destinations that read the real folders)", "Rewrite it with this version", "regen")
+    seen = set()
+    for kind, job in unchecked:
+        if id(job) not in seen:
+            seen.add(id(job))
+            add("🔒", kind, job, "its root-only files (password, script) weren't checked: only root may look in their "
+                "folder, and sudo would need your password", "Fine if its runs succeed — to check them too, open the "
+                "Doctor after a sudo action (or run sudo -v first)", "")
     return out
 
 

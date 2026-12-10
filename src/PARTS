@@ -83,6 +83,7 @@ app/32_copy_hardening_rest.py	    # --- One-off "Copy Files" (rclone copy) ---
 app/33_virtual_machines.py	    # ----- 🖥 virtual machines -----
 app/34_changed_files.py	    # ----- 🗂 changed files: originals & earlier versions -----
 app/35_locations_markers.py	    # ----- 📍 choose where a backup goes (point and click) -----
+app/36_folders_everywhere.py	    # ----- 📁 my folders everywhere: the same home folders on every computer, through one place -----
 main.py	def run_self_test() -> int:
 
 # Built modules: the pieces after '@module <name> <what it is>' go into modules/<name>.py (lib/ pieces first,

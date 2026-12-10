@@ -488,6 +488,16 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.149
+
+**A new ZFS pool or Btrfs filesystem is one form**: pick the layout (single disk, mirror, RAID-Z1 / Z2 / Z3, stripe;
+Btrfs single / RAID1 / RAID1C3 / RAID10) and tick its disks on the same screen. The number ticked must fit the layout
+— RAID-Z1 needs 3 disks, Z2 4, Z3 5, a mirror 2, a single disk exactly 1 — and it says so before anything is erased.
+Only free disks are listed (nothing mounted or holding the system); a protected one only when you started from it,
+with the override. It replaces the two-step "pick a disk, then more devices?" (which is where the "Tick at least
+one" dead end was). Opens the same from the ZFS / Btrfs pages, the Disks page button, and Enter on a disk (that disk
+comes ticked).
+
 ### 2026.12.10.148
 
 - **A one-disk ZFS pool (or Btrfs filesystem) can be made again when other disks are free.** The "More devices for
@@ -552,40 +562,6 @@ Partitions, snapshots on their own page, the scrub on Disk Health, replication u
 Why shortcuts rather than moving things: each feature still lives in one place (one version of the code to keep safe);
 the other pages just jump there, already on the right pool or dataset. Disk Health stays its own page (SMART is for
 every disk) and replication stays a backup tool (it sends to another machine) — both reachable from the pool now.
-
-### 2026.12.10.144
-
-Fixes from the 12th full review (five reviewers, one area each, real restic / Borg / rclone / tar runs).
-
-- **Security — the monthly scrub could be made to run a fake program as root.** It looked up `zpool` / `btrfs` in *your*
-  program path, so something running as you could put a fake one in `~/.local/bin` and root would run it. Now root only
-  takes them from root-owned system folders.
-- **A paused sync that you edited kept its old script**: ▶ Sync now still synced the old place (in its old mode).
-  Pausing now still writes the script with the current settings; only what starts it is taken away.
-- **"Keep all" (-1) stopped restic from ever pruning**: restic 0.16+ refuses -1 and wants "unlimited". The script now
-  says it the way your restic understands (the retention preview too); Kopia gets a very large number.
-- **A WireGuard change that failed could leave the tunnel down** (a server's devices, or SSH through it, cut off). It
-  now puts the old settings back *and* starts the tunnel again, and says plainly if it couldn't. With "Everything"
-  routing, a new server name that can't be looked up is refused instead of making a tunnel that swallows itself.
-  Re-issuing a device keeps how it routed.
-- **Two-way first runs on a remote whose parent folder isn't writable (or a whole bucket)** failed every time: the
-  folder for kept copies couldn't be made. It now goes ahead without it and says so in the log.
-- **tar**: one unreadable file failed the whole archive and blamed the destination. Now the archive is made and the
-  file is named as unreadable, like restic and Borg do.
-- **A symlinked backup folder with a network drive inside**: the log said the drive was left out but it was backed
-  up. The drive is now named the way the backup walks it, so it really is left out.
-- **Doctor**: no longer says "the next run should pass" when a newer run stopped early (a missing source drive).
-- **Uptime monitor**: a certificate warning that reached nobody is sent again next time.
-- **VMs**: starting, resuming or stopping a VM while a backup is working on it asks first in every backup mode
-  (it only noticed the snapshot mode before).
-- **Snapshot rotation**: a change that keeps fewer asks for a typed "I agree" (it deletes snapshots for good).
-- **ZFS**: deleting a volume that's a VM's disk lists that VM; raising quota and reservation together works; the
-  replace dialog reads mirrors with a disk being replaced correctly.
-- Smaller: Backrest alerts hide passwords inside addresses; WireGuard only ever deletes old key files inside
-  /etc/wireguard; skip lines may contain "#" in a name (a note needs a space after it); more "skip everything"
-  patterns are refused; SSH user / address can't start with "-".
-
-Not changed, on purpose: Kopia's first-run ignore cleanup (Kopia is still untested here — next time it's installed).
 <!-- recent-changes:end -->
 
 ## License

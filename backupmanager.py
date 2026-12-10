@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.148"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.149"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -26182,9 +26182,8 @@ class JobChecklistModal(ModalScreen[list[str] | None]):
 
     def __init__(self, title: str, items: list[tuple[str, str]], preselected: set[str] | None = None,
                  hint: str = "Tick the jobs to run — they run one after another, each in the progress window.",
-                 ok_label: str = "▶ Run Selected", all_label: str | None = "▶▶ Run All", allow_empty: bool = False):
+                 ok_label: str = "▶ Run Selected", all_label: str | None = "▶▶ Run All"):
         super().__init__()
-        self.allow_empty = allow_empty      # (nothing ticked is a valid answer: "just the one I started with")
         self.title_text = title
         self.items = items
         self.pre = preselected or set()
@@ -26219,7 +26218,7 @@ class JobChecklistModal(ModalScreen[list[str] | None]):
             self.dismiss([k for _l, k in self.items])
         else:
             chosen = [self.items[i][1] for i, cb in enumerate(self.query(Checkbox)) if cb.value]
-            if not chosen and not self.allow_empty:
+            if not chosen:
                 self.app.notify("Tick at least one.", severity="warning")
                 return
             self.dismiss(chosen)
@@ -47992,9 +47991,9 @@ class BackupManagerApp(App):
             "btn-disk-guided": ("🧭 Guided partitioning — which disk?", whole, self._disk_guided),
             "btn-disk-usb": ("💿 Write the bootable image to which USB drive?", is_usb_drive, self._disk_bootable),
             "btn-disk-nuke": ("☢ Which drive should be zeroed?", anyd, self._disk_nuke),
-            "btn-disk-zpool": ("🗄 Create the ZFS pool on which disk (more can be added next)?",
+            "btn-disk-zpool": ("🗄 Create a ZFS pool",
                                lambda x: anyd(x) and not (whole(x) and x["children"]), self._disk_zfs_pool),
-            "btn-disk-mkbtrfs": ("🌳 Create the Btrfs filesystem on which device (more can be added next)?",
+            "btn-disk-mkbtrfs": ("🌳 Create a Btrfs filesystem",
                                  lambda x: anyd(x) and not (whole(x) and x["children"]), self._disk_btrfs_new),
         }
 
@@ -48030,6 +48029,9 @@ class BackupManagerApp(App):
             return False
         if bid == "btn-disk-refresh":
             self.refresh_disks_page()
+            return True
+        if bid in ("btn-disk-zpool", "btn-disk-mkbtrfs"):      # one form: the layout and its disks together
+            self._storage_new("zfs" if bid == "btn-disk-zpool" else "btrfs")
             return True
         act = self._disk_actions().get(bid)
         if act:
@@ -48108,74 +48110,138 @@ class BackupManagerApp(App):
             if not prot:
                 it.append(("☢ NUKE — zero all of it…", lambda: self._disk_nuke(d)))
         return it
-
-    def _disk_extra_devices(self, d: dict, title: str, then, min_n: int = 0) -> None:
-        """Tick more whole disks / partitions to use together with d (only free, unprotected ones)."""
-        rows = getattr(self, "disk_rows", [])
-        prot = getattr(self, "disk_protected", {})
-        free = [x for x in rows if x["path"] != d["path"] and x["type"] in ("disk", "zvol", "part")
-                and not (x["type"] in ("disk", "zvol") and x["children"]) and x.get("parent") != d["path"]
-                and x["path"] != d.get("parent") and not device_guard(x, rows, prot)[0] and not device_guard(x, rows, prot)[1]]
-        if not free:
-            then([])
-            return
-        self.push_screen(JobChecklistModal(title, [(self._disk_label(x), x["path"]) for x in free], set(),
-                                           "Tick the other devices to use too (everything on them is erased). "
-                                           "Leave all unticked to use just this one.", "Next ›", None,
-                                           allow_empty=True),
-                         lambda ch: then([x for x in free if x["path"] in (ch or [])]) if ch is not None else None)
-
     # ----- ZFS -----
-    def _disk_zfs_pool(self, d: dict) -> None:
-        if not self.require_dep_ids(["zfs", "sudo"], "Create a ZFS pool"):
+    # layouts: (label, value, fewest disks, most disks or None)
+    ZFS_LAYOUTS = [("Single disk — no redundancy (a failed disk loses the pool)", "single", 1, 1),
+                   ("Mirror — every disk a full copy (survives all but one failing)", "mirror", 2, None),
+                   ("RAID-Z1 — survives 1 failed disk (3+ disks)", "raidz1", 3, None),
+                   ("RAID-Z2 — survives 2 failed disks (4+ disks)", "raidz2", 4, None),
+                   ("RAID-Z3 — survives 3 failed disks (5+ disks)", "raidz3", 5, None),
+                   ("Stripe — all the space, NO redundancy (any failed disk loses everything)", "stripe", 2, None)]
+    BTRFS_LAYOUTS = [("single — all the space, no redundancy", "single", 1, None),
+                     ("RAID1 — two copies of everything (survives 1 failed disk; 2+ disks)", "raid1", 2, None),
+                     ("RAID1C3 — three copies (survives 2 failed disks; 3+ disks)", "raid1c3", 3, None),
+                     ("RAID10 — striped mirrors (survives 1 failed disk; 4+ disks)", "raid10", 4, None)]
+
+    def _disk_zfs_pool(self, d: dict | None = None) -> None:
+        self._storage_new("zfs", d)
+
+    def _disk_btrfs_new(self, d: dict | None = None) -> None:
+        self._storage_new("btrfs", d)
+
+    def _storage_new(self, kind: str, start: dict | None = None) -> None:
+        """One form for a new ZFS pool / Btrfs filesystem: the layout (RAID level) and the disks together; the
+        number of disks ticked must fit the layout. Only free devices are listed (nothing mounted, nothing in use);
+        a protected one only when you started from it (then it needs the override)."""
+        if not self.require_dep_ids([kind, "sudo"], "Create a ZFS pool" if kind == "zfs" else
+                                    "Create a Btrfs filesystem"):
             return
 
-        def with_extra(extra: list[dict]) -> None:
-            devs = [d] + extra
-            n = len(devs)
-            layouts = [("Single disk — no redundancy", "single")] if n == 1 else \
-                [("Stripe — all space, no redundancy (one failed disk loses everything)", "stripe")]
-            if n >= 2:
-                layouts.insert(0, (f"Mirror — {n} copies, survives {n - 1} failed disk(s)", "mirror"))
-            if n >= 3:
-                layouts.append(("RAID-Z1 — survives 1 failed disk", "raidz1"))
-            if n >= 4:
-                layouts.append(("RAID-Z2 — survives 2 failed disks", "raidz2"))
-            if n >= 5:
-                layouts.append(("RAID-Z3 — survives 3 failed disks", "raidz3"))
-            weak = [x for x in devs if x.get("stable_kind") in ("by-path", "kernel")]
-            fields = [
-                {"kind": "note", "value": "The pool will use these names (they don't change when disks are added or "
-                                          "reordered, unlike /dev/sdb or /dev/vdb):\n" +
-                                          "\n".join(f"  {x['stable']}  ({x['path']})" for x in devs)},
-                *([{"kind": "note", "value": "[yellow]⚠️ " + ", ".join(x["path"] for x in weak) + " has no serial "
-                                             "number (usual for virtual disks), so " + (
-                    "it's named by the port / slot it's on — stable as long as it stays there." if all(
-                        x["stable_kind"] == "by-path" for x in weak) else "no stable name exists; the kernel name is "
-                    "used.") + " ZFS still finds its disks by their own labels if names change — this only "
-                    "affects how they're shown. For a VM: give each virtual disk a serial number (libvirt: "
-                    "<serial>…</serial>) and it gets a /dev/disk/by-id name.[/yellow]"}] if weak else []),
+        def show(rows: list[dict], prot: dict) -> None:
+            def busy(x: dict) -> bool:
+                return bool(x["mounts"]) or any(y["mounts"] for y in rows if y.get("parent") == x["path"])
+            cands = []
+            for x in rows:
+                if x["type"] not in ("disk", "zvol", "part") or (x["type"] in ("disk", "zvol") and x["children"]):
+                    continue
+                if busy(x):
+                    continue
+                block, warn = device_guard(x, rows, prot)
+                if block:
+                    continue
+                cands.append((x, warn))             # (a protected one is listed with 🛡: ticking it needs the override)
+            if start and not any(x["path"] == start["path"] for x, _w in cands):
+                block, _w = device_guard(start, rows, prot)
+                self._show_text("Can't use that device", block or f"{start['path']} is in use (mounted), or has "
+                                "partitions now — refresh 💽 Disks & Partitions and pick it again.")
+                return
+            if not cands:
+                self._show_text("No free disks", "No device is free for this: every disk is mounted, in use or "
+                                "holds the system. Add a disk, or free one on 💽 Disks & Partitions.")
+                return
+            self._storage_new_form(kind, start, cands)
+        self._disks_worker(show)       # always fresh: nothing stale is offered
+
+    def _storage_new_form(self, kind: str, start: dict | None, cands: list) -> None:
+        zfs = kind == "zfs"
+        layouts = self.ZFS_LAYOUTS if zfs else self.BTRFS_LAYOUTS
+        protected = [(x, w) for x, w in cands if w]
+        weak = [x for x, _w in cands if x.get("stable_kind") in ("by-path", "kernel")]
+
+        def dev_label(x: dict) -> str:
+            return (f"{x['path'].rsplit('/', 1)[-1]} — {human_size(x['size'])} {x['type']}"
+                    + (f" · {x['model']}" if x["model"] else "") + (f" · {x['fstype']}" if x["fstype"] else "")
+                    + (" · 🛡" if any(w and y is x for y, w in cands) else ""))[:70]
+        fields: list[dict] = [
+            {"kind": "note", "value": "[bold red]Erases everything on the disks you tick.[/bold red] Pick the "
+                                      "layout, then tick its disks — "
+                                      + ("1 for a single disk, 2+ for a mirror, 3+ / 4+ / 5+ for RAID-Z1 / Z2 / Z3."
+                                         if zfs else "2+ for RAID1, 3+ for RAID1C3, 4+ for RAID10.")},
+            {"kind": "select", "id": "layout", "label": "Layout:", "options": [(l, v) for l, v, _a, _b in layouts],
+             "value": "single" if not zfs or start or len(cands) < 2 else "mirror"},
+            {"kind": "note", "value": "Disks (only free ones are listed; the pool uses their stable names):"},
+        ]
+        fields += [{"kind": "checkbox", "id": f"d{i}", "label": dev_label(x),
+                    "value": bool(start and x["path"] == start["path"])} for i, (x, _w) in enumerate(cands)]
+        if weak:
+            fields.append({"kind": "note", "value": "[yellow]⚠️ " + ", ".join(x["path"].rsplit("/", 1)[-1]
+                                                                             for x in weak) +
+                           ": no serial number (usual for virtual disks) — named by the port / slot it's on. "
+                           + ("ZFS still finds its disks by their own labels. " if zfs else "") +
+                           "For a VM: give each virtual disk a serial number (libvirt: <serial>…</serial>).[/yellow]"})
+        if zfs:
+            fields += [
                 {"kind": "input", "id": "name", "label": "Pool name:", "value": "tank"},
-                {"kind": "select", "id": "layout", "label": "Layout:", "options": layouts, "value": layouts[0][1]},
                 {"kind": "input", "id": "mp", "label": "Mount it at (blank = /<pool name>):", "value": ""},
                 {"kind": "select", "id": "comp", "label": "Compression:", "value": "lz4", "options": [
                     ("lz4 — fast, recommended", "lz4"), ("zstd — smaller, a bit more CPU", "zstd"), ("off", "off")]},
                 {"kind": "checkbox", "id": "enc", "value": False,
-                 "label": "Encrypt it (passphrase typed in the terminal; needed after every reboot)"},
-            ]
+                 "label": "Encrypt it (passphrase typed in the terminal; needed after every reboot)"}]
+        else:
+            fields += [
+                {"kind": "input", "id": "label", "label": "Label:", "value": "data"},
+                {"kind": "checkbox", "id": "mount", "value": True, "label": "Then add it to fstab and mount it"},
+                {"kind": "note", "value": "[dim]Metadata is always kept twice (on two disks when there are two or "
+                                          "more). RAID5/6 isn't offered — it's still not safe on Btrfs.[/dim]"}]
+        if protected:
+            fields += [{"kind": "note", "value": "[bold red]🛡 PROTECTED: " + "; ".join(
+                           f"{x['path'].rsplit('/', 1)[-1]}: {w}" for x, w in protected) + ".[/bold red] Ticking one "
+                           "can make this computer unbootable or destroy your files."},
+                       {"kind": "checkbox", "id": "override", "value": False,
+                        "label": "Override the protection — I have a backup and accept the risk"}]
 
-            def check(v: dict) -> str | None:
+        def picked(v: dict) -> list[dict]:
+            return [x for i, (x, _w) in enumerate(cands) if v.get(f"d{i}")]
+
+        def validate(v: dict) -> str | None:
+            devs = picked(v)
+            lay = next(x for x in layouts if x[1] == v["layout"])
+            label, _val, lo, hi = lay
+            if len(devs) < lo:
+                return f"{label.split(' —')[0]} needs at least {lo} disk{'s' if lo > 1 else ''} — {len(devs)} ticked."
+            if hi and len(devs) > hi:
+                return (f"{label.split(' —')[0]} is one disk — {len(devs)} ticked. Pick Mirror / RAID-Z for several "
+                        "(or Stripe, with no redundancy)." if zfs else f"Tick at most {hi}.")
+            if any(w for x, w in cands if w and x in devs) and not v.get("override"):
+                return "A protected device is ticked — tick the override box if you really mean it."
+            if zfs:
                 if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,60}", v["name"]) or \
                         v["name"] in ("mirror", "raidz", "raidz1", "raidz2", "raidz3", "spare", "log", "cache"):
                     return "Pool name: start with a letter; letters, digits, _ . : - (not mirror / raidz / spare…)."
                 if v["mp"].strip() and not v["mp"].strip().startswith("/"):
                     return "The mount point must start with /."
-                return None
+            parents = {x["path"]: x.get("parent") for x in devs}
+            if any(p in parents for p in parents.values() if p):
+                return "A disk and one of its own partitions are both ticked — pick one of them."
+            return None
 
-            def go(v: dict) -> None:
-                if not self._prime_sudo():
-                    return
-                paths = [x["stable"] for x in devs]
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            devs = picked(v)
+            n = len(devs)
+            wipe = [["sudo", "wipefs", "-a", x["path"]] for x in devs]
+            if zfs:
                 cmd = ["sudo", "zpool", "create", "-f", "-o", "ashift=12", "-O", f"compression={v['comp']}",
                        "-O", "atime=off", "-O", "xattr=sa", "-O", "acltype=posixacl"]
                 if v["enc"]:
@@ -48185,20 +48251,32 @@ class BackupManagerApp(App):
                 cmd.append(v["name"])
                 if v["layout"] not in ("single", "stripe"):
                     cmd.append(v["layout"])
-                cmd += paths
-                steps = [["sudo", "wipefs", "-a", x["path"]] for x in devs] + [cmd]
-                ok = self._run_terminal_steps(steps, f"Creating ZFS pool '{v['name']}' ({v['layout']}) on "
-                                                     f"{len(devs)} device(s).")
+                cmd += [x["stable"] for x in devs]
+                ok = self._run_terminal_steps(wipe + [cmd], f"Creating ZFS pool '{v['name']}' ({v['layout']}) on "
+                                                            f"{n} disk(s).")
                 self.set_status(f"✅ ZFS pool {v['name']} created." if ok else "⚠️ Stopped — see the terminal output.")
                 self.refresh_disks_page()
+                try:
+                    self.refresh_zfs_tables()
+                except Exception:  # noqa: BLE001
+                    pass
+            else:
+                meta = "raid1" if n >= 2 else "dup"
+                cmd = ["sudo", "mkfs.btrfs", "-f", "-L", v["label"].strip()[:255] or "data", "-d", v["layout"],
+                       "-m", meta] + [x["path"] for x in devs]
+                ok = self._run_terminal_steps(wipe + [cmd], f"Creating a Btrfs filesystem ({v['layout']}) on {n} "
+                                                            "disk(s).")
+                self.set_status("✅ Btrfs filesystem created." if ok else "⚠️ Stopped — see the terminal output.")
+                first = devs[0]
+                self._disk_after(first.get("parent") or first["path"], ok and v["mount"], first["path"])
 
-            self._disk_guarded(d, "🗄 Create a ZFS pool", "[bold red]Erases everything on "
-                               + ("these devices" if n > 1 else "this device") + "[/bold red] and makes a ZFS pool. "
-                               "One disk is fine (no redundancy: a failed disk loses the pool — scrubs still find "
-                               "damage); 2+ make a mirror, 3+ / 4+ / 5+ RAID-Z1 / Z2 / Z3.",
-                               fields, "Erase & Create Pool", go, validate_extra=check)
-
-        self._disk_extra_devices(d, "🗄 More devices for this pool? (for a mirror or RAID-Z)", with_extra)
+        def footer(v: dict) -> str:       # (the "I agree" window names exactly what's erased)
+            return "ERASES: " + ", ".join(f"{x['path']} = {x['stable']} ({human_size(x['size'])})"
+                                          + (" 🛡 PROTECTED" if w else "") for i, (x, w) in enumerate(cands)
+                                          if v.get(f"d{i}"))
+        self.push_screen(FormModal("🗄 New ZFS pool" if zfs else "🌳 New Btrfs filesystem", fields,
+                                   "Erase & Create Pool" if zfs else "Erase & Create", "error", validate,
+                                   agree_footer=footer), go)
 
     def _disk_zfs_attach(self, d: dict) -> None:
         if not self.require_dep_ids(["zfs", "sudo"], "ZFS mirror") or not self._prime_sudo():
@@ -48235,46 +48313,6 @@ class BackupManagerApp(App):
                            "[/bold red] and makes it a mirror of a device already in a pool.", extra, "Erase & Attach", go)
 
     # ----- Btrfs -----
-    def _disk_btrfs_new(self, d: dict) -> None:
-        if not self.require_dep_ids(["btrfs", "sudo"], "Create a Btrfs filesystem"):
-            return
-
-        def with_extra(extra: list[dict]) -> None:
-            devs = [d] + extra
-            n = len(devs)
-            profs = [("single — all space, no redundancy", "single")]
-            if n >= 2:
-                profs.insert(0, ("RAID1 — two copies of everything (survives 1 failed disk)", "raid1"))
-            if n >= 3:
-                profs.append(("RAID1C3 — three copies (survives 2 failed disks)", "raid1c3"))
-            if n >= 4:
-                profs.append(("RAID10 — striped mirrors", "raid10"))
-            fields = [
-                {"kind": "note", "value": "Devices: " + ", ".join(x["stable"].rsplit("/", 1)[-1] for x in devs)},
-                {"kind": "input", "id": "label", "label": "Label:", "value": "data"},
-                {"kind": "select", "id": "prof", "label": "Data layout:", "options": profs, "value": profs[0][1]},
-                {"kind": "checkbox", "id": "mount", "value": True, "label": "Then add it to fstab and mount it"},
-                {"kind": "note", "value": "[dim]Metadata is always kept twice (on two disks when there are two or "
-                                          "more). RAID5/6 isn't offered — it's still not safe on Btrfs.[/dim]"},
-            ]
-
-            def go(v: dict) -> None:
-                if not self._prime_sudo():
-                    return
-                meta = "raid1" if n >= 2 else "dup"
-                steps = [["sudo", "wipefs", "-a", x["path"]] for x in devs] + [
-                    ["sudo", "mkfs.btrfs", "-f", "-L", v["label"].strip()[:255] or "data", "-d", v["prof"],
-                     "-m", meta] + [x["path"] for x in devs]]
-                ok = self._run_terminal_steps(steps, f"Creating a Btrfs filesystem ({v['prof']}) on {n} device(s).")
-                self.set_status("✅ Btrfs filesystem created." if ok else "⚠️ Stopped — see the terminal output.")
-                self._disk_after(d.get("parent") or d["path"], ok and v["mount"], d["path"])
-
-            self._disk_guarded(d, "🌳 Create a Btrfs filesystem", "[bold red]Erases everything on "
-                               + ("these devices" if n > 1 else "this device") + "[/bold red].", fields,
-                               "Erase & Create", go)
-
-        self._disk_extra_devices(d, "🌳 More devices for this filesystem? (for RAID1)", with_extra)
-
     def _disk_btrfs_add(self, d: dict) -> None:
         if not self.require_dep_ids(["btrfs", "sudo"], "Add to Btrfs"):
             return
@@ -54602,7 +54640,7 @@ class BackupManagerApp(App):
 
         # --- ZFS MANAGER ---
         elif bid in ("btn-zfs-newpool", "btn-btrfs-newfs"):      # (the same guided steps as on Disks & Partitions)
-            self._disk_pick(*self._disk_actions()["btn-disk-zpool" if bid == "btn-zfs-newpool" else "btn-disk-mkbtrfs"])
+            self._storage_new("zfs" if bid == "btn-zfs-newpool" else "btrfs")
 
         elif bid in ("btn-zfs-pstatus", "btn-zfs-pexport", "btn-zfs-pimport"):
             if not shutil.which("zpool"):

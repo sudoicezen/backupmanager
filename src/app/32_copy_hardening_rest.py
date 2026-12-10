@@ -1757,7 +1757,7 @@
 
         # --- ZFS MANAGER ---
         elif bid in ("btn-zfs-newpool", "btn-btrfs-newfs"):      # (the same guided steps as on Disks & Partitions)
-            self._disk_pick(*self._disk_actions()["btn-disk-zpool" if bid == "btn-zfs-newpool" else "btn-disk-mkbtrfs"])
+            self._storage_new("zfs" if bid == "btn-zfs-newpool" else "btrfs")
 
         elif bid in ("btn-zfs-pstatus", "btn-zfs-pexport", "btn-zfs-pimport"):
             if not shutil.which("zpool"):

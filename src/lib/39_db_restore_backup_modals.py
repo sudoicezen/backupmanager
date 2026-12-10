@@ -540,9 +540,8 @@ class JobChecklistModal(ModalScreen[list[str] | None]):
 
     def __init__(self, title: str, items: list[tuple[str, str]], preselected: set[str] | None = None,
                  hint: str = "Tick the jobs to run — they run one after another, each in the progress window.",
-                 ok_label: str = "▶ Run Selected", all_label: str | None = "▶▶ Run All", allow_empty: bool = False):
+                 ok_label: str = "▶ Run Selected", all_label: str | None = "▶▶ Run All"):
         super().__init__()
-        self.allow_empty = allow_empty      # (nothing ticked is a valid answer: "just the one I started with")
         self.title_text = title
         self.items = items
         self.pre = preselected or set()
@@ -577,7 +576,7 @@ class JobChecklistModal(ModalScreen[list[str] | None]):
             self.dismiss([k for _l, k in self.items])
         else:
             chosen = [self.items[i][1] for i, cb in enumerate(self.query(Checkbox)) if cb.value]
-            if not chosen and not self.allow_empty:
+            if not chosen:
                 self.app.notify("Tick at least one.", severity="warning")
                 return
             self.dismiss(chosen)

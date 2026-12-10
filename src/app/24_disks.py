@@ -678,9 +678,9 @@
             "btn-disk-guided": ("🧭 Guided partitioning — which disk?", whole, self._disk_guided),
             "btn-disk-usb": ("💿 Write the bootable image to which USB drive?", is_usb_drive, self._disk_bootable),
             "btn-disk-nuke": ("☢ Which drive should be zeroed?", anyd, self._disk_nuke),
-            "btn-disk-zpool": ("🗄 Create the ZFS pool on which disk (more can be added next)?",
+            "btn-disk-zpool": ("🗄 Create a ZFS pool",
                                lambda x: anyd(x) and not (whole(x) and x["children"]), self._disk_zfs_pool),
-            "btn-disk-mkbtrfs": ("🌳 Create the Btrfs filesystem on which device (more can be added next)?",
+            "btn-disk-mkbtrfs": ("🌳 Create a Btrfs filesystem",
                                  lambda x: anyd(x) and not (whole(x) and x["children"]), self._disk_btrfs_new),
         }
 
@@ -716,6 +716,9 @@
             return False
         if bid == "btn-disk-refresh":
             self.refresh_disks_page()
+            return True
+        if bid in ("btn-disk-zpool", "btn-disk-mkbtrfs"):      # one form: the layout and its disks together
+            self._storage_new("zfs" if bid == "btn-disk-zpool" else "btrfs")
             return True
         act = self._disk_actions().get(bid)
         if act:
@@ -794,20 +797,3 @@
             if not prot:
                 it.append(("☢ NUKE — zero all of it…", lambda: self._disk_nuke(d)))
         return it
-
-    def _disk_extra_devices(self, d: dict, title: str, then, min_n: int = 0) -> None:
-        """Tick more whole disks / partitions to use together with d (only free, unprotected ones)."""
-        rows = getattr(self, "disk_rows", [])
-        prot = getattr(self, "disk_protected", {})
-        free = [x for x in rows if x["path"] != d["path"] and x["type"] in ("disk", "zvol", "part")
-                and not (x["type"] in ("disk", "zvol") and x["children"]) and x.get("parent") != d["path"]
-                and x["path"] != d.get("parent") and not device_guard(x, rows, prot)[0] and not device_guard(x, rows, prot)[1]]
-        if not free:
-            then([])
-            return
-        self.push_screen(JobChecklistModal(title, [(self._disk_label(x), x["path"]) for x in free], set(),
-                                           "Tick the other devices to use too (everything on them is erased). "
-                                           "Leave all unticked to use just this one.", "Next ›", None,
-                                           allow_empty=True),
-                         lambda ch: then([x for x in free if x["path"] in (ch or [])]) if ch is not None else None)
-

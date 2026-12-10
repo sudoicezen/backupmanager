@@ -1076,20 +1076,44 @@ async def test_zpool_destroy_and_stable_names(bm, monkeypatch):
         assert "already uses stable names" in results[-1]
 
 
-async def test_single_disk_pool_extra_step(bm):
-    """2026.12.10.148: 'More devices for this pool?' — leaving everything unticked means just this one disk (it said
-    'Tick at least one.' and wouldn't go on, so a one-disk pool couldn't be made when other disks were free)."""
+async def test_new_pool_one_form(bm, monkeypatch):
+    """2026.12.10.149: a new ZFS pool / Btrfs filesystem is one form — the layout and the disks together; the number
+    ticked must fit the layout (single = 1, mirror 2+, RAID-Z1 3+, Z2 4+, Z3 5+; Btrfs RAID1 2+ …). Only free disks
+    are listed; the pool gets their stable names."""
+    def dev(name, **k):
+        return {"path": f"/dev/{name}", "name": name, "type": "disk", "fstype": "", "children": [], "mounts": [],
+                "parent": "", "size": 10 ** 10, "model": "", "label": "", "uuid": "", "tran": "", "removable": False,
+                "stable": f"/dev/disk/by-id/ata-{name}", "stable_kind": "by-id", **k}
+    rows = [dev("sdb"), dev("sdc"), dev("sdd"), dev("sda", children=["/dev/sda1"]),
+            dev("sda1", type="part", parent="/dev/sda", mounts=["/"], fstype="ext4")]
     app = bm.BackupManagerApp()
     async with app.run_test(size=(180, 55)) as pilot:
         await pilot.pause(0.3)
         await close_popups(app, pilot)
-        got = []
-        app.push_screen(bm.JobChecklistModal("More?", [("sdb", "/dev/sdb")], set(), "hint", "Next ›", None,
-                                             allow_empty=True), lambda r: got.append(r))
-        await pilot.pause(0.2)
-        await pilot.click("#jc-run")
-        await pilot.pause(0.2)
-        assert got == [[]]
+        app.require_dep_ids = lambda *a, **k: True
+        app._disks_worker = lambda then: then(rows, {"/dev/sda1": "the system"})
+        got = {}
+        app.push_screen = lambda screen, cb=None: got.update(screen=screen, cb=cb)
+        app._storage_new("zfs", rows[1])
+        form = got["screen"]
+        boxes = [f for f in form.fields if f["kind"] == "checkbox" and f["id"].startswith("d")]
+        assert [b["label"].split(" ")[0] for b in boxes] == ["sdb", "sdc", "sdd"]      # (the system disk isn't listed)
+        assert [b["value"] for b in boxes] == [False, True, False]                       # (started from sdc)
+        base = {"name": "tank", "mp": "", "comp": "lz4", "enc": False}
+        assert form.validate({**base, "layout": "single", "d1": True}) is None
+        assert form.agree_footer({"d1": True}).startswith("ERASES: /dev/sdc = /dev/disk/by-id/ata-sdc")
+        assert "needs at least 3" in form.validate({**base, "layout": "raidz1", "d0": True, "d1": True})
+        assert "one disk" in form.validate({**base, "layout": "single", "d0": True, "d1": True})
+        assert form.validate({**base, "layout": "raidz1", "d0": True, "d1": True, "d2": True}) is None
+        ran = []
+        app._prime_sudo = lambda *a, **k: True
+        app._run_terminal_steps = lambda steps, intro="": ran.append(steps) or True
+        app.refresh_disks_page = lambda: None
+        got["cb"]({**base, "layout": "raidz1", "d0": True, "d1": True, "d2": True})
+        assert ran[0][-1][-4:] == ["raidz1", "/dev/disk/by-id/ata-sdb", "/dev/disk/by-id/ata-sdc",
+                                   "/dev/disk/by-id/ata-sdd"]
+        app._storage_new("btrfs")
+        assert "needs at least 2" in got["screen"].validate({"layout": "raid1", "d0": True, "label": "x", "mount": False})
 
 
 def test_crypt_helpers_and_restore_sources(tmp_path):

@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.152"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.153"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -370,7 +370,8 @@ MENU_GROUPS: dict[str, dict[str, str]] = {
                                                      "view-clonezilla")},
                   **{v: "🌍 Where backups go" for v in ("view-servers", "view-discover")},
                   "view-exclude": "🧹 Tune"},
-    "cat-cloud": {**{v: "☁ Rclone" for v in ("view-remotes", "view-syncs", "view-mounts", "view-settings")},
+    "cat-cloud": {"view-everywhere": "📁 Your folders everywhere",
+                  **{v: "☁ Rclone" for v in ("view-remotes", "view-syncs", "view-mounts", "view-settings")},
                   **{v: "🔄 Other ways to sync" for v in ("view-rsync", "view-syncthing")}},
     "cat-system": {**{v: "🔔 Alerts & monitoring" for v in ("view-notify", "view-osalerts", "view-uptime")},
                    **{v: "🩺 Health & logs" for v in ("view-doctor", "view-syscheck", "view-logs", "view-activity",
@@ -410,6 +411,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("🧹 Exclude Advisor: Smaller, Faster Backups", "view-exclude"),
     ],
     "cat-cloud": [
+        ("📁 Same Folders on All My Computers", "view-everywhere"),
         ("Rclone: Remotes & Discovery", "view-remotes"),
         ("Rclone: Real-Time Sync & Jobs", "view-syncs"),
         ("Rclone: Systemd Mounts", "view-mounts"),
@@ -478,9 +480,9 @@ PLUGINS: dict[str, dict] = {
                 "goal": "Run my own backup server, use Proxmox Backup Server, or copy ZFS/Btrfs snapshots to another "
                         "machine"},
     "rclone": {"title": "rclone: remotes, mounts & sync jobs", "tools": ["rclone", "fuse", "inotifywait"],
-               "views": ["view-remotes", "view-mounts", "view-syncs", "view-settings"],
+               "views": ["view-everywhere", "view-remotes", "view-mounts", "view-syncs", "view-settings"],
                "group": "☁️ Cloud & sync", "goal": "Connect cloud storage, mount it as a folder, keep folders in sync "
-                                                   "(rclone)"},
+                                                   "— or the same folders on all my computers (rclone)"},
     "rsync": {"title": "rsync: sync & copy jobs", "tools": ["rsync"], "views": ["view-rsync"], "sense": False,
               "group": "☁️ Cloud & sync", "goal": "Copy or mirror folders to a drive or another machine (rsync)"},
     "syncthing": {"title": "Syncthing: two-way sync between devices", "tools": ["syncthing"],
@@ -659,6 +661,7 @@ VIEW_TO_DEPS: dict[str, list[str]] = {
     "view-vms": ["libvirt"],
     "view-rehearsal": ["libvirt", "virtinst", "qemu-img", "curl", "ssh", "rsync"],
     "view-syncthing": ["syncthing"],
+    "view-everywhere": ["rclone"],
     "view-remotes": ["rclone"],
     "view-docker": ["docker"],
     "view-podman": ["podman"],
@@ -17448,6 +17451,25 @@ and **Inspect Crash Reasons**.
 
 Each mount needs its own service name and its own empty mount point.
 """,
+    "view-everywhere": """
+# 📁 Same Folders on All My Computers
+
+Your Documents, Pictures, Music, Videos, Desktop and Downloads kept the same on every computer you use, through one
+place they all reach — a cloud account or your own server (one with a web page lets you open the files in a browser
+too).
+
+- **📁 Set Up / Add Folders / Join Another Computer** — pick the place and the folders. Run it on each computer: the
+  first one fills the place, the next ones join it (their first run merges both sides: where the same file differs,
+  the newer one is kept and the other is saved aside — nothing is thrown away). Desktop and Downloads stay per
+  computer (not mixed with the others').
+- Each folder is an ordinary **two-way sync job** — edit it, see its skip list and logs on the sync jobs page (☁️ Sync & Cloud).
+  Caches, drives mounted inside and half-written files are skipped automatically (each with its reason).
+- **Enter on a folder** — sync it now, pause / resume it, open it on the sync jobs page.
+- Unless you trust the place (your own server), the guide asks about **encrypting** what's stored there.
+
+A sync is **not a backup**: a deletion or a ransomware-encrypted file reaches every computer. The guide offers a
+backup too (and a place with its own file history covers mistakes for a while).
+""",
     "view-syncs": """
 # Rclone: Real-Time Sync & Jobs
 
@@ -17470,7 +17492,7 @@ Each mount needs its own service name and its own empty mount point.
   (drives mounted inside, folders another sync job handles, caches, the trash); delete any line you want
   synced. Network and cloud drives mounted inside a folder are always left out, at every run.
 - **📁 Same Folders on All My Computers…** (≡ Actions): Documents, Pictures, Videos, Music (and, kept per
-  computer, Desktop / Downloads) on every computer you use, through one remote — like OneDrive. Run it on each
+  computer, Desktop / Downloads) on every computer you use, through one remote (a cloud account or your own server). Run it on each
   computer; each folder becomes an ordinary two-way job. It asks once about encryption / trust and offers a backup.
 - **📏 After you add a job** it measures (in the background) how much it copies, how much changes a day, and
   whether that fits where it goes — a warning if it won't fit or leaves less than 10% free.
@@ -22928,8 +22950,9 @@ def demo_seed() -> None:
                                             "/srv/stacks/immich/dumps", "label": "dump immich_postgres"}]}],
           "syncs": [{"id": "music", "label": "music-to-nas", "source": "/srv/media/music", "dest": "nas-sftp:music",
                      "mode": "oneway", "schedule": "hourly", "enabled": True},
-                    {"id": "notes", "label": "notes-everywhere", "source": f"{home}/Notes", "dest": "gdrive:Notes",
-                     "mode": "bisync", "realtime": True, "enabled": True}],
+                    {"id": "notes", "label": "Documents everywhere", "source": f"{home}/Documents",
+                     "dest": "gdrive:my-folders/Documents", "mode": "bisync", "realtime": True, "enabled": True,
+                     "everywhere": "my-folders"}],
           "mounts": [{"name": "nas", "remote": "nas-sftp:", "mount_point": f"{home}/mounts/nas", "enabled": True},
                      {"name": "gdrive", "remote": "gdrive:", "mount_point": f"{home}/mounts/gdrive", "enabled": True}],
           "snapshot_jobs": [{"name": "tank-data-hourly", "fs": "zfs", "kind": "zfs", "target": "tank/data",
@@ -23013,7 +23036,8 @@ SCREENSHOTS = [
     ("recovery-rehearsal-report", "view-rehearsal", "drreport"), ("security-check", "view-seccheck", None),
     ("uptime-monitor", "view-uptime", None), ("restic", "view-restic", None),
     ("snapshot-browser", "view-restic", "snapshots"), ("rclone-remotes", "view-remotes", None),
-    ("sync-jobs", "view-syncs", None), ("zfs-snapshots", "view-zfs-snap", None), ("docker", "view-docker", None),
+    ("sync-jobs", "view-syncs", None), ("zfs-snapshots", "view-zfs-snap", None),
+    ("folders-everywhere", "view-everywhere", None), ("docker", "view-docker", None),
     ("practice-lab", "view-lab", None), ("setup-doctor", "view-doctor", None), ("notifications", "view-notify", None),
     ("home-windows95", "view-home", "win95"), ("virtual-machines", "view-vms", None),
     ("changed-files", "view-files", None),
@@ -31028,7 +31052,7 @@ To undo: rclone config → s → u (remove the password)."""
 # --- 🧪 PRACTICE LAB (core part): lab mode, the lab password, and the check that this is a lab VM ---
 LAB_MARKER = Path("/etc/backupmanager-lab")
 LAB_MODE = False          # set by --lab (backupmanager-lab) after lab_env_ok() passed
-LAB_VIEWS = {"view-home", "view-ssh", "view-remotes", "view-mounts", "view-syncs", "view-disks", "view-fstab",
+LAB_VIEWS = {"view-home", "view-ssh", "view-remotes", "view-mounts", "view-syncs", "view-everywhere", "view-disks", "view-fstab",
              "view-zfs", "view-zfs-snap", "view-btrfs", "view-btrfs-snap", "view-restic", "view-borg",
              "view-docker", "view-modules", "view-recovery", "view-seccheck", "view-ransom", "view-cfgbak",
              "view-doctor", "view-notify", "view-logs", "view-activity", "view-findfile", "view-schedule",
@@ -32706,6 +32730,7 @@ class BackupManagerApp(App):
                     yield DataTable(id="home-remotes")
                 with Horizontal(classes="toolbar"):
                     yield Button("🚀 Set Up My First Backup…", id="btn-home-firstrun")
+                    yield Button("📁 Same Folders on All My Computers…", id="btn-home-everywhere")
                     yield Button("🔔 Notifications & Alerts…", id="btn-home-notify")
                     yield Button("🎨 Change Theme", id="btn-home-theme")
             with LazyPane(id="view-remotes", classes="view-pane"):
@@ -33018,6 +33043,17 @@ class BackupManagerApp(App):
                     yield Button("🔀 Merge Duplicates…", id="btn-hub-merge")
                     yield Button("🔄 Refresh", id="btn-hub-refresh")
                 yield DataTable(id="hub-table")
+            with LazyPane(id="view-everywhere", classes="view-pane"):
+                yield Label("[bold]📁 Same folders on all my computers[/bold] — your Documents, Pictures, Desktop… "
+                            "kept the same on every computer you use, through one place they all reach (a cloud "
+                            "account or your own server). Each folder is an ordinary two-way sync job. A sync is not a "
+                            "backup — a deletion reaches every computer: the guide offers a backup too.",
+                            classes="hint")
+                yield Label("", id="ev-summary")
+                with Horizontal(classes="toolbar"):
+                    yield Button("📁 Set Up / Add Folders / Join Another Computer…", variant="success", id="btn-ev-setup")
+                    yield Button("🔄 Refresh", id="btn-ev-refresh")
+                yield DataTable(id="ev-table")
             with LazyPane(id="view-syncthing", classes="view-pane"):
                 yield Label("[bold]🔄 Syncthing[/bold] keeps folders the same on several devices (computers, phones, "
                             "a NAS) all the time, directly between them — no server, no cloud. It's sync, not backup: "
@@ -33220,6 +33256,7 @@ class BackupManagerApp(App):
         self.module_row_menus["btrfs-subvols-table"] = self._bsv_row_menu
         self.module_row_menus["srv-table"] = self._srv_row_menu
         self.module_row_menus["st-table"] = self._st_row_menu
+        self.module_row_menus["ev-table"] = self._ev_row_menu
         self.module_row_menus["health-table"] = self._health_row_menu
         self.module_row_menus["wg-peers-table"] = lambda: self._wg_peer_row_menu() if "wireguard" in NS_LOADED else []
         self.module_row_menus["dh-scrubs"] = self._dh_scrub_menu
@@ -34190,10 +34227,10 @@ class BackupManagerApp(App):
                     break
         self.call_from_thread(self._sync_saved, job, ok, msg, marker_errs, note, cron_warn, old is None)
 
-    def _sync_pause_toggle(self) -> None:
+    def _sync_pause_toggle(self, job: dict | None = None) -> None:
         """⏸ Pause / ▶ Resume a sync job: its watcher or cron line goes away (or comes back); the job, its script and
         every setting stay as they are. Sync now still works by hand."""
-        job = self._selected_sync_job()
+        job = job or self._selected_sync_job()
         if not job:
             return
         if job.get("trigger") == "cron-root" and not self._prime_sudo():
@@ -34212,6 +34249,8 @@ class BackupManagerApp(App):
             log_activity("Sync", f"{'Paused' if job.get('paused') else 'Resumed'} sync job "
                          f"{job.get('label') or job['id']}", msg)
         self.refresh_all()
+        if getattr(self, "current_view", "") == "view-everywhere":
+            self._ev_refresh()
         self._result("⏸ Paused" if job.get("paused") else "▶ Resumed", ok,
                      (f"'{job.get('label') or job['id']}' is paused: it runs only when you start it (▶ Sync now). "
                       "Its settings are kept — Resume brings its watcher / schedule back." if job.get("paused") else
@@ -35658,6 +35697,7 @@ class BackupManagerApp(App):
             "restic-repos-table": ("Repository", "Used by", "Runs as", "Last check (of the job)", "Notes"),
             "srv-table": ("What", "Where", "Data / folders", "Mode / schedule", "Used by"),
             "st-table": ("", "Name", "Folder / device ID", "Shared with / addresses", "Versioning"),
+            "ev-table": ("", "Folder", "On this computer", "Meets at", "Running", "Last run"),
             "lab-table": ("", "#", "Exercise", "Where"),
             "sched-table": ("", "Next run", "What", "Kind", "Schedule", "Usually takes", "Clash"),
             "dh-disks": ("", "Disk", "Model", "Temp", "Age (power-on)", "Last self-test", "Problems"),
@@ -39573,6 +39613,9 @@ class BackupManagerApp(App):
         m = re.match(r"^btn-(borg|kopia|tar)-sizes$", bid)
         if m:
             self._measure_sizes((m.group(1),))
+            return True
+        if bid == "btn-home-everywhere":
+            self._switch_to_view("view-everywhere")
             return True
         if bid == "btn-home-firstrun":
             self._firstrun_guide()
@@ -45835,6 +45878,8 @@ class BackupManagerApp(App):
             self._srv_show()
         if view_id == "view-syncthing":
             self._st_refresh()
+        if view_id == "view-everywhere":
+            self._ev_refresh()
         if view_id == "view-lab" and self._ns_page_ready(view_id):
             self._lab_show()
         if view_id == "view-schedule":
@@ -54724,8 +54769,11 @@ class BackupManagerApp(App):
         elif bid == "btn-sync-lost":
             self._open_lost_markers()
 
-        elif bid == "btn-sync-everywhere":
+        elif bid in ("btn-sync-everywhere", "btn-ev-setup"):
             self._everywhere()
+
+        elif bid == "btn-ev-refresh":
+            self._ev_refresh()
 
         elif bid == "btn-sync-viewscript":
             job = self._selected_sync_job()
@@ -55948,8 +55996,8 @@ class BackupManagerApp(App):
         opts = [(f"{r['name'].rstrip(':')}  ({r.get('type', '?')})", r["name"].rstrip(":")) for r in remotes]
         fields = [
             {"kind": "note", "value": (
-                "Keep the same folders on every computer you use, through one place they all reach — like OneDrive, "
-                "but with your own choice of place. Run this on each computer: the first one fills the place, the "
+                "Keep the same folders on every computer you use, through one place they all reach — a cloud "
+                "account or your own server, your choice. Run this on each computer: the first one fills the place, the "
                 "next ones join it (their first run merges both sides: where the same file differs, the newer one is "
                 "kept and the other is saved aside — nothing is thrown away).\n"
                 "[dim]Each folder becomes an ordinary two-way sync job (you can edit or remove it like any other). "
@@ -56048,7 +56096,7 @@ class BackupManagerApp(App):
         own = remote_type(hub) in SELF_HOSTED_TYPES
         head = (f"📁 Your folders will be kept on {hub} as they are." +
                 (" Is it your own server, or one you trust? Then plain files are fine — and you can open and edit them "
-                 "in its web page and apps, like OneDrive." if own else f" {hub}'s provider can read them."))
+                 "in its web page and apps." if own else f" {hub}'s provider can read them."))
         if joining:
             head += ("\n(It's already used by another computer with plain files — so this one joins as plain files. "
                      "To encrypt, every computer would need the same encrypted remote and passwords.)")
@@ -56114,6 +56162,61 @@ class BackupManagerApp(App):
                  ("Not now", lambda: None)])
         self.push_screen(ResticSnapshotsModal("📁 My folders everywhere", "\n".join(lines)),
                          lambda _r=None: self.set_timer(0.5 + 1.2 * len(ok_jobs), then))
+
+    # ----- 📁 the page: which folders are kept the same everywhere, and how they're doing -----
+    def _ev_jobs(self) -> list[dict]:
+        return [j for j in self.state.get("syncs", []) if j.get("everywhere")]
+
+    def _ev_refresh(self) -> None:
+        jobs = self._ev_jobs()
+
+        def w() -> None:
+            rows = [(j, sync_job_status(j), sync_last_run(j)) for j in jobs]
+            self.call_from_thread(self._ev_show, rows)
+        self.run_worker(w, thread=True, exclusive=True, group="everywhere")
+
+    def _ev_show(self, rows: list) -> None:
+        self.ev_rows = [j for j, _s, _l in rows]
+        try:
+            t = self.query_one("#ev-table", DataTable)
+        except Exception:  # noqa: BLE001
+            return
+        t.clear()
+        for j, status, last in rows:
+            bad = status.startswith("○") or "fail" in last.lower() or "error" in last.lower()
+            mark = "⏸" if j.get("paused") else ("⚠️" if bad else "✅")
+            t.add_row(mark, (j.get("label") or j["id"]).replace(" everywhere", ""), j["source"], j["dest"],
+                      status, last)
+        places = sorted({j["dest"].split(":", 1)[0] for j, _s, _l in rows})
+        self.query_one("#ev-summary", Label).update(
+            f"{len(rows)} folder(s) kept the same everywhere, through {', '.join(places)}. Enter on one: sync it now, "
+            "pause it, see it on the sync jobs page." if rows else
+            "Nothing set up yet. 📁 Set Up picks the place (a cloud account or your own server) and the folders; run "
+            "it on each computer — the first fills the place, the next ones join it.")
+
+    def _ev_row_menu(self) -> list:
+        j = self._table_row("ev-table", getattr(self, "ev_rows", []))
+        if not j:
+            return []
+
+        def now() -> None:
+            if j.get("trigger") == "cron-root" and not self._prime_sudo():
+                return
+            self.trigger_manual_sync(j, force_resync=False)
+
+        def on_syncs() -> None:
+            self._switch_to_view("view-syncs")
+            try:
+                i = self.state.get("syncs", []).index(j)
+                self.query_one("#syncs-table", DataTable).move_cursor(row=i)
+            except Exception:  # noqa: BLE001
+                pass
+        return [("▶ Sync it now", now),
+                ("▶ Resume it (its watcher / schedule comes back)" if j.get("paused") else
+                 "⏸ Pause it (stays set up; runs only when you start it)", lambda: self._sync_pause_toggle(j)),
+                ("📋 Open it on the sync jobs page (edit, skip list, logs)", on_syncs),
+                ("📁 Add more folders / join another computer…", self._everywhere)]
+
 def run_self_test() -> int:
     """Start the app invisibly, open every page, menu and Actions list, and report anything that breaks.
     Changes nothing: no job is run and nothing is saved."""

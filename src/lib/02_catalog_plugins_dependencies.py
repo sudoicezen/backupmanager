@@ -24,7 +24,8 @@ MENU_GROUPS: dict[str, dict[str, str]] = {
                                                      "view-clonezilla")},
                   **{v: "🌍 Where backups go" for v in ("view-servers", "view-discover")},
                   "view-exclude": "🧹 Tune"},
-    "cat-cloud": {**{v: "☁ Rclone" for v in ("view-remotes", "view-syncs", "view-mounts", "view-settings")},
+    "cat-cloud": {"view-everywhere": "📁 Your folders everywhere",
+                  **{v: "☁ Rclone" for v in ("view-remotes", "view-syncs", "view-mounts", "view-settings")},
                   **{v: "🔄 Other ways to sync" for v in ("view-rsync", "view-syncthing")}},
     "cat-system": {**{v: "🔔 Alerts & monitoring" for v in ("view-notify", "view-osalerts", "view-uptime")},
                    **{v: "🩺 Health & logs" for v in ("view-doctor", "view-syscheck", "view-logs", "view-activity",
@@ -64,6 +65,7 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("🧹 Exclude Advisor: Smaller, Faster Backups", "view-exclude"),
     ],
     "cat-cloud": [
+        ("📁 Same Folders on All My Computers", "view-everywhere"),
         ("Rclone: Remotes & Discovery", "view-remotes"),
         ("Rclone: Real-Time Sync & Jobs", "view-syncs"),
         ("Rclone: Systemd Mounts", "view-mounts"),
@@ -132,9 +134,9 @@ PLUGINS: dict[str, dict] = {
                 "goal": "Run my own backup server, use Proxmox Backup Server, or copy ZFS/Btrfs snapshots to another "
                         "machine"},
     "rclone": {"title": "rclone: remotes, mounts & sync jobs", "tools": ["rclone", "fuse", "inotifywait"],
-               "views": ["view-remotes", "view-mounts", "view-syncs", "view-settings"],
+               "views": ["view-everywhere", "view-remotes", "view-mounts", "view-syncs", "view-settings"],
                "group": "☁️ Cloud & sync", "goal": "Connect cloud storage, mount it as a folder, keep folders in sync "
-                                                   "(rclone)"},
+                                                   "— or the same folders on all my computers (rclone)"},
     "rsync": {"title": "rsync: sync & copy jobs", "tools": ["rsync"], "views": ["view-rsync"], "sense": False,
               "group": "☁️ Cloud & sync", "goal": "Copy or mirror folders to a drive or another machine (rsync)"},
     "syncthing": {"title": "Syncthing: two-way sync between devices", "tools": ["syncthing"],
@@ -313,6 +315,7 @@ VIEW_TO_DEPS: dict[str, list[str]] = {
     "view-vms": ["libvirt"],
     "view-rehearsal": ["libvirt", "virtinst", "qemu-img", "curl", "ssh", "rsync"],
     "view-syncthing": ["syncthing"],
+    "view-everywhere": ["rclone"],
     "view-remotes": ["rclone"],
     "view-docker": ["docker"],
     "view-podman": ["podman"],

@@ -1208,6 +1208,26 @@ def test_remote_names_without_their_colon(monkeypatch):
     assert BM.lab_check("remote:lab-sftp", {})
 
 
+async def test_folders_everywhere_page(bm, monkeypatch):
+    """2026.12.10.153: 'Same folders on all my computers' has its own page (top of Sync & Cloud, and on Home): the
+    folders set up that way with how each is doing; Enter → sync now / pause / open on the sync jobs page."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        assert ("📁 Same Folders on All My Computers", "view-everywhere") in bm.CATEGORY_UTILITIES["cat-cloud"]
+        job = {"id": "e1", "label": "Documents everywhere", "source": "/home/alex/Documents",
+               "dest": "hub:my-folders/Documents", "mode": "bisync", "trigger": "manual", "everywhere": "my-folders"}
+        app.state["syncs"] = [job, {"id": "o", "label": "other", "source": "/a", "dest": "b:c", "mode": "oneway"}]
+        monkeypatch.setattr(bm, "sync_last_run", lambda j: "ok 2 min ago")
+        app._switch_to_view("view-everywhere")
+        await pilot.pause(0.6)
+        t = app.query_one("#ev-table", bm.DataTable)
+        assert t.row_count == 1 and "hub" in str(app.query_one("#ev-summary", bm.Label).render())
+        labels = [lbl for lbl, _f in app._ev_row_menu()]
+        assert labels[0].startswith("▶ Sync it now") and any("Pause" in x for x in labels)
+
+
 def test_crypt_helpers_and_restore_sources(tmp_path):
     assert BM.crypt_switch_spec("gdrive:Photos/2024", "gdrive-crypt") == "gdrive-crypt:Photos/2024"
     assert BM.crypt_switch_spec("rclone:gdrive:restic", "gdrive-crypt") == "rclone:gdrive-crypt:restic"

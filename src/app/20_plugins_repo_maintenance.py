@@ -317,6 +317,8 @@
             self._srv_show()
         if view_id == "view-syncthing":
             self._st_refresh()
+        if view_id == "view-everywhere":
+            self._ev_refresh()
         if view_id == "view-lab" and self._ns_page_ready(view_id):
             self._lab_show()
         if view_id == "view-schedule":

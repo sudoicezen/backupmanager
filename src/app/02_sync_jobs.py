@@ -220,10 +220,10 @@
                     break
         self.call_from_thread(self._sync_saved, job, ok, msg, marker_errs, note, cron_warn, old is None)
 
-    def _sync_pause_toggle(self) -> None:
+    def _sync_pause_toggle(self, job: dict | None = None) -> None:
         """⏸ Pause / ▶ Resume a sync job: its watcher or cron line goes away (or comes back); the job, its script and
         every setting stay as they are. Sync now still works by hand."""
-        job = self._selected_sync_job()
+        job = job or self._selected_sync_job()
         if not job:
             return
         if job.get("trigger") == "cron-root" and not self._prime_sudo():
@@ -242,6 +242,8 @@
             log_activity("Sync", f"{'Paused' if job.get('paused') else 'Resumed'} sync job "
                          f"{job.get('label') or job['id']}", msg)
         self.refresh_all()
+        if getattr(self, "current_view", "") == "view-everywhere":
+            self._ev_refresh()
         self._result("⏸ Paused" if job.get("paused") else "▶ Resumed", ok,
                      (f"'{job.get('label') or job['id']}' is paused: it runs only when you start it (▶ Sync now). "
                       "Its settings are kept — Resume brings its watcher / schedule back." if job.get("paused") else

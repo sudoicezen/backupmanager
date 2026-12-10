@@ -23,7 +23,7 @@ working even if you remove backupmanager.
 |---|---|---|
 | 💾 **Backups** | Saves dated copies of your folders, encrypted, and keeps a sensible history (last 7 days, 4 weeks, 6 months…). Uses restic, Borg, Kopia or plain tar archives. | Every night, copy `~/Documents` and `~/Pictures` to a USB drive *and* to the cloud. |
 | ♻️ **Getting files back** | Browse any backup like a folder, find a file by name across all of them, and put back one file or everything. | "I deleted last week's spreadsheet" → find it, restore it. |
-| ☁️ **Cloud & syncing** | Connects to about 60 cloud and storage services through rclone, and keeps folders in step — one way, both ways, or as soon as something changes. **Same folders on all your computers**, like OneDrive, through a place you choose. | Keep Documents and Pictures the same on your laptop and desktop. |
+| ☁️ **Cloud & syncing** | Connects to about 60 cloud and storage services through rclone, and keeps folders in step — one way, both ways, or as soon as something changes. **Same folders on all your computers**, through a place you choose (a cloud account or your own server). | Keep Documents and Pictures the same on your laptop and desktop. |
 | 📂 **Cloud drives as folders** | Opens a cloud drive or another computer's files as a normal folder on your computer. | Your cloud storage appears under `~/mounts/cloud`. |
 | 📸 **Snapshots** | On ZFS and Btrfs disks, takes instant "photos" of a folder you can roll back to, and can copy them to a second machine. | Undo a bad update in seconds. |
 | 🩺 **Health & alerts** | Watches your disks for early signs of failure, checks backups really can be restored, and sends alerts (Discord, email, ntfy, Gotify, webhooks). | A message on your phone if last night's backup failed. |
@@ -488,6 +488,17 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.153
+
+**📁 Same Folders on All My Computers has its own page** — it was a button deep on the sync jobs page.
+
+- At the top of **☁️ Sync & Cloud**, and a button on **Home**: your Documents, Pictures, Desktop… kept the same on
+  every computer you use, through one place they all reach (a cloud account or your own server).
+- The page lists the folders set up that way, where they meet, whether each is running and how its last run went.
+  Enter on one: sync it now, pause / resume it, or open it on the sync jobs page. The set-up guide (add folders,
+  join another computer) starts from here.
+- The app's own text (and the README) no longer compares itself to other products by name; it says what it does.
+
 ### 2026.12.10.152
 
 **🚀 First backup: 📂 Browse follows what you picked** (owner's report).
@@ -545,12 +556,6 @@ with the override. It replaces the two-step "pick a disk, then more devices?" (w
 one" dead end was). Opens the same from the ZFS / Btrfs pages, the Disks page button, and Enter on a disk (that disk
 comes ticked). The final "I agree" names exactly which disks are erased (their stable names and sizes); a
 protected disk is listed with 🛡 and needs the override when ticked.
-
-### 2026.12.10.148
-
-- **A one-disk ZFS pool (or Btrfs filesystem) can be made again when other disks are free.** The "More devices for
-  this pool?" step says "leave all unticked to use just this one", but pressing Next with nothing ticked only said
-  "Tick at least one." Now nothing ticked means just the disk you started with.
 <!-- recent-changes:end -->
 
 ## License

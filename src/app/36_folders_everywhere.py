@@ -12,8 +12,8 @@
         opts = [(f"{r['name'].rstrip(':')}  ({r.get('type', '?')})", r["name"].rstrip(":")) for r in remotes]
         fields = [
             {"kind": "note", "value": (
-                "Keep the same folders on every computer you use, through one place they all reach — like OneDrive, "
-                "but with your own choice of place. Run this on each computer: the first one fills the place, the "
+                "Keep the same folders on every computer you use, through one place they all reach — a cloud "
+                "account or your own server, your choice. Run this on each computer: the first one fills the place, the "
                 "next ones join it (their first run merges both sides: where the same file differs, the newer one is "
                 "kept and the other is saved aside — nothing is thrown away).\n"
                 "[dim]Each folder becomes an ordinary two-way sync job (you can edit or remove it like any other). "
@@ -112,7 +112,7 @@
         own = remote_type(hub) in SELF_HOSTED_TYPES
         head = (f"📁 Your folders will be kept on {hub} as they are." +
                 (" Is it your own server, or one you trust? Then plain files are fine — and you can open and edit them "
-                 "in its web page and apps, like OneDrive." if own else f" {hub}'s provider can read them."))
+                 "in its web page and apps." if own else f" {hub}'s provider can read them."))
         if joining:
             head += ("\n(It's already used by another computer with plain files — so this one joins as plain files. "
                      "To encrypt, every computer would need the same encrypted remote and passwords.)")
@@ -178,3 +178,58 @@
                  ("Not now", lambda: None)])
         self.push_screen(ResticSnapshotsModal("📁 My folders everywhere", "\n".join(lines)),
                          lambda _r=None: self.set_timer(0.5 + 1.2 * len(ok_jobs), then))
+
+    # ----- 📁 the page: which folders are kept the same everywhere, and how they're doing -----
+    def _ev_jobs(self) -> list[dict]:
+        return [j for j in self.state.get("syncs", []) if j.get("everywhere")]
+
+    def _ev_refresh(self) -> None:
+        jobs = self._ev_jobs()
+
+        def w() -> None:
+            rows = [(j, sync_job_status(j), sync_last_run(j)) for j in jobs]
+            self.call_from_thread(self._ev_show, rows)
+        self.run_worker(w, thread=True, exclusive=True, group="everywhere")
+
+    def _ev_show(self, rows: list) -> None:
+        self.ev_rows = [j for j, _s, _l in rows]
+        try:
+            t = self.query_one("#ev-table", DataTable)
+        except Exception:  # noqa: BLE001
+            return
+        t.clear()
+        for j, status, last in rows:
+            bad = status.startswith("○") or "fail" in last.lower() or "error" in last.lower()
+            mark = "⏸" if j.get("paused") else ("⚠️" if bad else "✅")
+            t.add_row(mark, (j.get("label") or j["id"]).replace(" everywhere", ""), j["source"], j["dest"],
+                      status, last)
+        places = sorted({j["dest"].split(":", 1)[0] for j, _s, _l in rows})
+        self.query_one("#ev-summary", Label).update(
+            f"{len(rows)} folder(s) kept the same everywhere, through {', '.join(places)}. Enter on one: sync it now, "
+            "pause it, see it on the sync jobs page." if rows else
+            "Nothing set up yet. 📁 Set Up picks the place (a cloud account or your own server) and the folders; run "
+            "it on each computer — the first fills the place, the next ones join it.")
+
+    def _ev_row_menu(self) -> list:
+        j = self._table_row("ev-table", getattr(self, "ev_rows", []))
+        if not j:
+            return []
+
+        def now() -> None:
+            if j.get("trigger") == "cron-root" and not self._prime_sudo():
+                return
+            self.trigger_manual_sync(j, force_resync=False)
+
+        def on_syncs() -> None:
+            self._switch_to_view("view-syncs")
+            try:
+                i = self.state.get("syncs", []).index(j)
+                self.query_one("#syncs-table", DataTable).move_cursor(row=i)
+            except Exception:  # noqa: BLE001
+                pass
+        return [("▶ Sync it now", now),
+                ("▶ Resume it (its watcher / schedule comes back)" if j.get("paused") else
+                 "⏸ Pause it (stays set up; runs only when you start it)", lambda: self._sync_pause_toggle(j)),
+                ("📋 Open it on the sync jobs page (edit, skip list, logs)", on_syncs),
+                ("📁 Add more folders / join another computer…", self._everywhere)]
+

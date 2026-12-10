@@ -615,6 +615,25 @@ and **Inspect Crash Reasons**.
 
 Each mount needs its own service name and its own empty mount point.
 """,
+    "view-everywhere": """
+# 📁 Same Folders on All My Computers
+
+Your Documents, Pictures, Music, Videos, Desktop and Downloads kept the same on every computer you use, through one
+place they all reach — a cloud account or your own server (one with a web page lets you open the files in a browser
+too).
+
+- **📁 Set Up / Add Folders / Join Another Computer** — pick the place and the folders. Run it on each computer: the
+  first one fills the place, the next ones join it (their first run merges both sides: where the same file differs,
+  the newer one is kept and the other is saved aside — nothing is thrown away). Desktop and Downloads stay per
+  computer (not mixed with the others').
+- Each folder is an ordinary **two-way sync job** — edit it, see its skip list and logs on the sync jobs page (☁️ Sync & Cloud).
+  Caches, drives mounted inside and half-written files are skipped automatically (each with its reason).
+- **Enter on a folder** — sync it now, pause / resume it, open it on the sync jobs page.
+- Unless you trust the place (your own server), the guide asks about **encrypting** what's stored there.
+
+A sync is **not a backup**: a deletion or a ransomware-encrypted file reaches every computer. The guide offers a
+backup too (and a place with its own file history covers mistakes for a while).
+""",
     "view-syncs": """
 # Rclone: Real-Time Sync & Jobs
 
@@ -637,7 +656,7 @@ Each mount needs its own service name and its own empty mount point.
   (drives mounted inside, folders another sync job handles, caches, the trash); delete any line you want
   synced. Network and cloud drives mounted inside a folder are always left out, at every run.
 - **📁 Same Folders on All My Computers…** (≡ Actions): Documents, Pictures, Videos, Music (and, kept per
-  computer, Desktop / Downloads) on every computer you use, through one remote — like OneDrive. Run it on each
+  computer, Desktop / Downloads) on every computer you use, through one remote (a cloud account or your own server). Run it on each
   computer; each folder becomes an ordinary two-way job. It asks once about encryption / trust and offers a backup.
 - **📏 After you add a job** it measures (in the background) how much it copies, how much changes a day, and
   whether that fits where it goes — a warning if it won't fit or leaves less than 10% free.

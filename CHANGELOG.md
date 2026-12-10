@@ -4,6 +4,17 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.153
+
+**📁 Same Folders on All My Computers has its own page** — it was a button deep on the sync jobs page.
+
+- At the top of **☁️ Sync & Cloud**, and a button on **Home**: your Documents, Pictures, Desktop… kept the same on
+  every computer you use, through one place they all reach (a cloud account or your own server).
+- The page lists the folders set up that way, where they meet, whether each is running and how its last run went.
+  Enter on one: sync it now, pause / resume it, or open it on the sync jobs page. The set-up guide (add folders,
+  join another computer) starts from here.
+- The app's own text (and the README) no longer compares itself to other products by name; it says what it does.
+
 ### 2026.12.10.152
 
 **🚀 First backup: 📂 Browse follows what you picked** (owner's report).

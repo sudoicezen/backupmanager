@@ -1075,6 +1075,7 @@ class BackupManagerApp(App):
                     yield DataTable(id="home-remotes")
                 with Horizontal(classes="toolbar"):
                     yield Button("🚀 Set Up My First Backup…", id="btn-home-firstrun")
+                    yield Button("📁 Same Folders on All My Computers…", id="btn-home-everywhere")
                     yield Button("🔔 Notifications & Alerts…", id="btn-home-notify")
                     yield Button("🎨 Change Theme", id="btn-home-theme")
             with LazyPane(id="view-remotes", classes="view-pane"):
@@ -1387,6 +1388,17 @@ class BackupManagerApp(App):
                     yield Button("🔀 Merge Duplicates…", id="btn-hub-merge")
                     yield Button("🔄 Refresh", id="btn-hub-refresh")
                 yield DataTable(id="hub-table")
+            with LazyPane(id="view-everywhere", classes="view-pane"):
+                yield Label("[bold]📁 Same folders on all my computers[/bold] — your Documents, Pictures, Desktop… "
+                            "kept the same on every computer you use, through one place they all reach (a cloud "
+                            "account or your own server). Each folder is an ordinary two-way sync job. A sync is not a "
+                            "backup — a deletion reaches every computer: the guide offers a backup too.",
+                            classes="hint")
+                yield Label("", id="ev-summary")
+                with Horizontal(classes="toolbar"):
+                    yield Button("📁 Set Up / Add Folders / Join Another Computer…", variant="success", id="btn-ev-setup")
+                    yield Button("🔄 Refresh", id="btn-ev-refresh")
+                yield DataTable(id="ev-table")
             with LazyPane(id="view-syncthing", classes="view-pane"):
                 yield Label("[bold]🔄 Syncthing[/bold] keeps folders the same on several devices (computers, phones, "
                             "a NAS) all the time, directly between them — no server, no cloud. It's sync, not backup: "
@@ -1589,6 +1601,7 @@ class BackupManagerApp(App):
         self.module_row_menus["btrfs-subvols-table"] = self._bsv_row_menu
         self.module_row_menus["srv-table"] = self._srv_row_menu
         self.module_row_menus["st-table"] = self._st_row_menu
+        self.module_row_menus["ev-table"] = self._ev_row_menu
         self.module_row_menus["health-table"] = self._health_row_menu
         self.module_row_menus["wg-peers-table"] = lambda: self._wg_peer_row_menu() if "wireguard" in NS_LOADED else []
         self.module_row_menus["dh-scrubs"] = self._dh_scrub_menu

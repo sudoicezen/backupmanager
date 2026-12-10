@@ -89,6 +89,10 @@
         def validate(v: dict) -> str | None:
             if v["type"] == "sqlite" and not Path(os.path.expanduser(v["path"].strip())).is_file():
                 return "That SQLite file doesn't exist."
+            if v["type"] == "sqlite" and any(
+                    s.get("type") == "sqlite" and os.path.abspath(s.get("path", "")) ==
+                    os.path.abspath(os.path.expanduser(v["path"].strip())) for s in job.get("pre_steps") or []):
+                return "This job already copies that database before each backup."
             if v["type"] != "sqlite" and not v["container"]:
                 return "Pick the container."
             return None if v["keep"].strip().isdigit() else "Keep: a number."

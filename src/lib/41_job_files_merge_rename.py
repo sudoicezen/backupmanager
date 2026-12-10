@@ -14,11 +14,32 @@ def all_jobs(state: dict) -> list[tuple[str, dict]]:
             [("cfgbak", j) for j in state.get("cfgbak_jobs", [])])
 
 
-def taken_job_names(state: dict) -> set[str]:
+def taken_job_names(state: dict, but: dict | None = None) -> set[str]:
     """Every name a job already uses — a new or renamed job must pick another. (Sync jobs are known by 'id',
-    Backrest plans by 'plan_id' and 'name', the rest by 'name'.)"""
+    Backrest plans by 'plan_id' and 'name', the rest by 'name'.) but: leave this job out (a rename: its own names
+    and tags are fine — only the others' count)."""
     jobs = [j for _k, j in all_jobs(state)] + state.get("pbs_jobs", []) + state.get("replications", [])
-    return {n for j in jobs for n in (j.get("plan_id"), j.get("name"), j.get("id")) if n}
+    jobs = [j for j in jobs if j is not but]
+    return {n for j in jobs for n in (j.get("plan_id"), j.get("name"), j.get("id")) if n} | \
+        {t for j in jobs for t in job_tags(j)}
+
+
+def job_tags(job: dict) -> set[str]:
+    """The tags / archive prefixes a job's backups are filed under that aren't simply its name (kept after a
+    rename, or a merged-in destination's own) — another job with that name would mix its backups and retention
+    with these."""
+    tags = {job.get("tag")} | {r.get("tag") for r in job.get("extra_repos") or []}
+    return {t for t in tags if t and t != job.get("name")}
+
+
+def name_taken_note(state: dict, name: str) -> str:
+    """Why a name can't be used, in plain words ("" when it's free)."""
+    for _k, j in all_jobs(state):
+        if name in job_tags(j):
+            return (f"'{name}' is still the tag of the backups of job '{j.get('plan_id') or j.get('name')}' "
+                    "(renamed or merged from it) — a new job with that name would mix its backups and clean-up "
+                    "with those. Pick another name.")
+    return f"There's already a job called '{name}' — pick another name." if name in taken_job_names(state) else ""
 
 
 def job_title(kind: str, job: dict) -> str:

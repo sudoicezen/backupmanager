@@ -98,6 +98,8 @@
                 return problem
             if not editing and any(j["name"] == name for j in self._engine_jobs(engine)):
                 return f"A {eng['label']} job named '{name}' already exists."
+            if not editing and any(name in job_tags(j) for _k, j in all_jobs(self.state)):
+                return name_taken_note(self.state, name)   # (a renamed job's backups are still filed under it)
             try:
                 for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_last"):
                     if k in v:

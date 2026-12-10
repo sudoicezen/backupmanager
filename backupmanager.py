@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.09.105"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.106"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -11048,7 +11048,7 @@ backup_current() {{
 prune_current() {{
     # Only this job's archives (prefix match) are pruned; others in a shared repo are untouched.
     log_line "Applying retention on $BORG_REPO (daily=$KEEP_DAILY, weekly=$KEEP_WEEKLY, monthly=$KEEP_MONTHLY)..."
-    borg prune --list --glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-*" \\
+    borg prune --list --glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*" \\
         --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY" >>"$RUN_LOG" 2>&1
     local RC=$?
     borg compact "$BORG_REPO" >>"$RUN_LOG" 2>&1
@@ -13685,7 +13685,7 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
             if eng == "borg":
                 pre = r.get("tag") or j["name"]
                 return (f"export BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf))} BORG_RELOCATED_REPO_ACCESS_IS_OK=yes; "
-                        f"A=$(borg list --short {q(r['repo'])} | grep -E {q('^' + ere(pre) + '-[0-9]{4}-')} | tail -n 1); "
+                        f"A=$(borg list --short {q(r['repo'])} | grep -E {q('^' + ere(pre) + '-[0-9]{4}-[0-9]{2}-[0-9]{2}T')} | tail -n 1); "
                         f"[ -n \"$A\" ] && cd / && borg extract --list {q(r['repo'])}::\"$A\"")
             if eng == "kopia":
                 base = os.path.join(HOME, ".config/backupmanager/kopia")
@@ -16111,8 +16111,7 @@ class ResticJobModal(ModalScreen[dict | None]):
             # silently turn the other job into this one
             name = sanitize_slug(name)
             if name and name in taken_job_names(self.app.state):
-                self.app.notify(f"There's already a job called '{name}' — pick another name.", severity="error",
-                                timeout=10)
+                self.app.notify(name_taken_note(self.app.state, name), severity="error", timeout=12)
                 return
         sources = parse_source_lines(self.query_one("#r-src", TextArea).text)
         problem = sources_problem(sources)
@@ -18113,6 +18112,14 @@ bm_keep() {   # bm_keep DIR PREFIX SUFFIX N: only the newest N dumps stay — th
 }"""
 
 
+def sqlite_dump_name(path: str) -> str:
+    """The name a SQLite database's dumps start with: its file name plus a short fingerprint of where it is —
+    two apps' db.sqlite3 never share one set of dumps (each one's "keep the newest N" would delete the other's)."""
+    import hashlib
+    p = os.path.abspath(os.path.expanduser(path or "db"))
+    return f"{Path(p).stem}.{hashlib.sha256(p.encode()).hexdigest()[:6]}"
+
+
 def pre_hook_script(steps: list[dict], cli: str) -> str:
     """Bash for a job's pre-backup steps. Each dump goes to <name>-<date>.sql.gz in its folder (written to a
     .part file first), and only the newest N are kept."""
@@ -18174,7 +18181,7 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
         elif st["type"] in ("sqlite", "mongodb", "redis"):
             keep = max(1, int(st.get("keep", 3)))
             out = st["folder"]
-            name = re.sub(r"[^A-Za-z0-9_.-]", "_", st.get("container") or Path(st.get("path", "db")).stem)
+            name = re.sub(r"[^A-Za-z0-9_.-]", "_", st.get("container") or sqlite_dump_name(st.get("path", "db")))
             ext = {"sqlite": "sqlite.gz", "mongodb": "mongo.archive.gz", "redis": "rdb.gz"}[st["type"]]
             c_cli = cli or "docker"
             # (working copies go to a private temporary folder; only the finished dump goes into the folder)
@@ -23787,7 +23794,7 @@ def snap_list(ctx: dict) -> tuple[list[dict] | None, str]:
         # this job's archives only (<prefix>-<date> — so job "home" never lists "home-docs"): a repository can be
         # shared by several jobs. A repository you imported keeps showing everything (its older archives were named
         # by whatever made them)
-        glob = (["--glob-archives", f"{ctx['prefix']}-[0-9][0-9][0-9][0-9]-*"]
+        glob = (["--glob-archives", f"{ctx['prefix']}-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*"]
                 if ctx.get("prefix") and not ctx.get("imported") else [])
         res = subprocess.run(["borg", "list", "--json", *glob], capture_output=True, text=True, env=_ctx_env(ctx),
                              timeout=600)
@@ -27219,11 +27226,32 @@ def all_jobs(state: dict) -> list[tuple[str, dict]]:
             [("cfgbak", j) for j in state.get("cfgbak_jobs", [])])
 
 
-def taken_job_names(state: dict) -> set[str]:
+def taken_job_names(state: dict, but: dict | None = None) -> set[str]:
     """Every name a job already uses — a new or renamed job must pick another. (Sync jobs are known by 'id',
-    Backrest plans by 'plan_id' and 'name', the rest by 'name'.)"""
+    Backrest plans by 'plan_id' and 'name', the rest by 'name'.) but: leave this job out (a rename: its own names
+    and tags are fine — only the others' count)."""
     jobs = [j for _k, j in all_jobs(state)] + state.get("pbs_jobs", []) + state.get("replications", [])
-    return {n for j in jobs for n in (j.get("plan_id"), j.get("name"), j.get("id")) if n}
+    jobs = [j for j in jobs if j is not but]
+    return {n for j in jobs for n in (j.get("plan_id"), j.get("name"), j.get("id")) if n} | \
+        {t for j in jobs for t in job_tags(j)}
+
+
+def job_tags(job: dict) -> set[str]:
+    """The tags / archive prefixes a job's backups are filed under that aren't simply its name (kept after a
+    rename, or a merged-in destination's own) — another job with that name would mix its backups and retention
+    with these."""
+    tags = {job.get("tag")} | {r.get("tag") for r in job.get("extra_repos") or []}
+    return {t for t in tags if t and t != job.get("name")}
+
+
+def name_taken_note(state: dict, name: str) -> str:
+    """Why a name can't be used, in plain words ("" when it's free)."""
+    for _k, j in all_jobs(state):
+        if name in job_tags(j):
+            return (f"'{name}' is still the tag of the backups of job '{j.get('plan_id') or j.get('name')}' "
+                    "(renamed or merged from it) — a new job with that name would mix its backups and clean-up "
+                    "with those. Pick another name.")
+    return f"There's already a job called '{name}' — pick another name." if name in taken_job_names(state) else ""
 
 
 def job_title(kind: str, job: dict) -> str:
@@ -37918,6 +37946,10 @@ class BackupManagerApp(App):
         def validate(v: dict) -> str | None:
             if v["type"] == "sqlite" and not Path(os.path.expanduser(v["path"].strip())).is_file():
                 return "That SQLite file doesn't exist."
+            if v["type"] == "sqlite" and any(
+                    s.get("type") == "sqlite" and os.path.abspath(s.get("path", "")) ==
+                    os.path.abspath(os.path.expanduser(v["path"].strip())) for s in job.get("pre_steps") or []):
+                return "This job already copies that database before each backup."
             if v["type"] != "sqlite" and not v["container"]:
                 return "Pick the container."
             return None if v["keep"].strip().isdigit() else "Keep: a number."
@@ -41509,7 +41541,8 @@ class BackupManagerApp(App):
     # ----- ✏️ rename -----
     def _rename_job(self, kind: str, job: dict) -> None:
         old = job.get("plan_id") if kind == "backrest" else job["name"]
-        taken = taken_job_names(self.state) - {job.get("plan_id"), job.get("name")}   # (its own names are fine)
+        # (its own names and tags are fine: renaming back to its old name files new backups with the old ones)
+        taken = taken_job_names(self.state, but=job)
         fields = [
             {"kind": "note", "value": (f"[bold]{old}[/bold] — the new name is used for its script, timer, logs and "
                                        "password file. Its backups stay exactly where they are and keep their "
@@ -41524,7 +41557,7 @@ class BackupManagerApp(App):
             if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$", n):
                 return "Letters, digits, - _ . only (no spaces), up to 63 characters."
             if n != old and n in taken:
-                return f"There's already a job called {n}."
+                return name_taken_note(self.state, n) or f"There's already a job called {n}."
             return None
 
         def go(v: dict | None) -> None:
@@ -49275,6 +49308,8 @@ class BackupManagerApp(App):
                 return problem
             if not editing and any(j["name"] == name for j in self._engine_jobs(engine)):
                 return f"A {eng['label']} job named '{name}' already exists."
+            if not editing and any(name in job_tags(j) for _k, j in all_jobs(self.state)):
+                return name_taken_note(self.state, name)   # (a renamed job's backups are still filed under it)
             try:
                 for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_last"):
                     if k in v:

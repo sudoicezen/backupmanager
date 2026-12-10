@@ -286,7 +286,7 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
             if eng == "borg":
                 pre = r.get("tag") or j["name"]
                 return (f"export BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf))} BORG_RELOCATED_REPO_ACCESS_IS_OK=yes; "
-                        f"A=$(borg list --short {q(r['repo'])} | grep -E {q('^' + ere(pre) + '-[0-9]{4}-')} | tail -n 1); "
+                        f"A=$(borg list --short {q(r['repo'])} | grep -E {q('^' + ere(pre) + '-[0-9]{4}-[0-9]{2}-[0-9]{2}T')} | tail -n 1); "
                         f"[ -n \"$A\" ] && cd / && borg extract --list {q(r['repo'])}::\"$A\"")
             if eng == "kopia":
                 base = os.path.join(HOME, ".config/backupmanager/kopia")

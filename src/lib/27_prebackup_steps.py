@@ -321,6 +321,14 @@ bm_keep() {   # bm_keep DIR PREFIX SUFFIX N: only the newest N dumps stay — th
 }"""
 
 
+def sqlite_dump_name(path: str) -> str:
+    """The name a SQLite database's dumps start with: its file name plus a short fingerprint of where it is —
+    two apps' db.sqlite3 never share one set of dumps (each one's "keep the newest N" would delete the other's)."""
+    import hashlib
+    p = os.path.abspath(os.path.expanduser(path or "db"))
+    return f"{Path(p).stem}.{hashlib.sha256(p.encode()).hexdigest()[:6]}"
+
+
 def pre_hook_script(steps: list[dict], cli: str) -> str:
     """Bash for a job's pre-backup steps. Each dump goes to <name>-<date>.sql.gz in its folder (written to a
     .part file first), and only the newest N are kept."""
@@ -382,7 +390,7 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
         elif st["type"] in ("sqlite", "mongodb", "redis"):
             keep = max(1, int(st.get("keep", 3)))
             out = st["folder"]
-            name = re.sub(r"[^A-Za-z0-9_.-]", "_", st.get("container") or Path(st.get("path", "db")).stem)
+            name = re.sub(r"[^A-Za-z0-9_.-]", "_", st.get("container") or sqlite_dump_name(st.get("path", "db")))
             ext = {"sqlite": "sqlite.gz", "mongodb": "mongo.archive.gz", "redis": "rdb.gz"}[st["type"]]
             c_cli = cli or "docker"
             # (working copies go to a private temporary folder; only the finished dump goes into the folder)

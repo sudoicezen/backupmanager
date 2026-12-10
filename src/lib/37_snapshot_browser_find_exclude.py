@@ -56,7 +56,7 @@ def snap_list(ctx: dict) -> tuple[list[dict] | None, str]:
         # this job's archives only (<prefix>-<date> — so job "home" never lists "home-docs"): a repository can be
         # shared by several jobs. A repository you imported keeps showing everything (its older archives were named
         # by whatever made them)
-        glob = (["--glob-archives", f"{ctx['prefix']}-[0-9][0-9][0-9][0-9]-*"]
+        glob = (["--glob-archives", f"{ctx['prefix']}-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*"]
                 if ctx.get("prefix") and not ctx.get("imported") else [])
         res = subprocess.run(["borg", "list", "--json", *glob], capture_output=True, text=True, env=_ctx_env(ctx),
                              timeout=600)

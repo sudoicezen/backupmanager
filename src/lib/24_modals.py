@@ -604,8 +604,7 @@ class ResticJobModal(ModalScreen[dict | None]):
             # silently turn the other job into this one
             name = sanitize_slug(name)
             if name and name in taken_job_names(self.app.state):
-                self.app.notify(f"There's already a job called '{name}' — pick another name.", severity="error",
-                                timeout=10)
+                self.app.notify(name_taken_note(self.app.state, name), severity="error", timeout=12)
                 return
         sources = parse_source_lines(self.query_one("#r-src", TextArea).text)
         problem = sources_problem(sources)

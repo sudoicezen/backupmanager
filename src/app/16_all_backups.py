@@ -161,7 +161,8 @@
     # ----- ✏️ rename -----
     def _rename_job(self, kind: str, job: dict) -> None:
         old = job.get("plan_id") if kind == "backrest" else job["name"]
-        taken = taken_job_names(self.state) - {job.get("plan_id"), job.get("name")}   # (its own names are fine)
+        # (its own names and tags are fine: renaming back to its old name files new backups with the old ones)
+        taken = taken_job_names(self.state, but=job)
         fields = [
             {"kind": "note", "value": (f"[bold]{old}[/bold] — the new name is used for its script, timer, logs and "
                                        "password file. Its backups stay exactly where they are and keep their "
@@ -176,7 +177,7 @@
             if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$", n):
                 return "Letters, digits, - _ . only (no spaces), up to 63 characters."
             if n != old and n in taken:
-                return f"There's already a job called {n}."
+                return name_taken_note(self.state, n) or f"There's already a job called {n}."
             return None
 
         def go(v: dict | None) -> None:

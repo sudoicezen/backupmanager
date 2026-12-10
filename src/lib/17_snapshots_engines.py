@@ -530,7 +530,7 @@ backup_current() {{
 prune_current() {{
     # Only this job's archives (prefix match) are pruned; others in a shared repo are untouched.
     log_line "Applying retention on $BORG_REPO (daily=$KEEP_DAILY, weekly=$KEEP_WEEKLY, monthly=$KEEP_MONTHLY)..."
-    borg prune --list --glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-*" \\
+    borg prune --list --glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*" \\
         --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY" >>"$RUN_LOG" 2>&1
     local RC=$?
     borg compact "$BORG_REPO" >>"$RUN_LOG" 2>&1

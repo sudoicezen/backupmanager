@@ -900,7 +900,7 @@ def test_merge_borg_tar_sync_and_notes():
         sh = BM.backup_script_path(job["engine"], job["name"]).read_text()
         assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
     borg = BM.backup_script_path("borg", "b1").read_text()
-    assert 'PREFIXES=("b1" "b2")' in borg and '--glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-*"' in borg and '"30 4 6"' in borg
+    assert 'PREFIXES=("b1" "b2")' in borg and '--glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*"' in borg and '"30 4 6"' in borg
     tar = BM.backup_script_path("tar", "t1").read_text()
     assert "BUILT_TARGET" in tar and 'KEEP_LASTS=(5 9)' in tar
     BM.merge_syncs(st["syncs"][0], st["syncs"][1], st["syncs"][0])
@@ -3818,7 +3818,7 @@ def test_review8_fixes(monkeypatch, tmp_path):
     out = tmp_path / "dumps"
     pre = BM.pre_hook_script([{"type": "sqlite", "path": str(db), "folder": str(out), "keep": 2}], "docker")
     r = subprocess.run(["bash", "-c", pre], capture_output=True, text=True)
-    assert r.returncode == 0 and list(out.glob("app-*.sqlite.gz")), r.stdout + r.stderr
+    assert r.returncode == 0 and list(out.glob("app.*-*.sqlite.gz")), r.stdout + r.stderr
     # redaction
     red = BM.Redactor([])
     assert red('Environment="RESTIC_PASSWORD=abc def"') == 'Environment="RESTIC_PASSWORD=<hidden>"'
@@ -4179,7 +4179,7 @@ def test_review9_step7_filters(tmp_path):
         BM.snap_list({"kind": "borg", "prefix": "home", "imported": True, "envd": {}})
     finally:
         BM.subprocess.run = real
-    assert "home-[0-9][0-9][0-9][0-9]-*" in calls[0] and "--glob-archives" not in calls[1]
+    assert "home-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*" in calls[0] and "--glob-archives" not in calls[1]
 
 
 def test_review9_step8_link_races():
@@ -4301,3 +4301,91 @@ def test_review9_step10_review_cases():
     r = ("*filter\n:INPUT DROP [0:0]\n-A INPUT -p tcp -m tcp --dport 22 -m conntrack --ctstate NEW -m recent "
          "--update --seconds 60 -j DROP\n-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT\nCOMMIT\n")
     assert BM.backup_allows_ssh(r, ["22"], client="10.0.0.5")
+
+
+def test_review11_borg_prune_keeps_other_jobs(tmp_path):
+    """Review 11 #1: job 'home' pruning a shared borg repository never touches job 'home-2024''s archives (real borg)."""
+    import os
+    import shutil
+    import subprocess
+    import pytest
+    if not shutil.which("borg"):
+        pytest.skip("borg isn't installed")
+    repo, src = tmp_path / "repo", tmp_path / "src"
+    src.mkdir()
+    (src / "f").write_text("x")
+    env = {**os.environ, "BORG_REPO": str(repo), "BORG_PASSPHRASE": "p", "BORG_BASE_DIR": str(tmp_path / "b"),
+           "BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK": "yes", "BORG_RELOCATED_REPO_ACCESS_IS_OK": "yes"}
+    run = lambda *a: subprocess.run(["borg", *a], env=env, capture_output=True, text=True, cwd=src)  # noqa: E731
+    assert run("init", "-e", "none").returncode == 0
+    for name in ("home-2026-01-01T10:00:00", "home-2026-01-02T10:00:00",
+                 "home-2024-2026-01-01T10:00:00", "home-2024-2026-01-02T10:00:00"):
+        assert run("create", f"::{name}", ".").returncode == 0, name
+    body = BM._borg_script_body({"name": "home", "source": str(src), "repo": str(repo)})
+    assert '--glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*"' in body
+    glob = "home-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*"   # (what $PREFIX-… becomes for job 'home')
+    assert run("prune", "--keep-last", "1", "--glob-archives", glob).returncode == 0
+    left = set(run("list", "--short").stdout.split())
+    assert left == {"home-2026-01-02T10:00:00", "home-2024-2026-01-01T10:00:00", "home-2024-2026-01-02T10:00:00"}
+
+
+def test_review11_sqlite_dumps_kept_apart(tmp_path):
+    """Review 11 #2: two apps' db.sqlite3 dumped into one folder each keep their own newest N (real sqlite)."""
+    import os
+    import sqlite3
+    import subprocess
+    dbs = []
+    for app in ("app1", "app2"):
+        (tmp_path / app).mkdir()
+        db = tmp_path / app / "db.sqlite3"
+        c = sqlite3.connect(db)
+        c.execute("create table t(x)")
+        c.execute("insert into t values (?)", (app,))
+        c.commit()
+        c.close()
+        dbs.append(str(db))
+    out = tmp_path / "db-dumps"
+    steps = [{"type": "sqlite", "path": p, "folder": str(out), "keep": 2} for p in dbs]
+    sh = BM.pre_hook_script(steps, "docker")
+    for i in range(3):
+        r = subprocess.run(["bash", "-c", sh], capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stdout + r.stderr
+        if i < 2:   # (a new second: the dump names hold the time)
+            subprocess.run(["sleep", "1.05"])
+    names = [BM.sqlite_dump_name(p) for p in dbs]
+    assert names[0] != names[1] and names[0].startswith("db.")
+    for n in names:
+        mine = [f for f in os.listdir(out) if f.startswith(n + "-")]
+        assert len(mine) == 2, (n, os.listdir(out))
+
+
+def test_review11_renamed_jobs_old_name_stays_taken(tmp_path):
+    """Review 11 #3: after renaming 'home' to 'laptop' (its backups keep the tag 'home'), no new job may be called
+    'home' — they'd share a tag and one's retention would thin the other's backups; renaming back is fine."""
+    BM.RESTIC_SECRETS_DIR.mkdir(parents=True, exist_ok=True)
+    pw = BM.RESTIC_SECRETS_DIR / "home.pass"
+    pw.write_text("x\n")
+    job = {"name": "home", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": str(tmp_path / "repo"),
+           "password_file": str(pw)}
+    st = {"restic_jobs": [job]}
+    BM.generate_restic_backup_files(job, st)
+    BM.rename_backup_job(st, "restic", job, "laptop")
+    assert job["tag"] == "home"
+    assert "home" in BM.taken_job_names(st) and "laptop" in BM.taken_job_names(st)
+    note = BM.name_taken_note(st, "home")
+    assert "tag" in note and "laptop" in note
+    assert BM.name_taken_note(st, "free-name") == ""
+    assert BM.job_tags(job) == {"home"}   # (the rename form lets 'laptop' go back to 'home')
+
+
+def test_review11_step1_review_fixes():
+    """.106 review: renaming back can't make a duplicate; the borg form refuses a renamed job's tag; the restore
+    script picks only the job's own borg archives."""
+    home2 = {"name": "home2", "tag": "home", "source": "/s", "repo": "/r"}
+    home = {"name": "home", "source": "/s", "repo": "/r"}
+    st = {"restic_jobs": [home2, home]}
+    assert "home" in BM.taken_job_names(st, but=home2)          # (another job really is called home)
+    assert "home" not in BM.taken_job_names({"restic_jobs": [home2]}, but=home2)   # (only its own tag: fine)
+    import inspect
+    assert "name_taken_note(self.state, name)" in inspect.getsource(BM.BackupManagerApp)
+    assert "-[0-9]{4}-[0-9]{2}-[0-9]{2}T" in BM.RESTORE_KIT_SH

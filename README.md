@@ -365,6 +365,17 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.106
+Eleventh review, step 1: backups of one job could be deleted by another.
+- **Borg:** a job's clean-up (and the snapshot browser) now matches only its own `<job>-<date>T<time>` archives.
+  Before, job `home` also thinned out the archives of a job called `home-2024` in the same repository.
+- **SQLite copies before a backup:** each database's dumps now carry a short fingerprint of where it lives
+  (`db.a1b2c3-<date>.sqlite.gz`). Two apps that both have a `db.sqlite3` no longer share one set of dumps, where
+  "keep the newest 3" deleted one app's dumps. Dumps made before keep their old names and are left alone; remove
+  them yourself when you like. A job can't copy the same database twice.
+- **Renamed jobs:** a job's old name stays taken while its backups are still filed under it. A new job with that
+  name would have shared the tag, and its clean-up would have thinned the renamed job's backups.
+
 ### 2026.12.09.105
 Step 10 of the tenth review: the remaining small fixes.
 - **Firewall › Restore Rules over SSH:** the check that the saved rules still let you in is now precise.

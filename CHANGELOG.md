@@ -4,6 +4,27 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.140
+
+- **WireGuard: a device's own menu (Enter on a device).** While the device's config file still exists,
+  **📱 Show its config / QR code again**. **🔁 Re-issue it** gives it new keys and a fresh config (its address stays),
+  and its old config stops working. That's the step for a lost phone, or for a device whose config file you deleted
+  as advised. *Why not just "show the QR again" always:* the device's private key is deliberately not kept once you
+  delete its file, so a new QR means new keys.
+- **⚙ Connection settings for a tunnel:** its MTU, and for a tunnel to a server, that server's address (when it
+  moved) and the keep-alive. Before, changing those meant making the tunnel again. If applying fails, the tunnel
+  and its record stay as they were.
+- From review:
+  - A device set up on another computer by 📦 Deploy isn't re-keyed here, since that computer would be cut off. Use
+    Deploy again, which re-keys it and sends the new config there.
+  - Re-issuing drops an old preshared key the new config doesn't have, and is only offered on tunnels this
+    computer serves.
+  - The new device config is swapped in only once the tunnel took the new key. A failed apply puts the tunnel back
+    as it was, on disk too.
+  - Changing the server address with "Everything" routing keeps the new server outside the tunnel, as 🧭 Routing
+    does; otherwise the tunnel would swallow its own packets.
+  - When your SSH session runs through the tunnel, you have to tick "I understand" first.
+
 ### 2026.12.10.139
 
 - **SSH: ✏️ Edit the connection** (Enter on a host). Change its address, user, port or key file without forgetting

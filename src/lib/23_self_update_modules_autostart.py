@@ -57,7 +57,7 @@ MODULE_INDEX: dict[str, dict] = {
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "ba3e5f8424f3402cc068f8651ae952c6957c5994f0109ab22b43eb34e71b9b1b", "requires": [],
+                  "sha256": "5966cb347954ca7ef900df57d46c68d4d172e133cff1bff629a7f14d244995a7", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "

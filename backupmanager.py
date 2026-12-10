@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.139"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.140"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -15317,7 +15317,7 @@ MODULE_INDEX: dict[str, dict] = {
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "ba3e5f8424f3402cc068f8651ae952c6957c5994f0109ab22b43eb34e71b9b1b", "requires": [],
+                  "sha256": "5966cb347954ca7ef900df57d46c68d4d172e133cff1bff629a7f14d244995a7", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
@@ -32813,6 +32813,7 @@ class BackupManagerApp(App):
         self.module_row_menus["dh-disks"] = self._dh_disk_menu
         self.module_row_menus["zfs-pools-table"] = self._zpool_row_menu
         self.module_row_menus["zfs-datasets-table"] = self._zds_row_menu
+        self.module_row_menus["wg-peers-table"] = lambda: self._wg_peer_row_menu() if "wireguard" in NS_LOADED else []
         self.module_row_menus["dh-scrubs"] = self._dh_scrub_menu
         rt = self.query_one("#remotes-table", DataTable)
         rt.add_columns("Remote Name", "Type", "Used In")
@@ -46016,6 +46017,7 @@ class BackupManagerApp(App):
                 yield Button("➕ Add Device…", variant="success", id="btn-wg-peer")
                 yield Button("📦 Deploy to Hosts…", variant="success", id="btn-wg-deploy")
                 yield Button("🧭 Routing…", variant="primary", id="btn-wg-routing")
+                yield Button("⚙ Connection Settings…", id="btn-wg-settings")
             with Horizontal(classes="toolbar ns-needs"):
                 yield Button("▶ Up", id="btn-wg-up")
                 yield Button("⏹ Down", id="btn-wg-down")
@@ -52974,6 +52976,7 @@ class BackupManagerApp(App):
                      ("⏯ Start at boot on / off", "btn-wg-boot"), ("📊 Status", "btn-wg-status"),
                      ("📄 Show its config", "btn-wg-show"), ("➕ Add a device to it…", "btn-wg-peer"),
                      ("📦 Deploy it to hosts…", "btn-wg-deploy"), ("🧭 Routing…", "btn-wg-routing"),
+                     ("⚙ Connection settings (MTU, server address, keep-alive)…", "btn-wg-settings"),
                      ("🛠 Take over its management…", "btn-wg-takeover"), ("🗑 Remove this tunnel…", "btn-wg-del")],
         "wg-peers-table": [("🗑 Remove this device…", "btn-wg-delpeer")],
     }

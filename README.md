@@ -488,6 +488,27 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.140
+
+- **WireGuard: a device's own menu (Enter on a device).** While the device's config file still exists,
+  **📱 Show its config / QR code again**. **🔁 Re-issue it** gives it new keys and a fresh config (its address stays),
+  and its old config stops working. That's the step for a lost phone, or for a device whose config file you deleted
+  as advised. *Why not just "show the QR again" always:* the device's private key is deliberately not kept once you
+  delete its file, so a new QR means new keys.
+- **⚙ Connection settings for a tunnel:** its MTU, and for a tunnel to a server, that server's address (when it
+  moved) and the keep-alive. Before, changing those meant making the tunnel again. If applying fails, the tunnel
+  and its record stay as they were.
+- From review:
+  - A device set up on another computer by 📦 Deploy isn't re-keyed here, since that computer would be cut off. Use
+    Deploy again, which re-keys it and sends the new config there.
+  - Re-issuing drops an old preshared key the new config doesn't have, and is only offered on tunnels this
+    computer serves.
+  - The new device config is swapped in only once the tunnel took the new key. A failed apply puts the tunnel back
+    as it was, on disk too.
+  - Changing the server address with "Everything" routing keeps the new server outside the tunnel, as 🧭 Routing
+    does; otherwise the tunnel would swallow its own packets.
+  - When your SSH session runs through the tunnel, you have to tick "I understand" first.
+
 ### 2026.12.10.139
 
 - **SSH: ✏️ Edit the connection** (Enter on a host). Change its address, user, port or key file without forgetting
@@ -537,27 +558,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   script and kept *nothing*, and "08" was read as octal. The "also delete older than N days" limit applies to
   tiered schedules too. Changing an existing schedule's rule asks first, and says that whatever doesn't fit is
   deleted at the next run.
-
-### 2026.12.10.135
-
-- **⏸ Pause / ▶ Resume for sync jobs** (Enter on a job). Pausing takes away only what starts it (its watcher or
-  cron line). The job, its script and every setting stay, and ▶ Sync now still works by hand. The table shows
-  "⏸ PAUSED · was …", and Resume brings back exactly what it had. For example, a sync to a computer that's away
-  for a while can be paused instead of failing at every change. *Why a separate switch:* changing "When" to
-  Manual meant remembering the old setting later. Before this, sync jobs had no pause at all, even though one was
-  suggested here earlier. Backup jobs had one already, and their row menus now call it the same: "⏯ Pause /
-  resume its schedule".
-- **The Setup Doctor and a destination you've switched off since a failed run** (owner's report). A Backrest plan
-  whose last run failed only at a destination you've since switched off is no longer a ❌ until the next run. It's
-  an ℹ️ "failed only at dads-server — switched off since, so the next run should pass". When a run failed at a
-  destination that's still on, the ❌ now names it.
-- From review: pausing only takes the trigger away, so no other check can refuse it and leave the watcher
-  running. A paused job is never offered for merging, where its destination could start running again. The sync
-  check, the recovery scorecard, the status column and the config-restore report treat a paused job as paused,
-  not broken. Saving an edited paused job no longer warns that its watcher "didn't start". The Doctor's reading of
-  a run is exact (`/mnt/usb/r` isn't `/mnt/usb/r-old`, and paths may contain spaces). It only reads the last run:
-  if that went through, or stopped before any destination, or every destination is off, there's no "should pass"
-  note.
 <!-- recent-changes:end -->
 
 ## License

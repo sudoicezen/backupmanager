@@ -38,6 +38,7 @@
                 yield Button("➕ Add Device…", variant="success", id="btn-wg-peer")
                 yield Button("📦 Deploy to Hosts…", variant="success", id="btn-wg-deploy")
                 yield Button("🧭 Routing…", variant="primary", id="btn-wg-routing")
+                yield Button("⚙ Connection Settings…", id="btn-wg-settings")
             with Horizontal(classes="toolbar ns-needs"):
                 yield Button("▶ Up", id="btn-wg-up")
                 yield Button("⏹ Down", id="btn-wg-down")

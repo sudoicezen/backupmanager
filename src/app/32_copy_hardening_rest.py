@@ -748,6 +748,7 @@
                      ("⏯ Start at boot on / off", "btn-wg-boot"), ("📊 Status", "btn-wg-status"),
                      ("📄 Show its config", "btn-wg-show"), ("➕ Add a device to it…", "btn-wg-peer"),
                      ("📦 Deploy it to hosts…", "btn-wg-deploy"), ("🧭 Routing…", "btn-wg-routing"),
+                     ("⚙ Connection settings (MTU, server address, keep-alive)…", "btn-wg-settings"),
                      ("🛠 Take over its management…", "btn-wg-takeover"), ("🗑 Remove this tunnel…", "btn-wg-del")],
         "wg-peers-table": [("🗑 Remove this device…", "btn-wg-delpeer")],
     }

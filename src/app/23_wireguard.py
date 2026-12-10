@@ -526,6 +526,154 @@
         peer["conf_file"] = str(f)
         return peer, conf
 
+    def _wg_settings(self) -> None:
+        """⚙ A tunnel's connection settings after it was made: MTU; for a tunnel to a server, that server's address
+        (when it moved) and the keep-alive."""
+        t = self._wg_selected(editing=True)
+        if not t:
+            return
+        client = t.get("role") != "server" and t.get("peers")
+        srv = t["peers"][0] if client else {}
+        fields = [{"kind": "input", "id": "mtu", "label": "MTU (blank = automatic; e.g. 1420, or 1280 for mobile "
+                                                          "networks that drop big packets):", "value": str(t.get("mtu") or "")}]
+        if client:
+            fields += [{"kind": "input", "id": "endpoint", "label": "Server address (host:port):",
+                        "value": srv.get("endpoint", "")},
+                       {"kind": "input", "id": "keepalive", "label": "Keep-alive, seconds (25 keeps it open through "
+                                                                     "home routers; 0 = off):",
+                        "value": str(srv.get("keepalive") or "0")}]
+
+        via = wg_via_tunnel(wg_ssh_client(), t) if wg_ssh_client() else False
+        if via:
+            fields.append({"kind": "checkbox", "id": "ok_cut", "value": False,
+                           "label": "I understand: this SSH session comes through this tunnel — a wrong setting "
+                                    "cuts it off (have another way in)"})
+
+        def validate(v: dict) -> str | None:
+            if via and not v.get("ok_cut"):
+                return "This SSH session runs through this tunnel — tick the box if you have another way in."
+            m = v["mtu"].strip()
+            if m and (not m.isdigit() or not 1280 <= int(m) <= 9000):
+                return "MTU: a number from 1280 to 9000, or blank for automatic."
+            if client:
+                if self._wg_endpoint_problem(v["endpoint"]):
+                    return "Server address: host:port, e.g. vpn.example.com:51820."
+                if not v["keepalive"].strip().isdigit() or int(v["keepalive"]) > 3600:
+                    return "Keep-alive: seconds, 0 to 3600."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            before = json.loads(json.dumps(t))
+            t["mtu"] = v["mtu"].strip()
+            if client:
+                old_host = srv.get("endpoint", "").rsplit(":", 1)[0].strip("[]")
+                srv["endpoint"] = v["endpoint"].strip()
+                srv["keepalive"] = "" if v["keepalive"].strip() == "0" else v["keepalive"].strip()
+                r = t.get("routing") or {}
+                if r.get("mode") == "full" and r.get("exclude") and srv["endpoint"] != before["peers"][0].get("endpoint"):
+                    # 'Everything' with exclusions: the server itself stays outside the tunnel (as 🧭 Routing does) —
+                    # the old server's addresses out, the new one's in, or the tunnel would swallow its own packets
+                    old_ips, _e = resolve_targets(old_host)
+                    new_ips, _e = resolve_targets(srv["endpoint"].rsplit(":", 1)[0].strip("[]"))
+                    r["exclude"] = [x for x in r["exclude"] if x not in old_ips] + [x for x in new_ips if ":" not in x]
+                    srv["allowed_ips"] = wg_allowed_ips(r, wg_network(t["address"]))
+            ok, msg = apply_wg_tunnel(t)
+            if not ok:
+                t.clear()
+                t.update(before)
+                apply_wg_tunnel(t)                # (put it back the way it was on disk too)
+            save_state(self.state)
+            self.refresh_wg_page()
+            self._result("⚙ Connection settings", ok, msg)
+        self.push_screen(FormModal(f"⚙ {t['name']}: connection settings", fields, "Apply", "primary", validate), go)
+
+    # ----- a device's own menu (Enter on it): its QR code again, or new keys -----
+    def _wg_peer_row_menu(self) -> list:
+        row = self._table_row("wg-peers-table", getattr(self, "wg_peer_rows", []))
+        if not row:
+            return []
+        t, p = row
+        items = []
+        if not t.get("external") and t.get("role") == "server":
+            have = bool(p.get("conf_file")) and Path(p["conf_file"]).exists()
+            items.append(("📱 Show its config / QR code again" if have else
+                          "🔁 Re-issue it — new keys and a fresh config (its old one stops working)…",
+                          (lambda: self._wg_peer_show(t, p)) if have else (lambda: self._wg_peer_reissue(t, p))))
+            if have:
+                items.append(("🔁 Re-issue it — new keys (e.g. a lost phone: its old config stops working)…",
+                              lambda: self._wg_peer_reissue(t, p)))
+
+        def press() -> None:
+            b = self.query_one("#btn-wg-delpeer", Button)
+            b.post_message(Button.Pressed(b))
+        items.append(("🗑 Remove this device…", press))
+        return items
+
+    def _wg_peer_show(self, t: dict, p: dict) -> None:
+        conf = Path(p["conf_file"]).read_text(errors="replace")
+        text = (f"Config for {p['name']} ({p['conf_file']} — it holds the device's private key: delete the file once "
+                "the device has it; after that, 🔁 Re-issue makes a new one):\n\n" + conf)
+        if shutil.which("qrencode"):
+            self._confirm(f"📱 {p['name']}", text.replace("[", "\\["), "Show QR Code (for phones)",
+                          lambda: self._run_terminal_steps([["sh", "-c", f"qrencode -t ansiutf8 < {shlex.quote(p['conf_file'])}"]],
+                                                           f"Scan this with the WireGuard app on {p['name']}:"),
+                          "primary")
+        else:
+            self._show_text(f"📱 {p['name']}", text + "\n(Install qrencode for a QR code for phones.)")
+
+    def _wg_peer_reissue(self, t: dict, p: dict) -> None:
+        """New keys for a device (its address stays): the old config stops working — a lost phone is locked out."""
+        if p.get("host_key"):
+            self._result("🔁 Re-issue", False, f"{p['name']} was set up on that computer by 📦 Deploy — new keys here "
+                         "alone would cut it off. Use 📦 Deploy to Hosts again for it: that makes new keys AND puts "
+                         "the new config on the computer.")
+            return
+        fields = [{"kind": "note", "value": f"[bold]{p['name']}[/bold] gets new keys; its address "
+                                            f"({p['allowed_ips']}) stays. [bold]Its old config stops working[/bold] — "
+                                            "install the new one on the device."}, *self._wg_peer_fields(t)]
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            priv, pub = wg_genkey()
+            before = json.loads(json.dumps(t))
+            p["public_key"] = pub
+            psk = p.pop("psk_file", None)        # (a preshared key from a taken-over setup: the new config has none)
+            routing = {"mode": "full" if v["route"] == "full" else "split",
+                       "nets": local_lan_networks() if v["route"] == "lan" else [], "dns": v.get("dns", "").strip()}
+            conf = wg_client_conf(t, p, priv, v["endpoint"].strip(), routing)
+            WG_CLIENT_DIR.mkdir(parents=True, exist_ok=True)
+            os.chmod(WG_CLIENT_DIR, 0o700)
+            f = WG_CLIENT_DIR / f"{t['name']}-{sanitize_slug(p['name'])}.conf"
+            tmp = f.with_name(f.name + ".new")    # (swapped in only when the tunnel took the new key)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(conf)
+            ok, msg = apply_wg_tunnel(t)
+            if ok:
+                os.replace(tmp, f)
+                p["conf_file"] = str(f)
+                if psk:
+                    _run_quiet(["sudo", "-n", "rm", "-f", psk], timeout=10)
+            else:
+                tmp.unlink(missing_ok=True)
+                t.clear()
+                t.update(before)
+                apply_wg_tunnel(t)               # (put the tunnel back the way it was on disk too)
+            save_state(self.state)
+            log_activity("WireGuard", f"Re-issued device {p['name']} on {t['name']}", msg)
+            self.refresh_wg_page()
+            if ok:
+                self._wg_peer_show(t, p)
+            else:
+                self._result("🔁 Re-issue", False, msg)
+
+        self.push_screen(FormModal(f"🔁 Re-issue {p['name']}", fields, "New Keys", "warning",
+                                   lambda v: self._wg_endpoint_problem(v["endpoint"])), go)
+
     def _wg_endpoint_problem(self, ep: str) -> str | None:
         if not re.fullmatch(r"\[?[A-Za-z0-9.:-]+\]?:\d{1,5}", ep.strip()) or ep.strip().startswith(":"):
             return "Enter the server address devices use, as host:port (your public IP or DNS name)."
@@ -819,6 +967,7 @@
         simple = {"btn-wg-new": self._wg_new, "btn-wg-import": self._wg_import, "btn-wg-peer": self._wg_add_peer,
                   "btn-wg-find": self._wg_find, "btn-wg-takeover": self._wg_takeover,
                   "btn-wg-deploy": self._wg_deploy, "btn-wg-routing": self._wg_routing,
+                  "btn-wg-settings": self._wg_settings,
                   "btn-wg-refresh": self.refresh_wg_page}
         if bid in simple:
             simple[bid]()

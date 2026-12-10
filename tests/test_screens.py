@@ -5565,6 +5565,66 @@ async def test_ssh_edit_host(bm, monkeypatch):
         await close_popups(app, pilot)
 
 
+async def test_wireguard_device_and_tunnel_settings(bm, tmp_path, monkeypatch):
+    """2026.12.10.140: a device's menu shows its config / QR again while its file exists, or re-issues it (new keys,
+    same address; the old config stops working); a tunnel's ⚙ Connection settings change MTU, and for a tunnel to a
+    server its address and keep-alive — a failed apply leaves the record as it was."""
+    import stat as _st
+    monkeypatch.setattr(bm, "WG_CLIENT_DIR", tmp_path / "wg")
+    monkeypatch.setattr(bm, "wg_genkey", lambda: ("PRIV-new", "PUB-new"))
+    applied = []
+    monkeypatch.setattr(bm, "apply_wg_tunnel", lambda t: (applied.append(json.loads(json.dumps(t))) or (True, "ok")))
+    srv = {"name": "wg0", "role": "server", "address": "10.9.0.1/24", "listen_port": 51820, "public_key": "SRV",
+           "peers": [{"name": "phone", "public_key": "PUB-old", "allowed_ips": "10.9.0.2/32"}]}
+    cli = {"name": "wg1", "role": "client", "address": "10.8.0.2/24", "public_key": "C",
+           "peers": [{"name": "server", "public_key": "S", "allowed_ips": "10.8.0.0/24", "endpoint": "old.example:51820",
+                      "keepalive": "25"}]}
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.state["wg_tunnels"] = [srv, cli]
+        monkeypatch.setattr(app, "_prime_sudo", lambda: True)
+        monkeypatch.setattr(app, "_table_row", lambda tid, rows: (srv, srv["peers"][0]))
+        app.wg_peer_rows = [(srv, srv["peers"][0])]
+        labels = [l for l, _f in app._wg_peer_row_menu()]
+        assert any("Re-issue" in l for l in labels) and not any("again" in l for l in labels)   # (no file kept)
+        app._wg_peer_reissue(srv, srv["peers"][0])
+        await pilot.pause(0.3)
+        m = app.screen
+        m.query_one("#f-endpoint", bm.Input).value = "vpn.example.org:51820"
+        m.query_one("#form-ok", bm.Button).press()
+        await pilot.pause(0.5)
+        p = srv["peers"][0]
+        assert p["public_key"] == "PUB-new" and p["allowed_ips"] == "10.9.0.2/32"
+        assert "PRIV-new" in bm.Path(p["conf_file"]).read_text()
+        assert _st.S_IMODE(bm.Path(p["conf_file"]).stat().st_mode) == 0o600
+        await close_popups(app, pilot)
+        labels = [l for l, _f in app._wg_peer_row_menu()]
+        assert any("again" in l for l in labels)                                 # (now the file exists)
+        # review: a device 📦 Deploy set up on another computer isn't re-keyed here (it would be cut off); a client
+        # tunnel's server entry has no re-issue at all
+        deployed = {"name": "nas", "public_key": "K", "allowed_ips": "10.9.0.3/32", "host_key": "me@nas:22"}
+        app._wg_peer_reissue(srv, deployed)
+        await pilot.pause(0.3)
+        assert deployed["public_key"] == "K"
+        await close_popups(app, pilot)
+        monkeypatch.setattr(app, "_table_row", lambda tid, rows: (cli, cli["peers"][0]))
+        assert not any("Re-issue" in l for l, _f in app._wg_peer_row_menu())
+        # a client tunnel's settings: a failed apply keeps the record as it was
+        monkeypatch.setattr(app, "_wg_selected", lambda *a, **k: cli)
+        monkeypatch.setattr(bm, "apply_wg_tunnel", lambda t: (False, "wg-quick failed"))
+        app._wg_settings()
+        await pilot.pause(0.3)
+        m = app.screen
+        m.query_one("#f-endpoint", bm.Input).value = "new.example:51820"
+        m.query_one("#f-mtu", bm.Input).value = "1280"
+        m.query_one("#form-ok", bm.Button).press()
+        await pilot.pause(0.4)
+        assert cli["peers"][0]["endpoint"] == "old.example:51820" and not cli.get("mtu")
+        await close_popups(app, pilot)
+
+
 def test_review11_secrets_group():
     """Review 11 #7A/#19/#20: secret files go under 🔒 passwords in config backups (never the private run files);
     passwords holding @ or spaces are hidden everywhere; redactor gaps closed without eating normal text."""

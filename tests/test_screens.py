@@ -4238,3 +4238,33 @@ def test_review9_step8_restore_as_you(tmp_path):
     bad = {**ctx, "pass_file": str(tmp_path / "missing")}
     assert run(BM.mine_restore_cmd(bad, "latest", str(src / "dir" / "a [1].txt"), False, str(t))).returncode != 0
     assert f.read_text() == "PRECIOUS" and not list(f.parent.glob("*.part"))
+
+
+def test_review9_step9_secrets_off_argv(tmp_path):
+    """Step 9: your own restic commands read a login address / cloud keys from a private file; MySQL passwords go
+    through MYSQL_PWD; the check-in helper is yours only; OAuth remotes get their secrets via the config file."""
+    import inspect
+    import os
+    import stat
+    ctx = {"repo": "rest:https://u:SEKRIT9@h/x", "pass_file": str(tmp_path / "pw"), "sudo": False,
+           "env": {"AWS_SECRET_ACCESS_KEY": "SEKRIT9", "RESTIC_CACHE_DIR": "/c"}, "flags": []}
+    cmd = BM.restic_ctx_cmd(ctx, "snapshots")
+    assert not any("SEKRIT9" in a for a in cmd) and "RESTIC_CACHE_DIR=/c" in cmd
+    f = cmd[cmd.index("restic-ctx") + 2]
+    assert "SEKRIT9" in open(f).read() and stat.S_IMODE(os.stat(f).st_mode) == 0o600
+    plain = {"repo": "/srv/repo", "pass_file": "/p", "sudo": False, "env": {}, "flags": []}
+    assert BM.restic_ctx_cmd(plain, "snapshots")[:2] == ["env", "RESTIC_REPOSITORY=/srv/repo"]
+    sh = BM.pre_hook_script([{"type": "mysql", "container": "db", "folder": str(tmp_path), "keep": 2}], "docker")
+    assert "MYSQL_PWD=" in sh and '-p"$' not in sh
+    assert "-p\"${MYSQL" not in BM.db_load_bash(["docker"], "db", "mysql", "app", "/x.sql.gz")
+    assert "os.chmod(CHECKIN_BIN, 0o700)" in inspect.getsource(BM.checkin_send)
+    src = inspect.getsource(BM.BackupManagerApp)
+    assert 'cmd = ["rclone", "config", "update", name, *args] if (args or oauth)' in src
+
+
+def test_review9_step9_busy_check_reads_private_file(tmp_path):
+    """Step 9 review: the 'repository busy' check still finds a login address kept in the private settings file."""
+    ctx = {"repo": "rest:https://u:SEKRIT9@h:8000/x", "pass_file": str(tmp_path / "pw"), "sudo": False, "env": {}, "flags": []}
+    cmd = BM.restic_ctx_cmd(ctx, "restore", "latest", "--target", "/t")
+    assert BM.repos_of_command({}, ["sh", "-c", " ".join(cmd)]) == {BM._norm_repo(ctx["repo"])}
+    assert BM.repos_of_command({}, cmd) == {BM._norm_repo(ctx["repo"])}

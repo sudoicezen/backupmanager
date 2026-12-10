@@ -365,6 +365,20 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.104
+Step 9 of the tenth review: secrets kept off command lines (where `ps` shows them to everyone on the computer).
+- **Your restic jobs:** a repository address with a login in it, or cloud keys, now go to restic through a
+  private file only you can read, kept in memory and gone when you log out. They're never put on its command line.
+- **MySQL / MariaDB dumps and restores:** the password goes through `MYSQL_PWD` inside the container instead of
+  `-p…`.
+- **New cloud remotes that sign in through the browser:** a custom client secret is written into the rclone
+  config file first, never passed as an argument.
+- **Check-ins:** the helper script that holds your ping key is now readable only by you. Older installs are fixed
+  the next time it runs. Its `wget` fallback reads the address from stdin.
+- **Repository maintenance output** shows addresses without their login.
+- If your rclone config is encrypted, browser sign-in remotes are still added the old way: rclone asks for the
+  config password itself.
+
 ### 2026.12.09.103
 Step 8 of the tenth review: root and links.
 - **Restoring with "make the files mine":** root now only reads the backup (`restic dump`), and the files are

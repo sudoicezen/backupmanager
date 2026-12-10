@@ -441,16 +441,23 @@
                          if rc == 0 else f"rclone couldn't save the changes:\n\n{out.strip()[-1500:]}")
             return
         fh_keep(rclone_config_path(), f"before adding the rclone remote {name}:")
-        if not oauth:   # passwords and keys go into the file first (never on argv); rclone adds the rest
-            args, secret = rclone_secret_args(args, backend)
-            if secret:
-                ok, err = rclone_conf_put(name, secret, rtype=backend["Name"])
-                if not ok:
-                    self._result(f"New remote {name}:", False, err)
-                    return
-                cmd = ["rclone", "config", "update", name, *args] if args else ["true"]
-            else:
-                cmd = ["rclone", "config", "create", name, backend["Name"], *args]
+        # passwords, keys and client secrets go into the file first (never on argv); rclone adds the rest. `config
+        # update` keeps what's in the file (`create` would wipe it) and still runs an OAuth sign-in
+        all_args = list(args)
+        args, secret = rclone_secret_args(args, backend)
+        if secret and oauth and rclone_conf_encrypted(rclone_config_path().read_text(errors="replace")
+                                                     if rclone_config_path().is_file() else ""):
+            # (an encrypted config can't be written to directly: rclone writes it, asking for its password — the
+            # client secret is then briefly on rclone's command line)
+            self.set_status("Your rclone config is encrypted: rclone adds the remote itself (the client secret is "
+                            "briefly on its command line).")
+            args, secret = all_args, {}
+        if secret:
+            ok, err = rclone_conf_put(name, secret, rtype=backend["Name"])
+            if not ok:
+                self._result(f"New remote {name}:", False, err)
+                return
+            cmd = ["rclone", "config", "update", name, *args] if (args or oauth) else ["true"]
         else:
             cmd = ["rclone", "config", "create", name, backend["Name"], *args]
         if oauth and not has_browser:

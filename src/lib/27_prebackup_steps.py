@@ -347,12 +347,14 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                 u = st.get("user") or "root"
                 if u == "root":
                     inner = ('D=$(command -v mariadb-dump || command -v mysqldump); '
-                             'exec "$D" --all-databases --single-transaction --routines --events -uroot '
-                             '-p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"')
+                             # (the password through MYSQL_PWD: never on the command line, where `ps` shows it)
+                             'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$D" --all-databases '
+                             '--single-transaction --routines --events -uroot')
                 else:   # an app user can only dump its own database
                     inner = ('D=$(command -v mariadb-dump || command -v mysqldump); '
+                             'MYSQL_PWD="${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" '
                              f'exec "$D" --single-transaction --routines -u{shlex.quote(u)} '
-                             '-p"${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" --databases "${MYSQL_DATABASE:-$MARIADB_DATABASE}"')
+                             '--databases "${MYSQL_DATABASE:-$MARIADB_DATABASE}"')
                 dump = f"{cli or 'docker'} exec {q(c)} sh -c " + q(inner)
             lines += [
                 f"OUT={q(out)}; bm_mkdir \"$OUT\"",

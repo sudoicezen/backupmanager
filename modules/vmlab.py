@@ -768,7 +768,7 @@ def wait_db(cid, kind, user, secs=180):
             rc, _o, _e = run(["docker", "exec", cid, "pg_isready", "-U", user or "postgres"], timeout=20)
         elif kind == "mysql":
             rc, _o, _e = run(["docker", "exec", cid, "sh", "-c", 'A=$(command -v mariadb-admin || command -v mysqladmin);'
-                              ' "$A" ping -uroot -p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" --silent'], timeout=20)
+                              ' MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" "$A" ping -uroot --silent'], timeout=20)
         else:
             rc, _o, _e = run(["docker", "exec", cid, "sh", "-c", "mongosh --quiet --eval 1 || mongo --quiet --eval 1"],
                              timeout=20)
@@ -786,7 +786,7 @@ def load_dump(cid, kind, user, path, immich=False):
         cmd = (f"set -o pipefail; {cat}{fix} | docker exec -i {q(cid)} psql --username={q(user or 'postgres')} "
                "--dbname=postgres --quiet --set ON_ERROR_STOP=0")
     elif kind == "mysql":
-        inner = 'M=$(command -v mariadb || command -v mysql); exec "$M" -uroot -p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"'
+        inner = 'M=$(command -v mariadb || command -v mysql); MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$M" -uroot'
         cmd = f"set -o pipefail; {cat} | docker exec -i {q(cid)} sh -c {q(inner)}"
     else:
         inner = ('exec mongorestore --archive --gzip ${MONGO_INITDB_ROOT_USERNAME:+--username="$MONGO_INITDB_ROOT_USERNAME" '
@@ -811,7 +811,7 @@ def db_tables(cid, kind, user, dbname=""):
             if rc2 == 0 and n.strip().isdigit():
                 out[d] = int(n.strip())
     elif kind == "mysql":
-        inner = 'M=$(command -v mariadb || command -v mysql); exec "$M" -uroot -p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" -N'
+        inner = 'M=$(command -v mariadb || command -v mysql); MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$M" -uroot -N'
         sql = (b"select table_schema, count(*) from information_schema.tables where table_schema not in "
                b"('mysql','information_schema','performance_schema','sys') group by table_schema;\n")
         rc, txt, _e = run(["docker", "exec", "-i", cid, "sh", "-c", inner], timeout=60, inp=sql)

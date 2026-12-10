@@ -303,7 +303,7 @@ case "$KIND" in
 esac
 [ -n "$U" ] || exit 0
 if command -v curl >/dev/null 2>&1; then curl -fsS -m 10 --retry 3 -o /dev/null -K <(printf 'url = "%s"\\n' "$U") 2>/dev/null
-else wget -q -T 10 -O /dev/null "$U" 2>/dev/null; fi
+else printf '%s\\n' "$U" | wget -q -T 10 -O /dev/null -i - 2>/dev/null; fi
 exit 0
 """
 
@@ -323,7 +323,7 @@ def checkin_install(c: dict) -> tuple[bool, str]:
         fd = os.open(CHECKIN_BIN, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
         with os.fdopen(fd, "w") as fh:
             fh.write(checkin_script(c))
-        os.chmod(CHECKIN_BIN, 0o755)   # root-run jobs call it too; the ping key isn't a password (it can only ping)
+        os.chmod(CHECKIN_BIN, 0o700)   # (it holds the ping key; root's jobs check in through the 📮 outbox now)
     except OSError as e:
         return False, f"Couldn't write {CHECKIN_BIN}: {e.strerror or e}"
     if not c["heartbeat"]:
@@ -350,6 +350,11 @@ def checkin_send(mode: str, source: str, name: str) -> None:
     """Called for every job message (--notify): success → ok, failure → fail. Never raises."""
     if not CHECKIN_BIN.exists() or mode not in ("ok", "fail", "start"):
         return
+    try:
+        if CHECKIN_BIN.stat().st_mode & 0o077:   # (made before .104: readable by everyone — it holds the ping key)
+            os.chmod(CHECKIN_BIN, 0o700)
+    except OSError:
+        pass
     try:
         subprocess.run(["bash", str(CHECKIN_BIN), mode, source or "job", name or ""], capture_output=True, timeout=45)
     except (OSError, subprocess.TimeoutExpired):

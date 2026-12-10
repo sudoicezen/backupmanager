@@ -126,8 +126,8 @@
                     dump_cmd = f"{cl} exec {q(c)} pg_dumpall --clean --if-exists --username={q(user)}"
                 else:
                     dump_cmd = (f"{cl} exec {q(c)} sh -c " + q('D=$(command -v mariadb-dump || command -v mysqldump); '
-                                'exec "$D" --all-databases --single-transaction -uroot '
-                                '-p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"'))
+                                'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$D" --all-databases '
+                                '--single-transaction -uroot'))
                 safe = f"{folder}/{dump_prefix(c)}-before-restore-$(date +%Y-%m-%d_%H%M%S).sql.gz"
                 lines += [f"mkdir -p {q(folder)}", f'S="{safe}"', f'echo "Saving the current database to $S"',
                           f'{dump_cmd} | gzip > "$S" || {{ echo "!!! The safety dump failed — stopping here."; exit 1; }}']

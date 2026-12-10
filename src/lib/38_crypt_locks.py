@@ -146,11 +146,21 @@ def repos_of_command(state: dict, cmd: list[str], env: dict | None = None) -> se
             for d in br_dests(plan):
                 if br_repo_file(d) and br_repo_file(d) == m.group(1).strip("'\""):
                     out.add(_norm_repo(d["uri"]))
+    # your own restic command with its address in a private settings file (restic_ctx_cmd): read it from there
+    for m in re.finditer(r"(\S*/backupmanager-env/[0-9a-f]+\.env)", text):
+        try:
+            for line in Path(m.group(1).strip("'\"")).read_text().splitlines():
+                k, _, v = line.partition("=")
+                if k == "RESTIC_REPOSITORY" and v:
+                    out.add(_norm_repo((shlex.split(v) or [""])[0]))
+        except (OSError, ValueError):
+            pass
     for i, a in enumerate(cmd[:-1]):
         if a in ("-r", "--repo", "--repository"):
             out.add(_norm_repo(cmd[i + 1]))
     for m in re.finditer(r"(?:^|\s)(?:-r|--repo)\s+('[^']*'|\S+)", text):
-        out.add(_norm_repo(m.group(1)))
+        if not m.group(1).strip("'\"").startswith("$"):   # (a shell test like [ -r "$f" ], not an address)
+            out.add(_norm_repo(m.group(1)))
     for k in ("RESTIC_REPOSITORY", "BORG_REPO"):
         if env and env.get(k) and env.get(k) != os.environ.get(k):
             out.add(_norm_repo(env[k]))

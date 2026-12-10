@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.09.103"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.09.104"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -14893,7 +14893,7 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "fb5b6c4947808ef279b5e7784bc002d190fe9edc3066e960582c8e00ee6ab1c6", "requires": [], "view": "",
+              "sha256": "7ad23f0cfc2a56a0726d03dd87eae9175dd2638eb6331d4227d5478ad280a2aa", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
@@ -18099,12 +18099,14 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                 u = st.get("user") or "root"
                 if u == "root":
                     inner = ('D=$(command -v mariadb-dump || command -v mysqldump); '
-                             'exec "$D" --all-databases --single-transaction --routines --events -uroot '
-                             '-p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"')
+                             # (the password through MYSQL_PWD: never on the command line, where `ps` shows it)
+                             'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$D" --all-databases '
+                             '--single-transaction --routines --events -uroot')
                 else:   # an app user can only dump its own database
                     inner = ('D=$(command -v mariadb-dump || command -v mysqldump); '
+                             'MYSQL_PWD="${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" '
                              f'exec "$D" --single-transaction --routines -u{shlex.quote(u)} '
-                             '-p"${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" --databases "${MYSQL_DATABASE:-$MARIADB_DATABASE}"')
+                             '--databases "${MYSQL_DATABASE:-$MARIADB_DATABASE}"')
                 dump = f"{cli or 'docker'} exec {q(c)} sh -c " + q(inner)
             lines += [
                 f"OUT={q(out)}; bm_mkdir \"$OUT\"",
@@ -18821,7 +18823,7 @@ case "$KIND" in
 esac
 [ -n "$U" ] || exit 0
 if command -v curl >/dev/null 2>&1; then curl -fsS -m 10 --retry 3 -o /dev/null -K <(printf 'url = "%s"\\n' "$U") 2>/dev/null
-else wget -q -T 10 -O /dev/null "$U" 2>/dev/null; fi
+else printf '%s\\n' "$U" | wget -q -T 10 -O /dev/null -i - 2>/dev/null; fi
 exit 0
 """
 
@@ -18841,7 +18843,7 @@ def checkin_install(c: dict) -> tuple[bool, str]:
         fd = os.open(CHECKIN_BIN, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
         with os.fdopen(fd, "w") as fh:
             fh.write(checkin_script(c))
-        os.chmod(CHECKIN_BIN, 0o755)   # root-run jobs call it too; the ping key isn't a password (it can only ping)
+        os.chmod(CHECKIN_BIN, 0o700)   # (it holds the ping key; root's jobs check in through the 📮 outbox now)
     except OSError as e:
         return False, f"Couldn't write {CHECKIN_BIN}: {e.strerror or e}"
     if not c["heartbeat"]:
@@ -18868,6 +18870,11 @@ def checkin_send(mode: str, source: str, name: str) -> None:
     """Called for every job message (--notify): success → ok, failure → fail. Never raises."""
     if not CHECKIN_BIN.exists() or mode not in ("ok", "fail", "start"):
         return
+    try:
+        if CHECKIN_BIN.stat().st_mode & 0o077:   # (made before .104: readable by everyone — it holds the ping key)
+            os.chmod(CHECKIN_BIN, 0o700)
+    except OSError:
+        pass
     try:
         subprocess.run(["bash", str(CHECKIN_BIN), mode, source or "job", name or ""], capture_output=True, timeout=45)
     except (OSError, subprocess.TimeoutExpired):
@@ -24385,11 +24392,21 @@ def repos_of_command(state: dict, cmd: list[str], env: dict | None = None) -> se
             for d in br_dests(plan):
                 if br_repo_file(d) and br_repo_file(d) == m.group(1).strip("'\""):
                     out.add(_norm_repo(d["uri"]))
+    # your own restic command with its address in a private settings file (restic_ctx_cmd): read it from there
+    for m in re.finditer(r"(\S*/backupmanager-env/[0-9a-f]+\.env)", text):
+        try:
+            for line in Path(m.group(1).strip("'\"")).read_text().splitlines():
+                k, _, v = line.partition("=")
+                if k == "RESTIC_REPOSITORY" and v:
+                    out.add(_norm_repo((shlex.split(v) or [""])[0]))
+        except (OSError, ValueError):
+            pass
     for i, a in enumerate(cmd[:-1]):
         if a in ("-r", "--repo", "--repository"):
             out.add(_norm_repo(cmd[i + 1]))
     for m in re.finditer(r"(?:^|\s)(?:-r|--repo)\s+('[^']*'|\S+)", text):
-        out.add(_norm_repo(m.group(1)))
+        if not m.group(1).strip("'\"").startswith("$"):   # (a shell test like [ -r "$f" ], not an address)
+            out.add(_norm_repo(m.group(1)))
     for k in ("RESTIC_REPOSITORY", "BORG_REPO"):
         if env and env.get(k) and env.get(k) != os.environ.get(k):
             out.add(_norm_repo(env[k]))
@@ -24588,10 +24605,10 @@ def db_load_bash(cli: list[str], container: str, dbtype: str, user: str, dump: s
         return (f"gunzip -c {q(dump)} | {c} exec -i {q(container)} psql --username={q(user or 'postgres')} "
                 "--dbname=postgres --quiet --set ON_ERROR_STOP=0")
     if (user or "root") == "root":
-        inner = 'M=$(command -v mariadb || command -v mysql); exec "$M" -uroot -p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"'
+        inner = 'M=$(command -v mariadb || command -v mysql); MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$M" -uroot'
     else:
-        inner = (f'M=$(command -v mariadb || command -v mysql); exec "$M" -u{shlex.quote(user)} '
-                 '-p"${MYSQL_PASSWORD:-$MARIADB_PASSWORD}"')
+        inner = ('M=$(command -v mariadb || command -v mysql); MYSQL_PWD="${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" '
+                 f'exec "$M" -u{shlex.quote(user)}')
     return f"gunzip -c {q(dump)} | {c} exec -i {q(container)} sh -c {q(inner)}"
 
 
@@ -24675,6 +24692,35 @@ def mine_restore_cmd(ctx: dict, sid: str, path: str | None, is_dir: bool, t: str
 RESTIC_CTX_PLAIN_ENV = ("RCLONE_CONFIG", "RESTIC_CACHE_DIR", "RESTIC_PROGRESS_FPS")
 
 
+def _has_login(addr: str) -> bool:
+    """rest:https://user:pw@host/…, s3:https://key:secret@… — an address with a login in it."""
+    return bool(re.search(r"://[^/@\s]*:[^/@\s]*@", addr or ""))
+
+
+def _private_env_file(values: dict) -> str:
+    """A file only you can read (in your runtime folder: memory, gone at log-out) holding these settings for a
+    command to read when it runs. The same settings always give the same file. "" if it couldn't be written."""
+    import hashlib
+    body = "".join(f"{k}={shlex.quote(str(v))}\n" for k, v in sorted(values.items())
+                   if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k))
+    base = Path(os.environ.get("XDG_RUNTIME_DIR") or (CONFIG_DIR / "run"))
+    d = base / "backupmanager-env"
+    f = d / (hashlib.sha256(body.encode()).hexdigest()[:20] + ".env")
+    try:
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if d.is_symlink() or d.stat().st_uid != os.getuid():
+            return ""
+        os.chmod(d, 0o700)
+        if not f.exists():
+            fd = os.open(str(f) + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(body)
+            os.replace(str(f) + ".part", f)
+        return str(f)
+    except OSError:
+        return ""
+
+
 def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
     """A restic command for a repository context (user job or root-run migrated plan). Login settings (cloud keys,
     a rest-server address with its password) are read from the context's login file when the command runs — never
@@ -24683,6 +24729,19 @@ def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
     env = [f"RESTIC_REPOSITORY_FILE={ctx['repo_file']}" if ctx.get("repo_file") else f"RESTIC_REPOSITORY={ctx['repo']}",
            f"RESTIC_PASSWORD_FILE={ctx['pass_file']}"]
     pre = ["sudo", "-n", "env"] if ctx.get("sudo") else ["env"]
+    secret = {k: v for k, v in (ctx.get("env") or {}).items() if k not in RESTIC_CTX_PLAIN_ENV}
+    if not ctx.get("sudo") and not ctx.get("repo_file") and (_has_login(ctx.get("repo") or "") or
+                                                             (secret and not ctx.get("env_file"))):
+        # yours, with a login in the address or keys and no login file: they go in a private file of yours that the
+        # command reads when it runs (never on its command line)
+        f = _private_env_file({**({} if ctx.get("env_file") else secret), "RESTIC_REPOSITORY": ctx.get("repo") or ""})
+        if f:
+            plain = [f"{k}={v}" for k, v in (ctx.get("env") or {}).items() if k in RESTIC_CTX_PLAIN_ENV]
+            files = [f] + ([ctx["env_file"]] if ctx.get("env_file") else [])
+            return (pre + [f"RESTIC_PASSWORD_FILE={ctx['pass_file']}"] + plain +
+                    ["sh", "-c", 'n=$1; shift; while [ "$n" -gt 0 ]; do if [ -r "$1" ]; then set -a; . "$1"; set +a; '
+                     'fi; shift; n=$((n-1)); done; exec restic "$@"', "restic-ctx", str(len(files)), *files,
+                     *ctx.get("flags", []), *args])
     if ctx.get("env_file"):
         env += [f"{k}={v}" for k, v in (ctx.get("env") or {}).items() if k in RESTIC_CTX_PLAIN_ENV]
         return pre + env + ["sh", "-c", 'f=$1; shift; if [ -r "$f" ]; then set -a; . "$f"; set +a; fi; exec restic "$@"',
@@ -39783,8 +39842,8 @@ class BackupManagerApp(App):
                     dump_cmd = f"{cl} exec {q(c)} pg_dumpall --clean --if-exists --username={q(user)}"
                 else:
                     dump_cmd = (f"{cl} exec {q(c)} sh -c " + q('D=$(command -v mariadb-dump || command -v mysqldump); '
-                                'exec "$D" --all-databases --single-transaction -uroot '
-                                '-p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"'))
+                                'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$D" --all-databases '
+                                '--single-transaction -uroot'))
                 safe = f"{folder}/{dump_prefix(c)}-before-restore-$(date +%Y-%m-%d_%H%M%S).sql.gz"
                 lines += [f"mkdir -p {q(folder)}", f'S="{safe}"', f'echo "Saving the current database to $S"',
                           f'{dump_cmd} | gzip > "$S" || {{ echo "!!! The safety dump failed — stopping here."; exit 1; }}']
@@ -43423,7 +43482,7 @@ class BackupManagerApp(App):
         if as_root:   # one root script instead of sudo inside it: it can then run on its own (survives closing)
             ctxs = [{**c, "sudo": False} for c in ctxs]
         for ctx in ctxs:
-            parts += [f"echo {shlex.quote('=== ' + ctx['repo'] + ' ===')}",
+            parts += [f"echo {shlex.quote('=== ' + _no_login(ctx['repo']) + ' ===')}",
                       f"{q(restic_ctx_cmd(ctx, 'unlock'))} 2>&1 | tail -n 2",
                       f"echo '>>> restic {' '.join(args)}'",
                       f"{q(restic_ctx_cmd(ctx, *args))} || RC=1"]
@@ -43566,7 +43625,7 @@ class BackupManagerApp(App):
                 for i in range(1, len(restic_repos(job)) + 1):
                     ctx = self._engine_ctx("borg", job, i)
                     env = ["env"] + [f"{k}={val}" for k, val in ctx["envd"].items()]
-                    parts += [f"echo {shlex.quote('=== ' + ctx['repo'] + ' ===')}",
+                    parts += [f"echo {shlex.quote('=== ' + _no_login(ctx['repo']) + ' ===')}",
                               f"{q(env + ['borg', 'break-lock'])} && echo 'Lock broken (or there was none).' || RC=1",
                               f"{q(env + ['borg', 'info'])} >/dev/null 2>&1 && echo 'The repository opens fine now.' "
                               "|| echo 'borg info still fails — see the error above.'"]
@@ -43576,7 +43635,7 @@ class BackupManagerApp(App):
                 extra = ["--remove-all"] if v["action"] == "all" else []
                 for ctx in ctxs:
                     lst = q(restic_ctx_cmd(ctx, "list", "locks", "--no-lock"))
-                    parts += [f"echo {shlex.quote('=== ' + ctx['repo'] + ' ===')}",
+                    parts += [f"echo {shlex.quote('=== ' + _no_login(ctx['repo']) + ' ===')}",
                               f'echo "Locks before: $({lst} 2>/dev/null | grep -c .)"',
                               f"{q(restic_ctx_cmd(ctx, 'unlock', *extra))} || RC=1",
                               f'echo "Locks after:  $({lst} 2>/dev/null | grep -c .)"']
@@ -48266,16 +48325,23 @@ class BackupManagerApp(App):
                          if rc == 0 else f"rclone couldn't save the changes:\n\n{out.strip()[-1500:]}")
             return
         fh_keep(rclone_config_path(), f"before adding the rclone remote {name}:")
-        if not oauth:   # passwords and keys go into the file first (never on argv); rclone adds the rest
-            args, secret = rclone_secret_args(args, backend)
-            if secret:
-                ok, err = rclone_conf_put(name, secret, rtype=backend["Name"])
-                if not ok:
-                    self._result(f"New remote {name}:", False, err)
-                    return
-                cmd = ["rclone", "config", "update", name, *args] if args else ["true"]
-            else:
-                cmd = ["rclone", "config", "create", name, backend["Name"], *args]
+        # passwords, keys and client secrets go into the file first (never on argv); rclone adds the rest. `config
+        # update` keeps what's in the file (`create` would wipe it) and still runs an OAuth sign-in
+        all_args = list(args)
+        args, secret = rclone_secret_args(args, backend)
+        if secret and oauth and rclone_conf_encrypted(rclone_config_path().read_text(errors="replace")
+                                                     if rclone_config_path().is_file() else ""):
+            # (an encrypted config can't be written to directly: rclone writes it, asking for its password — the
+            # client secret is then briefly on rclone's command line)
+            self.set_status("Your rclone config is encrypted: rclone adds the remote itself (the client secret is "
+                            "briefly on its command line).")
+            args, secret = all_args, {}
+        if secret:
+            ok, err = rclone_conf_put(name, secret, rtype=backend["Name"])
+            if not ok:
+                self._result(f"New remote {name}:", False, err)
+                return
+            cmd = ["rclone", "config", "update", name, *args] if (args or oauth) else ["true"]
         else:
             cmd = ["rclone", "config", "create", name, backend["Name"], *args]
         if oauth and not has_browser:

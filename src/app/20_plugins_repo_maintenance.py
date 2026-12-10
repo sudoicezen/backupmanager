@@ -517,7 +517,7 @@
         if as_root:   # one root script instead of sudo inside it: it can then run on its own (survives closing)
             ctxs = [{**c, "sudo": False} for c in ctxs]
         for ctx in ctxs:
-            parts += [f"echo {shlex.quote('=== ' + ctx['repo'] + ' ===')}",
+            parts += [f"echo {shlex.quote('=== ' + _no_login(ctx['repo']) + ' ===')}",
                       f"{q(restic_ctx_cmd(ctx, 'unlock'))} 2>&1 | tail -n 2",
                       f"echo '>>> restic {' '.join(args)}'",
                       f"{q(restic_ctx_cmd(ctx, *args))} || RC=1"]
@@ -660,7 +660,7 @@
                 for i in range(1, len(restic_repos(job)) + 1):
                     ctx = self._engine_ctx("borg", job, i)
                     env = ["env"] + [f"{k}={val}" for k, val in ctx["envd"].items()]
-                    parts += [f"echo {shlex.quote('=== ' + ctx['repo'] + ' ===')}",
+                    parts += [f"echo {shlex.quote('=== ' + _no_login(ctx['repo']) + ' ===')}",
                               f"{q(env + ['borg', 'break-lock'])} && echo 'Lock broken (or there was none).' || RC=1",
                               f"{q(env + ['borg', 'info'])} >/dev/null 2>&1 && echo 'The repository opens fine now.' "
                               "|| echo 'borg info still fails — see the error above.'"]
@@ -670,7 +670,7 @@
                 extra = ["--remove-all"] if v["action"] == "all" else []
                 for ctx in ctxs:
                     lst = q(restic_ctx_cmd(ctx, "list", "locks", "--no-lock"))
-                    parts += [f"echo {shlex.quote('=== ' + ctx['repo'] + ' ===')}",
+                    parts += [f"echo {shlex.quote('=== ' + _no_login(ctx['repo']) + ' ===')}",
                               f'echo "Locks before: $({lst} 2>/dev/null | grep -c .)"',
                               f"{q(restic_ctx_cmd(ctx, 'unlock', *extra))} || RC=1",
                               f'echo "Locks after:  $({lst} 2>/dev/null | grep -c .)"']

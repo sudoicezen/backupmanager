@@ -38,10 +38,10 @@ def db_load_bash(cli: list[str], container: str, dbtype: str, user: str, dump: s
         return (f"gunzip -c {q(dump)} | {c} exec -i {q(container)} psql --username={q(user or 'postgres')} "
                 "--dbname=postgres --quiet --set ON_ERROR_STOP=0")
     if (user or "root") == "root":
-        inner = 'M=$(command -v mariadb || command -v mysql); exec "$M" -uroot -p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"'
+        inner = 'M=$(command -v mariadb || command -v mysql); MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" exec "$M" -uroot'
     else:
-        inner = (f'M=$(command -v mariadb || command -v mysql); exec "$M" -u{shlex.quote(user)} '
-                 '-p"${MYSQL_PASSWORD:-$MARIADB_PASSWORD}"')
+        inner = ('M=$(command -v mariadb || command -v mysql); MYSQL_PWD="${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" '
+                 f'exec "$M" -u{shlex.quote(user)}')
     return f"gunzip -c {q(dump)} | {c} exec -i {q(container)} sh -c {q(inner)}"
 
 
@@ -125,6 +125,35 @@ def mine_restore_cmd(ctx: dict, sid: str, path: str | None, is_dir: bool, t: str
 RESTIC_CTX_PLAIN_ENV = ("RCLONE_CONFIG", "RESTIC_CACHE_DIR", "RESTIC_PROGRESS_FPS")
 
 
+def _has_login(addr: str) -> bool:
+    """rest:https://user:pw@host/…, s3:https://key:secret@… — an address with a login in it."""
+    return bool(re.search(r"://[^/@\s]*:[^/@\s]*@", addr or ""))
+
+
+def _private_env_file(values: dict) -> str:
+    """A file only you can read (in your runtime folder: memory, gone at log-out) holding these settings for a
+    command to read when it runs. The same settings always give the same file. "" if it couldn't be written."""
+    import hashlib
+    body = "".join(f"{k}={shlex.quote(str(v))}\n" for k, v in sorted(values.items())
+                   if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k))
+    base = Path(os.environ.get("XDG_RUNTIME_DIR") or (CONFIG_DIR / "run"))
+    d = base / "backupmanager-env"
+    f = d / (hashlib.sha256(body.encode()).hexdigest()[:20] + ".env")
+    try:
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if d.is_symlink() or d.stat().st_uid != os.getuid():
+            return ""
+        os.chmod(d, 0o700)
+        if not f.exists():
+            fd = os.open(str(f) + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(body)
+            os.replace(str(f) + ".part", f)
+        return str(f)
+    except OSError:
+        return ""
+
+
 def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
     """A restic command for a repository context (user job or root-run migrated plan). Login settings (cloud keys,
     a rest-server address with its password) are read from the context's login file when the command runs — never
@@ -133,6 +162,19 @@ def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
     env = [f"RESTIC_REPOSITORY_FILE={ctx['repo_file']}" if ctx.get("repo_file") else f"RESTIC_REPOSITORY={ctx['repo']}",
            f"RESTIC_PASSWORD_FILE={ctx['pass_file']}"]
     pre = ["sudo", "-n", "env"] if ctx.get("sudo") else ["env"]
+    secret = {k: v for k, v in (ctx.get("env") or {}).items() if k not in RESTIC_CTX_PLAIN_ENV}
+    if not ctx.get("sudo") and not ctx.get("repo_file") and (_has_login(ctx.get("repo") or "") or
+                                                             (secret and not ctx.get("env_file"))):
+        # yours, with a login in the address or keys and no login file: they go in a private file of yours that the
+        # command reads when it runs (never on its command line)
+        f = _private_env_file({**({} if ctx.get("env_file") else secret), "RESTIC_REPOSITORY": ctx.get("repo") or ""})
+        if f:
+            plain = [f"{k}={v}" for k, v in (ctx.get("env") or {}).items() if k in RESTIC_CTX_PLAIN_ENV]
+            files = [f] + ([ctx["env_file"]] if ctx.get("env_file") else [])
+            return (pre + [f"RESTIC_PASSWORD_FILE={ctx['pass_file']}"] + plain +
+                    ["sh", "-c", 'n=$1; shift; while [ "$n" -gt 0 ]; do if [ -r "$1" ]; then set -a; . "$1"; set +a; '
+                     'fi; shift; n=$((n-1)); done; exec restic "$@"', "restic-ctx", str(len(files)), *files,
+                     *ctx.get("flags", []), *args])
     if ctx.get("env_file"):
         env += [f"{k}={v}" for k, v in (ctx.get("env") or {}).items() if k in RESTIC_CTX_PLAIN_ENV]
         return pre + env + ["sh", "-c", 'f=$1; shift; if [ -r "$f" ]; then set -a; . "$f"; set +a; fi; exec restic "$@"',

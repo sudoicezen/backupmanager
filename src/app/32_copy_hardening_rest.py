@@ -491,6 +491,7 @@
         "btn-zfs-pstatus": "view-zfs",
         "btn-zfs-pexport": "view-zfs",
         "btn-zfs-pimport": "view-zfs",
+        "btn-zfs-unlock": "view-zfs",
         "btn-btrfs-create": "view-btrfs",
         "btn-btrfs-edit": "view-btrfs",
         "btn-btrfs-tune-sql": "view-btrfs",
@@ -1637,6 +1638,9 @@
                 self._show_text(f"🩺 zpool status {pool['name']}", zpool_status_text(pool["name"]))
             else:
                 self._zpool_remove(pool)
+
+        elif bid == "btn-zfs-unlock":
+            self._zfs_unlock()
 
         elif bid == "btn-zfs-refresh":
             self.check_utility_dependencies("view-zfs", silent_if_ok=True)

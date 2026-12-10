@@ -1162,6 +1162,7 @@ class BackupManagerApp(App):
                     yield Button("🩺 Pool Status", id="btn-zfs-pstatus")
                     yield Button("🧹 Remove Missing / Unwanted Pool…", variant="error", id="btn-zfs-pexport")
                     yield Button("📥 Import a Pool…", variant="primary", id="btn-zfs-pimport")
+                    yield Button("🔓 Unlock Encrypted…", variant="warning", id="btn-zfs-unlock")
                 yield Label("ZFS Pools (select one for Status / Remove):", classes="section-header")
                 yield DataTable(id="zfs-pools-table")
                 yield Label("ZFS Filesystems & Volumes:", classes="section-header")

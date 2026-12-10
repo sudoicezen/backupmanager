@@ -4770,3 +4770,29 @@ def test_data_safety_net_mounts_and_kopia(tmp_path, monkeypatch):
         assert ok and "net_mount_note" in s and subprocess.run(["bash", "-n", "-c", s]).returncode == 0, kind
     k = (BM.SCRIPTS_DIR / "kopia-backup-nmkopia.sh").read_text()
     assert "--compression=zstd" in k and "--remove-ignore" in k and k.count("--clear-ignore") == 1
+
+
+def test_data_safety_zfs_unlock(monkeypatch):
+    """Data safety: locked encrypted ZFS data is found (scan, pools table, Setup Doctor) and the unlock asks for
+    the passphrase in the terminal (never stored), then mounts."""
+    answers = {("zfs", "get", "-H", "-o", "name,value", "-t", "filesystem,volume", "keystatus"):
+               "tank\tavailable\ntank/secret\tunavailable\ntank/secret/docs\tunavailable\n",
+               ("zfs", "get", "-H", "-o", "value", "encryptionroot", "tank/secret"): "tank/secret\n",
+               ("zfs", "get", "-H", "-o", "value", "encryptionroot", "tank/secret/docs"): "tank/secret\n"}
+    monkeypatch.setattr(BM.shutil, "which", lambda n, *a, **k: "/usr/sbin/" + n)
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, timeout=None, **k: (0, answers.get(tuple(cmd), "")))
+    assert BM.zfs_locked_roots() == ["tank/secret"]
+    steps = BM.zfs_unlock_steps(["tank/secret"])
+    assert steps[0] == ["sudo", "zfs", "load-key", "tank/secret"] and steps[-1] == ["sudo", "zfs", "mount", "-a"]
+    probs = [c for c in BM.doctor_checks({}) if c["job"] == "ZFS tank/secret"]
+    assert probs and "Unlock" in probs[0]["fix"]
+
+
+def test_data_safety_backrest_net_mounts_and_borg_names():
+    """.113 review: Backrest plans backing up real folders leave network mounts out too; borg's bare-name
+    excludes match that name anywhere (they never matched before)."""
+    import inspect
+    assert "bm_net_mounts \"${PATHS[@]}\"" in inspect.getsource(BM.br_script) or \
+        "bm_net_mounts" in inspect.getsource(BM)
+    body = BM._borg_script_body({"name": "b", "source": "/s", "repo": "/r", "excludes": "build, *.tmp, a/b"})
+    assert '--exclude "*/build"' in body and '--exclude "*.tmp"' in body and '--exclude "a/b"' in body

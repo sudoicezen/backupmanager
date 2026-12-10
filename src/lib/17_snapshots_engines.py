@@ -286,7 +286,8 @@ log_line() {{
 net_mount_note() {{   # net_mount_note → the network / cloud mounts left out, said in the log
     local M
     while IFS= read -r M; do
-        [[ -n "$M" ]] && log_line "Left out (a network / cloud mount, not this computer's files): $M" && printf '%s\\n' "$M"
+        [[ -n "$M" ]] && log_line "Left out (a network / cloud mount, not this computer's files): $M" >&2 &&
+            printf '%s\\n' "$M"
     done < <(bm_net_mounts "${{SOURCE_DIRS[@]}}")
 }}
 
@@ -472,7 +473,8 @@ exit 0
 def _borg_script_body(job: dict) -> str:
     slug = job["name"]
     excludes = [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
-    exclude_flags = "".join(f'        --exclude "{_bash_dq(ex)}" \\\n' for ex in excludes)
+    exclude_flags = "".join(f'        --exclude "{_bash_dq(ex if "/" in ex or ex.startswith("*") else "*/" + ex)}" \\\n'
+                            for ex in excludes)   # (borg matches whole paths: a bare name, anywhere)
     repos = restic_repos(job)
     prefixes = [r.get("tag") or slug for r in repos]   # a merged-in repository keeps its old job's archive names
     keeps = [" ".join(str(int(r.get(k, job.get(k, d)))) for k, d in (("keep_daily", 7), ("keep_weekly", 4),
@@ -622,16 +624,21 @@ backup_current() {{
         OLD="$LOG_DIR/.{slug}.kopia-ignores.$(printf '%s' "$S" | md5sum | cut -c1-12)"
         NOW=$(mktemp)
         {{ printf '%s\\n' {" ".join(chr(34) + _bash_dq(ex) + chr(34) for ex in excludes) or "''"}
-           for M in "${{NETS[@]}}"; do R="${{M#"${{S%/}}"}}"; [[ "$R" != "$M" ]] && printf '%s\\n' "$R"; done
-        }} | sed '/^$/d' | sort -u > "$NOW"
+           # (a mount inside this folder: its path from here, special characters escaped as Kopia reads them)
+           for M in "${{NETS[@]}}"; do
+               [[ "$M" == "${{S%/}}"/* ]] && printf '%s\\n' "${{M#"${{S%/}}"}}" | sed 's/[][*?\\]/\\\\&/g'
+           done
+        }} | sed '/^$/d' | LC_ALL=C sort -u > "$NOW"
+        KOK=1
         if [[ -f "$OLD" ]]; then
-            while IFS= read -r R; do kopia policy set "$S" --remove-ignore "$R" >>"$RUN_LOG" 2>&1; done \\
-                < <(comm -23 "$OLD" "$NOW")
+            while IFS= read -r R; do kopia policy set "$S" --remove-ignore "$R" >>"$RUN_LOG" 2>&1 || KOK=0; done \\
+                < <(LC_ALL=C comm -23 <(LC_ALL=C sort -u "$OLD") "$NOW")
         else
-            kopia policy set "$S" --clear-ignore >>"$RUN_LOG" 2>&1   # (first run since .113: the old rules were all ours)
+            kopia policy set "$S" --clear-ignore >>"$RUN_LOG" 2>&1 || KOK=0   # (first run since .113: all ours)
         fi
-        while IFS= read -r R; do kopia policy set "$S" --add-ignore "$R" >>"$RUN_LOG" 2>&1; done < "$NOW"
-        mv -f -- "$NOW" "$OLD"
+        while IFS= read -r R; do kopia policy set "$S" --add-ignore "$R" >>"$RUN_LOG" 2>&1 || KOK=0; done < "$NOW"
+        # (remembered only when Kopia took every change — else the next run tries again)
+        if (( KOK )); then mv -f -- "$NOW" "$OLD"; else rm -f -- "$NOW"; fi
     done
     kopia snapshot create "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
 }}

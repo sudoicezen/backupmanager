@@ -464,6 +464,29 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.114
+Data safety, part 2: encrypted ZFS data, and fixes to .113.
+- **Encrypted ZFS data after a restart:** ZFS keeps it locked until its passphrase is typed, and nothing used to
+  say so; backups and snapshot schedules using it simply failed. Now:
+  - the ZFS page shows "🔒 locked" next to the pool;
+  - **🔓 Unlock Encrypted…** asks for the passphrase in the terminal (never stored) and mounts it;
+  - 🩺 Setup Doctor lists locked data as a problem, with the fix.
+- **Fixes to .113 (network mounts left out of backups):**
+  - Backrest plans that back up the real folders now leave network and cloud mounts out too (a root-run plan can
+    read NFS/SMB shares under your home).
+  - More mount types are recognised: VirtualBox and VMware shared folders, virtiofs, smbfs, GNOME/KDE network
+    folders, Azure/S3/JuiceFS FUSE mounts, AFS, Lustre. A source reached through a link is checked by its real path.
+  - Kopia: a mount is only left out of the folder it's really in (a folder called `data2` no longer counts as inside
+    `data`), a backup of `/` leaves them out too, names with `[`, `*` or `?` are written as Kopia reads them, and the
+    list of rules it added is only updated once Kopia accepted every change.
+  - The "left out" note no longer leaked into the exclude lists.
+- **Borg:** a skip entry without a slash (`build`) now matches that name in any folder, as with restic, Kopia and tar;
+  before, it never matched anything.
+- **Why these directions:**
+  - *Unlock by hand, not a stored key file.* Keeping the passphrase on the same computer would unlock the data for
+    anyone who takes the computer, which defeats the encryption; typing it after a restart is the honest price.
+    (A key file for unattended unlock can come later as an Advanced option, with that trade-off spelled out.)
+
 ### 2026.12.10.113
 Data safety, part 1: what backups take along.
 - **Cloud drives and network shares inside your folders are left out.** An rclone, sshfs, NFS or SMB mount inside a

@@ -142,8 +142,10 @@
 
         for p in self.zfs_pools:
             h = p["health"]
-            zpt.add_row(p["name"], p["size"], p["alloc"], p["free"],
-                        h if h == "ONLINE" else f"⚠️ {h} — disk missing or failing (🩺 Status / 🧹 Remove)")
+            state = h if h == "ONLINE" else f"⚠️ {h} — disk missing or failing (🩺 Status / 🧹 Remove)"
+            if p.get("locked"):
+                state += "  ·  🔒 locked: " + ", ".join(p["locked"]) + " (🔓 Unlock)"
+            zpt.add_row(p["name"], p["size"], p["alloc"], p["free"], state)
 
         for d in self.zfs_datasets:
             sz_col = d["volblocksize"] if d["type"] == "volume" else d["recordsize"]

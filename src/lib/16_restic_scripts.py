@@ -66,15 +66,18 @@ bm_net_mounts() {   # bm_net_mounts FOLDER… → network / cloud mounts inside 
         M=$(printf '%b' "$M")   # (findmnt -r writes a space as \x20)
         case "$T" in
             fuse.rclone|fuse.sshfs|fuse.s3fs|fuse.gcsfuse|fuse.goofys|fuse.davfs|davfs|nfs|nfs4|cifs|smb3|\
-            fuse.glusterfs|glusterfs|ceph|fuse.ceph|9p|fuse.onedriver|fuse.mega*|fuse.google-drive-ocamlfuse) ;;
+            fuse.glusterfs|glusterfs|ceph|fuse.ceph|9p|fuse.onedriver|fuse.mega*|fuse.google-drive-ocamlfuse|\
+            vboxsf|fuse.vmhgfs-fuse|virtiofs|smbfs|fuse.gvfsd-fuse|fuse.kio-fuse|fuse.blobfuse2|\
+            fuse.mountpoint-s3|fuse.juicefs|afs|lustre) ;;
             *) continue ;;
         esac
         for S in "$@"; do
-            S="${S%/}"
+            S=$(realpath -m -- "$S" 2>/dev/null || printf '%s' "$S"); S="${S%/}"   # (findmnt names real paths)
             [[ "$M" == "$S"/* ]] && printf '%s\n' "$M"
         done
     done | sort -u
 }
+bm_literal() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }   # a path as a restic pattern that means only itself
 """
 
 
@@ -374,7 +377,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         while IFS= read -r M; do
             [[ -n "$M" ]] || continue
             log_line "Left out (a network / cloud mount, not this computer's files): $M"
-            NETX+=(--exclude "$(printf '%s' "$M" | sed 's/[][*?\\]/\\\\&/g')")
+            NETX+=(--exclude "$(bm_literal "$M")")
         done < <(bm_net_mounts "${{SOURCE_DIRS[@]}}")
         restic backup "${{SOURCE_DIRS[@]}}" \\
             --exclude ".sync" --exclude "{CRUMB_NAME}" --exclude-caches "${{NETX[@]}}" \\

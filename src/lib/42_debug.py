@@ -1024,6 +1024,10 @@ def doctor_checks(state: dict) -> list[dict]:
                         "rewritten)", "Rewrite the job's files", "regen")
             except OSError:
                 pass
+    for r in zfs_locked_roots():   # encrypted ZFS data still locked (after a restart): jobs using it fail
+        out.append({"sev": "❌", "job": f"ZFS {r}", "problem": "encrypted and locked — nothing can read or write it "
+                    "until it's unlocked (backups and snapshot schedules that use it fail)",
+                    "fix": "ZFS page › 🔓 Unlock Encrypted…", "kind": "zfs", "ref": None, "action": ""})
     for j in state.get("backrest_jobs", []):    # root scripts: only when sudo needs no password right now
         rc, t = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(j)}.sh")], timeout=10)
         if rc == 0 and t.strip() and t.strip() != br_script(j).strip():

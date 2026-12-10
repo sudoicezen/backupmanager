@@ -165,6 +165,32 @@
 
         self.push_screen(FormModal(f"🧹 Remove ZFS pool '{name}'", fields, "Remove Pool", "error", validate), go)
 
+    def _zfs_unlock(self) -> None:
+        """🔓 Unlock encrypted ZFS data after a restart: its passphrase, typed in the terminal (never stored here)."""
+        if not shutil.which("zfs"):
+            self.check_utility_dependencies("view-zfs", silent_if_ok=False)
+            return
+        roots = zfs_locked_roots()
+        if not roots:
+            self._result("🔓 Unlock", True, "Nothing is locked: every encrypted dataset's key is loaded.")
+            return
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            pick = [r for r in roots if v.get("r-" + r)]
+            if not pick:
+                return
+            ok = self._run_terminal_steps(zfs_unlock_steps(pick), "Unlocking " + ", ".join(pick) + " — type each "
+                                          "passphrase when asked (it isn't shown or stored).")
+            self.set_status("🔓 Unlocked and mounted." if ok else "⚠️ Not unlocked — see the terminal output.")
+            self.refresh_zfs_tables()
+        fields = [{"kind": "note", "value": "These hold encrypted data whose key isn't loaded (after a restart, ZFS "
+                                            "asks for the passphrase before anything can read or write there — "
+                                            "backups and snapshot schedules that use it fail until then):"}] + [
+            {"kind": "checkbox", "id": "r-" + r, "value": True, "label": f"🔒 {r}"} for r in roots]
+        self.push_screen(FormModal("🔓 Unlock encrypted ZFS data", fields, "Unlock", "primary"), go)
+
     def _zpool_import(self) -> None:
         if not self._prime_sudo():
             return

@@ -372,8 +372,12 @@ def br_script(job: dict) -> str:
        PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
     backup_cmd = ('if [ "$REAL" = 1 ]; then\n'
+                  # (network / cloud mounts inside the real folders are left out — the namespace's plain bind
+                  # mounts never carry them along)
+                  '        NETX=(); while IFS= read -r M; do echo "    left out (a network / cloud mount, not this '
+                  'computer\'s files): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_net_mounts "${PATHS[@]}")\n'
                   '        restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
-                  '"${BFLAGS[@]}" "${PATHS[@]}"   # real folders (bm-realpaths)\n'
+                  '"${NETX[@]}" "${BFLAGS[@]}" "${PATHS[@]}"   # real folders (bm-realpaths)\n'
                   '    else\n'
                   '        unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY" "$D"\n'
                   '    fi')
@@ -387,6 +391,7 @@ def br_script(job: dict) -> str:
 # Usage: {base}.sh [--dry-run | --snapshots | --prune | --restore SNAPSHOT TARGET [INCLUDE]]
 #        (BM_DEST=N picks destination N, counted from 0, for --snapshots / --prune / --restore)
 set -o pipefail
+{NET_MOUNTS_BASH}
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
 export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log for the app
 NDEST={len(dests)}

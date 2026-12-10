@@ -80,7 +80,35 @@ def scan_zfs_pools_and_datasets() -> dict:
                         "volblocksize": parts[7],
                     })
 
+    locked = zfs_locked_roots()
+    for d in datasets:
+        d["locked"] = any(d["name"] == r or d["name"].startswith(r + "/") for r in locked)
+    for p in pools:
+        p["locked"] = [r for r in locked if r == p["name"] or r.startswith(p["name"] + "/")]
     return {"pools": pools, "datasets": datasets}
+
+
+def zfs_locked_roots() -> list[str]:
+    """Encryption roots whose key isn't loaded: their data can't be read or written (backups and snapshot
+    schedules that use it fail) until it's unlocked with its passphrase."""
+    if not shutil.which("zfs"):
+        return []
+    rc, out = _run_quiet(["zfs", "get", "-H", "-o", "name,value", "-t", "filesystem,volume", "keystatus"],
+                         timeout=20)
+    roots = []
+    for line in out.splitlines() if rc == 0 else []:
+        name, _, val = line.partition("\t")
+        if val.strip() == "unavailable":
+            rc2, er = _run_quiet(["zfs", "get", "-H", "-o", "value", "encryptionroot", name], timeout=10)
+            root = er.strip() if rc2 == 0 and er.strip() not in ("", "-") else name
+            if root not in roots:
+                roots.append(root)
+    return roots
+
+
+def zfs_unlock_steps(roots: list[str]) -> list[list[str]]:
+    """Unlock these encryption roots (each asks for its passphrase in the terminal), then mount what's in them."""
+    return [["sudo", "zfs", "load-key", r] for r in roots] + [["sudo", "zfs", "mount", "-a"]]
 
 
 def get_zfs_dataset_properties(dataset_name: str) -> dict[str, str]:

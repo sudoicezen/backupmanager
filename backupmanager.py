@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.113"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.114"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3492,8 +3492,12 @@ def br_script(job: dict) -> str:
        PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
        MAXUNUSED={int(d.get('max_unused', 10))}; PRUNE_WEEKLY={1 if d.get('prune_weekly', True) else 0} ;;""")
     backup_cmd = ('if [ "$REAL" = 1 ]; then\n'
+                  # (network / cloud mounts inside the real folders are left out — the namespace's plain bind
+                  # mounts never carry them along)
+                  '        NETX=(); while IFS= read -r M; do echo "    left out (a network / cloud mount, not this '
+                  'computer\'s files): $M"; NETX+=(--exclude "$(bm_literal "$M")"); done < <(bm_net_mounts "${PATHS[@]}")\n'
                   '        restic "${FLAGS[@]}" $BM_RESTIC_FLAGS backup $DRY --host "$HOST" "${TAGS[@]}" "${EXCL[@]}" '
-                  '"${BFLAGS[@]}" "${PATHS[@]}"   # real folders (bm-realpaths)\n'
+                  '"${NETX[@]}" "${BFLAGS[@]}" "${PATHS[@]}"   # real folders (bm-realpaths)\n'
                   '    else\n'
                   '        unshare --mount --propagation private "$(readlink -f "$0")" --inner "$DRY" "$D"\n'
                   '    fi')
@@ -3507,6 +3511,7 @@ def br_script(job: dict) -> str:
 # Usage: {base}.sh [--dry-run | --snapshots | --prune | --restore SNAPSHOT TARGET [INCLUDE]]
 #        (BM_DEST=N picks destination N, counted from 0, for --snapshots / --prune / --restore)
 set -o pipefail
+{NET_MOUNTS_BASH}
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
 export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log for the app
 NDEST={len(dests)}
@@ -5732,7 +5737,35 @@ def scan_zfs_pools_and_datasets() -> dict:
                         "volblocksize": parts[7],
                     })
 
+    locked = zfs_locked_roots()
+    for d in datasets:
+        d["locked"] = any(d["name"] == r or d["name"].startswith(r + "/") for r in locked)
+    for p in pools:
+        p["locked"] = [r for r in locked if r == p["name"] or r.startswith(p["name"] + "/")]
     return {"pools": pools, "datasets": datasets}
+
+
+def zfs_locked_roots() -> list[str]:
+    """Encryption roots whose key isn't loaded: their data can't be read or written (backups and snapshot
+    schedules that use it fail) until it's unlocked with its passphrase."""
+    if not shutil.which("zfs"):
+        return []
+    rc, out = _run_quiet(["zfs", "get", "-H", "-o", "name,value", "-t", "filesystem,volume", "keystatus"],
+                         timeout=20)
+    roots = []
+    for line in out.splitlines() if rc == 0 else []:
+        name, _, val = line.partition("\t")
+        if val.strip() == "unavailable":
+            rc2, er = _run_quiet(["zfs", "get", "-H", "-o", "value", "encryptionroot", name], timeout=10)
+            root = er.strip() if rc2 == 0 and er.strip() not in ("", "-") else name
+            if root not in roots:
+                roots.append(root)
+    return roots
+
+
+def zfs_unlock_steps(roots: list[str]) -> list[list[str]]:
+    """Unlock these encryption roots (each asks for its passphrase in the terminal), then mount what's in them."""
+    return [["sudo", "zfs", "load-key", r] for r in roots] + [["sudo", "zfs", "mount", "-a"]]
 
 
 def get_zfs_dataset_properties(dataset_name: str) -> dict[str, str]:
@@ -10267,15 +10300,18 @@ bm_net_mounts() {   # bm_net_mounts FOLDER… → network / cloud mounts inside 
         M=$(printf '%b' "$M")   # (findmnt -r writes a space as \x20)
         case "$T" in
             fuse.rclone|fuse.sshfs|fuse.s3fs|fuse.gcsfuse|fuse.goofys|fuse.davfs|davfs|nfs|nfs4|cifs|smb3|\
-            fuse.glusterfs|glusterfs|ceph|fuse.ceph|9p|fuse.onedriver|fuse.mega*|fuse.google-drive-ocamlfuse) ;;
+            fuse.glusterfs|glusterfs|ceph|fuse.ceph|9p|fuse.onedriver|fuse.mega*|fuse.google-drive-ocamlfuse|\
+            vboxsf|fuse.vmhgfs-fuse|virtiofs|smbfs|fuse.gvfsd-fuse|fuse.kio-fuse|fuse.blobfuse2|\
+            fuse.mountpoint-s3|fuse.juicefs|afs|lustre) ;;
             *) continue ;;
         esac
         for S in "$@"; do
-            S="${S%/}"
+            S=$(realpath -m -- "$S" 2>/dev/null || printf '%s' "$S"); S="${S%/}"   # (findmnt names real paths)
             [[ "$M" == "$S"/* ]] && printf '%s\n' "$M"
         done
     done | sort -u
 }
+bm_literal() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }   # a path as a restic pattern that means only itself
 """
 
 
@@ -10575,7 +10611,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         while IFS= read -r M; do
             [[ -n "$M" ]] || continue
             log_line "Left out (a network / cloud mount, not this computer's files): $M"
-            NETX+=(--exclude "$(printf '%s' "$M" | sed 's/[][*?\\]/\\\\&/g')")
+            NETX+=(--exclude "$(bm_literal "$M")")
         done < <(bm_net_mounts "${{SOURCE_DIRS[@]}}")
         restic backup "${{SOURCE_DIRS[@]}}" \\
             --exclude ".sync" --exclude "{CRUMB_NAME}" --exclude-caches "${{NETX[@]}}" \\
@@ -10995,7 +11031,8 @@ log_line() {{
 net_mount_note() {{   # net_mount_note → the network / cloud mounts left out, said in the log
     local M
     while IFS= read -r M; do
-        [[ -n "$M" ]] && log_line "Left out (a network / cloud mount, not this computer's files): $M" && printf '%s\\n' "$M"
+        [[ -n "$M" ]] && log_line "Left out (a network / cloud mount, not this computer's files): $M" >&2 &&
+            printf '%s\\n' "$M"
     done < <(bm_net_mounts "${{SOURCE_DIRS[@]}}")
 }}
 
@@ -11181,7 +11218,8 @@ exit 0
 def _borg_script_body(job: dict) -> str:
     slug = job["name"]
     excludes = [e.strip() for e in job.get("excludes", "").split(",") if e.strip()]
-    exclude_flags = "".join(f'        --exclude "{_bash_dq(ex)}" \\\n' for ex in excludes)
+    exclude_flags = "".join(f'        --exclude "{_bash_dq(ex if "/" in ex or ex.startswith("*") else "*/" + ex)}" \\\n'
+                            for ex in excludes)   # (borg matches whole paths: a bare name, anywhere)
     repos = restic_repos(job)
     prefixes = [r.get("tag") or slug for r in repos]   # a merged-in repository keeps its old job's archive names
     keeps = [" ".join(str(int(r.get(k, job.get(k, d)))) for k, d in (("keep_daily", 7), ("keep_weekly", 4),
@@ -11331,16 +11369,21 @@ backup_current() {{
         OLD="$LOG_DIR/.{slug}.kopia-ignores.$(printf '%s' "$S" | md5sum | cut -c1-12)"
         NOW=$(mktemp)
         {{ printf '%s\\n' {" ".join(chr(34) + _bash_dq(ex) + chr(34) for ex in excludes) or "''"}
-           for M in "${{NETS[@]}}"; do R="${{M#"${{S%/}}"}}"; [[ "$R" != "$M" ]] && printf '%s\\n' "$R"; done
-        }} | sed '/^$/d' | sort -u > "$NOW"
+           # (a mount inside this folder: its path from here, special characters escaped as Kopia reads them)
+           for M in "${{NETS[@]}}"; do
+               [[ "$M" == "${{S%/}}"/* ]] && printf '%s\\n' "${{M#"${{S%/}}"}}" | sed 's/[][*?\\]/\\\\&/g'
+           done
+        }} | sed '/^$/d' | LC_ALL=C sort -u > "$NOW"
+        KOK=1
         if [[ -f "$OLD" ]]; then
-            while IFS= read -r R; do kopia policy set "$S" --remove-ignore "$R" >>"$RUN_LOG" 2>&1; done \\
-                < <(comm -23 "$OLD" "$NOW")
+            while IFS= read -r R; do kopia policy set "$S" --remove-ignore "$R" >>"$RUN_LOG" 2>&1 || KOK=0; done \\
+                < <(LC_ALL=C comm -23 <(LC_ALL=C sort -u "$OLD") "$NOW")
         else
-            kopia policy set "$S" --clear-ignore >>"$RUN_LOG" 2>&1   # (first run since .113: the old rules were all ours)
+            kopia policy set "$S" --clear-ignore >>"$RUN_LOG" 2>&1 || KOK=0   # (first run since .113: all ours)
         fi
-        while IFS= read -r R; do kopia policy set "$S" --add-ignore "$R" >>"$RUN_LOG" 2>&1; done < "$NOW"
-        mv -f -- "$NOW" "$OLD"
+        while IFS= read -r R; do kopia policy set "$S" --add-ignore "$R" >>"$RUN_LOG" 2>&1 || KOK=0; done < "$NOW"
+        # (remembered only when Kopia took every change — else the next run tries again)
+        if (( KOK )); then mv -f -- "$NOW" "$OLD"; else rm -f -- "$NOW"; fi
     done
     kopia snapshot create "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
 }}
@@ -29788,6 +29831,10 @@ def doctor_checks(state: dict) -> list[dict]:
                         "rewritten)", "Rewrite the job's files", "regen")
             except OSError:
                 pass
+    for r in zfs_locked_roots():   # encrypted ZFS data still locked (after a restart): jobs using it fail
+        out.append({"sev": "❌", "job": f"ZFS {r}", "problem": "encrypted and locked — nothing can read or write it "
+                    "until it's unlocked (backups and snapshot schedules that use it fail)",
+                    "fix": "ZFS page › 🔓 Unlock Encrypted…", "kind": "zfs", "ref": None, "action": ""})
     for j in state.get("backrest_jobs", []):    # root scripts: only when sudo needs no password right now
         rc, t = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(j)}.sh")], timeout=10)
         if rc == 0 and t.strip() and t.strip() != br_script(j).strip():
@@ -31768,6 +31815,7 @@ class BackupManagerApp(App):
                     yield Button("🩺 Pool Status", id="btn-zfs-pstatus")
                     yield Button("🧹 Remove Missing / Unwanted Pool…", variant="error", id="btn-zfs-pexport")
                     yield Button("📥 Import a Pool…", variant="primary", id="btn-zfs-pimport")
+                    yield Button("🔓 Unlock Encrypted…", variant="warning", id="btn-zfs-unlock")
                 yield Label("ZFS Pools (select one for Status / Remove):", classes="section-header")
                 yield DataTable(id="zfs-pools-table")
                 yield Label("ZFS Filesystems & Volumes:", classes="section-header")
@@ -32596,8 +32644,10 @@ class BackupManagerApp(App):
 
         for p in self.zfs_pools:
             h = p["health"]
-            zpt.add_row(p["name"], p["size"], p["alloc"], p["free"],
-                        h if h == "ONLINE" else f"⚠️ {h} — disk missing or failing (🩺 Status / 🧹 Remove)")
+            state = h if h == "ONLINE" else f"⚠️ {h} — disk missing or failing (🩺 Status / 🧹 Remove)"
+            if p.get("locked"):
+                state += "  ·  🔒 locked: " + ", ".join(p["locked"]) + " (🔓 Unlock)"
+            zpt.add_row(p["name"], p["size"], p["alloc"], p["free"], state)
 
         for d in self.zfs_datasets:
             sz_col = d["volblocksize"] if d["type"] == "volume" else d["recordsize"]
@@ -36537,6 +36587,32 @@ class BackupManagerApp(App):
                 + (" " + " ".join(notes) if notes else ""))
 
         self.push_screen(FormModal(f"🧹 Remove ZFS pool '{name}'", fields, "Remove Pool", "error", validate), go)
+
+    def _zfs_unlock(self) -> None:
+        """🔓 Unlock encrypted ZFS data after a restart: its passphrase, typed in the terminal (never stored here)."""
+        if not shutil.which("zfs"):
+            self.check_utility_dependencies("view-zfs", silent_if_ok=False)
+            return
+        roots = zfs_locked_roots()
+        if not roots:
+            self._result("🔓 Unlock", True, "Nothing is locked: every encrypted dataset's key is loaded.")
+            return
+
+        def go(v: dict | None) -> None:
+            if not v or not self._prime_sudo():
+                return
+            pick = [r for r in roots if v.get("r-" + r)]
+            if not pick:
+                return
+            ok = self._run_terminal_steps(zfs_unlock_steps(pick), "Unlocking " + ", ".join(pick) + " — type each "
+                                          "passphrase when asked (it isn't shown or stored).")
+            self.set_status("🔓 Unlocked and mounted." if ok else "⚠️ Not unlocked — see the terminal output.")
+            self.refresh_zfs_tables()
+        fields = [{"kind": "note", "value": "These hold encrypted data whose key isn't loaded (after a restart, ZFS "
+                                            "asks for the passphrase before anything can read or write there — "
+                                            "backups and snapshot schedules that use it fail until then):"}] + [
+            {"kind": "checkbox", "id": "r-" + r, "value": True, "label": f"🔒 {r}"} for r in roots]
+        self.push_screen(FormModal("🔓 Unlock encrypted ZFS data", fields, "Unlock", "primary"), go)
 
     def _zpool_import(self) -> None:
         if not self._prime_sudo():
@@ -52566,6 +52642,7 @@ class BackupManagerApp(App):
         "btn-zfs-pstatus": "view-zfs",
         "btn-zfs-pexport": "view-zfs",
         "btn-zfs-pimport": "view-zfs",
+        "btn-zfs-unlock": "view-zfs",
         "btn-btrfs-create": "view-btrfs",
         "btn-btrfs-edit": "view-btrfs",
         "btn-btrfs-tune-sql": "view-btrfs",
@@ -53712,6 +53789,9 @@ class BackupManagerApp(App):
                 self._show_text(f"🩺 zpool status {pool['name']}", zpool_status_text(pool["name"]))
             else:
                 self._zpool_remove(pool)
+
+        elif bid == "btn-zfs-unlock":
+            self._zfs_unlock()
 
         elif bid == "btn-zfs-refresh":
             self.check_utility_dependencies("view-zfs", silent_if_ok=True)

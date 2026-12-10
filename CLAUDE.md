@@ -79,6 +79,20 @@ to run or restore their backups.
 - **Guide, don't own:** generate plain scripts/units/cron lines the user can read and run without the app.
 - User-facing text: plain words, short, beginner-friendly; explain the idea before the command.
 
+## The core and the feature budget (decided 2026-12-10 — keep it)
+
+- **The core** is what this app is for: **backups, restores, syncs, snapshots and alerts** — plus what protects
+  them: sealed root jobs, the 📮 outbox and `bm-alert.py`, the restore kit and config backup, disk health, restore
+  drills, the recovery scorecard and ransomware check, the uptime monitor (its timer must not depend on a
+  download), remote logins (SSH keys) and the disks page's read-only views.
+- **Everything else is an optional module, off by default** (built modules, turned on under 🧩 Plugins): firewall,
+  WireGuard, virtual machines, sharing (Samba/NFS/Syncthing), Docker/Podman, the practice lab and rehearsal, and
+  "disk tools" (partitioning, bootable USB, secure wipe — kept, because they help recovery and retiring drives).
+- **Feature budget:** a new feature must make backing up or restoring safer or easier, or replace something that
+  exists. Anything else — and "Advanced" options — is added only when the owner asks for it. Before adding, ask:
+  does it serve the core? what does it cost to keep safe? could an existing page do it?
+- Safety work comes before new work (see Core logic above). A smaller core is cheaper to keep safe.
+
 ## Root and secrets (the owner chose this design — keep it)
 
 - **Root jobs are sealed.** Anything root runs on a schedule (Backrest plans + checks + drills, root-cron syncs,

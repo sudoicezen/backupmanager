@@ -36,6 +36,13 @@ machines, an uptime monitor for websites and services, Samba / NFS sharing, Sync
 **practice lab** with throw-away virtual machines to learn on safely, and a **recovery rehearsal** that rebuilds
 your setup in a sandbox to prove your backups work.
 
+### What's at its heart
+
+The **core** is five things: **backups, getting files back, syncing, snapshots and alerts** — and what keeps them
+trustworthy (disk health, restore drills, the recovery scorecard, the config backup and restore kit). Everything
+else is an optional extra you turn on only if you want it. New features have to make backing up or restoring
+safer or easier; the aim is a tool that stays small enough to be safe.
+
 ### Safe by design
 
 - **Your data and your passwords come first.** Anything that could erase or overwrite explains what will happen
@@ -480,6 +487,15 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.117
+
+- **What the app is for, written down.** The README now says what's at its heart: backups, getting files back,
+  syncing, snapshots and alerts, plus what keeps them trustworthy. Everything else is an optional extra.
+- **A rule for new features:** a new feature has to make backing up or restoring safer or easier, or replace
+  something that's already there. *Why:* every review so far found its risks in parts far from backups (firewall,
+  disk tools, VMs). Each part has to be kept safe for as long as it exists, so a smaller core is safer for your
+  data. Next, those non-core pages become optional modules, off unless you turn them on. Nothing is deleted.
+
 ### 2026.12.10.116
 Data safety, part 4: alerts keep arriving without backupmanager.
 - **Every alert channel now works without the app:** Discord, ntfy, Gotify, email, the JSON webhook and Apprise,
@@ -594,15 +610,6 @@ Data safety, part 1: what backups take along.
     mounts made after the job was saved.
   - *Kopia tracks the rules it added*, rather than simply no longer wiping them: otherwise an exclude you removed
     from the job would stay in Kopia and silently keep those files out of every backup.
-
-### 2026.12.10.112
-- **A new front page.** It starts with what backupmanager is and what it can do for you, in plain words, one line
-  per area with an everyday example, and how it keeps your data safe. A section for the technically inclined
-  follows, showing what it adds on top of the tools it drives. The detailed feature list is still there, folded
-  under "Full feature list".
-- **Why:** the page opened with rclone read-ahead sizes, which lost most people in the first screen. Someone
-  deciding whether to trust a backup tool needs to know what it does and how it protects them first; the detail
-  is one click away.
 <!-- recent-changes:end -->
 
 ## License

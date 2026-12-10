@@ -4,6 +4,15 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.117
+
+- **What the app is for, written down.** The README now says what's at its heart: backups, getting files back,
+  syncing, snapshots and alerts, plus what keeps them trustworthy. Everything else is an optional extra.
+- **A rule for new features:** a new feature has to make backing up or restoring safer or easier, or replace
+  something that's already there. *Why:* every review so far found its risks in parts far from backups (firewall,
+  disk tools, VMs). Each part has to be kept safe for as long as it exists, so a smaller core is safer for your
+  data. Next, those non-core pages become optional modules, off unless you turn them on. Nothing is deleted.
+
 ### 2026.12.10.116
 Data safety, part 4: alerts keep arriving without backupmanager.
 - **Every alert channel now works without the app:** Discord, ntfy, Gotify, email, the JSON webhook and Apprise,

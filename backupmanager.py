@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.137"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.138"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -10183,6 +10183,7 @@ def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     keep_daily = int(job.get("keep_daily", 7))
     keep_weekly = int(job.get("keep_weekly", 4))
     keep_monthly = int(job.get("keep_monthly", 6))
+    keep_yearly = int(job.get("keep_yearly", 0) or 0)      # (0 = none — older jobs: as before)
     schedule = job.get("schedule", "daily").strip()
     discord_webhook = job_webhook_bash(state, job)   # read from the channel's private file at run time
     bm_tag_src = bm_tag_bash("Restic backup", slug)
@@ -10208,7 +10209,8 @@ def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     ptags = [" ".join(dict.fromkeys(([rtags[0]] if m == "copy" else [t]) + list(r.get("prune_tags") or [])))
              for r, m, t in zip(repos, modes, rtags)]
     keeps = [" ".join(str(int(r.get(k, d))) for k, d in (("keep_daily", keep_daily), ("keep_weekly", keep_weekly),
-                                                       ("keep_monthly", keep_monthly)))
+                                                       ("keep_monthly", keep_monthly),
+                                                       ("keep_yearly", keep_yearly)))
              for r in repos]
 
     script_content = f"""#!/usr/bin/env bash
@@ -10239,6 +10241,7 @@ DISCORD_WEBHOOK={discord_webhook}
 KEEP_DAILY={keep_daily}
 KEEP_WEEKLY={keep_weekly}
 KEEP_MONTHLY={keep_monthly}
+KEEP_YEARLY={keep_yearly}
 
 mkdir -p "$LOG_DIR"
 RUN_LOG="$LOG_DIR/{slug}-$(date +%Y-%m-%d_%H-%M-%S).log"
@@ -10388,9 +10391,9 @@ if [[ "$1" == "--prune-only" ]]; then
         ensure_repo prune || {{ RC_ALL=1; continue; }}
 {stale_unlock_bash(str(HOOKS_DIR / f"restic-backup-{slug}.unlock"), "restic", "        ")}
         log_line "Running manual forget & prune for '{slug}' on $RESTIC_REPOSITORY..."
-        read -r KD KW KM <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY}}"
+        read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
         for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do
-            restic forget --prune --tag "$T" --group-by host,tags --keep-daily "$KD" --keep-weekly "$KW" --keep-monthly "$KM" >>"$RUN_LOG" 2>&1 || RC_ALL=1
+            restic forget --prune --tag "$T" --group-by host,tags --keep-daily "$KD" --keep-weekly "$KW" --keep-monthly "$KM" --keep-yearly "${{KY:-0}}" >>"$RUN_LOG" 2>&1 || RC_ALL=1
         done
     done
     exit $RC_ALL
@@ -10482,21 +10485,22 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         log_line "WARNING: backup to $RESTIC_REPOSITORY made, but $UNREAD"
         WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: $UNREAD"
     fi
-    read -r KD KW KM <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY}}"
+    read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
     PRUNE_RC=0
     PT="${{PRUNE_TAGS[$i]:-{slug}}}"
     if [[ "${{APPEND_ONLY[$i]:-0}}" == 1 ]]; then
         log_line "$RESTIC_REPOSITORY is append-only (nothing can be deleted there) — no prune; its own lifecycle rules clean up."
         PT=""
     else
-        log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM)..."
+        log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM, yearly=${{KY:-0}})..."
     fi
     for T in $PT; do
         restic forget --prune \\
             --tag "$T" --group-by host,tags \\
             --keep-daily "$KD" \\
             --keep-weekly "$KW" \\
-            --keep-monthly "$KM" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
+            --keep-monthly "$KM" \\
+            --keep-yearly "${{KY:-0}}" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
     done
     (( PRUNE_RC != 0 )) && log_line "WARNING: forget/prune on $RESTIC_REPOSITORY exited $PRUNE_RC (the backup itself succeeded)."
     [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -f "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
@@ -11085,15 +11089,16 @@ def _borg_script_body(job: dict) -> str:
                             for ex in excludes)   # (borg matches whole paths: a bare name, anywhere)
     repos = restic_repos(job)
     prefixes = [r.get("tag") or slug for r in repos]   # a merged-in repository keeps its old job's archive names
-    keeps = [" ".join(str(int(r.get(k, job.get(k, d)))) for k, d in (("keep_daily", 7), ("keep_weekly", 4),
-                                                                     ("keep_monthly", 6))) for r in repos]
+    keeps = [" ".join(str(int(r.get(k, job.get(k, d)) or 0)) for k, d in (("keep_daily", 7), ("keep_weekly", 4),
+                                                                          ("keep_monthly", 6), ("keep_yearly", 0)))
+             for r in repos]
     return f"""
 JOB_SLUG="{slug}"
 REPOS=({_bash_array([r['repo'] for r in repos])})
 PASS_FILES=({_bash_array([r['password_file'] for r in repos])})
 ALLOW_INITS=({" ".join("0" if r.get("import_existing") else "1" for r in repos)})   # 0 = existing: never init
 PREFIXES=({_bash_array(prefixes)})   # archive names per repository: <prefix>-<date>
-KEEPS=({_bash_array(keeps)})   # daily weekly monthly, per repository
+KEEPS=({_bash_array(keeps)})   # daily weekly monthly yearly, per repository
 N_REPOS=${{#REPOS[@]}}
 # Never block on interactive questions inside a timer.
 export BORG_RSH="ssh -o BatchMode=yes"
@@ -11101,6 +11106,7 @@ export BORG_RELOCATED_REPO_ACCESS_IS_OK=yes
 KEEP_DAILY={int(job.get('keep_daily', 7))}
 KEEP_WEEKLY={int(job.get('keep_weekly', 4))}
 KEEP_MONTHLY={int(job.get('keep_monthly', 6))}
+KEEP_YEARLY={int(job.get('keep_yearly', 0) or 0)}
 
 use_repo() {{
     export BORG_REPO="${{REPOS[$1]}}"
@@ -11108,7 +11114,7 @@ use_repo() {{
     ALLOW_INIT="${{ALLOW_INITS[$1]}}"
     TARGET_NAME="$BORG_REPO"
     PREFIX="${{PREFIXES[$1]:-{slug}}}"
-    read -r KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY <<<"${{KEEPS[$1]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY}}"
+    read -r KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY KEEP_YEARLY <<<"${{KEEPS[$1]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
 }}
 
 repo_ready() {{
@@ -11148,9 +11154,10 @@ backup_current() {{
 
 prune_current() {{
     # Only this job's archives (prefix match) are pruned; others in a shared repo are untouched.
-    log_line "Applying retention on $BORG_REPO (daily=$KEEP_DAILY, weekly=$KEEP_WEEKLY, monthly=$KEEP_MONTHLY)..."
+    log_line "Applying retention on $BORG_REPO (daily=$KEEP_DAILY, weekly=$KEEP_WEEKLY, monthly=$KEEP_MONTHLY, yearly=${{KEEP_YEARLY:-0}})..."
     borg prune --list --glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*" \\
-        --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY" >>"$RUN_LOG" 2>&1
+        --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY" \\
+        --keep-yearly "${{KEEP_YEARLY:-0}}" >>"$RUN_LOG" 2>&1
     local RC=$?
     borg compact "$BORG_REPO" >>"$RUN_LOG" 2>&1
     return $RC
@@ -11225,7 +11232,7 @@ backup_current() {{
     for S in "${{SOURCE_DIRS[@]}}"; do   # Kopia keeps a policy and snapshot history per folder
         kopia policy set "$S" --keep-latest 1 --keep-hourly 0 \\
             --keep-daily {int(job.get('keep_daily', 7))} --keep-weekly {int(job.get('keep_weekly', 4))} \\
-            --keep-monthly {int(job.get('keep_monthly', 6))} --keep-annual 0 \\
+            --keep-monthly {int(job.get('keep_monthly', 6))} --keep-annual {int(job.get('keep_yearly', 0) or 0)} \\
             --compression={job.get('kopia_compression') or 'zstd'} >>"$RUN_LOG" 2>&1
         # ignore rules: only the ones this job added are changed (rules you set yourself in kopia stay); one
         # taken out of the job is removed again, so nothing stays left out by mistake
@@ -16385,6 +16392,9 @@ class ResticJobModal(ModalScreen[dict | None]):
                 with Vertical(classes="form-col"):
                     yield Label("Keep Monthly Snapshots:")
                     yield Input(value=str(j.get("keep_monthly", 6)), id="r-monthly")
+                with Vertical(classes="form-col"):
+                    yield Label("Keep Yearly (0 = none):")
+                    yield Input(value=str(j.get("keep_yearly", 0) or 0), id="r-yearly")
 
             yield Label("Exclude Patterns (comma-separated, e.g. *.tmp,*.cache,node_modules):")
             yield Input(value=j.get("excludes", "*.tmp,*.part,*~"), id="r-excludes")
@@ -16510,12 +16520,21 @@ class ResticJobModal(ModalScreen[dict | None]):
                                 severity="error", timeout=8)
                 return
 
-        try:
-            keep_daily = int(self.query_one("#r-daily", Input).value.strip() or "7")
-            keep_weekly = int(self.query_one("#r-weekly", Input).value.strip() or "4")
-            keep_monthly = int(self.query_one("#r-monthly", Input).value.strip() or "6")
-        except ValueError:
-            keep_daily, keep_weekly, keep_monthly = 7, 4, 6
+        # (a typo must never quietly reset the others to defaults — the next run would delete what they kept)
+        vals = {}
+        for fid, name, dflt in (("r-daily", "Daily", "7"), ("r-weekly", "Weekly", "4"), ("r-monthly", "Monthly", "6"),
+                                ("r-yearly", "Yearly", "0")):
+            raw = self.query_one(f"#{fid}", Input).value.strip() or dflt
+            try:
+                vals[fid] = int(raw)
+            except ValueError:
+                vals[fid] = None
+            if vals[fid] is None or vals[fid] < -1:
+                self.app.notify(f"Keep {name}: a whole number (0 = none, -1 = keep all) — nothing was saved.",
+                                severity="error", timeout=10)
+                return
+        keep_daily, keep_weekly, keep_monthly, keep_yearly = (vals["r-daily"], vals["r-weekly"], vals["r-monthly"],
+                                                              vals["r-yearly"])
 
         dest_on = None
         if self.existing and len(restic_repos(self.existing)) > 1:
@@ -16536,6 +16555,7 @@ class ResticJobModal(ModalScreen[dict | None]):
                 "keep_daily": keep_daily,
                 "keep_weekly": keep_weekly,
                 "keep_monthly": keep_monthly,
+                "keep_yearly": keep_yearly,
                 "excludes": excludes,
                 "custom_pass_file": custom_pass_file,
                 "raw_pass": raw_pass,
@@ -29751,7 +29771,7 @@ def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
     # the first destination's login file and append-only flag belong to that repository, not to this one
     new.pop("env_file", None)
     new.pop("append_only", None)
-    for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_last", "append_only", "env_file"):
+    for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last", "append_only", "env_file"):
         if k in r:
             new[k] = r[k]
     # its own history: the tag its snapshots carry (not the job it was in), and what retention also covered
@@ -29772,7 +29792,8 @@ def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
 def _keeps_text(kind: str, j: dict) -> str:
     if kind == "tar":
         return f"keeps the last {j.get('keep_last', 5)} archives"
-    return f"keeps {j.get('keep_daily', 7)}d / {j.get('keep_weekly', 4)}w / {j.get('keep_monthly', 6)}m"
+    return f"keeps {j.get('keep_daily', 7)}d / {j.get('keep_weekly', 4)}w / {j.get('keep_monthly', 6)}m" + (
+        f" / {j['keep_yearly']}y" if j.get("keep_yearly") else "")
 
 
 def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind: str = "restic") -> str:
@@ -29811,8 +29832,8 @@ def merge_jobs(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind:
         if kind == "tar":
             e["keep_last"] = int(r.get("keep_last", b.get("keep_last", 5)))
         else:
-            for k, d in (("keep_daily", 7), ("keep_weekly", 4), ("keep_monthly", 6)):
-                e[k] = int(r.get(k, b.get(k, d)))
+            for k, d in (("keep_daily", 7), ("keep_weekly", 4), ("keep_monthly", 6), ("keep_yearly", 0)):
+                e[k] = int(r.get(k, b.get(k, d)) or 0)
         if kind == "restic":
             e["mode"] = mode
             e["prune_tags"] = sorted(set(r.get("prune_tags") or []) | {e["tag"]})
@@ -34902,6 +34923,7 @@ class BackupManagerApp(App):
             "keep_daily": res["keep_daily"],
             "keep_weekly": res["keep_weekly"],
             "keep_monthly": res["keep_monthly"],
+            "keep_yearly": res.get("keep_yearly", 0),
             "excludes": res["excludes"],
             "password_file": str(pass_path),
             "timer_enabled": True,
@@ -37574,7 +37596,8 @@ class BackupManagerApp(App):
         health = getattr(self, "_restic_health_cache", {})
         i = 0
         for rj in self.state.get("restic_jobs", []):
-            ret_str = f"{rj.get('keep_daily', 7)}d / {rj.get('keep_weekly', 4)}w / {rj.get('keep_monthly', 6)}m"
+            ret_str = f"{rj.get('keep_daily', 7)}d / {rj.get('keep_weekly', 4)}w / {rj.get('keep_monthly', 6)}m" + (
+                f" / {rj['keep_yearly']}y" if rj.get("keep_yearly") else "")
             n_repos = len(restic_repos(rj))
             rst.add_row(
                 rj["name"],
@@ -39879,7 +39902,8 @@ class BackupManagerApp(App):
             ctx = self._restic_ctx_for_job(job, 1)
             cmd = restic_ctx_cmd(ctx, "forget", "--dry-run", "--tag", job_tag(job), "--group-by", "host,tags",
                                  f"--keep-daily={job.get('keep_daily', 7)}", f"--keep-weekly={job.get('keep_weekly', 4)}",
-                                 f"--keep-monthly={job.get('keep_monthly', 6)}")
+                                 f"--keep-monthly={job.get('keep_monthly', 6)}",
+                                 f"--keep-yearly={int(job.get('keep_yearly', 0) or 0)}")
         self.set_status("🗓 Working out what retention would remove…")
 
         def work_() -> None:
@@ -42480,7 +42504,7 @@ class BackupManagerApp(App):
                     "repo": f"rest:http://{h['host']}:{port}/{user}/", "password_file": job["password_file"],
                     "env_file": str(envf), "append_only": ao, "import_existing": False, "tag": job["name"],
                     "keep_daily": job.get("keep_daily", 7), "keep_weekly": job.get("keep_weekly", 4),
-                    "keep_monthly": job.get("keep_monthly", 6)})
+                    "keep_monthly": job.get("keep_monthly", 6), "keep_yearly": job.get("keep_yearly", 0)})
                 okg, m2 = generate_restic_backup_files(job, self.state)
                 srv["jobs"].append(job["name"])
                 msg += (f"\n\n'{job['name']}' backs up there too from its next run (the repository is created "
@@ -42614,7 +42638,7 @@ class BackupManagerApp(App):
                 job.setdefault("extra_repos", []).append({
                     "repo": repo, "password_file": job.get("password_file", ""), "import_existing": False,
                     "tag": job["name"], "keep_daily": job.get("keep_daily", 7), "keep_weekly": job.get("keep_weekly", 4),
-                    "keep_monthly": job.get("keep_monthly", 6)})
+                    "keep_monthly": job.get("keep_monthly", 6), "keep_yearly": job.get("keep_yearly", 0)})
                 ok, m2 = self._regenerate_job(kind, job)
                 save_state(self.state)
                 lines += ["", (f"✅ Added to '{jn}' — after the key is in place, its next run creates the repository "
@@ -49740,7 +49764,8 @@ class BackupManagerApp(App):
             for j in self._engine_jobs(engine):
                 tstat = get_unit_timer_status(backup_unit_base(engine, j["name"]))
                 if eng["dwm"]:
-                    ret = f"{j.get('keep_daily', 7)}d / {j.get('keep_weekly', 4)}w / {j.get('keep_monthly', 6)}m"
+                    ret = f"{j.get('keep_daily', 7)}d / {j.get('keep_weekly', 4)}w / {j.get('keep_monthly', 6)}m" + (
+                        f" / {j['keep_yearly']}y" if j.get("keep_yearly") else "")
                 else:
                     ret = f"last {j.get('keep_last', 5)}"
                     if engine == "tar":
@@ -49776,6 +49801,8 @@ class BackupManagerApp(App):
                 {"kind": "input", "id": "keep_daily", "label": "Keep Daily:", "value": j.get("keep_daily", 7)},
                 {"kind": "input", "id": "keep_weekly", "label": "Keep Weekly:", "value": j.get("keep_weekly", 4)},
                 {"kind": "input", "id": "keep_monthly", "label": "Keep Monthly:", "value": j.get("keep_monthly", 6)},
+                {"kind": "input", "id": "keep_yearly", "label": "Keep Yearly (0 = none):",
+                 "value": j.get("keep_yearly", 0) or 0},
             ]
         else:
             fields.append({"kind": "input", "id": "keep_last", "label": "Keep the newest N archives:",
@@ -49832,9 +49859,9 @@ class BackupManagerApp(App):
             if not editing and any(name in job_tags(j) for _k, j in all_jobs(self.state)):
                 return name_taken_note(self.state, name)   # (a renamed job's backups are still filed under it)
             try:
-                for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_last"):
-                    if k in v:
-                        int(v[k])
+                for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last"):
+                    if k in v and int(v[k]) < 0:
+                        return "Retention values can't be negative."
             except ValueError:
                 return "Retention values must be whole numbers."
             if engine == "borg" and (is_rclone_remote(v["repo"]) or v["repo"].startswith("rclone:")):
@@ -49899,7 +49926,7 @@ class BackupManagerApp(App):
             "timer_enabled": True,
         }
         if eng["dwm"]:
-            job.update({k: int(v[k]) for k in ("keep_daily", "keep_weekly", "keep_monthly")})
+            job.update({k: int(v.get(k) or 0) for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly")})
         else:
             job["keep_last"] = int(v["keep_last"])
         if engine == "tar":
@@ -49913,7 +49940,7 @@ class BackupManagerApp(App):
             # checks, drills, crumbs…) and the timer as it was; only what the editor shows changes.
             kept = json.loads(json.dumps(previous))
             if not eng["dwm"]:
-                for k in ("keep_daily", "keep_weekly", "keep_monthly"):
+                for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly"):
                     kept.pop(k, None)
             job = {**kept, **job, "timer_enabled": previous.get("timer_enabled", True)}
             if not job.get("password_file") and previous.get("password_file"):
@@ -51163,7 +51190,8 @@ class BackupManagerApp(App):
                 "name": res["name"], "source": res["source"], "sources": res.get("sources") or [res["source"]],
                 "repo": res["repo"], "schedule": res["schedule"],
                 "keep_daily": res["keep_daily"], "keep_weekly": res["keep_weekly"],
-                "keep_monthly": res["keep_monthly"], "excludes": res["excludes"],
+                "keep_monthly": res["keep_monthly"], "keep_yearly": res.get("keep_yearly", 0),
+                "excludes": res["excludes"],
                 "password_file": res.get("custom_pass_file", ""), "import_existing": True,
                 "pre_steps": res.get("pre_steps") or [], "pre_strict": bool(res.get("pre_strict")),
                 "limits": {"auto_unlock": bool(res.get("auto_unlock"))},
@@ -51237,7 +51265,7 @@ class BackupManagerApp(App):
                 "compression": v.get("compression", "zstd"), "encrypt": encrypt,
                 "limits": {"auto_unlock": bool(v.get("auto_unlock"))},
             }
-            for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_last"):
+            for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last"):
                 if k in v:
                     job_like[k] = v[k]
             self._open_backup_job_modal(engine, existing=existing, prefill=job_like, notice=notice)

@@ -9,7 +9,8 @@
             for j in self._engine_jobs(engine):
                 tstat = get_unit_timer_status(backup_unit_base(engine, j["name"]))
                 if eng["dwm"]:
-                    ret = f"{j.get('keep_daily', 7)}d / {j.get('keep_weekly', 4)}w / {j.get('keep_monthly', 6)}m"
+                    ret = f"{j.get('keep_daily', 7)}d / {j.get('keep_weekly', 4)}w / {j.get('keep_monthly', 6)}m" + (
+                        f" / {j['keep_yearly']}y" if j.get("keep_yearly") else "")
                 else:
                     ret = f"last {j.get('keep_last', 5)}"
                     if engine == "tar":
@@ -45,6 +46,8 @@
                 {"kind": "input", "id": "keep_daily", "label": "Keep Daily:", "value": j.get("keep_daily", 7)},
                 {"kind": "input", "id": "keep_weekly", "label": "Keep Weekly:", "value": j.get("keep_weekly", 4)},
                 {"kind": "input", "id": "keep_monthly", "label": "Keep Monthly:", "value": j.get("keep_monthly", 6)},
+                {"kind": "input", "id": "keep_yearly", "label": "Keep Yearly (0 = none):",
+                 "value": j.get("keep_yearly", 0) or 0},
             ]
         else:
             fields.append({"kind": "input", "id": "keep_last", "label": "Keep the newest N archives:",
@@ -101,9 +104,9 @@
             if not editing and any(name in job_tags(j) for _k, j in all_jobs(self.state)):
                 return name_taken_note(self.state, name)   # (a renamed job's backups are still filed under it)
             try:
-                for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_last"):
-                    if k in v:
-                        int(v[k])
+                for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last"):
+                    if k in v and int(v[k]) < 0:
+                        return "Retention values can't be negative."
             except ValueError:
                 return "Retention values must be whole numbers."
             if engine == "borg" and (is_rclone_remote(v["repo"]) or v["repo"].startswith("rclone:")):
@@ -168,7 +171,7 @@
             "timer_enabled": True,
         }
         if eng["dwm"]:
-            job.update({k: int(v[k]) for k in ("keep_daily", "keep_weekly", "keep_monthly")})
+            job.update({k: int(v.get(k) or 0) for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly")})
         else:
             job["keep_last"] = int(v["keep_last"])
         if engine == "tar":
@@ -182,7 +185,7 @@
             # checks, drills, crumbs…) and the timer as it was; only what the editor shows changes.
             kept = json.loads(json.dumps(previous))
             if not eng["dwm"]:
-                for k in ("keep_daily", "keep_weekly", "keep_monthly"):
+                for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly"):
                     kept.pop(k, None)
             job = {**kept, **job, "timer_enabled": previous.get("timer_enabled", True)}
             if not job.get("password_file") and previous.get("password_file"):

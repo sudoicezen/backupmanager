@@ -4,6 +4,15 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.138
+
+- **Yearly retention for restic, Borg and Kopia jobs.** Next to daily, weekly and monthly, a job can now keep one
+  backup per year ("Keep Yearly", in the job's editor), for example the last 5 years for photos or documents. It
+  appears in the tables ("7d / 4w / 6m / 5y"), the retention preview and each destination's own settings. *Existing
+  jobs:* 0, so nothing changes until you set it. Both restic and Borg were checked to accept 0 as "none".
+- From review: in the restic job editor, a typo in any "Keep" box now stops the save with a message. Before, a bad
+  value quietly reset all four to their defaults, and the next run could delete backups the old values kept.
+
 ### 2026.12.10.137
 
 - **Borg: 📤 Export the repository key** (Enter on a Borg job › ⚙ Settings › 🔑 Password & keys). Borg keeps its

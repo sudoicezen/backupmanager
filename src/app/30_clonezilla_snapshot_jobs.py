@@ -659,7 +659,8 @@
                 "name": res["name"], "source": res["source"], "sources": res.get("sources") or [res["source"]],
                 "repo": res["repo"], "schedule": res["schedule"],
                 "keep_daily": res["keep_daily"], "keep_weekly": res["keep_weekly"],
-                "keep_monthly": res["keep_monthly"], "excludes": res["excludes"],
+                "keep_monthly": res["keep_monthly"], "keep_yearly": res.get("keep_yearly", 0),
+                "excludes": res["excludes"],
                 "password_file": res.get("custom_pass_file", ""), "import_existing": True,
                 "pre_steps": res.get("pre_steps") or [], "pre_strict": bool(res.get("pre_strict")),
                 "limits": {"auto_unlock": bool(res.get("auto_unlock"))},
@@ -733,7 +734,7 @@
                 "compression": v.get("compression", "zstd"), "encrypt": encrypt,
                 "limits": {"auto_unlock": bool(v.get("auto_unlock"))},
             }
-            for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_last"):
+            for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last"):
                 if k in v:
                     job_like[k] = v[k]
             self._open_backup_job_modal(engine, existing=existing, prefill=job_like, notice=notice)

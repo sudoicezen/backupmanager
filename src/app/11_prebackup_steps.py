@@ -563,7 +563,8 @@
             ctx = self._restic_ctx_for_job(job, 1)
             cmd = restic_ctx_cmd(ctx, "forget", "--dry-run", "--tag", job_tag(job), "--group-by", "host,tags",
                                  f"--keep-daily={job.get('keep_daily', 7)}", f"--keep-weekly={job.get('keep_weekly', 4)}",
-                                 f"--keep-monthly={job.get('keep_monthly', 6)}")
+                                 f"--keep-monthly={job.get('keep_monthly', 6)}",
+                                 f"--keep-yearly={int(job.get('keep_yearly', 0) or 0)}")
         self.set_status("🗓 Working out what retention would remove…")
 
         def work_() -> None:

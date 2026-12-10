@@ -147,6 +147,7 @@ def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     keep_daily = int(job.get("keep_daily", 7))
     keep_weekly = int(job.get("keep_weekly", 4))
     keep_monthly = int(job.get("keep_monthly", 6))
+    keep_yearly = int(job.get("keep_yearly", 0) or 0)      # (0 = none — older jobs: as before)
     schedule = job.get("schedule", "daily").strip()
     discord_webhook = job_webhook_bash(state, job)   # read from the channel's private file at run time
     bm_tag_src = bm_tag_bash("Restic backup", slug)
@@ -172,7 +173,8 @@ def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     ptags = [" ".join(dict.fromkeys(([rtags[0]] if m == "copy" else [t]) + list(r.get("prune_tags") or [])))
              for r, m, t in zip(repos, modes, rtags)]
     keeps = [" ".join(str(int(r.get(k, d))) for k, d in (("keep_daily", keep_daily), ("keep_weekly", keep_weekly),
-                                                       ("keep_monthly", keep_monthly)))
+                                                       ("keep_monthly", keep_monthly),
+                                                       ("keep_yearly", keep_yearly)))
              for r in repos]
 
     script_content = f"""#!/usr/bin/env bash
@@ -203,6 +205,7 @@ DISCORD_WEBHOOK={discord_webhook}
 KEEP_DAILY={keep_daily}
 KEEP_WEEKLY={keep_weekly}
 KEEP_MONTHLY={keep_monthly}
+KEEP_YEARLY={keep_yearly}
 
 mkdir -p "$LOG_DIR"
 RUN_LOG="$LOG_DIR/{slug}-$(date +%Y-%m-%d_%H-%M-%S).log"
@@ -352,9 +355,9 @@ if [[ "$1" == "--prune-only" ]]; then
         ensure_repo prune || {{ RC_ALL=1; continue; }}
 {stale_unlock_bash(str(HOOKS_DIR / f"restic-backup-{slug}.unlock"), "restic", "        ")}
         log_line "Running manual forget & prune for '{slug}' on $RESTIC_REPOSITORY..."
-        read -r KD KW KM <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY}}"
+        read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
         for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do
-            restic forget --prune --tag "$T" --group-by host,tags --keep-daily "$KD" --keep-weekly "$KW" --keep-monthly "$KM" >>"$RUN_LOG" 2>&1 || RC_ALL=1
+            restic forget --prune --tag "$T" --group-by host,tags --keep-daily "$KD" --keep-weekly "$KW" --keep-monthly "$KM" --keep-yearly "${{KY:-0}}" >>"$RUN_LOG" 2>&1 || RC_ALL=1
         done
     done
     exit $RC_ALL
@@ -446,21 +449,22 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         log_line "WARNING: backup to $RESTIC_REPOSITORY made, but $UNREAD"
         WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: $UNREAD"
     fi
-    read -r KD KW KM <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY}}"
+    read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
     PRUNE_RC=0
     PT="${{PRUNE_TAGS[$i]:-{slug}}}"
     if [[ "${{APPEND_ONLY[$i]:-0}}" == 1 ]]; then
         log_line "$RESTIC_REPOSITORY is append-only (nothing can be deleted there) — no prune; its own lifecycle rules clean up."
         PT=""
     else
-        log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM)..."
+        log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM, yearly=${{KY:-0}})..."
     fi
     for T in $PT; do
         restic forget --prune \\
             --tag "$T" --group-by host,tags \\
             --keep-daily "$KD" \\
             --keep-weekly "$KW" \\
-            --keep-monthly "$KM" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
+            --keep-monthly "$KM" \\
+            --keep-yearly "${{KY:-0}}" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
     done
     (( PRUNE_RC != 0 )) && log_line "WARNING: forget/prune on $RESTIC_REPOSITORY exited $PRUNE_RC (the backup itself succeeded)."
     [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -f "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \

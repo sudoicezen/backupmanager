@@ -204,7 +204,7 @@
                     "repo": f"rest:http://{h['host']}:{port}/{user}/", "password_file": job["password_file"],
                     "env_file": str(envf), "append_only": ao, "import_existing": False, "tag": job["name"],
                     "keep_daily": job.get("keep_daily", 7), "keep_weekly": job.get("keep_weekly", 4),
-                    "keep_monthly": job.get("keep_monthly", 6)})
+                    "keep_monthly": job.get("keep_monthly", 6), "keep_yearly": job.get("keep_yearly", 0)})
                 okg, m2 = generate_restic_backup_files(job, self.state)
                 srv["jobs"].append(job["name"])
                 msg += (f"\n\n'{job['name']}' backs up there too from its next run (the repository is created "
@@ -338,7 +338,7 @@
                 job.setdefault("extra_repos", []).append({
                     "repo": repo, "password_file": job.get("password_file", ""), "import_existing": False,
                     "tag": job["name"], "keep_daily": job.get("keep_daily", 7), "keep_weekly": job.get("keep_weekly", 4),
-                    "keep_monthly": job.get("keep_monthly", 6)})
+                    "keep_monthly": job.get("keep_monthly", 6), "keep_yearly": job.get("keep_yearly", 0)})
                 ok, m2 = self._regenerate_job(kind, job)
                 save_state(self.state)
                 lines += ["", (f"✅ Added to '{jn}' — after the key is in place, its next run creates the repository "

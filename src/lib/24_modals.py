@@ -504,6 +504,9 @@ class ResticJobModal(ModalScreen[dict | None]):
                 with Vertical(classes="form-col"):
                     yield Label("Keep Monthly Snapshots:")
                     yield Input(value=str(j.get("keep_monthly", 6)), id="r-monthly")
+                with Vertical(classes="form-col"):
+                    yield Label("Keep Yearly (0 = none):")
+                    yield Input(value=str(j.get("keep_yearly", 0) or 0), id="r-yearly")
 
             yield Label("Exclude Patterns (comma-separated, e.g. *.tmp,*.cache,node_modules):")
             yield Input(value=j.get("excludes", "*.tmp,*.part,*~"), id="r-excludes")
@@ -629,12 +632,21 @@ class ResticJobModal(ModalScreen[dict | None]):
                                 severity="error", timeout=8)
                 return
 
-        try:
-            keep_daily = int(self.query_one("#r-daily", Input).value.strip() or "7")
-            keep_weekly = int(self.query_one("#r-weekly", Input).value.strip() or "4")
-            keep_monthly = int(self.query_one("#r-monthly", Input).value.strip() or "6")
-        except ValueError:
-            keep_daily, keep_weekly, keep_monthly = 7, 4, 6
+        # (a typo must never quietly reset the others to defaults — the next run would delete what they kept)
+        vals = {}
+        for fid, name, dflt in (("r-daily", "Daily", "7"), ("r-weekly", "Weekly", "4"), ("r-monthly", "Monthly", "6"),
+                                ("r-yearly", "Yearly", "0")):
+            raw = self.query_one(f"#{fid}", Input).value.strip() or dflt
+            try:
+                vals[fid] = int(raw)
+            except ValueError:
+                vals[fid] = None
+            if vals[fid] is None or vals[fid] < -1:
+                self.app.notify(f"Keep {name}: a whole number (0 = none, -1 = keep all) — nothing was saved.",
+                                severity="error", timeout=10)
+                return
+        keep_daily, keep_weekly, keep_monthly, keep_yearly = (vals["r-daily"], vals["r-weekly"], vals["r-monthly"],
+                                                              vals["r-yearly"])
 
         dest_on = None
         if self.existing and len(restic_repos(self.existing)) > 1:
@@ -655,6 +667,7 @@ class ResticJobModal(ModalScreen[dict | None]):
                 "keep_daily": keep_daily,
                 "keep_weekly": keep_weekly,
                 "keep_monthly": keep_monthly,
+                "keep_yearly": keep_yearly,
                 "excludes": excludes,
                 "custom_pass_file": custom_pass_file,
                 "raw_pass": raw_pass,

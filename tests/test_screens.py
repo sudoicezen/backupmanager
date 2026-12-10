@@ -900,7 +900,7 @@ def test_merge_borg_tar_sync_and_notes():
         sh = BM.backup_script_path(job["engine"], job["name"]).read_text()
         assert subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
     borg = BM.backup_script_path("borg", "b1").read_text()
-    assert 'PREFIXES=("b1" "b2")' in borg and '--glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*"' in borg and '"30 4 6"' in borg
+    assert 'PREFIXES=("b1" "b2")' in borg and '--glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*"' in borg and '"30 4 6 0"' in borg
     tar = BM.backup_script_path("tar", "t1").read_text()
     assert "BUILT_TARGET" in tar and 'KEEP_LASTS=(5 9)' in tar
     BM.merge_syncs(st["syncs"][0], st["syncs"][1], st["syncs"][0])
@@ -5500,6 +5500,31 @@ async def test_borg_key_export(bm, tmp_path, monkeypatch):
     assert any("repo2" in r["problem"] for r in bm.doctor_checks({"backup_jobs": [two]}))
     moved = {**job, "repo": str(tmp_path / "elsewhere")}
     assert any("has no copy outside" in r["problem"] for r in bm.doctor_checks({"backup_jobs": [moved]}))
+
+
+def test_yearly_retention(tmp_path):
+    """2026.12.10.138: restic, Borg and Kopia jobs can keep one backup per year (keep_yearly; 0 = none, which is
+    what jobs saved before have — their retention stays exactly as it was)."""
+    import subprocess
+    pw = tmp_path / "pw"
+    pw.write_text("x")
+    job = {"name": "y", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": str(tmp_path / "r"),
+           "password_file": str(pw), "keep_yearly": 5}
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
+    sh = (BM.SCRIPTS_DIR / "restic-backup-y.sh").read_text()
+    assert 'KEEPS=("7 4 6 5")' in sh and '--keep-yearly "${KY:-0}"' in sh
+    assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
+    old = {**job, "name": "o"}
+    old.pop("keep_yearly")
+    BM.generate_restic_backup_files(old, {"restic_jobs": [old]})
+    assert 'KEEPS=("7 4 6 0")' in (BM.SCRIPTS_DIR / "restic-backup-o.sh").read_text()
+    for eng in ("borg", "kopia"):
+        bj = {**job, "name": f"e{eng}", "engine": eng}
+        BM.generate_engine_backup_files(bj, {"backup_jobs": [bj]})
+        txt = BM.backup_script_path(eng, bj["name"]).read_text()
+        assert ("--keep-annual 5" if eng == "kopia" else '--keep-yearly "${KEEP_YEARLY:-0}"') in txt, eng
+        assert subprocess.run(["bash", "-n"], input=txt, text=True).returncode == 0, eng
+    assert BM._keeps_text("restic", job).endswith("/ 5y") and not BM._keeps_text("restic", old).endswith("y")
 
 
 def test_review11_secrets_group():

@@ -76,7 +76,8 @@
         health = getattr(self, "_restic_health_cache", {})
         i = 0
         for rj in self.state.get("restic_jobs", []):
-            ret_str = f"{rj.get('keep_daily', 7)}d / {rj.get('keep_weekly', 4)}w / {rj.get('keep_monthly', 6)}m"
+            ret_str = f"{rj.get('keep_daily', 7)}d / {rj.get('keep_weekly', 4)}w / {rj.get('keep_monthly', 6)}m" + (
+                f" / {rj['keep_yearly']}y" if rj.get("keep_yearly") else "")
             n_repos = len(restic_repos(rj))
             rst.add_row(
                 rj["name"],

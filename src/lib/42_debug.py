@@ -633,7 +633,7 @@ def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
     # the first destination's login file and append-only flag belong to that repository, not to this one
     new.pop("env_file", None)
     new.pop("append_only", None)
-    for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_last", "append_only", "env_file"):
+    for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last", "append_only", "env_file"):
         if k in r:
             new[k] = r[k]
     # its own history: the tag its snapshots carry (not the job it was in), and what retention also covered
@@ -654,7 +654,8 @@ def split_restic_dest(job: dict, idx: int, state: dict) -> dict:
 def _keeps_text(kind: str, j: dict) -> str:
     if kind == "tar":
         return f"keeps the last {j.get('keep_last', 5)} archives"
-    return f"keeps {j.get('keep_daily', 7)}d / {j.get('keep_weekly', 4)}w / {j.get('keep_monthly', 6)}m"
+    return f"keeps {j.get('keep_daily', 7)}d / {j.get('keep_weekly', 4)}w / {j.get('keep_monthly', 6)}m" + (
+        f" / {j['keep_yearly']}y" if j.get("keep_yearly") else "")
 
 
 def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind: str = "restic") -> str:
@@ -693,8 +694,8 @@ def merge_jobs(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, kind:
         if kind == "tar":
             e["keep_last"] = int(r.get("keep_last", b.get("keep_last", 5)))
         else:
-            for k, d in (("keep_daily", 7), ("keep_weekly", 4), ("keep_monthly", 6)):
-                e[k] = int(r.get(k, b.get(k, d)))
+            for k, d in (("keep_daily", 7), ("keep_weekly", 4), ("keep_monthly", 6), ("keep_yearly", 0)):
+                e[k] = int(r.get(k, b.get(k, d)) or 0)
         if kind == "restic":
             e["mode"] = mode
             e["prune_tags"] = sorted(set(r.get("prune_tags") or []) | {e["tag"]})

@@ -483,15 +483,16 @@ def _borg_script_body(job: dict) -> str:
                             for ex in excludes)   # (borg matches whole paths: a bare name, anywhere)
     repos = restic_repos(job)
     prefixes = [r.get("tag") or slug for r in repos]   # a merged-in repository keeps its old job's archive names
-    keeps = [" ".join(str(int(r.get(k, job.get(k, d)))) for k, d in (("keep_daily", 7), ("keep_weekly", 4),
-                                                                     ("keep_monthly", 6))) for r in repos]
+    keeps = [" ".join(str(int(r.get(k, job.get(k, d)) or 0)) for k, d in (("keep_daily", 7), ("keep_weekly", 4),
+                                                                          ("keep_monthly", 6), ("keep_yearly", 0)))
+             for r in repos]
     return f"""
 JOB_SLUG="{slug}"
 REPOS=({_bash_array([r['repo'] for r in repos])})
 PASS_FILES=({_bash_array([r['password_file'] for r in repos])})
 ALLOW_INITS=({" ".join("0" if r.get("import_existing") else "1" for r in repos)})   # 0 = existing: never init
 PREFIXES=({_bash_array(prefixes)})   # archive names per repository: <prefix>-<date>
-KEEPS=({_bash_array(keeps)})   # daily weekly monthly, per repository
+KEEPS=({_bash_array(keeps)})   # daily weekly monthly yearly, per repository
 N_REPOS=${{#REPOS[@]}}
 # Never block on interactive questions inside a timer.
 export BORG_RSH="ssh -o BatchMode=yes"
@@ -499,6 +500,7 @@ export BORG_RELOCATED_REPO_ACCESS_IS_OK=yes
 KEEP_DAILY={int(job.get('keep_daily', 7))}
 KEEP_WEEKLY={int(job.get('keep_weekly', 4))}
 KEEP_MONTHLY={int(job.get('keep_monthly', 6))}
+KEEP_YEARLY={int(job.get('keep_yearly', 0) or 0)}
 
 use_repo() {{
     export BORG_REPO="${{REPOS[$1]}}"
@@ -506,7 +508,7 @@ use_repo() {{
     ALLOW_INIT="${{ALLOW_INITS[$1]}}"
     TARGET_NAME="$BORG_REPO"
     PREFIX="${{PREFIXES[$1]:-{slug}}}"
-    read -r KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY <<<"${{KEEPS[$1]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY}}"
+    read -r KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY KEEP_YEARLY <<<"${{KEEPS[$1]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
 }}
 
 repo_ready() {{
@@ -546,9 +548,10 @@ backup_current() {{
 
 prune_current() {{
     # Only this job's archives (prefix match) are pruned; others in a shared repo are untouched.
-    log_line "Applying retention on $BORG_REPO (daily=$KEEP_DAILY, weekly=$KEEP_WEEKLY, monthly=$KEEP_MONTHLY)..."
+    log_line "Applying retention on $BORG_REPO (daily=$KEEP_DAILY, weekly=$KEEP_WEEKLY, monthly=$KEEP_MONTHLY, yearly=${{KEEP_YEARLY:-0}})..."
     borg prune --list --glob-archives "$PREFIX-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*" \\
-        --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY" >>"$RUN_LOG" 2>&1
+        --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --keep-monthly "$KEEP_MONTHLY" \\
+        --keep-yearly "${{KEEP_YEARLY:-0}}" >>"$RUN_LOG" 2>&1
     local RC=$?
     borg compact "$BORG_REPO" >>"$RUN_LOG" 2>&1
     return $RC
@@ -623,7 +626,7 @@ backup_current() {{
     for S in "${{SOURCE_DIRS[@]}}"; do   # Kopia keeps a policy and snapshot history per folder
         kopia policy set "$S" --keep-latest 1 --keep-hourly 0 \\
             --keep-daily {int(job.get('keep_daily', 7))} --keep-weekly {int(job.get('keep_weekly', 4))} \\
-            --keep-monthly {int(job.get('keep_monthly', 6))} --keep-annual 0 \\
+            --keep-monthly {int(job.get('keep_monthly', 6))} --keep-annual {int(job.get('keep_yearly', 0) or 0)} \\
             --compression={job.get('kopia_compression') or 'zstd'} >>"$RUN_LOG" 2>&1
         # ignore rules: only the ones this job added are changed (rules you set yourself in kopia stay); one
         # taken out of the job is removed again, so nothing stays left out by mistake

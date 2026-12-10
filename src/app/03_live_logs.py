@@ -363,6 +363,7 @@
             "keep_daily": res["keep_daily"],
             "keep_weekly": res["keep_weekly"],
             "keep_monthly": res["keep_monthly"],
+            "keep_yearly": res.get("keep_yearly", 0),
             "excludes": res["excludes"],
             "password_file": str(pass_path),
             "timer_enabled": True,

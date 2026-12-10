@@ -488,6 +488,15 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.138
+
+- **Yearly retention for restic, Borg and Kopia jobs.** Next to daily, weekly and monthly, a job can now keep one
+  backup per year ("Keep Yearly", in the job's editor), for example the last 5 years for photos or documents. It
+  appears in the tables ("7d / 4w / 6m / 5y"), the retention preview and each destination's own settings. *Existing
+  jobs:* 0, so nothing changes until you set it. Both restic and Borg were checked to accept 0 as "none".
+- From review: in the restic job editor, a typo in any "Keep" box now stops the save with a message. Before, a bad
+  value quietly reset all four to their defaults, and the next run could delete backups the old values kept.
+
 ### 2026.12.10.137
 
 - **Borg: 📤 Export the repository key** (Enter on a Borg job › ⚙ Settings › 🔑 Password & keys). Borg keeps its
@@ -554,25 +563,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   inside go first). Volumes only get a reservation (a quota doesn't apply to them). The rename warning now says
   which jobs use the folder (they keep looking in the old one) and which use the name (snapshot schedules and
   replications fail until edited).
-
-### 2026.12.10.133
-
-- **ZFS: a pool's own menu (Enter on a pool).** Next to Status and Remove, it now has:
-  - **🧽 Scrub now:** reads every block and repairs what's damaged from the redundant copy, in the background.
-  - **🔁 Replace a disk:** the failing or missing disk is listed first. The new disk goes through the same checks
-    as making a pool (a disk in use, or part of another pool, is refused; one holding the system needs an
-    override), and you type its name to confirm. ZFS then copies the data onto it from the other disks. A
-    missing disk is replaced by its ZFS number, which `zpool status` shows as "was /dev/…".
-  - **🧹 Clear error counts:** for after the cause is fixed, such as a loose cable or a replaced disk.
-  - **🗓 The monthly scrub schedule:** opens the Disk Health page.
-- *Why these first:* they're what you need when a disk starts failing. Until now, replacing one meant using the
-  terminal at exactly the moment the pool had the least redundancy.
-- From review: the new disk can't be any disk that holds part of an imported pool, nor a partition on such a disk.
-  Otherwise "both copies" could end up on one physical disk, and the pool would look healthy without being
-  redundant. Only real data disks are offered as the one to replace (not cache / log devices, nor one being
-  replaced right now), and a pool with a number for a name isn't mistaken for a disk. A disk that isn't mirrored
-  is marked so: if it failed, the screen says its data can only come from a backup. A failed replace says the new
-  disk may already have been erased.
 <!-- recent-changes:end -->
 
 ## License

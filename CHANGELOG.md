@@ -4,6 +4,21 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.151
+
+**Browse what you back up, and where it goes.**
+
+- **📂 Browse & Add Folders** (restic, Borg, Kopia and tar jobs, config backup, folders to share): a browser that
+  shows the files too, with their sizes, so you see what's in a folder before you pick it — and **ticks several
+  folders at once** (Space), even in different places. Files are shown but not ticked: a backup takes whole folders
+  (each gets its .sync safety marker) — leave things out with the job's skip / exclude list.
+- **Destinations show what's already there**: choosing a folder or a cloud remote for a backup, a sync's two sides,
+  the config backup's place and "find existing backups" now list the files in each folder (dimmed, with sizes) next
+  to the folders you can pick.
+- **📂 Browse on the plain folder boxes**: restore targets, mount points (fstab, network shares), the Btrfs snapshot
+  folder, the changed-files copies folder, the guided first backup, Syncthing's folder. The Clonezilla location,
+  which takes a folder here or remote:path, asks where first — this computer or one of your rclone remotes.
+
 ### 2026.12.10.150
 
 **The rest of the menu is grouped the way Storage is** — headings inside each category, related pages together;

@@ -33,7 +33,8 @@
                 if path:
                     done(self._repo_folder(path, sub), None)
             self.push_screen(FolderBrowserModal(LOCAL_SOURCE, "Local disk", start,
-                                                title="📂 Choose a folder or drive to back up to"), chosen)
+                                                title="📂 Choose a folder or drive to back up to",
+                                                show_files=True), chosen)
         items.append(("💻 A folder on this computer, a second disk or a USB drive…", local))
         if kind in ("restic", "kopia", "tar") and shutil.which("rclone"):
             for rm in get_rclone_remotes_detailed():
@@ -45,7 +46,8 @@
                         done(loc if kind == "tar" else f"rclone:{loc}", None)
                     self.push_screen(FolderBrowserModal(rm["name"], rm["name"], "",
                                                         title=f"☁️ Choose a folder on {rm['name']} — a "
-                                                              f"'{sub}' folder is made inside it"), chosen)
+                                                              f"'{sub}' folder is made inside it", show_files=True),
+                                     chosen)
                 items.append((f"☁️ {rm['name']}  ({rm['type']})…", cloud))
         if kind in ("restic", "borg"):
             for h in (getattr(self, "ssh_hosts_view", None) or [])[:20]:

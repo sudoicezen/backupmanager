@@ -488,6 +488,21 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.151
+
+**Browse what you back up, and where it goes.**
+
+- **📂 Browse & Add Folders** (restic, Borg, Kopia and tar jobs, config backup, folders to share): a browser that
+  shows the files too, with their sizes, so you see what's in a folder before you pick it — and **ticks several
+  folders at once** (Space), even in different places. Files are shown but not ticked: a backup takes whole folders
+  (each gets its .sync safety marker) — leave things out with the job's skip / exclude list.
+- **Destinations show what's already there**: choosing a folder or a cloud remote for a backup, a sync's two sides,
+  the config backup's place and "find existing backups" now list the files in each folder (dimmed, with sizes) next
+  to the folders you can pick.
+- **📂 Browse on the plain folder boxes**: restore targets, mount points (fstab, network shares), the Btrfs snapshot
+  folder, the changed-files copies folder, the guided first backup, Syncthing's folder. The Clonezilla location,
+  which takes a folder here or remote:path, asks where first — this computer or one of your rclone remotes.
+
 ### 2026.12.10.150
 
 **The rest of the menu is grouped the way Storage is** — headings inside each category, related pages together;
@@ -542,20 +557,6 @@ protected disk is listed with 🛡 and needs the override when ticked.
   datasets again; it only says "done" when the pool really uses the new names.
 - The pool form says plainly that one disk is fine (no redundancy), and how many disks a mirror / RAID-Z1 / Z2 / Z3
   needs.
-
-### 2026.12.10.146
-
-**Removing a healthy ZFS pool no longer forces it.** It used `zpool export -f` for every pool, which unmounts the
-datasets even while a program is still writing to them, and the terminal showed a long command talking about a
-"missing disk" that had nothing to do with a healthy pool.
-
-- A healthy pool now gets a plain `zpool export`: if something still uses the pool it refuses, you're told, and
-  **⚠️ Force It** is offered with a typed "I agree" (whatever that program was writing is cut off; the pool is fine).
-- Its fstab entries and snapshot schedules are only cleaned up once the pool is really gone (before, they were
-  removed even when the export failed and the pool stayed).
-- The wording says what happens: the pool is **detached, nothing is erased** — 📥 Import a Pool… brings it back.
-- The same for a DEGRADED pool (a mirror with one disk gone still works and may be in use). A pool that can't be
-  used at all (its disks missing) keeps the forced, time-limited export.
 <!-- recent-changes:end -->
 
 ## License

@@ -516,7 +516,7 @@
                                                                 for d in st["devices"]]
         fields = [
             {"kind": "note", "value": f"This device's ID (give it to the other device):\n[bold]{st['id']}[/bold]"},
-            {"kind": "input", "id": "path", "label": "Folder to keep in sync:", "value": str(Path.home() / "Sync")},
+            {"kind": "input", "browse": "folder", "id": "path", "label": "Folder to keep in sync:", "value": str(Path.home() / "Sync")},
             {"kind": "input", "id": "label", "label": "Its name:", "value": "Sync"},
             {"kind": "select", "id": "dev", "label": "Share it with:", "value": devs[1][1] if len(devs) > 1 else "",
              "options": devs},

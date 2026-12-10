@@ -169,7 +169,7 @@
 
             self.push_screen(FolderBrowserModal(src, "Local disk" if src == LOCAL_SOURCE else src,
                                                 "" if src != LOCAL_SOURCE else str(HOME),
-                                                title="📂 The folder holding the config backups"), chosen)
+                                                title="📂 The folder holding the config backups", show_files=True), chosen)
 
         self.push_screen(FormModal("📂 Look for Backups Elsewhere", [
             {"kind": "note", "value": "The list already covers ~/backupmanager-config-backups and every schedule's "
@@ -207,7 +207,7 @@
 
             start = chosen.get(src, default_folder(src) if src == LOCAL_SOURCE else "")
             self.push_screen(FolderBrowserModal(src, "Local disk" if src == LOCAL_SOURCE else src, start,
-                                                title="📂 Save the config backup in…"), picked)
+                                                title="📂 Save the config backup in…", show_files=True), picked)
 
         fields: list[dict] = [
             {"kind": "select", "id": "src", "label": "Save to:", "options": src_opts, "value": LOCAL_SOURCE},
@@ -651,7 +651,8 @@
                         pass
 
                 self.push_screen(FolderBrowserModal(r, r, base_for[r],
-                                                    title=f"📂 Where should {CFGBAK_REMOTE_FOLDER} go?"), chosen)
+                                                    title=f"📂 Where should {CFGBAK_REMOTE_FOLDER} go?", show_files=True),
+                                 chosen)
             return press
 
         for i, r in enumerate(remotes):

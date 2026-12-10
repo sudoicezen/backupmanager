@@ -343,7 +343,7 @@
              "options": [("Stable name (by-id / zvol; no serial number: its UUID) — recommended", "stable"),
                          ("Filesystem UUID (UUID=…) — survives moving the data to another disk", "uuid"),
                          ("Kernel name (/dev/sdX) — not recommended, can change", "kernel")]},
-            {"kind": "input", "id": "mp", "label": "Mount point (folder):", "value": f"/mnt/{base}"},
+            {"kind": "input", "browse": "folder", "id": "mp", "label": "Mount point (folder):", "value": f"/mnt/{base}"},
             {"kind": "input", "id": "type", "label": "Filesystem type (blank = detected):", "value": ""},
             {"kind": "input", "id": "options", "label": "Options (blank = sensible defaults incl. nofail):",
              "value": ""},

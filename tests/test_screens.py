@@ -1121,6 +1121,57 @@ async def test_new_pool_one_form(bm, monkeypatch):
         assert "needs at least 2" in got["screen"].validate({"layout": "raid1", "d0": True, "label": "x", "mount": False})
 
 
+async def test_browse_sources_and_destinations(bm, tmp_path, monkeypatch):
+    """2026.12.10.151: picking what to back up shows the files too (with sizes) and ticks several folders at once
+    (Space), in different places; destination pickers show what's already there; plain folder boxes get 📂 Browse,
+    and ones that take remote:path can browse this computer or an rclone remote."""
+    (tmp_path / "Photos").mkdir()
+    (tmp_path / "Docs").mkdir()
+    (tmp_path / "Docs" / "inner").mkdir()
+    (tmp_path / "notes.txt").write_text("x" * 2048)
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        got = []
+        app.push_screen(bm.FolderBrowserModal(bm.LOCAL_SOURCE, "Local disk", str(tmp_path), multi=True),
+                        lambda r: got.append(r))
+        await pilot.pause(0.5)
+        m = app.screen
+        t = m.query_one("#fb-table", bm.DataTable)
+        assert t.row_count == 3                                       # Docs, Photos + the file (shown, dimmed)
+        t.move_cursor(row=0)
+        await pilot.press("space")
+        t.move_cursor(row=2)                                          # the file: not tickable
+        await pilot.press("space")
+        await pilot.pause(0.1)
+        m._load(str(tmp_path / "Docs"))                               # into another folder: ticks are kept
+        await pilot.pause(0.4)
+        t.move_cursor(row=0)
+        await pilot.press("space")
+        await pilot.click("#fb-add-ticked")
+        await pilot.pause(0.2)
+        assert got == [[str(tmp_path / "Docs"), str(tmp_path / "Docs" / "inner")]]
+        # a field that takes a folder here or on a remote: no rclone remotes → straight to this computer's folders
+        monkeypatch.setattr(bm, "get_rclone_remotes_detailed", lambda: [])
+        inp = bm.Input(value=str(tmp_path))
+        pushed = []
+        real = app.push_screen
+        app.push_screen = lambda s, cb=None: pushed.append(s)
+        bm.browse_location(app.screen, inp)
+        assert isinstance(pushed[0], bm.FolderBrowserModal) and pushed[0].show_files and pushed[0].local
+        # a field pointing at a remote: that remote first, and browsing starts where it points
+        monkeypatch.setattr(bm.shutil, "which", lambda n: "/usr/bin/" + n)
+        monkeypatch.setattr(bm, "get_rclone_remotes_detailed", lambda: [{"name": "mnt:"}, {"name": "nas:"}])
+        menus = []
+        app._menu_fns = lambda title, items: menus.append(items)
+        bm.browse_location(app.screen, bm.Input(value="rclone:nas:clonezilla/x"))
+        assert "(where it points now)" in menus[0][0][0] and "nas" in menus[0][0][0]
+        menus[0][0][1]()
+        assert pushed[-1].source == "nas:" and pushed[-1].current == "clonezilla/x"
+        app.push_screen = real
+
+
 def test_crypt_helpers_and_restore_sources(tmp_path):
     assert BM.crypt_switch_spec("gdrive:Photos/2024", "gdrive-crypt") == "gdrive-crypt:Photos/2024"
     assert BM.crypt_switch_spec("rclone:gdrive:restic", "gdrive-crypt") == "rclone:gdrive-crypt:restic"

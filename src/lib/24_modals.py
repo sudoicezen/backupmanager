@@ -463,7 +463,7 @@ class ResticJobModal(ModalScreen[dict | None]):
             yield Label("Folders to back up (one per line — all go into the same snapshot):")
             yield TextArea("\n".join(job_sources(j)), id="r-src", classes="form-paths")
             with Horizontal(classes="toolbar"):
-                yield Button("📂 Add Folder…", variant="primary", id="r-src-add")
+                yield Button("📂 Browse & Add Folders…", variant="primary", id="r-src-add")
                 yield Label("[dim]Each folder needs its own .sync marker (ticked below).[/dim]", classes="inline-chk")
 
             yield Label("Where to back up — press 📍 Choose… (a folder or USB drive, a cloud remote, an SSH server, "

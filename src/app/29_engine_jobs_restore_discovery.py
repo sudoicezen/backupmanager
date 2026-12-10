@@ -443,7 +443,7 @@
             [
                 {"kind": "text", "value": listing},
                 {"kind": "input", "id": "rid", "label": id_label, "value": default_id},
-                {"kind": "input", "id": "target", "label": "Restore into (new, empty folder):",
+                {"kind": "input", "browse": "folder", "id": "target", "label": "Restore into (new, empty folder):",
                  "value": str(HOME / "restore" / f"{kind}-{job['name']}")},
             ],
             "Restore", "warning", validate, agree=True), handle)
@@ -525,7 +525,7 @@
             self._update_discovery_target()
             self.set_status(f"Folder set to {source_location(src, chosen)} — click Scan.")
 
-        self.push_screen(FolderBrowserModal(src, label, start), handle)
+        self.push_screen(FolderBrowserModal(src, label, start, show_files=True), handle)
 
     def _find_backups_on_selected_remote(self) -> None:
         """Open the scan page with this remote chosen as the source — but don't scan yet.

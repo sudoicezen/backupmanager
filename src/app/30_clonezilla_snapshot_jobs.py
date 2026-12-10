@@ -49,7 +49,7 @@
 
         self.push_screen(FormModal("➕ Add Clonezilla Image Location", [
             {"kind": "note", "value": "The folder that CONTAINS image folders (like Clonezilla's /home/partimag)."},
-            {"kind": "input", "id": "loc", "label": "Local folder or rclone remote:path:",
+            {"kind": "input", "browse": "location", "id": "loc", "label": "Local folder or rclone remote:path:",
              "placeholder": "/mnt/usb/partimag   or   nas:clonezilla"},
         ], "Add"), handle)
 
@@ -246,7 +246,7 @@
 
         self.push_screen(FormModal("📸 Take Btrfs Snapshot", [
             {"kind": "select", "id": "source", "label": "Subvolume to snapshot:", "options": [(p, p) for p in sources]},
-            {"kind": "input", "id": "dest", "label": "Snapshot folder (blank = <subvolume>/.snapshots):", "value": ""},
+            {"kind": "input", "browse": "folder", "id": "dest", "label": "Snapshot folder (blank = <subvolume>/.snapshots):", "value": ""},
             {"kind": "input", "id": "name", "label": "Snapshot name:",
              "value": f"manual-{datetime.now():%Y-%m-%d_%H%M%S}"},
             {"kind": "checkbox", "id": "readonly",

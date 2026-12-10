@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.150"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.151"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -16485,7 +16485,7 @@ class ResticJobModal(ModalScreen[dict | None]):
             yield Label("Folders to back up (one per line — all go into the same snapshot):")
             yield TextArea("\n".join(job_sources(j)), id="r-src", classes="form-paths")
             with Horizontal(classes="toolbar"):
-                yield Button("📂 Add Folder…", variant="primary", id="r-src-add")
+                yield Button("📂 Browse & Add Folders…", variant="primary", id="r-src-add")
                 yield Label("[dim]Each folder needs its own .sync marker (ticked below).[/dim]", classes="inline-chk")
 
             yield Label("Where to back up — press 📍 Choose… (a folder or USB drive, a cloud remote, an SSH server, "
@@ -17574,7 +17574,7 @@ that machine, with its own distro detected there.
 
 Encrypted, deduplicated snapshots of one or more folders, on a systemd timer.
 
-1. **+ Add Restic Backup Job** — folders to back up (one per line, or 📂 Add Folder), where to back
+1. **+ Add Restic Backup Job** — folders to back up (one per line, or 📂 Browse & Add Folders — tick several at once), where to back
    up — press **📍 Choose…** and pick a repository you already use, a folder or USB drive (a
    `restic-<job>` folder is made inside it unless it's empty), a cloud remote or an SSH server; no
    typing needed — and, optionally, **Also back up to** more places (➕ Add Another Destination),
@@ -27327,7 +27327,8 @@ class SyncJobModal(ModalScreen[dict | None]):
                     inp.value = path
 
             self.app.push_screen(FolderBrowserModal(kind, "Local disk" if kind == LOCAL_SOURCE else kind, start,
-                                                    title=f"📂 Choose {'Path 1' if key == 'src' else 'Path 2'}"),
+                                                    title=f"📂 Choose {'Path 1' if key == 'src' else 'Path 2'}",
+                                                    show_files=True),
                                  chosen)
             return
         if bid != "save":
@@ -27839,17 +27840,24 @@ class CopyModal(ModalScreen[dict | None]):
                           "dry": self.query_one("#cp-dry", Checkbox).value, "save": save})
 
 
-class FolderBrowserModal(ModalScreen[str | None]):
+class FolderBrowserModal(ModalScreen):
     """Browse folders on the local disk or an rclone remote; returns the chosen folder path.
 
     For a remote the result is relative to the remote ('' = its root); for local it's absolute.
     """
 
+    BINDINGS = [Binding("space", "tick", "Tick / untick", show=False)]
+
     def __init__(self, source: str, source_label: str, start: str = "", title: str = "📂 Choose a Folder to Scan",
-                 files: bool = False, browse_only: bool = False):
+                 files: bool = False, browse_only: bool = False, show_files: bool = False, multi: bool = False):
         """files: also list files, and picking returns a file (Enter on a folder opens it).
-        browse_only: just look around (files and folders, with sizes) — nothing is picked."""
+        browse_only: just look around (files and folders, with sizes) — nothing is picked.
+        show_files: picks a folder, but lists the files in it too (dimmed, with sizes) — so you see what's there.
+        multi: tick several folders (Space), even in different places — returns a list of them."""
         super().__init__()
+        self.multi = multi
+        self.show_files = show_files or multi
+        self.ticked: list[str] = []
         self.title_text = title
         self.source = source
         self.source_label = source_label
@@ -27874,6 +27882,11 @@ class FolderBrowserModal(ModalScreen[str | None]):
     def compose(self) -> ComposeResult:
         with Container(id="modal-box-wide"):
             yield Label(f"{self.title_text} — {self.source_label}", classes="modal-title")
+            if self.multi:
+                yield Label("[dim]Enter opens a folder · [bold]Space ticks it[/bold] (tick as many as you like, in "
+                            "any folder) · files are shown so you can see what's inside: a backup takes whole "
+                            "folders — leave things out with its skip / exclude list.[/dim]")
+                yield Label("", id="fb-ticked")
             yield Label("", id="fb-current")
             with Horizontal(classes="toolbar"):
                 yield Button("⬆ Up", id="fb-up")
@@ -27883,6 +27896,11 @@ class FolderBrowserModal(ModalScreen[str | None]):
             with Horizontal(classes="modal-buttons"):
                 if self.browse_only:
                     yield Button("Close", variant="primary", id="fb-cancel")
+                elif self.multi:
+                    yield Button("☑ Tick / Untick", id="fb-tick")
+                    yield Button("✔ Add Ticked Folders", variant="success", id="fb-add-ticked")
+                    yield Button("Add Current Folder", variant="primary", id="fb-select-current")
+                    yield Button("Cancel", id="fb-cancel")
                 else:
                     yield Button("✔ Select Highlighted " + ("File" if self.files_mode else "Folder"),
                                  variant="success", id="fb-select")
@@ -27892,7 +27910,7 @@ class FolderBrowserModal(ModalScreen[str | None]):
 
     def on_mount(self) -> None:
         t = self.query_one("#fb-table", DataTable)
-        if self.files_mode:
+        if self.files_mode or self.show_files:
             t.add_columns("Name", "Size")
         else:
             t.add_columns("Folder")
@@ -27911,6 +27929,10 @@ class FolderBrowserModal(ModalScreen[str | None]):
 
     @work(thread=True, exclusive=True)
     def _list_worker(self, path: str) -> None:
+        if self.show_files and not self.files_mode:
+            entries, err = list_entries(self.source, path)
+            self.app.call_from_thread(self._show_mixed, path, entries, err)
+            return
         if self.files_mode:
             entries, err = list_entries(self.source, path)
             self.app.call_from_thread(self._show_entries, path, entries, err)
@@ -27938,6 +27960,62 @@ class FolderBrowserModal(ModalScreen[str | None]):
                                       " · Enter (or ✔) on a file picks it · type a path above to jump."))
         t.focus()
         self._update_select_buttons()
+
+    def _show_mixed(self, path: str, entries: list[tuple[str, bool, str]], err: str) -> None:
+        """Folders to open / pick, and the files beside them (dimmed — just so you see what's there)."""
+        if path != self.current or not self.is_mounted:
+            return
+        dirs = [e for e in entries if e[1]]
+        files = [e for e in entries if not e[1]]
+        self.folders = [n for n, _d, _s in dirs]
+        self.entries = dirs + files
+        t = self.query_one("#fb-table", DataTable)
+        t.clear()
+        for name in self.folders:
+            mark = "☑ " if self._child(name) in self.ticked else ("☐ " if self.multi else "")
+            t.add_row(f"{mark}📁 {name}", "")
+        for name, _d, size in files[:300]:      # (a folder of thousands of files: the first 300 are enough to see)
+            t.add_row(f"[dim]   📄 {name}[/dim]", f"[dim]{size}[/dim]")
+        if len(files) > 300:
+            t.add_row(f"[dim]   … {len(files) - 300} more files[/dim]", "")
+        status = self.query_one("#fb-status", Label)
+        if err:
+            status.update(f"[red]Couldn't list this folder: {err}[/red]")
+        elif not entries:
+            status.update("[dim]This folder is empty.[/dim]")
+        else:
+            status.update(f"{len(dirs)} folder(s), {len(files)} file(s) here. Enter opens a folder"
+                          + (" · Space ticks it." if self.multi else " · ✔ picks the highlighted folder."))
+        t.focus()
+        self._update_select_buttons()
+
+    def _refresh_ticks(self) -> None:
+        try:
+            self.query_one("#fb-ticked", Label).update(
+                f"[bold]Ticked ({len(self.ticked)}):[/bold] " + ", ".join(self.ticked[:6])
+                + (" …" if len(self.ticked) > 6 else "") if self.ticked else "[dim]Nothing ticked yet.[/dim]")
+            self.query_one("#fb-add-ticked", Button).label = f"✔ Add {len(self.ticked) or ''} Ticked Folder" + (
+                "s" if len(self.ticked) != 1 else "")
+            self.query_one("#fb-add-ticked", Button).disabled = not self.ticked
+        except Exception:  # noqa: BLE001
+            pass
+
+    def action_tick(self) -> None:
+        if not self.multi:
+            return
+        t = self.query_one("#fb-table", DataTable)
+        idx = t.cursor_row
+        if idx is None or not 0 <= idx < len(self.folders):
+            self.app.notify("Tick a folder (📁) — a backup takes whole folders.", timeout=4)
+            return
+        p = self._child(self.folders[idx])
+        if p in self.ticked:
+            self.ticked.remove(p)
+        else:
+            self.ticked.append(p)
+        mark = "☑ " if p in self.ticked else "☐ "
+        t.update_cell_at((idx, 0), f"{mark}📁 {self.folders[idx]}")
+        self._refresh_ticks()
 
     def _show_folders(self, path: str, folders: list[str], err: str) -> None:
         if path != self.current or not self.is_mounted:
@@ -27984,6 +28062,11 @@ class FolderBrowserModal(ModalScreen[str | None]):
     def _update_select_buttons(self) -> None:
         if self.browse_only:
             return
+        if self.multi:
+            self._refresh_ticks()
+            cur = self.current or (self.source if not self.local else "/")
+            self.query_one("#fb-select-current", Button).label = f"Add Current Folder ('{self._short(cur)}')"
+            return
         if self.files_mode:
             hl = self._highlighted_file()
             sel = self.query_one("#fb-select", Button)
@@ -28014,6 +28097,10 @@ class FolderBrowserModal(ModalScreen[str | None]):
             return
         if 0 <= idx < len(self.folders):
             self._load(self._child(self.folders[idx]))
+        elif self.show_files and idx >= len(self.folders):
+            self.app.notify("That's a file — pick a folder (📁)." if not self.multi else
+                            "That's a file — a backup takes whole folders: tick the folder it's in (Space).",
+                            timeout=4)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         event.stop()
@@ -28042,27 +28129,68 @@ class FolderBrowserModal(ModalScreen[str | None]):
             # The highlighted row — what people expect "Select" to mean (it used to return the
             # folder you were *in*, e.g. /home/you instead of the highlighted /home/you/Photos).
             self.dismiss(self._highlighted() or self.current)
+        elif event.button.id == "fb-tick":
+            self.action_tick()
+        elif event.button.id == "fb-add-ticked":
+            self.dismiss(list(self.ticked))
         elif event.button.id == "fb-select-current":
-            self.dismiss(self.current)
+            self.dismiss(list(dict.fromkeys(self.ticked + [self.current])) if self.multi else self.current)
         elif event.button.id == "fb-cancel":
             self.dismiss(None)
 
 
-def add_folder_to_textarea(screen, area) -> None:
-    """Open the folder browser and append the chosen folder as a new line of `area`."""
-    lines = parse_source_lines(area.text)
-    start = lines[-1] if lines else str(HOME)
+def browse_location(screen, inp) -> None:
+    """📂 Browse for a field that takes a folder here OR on an rclone remote (remote:path): pick where, then the
+    folder (its files are shown too, so you see what's there). Starts where the typed value points."""
+    typed = inp.value.strip()
+    # (rclone lists remotes as "nas:" — with the colon)
+    remotes = [r["name"] if r["name"].endswith(":") else r["name"] + ":" for r in get_rclone_remotes_detailed()] \
+        if shutil.which("rclone") else []
+    bare = typed[len("rclone:"):] if typed.startswith("rclone:") else typed
+    cur_remote = next((r for r in remotes if bare.startswith(r)), None)
 
-    def chosen(path: str | None) -> None:
-        if not path:
+    def on(src: str, start: str) -> None:
+        def chosen(path) -> None:
+            if path is not None:
+                inp.value = path if src == LOCAL_SOURCE else source_location(src, path)
+        screen.app.push_screen(FolderBrowserModal(src, "This computer" if src == LOCAL_SOURCE else src, start,
+                                                  title="📂 Choose a Folder", show_files=True), chosen)
+
+    def local_start() -> str:
+        t = os.path.expanduser(typed)
+        return t if t and os.path.isdir(t) else (os.path.dirname(t) if t and os.path.isdir(os.path.dirname(t))
+                                                 else str(HOME))
+    if not remotes:
+        on(LOCAL_SOURCE, local_start())
+        return
+    items = [("💻 This computer (a folder, a second disk, a USB drive)", lambda: on(LOCAL_SOURCE, local_start()))]
+    for r in remotes:
+        start = bare[len(r):].strip("/") if r == cur_remote else ""
+        items.append((f"☁️ {r.rstrip(':')}" + ("  (where it points now)" if r == cur_remote else ""),
+                      lambda r=r, start=start: on(r, start)))
+    if cur_remote:                       # (where it points now first)
+        items.insert(0, items.pop(next(i for i, x in enumerate(items) if "(where it points now)" in x[0])))
+    screen.app._menu_fns("📂 Browse where?", items)
+
+
+def add_folder_to_textarea(screen, area) -> None:
+    """Browse this computer (files shown, with sizes) and tick the folders to back up; each becomes a line of
+    `area`. Starts beside the last folder listed (its parent), so its neighbours are right there."""
+    lines = parse_source_lines(area.text)
+    last = lines[-1] if lines else ""
+    start = (os.path.dirname(last.rstrip("/")) or "/") if last and os.path.isdir(last) else str(HOME)
+
+    def chosen(paths) -> None:
+        if not paths:
             return
         cur = parse_source_lines(area.text)
-        if path not in cur:
-            cur.append(path)
+        for path in [paths] if isinstance(paths, str) else paths:
+            if path not in cur:
+                cur.append(path)
         area.load_text("\n".join(cur))
 
-    screen.app.push_screen(FolderBrowserModal(LOCAL_SOURCE, "Local disk", start,
-                                              title="📂 Add a Folder to Back Up"), chosen)
+    screen.app.push_screen(FolderBrowserModal(LOCAL_SOURCE, "Local disk", start, title="📂 Folders to Back Up",
+                                              multi=True), chosen)
 
 
 def split_checkbox_label(text: str, limit: int = 70) -> tuple[str, str]:
@@ -28217,7 +28345,7 @@ class FormModal(ModalScreen[dict | None]):
                     yield Label(f["label"])
                     yield TextArea("\n".join(f.get("value") or []), id=f"f-{f['id']}", classes="form-paths")
                     with Horizontal(classes="toolbar"):
-                        yield Button("📂 Add Folder…", variant="primary", id=f"f-{f['id']}-add")
+                        yield Button("📂 Browse & Add Folders…", variant="primary", id=f"f-{f['id']}-add")
                         yield Label("[dim]One folder per line — type paths or add them with the browser.[/dim]",
                                     classes="inline-chk")
                 elif kind == "checkbox":
@@ -28261,6 +28389,9 @@ class FormModal(ModalScreen[dict | None]):
         if bid.startswith("f-") and bid.endswith("-browse"):
             inp = self.query_one(f"#{bid[:-7]}", Input)
             f = next((f for f in self.fields if f"f-{f.get('id')}" == bid[:-7]), {})
+            if f.get("browse") == "location":
+                browse_location(self, inp)
+                return
             typed = os.path.expanduser(inp.value.strip())
             folder = f.get("browse") == "folder"
             start = (typed if folder and typed and os.path.isdir(typed) else
@@ -35767,7 +35898,7 @@ class BackupManagerApp(App):
 
             self.push_screen(FolderBrowserModal(src, "Local disk" if src == LOCAL_SOURCE else src,
                                                 "" if src != LOCAL_SOURCE else str(HOME),
-                                                title="📂 The folder holding the config backups"), chosen)
+                                                title="📂 The folder holding the config backups", show_files=True), chosen)
 
         self.push_screen(FormModal("📂 Look for Backups Elsewhere", [
             {"kind": "note", "value": "The list already covers ~/backupmanager-config-backups and every schedule's "
@@ -35805,7 +35936,7 @@ class BackupManagerApp(App):
 
             start = chosen.get(src, default_folder(src) if src == LOCAL_SOURCE else "")
             self.push_screen(FolderBrowserModal(src, "Local disk" if src == LOCAL_SOURCE else src, start,
-                                                title="📂 Save the config backup in…"), picked)
+                                                title="📂 Save the config backup in…", show_files=True), picked)
 
         fields: list[dict] = [
             {"kind": "select", "id": "src", "label": "Save to:", "options": src_opts, "value": LOCAL_SOURCE},
@@ -36249,7 +36380,8 @@ class BackupManagerApp(App):
                         pass
 
                 self.push_screen(FolderBrowserModal(r, r, base_for[r],
-                                                    title=f"📂 Where should {CFGBAK_REMOTE_FOLDER} go?"), chosen)
+                                                    title=f"📂 Where should {CFGBAK_REMOTE_FOLDER} go?", show_files=True),
+                                 chosen)
             return press
 
         for i, r in enumerate(remotes):
@@ -41130,7 +41262,7 @@ class BackupManagerApp(App):
             {"kind": "select", "id": "where", "label": "Restore to:", "value": "folder",
              "options": [("📁 A separate folder (safe — nothing existing is touched)", "folder"),
                          ("↩️ The original location (replaces what's there now)", "original")]},
-            {"kind": "input", "id": "target", "label": "Folder:", "value": str(HOME / f"restore-snapshot-{stamp}")},
+            {"kind": "input", "browse": "folder", "id": "target", "label": "Folder:", "value": str(HOME / f"restore-snapshot-{stamp}")},
         ]
 
         def go(v: dict | None) -> None:
@@ -42656,10 +42788,10 @@ class BackupManagerApp(App):
              "options": [(f"🏠 My whole home folder ({home}) — caches skipped", "home"),
                          ("📄 Documents, Pictures, Desktop, Music, Videos", "docs"),
                          ("📁 A folder I'll type", "custom")]},
-            {"kind": "input", "id": "what_path", "label": "   folder (if typing):", "value": ""},
+            {"kind": "input", "browse": "folder", "id": "what_path", "label": "   folder (if typing):", "value": ""},
             {"kind": "select", "id": "where", "label": "2. Where should the backup go?", "value": dests[0][1],
              "options": dests},
-            {"kind": "input", "id": "where_path", "label": "   folder (if typing — best on another disk):", "value": ""},
+            {"kind": "input", "browse": "folder", "id": "where_path", "label": "   folder (if typing — best on another disk):", "value": ""},
             {"kind": "select", "id": "when", "label": "3. How often?", "value": "*-*-* 02:00:00",
              "options": [("Every night at 2:00", "*-*-* 02:00:00"), ("Every 6 hours", "*-*-* 00/6:00:00"),
                          ("Every hour", "hourly"), ("Once a week (Sunday 3:00)", "Sun *-*-* 03:00:00")]},
@@ -43349,7 +43481,7 @@ class BackupManagerApp(App):
                                                                 for d in st["devices"]]
         fields = [
             {"kind": "note", "value": f"This device's ID (give it to the other device):\n[bold]{st['id']}[/bold]"},
-            {"kind": "input", "id": "path", "label": "Folder to keep in sync:", "value": str(Path.home() / "Sync")},
+            {"kind": "input", "browse": "folder", "id": "path", "label": "Folder to keep in sync:", "value": str(Path.home() / "Sync")},
             {"kind": "input", "id": "label", "label": "Its name:", "value": "Sync"},
             {"kind": "select", "id": "dev", "label": "Share it with:", "value": devs[1][1] if len(devs) > 1 else "",
              "options": devs},
@@ -46349,7 +46481,7 @@ class BackupManagerApp(App):
     def _br_restore(self, job: dict) -> None:
         fields = [
             {"kind": "input", "id": "snap", "label": "Snapshot ID (see 📜 Snapshots) or 'latest':", "value": "latest"},
-            {"kind": "input", "id": "target", "label": "Restore into this folder:",
+            {"kind": "input", "browse": "folder", "id": "target", "label": "Restore into this folder:",
              "value": str(HOME / f"restore-{job['name']}")},
             {"kind": "input", "id": "include", "label": "Only this path inside the snapshot (optional, e.g. /sonarr):",
              "value": ""},
@@ -48469,7 +48601,7 @@ class BackupManagerApp(App):
              "options": [("Stable name (by-id / zvol; no serial number: its UUID) — recommended", "stable"),
                          ("Filesystem UUID (UUID=…) — survives moving the data to another disk", "uuid"),
                          ("Kernel name (/dev/sdX) — not recommended, can change", "kernel")]},
-            {"kind": "input", "id": "mp", "label": "Mount point (folder):", "value": f"/mnt/{base}"},
+            {"kind": "input", "browse": "folder", "id": "mp", "label": "Mount point (folder):", "value": f"/mnt/{base}"},
             {"kind": "input", "id": "type", "label": "Filesystem type (blank = detected):", "value": ""},
             {"kind": "input", "id": "options", "label": "Options (blank = sensible defaults incl. nofail):",
              "value": ""},
@@ -48843,7 +48975,7 @@ class BackupManagerApp(App):
              "value": cur.get("label", "")},
             {"kind": "input", "id": "spec", "label": "What to mount (device, UUID=…, //server/share, server:/path):",
              "value": cur["spec"]},
-            {"kind": "input", "id": "file", "label": "Mount point (folder):", "value": cur["file"]},
+            {"kind": "input", "browse": "folder", "id": "file", "label": "Mount point (folder):", "value": cur["file"]},
             {"kind": "input", "id": "type", "label": "Filesystem type (ext4, btrfs, xfs, cifs, nfs, …):",
              "value": cur["type"]},
             {"kind": "input", "id": "options", "label": "Options (comma separated):", "value": cur["options"]},
@@ -49071,7 +49203,7 @@ class BackupManagerApp(App):
             fields.append({"kind": "input", "id": "export", "label": "Export path on the server:",
                            "placeholder": "/srv/share"})
         fields += [
-            {"kind": "input", "id": "target", "label": "Mount point (empty = /mnt/<server>-<folder>):"},
+            {"kind": "input", "browse": "folder", "id": "target", "label": "Mount point (empty = /mnt/<server>-<folder>):"},
             {"kind": "select", "id": "when", "label": "Mount it:", "options": [
                 ("On first access (recommended: never slows booting)", "automount"),
                 ("At boot", "boot"), ("Only when I press Mount", "manual")]},
@@ -50905,7 +51037,7 @@ class BackupManagerApp(App):
             [
                 {"kind": "text", "value": listing},
                 {"kind": "input", "id": "rid", "label": id_label, "value": default_id},
-                {"kind": "input", "id": "target", "label": "Restore into (new, empty folder):",
+                {"kind": "input", "browse": "folder", "id": "target", "label": "Restore into (new, empty folder):",
                  "value": str(HOME / "restore" / f"{kind}-{job['name']}")},
             ],
             "Restore", "warning", validate, agree=True), handle)
@@ -50987,7 +51119,7 @@ class BackupManagerApp(App):
             self._update_discovery_target()
             self.set_status(f"Folder set to {source_location(src, chosen)} — click Scan.")
 
-        self.push_screen(FolderBrowserModal(src, label, start), handle)
+        self.push_screen(FolderBrowserModal(src, label, start, show_files=True), handle)
 
     def _find_backups_on_selected_remote(self) -> None:
         """Open the scan page with this remote chosen as the source — but don't scan yet.
@@ -51287,7 +51419,7 @@ class BackupManagerApp(App):
 
         self.push_screen(FormModal("➕ Add Clonezilla Image Location", [
             {"kind": "note", "value": "The folder that CONTAINS image folders (like Clonezilla's /home/partimag)."},
-            {"kind": "input", "id": "loc", "label": "Local folder or rclone remote:path:",
+            {"kind": "input", "browse": "location", "id": "loc", "label": "Local folder or rclone remote:path:",
              "placeholder": "/mnt/usb/partimag   or   nas:clonezilla"},
         ], "Add"), handle)
 
@@ -51484,7 +51616,7 @@ class BackupManagerApp(App):
 
         self.push_screen(FormModal("📸 Take Btrfs Snapshot", [
             {"kind": "select", "id": "source", "label": "Subvolume to snapshot:", "options": [(p, p) for p in sources]},
-            {"kind": "input", "id": "dest", "label": "Snapshot folder (blank = <subvolume>/.snapshots):", "value": ""},
+            {"kind": "input", "browse": "folder", "id": "dest", "label": "Snapshot folder (blank = <subvolume>/.snapshots):", "value": ""},
             {"kind": "input", "id": "name", "label": "Snapshot name:",
              "value": f"manual-{datetime.now():%Y-%m-%d_%H%M%S}"},
             {"kind": "checkbox", "id": "readonly",
@@ -55543,7 +55675,7 @@ class BackupManagerApp(App):
              "value": s["copies"], "options": [(l, k) for k, l in FH_COPY_MODES.items()]},
             {"kind": "input", "id": "copies_days", "label": "   …days, if kept for a number of days:",
              "value": str(s["copies_days"])},
-            {"kind": "input", "id": "dir", "label": "Copies folder:", "value": s["dir"]},
+            {"kind": "input", "browse": "folder", "id": "dir", "label": "Copies folder:", "value": s["dir"]},
             {"kind": "note", "value": risk_text},
             {"kind": "checkbox", "id": "risk", "value": False,
              "label": "I understand the risk (needed only to turn something off)"},
@@ -55605,7 +55737,8 @@ class BackupManagerApp(App):
                 if path:
                     done(self._repo_folder(path, sub), None)
             self.push_screen(FolderBrowserModal(LOCAL_SOURCE, "Local disk", start,
-                                                title="📂 Choose a folder or drive to back up to"), chosen)
+                                                title="📂 Choose a folder or drive to back up to",
+                                                show_files=True), chosen)
         items.append(("💻 A folder on this computer, a second disk or a USB drive…", local))
         if kind in ("restic", "kopia", "tar") and shutil.which("rclone"):
             for rm in get_rclone_remotes_detailed():
@@ -55617,7 +55750,8 @@ class BackupManagerApp(App):
                         done(loc if kind == "tar" else f"rclone:{loc}", None)
                     self.push_screen(FolderBrowserModal(rm["name"], rm["name"], "",
                                                         title=f"☁️ Choose a folder on {rm['name']} — a "
-                                                              f"'{sub}' folder is made inside it"), chosen)
+                                                              f"'{sub}' folder is made inside it", show_files=True),
+                                     chosen)
                 items.append((f"☁️ {rm['name']}  ({rm['type']})…", cloud))
         if kind in ("restic", "borg"):
             for h in (getattr(self, "ssh_hosts_view", None) or [])[:20]:

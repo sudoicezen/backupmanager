@@ -139,7 +139,7 @@
              "value": cur.get("label", "")},
             {"kind": "input", "id": "spec", "label": "What to mount (device, UUID=…, //server/share, server:/path):",
              "value": cur["spec"]},
-            {"kind": "input", "id": "file", "label": "Mount point (folder):", "value": cur["file"]},
+            {"kind": "input", "browse": "folder", "id": "file", "label": "Mount point (folder):", "value": cur["file"]},
             {"kind": "input", "id": "type", "label": "Filesystem type (ext4, btrfs, xfs, cifs, nfs, …):",
              "value": cur["type"]},
             {"kind": "input", "id": "options", "label": "Options (comma separated):", "value": cur["options"]},
@@ -367,7 +367,7 @@
             fields.append({"kind": "input", "id": "export", "label": "Export path on the server:",
                            "placeholder": "/srv/share"})
         fields += [
-            {"kind": "input", "id": "target", "label": "Mount point (empty = /mnt/<server>-<folder>):"},
+            {"kind": "input", "browse": "folder", "id": "target", "label": "Mount point (empty = /mnt/<server>-<folder>):"},
             {"kind": "select", "id": "when", "label": "Mount it:", "options": [
                 ("On first access (recommended: never slows booting)", "automount"),
                 ("At boot", "boot"), ("Only when I press Mount", "manual")]},

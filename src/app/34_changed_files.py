@@ -351,7 +351,7 @@
              "value": s["copies"], "options": [(l, k) for k, l in FH_COPY_MODES.items()]},
             {"kind": "input", "id": "copies_days", "label": "   …days, if kept for a number of days:",
              "value": str(s["copies_days"])},
-            {"kind": "input", "id": "dir", "label": "Copies folder:", "value": s["dir"]},
+            {"kind": "input", "browse": "folder", "id": "dir", "label": "Copies folder:", "value": s["dir"]},
             {"kind": "note", "value": risk_text},
             {"kind": "checkbox", "id": "risk", "value": False,
              "label": "I understand the risk (needed only to turn something off)"},

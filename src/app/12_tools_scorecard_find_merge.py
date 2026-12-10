@@ -458,7 +458,7 @@
             {"kind": "select", "id": "where", "label": "Restore to:", "value": "folder",
              "options": [("📁 A separate folder (safe — nothing existing is touched)", "folder"),
                          ("↩️ The original location (replaces what's there now)", "original")]},
-            {"kind": "input", "id": "target", "label": "Folder:", "value": str(HOME / f"restore-snapshot-{stamp}")},
+            {"kind": "input", "browse": "folder", "id": "target", "label": "Folder:", "value": str(HOME / f"restore-snapshot-{stamp}")},
         ]
 
         def go(v: dict | None) -> None:

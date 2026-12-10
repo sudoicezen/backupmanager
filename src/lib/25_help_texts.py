@@ -741,7 +741,7 @@ that machine, with its own distro detected there.
 
 Encrypted, deduplicated snapshots of one or more folders, on a systemd timer.
 
-1. **+ Add Restic Backup Job** — folders to back up (one per line, or 📂 Add Folder), where to back
+1. **+ Add Restic Backup Job** — folders to back up (one per line, or 📂 Browse & Add Folders — tick several at once), where to back
    up — press **📍 Choose…** and pick a repository you already use, a folder or USB drive (a
    `restic-<job>` folder is made inside it unless it's empty), a cloud remote or an SSH server; no
    typing needed — and, optionally, **Also back up to** more places (➕ Add Another Destination),

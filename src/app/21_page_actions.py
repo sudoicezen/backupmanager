@@ -79,7 +79,7 @@
     def _br_restore(self, job: dict) -> None:
         fields = [
             {"kind": "input", "id": "snap", "label": "Snapshot ID (see 📜 Snapshots) or 'latest':", "value": "latest"},
-            {"kind": "input", "id": "target", "label": "Restore into this folder:",
+            {"kind": "input", "browse": "folder", "id": "target", "label": "Restore into this folder:",
              "value": str(HOME / f"restore-{job['name']}")},
             {"kind": "input", "id": "include", "label": "Only this path inside the snapshot (optional, e.g. /sonarr):",
              "value": ""},

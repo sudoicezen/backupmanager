@@ -488,6 +488,24 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.121
+
+- **Menus, step 2: pages with two tables.** On ZFS (pools + datasets), Btrfs, ZFS / Btrfs snapshots (snapshots +
+  schedules) and Clonezilla, each table's rows now have their own menu: only what works on *that* item. Then
+  ≡ Actions on those pages, and on SSH Hosts & Keys, sync jobs, config backups and the recovery scorecard (whose
+  rows already had their own menus), follows the rule from .120: whole-page actions only.
+- **Fixed:** a ZFS **pool** row's menu offered "Edit Properties", which edited whichever **dataset** happened to be
+  highlighted in the other table. The same went for a Btrfs filesystem row and the subvolume table. A pool's menu
+  now has 🩺 Status and 🧹 Remove this pool, which it never offered before.
+- A sync job's menu now reaches "🧷 Its .sync markers" (see, check, put back). Before, that was only in ≡ Actions.
+- An SSH key's menu no longer lists "Add a host" and "Generate another key"; those are whole-page actions in
+  ≡ Actions.
+- From review: per-item actions whose names don't sound like it (🧹 Remove this pool, the SQL tuning preset, send /
+  clone a snapshot, open an SSH session…) are out of ≡ Actions on those pages too. A row with nothing of its own
+  (a Btrfs filesystem, a Clonezilla image) still offers "📋 Copy this row" on Enter.
+- Still to do: the restic page and WireGuard (their main tables still use the mixed list), then grouping long row
+  menus.
+
 ### 2026.12.10.120
 
 - **Menus, step 1: ≡ Actions is for the whole page, Enter on a row is for that item.** On pages with one table,
@@ -546,36 +564,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   something that's already there. *Why:* every review so far found its risks in parts far from backups (firewall,
   disk tools, VMs). Each part has to be kept safe for as long as it exists, so a smaller core is safer for your
   data. Next, those non-core pages become optional modules, off unless you turn them on. Nothing is deleted.
-
-### 2026.12.10.116
-Data safety, part 4: alerts keep arriving without backupmanager.
-- **Every alert channel now works without the app:** Discord, ntfy, Gotify, email, the JSON webhook and Apprise,
-  from your own jobs and from jobs root runs. Before, only Discord and some check-ins did; the others, and every
-  alert from root's jobs, quietly stopped if backupmanager's helper copy was removed.
-- **How:** a small helper, `~/.config/backupmanager/bin/bm-alert.py`, is written by backupmanager from **its own
-  alert code**, the same lines the app runs, so the two can never drift apart. It needs only the computer's
-  `python3`, reads your settings and passwords from your private files when it runs, and is readable by you only.
-  - Your jobs' scripts send through it, then let backupmanager (if it's there) add its extras: metrics, the
-    unusual-size check, the AI explanation.
-  - The 📮 outbox service (alerts from root's jobs) runs it instead of backupmanager.
-  - Proxmox Backup Server and OS-error alerts use it too.
-- **Safety nets around the helper:**
-  - If it ever fails to run, backupmanager's copy (when it's there) sends the alert in full instead, so a broken
-    helper can't cost you an alert.
-  - It runs on older system Pythons too (3.9, as on RHEL 9).
-  - Text cut in the middle of a character (a long message shortened, an odd file name) no longer stops ntfy or
-    email.
-  - An older copy of backupmanager, opened later, never puts its older helper back.
-- **Existing setups:** run 🩺 Setup Doctor › 🔄 Rewrite All Job Files once, so your jobs' scripts and the outbox
-  service switch over. Until then they keep sending through backupmanager's copy, as before.
-- **The GitHub page** says what still needs backupmanager: config-backup and restore-drill timers, the uptime
-  monitor, overdue alerts, the status page, and the alert extras.
-- **Why these directions:**
-  - *Python, not bash.* Email needs a verified TLS connection and a login; done in bash, that means either a
-    password on a command line or a lot of fragile code. The computer's own `python3` does it safely; every
-    supported distro has one (3.9 or newer).
-  - *Written from the app's own code, not a second copy.* Two copies of alert logic would drift apart, and a
-    missed alert is exactly the failure this is meant to prevent.
 <!-- recent-changes:end -->
 
 ## License

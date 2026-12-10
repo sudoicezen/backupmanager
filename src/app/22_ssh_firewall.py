@@ -221,10 +221,8 @@
             return []
         return [("📋 Copy the public key (to paste on a host or a website)",
                  lambda: self._handle_ssh_button("btn-ssh-copykey")),
-                ("➕ Add a host…", self._ssh_add_host),
                 ("👁 Show the public key", lambda: self._show_text(f"🔑 {k['name']}.pub", Path(k["pub_path"]).read_text(
-                    errors="replace"))),
-                ("+ Generate another key…", lambda: self._handle_ssh_button("btn-ssh-genkey"))]
+                    errors="replace")))]
 
     def _ssh_hosts_row_menu(self) -> list:
         """Enter on a host (Hosts & Keys tab): everything for that host, scp included."""

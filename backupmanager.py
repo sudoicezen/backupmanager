@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.120"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.121"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -44730,10 +44730,8 @@ class BackupManagerApp(App):
             return []
         return [("📋 Copy the public key (to paste on a host or a website)",
                  lambda: self._handle_ssh_button("btn-ssh-copykey")),
-                ("➕ Add a host…", self._ssh_add_host),
                 ("👁 Show the public key", lambda: self._show_text(f"🔑 {k['name']}.pub", Path(k["pub_path"]).read_text(
-                    errors="replace"))),
-                ("+ Generate another key…", lambda: self._handle_ssh_button("btn-ssh-genkey"))]
+                    errors="replace")))]
 
     def _ssh_hosts_row_menu(self) -> list:
         """Enter on a host (Hosts & Keys tab): everything for that host, scp included."""
@@ -51359,6 +51357,42 @@ class BackupManagerApp(App):
     ROW_PICK_NOT_RE = re.compile(r"\ball\b|refresh|scan|find|install|\badd\b|\bnew\b|create|import|check now|"
                                  r"missing|update|setup|set up|browse", re.I)
 
+    # Pages with two tables: each table's own row menu, (label, button) — the buttons act on THAT table's selected row.
+    TABLE_ACTIONS: dict[str, list[tuple[str, str]]] = {
+        "zfs-pools-table": [("🩺 Status of this pool", "btn-zfs-pstatus"),
+                            ("🧹 Remove this pool from this computer…", "btn-zfs-pexport")],
+        "zfs-datasets-table": [("✏️ Edit properties / mountpoint / tune…", "btn-zfs-edit"),
+                               ("🗄 SQL OLTP tuning preset", "btn-zfs-tune-sql")],
+        "btrfs-fs-table": [],
+        "btrfs-subvols-table": [("✏️ Edit properties / mountpoint / tune…", "btn-btrfs-edit"),
+                                ("🗄 SQL OLTP tuning preset", "btn-btrfs-tune-sql")],
+        "zsnap-table": [("⏪ Roll back to this snapshot…", "btn-zsnap-rollback"),
+                        ("🧬 Clone it to a new dataset…", "btn-zsnap-clone"),
+                        ("📤 Send it to a file / remote…", "btn-zsnap-send"),
+                        ("- Delete this snapshot…", "btn-zsnap-destroy")],
+        "bsnap-table": [("📂 Restore it as a writable copy…", "btn-bsnap-copy"),
+                        ("📤 Send it to a file / remote…", "btn-bsnap-send"),
+                        ("- Delete this snapshot…", "btn-bsnap-destroy")],
+        "zsched-table": [("✏️ Edit this schedule…", "btn-zsched-edit"), ("▶ Run it now", "btn-zsched-run"),
+                         ("🧹 Prune its old snapshots now", "btn-zsched-prune"),
+                         ("- Remove this schedule…", "btn-zsched-del")],
+        "bsched-table": [("✏️ Edit this schedule…", "btn-bsched-edit"), ("▶ Run it now", "btn-bsched-run"),
+                         ("🧹 Prune its old snapshots now", "btn-bsched-prune"),
+                         ("- Remove this schedule…", "btn-bsched-del")],
+        "cz-locs-table": [("💽 Launch Clonezilla on this location", "btn-cz-launch"),
+                          ("- Remove this location", "btn-cz-del-loc")],
+        "cz-images-table": [],
+    }
+    # per-item buttons whose label doesn't sound like one (their row's hand-written menu has them)
+    ROW_ONLY = {"btn-ssh-open", "btn-ssh-mkremote", "btn-ssh-resetup"}
+    # tables whose row menu is listed by hand in _custom_row_items
+    CUSTOM_ROW_TABLES = {"active-jobs-table", "cfgbak-archives-table", "cfgbak-sched-table", "cfgbak-files-table",
+                         "remotes-table", "syncs-table"}
+
+    def _table_has_own_menu(self, table_id: str) -> bool:
+        return (table_id in self.TABLE_ACTIONS or table_id in self.CUSTOM_ROW_TABLES or
+                table_id in getattr(self, "module_row_menus", {}))
+
     def _custom_row_items(self, table_id: str) -> list[tuple[str, str]] | None:
         """A sync job's own menu: only what makes sense for that job (None = use the generic filter)."""
         prov = getattr(self, "module_row_menus", {}).get(table_id)
@@ -51366,6 +51400,16 @@ class BackupManagerApp(App):
             items = prov() or []
             self._row_fns = [fn for _l, fn in items]
             return [(lbl, f"__fn:{i}") for i, (lbl, _fn) in enumerate(items)]
+        if table_id in self.TABLE_ACTIONS:
+            base = self.screen_stack[0]
+            out = []
+            for lbl, bid in self.TABLE_ACTIONS[table_id]:
+                try:
+                    if not base.query_one(f"#{bid}", Button).disabled:
+                        out.append((lbl, bid))
+                except Exception:
+                    pass
+            return out
         if table_id == "active-jobs-table":
             return [("⏹ Safely stop this sync (SIGINT)", "btn-stop-active-job")]
         if table_id == "cfgbak-archives-table":
@@ -51398,7 +51442,8 @@ class BackupManagerApp(App):
             items.append(("🔄 Restart its real-time service", "btn-restart-sync"))
         if job.get("mode") == "bisync":
             items.append(("♻️ Rebuild the two-way baseline…", "btn-bisync-resync"))
-        items += [("🧷 Create this job's missing .sync markers", "btn-sync-markers"),
+        items += [("🧷 Its .sync markers (see, check, put back)…", "btn-sync-jobmarkers"),
+                  ("🧷 Create this job's missing .sync markers", "btn-sync-markers"),
                   ("📜 View its script", "btn-sync-viewscript"),
                   ("🗑 Remove this job", "btn-del-sync")]
         if any(is_remote_location(d) for d in [job["source"]] + sync_dests(job)):
@@ -51489,13 +51534,20 @@ class BackupManagerApp(App):
             items = [("", lbl, bid) for lbl, bid in custom]
         br_row = from_row and pid == "view-restic" and self._restic_row_backrest_job() is not None
         # ≡ Actions lists what works on the whole page; what works on one item is in that row's own menu (Enter).
-        # (Pages with one table for now: pages with two get hand-written row menus first.)
+        # (A page with several tables: only once each of them has its own row menu, so nothing acts on the wrong one.)
         try:
-            one_table = len(list(base.query_one(f"#{pid}").query(DataTable))) == 1
+            tables = list(base.query_one(f"#{pid}").query(DataTable))
         except Exception:
-            one_table = False
+            tables = []
+        one_table = len(tables) == 1 or (len(tables) > 1 and all(self._table_has_own_menu(t.id or "")
+                                                                  for t in tables))
         page_only = not from_row and one_table
         row_only = 0
+        in_rows = set()           # buttons a table of this page lists in its own row menu: not page-wide
+        if page_only:
+            for tb in tables:
+                in_rows |= {b for _l, b in self.TABLE_ACTIONS.get(tb.id or "", [])}
+            in_rows |= self.ROW_ONLY
         for bid in ids:
             try:
                 b = base.query_one(f"#{bid}", Button)
@@ -51505,7 +51557,7 @@ class BackupManagerApp(App):
                 continue
             label = re.sub(r"\s+", " ", str(b.label)).strip()
             if page_only and not self._page_wide(bid) and bid not in self.ROW_PICK_SKIP and \
-                    bid not in self.ROW_ALWAYS and self._is_row_action(b, label):
+                    bid not in self.ROW_ALWAYS and (self._is_row_action(b, label) or bid in in_rows):
                 row_only += 1
                 continue
             if from_row:   # a job's own menu: only what applies to that job
@@ -51537,7 +51589,7 @@ class BackupManagerApp(App):
                 items.append(("", "🔑 Password & keys…", "__pw"))
         if row_only:
             self.set_status("Tip: what you can do with one item is in its own menu — select its row and press Enter.")
-        if not items:
+        if not items and not (from_row and extra):
             self.set_status("No more actions on this page." + (" For one item: select its row and press Enter."
                                                                if row_only else ""))
             return

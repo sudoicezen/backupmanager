@@ -4,6 +4,24 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.121
+
+- **Menus, step 2: pages with two tables.** On ZFS (pools + datasets), Btrfs, ZFS / Btrfs snapshots (snapshots +
+  schedules) and Clonezilla, each table's rows now have their own menu: only what works on *that* item. Then
+  ≡ Actions on those pages, and on SSH Hosts & Keys, sync jobs, config backups and the recovery scorecard (whose
+  rows already had their own menus), follows the rule from .120: whole-page actions only.
+- **Fixed:** a ZFS **pool** row's menu offered "Edit Properties", which edited whichever **dataset** happened to be
+  highlighted in the other table. The same went for a Btrfs filesystem row and the subvolume table. A pool's menu
+  now has 🩺 Status and 🧹 Remove this pool, which it never offered before.
+- A sync job's menu now reaches "🧷 Its .sync markers" (see, check, put back). Before, that was only in ≡ Actions.
+- An SSH key's menu no longer lists "Add a host" and "Generate another key"; those are whole-page actions in
+  ≡ Actions.
+- From review: per-item actions whose names don't sound like it (🧹 Remove this pool, the SQL tuning preset, send /
+  clone a snapshot, open an SSH session…) are out of ≡ Actions on those pages too. A row with nothing of its own
+  (a Btrfs filesystem, a Clonezilla image) still offers "📋 Copy this row" on Enter.
+- Still to do: the restic page and WireGuard (their main tables still use the mixed list), then grouping long row
+  menus.
+
 ### 2026.12.10.120
 
 - **Menus, step 1: ≡ Actions is for the whole page, Enter on a row is for that item.** On pages with one table,

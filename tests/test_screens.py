@@ -2926,6 +2926,37 @@ async def test_actions_menu_is_page_wide_row_menu_is_the_item(bm):
             vals = [v for _l, v in app.screen.items]
             assert row_only in vals and page_wide not in vals, (view, vals)
             await close_popups(app, pilot)
+        # 2026.12.10.121: pages with two tables — each table's row menu has only its own actions (a pool row's menu
+        # no longer offers "Edit", which edited the highlighted *dataset*), and then ≡ Actions follows the rule too
+        app._switch_to_view("view-zfs")
+        await pilot.pause(0.3)
+        for table, want, never in (("zfs-pools-table", {"btn-zfs-pstatus", "btn-zfs-pexport"}, "btn-zfs-edit"),
+                                   ("zfs-datasets-table", {"btn-zfs-edit", "btn-zfs-tune-sql"}, "btn-zfs-pstatus")):
+            app._open_actions_menu("view-zfs", title="≡ a row", extra=[("📋 Copy this row", "__copyrow__")],
+                                   table_id=table)
+            await pilot.pause(0.2)
+            vals = {v for _l, v in app.screen.items}
+            assert want <= vals and never not in vals, (table, vals)
+            await close_popups(app, pilot)
+        app._open_actions_menu("view-zfs")
+        await pilot.pause(0.2)
+        vals = {v for _l, v in app.screen.items}
+        assert "btn-zfs-edit" not in vals and "btn-zfs-unlock" in vals and "btn-zfs-create" in vals, vals
+        assert "btn-zfs-pexport" not in vals and "btn-zfs-tune-sql" not in vals, vals   # in their rows' menus
+        await close_popups(app, pilot)
+        app._switch_to_view("view-btrfs")             # a table with nothing of its own: Enter still offers Copy row
+        await pilot.pause(0.3)
+        app._open_actions_menu("view-btrfs", title="≡ a row", extra=[("📋 Copy this row", "__copyrow__")],
+                               table_id="btrfs-fs-table")
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, bm.ActionMenuModal)
+        assert [v for _l, v in app.screen.items] == ["__copyrow__"]
+        await close_popups(app, pilot)
+        # every table named in TABLE_ACTIONS exists, and every button it names exists
+        for table, acts in app.TABLE_ACTIONS.items():
+            assert app.query_one(f"#{table}", bm.DataTable), table
+            for _l, bid in acts:
+                assert app.query_one(f"#{bid}", bm.Button), bid
         # review: an SSH host's own menu reaches "Remove from Host"; Deploy (whole page) stays in Actions
         assert "btn-sshc-deploy" in app.PAGE_WIDE
         import inspect

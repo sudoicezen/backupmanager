@@ -236,6 +236,7 @@
                 ("⬆ scp: Upload files to this host…", lambda: self._scp_for_host(h, "up")),
                 ("⬇ scp: Download files from this host…", lambda: self._scp_for_host(h, "down")),
                 ("🧪 Test the connection", lambda: act("btn-ssh-test")),
+                ("✏️ Edit the connection (address, user, port, key)…", lambda: self._ssh_edit_host(h)),
                 ("☁️ Create an rclone remote for it…", lambda: act("btn-ssh-mkremote")),
                 ("🔑 Re-run the key setup", lambda: act("btn-ssh-resetup")),
                 ("🛡️ Harden its SSH server…", lambda: act("btn-ssh-harden")),

@@ -4,6 +4,20 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.139
+
+- **SSH: ✏️ Edit the connection** (Enter on a host). Change its address, user, port or key file without forgetting
+  the host and adding it again. The new settings are tried with your key first. If the login doesn't work, you're
+  asked before anything is saved. Jobs and remotes that keep their own copy of the old address (rsync and sync
+  jobs, SFTP or REST backup repositories, replications, the health monitor, rclone SFTP remotes) are listed
+  afterwards, so you can update each. *Why they aren't changed for you:* changing a job's destination behind your
+  back could make it write to the wrong place. Listing them keeps you in charge.
+- From review: editing keeps everything else stored with the host (its hardening record, its name on the recovery
+  sheet). The health monitor's own watch list follows the edit. The list of jobs to update also appears when
+  only the user or port changed. A host that only exists as an rclone SFTP remote says to edit that remote
+  instead. A new address's host key is trusted on first contact, as when adding a host, so the test doesn't
+  always fail.
+
 ### 2026.12.10.138
 
 - **Yearly retention for restic, Borg and Kopia jobs.** Next to daily, weekly and monthly, a job can now keep one

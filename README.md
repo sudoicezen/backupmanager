@@ -488,6 +488,20 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.139
+
+- **SSH: ✏️ Edit the connection** (Enter on a host). Change its address, user, port or key file without forgetting
+  the host and adding it again. The new settings are tried with your key first. If the login doesn't work, you're
+  asked before anything is saved. Jobs and remotes that keep their own copy of the old address (rsync and sync
+  jobs, SFTP or REST backup repositories, replications, the health monitor, rclone SFTP remotes) are listed
+  afterwards, so you can update each. *Why they aren't changed for you:* changing a job's destination behind your
+  back could make it write to the wrong place. Listing them keeps you in charge.
+- From review: editing keeps everything else stored with the host (its hardening record, its name on the recovery
+  sheet). The health monitor's own watch list follows the edit. The list of jobs to update also appears when
+  only the user or port changed. A host that only exists as an rclone SFTP remote says to edit that remote
+  instead. A new address's host key is trusted on first contact, as when adding a host, so the test doesn't
+  always fail.
+
 ### 2026.12.10.138
 
 - **Yearly retention for restic, Borg and Kopia jobs.** Next to daily, weekly and monthly, a job can now keep one
@@ -544,25 +558,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   a run is exact (`/mnt/usb/r` isn't `/mnt/usb/r-old`, and paths may contain spaces). It only reads the last run:
   if that went through, or stopped before any destination, or every destination is off, there's no "should pass"
   note.
-
-### 2026.12.10.134
-
-- **ZFS: a dataset's own menu (Enter on a dataset).**
-  - **📏 Space limits:** a *quota* (the most it may use, snapshots and datasets inside it included, so one folder
-    can't fill the whole pool) and a *reservation* (space kept free for it, whatever else fills up).
-  - **✏️ Rename** within its pool. It first lists the backup and sync jobs, snapshot schedules and replications
-    that use it, because they'd look in the old folder until edited.
-  - **🗑 Delete** says exactly what goes: its data, the datasets inside it, its snapshots, and the jobs that use
-    it. You type its name to confirm, and a dataset holding a protected system folder needs an override too.
-    There's no undo, and the screen says so.
-  - A pool's own top dataset has no rename or delete: that's the pool itself (remove it from the pool's menu).
-- From review: delete checks **every** dataset it would take with it, not only the one you picked. A dataset inside
-  it mounted at `/` or `/home` (or through fstab, "legacy") needs the override, and the jobs using any of them are
-  listed. What goes is counted in the background with a longer time limit, so the screen doesn't freeze. If it
-  can't be counted, it says so. A delete that stops part-way says it may be partly done (snapshots and datasets
-  inside go first). Volumes only get a reservation (a quota doesn't apply to them). The rename warning now says
-  which jobs use the folder (they keep looking in the old one) and which use the name (snapshot schedules and
-  replications fail until edited).
 <!-- recent-changes:end -->
 
 ## License

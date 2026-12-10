@@ -679,6 +679,41 @@ def ip_category_blocks(ip: str, mode: str) -> bool:
     return {"all": True, "private": is_private, "public": not is_private}.get(mode, False)
 
 
+def places_using_host(state: dict, host: str) -> list[str]:
+    """Jobs and remotes that name an SSH host's address themselves (they keep their own copy of it): rsync / sync
+    jobs, backup repositories (sftp:, rest:, ssh://), replications, the health monitor, rclone SFTP remotes."""
+    if not host:
+        return []
+    pat = re.compile(r"(^|[@/:])" + re.escape(host) + r"($|[:/])")
+    out = []
+    for kind, j in all_jobs(state):
+        name = j.get("plan_id") or j.get("name") or j.get("label") or j.get("id")
+        locs = []
+        if kind == "sync":
+            locs = [j.get("source", "")] + sync_dests(j)
+        elif kind in ("restic", "borg", "kopia", "tar"):
+            locs = [r["repo"] for r in restic_repos(j)]
+        elif kind == "backrest":
+            locs = [d.get("uri", "") for d in br_dests(j)]
+        if any(pat.search(x or "") for x in locs):
+            out.append(f"{kind} job '{name}'")
+    for r in state.get("replications", []):
+        if r.get("host") == host:
+            out.append(f"replication '{r.get('name')}'")
+    for h in (state.get("health") or {}).get("hosts") or []:
+        hh = h.get("host") if isinstance(h, dict) else str(h).rsplit("@", 1)[-1].rsplit(":", 1)[0]
+        if hh == host:
+            out.append("the health monitor")
+            break
+    try:
+        for name, cfg in rclone_config_dump().items():
+            if cfg.get("type") == "sftp" and cfg.get("host") == host:
+                out.append(f"rclone remote '{name}:'")
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
 def _migrate_hardening_opts(prev: dict) -> dict:
     """Saved settings from earlier versions used different keys."""
     if prev and "password" in prev and "ip_mode" not in prev:

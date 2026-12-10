@@ -534,6 +534,86 @@
                       "verified": datetime.now().strftime("%Y-%m-%d %H:%M") if verified is None else verified})
         save_state(self.state)
 
+    def _ssh_edit_host(self, h: dict) -> None:
+        """✏️ Edit a host's connection: tested with the key first; jobs that keep their own copy of the old address
+        are listed (not changed behind your back)."""
+        old = (h.get("user", ""), h.get("host", ""), str(h.get("port") or 22))
+        mine = next((x for x in self.state.get("ssh_hosts", [])
+                     if (x.get("user"), x.get("host"), str(x.get("port") or 22)) == old), None)
+        if mine is None and h.get("remote"):
+            self._result("✏️ Edit the connection", False,
+                         f"{old[0]}@{old[1]} comes from the rclone remote {h['remote']} — change its address there "
+                         "(☁️ Remotes › Enter on it › ✏️ Edit), and this row follows.")
+            return
+
+        def validate(v: dict) -> str | None:
+            if not v["host"].strip() or " " in v["host"].strip() or "@" in v["host"]:
+                return "The address: an IP like 192.168.1.50 or a name like nas.local (the user goes below)."
+            if not v["port"].strip().isdigit() or not 1 <= int(v["port"]) <= 65535:
+                return "The port is a number from 1 to 65535 (SSH's usual one is 22)."
+            if not v["user"].strip():
+                return "Type the user name to log in as on that host."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            new = {"user": v["user"].strip(), "host": v["host"].strip(), "port": v["port"].strip(),
+                   "key_file": v["key_file"].strip()}
+            self.set_status(f"🧪 Testing {new['user']}@{new['host']}:{new['port']} with the key…")
+
+            def work() -> None:
+                # (a new address has a host key we haven't seen: trusted on first contact, like ➕ Add Host)
+                rc, out = _run_quiet(ssh_base_args(new, batch=True) + ["-o", "StrictHostKeyChecking=accept-new",
+                                                                        f"{new['user']}@{new['host']}",
+                                                                        "echo SSH_KEY_AUTH_OK"], timeout=25)
+                self.call_from_thread(tested, new, rc == 0 and "SSH_KEY_AUTH_OK" in out,
+                                      (out.strip().splitlines() or ["no answer"])[-1])
+            self.run_worker(work, thread=True, group="ssh-edit")
+
+        def save(new: dict, verified: str | None) -> None:
+            hosts = self.state.setdefault("ssh_hosts", [])
+            entry = mine if mine is not None else {}
+            if mine is None:
+                hosts.append(entry)
+            # (updated in place: its hardening record, name and anything else it carries stay)
+            entry.update(new)
+            entry["verified"] = datetime.now().strftime("%Y-%m-%d %H:%M") if verified is None else verified
+            # the health monitor's list is ours (it only watches): it follows the edit
+            hm = (self.state.get("health") or {}).get("hosts")
+            old_key, new_key = f"{old[0]}@{old[1]}:{old[2]}", f"{new['user']}@{new['host']}:{new['port']}"
+            moved_health = isinstance(hm, list) and old_key in hm
+            if moved_health:
+                hm[hm.index(old_key)] = new_key
+            save_state(self.state)
+            log_activity("SSH", f"Edited host {old_key} → {new_key}")
+            self.refresh_ssh_page()
+            users = [u for u in places_using_host(self.state, old[1]) if u != "the health monitor"] \
+                if (new["user"], new["host"], new["port"]) != old else []
+            self._result("✏️ Host changed", True, f"{new_key} saved." +
+                         (" The health monitor follows it." if moved_health else "") + (
+                "\n\nThese still name the old " + (f"address {old[1]}" if new["host"] != old[1] else
+                                                   f"login {old[0]}@{old[1]}:{old[2]}") +
+                " (they keep their own copy) — edit each one:\n  • " + "\n  • ".join(users) if users else ""))
+
+        def tested(new: dict, ok: bool, why: str) -> None:
+            if ok:
+                save(new, None)
+                return
+            self._menu_fns(f"🧪 The key login to {new['user']}@{new['host']}:{new['port']} didn't work: {why}", [
+                ("Save it anyway (fix the login later: 🔑 Re-run Key Setup)", lambda: save(new, "")),
+                ("✖ Don't save — keep the host as it was", lambda: self.set_status("Nothing changed."))])
+        self.push_screen(FormModal(f"✏️ Edit {old[0]}@{old[1]}", [
+            {"kind": "note", "value": "The new settings are tried with your key first. Jobs and remotes that keep "
+                                      "their own copy of the address are listed afterwards — they aren't changed "
+                                      "for you."},
+            {"kind": "input", "id": "host", "label": "Address (IP or name):", "value": old[1]},
+            {"kind": "input", "id": "user", "label": "Log in as:", "value": old[0]},
+            {"kind": "input", "id": "port", "label": "SSH port:", "value": old[2]},
+            {"kind": "input", "id": "key_file", "label": "Key file (private key, on this computer):",
+             "value": h.get("key_file", ""), "browse": "file", "browse_start": str(SSH_DIR)},
+        ], "Test & Save", "primary", validate), go)
+
     def _ssh_add_host(self) -> None:
         """➕ Add Host: one place to add a host — type its address, or find it on the network."""
         self._menu_fns("➕ Add an SSH host", [

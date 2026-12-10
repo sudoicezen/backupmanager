@@ -5527,6 +5527,44 @@ def test_yearly_retention(tmp_path):
     assert BM._keeps_text("restic", job).endswith("/ 5y") and not BM._keeps_text("restic", old).endswith("y")
 
 
+async def test_ssh_edit_host(bm, monkeypatch):
+    """2026.12.10.139: ✏️ Edit an SSH host's connection — tried with the key first (a failed login asks before
+    saving), the old entry replaced, and the jobs / remotes that keep their own copy of the old address listed."""
+    st = {"syncs": [{"id": "s", "source": "/srv", "dest": "me@nas.old:/backup", "mode": "copy", "tool": "rsync"}],
+          "restic_jobs": [{"name": "r", "repo": "sftp:me@nas.old:/r"}],
+          "replications": [{"name": "rep", "host": "nas.old"}]}
+    users = bm.places_using_host(st, "nas.old")
+    assert "sync job 's'" in users and "restic job 'r'" in users and "replication 'rep'" in users
+    assert not bm.places_using_host(st, "nas")                     # (not a partial match)
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.state.update(st)
+        app.state["ssh_hosts"] = [{"user": "me", "host": "nas.old", "port": "22", "key_file": "~/.ssh/id_ed25519",
+                                   "hardening": {"done": True}, "name": "NAS"}]
+        app.state["health"] = {"hosts": ["me@nas.old:22"]}
+        monkeypatch.setattr(bm, "_run_quiet", lambda cmd, **k: (0, "SSH_KEY_AUTH_OK"))
+        app._ssh_edit_host(app.state["ssh_hosts"][0])
+        await pilot.pause(0.3)
+        m = app.screen
+        m.query_one("#f-host", bm.Input).value = "nas.new"
+        m.query_one("#form-ok", bm.Button).press()
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if any(h["host"] == "nas.new" for h in app.state["ssh_hosts"]):
+                break
+        assert [h["host"] for h in app.state["ssh_hosts"]] == ["nas.new"]
+        h2 = app.state["ssh_hosts"][0]
+        assert h2["hardening"] == {"done": True} and h2["name"] == "NAS"          # (review: kept)
+        assert app.state["health"]["hosts"] == ["me@nas.new:22"]                  # (the monitor follows it)
+        await pilot.pause(0.2)
+        text = " ".join(str(x.render()) for x in app.screen.query(bm.Static)) + \
+            " ".join(x.text for x in app.screen.query(bm.TextArea))
+        assert "nas.old" in text and "replication 'rep'" in text
+        await close_popups(app, pilot)
+
+
 def test_review11_secrets_group():
     """Review 11 #7A/#19/#20: secret files go under 🔒 passwords in config backups (never the private run files);
     passwords holding @ or spaces are hidden everywhere; redactor gaps closed without eating normal text."""

@@ -199,6 +199,7 @@
                 ("🛰 Manage this remote system (run backupmanager there)",
                  lambda: self._press_with_row("btn-sshc-manage")),
                 ("📋 Copy the ssh command", lambda: self._press_with_row("btn-sshc-copy")),
+                ("🧹 Remove backupmanager from this host…", lambda: self._undeploy_dialog(h)),
                 ("📜 Recent file copies", lambda: self._switch_to_view("view-scp"))] + self._scp_host_running(h)
 
     def _scp_host_running(self, h: dict) -> list:

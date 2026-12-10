@@ -2638,7 +2638,7 @@ LAB_EXERCISES: list[dict] = [
         ("@@MENU:view-docker@@ — say yes when it offers to install Docker and the module. Then in a shell: "
          "docker run -d --name labdb "
          "-e POSTGRES_PASSWORD=lab postgres:16", "view-docker", "docker:labdb"),
-        ("Give the restic job a pre-step that dumps labdb (≡ Actions › Pre-steps). Back up.", "view-restic",
+        ("Give the restic job a pre-step that dumps labdb (Enter on the job › ✏️ Edit › 🗄️ Pre-backup steps). Back up.", "view-restic",
          "dbdump"),
         ("Drop something (docker exec labdb psql -U postgres -c 'create table t(x int)' … then drop it) and "
          "restore it: Enter on labdb › 🗄 Restore a database dump. Tick when it's back.", "view-docker", ""),

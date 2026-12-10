@@ -4,6 +4,23 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.120
+
+- **Menus, step 1: ≡ Actions is for the whole page, Enter on a row is for that item.** On pages with one table,
+  ≡ Actions now lists only what works on the whole page (add, find, import, restore deleted…). What you do with
+  one job, disk, rule or share is in that row's own menu: select it and press Enter. A tip in the status bar says
+  so when Actions leaves something out.
+- Whole-page actions that only *sound* like row actions (♻ Restore Deleted, 🕘 Backups / Restore, Connect to Another
+  Host, Samba Password, How to Connect, Unlock Encrypted…) stay in ≡ Actions and no longer clutter every row's menu.
+- *Why one-table pages first:* pages with two tables (ZFS pools + datasets, SSH hosts + keys, WireGuard tunnels +
+  devices, snapshots + schedules…) still mix both tables' actions in a row's menu. On some of them, a pool row's
+  "Edit" even acts on the highlighted dataset. Those pages get their own row menus next, and only then follow the
+  same rule. Taking the actions out of their ≡ Actions before that would leave only the broken way in.
+- A host's own menu (SSH sessions) now has "🧹 Remove backupmanager from this host…". "📦 Deploy to Hosts" and the
+  firewall's "Delete a Rule" buttons stay in ≡ Actions: they ask what to work on themselves, even before the table
+  has been filled.
+- The practice lab's pre-backup-step exercise now points to where that setting really is (the job's ✏️ Edit form).
+
 ### 2026.12.10.119
 
 - **Sharing folders from this computer (Samba shares, NFS exports) is now an optional module**

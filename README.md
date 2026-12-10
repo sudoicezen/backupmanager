@@ -379,6 +379,7 @@ pick goes in the menu; change it any time under *🧩 Plugins › 🚀 Guided Se
 |---|---|
 | `m` | Open the menu (categories → utilities) |
 | `F1` | Help for the current page |
+| `Enter` on a row | Everything you can do with that item (job, disk, rule…). A page's **≡ Actions** holds what works on the whole page |
 | `Ctrl+P` | Jump to any page or button by typing part of its name |
 | `q` / `Ctrl+Q` | Quit |
 | `r` / `Ctrl+R` | Refresh |
@@ -487,6 +488,23 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.120
+
+- **Menus, step 1: ≡ Actions is for the whole page, Enter on a row is for that item.** On pages with one table,
+  ≡ Actions now lists only what works on the whole page (add, find, import, restore deleted…). What you do with
+  one job, disk, rule or share is in that row's own menu: select it and press Enter. A tip in the status bar says
+  so when Actions leaves something out.
+- Whole-page actions that only *sound* like row actions (♻ Restore Deleted, 🕘 Backups / Restore, Connect to Another
+  Host, Samba Password, How to Connect, Unlock Encrypted…) stay in ≡ Actions and no longer clutter every row's menu.
+- *Why one-table pages first:* pages with two tables (ZFS pools + datasets, SSH hosts + keys, WireGuard tunnels +
+  devices, snapshots + schedules…) still mix both tables' actions in a row's menu. On some of them, a pool row's
+  "Edit" even acts on the highlighted dataset. Those pages get their own row menus next, and only then follow the
+  same rule. Taking the actions out of their ≡ Actions before that would leave only the broken way in.
+- A host's own menu (SSH sessions) now has "🧹 Remove backupmanager from this host…". "📦 Deploy to Hosts" and the
+  firewall's "Delete a Rule" buttons stay in ≡ Actions: they ask what to work on themselves, even before the table
+  has been filled.
+- The practice lab's pre-backup-step exercise now points to where that setting really is (the job's ✏️ Edit form).
+
 ### 2026.12.10.119
 
 - **Sharing folders from this computer (Samba shares, NFS exports) is now an optional module**
@@ -558,48 +576,6 @@ Data safety, part 4: alerts keep arriving without backupmanager.
     supported distro has one (3.9 or newer).
   - *Written from the app's own code, not a second copy.* Two copies of alert logic would drift apart, and a
     missed alert is exactly the failure this is meant to prevent.
-
-### 2026.12.10.115
-Data safety, part 3: firewall changes over SSH can undo themselves.
-- **🛟 Automatic undo:** when you change the firewall while connected over SSH (ufw or iptables), the rules from
-  just before are saved into a root-only "put it back" script and a 3-minute timer starts *before* the change is
-  made. Afterwards you're asked "Can you still reach this computer?":
-  - ✅ **Keep** — the timer is stopped;
-  - ↩️ **Undo now** — the rules from before come back at once;
-  - no answer (your session was cut off) — after 3 minutes the rules from before come back by themselves, and a
-    note reaches you through the 📮 outbox.
-  A change made on the computer itself (not over SSH) works as before.
-- **Details of the automatic undo:**
-  - The question comes up on top of the result window (closing the result can't dismiss it by accident), and
-    says that no answer means "undone in 3 minutes".
-  - **Keep** only reports "kept" if the undo hadn't already happened, and says so if it couldn't be stopped.
-  - Undoing a `ufw disable` or reset turns ufw back on.
-  - The note says why the change was undone (no answer, Undo now, or the change failed part-way), and reaches you
-    even if no other job of yours runs as root.
-  - If the rules from before couldn't be saved in a form that can be put back, no undo is set up, rather than
-    one that would claim a success it can't deliver.
-- **The GitHub page** now says exactly what keeps working without backupmanager, including which alerts and
-  timers don't (yet). See "What keeps working without it".
-- **The changelog moved to `CHANGELOG.md`.** The README keeps the newest 5 releases, so copies already installed
-  still see what's new when they offer an update; newer copies read the full changelog.
-- **Removed a stray file** from the repository (`backupmanager.py.bak-2026.12.07.55`, an old self-update rollback
-  copy committed by mistake), and copies like it can't be committed again.
-- **Setup Doctor:** locked encrypted ZFS data is ❌ when a Backrest plan, sync destination or mount uses it too
-  (not only backup jobs).
-- **Fixes to .114:**
-  - 🔓 Unlock Encrypted… crashed for datasets below the pool (`tank/secret`); it opens now.
-  - Unlocking asks each passphrase in turn: a wrong one no longer skips the others, and everything unlocked is
-    always mounted.
-  - Setup Doctor marks locked data ❌ only when a job uses it; otherwise ℹ️ (a received backup copy is often kept
-    locked on purpose). Its row offers the unlock instead of crashing.
-  - Locked data is found with one `zfs` call instead of one per dataset.
-  - Borg skip patterns written with a style prefix (`re:`, `sh:`, `pp:`…) are kept exactly as written again.
-- **Why these directions:**
-  - *Armed before the change, not after.* If the change itself cuts the session, there'd be no "after" to set up
-    the undo from.
-  - *The saved rules live inside the root-only script*, so root never reads your home folder (sealed root jobs).
-  - *A second change cancels the first undo.* You're plainly still connected, and two undos racing each other
-    could leave a mix of both.
 <!-- recent-changes:end -->
 
 ## License

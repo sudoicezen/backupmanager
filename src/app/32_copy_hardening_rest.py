@@ -706,6 +706,16 @@
                              r"backup now|start|stop|details|status|last log|last run|destinations|password|\bkey\b|"
                              r"\bmount\b|unmount|rename|test|enable|disable|show config|routing|wipe|forget|"
                              r"connect|deploy|harden|manage|view script|pre-backup|repository check|retention preview|limits|drill|unlock|repair|this computer's rclone", re.I)
+    # Whole-page actions whose label sounds like a row action ("restore", "connect", "password"…): they stay in
+    # ≡ Actions and are left out of a row's own menu. (btn-trash-open-* — ♻ Restore Deleted — counts too.)
+    PAGE_WIDE = {"btn-cfgbak-prune", "btn-cfgbak-kit", "btn-fw-restore", "btn-fs-restore", "btn-nfs-info",
+                 "btn-smb-info", "btn-smb-pass", "btn-rec-costs", "btn-rec-forecast", "btn-rec-passwords",
+                 "btn-sshc-other", "btn-sshc-deploy", "btn-wg-takeover", "btn-zfs-unlock",
+                 "btn-fw-ufw-del", "btn-fw-ipt-del"}      # (these two read the rules and offer a pick themselves)
+
+    def _page_wide(self, bid: str) -> bool:
+        return bid in self.PAGE_WIDE or bid.startswith(("btn-trash-open-", "btn-disk-"))
+
     ROW_PICK_NOT_RE = re.compile(r"\ball\b|refresh|scan|find|install|\badd\b|\bnew\b|create|import|check now|"
                                  r"missing|update|setup|set up|browse", re.I)
 
@@ -838,6 +848,14 @@
             ids = []
             items = [("", lbl, bid) for lbl, bid in custom]
         br_row = from_row and pid == "view-restic" and self._restic_row_backrest_job() is not None
+        # ≡ Actions lists what works on the whole page; what works on one item is in that row's own menu (Enter).
+        # (Pages with one table for now: pages with two get hand-written row menus first.)
+        try:
+            one_table = len(list(base.query_one(f"#{pid}").query(DataTable))) == 1
+        except Exception:
+            one_table = False
+        page_only = not from_row and one_table
+        row_only = 0
         for bid in ids:
             try:
                 b = base.query_one(f"#{bid}", Button)
@@ -846,8 +864,12 @@
             if b.disabled or bid.endswith("-presteps"):   # pre-backup steps live in the add / edit forms
                 continue
             label = re.sub(r"\s+", " ", str(b.label)).strip()
+            if page_only and not self._page_wide(bid) and bid not in self.ROW_PICK_SKIP and \
+                    bid not in self.ROW_ALWAYS and self._is_row_action(b, label):
+                row_only += 1
+                continue
             if from_row:   # a job's own menu: only what applies to that job
-                if not self._is_row_action(b, label):
+                if not self._is_row_action(b, label) or self._page_wide(bid):
                     continue
                 if br_row and self.RESTIC_TO_BACKREST.get(bid, None) == "":
                     continue
@@ -873,8 +895,11 @@
                 items.append(("", "🔍 What changed between two backups…", "__diff"))
             if made[0] in ("borg", "kopia"):     # restic / Backrest: 🔑 Password & Keys… (above) does it
                 items.append(("", "🔑 Password & keys…", "__pw"))
+        if row_only:
+            self.set_status("Tip: what you can do with one item is in its own menu — select its row and press Enter.")
         if not items:
-            self.set_status("No more actions on this page.")
+            self.set_status("No more actions on this page." + (" For one item: select its row and press Enter."
+                                                               if row_only else ""))
             return
         anchor = None
         if not title:  # from the ≡ Actions button: drop down under it; from a row: a centred window

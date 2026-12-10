@@ -2901,6 +2901,37 @@ async def test_sharing_is_a_built_module(bm):
         assert app._ns_page_ready("view-smbshares")
 
 
+async def test_actions_menu_is_page_wide_row_menu_is_the_item(bm):
+    """Menu rule (2026.12.10.120): on a page with one table, ≡ Actions lists only whole-page actions (what works on
+    one item is in its row's Enter menu); whole-page actions whose label sounds like a row action ("Backups /
+    Restore", "♻ Restore Deleted") stay in Actions and are left out of the row menu."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        for view, table, page_wide, row_only in (
+                ("view-fstab", "fs-table", "btn-fs-restore", "btn-fs-edit"),
+                ("view-rsync", "rs-table", "btn-trash-open-rsync", "btn-rs-edit")):
+            app._switch_to_view(view)
+            await pilot.pause(0.4)
+            app._open_actions_menu(view)
+            await pilot.pause(0.2)
+            assert isinstance(app.screen, bm.ActionMenuModal)
+            vals = [v for _l, v in app.screen.items]
+            assert page_wide in vals and row_only not in vals, (view, vals)
+            await close_popups(app, pilot)
+            app._open_actions_menu(view, title="≡ a row", extra=[("📋 Copy this row", "__copyrow__")],
+                                   table_id=table)
+            await pilot.pause(0.2)
+            vals = [v for _l, v in app.screen.items]
+            assert row_only in vals and page_wide not in vals, (view, vals)
+            await close_popups(app, pilot)
+        # review: an SSH host's own menu reaches "Remove from Host"; Deploy (whole page) stays in Actions
+        assert "btn-sshc-deploy" in app.PAGE_WIDE
+        import inspect
+        assert "_undeploy_dialog" in inspect.getsource(type(app)._sshc_row_menu)
+
+
 async def test_form_browse_with_notes_and_scan_select(bm):
     """Regression (2026.12.07.56): Browse… crashed on forms with a note field (no 'id'), and the network scan /
     sync / copy dialogs crashed on any dropdown change because they used FormModal's self.fields."""

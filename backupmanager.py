@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.119"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.120"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -14789,7 +14789,7 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "d8016b86a34b38213d00c2aa63ebf9db07695ade84cf28f760fcb0b98062f6bd", "requires": [], "view": "",
+              "sha256": "e4cce6291e3783039a679c7ecbc8c559a98749d5ca9d587693888d43da59a37c", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
@@ -44708,6 +44708,7 @@ class BackupManagerApp(App):
                 ("🛰 Manage this remote system (run backupmanager there)",
                  lambda: self._press_with_row("btn-sshc-manage")),
                 ("📋 Copy the ssh command", lambda: self._press_with_row("btn-sshc-copy")),
+                ("🧹 Remove backupmanager from this host…", lambda: self._undeploy_dialog(h)),
                 ("📜 Recent file copies", lambda: self._switch_to_view("view-scp"))] + self._scp_host_running(h)
 
     def _scp_host_running(self, h: dict) -> list:
@@ -51345,6 +51346,16 @@ class BackupManagerApp(App):
                              r"backup now|start|stop|details|status|last log|last run|destinations|password|\bkey\b|"
                              r"\bmount\b|unmount|rename|test|enable|disable|show config|routing|wipe|forget|"
                              r"connect|deploy|harden|manage|view script|pre-backup|repository check|retention preview|limits|drill|unlock|repair|this computer's rclone", re.I)
+    # Whole-page actions whose label sounds like a row action ("restore", "connect", "password"…): they stay in
+    # ≡ Actions and are left out of a row's own menu. (btn-trash-open-* — ♻ Restore Deleted — counts too.)
+    PAGE_WIDE = {"btn-cfgbak-prune", "btn-cfgbak-kit", "btn-fw-restore", "btn-fs-restore", "btn-nfs-info",
+                 "btn-smb-info", "btn-smb-pass", "btn-rec-costs", "btn-rec-forecast", "btn-rec-passwords",
+                 "btn-sshc-other", "btn-sshc-deploy", "btn-wg-takeover", "btn-zfs-unlock",
+                 "btn-fw-ufw-del", "btn-fw-ipt-del"}      # (these two read the rules and offer a pick themselves)
+
+    def _page_wide(self, bid: str) -> bool:
+        return bid in self.PAGE_WIDE or bid.startswith(("btn-trash-open-", "btn-disk-"))
+
     ROW_PICK_NOT_RE = re.compile(r"\ball\b|refresh|scan|find|install|\badd\b|\bnew\b|create|import|check now|"
                                  r"missing|update|setup|set up|browse", re.I)
 
@@ -51477,6 +51488,14 @@ class BackupManagerApp(App):
             ids = []
             items = [("", lbl, bid) for lbl, bid in custom]
         br_row = from_row and pid == "view-restic" and self._restic_row_backrest_job() is not None
+        # ≡ Actions lists what works on the whole page; what works on one item is in that row's own menu (Enter).
+        # (Pages with one table for now: pages with two get hand-written row menus first.)
+        try:
+            one_table = len(list(base.query_one(f"#{pid}").query(DataTable))) == 1
+        except Exception:
+            one_table = False
+        page_only = not from_row and one_table
+        row_only = 0
         for bid in ids:
             try:
                 b = base.query_one(f"#{bid}", Button)
@@ -51485,8 +51504,12 @@ class BackupManagerApp(App):
             if b.disabled or bid.endswith("-presteps"):   # pre-backup steps live in the add / edit forms
                 continue
             label = re.sub(r"\s+", " ", str(b.label)).strip()
+            if page_only and not self._page_wide(bid) and bid not in self.ROW_PICK_SKIP and \
+                    bid not in self.ROW_ALWAYS and self._is_row_action(b, label):
+                row_only += 1
+                continue
             if from_row:   # a job's own menu: only what applies to that job
-                if not self._is_row_action(b, label):
+                if not self._is_row_action(b, label) or self._page_wide(bid):
                     continue
                 if br_row and self.RESTIC_TO_BACKREST.get(bid, None) == "":
                     continue
@@ -51512,8 +51535,11 @@ class BackupManagerApp(App):
                 items.append(("", "🔍 What changed between two backups…", "__diff"))
             if made[0] in ("borg", "kopia"):     # restic / Backrest: 🔑 Password & Keys… (above) does it
                 items.append(("", "🔑 Password & keys…", "__pw"))
+        if row_only:
+            self.set_status("Tip: what you can do with one item is in its own menu — select its row and press Enter.")
         if not items:
-            self.set_status("No more actions on this page.")
+            self.set_status("No more actions on this page." + (" For one item: select its row and press Enter."
+                                                               if row_only else ""))
             return
         anchor = None
         if not title:  # from the ≡ Actions button: drop down under it; from a row: a centred window

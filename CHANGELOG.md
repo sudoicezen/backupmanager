@@ -4,6 +4,25 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.133
+
+- **ZFS: a pool's own menu (Enter on a pool).** Next to Status and Remove, it now has:
+  - **🧽 Scrub now:** reads every block and repairs what's damaged from the redundant copy, in the background.
+  - **🔁 Replace a disk:** the failing or missing disk is listed first. The new disk goes through the same checks
+    as making a pool (a disk in use, or part of another pool, is refused; one holding the system needs an
+    override), and you type its name to confirm. ZFS then copies the data onto it from the other disks. A
+    missing disk is replaced by its ZFS number, which `zpool status` shows as "was /dev/…".
+  - **🧹 Clear error counts:** for after the cause is fixed, such as a loose cable or a replaced disk.
+  - **🗓 The monthly scrub schedule:** opens the Disk Health page.
+- *Why these first:* they're what you need when a disk starts failing. Until now, replacing one meant using the
+  terminal at exactly the moment the pool had the least redundancy.
+- From review: the new disk can't be any disk that holds part of an imported pool, nor a partition on such a disk.
+  Otherwise "both copies" could end up on one physical disk, and the pool would look healthy without being
+  redundant. Only real data disks are offered as the one to replace (not cache / log devices, nor one being
+  replaced right now), and a pool with a number for a name isn't mistaken for a disk. A disk that isn't mirrored
+  is marked so: if it failed, the screen says its data can only come from a backup. A failed replace says the new
+  disk may already have been erased.
+
 ### 2026.12.10.132
 
 - **The old fix-ups that patched job scripts from older versions are gone.** That's seven of them (alert hooks,

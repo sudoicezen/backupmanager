@@ -2987,7 +2987,7 @@ async def test_actions_menu_is_page_wide_row_menu_is_the_item(bm):
         # no longer offers "Edit", which edited the highlighted *dataset*), and then ≡ Actions follows the rule too
         app._switch_to_view("view-zfs")
         await pilot.pause(0.3)
-        for table, want, never in (("zfs-pools-table", {"btn-zfs-pstatus", "btn-zfs-pexport"}, "btn-zfs-edit"),
+        for table, want, never in (("zfs-pools-table", set(), "btn-zfs-edit"),      # (its own menu since .133)
                                    ("zfs-datasets-table", {"btn-zfs-edit", "btn-zfs-tune-sql"}, "btn-zfs-pstatus")):
             app._open_actions_menu("view-zfs", title="≡ a row", extra=[("📋 Copy this row", "__copyrow__")],
                                    table_id=table)
@@ -5271,6 +5271,62 @@ def test_config_backup_lockin_warned(tmp_path):
     same_disk = {**home_job, "repo": str(tmp_path / "repo")}
     found = BM.cfgbak_lockins({"cfgbak_jobs": [cj], "restic_jobs": [same_disk]})
     assert found and "own disk" in found[0][1][0]
+
+
+async def test_zfs_pool_menu(bm, monkeypatch):
+    """ZFS tools (2026.12.10.133): a pool's own menu — status, scrub now, replace a disk (a failing / missing one
+    first; the new disk goes through the same guard and typed confirmation as making a pool), clear errors, the
+    scrub schedule, remove. A missing disk shows as its number with "was /dev/…": that number is what's replaced."""
+    status = """  pool: tank
+ state: DEGRADED
+config:
+
+        NAME                                   STATE     READ WRITE CKSUM
+        tank                                   DEGRADED     0     0     0
+          mirror-0                             DEGRADED     0     0     0
+            /dev/disk/by-id/ata-GOOD-1-part1   ONLINE       0     0     0
+            1234567890123456789                UNAVAIL      0     0     0  was /dev/disk/by-id/ata-DEAD-2-part1
+
+errors: No known data errors
+"""
+    m = bm.zpool_members(status)
+    assert m[0] == ("1234567890123456789|/dev/disk/by-id/ata-DEAD-2-part1", "UNAVAIL", True)   # missing one first
+    assert m[1] == ("/dev/disk/by-id/ata-GOOD-1-part1", "ONLINE", True)
+    # review: a numeric pool name isn't a disk; a disk being replaced right now, cache / log devices aren't offered;
+    # a disk straight under the pool (no mirror) is marked so (its data exists nowhere else)
+    odd = """config:
+
+        NAME                                   STATE     READ WRITE CKSUM
+        123456                                 DEGRADED     0     0     0
+          /dev/disk/by-id/ata-SOLO-part1       FAULTED      0     0     9
+          mirror-1                             DEGRADED     0     0     0
+            /dev/disk/by-id/ata-A-part1        ONLINE       0     0     0
+            replacing-1                        DEGRADED     0     0     0
+              /dev/disk/by-id/ata-OLD-part1    OFFLINE      0     0     0
+              /dev/disk/by-id/ata-NEW-part1    ONLINE       0     0     0
+        logs
+          /dev/disk/by-id/nvme-LOG-part1       ONLINE       0     0     0
+        cache
+          /dev/disk/by-id/nvme-CACHE-part1     ONLINE       0     0     0
+
+errors: No known data errors
+"""
+    m = bm.zpool_members(odd)
+    assert [x[0].rsplit("/", 1)[-1] for x in m] == ["ata-SOLO-part1", "ata-A-part1"], m
+    assert m[0][2] is False and m[1][2] is True
+    rows = [{"path": "/dev/sda", "parent": ""}, {"path": "/dev/sda1", "parent": "/dev/sda"},
+            {"path": "/dev/sda2", "parent": "/dev/sda"}]
+    assert bm.zpool_member_disks(["  /dev/sda1  ONLINE 0 0 0"], rows) == {"/dev/sda"}   # (sda2 sits on it too)
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.zfs_pools = [{"name": "tank", "size": "1T", "alloc": "1G", "free": "1T", "health": "DEGRADED"}]
+        monkeypatch.setattr(app, "_table_row", lambda tid, rows: rows[0] if rows else None)
+        labels = [lbl for lbl, _f in app._zpool_row_menu()]
+        assert any("Scrub now" in x for x in labels) and any("Replace a disk (one is failing" in x for x in labels)
+        assert any("Clear" in x for x in labels) and any("Remove this pool" in x for x in labels)
+        assert app.module_row_menus["zfs-pools-table"] == app._zpool_row_menu
 
 
 def test_review11_secrets_group():

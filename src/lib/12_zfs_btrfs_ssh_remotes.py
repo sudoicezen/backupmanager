@@ -125,6 +125,71 @@ def zfs_unlock_steps(roots: list[str]) -> list[list[str]]:
     return [["sudo", "bash", "-c", script, "unlock", *roots]]
 
 
+ZPOOL_BAD_STATES = ("FAULTED", "UNAVAIL", "REMOVED", "DEGRADED", "OFFLINE")
+
+
+def zpool_members(status_text: str) -> list[tuple[str, str, bool]]:
+    """The data disks of a pool from `zpool status -P` (full paths): [(device — or "guid|was-path" for a missing one,
+    state, redundant)], failing ones first. redundant: it sits in a mirror / RAID-Z (the others hold its data);
+    False = straight under the pool (single disk / stripe). Leaves out the pool's own line, disks being replaced right
+    now, and cache / log / special / spare devices."""
+    out = []
+    in_config = False
+    pool_indent = None
+    section = "data"
+    vdev_indent, vdev_kind = None, None
+    for line in status_text.splitlines():
+        if line.strip().startswith("config:"):
+            in_config = True
+            continue
+        if not in_config:
+            continue
+        if line.strip().startswith("errors:"):
+            break
+        if not line.strip() or line.strip().startswith("NAME"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        name = line.split()[0]
+        if pool_indent is None:                 # the pool's own line
+            pool_indent = indent
+            continue
+        if indent <= pool_indent:               # "logs", "cache", "special", "spares", "dedup" sections
+            section = name
+            continue
+        if section in ("logs", "cache", "special", "spares", "dedup"):
+            continue
+        if re.match(r"^(mirror|raidz[123]?|draid\S*|replacing|spare)-?\d*", name) and not name.startswith("/"):
+            vdev_indent, vdev_kind = indent, name
+            continue
+        if vdev_indent is not None and indent <= vdev_indent:
+            vdev_indent, vdev_kind = None, None
+        if vdev_kind and vdev_kind.startswith(("replacing", "spare")):
+            continue                            # (being replaced right now, or a spare standing in)
+        m = re.match(r"\s+(/dev/\S+|\d{6,})\s+(ONLINE|FAULTED|UNAVAIL|REMOVED|DEGRADED|OFFLINE)\b(.*)", line)
+        if not m:
+            continue
+        was = re.search(r"was (/dev/\S+)", m.group(3))
+        if m.group(1).isdigit() and not was:
+            continue
+        out.append((m.group(1) if not was else f"{m.group(1)}|{was.group(1)}", m.group(2), vdev_kind is not None))
+    return sorted(out, key=lambda x: x[1] == "ONLINE")
+
+
+def zpool_member_disks(status_texts: list[str], rows: list[dict]) -> set[str]:
+    """The whole disks (kernel paths) that hold any data of the given pools — a new disk for a replace must not be
+    one of them, nor a partition on one (two "copies" on one disk aren't two copies)."""
+    by_path = {d["path"]: d for d in rows}
+    disks = set()
+    for txt in status_texts:
+        for dev in re.findall(r"(/dev/\S+)", txt):
+            k = os.path.realpath(dev)
+            d = by_path.get(k)
+            while d and d.get("parent") and d["parent"] in by_path:
+                d = by_path[d["parent"]]
+            disks.add(d["path"] if d else k)
+    return disks
+
+
 def get_zfs_dataset_properties(dataset_name: str) -> dict[str, str]:
     if not shutil.which("zfs"):
         return {}

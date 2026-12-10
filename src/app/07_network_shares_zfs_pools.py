@@ -60,6 +60,110 @@
     def _show_text(self, title: str, text: str) -> None:
         self.push_screen(ResticSnapshotsModal(title, text))
 
+    # ----- ZFS pools: a pool's own menu (Enter on it) -----
+    def _zpool_row_menu(self) -> list:
+        pool = self._table_row("zfs-pools-table", getattr(self, "zfs_pools", []) or [])
+        if not pool:
+            return []
+        name = pool["name"]
+        bad = pool["health"] != "ONLINE"
+        items = [("🩺 Status (disks, errors, last scrub)", lambda: self._handle_zfs_pool_status(pool)),
+                 ("🧽 Scrub now — read every block, repair from the redundant copy", lambda: self._zpool_scrub(name))]
+        items.append(("🔁 Replace a disk" + (" (one is failing / missing)" if bad else "") + "…",
+                      lambda: self._zpool_replace(name)))
+        items += [("🧹 Clear its error counts (after the cause is fixed)", lambda: self._zpool_clear(name)),
+                  ("🗓 Monthly scrub schedule (Disk Health)", lambda: self._switch_to_view("view-diskhealth")),
+                  ("🧹 Remove this pool from this computer…", lambda: self._zpool_remove(pool))]
+        if pool.get("locked"):
+            items.insert(2, ("🔓 Unlock its encrypted data…", self._zfs_unlock))
+        return items
+
+    def _handle_zfs_pool_status(self, pool: dict) -> None:
+        self._show_text(f"🩺 zpool status {pool['name']}", zpool_status_text(pool["name"]))
+
+    def _zpool_scrub(self, name: str) -> None:
+        if not self._prime_sudo():
+            return
+        rc, out = _run_quiet(["sudo", "-n", "zpool", "scrub", name], timeout=30)
+        self._result("🧽 Scrub", rc == 0, f"Scrubbing {name} — it runs in the background (hours on big pools) and "
+                     "slows the disks a little meanwhile. 🩺 Status shows its progress and what it repaired."
+                     if rc == 0 else out.strip()[-500:])
+
+    def _zpool_clear(self, name: str) -> None:
+        def go() -> None:
+            if not self._prime_sudo():
+                return
+            rc, out = _run_quiet(["sudo", "-n", "zpool", "clear", name], timeout=30)
+            self._result("🧹 Clear errors", rc == 0, f"{name}'s error counts are back to 0 — if they come back, "
+                         "the disk or its cable is failing." if rc == 0 else out.strip()[-500:])
+        self._confirm(f"Clear {name}'s error counts?", "Resets the read / write / checksum error counts and lets "
+                      "a device that was taken out after errors try again. Do it after you fixed the cause (a "
+                      "loose cable, a replaced disk) — it doesn't repair anything itself.", "Clear", go, "warning")
+
+    def _zpool_replace(self, name: str) -> None:
+        """Swap one of the pool's disks for a new one: ZFS copies the data onto it (resilver) from the others."""
+        if not self.require_dep_ids(["zfs", "sudo"], "Replace a ZFS disk") or not self._prime_sudo():
+            return
+        members = zpool_members(_quiet_out(["sudo", "-n", "zpool", "status", "-P", name]))
+        if not members:
+            self._show_text("No devices found", f"Couldn't read {name}'s disks (zpool status).")
+            return
+        redundant = {dev: red for dev, _st, red in members}
+        opts = [(f"{'⚠️ ' if st != 'ONLINE' else ''}{dev.split('|')[-1].rsplit('/', 1)[-1]}  ({st})"
+                 + ("" if red else "  — not mirrored"), dev) for dev, st, red in members]
+        pools = _quiet_out(["sudo", "-n", "zpool", "list", "-H", "-o", "name"]).split()
+        status_all = [_quiet_out(["sudo", "-n", "zpool", "status", "-P", p]) for p in pools]
+
+        def old_chosen(v: dict | None) -> None:
+            if not v:
+                return
+            old = v["old"]
+
+            def fits(x: dict) -> bool:
+                if x["type"] not in ("disk", "part") or x["mounts"] or x.get("fstype") == "zfs_member":
+                    return False
+                busy = zpool_member_disks(status_all, getattr(self, "disk_rows", []) or [])
+                top = x
+                rows = {d["path"]: d for d in getattr(self, "disk_rows", []) or []}
+                while top.get("parent") and top["parent"] in rows:
+                    top = rows[top["parent"]]
+                return top["path"] not in busy        # (never a disk that holds any pool's data, nor a partition on it)
+
+            def new_chosen(d: dict) -> None:
+                def go(_v: dict) -> None:
+                    if not self._prime_sudo():
+                        return
+                    steps = [["sudo", "wipefs", "-a", d["path"]],
+                             ["sudo", "zpool", "replace", name, old.split("|")[0], d["stable"]]]
+                    ok = self._run_terminal_steps(steps, f"Replacing a disk of '{name}': ZFS copies the data onto "
+                                                         f"{d['stable'].rsplit('/', 1)[-1]} from the other disks.")
+                    self._result("🔁 Replace a disk", ok, (
+                        "Started. ZFS is copying the data onto the new disk (resilver) — hours on big disks. Keep the "
+                        "other disks connected; 🩺 Status shows the progress. The old disk is let go when it's done."
+                        if ok else "Stopped — see the terminal output. The pool is as it was; the new disk may "
+                        "already have been erased (that step runs first)."))
+                    self.refresh_zfs_tables()
+                gone = old.split("|")[0].isdigit() or dict((dv, st) for dv, st, _r in members)[old] != "ONLINE"
+                if redundant.get(old):
+                    how = ("ZFS copies its data onto the new disk from the pool's other disks. Until that's done the "
+                           "pool has less redundancy — don't remove other disks.")
+                elif gone:
+                    how = ("[bold red]This disk isn't mirrored: its data exists nowhere else in the pool.[/bold red] "
+                           "Replacing it brings the pool back, but what was on it can only come from a backup.")
+                else:
+                    how = ("This disk isn't mirrored: ZFS copies its data from the old disk onto the new one — keep the "
+                           "old one connected until it's done.")
+                self._disk_guarded(d, f"🔁 Replace a disk of {name}",
+                                   f"[bold red]Erases {d['path'].rsplit('/', 1)[-1]}[/bold red] and puts it in {name} in "
+                                   f"place of {old.split('|')[-1].rsplit('/', 1)[-1]}. It must be at least as big. "
+                                   + how, [], "Erase & Replace", go)
+            self._disk_pick("🔁 The NEW disk (it gets erased)?", fits, new_chosen)
+        self.push_screen(FormModal(f"🔁 Replace a disk of {name}", [
+            {"kind": "note", "value": "Which disk goes out? (failing / missing ones first). The new one is chosen "
+                                      "next; ZFS then copies the data onto it from the pool's other disks."},
+            {"kind": "select", "id": "old", "label": "Disk to replace:", "options": opts, "value": opts[0][1]}],
+            "Next ›", "primary"), old_chosen)
+
     # ----- ZFS pools: remove stale / unwanted, import -----
     def _zpool_remove(self, pool: dict) -> None:
         name, health = pool["name"], pool["health"]

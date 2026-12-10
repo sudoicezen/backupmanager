@@ -853,6 +853,11 @@ repositories, Clonezilla images and tar archives — so you can use them here.
 
 Shows your pools and datasets/zvols with their key properties.
 
+**Enter on a pool** — its own menu: 🩺 Status · 🧽 **Scrub now** (reads every block and repairs it from the
+redundant copy) · 🔁 **Replace a disk** (a failing or missing one first; the new disk is checked like when making a
+pool and you type its name to confirm; ZFS then copies the data onto it) · 🧹 Clear error counts (after the cause is
+fixed) · 🗓 the monthly scrub schedule · remove the pool.
+
 - **+ Create Dataset / Zvol** — with optional tuning presets.
 - **Edit Properties / Mountpoint / Tune** — compression, recordsize, atime, mountpoint, …
 - **SQL OLTP Tune Preset** — settings suited to databases.

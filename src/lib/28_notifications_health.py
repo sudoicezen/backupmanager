@@ -32,7 +32,8 @@ def add_discord_levels_to_scripts() -> int:
     for f in SCRIPTS_DIR.glob("*.sh"):
         try:
             t = f.read_text()
-        except OSError:
+        except OSError as _e:
+            FIXUP_SKIPS.append(f"add_discord_levels_to_scripts: {_e}")
             continue
         if "discord-levels" in t or "notify_discord() {" not in t or old not in t:
             continue
@@ -49,8 +50,13 @@ def regenerate_br_scripts_for_levels(state: dict) -> int:
     n = 0
     for job in state.get("backrest_jobs", []):
         rc, t = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")], timeout=10)
-        if rc == 0 and ("bm-stale-unlock" not in t or "bm-dest-results" not in t or "bm_outbox" not in t):
+        if rc != 0:
+            FIXUP_SKIPS.append(f"regenerate_br_scripts_for_levels: can't read {br_unit_base(job)}.sh")
+            continue
+        if "bm-stale-unlock" not in t or "bm-dest-results" not in t or "bm_outbox" not in t:
             ok, _m = install_br_job(job, None)
+            if not ok:
+                FIXUP_SKIPS.append(f"regenerate_br_scripts_for_levels: {_m}")
             n += ok
     return n
 
@@ -233,7 +239,8 @@ def add_notify_hook_to_scripts() -> int:
     for f in SCRIPTS_DIR.glob("*.sh"):
         try:
             t = f.read_text()
-        except OSError:
+        except OSError as _e:
+            FIXUP_SKIPS.append(f"add_notify_hook_to_scripts: {_e}")
             continue
         if old not in t or "--notify" in t:
             continue

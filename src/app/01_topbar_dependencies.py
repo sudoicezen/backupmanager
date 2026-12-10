@@ -126,9 +126,21 @@
     def _root_scripts_progress(self) -> None:
         if not getattr(self, "_root_scripts_patched", False) and self.state.get("backrest_jobs"):
             self._root_scripts_patched = True
-            threading.Thread(target=add_progress_to_restic_scripts, args=(True,), daemon=True).start()
-            threading.Thread(target=add_pre_hook_to_scripts, args=(True,), daemon=True).start()
-            threading.Thread(target=regenerate_br_scripts_for_levels, args=(self.state,), daemon=True).start()
+
+            def work() -> None:     # one after another; the settings format waits for these to succeed
+                skips = len(FIXUP_SKIPS)
+                ok = True
+                for fn, args in ((add_progress_to_restic_scripts, (True,)), (add_pre_hook_to_scripts, (True,)),
+                                 (regenerate_br_scripts_for_levels, (self.state,))):
+                    try:
+                        fn(*args)
+                    except Exception as e:  # noqa: BLE001
+                        ok = False
+                        print(f"root fix-up: {e}", file=sys.stderr)
+                self._root_fixups_ok = ok and len(FIXUP_SKIPS) == skips
+                with contextlib.suppress(Exception):
+                    self.call_from_thread(self._stamp_settings_format)
+            threading.Thread(target=work, daemon=True).start()
 
     def refresh_zfs_tables(self) -> None:
         zpt = self.query_one("#zfs-pools-table", DataTable)

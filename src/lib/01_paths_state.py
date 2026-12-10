@@ -17,6 +17,13 @@ LOCK_DIR = (_RUNTIME_DIR if _RUNTIME_DIR.is_dir() else Path("/tmp")) / "rclone-s
 BISYNC_STATE_DIR = CONFIG_DIR / "bisync-initialized"
 SSH_DIR = HOME / ".ssh"
 
+# The settings' format: raised when a version needs settings or files written by older versions put right first.
+# Format 1 = every fix-up up to the "bridge-1" release (2026.12.10.130) has run. Settings without the number come
+# from before it; a later version that no longer carries those fix-ups sends them through the bridge first.
+SETTINGS_FORMAT = 1
+LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
+FIXUP_SKIPS: list[str] = []    # scripts a fix-up couldn't read / write this run: then the format isn't stamped yet
+
 DEFAULT_STATE = {
     "settle_seconds": 30,
     "max_wait_seconds": 300,

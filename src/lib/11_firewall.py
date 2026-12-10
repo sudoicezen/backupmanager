@@ -85,7 +85,13 @@ def load_state() -> dict:
     scrub_activity_log()
     if STATE_FILE.exists():
         try:
-            data = {**copy.deepcopy(DEFAULT_STATE), **json.loads(STATE_FILE.read_text())}
+            raw = json.loads(STATE_FILE.read_text())
+            global LOADED_SETTINGS_FORMAT
+            try:
+                LOADED_SETTINGS_FORMAT = int(raw.get("settings_format") or 0) if isinstance(raw, dict) else 0
+            except (TypeError, ValueError):
+                LOADED_SETTINGS_FORMAT = 0
+            data = {**copy.deepcopy(DEFAULT_STATE), **raw}
             for s in data.get("syncs", []):
                 if "mode" not in s:
                     s["mode"] = "oneway"
@@ -100,7 +106,14 @@ def load_state() -> dict:
             backup = STATE_FILE.with_name(f"state.corrupt-{int(time.time())}.json")
             STATE_FILE.rename(backup)
             print(f"WARNING: {STATE_FILE} was unreadable; moved to {backup}", file=sys.stderr)
-    return _remember_state(copy.deepcopy(DEFAULT_STATE))
+    fresh = copy.deepcopy(DEFAULT_STATE)
+    # a new setup has nothing old to put right — but one whose settings file was unreadable still has the scripts
+    # and units older versions wrote: that one isn't stamped (it goes through the fix-ups like any old setup)
+    jobs_on_disk = any(f for g in ("restic-backup-*.sh", "borg-backup-*.sh", "kopia-backup-*.sh", "tar-backup-*.sh",
+                                   "rclone-sync-*.sh") for f in SCRIPTS_DIR.glob(g))
+    if not list(CONFIG_DIR.glob("state.corrupt-*.json")) and not jobs_on_disk:
+        fresh["settings_format"] = SETTINGS_FORMAT
+    return _remember_state(fresh)
 
 
 def save_state(state: dict) -> None:

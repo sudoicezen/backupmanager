@@ -575,19 +575,25 @@ def add_pre_hook_to_scripts(sudo: bool = False) -> int:
                 f.write_text(t[:i] + snippet + "\n" + t[i:])
                 gen_rehash(f, t)
                 n += 1
-            except (OSError, ValueError):
+            except (OSError, ValueError) as _e:
+                FIXUP_SKIPS.append(f"add_pre_hook_to_scripts: {_e}")
                 continue
         return n
     for f in ROOT_LIB_DIR.glob("backupmanager-backrest-*.sh") if ROOT_LIB_DIR.is_dir() else []:
         rc, t = _run_quiet(["sudo", "-n", "cat", str(f)], timeout=10)
         marker = "\nunshare --mount"
-        if rc != 0 or "PRE_HOOK=" in t or marker not in t:
+        if rc != 0:
+            FIXUP_SKIPS.append(f"add_pre_hook_to_scripts: can't read {f}")
+            continue
+        if "PRE_HOOK=" in t or marker not in t:
             continue
         name = f.stem[len("backupmanager-backrest-"):]
         snippet = pre_hook_bash(str(BR_SECRET_DIR / f"{name}.pre.sh")).replace(
             'log_line "', 'echo "$(date): ').replace("log_line '", "echo '")
         i = t.index(marker) + 1
         ok, _e = _sudo_install_file(t[:i] + snippet + "\n" + t[i:], f, "0700")
+        if not ok:
+            FIXUP_SKIPS.append(f"add_pre_hook_to_scripts: {_e}")
         n += ok
     return n
 

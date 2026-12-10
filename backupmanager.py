@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.129"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.130"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -305,6 +305,13 @@ _RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid(
 LOCK_DIR = (_RUNTIME_DIR if _RUNTIME_DIR.is_dir() else Path("/tmp")) / "rclone-sync-locks"
 BISYNC_STATE_DIR = CONFIG_DIR / "bisync-initialized"
 SSH_DIR = HOME / ".ssh"
+
+# The settings' format: raised when a version needs settings or files written by older versions put right first.
+# Format 1 = every fix-up up to the "bridge-1" release (2026.12.10.130) has run. Settings without the number come
+# from before it; a later version that no longer carries those fix-ups sends them through the bridge first.
+SETTINGS_FORMAT = 1
+LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
+FIXUP_SKIPS: list[str] = []    # scripts a fix-up couldn't read / write this run: then the format isn't stamped yet
 
 DEFAULT_STATE = {
     "settle_seconds": 30,
@@ -4885,7 +4892,13 @@ def load_state() -> dict:
     scrub_activity_log()
     if STATE_FILE.exists():
         try:
-            data = {**copy.deepcopy(DEFAULT_STATE), **json.loads(STATE_FILE.read_text())}
+            raw = json.loads(STATE_FILE.read_text())
+            global LOADED_SETTINGS_FORMAT
+            try:
+                LOADED_SETTINGS_FORMAT = int(raw.get("settings_format") or 0) if isinstance(raw, dict) else 0
+            except (TypeError, ValueError):
+                LOADED_SETTINGS_FORMAT = 0
+            data = {**copy.deepcopy(DEFAULT_STATE), **raw}
             for s in data.get("syncs", []):
                 if "mode" not in s:
                     s["mode"] = "oneway"
@@ -4900,7 +4913,14 @@ def load_state() -> dict:
             backup = STATE_FILE.with_name(f"state.corrupt-{int(time.time())}.json")
             STATE_FILE.rename(backup)
             print(f"WARNING: {STATE_FILE} was unreadable; moved to {backup}", file=sys.stderr)
-    return _remember_state(copy.deepcopy(DEFAULT_STATE))
+    fresh = copy.deepcopy(DEFAULT_STATE)
+    # a new setup has nothing old to put right — but one whose settings file was unreadable still has the scripts
+    # and units older versions wrote: that one isn't stamped (it goes through the fix-ups like any old setup)
+    jobs_on_disk = any(f for g in ("restic-backup-*.sh", "borg-backup-*.sh", "kopia-backup-*.sh", "tar-backup-*.sh",
+                                   "rclone-sync-*.sh") for f in SCRIPTS_DIR.glob(g))
+    if not list(CONFIG_DIR.glob("state.corrupt-*.json")) and not jobs_on_disk:
+        fresh["settings_format"] = SETTINGS_FORMAT
+    return _remember_state(fresh)
 
 
 def save_state(state: dict) -> None:
@@ -18003,16 +18023,22 @@ def add_progress_to_restic_scripts(sudo: bool = False) -> int:
                 f.write_text(t[:j] + line + t[j:])
                 gen_rehash(f, t)
                 n += 1
-            except (OSError, ValueError):
+            except (OSError, ValueError) as _e:
+                FIXUP_SKIPS.append(f"add_progress_to_restic_scripts: {_e}")
                 continue
         return n
     for f in ROOT_LIB_DIR.glob("backupmanager-backrest-*.sh") if ROOT_LIB_DIR.is_dir() else []:
         rc, t = _run_quiet(["sudo", "-n", "cat", str(f)], timeout=10)
-        if rc != 0 or "RESTIC_PROGRESS_FPS" in t or "\nexport RESTIC_CACHE_DIR=" not in t:
+        if rc != 0:
+            FIXUP_SKIPS.append(f"add_progress_to_restic_scripts: can't read {f}")
+            continue
+        if "RESTIC_PROGRESS_FPS" in t or "\nexport RESTIC_CACHE_DIR=" not in t:
             continue
         i = t.index("\nexport RESTIC_CACHE_DIR=")
         j = t.index("\n", i + 1) + 1
         ok, _e = _sudo_install_file(t[:j] + line + t[j:], f, "0700")
+        if not ok:
+            FIXUP_SKIPS.append(f"add_progress_to_restic_scripts: {_e}")
         n += ok
     return n
 
@@ -18594,19 +18620,25 @@ def add_pre_hook_to_scripts(sudo: bool = False) -> int:
                 f.write_text(t[:i] + snippet + "\n" + t[i:])
                 gen_rehash(f, t)
                 n += 1
-            except (OSError, ValueError):
+            except (OSError, ValueError) as _e:
+                FIXUP_SKIPS.append(f"add_pre_hook_to_scripts: {_e}")
                 continue
         return n
     for f in ROOT_LIB_DIR.glob("backupmanager-backrest-*.sh") if ROOT_LIB_DIR.is_dir() else []:
         rc, t = _run_quiet(["sudo", "-n", "cat", str(f)], timeout=10)
         marker = "\nunshare --mount"
-        if rc != 0 or "PRE_HOOK=" in t or marker not in t:
+        if rc != 0:
+            FIXUP_SKIPS.append(f"add_pre_hook_to_scripts: can't read {f}")
+            continue
+        if "PRE_HOOK=" in t or marker not in t:
             continue
         name = f.stem[len("backupmanager-backrest-"):]
         snippet = pre_hook_bash(str(BR_SECRET_DIR / f"{name}.pre.sh")).replace(
             'log_line "', 'echo "$(date): ').replace("log_line '", "echo '")
         i = t.index(marker) + 1
         ok, _e = _sudo_install_file(t[:i] + snippet + "\n" + t[i:], f, "0700")
+        if not ok:
+            FIXUP_SKIPS.append(f"add_pre_hook_to_scripts: {_e}")
         n += ok
     return n
 
@@ -18827,7 +18859,8 @@ def add_discord_levels_to_scripts() -> int:
     for f in SCRIPTS_DIR.glob("*.sh"):
         try:
             t = f.read_text()
-        except OSError:
+        except OSError as _e:
+            FIXUP_SKIPS.append(f"add_discord_levels_to_scripts: {_e}")
             continue
         if "discord-levels" in t or "notify_discord() {" not in t or old not in t:
             continue
@@ -18844,8 +18877,13 @@ def regenerate_br_scripts_for_levels(state: dict) -> int:
     n = 0
     for job in state.get("backrest_jobs", []):
         rc, t = _run_quiet(["sudo", "-n", "cat", str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")], timeout=10)
-        if rc == 0 and ("bm-stale-unlock" not in t or "bm-dest-results" not in t or "bm_outbox" not in t):
+        if rc != 0:
+            FIXUP_SKIPS.append(f"regenerate_br_scripts_for_levels: can't read {br_unit_base(job)}.sh")
+            continue
+        if "bm-stale-unlock" not in t or "bm-dest-results" not in t or "bm_outbox" not in t:
             ok, _m = install_br_job(job, None)
+            if not ok:
+                FIXUP_SKIPS.append(f"regenerate_br_scripts_for_levels: {_m}")
             n += ok
     return n
 
@@ -19028,7 +19066,8 @@ def add_notify_hook_to_scripts() -> int:
     for f in SCRIPTS_DIR.glob("*.sh"):
         try:
             t = f.read_text()
-        except OSError:
+        except OSError as _e:
+            FIXUP_SKIPS.append(f"add_notify_hook_to_scripts: {_e}")
             continue
         if old not in t or "--notify" in t:
             continue
@@ -22834,7 +22873,8 @@ def upgrade_unlock_limits() -> int:
     for f in HOOKS_DIR.glob("*.limits.sh") if HOOKS_DIR.is_dir() else []:
         try:
             t = f.read_text()
-        except OSError:
+        except OSError as _e:
+            FIXUP_SKIPS.append(f"upgrade_unlock_limits: {_e}")
             continue
         if _OLD_RESTIC_UNLOCK_IF in t:
             f.write_text(t.replace(_OLD_RESTIC_UNLOCK_IF, RESTIC_UNLOCK_IF))
@@ -22903,7 +22943,8 @@ def add_stale_unlock_to_scripts() -> int:
     for f in SCRIPTS_DIR.glob("*-backup-*.sh"):
         try:
             t = f.read_text()
-        except OSError:
+        except OSError as _e:
+            FIXUP_SKIPS.append(f"add_stale_unlock_to_scripts: {_e}")
             continue
         if "bm-stale-unlock" in t:
             continue
@@ -31955,6 +31996,36 @@ class BackupManagerApp(App):
             yield Button(f"📦 Install the {MODULE_INDEX[mid]['title']} module…", variant="success",
                          id=f"btn-mod-install-{pid}")
 
+    # ----- old setups: the fix-ups that bring them up to date (this release is the "bridge-1": it still has them all) --
+    _FILE_FIXUPS = ("add_notify_hook_to_scripts", "add_progress_to_restic_scripts", "add_pre_hook_to_scripts",
+                    "add_discord_levels_to_scripts", "add_stale_unlock_to_scripts", "upgrade_unlock_limits")
+
+    def _startup_file_fixups(self) -> None:
+        """Scripts written by older versions get what newer ones have (one after another, never two writing the
+        same script at once). When every fix-up has run cleanly, the settings are stamped as format 1."""
+        ok = True
+        start = len(FIXUP_SKIPS)
+        for name in self._FILE_FIXUPS:
+            try:
+                globals()[name]()
+            except Exception as e:  # noqa: BLE001 — one fix-up failing must not stop the others, nor the app
+                ok = False
+                print(f"{name}: {e}", file=sys.stderr)
+        self._file_fixups_ok = ok and len(FIXUP_SKIPS) == start   # (a script it couldn't read / write: next start)
+        with contextlib.suppress(Exception):
+            self.call_from_thread(self._stamp_settings_format)
+
+    def _stamp_settings_format(self) -> None:
+        if not (getattr(self, "_settings_fixups_done", False) and getattr(self, "_file_fixups_ok", False)):
+            return
+        if self.state.get("backrest_jobs") and not getattr(self, "_root_fixups_ok", False):
+            return      # root's copies of the Backrest scripts are only put right with sudo (_root_scripts_progress)
+        if int(self.state.get("settings_format") or 0) < SETTINGS_FORMAT and not DEMO:
+            self.state["settings_format"] = SETTINGS_FORMAT
+            save_state(self.state)
+            log_activity("Settings", f"Settings brought up to format {SETTINGS_FORMAT}",
+                         "every fix-up for settings and scripts from older versions has run")
+
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         with Horizontal(id="top-nav-bar"):
@@ -32558,14 +32629,9 @@ class BackupManagerApp(App):
             self.set_interval(15.0, self._tutor_check)
         else:
             self.set_timer(1.5, self._firstrun_maybe_offer)
-        threading.Thread(target=add_notify_hook_to_scripts, daemon=True).start()
         self.set_interval(2.0, self._restic_live_tick)
         self.set_interval(2.0, self._engine_live_tick)
-        threading.Thread(target=add_progress_to_restic_scripts, daemon=True).start()
-        threading.Thread(target=add_pre_hook_to_scripts, daemon=True).start()
-        threading.Thread(target=add_discord_levels_to_scripts, daemon=True).start()
-        threading.Thread(target=add_stale_unlock_to_scripts, daemon=True).start()
-        threading.Thread(target=upgrade_unlock_limits, daemon=True).start()
+        threading.Thread(target=self._startup_file_fixups, daemon=True).start()
         self.set_timer(3.0, self._br_conf_startup_check)
         self.set_timer(5.0, self._cfgbak_orphan_check)
         self.call_after_refresh(self._modules_startup)
@@ -32610,6 +32676,8 @@ class BackupManagerApp(App):
         self.set_interval(0.25, self._flush_log_entries)
         self._start_freeze_watchdog()
         self._startup_sync_and_mount_fixes()
+        self._settings_fixups_done = True
+        self._stamp_settings_format()
         self._setup_themes()
         self._maybe_auto_check_updates()
         self._watch_script_file()
@@ -32955,9 +33023,21 @@ class BackupManagerApp(App):
     def _root_scripts_progress(self) -> None:
         if not getattr(self, "_root_scripts_patched", False) and self.state.get("backrest_jobs"):
             self._root_scripts_patched = True
-            threading.Thread(target=add_progress_to_restic_scripts, args=(True,), daemon=True).start()
-            threading.Thread(target=add_pre_hook_to_scripts, args=(True,), daemon=True).start()
-            threading.Thread(target=regenerate_br_scripts_for_levels, args=(self.state,), daemon=True).start()
+
+            def work() -> None:     # one after another; the settings format waits for these to succeed
+                skips = len(FIXUP_SKIPS)
+                ok = True
+                for fn, args in ((add_progress_to_restic_scripts, (True,)), (add_pre_hook_to_scripts, (True,)),
+                                 (regenerate_br_scripts_for_levels, (self.state,))):
+                    try:
+                        fn(*args)
+                    except Exception as e:  # noqa: BLE001
+                        ok = False
+                        print(f"root fix-up: {e}", file=sys.stderr)
+                self._root_fixups_ok = ok and len(FIXUP_SKIPS) == skips
+                with contextlib.suppress(Exception):
+                    self.call_from_thread(self._stamp_settings_format)
+            threading.Thread(target=work, daemon=True).start()
 
     def refresh_zfs_tables(self) -> None:
         zpt = self.query_one("#zfs-pools-table", DataTable)

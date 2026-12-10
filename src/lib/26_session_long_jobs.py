@@ -404,16 +404,22 @@ def add_progress_to_restic_scripts(sudo: bool = False) -> int:
                 f.write_text(t[:j] + line + t[j:])
                 gen_rehash(f, t)
                 n += 1
-            except (OSError, ValueError):
+            except (OSError, ValueError) as _e:
+                FIXUP_SKIPS.append(f"add_progress_to_restic_scripts: {_e}")
                 continue
         return n
     for f in ROOT_LIB_DIR.glob("backupmanager-backrest-*.sh") if ROOT_LIB_DIR.is_dir() else []:
         rc, t = _run_quiet(["sudo", "-n", "cat", str(f)], timeout=10)
-        if rc != 0 or "RESTIC_PROGRESS_FPS" in t or "\nexport RESTIC_CACHE_DIR=" not in t:
+        if rc != 0:
+            FIXUP_SKIPS.append(f"add_progress_to_restic_scripts: can't read {f}")
+            continue
+        if "RESTIC_PROGRESS_FPS" in t or "\nexport RESTIC_CACHE_DIR=" not in t:
             continue
         i = t.index("\nexport RESTIC_CACHE_DIR=")
         j = t.index("\n", i + 1) + 1
         ok, _e = _sudo_install_file(t[:j] + line + t[j:], f, "0700")
+        if not ok:
+            FIXUP_SKIPS.append(f"add_progress_to_restic_scripts: {_e}")
         n += ok
     return n
 

@@ -65,6 +65,23 @@ to run or restore their backups.
 3. `python3 tools/build.py`, run the tests, commit, push, check CI went green.
 4. Keep the practice lab (exercises, `@@MENU:view-…@@` tokens) and demo mode in step with menu/feature changes.
 
+## Settings format and the bridge (decided 2026-12-10)
+
+- `state.json` carries `settings_format` (`SETTINGS_FORMAT` in `src/lib/01_paths_state.py`). Format 1 = every
+  fix-up for older settings and scripts has run (stamped by `_stamp_settings_format` once `_startup_file_fixups`
+  and `_startup_sync_and_mount_fixes` are done). 2026.12.10.130 is the **bridge-1** release (git tag `bridge-1`,
+  never delete it): the last one that carries all those fix-ups.
+- Next step (not done yet): remove the fix-up code; an app that loads settings below its oldest supported format
+  (`LOADED_SETTINGS_FORMAT`) changes nothing, explains, and offers to run the bridge once; the self-updater steps old
+  installs through it. A new fix-up for a future change → raise `SETTINGS_FORMAT` and stamp it the same way.
+- The stamp is strict: every fix-up records what it couldn't read / write in `FIXUP_SKIPS` (no stamp then);
+  Backrest setups also wait for root's script fix-ups (`_root_scripts_progress`, needs sudo); a broken settings
+  file isn't a new setup. For the removal release (review of .130): make the bridge for old setups **rewrite every
+  job file** with today's generators (covers anything a patch missed, and copies an older app wrote after the
+  stamp); keep `migrate_alert_channels` / `normalize_sync_jobs` (run on every load) and the plugin migration; run
+  the format check after a config-backup restore too (`_cfgbak_restored`), and clear the stamp when an old
+  archive's scripts are restored.
+
 ## Rules the owner set (keep them)
 
 - **Core logic: the user's security and data come first — above features, convenience and speed.** When a

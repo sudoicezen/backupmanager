@@ -488,6 +488,23 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.130 — bridge-1
+
+- **Settings now carry a format number, and this release is the "bridge".** Over time backupmanager has collected
+  many small fix-ups that update settings and job scripts written by older versions (alert channels, the old
+  single sync service, hooks added to old scripts…). Every start runs them all, even on setups that never needed
+  them. From now on, once they've all run cleanly, your settings are stamped "format 1". A new setup starts there.
+- *Why:* a later release can then remove the old fix-up code, keeping the program smaller and easier to keep safe,
+  without leaving anyone behind. A setup that hasn't been through this release is recognised, nothing is changed,
+  and you're offered to run this version (the bridge, kept in git as `bridge-1`) once before going on. This release
+  removes nothing. The fix-ups that patch scripts now run one after another, so two never write the same script at
+  the same time.
+- From review, the stamp is strict, because a wrong one could later skip a fix-up your setup still needs. Every
+  fix-up now records any script it couldn't read or write; then nothing is stamped, and the next start tries
+  again. With Backrest plans, it also waits until root's copies of their scripts are put right (that needs sudo
+  once). A settings file that was unreadable and replaced isn't treated as a new setup, because the old job
+  scripts are still there. A malformed format number can't stop the app from starting.
+
 ### 2026.12.10.129
 
 - **📁 Same folders on all my computers** (Sync page › ≡ Actions): your Documents, Pictures, Videos and Music,
@@ -587,25 +604,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   space can't be checked" instead of reporting the system disk's space. Hard links count once. The 30-second limit
   is kept inside big folders too. `rclone:` destinations get their pay-per-use notes. For restic, Borg and Kopia, a
   "may not fit" warning says the real first backup is usually smaller.
-
-### 2026.12.10.125
-
-- **Backups that cover the same folders are explained, never changed.** When you add a backup job that covers
-  folders another job already backs up, a note says what that means:
-  - *same repository:* stored only once (restic, Borg and Kopia keep identical data once), so almost no extra
-    space;
-  - *somewhere else:* an extra copy in another place, which is the 3-2-1 rule;
-  - *tar into the same place:* stored twice.
-- *Why nothing is left out automatically, and nothing is merged:* leaving a folder out of one job because another
-  job covers it makes the first depend on the second. Remove or pause that job, and the folder isn't backed up
-  anywhere. Merging two jobs with different folders into one would change how their existing snapshots are grouped
-  and cleaned up. Your existing backups and repositories stay exactly as they are. (Jobs with *identical* folders
-  going to different places still get the merge offer they always had.)
-- **The Setup Doctor flags the overlaps that cost something:** two Borg jobs writing into the same repository on
-  the same schedule (Borg lets only one in at a time, so one fails every run), and tar jobs that store the same
-  folder twice in one place. Jobs that run only by hand, or whose timer is paused, aren't flagged. *Why a warning
-  and not a fix:* making Borg wait for its lock would mean rewriting your existing job scripts.
-- Destinations you've switched off don't count as "the same repository".
 <!-- recent-changes:end -->
 
 ## License

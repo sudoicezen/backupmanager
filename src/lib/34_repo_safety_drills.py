@@ -79,7 +79,8 @@ def upgrade_unlock_limits() -> int:
     for f in HOOKS_DIR.glob("*.limits.sh") if HOOKS_DIR.is_dir() else []:
         try:
             t = f.read_text()
-        except OSError:
+        except OSError as _e:
+            FIXUP_SKIPS.append(f"upgrade_unlock_limits: {_e}")
             continue
         if _OLD_RESTIC_UNLOCK_IF in t:
             f.write_text(t.replace(_OLD_RESTIC_UNLOCK_IF, RESTIC_UNLOCK_IF))
@@ -148,7 +149,8 @@ def add_stale_unlock_to_scripts() -> int:
     for f in SCRIPTS_DIR.glob("*-backup-*.sh"):
         try:
             t = f.read_text()
-        except OSError:
+        except OSError as _e:
+            FIXUP_SKIPS.append(f"add_stale_unlock_to_scripts: {_e}")
             continue
         if "bm-stale-unlock" in t:
             continue

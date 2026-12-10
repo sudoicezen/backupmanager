@@ -980,6 +980,36 @@ class BackupManagerApp(App):
             yield Button(f"📦 Install the {MODULE_INDEX[mid]['title']} module…", variant="success",
                          id=f"btn-mod-install-{pid}")
 
+    # ----- old setups: the fix-ups that bring them up to date (this release is the "bridge-1": it still has them all) --
+    _FILE_FIXUPS = ("add_notify_hook_to_scripts", "add_progress_to_restic_scripts", "add_pre_hook_to_scripts",
+                    "add_discord_levels_to_scripts", "add_stale_unlock_to_scripts", "upgrade_unlock_limits")
+
+    def _startup_file_fixups(self) -> None:
+        """Scripts written by older versions get what newer ones have (one after another, never two writing the
+        same script at once). When every fix-up has run cleanly, the settings are stamped as format 1."""
+        ok = True
+        start = len(FIXUP_SKIPS)
+        for name in self._FILE_FIXUPS:
+            try:
+                globals()[name]()
+            except Exception as e:  # noqa: BLE001 — one fix-up failing must not stop the others, nor the app
+                ok = False
+                print(f"{name}: {e}", file=sys.stderr)
+        self._file_fixups_ok = ok and len(FIXUP_SKIPS) == start   # (a script it couldn't read / write: next start)
+        with contextlib.suppress(Exception):
+            self.call_from_thread(self._stamp_settings_format)
+
+    def _stamp_settings_format(self) -> None:
+        if not (getattr(self, "_settings_fixups_done", False) and getattr(self, "_file_fixups_ok", False)):
+            return
+        if self.state.get("backrest_jobs") and not getattr(self, "_root_fixups_ok", False):
+            return      # root's copies of the Backrest scripts are only put right with sudo (_root_scripts_progress)
+        if int(self.state.get("settings_format") or 0) < SETTINGS_FORMAT and not DEMO:
+            self.state["settings_format"] = SETTINGS_FORMAT
+            save_state(self.state)
+            log_activity("Settings", f"Settings brought up to format {SETTINGS_FORMAT}",
+                         "every fix-up for settings and scripts from older versions has run")
+
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         with Horizontal(id="top-nav-bar"):
@@ -1583,14 +1613,9 @@ class BackupManagerApp(App):
             self.set_interval(15.0, self._tutor_check)
         else:
             self.set_timer(1.5, self._firstrun_maybe_offer)
-        threading.Thread(target=add_notify_hook_to_scripts, daemon=True).start()
         self.set_interval(2.0, self._restic_live_tick)
         self.set_interval(2.0, self._engine_live_tick)
-        threading.Thread(target=add_progress_to_restic_scripts, daemon=True).start()
-        threading.Thread(target=add_pre_hook_to_scripts, daemon=True).start()
-        threading.Thread(target=add_discord_levels_to_scripts, daemon=True).start()
-        threading.Thread(target=add_stale_unlock_to_scripts, daemon=True).start()
-        threading.Thread(target=upgrade_unlock_limits, daemon=True).start()
+        threading.Thread(target=self._startup_file_fixups, daemon=True).start()
         self.set_timer(3.0, self._br_conf_startup_check)
         self.set_timer(5.0, self._cfgbak_orphan_check)
         self.call_after_refresh(self._modules_startup)
@@ -1635,6 +1660,8 @@ class BackupManagerApp(App):
         self.set_interval(0.25, self._flush_log_entries)
         self._start_freeze_watchdog()
         self._startup_sync_and_mount_fixes()
+        self._settings_fixups_done = True
+        self._stamp_settings_format()
         self._setup_themes()
         self._maybe_auto_check_updates()
         self._watch_script_file()

@@ -5195,6 +5195,56 @@ def test_two_way_baseline_keeps_the_older_copy(tmp_path):
     assert kept == ["the other computer's list"], kept                 # the older copy wasn't lost
 
 
+async def test_settings_format_bridge_stamp(bm):
+    """Step 6 (2026.12.10.130, the "bridge-1" release): settings carry a format number. Settings from before it say
+    nothing (format 0); once every fix-up for older settings and scripts has run cleanly, they're stamped format 1 —
+    so a later version without those fix-ups can tell an old setup and send it through the bridge first. A new
+    setup starts at the current format."""
+    import json
+    st = json.loads(bm.STATE_FILE.read_text())
+    st.pop("settings_format", None)
+    bm.STATE_FILE.write_text(json.dumps(st))
+    bm.load_state()
+    assert bm.LOADED_SETTINGS_FORMAT == 0
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        for _ in range(60):
+            await pilot.pause(0.1)
+            if app.state.get("settings_format") == bm.SETTINGS_FORMAT:
+                break
+        await close_popups(app, pilot)
+    assert app.state.get("settings_format") == bm.SETTINGS_FORMAT
+    assert json.loads(bm.STATE_FILE.read_text())["settings_format"] == bm.SETTINGS_FORMAT
+    bm.STATE_FILE.unlink()
+    for g in ("*-backup-*.sh", "rclone-sync-*.sh"):          # (job scripts other tests left in this test home)
+        for f in bm.SCRIPTS_DIR.glob(g):
+            f.unlink()
+    assert bm.load_state()["settings_format"] == bm.SETTINGS_FORMAT     # a new setup
+    # review: a bad value never crashes; a broken settings file (old scripts still there) isn't "a new setup"
+    bm.STATE_FILE.write_text(json.dumps({**st, "settings_format": "x"}))
+    bm.load_state()
+    assert bm.LOADED_SETTINGS_FORMAT == 0
+    bm.STATE_FILE.write_text("{ broken")
+    assert "settings_format" not in bm.load_state()
+    # review: a fix-up that couldn't read or write a script → not stamped (tried again next start)
+    bm.STATE_FILE.write_text(json.dumps(st))
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        app._file_fixups_ok = False
+        bm.FIXUP_SKIPS.append("add_pre_hook_to_scripts: Permission denied")
+        app.state.pop("settings_format", None)
+        app._stamp_settings_format()
+        assert "settings_format" not in app.state
+        app._file_fixups_ok, app._settings_fixups_done = True, True
+        app.state["backrest_jobs"] = [{"name": "b", "plan_id": "b"}]           # root's copies not put right yet
+        app._stamp_settings_format()
+        assert "settings_format" not in app.state
+        app.state["backrest_jobs"] = []
+        await close_popups(app, pilot)
+    bm.FIXUP_SKIPS.clear()
+
+
 def test_review11_secrets_group():
     """Review 11 #7A/#19/#20: secret files go under 🔒 passwords in config backups (never the private run files);
     passwords holding @ or spaces are hidden everywhere; redactor gaps closed without eating normal text."""

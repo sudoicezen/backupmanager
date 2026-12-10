@@ -4,6 +4,23 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.130 — bridge-1
+
+- **Settings now carry a format number, and this release is the "bridge".** Over time backupmanager has collected
+  many small fix-ups that update settings and job scripts written by older versions (alert channels, the old
+  single sync service, hooks added to old scripts…). Every start runs them all, even on setups that never needed
+  them. From now on, once they've all run cleanly, your settings are stamped "format 1". A new setup starts there.
+- *Why:* a later release can then remove the old fix-up code, keeping the program smaller and easier to keep safe,
+  without leaving anyone behind. A setup that hasn't been through this release is recognised, nothing is changed,
+  and you're offered to run this version (the bridge, kept in git as `bridge-1`) once before going on. This release
+  removes nothing. The fix-ups that patch scripts now run one after another, so two never write the same script at
+  the same time.
+- From review, the stamp is strict, because a wrong one could later skip a fix-up your setup still needs. Every
+  fix-up now records any script it couldn't read or write; then nothing is stamped, and the next start tries
+  again. With Backrest plans, it also waits until root's copies of their scripts are put right (that needs sudo
+  once). A settings file that was unreadable and replaced isn't treated as a new setup, because the old job
+  scripts are still there. A malformed format number can't stop the app from starting.
+
 ### 2026.12.10.129
 
 - **📁 Same folders on all my computers** (Sync page › ≡ Actions): your Documents, Pictures, Videos and Music,

@@ -17,7 +17,24 @@ def crypt_for(remote: str) -> str | None:
 
 
 def remote_type(remote: str) -> str:
-    return (rclone_config_dump().get(remote.rstrip(":")) or {}).get("type", "")
+    """The rclone type of 'name', 'name:' or 'name:some/path' ('' if there's no such remote)."""
+    return (rclone_config_dump().get(remote.split(":", 1)[0]) or {}).get("type", "")
+
+
+# remotes usually run by you or someone you know: plain files can be fine there (edit them in its web page)
+SELF_HOSTED_TYPES = {"seafile", "webdav", "sftp", "smb", "ftp", "hdfs"}
+
+
+def remote_trusted(state: dict, remote: str) -> bool:
+    """You said you trust this place with plain files (your own server, or you want to edit them in its web page)."""
+    return (state.get("remote_trust") or {}).get(remote.split(":", 1)[0]) == "trusted"
+
+
+def remote_privacy_mark(state: dict, name: str, rtype: str) -> str:
+    """For the remotes table: 🔐 encrypted, 🏠 trusted with plain files, or nothing."""
+    if rtype == "crypt":
+        return "🔐"
+    return "🏠" if remote_trusted(state, name) else ""
 
 
 def plain_cloud_remote(spec: str) -> str | None:

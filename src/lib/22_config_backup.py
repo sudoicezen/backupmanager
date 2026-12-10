@@ -968,13 +968,6 @@ def deliver_config_archive(path: Path, name: str, source: str, dest_dir: str, pr
     return True, "", dest_loc
 
 
-def remote_type(remote: str) -> str:
-    name = remote.split(":", 1)[0]
-    rc, out = _run_quiet(["rclone", "config", "show", name], timeout=20)
-    m = re.search(r"^type\s*=\s*(\S+)", out or "", re.M)
-    return m.group(1) if rc == 0 and m else ""
-
-
 def ensure_remote_folder(loc: str) -> tuple[bool, str, str]:
     """Make sure a folder on a remote exists, creating it if needed. Returns (ok, error, location to use).
     Seafile's first folder is a library: if a new library can't be created there, the folder is made inside an

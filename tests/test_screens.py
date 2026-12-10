@@ -4827,6 +4827,71 @@ async def test_sync_form_skip_list(bm, tmp_path):
     assert res and "*.iso   # mine" in res["skip"] and any(".cache" in s for s in res["skip"])
 
 
+async def test_new_cloud_sync_asks_before_saving(bm, tmp_path, monkeypatch):
+    """2026.12.10.124: a new sync to a cloud remote asks about encryption BEFORE it's saved (a real-time job would
+    copy straight away); "🏠 I trust it" is remembered per remote (no more questions, the security check stops
+    flagging it, the remotes table shows 🏠); a two-way job into a folder that already has files isn't offered an
+    encrypted folder (it would start empty there); remote_type accepts 'name:path'."""
+    monkeypatch.setattr(bm, "rclone_config_dump", lambda: {"gd": {"type": "drive"}, "sea": {"type": "seafile"}})
+    assert bm.remote_type("gd:Photos/2024") == "drive" and bm.remote_type("sea:") == "seafile"
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        src = tmp_path / "docs"
+        src.mkdir()
+        res = {"source": str(src), "dest": "gd:Docs", "mode": "oneway", "tool": "rclone", "trigger": "manual",
+               "schedule": "", "label": "docs", "skip": []}
+        n = len(app.state.get("syncs", []))
+        app._save_sync_job(dict(res), None)
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, bm.ActionMenuModal) and len(app.state.get("syncs", [])) == n   # not saved yet
+        labels = [l for l, _v in app.screen.items]
+        assert any(l.startswith("🔐 Encrypt") for l in labels) and any("I trust gd" in l for l in labels)
+        assert "web page" in app.screen.title_text or any("web page" in l for l in labels)
+        app.screen.dismiss(None)                                            # Escape: said, not silently dropped
+        await pilot.pause(0.3)
+        assert "wasn't saved" in str(app.query_one("#status-bar", bm.Static).render())
+        await close_popups(app, pilot)
+        # two cloud destinations: each remote is asked about (plain once for the first → the second is asked)
+        monkeypatch.setattr(bm, "rclone_config_dump", lambda: {"gd": {"type": "drive"}, "sea": {"type": "seafile"},
+                                                               "db": {"type": "dropbox"}})
+        app._save_sync_job({**res, "dest": "gd:A,db:B"}, None)
+        await pilot.pause(0.3)
+        first = app.screen.title_text
+        labels = [l for l, _v in app.screen.items]
+        app.screen.dismiss(str(next(i for i, l in enumerate(labels) if l.startswith("Plain files"))))
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, bm.ActionMenuModal) and app.screen.title_text != first and "db" in \
+            app.screen.title_text
+        await close_popups(app, pilot)
+        # two-way into a folder with files: no encrypted-folder offer; trusting it saves and remembers
+        monkeypatch.setattr(bm, "_run_quiet", lambda cmd, **k: (0, "old.txt\n") if "lsf" in cmd else (0, ""))
+        app._save_sync_job({**res, "dest": "sea:Library", "mode": "bisync"}, None)
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if isinstance(app.screen, bm.ActionMenuModal):
+                break
+        labels = [l for l, _v in app.screen.items]
+        assert not any(l.startswith("🔐 Encrypt") for l in labels) and "own server" in app.screen.title_text
+        app.screen.dismiss(str(next(i for i, l in enumerate(labels) if "I trust sea" in l)))
+        await pilot.pause(0.5)
+        await close_popups(app, pilot)
+        assert app.state["remote_trust"]["sea"] == "trusted"
+        assert bm.remote_trusted(app.state, "sea:Other") and bm.remote_privacy_mark(app.state, "sea", "seafile") == "🏠"
+        # trusted: no question next time; the security check doesn't flag plain files there
+        before = len(app.state.get("syncs", []))
+        app._save_sync_job({**res, "dest": "sea:Docs2", "label": "docs2"}, None)
+        await pilot.pause(0.3)
+        assert not isinstance(app.screen, bm.ActionMenuModal)
+        await pilot.pause(0.5)
+        await close_popups(app, pilot)
+        assert len(app.state.get("syncs", [])) > before
+        job = next(j for j in app.state["syncs"] if j.get("label") == "docs2")
+        rows = bm.sec_checks({**app.state, "syncs": [job]})
+        assert not any("plain files" in r.get("what", "") for r in rows), rows
+
+
 def test_review11_secrets_group():
     """Review 11 #7A/#19/#20: secret files go under 🔒 passwords in config backups (never the private run files);
     passwords holding @ or spaces are hidden everywhere; redactor gaps closed without eating normal text."""

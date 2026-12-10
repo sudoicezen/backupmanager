@@ -135,6 +135,15 @@
                                       validate=lambda r: self._validate_sync_job(r, existing)), handle)
 
     def _save_sync_job(self, res: dict, existing: dict | None) -> None:
+        if existing is None:
+            # a new sync to a cloud remote: encryption is asked FIRST — before anything is saved or run (a real-time
+            # job would copy straight away), and before the other checks, so none of them is asked twice
+            asked = list(res.get("_crypt_asked") or [])
+            plain = [d for d in sync_dests(res) if plain_cloud_remote(d) and not remote_trusted(self.state, d)
+                     and plain_cloud_remote(d) not in asked]
+            if plain:
+                self._crypt_ask_new_sync(res, plain)
+                return
         create_marker = res.pop("create_marker", False)
         trigger = res["trigger"]
         need = {"realtime": ["inotifywait"], "cron-user": ["cron"], "cron-root": ["cron", "sudo"]}.get(trigger, [])
@@ -161,6 +170,7 @@
                     "warning")
                 return
         res.pop("_root_ok", None)
+        res.pop("_crypt_asked", None)
         if res["trigger"] == "cron-root" or (existing or {}).get("trigger") == "cron-root":
             if not self._prime_sudo():
                 self.set_status("Root-scheduled jobs need sudo; nothing was changed.")
@@ -174,7 +184,6 @@
             job["id"] = make_sync_id(job, {j["id"] for j in self.state["syncs"]})
             self.state["syncs"].append(job)
             self.set_timer(1.5, lambda: self._offer_sync_merge(job["id"]))
-            self.set_timer(1.0, lambda: self._crypt_offer_sync(job))
         save_state(self.state)
         self.set_status(f"⏳ Saving sync job {job['id']}…")
         self._sync_save_worker(job, old, create_marker, note)
@@ -485,7 +494,8 @@
             if deps["backups"]:
                 usage_parts.append(f"{len(deps['backups'])} kopia/tar")
             usage_str = ", ".join(usage_parts) if usage_parts else "Unused"
-            rt.add_row(r["name"], r["type"], usage_str)
+            mark = remote_privacy_mark(self.state, r["name"].rstrip(":"), r["type"])
+            rt.add_row(r["name"], f"{r['type']} {mark}".strip(), usage_str)
         self._show_remote_usage()
 
         mt = self.query_one("#mounts-table", DataTable)

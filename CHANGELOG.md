@@ -4,6 +4,32 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.124
+
+- **A new sync to a cloud remote asks about encryption *before* it's saved.** Before, it asked a moment after
+  saving, so a real-time or scheduled job could already have uploaded plain files while the question said "nothing
+  has been copied yet".
+- **Two-way syncs are asked too** (they weren't). If the folder on the remote already has files, the app doesn't
+  offer an encrypted folder: one would start empty and hide what's there. It tells you instead.
+- **New answer: "🏠 I trust it"**, for your own server or one you want to use like OneDrive (for example Seafile or
+  Nextcloud, editing files in its web page). It's remembered for that remote: no more questions, the security check
+  stops flagging plain files there, and the remotes table shows 🏠 (encrypted remotes show 🔐). Self-hosted kinds
+  (Seafile, WebDAV, SFTP, SMB, FTP) are asked "your own server?"; public clouds are told the provider can read the
+  files.
+- **The question says what encryption costs:** you can't open, edit or share the files in the provider's web
+  page or app, and it can't search or preview them. Lose the encryption password and nobody can read them (it's on
+  the printable password page). *Why the choice stays yours:* for a trusted server, plain files are what make the
+  "edit anywhere" experience work. Encrypting them there would take that away without making them safer.
+- From review: the question now comes before every other check when saving. That means a root job's "writes in
+  folders others control" warning and the "saved as manual, install what's missing" note each appear once. A job
+  with several cloud destinations is asked about each one. After switching to an encrypted folder, the job is
+  checked again, since another job may already use that place. Cancelling (including Escape, or cancelling the
+  encrypted-folder setup) says the job wasn't saved, instead of dropping it silently.
+- Encrypting an existing job (from the security check) now says that the files already copied stay there,
+  unencrypted, until you delete them.
+- Fixed: the remote-type lookup had two versions, and the one in use ignored a path (`seafile:Library/x`). That
+  meant creating a folder inside a Seafile library never used its library workaround.
+
 ### 2026.12.10.123
 
 - **Sync jobs have a "Skip these" list** (in the job's editor): one line per name (`node_modules`), path from the

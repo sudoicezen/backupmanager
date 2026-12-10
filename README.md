@@ -488,6 +488,32 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.124
+
+- **A new sync to a cloud remote asks about encryption *before* it's saved.** Before, it asked a moment after
+  saving, so a real-time or scheduled job could already have uploaded plain files while the question said "nothing
+  has been copied yet".
+- **Two-way syncs are asked too** (they weren't). If the folder on the remote already has files, the app doesn't
+  offer an encrypted folder: one would start empty and hide what's there. It tells you instead.
+- **New answer: "🏠 I trust it"**, for your own server or one you want to use like OneDrive (for example Seafile or
+  Nextcloud, editing files in its web page). It's remembered for that remote: no more questions, the security check
+  stops flagging plain files there, and the remotes table shows 🏠 (encrypted remotes show 🔐). Self-hosted kinds
+  (Seafile, WebDAV, SFTP, SMB, FTP) are asked "your own server?"; public clouds are told the provider can read the
+  files.
+- **The question says what encryption costs:** you can't open, edit or share the files in the provider's web
+  page or app, and it can't search or preview them. Lose the encryption password and nobody can read them (it's on
+  the printable password page). *Why the choice stays yours:* for a trusted server, plain files are what make the
+  "edit anywhere" experience work. Encrypting them there would take that away without making them safer.
+- From review: the question now comes before every other check when saving. That means a root job's "writes in
+  folders others control" warning and the "saved as manual, install what's missing" note each appear once. A job
+  with several cloud destinations is asked about each one. After switching to an encrypted folder, the job is
+  checked again, since another job may already use that place. Cancelling (including Escape, or cancelling the
+  encrypted-folder setup) says the job wasn't saved, instead of dropping it silently.
+- Encrypting an existing job (from the security check) now says that the files already copied stay there,
+  unencrypted, until you delete them.
+- Fixed: the remote-type lookup had two versions, and the one in use ignored a path (`seafile:Library/x`). That
+  meant creating a folder inside a Seafile library never used its library workaround.
+
 ### 2026.12.10.123
 
 - **Sync jobs have a "Skip these" list** (in the job's editor): one line per name (`node_modules`), path from the
@@ -571,26 +597,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   firewall's "Delete a Rule" buttons stay in ≡ Actions: they ask what to work on themselves, even before the table
   has been filled.
 - The practice lab's pre-backup-step exercise now points to where that setting really is (the job's ✏️ Edit form).
-
-### 2026.12.10.119
-
-- **Sharing folders from this computer (Samba shares, NFS exports) is now an optional module**
-  (`modules/sharing.py`), downloaded and fingerprint-checked only when the 📡 SMB & NFS shares plugin is on. The
-  main file is about 800 lines smaller. If you use those pages, press "📦 Install the Sharing module" once. Shares
-  you've already set up keep working; they're your own Samba / NFS settings.
-- *What stays built in, and why:* **mounting** another computer's share (the fstab page's SMB / NFS wizards) stays,
-  because a NAS is a common backup destination. **Syncthing** stays too: it's a way of syncing, which is core. It's
-  small, and the practice lab uses it. The original plan listed Syncthing with sharing; this is the middle ground.
-- **The end of moving pages out, and what stayed on purpose.** After the firewall and sharing, two more were planned,
-  and both stay built in:
-  - *Virtual machines:* that page is about backing VMs up and restoring them. The recovery scorecard uses it to
-    warn you when a VM isn't backed up. As a download, that warning would disappear for anyone without it.
-  - *Disk tools* (guided partitioning, bootable USB, secure wipe): you make a rescue USB *during* a recovery,
-    possibly from an offline copy of the app that can't download anything. The wipe is still behind the safety
-    checks and a typed "I agree".
-- Fixes for .118's firewall module (found in review): after you install a module from its page, the page shows its
-  buttons straight away, instead of the install note until you left and came back. Toolbar rows that the
-  ≡ Actions menu had emptied no longer come back as blank space.
 <!-- recent-changes:end -->
 
 ## License

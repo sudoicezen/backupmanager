@@ -664,7 +664,7 @@
         return items
 
     # ----- 🔐 rclone crypt: guided -----
-    def _crypt_setup(self, remote: str, then=None, intro: str = "") -> None:
+    def _crypt_setup(self, remote: str, then=None, intro: str = "", on_cancel=None) -> None:
         """Create '<remote>-crypt': everything put there is encrypted (contents and names) before it leaves."""
         r = remote.rstrip(":")
         fields = [
@@ -703,6 +703,8 @@
 
         def go(v: dict | None) -> None:
             if not v:
+                if on_cancel:
+                    on_cancel()
                 return
             n = v["name"].strip().rstrip(":")
             target = f"{r}:" + (v["folder"].strip().strip("/") if v["where"] == "folder" else "")
@@ -710,7 +712,8 @@
             pw2 = v["pw2"] if v["pw"] == "mine" else lab_or_random()
             ok, msg = create_crypt_remote(n, target, pw1, pw2)
             if not ok:
-                self._result("🔐 Encrypted remote", False, f"rclone couldn't create it:\n{msg}")
+                self._result("🔐 Encrypted remote", False, f"rclone couldn't create it:\n{msg}" +
+                             ("\n\nThe sync job wasn't saved — ➕ add it again." if on_cancel else ""))
                 return
             log_activity("Remote", f"Encrypted remote '{n}:' created on {target}")
             self.refresh_all()
@@ -778,9 +781,77 @@
                            (f"✖ No — keep {name}: plain (add encryption any time: Remotes › 🔐 Add Encryption…)",
                             after)])
 
+    def _crypt_ask_new_sync(self, res: dict, plain: list[str]) -> None:
+        """A new sync to a cloud remote, before it's saved: encrypt the files there, or keep them plain because you
+        trust the place (remembered), or plain just this once. A two-way job into a folder that already has files
+        can't start in an encrypted folder (it would start empty there), so it's only told."""
+        remote = plain_cloud_remote(plain[0])
+        not_saved = lambda: self.set_status("The sync job wasn't saved — ➕ add it again when you're ready.")
+
+        def go(r: dict) -> None:
+            self._save_sync_job({**r, "_crypt_asked": [*(r.get("_crypt_asked") or []), remote]}, None)
+
+        def encrypt() -> None:
+            def switch(crypt: str) -> None:
+                r = {**res, "dest": ",".join(crypt_switch_spec(d, crypt) if plain_cloud_remote(d) == remote else d
+                                             for d in sync_dests(res))}
+                why = self._validate_sync_job(r, None)      # (the new place: another job may already use it)
+                if why:
+                    self._result("🔐 Encrypted folder", False, why + "\nThe sync job wasn't saved.")
+                    return
+                go(r)
+            c = crypt_for(remote)
+            if c:
+                switch(c)
+            else:
+                self._crypt_setup(remote, switch, f"For the new sync job '{res.get('label') or res['source']}'.",
+                                  on_cancel=not_saved)
+
+        def trust() -> None:
+            self.state.setdefault("remote_trust", {})[remote] = "trusted"
+            save_state(self.state)
+            log_activity("Settings", f"{remote}: trusted with plain files", "")
+            go(res)
+
+        def ask(has_files: bool) -> None:
+            own = remote_type(remote) in SELF_HOSTED_TYPES
+            costs = ("Encrypted means: the files there are scrambled — you can't open, edit or share them in "
+                     f"{remote}'s web page or app, and it can't search or preview them. Lose the encryption "
+                     "password and nobody can read them (it's on 🔑 the printable password page).")
+            head = (f"🔐 This sync keeps your files on {remote} as they are." +
+                    (" Is it your own server, or one you trust? Then plain files are fine — and you can edit them "
+                     "in its web page." if own else f" {remote}'s provider can read them."))
+            items = []
+            if has_files:
+                head += (f"\n(The folder there already has files: a two-way sync can't switch to an encrypted folder "
+                         "without moving them — it would start empty.)")
+            else:
+                items.append((f"🔐 Encrypt them on {remote}" + (f" (use '{crypt_for(remote)}:')" if crypt_for(remote)
+                                                                  else "…"), encrypt))
+            items += [(f"🏠 I trust {remote} — keep plain files (my own server / I want to edit them in its web page)",
+                       trust),
+                      ("Plain files, just for this job", lambda: go(res)),
+                      ("✖ Cancel — don't save the job yet", not_saved)]
+            fns = [fn for _l, fn in items]
+            self.push_screen(ActionMenuModal([(lbl, str(i)) for i, (lbl, _f) in enumerate(items)],
+                                             title=head + "\n" + costs),
+                             lambda v: fns[int(v)]() if v is not None else not_saved())
+
+        if res.get("mode") == "bisync":
+            def look() -> None:
+                has = False
+                for d in plain:
+                    rc, out = _run_quiet(["rclone", "lsf", "--max-depth", "1", d], timeout=60)
+                    has = has or (rc == 0 and bool(out.strip()))
+                self.call_from_thread(ask, has)
+            self.set_status(f"⏳ Looking at {remote}…")
+            self.run_worker(look, thread=True, group="crypt-look")
+        else:
+            ask(False)
+
     def _crypt_offer_sync(self, job: dict) -> None:
         """A new sync job copying to a plain cloud remote: offer to send it to an encrypted folder instead."""
-        dests = [d for d in sync_dests(job) if plain_cloud_remote(d)]
+        dests = [d for d in sync_dests(job) if plain_cloud_remote(d) and not remote_trusted(self.state, d)]
         if not dests or job.get("mode") == "bisync" or job not in self.state.get("syncs", []):
             return
         remote = plain_cloud_remote(dests[0])
@@ -804,11 +875,17 @@
                 switch(c)
             else:
                 self._crypt_setup(remote, switch, f"For the sync job '{job.get('label') or job['id']}'.")
+        def trust() -> None:
+            self.state.setdefault("remote_trust", {})[remote] = "trusted"
+            save_state(self.state)
+            self.refresh_all()
         self._menu_fns(f"🔐 This sync puts your files on {remote} as they are — the provider can read them.\n"
-                       "Send them to an encrypted folder there instead? (Nothing has been copied yet.)", [
+                       "Send them to an encrypted folder there instead? The files already copied stay where they are "
+                       "(plain) until you delete them there.", [
                            (f"🔐 Yes — encrypt them on {remote}" + (f" (use '{crypt_for(remote)}:')"
                                                                      if crypt_for(remote) else "…"), yes),
-                           ("No — plain files are fine here", lambda: None)])
+                           (f"🏠 I trust {remote} — plain files are fine there (don't ask again)", trust),
+                           ("No — not now", lambda: None)])
 
     def _crypt_offer_backup(self, kind: str, job: dict) -> None:
         """A new backup to a cloud remote: restic is encrypted already (advanced option); unencrypted tar isn't."""

@@ -123,7 +123,7 @@ def sec_checks(state: dict) -> list[dict]:
     # syncs: plain files in the cloud, and mirrors
     for j in state.get("syncs", []):
         for d in sync_dests(j):
-            if plain_cloud_remote(d) and j.get("mode") != "bisync":
+            if plain_cloud_remote(d) and j.get("mode") != "bisync" and not remote_trusted(state, d):
                 add("⚠️", "sync", j, f"copies plain files to {d}",
                     "The provider can read them (fine for things you'd share anyway).",
                     "Send them to an encrypted rclone folder instead (no change at the provider)", "crypt-sync")

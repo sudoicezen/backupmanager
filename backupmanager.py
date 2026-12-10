@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.122"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.123"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -7277,6 +7277,9 @@ SYNC_TOOL="@@TOOL@@"   # rclone or rsync
 WATCH_SIDES="@@WATCH@@"   # real-time: path1, path2 or both
 BISYNC_EXTRA=(@@BISYNC_EXTRA@@)   # e.g. checksum comparison for remotes without modification times
 OWN_EXCL=(@@OWN_EXCL@@)   # this job's own logs / status / state inside a synced folder: never synced (they'd set it off again)
+SKIP_EXCL=(@@SKIP_EXCL@@)   # the job's "Skip these" list (left alone on both sides: never copied, never deleted)
+@@NET_MOUNTS_FN@@
+bm_glob_literal() { printf '%s' "$1" | sed 's/[][*?{}\\]/\\&/g'; }   # a path as a filter pattern meaning only itself
 DISCORD_WEBHOOK=@@WEBHOOK@@   # read from the Discord channel's private file
 LOG_DIR="@@LOG_DIR@@"
 LOCK_DIR="@@LOCK_DIR@@"
@@ -7536,6 +7539,18 @@ sync_worker() {
             exit 4
         }
         acquire_slot
+        # network / cloud drives mounted inside a local side are left out (a mirror would delete what's on them, a
+        # two-way sync would copy a whole cloud drive) — found at every run, so a drive mounted later counts too
+        local NETX=() NM NS NR
+        for NS in "$SOURCE" "$DEST"; do
+            [[ "$NS" == /* ]] || continue
+            NR=$(realpath -m -- "$NS" 2>/dev/null || printf '%s' "$NS"); NR="${NR%/}"
+            while IFS= read -r NM; do
+                [[ -n "$NM" ]] || continue
+                NETX+=(--exclude "$(bm_glob_literal "${NM#"$NR"}")/**")
+                log_msg "Leaving out $NM (a network / cloud drive mounted inside $NS)"
+            done < <(bm_net_mounts "$NS")
+        done
         local OPTS=(
             --transfers=4
             --checkers=16
@@ -7549,6 +7564,8 @@ sync_worker() {
             --exclude ".sync"
             --exclude ".backupmanager-crumb.json"
             "${OWN_EXCL[@]}"
+            "${NETX[@]}"
+            "${SKIP_EXCL[@]}"
             --rc
             --rc-addr="127.0.0.1:${RC_PORT}"
             --stats=1m
@@ -7562,7 +7579,7 @@ sync_worker() {
             # The trailing slashes copy the folder's contents rather than the folder itself.
             local ROPTS=(-a --partial --human-readable --itemize-changes --stats
                          --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude "*.tmp" --exclude "*.part"
-                         --exclude "*~" "${OWN_EXCL[@]}")
+                         --exclude "*~" "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
             [[ "$SYNC_MODE" == "oneway" ]] && ROPTS+=(--delete)
             [[ "$SYNC_MODE" == "oneway" ]] && (( MAX_DELETE > 0 )) && ROPTS+=(--max-delete="$MAX_DELETE")
             log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
@@ -7597,7 +7614,9 @@ sync_worker() {
             # out look deleted on both sides. A normal run copes with that (and keeps your recent deletions); only
             # if it stops at its "too many deletes" safety check is the baseline rebuilt (that never deletes)
             local FILTER_SIG="" SIG_CHANGED=0
-            (( ${#OWN_EXCL[@]} > 0 )) && FILTER_SIG=$(printf '%s\n' "${OWN_EXCL[@]}" | md5sum | cut -c1-12)
+            # (drives mounted inside count too: one appearing over a folder the baseline knew lets the safe rebuild run)
+            (( ${#OWN_EXCL[@]} + ${#SKIP_EXCL[@]} + ${#NETX[@]} > 0 )) && \
+                FILTER_SIG=$(printf '%s\n' "${OWN_EXCL[@]}" "${SKIP_EXCL[@]}" "${NETX[@]}" | md5sum | cut -c1-12)
             [[ -f "$BISYNC_MARKER" && "$(cat "$BISYNC_MARKER" 2>/dev/null)" != "$FILTER_SIG" ]] && SIG_CHANGED=1
             if [[ "$FORCE_RESYNC" == "1" || ! -f "$BISYNC_MARKER" ]]; then
                 log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT})"
@@ -8194,6 +8213,98 @@ def own_run_excludes(job: dict) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+# ----- 🚫 "Skip these": what a sync job leaves alone -----
+def skip_patterns(job: dict) -> list[str]:
+    """The job's "Skip these" lines as filter patterns (rclone and rsync read them the same way). A line is a name
+    or a path in the synced folder ("node_modules", "/Videos/raw"), or a pattern ("*.iso"); "  # why" after it is a
+    note. A plain name or path means that file or folder and everything in it; a leading / means from the top."""
+    out = []
+    for line in job.get("skip") or []:
+        pat = re.split(r"(?:^|\s)#", str(line), maxsplit=1)[0].strip()
+        if not pat:
+            continue
+        if any(c in pat for c in "*?[{"):
+            out.append(pat)
+        else:
+            pat = pat.rstrip("/") or "/"
+            out += [pat, pat + "/**"]
+    return list(dict.fromkeys(out))
+
+
+def skip_problem(lines: list[str]) -> str | None:
+    """A "Skip these" line that would leave out everything (or can't be a pattern) — refused with the reason."""
+    for line in lines:
+        pat = re.split(r"(?:^|\s)#", line, maxsplit=1)[0].strip()
+        if pat in ("/", "*", "**", "/*", "/**", "./", "."):
+            return f"'{pat}' would skip everything in the job — name the folders or patterns to leave out instead."
+        if re.match(r"^(!|[+-][ _,])", pat) or pat in ("+", "-"):
+            return (f"'{pat}': a line can't start with '+ ', '- ' or '!' (rsync would read it as a rule, not a "
+                    "name — '+ ' would stop skipping, '!' would drop the protections). Write just the name or pattern.")
+        if '"' in pat or "\n" in pat:
+            return f"'{pat}': a skip pattern can't contain a double quote."
+        if pat.startswith("/") and ".." in pat.split("/"):
+            return f"'{pat}': use a path inside the synced folder (no '..')."
+    return None
+
+
+def net_mounts_inside(folder: str) -> list[tuple[str, str]]:
+    """Network / cloud drives mounted inside a local folder right now: (mount point, type). The same list of drive
+    types the generated scripts use (NET_MOUNTS_BASH)."""
+    m = re.search(r'case "\$T" in\s*(.*?)\) ;;', NET_MOUNTS_BASH, re.S)
+    types = [x.strip() for x in (m.group(1) if m else "").replace("\\\n", "").split("|") if x.strip()]
+    root = os.path.realpath(os.path.expanduser(folder)).rstrip("/")
+    out = []
+    try:
+        lines = Path("/proc/mounts").read_text().splitlines()
+    except OSError:
+        return out
+    for ln in lines:
+        f = ln.split()
+        if len(f) < 3:
+            continue
+        mnt = re.sub(r"\\([0-7]{3})", lambda x: chr(int(x.group(1), 8)), f[1])
+        if mnt.startswith(root + "/") and any(fnmatch.fnmatch(f[2], t) for t in types):
+            out.append((mnt, f[2]))
+    return sorted(set(out))
+
+
+def suggest_skips(state: dict, job: dict) -> list[str]:
+    """For a new sync job: what to leave out of its folder, each with the reason — network / cloud drives mounted
+    in it (and backupmanager's own mount points there), folders another sync job already syncs, caches and the
+    trash. Only suggestions: they go into the form's list, where you can delete any of them."""
+    out: list[str] = []
+    sides = [s for s in [job.get("source", ""), *sync_dests(job)] if s and not is_remote_location(s)
+             and not is_ssh_location(s)]
+    for side in sides:
+        root = os.path.realpath(os.path.expanduser(side)).rstrip("/")
+        rel = lambda p: "/" + os.path.relpath(os.path.realpath(os.path.expanduser(p)), root) + "/"
+        inside = lambda p: os.path.realpath(os.path.expanduser(p)).startswith(root + "/")
+        for mnt, typ in net_mounts_inside(root):
+            out.append(f"{rel(mnt)}   # a {typ} drive mounted here (left out at every run anyway)")
+        for mj in state.get("mounts", []):
+            mp = mj.get("mountpoint") or mj.get("mount_point") or ""
+            if mp and inside(mp):
+                out.append(f"{rel(mp)}   # where the cloud drive '{mj.get('remote') or mj.get('name') or mp}' is mounted")
+        for other in state.get("syncs", []):
+            if other.get("id") == job.get("id"):
+                continue
+            for loc in [other.get("source", ""), *sync_dests(other)]:
+                if loc and not is_remote_location(loc) and not is_ssh_location(loc) and inside(loc):
+                    out.append(f"{rel(loc)}   # synced by your job '{other.get('label') or other.get('id')}'")
+        for sub, why in ((".cache", "programs' caches — they rebuild them"),
+                         (".local/share/Trash", "your trash"),
+                         (".thumbnails", "picture previews — rebuilt"), ("node_modules", "rebuilt by npm")):
+            if os.path.isdir(os.path.join(root, sub)):
+                out.append(f"/{sub}/   # {why}")
+    seen, uniq = set(), []
+    for line in out:
+        key = line.split("#", 1)[0].strip()
+        if key not in seen:
+            seen.add(key)
+            uniq.append(line)
+    return uniq
+
+
 def watch_exclude_regex(job: dict) -> str:
     """What the real-time watcher ignores: the markers, and the job's own logs, status, locks and state (a job
     watching a folder that holds them — your home folder, say — would otherwise set itself off again and again)."""
@@ -8260,6 +8371,8 @@ def render_sync_script(state: dict, job: dict) -> str:
                                          job.get("label") or job["id"])),
         "WATCH_EXCLUDE": watch_exclude_regex(job),
         "OWN_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in own_run_excludes(job)),
+        "SKIP_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in skip_patterns(job)),
+        "NET_MOUNTS_FN": NET_MOUNTS_BASH.strip(),
         "OWNER_FN": (outbox_bash("sync", job["id"], "rsync job" if job.get("tool") == "rsync" else "Sync job",
                                  job.get("label") or job["id"]) if root else ":"),
         # (root's own schedule: the run-as-you branch is never taken — your home folder isn't written into it)
@@ -8271,7 +8384,7 @@ def render_sync_script(state: dict, job: dict) -> str:
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
-        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL",
+        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN",
                                   "WEBHOOK", "EXTRAS") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out
@@ -16830,6 +16943,10 @@ Each mount needs its own service name and its own empty mount point.
   really changed, *🛟 Lost .sync Markers…* (every job) or *🧷 .sync Markers of the Job…* (Enter on a
   job) shows what was recorded and what's there now and lets you re-establish it. Saving a job whose
   side has no marker asks right away. Syncs that would loop through a mount of the same remote are refused.
+- **Skip these** (in the job's editor): names, paths or patterns the job leaves alone — never copied, and
+  never deleted on the other side either. For a new job it suggests what to leave out, each with its reason
+  (drives mounted inside, folders another sync job handles, caches, the trash); delete any line you want
+  synced. Network and cloud drives mounted inside a folder are always left out, at every run.
 - **Last Run** shows what each job did last; **Status** shows its service/cron state.
 - **Rebuild Two-Way Baseline** is a repair tool — it restores files missing on either side, so
   recent deletions come back. Use it only when the log asks for `--resync`.
@@ -26173,6 +26290,15 @@ class SyncJobModal(ModalScreen[dict | None]):
             yield Input(value=", ".join(dests[1:]), id="s-extra",
                         placeholder="e.g. /mnt/usb/photos, me@nas:/backup/photos" if self.tool == "rsync"
                         else "e.g. gdrive:Backups/Photos, /mnt/usb/photos")
+            yield Label("[bold]Skip these[/bold] — one per line: a name (node_modules), a path from the top of Path 1 "
+                        "(/Videos/raw) or a pattern (*.iso); '# …' after it is a note. Skipped files are left "
+                        "alone on both sides: never copied, never deleted. Network / cloud drives mounted inside "
+                        "are always left out.", classes="hint")
+            skip = TextArea("\n".join(s.get("skip") or []), id="s-skip")
+            skip.styles.height = 6
+            yield skip
+            with Horizontal(classes="toolbar"):
+                yield Button("🔍 Suggest What to Skip", id="s-skip-suggest")
             yield Label("\n[bold]When should it run?[/bold]")
             # SYNC_TRIGGERS is (id, label); a Select wants (label, value).
             yield Select([(label, tid) for tid, label in SYNC_TRIGGERS], value=trigger, allow_blank=False,
@@ -26356,10 +26482,41 @@ class SyncJobModal(ModalScreen[dict | None]):
                 self.query_one("#s-cron", Input).value = str(event.value)
             self._update_trigger_ui()
 
+    def _skip_lines(self) -> list[str]:
+        return [ln.rstrip() for ln in self.query_one("#s-skip", TextArea).text.splitlines() if ln.strip()]
+
+    def _suggest_skips(self, quiet: bool = False) -> None:
+        """Add what to leave out (with the reasons) to the list — never removes a line you wrote."""
+        src, dst = self._location("src"), self._location("dst")
+        if not src:
+            return
+        have = self._skip_lines()
+        keys = {ln.split("#", 1)[0].strip() for ln in have}
+        try:
+            new = [ln for ln in suggest_skips(self._app_state(), {"id": (self.existing or {}).get("id"),
+                                                                  "source": src, "dest": dst})
+                   if ln.split("#", 1)[0].strip() not in keys]
+        except Exception:  # noqa: BLE001
+            new = []
+        if new:
+            self._skip_auto_lines = getattr(self, "_skip_auto_lines", set()) | set(new)
+            self.query_one("#s-skip", TextArea).text = "\n".join(have + new)
+        elif not quiet:
+            self.app.notify("Nothing to suggest: no mounted drives, other sync jobs' folders, caches or trash "
+                            "inside the job's folders.", timeout=8)
+
     def on_input_changed(self, event: Input.Changed) -> None:
         event.stop()
         if event.input.id in ("s-src-path", "s-dst-path"):
             self._update_side_hint(event.input.id.split("-")[1])
+            if self.existing is None:
+                # a new job: the suggestions follow the folders you pick — only the lines it added itself are
+                # swapped (anything you typed, or a suggestion you changed, stays)
+                area = self.query_one("#s-skip", TextArea)
+                auto = getattr(self, "_skip_auto_lines", set())
+                area.text = "\n".join(ln for ln in self._skip_lines() if ln not in auto)
+                self._skip_auto_lines = set()
+                self._suggest_skips(quiet=True)
         elif event.input.id in ("s-settle", "s-maxwait", "s-poll"):
             self._update_trigger_ui()
 
@@ -26368,6 +26525,9 @@ class SyncJobModal(ModalScreen[dict | None]):
         bid = event.button.id or ""
         if bid == "cancel":
             self.dismiss(None)
+            return
+        if bid == "s-skip-suggest":
+            self._suggest_skips()
             return
         if bid == "s-presteps":
             mv, tv = self.query_one("#s-mode", Select).value, self.query_one("#s-trigger", Select).value
@@ -26492,7 +26652,19 @@ class SyncJobModal(ModalScreen[dict | None]):
             self.app.notify(f"'{schedule}' isn't a valid cron schedule (5 fields: min hour day month weekday, "
                             "or @hourly / @daily / @weekly).", severity="error")
             return
+        skip = self._skip_lines()
+        why = skip_problem(skip)
+        if why:
+            self.app.notify(why, severity="error", timeout=12)
+            return
+        if self.existing and mode == "oneway":
+            gone = [x for x in skip_patterns(self.existing) if x not in skip_patterns({"skip": skip})]
+            if gone:
+                self.app.notify("No longer skipped: " + ", ".join(g for g in gone if not g.endswith("/**"))[:200] +
+                                ". A mirror makes Path 2 match Path 1 — copies of those on Path 2 that aren't in Path 1 "
+                                "will be deleted at its next run.", severity="warning", timeout=20)
         res = {
+            "skip": skip,
             "label": self.query_one("#s-label", Input).value.strip(),
             "alert": str(self.query_one("#s-alert", Select).value),
             "alert_extras": self.query_one("#s-alert-extras", Checkbox).value,
@@ -29168,6 +29340,8 @@ def sync_merge_candidates(state: dict) -> list[dict]:
                 continue
             if {_norm_loc(d) for d in sync_dests(a)} & {_norm_loc(d) for d in sync_dests(b)}:
                 continue
+            if sorted(skip_patterns(a)) != sorted(skip_patterns(b)):
+                continue        # they leave out different things: one job would change what the other copies
             out.append({"a": a, "b": b, "same_trigger": (a.get("trigger"), a.get("schedule")) ==
                         (b.get("trigger"), b.get("schedule"))})
     return out

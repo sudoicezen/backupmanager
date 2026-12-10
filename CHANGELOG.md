@@ -4,6 +4,32 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.123
+
+- **Sync jobs have a "Skip these" list** (in the job's editor): one line per name (`node_modules`), path from the
+  top of the folder (`/Videos/raw`) or pattern (`*.iso`), with an optional `# note`. Whatever is skipped is left
+  alone on **both** sides: never copied, and never deleted on the other side. This was tested with the real
+  rclone and rsync, for mirrors and for copies.
+- **New jobs suggest what to skip, each with its reason:** drives mounted inside the folder, folders another sync
+  job already handles, caches and the trash. The list follows the folder you pick until you edit it. Nothing is
+  skipped without being shown, and you can delete any line. A line that would skip everything (`*`, `/`) is
+  refused.
+- **Network and cloud drives mounted inside a synced folder are now always left out, at every run, and the log
+  says so.** *Why this matters:* a mirror of your home folder would have deleted files on a cloud drive mounted
+  inside it (they aren't in the source). A two-way sync would have copied the whole cloud drive, and if the drive
+  dropped, its empty folder looked like everything had been deleted. Backups got this protection in .113.
+- **Existing jobs:** nothing changes until you edit them. A job without a list keeps exactly the same two-way
+  check value as before, so no baseline rebuild after the update. Two syncs of the same folder are only offered
+  to be merged when they skip the same things.
+- From review: a skip line can't start with `+ `, `- ` or `!`. rsync reads those as rules (`+ ` stops skipping, `!`
+  forgets every exclude, including the protection for mounted drives), so in a mirror they could have deleted
+  files. Drives mounted inside count toward a two-way job's check value, so the safe baseline rebuild can step in
+  when one appears; without that, the job could get stuck failing. Removing a line from a mirror's list warns that
+  the mirror will now delete those files' copies on Path 2. Lines you typed are kept when the suggestions follow
+  a new folder.
+- *Why being backed up doesn't mean skipped from a sync:* sync and backup do different jobs, and you usually want
+  a folder like Documents both synced and backed up.
+
 ### 2026.12.10.122
 
 - **Menus, step 3: long menus are grouped.** A backup job's own menu (restic, Borg, Kopia, tar: about 25

@@ -85,6 +85,15 @@ class SyncJobModal(ModalScreen[dict | None]):
             yield Input(value=", ".join(dests[1:]), id="s-extra",
                         placeholder="e.g. /mnt/usb/photos, me@nas:/backup/photos" if self.tool == "rsync"
                         else "e.g. gdrive:Backups/Photos, /mnt/usb/photos")
+            yield Label("[bold]Skip these[/bold] — one per line: a name (node_modules), a path from the top of Path 1 "
+                        "(/Videos/raw) or a pattern (*.iso); '# …' after it is a note. Skipped files are left "
+                        "alone on both sides: never copied, never deleted. Network / cloud drives mounted inside "
+                        "are always left out.", classes="hint")
+            skip = TextArea("\n".join(s.get("skip") or []), id="s-skip")
+            skip.styles.height = 6
+            yield skip
+            with Horizontal(classes="toolbar"):
+                yield Button("🔍 Suggest What to Skip", id="s-skip-suggest")
             yield Label("\n[bold]When should it run?[/bold]")
             # SYNC_TRIGGERS is (id, label); a Select wants (label, value).
             yield Select([(label, tid) for tid, label in SYNC_TRIGGERS], value=trigger, allow_blank=False,
@@ -268,10 +277,41 @@ class SyncJobModal(ModalScreen[dict | None]):
                 self.query_one("#s-cron", Input).value = str(event.value)
             self._update_trigger_ui()
 
+    def _skip_lines(self) -> list[str]:
+        return [ln.rstrip() for ln in self.query_one("#s-skip", TextArea).text.splitlines() if ln.strip()]
+
+    def _suggest_skips(self, quiet: bool = False) -> None:
+        """Add what to leave out (with the reasons) to the list — never removes a line you wrote."""
+        src, dst = self._location("src"), self._location("dst")
+        if not src:
+            return
+        have = self._skip_lines()
+        keys = {ln.split("#", 1)[0].strip() for ln in have}
+        try:
+            new = [ln for ln in suggest_skips(self._app_state(), {"id": (self.existing or {}).get("id"),
+                                                                  "source": src, "dest": dst})
+                   if ln.split("#", 1)[0].strip() not in keys]
+        except Exception:  # noqa: BLE001
+            new = []
+        if new:
+            self._skip_auto_lines = getattr(self, "_skip_auto_lines", set()) | set(new)
+            self.query_one("#s-skip", TextArea).text = "\n".join(have + new)
+        elif not quiet:
+            self.app.notify("Nothing to suggest: no mounted drives, other sync jobs' folders, caches or trash "
+                            "inside the job's folders.", timeout=8)
+
     def on_input_changed(self, event: Input.Changed) -> None:
         event.stop()
         if event.input.id in ("s-src-path", "s-dst-path"):
             self._update_side_hint(event.input.id.split("-")[1])
+            if self.existing is None:
+                # a new job: the suggestions follow the folders you pick — only the lines it added itself are
+                # swapped (anything you typed, or a suggestion you changed, stays)
+                area = self.query_one("#s-skip", TextArea)
+                auto = getattr(self, "_skip_auto_lines", set())
+                area.text = "\n".join(ln for ln in self._skip_lines() if ln not in auto)
+                self._skip_auto_lines = set()
+                self._suggest_skips(quiet=True)
         elif event.input.id in ("s-settle", "s-maxwait", "s-poll"):
             self._update_trigger_ui()
 
@@ -280,6 +320,9 @@ class SyncJobModal(ModalScreen[dict | None]):
         bid = event.button.id or ""
         if bid == "cancel":
             self.dismiss(None)
+            return
+        if bid == "s-skip-suggest":
+            self._suggest_skips()
             return
         if bid == "s-presteps":
             mv, tv = self.query_one("#s-mode", Select).value, self.query_one("#s-trigger", Select).value
@@ -404,7 +447,19 @@ class SyncJobModal(ModalScreen[dict | None]):
             self.app.notify(f"'{schedule}' isn't a valid cron schedule (5 fields: min hour day month weekday, "
                             "or @hourly / @daily / @weekly).", severity="error")
             return
+        skip = self._skip_lines()
+        why = skip_problem(skip)
+        if why:
+            self.app.notify(why, severity="error", timeout=12)
+            return
+        if self.existing and mode == "oneway":
+            gone = [x for x in skip_patterns(self.existing) if x not in skip_patterns({"skip": skip})]
+            if gone:
+                self.app.notify("No longer skipped: " + ", ".join(g for g in gone if not g.endswith("/**"))[:200] +
+                                ". A mirror makes Path 2 match Path 1 — copies of those on Path 2 that aren't in Path 1 "
+                                "will be deleted at its next run.", severity="warning", timeout=20)
         res = {
+            "skip": skip,
             "label": self.query_one("#s-label", Input).value.strip(),
             "alert": str(self.query_one("#s-alert", Select).value),
             "alert_extras": self.query_one("#s-alert-extras", Checkbox).value,

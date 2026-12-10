@@ -53,6 +53,9 @@ SYNC_TOOL="@@TOOL@@"   # rclone or rsync
 WATCH_SIDES="@@WATCH@@"   # real-time: path1, path2 or both
 BISYNC_EXTRA=(@@BISYNC_EXTRA@@)   # e.g. checksum comparison for remotes without modification times
 OWN_EXCL=(@@OWN_EXCL@@)   # this job's own logs / status / state inside a synced folder: never synced (they'd set it off again)
+SKIP_EXCL=(@@SKIP_EXCL@@)   # the job's "Skip these" list (left alone on both sides: never copied, never deleted)
+@@NET_MOUNTS_FN@@
+bm_glob_literal() { printf '%s' "$1" | sed 's/[][*?{}\\]/\\&/g'; }   # a path as a filter pattern meaning only itself
 DISCORD_WEBHOOK=@@WEBHOOK@@   # read from the Discord channel's private file
 LOG_DIR="@@LOG_DIR@@"
 LOCK_DIR="@@LOCK_DIR@@"
@@ -312,6 +315,18 @@ sync_worker() {
             exit 4
         }
         acquire_slot
+        # network / cloud drives mounted inside a local side are left out (a mirror would delete what's on them, a
+        # two-way sync would copy a whole cloud drive) — found at every run, so a drive mounted later counts too
+        local NETX=() NM NS NR
+        for NS in "$SOURCE" "$DEST"; do
+            [[ "$NS" == /* ]] || continue
+            NR=$(realpath -m -- "$NS" 2>/dev/null || printf '%s' "$NS"); NR="${NR%/}"
+            while IFS= read -r NM; do
+                [[ -n "$NM" ]] || continue
+                NETX+=(--exclude "$(bm_glob_literal "${NM#"$NR"}")/**")
+                log_msg "Leaving out $NM (a network / cloud drive mounted inside $NS)"
+            done < <(bm_net_mounts "$NS")
+        done
         local OPTS=(
             --transfers=4
             --checkers=16
@@ -325,6 +340,8 @@ sync_worker() {
             --exclude ".sync"
             --exclude ".backupmanager-crumb.json"
             "${OWN_EXCL[@]}"
+            "${NETX[@]}"
+            "${SKIP_EXCL[@]}"
             --rc
             --rc-addr="127.0.0.1:${RC_PORT}"
             --stats=1m
@@ -338,7 +355,7 @@ sync_worker() {
             # The trailing slashes copy the folder's contents rather than the folder itself.
             local ROPTS=(-a --partial --human-readable --itemize-changes --stats
                          --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude "*.tmp" --exclude "*.part"
-                         --exclude "*~" "${OWN_EXCL[@]}")
+                         --exclude "*~" "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
             [[ "$SYNC_MODE" == "oneway" ]] && ROPTS+=(--delete)
             [[ "$SYNC_MODE" == "oneway" ]] && (( MAX_DELETE > 0 )) && ROPTS+=(--max-delete="$MAX_DELETE")
             log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
@@ -373,7 +390,9 @@ sync_worker() {
             # out look deleted on both sides. A normal run copes with that (and keeps your recent deletions); only
             # if it stops at its "too many deletes" safety check is the baseline rebuilt (that never deletes)
             local FILTER_SIG="" SIG_CHANGED=0
-            (( ${#OWN_EXCL[@]} > 0 )) && FILTER_SIG=$(printf '%s\n' "${OWN_EXCL[@]}" | md5sum | cut -c1-12)
+            # (drives mounted inside count too: one appearing over a folder the baseline knew lets the safe rebuild run)
+            (( ${#OWN_EXCL[@]} + ${#SKIP_EXCL[@]} + ${#NETX[@]} > 0 )) && \
+                FILTER_SIG=$(printf '%s\n' "${OWN_EXCL[@]}" "${SKIP_EXCL[@]}" "${NETX[@]}" | md5sum | cut -c1-12)
             [[ -f "$BISYNC_MARKER" && "$(cat "$BISYNC_MARKER" 2>/dev/null)" != "$FILTER_SIG" ]] && SIG_CHANGED=1
             if [[ "$FORCE_RESYNC" == "1" || ! -f "$BISYNC_MARKER" ]]; then
                 log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT})"
@@ -970,6 +989,98 @@ def own_run_excludes(job: dict) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+# ----- 🚫 "Skip these": what a sync job leaves alone -----
+def skip_patterns(job: dict) -> list[str]:
+    """The job's "Skip these" lines as filter patterns (rclone and rsync read them the same way). A line is a name
+    or a path in the synced folder ("node_modules", "/Videos/raw"), or a pattern ("*.iso"); "  # why" after it is a
+    note. A plain name or path means that file or folder and everything in it; a leading / means from the top."""
+    out = []
+    for line in job.get("skip") or []:
+        pat = re.split(r"(?:^|\s)#", str(line), maxsplit=1)[0].strip()
+        if not pat:
+            continue
+        if any(c in pat for c in "*?[{"):
+            out.append(pat)
+        else:
+            pat = pat.rstrip("/") or "/"
+            out += [pat, pat + "/**"]
+    return list(dict.fromkeys(out))
+
+
+def skip_problem(lines: list[str]) -> str | None:
+    """A "Skip these" line that would leave out everything (or can't be a pattern) — refused with the reason."""
+    for line in lines:
+        pat = re.split(r"(?:^|\s)#", line, maxsplit=1)[0].strip()
+        if pat in ("/", "*", "**", "/*", "/**", "./", "."):
+            return f"'{pat}' would skip everything in the job — name the folders or patterns to leave out instead."
+        if re.match(r"^(!|[+-][ _,])", pat) or pat in ("+", "-"):
+            return (f"'{pat}': a line can't start with '+ ', '- ' or '!' (rsync would read it as a rule, not a "
+                    "name — '+ ' would stop skipping, '!' would drop the protections). Write just the name or pattern.")
+        if '"' in pat or "\n" in pat:
+            return f"'{pat}': a skip pattern can't contain a double quote."
+        if pat.startswith("/") and ".." in pat.split("/"):
+            return f"'{pat}': use a path inside the synced folder (no '..')."
+    return None
+
+
+def net_mounts_inside(folder: str) -> list[tuple[str, str]]:
+    """Network / cloud drives mounted inside a local folder right now: (mount point, type). The same list of drive
+    types the generated scripts use (NET_MOUNTS_BASH)."""
+    m = re.search(r'case "\$T" in\s*(.*?)\) ;;', NET_MOUNTS_BASH, re.S)
+    types = [x.strip() for x in (m.group(1) if m else "").replace("\\\n", "").split("|") if x.strip()]
+    root = os.path.realpath(os.path.expanduser(folder)).rstrip("/")
+    out = []
+    try:
+        lines = Path("/proc/mounts").read_text().splitlines()
+    except OSError:
+        return out
+    for ln in lines:
+        f = ln.split()
+        if len(f) < 3:
+            continue
+        mnt = re.sub(r"\\([0-7]{3})", lambda x: chr(int(x.group(1), 8)), f[1])
+        if mnt.startswith(root + "/") and any(fnmatch.fnmatch(f[2], t) for t in types):
+            out.append((mnt, f[2]))
+    return sorted(set(out))
+
+
+def suggest_skips(state: dict, job: dict) -> list[str]:
+    """For a new sync job: what to leave out of its folder, each with the reason — network / cloud drives mounted
+    in it (and backupmanager's own mount points there), folders another sync job already syncs, caches and the
+    trash. Only suggestions: they go into the form's list, where you can delete any of them."""
+    out: list[str] = []
+    sides = [s for s in [job.get("source", ""), *sync_dests(job)] if s and not is_remote_location(s)
+             and not is_ssh_location(s)]
+    for side in sides:
+        root = os.path.realpath(os.path.expanduser(side)).rstrip("/")
+        rel = lambda p: "/" + os.path.relpath(os.path.realpath(os.path.expanduser(p)), root) + "/"
+        inside = lambda p: os.path.realpath(os.path.expanduser(p)).startswith(root + "/")
+        for mnt, typ in net_mounts_inside(root):
+            out.append(f"{rel(mnt)}   # a {typ} drive mounted here (left out at every run anyway)")
+        for mj in state.get("mounts", []):
+            mp = mj.get("mountpoint") or mj.get("mount_point") or ""
+            if mp and inside(mp):
+                out.append(f"{rel(mp)}   # where the cloud drive '{mj.get('remote') or mj.get('name') or mp}' is mounted")
+        for other in state.get("syncs", []):
+            if other.get("id") == job.get("id"):
+                continue
+            for loc in [other.get("source", ""), *sync_dests(other)]:
+                if loc and not is_remote_location(loc) and not is_ssh_location(loc) and inside(loc):
+                    out.append(f"{rel(loc)}   # synced by your job '{other.get('label') or other.get('id')}'")
+        for sub, why in ((".cache", "programs' caches — they rebuild them"),
+                         (".local/share/Trash", "your trash"),
+                         (".thumbnails", "picture previews — rebuilt"), ("node_modules", "rebuilt by npm")):
+            if os.path.isdir(os.path.join(root, sub)):
+                out.append(f"/{sub}/   # {why}")
+    seen, uniq = set(), []
+    for line in out:
+        key = line.split("#", 1)[0].strip()
+        if key not in seen:
+            seen.add(key)
+            uniq.append(line)
+    return uniq
+
+
 def watch_exclude_regex(job: dict) -> str:
     """What the real-time watcher ignores: the markers, and the job's own logs, status, locks and state (a job
     watching a folder that holds them — your home folder, say — would otherwise set itself off again and again)."""
@@ -1036,6 +1147,8 @@ def render_sync_script(state: dict, job: dict) -> str:
                                          job.get("label") or job["id"])),
         "WATCH_EXCLUDE": watch_exclude_regex(job),
         "OWN_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in own_run_excludes(job)),
+        "SKIP_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in skip_patterns(job)),
+        "NET_MOUNTS_FN": NET_MOUNTS_BASH.strip(),
         "OWNER_FN": (outbox_bash("sync", job["id"], "rsync job" if job.get("tool") == "rsync" else "Sync job",
                                  job.get("label") or job["id"]) if root else ":"),
         # (root's own schedule: the run-as-you branch is never taken — your home folder isn't written into it)
@@ -1047,7 +1160,7 @@ def render_sync_script(state: dict, job: dict) -> str:
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
-        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL",
+        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN",
                                   "WEBHOOK", "EXTRAS") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out

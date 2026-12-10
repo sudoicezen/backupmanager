@@ -4692,6 +4692,141 @@ def test_review11_rclone_sensitive_settings_off_argv(tmp_path, monkeypatch):
         assert val in text and f"[r-{backend}]" in text, backend
 
 
+def test_sync_skip_list_never_copies_never_deletes(tmp_path):
+    """Core feature (2026.12.10.123): a sync job's "Skip these" list — what's skipped is never copied and, already on
+    the other side, never deleted (checked with the real rclone and rsync, mirror and copy). Jobs without a list keep
+    the same two-way filter signature as before (no baseline rebuild after the update); network / cloud drives
+    mounted inside a local side are left out at run time."""
+    import shutil
+    import subprocess
+    import pytest
+    job = {"id": "sk", "source": str(tmp_path / "a"), "dest": str(tmp_path / "b"), "mode": "oneway",
+           "trigger": "manual", "skip": ["node_modules   # rebuilt by npm", "/Videos/raw/", "*.iso", "# a note"]}
+    st = {"syncs": [job], "mounts": []}
+    assert BM.apply_sync_job(st, job)[0]
+    sh = BM.sync_script_path(st, job).read_text()
+    line = next(ln for ln in sh.splitlines() if ln.startswith("SKIP_EXCL=("))
+    line = line.rsplit(")   #", 1)[0] + ")"                          # (without its comment)
+    pats = subprocess.run(["bash", "-c", line + '; printf "%s\\n" "${SKIP_EXCL[@]}"'], capture_output=True,
+                          text=True).stdout.split("\n")
+    assert pats[:2] == ["--exclude", "node_modules"] and "/Videos/raw/**" in pats and "*.iso" in pats
+    assert '"${SKIP_EXCL[@]}"' in sh and "bm_net_mounts" in sh and '"${NETX[@]}"' in sh
+    assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
+    args = [x for x in pats if x]
+
+    def tree():
+        for d in ("a", "b"):
+            shutil.rmtree(tmp_path / d, ignore_errors=True)
+        for rel in ("keep.txt", "node_modules/x.js", "Videos/raw/clip.mov", "Videos/cut.mp4", "disk.iso",
+                    "sub/node_modules/y.js"):
+            (tmp_path / "a" / rel).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / "a" / rel).write_text(rel)
+        for rel in ("node_modules/theirs.js", "Videos/raw/old.mov", "old.iso", "gone.txt"):   # only on the other side
+            (tmp_path / "b" / rel).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / "b" / rel).write_text(rel)
+
+    def check(mirror: bool):
+        b = tmp_path / "b"
+        assert (b / "keep.txt").exists() and (b / "Videos/cut.mp4").exists()
+        for rel in ("node_modules/x.js", "Videos/raw/clip.mov", "disk.iso", "sub/node_modules/y.js"):
+            assert not (b / rel).exists(), rel                    # skipped: not copied
+        for rel in ("node_modules/theirs.js", "Videos/raw/old.mov", "old.iso"):
+            assert (b / rel).exists(), rel                        # skipped on the other side: not deleted
+        assert (b / "gone.txt").exists() != mirror                # (a mirror still deletes what isn't skipped)
+
+    ran = 0
+    rclone = shutil.which("rclone")
+    if rclone:
+        for verb in ("sync", "copy"):
+            tree()
+            r = subprocess.run([rclone, verb, str(tmp_path / "a"), str(tmp_path / "b"), *args],
+                               capture_output=True, text=True, timeout=60, env={**BM.os.environ, "RCLONE_CONFIG": "/dev/null"})
+            assert r.returncode == 0, r.stderr
+            check(verb == "sync")
+            ran += 1
+    rsync = shutil.which("rsync")
+    if rsync:
+        for mirror in (True, False):
+            tree()
+            r = subprocess.run([rsync, "-a", *(["--delete"] if mirror else []), *args,
+                                f"{tmp_path / 'a'}/", f"{tmp_path / 'b'}/"], capture_output=True, text=True, timeout=60)
+            assert r.returncode == 0, r.stderr
+            check(mirror)
+            ran += 1
+    if not ran:
+        pytest.skip("neither rclone nor rsync is installed")
+    # a job without a list: the two-way filter signature is the one it had before
+    sig = 'OWN_EXCL=(--exclude "/x/**"); SKIP_EXCL=(); FILTER_SIG=""; (( ${#OWN_EXCL[@]} + ${#SKIP_EXCL[@]} > 0 )) && ' \
+          'FILTER_SIG=$(printf "%s\\n" "${OWN_EXCL[@]}" "${SKIP_EXCL[@]}" | md5sum | cut -c1-12); echo "$FILTER_SIG"'
+    old = 'OWN_EXCL=(--exclude "/x/**"); FILTER_SIG=$(printf "%s\\n" "${OWN_EXCL[@]}" | md5sum | cut -c1-12); echo "$FILTER_SIG"'
+    assert subprocess.run(["bash", "-c", sig], capture_output=True, text=True).stdout == \
+        subprocess.run(["bash", "-c", old], capture_output=True, text=True).stdout
+    # refused: a line that would skip everything; suggestions carry their reasons
+    assert BM.skip_problem(["*"]) and BM.skip_problem(["/a/../b"]) and not BM.skip_problem(["/Videos/raw", "*.iso"])
+    # review: rsync reads "+ x" as an include and "!" as "forget every exclude" — refused (a mirror could delete)
+    for bad in ("+ *", "!", "- cache", "+_x", "-,s x"):
+        assert BM.skip_problem([bad]), bad
+    assert not BM.skip_problem(["-notes.txt", "+plus"])          # (a name that only starts with - or +)
+    # the job's own protections come before the list; drives mounted inside count in the two-way signature
+    assert sh.index('"${NETX[@]}"') < sh.index('"${SKIP_EXCL[@]}"\n')
+    assert '"${SKIP_EXCL[@]}" "${NETX[@]}" | md5sum' in sh
+    home = tmp_path / "h"
+    (home / ".cache").mkdir(parents=True)
+    (home / "Sync").mkdir()
+    other = {"id": "o", "label": "Phone photos", "source": str(home / "Sync"), "dest": "gd:p", "mode": "copy"}
+    sug = BM.suggest_skips({"syncs": [other], "mounts": []}, {"id": "new", "source": str(home), "dest": "gd:h"})
+    assert any(s.startswith("/.cache/") and "#" in s for s in sug)
+    assert any(s.startswith("/Sync/") and "Phone photos" in s for s in sug)
+    # two syncs of the same folder are only offered as one when they skip the same things
+    a = {"id": "a", "source": "/d", "dest": "/x", "mode": "copy", "skip": ["*.iso"]}
+    b = {"id": "b", "source": "/d", "dest": "/y", "mode": "copy"}
+    assert not BM.sync_merge_candidates({"syncs": [a, b]})
+    assert BM.sync_merge_candidates({"syncs": [a, {**b, "skip": ["*.iso   # same"]}]})
+
+
+async def test_sync_form_skip_list(bm, tmp_path):
+    """The sync job form's "Skip these" box: a new job's list fills with suggestions (and their reasons) when its
+    folder is picked, follows a different folder until you edit it, and is saved with the job; a line that would
+    skip everything is refused."""
+    home = tmp_path / "h"
+    (home / ".cache").mkdir(parents=True)
+    other = tmp_path / "o"
+    (other / ".local" / "share" / "Trash").mkdir(parents=True)
+    app = bm.BackupManagerApp()
+    got = []
+    async with app.run_test(size=(200, 70)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.push_screen(bm.SyncJobModal(None, remotes=[]), got.append)
+        await pilot.pause(0.3)
+        m = app.screen
+        m.query_one("#s-src-path", bm.Input).value = str(home)
+        await pilot.pause(0.3)
+        area = m.query_one("#s-skip", bm.TextArea)
+        assert "/.cache/" in area.text and "#" in area.text
+        m.query_one("#s-src-path", bm.Input).value = str(other)          # another folder: the list follows
+        await pilot.pause(0.3)
+        assert "/.cache/" not in area.text and "/.local/share/Trash/" in area.text
+        area.text += "\n*.iso   # mine"                                    # your own line
+        m.query_one("#s-skip-suggest", bm.Button).press()                  # (review: Suggest, then a new folder)
+        await pilot.pause(0.3)
+        m.query_one("#s-src-path", bm.Input).value = str(home)
+        await pilot.pause(0.3)
+        assert "*.iso   # mine" in area.text and "/.cache/" in area.text   # yours kept, suggestions follow
+        assert "Trash" not in area.text
+        m.query_one("#s-dst-path", bm.Input).value = str(tmp_path / "dst")
+        area.text += "\n*"
+        m.query_one("#save", bm.Button).press()
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, bm.SyncJobModal) and not got           # '*' refused
+        area.text = "\n".join(ln for ln in area.text.splitlines() if ln.strip() != "*")
+        m.query_one("#save", bm.Button).press()
+        await pilot.pause(0.5)
+        await close_popups(app, pilot)
+    res = next((r for r in got if r), None)
+    assert res and "*.iso   # mine" in res["skip"] and any(".cache" in s for s in res["skip"])
+
+
 def test_review11_secrets_group():
     """Review 11 #7A/#19/#20: secret files go under 🔒 passwords in config backups (never the private run files);
     passwords holding @ or spaces are hidden everywhere; redactor gaps closed without eating normal text."""

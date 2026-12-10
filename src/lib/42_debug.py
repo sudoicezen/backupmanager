@@ -740,6 +740,8 @@ def sync_merge_candidates(state: dict) -> list[dict]:
                 continue
             if {_norm_loc(d) for d in sync_dests(a)} & {_norm_loc(d) for d in sync_dests(b)}:
                 continue
+            if sorted(skip_patterns(a)) != sorted(skip_patterns(b)):
+                continue        # they leave out different things: one job would change what the other copies
             out.append({"a": a, "b": b, "same_trigger": (a.get("trigger"), a.get("schedule")) ==
                         (b.get("trigger"), b.get("schedule"))})
     return out

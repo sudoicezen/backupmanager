@@ -488,6 +488,32 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.123
+
+- **Sync jobs have a "Skip these" list** (in the job's editor): one line per name (`node_modules`), path from the
+  top of the folder (`/Videos/raw`) or pattern (`*.iso`), with an optional `# note`. Whatever is skipped is left
+  alone on **both** sides: never copied, and never deleted on the other side. This was tested with the real
+  rclone and rsync, for mirrors and for copies.
+- **New jobs suggest what to skip, each with its reason:** drives mounted inside the folder, folders another sync
+  job already handles, caches and the trash. The list follows the folder you pick until you edit it. Nothing is
+  skipped without being shown, and you can delete any line. A line that would skip everything (`*`, `/`) is
+  refused.
+- **Network and cloud drives mounted inside a synced folder are now always left out, at every run, and the log
+  says so.** *Why this matters:* a mirror of your home folder would have deleted files on a cloud drive mounted
+  inside it (they aren't in the source). A two-way sync would have copied the whole cloud drive, and if the drive
+  dropped, its empty folder looked like everything had been deleted. Backups got this protection in .113.
+- **Existing jobs:** nothing changes until you edit them. A job without a list keeps exactly the same two-way
+  check value as before, so no baseline rebuild after the update. Two syncs of the same folder are only offered
+  to be merged when they skip the same things.
+- From review: a skip line can't start with `+ `, `- ` or `!`. rsync reads those as rules (`+ ` stops skipping, `!`
+  forgets every exclude, including the protection for mounted drives), so in a mirror they could have deleted
+  files. Drives mounted inside count toward a two-way job's check value, so the safe baseline rebuild can step in
+  when one appears; without that, the job could get stuck failing. Removing a line from a mirror's list warns that
+  the mirror will now delete those files' copies on Path 2. Lines you typed are kept when the suggestions follow
+  a new folder.
+- *Why being backed up doesn't mean skipped from a sync:* sync and backup do different jobs, and you usually want
+  a folder like Documents both synced and backed up.
+
 ### 2026.12.10.122
 
 - **Menus, step 3: long menus are grouped.** A backup job's own menu (restic, Borg, Kopia, tar: about 25
@@ -565,19 +591,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
 - Fixes for .118's firewall module (found in review): after you install a module from its page, the page shows its
   buttons straight away, instead of the install note until you left and came back. Toolbar rows that the
   ≡ Actions menu had emptied no longer come back as blank space.
-
-### 2026.12.10.118
-
-- **The firewall page is now an optional module** (the first step in moving the extras out of the main file).
-  Its code lives in `modules/firewall.py`, downloaded only when you turn the 🔥 Firewall plugin on, and checked
-  against this version's fingerprint before it runs. The main file is about 1,000 lines smaller.
-- **If you use the firewall page:** after this update it shows a "📦 Install the Firewall module" button. One
-  press downloads it, and the page works as before. Your firewall rules themselves never depended on
-  backupmanager. A change already counting down to its automatic undo still undoes itself, because that undo
-  runs on its own.
-- *Why this and not deleting it:* the firewall helper protects you while you open ports for sharing or SSH, so it
-  stays available. But most people never need it, and it shouldn't be in the code everyone runs. Sharing pages
-  still open their own ports without the module: those few helpers stay in the main file.
 <!-- recent-changes:end -->
 
 ## License

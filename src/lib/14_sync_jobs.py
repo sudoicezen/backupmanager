@@ -553,8 +553,11 @@ case "$1" in
             while IFS= read -r L; do [[ -n "$L" ]] && log_msg "  $L"; done <<<"$PRE_OUT"
             if (( PRE_RC != 0 )); then
                 if [[ -f "${PRE_HOOK%.sh}.strict" ]]; then
-                    log_msg "SKIPPED - a pre-sync step failed"
+                    log_msg "ERROR: SKIPPED - a pre-sync step failed"
                     set_status skipped 0 "a pre-sync step failed"
+                    ckin fail
+                    send_discord_error "$SOURCE" "${DESTS[*]}" "pre-sync step" "$PRE_RC" \
+                        "$LOG_DIR/sync-$(date +%Y-%m-%d).log"
                     exit 1
                 fi
                 log_msg "WARNING: a pre-sync step failed - syncing anyway"

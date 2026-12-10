@@ -170,6 +170,11 @@
                 stale.append((mid, need))      # this version expects newer plugin files: fetch them quietly
             else:
                 self._module_activate(mid, quiet=True)
+        if stale and running_is_older():
+            self.notify("This is an older copy of backupmanager than the one your timers run — its plugin files "
+                        "weren't fetched (they'd replace the newer ones). Open the newer copy.", severity="warning",
+                        timeout=15)
+            stale = []
         if stale:
             def work() -> None:
                 for mid, need in stale:
@@ -184,6 +189,7 @@
 
     def _module_activate(self, mid: str, quiet: bool = False) -> bool:
         info = MODULE_INDEX[mid]
+        module_keep_copy(mid)
         if info.get("kind") == "namespace":
             ok, why = load_namespace_module(mid)
             if not ok:

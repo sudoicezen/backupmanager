@@ -186,6 +186,44 @@ def is_usb_drive(d: dict) -> bool:
     return d.get("type") == "disk" and (d.get("tran") or "").lower() == "usb"
 
 
+_POOLS = {"at": 0.0, "names": set()}
+
+
+def imported_zfs_pools() -> set[str]:
+    """Names of the ZFS pools in use on this computer (cached a few seconds; empty without ZFS)."""
+    if time.time() - _POOLS["at"] > 10:
+        rc, out = _run_quiet(["zpool", "list", "-H", "-o", "name"], timeout=10) if shutil.which("zpool") else (1, "")
+        names = set(out.split()) if rc == 0 else set()
+        with contextlib.suppress(OSError):   # (also without zpool's rights: the kernel lists imported pools)
+            names |= {p.name for p in Path("/proc/spl/kstat/zfs").iterdir() if p.is_dir()}
+        _POOLS.update(at=time.time(), names=names)
+    return _POOLS["names"]
+
+
+def member_guard(dev: dict, family: list[str], by_path: dict) -> tuple[str | None, str | None]:
+    """(hard block, overridable warning) for a device that's part of something bigger: a disk of a ZFS pool in
+    use is never erased (it would break that pool); one of a pool not imported here, software RAID, LVM or an
+    encrypted volume needs the override."""
+    for k in family:   # (first the whole family: a pool in use behind LUKS / next to RAID still blocks)
+        x = by_path.get(k) or {}
+        label = x.get("label") or ""
+        if x.get("fstype") == "zfs_member" and label and label in imported_zfs_pools():
+            return (f"{k} is a disk of the ZFS pool '{label}', which is in use. Erasing it would break that "
+                    "pool — take it out of the pool first (zpool detach / replace)."), None
+    for k in family:
+        x = by_path.get(k) or {}
+        fs, label = x.get("fstype") or "", x.get("label") or ""
+        if fs == "zfs_member":
+            return None, f"{k} was part of a ZFS pool{' (' + label + ')' if label else ''} that isn't imported here"
+        if fs == "linux_raid_member":
+            return None, f"{k} is part of a software RAID (mdraid){' ' + label if label else ''}"
+        if fs == "LVM2_member":
+            return None, f"{k} is an LVM physical volume"
+        if fs == "crypto_LUKS" and x.get("children"):
+            return None, f"{k} is an encrypted (LUKS) volume that is open right now"
+    return None, None
+
+
 def device_guard(dev: dict, devices: list[dict], protected: dict[str, str]) -> tuple[str | None, str | None]:
     """(hard block, overridable warning) for a destructive action on dev: a mounted device (or one with a
     mounted partition) can't be changed at all; one holding the system or a home folder needs an override."""
@@ -197,6 +235,9 @@ def device_guard(dev: dict, devices: list[dict], protected: dict[str, str]) -> t
             if c not in family:
                 family.append(c)
         i += 1
+    block, _w = member_guard(dev, family, by_path)
+    if block:
+        return block, None
     for k in family:
         why = protected.get(k)
         if why:
@@ -206,7 +247,7 @@ def device_guard(dev: dict, devices: list[dict], protected: dict[str, str]) -> t
         mps = [m for m in (by_path.get(k) or {}).get("mounts", []) if m]
         if mps:
             return f"{k} is in use ({', '.join(mps)}). Unmount it first (fstab page → ⏏ Unmount).", None
-    return None, None
+    return member_guard(dev, family, by_path)
 
 
 def path_guard(path: str) -> str | None:

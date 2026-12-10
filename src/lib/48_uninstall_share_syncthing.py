@@ -4,7 +4,7 @@
 _OUR_UNIT_GLOBS = ("restic-backup-*", "borg-backup-*", "kopia-backup-*", "tar-backup-*", "backupmanager-*",
                    "rclone-mount-*", "rclone-sync-*", "rclone-bisync-*", "rsync-sync-*")
 _OUR_SCRIPT_GLOBS = ("restic-backup-*.sh", "borg-backup-*.sh", "kopia-backup-*.sh", "tar-backup-*.sh",
-                     "backupmanager-*.sh", "*.pre.sh", "*.limits.sh")
+                     "backupmanager-*.sh")   # (hooks live in the settings folder — your own *.pre.sh here stay)
 
 
 def _whole_blocks(txt: str, begin: str, end: str) -> bool:

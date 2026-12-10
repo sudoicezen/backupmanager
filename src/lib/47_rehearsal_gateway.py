@@ -300,7 +300,9 @@ def dr_stage(folder: Path) -> int:
                                              os.path.realpath(tree), str(got.parent), got.name,
                                              os.path.realpath(restore)]).returncode
                         if rc:
-                            notes.append(f"⚠️ {p}: not moved — a link on the way leads out of the rehearsal's folder")
+                            notes.append(f"⚠️ {p}: not moved — " + (
+                                "a link on the way leads out of the rehearsal's folder" if rc == 3 else
+                                f"the move failed (code {rc}: a folder already there, or sudo needs a password)"))
         big = [it for it in items if it["action"] == "share"]
         if big:
             mp = mnt / f"src{si}"

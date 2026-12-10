@@ -1208,6 +1208,22 @@ def cfgbak_dest_label(d: dict) -> str:
     return d["folder"] if d["source"] == LOCAL_SOURCE else source_location(d["source"], d["folder"])
 
 
+def script_version(data: bytes) -> str:
+    """The APP_VERSION a copy of backupmanager.py says it is ("" if it can't be read)."""
+    m = re.search(rb'^APP_VERSION = "([0-9.]+)"', data[:200_000], re.M)
+    return m.group(1).decode() if m else ""
+
+
+def running_is_older() -> bool:
+    """Is this an older copy than the one the timers run (an old download or .bak opened)? Then it mustn't
+    replace their script or fetch its (older) module files over theirs."""
+    try:
+        have = script_version(CFGBAK_JOB_BIN.read_bytes()) if CFGBAK_JOB_BIN.exists() else ""
+    except OSError:
+        return False
+    return bool(have) and version_tuple(have) > version_tuple(APP_VERSION)
+
+
 def install_job_script_copy(data: bytes | None = None) -> tuple[bool, str]:
     """Keep a copy of this script where the scheduled jobs expect it (the downloaded copy may move). data: a new
     version just installed (an update), else the running script."""
@@ -1217,6 +1233,9 @@ def install_job_script_copy(data: bytes | None = None) -> tuple[bool, str]:
         CFGBAK_JOB_BIN.parent.mkdir(parents=True, exist_ok=True)
         if CFGBAK_JOB_BIN.exists() and CFGBAK_JOB_BIN.read_bytes() == data:
             return True, ""
+        have = script_version(CFGBAK_JOB_BIN.read_bytes()) if CFGBAK_JOB_BIN.exists() else ""
+        if have and version_tuple(have) > version_tuple(script_version(data) or APP_VERSION):
+            return True, f"kept the newer {have} the timers use"   # (an older copy was opened)
         tmp = CFGBAK_JOB_BIN.with_suffix(".tmp")
         tmp.write_bytes(data)
         tmp.chmod(0o700)

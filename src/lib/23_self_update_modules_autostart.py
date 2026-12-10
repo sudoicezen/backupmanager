@@ -52,12 +52,12 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "dac4f4843de31dd46f3630082482233a9375ce625b74171e1e44da4fef9c2392", "requires": [], "view": "",
+              "sha256": "d8016b86a34b38213d00c2aa63ebf9db07695ade84cf28f760fcb0b98062f6bd", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "264dfeda469e90965ad9eaca5c1328700ef187caa718f5a5c6651eca20aee778", "requires": [],
+                  "sha256": "ba3e5f8424f3402cc068f8651ae952c6957c5994f0109ab22b43eb34e71b9b1b", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
@@ -91,6 +91,25 @@ def module_file(mid: str) -> tuple[Path | None, str]:
         except OSError:
             continue
     return None, seen_bad
+
+
+def module_keep_copy(mid: str) -> None:
+    """A verified module found next to the script (a git checkout's modules/) is also copied into MODULES_DIR —
+    the scheduled jobs run ~/.config/backupmanager/bin/backupmanager.py, which only looks there. Never raises."""
+    f, _bad = module_file(mid)
+    dest = MODULES_DIR / MODULE_INDEX[mid]["file"]
+    if not f or f == dest or running_is_older():   # (an older copy never replaces the timers' newer modules)
+        return
+    try:
+        MODULES_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".part")
+        tmp.write_bytes(f.read_bytes())
+        if _sha256_bytes(tmp.read_bytes()) != MODULE_INDEX[mid]["sha256"]:
+            tmp.unlink()
+            return
+        os.replace(tmp, dest)
+    except OSError:
+        pass
 
 
 def module_state(state: dict, mid: str) -> str:

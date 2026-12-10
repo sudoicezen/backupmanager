@@ -62,6 +62,10 @@ to run or restore their backups.
 
 ## Rules the owner set (keep them)
 
+- **Core logic: the user's security and data come first — above features, convenience and speed.** When a
+  choice trades safety of their data or secrets against anything else, safety wins: a feature that can lose data
+  or leak a secret is fixed or held back before anything new is added. This doesn't mean blocking people: they
+  keep control through clear warnings, a safe default and a typed confirmation (see Destructive actions below).
 - **No personal information** anywhere in code, tests, docs or commits: no real names, usernames, home paths,
   hostnames or domains. Use generic ones (the demo uses user `alex`, host `homeserver`).
 - **Never embed secrets** (repository passwords, webhook URLs, tokens) in files.

@@ -987,6 +987,57 @@ def _textual_version() -> str:
         return "unknown"
 
 
+# 🐧 Compatibility — the 10 distros you'll most often meet. Status: tested (CI + the project's test machine),
+# supported (meets every requirement, package names kept up to date, not tested on every release), extra step
+# (works after one thing you do once), no (missing what the app is built on). Keep README "Compatibility" in step:
+# tests check it.
+COMPAT_NEEDS = ("Python 3.10 or newer · systemd (timers, user services, systemd-run) · util-linux (setpriv, lsblk) · "
+                "sudo. Two-way sync needs rclone 1.66+, repository repair restic 0.16+ (the app offers newer "
+                "versions when the distro's are older). Kernel: no minimum of its own — any kernel these releases "
+                "ship. ZFS needs an OpenZFS build that matches your kernel (rolling distros can run ahead of it).")
+COMPAT_DISTROS: list[tuple[str, str, str, str]] = [
+    # (distro, releases, status, notes)
+    ("Ubuntu", "22.04, 24.04, 26.04 LTS", "tested on 24.04",
+     "the packaged rclone is older than 1.66 on 22.04 and 24.04 (restic 0.12 on 22.04): the app offers the "
+     "official newer builds"),
+    ("Debian", "12 (bookworm), 13 (trixie)", "supported",
+     "12's rclone (1.60) and restic (0.14) are older: the app offers newer builds. ZFS from contrib (zfs-dkms)"),
+    ("Linux Mint", "21.x, 22.x", "supported", "as its Ubuntu base (22.04 / 24.04)"),
+    ("Fedora", "the two current releases", "supported",
+     "new kernels can arrive before OpenZFS supports them — wait before rebooting a ZFS machine"),
+    ("RHEL / Rocky / AlmaLinux", "9, 10", "9: extra step · 10: supported",
+     "9 ships Python 3.9: `sudo dnf install python3.12`, then run the app with `python3.12`. EPEL is enabled "
+     "for you"),
+    ("Arch / Manjaro / EndeavourOS", "rolling", "supported",
+     "ZFS from the AUR (zfs-dkms); Kopia as kopia-bin"),
+    ("openSUSE", "Leap 15.6, Leap 16.0, Tumbleweed", "15.6: extra step · 16.0 / Tumbleweed: supported",
+     "15.6 ships Python 3.6: `sudo zypper install python311`, run with `python3.11`. Package names are "
+     "best-effort"),
+    ("Pop!_OS", "22.04, 24.04", "supported", "as its Ubuntu base"),
+    ("Raspberry Pi OS (64-bit)", "Debian 12 / 13 based", "supported",
+     "Borg/Kopia compression is slower on a Pi; ZFS needs 4 GB+ RAM"),
+    ("Zorin OS", "17, 18", "tested on 18.1", "as its Ubuntu base (22.04 / 24.04)"),
+]
+COMPAT_NOT = ("Not supported: distros without systemd (Alpine, Void, Gentoo with OpenRC, Devuan, antiX), WSL without "
+              "systemd (WSL 2 with systemd turned on works), macOS and the BSDs.")
+
+
+def compat_markdown(here: bool = True) -> str:
+    """The compatibility list as Markdown; here: say which line is this computer."""
+    lines = ["| Distro | Releases | Status | Notes |", "|---|---|---|---|"]
+    lines += [f"| {d} | {r} | {s} | {n} |" for d, r, s, n in COMPAT_DISTROS]
+    out = [COMPAT_NEEDS, "", *lines, "", COMPAT_NOT]
+    if here:
+        info = os_release()
+        fam = distro_family(info)
+        py_ok = sys.version_info >= (3, 10)
+        sd = os.path.isdir("/run/systemd/system")
+        out = [f"**This computer:** {distro_name()} ({DISTRO_FAMILY_LABELS.get(fam, fam)}) · Python "
+               f"{'.'.join(map(str, sys.version_info[:2]))} {'✅' if py_ok else '❌'} · systemd "
+               f"{'✅' if sd else '❌ — timers and services won’t work'}", "", *out]
+    return "\n".join(out)
+
+
 def about_markdown() -> str:
     py = ".".join(str(x) for x in sys.version_info[:3])
     lines = [
@@ -1003,6 +1054,10 @@ def about_markdown() -> str:
         f"- **Settings & jobs:** `{CONFIG_DIR}`",
         f"- **Generated scripts:** `{SCRIPTS_DIR}`  ·  **Logs:** `{SCRIPTS_DIR / 'logs'}`",
         f"- **systemd user units:** `{SYSTEMD_USER_DIR}`",
+        "",
+        "## Compatibility",
+        "",
+        compat_markdown(),
         "",
         "## License",
         "",

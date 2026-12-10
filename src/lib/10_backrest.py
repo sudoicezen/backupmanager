@@ -443,7 +443,7 @@ echo "=== $(date) - backing up {where} (Backrest plan {job['plan_id']}) ==="
 {pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh'))).replace('log_line "', 'echo "$(date): ')}
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
 FAILED=0; WARNED=0
-RES=$(mktemp)   # one line per destination for the alert (bm-dest-results)
+RESD=$(mktemp -d) || exit 1; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert
 for D in $(seq 0 $((NDEST - 1))); do
   (   # each destination in its own subshell: one repository's settings never leak into the next
     use_dest "$D"
@@ -492,7 +492,7 @@ for D in $(seq 0 $((NDEST - 1))); do
   )
   case $? in 1) FAILED=$((FAILED + 1)) ;; 3) WARNED=1 ;; esac
 done
-ALL=$(cat "$RES"); rm -f "$RES" "$RES".d*
+ALL=$(cat "$RES"); rm -rf -- "$RESD"
 [ -n "$DRY" ] && exit 0
 if [ $FAILED -gt 0 ]; then
     echo "!!! $FAILED of $NDEST destination(s) failed"

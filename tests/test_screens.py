@@ -4669,3 +4669,66 @@ def test_review11_lockouts_and_root_moves(tmp_path, monkeypatch):
     assert BM.ufw_rule_lets_client("ufw allow from 10.0.0.0/8 to any port 22", "10.1.2.3")
     src = inspect.getsource(BM.BackupManagerApp)
     assert src.count("self._in_background(lambda: ssh_host_problem(h)") >= 2
+
+
+def test_review11_step5_rest(tmp_path, monkeypatch):
+    """.110: ZFS pool members are never erased silently; Disks-page erases need the typed name; uninstall leaves
+    your own hooks; smartctl's own errors aren't a failing disk; a strict pre-sync failure alerts; Backrest result
+    files in a private folder; a not-yet-made destination gets the same marker id in every job; an older copy never
+    replaces the timers' newer one; README and About carry the same compatibility list."""
+    import inspect
+    import subprocess
+    monkeypatch.setattr(BM, "imported_zfs_pools", lambda: {"tank"})
+    rows = [{"path": "/dev/sdb", "children": ["/dev/sdb1"], "mounts": [], "fstype": "", "label": ""},
+            {"path": "/dev/sdb1", "children": [], "mounts": [], "fstype": "zfs_member", "label": "tank"},
+            {"path": "/dev/sdc", "children": [], "mounts": [], "fstype": "zfs_member", "label": "old"},
+            {"path": "/dev/sdd", "children": [], "mounts": [], "fstype": "linux_raid_member", "label": ""}]
+    block, _w = BM.device_guard(rows[0], rows, {})
+    assert block and "tank" in block
+    assert BM.device_guard(rows[2], rows, {})[1] and BM.device_guard(rows[3], rows, {})[1]
+    assert inspect.signature(BM.BackupManagerApp._disk_guarded).parameters["typed"].default is True
+    assert not any(g.endswith((".pre.sh", ".limits.sh")) for g in BM._OUR_SCRIPT_GLOBS)
+    dh = BM.disk_health_script({})
+    assert "HRC & 8" in dh and 'grep -qiE "FAILED|FAILING"' not in dh
+    assert subprocess.run(["bash", "-n", "-c", dh]).returncode == 0
+    # a not-yet-made destination: the same id in two jobs
+    d = str(tmp_path / "new-repo")
+    j1 = {"name": "a", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": d}
+    j2 = {"name": "b", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": d}
+    assert BM.ensure_job_crumbs("borg", j1)[d] == BM.ensure_job_crumbs("borg", j2)[d]
+    # an unplugged destination keeps the id the job already has (its drive still carries that crumb)
+    j3 = {"name": "c", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": str(tmp_path / "usb"),
+          "crumbs": [{"role": "destination", "path": str(tmp_path / "usb"), "id": "aaaa1111old"}]}
+    assert BM.ensure_job_crumbs("borg", j3)[str(tmp_path / "usb")] == "aaaa1111old"
+    # a pool in use behind an open LUKS volume, or next to a RAID partition, is still blocked
+    luks = [{"path": "/dev/sdx", "children": ["/dev/sdx1"], "mounts": [], "fstype": "", "label": ""},
+            {"path": "/dev/sdx1", "children": ["/dev/mapper/c"], "mounts": [], "fstype": "crypto_LUKS", "label": ""},
+            {"path": "/dev/mapper/c", "children": [], "mounts": [], "fstype": "zfs_member", "label": "tank"}]
+    assert (BM.device_guard(luks[0], luks, {})[0] or "").count("tank")
+    # an older copy never replaces the timers' newer script
+    BM.CFGBAK_JOB_BIN.parent.mkdir(parents=True, exist_ok=True)
+    BM.CFGBAK_JOB_BIN.write_text('APP_VERSION = "2099.01.01.1"\n')
+    ok, note = BM.install_job_script_copy(b'APP_VERSION = "2020.01.01.1"\n')
+    assert ok and "2099" in BM.CFGBAK_JOB_BIN.read_text() and BM.running_is_older()
+    BM.CFGBAK_JOB_BIN.unlink()
+    # compatibility: About and README agree
+    readme = (BM.Path(__file__).resolve().parents[1] / "README.md").read_text()
+    s = readme.index("<!-- compat:start -->") + len("<!-- compat:start -->")
+    assert readme[s:readme.index("<!-- compat:end -->")].strip() == BM.compat_markdown(here=False).strip(), \
+        "README's compatibility table is out of date — regenerate it from compat_markdown(here=False)"
+    assert "## Compatibility" in BM.about_markdown() and "This computer:" in BM.about_markdown()
+
+
+def test_review11_step4_review_fixes():
+    """.109 review: a LIMIT rule for other addresses and forwarding rules don't count as letting you in; added rules
+    without 'from' count for IPv6 too; a session through the tunnel itself is never 'kept direct'."""
+    lets = BM.ufw_rule_lets_client
+    assert not lets("[ 4] 22/tcp                     LIMIT IN    192.168.1.0/24", "203.0.113.9")
+    assert lets("[ 4] 22                         LIMIT IN    Anywhere", "203.0.113.9")
+    assert not lets("22/tcp                     ALLOW FWD   Anywhere", "203.0.113.9")
+    assert lets("ufw limit ssh", "2001:db8::5") and lets("ufw allow 22/tcp", "2001:db8::5")
+    assert not lets("ufw allow from 10.0.0.0/8 to any port 22 proto tcp", "2001:db8::5")
+    t = {"address": "10.8.0.2/24", "peers": [{"allowed_ips": "0.0.0.0/0, ::/0"}], "routing": {"mode": "full"}}
+    assert BM.wg_via_tunnel("10.8.0.3", t) and not BM.wg_via_tunnel("203.0.113.9", t)
+    assert not BM.wg_ssh_cut_off({"mode": "full"}, "10.8.0.3", t)
+    assert BM.wg_ssh_cut_off({"mode": "full"}, "203.0.113.9", t)

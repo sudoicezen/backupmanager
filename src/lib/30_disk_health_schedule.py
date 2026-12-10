@@ -103,8 +103,9 @@ STATE=/var/lib/backupmanager; mkdir -p "$STATE"
 MSG=()
 for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{{print $1}}'); do
     command -v smartctl >/dev/null || break
-    H=$(smartctl -H "$d" 2>/dev/null)
-    grep -qiE "FAILED|FAILING" <<< "$H" && MSG+=("❌ $d: SMART says the disk is failing — back it up and replace it")
+    smartctl -H "$d" >/dev/null 2>&1; HRC=$?
+    # (exit status bit 3 = "SMART status: disk failing"; bits 0-2 = smartctl couldn't ask — not the disk's fault)
+    (( HRC & 8 )) && MSG+=("❌ $d: SMART says the disk is failing — back it up and replace it")
     A=$(smartctl -A "$d" 2>/dev/null)
     for pair in "5:reallocated sectors" "187:uncorrectable errors" "197:pending sectors" "198:offline-uncorrectable sectors" "199:cable (CRC) errors"; do
         id=${{pair%%:*}}; what=${{pair#*:}}

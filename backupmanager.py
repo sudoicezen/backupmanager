@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.109"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.110"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -2346,6 +2346,44 @@ def is_usb_drive(d: dict) -> bool:
     return d.get("type") == "disk" and (d.get("tran") or "").lower() == "usb"
 
 
+_POOLS = {"at": 0.0, "names": set()}
+
+
+def imported_zfs_pools() -> set[str]:
+    """Names of the ZFS pools in use on this computer (cached a few seconds; empty without ZFS)."""
+    if time.time() - _POOLS["at"] > 10:
+        rc, out = _run_quiet(["zpool", "list", "-H", "-o", "name"], timeout=10) if shutil.which("zpool") else (1, "")
+        names = set(out.split()) if rc == 0 else set()
+        with contextlib.suppress(OSError):   # (also without zpool's rights: the kernel lists imported pools)
+            names |= {p.name for p in Path("/proc/spl/kstat/zfs").iterdir() if p.is_dir()}
+        _POOLS.update(at=time.time(), names=names)
+    return _POOLS["names"]
+
+
+def member_guard(dev: dict, family: list[str], by_path: dict) -> tuple[str | None, str | None]:
+    """(hard block, overridable warning) for a device that's part of something bigger: a disk of a ZFS pool in
+    use is never erased (it would break that pool); one of a pool not imported here, software RAID, LVM or an
+    encrypted volume needs the override."""
+    for k in family:   # (first the whole family: a pool in use behind LUKS / next to RAID still blocks)
+        x = by_path.get(k) or {}
+        label = x.get("label") or ""
+        if x.get("fstype") == "zfs_member" and label and label in imported_zfs_pools():
+            return (f"{k} is a disk of the ZFS pool '{label}', which is in use. Erasing it would break that "
+                    "pool — take it out of the pool first (zpool detach / replace)."), None
+    for k in family:
+        x = by_path.get(k) or {}
+        fs, label = x.get("fstype") or "", x.get("label") or ""
+        if fs == "zfs_member":
+            return None, f"{k} was part of a ZFS pool{' (' + label + ')' if label else ''} that isn't imported here"
+        if fs == "linux_raid_member":
+            return None, f"{k} is part of a software RAID (mdraid){' ' + label if label else ''}"
+        if fs == "LVM2_member":
+            return None, f"{k} is an LVM physical volume"
+        if fs == "crypto_LUKS" and x.get("children"):
+            return None, f"{k} is an encrypted (LUKS) volume that is open right now"
+    return None, None
+
+
 def device_guard(dev: dict, devices: list[dict], protected: dict[str, str]) -> tuple[str | None, str | None]:
     """(hard block, overridable warning) for a destructive action on dev: a mounted device (or one with a
     mounted partition) can't be changed at all; one holding the system or a home folder needs an override."""
@@ -2357,6 +2395,9 @@ def device_guard(dev: dict, devices: list[dict], protected: dict[str, str]) -> t
             if c not in family:
                 family.append(c)
         i += 1
+    block, _w = member_guard(dev, family, by_path)
+    if block:
+        return block, None
     for k in family:
         why = protected.get(k)
         if why:
@@ -2366,7 +2407,7 @@ def device_guard(dev: dict, devices: list[dict], protected: dict[str, str]) -> t
         mps = [m for m in (by_path.get(k) or {}).get("mounts", []) if m]
         if mps:
             return f"{k} is in use ({', '.join(mps)}). Unmount it first (fstab page → ⏏ Unmount).", None
-    return None, None
+    return member_guard(dev, family, by_path)
 
 
 def path_guard(path: str) -> str | None:
@@ -3522,7 +3563,7 @@ echo "=== $(date) - backing up {where} (Backrest plan {job['plan_id']}) ==="
 {pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh'))).replace('log_line "', 'echo "$(date): ')}
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
 FAILED=0; WARNED=0
-RES=$(mktemp)   # one line per destination for the alert (bm-dest-results)
+RESD=$(mktemp -d) || exit 1; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert
 for D in $(seq 0 $((NDEST - 1))); do
   (   # each destination in its own subshell: one repository's settings never leak into the next
     use_dest "$D"
@@ -3571,7 +3612,7 @@ for D in $(seq 0 $((NDEST - 1))); do
   )
   case $? in 1) FAILED=$((FAILED + 1)) ;; 3) WARNED=1 ;; esac
 done
-ALL=$(cat "$RES"); rm -f "$RES" "$RES".d*
+ALL=$(cat "$RES"); rm -rf -- "$RESD"
 [ -n "$DRY" ] && exit 0
 if [ $FAILED -gt 0 ]; then
     echo "!!! $FAILED of $NDEST destination(s) failed"
@@ -4891,12 +4932,20 @@ def ufw_rule_lets_client(text: str, client: str | None = None) -> bool:
         ip = ipaddress.ip_address(client)
     except ValueError:
         return True
-    if ("(v6)" in text) != (ip.version == 6) and "(v6)" in text:
-        return False
-    m = re.search(r"\bfrom\s+(\S+)", text) or re.search(r"\bALLOW(?:\s+IN)?\s+(\S+)", text, re.I)
-    src = (m.group(1) if m else "any").strip()
-    if src.lower() in ("any", "anywhere"):
-        return "(v6)" in text or ip.version == 4 or "from" in text
+    if re.search(r"\b(?:ALLOW|LIMIT)\s+FWD\b|^\s*ufw\s+route\b", text, re.I):
+        return False   # (a forwarding rule: about traffic passing through, not into this computer)
+    if text.strip().startswith("ufw "):   # a rule as added: no "from" = everyone, IPv4 and IPv6
+        m = re.search(r"\bfrom\s+(\S+)", text)
+        src = (m.group(1) if m else "any").strip()
+        if src.lower() in ("any", "anywhere"):
+            return True
+    else:   # a line of `ufw status`: its source is after ALLOW / LIMIT (IN); "(v6)" lines are IPv6 only
+        if ("(v6)" in text) != (ip.version == 6):
+            return False
+        m = re.search(r"\b(?:ALLOW|LIMIT)(?:\s+IN)?\s+(\S+)", text, re.I)
+        src = (m.group(1) if m else "any").strip()
+        if src.lower() in ("any", "anywhere"):
+            return True
     try:
         return ip in ipaddress.ip_network(src, strict=False)
     except ValueError:
@@ -8269,8 +8318,11 @@ case "$1" in
             while IFS= read -r L; do [[ -n "$L" ]] && log_msg "  $L"; done <<<"$PRE_OUT"
             if (( PRE_RC != 0 )); then
                 if [[ -f "${PRE_HOOK%.sh}.strict" ]]; then
-                    log_msg "SKIPPED - a pre-sync step failed"
+                    log_msg "ERROR: SKIPPED - a pre-sync step failed"
                     set_status skipped 0 "a pre-sync step failed"
+                    ckin fail
+                    send_discord_error "$SOURCE" "${DESTS[*]}" "pre-sync step" "$PRE_RC" \
+                        "$LOG_DIR/sync-$(date +%Y-%m-%d).log"
                     exit 1
                 fi
                 log_msg "WARNING: a pre-sync step failed - syncing anyway"
@@ -9927,7 +9979,11 @@ def ensure_job_crumbs(kind: str, job: dict) -> dict:
     out, keep = {}, []
     for role, path in crumb_places(kind, job):
         on_disk = crumb_read(path)
-        cid = (on_disk or {}).get("id") or known.get(path) or uuid.uuid4().hex
+        # the crumb on the disk, else the id this job already has (an unplugged drive keeps it), else — a
+        # destination not made yet — one from its path, the same in every job that shares it
+        cid = (on_disk or {}).get("id") or known.get(path) or \
+            (uuid.uuid5(uuid.NAMESPACE_URL, "bm-crumb:" + os.path.realpath(path)).hex if role == "destination"
+             else uuid.uuid4().hex)
         try:
             if os.path.isdir(path) and (role == "destination" or any(os.scandir(path))):
                 crumb_write(path, cid, role, [name])
@@ -14711,6 +14767,22 @@ def cfgbak_dest_label(d: dict) -> str:
     return d["folder"] if d["source"] == LOCAL_SOURCE else source_location(d["source"], d["folder"])
 
 
+def script_version(data: bytes) -> str:
+    """The APP_VERSION a copy of backupmanager.py says it is ("" if it can't be read)."""
+    m = re.search(rb'^APP_VERSION = "([0-9.]+)"', data[:200_000], re.M)
+    return m.group(1).decode() if m else ""
+
+
+def running_is_older() -> bool:
+    """Is this an older copy than the one the timers run (an old download or .bak opened)? Then it mustn't
+    replace their script or fetch its (older) module files over theirs."""
+    try:
+        have = script_version(CFGBAK_JOB_BIN.read_bytes()) if CFGBAK_JOB_BIN.exists() else ""
+    except OSError:
+        return False
+    return bool(have) and version_tuple(have) > version_tuple(APP_VERSION)
+
+
 def install_job_script_copy(data: bytes | None = None) -> tuple[bool, str]:
     """Keep a copy of this script where the scheduled jobs expect it (the downloaded copy may move). data: a new
     version just installed (an update), else the running script."""
@@ -14720,6 +14792,9 @@ def install_job_script_copy(data: bytes | None = None) -> tuple[bool, str]:
         CFGBAK_JOB_BIN.parent.mkdir(parents=True, exist_ok=True)
         if CFGBAK_JOB_BIN.exists() and CFGBAK_JOB_BIN.read_bytes() == data:
             return True, ""
+        have = script_version(CFGBAK_JOB_BIN.read_bytes()) if CFGBAK_JOB_BIN.exists() else ""
+        if have and version_tuple(have) > version_tuple(script_version(data) or APP_VERSION):
+            return True, f"kept the newer {have} the timers use"   # (an older copy was opened)
         tmp = CFGBAK_JOB_BIN.with_suffix(".tmp")
         tmp.write_bytes(data)
         tmp.chmod(0o700)
@@ -15185,12 +15260,12 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "dac4f4843de31dd46f3630082482233a9375ce625b74171e1e44da4fef9c2392", "requires": [], "view": "",
+              "sha256": "d8016b86a34b38213d00c2aa63ebf9db07695ade84cf28f760fcb0b98062f6bd", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "264dfeda469e90965ad9eaca5c1328700ef187caa718f5a5c6651eca20aee778", "requires": [],
+                  "sha256": "ba3e5f8424f3402cc068f8651ae952c6957c5994f0109ab22b43eb34e71b9b1b", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
@@ -15224,6 +15299,25 @@ def module_file(mid: str) -> tuple[Path | None, str]:
         except OSError:
             continue
     return None, seen_bad
+
+
+def module_keep_copy(mid: str) -> None:
+    """A verified module found next to the script (a git checkout's modules/) is also copied into MODULES_DIR —
+    the scheduled jobs run ~/.config/backupmanager/bin/backupmanager.py, which only looks there. Never raises."""
+    f, _bad = module_file(mid)
+    dest = MODULES_DIR / MODULE_INDEX[mid]["file"]
+    if not f or f == dest or running_is_older():   # (an older copy never replaces the timers' newer modules)
+        return
+    try:
+        MODULES_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".part")
+        tmp.write_bytes(f.read_bytes())
+        if _sha256_bytes(tmp.read_bytes()) != MODULE_INDEX[mid]["sha256"]:
+            tmp.unlink()
+            return
+        os.replace(tmp, dest)
+    except OSError:
+        pass
 
 
 def module_state(state: dict, mid: str) -> str:
@@ -17544,6 +17638,57 @@ def _textual_version() -> str:
         return "unknown"
 
 
+# 🐧 Compatibility — the 10 distros you'll most often meet. Status: tested (CI + the project's test machine),
+# supported (meets every requirement, package names kept up to date, not tested on every release), extra step
+# (works after one thing you do once), no (missing what the app is built on). Keep README "Compatibility" in step:
+# tests check it.
+COMPAT_NEEDS = ("Python 3.10 or newer · systemd (timers, user services, systemd-run) · util-linux (setpriv, lsblk) · "
+                "sudo. Two-way sync needs rclone 1.66+, repository repair restic 0.16+ (the app offers newer "
+                "versions when the distro's are older). Kernel: no minimum of its own — any kernel these releases "
+                "ship. ZFS needs an OpenZFS build that matches your kernel (rolling distros can run ahead of it).")
+COMPAT_DISTROS: list[tuple[str, str, str, str]] = [
+    # (distro, releases, status, notes)
+    ("Ubuntu", "22.04, 24.04, 26.04 LTS", "tested on 24.04",
+     "the packaged rclone is older than 1.66 on 22.04 and 24.04 (restic 0.12 on 22.04): the app offers the "
+     "official newer builds"),
+    ("Debian", "12 (bookworm), 13 (trixie)", "supported",
+     "12's rclone (1.60) and restic (0.14) are older: the app offers newer builds. ZFS from contrib (zfs-dkms)"),
+    ("Linux Mint", "21.x, 22.x", "supported", "as its Ubuntu base (22.04 / 24.04)"),
+    ("Fedora", "the two current releases", "supported",
+     "new kernels can arrive before OpenZFS supports them — wait before rebooting a ZFS machine"),
+    ("RHEL / Rocky / AlmaLinux", "9, 10", "9: extra step · 10: supported",
+     "9 ships Python 3.9: `sudo dnf install python3.12`, then run the app with `python3.12`. EPEL is enabled "
+     "for you"),
+    ("Arch / Manjaro / EndeavourOS", "rolling", "supported",
+     "ZFS from the AUR (zfs-dkms); Kopia as kopia-bin"),
+    ("openSUSE", "Leap 15.6, Leap 16.0, Tumbleweed", "15.6: extra step · 16.0 / Tumbleweed: supported",
+     "15.6 ships Python 3.6: `sudo zypper install python311`, run with `python3.11`. Package names are "
+     "best-effort"),
+    ("Pop!_OS", "22.04, 24.04", "supported", "as its Ubuntu base"),
+    ("Raspberry Pi OS (64-bit)", "Debian 12 / 13 based", "supported",
+     "Borg/Kopia compression is slower on a Pi; ZFS needs 4 GB+ RAM"),
+    ("Zorin OS", "17, 18", "tested on 18.1", "as its Ubuntu base (22.04 / 24.04)"),
+]
+COMPAT_NOT = ("Not supported: distros without systemd (Alpine, Void, Gentoo with OpenRC, Devuan, antiX), WSL without "
+              "systemd (WSL 2 with systemd turned on works), macOS and the BSDs.")
+
+
+def compat_markdown(here: bool = True) -> str:
+    """The compatibility list as Markdown; here: say which line is this computer."""
+    lines = ["| Distro | Releases | Status | Notes |", "|---|---|---|---|"]
+    lines += [f"| {d} | {r} | {s} | {n} |" for d, r, s, n in COMPAT_DISTROS]
+    out = [COMPAT_NEEDS, "", *lines, "", COMPAT_NOT]
+    if here:
+        info = os_release()
+        fam = distro_family(info)
+        py_ok = sys.version_info >= (3, 10)
+        sd = os.path.isdir("/run/systemd/system")
+        out = [f"**This computer:** {distro_name()} ({DISTRO_FAMILY_LABELS.get(fam, fam)}) · Python "
+               f"{'.'.join(map(str, sys.version_info[:2]))} {'✅' if py_ok else '❌'} · systemd "
+               f"{'✅' if sd else '❌ — timers and services won’t work'}", "", *out]
+    return "\n".join(out)
+
+
 def about_markdown() -> str:
     py = ".".join(str(x) for x in sys.version_info[:3])
     lines = [
@@ -17560,6 +17705,10 @@ def about_markdown() -> str:
         f"- **Settings & jobs:** `{CONFIG_DIR}`",
         f"- **Generated scripts:** `{SCRIPTS_DIR}`  ·  **Logs:** `{SCRIPTS_DIR / 'logs'}`",
         f"- **systemd user units:** `{SYSTEMD_USER_DIR}`",
+        "",
+        "## Compatibility",
+        "",
+        compat_markdown(),
         "",
         "## License",
         "",
@@ -20034,8 +20183,9 @@ STATE=/var/lib/backupmanager; mkdir -p "$STATE"
 MSG=()
 for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{{print $1}}'); do
     command -v smartctl >/dev/null || break
-    H=$(smartctl -H "$d" 2>/dev/null)
-    grep -qiE "FAILED|FAILING" <<< "$H" && MSG+=("❌ $d: SMART says the disk is failing — back it up and replace it")
+    smartctl -H "$d" >/dev/null 2>&1; HRC=$?
+    # (exit status bit 3 = "SMART status: disk failing"; bits 0-2 = smartctl couldn't ask — not the disk's fault)
+    (( HRC & 8 )) && MSG+=("❌ $d: SMART says the disk is failing — back it up and replace it")
     A=$(smartctl -A "$d" 2>/dev/null)
     for pair in "5:reallocated sectors" "187:uncorrectable errors" "197:pending sectors" "198:offline-uncorrectable sectors" "199:cable (CRC) errors"; do
         id=${{pair%%:*}}; what=${{pair#*:}}
@@ -29891,7 +30041,7 @@ def menu_paths_in(text: str) -> str:
 _OUR_UNIT_GLOBS = ("restic-backup-*", "borg-backup-*", "kopia-backup-*", "tar-backup-*", "backupmanager-*",
                    "rclone-mount-*", "rclone-sync-*", "rclone-bisync-*", "rsync-sync-*")
 _OUR_SCRIPT_GLOBS = ("restic-backup-*.sh", "borg-backup-*.sh", "kopia-backup-*.sh", "tar-backup-*.sh",
-                     "backupmanager-*.sh", "*.pre.sh", "*.limits.sh")
+                     "backupmanager-*.sh")   # (hooks live in the settings folder — your own *.pre.sh here stay)
 
 
 def _whole_blocks(txt: str, begin: str, end: str) -> bool:
@@ -43532,6 +43682,11 @@ class BackupManagerApp(App):
                 stale.append((mid, need))      # this version expects newer plugin files: fetch them quietly
             else:
                 self._module_activate(mid, quiet=True)
+        if stale and running_is_older():
+            self.notify("This is an older copy of backupmanager than the one your timers run — its plugin files "
+                        "weren't fetched (they'd replace the newer ones). Open the newer copy.", severity="warning",
+                        timeout=15)
+            stale = []
         if stale:
             def work() -> None:
                 for mid, need in stale:
@@ -43546,6 +43701,7 @@ class BackupManagerApp(App):
 
     def _module_activate(self, mid: str, quiet: bool = False) -> bool:
         info = MODULE_INDEX[mid]
+        module_keep_copy(mid)
         if info.get("kind") == "namespace":
             ok, why = load_namespace_module(mid)
             if not ok:
@@ -46023,7 +46179,7 @@ class BackupManagerApp(App):
         return f"[bold]{d['stable']}[/bold]\n  = {d['path']} · " + " · ".join(bits)
 
     def _disk_guarded(self, d: dict, title: str, what: str, extra: list[dict], button: str, go,
-                      typed: bool = False, validate_extra=None) -> None:
+                      typed: bool = True, validate_extra=None) -> None:
         block, warn = device_guard(d, getattr(self, "disk_rows", []), getattr(self, "disk_protected", {}))
         if block:
             self._show_text("Can't change a device that's in use", block)

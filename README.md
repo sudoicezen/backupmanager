@@ -215,16 +215,28 @@ encrypted archives).
 - Everything else (rclone, restic, borg, kopia, zfs, btrfs-progs, inotify-tools, …) is optional
   and only needed for the pages that use it. The app tells you what's missing.
 
-### Supported distributions
+### Compatibility
 
-| Family | Tested names | How missing tools are installed |
-|---|---|---|
-| Debian | Debian, Ubuntu, Mint, Pop!_OS | `apt-get`. Kopia needs Kopia's own apt repo first. |
-| Red Hat | RHEL, Rocky, AlmaLinux, CentOS Stream, Oracle | `dnf`, with **EPEL** enabled automatically for rclone, restic, borg, inotify-tools and the clipboard tools. Kopia and ZFS need their own repos; Clonezilla is used from its Live ISO. |
-| Fedora | Fedora | `dnf` from Fedora's own repos. Kopia and ZFS need their own repos. |
-| Arch | Arch, Manjaro, EndeavourOS, CachyOS | `pacman -S --needed`. Kopia (`kopia-bin`) and ZFS (`zfs-dkms`, `zfs-utils`) come from the AUR through paru/yay if you have one. |
+<!-- compat:start -->
+Python 3.10 or newer · systemd (timers, user services, systemd-run) · util-linux (setpriv, lsblk) · sudo. Two-way sync needs rclone 1.66+, repository repair restic 0.16+ (the app offers newer versions when the distro's are older). Kernel: no minimum of its own — any kernel these releases ship. ZFS needs an OpenZFS build that matches your kernel (rolling distros can run ahead of it).
 
-openSUSE (zypper) and Alpine (apk) get best-effort package names. The detected distro is shown in
+| Distro | Releases | Status | Notes |
+|---|---|---|---|
+| Ubuntu | 22.04, 24.04, 26.04 LTS | tested on 24.04 | the packaged rclone is older than 1.66 on 22.04 and 24.04 (restic 0.12 on 22.04): the app offers the official newer builds |
+| Debian | 12 (bookworm), 13 (trixie) | supported | 12's rclone (1.60) and restic (0.14) are older: the app offers newer builds. ZFS from contrib (zfs-dkms) |
+| Linux Mint | 21.x, 22.x | supported | as its Ubuntu base (22.04 / 24.04) |
+| Fedora | the two current releases | supported | new kernels can arrive before OpenZFS supports them — wait before rebooting a ZFS machine |
+| RHEL / Rocky / AlmaLinux | 9, 10 | 9: extra step · 10: supported | 9 ships Python 3.9: `sudo dnf install python3.12`, then run the app with `python3.12`. EPEL is enabled for you |
+| Arch / Manjaro / EndeavourOS | rolling | supported | ZFS from the AUR (zfs-dkms); Kopia as kopia-bin |
+| openSUSE | Leap 15.6, Leap 16.0, Tumbleweed | 15.6: extra step · 16.0 / Tumbleweed: supported | 15.6 ships Python 3.6: `sudo zypper install python311`, run with `python3.11`. Package names are best-effort |
+| Pop!_OS | 22.04, 24.04 | supported | as its Ubuntu base |
+| Raspberry Pi OS (64-bit) | Debian 12 / 13 based | supported | Borg/Kopia compression is slower on a Pi; ZFS needs 4 GB+ RAM |
+| Zorin OS | 17, 18 | tested on 18.1 | as its Ubuntu base (22.04 / 24.04) |
+
+Not supported: distros without systemd (Alpine, Void, Gentoo with OpenRC, Devuan, antiX), WSL without systemd (WSL 2 with systemd turned on works), macOS and the BSDs.
+<!-- compat:end -->
+
+How missing tools are installed: `apt-get` (Debian family; Kopia needs its own apt repo), `dnf` (Fedora; RHEL family with **EPEL** enabled automatically), `pacman` (Arch; Kopia and ZFS through paru/yay from the AUR), `zypper` (openSUSE, best-effort package names). The detected distro is shown in
 the dependency dialog and in About. On SELinux systems (Fedora/RHEL) files written to `/etc` are
 relabelled with `restorecon`.
 
@@ -364,6 +376,46 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 ## Changelog
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
+
+### 2026.12.10.110
+Eleventh review, step 5: the rest, plus a compatibility list.
+- **New ZFS pool and every other erase on the Disks page:**
+  - A disk that belongs to a ZFS pool in use is refused, naming the pool.
+  - Disks from a pool not imported here, software RAID, LVM or an open encrypted volume need the override box.
+  - Every erase (pool, Btrfs, format, wipe, new partition table, delete partition, bootable USB) now asks you to
+    type the device's name.
+- **Compatibility:** About and the README list the 10 distros you'll most often meet, with the releases, whether
+  each is tested, supported or needs one extra step, and what to do. About also says how this computer measures up.
+- **Uninstall** no longer deletes your own `*.pre.sh` / `*.limits.sh` files in `~/scripts` (backupmanager's own
+  hooks have always lived in its settings folder).
+- **A ZFS pool in use** is also recognised behind an open encrypted (LUKS) volume or next to a RAID partition on
+  the same disk, and found even where `zpool` needs root to list pools.
+- **Disk health** reads the drive's answer from smartctl's exit status. A USB bridge or VM disk that can't answer
+  SMART questions is no longer reported as "failing".
+- **Sync jobs with strict pre-sync steps:** a failed step now sends an alert and a failed check-in, not only a status.
+- **Backrest:** each run's per-destination results go in a private folder of their own, not guessable names in `/tmp`.
+- **Two new jobs sharing a destination that doesn't exist yet** agree on its marker id, so the second one no
+  longer stops with "a different folder or drive is at …". A job saved while its USB drive is unplugged keeps the
+  id that drive already carries.
+- **Opening an older copy** of backupmanager no longer replaces the newer script your timers run, or its plugin
+  files.
+- **Git checkouts:** a plugin enabled from a checkout's `modules/` folder is also copied where the timers' copy
+  looks, so the monthly recovery rehearsal finds it.
+- **Fixes to .109's lockout checks:**
+  - A ufw **LIMIT** rule only for other addresses, or a forwarding rule, no longer counts as letting your SSH
+    session in.
+  - WireGuard: a session that comes in **through** the tunnel (from the tunnel's own network) is no longer "kept
+    direct". That would have cut it off; with "Everything" it stays in the tunnel, as before.
+  - Importing a config: the peer that really sends everything is the one adjusted, IPv6 goes through the tunnel
+    only if the config had it, and you're told when the server's address couldn't be looked up.
+  - Rehearsal: a failed move now says why (a link on the way, a folder already there, or sudo needing a password).
+- **Why these directions:**
+  - *Type the device's name, not "I agree".* For disks, naming the exact device is the check that catches the
+    real mistake (the wrong disk); a generic phrase can be typed on autopilot.
+  - *Kept `zpool create -f`.* The new member check already refuses disks of a pool in use, and a pool's leftover
+    labels on a disk you chose to erase would otherwise make the create fail half-way.
+  - *Compatibility as one list in the code.* The README table is generated from it and a test fails if they
+    differ, so the two can't drift apart. "Tested" is only claimed where it really was.
 
 ### 2026.12.10.109
 Eleventh review, step 4: lockouts and root safety.

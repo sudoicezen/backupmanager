@@ -125,10 +125,33 @@ def wg_ssh_client() -> str:
         return ""
 
 
-def wg_ssh_cut_off(routing: dict, client: str) -> bool:
+def wg_via_tunnel(client: str, t: dict) -> bool:
+    """Does this SSH session come in through the tunnel itself (from the tunnel's network or a network one of its
+    peers stands for)? Then 'Everything' keeps it — and keeping it 'direct' would cut it off."""
+    try:
+        ip = ipaddress.ip_address(client)
+    except ValueError:
+        return False
+    # (the tunnel's own network and the networks you listed for it — never the computed 'everything except …'
+    # ranges, which cover nearly every address)
+    nets = [wg_network(t.get("address", ""))] if t.get("address") else []
+    nets += list((t.get("routing") or {}).get("nets") or [])
+    for n in nets:
+        try:
+            net = ipaddress.ip_network(n, strict=False)
+        except ValueError:
+            continue
+        if net.prefixlen > 0 and ip in net:
+            return True
+    return False
+
+
+def wg_ssh_cut_off(routing: dict, client: str, t: dict | None = None) -> bool:
     """Would this routing send the replies to your SSH session into the tunnel (cutting it off)? 'Everything' for
-    everyone, with your address not in the networks kept direct."""
+    everyone, with your address not in the networks kept direct — unless the session comes through the tunnel."""
     if not client or routing.get("mode") != "full" or routing.get("users"):
+        return False
+    if t and wg_via_tunnel(client, t):
         return False
     ip = ipaddress.ip_address(client)
     if ip.version == 6:

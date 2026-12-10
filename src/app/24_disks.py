@@ -107,7 +107,7 @@
         return f"[bold]{d['stable']}[/bold]\n  = {d['path']} · " + " · ".join(bits)
 
     def _disk_guarded(self, d: dict, title: str, what: str, extra: list[dict], button: str, go,
-                      typed: bool = False, validate_extra=None) -> None:
+                      typed: bool = True, validate_extra=None) -> None:
         block, warn = device_guard(d, getattr(self, "disk_rows", []), getattr(self, "disk_protected", {}))
         if block:
             self._show_text("Can't change a device that's in use", block)

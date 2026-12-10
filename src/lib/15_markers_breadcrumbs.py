@@ -794,7 +794,11 @@ def ensure_job_crumbs(kind: str, job: dict) -> dict:
     out, keep = {}, []
     for role, path in crumb_places(kind, job):
         on_disk = crumb_read(path)
-        cid = (on_disk or {}).get("id") or known.get(path) or uuid.uuid4().hex
+        # the crumb on the disk, else the id this job already has (an unplugged drive keeps it), else — a
+        # destination not made yet — one from its path, the same in every job that shares it
+        cid = (on_disk or {}).get("id") or known.get(path) or \
+            (uuid.uuid5(uuid.NAMESPACE_URL, "bm-crumb:" + os.path.realpath(path)).hex if role == "destination"
+             else uuid.uuid4().hex)
         try:
             if os.path.isdir(path) and (role == "destination" or any(os.scandir(path))):
                 crumb_write(path, cid, role, [name])

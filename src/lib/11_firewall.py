@@ -143,12 +143,20 @@ def ufw_rule_lets_client(text: str, client: str | None = None) -> bool:
         ip = ipaddress.ip_address(client)
     except ValueError:
         return True
-    if ("(v6)" in text) != (ip.version == 6) and "(v6)" in text:
-        return False
-    m = re.search(r"\bfrom\s+(\S+)", text) or re.search(r"\bALLOW(?:\s+IN)?\s+(\S+)", text, re.I)
-    src = (m.group(1) if m else "any").strip()
-    if src.lower() in ("any", "anywhere"):
-        return "(v6)" in text or ip.version == 4 or "from" in text
+    if re.search(r"\b(?:ALLOW|LIMIT)\s+FWD\b|^\s*ufw\s+route\b", text, re.I):
+        return False   # (a forwarding rule: about traffic passing through, not into this computer)
+    if text.strip().startswith("ufw "):   # a rule as added: no "from" = everyone, IPv4 and IPv6
+        m = re.search(r"\bfrom\s+(\S+)", text)
+        src = (m.group(1) if m else "any").strip()
+        if src.lower() in ("any", "anywhere"):
+            return True
+    else:   # a line of `ufw status`: its source is after ALLOW / LIMIT (IN); "(v6)" lines are IPv6 only
+        if ("(v6)" in text) != (ip.version == 6):
+            return False
+        m = re.search(r"\b(?:ALLOW|LIMIT)(?:\s+IN)?\s+(\S+)", text, re.I)
+        src = (m.group(1) if m else "any").strip()
+        if src.lower() in ("any", "anywhere"):
+            return True
     try:
         return ip in ipaddress.ip_network(src, strict=False)
     except ValueError:

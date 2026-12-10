@@ -62,6 +62,12 @@ MODULE_INDEX: dict[str, dict] = {
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
                            "keep running without it — they're plain wg-quick configs."},
+    "firewall": {"title": "Firewall", "file": "firewall.py",
+                 "sha256": "2f85eb7e8f0c8ffd01ed7ef05fe5e2f386909699c09e07cf5c1dcfea550cdbf5", "requires": [],
+                 "view": "", "kind": "namespace", "plugins": ["firewall"],
+                 "about": "See which firewall is active and its rules, turn ufw on or off, allow or close ports — "
+                          "every change saves the current rules first, and over SSH undoes itself after "
+                          "3 minutes unless you keep it. Rules you've already set keep working without it."},
 }
 NS_LOADED: set[str] = set()      # namespace modules that are loaded (their functions and page methods exist)
 

@@ -9,7 +9,7 @@ lib/06_disks.py	# --- DISKS & DEVICES: stable device paths, boot/home protection
 lib/08_remote_health.py	# --- REMOTE HEALTH MONITOR (CPU, memory, disks, network, GPU over SSH) ---
 lib/09_rclone_config.py	# --- RCLONE CONFIG SCREENS (built from `rclone config providers`) ---
 lib/10_backrest.py	# --- BACKREST → RESTIC MIGRATION ---
-lib/11_firewall.py	# --- FIREWALL: ufw, iptables & nftables — what's active, what collides, and changes with a backup first ---
+lib/11_firewall.py	# --- SHARED HELPERS: settings file, systemctl, clipboard, Samba/NFS text (the firewall page itself is the 'firewall' module) ---
 lib/12_zfs_btrfs_ssh_remotes.py	# --- ZFS SCANNING & MANAGEMENT HELPERS ---
 lib/13_mounts_telemetry_generators.py	# --- STALE & DUPLICATE MOUNT SCANNER, CLEANER & ROOT-CAUSE DIAGNOSTICS ---
 lib/14_sync_jobs.py	# --- SYNC JOBS: one script per job, run manually, in real time (systemd) or from cron ---
@@ -98,3 +98,6 @@ app/18_rehearsal.py	    # ----- 🚑 disaster-recovery rehearsal -----
 @module wireguard WireGuard VPN tunnels (server, clients, devices, deploy, routing)
 lib/07_wireguard.py	# --- WIREGUARD: tunnels, peers, per-user / per-network routing, deploy to hosts ---
 app/23_wireguard.py	    # ----- WireGuard -----
+@module firewall the firewall page (ufw, iptables, nftables: rules, backups, undo over SSH)
+lib/11b_firewall_rules.py	# --- FIREWALL: ufw, iptables & nftables — what's active, what collides, and changes with a backup first ---
+app/22b_firewall.py	    # ----- 🔥 Firewall -----

@@ -345,6 +345,12 @@
             return False
         return self._handle_wg_button(bid) if self._ns_offer("wireguard") else True
 
+    def _handle_fw_button_or_offer(self, bid: str) -> bool:
+        """Firewall buttons: handled by the firewall module, or an offer to install it."""
+        if not bid.startswith("btn-fw-"):
+            return False
+        return self._handle_fw_button(bid) if self._ns_offer("firewall") else True
+
     def _ns_offer(self, mid: str) -> bool:
         """True if the module is loaded; otherwise offer to install it."""
         if mid in NS_LOADED:

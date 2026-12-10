@@ -133,6 +133,7 @@ PLUGINS: dict[str, dict] = {
     "wireguard": {"title": "WireGuard VPN tunnels", "tools": ["wireguard"], "views": ["view-wg"], "module": "wireguard",
                   "group": "🌐 Network & remote", "goal": "WireGuard VPN tunnels"},
     "firewall": {"title": "Firewall: ufw, iptables & nftables", "tools": ["ufw"], "views": ["view-firewall"],
+                 "module": "firewall",
                  "group": "🌐 Network & remote", "goal": "See and change the firewall (always with a backup first)"},
     "docker": {"title": "Docker containers", "tools": ["docker"], "views": ["view-docker"], "module": "docker",
                "group": "🐳 Containers & VMs", "goal": "Docker containers and compose stacks"},

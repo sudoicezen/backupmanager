@@ -312,7 +312,8 @@
 
     def _act_fw_restore(self, path: str) -> None:
         self._switch_to_view("view-firewall")
-        self.call_after_refresh(lambda: self._fw_restore(pick=path))
+        if self._ns_offer("firewall"):
+            self.call_after_refresh(lambda: self._fw_restore(pick=path))
 
     def _act_undo(self, a: dict, link: dict) -> None:
         key, ident = link.get("key", ""), link.get("id", "")

@@ -89,7 +89,7 @@ What backupmanager adds on top of the tools it drives:
   rule on the receiving side.
 - **Real-time sync.** `inotifywait` watchers with settle delays for local folders, polling for remotes, a shared
   limit on parallel transfers, and live progress.
-- **Verified updates and modules.** Optional pages (practice lab, WireGuard, Docker, Podman) are downloaded as
+- **Verified updates and modules.** Optional pages (practice lab, WireGuard, firewall, Docker, Podman) are downloaded as
   modules pinned by SHA-256 and run only if the fingerprint matches; the self-updater checks what it downloads
   before swapping the one-file script.
 - **One file, many pieces.** `backupmanager.py` is a single file you can copy to a rescue machine and run; it's
@@ -463,8 +463,8 @@ The pieces are slices of one file, not separate modules: they share one namespac
 methods of `BackupManagerApp` (so they start indented). Tests: `cd tests && python -m pytest -q`.
 
 **Built modules.** Big features nobody needs on a rescue machine are kept out of the one file. The pieces after an
-`@module <name>` line in `src/PARTS` are built into `modules/<name>.py` instead. Today that's `vmlab`, the practice
-lab and the recovery rehearsal. The build writes each module's SHA-256 into `MODULE_INDEX`. The app downloads a
+`@module <name>` line in `src/PARTS` are built into `modules/<name>.py` instead. Today that's `vmlab` (the practice
+lab and the recovery rehearsal), `wireguard` and `firewall`. The build writes each module's SHA-256 into `MODULE_INDEX`. The app downloads a
 module from this repository only when you turn on a plugin that uses it, and runs it only if its fingerprint
 matches. The pages' layout stays in the main file, so without the module they show an "📦 Install" button. A
 `modules/` folder next to the script (a git checkout) is used as it is, with no download.
@@ -487,6 +487,19 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.118
+
+- **The firewall page is now an optional module** (the first step in moving the extras out of the main file).
+  Its code lives in `modules/firewall.py`, downloaded only when you turn the 🔥 Firewall plugin on, and checked
+  against this version's fingerprint before it runs. The main file is about 1,000 lines smaller.
+- **If you use the firewall page:** after this update it shows a "📦 Install the Firewall module" button. One
+  press downloads it, and the page works as before. Your firewall rules themselves never depended on
+  backupmanager. A change already counting down to its automatic undo still undoes itself, because that undo
+  runs on its own.
+- *Why this and not deleting it:* the firewall helper protects you while you open ports for sharing or SSH, so it
+  stays available. But most people never need it, and it shouldn't be in the code everyone runs. Sharing pages
+  still open their own ports without the module: those few helpers stay in the main file.
+
 ### 2026.12.10.117
 
 - **What the app is for, written down.** The README now says what's at its heart: backups, getting files back,
@@ -590,26 +603,6 @@ Data safety, part 2: encrypted ZFS data, and fixes to .113.
   - *Unlock by hand, not a stored key file.* Keeping the passphrase on the same computer would unlock the data for
     anyone who takes the computer, which defeats the encryption; typing it after a restart is the honest price.
     (A key file for unattended unlock can come later as an Advanced option, with that trade-off spelled out.)
-
-### 2026.12.10.113
-Data safety, part 1: what backups take along.
-- **Cloud drives and network shares inside your folders are left out.** An rclone, sshfs, NFS or SMB mount inside a
-  folder you back up (say `~/mounts/cloud` inside your home) used to make every restic, Borg, Kopia or tar backup
-  download and store that whole remote drive. The scripts now find such mounts when they run, leave them out, and
-  say so in the log. Disks mounted there stay included. A folder that is itself such a mount, which you chose to
-  back up, is backed up as asked.
-- **Cache folders are skipped by restic and tar too** (Borg already did this): only folders that mark themselves as
-  caches (a `CACHEDIR.TAG` file, as browsers and build tools write).
-- **Kopia:**
-  - Your backups are now compressed (zstd); before, they were stored uncompressed.
-  - Ignore rules you set yourself in Kopia are kept. Before, every run wiped them and put the job's own back. Now
-    only the rules this job added are changed, and one you take out of the job is removed again.
-- **Why these directions:**
-  - *Leave out network mounts at run time, not `--one-file-system`.* Turning that on would have silently skipped a
-    separate `/home` disk when backing up `/`, a data-loss trap of its own. Detecting at run time also catches
-    mounts made after the job was saved.
-  - *Kopia tracks the rules it added*, rather than simply no longer wiping them: otherwise an exclude you removed
-    from the job would stay in Kopia and silently keep those files out of every backup.
 <!-- recent-changes:end -->
 
 ## License

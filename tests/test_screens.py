@@ -2813,6 +2813,45 @@ async def test_wireguard_is_a_built_module(bm):
         assert app._ns_page_ready("view-wg")
 
 
+async def test_firewall_is_a_built_module(bm):
+    """Consolidation step 3 (2026.12.10.118): the firewall page is built into modules/firewall.py; without it the
+    page, its buttons, its row menu and the Doctor's "restore these rules" offer to install it instead of crashing."""
+    import hashlib
+    root = bm.Path(bm.__file__).parent
+    data = (root / "modules" / "firewall.py").read_bytes()
+    assert bm.MODULE_INDEX["firewall"]["sha256"] == hashlib.sha256(data).hexdigest()
+    core = (root / "backupmanager.py").read_text()
+    for gone in ("def firewall_report(", "def fw_revert_arm(", "def _handle_fw_button(", "def _ufw_add("):
+        assert gone not in core, gone
+    for kept in ("def run_systemctl_system_enabled(", "def share_firewall_steps(", "def save_state("):
+        assert kept in core, kept                                      # shared helpers stay in the core
+    assert bm.PLUGINS["firewall"]["module"] == "firewall"
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        bm.NS_LOADED.discard("firewall")
+        try:
+            app._switch_to_view("view-firewall")
+            await pilot.pause(0.4)
+            pane = app.query_one("#view-firewall")
+            assert all(w.display for w in pane.query(".ns-install"))
+            assert not any(w.display for w in pane.query(".ns-needs"))
+            assert app._handle_fw_button_or_offer("btn-fw-ufw-add") is True   # offers the module, doesn't crash
+            await pilot.pause(0.3)
+            await close_popups(app, pilot)
+            assert app._handle_fw_button_or_offer("btn-other") is False
+            assert app.module_row_menus["fw-table"]() == []
+            await pilot.pause(0.3)
+            await close_popups(app, pilot)
+            app._act_fw_restore("/nonexistent")
+            await pilot.pause(0.3)
+            await close_popups(app, pilot)
+        finally:
+            bm.NS_LOADED.add("firewall")
+        assert app._ns_page_ready("view-firewall")
+
+
 async def test_form_browse_with_notes_and_scan_select(bm):
     """Regression (2026.12.07.56): Browse… crashed on forms with a note field (no 'id'), and the network scan /
     sync / copy dialogs crashed on any dropdown change because they used FormModal's self.fields."""

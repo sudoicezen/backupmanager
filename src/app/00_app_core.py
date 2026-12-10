@@ -1505,7 +1505,7 @@ class BackupManagerApp(App):
             self.sub_title = session_summary(self.bm_session)
         self.module_row_menus = getattr(self, "module_row_menus", {})
         self.module_row_menus["disks-table"] = self._disk_row_menu
-        self.module_row_menus["fw-table"] = self._fw_row_menu
+        self.module_row_menus["fw-table"] = lambda: self._fw_row_menu() if self._ns_offer("firewall") else []
         self.module_row_menus["sshc-table"] = self._sshc_row_menu
         self.module_row_menus["ssh-hosts-table"] = self._ssh_hosts_row_menu
         self.module_row_menus["ssh-keys-table"] = self._ssh_keys_row_menu

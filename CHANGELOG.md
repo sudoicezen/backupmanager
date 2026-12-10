@@ -4,6 +4,19 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.118
+
+- **The firewall page is now an optional module** (the first step in moving the extras out of the main file).
+  Its code lives in `modules/firewall.py`, downloaded only when you turn the 🔥 Firewall plugin on, and checked
+  against this version's fingerprint before it runs. The main file is about 1,000 lines smaller.
+- **If you use the firewall page:** after this update it shows a "📦 Install the Firewall module" button. One
+  press downloads it, and the page works as before. Your firewall rules themselves never depended on
+  backupmanager. A change already counting down to its automatic undo still undoes itself, because that undo
+  runs on its own.
+- *Why this and not deleting it:* the firewall helper protects you while you open ports for sharing or SSH, so it
+  stays available. But most people never need it, and it shouldn't be in the code everyone runs. Sharing pages
+  still open their own ports without the module: those few helpers stay in the main file.
+
 ### 2026.12.10.117
 
 - **What the app is for, written down.** The README now says what's at its heart: backups, getting files back,

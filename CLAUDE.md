@@ -16,11 +16,12 @@ to run or restore their backups.
   `python3 tools/build.py --split` → update `src/` after editing the big file or a built module.
   `python3 tools/build.py --check` → CI fails if they differ. **Always commit src/, backupmanager.py and modules/.**
 - **Built modules:** pieces after `@module <name> …` in `src/PARTS` go into `modules/<name>.py`. Today: `vmlab`
-  (lib 44–47 lab/rehearsal pieces + app/14, app/18_rehearsal) and `wireguard` (lib/07 + app/23_wireguard; the page
-  layout is in app/22, remote health stays core in app/23_remote_health). They're "namespace" modules: exec'd in the main
+  (lib 44–47 lab/rehearsal pieces + app/14, app/18_rehearsal) `wireguard` (lib/07 + app/23_wireguard; the page
+  layout is in app/22, remote health stays core in app/23_remote_health) and `firewall` (lib/11b + app/22b; the
+  shared helpers — settings file, systemctl, clipboard, Samba/NFS text, `share_firewall_steps` — stay core in lib/11). They're "namespace" modules: exec'd in the main
   script's globals after the SHA-256 check (`load_namespace_module`), their app/ methods copied onto
-  BackupManagerApp. Page *layouts* stay in `src/app/00_app_core.py` (`ns-needs` / `ns-install` classes,
-  `_ns_page_ready`); core code calling into a module must check `"vmlab" in NS_LOADED` (or `self._ns_offer`).
+  BackupManagerApp. Page *layouts* stay in core (`src/app/00_app_core.py`; WireGuard's and the firewall's in
+  `src/app/22_ssh_firewall.py`), with `ns-needs` / `ns-install` classes and `_ns_page_ready`; core code calling into a module must check `"vmlab" in NS_LOADED` (or `self._ns_offer`).
   Core keeps what other pages need: `47_lab_core.py` (LAB_MODE, lab password, `lab_env_ok`, `menu_path`),
   `dr_host_stacks` (in 10_backrest). Tests load the module in `conftest.py`.
 - A new piece: add the file under `src/lib` or `src/app` and a line in `src/PARTS` (file, TAB, its first

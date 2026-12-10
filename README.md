@@ -488,6 +488,20 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.136
+
+- **Tiered snapshot rotation for ZFS and Btrfs schedules.** A schedule can now keep the newest snapshot of each of
+  the last H hours, D days, W weeks and M months, the way restic and Borg keep backups. For example 24,7,4,6 reaches
+  back about half a year with roughly 40 snapshots. Before, "keep the newest 24" on an hourly schedule reached back
+  only one day: a mistake noticed three days later had no snapshot left to undo it from. *Why it's the default for
+  new schedules only:* existing schedules keep "newest N" until you choose tiered (✏️ Edit). Switching deletes the
+  snapshots that don't fit the new rule at the next run, so it's your call. The newest snapshot always survives,
+  and manual snapshots are never touched. The schedules table shows "tiered 24h/7d/4w/6m".
+- From review: tier numbers are capped and written plainly. A huge number would have wrapped around inside the
+  script and kept *nothing*, and "08" was read as octal. The "also delete older than N days" limit applies to
+  tiered schedules too. Changing an existing schedule's rule asks first, and says that whatever doesn't fit is
+  deleted at the next run.
+
 ### 2026.12.10.135
 
 - **⏸ Pause / ▶ Resume for sync jobs** (Enter on a job). Pausing takes away only what starts it (its watcher or
@@ -568,21 +582,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
 - From review: settings that were unreadable and replaced, while old job scripts are still on disk, aren't marked
   up to date. A pre-backup-steps file that couldn't be written counts as a failure. The question says that
   running real-time syncs restart. Demo mode doesn't show the reminder.
-
-### 2026.12.10.131
-
-- **Config backups when your home folder is already backed up.** They stay, and the config backup page now says
-  why: they're tiny, and they hold the passwords that open your other backups. After a disk failure they're what you
-  restore first.
-- **The security check warns about a config backup that would lock you out.** That's when its copies all stay on
-  this computer's own disk and leave it only inside a backup repository (say your home backup to B2) whose
-  password is kept in those very archives. You'd need the password to get the password. The fix: also send it to a
-  USB drive or a cloud remote (encrypted), or keep the repository passwords in a password manager or on the
-  printable password page. A config backup that only stays on this computer's own disk, covered by no backup, is
-  flagged too: it would be lost together with the disk it's meant to rebuild.
-- From review: the lock-in warning appears only when the archive really holds that repository's password (the
-  categories you chose). A sync or tar job that copies the archives off the disk counts as a copy elsewhere, and a
-  repository on this same disk doesn't count as leaving it. Enter on the row opens the config backup page.
 <!-- recent-changes:end -->
 
 ## License

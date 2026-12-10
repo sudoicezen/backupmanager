@@ -503,6 +503,47 @@ def _sudo_install_file(content: str, dest: Path, mode: str) -> tuple[bool, str]:
     return res.returncode == 0, (res.stderr or res.stdout).strip()
 
 
+# Tiered rotation (like restic's / Borg's): the newest snapshot of each of the last H hours, D days, W weeks and M
+# months is kept — e.g. 24,7,4,6 reaches back half a year with ~40 snapshots. Reads NAMES / EPOCHS (oldest first).
+TIERS_BASH = r"""declare -A KEPT
+if [[ -n "$TIERS" ]]; then
+    IFS=, read -r T_H T_D T_W T_M <<<"$TIERS"
+    for SPEC in "%Y-%m-%d_%H=${T_H:-0}" "%Y-%m-%d=${T_D:-0}" "%G-%V=${T_W:-0}" "%Y-%m=${T_M:-0}"; do
+        FMT="${SPEC%=*}"; CNT=$((10#${SPEC##*=})); LASTK=""; K=0
+        for (( j=${#NAMES[@]}-1; j>=0; j-- )); do
+            (( K >= CNT )) && break
+            CK=$(date -d "@${EPOCHS[$j]}" +"$FMT" 2>/dev/null) || continue
+            if [[ "$CK" != "$LASTK" ]]; then KEPT["${NAMES[$j]}"]=1; LASTK="$CK"; K=$((K + 1)); fi
+        done
+    done
+fi
+bm_drop() {   # bm_drop INDEX NAME EPOCH → does the rotation remove this snapshot?
+    if [[ -n "$TIERS" ]]; then
+        [[ -z "${KEPT[$2]:-}" ]] || (( MAX_DAYS > 0 && NOW - $3 > MAX_DAYS * 86400 )); return
+    fi
+    (( N - $1 > KEEP )) || (( MAX_DAYS > 0 && NOW - $3 > MAX_DAYS * 86400 ))
+}"""
+
+
+def snapshot_tiers(job: dict) -> str:
+    """'24,7,4,6' (hourly, daily, weekly, monthly) for a tiered schedule; '' = keep the newest N."""
+    t = str(job.get("tiers") or "").replace(" ", "")
+    if not re.fullmatch(r"\d{1,6},\d{1,6},\d{1,6},\d{1,6}", t):
+        return ""
+    nums = [int(x) for x in t.split(",")]          # (written plainly: "08" would be octal in bash)
+    return ",".join(map(str, nums)) if any(nums) and max(nums) <= 100000 else ""
+
+
+def snapshot_rule_text(job: dict) -> str:
+    t = snapshot_tiers(job)
+    if t:
+        h, d, w, m = t.split(",")
+        return (f"keep the newest of each of the last {h} hours, {d} days, {w} weeks and {m} months" +
+                (f", and none older than {job['max_days']} days" if job.get("max_days") else ""))
+    return f"keep the newest {job.get('keep')}" + (f", and none older than {job['max_days']} days"
+                                                    if job.get("max_days") else "")
+
+
 def _snapshot_script(job: dict) -> str:
     slug = job["name"]
     keep = max(1, int(job.get("keep", 24)))
@@ -518,6 +559,7 @@ DS="{_bash_dq(job['target'])}"
 PREFIX="auto-{slug}-"
 KEEP={keep}
 MAX_DAYS={days}
+TIERS="{snapshot_tiers(job)}"   # tiered rotation: hourly,daily,weekly,monthly ('' = keep the newest KEEP)
 {outbox_bash("snapshot", job['name'], "Snapshot schedule")}
 snap_fail() {{ echo "$1"; bm_outbox "❌ Snapshot schedule {slug} failed on $(hostname)" 15158332 "$1" fail; exit 1; }}
 if [[ "$1" != "--prune-only" ]]; then
@@ -533,10 +575,13 @@ while IFS= read -r L; do
     [[ "${{L%%$'\t'*}}" =~ ^"$DS@$PREFIX"[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}_[0-9]{{6}}$ ]] && SNAPS+=("$L")
 done < <(zfs list -Hp -t snapshot -o name,creation -s creation -d 1 "$DS")
 N=${{#SNAPS[@]}}
+NAMES=(); EPOCHS=()
+for L in "${{SNAPS[@]}}"; do NAMES+=("${{L%%$'\t'*}}"); EPOCHS+=("${{L##*$'\t'}}"); done
+{TIERS_BASH}
 for (( i=0; i<N-1; i++ )); do
-    S="${{SNAPS[$i]%%$'\t'*}}"
-    C="${{SNAPS[$i]##*$'\t'}}"
-    if (( N - i > KEEP )) || (( MAX_DAYS > 0 && NOW - C > MAX_DAYS * 86400 )); then
+    S="${{NAMES[$i]}}"
+    C="${{EPOCHS[$i]}}"
+    if bm_drop "$i" "$S" "$C"; then
         if zfs destroy {rflag} "$S"; then echo "Destroyed $S"; else PF=1; fi
     fi
 done
@@ -552,6 +597,7 @@ DEST="{_bash_dq(job['dest_dir'])}"
 PREFIX="auto-{slug}-"
 KEEP={keep}
 MAX_DAYS={days}
+TIERS="{snapshot_tiers(job)}"   # tiered rotation: hourly,daily,weekly,monthly ('' = keep the newest KEEP)
 {ROOT_DIR_GUARD_BASH}
 {outbox_bash("snapshot", job['name'], "Snapshot schedule")}
 snap_fail() {{ echo "$1"; bm_outbox "❌ Snapshot schedule {slug} failed on $(hostname)" 15158332 "$1" fail; exit 1; }}
@@ -568,11 +614,16 @@ while IFS= read -r L; do
     [[ "$L" =~ ^"$PREFIX"[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}_[0-9]{{6}}$ ]] && SNAPS+=("$L")
 done < <(find . -mindepth 1 -maxdepth 1 -type d -name "${{PREFIX}}*" -printf '%f\\n' | sort)
 N=${{#SNAPS[@]}}
-for (( i=0; i<N-1; i++ )); do
-    S="${{SNAPS[$i]}}"
+NAMES=(); EPOCHS=()
+for S in "${{SNAPS[@]}}"; do
     TS="${{S#"$PREFIX"}}"
-    C=$(date -d "${{TS%_*}} ${{TS:11:2}}:${{TS:13:2}}:${{TS:15:2}}" +%s 2>/dev/null || echo "$NOW")
-    if (( N - i > KEEP )) || (( MAX_DAYS > 0 && NOW - C > MAX_DAYS * 86400 )); then
+    NAMES+=("$S"); EPOCHS+=("$(date -d "${{TS%_*}} ${{TS:11:2}}:${{TS:13:2}}:${{TS:15:2}}" +%s 2>/dev/null || echo "$NOW")")
+done
+{TIERS_BASH}
+for (( i=0; i<N-1; i++ )); do
+    S="${{NAMES[$i]}}"
+    C="${{EPOCHS[$i]}}"
+    if bm_drop "$i" "$S" "$C"; then
         [[ -L "./$S" ]] || btrfs subvolume delete "./$S" || PF=1
     fi
 done
@@ -646,6 +697,6 @@ WantedBy=timers.target
                          capture_output=True, text=True)
     if res.returncode != 0:
         return False, f"Installed, but enabling {base}.timer failed: {(res.stderr or res.stdout).strip()}"
-    return True, f"Enabled {base}.timer ({job['schedule']}, keep {job.get('keep')})."
+    return True, f"Enabled {base}.timer ({job['schedule']}; {snapshot_rule_text(job)})."
 
 

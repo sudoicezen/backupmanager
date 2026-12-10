@@ -342,7 +342,9 @@
         for j in self._snapshot_jobs(fs):
             state = run_systemctl_system_status(f"{snapshot_unit_base(j)}.timer")
             third = ("yes" if j.get("recursive") else "no") if fs == "zfs" else j.get("dest_dir", "")
-            rot = f"newest {j.get('keep')}" + (f" / ≤{j['max_days']}d" if j.get("max_days") else "")
+            tiers = snapshot_tiers(j)
+            rot = (("tiered " + "/".join(f"{n}{u}" for n, u in zip(tiers.split(","), "hdwm"))) if tiers else
+                   f"newest {j.get('keep')}" + (f" / ≤{j['max_days']}d" if j.get("max_days") else ""))
             t.add_row(j["name"], j["target"], third, j["schedule"], rot,
                       f"● {state}" if state == "active" else f"○ {state}")
 
@@ -357,8 +359,9 @@
             self.set_status(f"No {fs} datasets/subvolumes found.")
             return
         fields: list[dict] = [
-            {"kind": "note", "value": "Runs as a root systemd timer and keeps the newest N automatic snapshots "
-                                      "(manual snapshots are never touched)."},
+            {"kind": "note", "value": "Runs as a root systemd timer and rotates its automatic snapshots — tiered "
+                                      "(hourly / daily / weekly / monthly) or the newest N. Manual snapshots are "
+                                      "never touched."},
             {"kind": "input", "id": "name", "label": "Schedule name (slug):", "value": ""},
             {"kind": "select", "id": "target", "label": "Dataset:" if fs == "zfs" else "Subvolume:",
              "options": [(x, x) for x in targets]},
@@ -370,7 +373,12 @@
             {"kind": "select", "id": "sched-preset", "label": "Schedule Preset:",
              "options": [o for o in SCHEDULE_PRESETS if o[1] != "manual"], "value": "hourly"},
             {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar Expression:", "value": "hourly"},
-            {"kind": "input", "id": "keep", "label": "Rotation: keep the newest N automatic snapshots:", "value": "24"},
+            {"kind": "select", "id": "rotation", "label": "Rotation:", "value": "tiers", "options": [
+                ("Tiered — the newest of each hour / day / week / month (recommended)", "tiers"),
+                ("Keep the newest N", "count")]},
+            {"kind": "input", "id": "tiers", "label": "Tiered: how many hourly, daily, weekly, monthly (e.g. 24,7,4,6 "
+                                                      "reaches back half a year with ~40 snapshots):", "value": "24,7,4,6"},
+            {"kind": "input", "id": "keep", "label": "Keep the newest N automatic snapshots:", "value": "24"},
             {"kind": "input", "id": "max_days", "label": "Rotation: also delete automatic snapshots older than N days "
                                                         "(0 = no age limit):", "value": "0"},
             {"kind": "note", "value": "[dim]Each run takes a snapshot, then rotates: the newest automatic snapshot "
@@ -389,6 +397,8 @@
                 return f"A snapshot schedule named '{name}' already exists."
             if not v.get("sched-custom") or v["sched-custom"].lower() == "manual":
                 return "Enter an OnCalendar schedule."
+            if v.get("rotation") == "tiers" and not snapshot_tiers({"tiers": v.get("tiers", "")}):
+                return "Tiered: four whole numbers — hourly, daily, weekly, monthly — e.g. 24,7,4,6."
             try:
                 if int(v.get("keep", "0")) < 1:
                     return "Keep must be at least 1."
@@ -405,6 +415,7 @@
                 "name": sanitize_slug(v["name"]), "fs": fs, "target": v["target"],
                 "schedule": v["sched-custom"], "keep": int(v["keep"]), "recursive": bool(v.get("recursive")),
                 "max_days": int(v.get("max_days") or 0),
+                "tiers": snapshot_tiers({"tiers": v.get("tiers", "")}) if v.get("rotation") == "tiers" else "",
             }
             if fs == "btrfs":
                 job["dest_dir"] = os.path.expanduser(v.get("dest") or str(Path(v["target"]) / ".snapshots"))
@@ -440,7 +451,12 @@
             {"kind": "select", "id": "sched-preset", "label": "Schedule Preset:",
              "options": [o for o in SCHEDULE_PRESETS if o[1] != "manual"], "value": "CUSTOM"},
             {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar Expression:", "value": j["schedule"]},
-            {"kind": "input", "id": "keep", "label": "Rotation: keep the newest N automatic snapshots:",
+            {"kind": "select", "id": "rotation", "label": "Rotation:", "value": "tiers" if snapshot_tiers(j) else "count",
+             "options": [("Tiered — the newest of each hour / day / week / month", "tiers"),
+                         ("Keep the newest N", "count")]},
+            {"kind": "input", "id": "tiers", "label": "Tiered: how many hourly, daily, weekly, monthly:",
+             "value": snapshot_tiers(j) or "24,7,4,6"},
+            {"kind": "input", "id": "keep", "label": "Keep the newest N automatic snapshots:",
              "value": str(j.get("keep", 24))},
             {"kind": "input", "id": "max_days", "label": "Rotation: also delete automatic snapshots older than N days "
                                                         "(0 = no age limit):", "value": str(j.get("max_days", 0))},
@@ -451,6 +467,8 @@
         def validate(v: dict) -> str | None:
             if not v.get("sched-custom") or v["sched-custom"].lower() == "manual":
                 return "Enter an OnCalendar schedule."
+            if v.get("rotation") == "tiers" and not snapshot_tiers({"tiers": v.get("tiers", "")}):
+                return "Tiered: four whole numbers — hourly, daily, weekly, monthly — e.g. 24,7,4,6."
             try:
                 if int(v["keep"]) < 1 or int(v.get("max_days") or 0) < 0:
                     return "Keep must be at least 1 and days 0 or more."
@@ -458,15 +476,29 @@
                 return "Keep and days must be whole numbers."
             return None
 
-        def go(v: dict | None) -> None:
-            if not v or not self._prime_sudo():
+        def apply(new: dict) -> None:
+            if not self._prime_sudo():
                 return
-            j.update({"schedule": v["sched-custom"].strip(), "keep": int(v["keep"]),
-                      "max_days": int(v.get("max_days") or 0)})
+            j.update(new)
             ok, msg = generate_snapshot_job(j)
             save_state(self.state)
             self._refresh_snapshot_schedules(fs)
             self.set_status(f"✅ {msg}" if ok else f"❌ {msg}")
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            new = {"schedule": v["sched-custom"].strip(), "keep": int(v["keep"]),
+                   "max_days": int(v.get("max_days") or 0),
+                   "tiers": snapshot_tiers({"tiers": v.get("tiers", "")}) if v.get("rotation") == "tiers" else ""}
+            before, after = snapshot_rule_text(j), snapshot_rule_text({**j, **new})
+            if before == after:
+                apply(new)
+                return
+            self._confirm("Change how many snapshots are kept?",
+                          f"Now: {before}.\nNew: {after}.\n\nAt its next run (or 🧹 Prune Now) every automatic "
+                          "snapshot that doesn't fit the new rule is deleted — for good. The newest one always stays; "
+                          "manual snapshots are never touched.", "Change It", lambda: apply(new), "warning")
 
         self.push_screen(FormModal(f"✏️ Edit Snapshot Schedule '{j['name']}'", fields, "Save", "success", validate),
                          go)
@@ -475,8 +507,7 @@
         j = self._sched_selected(fs)
         if not j:
             return
-        rule = f"keep the newest {j.get('keep')}" + (f", and none older than {j['max_days']} days"
-                                                      if j.get("max_days") else "")
+        rule = snapshot_rule_text(j)
 
         def go() -> None:
             if not self._prime_sudo():

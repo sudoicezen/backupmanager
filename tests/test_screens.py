@@ -5427,6 +5427,40 @@ def test_sync_pause_and_resume(tmp_path, monkeypatch):
     assert BM.apply_sync_job(st, job, dict(job, paused=True))[0] and unit.exists()
 
 
+def test_snapshot_tiered_rotation(tmp_path):
+    """ZFS / Btrfs tools (2026.12.10.136): a snapshot schedule can keep tiers — the newest snapshot of each of the
+    last H hours, D days, W weeks and M months (like restic's retention) — instead of only the newest N. Checked by
+    running the scripts' own rotation code on 60 days of hourly snapshots."""
+    import subprocess
+    import time as _t
+    now = int(_t.time()) // 3600 * 3600
+    epochs = [now - h * 3600 for h in range(60 * 24)][::-1]                 # oldest first
+    names = [f"s{e}" for e in epochs]
+    script = ("NAMES=(" + " ".join(names) + ")\nEPOCHS=(" + " ".join(map(str, epochs)) + ")\n"
+              f"N=${{#NAMES[@]}}; KEEP=24; MAX_DAYS=0; NOW={now}; TIERS=24,7,4,6\n" + BM.TIERS_BASH +
+              '\nfor (( i=0; i<N-1; i++ )); do bm_drop "$i" "${NAMES[$i]}" "${EPOCHS[$i]}" || echo "${NAMES[$i]}"; done')
+    kept = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=120).stdout.split()
+    kept.append(names[-1])                                                  # (the newest always stays)
+    kept = set(kept)
+    assert all(f"s{e}" in kept for e in epochs[-24:])                      # the last 24 hours
+    assert 30 <= len(kept) <= 24 + 7 + 4 + 6
+    assert min(int(k[1:]) for k in kept) < now - 35 * 86400                 # monthly ones reach back to the start
+    # classic "newest N" is unchanged when no tiers are set
+    script2 = script.replace("TIERS=24,7,4,6", "TIERS=")
+    kept2 = subprocess.run(["bash", "-c", script2], capture_output=True, text=True, timeout=60).stdout.split()
+    assert len(kept2) == 23
+    assert BM.snapshot_tiers({"tiers": "24, 7, 4, 6"}) == "24,7,4,6" and BM.snapshot_tiers({"tiers": "x"}) == ""
+    # review: a huge number (bash wraps it to -1: that tier would keep nothing) is refused; "08" isn't octal
+    assert BM.snapshot_tiers({"tiers": "0,0,0,18446744073709551615"}) == ""
+    assert BM.snapshot_tiers({"tiers": "08,07,04,06"}) == "8,7,4,6"
+    assert "6 months" in BM.snapshot_rule_text({"tiers": "24,7,4,6"})
+    for fs in ("zfs", "btrfs"):
+        sh = BM._snapshot_script({"name": "t", "fs": fs, "target": "tank/x" if fs == "zfs" else "/srv",
+                                  "dest_dir": "/srv/.snapshots", "keep": 24, "tiers": "24,7,4,6"})
+        assert 'TIERS="24,7,4,6"' in sh and "bm_drop" in sh
+        assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0, fs
+
+
 def test_review11_secrets_group():
     """Review 11 #7A/#19/#20: secret files go under 🔒 passwords in config backups (never the private run files);
     passwords holding @ or spaces are hidden everywhere; redactor gaps closed without eating normal text."""

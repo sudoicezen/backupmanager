@@ -4,6 +4,20 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.136
+
+- **Tiered snapshot rotation for ZFS and Btrfs schedules.** A schedule can now keep the newest snapshot of each of
+  the last H hours, D days, W weeks and M months, the way restic and Borg keep backups. For example 24,7,4,6 reaches
+  back about half a year with roughly 40 snapshots. Before, "keep the newest 24" on an hourly schedule reached back
+  only one day: a mistake noticed three days later had no snapshot left to undo it from. *Why it's the default for
+  new schedules only:* existing schedules keep "newest N" until you choose tiered (✏️ Edit). Switching deletes the
+  snapshots that don't fit the new rule at the next run, so it's your call. The newest snapshot always survives,
+  and manual snapshots are never touched. The schedules table shows "tiered 24h/7d/4w/6m".
+- From review: tier numbers are capped and written plainly. A huge number would have wrapped around inside the
+  script and kept *nothing*, and "08" was read as octal. The "also delete older than N days" limit applies to
+  tiered schedules too. Changing an existing schedule's rule asks first, and says that whatever doesn't fit is
+  deleted at the next run.
+
 ### 2026.12.10.135
 
 - **⏸ Pause / ▶ Resume for sync jobs** (Enter on a job). Pausing takes away only what starts it (its watcher or

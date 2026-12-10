@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.135"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.136"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -13016,6 +13016,47 @@ def _sudo_install_file(content: str, dest: Path, mode: str) -> tuple[bool, str]:
     return res.returncode == 0, (res.stderr or res.stdout).strip()
 
 
+# Tiered rotation (like restic's / Borg's): the newest snapshot of each of the last H hours, D days, W weeks and M
+# months is kept — e.g. 24,7,4,6 reaches back half a year with ~40 snapshots. Reads NAMES / EPOCHS (oldest first).
+TIERS_BASH = r"""declare -A KEPT
+if [[ -n "$TIERS" ]]; then
+    IFS=, read -r T_H T_D T_W T_M <<<"$TIERS"
+    for SPEC in "%Y-%m-%d_%H=${T_H:-0}" "%Y-%m-%d=${T_D:-0}" "%G-%V=${T_W:-0}" "%Y-%m=${T_M:-0}"; do
+        FMT="${SPEC%=*}"; CNT=$((10#${SPEC##*=})); LASTK=""; K=0
+        for (( j=${#NAMES[@]}-1; j>=0; j-- )); do
+            (( K >= CNT )) && break
+            CK=$(date -d "@${EPOCHS[$j]}" +"$FMT" 2>/dev/null) || continue
+            if [[ "$CK" != "$LASTK" ]]; then KEPT["${NAMES[$j]}"]=1; LASTK="$CK"; K=$((K + 1)); fi
+        done
+    done
+fi
+bm_drop() {   # bm_drop INDEX NAME EPOCH → does the rotation remove this snapshot?
+    if [[ -n "$TIERS" ]]; then
+        [[ -z "${KEPT[$2]:-}" ]] || (( MAX_DAYS > 0 && NOW - $3 > MAX_DAYS * 86400 )); return
+    fi
+    (( N - $1 > KEEP )) || (( MAX_DAYS > 0 && NOW - $3 > MAX_DAYS * 86400 ))
+}"""
+
+
+def snapshot_tiers(job: dict) -> str:
+    """'24,7,4,6' (hourly, daily, weekly, monthly) for a tiered schedule; '' = keep the newest N."""
+    t = str(job.get("tiers") or "").replace(" ", "")
+    if not re.fullmatch(r"\d{1,6},\d{1,6},\d{1,6},\d{1,6}", t):
+        return ""
+    nums = [int(x) for x in t.split(",")]          # (written plainly: "08" would be octal in bash)
+    return ",".join(map(str, nums)) if any(nums) and max(nums) <= 100000 else ""
+
+
+def snapshot_rule_text(job: dict) -> str:
+    t = snapshot_tiers(job)
+    if t:
+        h, d, w, m = t.split(",")
+        return (f"keep the newest of each of the last {h} hours, {d} days, {w} weeks and {m} months" +
+                (f", and none older than {job['max_days']} days" if job.get("max_days") else ""))
+    return f"keep the newest {job.get('keep')}" + (f", and none older than {job['max_days']} days"
+                                                    if job.get("max_days") else "")
+
+
 def _snapshot_script(job: dict) -> str:
     slug = job["name"]
     keep = max(1, int(job.get("keep", 24)))
@@ -13031,6 +13072,7 @@ DS="{_bash_dq(job['target'])}"
 PREFIX="auto-{slug}-"
 KEEP={keep}
 MAX_DAYS={days}
+TIERS="{snapshot_tiers(job)}"   # tiered rotation: hourly,daily,weekly,monthly ('' = keep the newest KEEP)
 {outbox_bash("snapshot", job['name'], "Snapshot schedule")}
 snap_fail() {{ echo "$1"; bm_outbox "❌ Snapshot schedule {slug} failed on $(hostname)" 15158332 "$1" fail; exit 1; }}
 if [[ "$1" != "--prune-only" ]]; then
@@ -13046,10 +13088,13 @@ while IFS= read -r L; do
     [[ "${{L%%$'\t'*}}" =~ ^"$DS@$PREFIX"[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}_[0-9]{{6}}$ ]] && SNAPS+=("$L")
 done < <(zfs list -Hp -t snapshot -o name,creation -s creation -d 1 "$DS")
 N=${{#SNAPS[@]}}
+NAMES=(); EPOCHS=()
+for L in "${{SNAPS[@]}}"; do NAMES+=("${{L%%$'\t'*}}"); EPOCHS+=("${{L##*$'\t'}}"); done
+{TIERS_BASH}
 for (( i=0; i<N-1; i++ )); do
-    S="${{SNAPS[$i]%%$'\t'*}}"
-    C="${{SNAPS[$i]##*$'\t'}}"
-    if (( N - i > KEEP )) || (( MAX_DAYS > 0 && NOW - C > MAX_DAYS * 86400 )); then
+    S="${{NAMES[$i]}}"
+    C="${{EPOCHS[$i]}}"
+    if bm_drop "$i" "$S" "$C"; then
         if zfs destroy {rflag} "$S"; then echo "Destroyed $S"; else PF=1; fi
     fi
 done
@@ -13065,6 +13110,7 @@ DEST="{_bash_dq(job['dest_dir'])}"
 PREFIX="auto-{slug}-"
 KEEP={keep}
 MAX_DAYS={days}
+TIERS="{snapshot_tiers(job)}"   # tiered rotation: hourly,daily,weekly,monthly ('' = keep the newest KEEP)
 {ROOT_DIR_GUARD_BASH}
 {outbox_bash("snapshot", job['name'], "Snapshot schedule")}
 snap_fail() {{ echo "$1"; bm_outbox "❌ Snapshot schedule {slug} failed on $(hostname)" 15158332 "$1" fail; exit 1; }}
@@ -13081,11 +13127,16 @@ while IFS= read -r L; do
     [[ "$L" =~ ^"$PREFIX"[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}_[0-9]{{6}}$ ]] && SNAPS+=("$L")
 done < <(find . -mindepth 1 -maxdepth 1 -type d -name "${{PREFIX}}*" -printf '%f\\n' | sort)
 N=${{#SNAPS[@]}}
-for (( i=0; i<N-1; i++ )); do
-    S="${{SNAPS[$i]}}"
+NAMES=(); EPOCHS=()
+for S in "${{SNAPS[@]}}"; do
     TS="${{S#"$PREFIX"}}"
-    C=$(date -d "${{TS%_*}} ${{TS:11:2}}:${{TS:13:2}}:${{TS:15:2}}" +%s 2>/dev/null || echo "$NOW")
-    if (( N - i > KEEP )) || (( MAX_DAYS > 0 && NOW - C > MAX_DAYS * 86400 )); then
+    NAMES+=("$S"); EPOCHS+=("$(date -d "${{TS%_*}} ${{TS:11:2}}:${{TS:13:2}}:${{TS:15:2}}" +%s 2>/dev/null || echo "$NOW")")
+done
+{TIERS_BASH}
+for (( i=0; i<N-1; i++ )); do
+    S="${{NAMES[$i]}}"
+    C="${{EPOCHS[$i]}}"
+    if bm_drop "$i" "$S" "$C"; then
         [[ -L "./$S" ]] || btrfs subvolume delete "./$S" || PF=1
     fi
 done
@@ -13159,7 +13210,7 @@ WantedBy=timers.target
                          capture_output=True, text=True)
     if res.returncode != 0:
         return False, f"Installed, but enabling {base}.timer failed: {(res.stderr or res.stdout).strip()}"
-    return True, f"Enabled {base}.timer ({job['schedule']}, keep {job.get('keep')})."
+    return True, f"Enabled {base}.timer ({job['schedule']}; {snapshot_rule_text(job)})."
 
 
 # =========================================================================================
@@ -50731,7 +50782,9 @@ class BackupManagerApp(App):
         for j in self._snapshot_jobs(fs):
             state = run_systemctl_system_status(f"{snapshot_unit_base(j)}.timer")
             third = ("yes" if j.get("recursive") else "no") if fs == "zfs" else j.get("dest_dir", "")
-            rot = f"newest {j.get('keep')}" + (f" / ≤{j['max_days']}d" if j.get("max_days") else "")
+            tiers = snapshot_tiers(j)
+            rot = (("tiered " + "/".join(f"{n}{u}" for n, u in zip(tiers.split(","), "hdwm"))) if tiers else
+                   f"newest {j.get('keep')}" + (f" / ≤{j['max_days']}d" if j.get("max_days") else ""))
             t.add_row(j["name"], j["target"], third, j["schedule"], rot,
                       f"● {state}" if state == "active" else f"○ {state}")
 
@@ -50746,8 +50799,9 @@ class BackupManagerApp(App):
             self.set_status(f"No {fs} datasets/subvolumes found.")
             return
         fields: list[dict] = [
-            {"kind": "note", "value": "Runs as a root systemd timer and keeps the newest N automatic snapshots "
-                                      "(manual snapshots are never touched)."},
+            {"kind": "note", "value": "Runs as a root systemd timer and rotates its automatic snapshots — tiered "
+                                      "(hourly / daily / weekly / monthly) or the newest N. Manual snapshots are "
+                                      "never touched."},
             {"kind": "input", "id": "name", "label": "Schedule name (slug):", "value": ""},
             {"kind": "select", "id": "target", "label": "Dataset:" if fs == "zfs" else "Subvolume:",
              "options": [(x, x) for x in targets]},
@@ -50759,7 +50813,12 @@ class BackupManagerApp(App):
             {"kind": "select", "id": "sched-preset", "label": "Schedule Preset:",
              "options": [o for o in SCHEDULE_PRESETS if o[1] != "manual"], "value": "hourly"},
             {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar Expression:", "value": "hourly"},
-            {"kind": "input", "id": "keep", "label": "Rotation: keep the newest N automatic snapshots:", "value": "24"},
+            {"kind": "select", "id": "rotation", "label": "Rotation:", "value": "tiers", "options": [
+                ("Tiered — the newest of each hour / day / week / month (recommended)", "tiers"),
+                ("Keep the newest N", "count")]},
+            {"kind": "input", "id": "tiers", "label": "Tiered: how many hourly, daily, weekly, monthly (e.g. 24,7,4,6 "
+                                                      "reaches back half a year with ~40 snapshots):", "value": "24,7,4,6"},
+            {"kind": "input", "id": "keep", "label": "Keep the newest N automatic snapshots:", "value": "24"},
             {"kind": "input", "id": "max_days", "label": "Rotation: also delete automatic snapshots older than N days "
                                                         "(0 = no age limit):", "value": "0"},
             {"kind": "note", "value": "[dim]Each run takes a snapshot, then rotates: the newest automatic snapshot "
@@ -50778,6 +50837,8 @@ class BackupManagerApp(App):
                 return f"A snapshot schedule named '{name}' already exists."
             if not v.get("sched-custom") or v["sched-custom"].lower() == "manual":
                 return "Enter an OnCalendar schedule."
+            if v.get("rotation") == "tiers" and not snapshot_tiers({"tiers": v.get("tiers", "")}):
+                return "Tiered: four whole numbers — hourly, daily, weekly, monthly — e.g. 24,7,4,6."
             try:
                 if int(v.get("keep", "0")) < 1:
                     return "Keep must be at least 1."
@@ -50794,6 +50855,7 @@ class BackupManagerApp(App):
                 "name": sanitize_slug(v["name"]), "fs": fs, "target": v["target"],
                 "schedule": v["sched-custom"], "keep": int(v["keep"]), "recursive": bool(v.get("recursive")),
                 "max_days": int(v.get("max_days") or 0),
+                "tiers": snapshot_tiers({"tiers": v.get("tiers", "")}) if v.get("rotation") == "tiers" else "",
             }
             if fs == "btrfs":
                 job["dest_dir"] = os.path.expanduser(v.get("dest") or str(Path(v["target"]) / ".snapshots"))
@@ -50829,7 +50891,12 @@ class BackupManagerApp(App):
             {"kind": "select", "id": "sched-preset", "label": "Schedule Preset:",
              "options": [o for o in SCHEDULE_PRESETS if o[1] != "manual"], "value": "CUSTOM"},
             {"kind": "input", "id": "sched-custom", "label": "Systemd OnCalendar Expression:", "value": j["schedule"]},
-            {"kind": "input", "id": "keep", "label": "Rotation: keep the newest N automatic snapshots:",
+            {"kind": "select", "id": "rotation", "label": "Rotation:", "value": "tiers" if snapshot_tiers(j) else "count",
+             "options": [("Tiered — the newest of each hour / day / week / month", "tiers"),
+                         ("Keep the newest N", "count")]},
+            {"kind": "input", "id": "tiers", "label": "Tiered: how many hourly, daily, weekly, monthly:",
+             "value": snapshot_tiers(j) or "24,7,4,6"},
+            {"kind": "input", "id": "keep", "label": "Keep the newest N automatic snapshots:",
              "value": str(j.get("keep", 24))},
             {"kind": "input", "id": "max_days", "label": "Rotation: also delete automatic snapshots older than N days "
                                                         "(0 = no age limit):", "value": str(j.get("max_days", 0))},
@@ -50840,6 +50907,8 @@ class BackupManagerApp(App):
         def validate(v: dict) -> str | None:
             if not v.get("sched-custom") or v["sched-custom"].lower() == "manual":
                 return "Enter an OnCalendar schedule."
+            if v.get("rotation") == "tiers" and not snapshot_tiers({"tiers": v.get("tiers", "")}):
+                return "Tiered: four whole numbers — hourly, daily, weekly, monthly — e.g. 24,7,4,6."
             try:
                 if int(v["keep"]) < 1 or int(v.get("max_days") or 0) < 0:
                     return "Keep must be at least 1 and days 0 or more."
@@ -50847,15 +50916,29 @@ class BackupManagerApp(App):
                 return "Keep and days must be whole numbers."
             return None
 
-        def go(v: dict | None) -> None:
-            if not v or not self._prime_sudo():
+        def apply(new: dict) -> None:
+            if not self._prime_sudo():
                 return
-            j.update({"schedule": v["sched-custom"].strip(), "keep": int(v["keep"]),
-                      "max_days": int(v.get("max_days") or 0)})
+            j.update(new)
             ok, msg = generate_snapshot_job(j)
             save_state(self.state)
             self._refresh_snapshot_schedules(fs)
             self.set_status(f"✅ {msg}" if ok else f"❌ {msg}")
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            new = {"schedule": v["sched-custom"].strip(), "keep": int(v["keep"]),
+                   "max_days": int(v.get("max_days") or 0),
+                   "tiers": snapshot_tiers({"tiers": v.get("tiers", "")}) if v.get("rotation") == "tiers" else ""}
+            before, after = snapshot_rule_text(j), snapshot_rule_text({**j, **new})
+            if before == after:
+                apply(new)
+                return
+            self._confirm("Change how many snapshots are kept?",
+                          f"Now: {before}.\nNew: {after}.\n\nAt its next run (or 🧹 Prune Now) every automatic "
+                          "snapshot that doesn't fit the new rule is deleted — for good. The newest one always stays; "
+                          "manual snapshots are never touched.", "Change It", lambda: apply(new), "warning")
 
         self.push_screen(FormModal(f"✏️ Edit Snapshot Schedule '{j['name']}'", fields, "Save", "success", validate),
                          go)
@@ -50864,8 +50947,7 @@ class BackupManagerApp(App):
         j = self._sched_selected(fs)
         if not j:
             return
-        rule = f"keep the newest {j.get('keep')}" + (f", and none older than {j['max_days']} days"
-                                                      if j.get("max_days") else "")
+        rule = snapshot_rule_text(j)
 
         def go() -> None:
             if not self._prime_sudo():

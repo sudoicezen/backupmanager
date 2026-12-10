@@ -702,7 +702,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
 
 def _no_login(uri: str) -> str:
     """A repository as it may be shown in logs and alerts: rest:https://user:pw@host/x → rest:https://host/x."""
-    return re.sub(r"^((?:[a-z0-9+]+:)?[a-z0-9+]+://)(?:[^/@\s:]*:(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]+|[^/@\s]+)@", r"\1", uri or "", flags=re.I)
+    return re.sub(r"^((?:[a-z0-9+]+:)?[a-z0-9+]+://)(?:[^/\s]+|[^/@\s:]*:(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]+)@", r"\1", uri or "", flags=re.I)
 
 
 def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:

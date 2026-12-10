@@ -365,6 +365,45 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.107
+Eleventh review, step 2: secrets.
+- **Your settings are private:** `state.json` is now created readable by you only, and the settings folder
+  (`~/.config/backupmanager`) is closed to other users. Older installs are fixed on the next start.
+- **Activity Log:** a Backrest plan's cloud keys, key IDs and logins in addresses are no longer written into change
+  entries. Plain settings like the region stay visible. Older entries are cleaned once, keeping every entry and link.
+- **New cloud remotes:** every setting rclone itself marks sensitive (storj access grants, Azure connection strings,
+  mega sessions, iCloud cookies, internxt recovery phrases…) goes into the config file, never onto rclone's command
+  line, and is hidden on screen.
+- **Config backups without passwords really leave them out:**
+  - Alert webhooks and tokens, Discord channels, config-backup passphrases, server passwords, WireGuard client keys
+    and the Activity Log's saved copies are now filed under 🔒 passwords.
+  - The settings file in such a backup carries no Backrest keys, logins or ntfy topic. Restoring it onto a computer
+    that has them keeps them; on a new computer you set them again.
+  - Private one-command settings files are never backed up; without a runtime folder they live in memory
+    (`/dev/shm`), and old ones are removed.
+  - The trash of deleted jobs is filed under 🔒 passwords too (a deleted plan still holds its cloud keys).
+  - The "passwords" category is now called "Passwords, keys & webhooks". If a scheduled config backup of yours has
+    only settings ticked, it now leaves all of these out.
+- **Why these directions (the tough calls):**
+  - *Backrest keys stay in `state.json`* (now private) instead of moving to a separate file. Moving them would mean
+    an older copy of the app, opened later, could rewrite a plan with empty keys and break it. Stripping them only
+    from backups made without passwords protects the copies that leave the computer, with nothing to migrate.
+  - *The Activity Log hides key IDs and account IDs too, but keeps the region and other plain settings.* Hiding the
+    whole cloud login block would also hide harmless changes you may want to see.
+  - *Every setting rclone marks "sensitive" goes into the file*, including some that aren't secret (host, user).
+    It's rclone's own list, so new secret options are covered without guessing names; the cost is that the printed
+    command shows `******` for a few harmless values.
+  - *Private one-command files go in memory (`/dev/shm`) when there's no runtime folder*, falling back to your
+    settings folder if someone else already made the memory folder — never back onto the command line.
+  - *"Leave out passwords" now leaves out more.* A config backup made that way and restored on a new computer
+    comes back without alert webhooks, Discord channels and WireGuard client keys; set them again there. That's
+    the point of leaving passwords out, so it's the honest behaviour.
+- **Logs, alerts and debug reports:**
+  - Passwords containing `@` are hidden completely.
+  - Debug reports also hide self-hosted ntfy topics, IFTTT keys, `/hook/` addresses, GitLab/GitHub/Slack tokens,
+    netrc passwords, and spaced values after "… password:".
+  - `mount -o …password=…` lines keep their share and mount point.
+
 ### 2026.12.10.106
 Eleventh review, step 1: backups of one job could be deleted by another.
 - **Borg:** a job's clean-up (and the snapshot browser) now matches only its own `<job>-<date>T<time>` archives.

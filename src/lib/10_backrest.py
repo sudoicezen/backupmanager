@@ -796,7 +796,7 @@ _ACT_AREAS = {"mounts": "Mount", "syncs": "Sync job", "restic_jobs": "Restic job
 
 def _strip_logins(text: str) -> str:
     """scheme://user:password@host → scheme://host, anywhere in a text (also inside rest:https://…)."""
-    return re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)(?:[^/@\s:]{0,100}:(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]{1,200}|[^/@\s]{1,200})@", r"\1",
+    return re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)(?:[^/\s]{1,200}|[^/@\s:]{0,100}:(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]{1,200})@", r"\1",
                   text or "")   # (a password may hold spaces)
 
 
@@ -855,11 +855,69 @@ def _act_clean(v):
     return v
 
 
+_ACT_LOGIN_NAME = re.compile(r"(?:^|_)(?:ID|ACCOUNT|USER|USERNAME|LOGIN|KEY)$", re.I)   # half a login: hidden too
+
+
+def _act_hide_name(k: str) -> bool:
+    """A setting whose value the Activity Log never shows: secrets, and the ID / account / user half of a login
+    (AWS_ACCESS_KEY_ID, B2_ACCOUNT_ID…). The region, endpoint and the like stay visible."""
+    k = str(k)
+    return bool(_ACT_SECRET.search(k) or Redactor.secret_name(k) or
+                (k.isupper() and _ACT_LOGIN_NAME.search(k)))
+
+
+def _act_mask(v):
+    """A value with secrets inside it hidden: lists of settings (a plan's cloud login 'env'), logins in addresses."""
+    if isinstance(v, dict):
+        return {k: ("(hidden)" if _act_hide_name(k) and x not in (None, "") and
+                    not (isinstance(x, str) and x.startswith(("/", "~"))) else _act_mask(x)) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_act_mask(x) for x in v]
+    if isinstance(v, str):
+        return _strip_logins(v)
+    return v
+
+
 def _act_show(k: str, v) -> str:
     if _ACT_SECRET.search(k) and v and not (isinstance(v, str) and v.startswith(("/", "~"))):
         return "(hidden)"
+    v = _act_mask(v)
     s = json.dumps(v, default=str) if not isinstance(v, str) else v
     return s if len(s) <= 160 else s[:157] + "…"
+
+
+def scrub_activity_log() -> None:
+    """Once: hide secrets older versions wrote into the Activity Log's change lines (a plan's cloud keys, logins in
+    addresses). Written to a new file and swapped in; lines it can't read are kept as they are. Never raises."""
+    done = CONFIG_DIR / "activity.scrubbed-1"
+    if done.exists() or not ACTIVITY_LOG.exists():
+        return
+    pair = re.compile(r'"([A-Za-z0-9_.-]+)": "((?:[^"\\\n]|\\.)*?)(?="|…|$)', re.M)   # (cut off: no closing quote)
+
+    def fix(text: str) -> str:
+        text = pair.sub(lambda m: f'"{m.group(1)}": "(hidden)' if _act_hide_name(m.group(1)) and m.group(2)
+                        and not m.group(2).startswith(("/", "~")) else m.group(0), text)
+        return _strip_logins(text)
+    try:
+        out = []
+        for line in ACTIVITY_LOG.read_text(errors="replace").splitlines():
+            try:
+                e = json.loads(line)
+                e["detail"] = fix(e.get("detail") or "")
+                e["what"] = _strip_logins(e.get("what") or "")
+                out.append(json.dumps(e))
+            except (ValueError, AttributeError, TypeError):
+                out.append(line)
+        tmp = ACTIVITY_LOG.with_name(ACTIVITY_LOG.name + ".scrub")
+        with contextlib.suppress(FileNotFoundError):
+            tmp.unlink()
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write("\n".join(out) + ("\n" if out else ""))
+        os.replace(tmp, ACTIVITY_LOG)
+        done.write_text("1\n")
+    except OSError:
+        pass
 
 
 def state_changes(old: dict, new: dict) -> list[dict]:

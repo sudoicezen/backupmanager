@@ -288,7 +288,8 @@ while IFS=$'\t' read -r member dest mode root cat; do
     [ "$cat" = reference ] && continue             # /etc/fstab: only the missing lines are added (step 4)
     src="$X/$member"; [ -f "$src" ] || continue
     # files from another home folder (new username): fix the paths inside text files
-    if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ] && [[ "$cat" != secrets && "$cat" != sshkeys ]] && grep -Iq . "$src" 2>/dev/null; then
+    # (secrets: only the saved settings copies — never a password or key file)
+    if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ] && { [[ "$cat" != secrets && "$cat" != sshkeys ]] || [[ "$cat" == secrets && "$dest" == *.json ]]; } && grep -Iq . "$src" 2>/dev/null; then
         # whole folder names only: /home/alex must not turn /home/alexander into /home/<new>ander
         sed -i -E "s#${OLDHOME}(/|\"|'|:|;|[[:space:]]|$)#${HOME}\1#g" "$src"
     fi

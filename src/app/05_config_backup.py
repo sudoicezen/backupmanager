@@ -2,7 +2,7 @@
     # --- CONFIG BACKUP & RESTORE (APP SIDE) ---
     # =========================================================================================
     CFGBAK_SHORT = {
-        "app": "⚙️ App settings", "secrets": "🔑 Repo passwords", "kopia": "📦 Kopia config",
+        "app": "⚙️ App settings", "secrets": "🔑 Passwords & keys", "kopia": "📦 Kopia config",
         "rclone": "☁️ rclone remotes", "units": "🧩 User units", "scripts": "📜 Scripts",
         "ssh": "🖧 SSH config", "sshkeys": "🔐 SSH keys", "system": "🛡️ System (root)",
         "reference": "📄 Reference only", "history": "🗂 Changed files",
@@ -456,7 +456,7 @@
 
     def _cfgbak_restored(self, rep: dict, cats: set[str], note: str) -> None:
         if "app" in cats and any(p.startswith(_portable_path(STATE_FILE)) for p in rep["written"]):
-            self.state = load_state()
+            self.state = cfgbak_keep_secrets(load_state(), self.state)
             save_state(self.state)
             # Crontab lines aren't files we can restore, so re-create every sync job's trigger.
             jobs = [j for j in self.state.get("syncs", []) if j.get("trigger") != "cron-root"]

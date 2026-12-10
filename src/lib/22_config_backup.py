@@ -9,7 +9,8 @@ CFGBAK_REFERENCE_DIR = HOME / "backupmanager-restored-reference"
 # (id, label, restored automatically?)
 CFGBAK_CATEGORIES: list[tuple[str, str]] = [
     ("app", "backupmanager settings & job list"),
-    ("secrets", "Backup repository passwords (restic / borg / kopia keyfiles)"),
+    ("secrets", "Passwords, keys & webhooks (repository passwords, alert webhooks, WireGuard keys, saved copies "
+                "of settings)"),
     ("kopia", "Kopia repository connection files"),
     ("rclone", "rclone remotes (rclone.conf)"),
     ("units", "systemd user units (mounts, sync daemon, backup timers)"),
@@ -352,7 +353,8 @@ while IFS=$'\t' read -r member dest mode root cat; do
     [ "$cat" = reference ] && continue             # /etc/fstab: only the missing lines are added (step 4)
     src="$X/$member"; [ -f "$src" ] || continue
     # files from another home folder (new username): fix the paths inside text files
-    if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ] && [[ "$cat" != secrets && "$cat" != sshkeys ]] && grep -Iq . "$src" 2>/dev/null; then
+    # (secrets: only the saved settings copies — never a password or key file)
+    if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ] && { [[ "$cat" != secrets && "$cat" != sshkeys ]] || [[ "$cat" == secrets && "$dest" == *.json ]]; } && grep -Iq . "$src" 2>/dev/null; then
         # whole folder names only: /home/alex must not turn /home/alexander into /home/<new>ander
         sed -i -E "s#${OLDHOME}(/|\"|'|:|;|[[:space:]]|$)#${HOME}\1#g" "$src"
     fi
@@ -530,6 +532,64 @@ def related_crontab(root: bool = False) -> str:
                    and any(k in l for k in keys))
 
 
+CFGBAK_SECRET_DIRS = {"secrets", "cfgbak-passwords", "discord-channels", "wireguard",
+                      "activity-snapshots",   # (whole copies of the settings file, logins and all)
+                      "deleted"}   # (deleted jobs kept for undo: whole entries, a plan's cloud keys too)
+CFGBAK_SECRET_FILES = {"notify-secrets.json", "ai-key", "status-web.key", "status-actions.key", "bm-checkin.sh"}
+
+
+def cfgbak_is_secret(rel_parts: tuple, fn: str) -> bool:
+    """A file in your settings folder that holds a password, key, webhook or token — filed under 🔒 passwords in
+    config backups (so leaving passwords out really leaves them out), wherever it sits (the trash of deleted jobs too)."""
+    return bool(rel_parts and rel_parts[0] in CFGBAK_SECRET_DIRS) or fn in CFGBAK_SECRET_FILES or \
+        fn.endswith((".pass", ".env", ".key", ".cred", ".psk", ".url"))
+
+
+def state_without_secrets(data: bytes) -> bytes:
+    """The settings file as a backup without passwords carries it: Backrest plans' cloud keys and logins in their
+    addresses, and the ntfy topic (it works as a password), left out — marked, so a restore on a computer that
+    still has them keeps those (cfgbak_keep_secrets)."""
+    try:
+        st = json.loads(data)
+    except ValueError:
+        return data
+    for plan in st.get("backrest_jobs") or []:
+        for d in [plan, *(plan.get("merged_plans") or [])]:
+            if isinstance(d.get("env"), dict):
+                d["env"] = {k: (v if k in RESTIC_CTX_PLAIN_ENV else "") for k, v in d["env"].items()}
+            if d.get("uri"):
+                d["uri"] = _no_login(d["uri"])
+    if isinstance(st.get("notify"), dict) and st["notify"].get("ntfy_url"):
+        st["notify"]["ntfy_url"] = ""
+    st["_secrets_left_out"] = True
+    return json.dumps(st, indent=2).encode()
+
+
+def cfgbak_keep_secrets(new: dict, old: dict) -> dict:
+    """After restoring a backup made without passwords: the logins it left out are taken from the settings this
+    computer had (same plan), so restoring onto a working setup never blanks them. Others stay empty (set them
+    again in the plan / Notifications)."""
+    if not new.pop("_secrets_left_out", False):
+        return new
+    olds = {}
+    for plan in old.get("backrest_jobs") or []:
+        for d in [plan, *(plan.get("merged_plans") or [])]:
+            olds[(plan.get("plan_id") or plan.get("name"), d.get("name"))] = d
+    for plan in new.get("backrest_jobs") or []:
+        for d in [plan, *(plan.get("merged_plans") or [])]:
+            o = olds.get((plan.get("plan_id") or plan.get("name"), d.get("name")))
+            if not o:
+                continue
+            if isinstance(d.get("env"), dict) and isinstance(o.get("env"), dict):
+                d["env"] = {k: (v or o["env"].get(k, "")) for k, v in d["env"].items()}
+            if d.get("uri") and o.get("uri") and _no_login(o["uri"]) == d["uri"]:
+                d["uri"] = o["uri"]
+    n_old, n_new = old.get("notify") or {}, new.get("notify")
+    if isinstance(n_new, dict) and not n_new.get("ntfy_url") and n_old.get("ntfy_url"):
+        n_new["ntfy_url"] = n_old["ntfy_url"]
+    return new
+
+
 def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[dict]:
     """Every file backupmanager created or depends on, grouped by category.
 
@@ -552,7 +612,7 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
         found[key] = {"cat": cat, "path": key, "size": st.st_size, "mode": st.st_mode & 0o7777,
                       "root": root, "unit": unit, "readable": os.access(p, os.R_OK)}
 
-    skip_dirs = {"venv", "bisync-initialized", "__pycache__"}
+    skip_dirs = {"venv", "bisync-initialized", "__pycache__", "run"}   # (run: private settings for one command)
     # 🗂 earlier versions of your rclone.conf (its passwords and tokens) go along only when your rclone remotes do
     try:
         rc_path = str(rclone_conf or rclone_config_path())
@@ -569,7 +629,7 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
                     continue
                 top = rel_parts[0] if rel_parts else ""
                 cat = {"restic-secrets": "secrets", "kopia": "kopia", "file-history": "history"}.get(top, "app")
-                if top == "" and fn.endswith(".pass"):
+                if cat == "app" and cfgbak_is_secret(rel_parts, fn):
                     cat = "secrets"
                 if str(Path(dirpath) / fn) in rclone_versions:
                     cat = "rclone"
@@ -736,6 +796,8 @@ def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, pas
             except Exception as ex:
                 manifest["skipped"].append({"path": e["path"], "error": str(ex)})
                 continue
+            if "secrets" not in cats and str(e["path"]) == str(STATE_FILE):
+                data = state_without_secrets(data)   # (passwords left out: the settings' logins too)
             portable = _portable_path(Path(e["path"]))
             member = _member_name(portable)
             ti = tarfile.TarInfo(member)
@@ -1356,7 +1418,7 @@ def plan_config_restore(manifest: dict, blobs: dict[str, bytes]) -> list[dict]:
     for f in manifest.get("files", []):
         dest = cfgbak_dest_for(f)
         data = blobs.get(f["member"], b"")
-        if f["cat"] in CFGBAK_REMAP_CATS:
+        if f["cat"] in CFGBAK_REMAP_CATS or (f["cat"] == "secrets" and f["path"].endswith(".json")):
             data = remap_home(data, old_home, str(HOME))
         item = {**f, "dest": str(dest), "data": data}
         if f["cat"] == "reference":

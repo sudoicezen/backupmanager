@@ -187,7 +187,10 @@ class Redactor:
         # an address whose path IS the secret: ping / push / webhook URLs (hc-ping, ntfy topics, n8n, Gotify…)
         t = re.sub(r"(?i)(https?://(?:[\w-]+\.)*(?:hc-ping\.com|ntfy\.sh|hooks\.slack\.com)/)[^\s\"'<>]+",
                    r"\1<secret>", t)
-        t = re.sub(r"(?i)(https?://[^/\s\"'<>]+/(?:[^\s/\"'<>]+/){0,8}?(?:webhooks?|hooks|api/push|ping)/)"
+        t = re.sub(r"(?i)(https?://(?:[\w-]+\.)*ntfy[\w-]*(?:\.[\w-]+)+(?::\d+)?/)[^\s\"'<>]+", r"\1<secret>", t)
+        # well-known token shapes (GitLab, GitHub, Slack, OpenAI-style keys)
+        t = re.sub(r"\b(?:glpat-|ghp_|gho_|ghs_|github_pat_|xox[abposr]-|sk-(?:proj-)?)[A-Za-z0-9_-]{16,}", "<token>", t)
+        t = re.sub(r"(?i)(https?://[^/\s\"'<>]+/(?:[^\s/\"'<>]+/){0,8}?(?:webhooks?|hooks?|api/push|ping|with/key)/)"
                    r"(?=[^\s/\"'<>?]{10,}(?:[/?\s\"'<>]|$))(?=[^\s/\"'<>?]*\d|(?-i:[^\s/\"'<>?]*[A-Z][^\s/\"'<>?]*[a-z])|"
                    r"[^\s/\"'<>?]{20,})[^\s\"'<>]+", r"\1<secret>", t)
         # notification-service addresses (Apprise: tgram://, pover://, gotify://, mailtos:// …): everything after
@@ -206,10 +209,12 @@ class Redactor:
         t = re.sub(r"(?im)^((?:(?!\b(?:mysql|mysqldump|mariadb|mariadb-dump|mysqladmin)\b)[^\n]){0,400}?"
                    r"\s--?(?:pass|password|passwd|passphrase|token|api[-_]?key)\s+)(?!-)(\S+)", r"\1<hidden>", t)
         t = re.sub(r"(\brclone\s+obscure\s+)(?!-)(\S+)", r"\1<hidden>", t)
+        t = re.sub(r"(?im)(\b(?:machine|login)\s+\S+[^\n]{0,200}?\bpassword\s+)(\S+)", r"\1<hidden>", t)
+        t = re.sub(r"(?im)^([ \t]*password[ \t]+)(?![:=<])(\S+)[ \t]*$", r"\1<hidden>", t)
         t = re.sub(r"(\brclone\s+config\s+(?:create|update)\b[^\n]{0,300}?\s(?:pass|password2?|client_secret|token|key)\s+)"
                    r"(\S+)", r"\1<hidden>", t)
         # user:password@ in any address (https, rest, postgres, mailtos, smb…)
-        t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{1,64}):([^@\s]{1,200}|(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]{1,200})@", r"\1<login>@", t)   # (spaces too)
+        t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{1,64}):([^/\s]{1,200}|(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]{1,200})@", r"\1<login>@", t)   # (spaces too)
         # a user name alone in an address (sftp://bob@nas, rest:https://bob@host:8000/)
         t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@<]{1,64})@", r"\1<login>@", t)
         # "NAME=value with spaces" in quotes (systemd Environment=, docker -e): the value up to the closing quote
@@ -220,7 +225,7 @@ class Redactor:
         t = re.sub(r"(?i)\b(bearer|basic|token|digest)\s+[A-Za-z0-9._~+/=-]{8,}", r"\1 <hidden>", t)
         # YAML / prose "password: correct horse battery staple": the whole rest of the line
         # (also "password = correct horse battery staple" — a name that says secret, not password_file =)
-        t = re.sub(r"(?im)^([ \t-]*[\w-]{0,40}(?:password|passphrase|passwd|secret|token|passcommand)[\w-]{0,20}[ \t]*:[ \t]+)"
+        t = re.sub(r"(?im)^([ \t-]*(?:[\w-]{1,30}[ \t]){0,2}[\w-]{0,40}(?:password|passphrase|passwd|secret|token|passcommand)[\w-]{0,20}[ \t]*:[ \t]+)"
                    r"(?![\"'<])([^\n]+)$", r"\1<hidden>", t)
         def _line(m: re.Match) -> str:
             if not self.secret_name(m.group(2)):
@@ -234,7 +239,7 @@ class Redactor:
         t = re.sub(r"(?m)^([ \t]*(?:export[ \t]+)?)([A-Za-z][\w-]{0,60})([ \t]*=[ \t]*)(?![\"'<])([^\n]*[ \t][^\n]*)$",
                    _line, t)
         # mount options: username=alex,password=hun ter,uid=1000 — a value runs to the next comma
-        t = re.sub(r"(?<=,)([A-Za-z][\w-]{0,40})=([^,\n]*)",
+        t = re.sub(r"(?<=,)([A-Za-z][\w-]{0,40})=((?:(?![ \t]+/)[^,\n])*)",
                    lambda m: m.group(1) + "=<hidden>" if self.secret_name(m.group(1)) else m.group(0), t)
         # key=value, key: value and JSON-style "key": "value" — the name is split at _ and -, and a value is hidden
         # when one of its parts says secret (password2=, secret_access_key =, RCLONE_CONFIG_NAS_PASS=,

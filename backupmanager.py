@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.106"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.107"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3875,7 +3875,7 @@ _ACT_AREAS = {"mounts": "Mount", "syncs": "Sync job", "restic_jobs": "Restic job
 
 def _strip_logins(text: str) -> str:
     """scheme://user:password@host → scheme://host, anywhere in a text (also inside rest:https://…)."""
-    return re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)(?:[^/@\s:]{0,100}:(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]{1,200}|[^/@\s]{1,200})@", r"\1",
+    return re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)(?:[^/\s]{1,200}|[^/@\s:]{0,100}:(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]{1,200})@", r"\1",
                   text or "")   # (a password may hold spaces)
 
 
@@ -3934,11 +3934,69 @@ def _act_clean(v):
     return v
 
 
+_ACT_LOGIN_NAME = re.compile(r"(?:^|_)(?:ID|ACCOUNT|USER|USERNAME|LOGIN|KEY)$", re.I)   # half a login: hidden too
+
+
+def _act_hide_name(k: str) -> bool:
+    """A setting whose value the Activity Log never shows: secrets, and the ID / account / user half of a login
+    (AWS_ACCESS_KEY_ID, B2_ACCOUNT_ID…). The region, endpoint and the like stay visible."""
+    k = str(k)
+    return bool(_ACT_SECRET.search(k) or Redactor.secret_name(k) or
+                (k.isupper() and _ACT_LOGIN_NAME.search(k)))
+
+
+def _act_mask(v):
+    """A value with secrets inside it hidden: lists of settings (a plan's cloud login 'env'), logins in addresses."""
+    if isinstance(v, dict):
+        return {k: ("(hidden)" if _act_hide_name(k) and x not in (None, "") and
+                    not (isinstance(x, str) and x.startswith(("/", "~"))) else _act_mask(x)) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_act_mask(x) for x in v]
+    if isinstance(v, str):
+        return _strip_logins(v)
+    return v
+
+
 def _act_show(k: str, v) -> str:
     if _ACT_SECRET.search(k) and v and not (isinstance(v, str) and v.startswith(("/", "~"))):
         return "(hidden)"
+    v = _act_mask(v)
     s = json.dumps(v, default=str) if not isinstance(v, str) else v
     return s if len(s) <= 160 else s[:157] + "…"
+
+
+def scrub_activity_log() -> None:
+    """Once: hide secrets older versions wrote into the Activity Log's change lines (a plan's cloud keys, logins in
+    addresses). Written to a new file and swapped in; lines it can't read are kept as they are. Never raises."""
+    done = CONFIG_DIR / "activity.scrubbed-1"
+    if done.exists() or not ACTIVITY_LOG.exists():
+        return
+    pair = re.compile(r'"([A-Za-z0-9_.-]+)": "((?:[^"\\\n]|\\.)*?)(?="|…|$)', re.M)   # (cut off: no closing quote)
+
+    def fix(text: str) -> str:
+        text = pair.sub(lambda m: f'"{m.group(1)}": "(hidden)' if _act_hide_name(m.group(1)) and m.group(2)
+                        and not m.group(2).startswith(("/", "~")) else m.group(0), text)
+        return _strip_logins(text)
+    try:
+        out = []
+        for line in ACTIVITY_LOG.read_text(errors="replace").splitlines():
+            try:
+                e = json.loads(line)
+                e["detail"] = fix(e.get("detail") or "")
+                e["what"] = _strip_logins(e.get("what") or "")
+                out.append(json.dumps(e))
+            except (ValueError, AttributeError, TypeError):
+                out.append(line)
+        tmp = ACTIVITY_LOG.with_name(ACTIVITY_LOG.name + ".scrub")
+        with contextlib.suppress(FileNotFoundError):
+            tmp.unlink()
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write("\n".join(out) + ("\n" if out else ""))
+        os.replace(tmp, ACTIVITY_LOG)
+        done.write_text("1\n")
+    except OSError:
+        pass
 
 
 def state_changes(old: dict, new: dict) -> list[dict]:
@@ -5314,8 +5372,27 @@ def _remember_state(state: dict) -> dict:
     return state
 
 
+def private_config_dir() -> None:
+    """Your settings folder (jobs, plans, logins in state.json) is yours only: 0700, and state.json 0600 — made
+    readable by others by older versions and some umasks. Never raises."""
+    try:
+        CONFIG_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not CONFIG_DIR.is_symlink() and CONFIG_DIR.stat().st_uid == os.getuid() and \
+                CONFIG_DIR.stat().st_mode & 0o077:
+            os.chmod(CONFIG_DIR, 0o700)
+        for f in (CONFIG_DIR / "run" / "backupmanager-env").glob("*.env"):   # (.104/.105 left these on disk)
+            if time.time() - f.stat().st_mtime > 86400:
+                f.unlink()
+        for f in [STATE_FILE, *CONFIG_DIR.glob("state.corrupt-*.json")]:
+            if f.is_file() and not f.is_symlink() and f.stat().st_mode & 0o077:
+                os.chmod(f, 0o600)
+    except OSError:
+        pass
+
+
 def load_state() -> dict:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    private_config_dir()
+    scrub_activity_log()
     if STATE_FILE.exists():
         try:
             data = {**copy.deepcopy(DEFAULT_STATE), **json.loads(STATE_FILE.read_text())}
@@ -5337,15 +5414,22 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    private_config_dir()
     try:
         old_text = STATE_FILE.read_text() if STATE_FILE.exists() else ""
     except OSError:
         old_text = ""
     text = json.dumps(state, indent=2)
-    tmp = STATE_FILE.with_suffix(".json.tmp")
-    tmp.write_text(text)
-    os.replace(tmp, STATE_FILE)
+    # (a temporary file of its own — two saves at once never mix — created yours-only (0600) from the start)
+    fd, tmp = tempfile.mkstemp(dir=CONFIG_DIR, prefix=".state-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+        os.replace(tmp, STATE_FILE)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
     if old_text and old_text != text:
         try:
             _log_state_changes(old_text, state)   # 🕘 Activity Log: what changed, with the copy from before
@@ -10177,7 +10261,7 @@ mkdir -p "$LOG_DIR"
 RUN_LOG="$LOG_DIR/{slug}-$(date +%Y-%m-%d_%H-%M-%S).log"
 
 # A rest-server login (rest:http://user:PASSWORD@host/…) never goes into a log or an alert.
-bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/@ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"]*)@#\\1:***@#g'; }}
+bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"]*)@#\\1:***@#g'; }}
 
 log_line() {{
     echo "$(date): $1" | bm_hide_pw | tee -a "$RUN_LOG"
@@ -13408,7 +13492,8 @@ CFGBAK_REFERENCE_DIR = HOME / "backupmanager-restored-reference"
 # (id, label, restored automatically?)
 CFGBAK_CATEGORIES: list[tuple[str, str]] = [
     ("app", "backupmanager settings & job list"),
-    ("secrets", "Backup repository passwords (restic / borg / kopia keyfiles)"),
+    ("secrets", "Passwords, keys & webhooks (repository passwords, alert webhooks, WireGuard keys, saved copies "
+                "of settings)"),
     ("kopia", "Kopia repository connection files"),
     ("rclone", "rclone remotes (rclone.conf)"),
     ("units", "systemd user units (mounts, sync daemon, backup timers)"),
@@ -13751,7 +13836,8 @@ while IFS=$'\t' read -r member dest mode root cat; do
     [ "$cat" = reference ] && continue             # /etc/fstab: only the missing lines are added (step 4)
     src="$X/$member"; [ -f "$src" ] || continue
     # files from another home folder (new username): fix the paths inside text files
-    if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ] && [[ "$cat" != secrets && "$cat" != sshkeys ]] && grep -Iq . "$src" 2>/dev/null; then
+    # (secrets: only the saved settings copies — never a password or key file)
+    if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ] && { [[ "$cat" != secrets && "$cat" != sshkeys ]] || [[ "$cat" == secrets && "$dest" == *.json ]]; } && grep -Iq . "$src" 2>/dev/null; then
         # whole folder names only: /home/alex must not turn /home/alexander into /home/<new>ander
         sed -i -E "s#${OLDHOME}(/|\"|'|:|;|[[:space:]]|$)#${HOME}\1#g" "$src"
     fi
@@ -13929,6 +14015,64 @@ def related_crontab(root: bool = False) -> str:
                    and any(k in l for k in keys))
 
 
+CFGBAK_SECRET_DIRS = {"secrets", "cfgbak-passwords", "discord-channels", "wireguard",
+                      "activity-snapshots",   # (whole copies of the settings file, logins and all)
+                      "deleted"}   # (deleted jobs kept for undo: whole entries, a plan's cloud keys too)
+CFGBAK_SECRET_FILES = {"notify-secrets.json", "ai-key", "status-web.key", "status-actions.key", "bm-checkin.sh"}
+
+
+def cfgbak_is_secret(rel_parts: tuple, fn: str) -> bool:
+    """A file in your settings folder that holds a password, key, webhook or token — filed under 🔒 passwords in
+    config backups (so leaving passwords out really leaves them out), wherever it sits (the trash of deleted jobs too)."""
+    return bool(rel_parts and rel_parts[0] in CFGBAK_SECRET_DIRS) or fn in CFGBAK_SECRET_FILES or \
+        fn.endswith((".pass", ".env", ".key", ".cred", ".psk", ".url"))
+
+
+def state_without_secrets(data: bytes) -> bytes:
+    """The settings file as a backup without passwords carries it: Backrest plans' cloud keys and logins in their
+    addresses, and the ntfy topic (it works as a password), left out — marked, so a restore on a computer that
+    still has them keeps those (cfgbak_keep_secrets)."""
+    try:
+        st = json.loads(data)
+    except ValueError:
+        return data
+    for plan in st.get("backrest_jobs") or []:
+        for d in [plan, *(plan.get("merged_plans") or [])]:
+            if isinstance(d.get("env"), dict):
+                d["env"] = {k: (v if k in RESTIC_CTX_PLAIN_ENV else "") for k, v in d["env"].items()}
+            if d.get("uri"):
+                d["uri"] = _no_login(d["uri"])
+    if isinstance(st.get("notify"), dict) and st["notify"].get("ntfy_url"):
+        st["notify"]["ntfy_url"] = ""
+    st["_secrets_left_out"] = True
+    return json.dumps(st, indent=2).encode()
+
+
+def cfgbak_keep_secrets(new: dict, old: dict) -> dict:
+    """After restoring a backup made without passwords: the logins it left out are taken from the settings this
+    computer had (same plan), so restoring onto a working setup never blanks them. Others stay empty (set them
+    again in the plan / Notifications)."""
+    if not new.pop("_secrets_left_out", False):
+        return new
+    olds = {}
+    for plan in old.get("backrest_jobs") or []:
+        for d in [plan, *(plan.get("merged_plans") or [])]:
+            olds[(plan.get("plan_id") or plan.get("name"), d.get("name"))] = d
+    for plan in new.get("backrest_jobs") or []:
+        for d in [plan, *(plan.get("merged_plans") or [])]:
+            o = olds.get((plan.get("plan_id") or plan.get("name"), d.get("name")))
+            if not o:
+                continue
+            if isinstance(d.get("env"), dict) and isinstance(o.get("env"), dict):
+                d["env"] = {k: (v or o["env"].get(k, "")) for k, v in d["env"].items()}
+            if d.get("uri") and o.get("uri") and _no_login(o["uri"]) == d["uri"]:
+                d["uri"] = o["uri"]
+    n_old, n_new = old.get("notify") or {}, new.get("notify")
+    if isinstance(n_new, dict) and not n_new.get("ntfy_url") and n_old.get("ntfy_url"):
+        n_new["ntfy_url"] = n_old["ntfy_url"]
+    return new
+
+
 def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[dict]:
     """Every file backupmanager created or depends on, grouped by category.
 
@@ -13951,7 +14095,7 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
         found[key] = {"cat": cat, "path": key, "size": st.st_size, "mode": st.st_mode & 0o7777,
                       "root": root, "unit": unit, "readable": os.access(p, os.R_OK)}
 
-    skip_dirs = {"venv", "bisync-initialized", "__pycache__"}
+    skip_dirs = {"venv", "bisync-initialized", "__pycache__", "run"}   # (run: private settings for one command)
     # 🗂 earlier versions of your rclone.conf (its passwords and tokens) go along only when your rclone remotes do
     try:
         rc_path = str(rclone_conf or rclone_config_path())
@@ -13968,7 +14112,7 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
                     continue
                 top = rel_parts[0] if rel_parts else ""
                 cat = {"restic-secrets": "secrets", "kopia": "kopia", "file-history": "history"}.get(top, "app")
-                if top == "" and fn.endswith(".pass"):
+                if cat == "app" and cfgbak_is_secret(rel_parts, fn):
                     cat = "secrets"
                 if str(Path(dirpath) / fn) in rclone_versions:
                     cat = "rclone"
@@ -14135,6 +14279,8 @@ def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, pas
             except Exception as ex:
                 manifest["skipped"].append({"path": e["path"], "error": str(ex)})
                 continue
+            if "secrets" not in cats and str(e["path"]) == str(STATE_FILE):
+                data = state_without_secrets(data)   # (passwords left out: the settings' logins too)
             portable = _portable_path(Path(e["path"]))
             member = _member_name(portable)
             ti = tarfile.TarInfo(member)
@@ -14755,7 +14901,7 @@ def plan_config_restore(manifest: dict, blobs: dict[str, bytes]) -> list[dict]:
     for f in manifest.get("files", []):
         dest = cfgbak_dest_for(f)
         data = blobs.get(f["member"], b"")
-        if f["cat"] in CFGBAK_REMAP_CATS:
+        if f["cat"] in CFGBAK_REMAP_CATS or (f["cat"] == "secrets" and f["path"].endswith(".json")):
             data = remap_home(data, old_home, str(HOME))
         item = {**f, "dest": str(dest), "data": data}
         if f["cat"] == "reference":
@@ -18493,7 +18639,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
 
 def _no_login(uri: str) -> str:
     """A repository as it may be shown in logs and alerts: rest:https://user:pw@host/x → rest:https://host/x."""
-    return re.sub(r"^((?:[a-z0-9+]+:)?[a-z0-9+]+://)(?:[^/@\s:]*:(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]+|[^/@\s]+)@", r"\1", uri or "", flags=re.I)
+    return re.sub(r"^((?:[a-z0-9+]+:)?[a-z0-9+]+://)(?:[^/\s]+|[^/@\s:]*:(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]+)@", r"\1", uri or "", flags=re.I)
 
 
 def install_check(kind: str, job: dict, state: dict) -> tuple[bool, str, Path]:
@@ -24331,11 +24477,14 @@ def rclone_secret_args(args: list[str], backend: dict | None = None) -> tuple[li
     """Split rclone name=value settings: the secret ones (passwords, keys, tokens, client secrets) are written into
     rclone.conf directly — never given to rclone as command-line arguments, where `ps` shows them to every user.
     Returns (the other arguments, {name: (value, obscure it)})."""
-    pw = {o["Name"] for o in (backend or {}).get("Options", []) if o.get("IsPassword")}
+    opts = (backend or {}).get("Options", [])
+    pw = {o["Name"] for o in opts if o.get("IsPassword")}
+    # (rclone's own "sensitive" mark too: access grants, connection strings, sessions, recovery phrases…)
+    sensitive = {o["Name"] for o in opts if o.get("Sensitive")}
     keep, secret = [], {}
     for a in args:
         k, sep, v = a.partition("=")
-        if sep and v and (k in pw or Redactor.secret_name(k)):
+        if sep and v and (k in pw or k in sensitive or Redactor.secret_name(k)):
             secret[k] = (v, k in pw)
         else:
             keep.append(a)
@@ -24754,7 +24903,27 @@ def _private_env_file(values: dict) -> str:
     import hashlib
     body = "".join(f"{k}={shlex.quote(str(v))}\n" for k, v in sorted(values.items())
                    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k))
-    base = Path(os.environ.get("XDG_RUNTIME_DIR") or (CONFIG_DIR / "run"))
+    rt = os.environ.get("XDG_RUNTIME_DIR")
+    # (no runtime folder — cron, some SSH logins: memory (/dev/shm) in a folder of yours, else — someone else made
+    # that folder first — your private settings folder; never in config backups, files older than a day removed)
+    bases = [Path(rt)] if rt and os.path.isdir(rt) else \
+        [Path("/dev/shm") / f"backupmanager-{os.getuid()}", CONFIG_DIR / "run"]
+    for base in bases:
+        if base == Path(rt or "/nonexistent"):
+            break
+        try:
+            base.mkdir(mode=0o700, parents=base.parent == CONFIG_DIR, exist_ok=True)
+            if base.is_symlink() or base.stat().st_uid != os.getuid():
+                continue
+            os.chmod(base, 0o700)
+            for old in (base / "backupmanager-env").glob("*.env"):
+                if time.time() - old.stat().st_mtime > 86400:
+                    old.unlink()
+            break
+        except OSError:
+            continue
+    else:
+        return ""
     d = base / "backupmanager-env"
     f = d / (hashlib.sha256(body.encode()).hexdigest()[:20] + ".env")
     try:
@@ -28429,7 +28598,10 @@ class Redactor:
         # an address whose path IS the secret: ping / push / webhook URLs (hc-ping, ntfy topics, n8n, Gotify…)
         t = re.sub(r"(?i)(https?://(?:[\w-]+\.)*(?:hc-ping\.com|ntfy\.sh|hooks\.slack\.com)/)[^\s\"'<>]+",
                    r"\1<secret>", t)
-        t = re.sub(r"(?i)(https?://[^/\s\"'<>]+/(?:[^\s/\"'<>]+/){0,8}?(?:webhooks?|hooks|api/push|ping)/)"
+        t = re.sub(r"(?i)(https?://(?:[\w-]+\.)*ntfy[\w-]*(?:\.[\w-]+)+(?::\d+)?/)[^\s\"'<>]+", r"\1<secret>", t)
+        # well-known token shapes (GitLab, GitHub, Slack, OpenAI-style keys)
+        t = re.sub(r"\b(?:glpat-|ghp_|gho_|ghs_|github_pat_|xox[abposr]-|sk-(?:proj-)?)[A-Za-z0-9_-]{16,}", "<token>", t)
+        t = re.sub(r"(?i)(https?://[^/\s\"'<>]+/(?:[^\s/\"'<>]+/){0,8}?(?:webhooks?|hooks?|api/push|ping|with/key)/)"
                    r"(?=[^\s/\"'<>?]{10,}(?:[/?\s\"'<>]|$))(?=[^\s/\"'<>?]*\d|(?-i:[^\s/\"'<>?]*[A-Z][^\s/\"'<>?]*[a-z])|"
                    r"[^\s/\"'<>?]{20,})[^\s\"'<>]+", r"\1<secret>", t)
         # notification-service addresses (Apprise: tgram://, pover://, gotify://, mailtos:// …): everything after
@@ -28448,10 +28620,12 @@ class Redactor:
         t = re.sub(r"(?im)^((?:(?!\b(?:mysql|mysqldump|mariadb|mariadb-dump|mysqladmin)\b)[^\n]){0,400}?"
                    r"\s--?(?:pass|password|passwd|passphrase|token|api[-_]?key)\s+)(?!-)(\S+)", r"\1<hidden>", t)
         t = re.sub(r"(\brclone\s+obscure\s+)(?!-)(\S+)", r"\1<hidden>", t)
+        t = re.sub(r"(?im)(\b(?:machine|login)\s+\S+[^\n]{0,200}?\bpassword\s+)(\S+)", r"\1<hidden>", t)
+        t = re.sub(r"(?im)^([ \t]*password[ \t]+)(?![:=<])(\S+)[ \t]*$", r"\1<hidden>", t)
         t = re.sub(r"(\brclone\s+config\s+(?:create|update)\b[^\n]{0,300}?\s(?:pass|password2?|client_secret|token|key)\s+)"
                    r"(\S+)", r"\1<hidden>", t)
         # user:password@ in any address (https, rest, postgres, mailtos, smb…)
-        t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{1,64}):([^@\s]{1,200}|(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]{1,200})@", r"\1<login>@", t)   # (spaces too)
+        t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@]{1,64}):([^/\s]{1,200}|(?!\d{1,5}(?:[\s\x22\x27,;]|$))[^/@\n\x22]{1,200})@", r"\1<login>@", t)   # (spaces too)
         # a user name alone in an address (sftp://bob@nas, rest:https://bob@host:8000/)
         t = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)([^/\s:@<]{1,64})@", r"\1<login>@", t)
         # "NAME=value with spaces" in quotes (systemd Environment=, docker -e): the value up to the closing quote
@@ -28462,7 +28636,7 @@ class Redactor:
         t = re.sub(r"(?i)\b(bearer|basic|token|digest)\s+[A-Za-z0-9._~+/=-]{8,}", r"\1 <hidden>", t)
         # YAML / prose "password: correct horse battery staple": the whole rest of the line
         # (also "password = correct horse battery staple" — a name that says secret, not password_file =)
-        t = re.sub(r"(?im)^([ \t-]*[\w-]{0,40}(?:password|passphrase|passwd|secret|token|passcommand)[\w-]{0,20}[ \t]*:[ \t]+)"
+        t = re.sub(r"(?im)^([ \t-]*(?:[\w-]{1,30}[ \t]){0,2}[\w-]{0,40}(?:password|passphrase|passwd|secret|token|passcommand)[\w-]{0,20}[ \t]*:[ \t]+)"
                    r"(?![\"'<])([^\n]+)$", r"\1<hidden>", t)
         def _line(m: re.Match) -> str:
             if not self.secret_name(m.group(2)):
@@ -28476,7 +28650,7 @@ class Redactor:
         t = re.sub(r"(?m)^([ \t]*(?:export[ \t]+)?)([A-Za-z][\w-]{0,60})([ \t]*=[ \t]*)(?![\"'<])([^\n]*[ \t][^\n]*)$",
                    _line, t)
         # mount options: username=alex,password=hun ter,uid=1000 — a value runs to the next comma
-        t = re.sub(r"(?<=,)([A-Za-z][\w-]{0,40})=([^,\n]*)",
+        t = re.sub(r"(?<=,)([A-Za-z][\w-]{0,40})=((?:(?![ \t]+/)[^,\n])*)",
                    lambda m: m.group(1) + "=<hidden>" if self.secret_name(m.group(1)) else m.group(0), t)
         # key=value, key: value and JSON-style "key": "value" — the name is split at _ and -, and a value is hidden
         # when one of its parts says secret (password2=, secret_access_key =, RCLONE_CONFIG_NAS_PASS=,
@@ -34099,7 +34273,7 @@ class BackupManagerApp(App):
     # --- CONFIG BACKUP & RESTORE (APP SIDE) ---
     # =========================================================================================
     CFGBAK_SHORT = {
-        "app": "⚙️ App settings", "secrets": "🔑 Repo passwords", "kopia": "📦 Kopia config",
+        "app": "⚙️ App settings", "secrets": "🔑 Passwords & keys", "kopia": "📦 Kopia config",
         "rclone": "☁️ rclone remotes", "units": "🧩 User units", "scripts": "📜 Scripts",
         "ssh": "🖧 SSH config", "sshkeys": "🔐 SSH keys", "system": "🛡️ System (root)",
         "reference": "📄 Reference only", "history": "🗂 Changed files",
@@ -34553,7 +34727,7 @@ class BackupManagerApp(App):
 
     def _cfgbak_restored(self, rep: dict, cats: set[str], note: str) -> None:
         if "app" in cats and any(p.startswith(_portable_path(STATE_FILE)) for p in rep["written"]):
-            self.state = load_state()
+            self.state = cfgbak_keep_secrets(load_state(), self.state)
             save_state(self.state)
             # Crontab lines aren't files we can restore, so re-create every sync job's trigger.
             jobs = [j for j in self.state.get("syncs", []) if j.get("trigger") != "cron-root"]
@@ -48389,7 +48563,13 @@ class BackupManagerApp(App):
                 self.set_status("Nothing changed.")
                 return
             fh_keep(rclone_config_path(), f"before changing the rclone remote {name}:")
+            all_args = list(args)
             args, secret = rclone_secret_args(args, backend)   # passwords and keys: into the file, not on argv
+            if secret and rclone_conf_encrypted(rclone_config_path().read_text(errors="replace")
+                                                if rclone_config_path().is_file() else ""):
+                self.set_status("Your rclone config is encrypted: rclone changes the remote itself (its secret "
+                                "settings are briefly on its command line).")
+                args, secret = all_args, {}
             rc, out = 0, ""
             if secret:
                 ok, out = rclone_conf_put(name, secret)
@@ -48411,12 +48591,12 @@ class BackupManagerApp(App):
         # update` keeps what's in the file (`create` would wipe it) and still runs an OAuth sign-in
         all_args = list(args)
         args, secret = rclone_secret_args(args, backend)
-        if secret and oauth and rclone_conf_encrypted(rclone_config_path().read_text(errors="replace")
+        if secret and rclone_conf_encrypted(rclone_config_path().read_text(errors="replace")
                                                      if rclone_config_path().is_file() else ""):
             # (an encrypted config can't be written to directly: rclone writes it, asking for its password — the
             # client secret is then briefly on rclone's command line)
-            self.set_status("Your rclone config is encrypted: rclone adds the remote itself (the client secret is "
-                            "briefly on its command line).")
+            self.set_status("Your rclone config is encrypted: rclone adds the remote itself (its secret settings "
+                            "are briefly on its command line).")
             args, secret = all_args, {}
         if secret:
             ok, err = rclone_conf_put(name, secret, rtype=backend["Name"])
@@ -48428,8 +48608,10 @@ class BackupManagerApp(App):
             cmd = ["rclone", "config", "create", name, backend["Name"], *args]
         if oauth and not has_browser:
             cmd.append("config_is_local=false")
-        shown = [a if not any(a.startswith(o["Name"] + "=") and o.get("IsPassword") for o in backend.get("Options", []))
-                 else a.split("=", 1)[0] + "=******" for a in cmd]
+        hide = {o["Name"] for o in backend.get("Options", []) if o.get("IsPassword") or o.get("Sensitive")}
+        shown = [a.split("=", 1)[0] + "=******" if "=" in a and (a.split("=", 1)[0] in hide or
+                                                                Redactor.secret_name(a.split("=", 1)[0])) else a
+                 for a in cmd]
         with self.suspend():
             print(f"\n>>> {shlex.join(shown)}\n", flush=True)
             rc = subprocess.run(cmd).returncode

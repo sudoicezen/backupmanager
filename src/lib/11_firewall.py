@@ -624,8 +624,27 @@ def _remember_state(state: dict) -> dict:
     return state
 
 
+def private_config_dir() -> None:
+    """Your settings folder (jobs, plans, logins in state.json) is yours only: 0700, and state.json 0600 — made
+    readable by others by older versions and some umasks. Never raises."""
+    try:
+        CONFIG_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not CONFIG_DIR.is_symlink() and CONFIG_DIR.stat().st_uid == os.getuid() and \
+                CONFIG_DIR.stat().st_mode & 0o077:
+            os.chmod(CONFIG_DIR, 0o700)
+        for f in (CONFIG_DIR / "run" / "backupmanager-env").glob("*.env"):   # (.104/.105 left these on disk)
+            if time.time() - f.stat().st_mtime > 86400:
+                f.unlink()
+        for f in [STATE_FILE, *CONFIG_DIR.glob("state.corrupt-*.json")]:
+            if f.is_file() and not f.is_symlink() and f.stat().st_mode & 0o077:
+                os.chmod(f, 0o600)
+    except OSError:
+        pass
+
+
 def load_state() -> dict:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    private_config_dir()
+    scrub_activity_log()
     if STATE_FILE.exists():
         try:
             data = {**copy.deepcopy(DEFAULT_STATE), **json.loads(STATE_FILE.read_text())}
@@ -647,15 +666,22 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    private_config_dir()
     try:
         old_text = STATE_FILE.read_text() if STATE_FILE.exists() else ""
     except OSError:
         old_text = ""
     text = json.dumps(state, indent=2)
-    tmp = STATE_FILE.with_suffix(".json.tmp")
-    tmp.write_text(text)
-    os.replace(tmp, STATE_FILE)
+    # (a temporary file of its own — two saves at once never mix — created yours-only (0600) from the start)
+    fd, tmp = tempfile.mkstemp(dir=CONFIG_DIR, prefix=".state-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+        os.replace(tmp, STATE_FILE)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
     if old_text and old_text != text:
         try:
             _log_state_changes(old_text, state)   # 🕘 Activity Log: what changed, with the copy from before

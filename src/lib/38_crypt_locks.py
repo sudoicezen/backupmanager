@@ -34,11 +34,14 @@ def rclone_secret_args(args: list[str], backend: dict | None = None) -> tuple[li
     """Split rclone name=value settings: the secret ones (passwords, keys, tokens, client secrets) are written into
     rclone.conf directly — never given to rclone as command-line arguments, where `ps` shows them to every user.
     Returns (the other arguments, {name: (value, obscure it)})."""
-    pw = {o["Name"] for o in (backend or {}).get("Options", []) if o.get("IsPassword")}
+    opts = (backend or {}).get("Options", [])
+    pw = {o["Name"] for o in opts if o.get("IsPassword")}
+    # (rclone's own "sensitive" mark too: access grants, connection strings, sessions, recovery phrases…)
+    sensitive = {o["Name"] for o in opts if o.get("Sensitive")}
     keep, secret = [], {}
     for a in args:
         k, sep, v = a.partition("=")
-        if sep and v and (k in pw or Redactor.secret_name(k)):
+        if sep and v and (k in pw or k in sensitive or Redactor.secret_name(k)):
             secret[k] = (v, k in pw)
         else:
             keep.append(a)

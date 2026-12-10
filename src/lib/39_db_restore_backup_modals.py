@@ -136,7 +136,27 @@ def _private_env_file(values: dict) -> str:
     import hashlib
     body = "".join(f"{k}={shlex.quote(str(v))}\n" for k, v in sorted(values.items())
                    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k))
-    base = Path(os.environ.get("XDG_RUNTIME_DIR") or (CONFIG_DIR / "run"))
+    rt = os.environ.get("XDG_RUNTIME_DIR")
+    # (no runtime folder — cron, some SSH logins: memory (/dev/shm) in a folder of yours, else — someone else made
+    # that folder first — your private settings folder; never in config backups, files older than a day removed)
+    bases = [Path(rt)] if rt and os.path.isdir(rt) else \
+        [Path("/dev/shm") / f"backupmanager-{os.getuid()}", CONFIG_DIR / "run"]
+    for base in bases:
+        if base == Path(rt or "/nonexistent"):
+            break
+        try:
+            base.mkdir(mode=0o700, parents=base.parent == CONFIG_DIR, exist_ok=True)
+            if base.is_symlink() or base.stat().st_uid != os.getuid():
+                continue
+            os.chmod(base, 0o700)
+            for old in (base / "backupmanager-env").glob("*.env"):
+                if time.time() - old.stat().st_mtime > 86400:
+                    old.unlink()
+            break
+        except OSError:
+            continue
+    else:
+        return ""
     d = base / "backupmanager-env"
     f = d / (hashlib.sha256(body.encode()).hexdigest()[:20] + ".env")
     try:

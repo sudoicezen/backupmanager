@@ -4389,3 +4389,171 @@ def test_review11_step1_review_fixes():
     import inspect
     assert "name_taken_note(self.state, name)" in inspect.getsource(BM.BackupManagerApp)
     assert "-[0-9]{4}-[0-9]{2}-[0-9]{2}T" in BM.RESTORE_KIT_SH
+
+
+def test_review11_state_is_private():
+    """Review 11 #4: state.json is yours only (0600) and so is the settings folder (0700) — fixed on old installs."""
+    import os
+    import stat
+    os.chmod(BM.CONFIG_DIR, 0o775)
+    BM.save_state({"restic_jobs": []})
+    os.chmod(BM.STATE_FILE, 0o664)
+    BM.load_state()
+    assert stat.S_IMODE(os.stat(BM.CONFIG_DIR).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(BM.STATE_FILE).st_mode) == 0o600
+    old = os.umask(0o002)
+    try:
+        BM.save_state({"restic_jobs": [], "x": 1})
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(os.stat(BM.STATE_FILE).st_mode) == 0o600
+
+
+def test_review11_activity_log_hides_cloud_keys():
+    """Review 11 #5: a plan's cloud login ('env') and logins in addresses never reach the Activity Log; the region
+    and other plain settings stay readable; old logs are scrubbed once, links kept."""
+    import json
+    old = {"backrest_jobs": [{"plan_id": "home", "name": "home", "uri": "rest:https://u:SEKRIT1@h/x",
+                              "env": {"AWS_ACCESS_KEY_ID": "AKIAEXAMPLE", "AWS_SECRET_ACCESS_KEY": "SEKRIT2",
+                                      "AWS_DEFAULT_REGION": "eu-west-1"}}]}
+    new = json.loads(json.dumps(old))
+    new["backrest_jobs"][0]["env"].update({"AWS_SECRET_ACCESS_KEY": "SEKRIT3", "AWS_DEFAULT_REGION": "eu-central-1"})
+    new["backrest_jobs"][0]["uri"] = "rest:https://u:SEKRIT4@h/x"
+    text = json.dumps(BM.state_changes(old, new))
+    for s in ("SEKRIT1", "SEKRIT2", "SEKRIT3", "SEKRIT4", "AKIAEXAMPLE"):
+        assert s not in text, s
+    assert "eu-central-1" in text and "AWS_SECRET_ACCESS_KEY" in text
+    # an old log written before: scrubbed once, everything else kept
+    BM.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    (BM.CONFIG_DIR / "activity.scrubbed-1").unlink(missing_ok=True)
+    line = {"t": 1, "area": "Backrest job", "what": "Backrest job 'home' changed",
+            "detail": 'env: {"AWS_SECRET_ACCESS_KEY": "SEKRIT5", "AWS_DEFAULT_REGION": "eu-west-1"}  →  {}\n'
+                      'uri: rest:https://u:SEKRIT6@h/x', "links": [{"type": "state", "path": "/p.json"}]}
+    BM.ACTIVITY_LOG.write_text(json.dumps(line) + "\nnot json\n")
+    BM.scrub_activity_log()
+    got = BM.ACTIVITY_LOG.read_text()
+    assert "SEKRIT5" not in got and "SEKRIT6" not in got and "eu-west-1" in got and "/p.json" in got
+    assert got.endswith("not json\n") and (BM.CONFIG_DIR / "activity.scrubbed-1").exists()
+
+
+def test_review11_rclone_sensitive_settings_off_argv(tmp_path, monkeypatch):
+    """Review 11 #6: settings rclone itself marks sensitive (storj access_grant, Azure connection_string, mega
+    session_id, iCloud cookies, internxt mnemonic) go into the config file, never on rclone's command line — checked
+    with the real rclone: `config update` then keeps them."""
+    import json
+    import shutil
+    import subprocess
+    import pytest
+    if not shutil.which("rclone"):
+        pytest.skip("rclone isn't installed")
+    real = shutil.which("rclone")
+    provs = {b["Name"]: b for b in json.loads(subprocess.run([real, "config", "providers"], capture_output=True,
+                                                             text=True, timeout=60).stdout)}
+    conf = tmp_path / "rclone.conf"
+    conf.write_text("")
+    monkeypatch.setenv("RCLONE_CONFIG", str(conf))
+    monkeypatch.setattr(BM, "rclone_config_path", lambda: conf)
+    for backend, opt in (("storj", "access_grant"), ("azureblob", "connection_string"), ("mega", "session_id"),
+                         ("iclouddrive", "cookies"), ("internxt", "mnemonic")):
+        if backend not in provs:
+            continue
+        val = f"SEKRIT-{backend}-7"
+        args, secret = BM.rclone_secret_args([f"{opt}={val}", "description=mine"], provs[backend])
+        assert opt in secret and not any(val in a for a in args), backend
+        if backend in ("iclouddrive", "internxt"):   # (their set-up signs in online: only the command line here)
+            continue
+        ok, err = BM.rclone_conf_put(f"r-{backend}", secret, rtype=backend)
+        assert ok, err
+        r = subprocess.run([real, "config", "update", f"r-{backend}", *args, "--non-interactive"],
+                           capture_output=True, text=True, timeout=60, env={**BM.os.environ, "RCLONE_CONFIG": str(conf)})
+        assert r.returncode == 0, r.stderr
+        text = conf.read_text()
+        assert val in text and f"[r-{backend}]" in text, backend
+
+
+def test_review11_secrets_group():
+    """Review 11 #7A/#19/#20: secret files go under 🔒 passwords in config backups (never the private run files);
+    passwords holding @ or spaces are hidden everywhere; redactor gaps closed without eating normal text."""
+    assert BM.cfgbak_is_secret(("discord-channels",), "alerts.url") and BM.cfgbak_is_secret((), "notify-secrets.json")
+    assert BM.cfgbak_is_secret(("deleted", "x"), "home.pass") and not BM.cfgbak_is_secret((), "state.json")
+    BM.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    (BM.CONFIG_DIR / "notify-secrets.json").write_text("{}")
+    (BM.CONFIG_DIR / "run" / "backupmanager-env").mkdir(parents=True, exist_ok=True)
+    (BM.CONFIG_DIR / "run" / "backupmanager-env" / "ab.env").write_text("X=1\n")
+    files = {e["path"]: e["cat"] for e in BM.collect_config_files({})}
+    assert files.get(str(BM.CONFIG_DIR / "notify-secrets.json")) == "secrets"
+    assert not any("/run/" in p for p in files)
+    u = "rest:https://alex:p@ss@backup.lan/x"
+    assert BM._no_login(u) == "rest:https://backup.lan/x" and "ss@" not in BM._strip_logins(u)
+    text = "mailed to alex@example.org via rest:http://nas:8000"
+    assert BM._strip_logins(text) == text
+    r = BM.Redactor()
+    assert "Horse" not in r("SMTP password: Correct Horse 9")
+    assert "mytopic" not in r("https://ntfy.example.org/mytopic-secret123")
+    assert "glpat-" not in r("token " + "glpat" + "-AbCdEf1234567890xyzw")
+    assert "hunter2" not in r("machine nas.lan login alex password hunter2")
+    assert r("mount -o username=alex,password=pw //nas/share /mnt").endswith("//nas/share /mnt")
+
+
+def test_review11_backup_without_passwords_strips_state_logins():
+    """Review 11 #7B: a config backup without passwords carries state.json without Backrest keys, logins in
+    addresses or the ntfy topic; restoring it onto a computer that has them keeps them."""
+    import json
+    st = {"backrest_jobs": [{"plan_id": "home", "name": "home", "uri": "rest:https://u:SEKRIT1@h/x",
+                             "env": {"AWS_SECRET_ACCESS_KEY": "SEKRIT2", "RESTIC_CACHE_DIR": "/c"}}],
+          "notify": {"ntfy_url": "https://ntfy.sh/SEKRIT3"}}
+    out = BM.state_without_secrets(json.dumps(st).encode()).decode()
+    assert not any(s in out for s in ("SEKRIT1", "SEKRIT2", "SEKRIT3")) and "/c" in out
+    back = BM.cfgbak_keep_secrets(json.loads(out), st)
+    assert back["backrest_jobs"][0]["env"]["AWS_SECRET_ACCESS_KEY"] == "SEKRIT2"
+    assert back["backrest_jobs"][0]["uri"] == "rest:https://u:SEKRIT1@h/x" and "_secrets_left_out" not in back
+    assert back["notify"]["ntfy_url"].endswith("SEKRIT3")
+    fresh = BM.cfgbak_keep_secrets(json.loads(out), {})   # (a new computer: left empty, to be set again)
+    assert fresh["backrest_jobs"][0]["env"]["AWS_SECRET_ACCESS_KEY"] == ""
+    # the archive itself
+    BM.save_state(st)
+    entries = [e for e in BM.collect_config_files(st) if e["path"] == str(BM.STATE_FILE)]
+    ok, _msg, path, _name = BM.build_config_archive(entries, {"app"}, BM.CONFIG_DIR)
+    import tarfile
+    with tarfile.open(path) as tar:
+        blobs = [tar.extractfile(m).read() for m in tar.getmembers() if m.name.endswith("state.json")]
+    assert ok and blobs and b"SEKRIT2" not in blobs[0]
+
+
+def test_review11_step2_review_fixes(tmp_path, monkeypatch):
+    """.107 review: a squatted /dev/shm folder falls back to the settings folder (secrets never on argv); the log
+    scrub catches values cut off at 160 characters; the trash is filed as passwords; saves at once never fail."""
+    import os
+    import threading
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    shm = BM.Path("/dev/shm") / f"backupmanager-{os.getuid()}"
+    if os.path.isdir("/dev/shm") and not shm.exists():
+        other = tmp_path / "theirs"
+        other.mkdir()
+        shm.symlink_to(other)
+        try:
+            f = BM._private_env_file({"RESTIC_REPOSITORY": "rest:https://u:SEKRIT@h/x"})
+            assert f and str(BM.CONFIG_DIR) in f and not list(other.iterdir())
+        finally:
+            shm.unlink()
+    BM.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    (BM.CONFIG_DIR / "activity.scrubbed-1").unlink(missing_ok=True)
+    import json
+    cut = 'env: {"AWS_DEFAULT_REGION": "eu-west-1", "AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMIK7MD…  →  {}'
+    BM.ACTIVITY_LOG.write_text(json.dumps({"t": 1, "area": "x", "what": "y", "detail": cut}) + "\n")
+    BM.scrub_activity_log()
+    assert "wJalr" not in BM.ACTIVITY_LOG.read_text() and "eu-west-1" in BM.ACTIVITY_LOG.read_text()
+    assert BM.cfgbak_is_secret(("deleted", "20261208-br-x"), "manifest.json")
+    errs = []
+
+    def saver(i):
+        try:
+            for n in range(40):
+                BM.save_state({"n": n, "i": i})
+        except Exception as e:  # noqa: BLE001
+            errs.append(e)
+    ts = [threading.Thread(target=saver, args=(i,)) for i in range(4)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert not errs and json.loads(BM.STATE_FILE.read_text())["n"] == 39
+    assert not list(BM.CONFIG_DIR.glob(".state-*.tmp"))

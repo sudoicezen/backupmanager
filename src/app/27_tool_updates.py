@@ -423,7 +423,13 @@
                 self.set_status("Nothing changed.")
                 return
             fh_keep(rclone_config_path(), f"before changing the rclone remote {name}:")
+            all_args = list(args)
             args, secret = rclone_secret_args(args, backend)   # passwords and keys: into the file, not on argv
+            if secret and rclone_conf_encrypted(rclone_config_path().read_text(errors="replace")
+                                                if rclone_config_path().is_file() else ""):
+                self.set_status("Your rclone config is encrypted: rclone changes the remote itself (its secret "
+                                "settings are briefly on its command line).")
+                args, secret = all_args, {}
             rc, out = 0, ""
             if secret:
                 ok, out = rclone_conf_put(name, secret)
@@ -445,12 +451,12 @@
         # update` keeps what's in the file (`create` would wipe it) and still runs an OAuth sign-in
         all_args = list(args)
         args, secret = rclone_secret_args(args, backend)
-        if secret and oauth and rclone_conf_encrypted(rclone_config_path().read_text(errors="replace")
+        if secret and rclone_conf_encrypted(rclone_config_path().read_text(errors="replace")
                                                      if rclone_config_path().is_file() else ""):
             # (an encrypted config can't be written to directly: rclone writes it, asking for its password — the
             # client secret is then briefly on rclone's command line)
-            self.set_status("Your rclone config is encrypted: rclone adds the remote itself (the client secret is "
-                            "briefly on its command line).")
+            self.set_status("Your rclone config is encrypted: rclone adds the remote itself (its secret settings "
+                            "are briefly on its command line).")
             args, secret = all_args, {}
         if secret:
             ok, err = rclone_conf_put(name, secret, rtype=backend["Name"])
@@ -462,8 +468,10 @@
             cmd = ["rclone", "config", "create", name, backend["Name"], *args]
         if oauth and not has_browser:
             cmd.append("config_is_local=false")
-        shown = [a if not any(a.startswith(o["Name"] + "=") and o.get("IsPassword") for o in backend.get("Options", []))
-                 else a.split("=", 1)[0] + "=******" for a in cmd]
+        hide = {o["Name"] for o in backend.get("Options", []) if o.get("IsPassword") or o.get("Sensitive")}
+        shown = [a.split("=", 1)[0] + "=******" if "=" in a and (a.split("=", 1)[0] in hide or
+                                                                Redactor.secret_name(a.split("=", 1)[0])) else a
+                 for a in cmd]
         with self.suspend():
             print(f"\n>>> {shlex.join(shown)}\n", flush=True)
             rc = subprocess.run(cmd).returncode

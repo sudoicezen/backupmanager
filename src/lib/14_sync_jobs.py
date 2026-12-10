@@ -179,8 +179,7 @@ send_extras() {   # email / ntfy / other services set up on the Notifications pa
 send_discord_error() {
     local SRC="$1" DST="$2" MODE="$3" CODE="$4" RUN_LOG="$5"
     local LAST_ERR HOST PAYLOAD
-    LAST_ERR=$(grep -iE "ERROR|Failed" "$RUN_LOG" | tail -n 1)
-    [[ -z "$LAST_ERR" ]] && LAST_ERR="Check log file for details."
+    LAST_ERR=$(bm_why "$RUN_LOG")
     HOST=$(hostname)
     send_extras "⚠️ Sync Failed ($MODE, job $JOB_ID) on $HOST" 15158332 \
         "Path 1: $SRC"$'\n'"Path 2: $DST"$'\n'"Exit code $CODE: $LAST_ERR"
@@ -370,7 +369,7 @@ sync_worker() {
                 echo "ERROR: deletion limit ($MAX_DELETE files) reached - the mirror stopped instead of deleting more in $DEST" >> "$RUN_LOG"
             fi
             if [ $EXIT_CODE -ne 0 ]; then
-                log_msg "ERROR rsync $SOURCE -> $DEST (exit code $EXIT_CODE)"
+                log_msg "ERROR rsync $SOURCE -> $DEST (exit code $EXIT_CODE): $(bm_why "$RUN_LOG")"
                 grep -iE "error|failed|denied" "$RUN_LOG" | tail -n 3 >&2
                 send_discord_error "$SOURCE" "$DEST" "rsync $SYNC_MODE" "$EXIT_CODE" "$RUN_LOG"
             else
@@ -458,7 +457,7 @@ sync_worker() {
             echo "ERROR: deletion limit ($MAX_DELETE files) reached - the mirror stopped instead of deleting more in $DEST" >> "$RUN_LOG"
         fi
         if [ $EXIT_CODE -ne 0 ]; then
-            log_msg "ERROR syncing ($SYNC_MODE) $SOURCE <-> $DEST (exit code $EXIT_CODE)"
+            log_msg "ERROR syncing ($SYNC_MODE) $SOURCE <-> $DEST (exit code $EXIT_CODE): $(bm_why "$RUN_LOG")"
             grep -iE "ERROR|Failed" "$RUN_LOG" | tail -n 3 >&2
             send_discord_error "$SOURCE" "$DEST" "$SYNC_MODE" "$EXIT_CODE" "$RUN_LOG"
         else
@@ -1148,7 +1147,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "WATCH_EXCLUDE": watch_exclude_regex(job),
         "OWN_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in own_run_excludes(job)),
         "SKIP_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in skip_patterns(job)),
-        "NET_MOUNTS_FN": NET_MOUNTS_BASH.strip(),
+        "NET_MOUNTS_FN": NET_MOUNTS_BASH.strip() + "\n" + WHY_BASH.strip(),
         "OWNER_FN": (outbox_bash("sync", job["id"], "rsync job" if job.get("tool") == "rsync" else "Sync job",
                                  job.get("label") or job["id"]) if root else ":"),
         # (root's own schedule: the run-as-you branch is never taken — your home folder isn't written into it)

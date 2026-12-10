@@ -4,6 +4,29 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.128
+
+- **When a job with several destinations fails, the log and the alert now say which one, and why, in plain
+  words.** Before, the summary said "✗ b2:bucket (backup exit 1)", and the real cause was buried in the tool's
+  output. Now it says, for example:
+  - "✗ b2:bucket - login rejected - it may have expired: reconnect the remote (… invalid_grant …)"
+  - "✗ /mnt/usb/backups - no space left there (…)"
+  - other reasons: wrong password, locked by another run, can't reach it (network, server or drive), no repository
+    there (wrong address or not the right drive), not allowed to read or write there, a folder or file isn't there.
+  - When none of those fits, the tool's last error line is shown as it is.
+  The tool's own line is always kept in brackets, so nothing is hidden. Each destination's reason comes only from
+  its own part of the log, so a second destination's line never repeats the first one's problem.
+- **Unreadable files are named.** "Backed up, but 3 file(s) couldn't be read - e.g. /home/alex/.ssh/agent.sock:
+  permission denied". Before, restic and Backrest only said "some files couldn't be read".
+- This covers restic, Borg, Kopia and tar jobs, Backrest plans, and sync jobs (each destination's line names it).
+  Logins in repository addresses stay hidden, as before.
+- From review: only lines that report a problem are used. Progress lines like "401 files 1.1 GiB", or a file
+  called "forbidden.txt" in a copy list, can no longer decide the reason. After retries the last error counts.
+  A bare "HTTP 401 / 403" is now recognised, with a pattern every `grep` understands (Alpine's included). A
+  repository that was never set up says so.
+- *Existing jobs* get the clearer messages when their scripts are next written (editing the job, or 🩺 Setup Doctor
+  › 🔄 Rewrite All Job Files). Nothing else about them changes.
+
 ### 2026.12.10.127
 
 - **The daily health check also warns before a sync destination fills up.** When a place your syncs copy to has

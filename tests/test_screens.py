@@ -5013,6 +5013,59 @@ def test_daily_check_warns_before_sync_destinations_fill(tmp_path, monkeypatch):
         assert BM._about_remote(spec) == (want if BM.shutil.which("rclone") else None), spec
 
 
+def test_failure_reasons_in_plain_words(tmp_path):
+    """2026.12.10.128: when one of a job's sources or destinations fails, the log line, the job summary and the alert
+    name THAT place and why, in plain words (from the tool's own output for that one destination — the matched line
+    is kept in brackets); unreadable files are named. Checked on real-looking restic / borg / rclone / rsync output."""
+    import subprocess
+    cases = {
+        "Fatal: wrong password or no key found": "wrong password",
+        "Fatal: unable to open config file: stat /mnt/usb/r/config: no such file or directory\n"
+        "Is there a repository at the following location?": "no repository there",
+        "2026/12/10 10:00:00 ERROR : Docs: Failed to copy: couldn't fetch token: invalid_grant: maybe token expired?":
+            "login rejected",
+        "2026/12/10 10:00:00 ERROR : dial tcp: lookup api.example: no such host": "can't reach it",
+        "Fatal: unable to save snapshot: write /mnt/usb/r/data/x: no space left on device": "no space left there",
+        "Failed to create/acquire the lock /srv/borg/lock.exclusive (timeout).": "locked by another run",
+        "B2 error: 403 Forbidden (unauthorized)": "login rejected",
+        'rsync: [sender] change_dir "/home/alex/Old" failed: No such file or directory (2)': "a folder or file isn't there",
+        "something odd happened: frobnicate failed": "frobnicate failed",
+        # review: progress / info lines never decide the reason; a bare HTTP 401 does; the last error wins
+        "[0:05] 401 files 1.1 GiB, 2 errors\n2026/12/10 10:00:00 INFO  : forbidden-plans.txt: Copied (new)\n"
+        "2026/12/10 10:00:01 ERROR : dial tcp 10.0.0.5:443: connect: connection refused": "can't reach it",
+        "2026/12/10 10:00:00 ERROR : Docs: HTTP 401 returned": "login rejected",
+        "Fatal: repository does not exist: has not been initialised yet": "no repository there",
+        "Kopia: repository not initialized": "no repository there",
+        "ERROR : attempt 1: i/o timeout\nERROR : attempt 3: write x: no space left on device": "no space left there",
+        "": "see the log",
+    }
+    for text, want in cases.items():
+        log = tmp_path / "run.log"
+        log.write_text("started\n" + text + "\n")
+        out = subprocess.run(["bash", "-c", BM.WHY_BASH + '\nbm_why "$1"', "x", str(log)], capture_output=True,
+                             text=True).stdout.strip()
+        assert out.startswith(want) or want in out, (text, out)
+    # two destinations in one log: the second one's reason comes from its own part only
+    log.write_text("dest 1\nFatal: wrong password or no key found\ndest 2\nwrite x: no space left on device\n")
+    out = subprocess.run(["bash", "-c", BM.WHY_BASH + '\nbm_why "$1" 3', "x", str(log)], capture_output=True,
+                         text=True).stdout
+    assert out.startswith("no space left") and "password" not in out
+    log.write_text("error: open /home/alex/.ssh/agent.sock: permission denied\nerror: lstat /home/alex/x: no such "
+                   "file or directory\nsnapshot 1a2b3c saved\n")
+    out = subprocess.run(["bash", "-c", BM.WHY_BASH + '\nbm_unreadable "$1"', "x", str(log)], capture_output=True,
+                         text=True).stdout
+    assert out.startswith("2 file(s) couldn't be read") and "agent.sock" in out
+    # the generated scripts use it, for each destination
+    pw = tmp_path / "pw"
+    pw.write_text("x")
+    job = {"name": "why", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": str(tmp_path / "r1"),
+           "password_file": str(pw), "extra_repos": [{"repo": str(tmp_path / "r2"), "password_file": str(pw)}]}
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
+    sh = (BM.SCRIPTS_DIR / "restic-backup-why.sh").read_text()
+    assert 'FAILED_REPOS+=("${REPOS[$i]} - $WHY")' in sh and 'bm_unreadable "$RUN_LOG" "$SEG"' in sh
+    assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
+
+
 def test_review11_secrets_group():
     """Review 11 #7A/#19/#20: secret files go under 🔒 passwords in config backups (never the private run files);
     passwords holding @ or spaces are hidden everywhere; redactor gaps closed without eating normal text."""

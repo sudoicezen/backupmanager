@@ -392,6 +392,7 @@ def br_script(job: dict) -> str:
 #        (BM_DEST=N picks destination N, counted from 0, for --snapshots / --prune / --restore)
 set -o pipefail
 {NET_MOUNTS_BASH}
+{WHY_BASH}
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
 export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log for the app
 NDEST={len(dests)}
@@ -468,11 +469,13 @@ for D in $(seq 0 $((NDEST - 1))); do
     DONE="${{SNAP:+snapshot $SNAP}}${{ADDED:+, added $ADDED}}"
     if [ $RC -eq 3 ]; then
         echo "Some files couldn't be read - the snapshot was still saved."
-        echo "⚠️ $WHERE: some files couldn't be read${{DONE:+ ($DONE)}}" >> "$RES"
+        UNREAD=$(bm_unreadable "$DLOG")
+        [ -n "$UNREAD" ] || UNREAD="some files couldn't be read"
+        echo "⚠️ $WHERE: $UNREAD${{DONE:+ ($DONE)}}" >> "$RES"
         RES_RC=3   # the snapshot was saved: old ones are still cleaned up below (else the repository only grows)
     elif [ $RC -ne 0 ]; then
-        echo "!!! backup failed (exit $RC)"
-        {{ echo "❌ $WHERE: FAILED (exit $RC)"; grep -v '^\\[' "$DLOG" | tail -n 3 | sed 's/^/      /'; }} >> "$RES"
+        echo "!!! backup failed (exit $RC): $(bm_why "$DLOG")"
+        {{ echo "❌ $WHERE: FAILED (exit $RC) - $(bm_why "$DLOG")"; grep -v '^\\[' "$DLOG" | tail -n 3 | sed 's/^/      /'; }} >> "$RES"
         exit 1
     else
         echo "✅ $WHERE${{DONE:+: $DONE}}" >> "$RES"

@@ -283,6 +283,7 @@ log_line() {{
     echo "$(date): $1" | tee -a "$RUN_LOG"
 }}
 {NET_MOUNTS_BASH}
+{WHY_BASH}
 net_mount_note() {{   # net_mount_note → the network / cloud mounts left out, said in the log
     local M
     while IFS= read -r M; do
@@ -434,8 +435,9 @@ for (( i = 0; i < N_REPOS; i++ )); do
         FAILED_REPOS+=("$TARGET_NAME (wrong or missing drive)")
         continue
     fi
+    SEG=$(( $(wc -l 2>/dev/null < "$RUN_LOG" || echo 0) + 1 ))   # where this destination's output starts
     if ! repo_ready create; then
-        FAILED_REPOS+=("$TARGET_NAME (can't open)")
+        FAILED_REPOS+=("$TARGET_NAME - can't open it: $(bm_why "$RUN_LOG" "$SEG")")
         continue
     fi
     log_line "Starting {label} backup ($((i + 1))/$N_REPOS): $SOURCE_DIR -> $TARGET_NAME"
@@ -443,11 +445,15 @@ for (( i = 0; i < N_REPOS; i++ )); do
     backup_current
     RC=$?
     if (( RC != 0 )); then
-        log_line "ERROR: {label} backup to $TARGET_NAME failed (exit code $RC)."
-        notify_discord "⚠️ {label} Backup Failed" 15158332 "$(tail -n 8 "$RUN_LOG")"
-        FAILED_REPOS+=("$TARGET_NAME (exit $RC)")
+        WHY=$(bm_why "$RUN_LOG" "$SEG")
+        log_line "ERROR: {label} backup to $TARGET_NAME failed (exit code $RC): $WHY"
+        notify_discord "⚠️ {label} Backup Failed" 15158332 "$TARGET_NAME: $WHY"$'\n\n'"$(tail -n 8 "$RUN_LOG")"
+        FAILED_REPOS+=("$TARGET_NAME - $WHY")
         continue
     fi
+    UNREAD=$(bm_unreadable "$RUN_LOG" "$SEG")
+    [[ -n "$UNREAD" ]] && log_line "WARNING: backup to $TARGET_NAME made, but $UNREAD" && \
+        NOTES+=$'\n'"⚠️ $TARGET_NAME: $UNREAD"
     [[ -n "$BACKUP_NOTE" ]] && NOTES+=$'\\n'"$TARGET_NAME: $BACKUP_NOTE"
     prune_current || log_line "WARNING: pruning old {kind_word} on $TARGET_NAME failed (the backup itself succeeded)."
     [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -f "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \

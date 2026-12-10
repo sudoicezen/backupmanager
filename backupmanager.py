@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.127"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.128"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -3515,6 +3515,7 @@ def br_script(job: dict) -> str:
 #        (BM_DEST=N picks destination N, counted from 0, for --snapshots / --prune / --restore)
 set -o pipefail
 {NET_MOUNTS_BASH}
+{WHY_BASH}
 export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
 export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log for the app
 NDEST={len(dests)}
@@ -3591,11 +3592,13 @@ for D in $(seq 0 $((NDEST - 1))); do
     DONE="${{SNAP:+snapshot $SNAP}}${{ADDED:+, added $ADDED}}"
     if [ $RC -eq 3 ]; then
         echo "Some files couldn't be read - the snapshot was still saved."
-        echo "⚠️ $WHERE: some files couldn't be read${{DONE:+ ($DONE)}}" >> "$RES"
+        UNREAD=$(bm_unreadable "$DLOG")
+        [ -n "$UNREAD" ] || UNREAD="some files couldn't be read"
+        echo "⚠️ $WHERE: $UNREAD${{DONE:+ ($DONE)}}" >> "$RES"
         RES_RC=3   # the snapshot was saved: old ones are still cleaned up below (else the repository only grows)
     elif [ $RC -ne 0 ]; then
-        echo "!!! backup failed (exit $RC)"
-        {{ echo "❌ $WHERE: FAILED (exit $RC)"; grep -v '^\\[' "$DLOG" | tail -n 3 | sed 's/^/      /'; }} >> "$RES"
+        echo "!!! backup failed (exit $RC): $(bm_why "$DLOG")"
+        {{ echo "❌ $WHERE: FAILED (exit $RC) - $(bm_why "$DLOG")"; grep -v '^\\[' "$DLOG" | tail -n 3 | sed 's/^/      /'; }} >> "$RES"
         exit 1
     else
         echo "✅ $WHERE${{DONE:+: $DONE}}" >> "$RES"
@@ -7404,8 +7407,7 @@ send_extras() {   # email / ntfy / other services set up on the Notifications pa
 send_discord_error() {
     local SRC="$1" DST="$2" MODE="$3" CODE="$4" RUN_LOG="$5"
     local LAST_ERR HOST PAYLOAD
-    LAST_ERR=$(grep -iE "ERROR|Failed" "$RUN_LOG" | tail -n 1)
-    [[ -z "$LAST_ERR" ]] && LAST_ERR="Check log file for details."
+    LAST_ERR=$(bm_why "$RUN_LOG")
     HOST=$(hostname)
     send_extras "⚠️ Sync Failed ($MODE, job $JOB_ID) on $HOST" 15158332 \
         "Path 1: $SRC"$'\n'"Path 2: $DST"$'\n'"Exit code $CODE: $LAST_ERR"
@@ -7595,7 +7597,7 @@ sync_worker() {
                 echo "ERROR: deletion limit ($MAX_DELETE files) reached - the mirror stopped instead of deleting more in $DEST" >> "$RUN_LOG"
             fi
             if [ $EXIT_CODE -ne 0 ]; then
-                log_msg "ERROR rsync $SOURCE -> $DEST (exit code $EXIT_CODE)"
+                log_msg "ERROR rsync $SOURCE -> $DEST (exit code $EXIT_CODE): $(bm_why "$RUN_LOG")"
                 grep -iE "error|failed|denied" "$RUN_LOG" | tail -n 3 >&2
                 send_discord_error "$SOURCE" "$DEST" "rsync $SYNC_MODE" "$EXIT_CODE" "$RUN_LOG"
             else
@@ -7683,7 +7685,7 @@ sync_worker() {
             echo "ERROR: deletion limit ($MAX_DELETE files) reached - the mirror stopped instead of deleting more in $DEST" >> "$RUN_LOG"
         fi
         if [ $EXIT_CODE -ne 0 ]; then
-            log_msg "ERROR syncing ($SYNC_MODE) $SOURCE <-> $DEST (exit code $EXIT_CODE)"
+            log_msg "ERROR syncing ($SYNC_MODE) $SOURCE <-> $DEST (exit code $EXIT_CODE): $(bm_why "$RUN_LOG")"
             grep -iE "ERROR|Failed" "$RUN_LOG" | tail -n 3 >&2
             send_discord_error "$SOURCE" "$DEST" "$SYNC_MODE" "$EXIT_CODE" "$RUN_LOG"
         else
@@ -8373,7 +8375,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "WATCH_EXCLUDE": watch_exclude_regex(job),
         "OWN_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in own_run_excludes(job)),
         "SKIP_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in skip_patterns(job)),
-        "NET_MOUNTS_FN": NET_MOUNTS_BASH.strip(),
+        "NET_MOUNTS_FN": NET_MOUNTS_BASH.strip() + "\n" + WHY_BASH.strip(),
         "OWNER_FN": (outbox_bash("sync", job["id"], "rsync job" if job.get("tool") == "rsync" else "Sync job",
                                  job.get("label") or job["id"]) if root else ":"),
         # (root's own schedule: the run-as-you branch is never taken — your home folder isn't written into it)
@@ -9855,6 +9857,51 @@ bm_literal() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }   # a path as a rest
 """
 
 
+# why a run failed, in plain words — read from the tool's own output for that one destination (the matched line is
+# kept in brackets, so nothing is hidden); and which files couldn't be read
+WHY_BASH = r"""
+bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
+    local T L
+    T=$(tail -n +"${2:-1}" "$1" 2>/dev/null | tail -n 400)
+    declare -F bm_hide_pw >/dev/null && T=$(bm_hide_pw <<<"$T")
+    # only lines that report a problem (never progress, statistics or "copied x" lines: a file called "forbidden"
+    # or "401 files" mustn't decide the reason); the LAST one wins: after retries, that's the final cause
+    local E
+    E=$(grep -vE '^\[|^ *[0-9.]+ *(B|KiB|MiB|GiB|TiB)|INFO *:|NOTICE *:|Transferred:|Checks:|Elapsed time|^[<>.ch*][fdLDS]' <<<"$T" |
+        grep -iE 'error|fatal|fail|denied|refused|unable|cannot|can.t|couldn.t|invalid|expired|forbidden|unauthori[sz]ed|no space|quota|timed out|timeout|no such|not found|does not exist|lock|not (been )?initiali[sz]ed|[^0-9](401|403)([^0-9]|$)|unreachable|reset by peer')
+    _bm_pick() { grep -iE -- "$1" <<<"$E" | tail -n 1 | sed -E 's/^[^A-Za-z]*(ERROR|NOTICE|INFO|Fatal)? *:? *//' | cut -c1-160; }
+    if L=$(_bm_pick 'wrong password|no key found|incorrect passphrase|passphrase.*(incorrect|wrong)|invalid password|password is incorrect'); [[ -n "$L" ]]; then
+        echo "wrong password ($L)"
+    elif L=$(_bm_pick 'no space left|quota exceeded|insufficient (storage|space)|storage quota|disk full|ENOSPC|not enough (free )?space'); [[ -n "$L" ]]; then
+        echo "no space left there ($L)"
+    elif L=$(_bm_pick 'already locked|unable to create lock|repository is locked|lock.*(held|timeout)|Failed to create/acquire the lock'); [[ -n "$L" ]]; then
+        echo "locked by another run - it goes ahead next time ($L)"
+    elif L=$(_bm_pick '(^|[^0-9])(401|403)([^0-9]|$)|unauthori[sz]ed|forbidden|access ?denied|invalid_grant|token (has )?(been )?(expired|revoked)|authentication failed|InvalidAccessKeyId|SignatureDoesNotMatch|bad_auth_token|expired_token'); [[ -n "$L" ]]; then
+        echo "login rejected - it may have expired: reconnect the remote ($L)"
+    elif L=$(_bm_pick 'connection refused|no route to host|timed out|could not resolve|no such host|network is unreachable|connection reset|i/o timeout|temporary failure in name resolution|host key verification failed'); [[ -n "$L" ]]; then
+        echo "can't reach it - network, server or drive not available ($L)"
+    elif L=$(_bm_pick 'repository does not exist|unable to open config file|Is there a repository at|not a valid repository|Repository .* does not exist|repository not initiali[sz]ed|not (been )?initiali[sz]ed|not a borg repository'); [[ -n "$L" ]]; then
+        echo "no repository there - wrong address, or not the right drive ($L)"
+    elif L=$(_bm_pick 'permission denied|operation not permitted|read-only file system'); [[ -n "$L" ]]; then
+        echo "not allowed to write or read there ($L)"
+    elif L=$(_bm_pick 'no such file or directory|does not exist|directory not found'); [[ -n "$L" ]]; then
+        echo "a folder or file isn't there ($L)"
+    elif L=$(tail -n 1 <<<"$E" | cut -c1-200); [[ -n "$L" ]]; then
+        echo "$L"
+    else
+        echo "see the log for details"
+    fi
+}
+bm_unreadable() {   # bm_unreadable LOGFILE [FIRST_LINE] → "N file(s) couldn't be read - e.g. …" (or nothing)
+    local E
+    mapfile -t E < <(tail -n +"${2:-1}" "$1" 2>/dev/null |
+        grep -E '^error: (open|lstat|read|readdir|opendir|Readdirnames)|\[Errno [0-9]+\]|^E [^ ]+: .*(denied|error)' | head -n 200)
+    (( ${#E[@]} == 0 )) && return 0
+    echo "${#E[@]} file(s) couldn't be read - e.g. $(printf '%s' "${E[0]}" | sed -E 's/^error: //' | cut -c1-150)"
+}
+"""
+
+
 def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     if all(r.get("disabled") for r in restic_repos(job)):
         # every destination switched off (left over from removing / splitting off the last one that was on): nothing
@@ -9943,6 +9990,7 @@ log_line() {{
     echo "$(date): $1" | bm_hide_pw | tee -a "$RUN_LOG"
 }}
 {NET_MOUNTS_BASH}
+{WHY_BASH}
 
 json_escape() {{
     if command -v python3 >/dev/null 2>&1; then
@@ -10113,6 +10161,7 @@ done
 {pre_hook_bash(str(HOOKS_DIR / f"restic-backup-{slug}.pre.sh"))}
 OK_REPOS=()
 FAILED_REPOS=()
+WARN_NOTES=""
 for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     if [[ "${{ENABLED[$i]:-1}}" != 1 ]]; then
         log_line "Skipping ${{REPOS[$i]}} — switched off (backupmanager › ✏️ Edit)"
@@ -10127,8 +10176,9 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         FAILED_REPOS+=("${{REPOS[$i]}} (wrong or missing drive)")
         continue
     fi
+    SEG=$(( $(wc -l 2>/dev/null < "$RUN_LOG" || echo 0) + 1 ))   # where this destination's output starts
     if ! ensure_repo; then
-        FAILED_REPOS+=("${{REPOS[$i]}} (can't open)")
+        FAILED_REPOS+=("${{REPOS[$i]}} - can't open it: $(bm_why "$RUN_LOG" "$SEG")")
         continue
     fi
     if [[ "${{MODES[$i]}}" == copy ]]; then
@@ -10161,10 +10211,16 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     BACKUP_RC=$?
     # 3 = some files couldn't be read; the snapshot was still made.
     if [[ $BACKUP_RC -ne 0 && $BACKUP_RC -ne 3 ]]; then
-        log_line "ERROR: Restic backup to $RESTIC_REPOSITORY failed (exit code $BACKUP_RC)."
-        notify_discord "⚠️ Restic Backup Failed" 15158332 "$(tail -n 8 "$RUN_LOG")"
-        FAILED_REPOS+=("${{REPOS[$i]}} (backup exit $BACKUP_RC)")
+        WHY=$(bm_why "$RUN_LOG" "$SEG")
+        log_line "ERROR: Restic backup to $RESTIC_REPOSITORY failed (exit code $BACKUP_RC): $WHY"
+        notify_discord "⚠️ Restic Backup Failed" 15158332 "${{REPOS[$i]}}: $WHY"$'\n\n'"$(tail -n 8 "$RUN_LOG" | bm_hide_pw)"
+        FAILED_REPOS+=("${{REPOS[$i]}} - $WHY")
         continue
+    fi
+    UNREAD=$(bm_unreadable "$RUN_LOG" "$SEG")
+    if [[ -n "$UNREAD" ]]; then
+        log_line "WARNING: backup to $RESTIC_REPOSITORY made, but $UNREAD"
+        WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: $UNREAD"
     fi
     read -r KD KW KM <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY}}"
     PRUNE_RC=0
@@ -10210,6 +10266,7 @@ fi
 SUMMARY="Backed up to ${{#OK_REPOS[@]}} of ${{#REPOS[@]}} repositories."
 for R in "${{OK_REPOS[@]}}"; do SUMMARY+=$'\\n'"✓ $R"; done
 for R in "${{FAILED_REPOS[@]}}"; do SUMMARY+=$'\\n'"✗ $R"; done
+SUMMARY+="$WARN_NOTES"
 if (( ${{#FAILED_REPOS[@]}} > 0 )); then
     log_line "Restic backup '{slug}' finished with errors: $SUMMARY"
     notify_discord "⚠️ Restic Backup Partly Failed" 15158332 "$SUMMARY"
@@ -10568,6 +10625,7 @@ log_line() {{
     echo "$(date): $1" | tee -a "$RUN_LOG"
 }}
 {NET_MOUNTS_BASH}
+{WHY_BASH}
 net_mount_note() {{   # net_mount_note → the network / cloud mounts left out, said in the log
     local M
     while IFS= read -r M; do
@@ -10719,8 +10777,9 @@ for (( i = 0; i < N_REPOS; i++ )); do
         FAILED_REPOS+=("$TARGET_NAME (wrong or missing drive)")
         continue
     fi
+    SEG=$(( $(wc -l 2>/dev/null < "$RUN_LOG" || echo 0) + 1 ))   # where this destination's output starts
     if ! repo_ready create; then
-        FAILED_REPOS+=("$TARGET_NAME (can't open)")
+        FAILED_REPOS+=("$TARGET_NAME - can't open it: $(bm_why "$RUN_LOG" "$SEG")")
         continue
     fi
     log_line "Starting {label} backup ($((i + 1))/$N_REPOS): $SOURCE_DIR -> $TARGET_NAME"
@@ -10728,11 +10787,15 @@ for (( i = 0; i < N_REPOS; i++ )); do
     backup_current
     RC=$?
     if (( RC != 0 )); then
-        log_line "ERROR: {label} backup to $TARGET_NAME failed (exit code $RC)."
-        notify_discord "⚠️ {label} Backup Failed" 15158332 "$(tail -n 8 "$RUN_LOG")"
-        FAILED_REPOS+=("$TARGET_NAME (exit $RC)")
+        WHY=$(bm_why "$RUN_LOG" "$SEG")
+        log_line "ERROR: {label} backup to $TARGET_NAME failed (exit code $RC): $WHY"
+        notify_discord "⚠️ {label} Backup Failed" 15158332 "$TARGET_NAME: $WHY"$'\n\n'"$(tail -n 8 "$RUN_LOG")"
+        FAILED_REPOS+=("$TARGET_NAME - $WHY")
         continue
     fi
+    UNREAD=$(bm_unreadable "$RUN_LOG" "$SEG")
+    [[ -n "$UNREAD" ]] && log_line "WARNING: backup to $TARGET_NAME made, but $UNREAD" && \
+        NOTES+=$'\n'"⚠️ $TARGET_NAME: $UNREAD"
     [[ -n "$BACKUP_NOTE" ]] && NOTES+=$'\\n'"$TARGET_NAME: $BACKUP_NOTE"
     prune_current || log_line "WARNING: pruning old {kind_word} on $TARGET_NAME failed (the backup itself succeeded)."
     [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -f "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \

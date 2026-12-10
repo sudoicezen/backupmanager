@@ -488,6 +488,29 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.128
+
+- **When a job with several destinations fails, the log and the alert now say which one, and why, in plain
+  words.** Before, the summary said "✗ b2:bucket (backup exit 1)", and the real cause was buried in the tool's
+  output. Now it says, for example:
+  - "✗ b2:bucket - login rejected - it may have expired: reconnect the remote (… invalid_grant …)"
+  - "✗ /mnt/usb/backups - no space left there (…)"
+  - other reasons: wrong password, locked by another run, can't reach it (network, server or drive), no repository
+    there (wrong address or not the right drive), not allowed to read or write there, a folder or file isn't there.
+  - When none of those fits, the tool's last error line is shown as it is.
+  The tool's own line is always kept in brackets, so nothing is hidden. Each destination's reason comes only from
+  its own part of the log, so a second destination's line never repeats the first one's problem.
+- **Unreadable files are named.** "Backed up, but 3 file(s) couldn't be read - e.g. /home/alex/.ssh/agent.sock:
+  permission denied". Before, restic and Backrest only said "some files couldn't be read".
+- This covers restic, Borg, Kopia and tar jobs, Backrest plans, and sync jobs (each destination's line names it).
+  Logins in repository addresses stay hidden, as before.
+- From review: only lines that report a problem are used. Progress lines like "401 files 1.1 GiB", or a file
+  called "forbidden.txt" in a copy list, can no longer decide the reason. After retries the last error counts.
+  A bare "HTTP 401 / 403" is now recognised, with a pattern every `grep` understands (Alpine's included). A
+  repository that was never set up says so.
+- *Existing jobs* get the clearer messages when their scripts are next written (editing the job, or 🩺 Setup Doctor
+  › 🔄 Rewrite All Job Files). Nothing else about them changes.
+
 ### 2026.12.10.127
 
 - **The daily health check also warns before a sync destination fills up.** When a place your syncs copy to has
@@ -571,32 +594,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   unencrypted, until you delete them.
 - Fixed: the remote-type lookup had two versions, and the one in use ignored a path (`seafile:Library/x`). That
   meant creating a folder inside a Seafile library never used its library workaround.
-
-### 2026.12.10.123
-
-- **Sync jobs have a "Skip these" list** (in the job's editor): one line per name (`node_modules`), path from the
-  top of the folder (`/Videos/raw`) or pattern (`*.iso`), with an optional `# note`. Whatever is skipped is left
-  alone on **both** sides: never copied, and never deleted on the other side. This was tested with the real
-  rclone and rsync, for mirrors and for copies.
-- **New jobs suggest what to skip, each with its reason:** drives mounted inside the folder, folders another sync
-  job already handles, caches and the trash. The list follows the folder you pick until you edit it. Nothing is
-  skipped without being shown, and you can delete any line. A line that would skip everything (`*`, `/`) is
-  refused.
-- **Network and cloud drives mounted inside a synced folder are now always left out, at every run, and the log
-  says so.** *Why this matters:* a mirror of your home folder would have deleted files on a cloud drive mounted
-  inside it (they aren't in the source). A two-way sync would have copied the whole cloud drive, and if the drive
-  dropped, its empty folder looked like everything had been deleted. Backups got this protection in .113.
-- **Existing jobs:** nothing changes until you edit them. A job without a list keeps exactly the same two-way
-  check value as before, so no baseline rebuild after the update. Two syncs of the same folder are only offered
-  to be merged when they skip the same things.
-- From review: a skip line can't start with `+ `, `- ` or `!`. rsync reads those as rules (`+ ` stops skipping, `!`
-  forgets every exclude, including the protection for mounted drives), so in a mirror they could have deleted
-  files. Drives mounted inside count toward a two-way job's check value, so the safe baseline rebuild can step in
-  when one appears; without that, the job could get stuck failing. Removing a line from a mirror's list warns that
-  the mirror will now delete those files' copies on Path 2. Lines you typed are kept when the suggestions follow
-  a new folder.
-- *Why being backed up doesn't mean skipped from a sync:* sync and backup do different jobs, and you usually want
-  a folder like Documents both synced and backed up.
 <!-- recent-changes:end -->
 
 ## License

@@ -488,6 +488,20 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.146
+
+**Removing a healthy ZFS pool no longer forces it.** It used `zpool export -f` for every pool, which unmounts the
+datasets even while a program is still writing to them, and the terminal showed a long command talking about a
+"missing disk" that had nothing to do with a healthy pool.
+
+- A healthy pool now gets a plain `zpool export`: if something still uses the pool it refuses, you're told, and
+  **⚠️ Force It** is offered with a typed "I agree" (whatever that program was writing is cut off; the pool is fine).
+- Its fstab entries and snapshot schedules are only cleaned up once the pool is really gone (before, they were
+  removed even when the export failed and the pool stayed).
+- The wording says what happens: the pool is **detached, nothing is erased** — 📥 Import a Pool… brings it back.
+- The same for a DEGRADED pool (a mirror with one disk gone still works and may be in use). A pool that can't be
+  used at all (its disks missing) keeps the forced, time-limited export.
+
 ### 2026.12.10.145
 
 **Storage: one home for each kind of storage.** ZFS was spread over four places — making a pool was only on Disks &
@@ -565,23 +579,6 @@ Not changed, on purpose: Kopia's first-run ignore cleanup (Kopia is still untest
   - **Syncthing:** a folder can be ⏸ paused or ▶ resumed on this computer, or shared with another device; a device
     opens Syncthing's own page.
   - **The health monitor:** check now, open an SSH session, or stop watching that host.
-
-### 2026.12.10.141
-
-- **Virtual machines: turn them on and off from their row** (Enter on a VM): ▶ Start, ⏻ Shut down (asks the system
-  inside to stop cleanly), ⛔ Force off, and 🔁 start with the computer on / off. *Why force-off asks you to type "I
-  agree":* it's like pulling the plug, so whatever the system inside hasn't saved is lost. Shut down is offered
-  first. It runs `virsh` as you, and with sudo when libvirt asks for it. Each action is written to the activity
-  log.
-- From review: if a backup is using the VM right now (it has moved the VM's disks onto a temporary layer it merges
-  back afterwards), stopping or starting it asks first, with a typed "I agree". Stopping it then can leave the
-  layer behind, and its next backups fail. A paused VM gets ▶ Resume instead of Start. When libvirt needs sudo, the
-  app asks for your password properly.
-- **The uptime monitor watches HTTPS certificates.** Every web check of an https address also looks at the site's
-  certificate, once a day. When it's about to expire you get an alert at 14, 7, 3 and 1 day(s) left (once per
-  step), and "has expired" after. The monitor's table shows the days left once it's within 30. A renewed
-  certificate starts over. *Why:* an expired certificate stops a site working for everyone, and automatic renewal
-  quietly breaking is a common way to find out too late.
 <!-- recent-changes:end -->
 
 ## License

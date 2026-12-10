@@ -983,6 +983,41 @@ async def test_storage_homes(bm):
         assert app._disk_row_menu()[0][0].startswith("🗄 It's part of a ZFS pool")
 
 
+async def test_zpool_remove_healthy_no_force(bm, monkeypatch):
+    """2026.12.10.146: removing a HEALTHY pool runs a plain `zpool export` (it refuses while something uses the pool —
+    nothing is cut off mid-write); only then is forcing offered (typed confirm), and nothing is cleaned up (fstab,
+    snapshot schedules) while the pool is still here. A missing-disk pool keeps the forced, time-limited export."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        ran, cleaned, asked = [], [], []
+        monkeypatch.setattr(bm, "zpool_protection", lambda n: ("", ""))
+        monkeypatch.setattr(bm, "zpool_users", lambda st, n: {"fstab": [], "snapshots": [{"name": "s"}]})
+        monkeypatch.setattr(bm, "remove_snapshot_job", lambda j: cleaned.append(j))
+        app._prime_sudo = lambda *a, **k: True
+        app._run_terminal_steps = lambda steps, intro="": ran.append(steps) or False     # (export refused: busy)
+        app.refresh_zfs_tables = lambda: None
+        app.zfs_pools = [{"name": "tank", "health": "ONLINE"}]
+        app._confirm = lambda title, text, ok, fn, variant="": asked.append((title, variant, fn))
+        got = {}
+        app.push_screen = lambda screen, cb=None: got.update(cb=cb)
+        app._zpool_remove({"name": "tank", "health": "ONLINE"})
+        got["cb"]({"confirm": "tank", "snaps": True})
+        assert ran == [[["sudo", "zpool", "export", "tank"]]]             # (no -f)
+        assert [a[:2] for a in asked] == [("tank is still in use", "error")] and cleaned == []
+        ran.clear()
+        app._run_terminal_steps = lambda steps, intro="": ran.append(steps) or True      # Force It → forced, cleaned
+        asked[0][2]()
+        assert ran == [[["sudo", "zpool", "export", "-f", "tank"]]] and cleaned
+        ran.clear()
+        cleaned.clear()
+        app.zfs_pools = []
+        app._zpool_remove({"name": "old", "health": "UNAVAIL"})
+        got["cb"]({"confirm": "old", "snaps": True})
+        assert "zpool export -f" in ran[0][0][-1] and cleaned       # (missing disk: forced, cleanup done)
+
+
 def test_crypt_helpers_and_restore_sources(tmp_path):
     assert BM.crypt_switch_spec("gdrive:Photos/2024", "gdrive-crypt") == "gdrive-crypt:Photos/2024"
     assert BM.crypt_switch_spec("rclone:gdrive:restic", "gdrive-crypt") == "rclone:gdrive-crypt:restic"

@@ -4,6 +4,20 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.146
+
+**Removing a healthy ZFS pool no longer forces it.** It used `zpool export -f` for every pool, which unmounts the
+datasets even while a program is still writing to them, and the terminal showed a long command talking about a
+"missing disk" that had nothing to do with a healthy pool.
+
+- A healthy pool now gets a plain `zpool export`: if something still uses the pool it refuses, you're told, and
+  **⚠️ Force It** is offered with a typed "I agree" (whatever that program was writing is cut off; the pool is fine).
+- Its fstab entries and snapshot schedules are only cleaned up once the pool is really gone (before, they were
+  removed even when the export failed and the pool stayed).
+- The wording says what happens: the pool is **detached, nothing is erased** — 📥 Import a Pool… brings it back.
+- The same for a DEGRADED pool (a mirror with one disk gone still works and may be in use). A pool that can't be
+  used at all (its disks missing) keeps the forced, time-limited export.
+
 ### 2026.12.10.145
 
 **Storage: one home for each kind of storage.** ZFS was spread over four places — making a pool was only on Disks &

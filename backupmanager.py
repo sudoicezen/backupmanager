@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.145"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.146"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -37679,16 +37679,19 @@ class BackupManagerApp(App):
             self._show_text("Can't remove this pool", block)
             return
         users = zpool_users(self.state, name)
-        healthy = health == "ONLINE"
+        # still writable (a mirror with one disk gone is DEGRADED but in use): never forced first
+        healthy = health in ("ONLINE", "DEGRADED")
         fields: list[dict] = [
             {"kind": "note", "value": f"[bold]{name}[/bold] — health [bold]{health}[/bold]"},
             {"kind": "note", "value": (
-                "Its disks are missing or failing. Removing it makes the system forget the pool (zpool export -f) "
+                "Its disks are missing. Removing it makes the system forget the pool (zpool export -f) "
                 "— nothing can be written to the missing disks anyway. If the disk comes back you can bring the "
                 "pool back with 📥 Import a Pool…." if not healthy else
-                "The pool is healthy. Removing it [bold]unmounts all its datasets[/bold] and detaches it (zpool "
-                "export) — the data stays on the disks and 📥 Import a Pool… brings it back. Programs using it "
-                "must be closed first.")},
+                ("The pool is healthy. " if health == "ONLINE" else "The pool still works (a disk is missing, its "
+                 "redundant copy carries on). ") + "Removing it [bold]unmounts all its datasets[/bold] and detaches it from this "
+                "computer (zpool export) — [bold]nothing is erased[/bold]: the data stays on the disks and 📥 Import "
+                "a Pool… brings it back (here or on another computer). Close programs using it first — if one still "
+                "is, nothing is cut off: you're told, and asked whether to force it.")},
         ]
         if users["fstab"]:
             fields += [{"kind": "note", "value": "fstab entries using this pool:\n" + "\n".join(
@@ -37733,6 +37736,23 @@ class BackupManagerApp(App):
                     "is clean.",
                 ]))
                 ok = False
+            elif healthy:
+                # a healthy pool: a plain export — it refuses while a program still uses the pool (nothing is cut
+                # off mid-write); forcing it is offered after that, with a typed confirmation
+                ok = self._run_terminal_steps([["sudo", "zpool", "export", name]],
+                                              f"Detaching ZFS pool {name} from this computer (zpool export). Nothing "
+                                              "is erased — 📥 Import a Pool… brings it back.")
+                if not ok:
+                    self.refresh_zfs_tables()
+                    if any(p["name"] == name for p in self.zfs_pools):
+                        self._confirm(f"{name} is still in use", f"zpool export refused: a program (or a shell, "
+                                      f"a file manager window, a container, an NFS/SMB share) is still using {name} — "
+                                      "the terminal said which folder. Best: close it and try again. Forcing "
+                                      "it unmounts the datasets anyway: whatever that program was writing is cut off "
+                                      "(it may lose that work; the pool itself is fine).", "Force It",
+                                      lambda: forced(v), variant="error")
+                        self.set_status(f"⚠️ {name} wasn't detached: it's still in use. Nothing was changed.")
+                        return
             else:
                 # Run the export in the background and give up waiting after 90 s: a command stuck in the
                 # kernel can't be killed, but at least backupmanager doesn't hang with it.
@@ -37744,7 +37764,18 @@ class BackupManagerApp(App):
                      f"echo; echo 'zpool export is stuck (the pool is waiting for its missing disk).'; "
                      f"echo 'It will finish by itself if the disk comes back; otherwise the pool is gone after "
                      f"the next reboot.'; exit 2"]],
-                    f"Removing ZFS pool {name} ({health}).")
+                    f"Removing ZFS pool {name} ({health}) — nothing is erased; the system just forgets it.")
+            finish(ok, v)
+
+        def forced(v: dict) -> None:
+            if self._run_terminal_steps([["sudo", "zpool", "export", "-f", name]],
+                                        f"Forcing ZFS pool {name} off this computer."):
+                finish(True, v)
+            else:
+                self._result("🧹 Remove pool", False, f"Even the forced export of {name} failed — see the terminal "
+                             "output. Nothing else was changed (its fstab entries and snapshot schedules stay).")
+
+        def finish(ok: bool, v: dict) -> None:
             notes = []
             if v.get("fstab") and users["fstab"]:
                 base = read_fstab()
@@ -37773,7 +37804,8 @@ class BackupManagerApp(App):
             self.refresh_zfs_tables()
             still = any(p["name"] == name for p in self.zfs_pools)
             self.set_status(("⚠️ " if still else "✅ ") + (
-                f"{name} is still listed — it will be gone after a reboot." if still else f"Removed pool {name}.")
+                f"{name} is still listed — it will be gone after a reboot." if still else
+                f"Detached pool {name} — its data is still on the disks (📥 Import a Pool… brings it back).")
                 + (" " + " ".join(notes) if notes else ""))
 
         self.push_screen(FormModal(f"🧹 Remove ZFS pool '{name}'", fields, "Remove Pool", "error", validate), go)

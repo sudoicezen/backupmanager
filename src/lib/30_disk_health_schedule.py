@@ -424,6 +424,38 @@ def _growth_per_day(history: list) -> float | None:
     return (sum((t - mt) * (s - ms) for t, s in pts) / den) * 86400 if den else None
 
 
+_ABOUT_CACHE: dict[str, tuple[float, tuple[int | None, int | None]]] = {}
+
+
+def _about_remote(dest: str) -> str | None:
+    """The rclone remote whose free space `rclone about` can be asked for — None for local paths, restic's own
+    backends (sftp: rest: s3: b2: azure: gs: swift:) and logins like user@host:path (Borg, rsync over SSH)."""
+    d = (dest or "").strip()
+    if d.startswith("rclone:"):
+        d = d[len("rclone:"):]
+    elif d.startswith(("sftp:", "rest:", "s3:", "b2:", "azure:", "gs:", "swift:", "ssh://")) or \
+            re.match(r"^[^/:]*@[^/:]+:", d):
+        return None
+    m = re.match(r"^([A-Za-z0-9_.@ +-]+):", d)
+    return m.group(1) if m and not d.startswith(("/", "~")) and shutil.which("rclone") else None
+
+
+def _about(remote: str) -> tuple[int | None, int | None]:
+    """(free, total) of an rclone remote, asked once per remote per 10 minutes."""
+    hit = _ABOUT_CACHE.get(remote)
+    if hit and time.time() - hit[0] < 600:
+        return hit[1]
+    rc, out = _run_quiet(["rclone", "about", "--json", f"{remote}:"], timeout=40)
+    try:
+        info = json.loads(out) if rc == 0 else {}
+        res = ((int(info["free"]) if info.get("free") is not None else None),
+               (int(info["total"]) if info.get("total") is not None else None))
+    except (ValueError, TypeError, AttributeError, KeyError):
+        res = (None, None)
+    _ABOUT_CACHE[remote] = (time.time(), res)
+    return res
+
+
 def _free_bytes(dest: str) -> int | None:
     """Free space where a destination lives: local folders directly; rclone remotes when the provider says."""
     d = os.path.expanduser(dest or "")
@@ -436,14 +468,8 @@ def _free_bytes(dest: str) -> int | None:
             except OSError:
                 return None
         return None
-    m = re.match(r"^(?:rclone:)?([A-Za-z0-9_.@ -]+):", d)
-    if m and shutil.which("rclone") and not d.startswith(("sftp:", "rest:", "s3:", "b2:", "ssh://")):
-        rc, out = _run_quiet(["rclone", "about", "--json", f"{m.group(1)}:"], timeout=40)
-        try:
-            return int(json.loads(out).get("free")) if rc == 0 else None
-        except (ValueError, TypeError):
-            return None
-    return None
+    r = _about_remote(d)
+    return _about(r)[0] if r else None
 
 
 # ----- 📏 how big is it, how fast does it change, will it fit? -----
@@ -464,16 +490,8 @@ def dest_space(dest: str) -> tuple[int | None, int | None]:
             except OSError:          # (a folder only root may look into)
                 return None, None
         return None, None
-    m = re.match(r"^(?:rclone:)?([A-Za-z0-9_.@ -]+):", d)
-    if m and shutil.which("rclone") and not d.startswith(("sftp:", "rest:", "s3:", "b2:", "ssh://")):
-        rc, out = _run_quiet(["rclone", "about", "--json", f"{m.group(1)}:"], timeout=40)
-        try:
-            info = json.loads(out) if rc == 0 else {}
-            free, total = info.get("free"), info.get("total")
-            return (int(free) if free is not None else None), (int(total) if total is not None else None)
-        except (ValueError, TypeError, AttributeError):
-            return None, None
-    return None, None
+    r = _about_remote(d)
+    return _about(r) if r else (None, None)
 
 
 def dest_not_mounted(dest: str) -> bool:
@@ -615,7 +633,32 @@ def size_check(kind: str, m: dict, dests: list[tuple[str, int | None, int | None
     return sev, "\n".join(lines)
 
 
-def disk_forecast(state: dict, remote: bool = False) -> list[dict]:
+def sync_dests_low_on_space(state: dict, below: float = 0.10) -> list[tuple[str, int, int]]:
+    """Places sync jobs copy to that have less than 10% free (their growth isn't recorded, so the plain level is what
+    counts): (place, free, total). Drives that aren't plugged in are left alone; one line per disk / remote."""
+    out, seen = [], set()
+    for j in state.get("syncs", []):
+        for d in sync_dests(j) + ([j["source"]] if j.get("mode") == "bisync" else []):
+            if is_ssh_location(d) or dest_not_mounted(d):
+                continue
+            bare = d.removeprefix("rclone:")
+            key = bare.split(":", 1)[0] + ":" if is_rclone_remote(bare) else None
+            if key is None:
+                try:
+                    key = str(os.stat(next(q for q in [Path(os.path.expanduser(d)), *Path(os.path.expanduser(d)).parents]
+                                           if q.exists())).st_dev)
+                except (OSError, StopIteration):
+                    continue
+            if key in seen:
+                continue
+            seen.add(key)
+            free, total = dest_space(d)
+            if free is not None and total and free / total < below:
+                out.append((d, free, total))
+    return out
+
+
+def disk_forecast(state: dict, remote: bool = False, growing_only: bool = False) -> list[dict]:
     """When does each job's (first) destination run out of space at the current growth? Soonest first."""
     out = []
     sizes = state.get("repo_sizes") or {}
@@ -628,6 +671,8 @@ def disk_forecast(state: dict, remote: bool = False) -> list[dict]:
         dest = job.get("uri") if kind == "backrest" else restic_repos(job)[0]["repo"]
         if not remote and not os.path.expanduser(dest or "").startswith("/"):
             continue
+        if growing_only and not (rate and rate > 0):
+            continue            # (nothing to forecast: no need to ask the provider)
         free = _free_bytes(dest)
         days = (free / rate) if (free is not None and rate and rate > 0) else None
         out.append({"kind": kind, "job": job, "name": job.get("plan_id") or job["name"], "dest": dest,

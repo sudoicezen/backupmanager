@@ -4,6 +4,22 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.127
+
+- **The daily health check also warns before a sync destination fills up.** When a place your syncs copy to has
+  less than 10% free, you get "💾 A place your syncs use is almost full" (one line per disk or remote). Drives that
+  aren't plugged in are left alone. Syncs keep no size history, so the plain level is what counts.
+- **Cloud backup destinations are watched too**, where the provider reports its free space (Google Drive,
+  OneDrive, Dropbox, SFTP…): "fills up in about N days" now covers them, not only local disks.
+- *Why there's no daily "spending guard" for Backblaze B2 / S3:* finding out how much is stored there means listing
+  the bucket, and that listing is billed too, every day. The monthly report already shows each backup
+  repository's size from its own statistics, at no cost.
+- Turned on with "Overdue-backup alerts" (Notifications), like the space forecast it joins.
+- From review: the provider is asked for free space only when a job's growth gives something to forecast, and only
+  once per remote. restic's own addresses (`azure:`, `gs:`, `swift:`…) and Borg / SSH logins (`me@nas:repo`) are
+  never sent to rclone, where a same-named remote would give the wrong numbers. Each part of the daily check runs on
+  its own, so a surprise in one can't stop the digest or the monthly report.
+
 ### 2026.12.10.126
 
 - **📏 Will it fit? After you add a sync or backup job, the app measures it in the background** (up to 30 seconds,

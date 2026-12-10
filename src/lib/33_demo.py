@@ -461,10 +461,25 @@ def run_health_alerts() -> int:
                                "\n".join(f"{r['name']} ({r['kind']}): last success {fmt_age(r['age'])}, schedule "
                                          f"{r['schedule']}" for r in bad), source="Overdue-backup check")
     if cfg.get("stale_alerts"):
-        soon = [r for r in disk_forecast(state) if r["days"] is not None and r["days"] < 21]
-        if soon:
-            send_notifications(state, f"💾 A backup destination fills up soon on {host}", forecast_text(soon),
-                               source="Space forecast")
+        # (cloud destinations too, where the provider reports its free space) — each check on its own: a surprise
+        # in one never stops the others, the digest or the monthly report
+        try:
+            soon = [r for r in disk_forecast(state, remote=True, growing_only=True)
+                    if r["days"] is not None and r["days"] < 21]
+            if soon:
+                send_notifications(state, f"💾 A backup destination fills up soon on {host}", forecast_text(soon),
+                                   source="Space forecast")
+        except Exception as e:  # noqa: BLE001
+            print(f"space forecast: {e}", file=sys.stderr)
+        try:
+            low = sync_dests_low_on_space(state)
+            if low:
+                send_notifications(state, f"💾 A place your syncs use is almost full on {host}",
+                                   "\n".join(f"⚠️ {d}: {human_size(f)} free of {human_size(t)} — syncs there will fail "
+                                             "once it's full. Free some space, or skip / move big folders."
+                                             for d, f, t in low), source="Space check")
+        except Exception as e:  # noqa: BLE001
+            print(f"sync space check: {e}", file=sys.stderr)
     anomaly_alerts(state)
     if cfg.get("digest") and time.strftime("%a") == cfg.get("digest_day", "Mon"):
         text, nbad = everything_report(state)

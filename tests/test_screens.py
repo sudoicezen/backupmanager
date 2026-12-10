@@ -4985,6 +4985,34 @@ async def test_size_and_space_check(bm, tmp_path):
         assert any("📏" in (n.title or "") for n in app._notifications)
 
 
+def test_daily_check_warns_before_sync_destinations_fill(tmp_path, monkeypatch):
+    """2026.12.10.127: the daily health check also watches where syncs copy to (under 10% free → an alert; one line
+    per disk or remote; unplugged drives left alone) and cloud backup destinations whose provider reports space."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    st = {"syncs": [{"id": "s1", "source": str(a), "dest": f"{b},gd:x,/media/nobody/usb", "mode": "oneway"},
+                    {"id": "s2", "source": str(a), "dest": str(b / "sub"), "mode": "copy"}]}
+    space = {str(b): (5, 100), "gd:x": (50, 100), str(b / "sub"): (5, 100)}
+    monkeypatch.setattr(BM, "dest_space", lambda d: space.get(d, (None, None)))
+    low = BM.sync_dests_low_on_space(st)
+    assert [d for d, _f, _t in low] == [str(b)]                     # gd: has room; the USB isn't plugged in
+    sent, asked = [], []
+    monkeypatch.setattr(BM, "send_notifications", lambda state, title, text, **k: sent.append((title, text)))
+    monkeypatch.setattr(BM, "disk_forecast", lambda state, remote=False, **k: asked.append(remote) or [])
+    monkeypatch.setattr(BM, "anomaly_alerts", lambda state: None)
+    monkeypatch.setattr(BM, "write_prom_metrics", lambda state: None)
+    monkeypatch.setattr(BM, "load_state", lambda: {**st, "notify": {"stale_alerts": True}})
+    monkeypatch.setattr(BM, "notify_cfg", lambda state: {"stale_alerts": True})
+    monkeypatch.setattr(BM, "backup_health", lambda state: [])
+    BM.run_health_alerts()
+    assert True in asked and any("almost full" in t and str(b) in x for t, x in sent), sent
+    # review: restic's own backends and user@host logins are never asked of rclone; one ask per remote
+    for spec, want in (("rclone:gd:r", "gd"), ("gd:x/y", "gd"), ("azure:c:/p", None), ("gs:b:/p", None),
+                       ("me@nas:repo", None), ("sftp:me@h:/r", None), ("/mnt/x", None), ("~/b", None)):
+        assert BM._about_remote(spec) == (want if BM.shutil.which("rclone") else None), spec
+
+
 def test_review11_secrets_group():
     """Review 11 #7A/#19/#20: secret files go under 🔒 passwords in config backups (never the private run files);
     passwords holding @ or spaces are hidden everywhere; redactor gaps closed without eating normal text."""

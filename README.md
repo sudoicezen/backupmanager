@@ -488,6 +488,22 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.127
+
+- **The daily health check also warns before a sync destination fills up.** When a place your syncs copy to has
+  less than 10% free, you get "💾 A place your syncs use is almost full" (one line per disk or remote). Drives that
+  aren't plugged in are left alone. Syncs keep no size history, so the plain level is what counts.
+- **Cloud backup destinations are watched too**, where the provider reports its free space (Google Drive,
+  OneDrive, Dropbox, SFTP…): "fills up in about N days" now covers them, not only local disks.
+- *Why there's no daily "spending guard" for Backblaze B2 / S3:* finding out how much is stored there means listing
+  the bucket, and that listing is billed too, every day. The monthly report already shows each backup
+  repository's size from its own statistics, at no cost.
+- Turned on with "Overdue-backup alerts" (Notifications), like the space forecast it joins.
+- From review: the provider is asked for free space only when a job's growth gives something to forecast, and only
+  once per remote. restic's own addresses (`azure:`, `gs:`, `swift:`…) and Borg / SSH logins (`me@nas:repo`) are
+  never sent to rclone, where a same-named remote would give the wrong numbers. Each part of the daily check runs on
+  its own, so a surprise in one can't stop the digest or the monthly report.
+
 ### 2026.12.10.126
 
 - **📏 Will it fit? After you add a sync or backup job, the app measures it in the background** (up to 30 seconds,
@@ -581,29 +597,6 @@ The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.m
   a new folder.
 - *Why being backed up doesn't mean skipped from a sync:* sync and backup do different jobs, and you usually want
   a folder like Documents both synced and backed up.
-
-### 2026.12.10.122
-
-- **Menus, step 3: long menus are grouped.** A backup job's own menu (restic, Borg, Kopia, tar: about 25
-  entries) now keeps what you do most at the top: back up now, restore, look at snapshots, progress, what
-  changed, edit, remove. The rest opens in three sub-menus: **⚙ Settings ›** (destinations, password & keys, timer,
-  limits, rename), **🛠 Upkeep & repository ›** (restore drill, repository check, unlock, prune, repair) and
-  **… More ›** (.sync markers, what the job made, copy to another computer). *Why restore stays at the top:*
-  getting files back is why backups exist, so it should never be hidden in a sub-menu.
-- **The restic page and WireGuard follow the menu rule now.** ≡ Actions is whole-page only (add, find, import,
-  measure sizes, restore deleted…). A WireGuard tunnel's own menu has up / down, start at boot, status, config,
-  add a device, deploy, routing, take over and remove. A device's menu has remove. Before, a device row's menu
-  offered "Remove Tunnel".
-- The monthly scrub timer (Disk Health › a pool's menu) is now written by one tested function. It finds `zpool`
-  where your system keeps it (it assumed `/sbin`), and a Btrfs mount point with a `%` in its name no longer breaks
-  the unit.
-- "🔁 Backrest Plan: Switch to Real Paths…" is in a migrated Backrest job's own menu now. Before, from ≡ Actions it
-  worked on whichever job row happened to be highlighted.
-- A row's menu title names the item, not its status mark (All Backups showed "≡ ✅").
-- Demo mode: the Disks page no longer fails. The pretend drive list gave sizes as "1.8T" where the page asks for
-  bytes.
-- Fixed: .120 kept "🛠 Take Over Management" in ≡ Actions as a whole-page action, but it works on the highlighted
-  tunnel. It's in the tunnel's menu now.
 <!-- recent-changes:end -->
 
 ## License

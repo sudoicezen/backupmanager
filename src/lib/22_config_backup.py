@@ -17,7 +17,7 @@ CFGBAK_CATEGORIES: list[tuple[str, str]] = [
     ("scripts", "Generated scripts in ~/scripts"),
     ("ssh", "SSH client config, known_hosts & authorized_keys"),
     ("sshkeys", "SSH key pairs (private keys!)"),
-    ("system", "Snapshot schedules & system mount units (root files)"),
+    ("system", "Jobs root runs: snapshot schedules, Backrest plans, replication (root files)"),
     ("reference", "/etc/fstab (saved for reference, never written back)"),
     ("history", "🗂 Originals & earlier versions of files backupmanager changed"),
 ]
@@ -185,6 +185,15 @@ HOME = os.path.expanduser("~")
 def real(p): return HOME + p[1:] if p.startswith("~/") else p
 def ere(s):   # grep -E: escape only what's special there (re.escape's "\-" makes newer grep warn)
     return "".join("\\" + c if c in "[].()*+?{}|^$\\" else c for c in s)
+def no_login(u):   # an address as shown: rest:https://user:pw@host/x → rest:https://host/x
+    import re
+    return re.sub(r"^((?:[a-z0-9+]+:)?[a-z0-9+]+://)[^/\s]*@", r"\1", u or "", flags=re.I)
+def uri_file(u, n):   # an address with a login: given to restic in a file of the kit's own (private) folder
+    p = os.path.join(os.path.dirname(os.path.abspath(X)), f"uri-{n}")
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(u + "\n")
+    return p
 def pfile(j):   # the job's password file (the default place when none was chosen)
     return real(j.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
 def state():
@@ -193,18 +202,65 @@ def state():
             try: return json.load(open(os.path.join(X, f["member"])))
             except Exception: pass
     return {}
+CFG = HOME + "/.config/backupmanager"
+ROOT_UNITS = ("backupmanager-snap-", "rclone-tui-snap-", "backupmanager-backrest-", "backupmanager-check-",
+              "backupmanager-drill-", "backupmanager-disk-health", "rclone-sync-", "backupmanager-replicate-",
+              "backupmanager-outbox-")
+def under(p, base): return p == base or p.startswith(base.rstrip("/") + "/")
+def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak_allowed_dest)
+    d, n = os.path.dirname(p), os.path.basename(p)
+    if not p.startswith("/") or "/../" in p + "/" or "/./" in p + "/":
+        return False
+    if cat == "secrets" and d == "/etc/backupmanager/backrest":
+        return n.endswith((".pass", ".env", ".pre.sh", ".pre.strict", ".limits.sh", ".unlock", ".rclone.conf",
+                           ".repo")) or ".rclone-" in n
+    if cat in ("app", "secrets", "kopia"):
+        return under(p, CFG) and not under(p, CFG + "/venv")
+    if cat == "rclone":
+        return under(p, HOME) and n.endswith(".conf")
+    if cat == "units":
+        return d == HOME + "/.config/systemd/user" and n.endswith((".service", ".timer", ".path"))
+    if cat == "scripts":
+        return (d == HOME + "/scripts" and n.endswith(".sh")) or \
+            (n.startswith("rclone-sync-") and n.endswith(".sh") and under(p, HOME))
+    if cat == "ssh":
+        return d == HOME + "/.ssh"
+    if cat == "sshkeys":   # (a host's key may live elsewhere in your home — never a hidden settings / rc file)
+        rel = p[len(HOME) + 1:] if under(p, HOME) else ""
+        return d == HOME + "/.ssh" or (bool(rel) and not any(x.startswith(".") for x in rel.split("/"))
+                                         and not n.endswith((".sh", "rc")))
+    if cat == "history":
+        rel = p[len(HOME) + 1:] if under(p, HOME) else ""
+        return under(p, CFG + "/file-history") or (bool(rel) and not any(x.startswith(".") for x in rel.split("/")))
+    if cat == "system":
+        if d == "/etc/systemd/system":
+            return n.startswith(ROOT_UNITS) and n.endswith((".service", ".timer", ".path"))
+        return d in ("/usr/local/lib/backupmanager", "/usr/local/lib/rclone-tui") and (
+            n.endswith(".sh") or (n.startswith("backupmanager-drill-") and n.endswith(".py")))
+    return cat == "reference"
+def npath(f): return os.path.normpath(real(f["path"])) if real(f["path"]).startswith("/") else real(f["path"])
 if cmd == "info":
     st = state()
     print(f"Made {man.get('created','?')} on {man.get('hostname','?')} (user {man.get('user','?')}, home {man.get('home','?')}), backupmanager {man.get('app_version','?')}")
     print(f"{len(man['files'])} files. Jobs: {len(st.get('restic_jobs',[]))} restic, {len(st.get('backup_jobs',[]))} borg/kopia/tar, "
           f"{len(st.get('backrest_jobs',[]))} Backrest plans, {len(st.get('syncs',[]))} syncs, {len(st.get('mounts',[]))} mounts, "
           f"{len(st.get('snapshot_jobs',[]))} snapshot schedules")
-elif cmd == "files":   # member \t real path \t mode \t root \t category
+elif cmd == "files":   # member \t real path \t mode \t root \t category  (only places a config backup may write)
     for f in man["files"]:
-        print("\t".join([f["member"], real(f["path"]), oct(f.get("mode") or 0o600)[2:], "1" if f.get("root") else "0", f.get("cat","")]))
+        p = npath(f)
+        if not allowed(f.get("cat", ""), p):
+            print(f"  refused (not a place a config backup writes to): {f['path']}", file=sys.stderr)
+            continue
+        print("\t".join([f["member"], p, oct(f.get("mode") or 0o600)[2:], "1" if f.get("root") else "0", f.get("cat","")]))
+elif cmd == "rootjobs":   # which kinds of jobs root runs (they need root's own copies made again)
+    st = state()
+    kinds = [w for w, on in (("replication", st.get("replications")), ("Backrest plans", st.get("backrest_jobs")),
+                              ("root-scheduled syncs", [s for s in st.get("syncs", []) if s.get("trigger") == "cron-root"]),
+                              ("snapshot schedules", st.get("snapshot_jobs"))) if on]
+    print(", ".join(kinds))
 elif cmd == "units":   # unit \t system? \t enabled-state
-    for f in man["files"]:
-        if f.get("unit"):
+    for f in man["files"]:   # (only units of files the allow-list lets back in)
+        if f.get("unit") and f.get("cat") != "reference" and allowed(f.get("cat", ""), npath(f)):
             print("\t".join([f["unit"], "1" if f.get("root") else "0", f.get("enabled") or ""]))
 elif cmd == "oldhome":
     print(man.get("home",""))
@@ -309,10 +365,15 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
             sec = f"/etc/backupmanager/backrest/{d['name']}"
             tag = (d.get("tags") or [""])[0]
             flags = " ".join(q(f) for f in d.get("repo_flags") or [])
+            # the address: root's own copy (.repo) when there is one, else a private file — never on a command line
+            uf = uri_file(d["uri"], f"{d['name']}-{i}") if no_login(d["uri"]) != d["uri"] else ""
             setup = (f"set -a; [ -f {q(sec + '.env')} ] && . {q(sec + '.env')}; set +a; "   # S3 / B2 keys etc.
                      + (f"export RCLONE_CONFIG={q(d['rclone_conf'])}; " if d.get("rclone_conf") else "")
-                     + f"export RESTIC_PASSWORD_FILE={q(sec + '.pass')}; ")
-            base = f"restic {flags} -r {q(d['uri'])}".replace("  ", " ")
+                     + f"export RESTIC_PASSWORD_FILE={q(sec + '.pass')}; "
+                     + f"if [ -f {q(sec + '.repo')} ]; then export RESTIC_REPOSITORY_FILE={q(sec + '.repo')}; "
+                     + (f"else export RESTIC_REPOSITORY_FILE={q(uf)}; fi; " if uf else
+                        f"else export RESTIC_REPOSITORY={q(d['uri'])}; fi; "))
+            base = f"restic {flags}".replace("  ", " ")
             maps = d.get("maps") or j.get("maps") or []
             if d.get("real_paths") or j.get("real_paths") or not maps:
                 inner = f"{base} restore latest --host {q(d.get('host', ''))} --tag {q(tag)} --target /"
@@ -320,7 +381,7 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
                 inner = "RC=0; " + "".join(f"{base} restore latest:{q(m['snap'])} --host {q(d.get('host', ''))} "
                                            f"--tag {q(tag)} --target {q(m['host'])} || RC=1; " for m in maps) + "exit $RC"
             return "sudo bash -c " + q(setup + inner)
-        emit("backrest", j, [{"repo": d["uri"], "d": d} for d in dests], c,
+        emit("backrest", j, [{"repo": no_login(d["uri"]), "d": d} for d in dests], c,
              ", ".join(m["host"] for m in j.get("maps", [])) or ", ".join(j.get("paths", [])))
 PY
 H() { python3 "$WORK/h.py" "$X" "$@"; }
@@ -347,9 +408,12 @@ fi
 
 # ---------- 3. files ----------
 step "3. Settings, passwords, scripts and service files"
+H files >/dev/null   # (shows any file refused)
+NROOT=$(H files 2>/dev/null | awk -F'\t' '$4 == 1 && $5 != "reference"' | wc -l)
+ask "Put back $(H files 2>/dev/null | awk -F'\t' '$5 != "reference"' | wc -l) file(s)$([ "$NROOT" -gt 0 ] && echo " ($NROOT of them as root)")?" y || { warn "Skipped: nothing was put back."; SKIP_FILES=1; }
 OLDHOME=$(H oldhome)
 NF=0; KEPT=0
-while IFS=$'\t' read -r member dest mode root cat; do
+while [ -z "${SKIP_FILES:-}" ] && IFS=$'\t' read -r member dest mode root cat; do
     [ "$cat" = reference ] && continue             # /etc/fstab: only the missing lines are added (step 4)
     src="$X/$member"; [ -f "$src" ] || continue
     # files from another home folder (new username): fix the paths inside text files
@@ -374,7 +438,7 @@ while IFS=$'\t' read -r member dest mode root cat; do
         run install -D -m "$mode" "$src" "$dest"
     fi
     NF=$((NF+1))
-done < <(H files)
+done < <(H files 2>/dev/null)
 ok "$NF file(s) put back$([ $KEPT -gt 0 ] && echo " — $KEPT different file(s) kept as *.before-restore-$STAMP")."
 [ -d "$HOME/.ssh" ] && run chmod 700 "$HOME/.ssh"
 
@@ -416,9 +480,12 @@ for who in user root; do
              sed 's/^/    /' "$CT"; continue; fi
     fi
     ADD=$(grep -vE '^\s*(#|$)' "$CT" | while IFS= read -r l; do grep -qxF -- "$l" <<<"$CUR" || printf '%s\n' "$l"; done)
+    # root's crontab: only backupmanager's own sync lines (marked), and only if you say yes — never anything else
+    # an archive brings along
+    [ "$who" = root ] && ADD=$(grep -F '# backupmanager-sync:' <<<"$ADD")
     [ -n "$ADD" ] || continue
     say "Missing from the $who crontab:"; say "$ADD" | sed 's/^/    /'
-    if ask "Add them?" y; then
+    if ask "Add them$([ "$who" = root ] && echo " to root's crontab")?" "$([ "$who" = root ] && echo n || echo y)"; then
         if [ "$who" = root ]; then { [ -n "$CUR" ] && printf '%s\n' "$CUR"; printf '%s\n' "$ADD"; } | asroot crontab -
         else { [ -n "$CUR" ] && printf '%s\n' "$CUR"; printf '%s\n' "$ADD"; } | run crontab -; fi \
             && ok "$who crontab updated." || warn "Couldn't update the $who crontab."
@@ -427,7 +494,10 @@ done
 
 # ---------- 5. turn things on ----------
 step "5. Mount points, timers and mounts"
-H mountpoints | while read -r mp; do [ -n "$mp" ] && run mkdir -p "$mp"; done
+if [ -n "${SKIP_FILES:-}" ] || ! ask "Turn on the timers / mounts / services that were on?" y; then
+    warn "Skipped: nothing was turned on."; SKIP_UNITS=1
+fi
+[ -z "${SKIP_UNITS:-}" ] && H mountpoints | while read -r mp; do [ -n "$mp" ] && run mkdir -p "$mp"; done
 run systemctl --user daemon-reload 2>/dev/null
 asroot systemctl daemon-reload 2>/dev/null
 ON=0
@@ -435,7 +505,7 @@ while IFS=$'\t' read -r unit sys state; do
     [ "$state" = enabled ] || continue
     if [ "$sys" = 1 ]; then asroot systemctl enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || warn "Couldn't start $unit (sudo systemctl status $unit)"
     else run systemctl --user enable --now "$unit" >/dev/null 2>&1 && ON=$((ON+1)) || warn "Couldn't start $unit (systemctl --user status $unit)"; fi
-done < <(H units)
+done < <([ -z "${SKIP_UNITS:-}" ] && H units)
 ok "$ON timer(s) / mount(s) / service(s) turned on, as they were."
 if command -v loginctl >/dev/null 2>&1 && [ ! -e "/var/lib/systemd/linger/$(id -un)" ]; then
     warn "Timers run while you're logged in. To run them even when you aren't: loginctl enable-linger"
@@ -506,6 +576,11 @@ else
             if [ "$DRY" = 1 ]; then say "   would run: $cmd"; else bash -c "$cmd" && ok "$name restored." || warn "$name: the restore reported a problem (see above)."; fi
         done <<<"$KEYS"
     fi
+fi
+
+if [ -n "$(H rootjobs 2>/dev/null)" ]; then
+    warn "Jobs that root runs ($(H rootjobs)) need root's own copies of their keys and the alert outbox:"
+    say "   open backupmanager › 🩺 Setup Doctor › 🔄 Rewrite All Job Files (it asks for your sudo password)."
 fi
 
 step "Done"
@@ -654,7 +729,7 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
         if not up:
             continue
         if m.get("scope", "user") == "system":
-            add("system", Path(up), root=True, unit=Path(up).name)
+            add("reference", Path(up), root=True)   # (saved to compare / copy by hand — never applied as root)
         else:
             add("units", Path(up), unit=Path(up).name)
 
@@ -1362,6 +1437,11 @@ def read_config_backup(tar_path: Path) -> tuple[dict | None, dict[str, bytes], s
     return manifest, blobs, ""
 
 
+CFGBAK_ROOT_UNITS = ("backupmanager-snap-", "rclone-tui-snap-", "backupmanager-backrest-", "backupmanager-check-",
+                     "backupmanager-drill-", "backupmanager-disk-health", "rclone-sync-", "backupmanager-replicate-",
+                     "backupmanager-outbox-")
+
+
 def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
     """Refuse to write anywhere a config backup has no business touching (crafted archives)."""
     if ".." in dest.parts or not dest.is_absolute():
@@ -1381,18 +1461,24 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
     if cat == "rclone":
         return under(HOME) and dest.name.endswith(".conf")
     if cat == "units":
-        return dest.parent == SYSTEMD_USER_DIR and dest.suffix in (".service", ".timer")
+        return dest.parent == SYSTEMD_USER_DIR and dest.suffix in (".service", ".timer", ".path")
     if cat == "scripts":
         if dest.parent == SCRIPTS_DIR and dest.suffix == ".sh":
             return True
         # per-job sync scripts may sit in a custom folder inside your home
         return dest.name.startswith("rclone-sync-") and dest.suffix == ".sh" and \
             str(dest).startswith(str(HOME).rstrip("/") + "/")
-    if cat in ("ssh", "sshkeys"):
+    if cat == "ssh":
         return dest.parent == SSH_DIR
+    if cat == "sshkeys":   # (a host's key may live elsewhere in your home — never in a hidden settings / rc file)
+        return dest.parent == SSH_DIR or (under(HOME) and not any(
+            x.startswith(".") for x in dest.relative_to(HOME).parts) and not dest.name.endswith((".sh", "rc")))
+    if cat == "history":   # (🗂 earlier versions: in the settings folder, or a folder of yours that isn't hidden)
+        return under(CONFIG_DIR / "file-history") or (under(HOME) and not any(
+            x.startswith(".") for x in dest.relative_to(HOME).parts))
     if cat == "system":
-        if dest.parent == Path("/etc/systemd/system") and dest.suffix in (".service", ".timer", ".path"):
-            return True
+        if dest.parent == Path("/etc/systemd/system"):   # (only backupmanager's own units — never sshd.service…)
+            return dest.suffix in (".service", ".timer", ".path") and dest.name.startswith(CFGBAK_ROOT_UNITS)
         return dest.parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR) and (
             dest.suffix == ".sh" or (dest.name.startswith("backupmanager-drill-") and dest.suffix == ".py"))
     if cat == "reference":

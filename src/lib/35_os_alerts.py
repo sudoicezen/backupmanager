@@ -446,6 +446,40 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
     return notes
 
 
+def state_has_root_jobs(state: dict) -> bool:
+    """Does root run any of your jobs (so rewriting them, or their root copies, needs sudo)?"""
+    return any(j.get("trigger") == "cron-root" for j in state.get("syncs", [])) or \
+        bool(state.get("backrest_jobs") or state.get("replications") or state.get("snapshot_jobs"))
+
+
+def root_job_files(state: dict) -> list[str]:
+    """Root's own copies of what its jobs need (made when a job is saved — missing after a restore on a new
+    computer): replication keys + known hosts, root's rclone config and .sync marker records for root-scheduled
+    syncs, Backrest plans' login files, and the 📮 outbox that carries their alerts. Needs sudo."""
+    notes, bad = [], []
+    roots = [j for j in state.get("syncs", []) if j.get("trigger") == "cron-root"]
+    if roots:
+        ok, err = install_root_rclone_config()
+        if not ok:
+            bad.append(err)
+        copy_pins_for_root([p for j in roots for p in [j.get("source", ""), *sync_dests(j)] if p])
+    for rep in state.get("replications", []):
+        ok, err = install_rep_root_files(rep)
+        if not ok:
+            bad.append(f"replication {rep.get('name')}: {err}")
+    for plan in state.get("backrest_jobs", []):
+        ok, err = br_ensure_root_files(plan, refresh=True)
+        if not ok:
+            bad.append(f"Backrest plan {plan.get('plan_id') or plan.get('name')}: {err}")
+    if state_has_root_jobs(state):
+        ok, err = install_outbox(force=True)
+        if not ok:
+            bad.append(f"alert outbox: {err}")
+        else:
+            notes.append("Root's own copies of job keys / configs and the 📮 alert outbox are in place.")
+    return notes + [f"⚠️ {b}" for b in bad]
+
+
 def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
     """🩺 Setup Doctor › 🔄 Rewrite All Job Files: every script, unit, check, drill timer and limits file from the
     current settings — picks up fixes from a newer backupmanager and removes leftovers (merged plans' timers).
@@ -475,6 +509,8 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
             install_pre_hook("sync", j)   # a root-cron sync's steps move to a root-owned file
     if any(m.get("enabled", True) for m in state.get("monitors", [])):
         install_watch_timer(state)   # e.g. a longer time limit for a round of uptime checks
+    if root_ok:
+        notes += root_job_files(state)
     if n:
         notes.append(f"Rewrote {n} limits / restore-drill file(s).")
     if skipped:

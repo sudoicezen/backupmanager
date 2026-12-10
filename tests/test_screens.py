@@ -4557,3 +4557,76 @@ def test_review11_step2_review_fixes(tmp_path, monkeypatch):
     [t.join() for t in ts]
     assert not errs and json.loads(BM.STATE_FILE.read_text())["n"] == 39
     assert not list(BM.CONFIG_DIR.glob(".state-*.tmp"))
+
+
+def test_review11_restore_kit_safety(tmp_path, monkeypatch):
+    """Review 11 #8/#14/#15: the restore kit refuses places a config backup never writes (sudoers, root's keys, a
+    foreign system unit), gives a Backrest address with a login to restic in a file (never on a command line or the
+    screen), and names the root jobs that need Rewrite All."""
+    import json
+    import re
+    import subprocess
+    kit = BM.RESTORE_KIT_SH
+    hpy = re.search(r"cat > \"\$WORK/h.py\" <<'PY'\n(.*?)\nPY\n", kit, re.S).group(1)
+    x = tmp_path / "x"
+    x.mkdir()
+    (tmp_path / "h.py").write_text(hpy)
+    home = str(BM.HOME)
+    st = {"backrest_jobs": [{"plan_id": "p", "name": "p", "uri": "rest:https://u:SEKRIT9@nas:8000/r", "paths": ["/srv"],
+                             "tags": ["plan:p"], "host": "h"}], "replications": [{"name": "r"}]}
+    files = [{"cat": "app", "path": "~/.config/backupmanager/state.json", "member": "f/state.json", "mode": 0o600},
+             {"cat": "system", "path": "/etc/sudoers.d/evil", "member": "f/e1", "mode": 0o644, "root": True},
+             {"cat": "system", "path": "/etc/systemd/system/sshd.service", "member": "f/e2", "mode": 0o644, "root": True},
+             {"cat": "system", "path": "/etc/systemd/system/backupmanager-backrest-p.service", "member": "f/ok",
+              "mode": 0o644, "root": True},
+             {"cat": "secrets", "path": "/root/.ssh/authorized_keys", "member": "f/e3", "mode": 0o600, "root": True},
+             {"cat": "app", "path": "~/.config/backupmanager/../../.bashrc", "member": "f/e4", "mode": 0o644}]
+    (x / "manifest.json").write_text(json.dumps({"files": files, "home": home}))
+    (x / "f").mkdir()
+    (x / "f" / "state.json").write_text(json.dumps(st))
+    h = lambda *a: subprocess.run(["python3", str(tmp_path / "h.py"), str(x), *a], capture_output=True, text=True,  # noqa: E731
+                                  env={**BM.os.environ, "HOME": home}, timeout=60)
+    r = h("files")
+    kept = r.stdout
+    assert "state.json" in kept and "backupmanager-backrest-p.service" in kept
+    for bad in ("sudoers", "sshd.service", "authorized_keys", ".bashrc"):
+        assert bad not in kept and bad in r.stderr, bad
+    assert "replication" in h("rootjobs").stdout and "Backrest" in h("rootjobs").stdout
+    jobs = h("datajobs")
+    assert "SEKRIT9" not in jobs.stdout, "the login reached the kit's job list (command / screen)"
+    assert "RESTIC_REPOSITORY_FILE" in jobs.stdout
+    uri_files = list(tmp_path.glob("uri-*"))
+    assert uri_files and "SEKRIT9" in uri_files[0].read_text() and (uri_files[0].stat().st_mode & 0o077) == 0
+    # the app's own restore: the same narrow rule for root units
+    assert not BM._cfgbak_allowed_dest("system", BM.Path("/etc/systemd/system/sshd.service"))
+    assert BM._cfgbak_allowed_dest("system", BM.Path("/etc/systemd/system/backupmanager-snap-x.timer"))
+
+
+def test_review11_step3_review_fixes(tmp_path):
+    """.108 review: the kit turns on only units of files it lets back in; SSH keys kept elsewhere in your home and
+    the file history restore again (hidden rc files never); Rewrite All asks for sudo for replication-only setups."""
+    import json
+    import re
+    import subprocess
+    hpy = re.search(r"cat > \"\$WORK/h.py\" <<'PY'\n(.*?)\nPY\n", BM.RESTORE_KIT_SH, re.S).group(1)
+    x = tmp_path / "x"
+    x.mkdir()
+    (tmp_path / "h.py").write_text(hpy)
+    home = str(BM.HOME)
+    files = [{"cat": "system", "path": "/etc/systemd/system/debug-shell.service", "member": "a", "root": True,
+              "unit": "debug-shell.service", "enabled": "enabled"},
+             {"cat": "units", "path": "~/.config/systemd/user/rclone-sync-a.path", "member": "b",
+              "unit": "rclone-sync-a.path", "enabled": "enabled"},
+             {"cat": "sshkeys", "path": "~/keys/id_srv", "member": "c"},
+             {"cat": "sshkeys", "path": "~/.bashrc", "member": "d"},
+             {"cat": "history", "path": "~/.config/backupmanager/file-history/v/1", "member": "e"}]
+    (x / "manifest.json").write_text(json.dumps({"files": files, "home": home}))
+    h = lambda *a: subprocess.run(["python3", str(tmp_path / "h.py"), str(x), *a], capture_output=True, text=True,  # noqa: E731
+                                  env={**BM.os.environ, "HOME": home}, timeout=60).stdout
+    units, kept = h("units"), h("files")
+    assert "debug-shell" not in units and "rclone-sync-a.path" in units
+    assert "id_srv" in kept and ".bashrc" not in kept and "file-history" in kept
+    assert BM._cfgbak_allowed_dest("sshkeys", BM.HOME / "keys" / "id_srv")
+    assert not BM._cfgbak_allowed_dest("sshkeys", BM.HOME / ".bashrc")
+    assert BM.state_has_root_jobs({"replications": [{"name": "r"}]})
+    assert not BM.state_has_root_jobs({"syncs": [{"trigger": "cron-user"}]})

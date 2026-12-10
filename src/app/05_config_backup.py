@@ -471,6 +471,11 @@
             if any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])):
                 rep["skipped_enable"].append("root-scheduled sync jobs: open each one with Edit and Save "
                                              "to reinstall it (needs sudo)")
+            if any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])) or \
+                    self.state.get("replications") or self.state.get("backrest_jobs") or self.state.get("snapshot_jobs"):
+                rep["skipped_enable"].append("jobs root runs (replication, Backrest plans, root-scheduled syncs, "
+                                             "snapshots): 🩺 Setup Doctor › 🔄 Rewrite All Job Files (needs sudo) "
+                                             "puts back root's own copies of their keys and the 📮 alert outbox")
             save_state(self.state)
         self.refresh_all()
         self.refresh_cfgbak_page()

@@ -365,6 +365,40 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.108
+Eleventh review, step 3: restoring a config backup.
+- **The restore kit only writes where a config backup belongs:**
+  - It uses the same allow-list as the app: your settings folder, your systemd user units, `~/scripts`, `~/.ssh`,
+    rclone configs in your home, and backupmanager's own root units, scripts and Backrest files.
+  - Anything else in an archive is refused and named, such as `/etc/sudoers.d/…`, `/root/.ssh/…` or a system
+    unit that isn't ours.
+  - Step 3 now asks before putting files back, saying how many go in as root. `--yes` still skips the question.
+- **The app's own restore** also only puts back system units with backupmanager's names (it accepted any
+  `.service` in `/etc/systemd/system` before).
+- **Backrest data restore from the kit:** a repository address with a login is read by restic from root's own
+  copy (`.repo`) or a private file of the kit's. It's never on a sudo command line or shown on screen.
+- **Jobs root runs, after a restore on a new computer:** 🩺 Setup Doctor › 🔄 Rewrite All Job Files now also puts
+  back root's own copies of their keys and configs (replication keys, root's rclone config and `.sync` records,
+  Backrest login files) and the 📮 alert outbox. The app's restore summary and the kit both point to it.
+- **The kit turns on only what it put back:** step 5 asks first, and never starts a unit whose file was refused or
+  skipped. Root's crontab gets only backupmanager's own sync lines, and only if you say yes (the default is no).
+- **Restored again:** SSH keys a host uses that you keep elsewhere in your home (not hidden rc/settings files), the
+  file history, and `.path` units of sync jobs.
+- **Mount / sync units of the system that backupmanager found** (not made) are now kept "for reference" in a
+  config backup: shown and saved, never put back as root by themselves.
+- **Rewrite All asks for sudo** whenever root runs one of your jobs (replication and snapshot schedules too), and
+  says so when putting back root's copies failed.
+- **Why these directions:**
+  - *Allow-list rather than "ask for every file".* A tampered archive can make a long list look normal; refusing
+    unexpected places outright protects people who just press Enter. The list matches what backupmanager itself
+    backs up, so a real archive restores completely.
+  - *Root's copies are rebuilt by Rewrite All, not by the kit.* The kit stays plain bash (it must work without
+    the app); making those copies needs the app's knowledge of each job. Running one menu item after the kit is
+    the smaller cost than duplicating that logic in a script that has to stay readable.
+  - *Found system units become "reference only".* Their names come from the archive's own settings, so allowing
+    them would let a crafted archive name any root service. Copying one back by hand is a one-line command; the
+    archive keeps the file.
+
 ### 2026.12.10.107
 Eleventh review, step 2: secrets.
 - **Your settings are private:** `state.json` is now created readable by you only, and the settings folder

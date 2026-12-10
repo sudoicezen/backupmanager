@@ -459,8 +459,7 @@
 
     def _notify_apply_all(self, prefix: str = "") -> None:
         """Rewrite every job's script so the webhook choice and the source headers take effect."""
-        root = any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])) or \
-            bool(self.state.get("backrest_jobs"))
+        root = state_has_root_jobs(self.state)
         root_ok = self._prime_sudo() if root else False
         self.set_status("🔄 Applying the notification settings to every job…")
 
@@ -473,15 +472,15 @@
     def _doctor_rewrite_all(self) -> None:
         """🩺 Setup Doctor › 🔄 Rewrite All Job Files."""
         def go() -> None:
-            root = any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])) or \
-                bool(self.state.get("backrest_jobs"))
+            root = state_has_root_jobs(self.state)
             root_ok = self._prime_sudo() if root else False
             self.set_status("🔄 Rewriting every job's files…")
 
             def work_() -> None:
                 notes = rewrite_all_job_files(self.state, root_ok)
                 save_state(self.state)
-                self.call_from_thread(self._result, "🔄 Rewrite All Job Files", True, " ".join(notes))
+                self.call_from_thread(self._result, "🔄 Rewrite All Job Files",
+                                      not any(x.startswith("⚠️") for x in notes), " ".join(notes))
                 self.call_from_thread(self._doctor_run)
             self.run_worker(work_, thread=True, group="doctor-rewrite")
         self._confirm("🔄 Rewrite all job files?",

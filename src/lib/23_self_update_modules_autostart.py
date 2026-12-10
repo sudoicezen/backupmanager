@@ -52,7 +52,7 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "8aea16c2648edd1a197551a757806be6a0a1f9466b2daa7fd3026cfea8b708e0", "requires": [], "view": "",
+              "sha256": "94666fe83048c6ea14fc1be47f174fabd487e3b259cb0776a2eb09739de9e9ac", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},

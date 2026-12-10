@@ -26,6 +26,18 @@ def _tree_from_entries(entries: list[tuple[str, str, int, str]]) -> dict[str, li
     return {k: list(v.values()) for k, v in tree.items()}
 
 
+def no_snaps_why(ctx: dict) -> str:
+    """Why a filtered list can be empty (this job's own backups from this computer only)."""
+    f = ctx.get("filter") or []
+    tag = f[f.index("--tag") + 1] if "--tag" in f else ""
+    host = f[f.index("--host") + 1] if "--host" in f else ""
+    if not (tag or host):
+        return "none found"
+    return (f"no backup of this job from this computer yet ({'tag ' + tag if tag else ''}"
+            f"{', ' if tag and host else ''}{'host ' + host if host else ''}) — run the backup once, or check the "
+            "computer's name hasn't changed since the last one")
+
+
 def snap_list(ctx: dict) -> tuple[list[dict] | None, str]:
     """Restore points of a repository, newest first, as dicts with id/short_id/time/hostname/paths/tags/size."""
     kind = ctx.get("kind", "restic")
@@ -41,8 +53,11 @@ def snap_list(ctx: dict) -> tuple[list[dict] | None, str]:
             sn["size"] = (sn.get("summary") or {}).get("total_bytes_processed")
         return sorted(snaps, key=lambda x: x.get("time", ""), reverse=True), ""
     if kind == "borg":
-        # this job's archives only (<prefix>-<date>): a repository can be shared by several jobs
-        glob = ["--glob-archives", f"{ctx['prefix']}-*"] if ctx.get("prefix") else []
+        # this job's archives only (<prefix>-<date> — so job "home" never lists "home-docs"): a repository can be
+        # shared by several jobs. A repository you imported keeps showing everything (its older archives were named
+        # by whatever made them)
+        glob = (["--glob-archives", f"{ctx['prefix']}-[0-9][0-9][0-9][0-9]-*"]
+                if ctx.get("prefix") and not ctx.get("imported") else [])
         res = subprocess.run(["borg", "list", "--json", *glob], capture_output=True, text=True, env=_ctx_env(ctx),
                              timeout=600)
         try:

@@ -110,7 +110,8 @@
             ctx = dr_ctx(self.state, src)
             snaps, err = snap_list(ctx) if ctx else (None, "job not found")
             if not snaps:
-                problems.append(f"❌ {src['label']}: no restore point found ({(err or '').strip()[-200:]})")
+                why = (err or "").strip()[-200:] or (no_snaps_why(ctx) if ctx else "")
+                problems.append(f"❌ {src['label']}: no restore point found ({why})")
                 continue
             snap = snaps[0]
             src.update(snap_id=snap["id"], short_id=snap.get("short_id") or snap["id"][:8], time=snap.get("time", ""),

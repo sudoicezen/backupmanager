@@ -870,11 +870,17 @@ def dr_ctx(state: dict, src: dict) -> dict | None:
         job = next((j for j in state.get("restic_jobs", []) if j["name"] == name), None)
         if not job:
             return None
-        r = restic_repos(job)[min(idx, len(restic_repos(job))) - 1]
+        repos = restic_repos(job)
+        i = min(idx, len(repos)) - 1
+        r = repos[i]
+        # this job's own backups from this computer, tagged exactly as its script tags them (a copy-mode destination
+        # holds destination 1's snapshots) — a shared repository's newest backup may be another job's
+        tags = [x.get("tag") or job["name"] for x in repos]
+        copy = i > 0 and r.get("mode") == "copy" and not repos[0].get("disabled")
         return {"kind": "restic", "repo": r["repo"], "pass_file": r["password_file"], "sudo": False,
                 "env": read_env_file(r.get("env_file", "")), "env_file": r.get("env_file", ""), "flags": [],
-                "filter": [], "maps": [], "name": name,
-                "label": name}
+                "filter": ["--tag", tags[0] if copy else tags[i], "--host", socket.gethostname()], "maps": [],
+                "name": name, "label": name}
     job = next((j for j in state.get("backup_jobs", []) if j["name"] == name and j.get("engine", "borg") == kind), None)
     if not job or kind not in ("borg", "kopia"):
         return None
@@ -891,7 +897,8 @@ def dr_ctx(state: dict, src: dict) -> dict | None:
                 "KOPIA_CHECK_FOR_UPDATES": "false"}
     return {"kind": kind, "repo": r["repo"], "pass_file": r.get("password_file", ""), "sudo": False, "env": {},
             "envd": envd, "flags": [], "filter": [], "maps": [], "name": name, "label": f"{name} ({kind})",
-            "script": str(backup_script_path(kind, name)), "repo_index": idx, "sources": job_sources(job)}
+            "script": str(backup_script_path(kind, name)), "repo_index": idx, "sources": job_sources(job),
+            "prefix": r.get("tag") or name, "imported": bool(r.get("import_existing"))}
 
 
 def dr_sources(state: dict) -> list[tuple[str, dict, list[str]]]:

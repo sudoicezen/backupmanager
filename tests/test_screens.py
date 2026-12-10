@@ -4142,3 +4142,41 @@ def test_review9_step6_redaction():
     r("mysql " * 33000)
     r("rclone config create " * 10000)
     assert _t.time() - t0 < 5
+
+
+def test_review9_step7_filters(tmp_path):
+    """Step 7: on a repository shared with other jobs and computers, the rehearsal (like the drills) picks this
+    job's own newest backup from this computer; borg lists only <prefix>-<date> archives, except for an imported
+    repository (its older archives were named by something else)."""
+    import shutil
+    import subprocess
+    import pytest
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    repo, pw, data = tmp_path / "repo", tmp_path / "pw", tmp_path / "data"
+    pw.write_text("test-pw\n")
+    data.mkdir()
+    (data / "f.txt").write_text("x")
+    env = {**BM.os.environ, "RESTIC_REPOSITORY": str(repo), "RESTIC_PASSWORD_FILE": str(pw)}
+    run = lambda *a: subprocess.run(["restic", *a], env=env, capture_output=True, text=True, timeout=120)  # noqa: E731
+    assert run("init").returncode == 0
+    me = BM.socket.gethostname()
+    assert run("backup", "--tag", "home", "--host", me, str(data)).returncode == 0           # this job, here
+    assert run("backup", "--tag", "home-docs", "--host", me, str(data)).returncode == 0      # another job
+    assert run("backup", "--tag", "home", "--host", "other-pc", str(data)).returncode == 0   # another computer
+    st = {"restic_jobs": [{"name": "home", "repo": str(repo), "password_file": str(pw)}], "backup_jobs": [],
+          "backrest_jobs": []}
+    ctx = BM.dr_ctx(st, {"kind": "restic", "job": "home", "idx": 1})
+    snaps, err = BM.snap_list(ctx)
+    assert snaps and len(snaps) == 1, (snaps, err)
+    assert snaps[0]["hostname"] == me and snaps[0]["tags"] == ["home"]
+    # borg: the exact archive pattern, none for an imported repository
+    calls = []
+    real = BM.subprocess.run
+    BM.subprocess.run = lambda cmd, *a, **k: (calls.append(cmd), BM.subprocess.CompletedProcess(cmd, 0, '{"archives": []}', ""))[1]
+    try:
+        BM.snap_list({"kind": "borg", "prefix": "home", "envd": {}})
+        BM.snap_list({"kind": "borg", "prefix": "home", "imported": True, "envd": {}})
+    finally:
+        BM.subprocess.run = real
+    assert "home-[0-9][0-9][0-9][0-9]-*" in calls[0] and "--glob-archives" not in calls[1]

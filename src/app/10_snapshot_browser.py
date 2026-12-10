@@ -251,6 +251,7 @@
                "pass_file": r.get("password_file") or job.get("password_file", ""), "sudo": False, "env": {},
                "envd": envd, "flags": [], "filter": [], "maps": [], "name": job["name"], "script": str(script),
                "repo_index": idx, "sources": srcs, "prefix": r.get("tag") or job["name"],
+               "imported": bool(r.get("import_existing")),
                "tar_base": os.path.dirname(srcs[0]) if len(srcs) == 1 else "/"}
         return ctx
 

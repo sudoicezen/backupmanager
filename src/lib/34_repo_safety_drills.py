@@ -237,7 +237,7 @@ def _drill_ctxs(state: dict, kind: str, name: str) -> tuple[dict | None, list[di
                 envd = {"KOPIA_CONFIG_PATH": str(kopia_config_path(job, r["repo"])), "KOPIA_PASSWORD": pw,
                         "KOPIA_CHECK_FOR_UPDATES": "false"}
             out.append({"kind": kind, "repo": r["repo"], "pass_file": r.get("password_file", ""), "envd": envd,
-                        "prefix": r.get("tag") or job["name"],   # (borg: this job's archives only — as the script names them)
+                        "prefix": r.get("tag") or job["name"], "imported": bool(r.get("import_existing")),   # (borg: this job's archives only — as the script names them)
                         "script": str(backup_script_path(kind, job["name"])), "repo_index": i + 1, "sources": srcs,
                         "tar_base": os.path.dirname(srcs[0]) if len(srcs) == 1 else "/", "maps": []})
     if not (job.get("drill") or {}).get("all_dests", True):
@@ -314,7 +314,7 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
     import random
     snaps, err = snap_list(ctx)
     if not snaps:
-        log(f"❌ Couldn't list the backups: {(err or 'none found').strip()[-300:]}")
+        log(f"❌ Couldn't list the backups: {(err or no_snaps_why(ctx)).strip()[-300:]}")
         return 0, 0, 1
     snap = snaps[0]
     log(f"Newest backup: {snap.get('short_id', '')} from {snap.get('time', '')[:16].replace('T', ' ')}")

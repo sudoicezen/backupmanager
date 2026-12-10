@@ -365,6 +365,14 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.09.102
+Step 7 of the tenth review: shared repositories.
+- **Recovery rehearsal:** on a restic repository shared with other jobs or computers, it now rebuilds this job's own
+  newest backup from this computer (as the drills already do), not whatever is newest in the repository.
+- **Borg:** the snapshot browser, drills and restore pickers list only this job's own archives (`<job>-<date>`), so
+  job "home" never shows "home-docs" archives. A repository you added as an existing one still shows all its
+  archives, including older ones made by another tool.
+
 ### 2026.12.09.101
 Step 6 of the tenth review: the debug report's redaction.
 - **No longer shown:**

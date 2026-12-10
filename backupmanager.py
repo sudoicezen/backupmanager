@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.09.101"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.09.102"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -14893,7 +14893,7 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Practice lab & recovery rehearsal", "file": "vmlab.py",
-              "sha256": "8aea16c2648edd1a197551a757806be6a0a1f9466b2daa7fd3026cfea8b708e0", "requires": [], "view": "",
+              "sha256": "94666fe83048c6ea14fc1be47f174fabd487e3b259cb0776a2eb09739de9e9ac", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["lab", "rehearsal"],
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
@@ -22244,7 +22244,7 @@ def _drill_ctxs(state: dict, kind: str, name: str) -> tuple[dict | None, list[di
                 envd = {"KOPIA_CONFIG_PATH": str(kopia_config_path(job, r["repo"])), "KOPIA_PASSWORD": pw,
                         "KOPIA_CHECK_FOR_UPDATES": "false"}
             out.append({"kind": kind, "repo": r["repo"], "pass_file": r.get("password_file", ""), "envd": envd,
-                        "prefix": r.get("tag") or job["name"],   # (borg: this job's archives only — as the script names them)
+                        "prefix": r.get("tag") or job["name"], "imported": bool(r.get("import_existing")),   # (borg: this job's archives only — as the script names them)
                         "script": str(backup_script_path(kind, job["name"])), "repo_index": i + 1, "sources": srcs,
                         "tar_base": os.path.dirname(srcs[0]) if len(srcs) == 1 else "/", "maps": []})
     if not (job.get("drill") or {}).get("all_dests", True):
@@ -22321,7 +22321,7 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
     import random
     snaps, err = snap_list(ctx)
     if not snaps:
-        log(f"❌ Couldn't list the backups: {(err or 'none found').strip()[-300:]}")
+        log(f"❌ Couldn't list the backups: {(err or no_snaps_why(ctx)).strip()[-300:]}")
         return 0, 0, 1
     snap = snaps[0]
     log(f"Newest backup: {snap.get('short_id', '')} from {snap.get('time', '')[:16].replace('T', ' ')}")
@@ -23699,6 +23699,18 @@ def _tree_from_entries(entries: list[tuple[str, str, int, str]]) -> dict[str, li
     return {k: list(v.values()) for k, v in tree.items()}
 
 
+def no_snaps_why(ctx: dict) -> str:
+    """Why a filtered list can be empty (this job's own backups from this computer only)."""
+    f = ctx.get("filter") or []
+    tag = f[f.index("--tag") + 1] if "--tag" in f else ""
+    host = f[f.index("--host") + 1] if "--host" in f else ""
+    if not (tag or host):
+        return "none found"
+    return (f"no backup of this job from this computer yet ({'tag ' + tag if tag else ''}"
+            f"{', ' if tag and host else ''}{'host ' + host if host else ''}) — run the backup once, or check the "
+            "computer's name hasn't changed since the last one")
+
+
 def snap_list(ctx: dict) -> tuple[list[dict] | None, str]:
     """Restore points of a repository, newest first, as dicts with id/short_id/time/hostname/paths/tags/size."""
     kind = ctx.get("kind", "restic")
@@ -23714,8 +23726,11 @@ def snap_list(ctx: dict) -> tuple[list[dict] | None, str]:
             sn["size"] = (sn.get("summary") or {}).get("total_bytes_processed")
         return sorted(snaps, key=lambda x: x.get("time", ""), reverse=True), ""
     if kind == "borg":
-        # this job's archives only (<prefix>-<date>): a repository can be shared by several jobs
-        glob = ["--glob-archives", f"{ctx['prefix']}-*"] if ctx.get("prefix") else []
+        # this job's archives only (<prefix>-<date> — so job "home" never lists "home-docs"): a repository can be
+        # shared by several jobs. A repository you imported keeps showing everything (its older archives were named
+        # by whatever made them)
+        glob = (["--glob-archives", f"{ctx['prefix']}-[0-9][0-9][0-9][0-9]-*"]
+                if ctx.get("prefix") and not ctx.get("imported") else [])
         res = subprocess.run(["borg", "list", "--json", *glob], capture_output=True, text=True, env=_ctx_env(ctx),
                              timeout=600)
         try:
@@ -37528,6 +37543,7 @@ class BackupManagerApp(App):
                "pass_file": r.get("password_file") or job.get("password_file", ""), "sudo": False, "env": {},
                "envd": envd, "flags": [], "filter": [], "maps": [], "name": job["name"], "script": str(script),
                "repo_index": idx, "sources": srcs, "prefix": r.get("tag") or job["name"],
+               "imported": bool(r.get("import_existing")),
                "tar_base": os.path.dirname(srcs[0]) if len(srcs) == 1 else "/"}
         return ctx
 

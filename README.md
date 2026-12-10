@@ -488,6 +488,20 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.150
+
+**The rest of the menu is grouped the way Storage is** — headings inside each category, related pages together;
+nothing moved to another category.
+
+- **🛟 Backups**: 📋 Overview (All my backups, 🩺 Setup Doctor, Schedule, All my computers) · ♻ Restore (find a
+  file, changed files, deleted jobs, config backup) · 🛡 Am I safe? (scorecard, security check, ransomware, rehearsal).
+  The Setup Doctor is listed here as well as under System — "is everything still wired up?" is about your backups.
+- **🧰 Backup Tools**: 🛠 Backup engines · 🌍 Where backups go · 🧹 Tune.
+- **☁️ Sync & Cloud**: ☁ Rclone (remotes, sync jobs, mounts, and its global settings — moved up next to them) ·
+  🔄 Other ways to sync (rsync, Syncthing).
+- **⚙️ System**: 🔔 Alerts & monitoring · 🩺 Health & logs · ⬆ Updates.
+- 🔐 Remote & Security and 🐳 Containers & VMs have three or four pages each — left as they are.
+
 ### 2026.12.10.149
 
 **A new ZFS pool or Btrfs filesystem is one form**: pick the layout (single disk, mirror, RAID-Z1 / Z2 / Z3, stripe;
@@ -542,27 +556,6 @@ datasets even while a program is still writing to them, and the terminal showed 
 - The wording says what happens: the pool is **detached, nothing is erased** — 📥 Import a Pool… brings it back.
 - The same for a DEGRADED pool (a mirror with one disk gone still works and may be in use). A pool that can't be
   used at all (its disks missing) keeps the forced, time-limited export.
-
-### 2026.12.10.145
-
-**Storage: one home for each kind of storage.** ZFS was spread over four places — making a pool was only on Disks &
-Partitions, snapshots on their own page, the scrub on Disk Health, replication under Backup Tools.
-
-- **💾 Storage menu grouped**: 🗄 ZFS (pools & datasets, snapshots), 🌳 Btrfs, 💽 Disks (partitions, health),
-  📂 Mounts & permissions, 🤝 Sharing.
-- **🗄 New Pool… on the ZFS page** (and 🌳 New Btrfs Filesystem… on the Btrfs page) — the same guided steps as on
-  Disks & Partitions, which keeps them too (that's where you start with a new drive). No pools yet → the page says so.
-- **Enter on a pool / dataset / Btrfs filesystem or subvolume offers the next step from there**: schedule snapshots of
-  it (the form starts on it), see its snapshots, replicate it to another machine, back up its files, its scrub
-  schedule. A sick pool shows its repair (replace a disk) first. A ZFS volume that's a VM's disk points to Virtual
-  Machines.
-- **Disks & Partitions**: a disk that's already something (part of a pool, Btrfs, a ZFS volume, encrypted) offers its
-  own page first; an empty disk offers what people usually make of it first (a pool, Btrfs, guided partitioning).
-  Destructive tools stay last.
-
-Why shortcuts rather than moving things: each feature still lives in one place (one version of the code to keep safe);
-the other pages just jump there, already on the right pool or dataset. Disk Health stays its own page (SMART is for
-every disk) and replication stays a backup tool (it sends to another machine) — both reachable from the pool now.
 <!-- recent-changes:end -->
 
 ## License

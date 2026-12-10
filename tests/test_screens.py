@@ -951,6 +951,11 @@ async def test_storage_homes(bm):
         await pilot.pause(0.3)
         heads = [str(x.render()) for x in app.screen.query_one("#navtools-cat-fs").query(".nav-group")]
         assert heads[:2] == ["🗄 ZFS", "🌳 Btrfs"] and "💽 Disks" in heads
+        # 2026.12.10.150: the other categories are grouped too; the Doctor is in Backups › Overview AND System
+        heads = [str(x.render()) for x in app.screen.query_one("#navtools-cat-backup").query(".nav-group")]
+        assert heads == ["📋 Overview", "♻ Restore", "🛡 Am I safe?"]
+        assert "view-doctor" in [i.view_id for i in app.screen.query_one("#navtools-cat-backup").query(bm.NavToolItem)]
+        assert "view-doctor" in [i.view_id for i in app.screen.query_one("#navtools-cat-system").query(bm.NavToolItem)]
         app.pop_screen()
         await pilot.pause(0.1)
         app._switch_to_view("view-zfs")
@@ -2038,7 +2043,8 @@ def test_restic_destination_switch(tmp_path):
 
 def test_menu_regrouped_without_duplicates():
     views = [v for items in BM.CATEGORY_UTILITIES.values() for _l, v in items]
-    assert len(views) == len(set(views))
+    twice = {v for v in views if views.count(v) > 1}
+    assert twice <= {"view-doctor"}          # (on purpose: the Doctor is in Backups › Overview and System)
     cats = dict(BM.MENU_CATEGORIES)
     assert "🛟 Backups" in cats and "🧰 Backup Tools" in cats and "💾 Storage" in cats
     backup = [v for _l, v in BM.CATEGORY_UTILITIES["cat-backup"]]

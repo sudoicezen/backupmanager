@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.149"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.150"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -363,6 +363,19 @@ MENU_GROUPS: dict[str, dict[str, str]] = {
     "cat-fs": {"view-zfs": "🗄 ZFS", "view-zfs-snap": "🗄 ZFS", "view-btrfs": "🌳 Btrfs", "view-btrfs-snap": "🌳 Btrfs",
                "view-disks": "💽 Disks", "view-diskhealth": "💽 Disks", "view-fstab": "📂 Mounts & permissions",
                "view-perms": "📂 Mounts & permissions", "view-smbshares": "🤝 Sharing", "view-nfsexports": "🤝 Sharing"},
+    "cat-backup": {**{v: "📋 Overview" for v in ("view-backups", "view-doctor", "view-schedule", "view-fleet")},
+                   **{v: "♻ Restore" for v in ("view-findfile", "view-files", "view-trash", "view-cfgbak")},
+                   **{v: "🛡 Am I safe?" for v in ("view-recovery", "view-seccheck", "view-ransom", "view-rehearsal")}},
+    "cat-tools": {**{v: "🛠 Backup engines" for v in ("view-restic", "view-borg", "view-kopia", "view-tar",
+                                                     "view-clonezilla")},
+                  **{v: "🌍 Where backups go" for v in ("view-servers", "view-discover")},
+                  "view-exclude": "🧹 Tune"},
+    "cat-cloud": {**{v: "☁ Rclone" for v in ("view-remotes", "view-syncs", "view-mounts", "view-settings")},
+                  **{v: "🔄 Other ways to sync" for v in ("view-rsync", "view-syncthing")}},
+    "cat-system": {**{v: "🔔 Alerts & monitoring" for v in ("view-notify", "view-osalerts", "view-uptime")},
+                   **{v: "🩺 Health & logs" for v in ("view-doctor", "view-syscheck", "view-logs", "view-activity",
+                                                     "view-debug")},
+                   **{v: "⬆ Updates" for v in ("view-updates", "view-toolupdates")}},
 }
 
 CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
@@ -373,16 +386,17 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     # everything about your backups, whatever tool makes them
     "cat-backup": [
         ("📋 All My Backups: Every Job in One Place", "view-backups"),
-        ("🔎 Restore: Find a File in Any Backup", "view-findfile"),
-        ("🛟 Recovery Scorecard: Am I Protected?", "view-recovery"),
-        ("🚑 Disaster Recovery Rehearsal (sandbox VM)", "view-rehearsal"),
-        ("🔐 Security Check: Missing Safeguards", "view-seccheck"),
-        ("🔒 Ransomware Protection: Can My Backups Be Deleted?", "view-ransom"),
+        ("🩺 Setup Doctor: Is Everything Still Wired Up?", "view-doctor"),
         ("📅 Schedule: When Everything Runs (and Clashes)", "view-schedule"),
         ("🌐 All My Computers: Backup Status", "view-fleet"),
-        ("💾 Config Backup & Restore (reinstall / new PC)", "view-cfgbak"),
-        ("♻ Deleted Jobs: Restore", "view-trash"),
+        ("🔎 Restore: Find a File in Any Backup", "view-findfile"),
         ("🗂 Changed Files: Originals & Earlier Versions", "view-files"),
+        ("♻ Deleted Jobs: Restore", "view-trash"),
+        ("💾 Config Backup & Restore (reinstall / new PC)", "view-cfgbak"),
+        ("🛟 Recovery Scorecard: Am I Protected?", "view-recovery"),
+        ("🔐 Security Check: Missing Safeguards", "view-seccheck"),
+        ("🔒 Ransomware Protection: Can My Backups Be Deleted?", "view-ransom"),
+        ("🚑 Disaster Recovery Rehearsal (sandbox VM)", "view-rehearsal"),
     ],
     # the tools that make them, and where they go
     "cat-tools": [
@@ -397,11 +411,11 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
     ],
     "cat-cloud": [
         ("Rclone: Remotes & Discovery", "view-remotes"),
-        ("Rclone: Systemd Mounts", "view-mounts"),
         ("Rclone: Real-Time Sync & Jobs", "view-syncs"),
+        ("Rclone: Systemd Mounts", "view-mounts"),
+        ("Rclone: Global Sync Settings", "view-settings"),
         ("Rsync: Sync & Copy Jobs", "view-rsync"),
         ("🔄 Syncthing: Two-way Sync Between Devices", "view-syncthing"),
-        ("Rclone: Global Sync Settings", "view-settings"),
     ],
     "cat-fs": [
         ("ZFS: Pools, Datasets & Volumes", "view-zfs"),
@@ -433,13 +447,13 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("🔔 Alerts & Notifications: Discord, Email, ntfy", "view-notify"),
         ("🚨 OS Error Alerts: Disks, Pools, Services", "view-osalerts"),
         ("🚦 Uptime Monitor: Containers, VMs, Services & Sites", "view-uptime"),
+        ("🩺 Setup Doctor: Is Everything Still Wired Up?", "view-doctor"),
+        ("System Check: Packages & Warnings", "view-syscheck"),
         ("Live Service & Sync Logs", "view-logs"),
         ("🕘 Activity Log: What Changed (and Undo)", "view-activity"),
-        ("🩺 Setup Doctor: Is Everything Still Wired Up?", "view-doctor"),
         ("🐞 Debug Report & Debug Mode (send me what went wrong)", "view-debug"),
         ("Check for Updates (and Uninstall)", "view-updates"),
         ("Tool Updates (rclone, restic, ZFS…)", "view-toolupdates"),
-        ("System Check: Packages & Warnings", "view-syscheck"),
     ],
 }
 
@@ -51133,7 +51147,7 @@ class BackupManagerApp(App):
 
     def _open_repo_finder(self, kind: str) -> None:
         """Restic / Borg / Kopia / Tar pages: open the backup finder showing only that kind."""
-        self.nav_cat = "cat-backup"
+        self.nav_cat = "cat-tools"
         self._switch_to_view("view-discover")
         try:
             self.query_one("#disc-filter", Select).value = kind

@@ -4,6 +4,20 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.150
+
+**The rest of the menu is grouped the way Storage is** — headings inside each category, related pages together;
+nothing moved to another category.
+
+- **🛟 Backups**: 📋 Overview (All my backups, 🩺 Setup Doctor, Schedule, All my computers) · ♻ Restore (find a
+  file, changed files, deleted jobs, config backup) · 🛡 Am I safe? (scorecard, security check, ransomware, rehearsal).
+  The Setup Doctor is listed here as well as under System — "is everything still wired up?" is about your backups.
+- **🧰 Backup Tools**: 🛠 Backup engines · 🌍 Where backups go · 🧹 Tune.
+- **☁️ Sync & Cloud**: ☁ Rclone (remotes, sync jobs, mounts, and its global settings — moved up next to them) ·
+  🔄 Other ways to sync (rsync, Syncthing).
+- **⚙️ System**: 🔔 Alerts & monitoring · 🩺 Health & logs · ⬆ Updates.
+- 🔐 Remote & Security and 🐳 Containers & VMs have three or four pages each — left as they are.
+
 ### 2026.12.10.149
 
 **A new ZFS pool or Btrfs filesystem is one form**: pick the layout (single disk, mirror, RAID-Z1 / Z2 / Z3, stripe;

@@ -685,7 +685,7 @@
 
     def _open_repo_finder(self, kind: str) -> None:
         """Restic / Borg / Kopia / Tar pages: open the backup finder showing only that kind."""
-        self.nav_cat = "cat-backup"
+        self.nav_cat = "cat-tools"
         self._switch_to_view("view-discover")
         try:
             self.query_one("#disc-filter", Select).value = kind

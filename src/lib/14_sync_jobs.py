@@ -414,6 +414,10 @@ sync_worker() {
             # the baseline records which of the job's own folders are left out: when that changes, files now left
             # out look deleted on both sides. A normal run copes with that (and keeps your recent deletions); only
             # if it stops at its "too many deletes" safety check is the baseline rebuilt (that never deletes)
+            # "everything deleted on one side" is about the LAST run only: cleared now, set again below if it still is
+            local WAS_HELD
+            WAS_HELD=$(cat "${STATUS_FILE%.last}.emptied" 2>/dev/null); QUIET_ALERT=0
+            rm -f "${STATUS_FILE%.last}.emptied"
             local FILTER_SIG="" SIG_CHANGED=0
             # (drives mounted inside count too: one appearing over a folder the baseline knew lets the safe rebuild run)
             (( ${#OWN_EXCL[@]} + ${#SKIP_EXCL[@]} + ${#NETX[@]} > 0 )) && \
@@ -468,15 +472,17 @@ sync_worker() {
                     EXIT_CODE=$?
                 fi
                 if [ $EXIT_CODE -ne 0 ] && grep -qiE "must run --resync|cannot find prior|listing.*(missing|corrupt)" "$RUN_LOG"; then
-                    log_msg "Bisync's saved state is unusable (interrupted run?) - rebuilding the baseline with --resync (nothing is deleted)"
+                    log_msg "Bisync's saved state is unusable (an interrupted or failed run) - rebuilding the baseline with --resync (nothing is deleted; files deleted since the last good run come back - delete them again)"
                     rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                     EXIT_CODE=$?
                 fi
                 if [ $EXIT_CODE -ne 0 ] && grep -qiE "empty (prior|current) path[12] listing" "$RUN_LOG"; then
                     # rclone won't run two ways when a side lists no files at all (it can't tell "never had any" from
-                    # "everything was just deleted"). Both empty: nothing to do yet. One empty: its files come over
-                    # with a baseline - that never deletes anything (where both have a file, the newer one stays and
-                    # the other is kept aside). A side that can't be read: left alone, the error stays.
+                    # "everything was just deleted"). Both empty: nothing to do yet. A side that never had files (the
+                    # last baseline had none there - a computer joining): the other side's files come over with a
+                    # baseline (never deletes). A side that HAD files and has none now - everything was deleted there:
+                    # held, and you decide in backupmanager (apply it on the other side too - those files are moved
+                    # aside, not destroyed - or bring them back). A side that can't be read: left alone.
                     local FILT=(--exclude "*.tmp" --exclude "*.part" --exclude "*~" --exclude ".sync"
                                 --exclude ".backupmanager-crumb.json" --exclude ".backupmanager-kept/**"
                                 "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
@@ -492,7 +498,17 @@ sync_worker() {
                             log_msg "A side couldn't be listed completely - nothing was changed (it's tried again next time)"
                         elif [[ -z "$F1" && -z "$F2" ]]; then
                             log_msg "Nothing to sync yet - both sides are empty (two-way sync starts by itself once either side has a file)"
+                            # (the saved listings may still name files both sides no longer have: start them over
+                            # empty, so the next file on either side is simply copied across)
+                            rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                             EXIT_CODE=0
+                        elif { [[ -z "$F1" ]] && grep -qi "empty current path1 listing" "$RUN_LOG"; } || \
+                             { [[ -z "$F2" ]] && grep -qi "empty current path2 listing" "$RUN_LOG"; }; then
+                            local GONE="$( [[ -z "$F1" ]] && echo 1 || echo 2 )"
+                            printf '%s' "$GONE" > "${STATUS_FILE%.last}.emptied"; give_back "${STATUS_FILE%.last}.emptied"
+                            [[ "$WAS_HELD" == "$GONE" ]] && QUIET_ALERT=1   # (said once - not again on every check)
+                            echo "ERROR: everything in Path $GONE was deleted - waiting for you to decide in backupmanager (apply it on the other side, or bring the files back)" >> "$RUN_LOG"
+                            log_msg "ERROR: everything in Path $GONE ($( [[ $GONE == 1 ]] && echo "$SOURCE" || echo "$DEST" )) was deleted since the last sync - two-way sync doesn't copy a deletion of everything on its own (it could be a mistake, or a folder that was wiped). Nothing was changed. Open backupmanager to decide: delete them on the other side too (they're moved aside there, not destroyed), or bring them back."
                         else
                             if [[ -z "$F1" ]]; then
                                 log_msg "Path 1 ($SOURCE) has no files and Path 2 has - copying them over with a fresh baseline (nothing is deleted)"
@@ -515,6 +531,7 @@ sync_worker() {
                 fi
             fi
             if [ $EXIT_CODE -eq 0 ]; then
+                rm -f "${STATUS_FILE%.last}.emptied"
                 printf '%s' "$FILTER_SIG" > "$BISYNC_MARKER"
                 printf '%s' "$CMP_SIG" > "$BISYNC_MARKER.compare"
                 give_back "$BISYNC_MARKER"; give_back "$BISYNC_MARKER.compare"
@@ -547,7 +564,7 @@ sync_worker() {
         if [ $EXIT_CODE -ne 0 ]; then
             log_msg "ERROR syncing ($SYNC_MODE) $SOURCE <-> $DEST (exit code $EXIT_CODE): $(bm_why "$RUN_LOG")"
             grep -iE "ERROR|Failed" "$RUN_LOG" | tail -n 3 >&2
-            send_discord_error "$SOURCE" "$DEST" "$SYNC_MODE" "$EXIT_CODE" "$RUN_LOG"
+            [[ "${QUIET_ALERT:-0}" == 1 ]] || send_discord_error "$SOURCE" "$DEST" "$SYNC_MODE" "$EXIT_CODE" "$RUN_LOG"
         else
             log_msg "Finished syncing ($SYNC_MODE) $SOURCE <-> $DEST"
             send_discord_success "$SOURCE" "$DEST" "$SYNC_MODE" "$RUN_LOG"
@@ -1181,7 +1198,10 @@ LIVE_FILE_SKIPS = ["~$*   # Office: the lock file of a document that's open righ
                    ".~lock.*#   # LibreOffice: the lock file of a document that's open right now",
                    "*.crdownload   # a browser download that hasn't finished",
                    ".*.swp   # an editor's working copy of an open file",
-                   "Thumbs.db   # Windows picture previews (rebuilt)", ".DS_Store   # macOS folder settings"]
+                   "Thumbs.db   # Windows picture previews (rebuilt)", ".DS_Store   # macOS folder settings",
+                   "__pycache__   # Python's compiled cache (rebuilt by itself)",
+                   "node_modules   # a program's downloaded packages (reinstalled from its package list)",
+                   ".venv   # a Python environment (recreated; thousands of files, tied to this computer)"]
 # what the provider itself keeps of old / deleted files (so no second set of versions is needed there)
 PROVIDER_HISTORY = {"seafile": "Seafile keeps every file's history and a trash (how long is set on the server)",
                     "webdav": "Nextcloud / ownCloud keep versions and a trash (if the server has them turned on)",
@@ -1501,6 +1521,12 @@ SYNC_TORN_DOWN: set[str] = set()   # jobs whose last apply_sync_job took the old
 def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[bool, str]:
     """(Re)write the job's script and install its trigger; cleans up whatever the old setup used."""
     SYNC_TORN_DOWN.discard(job.get("id", ""))
+    if old and (old.get("source"), old.get("dest"), old.get("mode")) != (job.get("source"), job.get("dest"),
+                                                                       job.get("mode")):
+        try:              # (a hold — "everything deleted on one side" — was about the old two places)
+            (sync_run_dirs(old)["status"] / f"{old.get('id')}.emptied").unlink(missing_ok=True)
+        except (OSError, KeyError):
+            pass
     if job.get("paused"):
         # ⏸ paused: what starts it (watcher / cron line) is taken away FIRST — nothing can refuse that and leave it
         # running; then its script is written with the job's current settings, so ▶ Sync now never runs an old
@@ -1626,6 +1652,42 @@ WantedBy=default.target
 def remove_sync_job(job: dict) -> list[str]:
     note = trash_save("sync", job, [])        # re-installed from its settings on restore
     return teardown_sync_job(job) + ([note] if note else [])
+
+
+def sync_emptied(job: dict) -> int:
+    """A two-way sync held because everything on one side was deleted (1 / 2), or 0. Its script writes this and
+    clears it after the next good run."""
+    try:
+        v = (sync_run_dirs(job)["status"] / f"{job['id']}.emptied").read_text().strip()
+        return int(v) if v in ("1", "2") else 0
+    except OSError:
+        return 0
+
+
+def emptied_move_cmd(job: dict, stamp: str) -> list[str]:
+    """Apply "everything was deleted on one side" on the other side: its files are MOVED into a hidden
+    .backupmanager-kept/deleted-<date> folder there (never synced), not destroyed. The .sync marker, the crumb and the
+    job's skip list stay where they are."""
+    other = job["dest"] if sync_emptied(job) == 1 else job["source"]
+    excl = [".backupmanager-kept/**", ".sync", ".backupmanager-crumb.json", "*.tmp", "*.part", "*~"] + \
+        skip_patterns(job) + own_run_excludes(job)
+    local = not is_rclone_remote(other)
+    if local:                     # (a drive mounted inside stays where it is — never carried off to this disk)
+        excl += [f"/{os.path.relpath(mp, other).strip('/')}/**" for mp, _t in net_mounts_inside(other)]
+    kept = (other if other.endswith(":") else other.rstrip("/") + "/") + f".backupmanager-kept/deleted-{stamp}"
+    return (["rclone", "move", other, kept, "--delete-empty-src-dirs"] + (["--one-file-system"] if local else [])
+            + [x for p in excl for x in ("--exclude", p)])
+
+
+def emptied_side_still_empty(job: dict) -> bool | None:
+    """Right before "apply": is the emptied side STILL empty (no file put back meanwhile)? None = can't tell."""
+    gone = sync_emptied(job)
+    side = job["source"] if gone == 1 else job["dest"]
+    excl = [".backupmanager-kept/**", ".sync", ".backupmanager-crumb.json", "*.tmp", "*.part", "*~"] + \
+        skip_patterns(job) + own_run_excludes(job)
+    rc, out = _run_quiet(["rclone", "lsf", "-R", "--files-only", side] + [x for p in excl for x in ("--exclude", p)],
+                         timeout=600)
+    return None if rc != 0 else not out.strip()
 
 
 def sync_last_run(job: dict) -> str:

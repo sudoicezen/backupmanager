@@ -811,7 +811,12 @@
         job = self._selected_sync_job(quiet=True)
         if not job:
             return []
-        items = [("▶ Sync this job now", "btn-sync-now"), ("✏️ Edit this job", "btn-edit-sync"),
+        gone = sync_emptied(job) if job.get("mode") == "bisync" else 0
+        held = ([(f"🗑 Everything in Path {gone} was deleted — delete it on the other side too (moved aside there, "
+                  "not destroyed)…", "__sync:emptied-apply"),
+                 (f"↩ Everything in Path {gone} was deleted — bring the files back from the other side",
+                  "__sync:emptied-back")] if gone else [])
+        items = held + [("▶ Sync this job now", "btn-sync-now"), ("✏️ Edit this job", "btn-edit-sync"),
                  (("▶ Resume it (its watcher / schedule comes back)" if job.get("paused") else
                    "⏸ Pause it (keeps everything — runs only when you start it)"), "__sync:pause")]
         if job.get("trigger") == "realtime":
@@ -1041,6 +1046,11 @@
                 return
             if bid == "__sync:pause":
                 self._sync_pause_toggle()
+                return
+            if bid in ("__sync:emptied-apply", "__sync:emptied-back"):
+                job = self._selected_sync_job()
+                if job:
+                    (self._sync_emptied_apply if bid.endswith("apply") else self._sync_emptied_back)(job)
                 return
             if bid.startswith("__fn:"):
                 fns = getattr(self, "_row_fns", [])

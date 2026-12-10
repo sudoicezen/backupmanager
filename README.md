@@ -488,6 +488,34 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.155
+
+**Deleting everything in a synced folder is held for you to decide** (owner's report: deletes didn't reach the
+other computer). Deleting files one by one goes across as always. But when *every* file on one side is gone,
+rclone's two-way sync refuses to copy that — it can't tell a deliberate clear-out from a mistake or a wiped folder
+— so the sync stopped with "Empty current Path1 listing", over and over. (.154 would even have brought the files
+back on its own: safe, but not what you meant.)
+
+- Now that's **held**: nothing is changed on either side, the log and the alert say what happened, and the job
+  shows "⏸ everything deleted — Enter to decide" (Same Folders page) / two new row choices (sync jobs page):
+  - **🗑 Delete them on the other side too** — the other side's files are **moved** into a hidden
+    `.backupmanager-kept/deleted-<date>` folder there (never synced, nothing destroyed — delete it once you're sure).
+  - **↩ Bring the files back** from the other side.
+- Safety around 🗑: it only moves files if the emptied side is *still* empty right then (a file put back since →
+  nothing is moved); a hold is about the last run only (cleared at every run, and when the job's places change);
+  the move leaves alone what the sync itself leaves alone (its own logs, the skip list, drives mounted inside);
+  a held job alerts once, not on every check.
+- When both sides end up empty, the sync's record is started over empty — the next file on either side is simply
+  copied across.
+- A failed run that makes rclone rebuild its record brings back files deleted since the last good run (rclone's
+  design: it never deletes when it isn't sure) — the log now says so.
+- **Same folders on all my computers** skips `__pycache__`, `node_modules` and `.venv` by default (caches and
+  program environments: thousands of files, rebuilt by themselves). A Downloads folder holding one kept failing on
+  the server, and each failure made the sync rebuild its record — bringing deleted files back. Existing jobs: add
+  them to the skip list (Edit the job), or set the folders up again.
+
+Existing sync jobs: this version asks once on start to rewrite your job files (again, if you had .154) — say yes.
+
 ### 2026.12.10.154
 
 **Two-way syncs with an empty folder no longer fail** (owner's report: "Empty current Path1 listing … Bisync
@@ -565,20 +593,6 @@ job files** (the settings format went up — why: without it, every existing two
 - **📂 Browse on the plain folder boxes**: restore targets, mount points (fstab, network shares), the Btrfs snapshot
   folder, the changed-files copies folder, the guided first backup, Syncthing's folder. The Clonezilla location,
   which takes a folder here or remote:path, asks where first — this computer or one of your rclone remotes.
-
-### 2026.12.10.150
-
-**The rest of the menu is grouped the way Storage is** — headings inside each category, related pages together;
-nothing moved to another category.
-
-- **🛟 Backups**: 📋 Overview (All my backups, 🩺 Setup Doctor, Schedule, All my computers) · ♻ Restore (find a
-  file, changed files, deleted jobs, config backup) · 🛡 Am I safe? (scorecard, security check, ransomware, rehearsal).
-  The Setup Doctor is listed here as well as under System — "is everything still wired up?" is about your backups.
-- **🧰 Backup Tools**: 🛠 Backup engines · 🌍 Where backups go · 🧹 Tune.
-- **☁️ Sync & Cloud**: ☁ Rclone (remotes, sync jobs, mounts, and its global settings — moved up next to them) ·
-  🔄 Other ways to sync (rsync, Syncthing).
-- **⚙️ System**: 🔔 Alerts & monitoring · 🩺 Health & logs · ⬆ Updates.
-- 🔐 Remote & Security and 🐳 Containers & VMs have three or four pages each — left as they are.
 <!-- recent-changes:end -->
 
 ## License

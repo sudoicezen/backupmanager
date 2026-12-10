@@ -1277,6 +1277,31 @@ def test_two_way_sync_with_an_empty_side(tmp_path):
     assert (b / "doc.txt").read_text() == "hello again"
     log = "\n".join(p.read_text() for p in BM.HOME.rglob("sync-*.log"))
     assert "How files are compared changed" in log
+    # 2026.12.10.155 (owner's report: deletes didn't reach the other computer): everything deleted on one side is
+    # HELD — not undone, not copied on its own; you decide: apply it (the other side's files are moved aside, not
+    # destroyed) or bring them back
+    os.remove(a / "doc.txt")
+    assert run() != 0
+    assert BM.sync_emptied(job) == 1 and (b / "doc.txt").exists() and not (a / "doc.txt").exists()
+    assert BM.emptied_side_still_empty(job) is True
+    assert subprocess.run(BM.emptied_move_cmd(job, "T"), env=env, capture_output=True).returncode == 0
+    assert not (b / "doc.txt").exists() and (b / ".backupmanager-kept" / "deleted-T" / "doc.txt").exists()
+    assert (b / ".sync").exists()                                         # (the marker stays)
+    assert run() == 0 and BM.sync_emptied(job) == 0                      # both empty now: fine, no longer held
+    (a / "two.txt").write_text("2")
+    assert run() == 0 and (b / "two.txt").exists()
+    os.remove(a / "two.txt")
+    assert run() != 0 and BM.sync_emptied(job) == 1
+    (a / "back.txt").write_text("b")                                   # (a file put back: "apply" refuses now)
+    assert BM.emptied_side_still_empty(job) is False
+    os.remove(a / "back.txt")
+    r = subprocess.run(["bash", job["script_path"], "--resync"], env=env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0 and (a / "two.txt").exists()                # ↩ brought back
+    # a single deletion goes through as always
+    (a / "three.txt").write_text("3")
+    assert run() == 0
+    os.remove(a / "three.txt")
+    assert run() == 0 and not (b / "three.txt").exists()
 
 
 def test_everywhere_checksum_choice():

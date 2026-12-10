@@ -21,7 +21,8 @@ SSH_DIR = HOME / ".ssh"
 # Format 1 = the job files were written by 2026.12.10.130 or newer (the git tag "bridge-1" is the last version that
 # still patched older scripts in place). Settings below it: their job files are written again (_settings_format_check).
 # Format 2 (2026.12.10.154): two-way sync scripts handle a side with no files (rclone refuses to run on one).
-SETTINGS_FORMAT = 2
+# Format 3 (2026.12.10.155): …and hold "everything deleted on one side" for you to decide.
+SETTINGS_FORMAT = 3
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

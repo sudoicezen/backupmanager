@@ -249,6 +249,58 @@
                       "Its settings are kept — Resume brings its watcher / schedule back." if job.get("paused") else
                       f"'{job.get('label') or job['id']}' runs again as set up.") if ok else msg)
 
+    # ----- a two-way sync held because everything on one side was deleted: you decide -----
+    def _sync_emptied_apply(self, job: dict) -> None:
+        gone = sync_emptied(job)
+        if not gone:
+            self._result("🗑 Apply the deletion", True, "Nothing is waiting — the last run went through.")
+            return
+        if job.get("trigger") == "cron-root":
+            self._result("🗑 Apply the deletion", False, "This job runs as root (with root's own rclone setup) — "
+                         "move the files aside on the other side by hand, then press ▶ Sync now.")
+            return
+        here, other = (job["source"], job["dest"]) if gone == 1 else (job["dest"], job["source"])
+        stamp = time.strftime("%Y-%m-%d_%H%M%S")
+
+        def go() -> None:
+            def work() -> None:
+                still = emptied_side_still_empty(job)       # (a file put back since: nothing is moved)
+                if still is not True:
+                    self.call_from_thread(self._result, "🗑 Apply the deletion", False,
+                                          f"{here} " + ("has files again" if still is False else "can't be read right "
+                                                        "now") + " — nothing was moved. Press ▶ Sync now: it syncs as "
+                                          "usual from there.")
+                    return
+                rc, out = _run_quiet(emptied_move_cmd(job, stamp), timeout=3600)
+                self.call_from_thread(done, rc, out)
+
+            def done(rc: int, out: str) -> None:
+                if rc != 0:
+                    self._result("🗑 Apply the deletion", False, f"Moving the files aside on {other} failed — nothing "
+                                 f"else was changed:\n{out.strip()[-500:]}")
+                    return
+                log_activity("Sync", f"Applied 'everything deleted' of {job.get('label') or job['id']}",
+                             f"{other} → .backupmanager-kept/deleted-{stamp}")
+                self.trigger_manual_sync(job, force_resync=False)
+                self._result("🗑 Apply the deletion", True, f"The files on {other} were moved into "
+                             f".backupmanager-kept/deleted-{stamp} there (hidden, never synced — delete that folder "
+                             "once you're sure). Both sides are empty now; the sync runs again.")
+            self.set_status(f"⏳ Moving the files on {other} aside…")
+            self.run_worker(work, thread=True, group="sync-emptied")
+        self._confirm(f"🗑 Everything in {here} was deleted", f"Since the last sync every file in {here} was deleted. "
+                      f"Two-way sync doesn't copy that on its own. Apply it: the files on {other} are MOVED into a "
+                      f"hidden .backupmanager-kept/deleted-{stamp} folder there (not synced, not destroyed — you can "
+                      "get them back from it). Then both sides are empty.\n\nNot what you meant (a mistake, a wiped "
+                      "folder)? Cancel and choose ↩ bring them back instead.", "Delete Them There Too", go,
+                      variant="warning")
+
+    def _sync_emptied_back(self, job: dict) -> None:
+        if job.get("trigger") == "cron-root" and not self._prime_sudo():
+            return
+        log_activity("Sync", f"Bringing back the files of {job.get('label') or job['id']}", "fresh two-way baseline")
+        self.trigger_manual_sync(job, force_resync=True)
+        self.set_status("↩ Bringing the files back from the other side (a fresh two-way baseline — nothing is deleted).")
+
     def _sync_saved(self, job: dict, ok: bool, msg: str, marker_errs: list[str], note: str, cron_warn: bool,
                     new: bool = False) -> None:
         save_state(self.state)

@@ -209,7 +209,9 @@
         jobs = self._ev_jobs()
 
         def w() -> None:
-            rows = [(j, sync_job_status(j), sync_last_run(j)) for j in jobs]
+            rows = [(j, sync_job_status(j), ("⏸ everything deleted " + ("here" if sync_emptied(j) == 1 else "there") +
+                                             " — Enter to decide") if sync_emptied(j) else sync_last_run(j))
+                    for j in jobs]
             self.call_from_thread(self._ev_show, rows)
         self.run_worker(w, thread=True, exclusive=True, group="everywhere")
 
@@ -222,7 +224,7 @@
         t.clear()
         for j, status, last in rows:
             bad = status.startswith("○") or "fail" in last.lower() or "error" in last.lower()
-            mark = "⏸" if j.get("paused") else ("⚠️" if bad else "✅")
+            mark = "⏸" if j.get("paused") or last.startswith("⏸") else ("⚠️" if bad else "✅")
             t.add_row(mark, (j.get("label") or j["id"]).replace(" everywhere", "")
                       + ("  🔍" if j.get("download_hash") else ""), j["source"], j["dest"], status, last)
         places = sorted({j["dest"].split(":", 1)[0] for j, _s, _l in rows})
@@ -252,7 +254,12 @@
         def checksum() -> None:
             self._save_sync_job({**json.loads(json.dumps(j)), "download_hash": not j.get("download_hash")}, j)
             self.set_timer(1.5, self._ev_refresh)
-        return [("▶ Sync it now", now),
+        gone = sync_emptied(j)
+        held = ([("🗑 Everything was deleted " + ("on this computer" if gone == 1 else f"on {j['dest'].split(':')[0]}")
+                  + " — delete it on the other side too (moved aside there, not destroyed)…",
+                  lambda: self._sync_emptied_apply(j)),
+                 ("↩ Bring the files back from the other side", lambda: self._sync_emptied_back(j))] if gone else [])
+        return held + [("▶ Sync it now", now),
                 ("🔍 Stop checking it by content (back to size + file times)" if j.get("download_hash") else
                  "🔍 Check it by content (checksums) — catches every edit where the place can't tell file times; "
                  "downloads its files at each check", checksum),

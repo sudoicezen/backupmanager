@@ -152,7 +152,8 @@ if __name__ == "__main__":
         # Discord already got it from the script itself (BM_DISCORD=1: a script that doesn't send there itself —
         # root's drills and replication); send to the other channels
         _rep: dict = {"sent": 0}
-        if os.environ.get("BM_EXTRAS") != "0":   # the job may send to Discord only
+        _done = os.environ.get("BM_ALERTS_SENT") == "1"   # (bm-alert.py sent them and did the check-in already)
+        if os.environ.get("BM_EXTRAS") != "0" and not _done:   # the job may send to Discord only
             _hook = None
             if os.environ.get("BM_DISCORD") == "1":   # (sent here: the message types ticked for Discord apply)
                 _lv = notify_cfg(_st).get("discord_levels")
@@ -162,9 +163,9 @@ if __name__ == "__main__":
                                is_success_event=_ok, source=_a[3], detail=_a[4], report=_rep, webhook=_hook)
         # BM_NOTIFY_STRICT=1: the caller wants to know whether the alert reached anyone (exit 3 = it didn't) —
         # decided now: nothing below (extras that may fail) can change that answer
-        _rc = 3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not _rep["sent"] else 0
+        _rc = 3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not _rep["sent"] and not _done else 0
         with contextlib.suppress(Exception):
-            if os.environ.get("BM_CHECKIN") != "0":
+            if os.environ.get("BM_CHECKIN") != "0" and not _done:
                 checkin_send("ok" if _ok else "fail" if _a[1] == "15158332" else "", _a[3],
                              re.sub(r" on \S+$", "", _a[4]))
         with contextlib.suppress(Exception):

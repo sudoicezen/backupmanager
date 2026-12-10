@@ -1,0 +1,493 @@
+# --- 🔔 ALERT CORE: sending alerts, check-ins and the 📮 outbox ---
+# The same code runs inside backupmanager and as a plain helper of its own, bm-alert.py (written from the
+# lines between the markers below into ~/.config/backupmanager/bin/): your jobs' alerts and root jobs'
+# notes keep arriving even without backupmanager. Standard Python only — nothing here may use the app.
+# >>> alert core
+def channel_slug(name: str) -> str:
+    """A channel's name: lower case letters, digits, - and _ (it's also its file name)."""
+    return re.sub(r"[^a-z0-9_-]+", "-", (name or "").strip().lower().lstrip("#")).strip("-_")[:40]
+
+
+def discord_channels(state: dict | None = None) -> list[str]:
+    st = state if state is not None else _NOTIFY_STATE
+    return [c for c in (st.get("notify") or {}).get("channels") or [] if c]
+
+
+def default_channel(state: dict | None = None) -> str:
+    st = state if state is not None else _NOTIFY_STATE
+    d = (st.get("notify") or {}).get("default_channel", "")
+    return d if d in discord_channels(st) else ""
+
+
+def channel_file(name: str) -> Path:
+    return DISCORD_CHANNELS_DIR / f"{channel_slug(name)}.url"
+
+
+def channel_url(name: str) -> str:
+    try:
+        return channel_file(name).read_text().strip() if name else ""
+    except OSError:
+        return ""
+
+
+def job_channel(state: dict, job: dict) -> str:
+    """The Discord channel a job sends to ('' = none): its own pick, else the default. 'off' = no alerts."""
+    a = (job.get("alert") or "").strip()
+    if a == "off":
+        return ""
+    if a and a in discord_channels(state):
+        return a
+    return default_channel(state)
+
+
+def job_webhook(state: dict, job: dict) -> str:
+    """The webhook URL a job's alerts go to right now (for alerts sent from Python)."""
+    return channel_url(job_channel(state, job))
+
+
+def default_webhook(state: dict | None = None) -> str:
+    return channel_url(default_channel(state))
+
+
+def job_extras(state: dict, job: dict) -> bool:
+    """Does this job also send to email / ntfy / Gotify / Apprise / the JSON webhook?"""
+    return (job.get("alert") or "") != "off" and job.get("alert_extras", True) is not False
+
+
+def notify_cfg(state: dict) -> dict:
+    return {**NOTIFY_DEFAULTS, **(state.get("notify") or {})}
+
+
+# Every alert says which part of backupmanager sent it: Discord shows it as the sender name ("backupmanager · Sync")
+# plus a header line (job and computer); email / ntfy / Gotify put it in front of the subject.
+
+
+def notify_secrets() -> dict:
+    try:
+        return json.loads(NOTIFY_SECRETS.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def tag_payload(payload: dict, source: str, detail: str = "") -> dict:
+    payload["username"] = ("backupmanager · " + source)[:80]
+    for e in payload.get("embeds") or []:
+        e["author"] = {"name": (source + (" · " + detail if detail else ""))[:250]}
+    return payload
+
+
+def checkin_send(mode: str, source: str, name: str) -> None:
+    """Called for every job message (--notify): success → ok, failure → fail. Never raises."""
+    if not CHECKIN_BIN.exists() or mode not in ("ok", "fail", "start"):
+        return
+    try:
+        if CHECKIN_BIN.stat().st_mode & 0o077:   # (made before .104: readable by everyone — it holds the ping key)
+            os.chmod(CHECKIN_BIN, 0o700)
+    except OSError:
+        pass
+    try:
+        subprocess.run(["bash", str(CHECKIN_BIN), mode, source or "job", name or ""], capture_output=True, timeout=45)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def send_notifications(state: dict, title: str, text: str, ok: bool = False, discord: bool = True,
+                       is_success_event: bool = False, source: str = "", detail: str = "",
+                       report: dict | None = None, webhook: str | None = None, color: int | None = None,
+                       extras: bool = True) -> list[str]:
+    """Send to every configured channel. Returns what went wrong (empty = all fine). 'source' names the part of
+    backupmanager that's reporting (shown as the sender / subject prefix). report["sent"] = how many arrived.
+    webhook: the Discord channel to use (None = the default one); color: the Discord colour (else red / green);
+    extras=False: Discord only (a job set to send there only). A success goes to the other services only when
+    'on success' is set there — to Discord it goes, as the scripts' own messages always did."""
+    report = report if report is not None else {}
+    report["sent"] = 0
+    source = source or "backupmanager"
+    detail = detail or socket.gethostname()
+    tagged = f"[{source}] {title}" if source != "backupmanager" else title
+    import urllib.request
+    cfg, sec = notify_cfg(state), notify_secrets()
+    if is_success_event and not cfg.get("on_success"):
+        if webhook is None:
+            return []
+        extras = False   # (a job's own success message: Discord only, like its script would have sent it)
+    errors = []
+    hook = default_webhook(state) if webhook is None else webhook
+
+    def post(url: str, data: bytes, headers: dict) -> None:
+        req = urllib.request.Request(url, data=data, headers={"User-Agent": "backupmanager", **headers})
+        urllib.request.urlopen(req, timeout=20).read()
+        report["sent"] += 1
+
+    if discord and hook and hook.startswith("https://"):
+        try:
+            post(hook, json.dumps(tag_payload(
+                {"embeds": [{"title": title, "description": text[:3800],
+                             "color": color if color is not None else (COLOR_OK if ok else 15158332)}]},
+                source, detail)).encode(), {"Content-Type": "application/json"})
+        except Exception as e:
+            errors.append(f"Discord: {e}")
+    if not extras:
+        return errors
+    if cfg.get("ntfy_url"):
+        try:
+            h = {"Title": tagged.encode("ascii", "ignore").decode().strip() or "backupmanager",
+                 "Priority": "default" if ok else "high", "Tags": "white_check_mark" if ok else "warning"}
+            if sec.get("ntfy_token"):
+                h["Authorization"] = f"Bearer {sec['ntfy_token']}"
+            post(cfg["ntfy_url"], text.encode(), h)
+        except Exception as e:
+            errors.append(f"ntfy: {e}")
+    if cfg.get("gotify_url") and sec.get("gotify_token"):
+        try:
+            post(cfg["gotify_url"].rstrip("/") + "/message?token=" + sec["gotify_token"],
+                 json.dumps({"title": tagged, "message": f"{source} · {detail}\n\n{text}",
+                             "priority": 4 if ok else 8}).encode(),
+                 {"Content-Type": "application/json"})
+        except Exception as e:
+            errors.append(f"Gotify: {e}")
+    if cfg.get("email_to") and cfg.get("smtp_host"):
+        try:
+            import smtplib
+            from email.message import EmailMessage
+            m = EmailMessage()
+            m["Subject"], m["To"] = tagged, cfg["email_to"]
+            m["From"] = cfg.get("email_from") or cfg.get("smtp_user") or f"backupmanager@{socket.gethostname()}"
+            m.set_content(f"From: {source} · {detail}\n\n{text}")
+            port = int(cfg.get("smtp_port") or 587)
+            import ssl
+            tls = ssl.create_default_context()   # the server's certificate is checked (else anyone in between
+            if cfg.get("smtp_verify") is False:   # (your choice, for a self-signed one: Notifications › email)
+                tls.check_hostname, tls.verify_mode = False, ssl.CERT_NONE
+            if cfg.get("smtp_security") == "ssl":   # could read the login)
+                srv = smtplib.SMTP_SSL(cfg["smtp_host"], port, timeout=30, context=tls)
+            else:
+                srv = smtplib.SMTP(cfg["smtp_host"], port, timeout=30)
+            try:   # (closed whatever happens: a refused login doesn't leave the connection open)
+                if cfg.get("smtp_security") == "starttls":
+                    srv.starttls(context=tls)
+                if cfg.get("smtp_user"):
+                    srv.login(cfg["smtp_user"], sec.get("smtp_pass", ""))
+                srv.send_message(m)
+                report["sent"] += 1
+                srv.quit()
+            finally:
+                srv.close()
+        except Exception as e:
+            errors.append(f"email: {e}")
+    if sec.get("webhook_url"):      # n8n, Home Assistant, Node-RED, Zapier, Make…: plain JSON
+        try:
+            post(sec["webhook_url"], json.dumps({
+                "title": title, "text": text, "ok": ok, "status": "ok" if ok else "problem", "source": source,
+                "detail": detail, "host": socket.gethostname(), "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "app": "backupmanager", "version": APP_VERSION}).encode(), {"Content-Type": "application/json"})
+        except Exception as e:
+            errors.append(f"Webhook: {e}")
+    if sec.get("apprise_urls"):
+        if not shutil.which("apprise"):
+            errors.append("Apprise: not installed (pip install apprise, or your package manager)")
+        else:
+            cf = ""
+            try:
+                fd, cf = tempfile.mkstemp(prefix="bm-apprise-", suffix=".txt")   # the URLs hold tokens: not on argv
+                with os.fdopen(fd, "w") as fh:
+                    fh.write("\n".join(u.strip() for u in sec["apprise_urls"].split() if u.strip()) + "\n")
+                r = subprocess.run(["apprise", "-t", tagged, "-b", f"{source} · {detail}\n\n{text}"[:3800],
+                                    "-n", "success" if ok else "failure", "--config", cf],
+                                   capture_output=True, text=True, timeout=60)
+                if r.returncode != 0:
+                    errors.append(f"Apprise: {(r.stderr or r.stdout).strip()[-200:]}")
+                else:
+                    report["sent"] += 1
+            except (OSError, subprocess.TimeoutExpired) as e:
+                errors.append(f"Apprise: {e}")
+            finally:
+                if cf:
+                    with contextlib.suppress(OSError):
+                        os.unlink(cf)
+    return errors
+
+
+def outbox_dir() -> Path:
+    return OUTBOX_BASE / str(os.getuid())
+
+
+def _outbox_job(state: dict, kind: str, name: str) -> dict | None:
+    if kind == "sync":
+        return next((j for j in state.get("syncs", []) if j.get("id") == name), None)
+    if kind == "replication":
+        return next((j for j in state.get("replications", []) if j.get("name") == name), None)
+    if kind in ("backrest", "check", "drill"):
+        for plan in state.get("backrest_jobs", []):
+            if plan.get("name") == name or any(d.get("name") == name for d in plan.get("merged_plans") or []):
+                return plan
+    return None
+
+
+def _color_level(color: int) -> str:
+    return "success" if color == COLOR_OK else ("warning" if color in (15105570, 16753920, 16776960) else "error")
+
+
+def deliver_outbox_note(state: dict, note: dict, checkin: bool = True) -> bool:
+    """Send one note on. True = done with it (sent, or nothing to send to). checkin=False: its check-in was done on
+    an earlier try (a ping sent again a minute later could undo a newer one)."""
+    job = _outbox_job(state, str(note.get("kind", "")), str(note.get("job", "")))
+    host = socket.gethostname()
+    if checkin and note.get("checkin") in ("ok", "fail"):
+        checkin_send(note["checkin"], str(note.get("source") or "job"), str(note.get("name") or note.get("job") or ""))
+    def _mend(s) -> str:   # (a note's text cut in the middle of a character)
+        return str(s or "").encode("utf-8", "surrogatepass").decode("utf-8", "replace")
+    title = _mend(note.get("title"))
+    if not title or (job or {}).get("alert") == "off":
+        return True
+    try:
+        color = int(note.get("color") or 15158332)
+    except (TypeError, ValueError):
+        color = 15158332
+    ok = color == COLOR_OK
+    hook = job_webhook(state, job) if job is not None else default_webhook(state)
+    levels = notify_cfg(state).get("discord_levels")   # (an empty list: every kind switched off — none sent)
+    if _color_level(color) not in (["error", "warning", "success"] if levels is None else levels):
+        hook = ""
+    rep: dict = {}
+    errors = send_notifications(state, title, _mend(note.get("detail")), ok=ok, is_success_event=ok,
+                                source=str(note.get("source") or "backupmanager"),
+                                detail=f"{note.get('job') or host} on {host}", report=rep, webhook=hook or "",
+                                color=color, extras=job_extras(state, job) if job is not None else True)
+    return bool(rep.get("sent")) or not errors
+
+
+def deliver_outbox(state: dict, budget: float | None = None) -> int:
+    """Send on every note not sent yet (--deliver-outbox: the service that runs as you; also every --watch run).
+    Returns how many were sent. One delivery at a time (a lock: two at once would send a note twice); notes that
+    arrive while it runs are picked up before it ends. Notes stay in root's folder (you can't remove them): what's
+    been sent — and whose check-in was done — is remembered here."""
+    import fcntl
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        lock = open(CONFIG_DIR / "outbox.lock", "a")
+    except OSError:
+        return 0
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0   # another delivery is running: it picks these up too
+        try:
+            raw = json.loads(OUTBOX_SEEN.read_text())
+        except (OSError, ValueError):
+            raw = {}
+        if raw and "done" not in raw:   # (the older format: name → time, all of them sent)
+            raw = {"done": raw, "ck": dict(raw)}
+        done, ck = dict(raw.get("done") or {}), dict(raw.get("ck") or {})
+        started = time.monotonic()
+
+        def save() -> None:   # after every note: a delivery stopped half-way never sends what it already sent
+            try:
+                fd, tmp = tempfile.mkstemp(dir=str(CONFIG_DIR), prefix=".outbox-seen-")
+                with os.fdopen(fd, "w") as fh:
+                    json.dump({"done": done, "ck": ck}, fh)
+                os.replace(tmp, OUTBOX_SEEN)
+            except OSError:
+                pass
+        n = 0
+        tried: set[str] = set()
+        for _round in range(5):   # (notes that arrive meanwhile are picked up; each one is tried once a run)
+            try:
+                files = sorted(p for p in outbox_dir().glob("*.json") if p.is_file())
+            except OSError:
+                files = []
+            todo = [f for f in files if f.name not in done and f.name not in tried]
+            if not todo:
+                break
+            now = time.time()
+            for f in todo:
+                if budget is not None and time.monotonic() - started > budget:
+                    break   # (the uptime check's turn: the outbox service and its timer send the rest)
+                tried.add(f.name)
+                try:
+                    note = json.loads(f.read_text()[:20000])
+                except (OSError, ValueError):
+                    done[f.name] = now   # unreadable or half-written by an older version: skipped
+                    continue
+                if not isinstance(note, dict):
+                    done[f.name] = now
+                    continue
+                try:
+                    ok = deliver_outbox_note(state, note, checkin=f.name not in ck)
+                except Exception:  # noqa: BLE001
+                    ok = False
+                ck[f.name] = now
+                if ok:
+                    done[f.name] = now
+                    n += 1
+                    save()
+                    continue
+                save()
+                try:
+                    old = now - f.stat().st_mtime > OUTBOX_GIVE_UP
+                except OSError:
+                    old = True
+                if old:
+                    done[f.name] = now
+                    log_activity("Alerts", "Couldn't send an alert for two days — dropped: "
+                                 f"{str(note.get('title'))[:120]}")
+            if budget is not None and time.monotonic() - started > budget:
+                break
+        names = {p.name for p in outbox_dir().glob("*.json")} if outbox_dir().is_dir() else set()
+        for k in [k for k in done if k not in names]:   # root removed the old notes: forget them too
+            done.pop(k)
+        for k in [k for k in ck if k not in names]:
+            ck.pop(k)
+        save()
+        return n
+    finally:
+        lock.close()
+# <<< alert core
+
+
+# --- bm-alert.py: the lines above, as a plain helper of their own (no backupmanager needed) ---
+ALERT_BIN = CONFIG_DIR / "bin" / "bm-alert.py"
+ALERT_HEADER = '''#!/usr/bin/env python3
+# bm-alert.py — backupmanager's alert helper. Written by backupmanager (changes are overwritten); standard Python
+# only, so your jobs' alerts, check-ins and root jobs' outbox notes keep arriving even without backupmanager.
+#   bm-alert.py send TITLE COLOR DETAIL [SOURCE] [WHERE]   one alert to every service you set up
+#   bm-alert.py deliver-outbox                             send on what root's jobs left in the 📮 outbox
+# Settings: @@CONFIG@@ (state.json, notify-secrets.json, discord-channels/) — read when it runs.
+from __future__ import annotations   # (also runs on an older python3, e.g. 3.9 on RHEL 9)
+import contextlib, json, os, re, shutil, socket, subprocess, sys, tempfile, time
+from pathlib import Path
+
+APP_VERSION = "@@VERSION@@"
+CONFIG_DIR = Path(@@CONFIG@@)
+STATE_FILE = CONFIG_DIR / "state.json"
+NOTIFY_SECRETS = CONFIG_DIR / "notify-secrets.json"
+DISCORD_CHANNELS_DIR = CONFIG_DIR / "discord-channels"
+DEFAULT_CHANNEL_FILE = DISCORD_CHANNELS_DIR / "_default.url"
+CHECKIN_BIN = CONFIG_DIR / "bin" / "bm-checkin.sh"
+OUTBOX_BASE = Path(@@OUTBOX@@)
+OUTBOX_SEEN = CONFIG_DIR / "outbox-seen.json"
+OUTBOX_GIVE_UP = @@GIVEUP@@
+COLOR_OK = @@COLOROK@@
+NOTIFY_DEFAULTS = @@DEFAULTS@@
+_NOTIFY_STATE: dict = {}
+
+
+def log_activity(*_a, **_k) -> None:   # (backupmanager's activity log: not kept by the helper)
+    pass
+
+'''
+ALERT_MAIN = '''
+
+def _alert_state() -> dict:
+    try:
+        st = json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        st = {}
+    _NOTIFY_STATE.update({"notify": st.get("notify") or {}})
+    return st
+
+
+def alert_main(argv: list) -> int:
+    """send: like backupmanager's --notify (BM_DISCORD=1 sends to Discord here too; BM_EXTRAS=0 Discord only;
+    BM_CHECKIN=0 no check-in; BM_NOTIFY_STRICT=1 exit 3 when nothing arrived). deliver-outbox: root's notes."""
+    argv = [x.encode("utf-8", "surrogateescape").decode("utf-8", "replace") for x in argv]   # (cut text: mended)
+    if argv[:1] == ["send"]:
+        title, color, text, source, where = (list(argv[1:]) + [""] * 5)[:5]
+        st = _alert_state()
+        ok = color == str(COLOR_OK)
+        c = int(color) if color.isdigit() else 15158332
+        rep = {"sent": 0}
+        if os.environ.get("BM_EXTRAS") != "0":
+            hook = None
+            if os.environ.get("BM_DISCORD") == "1":
+                lv = notify_cfg(st).get("discord_levels")
+                hook = default_webhook(st) if _color_level(c) in (
+                    ["error", "warning", "success"] if lv is None else lv) else ""
+            send_notifications(st, title, text, ok=ok, discord=os.environ.get("BM_DISCORD") == "1",
+                               is_success_event=ok, source=source, detail=where, report=rep, webhook=hook)
+        rc = 3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not rep["sent"] else 0
+        if os.environ.get("BM_CHECKIN") != "0":
+            with contextlib.suppress(Exception):
+                checkin_send("ok" if ok else "fail" if color == "15158332" else "", source,
+                             re.sub(r" on \\S+$", "", where))
+        return rc
+    if argv[:1] == ["deliver-outbox"]:
+        deliver_outbox(_alert_state())
+        return 0
+    print("usage: bm-alert.py send TITLE COLOR DETAIL [SOURCE] [WHERE]  |  bm-alert.py deliver-outbox")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(alert_main(sys.argv[1:]))
+'''
+
+
+def alert_helper_text() -> str:
+    """bm-alert.py: the header, the alert core exactly as this copy of backupmanager has it, and its commands.
+    "" when the core can't be read from this file (it then isn't written)."""
+    a, b = "# >>> alert core\n", "# <<< alert core\n"
+    src = ""
+    for f in (running_script_path(), Path(os.path.abspath(__file__))):   # (this file, however it was started)
+        try:
+            src = f.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if a in src and b in src:
+            break
+    if a not in src or b not in src:
+        return ""
+    core = src[src.index(a) + len(a):src.index(b)]
+    head = (ALERT_HEADER.replace("@@VERSION@@", APP_VERSION).replace("@@CONFIG@@", repr(str(CONFIG_DIR)))
+            .replace("@@OUTBOX@@", repr(str(OUTBOX_BASE))).replace("@@GIVEUP@@", str(OUTBOX_GIVE_UP))
+            .replace("@@COLOROK@@", str(COLOR_OK)).replace("@@DEFAULTS@@", repr(NOTIFY_DEFAULTS)))
+    return head + core + ALERT_MAIN
+
+
+def install_alert_helper() -> bool:
+    """Write bm-alert.py when it's missing or this version's differs. Never raises; True = it's there."""
+    text = alert_helper_text()
+    if not text:
+        return ALERT_BIN.exists()
+    try:
+        if ALERT_BIN.exists():
+            have = ALERT_BIN.read_text(encoding="utf-8")
+            if have == text:
+                return True
+            m = re.search(r'^APP_VERSION = "([0-9.]+)"', have, re.M)
+            if m and version_tuple(m.group(1)) > version_tuple(APP_VERSION):
+                return True   # (an older copy was opened: the newer helper stays)
+        ALERT_BIN.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(ALERT_BIN.parent), prefix=".bm-alert-")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp, 0o700)
+        os.replace(tmp, ALERT_BIN)
+        return True
+    except OSError:
+        return False
+
+
+def system_python() -> str:
+    """The computer's own python3 (bm-alert.py needs nothing else — not backupmanager's private one)."""
+    return shutil.which("python3") or "/usr/bin/python3"
+
+
+def alert_call_bash(args: str, env: str = "") -> str:
+    """Bash (one command group): an alert with these (already quoted) arguments — TITLE COLOR DETAIL SOURCE WHERE —
+    sent through bm-alert.py, then backupmanager's copy (if there) adds what only it does; a setup from before
+    bm-alert.py: backupmanager's copy does it all, as it used to."""
+    install_alert_helper()
+    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else system_python()
+    a, b = shlex.quote(str(ALERT_BIN)), shlex.quote(str(CFGBAK_JOB_BIN))
+    return (f'{{ if [ -f {a} ] && {env}{shlex.quote(system_python())} {a} send {args} >/dev/null 2>&1; then '
+            f'[ -f {b} ] && {env}BM_ALERTS_SENT=1 {shlex.quote(py)} {b} --notify {args} >/dev/null 2>&1; '
+            f'elif [ -f {b} ]; then {env}{shlex.quote(py)} {b} --notify {args} >/dev/null 2>&1; fi; }}')
+
+
+def alert_send_bash(env: str = "") -> str:
+    """Bash: send "$TITLE" "$COLOR" "$DETAIL" (with BM_SOURCE / BM_DETAIL) — through bm-alert.py, then let
+    backupmanager's copy (if it's there) add what only it does: metrics, the unusual-backup check, the AI note.
+    A setup from before bm-alert.py: backupmanager's copy does it all, as it used to."""
+    return "( " + alert_call_bash('"$TITLE" "$COLOR" "$DETAIL" "${BM_SOURCE:-}" "${BM_DETAIL:-}"', env) + " & )"

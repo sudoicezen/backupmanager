@@ -81,12 +81,11 @@ set -uo pipefail
 export PBS_REPOSITORY={q(job['repository'])}
 export PBS_PASSWORD_FILE={q(job['password_file'])}
 export PBS_FINGERPRINT={q(job.get('fingerprint', ''))}
-fail() {{ echo "FAILED: $*"; [ -f {q(str(CFGBAK_JOB_BIN))} ] && BM_DISCORD=1 {q(py)} {q(str(CFGBAK_JOB_BIN))} --notify \\
-    "❌ PBS backup {job['name']} failed on $(hostname)" 15158332 "$*" "Proxmox Backup Server" {q(job['name'])} >/dev/null 2>&1; exit 1; }}
+fail() {{ echo "FAILED: $*"; {alert_call_bash('"❌ PBS backup ' + _bash_dq(job['name']) + ' failed on $(hostname)" 15158332 "$*" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}; exit 1; }}
 echo "=== $(date) — backing up to $PBS_REPOSITORY"
 proxmox-backup-client backup {archives} --backup-id "$(hostname)"{(' --ns ' + q(job['namespace'])) if job.get('namespace') else ''} || fail "backup failed"
 {f'proxmox-backup-client prune "host/$(hostname)" {keep}' + ((' --ns ' + q(job['namespace'])) if job.get('namespace') else '') + ' || echo "(prune failed — check the datastore permissions)"' if keep else '# no retention set: the datastore\'s own prune job decides'}
-[ -f {q(str(CFGBAK_JOB_BIN))} ] && BM_DISCORD=1 {q(py)} {q(str(CFGBAK_JOB_BIN))} --notify "✅ PBS backup {job['name']} done on $(hostname)" {COLOR_OK} "" "Proxmox Backup Server" {q(job['name'])} >/dev/null 2>&1
+{alert_call_bash('"✅ PBS backup ' + _bash_dq(job['name']) + ' done on $(hostname)" ' + str(COLOR_OK) + ' "" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}
 echo "=== done"
 """
 

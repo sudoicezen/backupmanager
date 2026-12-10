@@ -55,12 +55,6 @@ def regenerate_br_scripts_for_levels(state: dict) -> int:
     return n
 
 
-def notify_cfg(state: dict) -> dict:
-    return {**NOTIFY_DEFAULTS, **(state.get("notify") or {})}
-
-
-# Every alert says which part of backupmanager sent it: Discord shows it as the sender name ("backupmanager · Sync")
-# plus a header line (job and computer); email / ntfy / Gotify put it in front of the subject.
 BM_TAG_FN = r"""bm_tag() {   # adds which system sent the alert (Discord sender name + header line)
     command -v python3 >/dev/null 2>&1 || { printf '%s' "$1"; return; }
     python3 -c 'import json,sys
@@ -81,142 +75,11 @@ def bm_tag_bash(source: str, detail: str) -> str:
     return (f'BM_SOURCE="{_bash_dq(source)}"\nBM_DETAIL="{_bash_dq(detail)} on $(hostname)"\n' + BM_TAG_FN + "\n")
 
 
-def tag_payload(payload: dict, source: str, detail: str = "") -> dict:
-    payload["username"] = ("backupmanager · " + source)[:80]
-    for e in payload.get("embeds") or []:
-        e["author"] = {"name": (source + (" · " + detail if detail else ""))[:250]}
-    return payload
-
-
-def notify_secrets() -> dict:
-    try:
-        return json.loads(NOTIFY_SECRETS.read_text())
-    except (OSError, ValueError):
-        return {}
-
-
 def save_notify_secrets(d: dict) -> None:
     NOTIFY_SECRETS.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(NOTIFY_SECRETS, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:
         json.dump(d, fh)
-
-
-def send_notifications(state: dict, title: str, text: str, ok: bool = False, discord: bool = True,
-                       is_success_event: bool = False, source: str = "", detail: str = "",
-                       report: dict | None = None, webhook: str | None = None, color: int | None = None,
-                       extras: bool = True) -> list[str]:
-    """Send to every configured channel. Returns what went wrong (empty = all fine). 'source' names the part of
-    backupmanager that's reporting (shown as the sender / subject prefix). report["sent"] = how many arrived.
-    webhook: the Discord channel to use (None = the default one); color: the Discord colour (else red / green);
-    extras=False: Discord only (a job set to send there only). A success goes to the other services only when
-    'on success' is set there — to Discord it goes, as the scripts' own messages always did."""
-    report = report if report is not None else {}
-    report["sent"] = 0
-    source = source or "backupmanager"
-    detail = detail or socket.gethostname()
-    tagged = f"[{source}] {title}" if source != "backupmanager" else title
-    import urllib.request
-    cfg, sec = notify_cfg(state), notify_secrets()
-    if is_success_event and not cfg.get("on_success"):
-        if webhook is None:
-            return []
-        extras = False   # (a job's own success message: Discord only, like its script would have sent it)
-    errors = []
-    hook = default_webhook(state) if webhook is None else webhook
-
-    def post(url: str, data: bytes, headers: dict) -> None:
-        req = urllib.request.Request(url, data=data, headers={"User-Agent": "backupmanager", **headers})
-        urllib.request.urlopen(req, timeout=20).read()
-        report["sent"] += 1
-
-    if discord and hook and hook.startswith("https://"):
-        try:
-            post(hook, json.dumps(tag_payload(
-                {"embeds": [{"title": title, "description": text[:3800],
-                             "color": color if color is not None else (COLOR_OK if ok else 15158332)}]},
-                source, detail)).encode(), {"Content-Type": "application/json"})
-        except Exception as e:
-            errors.append(f"Discord: {e}")
-    if not extras:
-        return errors
-    if cfg.get("ntfy_url"):
-        try:
-            h = {"Title": tagged.encode("ascii", "ignore").decode().strip() or "backupmanager",
-                 "Priority": "default" if ok else "high", "Tags": "white_check_mark" if ok else "warning"}
-            if sec.get("ntfy_token"):
-                h["Authorization"] = f"Bearer {sec['ntfy_token']}"
-            post(cfg["ntfy_url"], text.encode(), h)
-        except Exception as e:
-            errors.append(f"ntfy: {e}")
-    if cfg.get("gotify_url") and sec.get("gotify_token"):
-        try:
-            post(cfg["gotify_url"].rstrip("/") + "/message?token=" + sec["gotify_token"],
-                 json.dumps({"title": tagged, "message": f"{source} · {detail}\n\n{text}",
-                             "priority": 4 if ok else 8}).encode(),
-                 {"Content-Type": "application/json"})
-        except Exception as e:
-            errors.append(f"Gotify: {e}")
-    if cfg.get("email_to") and cfg.get("smtp_host"):
-        try:
-            import smtplib
-            from email.message import EmailMessage
-            m = EmailMessage()
-            m["Subject"], m["To"] = tagged, cfg["email_to"]
-            m["From"] = cfg.get("email_from") or cfg.get("smtp_user") or f"backupmanager@{socket.gethostname()}"
-            m.set_content(f"From: {source} · {detail}\n\n{text}")
-            port = int(cfg.get("smtp_port") or 587)
-            import ssl
-            tls = ssl.create_default_context()   # the server's certificate is checked (else anyone in between
-            if cfg.get("smtp_verify") is False:   # (your choice, for a self-signed one: Notifications › email)
-                tls.check_hostname, tls.verify_mode = False, ssl.CERT_NONE
-            if cfg.get("smtp_security") == "ssl":   # could read the login)
-                srv = smtplib.SMTP_SSL(cfg["smtp_host"], port, timeout=30, context=tls)
-            else:
-                srv = smtplib.SMTP(cfg["smtp_host"], port, timeout=30)
-            try:   # (closed whatever happens: a refused login doesn't leave the connection open)
-                if cfg.get("smtp_security") == "starttls":
-                    srv.starttls(context=tls)
-                if cfg.get("smtp_user"):
-                    srv.login(cfg["smtp_user"], sec.get("smtp_pass", ""))
-                srv.send_message(m)
-                report["sent"] += 1
-                srv.quit()
-            finally:
-                srv.close()
-        except Exception as e:
-            errors.append(f"email: {e}")
-    if sec.get("webhook_url"):      # n8n, Home Assistant, Node-RED, Zapier, Make…: plain JSON
-        try:
-            post(sec["webhook_url"], json.dumps({
-                "title": title, "text": text, "ok": ok, "status": "ok" if ok else "problem", "source": source,
-                "detail": detail, "host": socket.gethostname(), "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                "app": "backupmanager", "version": APP_VERSION}).encode(), {"Content-Type": "application/json"})
-        except Exception as e:
-            errors.append(f"Webhook: {e}")
-    if sec.get("apprise_urls"):
-        if not shutil.which("apprise"):
-            errors.append("Apprise: not installed (pip install apprise, or your package manager)")
-        else:
-            cf = ""
-            try:
-                fd, cf = tempfile.mkstemp(prefix="bm-apprise-", suffix=".txt")   # the URLs hold tokens: not on argv
-                with os.fdopen(fd, "w") as fh:
-                    fh.write("\n".join(u.strip() for u in sec["apprise_urls"].split() if u.strip()) + "\n")
-                r = subprocess.run(["apprise", "-t", tagged, "-b", f"{source} · {detail}\n\n{text}"[:3800],
-                                    "-n", "success" if ok else "failure", "--config", cf],
-                                   capture_output=True, text=True, timeout=60)
-                if r.returncode != 0:
-                    errors.append(f"Apprise: {(r.stderr or r.stdout).strip()[-200:]}")
-                else:
-                    report["sent"] += 1
-            except (OSError, subprocess.TimeoutExpired) as e:
-                errors.append(f"Apprise: {e}")
-            finally:
-                if cf:
-                    with contextlib.suppress(OSError):
-                        os.unlink(cf)
-    return errors
 
 
 # --- 📈 Prometheus: a node_exporter textfile with each job's state ---
@@ -349,21 +212,6 @@ def checkin_install(c: dict) -> tuple[bool, str]:
                 f"{c['minutes']} min." if ok else out)
 
 
-def checkin_send(mode: str, source: str, name: str) -> None:
-    """Called for every job message (--notify): success → ok, failure → fail. Never raises."""
-    if not CHECKIN_BIN.exists() or mode not in ("ok", "fail", "start"):
-        return
-    try:
-        if CHECKIN_BIN.stat().st_mode & 0o077:   # (made before .104: readable by everyone — it holds the ping key)
-            os.chmod(CHECKIN_BIN, 0o700)
-    except OSError:
-        pass
-    try:
-        subprocess.run(["bash", str(CHECKIN_BIN), mode, source or "job", name or ""], capture_output=True, timeout=45)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-
-
 def checkin_bash(source: str, name_expr: str) -> str:  # name_expr: the job's name (quoted for bash here)
     """Bash for your scripts that report results themselves (syncs): ckin ok|fail. (Root's jobs check in through
     the 📮 outbox.)"""
@@ -374,10 +222,8 @@ def checkin_bash(source: str, name_expr: str) -> str:  # name_expr: the job's na
 def notify_hook_line(extras: bool = True, checkin: bool = True) -> str:
     """Bash line added to the scripts' notify functions: forwards each message to ntfy / Gotify / email (and does
     the check-in, metrics and unusual-backup checks). extras=False: this job doesn't send to those services."""
-    py = str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3"
     env = ("" if extras else "BM_EXTRAS=0 ") + ("" if checkin else "BM_CHECKIN=0 ")   # (sync jobs check in themselves)
-    return (f'[[ -f "{CFGBAK_JOB_BIN}" ]] && ( {env}"{py}" "{CFGBAK_JOB_BIN}" --notify "$TITLE" "$COLOR" "$DETAIL" '
-            '"${BM_SOURCE:-}" "${BM_DETAIL:-}" >/dev/null 2>&1 & )')
+    return alert_send_bash(env)   # (bm-alert.py: works without backupmanager)
 
 
 def add_notify_hook_to_scripts() -> int:

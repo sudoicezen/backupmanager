@@ -4855,3 +4855,83 @@ def test_changelog_moved_but_update_notes_still_found():
     assert BM.changelog_since(log, "2026.12.10.100").count("### ") >= 10
     assert BM.changelog_since(readme, "2026.12.10.100").count("### ") == 5
     assert BM.changelog_since("# Changelog\n\n### 2099.01.01.1\n- new\n", "2026.01.01.1").startswith("### 2099")
+
+
+def test_alerts_work_without_the_app(tmp_path, monkeypatch):
+    """.116: bm-alert.py (written from the app's own alert code) sends alerts and delivers root jobs' outbox notes
+    with the computer's plain python3 — no backupmanager, no app code. Checked against a local web server."""
+    import http.server
+    import json
+    import subprocess
+    import threading
+    got = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", 0))
+            got.append((self.path, self.rfile.read(n).decode("utf-8", "replace")))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        outbox = tmp_path / "outbox"
+        monkeypatch.setattr(BM, "OUTBOX_BASE", outbox)
+        (outbox / str(BM.os.getuid())).mkdir(parents=True)
+        BM.save_state({"notify": {"ntfy_url": f"http://127.0.0.1:{port}/topic", "on_success": False}})
+        BM.save_notify_secrets({"webhook_url": f"http://127.0.0.1:{port}/hook"})
+        assert BM.install_alert_helper() and (BM.ALERT_BIN.stat().st_mode & 0o077) == 0
+        text = BM.ALERT_BIN.read_text()
+        assert "import backupmanager" not in text and "def send_notifications" in text and repr(str(outbox)) in text
+        env = {"HOME": str(BM.HOME), "PATH": BM.os.environ["PATH"]}
+        r = subprocess.run(["python3", "-I", str(BM.ALERT_BIN), "send", "❌ Backup failed", "15158332", "disk full",
+                            "Restic job", "home on pc"], capture_output=True, text=True, env=env, timeout=60)
+        assert r.returncode == 0, r.stderr
+        assert {p for p, _b in got} == {"/topic", "/hook"}
+        got.clear()
+        (outbox / str(BM.os.getuid()) / "n1.json").write_text(json.dumps(
+            {"title": "🛑 Root job failed", "color": 15158332, "detail": "x", "source": "Backrest", "kind": "backrest",
+             "job": "nope"}))
+        r = subprocess.run(["python3", "-I", str(BM.ALERT_BIN), "deliver-outbox"], capture_output=True, text=True,
+                           env=env, timeout=60)
+        assert r.returncode == 0, r.stderr
+        assert "/topic" in {p for p, _b in got}, got
+        assert "n1.json" in json.loads(BM.OUTBOX_SEEN.read_text())["done"]
+    finally:
+        srv.shutdown()
+    hook = BM.notify_hook_line()
+    assert str(BM.ALERT_BIN) in hook and "BM_ALERTS_SENT=1" in hook
+    assert subprocess.run(["bash", "-n", "-c", "TITLE=a; " + hook]).returncode == 0
+    assert str(BM.ALERT_BIN) in BM.outbox_units()[0]
+
+
+def test_alert_helper_review_fixes(tmp_path):
+    """.116 review: cut text never stops an alert; a broken helper falls back to backupmanager's full send; the
+    helper is Python-3.9 syntax; an older copy never overwrites a newer helper."""
+    import ast
+    import subprocess
+    t = BM.alert_helper_text()
+    ast.parse(t, feature_version=(3, 9))
+    assert "from __future__ import annotations" in t
+    call = BM.alert_call_bash('"$T" 15158332 "$D" "src" "w"')
+    assert call.startswith("{ if [ -f ") and "send" in call and "]; then" not in call.split("send")[0][-12:]
+    # a helper that crashes → the app copy does the whole send (no BM_ALERTS_SENT=1)
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    log = tmp_path / "log"
+    (fake / "app").write_text(f"#!/bin/sh\necho \"SENT=$BM_ALERTS_SENT\" >> {log}\n")
+    (fake / "app").chmod(0o755)
+    s = call.replace(str(BM.ALERT_BIN), str(fake / "crash.py")).replace(str(BM.CFGBAK_JOB_BIN), str(fake / "app"))
+    (fake / "crash.py").write_text("raise SystemExit(1)\n")
+    s = s.replace(BM.shlex.quote(str(BM.VENV_PYTHON) if BM.VENV_PYTHON.exists() else BM.system_python()), "/bin/sh")
+    subprocess.run(["bash", "-c", "T=x; D=y; " + s], timeout=60)
+    assert log.read_text().strip() == "SENT=", log.read_text()
+    # an older copy keeps the newer helper
+    BM.ALERT_BIN.parent.mkdir(parents=True, exist_ok=True)
+    BM.ALERT_BIN.write_text('APP_VERSION = "2099.01.01.1"\n')
+    assert BM.install_alert_helper() and "2099" in BM.ALERT_BIN.read_text()
+    BM.ALERT_BIN.unlink()

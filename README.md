@@ -298,18 +298,17 @@ encrypted archives).
 
 ### What keeps working without it
 
-| Keeps working with backupmanager removed | Needs backupmanager's small helper copy (`~/.config/backupmanager/bin/backupmanager.py`) |
+| Keeps working with backupmanager removed | Needs backupmanager's helper copy (`~/.config/backupmanager/bin/backupmanager.py`) |
 |---|---|
 | Your backup jobs (restic, Borg, Kopia, tar), syncs, snapshot schedules and replication: plain scripts + systemd timers / cron | Scheduled **config backups** and **restore drills** (their timers run that copy) |
-| Discord alerts from your own backup and sync jobs (the scripts send them themselves) | Email, ntfy, Gotify, Apprise and webhook alerts |
-| Check-ins to a monitoring service from sync jobs and the "computer is on" heartbeat (`bm-checkin.sh`) | Check-ins from backup jobs (restic, Borg, Kopia, tar) and Proxmox Backup Server alerts |
-| Logs and status files, and the restore kit (`backupmanager-restore.sh`) | Alerts from jobs that **root** runs (Backrest plans, root-scheduled syncs, snapshot schedules, replication, disk health): delivered by that copy |
-| | The uptime monitor, "a backup is overdue" alerts and the status web page |
+| **Every alert:** Discord, ntfy, Gotify, email, the JSON webhook and Apprise (when it's installed), from your own jobs **and** from jobs root runs (the 📮 outbox), sent by `bm-alert.py`, a small helper in plain Python | The uptime monitor, "a backup is overdue" alerts and the status web page |
+| Check-ins to a monitoring service (`bm-checkin.sh`) | Extras on top of an alert: Prometheus metrics, the "unusual backup size" check, the AI explanation of a failure |
+| Logs and status files, and the restore kit (`backupmanager-restore.sh`) | |
 
-That helper copy isn't the one you downloaded: it's kept separately, so deleting or moving your own copy changes
-nothing. Uninstalling backupmanager removes it, and then the alerts in the right-hand column stop. **We're working on
-this** (your data and knowing when a backup fails come first): ntfy, Gotify, webhook alerts and root jobs' alerts are
-moving into the plain scripts too, so that only email, Apprise, config backups and restore drills will need it.
+`bm-alert.py` is written by backupmanager from its own alert code (one implementation, not a copy that can drift),
+needs only the computer's `python3`, and reads your settings and passwords from your private files when it runs. The
+helper copy of backupmanager is kept separately from the one you downloaded, so deleting or moving your own copy
+changes nothing.
 
 ## Requirements
 
@@ -481,6 +480,36 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.116
+Data safety, part 4: alerts keep arriving without backupmanager.
+- **Every alert channel now works without the app:** Discord, ntfy, Gotify, email, the JSON webhook and Apprise,
+  from your own jobs and from jobs root runs. Before, only Discord and some check-ins did; the others, and every
+  alert from root's jobs, quietly stopped if backupmanager's helper copy was removed.
+- **How:** a small helper, `~/.config/backupmanager/bin/bm-alert.py`, is written by backupmanager from **its own
+  alert code**, the same lines the app runs, so the two can never drift apart. It needs only the computer's
+  `python3`, reads your settings and passwords from your private files when it runs, and is readable by you only.
+  - Your jobs' scripts send through it, then let backupmanager (if it's there) add its extras: metrics, the
+    unusual-size check, the AI explanation.
+  - The 📮 outbox service (alerts from root's jobs) runs it instead of backupmanager.
+  - Proxmox Backup Server and OS-error alerts use it too.
+- **Safety nets around the helper:**
+  - If it ever fails to run, backupmanager's copy (when it's there) sends the alert in full instead, so a broken
+    helper can't cost you an alert.
+  - It runs on older system Pythons too (3.9, as on RHEL 9).
+  - Text cut in the middle of a character (a long message shortened, an odd file name) no longer stops ntfy or
+    email.
+  - An older copy of backupmanager, opened later, never puts its older helper back.
+- **Existing setups:** run 🩺 Setup Doctor › 🔄 Rewrite All Job Files once, so your jobs' scripts and the outbox
+  service switch over. Until then they keep sending through backupmanager's copy, as before.
+- **The GitHub page** says what still needs backupmanager: config-backup and restore-drill timers, the uptime
+  monitor, overdue alerts, the status page, and the alert extras.
+- **Why these directions:**
+  - *Python, not bash.* Email needs a verified TLS connection and a login; done in bash, that means either a
+    password on a command line or a lot of fragile code. The computer's own `python3` does it safely; every
+    supported distro has one (3.9 or newer).
+  - *Written from the app's own code, not a second copy.* Two copies of alert logic would drift apart, and a
+    missed alert is exactly the failure this is meant to prevent.
+
 ### 2026.12.10.115
 Data safety, part 3: firewall changes over SSH can undo themselves.
 - **🛟 Automatic undo:** when you change the firewall while connected over SSH (ufw or iptables), the rules from
@@ -574,16 +603,6 @@ Data safety, part 1: what backups take along.
 - **Why:** the page opened with rclone read-ahead sizes, which lost most people in the first screen. Someone
   deciding whether to trust a backup tool needs to know what it does and how it protects them first; the detail
   is one click away.
-
-### 2026.12.10.111
-Eleventh review, step 6: tests and CI.
-- **CI now runs the real-tool tests** (restic, borg, rclone are installed there); before, they were quietly
-  skipped. Any test that is skipped is listed in the CI log.
-- **Tests run in parallel** (about 2 minutes instead of 6, locally and in CI).
-- **Root jobs never name your home folder:** a root-scheduled sync script no longer contains your home path even
-  in the run-as-you part it never uses, and the guard test now also looks for your real home folder (the tests run
-  with a temporary one).
-- **Why:** a test that is silently skipped protects nothing — the two real-restic tests had never run in CI.
 <!-- recent-changes:end -->
 
 ## License

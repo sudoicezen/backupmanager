@@ -92,7 +92,7 @@ if [[ -n "$WEBHOOK" ]]; then
     curl -fsS --proto =https --proto-redir =https -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\n' "$WEBHOOK") >/dev/null
 fi
 # ntfy / Gotify / email too (whatever is set up under Notifications)
-@@EXTRAS@@[[ -f "@@BMBIN@@" ]] && BM_CHECKIN=0 "@@BMPY@@" "@@BMBIN@@" --notify "🚨 OS alert on $HOST" 15158332 "$TEXT" "OS error alerts" "$HOST" >/dev/null 2>&1
+@@EXTRAS@@@@ALERT@@
 exit 0
 """
 
@@ -119,7 +119,8 @@ def write_os_alerts_script(state: dict) -> Path:
               .replace("@@DISK@@", str(int(cfg["disk_pct"] or 0)))
               .replace("@@ZFS@@", "1" if cfg["zfs"] else "0")
               .replace("@@IGNORE@@", _bash_dq(ignore))
-              .replace("@@BMBIN@@", _bash_dq(str(CFGBAK_JOB_BIN)))
+              .replace("@@ALERT@@", alert_call_bash('"🚨 OS alert on $HOST" 15158332 "$TEXT" "OS error alerts" "$HOST"',
+                                                     "BM_CHECKIN=0 "))
               .replace("@@BMPY@@", _bash_dq(str(VENV_PYTHON) if VENV_PYTHON.exists() else "python3")))
     install_job_script_copy()
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
@@ -180,33 +181,6 @@ ALERT_JOB_KINDS = (("syncs", "Sync job"), ("restic_jobs", "Restic backup"), ("ba
                    ("backrest_jobs", "Backrest plan"), ("cfgbak_jobs", "Config backup"))
 
 
-def channel_slug(name: str) -> str:
-    """A channel's name: lower case letters, digits, - and _ (it's also its file name)."""
-    return re.sub(r"[^a-z0-9_-]+", "-", (name or "").strip().lower().lstrip("#")).strip("-_")[:40]
-
-
-def discord_channels(state: dict | None = None) -> list[str]:
-    st = state if state is not None else _NOTIFY_STATE
-    return [c for c in (st.get("notify") or {}).get("channels") or [] if c]
-
-
-def default_channel(state: dict | None = None) -> str:
-    st = state if state is not None else _NOTIFY_STATE
-    d = (st.get("notify") or {}).get("default_channel", "")
-    return d if d in discord_channels(st) else ""
-
-
-def channel_file(name: str) -> Path:
-    return DISCORD_CHANNELS_DIR / f"{channel_slug(name)}.url"
-
-
-def channel_url(name: str) -> str:
-    try:
-        return channel_file(name).read_text().strip() if name else ""
-    except OSError:
-        return ""
-
-
 def _write_private(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
@@ -264,21 +238,6 @@ def alert_targets(state: dict) -> list[tuple[str, str, dict]]:
     return out
 
 
-def job_channel(state: dict, job: dict) -> str:
-    """The Discord channel a job sends to ('' = none): its own pick, else the default. 'off' = no alerts."""
-    a = (job.get("alert") or "").strip()
-    if a == "off":
-        return ""
-    if a and a in discord_channels(state):
-        return a
-    return default_channel(state)
-
-
-def job_webhook(state: dict, job: dict) -> str:
-    """The webhook URL a job's alerts go to right now (for alerts sent from Python)."""
-    return channel_url(job_channel(state, job))
-
-
 def job_webhook_bash(state: dict, job: dict) -> str:
     """For a generated script (one of yours — root's jobs use the 📮 outbox): reads the channel's URL from its
     private file when the script runs."""
@@ -289,17 +248,8 @@ def job_webhook_bash(state: dict, job: dict) -> str:
     return f'"$(cat {shlex.quote(str(f))} 2>/dev/null)"'
 
 
-def default_webhook(state: dict | None = None) -> str:
-    return channel_url(default_channel(state))
-
-
 def default_webhook_bash() -> str:
     return f'"$(cat {shlex.quote(str(DEFAULT_CHANNEL_FILE))} 2>/dev/null)"'
-
-
-def job_extras(state: dict, job: dict) -> bool:
-    """Does this job also send to email / ntfy / Gotify / Apprise / the JSON webhook?"""
-    return (job.get("alert") or "") != "off" and job.get("alert_extras", True) is not False
 
 
 def alert_choice_label(state: dict, job: dict) -> str:

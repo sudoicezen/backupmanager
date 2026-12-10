@@ -1,10 +1,95 @@
 # backupmanager
 
-A terminal UI (built with [Textual](https://textual.textualize.io/)) for setting up and running
-rclone remotes, mounts and real-time syncs, encrypted backups, filesystem snapshots, and SSH
-access, all from one place on Linux.
+**Backups for Linux that you can understand, check and trust — set up from one friendly screen in your terminal.**
 
-## Features
+![backupmanager's home screen](https://raw.githubusercontent.com/sudoicezen/backupmanager/screenshots/01-home.svg)
+
+## What is it?
+
+backupmanager helps you keep copies of the things that matter — your photos, documents, projects, the data of the
+apps you run — somewhere safe, and helps you get them back when something goes wrong.
+
+You tell it **what** to protect and **where** to keep the copies (a USB drive, another computer, a NAS, or a cloud
+service). It sets everything up, runs it on a schedule, checks that it really works, tells you when something
+fails, and walks you through getting files back.
+
+It isn't a new backup program. It's a guide for the well-known, trusted free tools that Linux already has (restic,
+Borg, rclone, ZFS and others). It writes their setup for you as ordinary files you can read, and those keep
+working even if you remove backupmanager.
+
+## What it can do for you
+
+| Area | In plain words | For example |
+|---|---|---|
+| 💾 **Backups** | Saves dated copies of your folders, encrypted, and keeps a sensible history (last 7 days, 4 weeks, 6 months…). Uses restic, Borg, Kopia or plain tar archives. | Every night, copy `~/Documents` and `~/Pictures` to a USB drive *and* to the cloud. |
+| ♻️ **Getting files back** | Browse any backup like a folder, find a file by name across all of them, and put back one file or everything. | "I deleted last week's spreadsheet" → find it, restore it. |
+| ☁️ **Cloud & syncing** | Connects to about 60 cloud and storage services through rclone, and keeps folders in step — one way, both ways, or as soon as something changes. | Keep a laptop folder and a cloud folder identical. |
+| 📂 **Cloud drives as folders** | Opens a cloud drive or another computer's files as a normal folder on your computer. | Your cloud storage appears under `~/mounts/cloud`. |
+| 📸 **Snapshots** | On ZFS and Btrfs disks, takes instant "photos" of a folder you can roll back to, and can copy them to a second machine. | Undo a bad update in seconds. |
+| 🩺 **Health & alerts** | Watches your disks for early signs of failure, checks backups really can be restored, and sends alerts (Discord, email, ntfy, Gotify, webhooks). | A message on your phone if last night's backup failed. |
+| 🖧 **Other computers** | Sets up secure (key-based) logins to your other machines, and shows the backup status of all of them in one table. | Back up a home server from your laptop. |
+| 🗄️ **Disks** | Lists your drives, their health and space; formats, partitions and creates ZFS / Btrfs storage — with clear warnings before anything is erased. | Prepare a new USB drive for backups. |
+| 🧰 **Rebuilding a computer** | Saves its own settings, and a stand-alone restore script, so a new or repaired computer can be set up again — with or without backupmanager. | After a disk failure: one script brings your jobs and your data back. |
+
+**Optional extras** (turn on only what you need under 🧩 Plugins): a firewall helper, WireGuard VPN, virtual
+machines, an uptime monitor for websites and services, Samba / NFS sharing, Syncthing, Docker and Podman, a
+**practice lab** with throw-away virtual machines to learn on safely, and a **recovery rehearsal** that rebuilds
+your setup in a sandbox to prove your backups work.
+
+### Safe by design
+
+- **Your data and your passwords come first.** Anything that could erase or overwrite explains what will happen
+  and asks you to type a confirmation; you're never silently blocked, and never surprised.
+- **No lock-in.** Everything it sets up is an ordinary script, timer or settings line you can read, edit and run
+  without it.
+- **Passwords stay private.** They're kept in files only you (or root) can read — never shown on screen, in logs
+  or in the list of running programs.
+- **It checks itself.** Restore drills, a recovery scorecard ("am I protected?") and a ransomware check ("can my
+  backups be deleted?") tell you whether your backups would actually save you.
+
+New here? See [Quick start](#quick-start) — one command to download, and a 🚀 Guided Setup that asks what your
+computer is for.
+
+## For the technically inclined
+
+What backupmanager adds on top of the tools it drives:
+
+- **Plain artifacts, no daemon.** Every job is a generated bash script plus a systemd user/system timer or a cron
+  line. There's no background service of its own: uninstalling it leaves every job running. A config backup
+  carries a stand-alone `backupmanager-restore.sh` (bash + python3) that rebuilds a machine and restores data
+  without the app.
+- **Sealed root jobs.** Anything root runs on a schedule (Backrest plans, root-cron syncs, ZFS/Btrfs snapshot
+  schedules and replication, disk health) never reads, writes or executes anything in your home folder at run
+  time. What it needs is copied into root-owned places when you save the job, and its alerts are handed back to
+  you through a root-owned 📮 outbox delivered by a service running as you.
+- **Secrets hygiene.** Repository passwords, cloud keys and logins in repository addresses never appear on a
+  command line (`ps`, sudo's log): they go through files, environment or stdin. The activity log and the debug
+  report are redacted; config backups can leave every secret out.
+- **Multi-destination backups.** One job, several repositories (local + cloud), with "copy" mode so the cloud
+  copy is made from the local one; restores prefer the destination you choose. Retention preview shows what a
+  policy would delete before you apply it.
+- **Proving backups work.** Scheduled repository checks (`--read-data-subset`), restore drills that restore random
+  files and compare them with the live ones, and a full **recovery rehearsal**: a throw-away VM restored from your
+  real backups, with your containers' databases loaded back in, checked and reported.
+- **Wrong-drive and wipe-out protection.** `.sync` markers on both sides of every sync and breadcrumb ids on backup
+  drives catch an unmounted or swapped drive before a mirror deletes everything; two-way syncs keep a baseline
+  and stop on mass deletions; syncs that would loop through a mount are refused.
+- **Application-aware backups.** Pre-backup steps dump PostgreSQL / MySQL / MariaDB / MongoDB / Redis containers and
+  SQLite files consistently, pause or freeze services, wake a sleeping NAS (Wake-on-LAN) and put it back to sleep.
+- **Snapshots and replication.** ZFS and Btrfs snapshot schedules with exact-prefix retention, and
+  incremental `zfs send` / `btrfs send` replication to another host, with a dedicated SSH key and a narrow sudo
+  rule on the receiving side.
+- **Real-time sync.** `inotifywait` watchers with settle delays for local folders, polling for remotes, a shared
+  limit on parallel transfers, and live progress.
+- **Verified updates and modules.** Optional pages (practice lab, WireGuard, Docker, Podman) are downloaded as
+  modules pinned by SHA-256 and run only if the fingerprint matches; the self-updater checks what it downloads
+  before swapping the one-file script.
+- **One file, many pieces.** `backupmanager.py` is a single file you can copy to a rescue machine and run; it's
+  built from ~85 source slices in `src/`, with 200+ headless tests (every page and button), a demo mode, and CI.
+
+<details>
+<summary><b>Full feature list</b> (every page, in detail)</summary>
+
 
 **Rclone**
 - **Remotes:** launch `rclone config`, see where each remote is used, remove a remote together with
@@ -183,6 +268,8 @@ previous file as `backupmanager.py.bak-<version>`.
 
 **Throughout:** each page checks the tools it needs. A flashing indicator in the top bar shows
 anything missing and installs it the right way for your distro (see Supported distributions).
+
+</details>
 
 ## You never depend on backupmanager
 
@@ -376,6 +463,15 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 ## Changelog
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
+
+### 2026.12.10.112
+- **A new front page.** It starts with what backupmanager is and what it can do for you, in plain words, one line
+  per area with an everyday example, and how it keeps your data safe. A section for the technically inclined
+  follows, showing what it adds on top of the tools it drives. The detailed feature list is still there, folded
+  under "Full feature list".
+- **Why:** the page opened with rclone read-ahead sizes, which lost most people in the first screen. Someone
+  deciding whether to trust a backup tool needs to know what it does and how it protects them first; the detail
+  is one click away.
 
 ### 2026.12.10.111
 Eleventh review, step 6: tests and CI.

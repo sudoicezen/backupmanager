@@ -1240,6 +1240,10 @@ def test_two_way_sync_with_an_empty_side(tmp_path):
     real = shutil.which("rclone", path="/usr/bin:/usr/local/bin:/snap/bin")
     if not real:
         pytest.skip("rclone isn't installed here")
+    import re
+    ver = re.search(r"v(\d+)\.(\d+)", subprocess.run([real, "version"], capture_output=True, text=True).stdout)
+    if not ver or (int(ver.group(1)), int(ver.group(2))) < (1, 66):
+        pytest.skip("two-way sync needs rclone 1.66+ (the app warns about older ones)")
     a, b = tmp_path / "a", tmp_path / "b"
     a.mkdir()
     b.mkdir()

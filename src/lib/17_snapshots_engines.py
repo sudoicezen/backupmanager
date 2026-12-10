@@ -282,6 +282,13 @@ RUN_LOG="$LOG_DIR/{slug}-$(date +%Y-%m-%d_%H-%M-%S).log"
 log_line() {{
     echo "$(date): $1" | tee -a "$RUN_LOG"
 }}
+{NET_MOUNTS_BASH}
+net_mount_note() {{   # net_mount_note → the network / cloud mounts left out, said in the log
+    local M
+    while IFS= read -r M; do
+        [[ -n "$M" ]] && log_line "Left out (a network / cloud mount, not this computer's files): $M" && printf '%s\\n' "$M"
+    done < <(bm_net_mounts "${{SOURCE_DIRS[@]}}")
+}}
 
 json_escape() {{
     if command -v python3 >/dev/null 2>&1; then
@@ -517,7 +524,9 @@ repo_ready() {{
 }}
 
 backup_current() {{
-    borg create --stats --compression zstd,6 --exclude-caches \\
+    local NETX=() M
+    while IFS= read -r M; do NETX+=(--exclude "pp:$M"); done < <(net_mount_note)
+    borg create --stats --compression zstd,6 --exclude-caches "${{NETX[@]}}" \\
         --exclude "*/.sync" --exclude "*/{CRUMB_NAME}" \\
 {exclude_flags}        "$BORG_REPO::$PREFIX-{{now:%Y-%m-%dT%H:%M:%S}}" "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
     local RC=$?
@@ -600,12 +609,29 @@ repo_ready() {{
 }}
 
 backup_current() {{
-    local S
+    local S M R OLD NOW
+    local -a NETS=()
+    mapfile -t NETS < <(net_mount_note)
     for S in "${{SOURCE_DIRS[@]}}"; do   # Kopia keeps a policy and snapshot history per folder
         kopia policy set "$S" --keep-latest 1 --keep-hourly 0 \\
             --keep-daily {int(job.get('keep_daily', 7))} --keep-weekly {int(job.get('keep_weekly', 4))} \\
-            --keep-monthly {int(job.get('keep_monthly', 6))} --keep-annual 0 --clear-ignore >>"$RUN_LOG" 2>&1
-        kopia policy set "$S" {ignore_flags} >>"$RUN_LOG" 2>&1
+            --keep-monthly {int(job.get('keep_monthly', 6))} --keep-annual 0 \\
+            --compression={job.get('kopia_compression') or 'zstd'} >>"$RUN_LOG" 2>&1
+        # ignore rules: only the ones this job added are changed (rules you set yourself in kopia stay); one
+        # taken out of the job is removed again, so nothing stays left out by mistake
+        OLD="$LOG_DIR/.{slug}.kopia-ignores.$(printf '%s' "$S" | md5sum | cut -c1-12)"
+        NOW=$(mktemp)
+        {{ printf '%s\\n' {" ".join(chr(34) + _bash_dq(ex) + chr(34) for ex in excludes) or "''"}
+           for M in "${{NETS[@]}}"; do R="${{M#"${{S%/}}"}}"; [[ "$R" != "$M" ]] && printf '%s\\n' "$R"; done
+        }} | sed '/^$/d' | sort -u > "$NOW"
+        if [[ -f "$OLD" ]]; then
+            while IFS= read -r R; do kopia policy set "$S" --remove-ignore "$R" >>"$RUN_LOG" 2>&1; done \\
+                < <(comm -23 "$OLD" "$NOW")
+        else
+            kopia policy set "$S" --clear-ignore >>"$RUN_LOG" 2>&1   # (first run since .113: the old rules were all ours)
+        fi
+        while IFS= read -r R; do kopia policy set "$S" --add-ignore "$R" >>"$RUN_LOG" 2>&1; done < "$NOW"
+        mv -f -- "$NOW" "$OLD"
     done
     kopia snapshot create "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
 }}
@@ -738,6 +764,10 @@ else
     for S in "${{SOURCE_DIRS[@]}}"; do R="${{S%/}}"; TAR_ARGS+=(--exclude="${{R#/}}/.sync" --exclude="${{R#/}}/{CRUMB_NAME}"); done
     for S in "${{SOURCE_DIRS[@]}}"; do R="${{S%/}}"; TAR_ARGS+=("${{R#/}}"); done
 fi
+NETX=()
+TAR_BASE=$([[ "${{TAR_ARGS[1]}}" == / ]] && echo "" || echo "${{TAR_ARGS[1]%/}}")
+while IFS= read -r M; do R="${{M#"$TAR_BASE"}}"; NETX+=(--exclude="${{R#/}}"); done < <(net_mount_note)
+TAR_ARGS=("${{TAR_ARGS[@]:0:2}}" --exclude-caches --no-wildcards "${{NETX[@]}}" --wildcards "${{TAR_ARGS[@]:2}}")
 
 # The first destination gets the archive written straight there (no big local temp copy); every other
 # destination gets a copy of that file — the folders are packed, compressed and encrypted only once.

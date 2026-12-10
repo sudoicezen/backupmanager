@@ -4736,3 +4736,37 @@ def test_review11_step4_review_fixes():
     assert BM.wg_via_tunnel("10.8.0.3", t) and not BM.wg_via_tunnel("203.0.113.9", t)
     assert not BM.wg_ssh_cut_off({"mode": "full"}, "10.8.0.3", t)
     assert BM.wg_ssh_cut_off({"mode": "full"}, "203.0.113.9", t)
+
+
+def test_data_safety_net_mounts_and_kopia(tmp_path, monkeypatch):
+    """Data safety: network / cloud mounts inside the folders being backed up are left out at run time (a fake
+    findmnt here; real rclone FUSE mounts were checked by hand); restic skips caches; Kopia only changes the ignore
+    rules it added itself and turns compression on."""
+    import os
+    import subprocess
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "findmnt").write_text("#!/bin/sh\nprintf '%s\\n' '/' 'ext4' | paste - - -d' ' ; "
+                                     "echo '/data/src/cloud fuse.rclone'; echo '/data/src/disk2 ext4'; "
+                                     "echo '/data/src/my\\x20share cifs'; echo '/data/other nfs4'\n")
+    (bin_dir / "findmnt").chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    out = subprocess.run(["bash", "-c", BM.NET_MOUNTS_BASH + '\nbm_net_mounts "$@"', "x", "/data/src"],
+                         capture_output=True, text=True, env=env).stdout.splitlines()
+    assert out == ["/data/src/cloud", "/data/src/my share"], out   # (local disk kept; outside folders ignored)
+    BM.RESTIC_SECRETS_DIR.mkdir(parents=True, exist_ok=True)
+    pw = BM.RESTIC_SECRETS_DIR / "nm.pass"
+    pw.write_text("x\n")
+    job = {"name": "nm", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": str(tmp_path / "r"),
+           "password_file": str(pw)}
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
+    t = (BM.SCRIPTS_DIR / "restic-backup-nm.sh").read_text()
+    assert "--exclude-caches" in t and "bm_net_mounts" in t and subprocess.run(["bash", "-n", "-c", t]).returncode == 0
+    for kind in ("borg", "kopia", "tar"):
+        j = {"name": f"nm{kind}", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": str(tmp_path / kind),
+             "password_file": str(pw), "engine": kind, "excludes": "*.tmp, build"}
+        ok, msg = BM.generate_engine_backup_files(j, {"backup_jobs": [j]})
+        s = (BM.SCRIPTS_DIR / f"{kind}-backup-nm{kind}.sh").read_text()
+        assert ok and "net_mount_note" in s and subprocess.run(["bash", "-n", "-c", s]).returncode == 0, kind
+    k = (BM.SCRIPTS_DIR / "kopia-backup-nmkopia.sh").read_text()
+    assert "--compression=zstd" in k and "--remove-ignore" in k and k.count("--clear-ignore") == 1

@@ -55,6 +55,29 @@ def restic_repos(job: dict) -> list[dict]:
     return [main] + [r for r in job.get("extra_repos", []) if r.get("repo")]
 
 
+# Network and cloud mounts inside the folders being backed up are left out at run time: an rclone / sshfs / NFS /
+# SMB mount under ~/ would otherwise make every backup download (and store) that whole remote drive. Local disks
+# mounted there are kept. A folder that IS such a mount (you chose to back it up) is backed up as asked.
+NET_MOUNTS_BASH = r"""
+bm_net_mounts() {   # bm_net_mounts FOLDER… → network / cloud mounts inside them, one per line
+    local S M T
+    command -v findmnt >/dev/null 2>&1 || return 0
+    findmnt -rn -o TARGET,FSTYPE 2>/dev/null | while read -r M T; do
+        M=$(printf '%b' "$M")   # (findmnt -r writes a space as \x20)
+        case "$T" in
+            fuse.rclone|fuse.sshfs|fuse.s3fs|fuse.gcsfuse|fuse.goofys|fuse.davfs|davfs|nfs|nfs4|cifs|smb3|\
+            fuse.glusterfs|glusterfs|ceph|fuse.ceph|9p|fuse.onedriver|fuse.mega*|fuse.google-drive-ocamlfuse) ;;
+            *) continue ;;
+        esac
+        for S in "$@"; do
+            S="${S%/}"
+            [[ "$M" == "$S"/* ]] && printf '%s\n' "$M"
+        done
+    done | sort -u
+}
+"""
+
+
 def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     if all(r.get("disabled") for r in restic_repos(job)):
         # every destination switched off (left over from removing / splitting off the last one that was on): nothing
@@ -142,6 +165,7 @@ bm_hide_pw() {{ sed -E 's#(://[^/:@ ]+):([^/ ]+|([^/@ 0-9]|[0-9]+[^/@ 0-9])[^/@"
 log_line() {{
     echo "$(date): $1" | bm_hide_pw | tee -a "$RUN_LOG"
 }}
+{NET_MOUNTS_BASH}
 
 json_escape() {{
     if command -v python3 >/dev/null 2>&1; then
@@ -346,8 +370,14 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         fi
     else
         log_line "Starting Restic backup ($((i + 1))/${{#REPOS[@]}}): $SOURCE_DIR -> $RESTIC_REPOSITORY"
+        NETX=()
+        while IFS= read -r M; do
+            [[ -n "$M" ]] || continue
+            log_line "Left out (a network / cloud mount, not this computer's files): $M"
+            NETX+=(--exclude "$(printf '%s' "$M" | sed 's/[][*?\\]/\\\\&/g')")
+        done < <(bm_net_mounts "${{SOURCE_DIRS[@]}}")
         restic backup "${{SOURCE_DIRS[@]}}" \\
-            --exclude ".sync" --exclude "{CRUMB_NAME}" \\
+            --exclude ".sync" --exclude "{CRUMB_NAME}" --exclude-caches "${{NETX[@]}}" \\
 {exclude_flags}            --tag "backupmanager" \\
             --tag "${{REPO_TAGS[$i]:-{slug}}}" >>"$RUN_LOG" 2>&1
     fi

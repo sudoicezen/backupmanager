@@ -464,6 +464,26 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.113
+Data safety, part 1: what backups take along.
+- **Cloud drives and network shares inside your folders are left out.** An rclone, sshfs, NFS or SMB mount inside a
+  folder you back up (say `~/mounts/cloud` inside your home) used to make every restic, Borg, Kopia or tar backup
+  download and store that whole remote drive. The scripts now find such mounts when they run, leave them out, and
+  say so in the log. Disks mounted there stay included. A folder that is itself such a mount, which you chose to
+  back up, is backed up as asked.
+- **Cache folders are skipped by restic and tar too** (Borg already did this): only folders that mark themselves as
+  caches (a `CACHEDIR.TAG` file, as browsers and build tools write).
+- **Kopia:**
+  - Your backups are now compressed (zstd); before, they were stored uncompressed.
+  - Ignore rules you set yourself in Kopia are kept. Before, every run wiped them and put the job's own back. Now
+    only the rules this job added are changed, and one you take out of the job is removed again.
+- **Why these directions:**
+  - *Leave out network mounts at run time, not `--one-file-system`.* Turning that on would have silently skipped a
+    separate `/home` disk when backing up `/`, a data-loss trap of its own. Detecting at run time also catches
+    mounts made after the job was saved.
+  - *Kopia tracks the rules it added*, rather than simply no longer wiping them: otherwise an exclude you removed
+    from the job would stay in Kopia and silently keep those files out of every backup.
+
 ### 2026.12.10.112
 - **A new front page.** It starts with what backupmanager is and what it can do for you, in plain words, one line
   per area with an everyday example, and how it keeps your data safe. A section for the technically inclined

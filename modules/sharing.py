@@ -18,6 +18,28 @@ def selinux_enforcing() -> bool:
     return out.strip() == "Enforcing"
 
 
+def share_path_problem(path: str) -> str | None:
+    """A folder that can't be written into Samba's / NFS's config as it is: a line break would add settings of its own
+    (run as root), a double quote would end the NFS path early."""
+    if re.search(r'[\x00-\x1f\x7f"]', path or ""):
+        return "That folder's name has a line break, a control character or a double quote — rename it to share it."
+    return None
+
+
+def share_exposes_secrets(path: str) -> str | None:
+    """Anonymous access / "readable by everyone" on a folder holding your keys and passwords: ~/.ssh, backupmanager's
+    settings, rclone's config. Anyone could read them — and ssh refuses private keys others can read (SSH backups
+    would stop)."""
+    p = os.path.realpath(os.path.expanduser(path))
+    home = os.path.realpath(str(HOME))
+    if p == "/home" or p == home or home.startswith(p.rstrip("/") + "/"):
+        return f"it holds your home folder ({home}) — your SSH keys and saved passwords are in it"
+    for sub in (".ssh", ".config/backupmanager", ".config/rclone", ".gnupg"):
+        if os.path.exists(os.path.join(p, sub)):
+            return f"it holds {sub} (keys or saved passwords)"
+    return None
+
+
 def _ini_safe(s: str) -> str:
     return re.sub(r"[\[\]\n\r]", "", s).strip()
 
@@ -25,7 +47,7 @@ def _ini_safe(s: str) -> str:
 def smb_share_section(sh: dict) -> str:
     lines = [f"[{_ini_safe(sh['name'])}]",
              f"   # managed by backupmanager — edit it there",
-             f"   path = {sh['path']}"]
+             f"   path = {re.sub(r'[\x00-\x1f\x7f]', '', sh['path'])}"]   # (never a line of its own)
     if sh.get("comment"):
         lines.append(f"   comment = {_ini_safe(sh['comment'])}")
     anon_ro = bool(sh.get("anon_ro")) and not sh.get("guest")
@@ -112,7 +134,8 @@ def nfs_export_line(ex: dict) -> str:
     elif ex.get("squash") == "anon_ro":
         opts[0] = "ro"  # anonymous read-only is read-only whatever the checkbox says
         opts += ["all_squash", "anonuid=65534", "anongid=65534"]
-    path = ex["path"] if " " not in ex["path"] else f'"{ex["path"]}"'
+    raw = re.sub(r'[\x00-\x1f\x7f"]', "", ex["path"])      # (never a line or an option of its own)
+    path = raw if " " not in raw else f'"{raw}"'
     clients = ex.get("clients") or "*"
     return f"{path}\t" + " ".join(f"{c}({','.join(opts)})" for c in clients.split())
 
@@ -353,6 +376,14 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                 return "Choose exactly one folder."
             if v["path"][0] in ("/", "/etc", "/root", "/boot", "/usr", "/var"):
                 return "Don't share a system folder."
+            bad = share_path_problem(v["path"][0])
+            if bad:
+                return bad
+            if v.get("anon") in ("ro", "rw"):
+                why = share_exposes_secrets(v["path"][0])
+                if why:
+                    return (f"Not anonymously: {why}. Anyone on the network could read them (and ssh stops using a "
+                            "key others can read). Share a folder inside it instead, or keep access to named users.")
             name = v["name"] or os.path.basename(v["path"][0])
             if not re.match(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$", name):
                 return "Share names use letters, digits, spaces, _ . - (max 80)."
@@ -465,7 +496,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             steps.append(["sudo", "restorecon", str(SMB_CONF), str(SMB_SHARES_CONF)])
         if new_share and label_se:
             steps += selinux_label_steps(new_share["path"], "samba_share_t")
-        if new_share and chmod and (new_share.get("guest") or new_share.get("anon_ro")):
+        if new_share and chmod and (new_share.get("guest") or new_share.get("anon_ro")) and \
+                not share_exposes_secrets(new_share["path"]):    # (never over your keys and saved passwords)
             steps.append(["sudo", "chmod", "-R", "o+rX", new_share["path"]])
         if new_share and open_fw:
             # one rule per allowed network (only networks: a name or '*' would mean opening it to everyone)
@@ -717,6 +749,15 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                 return "Choose exactly one folder."
             if v["path"][0] in ("/", "/etc", "/root", "/boot", "/usr", "/var"):
                 return "Don't export a system folder."
+            bad = share_path_problem(v["path"][0])
+            if bad:
+                return bad
+            wide = any(c.split("(")[0] in ("*", "0.0.0.0/0", "::/0") or "*" in c.split("(")[0] or
+                       re.search(r"/(\d+)$", c.split("(")[0]) and int(re.search(r"/(\d+)$", c.split("(")[0]).group(1)) < 24
+                       for c in v["clients"].split())
+            if wide and share_exposes_secrets(v["path"][0]):
+                return (f"Not to a whole network: {share_exposes_secrets(v['path'][0])}. Name the machines that may "
+                        "connect, or export a folder inside it.")
             if v["path"][0] in others:
                 return "That folder is already exported."
             if not v["clients"].strip():

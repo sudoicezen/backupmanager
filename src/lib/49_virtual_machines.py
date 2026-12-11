@@ -15,6 +15,7 @@ def vm_inventory(uri: str = VM_URI) -> list[dict]:
     for name in [x for x in out.split() if x]:
         _rc, state = _run_quiet(["virsh", "-c", uri, "domstate", name], timeout=15)
         rc2, bl = _run_quiet(["virsh", "-c", uri, "domblklist", name, "--details"], timeout=20)
+        bases = vm_backing_files(uri, name)
         disks = []
         for line in bl.splitlines()[2:] if rc2 == 0 else []:
             f = line.split()
@@ -24,9 +25,36 @@ def vm_inventory(uri: str = VM_URI) -> list[dict]:
                 except OSError:
                     size = 34_359_738_368 if DEMO else None
                 disks.append({"path": f[3], "type": f[0], "target": f[2], "size": size,
-                              "readable": DEMO or os.access(f[3], os.R_OK)})
+                              "readable": DEMO or os.access(f[3], os.R_OK),
+                              "backing": bases.get(f[2], [])})
         vms.append({"name": name, "state": state.strip() or "?", "disks": disks, "uri": uri})
     return vms
+
+
+def vm_backing_files(uri: str, name: str) -> dict[str, list[str]]:
+    """{disk target: the base images it's layered on} — a qcow2 overlay (an external snapshot, a VM made from a cloud
+    image): a backup without them can't start the VM again. From libvirt's own description of the VM (one call, and
+    it works for system VMs whose image files only root can read)."""
+    import xml.etree.ElementTree as ET
+    rc, out = _run_quiet(["virsh", "-c", uri, "dumpxml", name], timeout=20)
+    if rc != 0:
+        return {}
+    try:
+        root = ET.fromstring(out)
+    except ET.ParseError:
+        return {}
+    res: dict[str, list[str]] = {}
+    for disk in root.iter("disk"):
+        tgt = disk.find("target")
+        files, bs = [], disk.find("backingStore")
+        while bs is not None:
+            src = bs.find("source")
+            if src is not None and src.get("file"):
+                files.append(src.get("file"))
+            bs = bs.find("backingStore")
+        if tgt is not None and files:
+            res[tgt.get("dev", "")] = files
+    return res
 
 
 def _vm_inside(p: str, folders: list[str]) -> bool:
@@ -58,6 +86,13 @@ def vm_status(state: dict, vm: dict) -> tuple[str, str, list[dict]]:
     full = [p for p in prot if all(_vm_inside(d["path"], p["folders"]) for d in disks)]
     if not full:
         return "⚠️", "frozen during the backup, but its disk files aren't in the job's folders", prot
+    bases = [b for d in disks for b in d.get("backing") or []]
+    whole = [p for p in full if all(_vm_inside(b, p["folders"]) for b in bases)]
+    if not whole:
+        return "⚠️", ("its disk is layered on a base image outside the job's folders (" +
+                      ", ".join(b for b in bases if not any(_vm_inside(b, p["folders"]) for p in full))[:120] +
+                      ") — without it a restored VM won't start"), prot
+    full = whole
     if not any(p["kind"] == "backrest" for p in full) and any(not d["readable"] for d in disks):
         return "⚠️", "the job runs as you and can't read the disk files (only root can)", prot
     return "✅", ", ".join(job_title(p["kind"], p["job"]) for p in full), prot

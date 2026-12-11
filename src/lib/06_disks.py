@@ -258,6 +258,18 @@ def device_guard(dev: dict, devices: list[dict], protected: dict[str, str]) -> t
         mps = [m for m in (by_path.get(k) or {}).get("mounts", []) if m]
         if mps:
             return f"{k} is in use ({', '.join(mps)}). Unmount it first (fstab page → ⏏ Unmount).", None
+    # one filesystem over several disks (Btrfs RAID): only one of them shows as mounted, the others are just as busy
+    for k in family:
+        d = by_path.get(k) or {}
+        if d.get("uuid") and d.get("fstype") == "btrfs":   # (not a cloned disk or two sticks from one ISO: same id, apart)
+            twin = next((x for x in devices if x["path"] != k and x.get("uuid") == d["uuid"]
+                         and x.get("fstype") == "btrfs" and x.get("mounts")), None)
+            sysd = Path("/sys/fs/btrfs") / d["uuid"] / "devices"
+            if twin and sysd.is_dir() and not (sysd / os.path.basename(os.path.realpath(k))).exists():
+                twin = None              # (the kernel says it isn't one of that mounted filesystem's disks)
+            if twin:
+                return (f"{k} is part of the {d['fstype']} filesystem mounted at {', '.join(twin['mounts'])} (with "
+                        f"{twin['path']}). Unmount it first (fstab page → ⏏ Unmount).", None)
     return member_guard(dev, family, by_path)
 
 

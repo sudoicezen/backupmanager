@@ -649,6 +649,9 @@ ROOT_DIR_GUARD_BASH = r"""bm_enter_root_dir() {   # bm_enter_root_dir DIR MODE: 
 
 
 def generate_snapshot_job(job: dict) -> tuple[bool, str]:
+    bad = root_job_problem(job)   # (root's script that deletes snapshots is written from it)
+    if bad:
+        return False, f"Snapshot schedule {job.get('name')!r} not written: {bad}."
     if job.get("fs") == "btrfs" and job.get("dest_dir"):
         # its runs work only in a folder only root can change: said now, not by a schedule that quietly stops
         try:

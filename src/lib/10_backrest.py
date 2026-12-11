@@ -408,7 +408,7 @@ use_dest() {{   # the repository, password and settings of destination N
 notify() {{   # notify TITLE COLOR [DETAIL]: your backupmanager sends it on (📮 outbox — nothing of yours runs as root)
     local C=""
     case "$2" in 3066993) C=ok ;; 15158332) C=fail ;; esac
-    bm_outbox "$1 - restic plan {job['name']} on $(hostname)" "$2" "${{3:-}}" "$C"
+    bm_outbox "$1 - restic plan {_bash_dq(job['name'])} on $(hostname)" "$2" "${{3:-}}" "$C"
 }}
 notify_discord() {{ notify "$@"; }}   # used by the pre-backup steps
 repo_show() {{   # the repository without a password in it (rest:https://user:pw@host/x → rest:https://host/x)
@@ -447,7 +447,7 @@ LOG={q(str(BR_LOG_DIR))}/{base}-$(date +%Y-%m-%d_%H-%M-%S).log
 RUN_LOG="$LOG"
 exec > >(tee -a "$LOG") 2>&1
 DRY=""; [ "$1" = "--dry-run" ] && DRY="--dry-run"
-echo "=== $(date) - backing up {where} (Backrest plan {job['plan_id']}) ==="
+echo "=== $(date) - backing up {_bash_dq(where)} (Backrest plan {_bash_dq(job['plan_id'])}) ==="
 {pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh'))).replace('log_line "', 'echo "$(date): ')}
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
 FAILED=0; WARNED=0
@@ -609,6 +609,26 @@ def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
 
 
 def _install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
+    # (root's files are named after it, and its script is written from it: a name with ../ or a line break would
+    # write elsewhere or add lines — your settings file is yours, anything running as you could change it)
+    plans = [job] + list(job.get("merged_plans") or [])
+    for d in plans:
+        if not SAFE_ID_RE.fullmatch(str(d.get("name") or d.get("plan_id") or "")) or \
+                not SAFE_ID_RE.fullmatch(str(d.get("plan_id", ""))):
+            return False, (f"Backrest plan {d.get('name')!r} not written: its name / plan id can only have letters, "
+                           "digits and . _ -")
+    bad = root_job_problem(job) or next((f"the environment name {k!r} isn't a plain variable name"
+                                         for d in plans for k in (d.get("env") or {})
+                                         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))), None)
+    if bad:
+        return False, f"Backrest plan {job.get('name')!r} not written: {bad}."
+    bad = root_text_problem(**{f"folder {i + 1}": p for d in plans for i, p in enumerate(d.get("paths") or [])})
+    if bad:
+        return False, f"Backrest plan {job.get('name')!r} not written: {bad}."
+    return __install_br_job(job, password)
+
+
+def __install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     for d in job.get("merged_plans") or []:
         br_remove_side_units(d)
     base = br_unit_base(job)

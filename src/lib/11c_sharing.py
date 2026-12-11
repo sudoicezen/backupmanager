@@ -10,6 +10,28 @@ def selinux_enforcing() -> bool:
     return out.strip() == "Enforcing"
 
 
+def share_path_problem(path: str) -> str | None:
+    """A folder that can't be written into Samba's / NFS's config as it is: a line break would add settings of its own
+    (run as root), a double quote would end the NFS path early."""
+    if re.search(r'[\x00-\x1f\x7f"]', path or ""):
+        return "That folder's name has a line break, a control character or a double quote — rename it to share it."
+    return None
+
+
+def share_exposes_secrets(path: str) -> str | None:
+    """Anonymous access / "readable by everyone" on a folder holding your keys and passwords: ~/.ssh, backupmanager's
+    settings, rclone's config. Anyone could read them — and ssh refuses private keys others can read (SSH backups
+    would stop)."""
+    p = os.path.realpath(os.path.expanduser(path))
+    home = os.path.realpath(str(HOME))
+    if p == "/home" or p == home or home.startswith(p.rstrip("/") + "/"):
+        return f"it holds your home folder ({home}) — your SSH keys and saved passwords are in it"
+    for sub in (".ssh", ".config/backupmanager", ".config/rclone", ".gnupg"):
+        if os.path.exists(os.path.join(p, sub)):
+            return f"it holds {sub} (keys or saved passwords)"
+    return None
+
+
 def _ini_safe(s: str) -> str:
     return re.sub(r"[\[\]\n\r]", "", s).strip()
 
@@ -17,7 +39,7 @@ def _ini_safe(s: str) -> str:
 def smb_share_section(sh: dict) -> str:
     lines = [f"[{_ini_safe(sh['name'])}]",
              f"   # managed by backupmanager — edit it there",
-             f"   path = {sh['path']}"]
+             f"   path = {re.sub(r'[\x00-\x1f\x7f]', '', sh['path'])}"]   # (never a line of its own)
     if sh.get("comment"):
         lines.append(f"   comment = {_ini_safe(sh['comment'])}")
     anon_ro = bool(sh.get("anon_ro")) and not sh.get("guest")
@@ -104,7 +126,8 @@ def nfs_export_line(ex: dict) -> str:
     elif ex.get("squash") == "anon_ro":
         opts[0] = "ro"  # anonymous read-only is read-only whatever the checkbox says
         opts += ["all_squash", "anonuid=65534", "anongid=65534"]
-    path = ex["path"] if " " not in ex["path"] else f'"{ex["path"]}"'
+    raw = re.sub(r'[\x00-\x1f\x7f"]', "", ex["path"])      # (never a line or an option of its own)
+    path = raw if " " not in raw else f'"{raw}"'
     clients = ex.get("clients") or "*"
     return f"{path}\t" + " ".join(f"{c}({','.join(opts)})" for c in clients.split())
 

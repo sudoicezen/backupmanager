@@ -24,7 +24,9 @@ SSH_DIR = HOME / ".ssh"
 # Format 3 (2026.12.10.155): …and hold "everything deleted on one side" for you to decide.
 # Format 4 (2026.12.10.157): the audit's script fixes (alerts that went missing, links, stale locks, tar .partial,
 # held deletions for mirrors and two-way, the watcher, rsync --partial-dir).
-SETTINGS_FORMAT = 4
+# Format 5 (2026.12.10.158): pre-step commands logged quoted (part of one could run again, as root); replication
+# scripts only from safe host / user names.
+SETTINGS_FORMAT = 5
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

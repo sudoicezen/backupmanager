@@ -134,7 +134,30 @@
                 return f"Type {short} exactly to confirm."
             return validate_extra(v) if validate_extra else None
 
-        self.push_screen(FormModal(title, fields, button, "error", validate), lambda v: go(v) if v else None)
+        self.push_screen(FormModal(title, fields, button, "error", validate),
+                         lambda v: (go(v) if self._disk_still_same(d) else None) if v else None)
+
+    def _disk_still_same(self, d: dict) -> bool:
+        """Right before a disk tool changes anything: the disks are read again — is the kernel name still the SAME
+        drive (a USB drive re-plugged while the form was open can get another one's name) and still not in use?
+        Said and refused otherwise: nothing is done."""
+        rows, _e = list_block_devices()
+        now = next((x for x in rows if x["path"] == d["path"]), None)
+        why = None
+        if not now:
+            why = f"{d['path']} isn't there any more."
+        elif now["stable"] != d["stable"] or now["size"] != d["size"]:
+            why = (f"{d['path']} is a different drive now ({now['stable']}, {human_size(now['size'])}) — was it "
+                   "unplugged and another one plugged in?")
+        else:
+            block, _w = device_guard(now, rows, protected_devices())
+            if block:
+                why = block
+        if why:
+            self._show_text("Nothing was done", why + "\n\nOpen the action again to pick the drive afresh.")
+            self.refresh_disks_page()
+            return False
+        return True
 
     def _fs_options(self) -> list[tuple[str, str]]:
         return [(lbl, t) for lbl, t, _ in MKFS_TYPES]
@@ -627,13 +650,16 @@
              "label": "Read the whole drive back afterwards to prove it's all zeros (takes as long again)"},
             {"kind": "checkbox", "id": "sure", "value": False,
              "label": f"I understand every file on {d['stable']} ({short}) will be destroyed forever"},
+            {"kind": "input", "id": "confirm", "label": f"Type {short} to confirm:", "value": ""},
         ]
 
         def validate(v: dict) -> str | None:
-            return None if v.get("sure") else "Tick the box to confirm you understand."
+            if not v.get("sure"):
+                return "Tick the box to confirm you understand."
+            return None if v.get("confirm", "").strip() == short else f"Type {short} exactly to confirm."
 
         def go(v: dict | None) -> None:
-            if not v:
+            if not v or not self._disk_still_same(d):
                 return
             dev = d["path"]
             steps = [["sudo", "wipefs", "-a", dev]]

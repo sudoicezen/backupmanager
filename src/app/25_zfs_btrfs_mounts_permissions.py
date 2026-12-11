@@ -124,7 +124,7 @@
             return None
 
         def go(v: dict | None) -> None:
-            if not v or not self._prime_sudo():
+            if not v or not all(self._disk_still_same(x) for x in picked(v)) or not self._prime_sudo():
                 return
             devs = picked(v)
             n = len(devs)

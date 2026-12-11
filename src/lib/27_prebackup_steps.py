@@ -343,7 +343,7 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
         [x for x in steps if x["type"] not in ("quiesce", "wake", "vm")] + \
         [x for x in steps if x["type"] == "quiesce"] + [x for x in steps if x["type"] == "vm"]
     for i, st in enumerate(ordered, 1):
-        lines.append(f"# step {i}: {st.get('label', st['type'])}")
+        lines.append(f"# step {i}: " + re.sub(r"[\x00-\x1f\x7f]", " ", str(st.get('label', st['type']))))
         if st["type"] in ("postgres", "mysql"):
             c = st["container"]
             out = st["folder"]
@@ -367,12 +367,12 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
             lines += [
                 f"OUT={q(out)}; bm_mkdir \"$OUT\"",
                 f"F=\"$OUT/{prefix}-$(date +%Y-%m-%d_%H%M%S).sql.gz\"",
-                f"echo \"$(date): dumping {st['type']} in container {c} → $F\"",
+                f"echo \"$(date): dumping {st['type']} in container {_bash_dq(c)} → $F\"",
                 f"if {dump} | gzip | bm_put \"$OUT\" \"$F.part\" && [ -s \"$F.part\" ]; then",
                 "    bm_in \"$OUT\" mv -- \"$F.part\" \"$F\"; echo \"    ok ($(du -h \"$F\" | cut -f1))\"",
                 f"    bm_keep \"$OUT\" {q(prefix + '-')} .sql.gz {keep}",
                 "else",
-                f"    bm_in \"$OUT\" rm -f -- \"$F.part\"; echo \"    FAILED: database dump of {c}\"; FAIL=1",
+                f"    bm_in \"$OUT\" rm -f -- \"$F.part\"; echo \"    FAILED: database dump of {_bash_dq(c)}\"; FAIL=1",
                 "fi", ""]
         elif st["type"] == "quiesce":
             how, back = ("pause", "unpause") if st.get("mode") == "pause" else ("stop", "start")
@@ -380,11 +380,11 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
             for c in st.get("containers") or []:
                 lines += [
                     f"if [[ \"$({c_cli} inspect -f '{{{{.State.Running}}}} {{{{.State.Paused}}}}' {q(c)} 2>/dev/null)\" == \"true false\" ]]; then",
-                    f"    echo \"$(date): {'pausing' if how == 'pause' else 'stopping'} container {c} for a consistent copy\"",
+                    f"    echo \"$(date): {'pausing' if how == 'pause' else 'stopping'} container {_bash_dq(c)} for a consistent copy\"",
                     f"    if {c_cli} {how} {'-t 60 ' if how == 'stop' else ''}{q(c)} >/dev/null; then echo {q(back + ' ' + c_cli + ' ' + c)} >> \"$RESUME\"",
-                    f"    else echo \"    FAILED: couldn't {how} {c}\"; FAIL=1; fi",
+                    f"    else echo \"    FAILED: couldn't {how} {_bash_dq(c)}\"; FAIL=1; fi",
                     "else",
-                    f"    echo \"$(date): container {c} isn't running — left as it is\"",
+                    f"    echo \"$(date): container {_bash_dq(c)} isn't running — left as it is\"",
                     "fi"]
             lines.append("")
         elif st["type"] in ("sqlite", "mongodb", "redis"):
@@ -432,22 +432,22 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
             after = st.get("sleep_after") or ""
             lines += [
                 f"if timeout 3 bash -c {q(f'</dev/tcp/{host}/{port}')} 2>/dev/null; then",
-                f"    echo \"$(date): {host} is awake\"",
+                f"    echo \"$(date): {_bash_dq(host)} is awake\"",
                 "else",
-                f"    echo \"$(date): waking {host} (Wake-on-LAN {st['mac']})\"",
+                f"    echo \"$(date): waking {_bash_dq(host)} (Wake-on-LAN {_bash_dq(st['mac'])})\"",
                 "    python3 -c 'import socket,sys; m=bytes.fromhex(sys.argv[1].replace(\":\",\"\").replace(\"-\",\"\")); "
                 "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); "
                 f"[s.sendto(b\"\\xff\"*6+m*16,(sys.argv[2],9)) for _ in range(3)]' {q(st['mac'])} {q(st.get('broadcast') or '255.255.255.255')}",
                 f"    for _i in $(seq 1 {max(1, wait // 5)}); do sleep 5; timeout 3 bash -c {q(f'</dev/tcp/{host}/{port}')} 2>/dev/null && break; done",
                 f"    if timeout 3 bash -c {q(f'</dev/tcp/{host}/{port}')} 2>/dev/null; then",
-                f"        echo \"    {host} is up\"; sleep 10"]
+                f"        echo \"    {_bash_dq(host)} is up\"; sleep 10"]
             if after:   # it was asleep: put it back to sleep when the backup is over (the backup script runs this)
                 lines += [f"        echo {q(after)} > \"${{BM_AFTER_FILE:-${{0%.pre.sh}}.after}}\""]
-            lines += [f"    else echo \"    FAILED: {host} didn't wake up within {wait}s\"; FAIL=1; fi", "fi", ""]
+            lines += [f"    else echo \"    FAILED: {_bash_dq(host)} didn't wake up within {wait}s\"; FAIL=1; fi", "fi", ""]
         elif st["type"] == "vm":
             lines += vm_step_bash(st) + [""]
         else:
-            lines += [f"echo \"$(date): running: {st['command'][:80]}\"",
+            lines += [f"echo \"$(date): running:\" {q(st['command'][:80])}",
                       f"bash -c {q(st['command'])} || {{ echo \"    FAILED (exit $?)\"; FAIL=1; }}", ""]
     if quiesce:   # ▶ Test the steps: nothing backs up, so start them again straight away
         lines += ['if [[ -n "${BM_PRESTEP_TEST:-}" ]]; then sleep 2; bm_resume_containers "$RESUME"; fi', ""]
@@ -478,32 +478,32 @@ def vm_step_bash(st: dict) -> list[str]:
     vm, uri, mode = st["vm"], st.get("uri") or "qemu:///system", st.get("mode", "snapshot")
     V = f"virsh -c {q(uri)}"
     out = st.get("folder") or ""
-    L = [f'echo "$(date): VM {vm}: making a consistent copy ({mode})"']
+    L = [f'echo "$(date): VM {_bash_dq(vm)}: making a consistent copy ({mode})"']
     if out:
         L += [f"bm_mkdir {q(out)} && {V} dumpxml {q(vm)} | bm_put {q(out)} {q(out + '/' + vm + '.xml')} || "
-              f"echo \"    WARNING: couldn't save {vm}'s definition\""]
+              f"echo \"    WARNING: couldn't save {_bash_dq(vm)}'s definition\""]
     L += [f'if [[ "$({V} domstate {q(vm)} 2>/dev/null)" != running ]]; then',
-          f'    echo "    {vm} isn\'t running — its disks are already still"']
+          f'    echo "    {_bash_dq(vm)} isn\'t running — its disks are already still"']
     if mode == "pause":
         L += [f"elif {V} suspend {q(vm)} >/dev/null; then",
               f"    printf '%s\\n' {q('-c bash ' + V + ' resume ' + q(vm))} >> \"$RESUME\"; echo \"    paused\"",
-              f'else echo "    FAILED: couldn\'t pause {vm}"; FAIL=1; fi']
+              f'else echo "    FAILED: couldn\'t pause {_bash_dq(vm)}"; FAIL=1; fi']
     elif mode == "shutdown":
         L += [f"elif {V} shutdown {q(vm)} >/dev/null; then",
               f'    for _i in $(seq 1 60); do [[ "$({V} domstate {q(vm)})" == "shut off" ]] && break; sleep 3; done',
               f'    if [[ "$({V} domstate {q(vm)})" == "shut off" ]]; then',
               f"        printf '%s\\n' {q('-c bash ' + V + ' start ' + q(vm))} >> \"$RESUME\"; echo \"    shut down\"",
-              f'    else echo "    FAILED: {vm} didn\'t shut down within 3 minutes"; FAIL=1; fi',
-              f'else echo "    FAILED: couldn\'t shut {vm} down"; FAIL=1; fi']
+              f'    else echo "    FAILED: {_bash_dq(vm)} didn\'t shut down within 3 minutes"; FAIL=1; fi',
+              f'else echo "    FAILED: couldn\'t shut {_bash_dq(vm)} down"; FAIL=1; fi']
     else:
         L += ["else",
               '    VMC="${RESUME%.resume}.vm-commit.sh"',
               f"    printf '%s' {q(VM_COMMIT_SH)} > \"$VMC\"",
               f'    AG=""; {V} qemu-agent-command {q(vm)} \'{{"execute":"guest-ping"}}\' >/dev/null 2>&1 && AG=--quiesce',
               f"    if {V} snapshot-create-as {q(vm)} bm-backup --disk-only --atomic --no-metadata $AG >/dev/null; then",
-              f"        printf '%s\\n' \"-c bash bash $VMC {q(uri)} {q(vm)}\" >> \"$RESUME\"",
+              f"        printf '%s\\n' \"-c bash bash $VMC \"{q(q(uri) + ' ' + q(vm))} >> \"$RESUME\"",
               '        echo "    disks frozen (live snapshot${AG:+, file systems quiesced by the guest agent})"',
-              f'    else echo "    FAILED: couldn\'t snapshot {vm} (qcow2 / raw file disks only)"; FAIL=1; fi',
+              f'    else echo "    FAILED: couldn\'t snapshot {_bash_dq(vm)} (qcow2 / raw file disks only)"; FAIL=1; fi',
               "fi"]
     return L
 

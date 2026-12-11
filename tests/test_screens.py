@@ -176,7 +176,7 @@ def test_fleet_summary_and_quiesce_script():
     assert s["grade"] == "❌" and len(s["bad"]) == 1 and len(s["stale"]) == 1
     sh = BM.pre_hook_script([{"type": "quiesce", "containers": ["db"], "mode": "stop"},
                              {"type": "command", "command": "true"}], "docker")
-    assert sh.index("running: true") < sh.index("stopping container db") and "bm_resume_containers" in sh
+    assert sh.index('running:" true') < sh.index("stopping container db") and "bm_resume_containers" in sh
 
 
 def test_exclude_advice_and_checkin(tmp_path):
@@ -1114,6 +1114,15 @@ async def test_new_pool_one_form(bm, monkeypatch):
         app._prime_sudo = lambda *a, **k: True
         app._run_terminal_steps = lambda steps, intro="": ran.append(steps) or True
         app.refresh_disks_page = lambda: None
+        # (just before anything runs, the disks are read again: a drive that changed meanwhile → nothing is done)
+        monkeypatch.setattr(bm, "list_block_devices", lambda: ([{**rows[0], "stable": "/dev/disk/by-id/OTHER"}] +
+                                                               rows[1:], ""))
+        monkeypatch.setattr(bm, "protected_devices", lambda: {})
+        shown = []
+        app._show_text = lambda title, text: shown.append(title)
+        got["cb"]({**base, "layout": "raidz1", "d0": True, "d1": True, "d2": True})
+        assert not ran and shown == ["Nothing was done"]
+        monkeypatch.setattr(bm, "list_block_devices", lambda: (rows, ""))
         got["cb"]({**base, "layout": "raidz1", "d0": True, "d1": True, "d2": True})
         assert ran[0][-1][-4:] == ["raidz1", "/dev/disk/by-id/ata-sdb", "/dev/disk/by-id/ata-sdc",
                                    "/dev/disk/by-id/ata-sdd"]
@@ -1440,6 +1449,74 @@ def test_audit3_rewrite_covers_snapshots_and_safe_preview(monkeypatch):
     sh = BM.rep_script({"name": "r", "fs": "zfs", "source": "tank/a", "host": "nas", "user": "alex",
                         "target": "backup/a", "keep": 7, "schedule": "hourly"})
     assert "has replication snapshots newer than this side's" in sh and "zfs rollback -r" in sh
+
+
+def test_audit3_disk_guard_and_vm_base_images():
+    """Audit 2026-12-10 (storage): the second disk of a mounted multi-disk Btrfs counted as free (Delete Partition
+    ran on it); a VM whose disk is layered on a base image outside the job's folders was marked ✅ — a restore
+    wouldn't start it."""
+    rows = [{"path": "/dev/sdb1", "type": "part", "children": [], "mounts": ["/data"], "fstype": "btrfs",
+             "uuid": "U1", "stable": "/dev/disk/by-id/b1", "parent": "/dev/sdb"},
+            {"path": "/dev/sdc1", "type": "part", "children": [], "mounts": [], "fstype": "btrfs", "uuid": "U1",
+             "stable": "/dev/disk/by-id/c1", "parent": "/dev/sdc"}]
+    block, _w = BM.device_guard(rows[1], rows, {})
+    assert block and "/data" in block
+    job = {"name": "vms", "sources": ["/var/lib/libvirt/images"], "source": "/var/lib/libvirt/images",
+           "pre_steps": [{"type": "vm", "vm": "web"}]}
+    st = {"restic_jobs": [job], "backup_jobs": []}
+    disk = {"path": "/var/lib/libvirt/images/web.qcow2", "type": "file", "readable": True,
+            "backing": ["/srv/cloud-images/base.img"]}
+    mark, why, _p = BM.vm_status(st, {"name": "web", "disks": [disk]})
+    assert mark == "⚠️" and "base image" in why
+    disk["backing"] = ["/var/lib/libvirt/images/base.img"]
+    assert BM.vm_status(st, {"name": "web", "disks": [disk]})[0] == "✅"
+
+
+def test_audit4_root_scripts_never_run_text(tmp_path, monkeypatch):
+    """Audit 2026-12-10 (security): a pre-step command with quotes around && or ; partly ran AGAIN, as root, from the
+    log line (the command was pasted into a double-quoted echo); a replication host name with $( ) ran as root; a
+    folder name with a line break added settings to Samba's config; an anonymous share of your home folder exposed
+    your keys."""
+    import subprocess
+    marker = tmp_path / "ran"
+    st = {"type": "command", "command": f'sh -c "true && touch {marker}"'}
+    sh = BM.pre_hook_script([st], "restic")
+    line = next(ln for ln in sh.splitlines() if "running:" in ln)
+    subprocess.run(["bash", "-c", line], cwd=tmp_path, capture_output=True)
+    assert not marker.exists()                                             # the log line ran nothing
+    assert BM.rep_names_problem({"host": "nas$(touch${IFS}/x)", "user": "alex"})
+    assert BM.rep_names_problem({"host": "nas.local", "user": "alex", "name": "r", "fs": "zfs"}) is None
+    assert not BM.install_replication({"name": "r", "fs": "zfs", "source": "tank/a", "host": "a`id`",
+                                       "user": "alex", "target": "b/a"})[0]
+    assert BM.share_path_problem("/srv/a\n   root preexec = touch /tmp/pwn")
+    sec = BM.smb_share_section({"name": "a", "path": "/srv/a\n   root preexec = x"})
+    assert "\n   root preexec" not in sec
+    assert BM.share_exposes_secrets(str(BM.HOME)) and BM.share_exposes_secrets("/home")
+    # review: every field root's replication script is written from; IPv6 hosts are fine
+    assert BM.rep_names_problem({"host": "host\n", "user": "alex", "name": "r"})           # (a trailing line break)
+    assert BM.rep_names_problem({"host": "nas", "user": "alex", "name": "r$(id)"})
+    assert BM.rep_names_problem({"host": "nas", "user": "alex", "name": "r", "source": "tank/a\nExecStartPre=x"})
+    for h in ("fe80::1%eth0", "[fe80::1]", "::1", "192.168.1.4", "nas.local"):
+        assert BM.rep_names_problem({"host": h, "user": "alex", "name": "r", "fs": "zfs", "source": "tank/a",
+                                     "target": "b/a", "schedule": "hourly"}) is None, h
+    sh = BM.pre_hook_script([{"type": "postgres", "container": "db$(touch x)", "label": "a\nrm -rf /", "folder": "/srv/dumps"}], "docker")
+    assert "\nrm -rf /" not in sh and "db\\$(touch x)" in sh
+    # second look: every value anywhere in a root job (nested too), the kind, Backrest's environment names
+    assert BM.rep_names_problem({"host": "nas", "user": "alex", "name": "r", "fs": "btrfs\ntouch X"})
+    bad_plan = {"name": "p", "plan_id": "p", "paths": ["/srv"], "uri": "/r\ntouch X", "env": {}}
+    assert not BM._install_br_job(bad_plan, None)[0]
+    assert not BM._install_br_job({"name": "p", "plan_id": "p", "paths": ["/srv"], "uri": "/r",
+                                   "env": {"X=1;touch /P;Y": "v"}}, None)[0]
+    assert BM.SAFE_ID_RE.fullmatch("-my.plan") and not BM.SAFE_ID_RE.fullmatch("..")
+    assert not BM.generate_snapshot_job({"name": "s", "fs": "zfs", "target": "tank\nrm -rf /"})[0]
+    sh = BM.pre_hook_script([{"type": "wake", "host": "nas$(touch x)", "mac": "aa:bb", "label": "w"}], "docker")
+    assert "nas\\$(touch x)" in sh
+    # two USB sticks from one ISO share an id but aren't one filesystem — only Btrfs counts
+    iso = [{"path": "/dev/sdd1", "type": "part", "children": [], "mounts": ["/media/x"], "fstype": "iso9660",
+            "uuid": "I", "stable": "a", "parent": "/dev/sdd"},
+           {"path": "/dev/sde1", "type": "part", "children": [], "mounts": [], "fstype": "iso9660", "uuid": "I",
+            "stable": "b", "parent": "/dev/sde"}]
+    assert BM.device_guard(iso[1], iso, {})[0] is None
 
 
 def test_crypt_helpers_and_restore_sources(tmp_path):

@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.157"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.158"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -313,7 +313,9 @@ SSH_DIR = HOME / ".ssh"
 # Format 3 (2026.12.10.155): …and hold "everything deleted on one side" for you to decide.
 # Format 4 (2026.12.10.157): the audit's script fixes (alerts that went missing, links, stale locks, tar .partial,
 # held deletions for mirrors and two-way, the watcher, rsync --partial-dir).
-SETTINGS_FORMAT = 4
+# Format 5 (2026.12.10.158): pre-step commands logged quoted (part of one could run again, as root); replication
+# scripts only from safe host / user names.
+SETTINGS_FORMAT = 5
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -2453,6 +2455,18 @@ def device_guard(dev: dict, devices: list[dict], protected: dict[str, str]) -> t
         mps = [m for m in (by_path.get(k) or {}).get("mounts", []) if m]
         if mps:
             return f"{k} is in use ({', '.join(mps)}). Unmount it first (fstab page → ⏏ Unmount).", None
+    # one filesystem over several disks (Btrfs RAID): only one of them shows as mounted, the others are just as busy
+    for k in family:
+        d = by_path.get(k) or {}
+        if d.get("uuid") and d.get("fstype") == "btrfs":   # (not a cloned disk or two sticks from one ISO: same id, apart)
+            twin = next((x for x in devices if x["path"] != k and x.get("uuid") == d["uuid"]
+                         and x.get("fstype") == "btrfs" and x.get("mounts")), None)
+            sysd = Path("/sys/fs/btrfs") / d["uuid"] / "devices"
+            if twin and sysd.is_dir() and not (sysd / os.path.basename(os.path.realpath(k))).exists():
+                twin = None              # (the kernel says it isn't one of that mounted filesystem's disks)
+            if twin:
+                return (f"{k} is part of the {d['fstype']} filesystem mounted at {', '.join(twin['mounts'])} (with "
+                        f"{twin['path']}). Unmount it first (fstab page → ⏏ Unmount).", None)
     return member_guard(dev, family, by_path)
 
 
@@ -3574,7 +3588,7 @@ use_dest() {{   # the repository, password and settings of destination N
 notify() {{   # notify TITLE COLOR [DETAIL]: your backupmanager sends it on (📮 outbox — nothing of yours runs as root)
     local C=""
     case "$2" in 3066993) C=ok ;; 15158332) C=fail ;; esac
-    bm_outbox "$1 - restic plan {job['name']} on $(hostname)" "$2" "${{3:-}}" "$C"
+    bm_outbox "$1 - restic plan {_bash_dq(job['name'])} on $(hostname)" "$2" "${{3:-}}" "$C"
 }}
 notify_discord() {{ notify "$@"; }}   # used by the pre-backup steps
 repo_show() {{   # the repository without a password in it (rest:https://user:pw@host/x → rest:https://host/x)
@@ -3613,7 +3627,7 @@ LOG={q(str(BR_LOG_DIR))}/{base}-$(date +%Y-%m-%d_%H-%M-%S).log
 RUN_LOG="$LOG"
 exec > >(tee -a "$LOG") 2>&1
 DRY=""; [ "$1" = "--dry-run" ] && DRY="--dry-run"
-echo "=== $(date) - backing up {where} (Backrest plan {job['plan_id']}) ==="
+echo "=== $(date) - backing up {_bash_dq(where)} (Backrest plan {_bash_dq(job['plan_id'])}) ==="
 {pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh'))).replace('log_line "', 'echo "$(date): ')}
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
 FAILED=0; WARNED=0
@@ -3775,6 +3789,26 @@ def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
 
 
 def _install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
+    # (root's files are named after it, and its script is written from it: a name with ../ or a line break would
+    # write elsewhere or add lines — your settings file is yours, anything running as you could change it)
+    plans = [job] + list(job.get("merged_plans") or [])
+    for d in plans:
+        if not SAFE_ID_RE.fullmatch(str(d.get("name") or d.get("plan_id") or "")) or \
+                not SAFE_ID_RE.fullmatch(str(d.get("plan_id", ""))):
+            return False, (f"Backrest plan {d.get('name')!r} not written: its name / plan id can only have letters, "
+                           "digits and . _ -")
+    bad = root_job_problem(job) or next((f"the environment name {k!r} isn't a plain variable name"
+                                         for d in plans for k in (d.get("env") or {})
+                                         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))), None)
+    if bad:
+        return False, f"Backrest plan {job.get('name')!r} not written: {bad}."
+    bad = root_text_problem(**{f"folder {i + 1}": p for d in plans for i, p in enumerate(d.get("paths") or [])})
+    if bad:
+        return False, f"Backrest plan {job.get('name')!r} not written: {bad}."
+    return __install_br_job(job, password)
+
+
+def __install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     for d in job.get("merged_plans") or []:
         br_remove_side_units(d)
     base = br_unit_base(job)
@@ -13515,6 +13549,9 @@ ROOT_DIR_GUARD_BASH = r"""bm_enter_root_dir() {   # bm_enter_root_dir DIR MODE: 
 
 
 def generate_snapshot_job(job: dict) -> tuple[bool, str]:
+    bad = root_job_problem(job)   # (root's script that deletes snapshots is written from it)
+    if bad:
+        return False, f"Snapshot schedule {job.get('name')!r} not written: {bad}."
     if job.get("fs") == "btrfs" and job.get("dest_dir"):
         # its runs work only in a folder only root can change: said now, not by a schedule that quietly stops
         try:
@@ -13730,7 +13767,67 @@ def install_rep_root_files(job: dict) -> tuple[bool, str]:
     return ok, "" if ok else f"Couldn't give root its copy of known_hosts: {err}"
 
 
+# a host: a name, an IPv4 address or an IPv6 one (fe80::1%eth0, [fe80::1]); a user: a login name
+REP_HOST_RE = re.compile(r"[A-Za-z0-9_:\[][A-Za-z0-9._:%\[\]-]*")
+REP_USER_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
+SAFE_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+SAFE_ID_RE = re.compile(r"(?!\.\.?$)[A-Za-z0-9_.-]+")    # (Backrest's own plan ids: also starting with . or -)
+
+
+def root_job_problem(job) -> str | None:
+    """No line break or control character ANYWHERE in a job root's files are written from (nested lists and dicts
+    too: merged plans, destinations, pre-steps, environment): one would end a comment or a line early and add a line
+    of its own — run as root. Your settings file is yours: anything running as you could change it."""
+    def walk(v, where: str) -> str | None:
+        if isinstance(v, dict):
+            for k, x in v.items():
+                bad = walk(str(k), f"{where} key") or walk(x, f"{where}.{k}")
+                if bad:
+                    return bad
+        elif isinstance(v, (list, tuple)):
+            for i, x in enumerate(v):
+                bad = walk(x, f"{where}[{i}]")
+                if bad:
+                    return bad
+        elif isinstance(v, str) and re.search(r"[\x00-\x1f\x7f]", v):
+            return f"{where.lstrip('.')} has a line break or a control character"
+        return None
+    return walk(job, "")
+
+
+def root_text_problem(**fields) -> str | None:
+    """A value from your settings that root's script or unit is written from: no line break, control character or
+    shell character that could add a line or a command of its own (your settings file is yours — anything running
+    as you could change it)."""
+    for k, v in fields.items():
+        if re.search(r"[\x00-\x1f\x7f]", str(v or "")):
+            return f"the {k} {v!r} has a line break or a control character"
+        if re.search(r"[$`\"\\]", str(v or "")):
+            return f"the {k} {v!r} has a character root's script can't take ($ ` \" \\)"
+    return None
+
+
+def rep_names_problem(job: dict) -> str | None:
+    """Everything root's replication script and unit are built from, checked before they're written."""
+    if job.get("fs") not in ("zfs", "btrfs"):
+        return f"the kind {job.get('fs')!r} isn't zfs or btrfs"
+    bad = root_job_problem(job)
+    if bad:
+        return bad
+    if not REP_HOST_RE.fullmatch(str(job.get("host", ""))):
+        return f"the host name {job.get('host')!r} can only have letters, digits and . _ - : % [ ]"
+    if job.get("user") and not REP_USER_RE.fullmatch(str(job["user"])):
+        return f"the user name {job.get('user')!r} can only have letters, digits and . _ -"
+    if not SAFE_NAME_RE.fullmatch(str(job.get("name", ""))):
+        return f"the name {job.get('name')!r} can only have letters, digits and . _ -"
+    return root_text_problem(source=job.get("source"), target=job.get("target"), schedule=job.get("schedule"))
+
+
 def install_replication(job: dict) -> tuple[bool, str]:
+    bad = rep_names_problem(job)
+    if bad:
+        return False, (f"Replication '{job.get('name')}' not written: {bad}. Its old script keeps running as it was; "
+                       "to change it, remove the replication and add it again (🏠 Own Servers & Replication).")
     base = rep_unit_base(job)
     script = ROOT_LIB_DIR / f"{base}.sh"
     ok, err = install_rep_root_files(job)
@@ -15652,7 +15749,7 @@ MODULE_INDEX: dict[str, dict] = {
                           "every change saves the current rules first, and over SSH undoes itself after "
                           "3 minutes unless you keep it. Rules you've already set keep working without it."},
     "sharing": {"title": "Sharing", "file": "sharing.py",
-                "sha256": "3a51b71561bfc2ba32fdc99141e0b92f025b4c041d004f38fe7d8761cf5ffe76", "requires": [],
+                "sha256": "e3d40ec769be4086ac2201da97bff70d2f4dba91daa0f0db371a78498c9f554e", "requires": [],
                 "view": "", "kind": "namespace", "plugins": ["shares"],
                 "about": "Share folders from this computer with Windows, macOS and Linux (Samba) or other Linux "
                          "machines (NFS) — with the firewall and SELinux steps shown first. Shares you've already "
@@ -18946,7 +19043,7 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
         [x for x in steps if x["type"] not in ("quiesce", "wake", "vm")] + \
         [x for x in steps if x["type"] == "quiesce"] + [x for x in steps if x["type"] == "vm"]
     for i, st in enumerate(ordered, 1):
-        lines.append(f"# step {i}: {st.get('label', st['type'])}")
+        lines.append(f"# step {i}: " + re.sub(r"[\x00-\x1f\x7f]", " ", str(st.get('label', st['type']))))
         if st["type"] in ("postgres", "mysql"):
             c = st["container"]
             out = st["folder"]
@@ -18970,12 +19067,12 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
             lines += [
                 f"OUT={q(out)}; bm_mkdir \"$OUT\"",
                 f"F=\"$OUT/{prefix}-$(date +%Y-%m-%d_%H%M%S).sql.gz\"",
-                f"echo \"$(date): dumping {st['type']} in container {c} → $F\"",
+                f"echo \"$(date): dumping {st['type']} in container {_bash_dq(c)} → $F\"",
                 f"if {dump} | gzip | bm_put \"$OUT\" \"$F.part\" && [ -s \"$F.part\" ]; then",
                 "    bm_in \"$OUT\" mv -- \"$F.part\" \"$F\"; echo \"    ok ($(du -h \"$F\" | cut -f1))\"",
                 f"    bm_keep \"$OUT\" {q(prefix + '-')} .sql.gz {keep}",
                 "else",
-                f"    bm_in \"$OUT\" rm -f -- \"$F.part\"; echo \"    FAILED: database dump of {c}\"; FAIL=1",
+                f"    bm_in \"$OUT\" rm -f -- \"$F.part\"; echo \"    FAILED: database dump of {_bash_dq(c)}\"; FAIL=1",
                 "fi", ""]
         elif st["type"] == "quiesce":
             how, back = ("pause", "unpause") if st.get("mode") == "pause" else ("stop", "start")
@@ -18983,11 +19080,11 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
             for c in st.get("containers") or []:
                 lines += [
                     f"if [[ \"$({c_cli} inspect -f '{{{{.State.Running}}}} {{{{.State.Paused}}}}' {q(c)} 2>/dev/null)\" == \"true false\" ]]; then",
-                    f"    echo \"$(date): {'pausing' if how == 'pause' else 'stopping'} container {c} for a consistent copy\"",
+                    f"    echo \"$(date): {'pausing' if how == 'pause' else 'stopping'} container {_bash_dq(c)} for a consistent copy\"",
                     f"    if {c_cli} {how} {'-t 60 ' if how == 'stop' else ''}{q(c)} >/dev/null; then echo {q(back + ' ' + c_cli + ' ' + c)} >> \"$RESUME\"",
-                    f"    else echo \"    FAILED: couldn't {how} {c}\"; FAIL=1; fi",
+                    f"    else echo \"    FAILED: couldn't {how} {_bash_dq(c)}\"; FAIL=1; fi",
                     "else",
-                    f"    echo \"$(date): container {c} isn't running — left as it is\"",
+                    f"    echo \"$(date): container {_bash_dq(c)} isn't running — left as it is\"",
                     "fi"]
             lines.append("")
         elif st["type"] in ("sqlite", "mongodb", "redis"):
@@ -19035,22 +19132,22 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
             after = st.get("sleep_after") or ""
             lines += [
                 f"if timeout 3 bash -c {q(f'</dev/tcp/{host}/{port}')} 2>/dev/null; then",
-                f"    echo \"$(date): {host} is awake\"",
+                f"    echo \"$(date): {_bash_dq(host)} is awake\"",
                 "else",
-                f"    echo \"$(date): waking {host} (Wake-on-LAN {st['mac']})\"",
+                f"    echo \"$(date): waking {_bash_dq(host)} (Wake-on-LAN {_bash_dq(st['mac'])})\"",
                 "    python3 -c 'import socket,sys; m=bytes.fromhex(sys.argv[1].replace(\":\",\"\").replace(\"-\",\"\")); "
                 "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); "
                 f"[s.sendto(b\"\\xff\"*6+m*16,(sys.argv[2],9)) for _ in range(3)]' {q(st['mac'])} {q(st.get('broadcast') or '255.255.255.255')}",
                 f"    for _i in $(seq 1 {max(1, wait // 5)}); do sleep 5; timeout 3 bash -c {q(f'</dev/tcp/{host}/{port}')} 2>/dev/null && break; done",
                 f"    if timeout 3 bash -c {q(f'</dev/tcp/{host}/{port}')} 2>/dev/null; then",
-                f"        echo \"    {host} is up\"; sleep 10"]
+                f"        echo \"    {_bash_dq(host)} is up\"; sleep 10"]
             if after:   # it was asleep: put it back to sleep when the backup is over (the backup script runs this)
                 lines += [f"        echo {q(after)} > \"${{BM_AFTER_FILE:-${{0%.pre.sh}}.after}}\""]
-            lines += [f"    else echo \"    FAILED: {host} didn't wake up within {wait}s\"; FAIL=1; fi", "fi", ""]
+            lines += [f"    else echo \"    FAILED: {_bash_dq(host)} didn't wake up within {wait}s\"; FAIL=1; fi", "fi", ""]
         elif st["type"] == "vm":
             lines += vm_step_bash(st) + [""]
         else:
-            lines += [f"echo \"$(date): running: {st['command'][:80]}\"",
+            lines += [f"echo \"$(date): running:\" {q(st['command'][:80])}",
                       f"bash -c {q(st['command'])} || {{ echo \"    FAILED (exit $?)\"; FAIL=1; }}", ""]
     if quiesce:   # ▶ Test the steps: nothing backs up, so start them again straight away
         lines += ['if [[ -n "${BM_PRESTEP_TEST:-}" ]]; then sleep 2; bm_resume_containers "$RESUME"; fi', ""]
@@ -19081,32 +19178,32 @@ def vm_step_bash(st: dict) -> list[str]:
     vm, uri, mode = st["vm"], st.get("uri") or "qemu:///system", st.get("mode", "snapshot")
     V = f"virsh -c {q(uri)}"
     out = st.get("folder") or ""
-    L = [f'echo "$(date): VM {vm}: making a consistent copy ({mode})"']
+    L = [f'echo "$(date): VM {_bash_dq(vm)}: making a consistent copy ({mode})"']
     if out:
         L += [f"bm_mkdir {q(out)} && {V} dumpxml {q(vm)} | bm_put {q(out)} {q(out + '/' + vm + '.xml')} || "
-              f"echo \"    WARNING: couldn't save {vm}'s definition\""]
+              f"echo \"    WARNING: couldn't save {_bash_dq(vm)}'s definition\""]
     L += [f'if [[ "$({V} domstate {q(vm)} 2>/dev/null)" != running ]]; then',
-          f'    echo "    {vm} isn\'t running — its disks are already still"']
+          f'    echo "    {_bash_dq(vm)} isn\'t running — its disks are already still"']
     if mode == "pause":
         L += [f"elif {V} suspend {q(vm)} >/dev/null; then",
               f"    printf '%s\\n' {q('-c bash ' + V + ' resume ' + q(vm))} >> \"$RESUME\"; echo \"    paused\"",
-              f'else echo "    FAILED: couldn\'t pause {vm}"; FAIL=1; fi']
+              f'else echo "    FAILED: couldn\'t pause {_bash_dq(vm)}"; FAIL=1; fi']
     elif mode == "shutdown":
         L += [f"elif {V} shutdown {q(vm)} >/dev/null; then",
               f'    for _i in $(seq 1 60); do [[ "$({V} domstate {q(vm)})" == "shut off" ]] && break; sleep 3; done',
               f'    if [[ "$({V} domstate {q(vm)})" == "shut off" ]]; then',
               f"        printf '%s\\n' {q('-c bash ' + V + ' start ' + q(vm))} >> \"$RESUME\"; echo \"    shut down\"",
-              f'    else echo "    FAILED: {vm} didn\'t shut down within 3 minutes"; FAIL=1; fi',
-              f'else echo "    FAILED: couldn\'t shut {vm} down"; FAIL=1; fi']
+              f'    else echo "    FAILED: {_bash_dq(vm)} didn\'t shut down within 3 minutes"; FAIL=1; fi',
+              f'else echo "    FAILED: couldn\'t shut {_bash_dq(vm)} down"; FAIL=1; fi']
     else:
         L += ["else",
               '    VMC="${RESUME%.resume}.vm-commit.sh"',
               f"    printf '%s' {q(VM_COMMIT_SH)} > \"$VMC\"",
               f'    AG=""; {V} qemu-agent-command {q(vm)} \'{{"execute":"guest-ping"}}\' >/dev/null 2>&1 && AG=--quiesce',
               f"    if {V} snapshot-create-as {q(vm)} bm-backup --disk-only --atomic --no-metadata $AG >/dev/null; then",
-              f"        printf '%s\\n' \"-c bash bash $VMC {q(uri)} {q(vm)}\" >> \"$RESUME\"",
+              f"        printf '%s\\n' \"-c bash bash $VMC \"{q(q(uri) + ' ' + q(vm))} >> \"$RESUME\"",
               '        echo "    disks frozen (live snapshot${AG:+, file systems quiesced by the guest agent})"',
-              f'    else echo "    FAILED: couldn\'t snapshot {vm} (qcow2 / raw file disks only)"; FAIL=1; fi',
+              f'    else echo "    FAILED: couldn\'t snapshot {_bash_dq(vm)} (qcow2 / raw file disks only)"; FAIL=1; fi',
               "fi"]
     return L
 
@@ -31749,6 +31846,7 @@ def vm_inventory(uri: str = VM_URI) -> list[dict]:
     for name in [x for x in out.split() if x]:
         _rc, state = _run_quiet(["virsh", "-c", uri, "domstate", name], timeout=15)
         rc2, bl = _run_quiet(["virsh", "-c", uri, "domblklist", name, "--details"], timeout=20)
+        bases = vm_backing_files(uri, name)
         disks = []
         for line in bl.splitlines()[2:] if rc2 == 0 else []:
             f = line.split()
@@ -31758,9 +31856,36 @@ def vm_inventory(uri: str = VM_URI) -> list[dict]:
                 except OSError:
                     size = 34_359_738_368 if DEMO else None
                 disks.append({"path": f[3], "type": f[0], "target": f[2], "size": size,
-                              "readable": DEMO or os.access(f[3], os.R_OK)})
+                              "readable": DEMO or os.access(f[3], os.R_OK),
+                              "backing": bases.get(f[2], [])})
         vms.append({"name": name, "state": state.strip() or "?", "disks": disks, "uri": uri})
     return vms
+
+
+def vm_backing_files(uri: str, name: str) -> dict[str, list[str]]:
+    """{disk target: the base images it's layered on} — a qcow2 overlay (an external snapshot, a VM made from a cloud
+    image): a backup without them can't start the VM again. From libvirt's own description of the VM (one call, and
+    it works for system VMs whose image files only root can read)."""
+    import xml.etree.ElementTree as ET
+    rc, out = _run_quiet(["virsh", "-c", uri, "dumpxml", name], timeout=20)
+    if rc != 0:
+        return {}
+    try:
+        root = ET.fromstring(out)
+    except ET.ParseError:
+        return {}
+    res: dict[str, list[str]] = {}
+    for disk in root.iter("disk"):
+        tgt = disk.find("target")
+        files, bs = [], disk.find("backingStore")
+        while bs is not None:
+            src = bs.find("source")
+            if src is not None and src.get("file"):
+                files.append(src.get("file"))
+            bs = bs.find("backingStore")
+        if tgt is not None and files:
+            res[tgt.get("dev", "")] = files
+    return res
 
 
 def _vm_inside(p: str, folders: list[str]) -> bool:
@@ -31792,6 +31917,13 @@ def vm_status(state: dict, vm: dict) -> tuple[str, str, list[dict]]:
     full = [p for p in prot if all(_vm_inside(d["path"], p["folders"]) for d in disks)]
     if not full:
         return "⚠️", "frozen during the backup, but its disk files aren't in the job's folders", prot
+    bases = [b for d in disks for b in d.get("backing") or []]
+    whole = [p for p in full if all(_vm_inside(b, p["folders"]) for b in bases)]
+    if not whole:
+        return "⚠️", ("its disk is layered on a base image outside the job's folders (" +
+                      ", ".join(b for b in bases if not any(_vm_inside(b, p["folders"]) for p in full))[:120] +
+                      ") — without it a restored VM won't start"), prot
+    full = whole
     if not any(p["kind"] == "backrest" for p in full) and any(not d["readable"] for d in disks):
         return "⚠️", "the job runs as you and can't read the disk files (only root can)", prot
     return "✅", ", ".join(job_title(p["kind"], p["job"]) for p in full), prot
@@ -48009,7 +48141,30 @@ class BackupManagerApp(App):
                 return f"Type {short} exactly to confirm."
             return validate_extra(v) if validate_extra else None
 
-        self.push_screen(FormModal(title, fields, button, "error", validate), lambda v: go(v) if v else None)
+        self.push_screen(FormModal(title, fields, button, "error", validate),
+                         lambda v: (go(v) if self._disk_still_same(d) else None) if v else None)
+
+    def _disk_still_same(self, d: dict) -> bool:
+        """Right before a disk tool changes anything: the disks are read again — is the kernel name still the SAME
+        drive (a USB drive re-plugged while the form was open can get another one's name) and still not in use?
+        Said and refused otherwise: nothing is done."""
+        rows, _e = list_block_devices()
+        now = next((x for x in rows if x["path"] == d["path"]), None)
+        why = None
+        if not now:
+            why = f"{d['path']} isn't there any more."
+        elif now["stable"] != d["stable"] or now["size"] != d["size"]:
+            why = (f"{d['path']} is a different drive now ({now['stable']}, {human_size(now['size'])}) — was it "
+                   "unplugged and another one plugged in?")
+        else:
+            block, _w = device_guard(now, rows, protected_devices())
+            if block:
+                why = block
+        if why:
+            self._show_text("Nothing was done", why + "\n\nOpen the action again to pick the drive afresh.")
+            self.refresh_disks_page()
+            return False
+        return True
 
     def _fs_options(self) -> list[tuple[str, str]]:
         return [(lbl, t) for lbl, t, _ in MKFS_TYPES]
@@ -48502,13 +48657,16 @@ class BackupManagerApp(App):
              "label": "Read the whole drive back afterwards to prove it's all zeros (takes as long again)"},
             {"kind": "checkbox", "id": "sure", "value": False,
              "label": f"I understand every file on {d['stable']} ({short}) will be destroyed forever"},
+            {"kind": "input", "id": "confirm", "label": f"Type {short} to confirm:", "value": ""},
         ]
 
         def validate(v: dict) -> str | None:
-            return None if v.get("sure") else "Tick the box to confirm you understand."
+            if not v.get("sure"):
+                return "Tick the box to confirm you understand."
+            return None if v.get("confirm", "").strip() == short else f"Type {short} exactly to confirm."
 
         def go(v: dict | None) -> None:
-            if not v:
+            if not v or not self._disk_still_same(d):
                 return
             dev = d["path"]
             steps = [["sudo", "wipefs", "-a", dev]]
@@ -48798,7 +48956,7 @@ class BackupManagerApp(App):
             return None
 
         def go(v: dict | None) -> None:
-            if not v or not self._prime_sudo():
+            if not v or not all(self._disk_still_same(x) for x in picked(v)) or not self._prime_sudo():
                 return
             devs = picked(v)
             n = len(devs)
@@ -53083,12 +53241,12 @@ class BackupManagerApp(App):
             return
 
         def validate(v: dict) -> str | None:
-            if not v["host"].strip() or " " in v["host"].strip() or "@" in v["host"] or v["host"].strip().startswith("-"):
+            if not REP_HOST_RE.fullmatch(v["host"].strip()):
                 return "The address: an IP like 192.168.1.50 or a name like nas.local (the user goes below)."
             if not v["port"].strip().isdigit() or not 1 <= int(v["port"]) <= 65535:
                 return "The port is a number from 1 to 65535 (SSH's usual one is 22)."
-            if not v["user"].strip() or v["user"].strip().startswith("-") or " " in v["user"].strip():
-                return "Type the user name to log in as on that host (no spaces, not starting with -)."
+            if not REP_USER_RE.fullmatch(v["user"].strip()):
+                return "Type the user name to log in as on that host (letters, digits and . _ - only)."
             return None
 
         def go(v: dict | None) -> None:
@@ -53171,12 +53329,17 @@ class BackupManagerApp(App):
 
         def validate(v: dict) -> str | None:
             host = v["host"].strip()
-            if not host or " " in host:
-                return "Type the host's address: an IP like 192.168.1.50, or a name like nas.local."
+            if "@" in host:
+                u_, host = host.split("@", 1)
+                if not REP_USER_RE.fullmatch(u_):
+                    return "The user name: letters, digits and . _ - only."
+            if not host or not REP_HOST_RE.fullmatch(host):
+                return ("Type the host's address: an IP like 192.168.1.50, or a name like nas.local (letters, digits "
+                        "and . - _ : only).")
             if not v["port"].strip().isdigit() or not 1 <= int(v["port"]) <= 65535:
                 return "The port is a number from 1 to 65535 (SSH's usual one is 22)."
-            if not v["user"].strip() or v["user"].strip().startswith("-") or " " in v["user"].strip():
-                return "Type the user name to log in as on that host (no spaces, not starting with -)."
+            if not REP_USER_RE.fullmatch(v["user"].strip()):
+                return "Type the user name to log in as on that host (letters, digits and . _ - only)."
             return None
 
         def go(v: dict | None) -> None:

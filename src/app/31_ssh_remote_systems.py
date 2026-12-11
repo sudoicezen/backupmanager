@@ -547,12 +547,12 @@
             return
 
         def validate(v: dict) -> str | None:
-            if not v["host"].strip() or " " in v["host"].strip() or "@" in v["host"] or v["host"].strip().startswith("-"):
+            if not REP_HOST_RE.fullmatch(v["host"].strip()):
                 return "The address: an IP like 192.168.1.50 or a name like nas.local (the user goes below)."
             if not v["port"].strip().isdigit() or not 1 <= int(v["port"]) <= 65535:
                 return "The port is a number from 1 to 65535 (SSH's usual one is 22)."
-            if not v["user"].strip() or v["user"].strip().startswith("-") or " " in v["user"].strip():
-                return "Type the user name to log in as on that host (no spaces, not starting with -)."
+            if not REP_USER_RE.fullmatch(v["user"].strip()):
+                return "Type the user name to log in as on that host (letters, digits and . _ - only)."
             return None
 
         def go(v: dict | None) -> None:
@@ -635,12 +635,17 @@
 
         def validate(v: dict) -> str | None:
             host = v["host"].strip()
-            if not host or " " in host:
-                return "Type the host's address: an IP like 192.168.1.50, or a name like nas.local."
+            if "@" in host:
+                u_, host = host.split("@", 1)
+                if not REP_USER_RE.fullmatch(u_):
+                    return "The user name: letters, digits and . _ - only."
+            if not host or not REP_HOST_RE.fullmatch(host):
+                return ("Type the host's address: an IP like 192.168.1.50, or a name like nas.local (letters, digits "
+                        "and . - _ : only).")
             if not v["port"].strip().isdigit() or not 1 <= int(v["port"]) <= 65535:
                 return "The port is a number from 1 to 65535 (SSH's usual one is 22)."
-            if not v["user"].strip() or v["user"].strip().startswith("-") or " " in v["user"].strip():
-                return "Type the user name to log in as on that host (no spaces, not starting with -)."
+            if not REP_USER_RE.fullmatch(v["user"].strip()):
+                return "Type the user name to log in as on that host (letters, digits and . _ - only)."
             return None
 
         def go(v: dict | None) -> None:

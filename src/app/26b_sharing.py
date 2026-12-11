@@ -70,6 +70,14 @@
                 return "Choose exactly one folder."
             if v["path"][0] in ("/", "/etc", "/root", "/boot", "/usr", "/var"):
                 return "Don't share a system folder."
+            bad = share_path_problem(v["path"][0])
+            if bad:
+                return bad
+            if v.get("anon") in ("ro", "rw"):
+                why = share_exposes_secrets(v["path"][0])
+                if why:
+                    return (f"Not anonymously: {why}. Anyone on the network could read them (and ssh stops using a "
+                            "key others can read). Share a folder inside it instead, or keep access to named users.")
             name = v["name"] or os.path.basename(v["path"][0])
             if not re.match(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$", name):
                 return "Share names use letters, digits, spaces, _ . - (max 80)."
@@ -182,7 +190,8 @@
             steps.append(["sudo", "restorecon", str(SMB_CONF), str(SMB_SHARES_CONF)])
         if new_share and label_se:
             steps += selinux_label_steps(new_share["path"], "samba_share_t")
-        if new_share and chmod and (new_share.get("guest") or new_share.get("anon_ro")):
+        if new_share and chmod and (new_share.get("guest") or new_share.get("anon_ro")) and \
+                not share_exposes_secrets(new_share["path"]):    # (never over your keys and saved passwords)
             steps.append(["sudo", "chmod", "-R", "o+rX", new_share["path"]])
         if new_share and open_fw:
             # one rule per allowed network (only networks: a name or '*' would mean opening it to everyone)
@@ -434,6 +443,15 @@
                 return "Choose exactly one folder."
             if v["path"][0] in ("/", "/etc", "/root", "/boot", "/usr", "/var"):
                 return "Don't export a system folder."
+            bad = share_path_problem(v["path"][0])
+            if bad:
+                return bad
+            wide = any(c.split("(")[0] in ("*", "0.0.0.0/0", "::/0") or "*" in c.split("(")[0] or
+                       re.search(r"/(\d+)$", c.split("(")[0]) and int(re.search(r"/(\d+)$", c.split("(")[0]).group(1)) < 24
+                       for c in v["clients"].split())
+            if wide and share_exposes_secrets(v["path"][0]):
+                return (f"Not to a whole network: {share_exposes_secrets(v['path'][0])}. Name the machines that may "
+                        "connect, or export a folder inside it.")
             if v["path"][0] in others:
                 return "That folder is already exported."
             if not v["clients"].strip():

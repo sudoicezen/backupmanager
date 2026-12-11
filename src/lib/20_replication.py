@@ -162,7 +162,67 @@ def install_rep_root_files(job: dict) -> tuple[bool, str]:
     return ok, "" if ok else f"Couldn't give root its copy of known_hosts: {err}"
 
 
+# a host: a name, an IPv4 address or an IPv6 one (fe80::1%eth0, [fe80::1]); a user: a login name
+REP_HOST_RE = re.compile(r"[A-Za-z0-9_:\[][A-Za-z0-9._:%\[\]-]*")
+REP_USER_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
+SAFE_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+SAFE_ID_RE = re.compile(r"(?!\.\.?$)[A-Za-z0-9_.-]+")    # (Backrest's own plan ids: also starting with . or -)
+
+
+def root_job_problem(job) -> str | None:
+    """No line break or control character ANYWHERE in a job root's files are written from (nested lists and dicts
+    too: merged plans, destinations, pre-steps, environment): one would end a comment or a line early and add a line
+    of its own — run as root. Your settings file is yours: anything running as you could change it."""
+    def walk(v, where: str) -> str | None:
+        if isinstance(v, dict):
+            for k, x in v.items():
+                bad = walk(str(k), f"{where} key") or walk(x, f"{where}.{k}")
+                if bad:
+                    return bad
+        elif isinstance(v, (list, tuple)):
+            for i, x in enumerate(v):
+                bad = walk(x, f"{where}[{i}]")
+                if bad:
+                    return bad
+        elif isinstance(v, str) and re.search(r"[\x00-\x1f\x7f]", v):
+            return f"{where.lstrip('.')} has a line break or a control character"
+        return None
+    return walk(job, "")
+
+
+def root_text_problem(**fields) -> str | None:
+    """A value from your settings that root's script or unit is written from: no line break, control character or
+    shell character that could add a line or a command of its own (your settings file is yours — anything running
+    as you could change it)."""
+    for k, v in fields.items():
+        if re.search(r"[\x00-\x1f\x7f]", str(v or "")):
+            return f"the {k} {v!r} has a line break or a control character"
+        if re.search(r"[$`\"\\]", str(v or "")):
+            return f"the {k} {v!r} has a character root's script can't take ($ ` \" \\)"
+    return None
+
+
+def rep_names_problem(job: dict) -> str | None:
+    """Everything root's replication script and unit are built from, checked before they're written."""
+    if job.get("fs") not in ("zfs", "btrfs"):
+        return f"the kind {job.get('fs')!r} isn't zfs or btrfs"
+    bad = root_job_problem(job)
+    if bad:
+        return bad
+    if not REP_HOST_RE.fullmatch(str(job.get("host", ""))):
+        return f"the host name {job.get('host')!r} can only have letters, digits and . _ - : % [ ]"
+    if job.get("user") and not REP_USER_RE.fullmatch(str(job["user"])):
+        return f"the user name {job.get('user')!r} can only have letters, digits and . _ -"
+    if not SAFE_NAME_RE.fullmatch(str(job.get("name", ""))):
+        return f"the name {job.get('name')!r} can only have letters, digits and . _ -"
+    return root_text_problem(source=job.get("source"), target=job.get("target"), schedule=job.get("schedule"))
+
+
 def install_replication(job: dict) -> tuple[bool, str]:
+    bad = rep_names_problem(job)
+    if bad:
+        return False, (f"Replication '{job.get('name')}' not written: {bad}. Its old script keeps running as it was; "
+                       "to change it, remove the replication and add it again (🏠 Own Servers & Replication).")
     base = rep_unit_base(job)
     script = ROOT_LIB_DIR / f"{base}.sh"
     ok, err = install_rep_root_files(job)

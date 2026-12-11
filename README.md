@@ -502,6 +502,24 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.183
+
+**🧩 Add-ons can add to the rest of the app** (your idea: fully integrated, not only in their own corner).
+- **Any page's menu:** an add-on can add entries to a page's ≡ Actions (the Docker and Podman pages' ☰ Actions too).
+- **A row's own menu:** an add-on can add entries to what Enter on a row offers. It's told that row's text, and when
+  the row is a backup job, a copy of the job.
+- **The rules:**
+  - Each entry says which add-on it comes from: "🧩 Immich: …".
+  - An add-on can only add entries; it can never change or hide the app's own buttons.
+  - At most 8 entries per add-on in each menu.
+  - Entries run only while their add-on is on, and a mistake in one is caught and shown, never stopping the app.
+- **📸 Immich does this now:**
+  - the Docker page's ☰ Actions: 🚀 Set up a new Immich here;
+  - Enter on Immich's stack or containers: 📸 Protect this Immich, and its status page;
+  - the Restic page's ≡ Actions: 📸 Protect my Immich.
+- **PLUGINS.md** explains `contributes(app, where)`: which page, which table, what's in the row.
+- **The Docker / Podman module** is updated for this; the app offers the new module.
+
 ### 2026.12.10.182
 
 **🧩 Add-ons in the menu, each with its own page** (your idea).
@@ -585,20 +603,6 @@ real current `example.env` and release layout.
   - For Immich, also its own actions: 📸 Protect my Immich, ♻️ how to put it back.
 - **≡ Actions** keeps 🚀 Guided Setup, 🧩 Your Own Plugins and 🔄 Refresh. The "…Selected" buttons are gone, since the
   plugin's own menu does that.
-
-### 2026.12.10.178
-
-**📸 Immich is an official plugin, maintained with backupmanager.** It's now listed with the others: a row in the
-🧩 Plugins table (✅ Install / Turn On, ⏸ Turn Off, 🗑 Remove), and a line in 🚀 Guided Setup, ticked when a running
-Immich is found.
-- **✅ on a plugin that's already on** opens its actions (📸 Protect my Immich, ♻️ how to put it back).
-- **Turning it off** stops it loading. A backup job it set up is an ordinary job: it stays and keeps running.
-- **🧩 Your Own Plugins** now lists only the plugins you added yourself.
-- **Official plugins live in their own folder** (`~/.config/backupmanager/official-plugins/`), and load only as the
-  exact file this version pins. A plugin of yours named `immich.py` stays yours: it's never shown, run or overwritten
-  as the official one.
-- **An update after you turned it off** installs and loads in one press.
-- **🚀 Guided Setup** doesn't tick a plugin you turned off just because its program runs.
 <!-- recent-changes:end -->
 
 ## License

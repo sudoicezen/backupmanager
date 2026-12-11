@@ -50,7 +50,32 @@ def page(app) -> dict:          # optional: its own page (🧩 Add-ons › <titl
 def doctor_rows(state) -> list: # optional: rows for 🩺 Setup Doctor
     return [{"sev": "⚠️", "job": "My App", "problem": "what's wrong, plainly",
              "fix": "where to fix it", "kind": "all", "ref": {}, "action": ""}]
+
+def contributes(app, where) -> list:   # optional: entries in OTHER pages' menus
+    if where["view"] == "view-docker" and where["place"] == "page":
+        return [("🚀 Set up My App here", lambda: set_up(app))]
+    if where["place"] == "row" and any("myapp" in c.lower() for c in where["cells"]):
+        return [("📸 Protect this My App", lambda: protect(app))]
+    return []
 ```
+
+**About `contributes(app, where)`:**
+- **It's asked each time a menu opens:** a page's ≡ Actions (the Docker and Podman pages: ☰ Actions), or a row's
+  own menu (Enter on a row). Keep it quick: no commands, no files, no network. Do slow work inside the function
+  you return.
+- **`where` says which menu:**
+  - `place`: "page" or "row";
+  - `view`: the page, such as "view-docker", "view-restic" or "view-syncs" (every page:
+    `bm.CATEGORY_UTILITIES`);
+  - `table`: the table the row is in, such as "cm-docker-st" (compose stacks), "cm-docker-ct" (containers;
+    "cm-docker-im" images, "-vo" volumes, "-nw" networks; Podman: "cm-podman-…") or "restic-table";
+  - `cells`: the row's text, one string per column;
+  - `job` and `job_kind`: when the row is a backup job, a copy of it (changing it changes nothing) and its kind
+    ("restic", "borg"…).
+- **What you can add:** up to 8 entries per menu, each shown as "🧩 <your title>: <label>". You can only add entries
+  to these menus, never change or hide the app's own buttons.
+- **The safety rules:** an entry runs only while your add-on is on, and a mistake in it is caught and shown, never
+  stopping the app.
 
 **About `page(app)`:**
 - **It runs in the background,** so it may run commands or read files. Don't touch the screen from it.

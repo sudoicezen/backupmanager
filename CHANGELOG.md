@@ -4,6 +4,24 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.183
+
+**🧩 Add-ons can add to the rest of the app** (your idea: fully integrated, not only in their own corner).
+- **Any page's menu:** an add-on can add entries to a page's ≡ Actions (the Docker and Podman pages' ☰ Actions too).
+- **A row's own menu:** an add-on can add entries to what Enter on a row offers. It's told that row's text, and when
+  the row is a backup job, a copy of the job.
+- **The rules:**
+  - Each entry says which add-on it comes from: "🧩 Immich: …".
+  - An add-on can only add entries; it can never change or hide the app's own buttons.
+  - At most 8 entries per add-on in each menu.
+  - Entries run only while their add-on is on, and a mistake in one is caught and shown, never stopping the app.
+- **📸 Immich does this now:**
+  - the Docker page's ☰ Actions: 🚀 Set up a new Immich here;
+  - Enter on Immich's stack or containers: 📸 Protect this Immich, and its status page;
+  - the Restic page's ≡ Actions: 📸 Protect my Immich.
+- **PLUGINS.md** explains `contributes(app, where)`: which page, which table, what's in the row.
+- **The Docker / Podman module** is updated for this; the app offers the new module.
+
 ### 2026.12.10.182
 
 **🧩 Add-ons in the menu, each with its own page** (your idea).

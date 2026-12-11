@@ -1,7 +1,7 @@
 """backupmanager plugin: Immich (photos) — back it up the way Immich's own docs say, and how to put it back.
 
 This is the reference plugin (see PLUGINS.md): it uses only `bm` (the app's building blocks) and the plugin contract —
-PLUGIN, actions(app), page(app), doctor_rows(state). Immich's docs (docs.immich.app › Administration › Backup and Restore):
+PLUGIN, actions(app), page(app), contributes(app, where), doctor_rows(state). Immich's docs (docs.immich.app › Administration › Backup and Restore):
 back up the database AND the files together — Immich keeps the file paths in its database and doesn't rescan the
 library; the files that matter are UPLOAD_LOCATION's library/, upload/ and profile/ (thumbs/ and encoded-video/ are
 made again from them); a database dump must be restored into the same Immich version it came from.
@@ -10,7 +10,7 @@ made again from them); a database dump must be restored into the same Immich ver
 PLUGIN = {
     "id": "immich",
     "title": "Immich (photos)",
-    "version": "2",
+    "version": "3",
     "api": 1,
     "about": "Finds your running Immich, backs up its database (a dump before every backup) together with the "
              "photo folders that matter, its .env and compose file, and the Immich version — and explains how to "
@@ -444,6 +444,20 @@ def page(app) -> dict:
     return {"title": "📸 Immich", "intro": "Your Immich and its backup. Its photos can only be put back together with "
             "its database, so a backup must dump the database first.", "columns": ["What", "State", "Details"],
             "rows": rows, "row_actions": row_actions, "actions": acts}
+
+
+def contributes(app, where: dict) -> list:
+    """Immich where it belongs elsewhere in the app: the Docker page (set one up; on an Immich row: protect it, its
+    page) and the backup jobs page. Quick, no commands — it's asked each time one of those menus opens."""
+    if where["view"] == "view-docker":
+        if where["place"] == "page":
+            return [("🚀 Set up a new Immich here", lambda: _deploy(app))]
+        if where["table"] in ("cm-docker-st", "cm-docker-ct") and any("immich" in c.lower() for c in where["cells"]):
+            return [("📸 Protect this Immich (its database and photos)", lambda: _protect(app)),
+                    ("📊 Its status page", lambda: app._addon_open("official:immich"))]
+    if where["view"] == "view-restic" and where["place"] == "page":
+        return [("📸 Protect my Immich (its database first, then its photos)", lambda: _protect(app))]
+    return []
 
 
 def doctor_rows(state: dict) -> list:

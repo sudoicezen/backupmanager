@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.182"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.183"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -16965,7 +16965,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "a7c81ab48438665cbcd1204fd83ed9bbb999d55da20af3061d597272ccf43dc7", "requires": [], "view": "",
+                         "sha256": "197c9f75b83c2b3f8ab3fe2ecbf78a3d5cb39ed8fc0286add9504d4431b6f87f", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -34551,7 +34551,7 @@ LOCAL_PLUGINS: dict[str, object] = {}      # file name → the loaded plugin (it
 # installing one needs no approval — this version of backupmanager vouches for exactly that file
 OFFICIAL_PLUGINS: dict[str, dict] = {
     "immich": {"title": "Immich (photos)", "file": "plugin_immich.py",
-               "sha256": "a12a70141f430bec0e78b15a68e571087aa3805a64d3bffedb0043bc4deb06cb",
+               "sha256": "69416076480559816e18de8c89ae82a8458f975ae230b81b1854881c6cdc3324",
                "about": "Back up your Immich photo library the way Immich's own docs say: its database dump and "
                         "the right folders, together — and how to put it back.",
                # (🧩 Plugins table + 🚀 Guided Setup: its line, and how a running one is recognised)
@@ -57778,9 +57778,11 @@ class BackupManagerApp(App):
                 items.append(("", "🔍 What changed between two backups…", "__diff"))
             if made[0] in ("borg", "kopia"):     # restic / Backrest: 🔑 Password & Keys… (above) does it
                 items.append(("", "🔑 Password & keys…", "__pw"))
+        # 🧩 what add-ons add to this menu (the page's ≡ Actions, or this row's menu)
+        addon_items = self._addon_entries(self._addon_where(pid, from_row, table_id)) if LOCAL_PLUGINS else []
         if row_only:
             self.set_status("Tip: what you can do with one item is in its own menu — select its row and press Enter.")
-        if not items and not (from_row and extra):
+        if not items and not addon_items and not (from_row and extra):
             self.set_status("No more actions on this page." + (" For one item: select its row and press Enter."
                                                                if row_only else ""))
             return
@@ -57814,9 +57816,16 @@ class BackupManagerApp(App):
             rank = ["run", "view", "add", "", *self.ROW_SUBMENUS, "remove"]
             top += [(g, self.ROW_SUBMENUS[g], f"__grp:{g}") for g in self.ROW_SUBMENUS if g in subs]
             items = sorted(top, key=lambda it: rank.index(it[0]) if it[0] in rank else len(rank))
+        items = items + [("", lbl, f"__addon:{i}") for i, (lbl, _f) in enumerate(addon_items)]
 
         def chosen(bid: str | None) -> None:
             if not bid:
+                return
+            if bid.startswith("__addon:"):
+                fns = [f for _l, f in addon_items]      # (this menu's own — never another menu's)
+                i = int(bid[8:])
+                if 0 <= i < len(fns):
+                    fns[i]()
                 return
             if bid.startswith("__grp:"):
                 g = bid[6:]
@@ -60670,6 +60679,46 @@ class BackupManagerApp(App):
                 self._result("🧩 " + self._addon_title(key), False, f"That didn't work: {type(e).__name__}: {e}\n"
                              "(the add-on's mistake — 📜 Activity has it)")
         return run
+
+    def _addon_where(self, view: str, from_row: bool, table_id: str = "") -> dict:
+        """What an add-on's contributes(app, where) is told about the menu being opened (copies: it can't change
+        the app's own settings through it)."""
+        w = {"place": "row" if from_row else "page", "view": view, "table": table_id if from_row else "",
+             "cells": [], "job": None, "job_kind": ""}
+        if from_row and table_id:
+            try:
+                t = self.query_one(f"#{table_id}", DataTable)
+                w["cells"] = [str(getattr(x, "plain", x)) for x in t.get_row_at(t.cursor_row)]
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                made = self._row_job(table_id)
+            except Exception:  # noqa: BLE001
+                made = None
+            if made:
+                try:
+                    w["job_kind"], w["job"] = made[0], copy.deepcopy(made[1])
+                except Exception:  # noqa: BLE001
+                    pass
+        return w
+
+    def _addon_entries(self, where: dict) -> list:
+        """What the add-ons that are on add to this menu: "🧩 <add-on>: …", at most 8 each, guarded (run only while
+        that add-on is still on, its mistakes caught)."""
+        out = []
+        for key in self._addon_keys():
+            mod = LOCAL_PLUGINS.get(key)
+            if not callable(getattr(mod, "contributes", None)):
+                continue
+            got = plugin_call(mod, "contributes", self, copy.deepcopy(where), default=[]) or []
+            if not isinstance(got, (list, tuple)):
+                continue
+            title = self._addon_title(key)
+            for it in list(got)[:8]:
+                if isinstance(it, (list, tuple)) and len(it) == 2 and callable(it[1]):
+                    out.append((f"🧩 {escape_markup(title)}: {escape_markup(str(it[0])[:80])}",
+                                self._addon_guard(key, it[1])))
+        return out
 
     def refresh_addon_menu(self) -> None:
         """🧩 Add-ons in the menu: one entry per add-on that's on (none on: the section isn't there)."""

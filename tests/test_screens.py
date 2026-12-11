@@ -8313,9 +8313,12 @@ async def test_addons_menu_and_their_own_page(bm, monkeypatch):
         bm.LOCAL_PLUGINS.clear()
         app.refresh_addon_menu()
         calls.clear()
+        await close_popups(app, pilot)
+        await pilot.pause(0.2)
+        before = len(app.screen_stack)
         app._handle_addon_button("btn-addon-actions")
         await pilot.pause(0.2)
-        assert len(app.screen_stack) == 1 and calls == [] and app._addon_row_menu() == []
+        assert len(app.screen_stack) == before and calls == [] and app._addon_row_menu() == []
         app.action_open_menu()
         await pilot.pause(0.3)
         assert isinstance(app.screen, bm.NavMenuModal)
@@ -8354,3 +8357,70 @@ def test_immich_page(monkeypatch, tmp_path):
     rows = {r[0]: r for r in spec["rows"]}
     assert rows["Protected by"][1] == "photos" and rows["Last database dump"][1].startswith("⚠️ 5 days ago")
     assert spec["row_actions"] and spec["row_actions"](0)
+
+
+async def test_addons_add_to_other_pages_menus(bm, monkeypatch):
+    """🧩 Add-ons fully in the app (owner, 2026.12.10.183): contributes(app, where) adds entries to other pages' menus —
+    a page's ≡ Actions and a row's own menu (told the row's cells, and a copy of its job) — labelled with the add-on's
+    name, run only while it's still on, its mistakes caught. Immich: on the Docker page and the backup jobs page."""
+    import types
+    seen, ran = [], []
+
+    def contributes(app, where):
+        seen.append(where)
+        where["cells"].append("changed")                                   # (a copy: the app's own stays as it was)
+        if where["place"] == "page":
+            return [("Page thing", lambda: ran.append("page")), ("not callable", 5)]
+        return [("Row thing", lambda: ran.append(where["cells"][0])), ("Boom", lambda: 1 / 0)]
+    good = types.SimpleNamespace(PLUGIN={"id": "demo", "title": "Demo"}, contributes=contributes)
+    bad = types.SimpleNamespace(PLUGIN={"id": "bad", "title": "Bad"}, contributes=lambda app, w: 1 / 0)
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        monkeypatch.setattr(bm, "LOCAL_PLUGINS", {"demo.py": good, "bad.py": bad})
+        app.state["restic_jobs"] = [{"name": "photos", "source": "/srv", "sources": ["/srv"], "repo": "/srv/r",
+                                     "password_file": "/srv/pw"}]
+        app._switch_to_view("view-restic")
+        await pilot.pause(0.5)
+        app._open_actions_menu("view-restic")
+        await pilot.pause(0.2)
+        labels = [lbl for lbl, _b in app.screen.items]
+        assert "🧩 Demo: Page thing" in labels and not any("not callable" in x or "Bad" in x for x in labels)
+        assert seen[-1]["place"] == "page" and seen[-1]["view"] == "view-restic"
+        bid = next(b for lbl, b in app.screen.items if lbl == "🧩 Demo: Page thing")
+        app.screen.dismiss(bid)                                             # (chosen from the menu itself)
+        await pilot.pause(0.2)
+        assert ran == ["page"]
+        app.refresh_all()
+        await pilot.pause(0.5)
+        t = app.query_one("#restic-table", bm.DataTable)
+        assert t.row_count                                                  # (the row menu below really runs)
+        if t.row_count:
+            t.move_cursor(row=0)
+            app._open_actions_menu("view-restic", title="≡ photos", table_id="restic-table")
+            await pilot.pause(0.2)
+            labels = [lbl for lbl, _b in app.screen.items]
+            assert "🧩 Demo: Row thing" in labels
+            w = seen[-1]
+            assert w["place"] == "row" and w["table"] == "restic-table" and w["job_kind"] == "restic"
+            assert w["job"]["name"] == "photos" and "changed" in w["cells"]
+            assert app.state["restic_jobs"][0]["name"] == "photos"
+            await close_popups(app, pilot)
+            boom = next(f for (lbl, f) in app._addon_entries(app._addon_where("view-restic", True, "restic-table"))
+                        if "Boom" in lbl)
+            boom()                                                          # (caught, said)
+            await pilot.pause(0.2)
+            await close_popups(app, pilot)
+    mod = types.ModuleType("p")
+    mod.bm = bm
+    exec((bm.Path(__file__).resolve().parents[1] / "modules" / "plugin_immich.py").read_text(), mod.__dict__)
+    w = {"place": "page", "view": "view-docker", "table": "", "cells": [], "job": None, "job_kind": ""}
+    assert [x[0] for x in mod.contributes(None, w)] == ["🚀 Set up a new Immich here"]
+    w.update(place="row", table="cm-docker-st", cells=["immich", "running"])
+    assert len(mod.contributes(None, w)) == 2
+    w.update(table="cm-docker-vo", cells=["immich_model-cache"])           # (a volume: not Immich itself)
+    assert mod.contributes(None, w) == []
+    w.update(table="cm-docker-st")
+    w.update(cells=["nextcloud", "running"])
+    assert mod.contributes(None, w) == []

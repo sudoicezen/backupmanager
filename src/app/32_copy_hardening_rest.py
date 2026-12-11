@@ -982,9 +982,11 @@
                 items.append(("", "🔍 What changed between two backups…", "__diff"))
             if made[0] in ("borg", "kopia"):     # restic / Backrest: 🔑 Password & Keys… (above) does it
                 items.append(("", "🔑 Password & keys…", "__pw"))
+        # 🧩 what add-ons add to this menu (the page's ≡ Actions, or this row's menu)
+        addon_items = self._addon_entries(self._addon_where(pid, from_row, table_id)) if LOCAL_PLUGINS else []
         if row_only:
             self.set_status("Tip: what you can do with one item is in its own menu — select its row and press Enter.")
-        if not items and not (from_row and extra):
+        if not items and not addon_items and not (from_row and extra):
             self.set_status("No more actions on this page." + (" For one item: select its row and press Enter."
                                                                if row_only else ""))
             return
@@ -1018,9 +1020,16 @@
             rank = ["run", "view", "add", "", *self.ROW_SUBMENUS, "remove"]
             top += [(g, self.ROW_SUBMENUS[g], f"__grp:{g}") for g in self.ROW_SUBMENUS if g in subs]
             items = sorted(top, key=lambda it: rank.index(it[0]) if it[0] in rank else len(rank))
+        items = items + [("", lbl, f"__addon:{i}") for i, (lbl, _f) in enumerate(addon_items)]
 
         def chosen(bid: str | None) -> None:
             if not bid:
+                return
+            if bid.startswith("__addon:"):
+                fns = [f for _l, f in addon_items]      # (this menu's own — never another menu's)
+                i = int(bid[8:])
+                if 0 <= i < len(fns):
+                    fns[i]()
                 return
             if bid.startswith("__grp:"):
                 g = bid[6:]

@@ -25,6 +25,46 @@
                              "(the add-on's mistake — 📜 Activity has it)")
         return run
 
+    def _addon_where(self, view: str, from_row: bool, table_id: str = "") -> dict:
+        """What an add-on's contributes(app, where) is told about the menu being opened (copies: it can't change
+        the app's own settings through it)."""
+        w = {"place": "row" if from_row else "page", "view": view, "table": table_id if from_row else "",
+             "cells": [], "job": None, "job_kind": ""}
+        if from_row and table_id:
+            try:
+                t = self.query_one(f"#{table_id}", DataTable)
+                w["cells"] = [str(getattr(x, "plain", x)) for x in t.get_row_at(t.cursor_row)]
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                made = self._row_job(table_id)
+            except Exception:  # noqa: BLE001
+                made = None
+            if made:
+                try:
+                    w["job_kind"], w["job"] = made[0], copy.deepcopy(made[1])
+                except Exception:  # noqa: BLE001
+                    pass
+        return w
+
+    def _addon_entries(self, where: dict) -> list:
+        """What the add-ons that are on add to this menu: "🧩 <add-on>: …", at most 8 each, guarded (run only while
+        that add-on is still on, its mistakes caught)."""
+        out = []
+        for key in self._addon_keys():
+            mod = LOCAL_PLUGINS.get(key)
+            if not callable(getattr(mod, "contributes", None)):
+                continue
+            got = plugin_call(mod, "contributes", self, copy.deepcopy(where), default=[]) or []
+            if not isinstance(got, (list, tuple)):
+                continue
+            title = self._addon_title(key)
+            for it in list(got)[:8]:
+                if isinstance(it, (list, tuple)) and len(it) == 2 and callable(it[1]):
+                    out.append((f"🧩 {escape_markup(title)}: {escape_markup(str(it[0])[:80])}",
+                                self._addon_guard(key, it[1])))
+        return out
+
     def refresh_addon_menu(self) -> None:
         """🧩 Add-ons in the menu: one entry per add-on that's on (none on: the section isn't there)."""
         keys = self._addon_keys()

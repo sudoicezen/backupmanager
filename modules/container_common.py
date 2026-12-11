@@ -1222,10 +1222,13 @@ class Page:
             self.app.notify(f"Still connecting to {self.eng.name}…", timeout=4)
             return
         e = self.eng.name.capitalize()
+        addons = []      # 🧩 what add-ons add to this page's menu (app 2026.12.10.183 and later)
+        if hasattr(self.app, "_addon_entries"):
+            addons = self.app._addon_entries(self.app._addon_where(self.view, False))
         self._menu(f"☰ {e} actions", [
             ("📦 Containers ›", self._m_containers), ("🧩 Compose stacks ›", self._m_stacks),
             ("🖼 Images ›", self._m_images), ("🌐 Networks ›", self._m_networks),
-            ("💾 Volumes ›", self._m_volumes), ("🖥 System ›", self._m_system)], back=False)
+            ("💾 Volumes ›", self._m_volumes), ("🖥 System ›", self._m_system)] + addons, back=False)
 
     def _m_containers(self) -> None:
         unhealthy = [c for c in self.containers if "unhealthy" in c["status"].lower()]

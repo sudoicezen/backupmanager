@@ -4,6 +4,56 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.157
+
+**Fixes from a hard review (real restic, Borg, rclone and rsync runs).** This version asks once on start to rewrite
+your job files — say yes: most fixes are in the scripts themselves.
+
+Backups and restores:
+- **Alerts from scheduled jobs could be lost** (ntfy, Gotify, email, check-ins — Discord wasn't affected). They were
+  sent in the background, and systemd stops everything left in a timer's job the moment the script ends. Now they're
+  sent before the job ends — and an alert no longer keeps the job's lock, which made a quick re-run skip itself.
+- **A source folder that's a link (`Documents -> /data/docs`) gave an empty backup marked ✅** — only the link was
+  saved. Now a backup stops with a clear error naming the folder it points to, and saving a job (new or edited)
+  switches a link to that folder — excludes written under the link follow it. The one-time rewrite this version
+  asks for does the same for existing jobs (and says which). (Following the link silently at run
+  time was tried and dropped: excludes and archive paths would quietly change.)
+- **A lock left by a killed restic run stopped old snapshots from being removed, for good** — while every run said ✅.
+  When a lock is what's in the way, stale locks are removed and the clean-up runs once more (a running backup keeps
+  its lock); a clean-up that still fails shows as ⚠️ in the summary and the alert, with its own reason.
+- **Tar: a half-written archive from an interrupted run counted as a kept archive** — so a good one was deleted
+  instead. Never again; leftovers are cleared at the next run.
+- **The restore kit could restore another computer's newest snapshot** (a repository shared by several computers):
+  it takes this computer's now.
+- A read-only backup drive was reported as "locked by another run" — it says "not allowed to write there" now.
+- Restore with restic before 0.17 (Ubuntu 24.04's) replaces files that exist where it restores, with no choice — the
+  form said "safe": it now says so plainly.
+
+Syncs:
+- **A mirror's deletion limit only slowed a wipe down.** After an accidental `rm -rf` in the source, each run
+  deleted up to the limit — a few runs later the whole copy was gone, and the last run was green. Now the deletions
+  are counted first: over the limit, **nothing is deleted** and the sync is held until you approve it (Enter on the
+  job → 🗑 Approve, typed "I agree") — for each destination on its own, and an approved run deletes no more than the
+  number you approved. rclone and rsync mirrors alike.
+- **A two-way sync stopped by "too many deletes"** (a big rename looks like that) stayed stuck for good. Now it's held:
+  approve it once (what's deleted on the other side is kept aside where rclone can) or bring the files back.
+- **A drive that drops out during a two-way run** is no longer taken for "everything deleted": its `.sync` marker is
+  checked first (and again before 🗑 applies anything).
+- **The real-time watcher set itself off**: changes in folders the job skips, a cloud drive mounted inside the folder
+  (every change in the cloud), rclone's own half-written files. It ignores all of those now.
+- **rsync: a transfer that was cut off replaced the good copy with half a file.** It keeps the partial file aside now.
+- A port another program uses no longer makes a sync fail every run.
+
+Storage:
+- **"Rewrite your job files" skipped snapshot schedules** — the root scripts that delete old snapshots never got a
+  fix, yet the settings were marked current. They're rewritten now (and without sudo they count as not done).
+- **ZFS replication after a rollback here stopped for good, and its advice was to remove the copy there** — throwing
+  away the replica and its history. It now finds the newest snapshot both sides have, and when the copy there has
+  newer ones (made before your rollback) it tells you the exact command that rolls the copy back to it — nothing is
+  deleted there behind your back.
+- **OS error alerts' "Check Now (preview)" used up what the timer would report** — what you saw in the preview was
+  never sent. A preview works on a copy now.
+
 ### 2026.12.10.156
 
 **"Same Folders on All My Computers" is gone** (the owner's call). A two-way rclone sync on a schedule can't be what

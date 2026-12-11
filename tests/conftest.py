@@ -22,6 +22,15 @@ os.environ.pop("SSH_CONNECTION", None)
 (Path(_HOME) / ".config" / "backupmanager").mkdir(parents=True, exist_ok=True)
 
 
+def _remove_test_home() -> None:     # (each run made its own throw-away HOME and left it behind: 1 GB after a while)
+    import shutil
+    shutil.rmtree(_HOME, ignore_errors=True)
+
+
+import atexit  # noqa: E402
+atexit.register(_remove_test_home)
+
+
 def load_bm():
     if "bm_under_test" in sys.modules:
         return sys.modules["bm_under_test"]

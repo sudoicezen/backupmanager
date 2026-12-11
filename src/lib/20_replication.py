@@ -41,9 +41,20 @@ echo "=== $(date) — replicating $SRC to {job['host']}:$DST"
     if job["fs"] == "zfs":
         body = f"""zfs snapshot "$SRC@$NOW" || fail "couldn't snapshot $SRC"
 SNAP_MADE="$SRC@$NOW"
-LAST=$("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>/dev/null" | \\
-       sed -n "s|^$DST@\\({REP_PREFIX}-.*\\)$|\\1|p" | tail -1)
-if [ -n "$LAST" ] && zfs list -H "$SRC@$LAST" >/dev/null 2>&1; then
+# the newest replication snapshot that is on BOTH machines (not just the newest there: a rollback here removes the
+# newer ones on this side, and that's no reason to give up — or to throw the copy there away)
+LAST=""
+for S in $("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>/dev/null" | \\
+           sed -n "s|^$DST@\\({REP_PREFIX}-.*\\)$|\\1|p" | tac); do
+    zfs list -H "$SRC@$S" >/dev/null 2>&1 && {{ LAST="$S"; break; }}
+done
+NEWEST=$("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>/dev/null" | \\
+         sed -n "s|^$DST@\\({REP_PREFIX}-.*\\)$|\\1|p" | tail -1)
+if [ -n "$LAST" ] && [ "$LAST" != "$NEWEST" ]; then
+    # newer replication snapshots there than here (a rollback here): carrying on would delete them there — not done
+    # behind your back
+    fail "the copy on {job['host']} has replication snapshots newer than this side's (a rollback here?). The newest both have is $LAST. To carry on, roll the copy back to it there - it removes only those newer snapshots: ssh {job.get('user') + '@' if job.get('user') else ''}{job['host']} {rs}zfs rollback -r $DST@$LAST - then run again"
+elif [ -n "$LAST" ]; then
     echo "incremental: $LAST → $NOW"
     zfs send -c -I "$SRC@$LAST" "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u -F $DST" || fail "send/receive failed"
 elif "${{R[@]}}" "zfs list -H $DST" >/dev/null 2>&1; then
@@ -112,7 +123,7 @@ def rep_remote_prep(job: dict) -> str:
     if job["fs"] == "zfs":
         parent = job["target"].rsplit("/", 1)[0] if "/" in job["target"] else job["target"]
         return (f"On {job['host']}, once — let {u} receive into {parent} without sudo (ZFS delegation):\n"
-                f"    sudo zfs allow {u} create,mount,receive,destroy,snapshot,hold,release {parent}\n"
+                f"    sudo zfs allow {u} create,mount,receive,destroy,snapshot,hold,release,rollback {parent}\n"
                 f"(The pool there must exist; {job['target']} itself is created by the first run.)")
     return (f"On {job['host']}, once — the target folder must be on Btrfs, and {u} needs to run btrfs receive / "
             f"delete with sudo, no password:\n    sudo mkdir -p {job['target']}\n"

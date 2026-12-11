@@ -346,6 +346,10 @@
             self.check_utility_dependencies("view-restic", silent_if_ok=False)
 
         sources = res.get("sources") or [res["source"]]
+        sources, res["excludes"], link_notes = resolve_link_sources(sources, res.get("excludes", ""))
+        res["sources"], res["source"] = sources, sources[0]
+        for n in link_notes:
+            self.notify("🔗 " + n, timeout=12)
         self._prepare_backup_sources(sources, res.get("create_marker", True))
 
         pass_path = ensure_restic_password_file(

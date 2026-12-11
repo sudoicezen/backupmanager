@@ -812,11 +812,21 @@
         if not job:
             return []
         gone = sync_emptied(job) if job.get("mode") == "bisync" else 0
+        hold = sync_hold(job)
+        if hold:
+            held = [((f"🗑 Approve the {hold['n']} held deletions in Path 2 (typed confirm)…" if hold["kind"] == "deletes"
+                      else "🗑 Many files were deleted on one side — approve copying that across once…"),
+                     "__sync:hold-apply")]
+            if hold["kind"] == "toomany":
+                held.append(("↩ Bring the deleted files back from the other side", "__sync:emptied-back"))
+            gone_items = held
+        else:
+            gone_items = []
         held = ([(f"🗑 Everything in Path {gone} was deleted — delete it on the other side too (moved aside there, "
                   "not destroyed)…", "__sync:emptied-apply"),
                  (f"↩ Everything in Path {gone} was deleted — bring the files back from the other side",
                   "__sync:emptied-back")] if gone else [])
-        items = held + [("▶ Sync this job now", "btn-sync-now"), ("✏️ Edit this job", "btn-edit-sync"),
+        items = gone_items + held + [("▶ Sync this job now", "btn-sync-now"), ("✏️ Edit this job", "btn-edit-sync"),
                  (("▶ Resume it (its watcher / schedule comes back)" if job.get("paused") else
                    "⏸ Pause it (keeps everything — runs only when you start it)"), "__sync:pause")]
         if job.get("trigger") == "realtime":
@@ -1046,6 +1056,11 @@
                 return
             if bid == "__sync:pause":
                 self._sync_pause_toggle()
+                return
+            if bid == "__sync:hold-apply":
+                job = self._selected_sync_job()
+                if job:
+                    self._sync_hold_apply(job)
                 return
             if bid in ("__sync:emptied-apply", "__sync:emptied-back"):
                 job = self._selected_sync_job()

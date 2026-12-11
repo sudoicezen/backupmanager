@@ -103,7 +103,10 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
         echo "wrong password ($L)"
     elif L=$(_bm_pick 'no space left|quota exceeded|insufficient (storage|space)|storage quota|disk full|ENOSPC|not enough (free )?space'); [[ -n "$L" ]]; then
         echo "no space left there ($L)"
-    elif L=$(_bm_pick 'already locked|unable to create lock|repository is locked|lock.*(held|timeout)|Failed to create/acquire the lock'); [[ -n "$L" ]]; then
+    elif L=$(_bm_pick '(unable to create lock|Failed to create/acquire the lock).*(permission denied|read-only|operation not permitted|Errno 13|Errno 30)'); [[ -n "$L" ]]; then
+        # (a read-only drive fails at "unable to create lock … permission denied" — that's not "locked")
+        echo "not allowed to write or read there ($L)"
+    elif L=$(_bm_pick 'already locked|repository is locked|lock.*(held|timeout)|Failed to create/acquire the lock'); [[ -n "$L" ]]; then
         echo "locked by another run - it goes ahead next time ($L)"
     elif L=$(_bm_pick '(^|[^0-9])(401|403)([^0-9]|$)|unauthori[sz]ed|forbidden|access ?denied|invalid_grant|token (has )?(been )?(expired|revoked)|authentication failed|InvalidAccessKeyId|SignatureDoesNotMatch|bad_auth_token|expired_token'); [[ -n "$L" ]]; then
         echo "login rejected - it may have expired: reconnect the remote ($L)"
@@ -376,6 +379,11 @@ for S in "${{SOURCE_DIRS[@]}}"; do
         notify_discord "⚠️ Restic Backup Failed" 15158332 "Source directory $S does not exist."
         exit 1
     fi
+    if [[ -L "${{S%/}}" ]]; then   # (restic saves a link as a link: the backup would be empty, and marked ✅)
+        log_line "ERROR: $S is a link (to $(readlink -f -- "$S")) - a backup of it would hold only the link, not the files. Edit the job: use the folder it points to."
+        notify_discord "⚠️ Restic Backup Failed" 15158332 "$S is a link to $(readlink -f -- "$S") - edit the job to use that folder (backing up the link saves no files)."
+        exit 1
+    fi
     if ! check_marker "$S"; then
         log_line "ABORTED: $S: $MARKER_INFO"
         notify_discord "🛑 Restic Backup Aborted (.sync marker)" 15105570 "$S: $MARKER_INFO"
@@ -463,6 +471,8 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     else
         log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM, yearly=${{KY:-0}})..."
     fi
+    PSEG=1
+    PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))     # (the reason of a failed prune: from here on, not from the backup)
     for T in $PT; do
         restic forget --prune \\
             --tag "$T" --group-by host,tags \\
@@ -471,7 +481,23 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             --keep-monthly "$(bm_k "$KM")" \\
             --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
     done
-    (( PRUNE_RC != 0 )) && log_line "WARNING: forget/prune on $RESTIC_REPOSITORY exited $PRUNE_RC (the backup itself succeeded)."
+    if (( PRUNE_RC != 0 )) && tail -n +"$PSEG" "$RUN_LOG" | grep -qiE 'already locked|repository is locked'; then
+        # a lock left by a run that was killed blocks every prune from now on (the repository just grows): only when
+        # it's in the way, restic unlock removes STALE locks (a run that's still going keeps its lock) - then once more
+        log_line "A lock is in the way of removing old snapshots - removing stale locks and trying again"
+        restic unlock >>"$RUN_LOG" 2>&1
+        PRUNE_RC=0
+        PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))
+        for T in $PT; do
+            restic forget --prune --tag "$T" --group-by host,tags --keep-daily "$(bm_k "$KD")" \\
+                --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" \\
+                --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
+        done
+    fi
+    if (( PRUNE_RC != 0 )); then
+        log_line "WARNING: forget/prune on $RESTIC_REPOSITORY exited $PRUNE_RC (the backup itself succeeded)."
+        WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: old snapshots weren't removed (retention failed: $(bm_why "$RUN_LOG" "$PSEG")) - it keeps growing until that's fixed"
+    fi
     [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -f "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
         && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
     if (( ${{#OK_REPOS[@]}} == 0 )) && [[ "${{MODES[$i]}}" != copy ]] && (( DELETE_ALERT > 0 )); then

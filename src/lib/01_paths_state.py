@@ -22,7 +22,9 @@ SSH_DIR = HOME / ".ssh"
 # still patched older scripts in place). Settings below it: their job files are written again (_settings_format_check).
 # Format 2 (2026.12.10.154): two-way sync scripts handle a side with no files (rclone refuses to run on one).
 # Format 3 (2026.12.10.155): …and hold "everything deleted on one side" for you to decide.
-SETTINGS_FORMAT = 3
+# Format 4 (2026.12.10.157): the audit's script fixes (alerts that went missing, links, stale locks, tar .partial,
+# held deletions for mirrors and two-way, the watcher, rsync --partial-dir).
+SETTINGS_FORMAT = 4
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

@@ -17,6 +17,13 @@ CHECK_ZFS=@@ZFS@@
 IGNORE_RE="@@IGNORE@@"
 HOST=$(hostname)
 mkdir -p "$STATE_DIR"
+if [[ "${1:-}" == "--dry-run" ]]; then
+    # a preview works on a copy of what's been seen: it must never use up what the timer will report
+    PREVIEW=$(mktemp -d)
+    cp -a "$STATE_DIR"/. "$PREVIEW"/ 2>/dev/null
+    STATE_DIR="$PREVIEW"
+    trap 'rm -rf "$PREVIEW"' EXIT
+fi
 MSG=()
 
 add() { MSG+=("$1"); }
@@ -395,6 +402,11 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
+        for j in state.get("snapshot_jobs", []):  # (root scripts that delete snapshots: they were never rewritten)
+            ok, _m = generate_snapshot_job(j)
+            n += ok
+            if not ok:
+                notes.append(f"⚠️ snapshot schedule {j.get('name')}: {_m}")
         dh = ROOT_LIB_DIR / f"{DISK_HEALTH_UNIT}.sh"
         if subprocess.run(["sudo", "-n", "test", "-f", str(dh)], capture_output=True).returncode == 0:
             install_outbox()
@@ -403,7 +415,8 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
             if not ok:
                 notes.append(f"⚠️ {_m}")
     else:
-        skipped += len(state.get("backrest_jobs", []))
+        skipped += (len(state.get("backrest_jobs", [])) + len(state.get("replications", []))
+                    + len(state.get("snapshot_jobs", [])))
     if OS_ALERTS_SCRIPT.exists():
         write_os_alerts_script(state)
         n += 1
@@ -452,7 +465,18 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
     """🩺 Setup Doctor › 🔄 Rewrite All Job Files: every script, unit, check, drill timer and limits file from the
     current settings — picks up fixes from a newer backupmanager and removes leftovers (merged plans' timers).
     Files edited by hand are kept as a copy (or put back, if you chose to keep yours)."""
-    notes = regenerate_alert_scripts(state, root_ok)
+    # a source folder that's a link: its scripts now refuse it (a backup of a link holds no files) — the folder it
+    # points to instead, said in the notes (before the scripts are written, so they're written with it)
+    link_notes = []
+    for j in state.get("restic_jobs", []) + state.get("backup_jobs", []):
+        srcs = j.get("sources") or ([j["source"]] if j.get("source") else [])
+        new, excl, ln = resolve_link_sources(srcs, j.get("excludes", ""))
+        if ln:
+            j["sources"], j["source"], j["excludes"] = new, new[0], excl
+            link_notes += [f"🔗 {j.get('name')}: {x}" for x in ln]
+    if link_notes:
+        save_state(state)
+    notes = link_notes + regenerate_alert_scripts(state, root_ok)
     n = skipped = 0
     for kind, j in all_jobs(state):
         if kind not in ("restic", "borg", "kopia", "tar", "backrest"):

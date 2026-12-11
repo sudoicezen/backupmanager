@@ -1284,6 +1284,164 @@ def test_two_way_sync_with_an_empty_side(tmp_path):
     assert run() == 0 and not (b / "three.txt").exists()
 
 
+def test_audit1_engine_fixes(tmp_path):
+    """Audit 2026-12-10 (engines): alerts sent in the foreground and never holding the run lock (a systemd oneshot
+    unit kills what's left when the script ends — background alerts never went out); a source folder given as a link
+    is backed up where it points (it was an empty ✅ backup); a stale lock is cleared before pruning and a failed
+    prune shows as ⚠️; tar never counts a half-written .partial as a kept archive; the restore kit restores this
+    computer's snapshots; a read-only drive isn't reported as "locked"."""
+    import os
+    import subprocess
+    send = BM.alert_send_bash()
+    assert not send.rstrip().endswith("& )") and send.rstrip().endswith("200>&-")
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent / "backupmanager.py").read_text()
+    assert "is a link (to $(readlink -f -- \"$S\")) - a backup of it would hold only the link" in src
+    # saving a job whose folder is a link: the folder it points to is saved (and its excludes follow)
+    real = tmp_path / "data" / "docs"
+    real.mkdir(parents=True)
+    (tmp_path / "Documents").symlink_to(real)
+    link = str(tmp_path / "Documents")
+    srcs, excl, notes = BM.resolve_link_sources([link, "/srv"], f"*.tmp,{link}/cache")
+    assert srcs == [str(real), "/srv"] and excl == f"*.tmp,{real}/cache" and notes
+    assert "A lock is in the way of removing old snapshots" in src and "old snapshots weren't removed" in src
+    # tar: the archive pattern is anchored — a .partial never matches
+    pat = "^t1-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}[.](tar|tgz)([.](gz|zst|xz|bz2|lz4|gpg))*$"
+    body = BM._tar_script_body({"name": "t1", "repo": "/mnt/x", "sources": ["/srv"], "source": "/srv"})
+    assert pat.replace("[.](tar", "[.](tar") in body.replace("\\", "") or "(gz|zst|xz|bz2|lz4|gpg))*$" in body
+    for name, ok in (("t1-2026-12-10_01-02-03.tar.zst", True), ("t1-2026-12-10_01-02-03.tar.gz.gpg", True),
+                     ("t1-2026-12-10_01-02-03.tar.zst.partial", False)):
+        r = subprocess.run(["grep", "-qE", pat], input=name, text=True)
+        assert (r.returncode == 0) == ok, name
+    assert "--host {q(man['hostname'])}" in src
+    # bm_why: a read-only destination
+    log = tmp_path / "l"
+    log.write_text("Fatal: unable to create lock in backend: open /mnt/r/locks/x: permission denied\n")
+    out = subprocess.run(["bash", "-c", BM.WHY_BASH + '\nbm_why "$1"', "x", str(log)], capture_output=True,
+                         text=True).stdout
+    assert out.startswith("not allowed to write or read there"), out
+    log.write_text("Fatal: unable to create lock in backend: repository is already locked by PID 1\n")
+    out = subprocess.run(["bash", "-c", BM.WHY_BASH + '\nbm_why "$1"', "x", str(log)], capture_output=True,
+                         text=True).stdout
+    assert out.startswith("locked by another run"), out
+    log.write_text("LockFailed: Failed to create/acquire the lock /mnt/r/lock.exclusive ([Errno 13] Permission denied)\n")
+    out = subprocess.run(["bash", "-c", BM.WHY_BASH + '\nbm_why "$1"', "x", str(log)], capture_output=True,
+                         text=True).stdout
+    assert out.startswith("not allowed to write or read there"), out            # (borg's wording)
+    # the one-time rewrite switches an existing job with a linked source to the real folder
+    st = {"restic_jobs": [{"name": "lnk", "source": link, "sources": [link], "excludes": f"{link}/cache",
+                           "repo": str(tmp_path / "r"), "password_file": str(tmp_path / "p")}]}
+    notes = BM.rewrite_all_job_files(st, False)
+    assert st["restic_jobs"][0]["sources"] == [str(real)] and any("lnk" in n and "link" in n for n in notes)
+
+
+def test_audit2_held_deletions(tmp_path):
+    """Audit 2026-12-10 (syncs): a mirror's deletion limit only slowed a wipe down (each run deleted up to the limit
+    and the last one was green) — now it counts first and HOLDS (nothing deleted) until you approve; rclone's
+    two-way "too many deletes" (a big rename) was stuck for good — now held: approve once, or bring the files back.
+    Real rclone, two local folders."""
+    import os
+    import re
+    import shutil
+    import subprocess
+    import pytest
+    real = shutil.which("rclone", path="/usr/bin:/usr/local/bin:/snap/bin")
+    if not real:
+        pytest.skip("rclone isn't installed here")
+    ver = re.search(r"v(\d+)\.(\d+)", subprocess.run([real, "version"], capture_output=True, text=True).stdout)
+    if not ver or (int(ver.group(1)), int(ver.group(2))) < (1, 66):
+        pytest.skip("two-way sync needs rclone 1.66+")
+    env = dict(os.environ, PATH=os.path.dirname(real) + ":" + os.environ["PATH"])
+
+    n = {"i": 0}
+
+    def setup(mode: str, maxdel: int):
+        n["i"] += 1
+        a, b = tmp_path / f"{mode}{n['i']}-a", tmp_path / f"{mode}{n['i']}-b"
+        a.mkdir()
+        b.mkdir()
+        for loc in (str(a), str(b)):
+            assert BM.write_marker(loc, BM.new_marker_info(loc))[0]
+        job = {"id": f"h{mode}{n['i']}", "label": mode, "source": str(a), "dest": str(b), "mode": mode, "trigger": "manual",
+               "tool": "rclone", "max_delete": maxdel}
+        assert BM.apply_sync_job({"syncs": [job]}, job, None)[0]
+        return a, b, job
+
+    def run(job, *args) -> int:
+        return subprocess.run(["bash", job["script_path"], *args], env=env, capture_output=True, text=True,
+                              timeout=120).returncode
+    # a mirror: 6 files, 5 vanish from the source, the limit is 2 → held, nothing deleted; approved → deleted
+    a, b, job = setup("oneway", 2)
+    for i in range(6):
+        (a / f"f{i}.txt").write_text(str(i))
+    assert run(job) == 0 and len(list(b.glob("f*.txt"))) == 6
+    for i in range(5):
+        os.remove(a / f"f{i}.txt")
+    assert run(job) != 0
+    assert BM.sync_hold(job) == {"kind": "deletes", "n": 5, "dest": str(b)} and len(list(b.glob("f*.txt"))) == 6
+    assert run(job) != 0 and len(list(b.glob("f*.txt"))) == 6           # (and again: still held, not 2 at a time)
+    assert run(job, "--allow-deletes", "5") == 0 and len(list(b.glob("f*.txt"))) == 1 and BM.sync_hold(job) is None
+    # two destinations: each its own hold; approving one never lifts the other's
+    a, b, job = setup("oneway", 2)
+    c = tmp_path / "second"
+    c.mkdir()
+    assert BM.write_marker(str(c), BM.new_marker_info(str(c)))[0]
+    job["dest"] = f"{b},{c}"
+    job["id"] = "htwo"
+    assert BM.apply_sync_job({"syncs": [job]}, job, None)[0]
+    for i in range(6):
+        (a / f"f{i}.txt").write_text(str(i))
+    assert run(job) == 0 and len(list(c.glob("f*.txt"))) == 6
+    for i in range(5):
+        os.remove(a / f"f{i}.txt")
+    assert run(job) != 0
+    assert run(job, "--allow-deletes", "5", str(b)) != 0          # (c is still held: the run as a whole isn't ok)
+    assert len(list(b.glob("f*.txt"))) == 1 and len(list(c.glob("f*.txt"))) == 6
+    assert BM.sync_hold(job)["dest"] == str(c)
+    # the same with rsync (and a cut-off transfer never replaces a good copy: --partial-dir)
+    a, b, job = setup("oneway", 2)
+    job["tool"] = "rsync"
+    job["id"] = "hrs"
+    assert BM.apply_sync_job({"syncs": [job]}, job, None)[0]
+    assert "--partial-dir=.rsync-partial" in BM.Path(job["script_path"]).read_text()
+    for i in range(6):
+        (a / f"f{i}.txt").write_text(str(i))
+    assert run(job) == 0 and len(list(b.glob("f*.txt"))) == 6
+    for i in range(5):
+        os.remove(a / f"f{i}.txt")
+    assert run(job) != 0 and BM.sync_hold(job)["n"] == 5 and len(list(b.glob("f*.txt"))) == 6
+    assert run(job, "--allow-deletes", "5") == 0 and len(list(b.glob("f*.txt"))) == 1
+    # two-way: most files renamed into another folder → rclone's "too many deletes" → held; approved → applied
+    a, b, job = setup("bisync", 1000)
+    (a / "Photos").mkdir()
+    for i in range(8):
+        (a / "Photos" / f"p{i}.jpg").write_text(str(i))
+    (a / "keep.txt").write_text("k")
+    assert run(job) == 0 and run(job) == 0 and (b / "Photos" / "p0.jpg").exists()
+    os.rename(a / "Photos", a / "Pictures")
+    assert run(job) != 0 and BM.sync_hold(job)["kind"] == "toomany"
+    assert (b / "Photos" / "p0.jpg").exists() and not (b / "Pictures").exists()     # nothing changed meanwhile
+    assert run(job, "--allow-deletes") == 0 and BM.sync_hold(job) is None
+    assert (b / "Pictures" / "p0.jpg").exists() and not (b / "Photos" / "p0.jpg").exists()
+
+
+def test_audit3_rewrite_covers_snapshots_and_safe_preview(monkeypatch):
+    """Audit 2026-12-10 (storage): the one-time "rewrite your job files" skipped snapshot schedules (root scripts that
+    delete snapshots — fixes never reached them, yet the settings were stamped current); the OS-alerts preview used
+    up what the timer would report; ZFS replication after a rollback here no longer advises throwing the copy away."""
+    made = []
+    monkeypatch.setattr(BM, "generate_snapshot_job", lambda j: made.append(j["name"]) or (True, ""))
+    monkeypatch.setattr(BM, "install_replication", lambda j: (True, ""))
+    BM.regenerate_alert_scripts({"snapshot_jobs": [{"name": "tank-hourly", "fs": "zfs", "target": "tank"}]}, True)
+    assert made == ["tank-hourly"]
+    notes = BM.regenerate_alert_scripts({"snapshot_jobs": [{"name": "x", "fs": "zfs", "target": "t"}]}, False)
+    assert any("weren't changed" in n for n in notes)                  # (no sudo: counted as not done → not stamped)
+    assert 'PREVIEW=$(mktemp -d)' in BM.OS_ALERTS_TEMPLATE
+    sh = BM.rep_script({"name": "r", "fs": "zfs", "source": "tank/a", "host": "nas", "user": "alex",
+                        "target": "backup/a", "keep": 7, "schedule": "hourly"})
+    assert "has replication snapshots newer than this side's" in sh and "zfs rollback -r" in sh
+
+
 def test_crypt_helpers_and_restore_sources(tmp_path):
     assert BM.crypt_switch_spec("gdrive:Photos/2024", "gdrive-crypt") == "gdrive-crypt:Photos/2024"
     assert BM.crypt_switch_spec("rclone:gdrive:restic", "gdrive-crypt") == "rclone:gdrive-crypt:restic"

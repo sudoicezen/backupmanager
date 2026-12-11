@@ -686,6 +686,10 @@
 
     def _save_backup_entry(self, engine: str, v: dict, existing: dict | None) -> None:
         eng = BACKUP_ENGINES[engine]
+        srcs, v["excludes"], link_notes = resolve_link_sources(list(v.get("source") or []), v.get("excludes", ""))
+        v["source"] = srcs
+        for n in link_notes:
+            self.notify("🔗 " + n, timeout=12)
         name = sanitize_slug(v.get("name") or (existing or {}).get("name", ""))
         repo = v["repo"].strip()
         if engine == "kopia" and is_rclone_remote(repo):

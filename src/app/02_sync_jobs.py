@@ -262,6 +262,12 @@
 
         def go() -> None:
             def work() -> None:
+                gone_side = job["source"] if sync_emptied(job) == 1 else job["dest"]
+                if marker_status(gone_side).get("state") not in ("ok", None):
+                    self.call_from_thread(self._result, "🗑 Apply the deletion", False,
+                                          f"{gone_side} isn't there right now (its .sync marker is missing) — a drive "
+                                          "or server that dropped out, not a deletion. Nothing was moved.")
+                    return
                 still = emptied_side_still_empty(job)       # (a file put back since: nothing is moved)
                 if still is not True:
                     self.call_from_thread(self._result, "🗑 Apply the deletion", False,
@@ -291,6 +297,31 @@
                       "get them back from it). Then both sides are empty.\n\nNot what you meant (a mistake, a wiped "
                       "folder)? Cancel and choose ↩ bring them back instead.", "Delete Them There Too", go,
                       variant="warning")
+
+    def _sync_hold_apply(self, job: dict) -> None:
+        """A held run — more deletions than the limit (a mirror) or rclone's "too many deletes" (two-way): run it once
+        with your approval. Typed "I agree": what's deleted on Path 2 of a mirror is gone (a two-way run keeps it aside
+        when rclone can)."""
+        h = sync_hold(job)
+        if not h:
+            self._result("Held sync", True, "Nothing is waiting — the last run went through.")
+            return
+        if h["kind"] == "deletes":
+            what = (f"{h['n']} files that are no longer in {job['source']} will be DELETED in {h['dest']} "
+                    "(more than the mirror's limit — that's why it stopped). Check first that they vanished from "
+                    f"{job['source']} on purpose: if not, put them back there and press ▶ Sync now instead.")
+        else:
+            what = ("Many files were deleted (or a big folder renamed) on one side. Approving copies that to the other "
+                    "side once. Where this rclone can, the files deleted there are kept in a dated folder "
+                    "(.backupmanager-kept). Not what you meant? Cancel and choose ↩ bring them back.")
+
+        def go() -> None:
+            if job.get("trigger") == "cron-root" and not self._prime_sudo():
+                return
+            log_activity("Sync", f"Approved the held deletions of {job.get('label') or job['id']}", h["kind"])
+            # (a mirror: no more than the number shown here; a two-way run has no count — -1 = approved, no cap)
+            self.trigger_manual_sync(job, allow_deletes=h.get("n") or -1, allow_dest=h.get("dest", ""))
+        self._confirm("🗑 Approve the deletions?", what, "Approve — Run It Once", go, variant="error")
 
     def _sync_emptied_back(self, job: dict) -> None:
         if job.get("trigger") == "cron-root" and not self._prime_sudo():
@@ -643,7 +674,8 @@
 
     # --- ONE-SHOT MANUAL SYNC & RESTIC WORKERS ---
     @work(group="sync-now")
-    async def trigger_manual_sync(self, job: dict, force_resync: bool = False) -> None:
+    async def trigger_manual_sync(self, job: dict, force_resync: bool = False, allow_deletes: int = 0,
+                                  allow_dest: str = "") -> None:
         script = Path(job.get("script_path") or sync_script_path(self.state, job))
         if job.get("trigger") != "cron-root" and not script.exists():
             ok, msg = await asyncio.to_thread(apply_sync_job, self.state, job, dict(job))
@@ -652,7 +684,8 @@
                 self.set_status(f"❌ Couldn't create the job's script: {msg}")
                 return
             script = Path(job.get("script_path") or sync_script_path(self.state, job))
-        cmd = [str(script)] + (["--resync"] if force_resync else [])
+        cmd = [str(script)] + (["--resync"] if force_resync else
+                               ["--allow-deletes", str(max(0, int(allow_deletes))), allow_dest] if allow_deletes else [])
         if job.get("trigger") == "cron-root":
             cmd = ["sudo", "-n"] + cmd
         arrow = "<->" if job.get("mode") == "bisync" else "->"

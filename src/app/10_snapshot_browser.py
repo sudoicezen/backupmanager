@@ -53,7 +53,7 @@
         fields = [
             {"kind": "note", "value": f"Restore [bold]{what}[/bold] from {snap.get('time', '')[:16].replace('T', ' ')}"},
             {"kind": "select", "id": "where", "label": "Restore to:", "value": "folder",
-             "options": [("📁 A separate folder (safe — nothing existing is touched)", "folder"),
+             "options": [("📁 A separate folder (a new one: nothing of yours is touched)", "folder"),
                          ("↩️ The original location (puts the files back in place)", "original")]},
             {"kind": "input", "id": "target", "label": "Folder (for 'a separate folder'):", "value": default_target},
             {"kind": "note", "value": f"[dim]{orig_note} In a separate folder the files keep their full paths, e.g. "
@@ -65,6 +65,10 @@
                                        ("Replace only if the backup copy is newer", "if-newer"),
                                        ("Never replace — only restore missing files", "never"),
                                        ("Always replace", "always")]})
+        else:   # (restic before 0.17 has no choice: what's there is replaced — said plainly, not "safe")
+            fields.append({"kind": "note", "value": "[yellow]⚠️ This restic (before 0.17) replaces files that already "
+                                                    "exist where it restores — there's no 'keep mine' choice. Use a new, "
+                                                    "empty folder to be sure nothing is overwritten.[/yellow]"})
         if ctx["sudo"]:
             fields.append({"kind": "checkbox", "id": "mine", "value": True,
                            "label": "Make files restored into a separate folder mine (they're restored as root)"})
@@ -170,7 +174,7 @@
         fields = [
             {"kind": "note", "value": f"Restore [bold]{what}[/bold] ({kind}, {snap.get('time', '')[:16].replace('T', ' ')})"},
             {"kind": "select", "id": "where", "label": "Restore to:", "value": "folder",
-             "options": [("📁 A separate folder (safe — nothing existing is touched)", "folder"),
+             "options": [("📁 A separate folder (a new one: nothing of yours is touched)", "folder"),
                          ("↩️ The original location (puts the files back in place)", "original")]},
             {"kind": "input", "id": "target", "label": "Folder (for 'a separate folder'):",
              "value": str(HOME / f"restore-{ctx['name']}-{stamp}")},

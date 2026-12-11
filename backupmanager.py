@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.156"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.157"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -311,7 +311,9 @@ SSH_DIR = HOME / ".ssh"
 # still patched older scripts in place). Settings below it: their job files are written again (_settings_format_check).
 # Format 2 (2026.12.10.154): two-way sync scripts handle a side with no files (rclone refuses to run on one).
 # Format 3 (2026.12.10.155): …and hold "everything deleted on one side" for you to decide.
-SETTINGS_FORMAT = 3
+# Format 4 (2026.12.10.157): the audit's script fixes (alerts that went missing, links, stale locks, tar .partial,
+# held deletions for mirrors and two-way, the watcher, rsync --partial-dir).
+SETTINGS_FORMAT = 4
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -7763,6 +7765,11 @@ sync_worker() {
         BISYNC_MARKER="$BISYNC_STATE_DIR/bisync_${PAIR_HASH}.init"
     fi
     RC_PORT=$((40000 + (16#${PAIR_HASH:0:6} % 20000)))
+    local _n
+    for _n in 1 2 3 4 5 6 7 8 9 10; do     # (something else on that port: rclone couldn't start - take the next free one)
+        (exec 9<>"/dev/tcp/127.0.0.1/$RC_PORT") 2>/dev/null || break
+        RC_PORT=$((RC_PORT + 1))
+    done
     lock_file "$PAIR_LOCK"
     (
         flock -n 200 || {
@@ -7806,17 +7813,45 @@ sync_worker() {
         )
         local RUN_LOG EXIT_CODE=0
         RUN_LOG=$(mktemp)
+        # a hold ("more deletions than allowed", "everything deleted on one side", "too many deletes") is about the
+        # LAST run only: cleared now, set again below if it still is (said once - not again on every check)
+        # (one per destination: a job can mirror to several places at once)
+        local WAS_HELD HOLD="${STATUS_FILE%.last}.held.${PAIR_HASH:0:12}"
+        WAS_HELD="$(head -n 1 "$HOLD" 2>/dev/null)$(cat "${STATUS_FILE%.last}.emptied" 2>/dev/null)"; QUIET_ALERT=0
+        rm -f "${STATUS_FILE%.last}.emptied" "$HOLD"
+        # an approval (--allow-deletes N DEST) is for the destination you saw in the dialog - not the others
+        local ALLOWED=0
+        [[ "${ALLOW_DELETES:-0}" == 1 && ( -z "${ALLOW_DEST:-}" || "$ALLOW_DEST" == "$DEST" ) ]] && ALLOWED=1
+        hold() {   # hold "what" "message": nothing was changed; you decide in backupmanager
+            printf '%s\n%s\n' "$1" "$DEST" > "$HOLD"; give_back "$HOLD"
+            log_msg "ERROR: $2"
+            echo "ERROR: $2" >> "$RUN_LOG"
+            [[ "$WAS_HELD" == "$1" ]] && QUIET_ALERT=1
+            EXIT_CODE=7
+        }
         if [[ "$SYNC_TOOL" == "rsync" ]]; then
             # rsync: -a keeps permissions, times, links; "one-way" mirrors (--delete), "copy" never deletes.
             # The trailing slashes copy the folder's contents rather than the folder itself.
-            local ROPTS=(-a --partial --human-readable --itemize-changes --stats
+            # (--partial-dir: a transfer that's cut off never replaces the good copy with half a file)
+            local ROPTS=(-a --partial-dir=.rsync-partial --human-readable --itemize-changes --stats
                          --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude "*.tmp" --exclude "*.part"
-                         --exclude "*~" "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
+                         --exclude "*~" --exclude ".rsync-partial/" "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
             [[ "$SYNC_MODE" == "oneway" ]] && ROPTS+=(--delete)
-            [[ "$SYNC_MODE" == "oneway" ]] && (( MAX_DELETE > 0 )) && ROPTS+=(--max-delete="$MAX_DELETE")
-            log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
-            rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
-            EXIT_CODE=$?
+            local NDEL=0
+            if [[ "$SYNC_MODE" == "oneway" ]] && (( MAX_DELETE > 0 )) && (( ALLOWED == 0 )); then
+                # count first: --max-delete alone deletes that many and stops - and the next run deletes as many more
+                NDEL=$(rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "${SOURCE%/}/" "${DEST%/}/" 2>/dev/null | grep -c '^\*deleting')
+                ROPTS+=(--max-delete="$MAX_DELETE")   # (and still the limit, should more vanish meanwhile)
+            elif [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
+                ROPTS+=(--max-delete="$ALLOW_MAX")
+            fi
+            if (( NDEL > MAX_DELETE )); then
+                hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
+            else
+                log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
+                rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
+                EXIT_CODE=$?
+            fi
             if [[ -n "$COUNT_FILE" ]]; then
                 echo "$(grep -cE '^([<>]f|cd|\*deleting)' "$RUN_LOG") 0 0" >> "$COUNT_FILE"
             fi
@@ -7855,10 +7890,6 @@ sync_worker() {
             # the baseline records which of the job's own folders are left out: when that changes, files now left
             # out look deleted on both sides. A normal run copes with that (and keeps your recent deletions); only
             # if it stops at its "too many deletes" safety check is the baseline rebuilt (that never deletes)
-            # "everything deleted on one side" is about the LAST run only: cleared now, set again below if it still is
-            local WAS_HELD
-            WAS_HELD=$(cat "${STATUS_FILE%.last}.emptied" 2>/dev/null); QUIET_ALERT=0
-            rm -f "${STATUS_FILE%.last}.emptied"
             local FILTER_SIG="" SIG_CHANGED=0
             # (drives mounted inside count too: one appearing over a folder the baseline knew lets the safe rebuild run)
             (( ${#OWN_EXCL[@]} + ${#SKIP_EXCL[@]} + ${#NETX[@]} > 0 )) && \
@@ -7943,31 +7974,53 @@ sync_worker() {
                             # empty, so the next file on either side is simply copied across)
                             rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                             EXIT_CODE=0
-                        elif { [[ -z "$F1" ]] && grep -qi "empty current path1 listing" "$RUN_LOG"; } || \
-                             { [[ -z "$F2" ]] && grep -qi "empty current path2 listing" "$RUN_LOG"; }; then
-                            local GONE="$( [[ -z "$F1" ]] && echo 1 || echo 2 )"
-                            printf '%s' "$GONE" > "${STATUS_FILE%.last}.emptied"; give_back "${STATUS_FILE%.last}.emptied"
-                            [[ "$WAS_HELD" == "$GONE" ]] && QUIET_ALERT=1   # (said once - not again on every check)
-                            echo "ERROR: everything in Path $GONE was deleted - waiting for you to decide in backupmanager (apply it on the other side, or bring the files back)" >> "$RUN_LOG"
-                            log_msg "ERROR: everything in Path $GONE ($( [[ $GONE == 1 ]] && echo "$SOURCE" || echo "$DEST" )) was deleted since the last sync - two-way sync doesn't copy a deletion of everything on its own (it could be a mistake, or a folder that was wiped). Nothing was changed. Open backupmanager to decide: delete them on the other side too (they're moved aside there, not destroyed), or bring them back."
                         else
-                            if [[ -z "$F1" ]]; then
-                                log_msg "Path 1 ($SOURCE) has no files and Path 2 has - copying them over with a fresh baseline (nothing is deleted)"
-                            elif [[ -z "$F2" ]]; then
-                                log_msg "Path 2 ($DEST) has no files and Path 1 has - copying them over with a fresh baseline (nothing is deleted)"
+                            local GONE=""
+                            if [[ -z "$F1" ]] && grep -qi "empty current path1 listing" "$RUN_LOG"; then GONE=1
+                            elif [[ -z "$F2" ]] && grep -qi "empty current path2 listing" "$RUN_LOG"; then GONE=2; fi
+                            if [[ -n "$GONE" ]] && ! check_marker "$( [[ $GONE == 1 ]] && echo "$SOURCE" || echo "$DEST" )"; then
+                                # (empty AND its marker gone: a drive or server that dropped out mid-run - not a deletion)
+                                log_msg "ERROR: Path $GONE is empty AND its .sync marker is gone - a drive or server that dropped out, not a deletion. Nothing was changed; it's tried again next time."
+                                echo "ERROR: Path $GONE isn't there (no .sync marker)" >> "$RUN_LOG"
+                            elif [[ -n "$GONE" ]]; then
+                                printf '%s' "$GONE" > "${STATUS_FILE%.last}.emptied"; give_back "${STATUS_FILE%.last}.emptied"
+                                [[ "$WAS_HELD" == "$GONE" ]] && QUIET_ALERT=1   # (said once - not again on every check)
+                                echo "ERROR: everything in Path $GONE was deleted - waiting for you to decide in backupmanager (apply it on the other side, or bring the files back)" >> "$RUN_LOG"
+                                log_msg "ERROR: everything in Path $GONE ($( [[ $GONE == 1 ]] && echo "$SOURCE" || echo "$DEST" )) was deleted since the last sync - two-way sync doesn't copy a deletion of everything on its own (it could be a mistake, or a folder that was wiped). Nothing was changed. Open backupmanager to decide: delete them on the other side too (they're moved aside there, not destroyed), or bring them back."
                             else
-                                log_msg "The last baseline had no files and both sides have some now - a fresh baseline (nothing is deleted; where a file differs, one copy stays and the other is kept in ${KD1:-(not kept)} / ${KD2:-(not kept)})"
-                            fi
-                            rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
-                            EXIT_CODE=$?
-                            if [ $EXIT_CODE -ne 0 ] && grep -q "backupmanager-kept" "$RUN_LOG"; then
-                                log_msg "Couldn't make the folder for kept copies - running the baseline without it"
-                                rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
+                                if [[ -z "$F1" ]]; then
+                                    log_msg "Path 1 ($SOURCE) has no files and Path 2 has - copying them over with a fresh baseline (nothing is deleted)"
+                                elif [[ -z "$F2" ]]; then
+                                    log_msg "Path 2 ($DEST) has no files and Path 1 has - copying them over with a fresh baseline (nothing is deleted)"
+                                else
+                                    log_msg "The last baseline had no files and both sides have some now - a fresh baseline (nothing is deleted; where a file differs, one copy stays and the other is kept in ${KD1:-(not kept)} / ${KD2:-(not kept)})"
+                                fi
+                                rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                                 EXIT_CODE=$?
+                                if [ $EXIT_CODE -ne 0 ] && grep -q "backupmanager-kept" "$RUN_LOG"; then
+                                    log_msg "Couldn't make the folder for kept copies - running the baseline without it"
+                                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
+                                    EXIT_CODE=$?
+                                fi
                             fi
                         fi
                     else
                         log_msg "A side can't be read right now - nothing was changed (it's tried again next time)"
+                    fi
+                fi
+                if [ $EXIT_CODE -ne 0 ] && grep -qi "too many deletes" "$RUN_LOG"; then
+                    # rclone's own safety stop (half the files or more gone on a side - a big rename looks like that):
+                    # held - you decide: apply it once (what's deleted on the other side is kept aside when this rclone
+                    # can) or bring the files back
+                    if (( ALLOWED == 1 )); then
+                        local KEEPX=()
+                        [[ -n "${KD1:-}" ]] && KEEPX+=(--backup-dir1 "$KD1")
+                        [[ -n "${KD2:-}" ]] && KEEPX+=(--backup-dir2 "$KD2")
+                        log_msg "Applying the deletions you approved (--force)$( (( ${#KEEPX[@]} )) && echo " - what's deleted on the other side is kept in ${KD1:-} ${KD2:-}")"
+                        rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --force "${KEEPX[@]}" --log-file="$RUN_LOG"
+                        EXIT_CODE=$?
+                    else
+                        hold "toomany" "Many files were deleted (or a big folder renamed) on one side - rclone's two-way sync stops instead of copying that across. Nothing was changed. Decide in backupmanager: apply it once, or bring the files back."
                     fi
                 fi
             fi
@@ -7982,11 +8035,25 @@ sync_worker() {
             rclone copy "$SOURCE" "$DEST" "${OPTS[@]}" --log-file="$RUN_LOG"
             EXIT_CODE=$?
         else
-            log_msg "One-way syncing $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
-            local MD=()
-            (( MAX_DELETE > 0 )) && MD=(--max-delete "$MAX_DELETE")
-            rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${MD[@]}" --log-file="$RUN_LOG"
-            EXIT_CODE=$?
+            local MD=() NDEL=0
+            if (( MAX_DELETE > 0 )) && (( ALLOWED == 0 )); then
+                # count first: --max-delete alone deletes that many and stops - and the next run deletes as many more
+                local DRY
+                DRY=$(mktemp)
+                rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" --dry-run --log-file="$DRY" >/dev/null 2>&1
+                NDEL=$(grep -c "Skipped delete as --dry-run" "$DRY")
+                rm -f "$DRY"
+                MD=(--max-delete "$MAX_DELETE")      # (and still the limit, should more vanish meanwhile)
+            elif (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
+                MD=(--max-delete "$ALLOW_MAX")
+            fi
+            if (( NDEL > MAX_DELETE )); then
+                hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
+            else
+                log_msg "One-way syncing $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
+                rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${MD[@]}" --log-file="$RUN_LOG"
+                EXIT_CODE=$?
+            fi
         fi
         give_back "$RCLONE_CONFIG"   # rclone may rewrite it (token refresh) while running as root
         if [[ -n "$COUNT_FILE" ]]; then
@@ -8085,6 +8152,13 @@ on_exit() {
 trap on_exit EXIT
 trap 'exit 130' INT TERM
 
+ALLOW_DELETES=0 ALLOW_MAX=0 ALLOW_DEST=""
+if [[ "${1:-}" == --allow-deletes ]]; then   # approved in backupmanager: more deletions than the limit, this run only -
+    ALLOW_DELETES=1                           # and no more than the number you approved
+    [[ "${2:-}" =~ ^[0-9]+$ ]] && ALLOW_MAX="$2"
+    ALLOW_DEST="${3:-}"
+    set -- "approved deletions"
+fi
 case "$1" in
     --check)
         RC=0
@@ -8636,8 +8710,25 @@ def watch_exclude_regex(job: dict) -> str:
     else:
         own += [MARKER_PIN_DIR, HOME / ".cache" / "rclone", CONFIG_DIR, SCRIPTS_DIR / "logs"]
     ere = lambda s: re.sub(r"([.\[\]()*+?{}|^$\\])", r"\\\1", s)  # noqa: E731
+    roots = [x.rstrip("/") for x in [job.get("source", "")] + sync_dests(job) if x.startswith("/")]
+    # what the sync itself never copies: its skip list, drives mounted inside, half-written / temporary files —
+    # a change there would only start a run that has nothing to do (a cloud drive mounted inside: on every change
+    # in the cloud)
+    for r in roots:
+        own += [mp for mp, _t in net_mounts_inside(r)]
     dirs = "|".join(dict.fromkeys(ere(str(x).rstrip("/")) for x in own))
-    return f"/\\.(sync|backupmanager-crumb\\.json)$|^({dirs})(/|$)"
+    skips = []
+    for pat in skip_patterns(job):
+        body = pat[:-3] if pat.endswith("/**") else pat
+        if not body or any(c in body for c in "[{"):
+            continue
+        rx = re.sub(r"\\\*\\\*", ".*", ere(body)).replace("\\*", "[^/]*").replace("\\?", "[^/]")
+        if body.startswith("/"):
+            skips += [f"^{ere(r)}{rx}(/|$)" for r in roots]
+        else:
+            skips.append(f"/{rx}(/|$)")
+    tmp = r"\.(tmp|part|partial)$|~$|/\.rsync-partial(/|$)|/\.backupmanager-kept(/|$)"
+    return "|".join([f"/\\.(sync|backupmanager-crumb\\.json)$|^({dirs})(/|$)", tmp] + list(dict.fromkeys(skips)))
 
 
 def _owner_vals() -> dict[str, str]:
@@ -9022,6 +9113,28 @@ def sync_emptied(job: dict) -> int:
         return int(v) if v in ("1", "2") else 0
     except OSError:
         return 0
+
+
+def sync_hold(job: dict) -> dict | None:
+    """A sync held for your decision (its script writes one per destination; cleared at the next run):
+    {'kind': 'deletes', 'n': N, 'dest': …} — a mirror would delete more than its limit there — or
+    {'kind': 'toomany', 'dest': …} — rclone's two-way "too many deletes"."""
+    try:
+        files = sorted((sync_run_dirs(job)["status"]).glob(f"{job['id']}.held.*"))
+    except OSError:
+        return None
+    for f in files:
+        try:
+            lines = f.read_text().splitlines()
+        except OSError:
+            continue
+        what = (lines[0] if lines else "").split()
+        dest = lines[1] if len(lines) > 1 else (sync_dests(job) or [""])[0]
+        if what[:1] == ["deletes"] and len(what) > 1 and what[1].isdigit():
+            return {"kind": "deletes", "n": int(what[1]), "dest": dest}
+        if what[:1] == ["toomany"]:
+            return {"kind": "toomany", "dest": dest}
+    return None
 
 
 def emptied_move_cmd(job: dict, stamp: str) -> list[str]:
@@ -10267,7 +10380,10 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
         echo "wrong password ($L)"
     elif L=$(_bm_pick 'no space left|quota exceeded|insufficient (storage|space)|storage quota|disk full|ENOSPC|not enough (free )?space'); [[ -n "$L" ]]; then
         echo "no space left there ($L)"
-    elif L=$(_bm_pick 'already locked|unable to create lock|repository is locked|lock.*(held|timeout)|Failed to create/acquire the lock'); [[ -n "$L" ]]; then
+    elif L=$(_bm_pick '(unable to create lock|Failed to create/acquire the lock).*(permission denied|read-only|operation not permitted|Errno 13|Errno 30)'); [[ -n "$L" ]]; then
+        # (a read-only drive fails at "unable to create lock … permission denied" — that's not "locked")
+        echo "not allowed to write or read there ($L)"
+    elif L=$(_bm_pick 'already locked|repository is locked|lock.*(held|timeout)|Failed to create/acquire the lock'); [[ -n "$L" ]]; then
         echo "locked by another run - it goes ahead next time ($L)"
     elif L=$(_bm_pick '(^|[^0-9])(401|403)([^0-9]|$)|unauthori[sz]ed|forbidden|access ?denied|invalid_grant|token (has )?(been )?(expired|revoked)|authentication failed|InvalidAccessKeyId|SignatureDoesNotMatch|bad_auth_token|expired_token'); [[ -n "$L" ]]; then
         echo "login rejected - it may have expired: reconnect the remote ($L)"
@@ -10540,6 +10656,11 @@ for S in "${{SOURCE_DIRS[@]}}"; do
         notify_discord "⚠️ Restic Backup Failed" 15158332 "Source directory $S does not exist."
         exit 1
     fi
+    if [[ -L "${{S%/}}" ]]; then   # (restic saves a link as a link: the backup would be empty, and marked ✅)
+        log_line "ERROR: $S is a link (to $(readlink -f -- "$S")) - a backup of it would hold only the link, not the files. Edit the job: use the folder it points to."
+        notify_discord "⚠️ Restic Backup Failed" 15158332 "$S is a link to $(readlink -f -- "$S") - edit the job to use that folder (backing up the link saves no files)."
+        exit 1
+    fi
     if ! check_marker "$S"; then
         log_line "ABORTED: $S: $MARKER_INFO"
         notify_discord "🛑 Restic Backup Aborted (.sync marker)" 15105570 "$S: $MARKER_INFO"
@@ -10627,6 +10748,8 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     else
         log_line "Applying retention policy on $RESTIC_REPOSITORY (daily=$KD, weekly=$KW, monthly=$KM, yearly=${{KY:-0}})..."
     fi
+    PSEG=1
+    PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))     # (the reason of a failed prune: from here on, not from the backup)
     for T in $PT; do
         restic forget --prune \\
             --tag "$T" --group-by host,tags \\
@@ -10635,7 +10758,23 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             --keep-monthly "$(bm_k "$KM")" \\
             --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
     done
-    (( PRUNE_RC != 0 )) && log_line "WARNING: forget/prune on $RESTIC_REPOSITORY exited $PRUNE_RC (the backup itself succeeded)."
+    if (( PRUNE_RC != 0 )) && tail -n +"$PSEG" "$RUN_LOG" | grep -qiE 'already locked|repository is locked'; then
+        # a lock left by a run that was killed blocks every prune from now on (the repository just grows): only when
+        # it's in the way, restic unlock removes STALE locks (a run that's still going keeps its lock) - then once more
+        log_line "A lock is in the way of removing old snapshots - removing stale locks and trying again"
+        restic unlock >>"$RUN_LOG" 2>&1
+        PRUNE_RC=0
+        PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))
+        for T in $PT; do
+            restic forget --prune --tag "$T" --group-by host,tags --keep-daily "$(bm_k "$KD")" \\
+                --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" \\
+                --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
+        done
+    fi
+    if (( PRUNE_RC != 0 )); then
+        log_line "WARNING: forget/prune on $RESTIC_REPOSITORY exited $PRUNE_RC (the backup itself succeeded)."
+        WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: old snapshots weren't removed (retention failed: $(bm_why "$RUN_LOG" "$PSEG")) - it keeps growing until that's fixed"
+    fi
     [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -f "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
         && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
     if (( ${{#OK_REPOS[@]}} == 0 )) && [[ "${{MODES[$i]}}" != copy ]] && (( DELETE_ALERT > 0 )); then
@@ -10981,6 +11120,28 @@ def parse_source_lines(text: str) -> list[str]:
     return out
 
 
+def resolve_link_sources(sources: list[str], excludes: str) -> tuple[list[str], str, list[str]]:
+    """A source folder given as a link (Documents -> /data/docs): backup tools save a link as a link — the backup
+    would hold no files. Saved as the folder it points to instead, and an exclude written under the link's path
+    follows it. Returns (sources, excludes, notes said to you)."""
+    out, notes, moved = [], [], []
+    for s in sources:
+        p = os.path.expanduser(s).rstrip("/") or "/"
+        if os.path.islink(p) and os.path.isdir(p):
+            real = os.path.realpath(p)
+            out.append(real)
+            moved.append((p, real))
+            notes.append(f"{p} is a link — the job backs up the folder it points to: {real}")
+        else:
+            out.append(s)
+    parts = [x.strip() for x in (excludes or "").split(",")]
+    for i, ex in enumerate(parts):
+        for old, new in moved:
+            if ex == old or ex.startswith(old + "/"):
+                parts[i] = new + ex[len(old):]
+    return out, ",".join(x for x in parts if x) if excludes else excludes, notes
+
+
 def sources_problem(paths: list[str]) -> str | None:
     if not paths:
         return "Add at least one folder to back up."
@@ -11092,6 +11253,11 @@ require_source() {{
             notify_discord "⚠️ {engine_label} Backup Failed" 15158332 "Source directory $S does not exist."
             exit 1
         fi
+        if [[ -L "${{S%/}}" ]]; then   # (a link is saved as a link: the backup would be empty, and marked ✅)
+            log_line "ERROR: $S is a link (to $(readlink -f -- "$S")) - a backup of it would hold only the link, not the files. Edit the job: use the folder it points to."
+            notify_discord "⚠️ {engine_label} Backup Failed" 15158332 "$S is a link to $(readlink -f -- "$S") - edit the job to use that folder (backing up the link saves no files)."
+            exit 1
+        fi
         if ! check_marker "$S"; then
             log_line "ABORTED: $S: $MARKER_INFO"
             notify_discord "🛑 {engine_label} Backup Aborted (.sync marker)" 15105570 "$S: $MARKER_INFO"
@@ -11194,7 +11360,10 @@ for (( i = 0; i < N_REPOS; i++ )); do
     [[ -n "$UNREAD" ]] && log_line "WARNING: backup to $TARGET_NAME made, but $UNREAD" && \
         NOTES+=$'\n'"⚠️ $TARGET_NAME: $UNREAD"
     [[ -n "$BACKUP_NOTE" ]] && NOTES+=$'\\n'"$TARGET_NAME: $BACKUP_NOTE"
-    prune_current || log_line "WARNING: pruning old {kind_word} on $TARGET_NAME failed (the backup itself succeeded)."
+    if ! prune_current; then
+        log_line "WARNING: pruning old {kind_word} on $TARGET_NAME failed (the backup itself succeeded)."
+        NOTES+=$'\n'"⚠️ $TARGET_NAME: old {kind_word} weren't removed (retention failed) - it keeps growing until that's fixed"
+    fi
     [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -f "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
         && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
     OK_REPOS+=("$TARGET_NAME")
@@ -11423,7 +11592,8 @@ def _tar_script_body(job: dict) -> str:
     dests = [r["repo"] for r in repos]
     prefixes = [r.get("tag") or slug for r in repos]   # a merged-in destination keeps its old job's file names
     pats = ["^" + re.sub(r"([.\[\]()*+?^$|{}\\])", r"\\\1", p) +
-            "-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}[.](tar|tgz)" for p in prefixes]
+            "-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}[.](tar|tgz)([.](gz|zst|xz|bz2|lz4|gpg))*$"
+            for p in prefixes]       # ($: a half-written .partial from a run that was cut off is never a kept archive)
     keeps = [str(max(1, int(r.get("keep_last", job.get("keep_last", 5))))) for r in repos]
     return f"""
 JOB_SLUG="{slug}"
@@ -11537,6 +11707,8 @@ backup_current() {{
     local NAME TARGET TAR_ERR RCS TAR_RC PIPE_FAIL R
     NAME="$PREFIX-$STAMP$EXT"
     TARGET=$(dest_path "$NAME")
+    # a half-written archive left by a run that was cut off (this job holds its lock: no run of it is writing now)
+    is_remote || rm -f -- "$DEST/$PREFIX"-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]-[0-9][0-9].*.partial
     if [[ -n "$BUILT_TARGET" ]]; then
         log_line "Copying the archive made for the first destination → $TARGET"
         if [[ "$BUILT_TARGET" == /* ]] && ! is_remote; then
@@ -13437,9 +13609,20 @@ echo "=== $(date) — replicating $SRC to {job['host']}:$DST"
     if job["fs"] == "zfs":
         body = f"""zfs snapshot "$SRC@$NOW" || fail "couldn't snapshot $SRC"
 SNAP_MADE="$SRC@$NOW"
-LAST=$("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>/dev/null" | \\
-       sed -n "s|^$DST@\\({REP_PREFIX}-.*\\)$|\\1|p" | tail -1)
-if [ -n "$LAST" ] && zfs list -H "$SRC@$LAST" >/dev/null 2>&1; then
+# the newest replication snapshot that is on BOTH machines (not just the newest there: a rollback here removes the
+# newer ones on this side, and that's no reason to give up — or to throw the copy there away)
+LAST=""
+for S in $("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>/dev/null" | \\
+           sed -n "s|^$DST@\\({REP_PREFIX}-.*\\)$|\\1|p" | tac); do
+    zfs list -H "$SRC@$S" >/dev/null 2>&1 && {{ LAST="$S"; break; }}
+done
+NEWEST=$("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>/dev/null" | \\
+         sed -n "s|^$DST@\\({REP_PREFIX}-.*\\)$|\\1|p" | tail -1)
+if [ -n "$LAST" ] && [ "$LAST" != "$NEWEST" ]; then
+    # newer replication snapshots there than here (a rollback here): carrying on would delete them there — not done
+    # behind your back
+    fail "the copy on {job['host']} has replication snapshots newer than this side's (a rollback here?). The newest both have is $LAST. To carry on, roll the copy back to it there - it removes only those newer snapshots: ssh {job.get('user') + '@' if job.get('user') else ''}{job['host']} {rs}zfs rollback -r $DST@$LAST - then run again"
+elif [ -n "$LAST" ]; then
     echo "incremental: $LAST → $NOW"
     zfs send -c -I "$SRC@$LAST" "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u -F $DST" || fail "send/receive failed"
 elif "${{R[@]}}" "zfs list -H $DST" >/dev/null 2>&1; then
@@ -13508,7 +13691,7 @@ def rep_remote_prep(job: dict) -> str:
     if job["fs"] == "zfs":
         parent = job["target"].rsplit("/", 1)[0] if "/" in job["target"] else job["target"]
         return (f"On {job['host']}, once — let {u} receive into {parent} without sudo (ZFS delegation):\n"
-                f"    sudo zfs allow {u} create,mount,receive,destroy,snapshot,hold,release {parent}\n"
+                f"    sudo zfs allow {u} create,mount,receive,destroy,snapshot,hold,release,rollback {parent}\n"
                 f"(The pool there must exist; {job['target']} itself is created by the first run.)")
     return (f"On {job['host']}, once — the target folder must be on Btrfs, and {u} needs to run btrfs receive / "
             f"delete with sudo, no password:\n    sudo mkdir -p {job['target']}\n"
@@ -14088,7 +14271,8 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
             tag = jt if r.get("mode") == "copy" else (r.get("tag") or j["name"])
             pf = real(r.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
             login = f"set -a; . {q(real(r['env_file']))}; set +a; " if r.get("env_file") else ""   # rest-server login
-            return f"{login}RESTIC_PASSWORD_FILE={q(pf)} restic -r {q(r['repo'])} restore latest --tag {q(tag)} --target /"
+            host = f" --host {q(man['hostname'])}" if man.get("hostname") else ""   # (this computer's: not another's)
+            return f"{login}RESTIC_PASSWORD_FILE={q(pf)} restic -r {q(r['repo'])} restore latest --tag {q(tag)}{host} --target /"
         emit("restic", j, repos, c, ", ".join(srcs) or "-")
     for j in st.get("backup_jobs", []):
         eng = j.get("engine", "borg"); srcs = j.get("sources") or [j.get("source", "")]
@@ -20056,8 +20240,11 @@ def alert_call_bash(args: str, env: str = "") -> str:
 def alert_send_bash(env: str = "") -> str:
     """Bash: send "$TITLE" "$COLOR" "$DETAIL" (with BM_SOURCE / BM_DETAIL) — through bm-alert.py, then let
     backupmanager's copy (if it's there) add what only it does: metrics, the unusual-backup check, the AI note.
-    A setup from before bm-alert.py: backupmanager's copy does it all, as it used to."""
-    return "( " + alert_call_bash('"$TITLE" "$COLOR" "$DETAIL" "${BM_SOURCE:-}" "${BM_DETAIL:-}"', env) + " & )"
+    A setup from before bm-alert.py: backupmanager's copy does it all, as it used to.
+    Sent in the FOREGROUND (each channel has its own time limit): a job run by a systemd timer is a oneshot unit, and
+    systemd stops everything still running in it when the script ends — an alert sent in the background was cut off
+    before it went out. 200>&-: the alert never holds the job's run lock (fd 200), so the next run isn't skipped."""
+    return "{ " + alert_call_bash('"$TITLE" "$COLOR" "$DETAIL" "${BM_SOURCE:-}" "${BM_DETAIL:-}"', env) + "; } 200>&-"
 # =========================================================================================
 # --- 🛟 RECOVERY SCORECARD (3-2-1) & UNPROTECTED-DATA FINDER ---
 # =========================================================================================
@@ -23918,6 +24105,13 @@ CHECK_ZFS=@@ZFS@@
 IGNORE_RE="@@IGNORE@@"
 HOST=$(hostname)
 mkdir -p "$STATE_DIR"
+if [[ "${1:-}" == "--dry-run" ]]; then
+    # a preview works on a copy of what's been seen: it must never use up what the timer will report
+    PREVIEW=$(mktemp -d)
+    cp -a "$STATE_DIR"/. "$PREVIEW"/ 2>/dev/null
+    STATE_DIR="$PREVIEW"
+    trap 'rm -rf "$PREVIEW"' EXIT
+fi
 MSG=()
 
 add() { MSG+=("$1"); }
@@ -24296,6 +24490,11 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
+        for j in state.get("snapshot_jobs", []):  # (root scripts that delete snapshots: they were never rewritten)
+            ok, _m = generate_snapshot_job(j)
+            n += ok
+            if not ok:
+                notes.append(f"⚠️ snapshot schedule {j.get('name')}: {_m}")
         dh = ROOT_LIB_DIR / f"{DISK_HEALTH_UNIT}.sh"
         if subprocess.run(["sudo", "-n", "test", "-f", str(dh)], capture_output=True).returncode == 0:
             install_outbox()
@@ -24304,7 +24503,8 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
             if not ok:
                 notes.append(f"⚠️ {_m}")
     else:
-        skipped += len(state.get("backrest_jobs", []))
+        skipped += (len(state.get("backrest_jobs", [])) + len(state.get("replications", []))
+                    + len(state.get("snapshot_jobs", [])))
     if OS_ALERTS_SCRIPT.exists():
         write_os_alerts_script(state)
         n += 1
@@ -24353,7 +24553,18 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
     """🩺 Setup Doctor › 🔄 Rewrite All Job Files: every script, unit, check, drill timer and limits file from the
     current settings — picks up fixes from a newer backupmanager and removes leftovers (merged plans' timers).
     Files edited by hand are kept as a copy (or put back, if you chose to keep yours)."""
-    notes = regenerate_alert_scripts(state, root_ok)
+    # a source folder that's a link: its scripts now refuse it (a backup of a link holds no files) — the folder it
+    # points to instead, said in the notes (before the scripts are written, so they're written with it)
+    link_notes = []
+    for j in state.get("restic_jobs", []) + state.get("backup_jobs", []):
+        srcs = j.get("sources") or ([j["source"]] if j.get("source") else [])
+        new, excl, ln = resolve_link_sources(srcs, j.get("excludes", ""))
+        if ln:
+            j["sources"], j["source"], j["excludes"] = new, new[0], excl
+            link_notes += [f"🔗 {j.get('name')}: {x}" for x in ln]
+    if link_notes:
+        save_state(state)
+    notes = link_notes + regenerate_alert_scripts(state, root_ok)
     n = skipped = 0
     for kind, j in all_jobs(state):
         if kind not in ("restic", "borg", "kopia", "tar", "backrest"):
@@ -34272,6 +34483,12 @@ class BackupManagerApp(App):
 
         def go() -> None:
             def work() -> None:
+                gone_side = job["source"] if sync_emptied(job) == 1 else job["dest"]
+                if marker_status(gone_side).get("state") not in ("ok", None):
+                    self.call_from_thread(self._result, "🗑 Apply the deletion", False,
+                                          f"{gone_side} isn't there right now (its .sync marker is missing) — a drive "
+                                          "or server that dropped out, not a deletion. Nothing was moved.")
+                    return
                 still = emptied_side_still_empty(job)       # (a file put back since: nothing is moved)
                 if still is not True:
                     self.call_from_thread(self._result, "🗑 Apply the deletion", False,
@@ -34301,6 +34518,31 @@ class BackupManagerApp(App):
                       "get them back from it). Then both sides are empty.\n\nNot what you meant (a mistake, a wiped "
                       "folder)? Cancel and choose ↩ bring them back instead.", "Delete Them There Too", go,
                       variant="warning")
+
+    def _sync_hold_apply(self, job: dict) -> None:
+        """A held run — more deletions than the limit (a mirror) or rclone's "too many deletes" (two-way): run it once
+        with your approval. Typed "I agree": what's deleted on Path 2 of a mirror is gone (a two-way run keeps it aside
+        when rclone can)."""
+        h = sync_hold(job)
+        if not h:
+            self._result("Held sync", True, "Nothing is waiting — the last run went through.")
+            return
+        if h["kind"] == "deletes":
+            what = (f"{h['n']} files that are no longer in {job['source']} will be DELETED in {h['dest']} "
+                    "(more than the mirror's limit — that's why it stopped). Check first that they vanished from "
+                    f"{job['source']} on purpose: if not, put them back there and press ▶ Sync now instead.")
+        else:
+            what = ("Many files were deleted (or a big folder renamed) on one side. Approving copies that to the other "
+                    "side once. Where this rclone can, the files deleted there are kept in a dated folder "
+                    "(.backupmanager-kept). Not what you meant? Cancel and choose ↩ bring them back.")
+
+        def go() -> None:
+            if job.get("trigger") == "cron-root" and not self._prime_sudo():
+                return
+            log_activity("Sync", f"Approved the held deletions of {job.get('label') or job['id']}", h["kind"])
+            # (a mirror: no more than the number shown here; a two-way run has no count — -1 = approved, no cap)
+            self.trigger_manual_sync(job, allow_deletes=h.get("n") or -1, allow_dest=h.get("dest", ""))
+        self._confirm("🗑 Approve the deletions?", what, "Approve — Run It Once", go, variant="error")
 
     def _sync_emptied_back(self, job: dict) -> None:
         if job.get("trigger") == "cron-root" and not self._prime_sudo():
@@ -34653,7 +34895,8 @@ class BackupManagerApp(App):
 
     # --- ONE-SHOT MANUAL SYNC & RESTIC WORKERS ---
     @work(group="sync-now")
-    async def trigger_manual_sync(self, job: dict, force_resync: bool = False) -> None:
+    async def trigger_manual_sync(self, job: dict, force_resync: bool = False, allow_deletes: int = 0,
+                                  allow_dest: str = "") -> None:
         script = Path(job.get("script_path") or sync_script_path(self.state, job))
         if job.get("trigger") != "cron-root" and not script.exists():
             ok, msg = await asyncio.to_thread(apply_sync_job, self.state, job, dict(job))
@@ -34662,7 +34905,8 @@ class BackupManagerApp(App):
                 self.set_status(f"❌ Couldn't create the job's script: {msg}")
                 return
             script = Path(job.get("script_path") or sync_script_path(self.state, job))
-        cmd = [str(script)] + (["--resync"] if force_resync else [])
+        cmd = [str(script)] + (["--resync"] if force_resync else
+                               ["--allow-deletes", str(max(0, int(allow_deletes))), allow_dest] if allow_deletes else [])
         if job.get("trigger") == "cron-root":
             cmd = ["sudo", "-n"] + cmd
         arrow = "<->" if job.get("mode") == "bisync" else "->"
@@ -35448,6 +35692,10 @@ class BackupManagerApp(App):
             self.check_utility_dependencies("view-restic", silent_if_ok=False)
 
         sources = res.get("sources") or [res["source"]]
+        sources, res["excludes"], link_notes = resolve_link_sources(sources, res.get("excludes", ""))
+        res["sources"], res["source"] = sources, sources[0]
+        for n in link_notes:
+            self.notify("🔗 " + n, timeout=12)
         self._prepare_backup_sources(sources, res.get("create_marker", True))
 
         pass_path = ensure_restic_password_file(
@@ -39783,7 +40031,7 @@ class BackupManagerApp(App):
         fields = [
             {"kind": "note", "value": f"Restore [bold]{what}[/bold] from {snap.get('time', '')[:16].replace('T', ' ')}"},
             {"kind": "select", "id": "where", "label": "Restore to:", "value": "folder",
-             "options": [("📁 A separate folder (safe — nothing existing is touched)", "folder"),
+             "options": [("📁 A separate folder (a new one: nothing of yours is touched)", "folder"),
                          ("↩️ The original location (puts the files back in place)", "original")]},
             {"kind": "input", "id": "target", "label": "Folder (for 'a separate folder'):", "value": default_target},
             {"kind": "note", "value": f"[dim]{orig_note} In a separate folder the files keep their full paths, e.g. "
@@ -39795,6 +40043,10 @@ class BackupManagerApp(App):
                                        ("Replace only if the backup copy is newer", "if-newer"),
                                        ("Never replace — only restore missing files", "never"),
                                        ("Always replace", "always")]})
+        else:   # (restic before 0.17 has no choice: what's there is replaced — said plainly, not "safe")
+            fields.append({"kind": "note", "value": "[yellow]⚠️ This restic (before 0.17) replaces files that already "
+                                                    "exist where it restores — there's no 'keep mine' choice. Use a new, "
+                                                    "empty folder to be sure nothing is overwritten.[/yellow]"})
         if ctx["sudo"]:
             fields.append({"kind": "checkbox", "id": "mine", "value": True,
                            "label": "Make files restored into a separate folder mine (they're restored as root)"})
@@ -39900,7 +40152,7 @@ class BackupManagerApp(App):
         fields = [
             {"kind": "note", "value": f"Restore [bold]{what}[/bold] ({kind}, {snap.get('time', '')[:16].replace('T', ' ')})"},
             {"kind": "select", "id": "where", "label": "Restore to:", "value": "folder",
-             "options": [("📁 A separate folder (safe — nothing existing is touched)", "folder"),
+             "options": [("📁 A separate folder (a new one: nothing of yours is touched)", "folder"),
                          ("↩️ The original location (puts the files back in place)", "original")]},
             {"kind": "input", "id": "target", "label": "Folder (for 'a separate folder'):",
              "value": str(HOME / f"restore-{ctx['name']}-{stamp}")},
@@ -52220,6 +52472,10 @@ class BackupManagerApp(App):
 
     def _save_backup_entry(self, engine: str, v: dict, existing: dict | None) -> None:
         eng = BACKUP_ENGINES[engine]
+        srcs, v["excludes"], link_notes = resolve_link_sources(list(v.get("source") or []), v.get("excludes", ""))
+        v["source"] = srcs
+        for n in link_notes:
+            self.notify("🔗 " + n, timeout=12)
         name = sanitize_slug(v.get("name") or (existing or {}).get("name", ""))
         repo = v["repo"].strip()
         if engine == "kopia" and is_rclone_remote(repo):
@@ -54006,11 +54262,21 @@ class BackupManagerApp(App):
         if not job:
             return []
         gone = sync_emptied(job) if job.get("mode") == "bisync" else 0
+        hold = sync_hold(job)
+        if hold:
+            held = [((f"🗑 Approve the {hold['n']} held deletions in Path 2 (typed confirm)…" if hold["kind"] == "deletes"
+                      else "🗑 Many files were deleted on one side — approve copying that across once…"),
+                     "__sync:hold-apply")]
+            if hold["kind"] == "toomany":
+                held.append(("↩ Bring the deleted files back from the other side", "__sync:emptied-back"))
+            gone_items = held
+        else:
+            gone_items = []
         held = ([(f"🗑 Everything in Path {gone} was deleted — delete it on the other side too (moved aside there, "
                   "not destroyed)…", "__sync:emptied-apply"),
                  (f"↩ Everything in Path {gone} was deleted — bring the files back from the other side",
                   "__sync:emptied-back")] if gone else [])
-        items = held + [("▶ Sync this job now", "btn-sync-now"), ("✏️ Edit this job", "btn-edit-sync"),
+        items = gone_items + held + [("▶ Sync this job now", "btn-sync-now"), ("✏️ Edit this job", "btn-edit-sync"),
                  (("▶ Resume it (its watcher / schedule comes back)" if job.get("paused") else
                    "⏸ Pause it (keeps everything — runs only when you start it)"), "__sync:pause")]
         if job.get("trigger") == "realtime":
@@ -54240,6 +54506,11 @@ class BackupManagerApp(App):
                 return
             if bid == "__sync:pause":
                 self._sync_pause_toggle()
+                return
+            if bid == "__sync:hold-apply":
+                job = self._selected_sync_job()
+                if job:
+                    self._sync_hold_apply(job)
                 return
             if bid in ("__sync:emptied-apply", "__sync:emptied-back"):
                 job = self._selected_sync_job()

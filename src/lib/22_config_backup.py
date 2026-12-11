@@ -331,7 +331,8 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
             tag = jt if r.get("mode") == "copy" else (r.get("tag") or j["name"])
             pf = real(r.get("password_file") or f"~/.config/backupmanager/restic-secrets/{j['name']}.pass")
             login = f"set -a; . {q(real(r['env_file']))}; set +a; " if r.get("env_file") else ""   # rest-server login
-            return f"{login}RESTIC_PASSWORD_FILE={q(pf)} restic -r {q(r['repo'])} restore latest --tag {q(tag)} --target /"
+            host = f" --host {q(man['hostname'])}" if man.get("hostname") else ""   # (this computer's: not another's)
+            return f"{login}RESTIC_PASSWORD_FILE={q(pf)} restic -r {q(r['repo'])} restore latest --tag {q(tag)}{host} --target /"
         emit("restic", j, repos, c, ", ".join(srcs) or "-")
     for j in st.get("backup_jobs", []):
         eng = j.get("engine", "borg"); srcs = j.get("sources") or [j.get("source", "")]

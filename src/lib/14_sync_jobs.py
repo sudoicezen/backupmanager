@@ -322,6 +322,11 @@ sync_worker() {
         BISYNC_MARKER="$BISYNC_STATE_DIR/bisync_${PAIR_HASH}.init"
     fi
     RC_PORT=$((40000 + (16#${PAIR_HASH:0:6} % 20000)))
+    local _n
+    for _n in 1 2 3 4 5 6 7 8 9 10; do     # (something else on that port: rclone couldn't start - take the next free one)
+        (exec 9<>"/dev/tcp/127.0.0.1/$RC_PORT") 2>/dev/null || break
+        RC_PORT=$((RC_PORT + 1))
+    done
     lock_file "$PAIR_LOCK"
     (
         flock -n 200 || {
@@ -365,17 +370,45 @@ sync_worker() {
         )
         local RUN_LOG EXIT_CODE=0
         RUN_LOG=$(mktemp)
+        # a hold ("more deletions than allowed", "everything deleted on one side", "too many deletes") is about the
+        # LAST run only: cleared now, set again below if it still is (said once - not again on every check)
+        # (one per destination: a job can mirror to several places at once)
+        local WAS_HELD HOLD="${STATUS_FILE%.last}.held.${PAIR_HASH:0:12}"
+        WAS_HELD="$(head -n 1 "$HOLD" 2>/dev/null)$(cat "${STATUS_FILE%.last}.emptied" 2>/dev/null)"; QUIET_ALERT=0
+        rm -f "${STATUS_FILE%.last}.emptied" "$HOLD"
+        # an approval (--allow-deletes N DEST) is for the destination you saw in the dialog - not the others
+        local ALLOWED=0
+        [[ "${ALLOW_DELETES:-0}" == 1 && ( -z "${ALLOW_DEST:-}" || "$ALLOW_DEST" == "$DEST" ) ]] && ALLOWED=1
+        hold() {   # hold "what" "message": nothing was changed; you decide in backupmanager
+            printf '%s\n%s\n' "$1" "$DEST" > "$HOLD"; give_back "$HOLD"
+            log_msg "ERROR: $2"
+            echo "ERROR: $2" >> "$RUN_LOG"
+            [[ "$WAS_HELD" == "$1" ]] && QUIET_ALERT=1
+            EXIT_CODE=7
+        }
         if [[ "$SYNC_TOOL" == "rsync" ]]; then
             # rsync: -a keeps permissions, times, links; "one-way" mirrors (--delete), "copy" never deletes.
             # The trailing slashes copy the folder's contents rather than the folder itself.
-            local ROPTS=(-a --partial --human-readable --itemize-changes --stats
+            # (--partial-dir: a transfer that's cut off never replaces the good copy with half a file)
+            local ROPTS=(-a --partial-dir=.rsync-partial --human-readable --itemize-changes --stats
                          --exclude ".sync" --exclude ".backupmanager-crumb.json" --exclude "*.tmp" --exclude "*.part"
-                         --exclude "*~" "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
+                         --exclude "*~" --exclude ".rsync-partial/" "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
             [[ "$SYNC_MODE" == "oneway" ]] && ROPTS+=(--delete)
-            [[ "$SYNC_MODE" == "oneway" ]] && (( MAX_DELETE > 0 )) && ROPTS+=(--max-delete="$MAX_DELETE")
-            log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
-            rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
-            EXIT_CODE=$?
+            local NDEL=0
+            if [[ "$SYNC_MODE" == "oneway" ]] && (( MAX_DELETE > 0 )) && (( ALLOWED == 0 )); then
+                # count first: --max-delete alone deletes that many and stops - and the next run deletes as many more
+                NDEL=$(rsync "${ROPTS[@]}" -n -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "${SOURCE%/}/" "${DEST%/}/" 2>/dev/null | grep -c '^\*deleting')
+                ROPTS+=(--max-delete="$MAX_DELETE")   # (and still the limit, should more vanish meanwhile)
+            elif [[ "$SYNC_MODE" == "oneway" ]] && (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
+                ROPTS+=(--max-delete="$ALLOW_MAX")
+            fi
+            if (( NDEL > MAX_DELETE )); then
+                hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
+            else
+                log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
+                rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
+                EXIT_CODE=$?
+            fi
             if [[ -n "$COUNT_FILE" ]]; then
                 echo "$(grep -cE '^([<>]f|cd|\*deleting)' "$RUN_LOG") 0 0" >> "$COUNT_FILE"
             fi
@@ -414,10 +447,6 @@ sync_worker() {
             # the baseline records which of the job's own folders are left out: when that changes, files now left
             # out look deleted on both sides. A normal run copes with that (and keeps your recent deletions); only
             # if it stops at its "too many deletes" safety check is the baseline rebuilt (that never deletes)
-            # "everything deleted on one side" is about the LAST run only: cleared now, set again below if it still is
-            local WAS_HELD
-            WAS_HELD=$(cat "${STATUS_FILE%.last}.emptied" 2>/dev/null); QUIET_ALERT=0
-            rm -f "${STATUS_FILE%.last}.emptied"
             local FILTER_SIG="" SIG_CHANGED=0
             # (drives mounted inside count too: one appearing over a folder the baseline knew lets the safe rebuild run)
             (( ${#OWN_EXCL[@]} + ${#SKIP_EXCL[@]} + ${#NETX[@]} > 0 )) && \
@@ -502,31 +531,53 @@ sync_worker() {
                             # empty, so the next file on either side is simply copied across)
                             rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                             EXIT_CODE=0
-                        elif { [[ -z "$F1" ]] && grep -qi "empty current path1 listing" "$RUN_LOG"; } || \
-                             { [[ -z "$F2" ]] && grep -qi "empty current path2 listing" "$RUN_LOG"; }; then
-                            local GONE="$( [[ -z "$F1" ]] && echo 1 || echo 2 )"
-                            printf '%s' "$GONE" > "${STATUS_FILE%.last}.emptied"; give_back "${STATUS_FILE%.last}.emptied"
-                            [[ "$WAS_HELD" == "$GONE" ]] && QUIET_ALERT=1   # (said once - not again on every check)
-                            echo "ERROR: everything in Path $GONE was deleted - waiting for you to decide in backupmanager (apply it on the other side, or bring the files back)" >> "$RUN_LOG"
-                            log_msg "ERROR: everything in Path $GONE ($( [[ $GONE == 1 ]] && echo "$SOURCE" || echo "$DEST" )) was deleted since the last sync - two-way sync doesn't copy a deletion of everything on its own (it could be a mistake, or a folder that was wiped). Nothing was changed. Open backupmanager to decide: delete them on the other side too (they're moved aside there, not destroyed), or bring them back."
                         else
-                            if [[ -z "$F1" ]]; then
-                                log_msg "Path 1 ($SOURCE) has no files and Path 2 has - copying them over with a fresh baseline (nothing is deleted)"
-                            elif [[ -z "$F2" ]]; then
-                                log_msg "Path 2 ($DEST) has no files and Path 1 has - copying them over with a fresh baseline (nothing is deleted)"
+                            local GONE=""
+                            if [[ -z "$F1" ]] && grep -qi "empty current path1 listing" "$RUN_LOG"; then GONE=1
+                            elif [[ -z "$F2" ]] && grep -qi "empty current path2 listing" "$RUN_LOG"; then GONE=2; fi
+                            if [[ -n "$GONE" ]] && ! check_marker "$( [[ $GONE == 1 ]] && echo "$SOURCE" || echo "$DEST" )"; then
+                                # (empty AND its marker gone: a drive or server that dropped out mid-run - not a deletion)
+                                log_msg "ERROR: Path $GONE is empty AND its .sync marker is gone - a drive or server that dropped out, not a deletion. Nothing was changed; it's tried again next time."
+                                echo "ERROR: Path $GONE isn't there (no .sync marker)" >> "$RUN_LOG"
+                            elif [[ -n "$GONE" ]]; then
+                                printf '%s' "$GONE" > "${STATUS_FILE%.last}.emptied"; give_back "${STATUS_FILE%.last}.emptied"
+                                [[ "$WAS_HELD" == "$GONE" ]] && QUIET_ALERT=1   # (said once - not again on every check)
+                                echo "ERROR: everything in Path $GONE was deleted - waiting for you to decide in backupmanager (apply it on the other side, or bring the files back)" >> "$RUN_LOG"
+                                log_msg "ERROR: everything in Path $GONE ($( [[ $GONE == 1 ]] && echo "$SOURCE" || echo "$DEST" )) was deleted since the last sync - two-way sync doesn't copy a deletion of everything on its own (it could be a mistake, or a folder that was wiped). Nothing was changed. Open backupmanager to decide: delete them on the other side too (they're moved aside there, not destroyed), or bring them back."
                             else
-                                log_msg "The last baseline had no files and both sides have some now - a fresh baseline (nothing is deleted; where a file differs, one copy stays and the other is kept in ${KD1:-(not kept)} / ${KD2:-(not kept)})"
-                            fi
-                            rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
-                            EXIT_CODE=$?
-                            if [ $EXIT_CODE -ne 0 ] && grep -q "backupmanager-kept" "$RUN_LOG"; then
-                                log_msg "Couldn't make the folder for kept copies - running the baseline without it"
-                                rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
+                                if [[ -z "$F1" ]]; then
+                                    log_msg "Path 1 ($SOURCE) has no files and Path 2 has - copying them over with a fresh baseline (nothing is deleted)"
+                                elif [[ -z "$F2" ]]; then
+                                    log_msg "Path 2 ($DEST) has no files and Path 1 has - copying them over with a fresh baseline (nothing is deleted)"
+                                else
+                                    log_msg "The last baseline had no files and both sides have some now - a fresh baseline (nothing is deleted; where a file differs, one copy stays and the other is kept in ${KD1:-(not kept)} / ${KD2:-(not kept)})"
+                                fi
+                                rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                                 EXIT_CODE=$?
+                                if [ $EXIT_CODE -ne 0 ] && grep -q "backupmanager-kept" "$RUN_LOG"; then
+                                    log_msg "Couldn't make the folder for kept copies - running the baseline without it"
+                                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
+                                    EXIT_CODE=$?
+                                fi
                             fi
                         fi
                     else
                         log_msg "A side can't be read right now - nothing was changed (it's tried again next time)"
+                    fi
+                fi
+                if [ $EXIT_CODE -ne 0 ] && grep -qi "too many deletes" "$RUN_LOG"; then
+                    # rclone's own safety stop (half the files or more gone on a side - a big rename looks like that):
+                    # held - you decide: apply it once (what's deleted on the other side is kept aside when this rclone
+                    # can) or bring the files back
+                    if (( ALLOWED == 1 )); then
+                        local KEEPX=()
+                        [[ -n "${KD1:-}" ]] && KEEPX+=(--backup-dir1 "$KD1")
+                        [[ -n "${KD2:-}" ]] && KEEPX+=(--backup-dir2 "$KD2")
+                        log_msg "Applying the deletions you approved (--force)$( (( ${#KEEPX[@]} )) && echo " - what's deleted on the other side is kept in ${KD1:-} ${KD2:-}")"
+                        rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --force "${KEEPX[@]}" --log-file="$RUN_LOG"
+                        EXIT_CODE=$?
+                    else
+                        hold "toomany" "Many files were deleted (or a big folder renamed) on one side - rclone's two-way sync stops instead of copying that across. Nothing was changed. Decide in backupmanager: apply it once, or bring the files back."
                     fi
                 fi
             fi
@@ -541,11 +592,25 @@ sync_worker() {
             rclone copy "$SOURCE" "$DEST" "${OPTS[@]}" --log-file="$RUN_LOG"
             EXIT_CODE=$?
         else
-            log_msg "One-way syncing $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
-            local MD=()
-            (( MAX_DELETE > 0 )) && MD=(--max-delete "$MAX_DELETE")
-            rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${MD[@]}" --log-file="$RUN_LOG"
-            EXIT_CODE=$?
+            local MD=() NDEL=0
+            if (( MAX_DELETE > 0 )) && (( ALLOWED == 0 )); then
+                # count first: --max-delete alone deletes that many and stops - and the next run deletes as many more
+                local DRY
+                DRY=$(mktemp)
+                rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" --dry-run --log-file="$DRY" >/dev/null 2>&1
+                NDEL=$(grep -c "Skipped delete as --dry-run" "$DRY")
+                rm -f "$DRY"
+                MD=(--max-delete "$MAX_DELETE")      # (and still the limit, should more vanish meanwhile)
+            elif (( ALLOWED == 1 && ALLOW_MAX > 0 )); then
+                MD=(--max-delete "$ALLOW_MAX")
+            fi
+            if (( NDEL > MAX_DELETE )); then
+                hold "deletes $NDEL" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
+            else
+                log_msg "One-way syncing $SOURCE -> $DEST (RC: 127.0.0.1:${RC_PORT})"
+                rclone sync "$SOURCE" "$DEST" "${OPTS[@]}" "${MD[@]}" --log-file="$RUN_LOG"
+                EXIT_CODE=$?
+            fi
         fi
         give_back "$RCLONE_CONFIG"   # rclone may rewrite it (token refresh) while running as root
         if [[ -n "$COUNT_FILE" ]]; then
@@ -644,6 +709,13 @@ on_exit() {
 trap on_exit EXIT
 trap 'exit 130' INT TERM
 
+ALLOW_DELETES=0 ALLOW_MAX=0 ALLOW_DEST=""
+if [[ "${1:-}" == --allow-deletes ]]; then   # approved in backupmanager: more deletions than the limit, this run only -
+    ALLOW_DELETES=1                           # and no more than the number you approved
+    [[ "${2:-}" =~ ^[0-9]+$ ]] && ALLOW_MAX="$2"
+    ALLOW_DEST="${3:-}"
+    set -- "approved deletions"
+fi
 case "$1" in
     --check)
         RC=0
@@ -1195,8 +1267,25 @@ def watch_exclude_regex(job: dict) -> str:
     else:
         own += [MARKER_PIN_DIR, HOME / ".cache" / "rclone", CONFIG_DIR, SCRIPTS_DIR / "logs"]
     ere = lambda s: re.sub(r"([.\[\]()*+?{}|^$\\])", r"\\\1", s)  # noqa: E731
+    roots = [x.rstrip("/") for x in [job.get("source", "")] + sync_dests(job) if x.startswith("/")]
+    # what the sync itself never copies: its skip list, drives mounted inside, half-written / temporary files —
+    # a change there would only start a run that has nothing to do (a cloud drive mounted inside: on every change
+    # in the cloud)
+    for r in roots:
+        own += [mp for mp, _t in net_mounts_inside(r)]
     dirs = "|".join(dict.fromkeys(ere(str(x).rstrip("/")) for x in own))
-    return f"/\\.(sync|backupmanager-crumb\\.json)$|^({dirs})(/|$)"
+    skips = []
+    for pat in skip_patterns(job):
+        body = pat[:-3] if pat.endswith("/**") else pat
+        if not body or any(c in body for c in "[{"):
+            continue
+        rx = re.sub(r"\\\*\\\*", ".*", ere(body)).replace("\\*", "[^/]*").replace("\\?", "[^/]")
+        if body.startswith("/"):
+            skips += [f"^{ere(r)}{rx}(/|$)" for r in roots]
+        else:
+            skips.append(f"/{rx}(/|$)")
+    tmp = r"\.(tmp|part|partial)$|~$|/\.rsync-partial(/|$)|/\.backupmanager-kept(/|$)"
+    return "|".join([f"/\\.(sync|backupmanager-crumb\\.json)$|^({dirs})(/|$)", tmp] + list(dict.fromkeys(skips)))
 
 
 def _owner_vals() -> dict[str, str]:
@@ -1581,6 +1670,28 @@ def sync_emptied(job: dict) -> int:
         return int(v) if v in ("1", "2") else 0
     except OSError:
         return 0
+
+
+def sync_hold(job: dict) -> dict | None:
+    """A sync held for your decision (its script writes one per destination; cleared at the next run):
+    {'kind': 'deletes', 'n': N, 'dest': …} — a mirror would delete more than its limit there — or
+    {'kind': 'toomany', 'dest': …} — rclone's two-way "too many deletes"."""
+    try:
+        files = sorted((sync_run_dirs(job)["status"]).glob(f"{job['id']}.held.*"))
+    except OSError:
+        return None
+    for f in files:
+        try:
+            lines = f.read_text().splitlines()
+        except OSError:
+            continue
+        what = (lines[0] if lines else "").split()
+        dest = lines[1] if len(lines) > 1 else (sync_dests(job) or [""])[0]
+        if what[:1] == ["deletes"] and len(what) > 1 and what[1].isdigit():
+            return {"kind": "deletes", "n": int(what[1]), "dest": dest}
+        if what[:1] == ["toomany"]:
+            return {"kind": "toomany", "dest": dest}
+    return None
 
 
 def emptied_move_cmd(job: dict, stamp: str) -> list[str]:

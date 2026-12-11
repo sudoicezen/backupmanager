@@ -242,6 +242,28 @@ def parse_source_lines(text: str) -> list[str]:
     return out
 
 
+def resolve_link_sources(sources: list[str], excludes: str) -> tuple[list[str], str, list[str]]:
+    """A source folder given as a link (Documents -> /data/docs): backup tools save a link as a link — the backup
+    would hold no files. Saved as the folder it points to instead, and an exclude written under the link's path
+    follows it. Returns (sources, excludes, notes said to you)."""
+    out, notes, moved = [], [], []
+    for s in sources:
+        p = os.path.expanduser(s).rstrip("/") or "/"
+        if os.path.islink(p) and os.path.isdir(p):
+            real = os.path.realpath(p)
+            out.append(real)
+            moved.append((p, real))
+            notes.append(f"{p} is a link — the job backs up the folder it points to: {real}")
+        else:
+            out.append(s)
+    parts = [x.strip() for x in (excludes or "").split(",")]
+    for i, ex in enumerate(parts):
+        for old, new in moved:
+            if ex == old or ex.startswith(old + "/"):
+                parts[i] = new + ex[len(old):]
+    return out, ",".join(x for x in parts if x) if excludes else excludes, notes
+
+
 def sources_problem(paths: list[str]) -> str | None:
     if not paths:
         return "Add at least one folder to back up."
@@ -353,6 +375,11 @@ require_source() {{
             notify_discord "⚠️ {engine_label} Backup Failed" 15158332 "Source directory $S does not exist."
             exit 1
         fi
+        if [[ -L "${{S%/}}" ]]; then   # (a link is saved as a link: the backup would be empty, and marked ✅)
+            log_line "ERROR: $S is a link (to $(readlink -f -- "$S")) - a backup of it would hold only the link, not the files. Edit the job: use the folder it points to."
+            notify_discord "⚠️ {engine_label} Backup Failed" 15158332 "$S is a link to $(readlink -f -- "$S") - edit the job to use that folder (backing up the link saves no files)."
+            exit 1
+        fi
         if ! check_marker "$S"; then
             log_line "ABORTED: $S: $MARKER_INFO"
             notify_discord "🛑 {engine_label} Backup Aborted (.sync marker)" 15105570 "$S: $MARKER_INFO"
@@ -455,7 +482,10 @@ for (( i = 0; i < N_REPOS; i++ )); do
     [[ -n "$UNREAD" ]] && log_line "WARNING: backup to $TARGET_NAME made, but $UNREAD" && \
         NOTES+=$'\n'"⚠️ $TARGET_NAME: $UNREAD"
     [[ -n "$BACKUP_NOTE" ]] && NOTES+=$'\\n'"$TARGET_NAME: $BACKUP_NOTE"
-    prune_current || log_line "WARNING: pruning old {kind_word} on $TARGET_NAME failed (the backup itself succeeded)."
+    if ! prune_current; then
+        log_line "WARNING: pruning old {kind_word} on $TARGET_NAME failed (the backup itself succeeded)."
+        NOTES+=$'\n'"⚠️ $TARGET_NAME: old {kind_word} weren't removed (retention failed) - it keeps growing until that's fixed"
+    fi
     [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -f "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
         && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
     OK_REPOS+=("$TARGET_NAME")
@@ -684,7 +714,8 @@ def _tar_script_body(job: dict) -> str:
     dests = [r["repo"] for r in repos]
     prefixes = [r.get("tag") or slug for r in repos]   # a merged-in destination keeps its old job's file names
     pats = ["^" + re.sub(r"([.\[\]()*+?^$|{}\\])", r"\\\1", p) +
-            "-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}[.](tar|tgz)" for p in prefixes]
+            "-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}[.](tar|tgz)([.](gz|zst|xz|bz2|lz4|gpg))*$"
+            for p in prefixes]       # ($: a half-written .partial from a run that was cut off is never a kept archive)
     keeps = [str(max(1, int(r.get("keep_last", job.get("keep_last", 5))))) for r in repos]
     return f"""
 JOB_SLUG="{slug}"
@@ -798,6 +829,8 @@ backup_current() {{
     local NAME TARGET TAR_ERR RCS TAR_RC PIPE_FAIL R
     NAME="$PREFIX-$STAMP$EXT"
     TARGET=$(dest_path "$NAME")
+    # a half-written archive left by a run that was cut off (this job holds its lock: no run of it is writing now)
+    is_remote || rm -f -- "$DEST/$PREFIX"-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]-[0-9][0-9].*.partial
     if [[ -n "$BUILT_TARGET" ]]; then
         log_line "Copying the archive made for the first destination → $TARGET"
         if [[ "$BUILT_TARGET" == /* ]] && ! is_remote; then

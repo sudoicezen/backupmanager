@@ -489,5 +489,8 @@ def alert_call_bash(args: str, env: str = "") -> str:
 def alert_send_bash(env: str = "") -> str:
     """Bash: send "$TITLE" "$COLOR" "$DETAIL" (with BM_SOURCE / BM_DETAIL) — through bm-alert.py, then let
     backupmanager's copy (if it's there) add what only it does: metrics, the unusual-backup check, the AI note.
-    A setup from before bm-alert.py: backupmanager's copy does it all, as it used to."""
-    return "( " + alert_call_bash('"$TITLE" "$COLOR" "$DETAIL" "${BM_SOURCE:-}" "${BM_DETAIL:-}"', env) + " & )"
+    A setup from before bm-alert.py: backupmanager's copy does it all, as it used to.
+    Sent in the FOREGROUND (each channel has its own time limit): a job run by a systemd timer is a oneshot unit, and
+    systemd stops everything still running in it when the script ends — an alert sent in the background was cut off
+    before it went out. 200>&-: the alert never holds the job's run lock (fd 200), so the next run isn't skipped."""
+    return "{ " + alert_call_bash('"$TITLE" "$COLOR" "$DETAIL" "${BM_SOURCE:-}" "${BM_DETAIL:-}"', env) + "; } 200>&-"

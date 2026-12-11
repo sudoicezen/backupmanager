@@ -482,7 +482,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             NETX+=(--exclude "$(bm_literal "$M")")
         done < <(bm_net_mounts "${{SOURCE_DIRS[@]}}")
         restic "${{RL[@]}}" backup "${{SOURCE_DIRS[@]}}" \\
-            --exclude ".sync" --exclude "{CRUMB_NAME}" --exclude-caches "${{NETX[@]}}" \\
+            --exclude ".sync" --exclude "{CRUMB_NAME}"{' --exclude "*.bm-backup"' if vm_overlay_excluded(job) else ''} --exclude-caches "${{NETX[@]}}" \\
 {exclude_flags}            --tag "backupmanager" \\
             --tag "${{REPO_TAGS[$i]:-{slug}}}" >>"$RUN_LOG" 2>&1
     fi

@@ -113,7 +113,8 @@ if command -v zpool >/dev/null 2>&1; then
             note "(couldn't make a cut-off transfer here: resume check skipped)"
         fi
         # 2f. the snapshots here deleted (by hand, another tool): the bookmark carries the copy on
-        for s in $(zfs list -H -t snapshot -o name -d 1 "$P1/data" | grep "@bmrep-"); do zfs destroy "$s"; done
+        for s in $(zfs list -H -t snapshot -o name -d 1 "$P1/data" | grep "@bmrep-"); do   # (by hand: its holds first)
+            for t in $(zfs holds -H "$s" | cut -f2); do zfs release "$t" "$s"; done; zfs destroy "$s"; done
         zfs list -H -t bookmark -o name -d 1 "$P1/data" | grep -q "#bmrep-" && ok "bookmarks kept after each run" || bad "no bookmarks here"
         sleep 1; echo four > "$WORK/zsrc/d.txt"
         bash "$WORK/rep.sh" > "$WORK/r9.log" 2>&1 && grep -q "from the bookmark" "$WORK/r9.log" \
@@ -127,6 +128,18 @@ if command -v zpool >/dev/null 2>&1; then
         NH=$(for s in $(zfs list -H -t snapshot -o name -d 1 "$P2/rep/prot" 2>/dev/null); do zfs holds -H "$s"; done | grep -c bm-keep)
         [[ "$NP" == 3 && "$NH" == 3 ]] && ok "protected history: all 3 snapshots kept there, each held" || bad "protected history: $NP snapshot(s), $NH held (wanted 3 and 3)"
         for s in $(zfs list -H -t snapshot -o name -d 1 "$P2/rep/prot" 2>/dev/null); do zfs release bm-keep "$s" 2>/dev/null; done
+        # 2h. two replications of the same dataset (two copies elsewhere): one pruning hard never takes the other's
+        # base — each holds its own last one here
+        mk2() { gen rep "{\"name\": \"$1\", \"fs\": \"zfs\", \"source\": \"$P1/data\", \"host\": \"localhost\", \"user\": \"root\", \"target\": \"$P2/rep/$1\", \"keep\": 1, \"schedule\": \"hourly\"}" | local_remote > "$WORK/$1.sh"; }
+        mk2 twoa; mk2 twob
+        sleep 1.2; bash "$WORK/twob.sh" > "$WORK/tb1.log" 2>&1 || { bad "two jobs: B's first run"; tail -n 4 "$WORK/tb1.log" | sed 's/^/      /'; }
+        for i in 1 2 3; do sleep 1.2; echo "a$i" > "$WORK/zsrc/two.txt"; bash "$WORK/twoa.sh" > "$WORK/ta$i.log" 2>&1 || { bad "two jobs: A's run $i"; tail -n 4 "$WORK/ta$i.log" | sed 's/^/      /'; }; done
+        sleep 1.2; echo b2 > "$WORK/zsrc/two.txt"
+        bash "$WORK/twob.sh" > "$WORK/tb2.log" 2>&1 && grep -q "incremental" "$WORK/tb2.log" \
+            && ok "two replications of one dataset: the other's base survives, it carries on incrementally" \
+            || { bad "two replications of one dataset: B lost its base"; tail -n 4 "$WORK/tb2.log" | sed 's/^/      /'; }
+        NHELD=$(for s in $(zfs list -H -t snapshot -o name -d 1 "$P1/data" | grep "@bmrep-"); do zfs holds -H "$s"; done | grep -c "bmrep-job-two")
+        [[ "$NHELD" == 2 ]] && ok "each job holds just its own last base here (2 holds)" || bad "holds here: $NHELD (wanted 2)"
         # 2d. an encrypted dataset: sent raw — the copy stays encrypted, no key there
         head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$WORK/key"
         if zfs create -o encryption=on -o keyformat=hex -o keylocation="file://$WORK/key" -o mountpoint="$WORK/zsec" "$P1/sec" 2>/dev/null; then
@@ -183,6 +196,15 @@ if command -v mkfs.btrfs >/dev/null 2>&1; then
         [[ "$N" -ge 1 ]] && ok "Btrfs copy received ($N snapshot(s) there)" || bad "nothing received on the Btrfs copy"
         F=$(ls -d "$WORK"/b2/rep/bmrep-* 2>/dev/null | tail -n 1)
         [[ -n "$F" && -f "$F/b.txt" ]] && ok "the newest received snapshot has the new file" || bad "the newest received snapshot misses the new file"
+        # two replications of the same subvolume: one pruning hard never takes the other's base
+        mkdir -p "$WORK/b2/twoa" "$WORK/b2/twob"
+        for j in twoa twob; do gen rep "{\"name\": \"$j\", \"fs\": \"btrfs\", \"source\": \"$WORK/b1/data\", \"host\": \"localhost\", \"user\": \"root\", \"target\": \"$WORK/b2/$j\", \"keep\": 1, \"schedule\": \"hourly\"}" | local_remote > "$WORK/b$j.sh"; done
+        sleep 1.2; bash "$WORK/btwob.sh" > "$WORK/btb1.log" 2>&1 || { bad "Btrfs two jobs: B's first run"; tail -n 4 "$WORK/btb1.log" | sed 's/^/      /'; }
+        for i in 1 2 3; do sleep 1.2; echo "a$i" > "$WORK/b1/data/two.txt"; bash "$WORK/btwoa.sh" > "$WORK/bta$i.log" 2>&1 || bad "Btrfs two jobs: A's run $i"; done
+        sleep 1.2; echo b2 > "$WORK/b1/data/two.txt"
+        bash "$WORK/btwob.sh" > "$WORK/btb2.log" 2>&1 && grep -q "incremental" "$WORK/btb2.log" \
+            && ok "Btrfs: two replications of one subvolume — the other's base survives, it carries on incrementally" \
+            || { bad "Btrfs: two replications of one subvolume — B lost its base"; tail -n 4 "$WORK/btb2.log" | sed 's/^/      /'; }
     else
         bad "couldn't make / mount the test Btrfs filesystems"
     fi

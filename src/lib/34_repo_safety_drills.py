@@ -164,7 +164,7 @@ def _br_drill_ctx(d: dict, plan: dict) -> dict:
             "pass_file": str(BR_SECRET_DIR / d["name"]) + ".pass",
             "sudo": os.geteuid() != 0, "env": env, "env_file": str(BR_SECRET_DIR / d["name"]) + ".env",
             "flags": list(d.get("repo_flags", [])),
-            "filter": (["--host", d["host"]] if d.get("host") else []) + (["--tag", d["tags"][0]] if d.get("tags") else []),
+            "filter": (["--host", d["host"]] if d.get("host") else []) + (["--tag", br_plan_tag(d)] if d.get("tags") else []),
             "maps": [] if d.get("real_paths") else (d.get("maps") or plan.get("maps") or [])}
 
 

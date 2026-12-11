@@ -1269,7 +1269,7 @@ def doctor_checks(state: dict) -> list[dict]:
         if rc == 0 and t.strip() and t.strip() != br_script(j).strip():
             add("⚠️", "backrest", j, "its script was written by an older version (newer ones fix things, e.g. "
                 "excludes on destinations that read the real folders)", "Rewrite it with this version", "regen")
-    if all_jobs(state) and int(state.get("settings_format") or 0) < SETTINGS_FORMAT:
+    if has_job_files(state) and int(state.get("settings_format") or 0) < SETTINGS_FORMAT:
         out.append({"sev": "⚠️", "job": "Everything", "problem": "job files written by an older backupmanager — fixes "
                     "since then don't reach them", "fix": "Rewrite All Job Files (your jobs and backups stay as they "
                     "are)", "kind": "all", "ref": {}, "action": "rewrite-all"})

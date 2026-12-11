@@ -365,8 +365,15 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
                         f"[ -n \"$A\" ] && cd / && borg extract --list {q(r['repo'])}::\"$A\"")
             if eng == "kopia":
                 base = os.path.join(HOME, ".config/backupmanager/kopia")
-                cfg = os.path.join(base, j["name"] + ".config") if i == 1 else \
-                    os.path.join(base, f"{j['name']}--{slug(r['repo'])}.config")
+                # (the name the jobs use — kopia_config_path in the app; a config backup from before 2026.12.10.172
+                # has the older one: whichever is there)
+                import hashlib
+                if i == 1:
+                    new = os.path.join(base, f"{j['name']}--main-{hashlib.sha256(r['repo'].encode()).hexdigest()[:12]}.config")
+                    cfg = new if os.path.exists(new) or not os.path.exists(os.path.join(base, j["name"] + ".config")) \
+                        else os.path.join(base, j["name"] + ".config")
+                else:
+                    cfg = os.path.join(base, f"{j['name']}--{slug(r['repo'])}.config")
                 # every folder counts: one that fails makes the whole restore report a problem
                 return f"export KOPIA_PASSWORD=\"$(cat {q(pf)})\"; RC=0; " + "".join(
                     f"ID=$(kopia --config-file {q(cfg)} snapshot list {q(s)} --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[-1][\"id\"] if d else \"\")'); "

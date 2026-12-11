@@ -375,8 +375,8 @@ def br_script(job: dict) -> str:
        PLAN={q(d['plan_id'])}; HOST={q(d['host'])}
        FLAGS=({' '.join(q(f) for f in d.get('repo_flags') or [])})
        TAGS=({' '.join('--tag ' + q(t) for t in d.get('tags') or [])})
-       FIRST_TAG={q(d['tags'][0]) if d.get('tags') else '""'}
-       EXCL=({' '.join([f"--exclude {q(ex(e))}" for e in d.get('excludes') or []] + [f"--iexclude {q(ex(e))}" for e in d.get('iexcludes') or []])})
+       FIRST_TAG={q(br_plan_tag(d)) if d.get('tags') else '""'}
+       EXCL=({' '.join([f"--exclude {q(ex(e))}" for e in d.get('excludes') or []] + [f"--iexclude {q(ex(e))}" for e in d.get('iexcludes') or []] + (["--exclude '*.bm-backup'"] if vm_overlay_excluded(job) else []))})
        BFLAGS=({' '.join(q(f) for f in d.get('flags') or [])})
        KEEP=({keep})
        PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
@@ -646,6 +646,13 @@ def br_flags_problem(plans: list[dict]) -> str | None:
             if BR_ENV_DENY_RE.match(str(k)):
                 return f"the environment setting {k!r} would change what root runs or reads"
     return None
+
+
+def br_plan_tag(d: dict) -> str:
+    """The tag that marks a migrated Backrest plan's own snapshots: its "plan:<id>" one (Backrest also tags them
+    "created-by:<instance>", shared by all its plans — filtering by that one would thin every plan as one)."""
+    tags = list(d.get("tags") or [])
+    return next((t for t in tags if t.startswith("plan:")), tags[0] if tags else "")
 
 
 def _install_br_job(job: dict, password: str | None) -> tuple[bool, str]:

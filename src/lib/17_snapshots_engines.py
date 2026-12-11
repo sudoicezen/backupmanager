@@ -599,7 +599,7 @@ backup_current() {{
     # (--lock-wait: a repository another computer is backing up to right now is waited for (10 minutes), not failed
     # after borg's default of one second)
     borg create --lock-wait 600 --stats --compression zstd,6 --exclude-caches "${{NETX[@]}}" \\
-        --exclude "*/.sync" --exclude "*/{CRUMB_NAME}" \\
+        --exclude "*/.sync" --exclude "*/{CRUMB_NAME}"{' --exclude "*.bm-backup"' if vm_overlay_excluded(job) else ''} \\
 {exclude_flags}        "$BORG_REPO::$PREFIX-{{now:%Y-%m-%dT%H:%M:%S}}" "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
     local RC=$?
     # borg: 0 = ok, 1 = warning (e.g. a file changed while reading), >=2 = error
@@ -624,11 +624,37 @@ restore_current() {{ cd "$2" && borg extract --list "$BORG_REPO::$1"; }}
 """ + _engine_driver("Borg", "archives")
 
 
+def _empty_dir(p: str) -> bool:
+    try:
+        return not os.listdir(p)
+    except OSError:
+        return False
+
+
 def kopia_config_path(job: dict, repo: str) -> Path:
-    """Kopia keeps one connection file per repository; the main one keeps its original name."""
-    if repo == job.get("repo"):
-        return CONFIG_DIR / "kopia" / f"{job['name']}.config"
-    return CONFIG_DIR / "kopia" / f"{job['name']}--{slugify(repo, 'repo')}.config"
+    """Kopia keeps one connection file per repository. The main one is named after its repository too: a job whose
+    destination changed then has no connection to the old one and connects to the new one (with its password) —
+    before, `kopia repository status` found the old connection and every backup, check and restore quietly went on
+    to the old repository."""
+    kd = CONFIG_DIR / "kopia"
+    if repo != job.get("repo"):
+        return kd / f"{job['name']}--{slugify(repo, 'repo')}.config"
+    import hashlib
+    path = kd / f"{job['name']}--main-{hashlib.sha256(repo.encode()).hexdigest()[:12]}.config"
+    legacy = kd / f"{job['name']}.config"
+    if not path.exists() and legacy.is_file():
+        # (from before: kept under the new name only if it's a connection to this very repository — its path is
+        # written inside it; otherwise left alone, and the job connects afresh)
+        try:
+            where = repo[len("rclone:"):] if repo.startswith("rclone:") else repo
+            if json.dumps(where) in legacy.read_text():   # (the whole quoted path: /x/kopia is not /x/kopia-old)
+                legacy.rename(path)
+                pw = Path(str(legacy) + ".kopia-password")   # (kopia keeps its password next to it)
+                if pw.exists():
+                    pw.rename(Path(str(path) + ".kopia-password"))
+        except OSError:
+            pass
+    return path
 
 
 def _kopia_keep(v) -> int:
@@ -639,7 +665,8 @@ def _kopia_keep(v) -> int:
 
 def _kopia_script_body(job: dict) -> str:
     slug = job["name"]
-    excludes = [".sync", CRUMB_NAME] + excl_list(job.get("excludes", ""))
+    excludes = [".sync", CRUMB_NAME] + (["*.bm-backup"] if vm_overlay_excluded(job) else []) + \
+        excl_list(job.get("excludes", ""))   # (a VM's live-backup overlays: in the job that makes them)
     ignore_flags = " ".join(f'--add-ignore "{_bash_dq(ex)}"' for ex in excludes)
     repos = restic_repos(job)
     return f"""
@@ -856,10 +883,11 @@ restore_current() {{ fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "
 TAR_ARGS=()
 if (( ${{#SOURCE_DIRS[@]}} == 1 )); then
     ONE="${{SOURCE_DIRS[0]%/}}"
-    TAR_ARGS=(-C "$(dirname "$ONE")" --exclude="$(basename "$ONE")/.sync" --exclude="$(basename "$ONE")/{CRUMB_NAME}" "$(basename "$ONE")")
+    TAR_ARGS=(-C "$(dirname "$ONE")" --exclude="$(basename "$ONE")/.sync" --exclude="$(basename "$ONE")/{CRUMB_NAME}"{' --exclude="*.bm-backup"' if vm_overlay_excluded(job) else ''} "$(basename "$ONE")")
 else
     TAR_ARGS=(-C /)
     for S in "${{SOURCE_DIRS[@]}}"; do R="${{S%/}}"; TAR_ARGS+=(--exclude="${{R#/}}/.sync" --exclude="${{R#/}}/{CRUMB_NAME}"); done
+{'    TAR_ARGS+=(--exclude="*.bm-backup")   # (a VM live-backup overlay: it changes while being read)' if vm_overlay_excluded(job) else ''}
     for S in "${{SOURCE_DIRS[@]}}"; do R="${{S%/}}"; TAR_ARGS+=("${{R#/}}"); done
 fi
 NETX=()

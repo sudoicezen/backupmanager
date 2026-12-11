@@ -7466,3 +7466,109 @@ def test_restore_and_teardown_root_edges(tmp_path, monkeypatch):
            "interval": 15}
     ok, msg = BM.apply_sync_job({"syncs": [job]}, job, dict(job, trigger="cron-root"))
     assert not ok and "both would run" in msg
+
+
+def test_two_replications_of_one_source_keep_each_others_base():
+    """Two replications of the same dataset / subvolume (two copies elsewhere) prune the same snapshots here: each
+    holds its own last base (ZFS) / keeps its own sent list and never prunes another's newest (Btrfs) — before, one
+    pruning took the other's base: it then refused to run (ZFS) or sent a whole copy every time (Btrfs).
+    2026.12.10.172; checked for real by tools/root-checks.sh."""
+    import subprocess
+    z = BM.rep_script({"name": "nas-a", "fs": "zfs", "source": "tank/data", "target": "b/data", "host": "nas",
+                       "user": "alex", "keep": 3, "schedule": "daily"})
+    assert 'zfs hold "$HOLD" "$SRC@$NOW"' in z and "HOLD=bmrep-job-nas-a" in z and 'zfs release "$HOLD"' in z
+    assert z.index('zfs hold "$HOLD"') < z.index('zfs destroy "$s" 2>/dev/null')     # held before pruning
+    b = BM.rep_script({"name": "nas-a", "fs": "btrfs", "source": "/data", "target": "/b", "host": "nas",
+                       "user": "alex", "keep": 3, "schedule": "daily"})
+    assert "OKLIST=./.sent-ok-nas-a" in b and "for f in ./.sent-ok ./.sent-ok-*" in b and "grep -vxF -f" in b
+    for t in (z, b):
+        assert subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
+
+
+def test_kopia_connection_follows_its_repository_and_vm_snapshot_pieces():
+    """Kopia: the main connection file is named after its repository, so a changed destination connects afresh
+    instead of quietly backing up to the old one; an older connection file is taken over only when it's to this very
+    repository. VM snapshot mode: disk paths with spaces, the overlay files left out of backups, base images in the
+    restore script (put back only where missing). 2026.12.10.172 — the VM parts were run for real against a
+    throw-away libvirt VM (user session) with a space in its disk path."""
+    job = {"name": "kj", "repo": "/srv/kopia/a"}
+    kd = BM.CONFIG_DIR / "kopia"
+    kd.mkdir(parents=True, exist_ok=True)
+    legacy = kd / "kj.config"
+    legacy.write_text('{"storage": {"type": "filesystem", "config": {"path": "/srv/kopia/other"}}}')
+    a = BM.kopia_config_path(job, "/srv/kopia/a")
+    assert a.name.startswith("kj--main-") and legacy.exists()          # someone else's: left alone
+    legacy.write_text('{"storage": {"type": "filesystem", "config": {"path": "/srv/kopia/a-old"}}}')
+    assert BM.kopia_config_path(job, "/srv/kopia/a") == a and legacy.exists()   # a path that only starts the same: too
+    legacy.write_text('{"storage": {"type": "filesystem", "config": {"path": "/srv/kopia/a"}}}')
+    assert BM.kopia_config_path(job, "/srv/kopia/a") == a and a.exists() and not legacy.exists()   # this one: taken over
+    job2 = dict(job, repo="/srv/kopia/b")
+    assert BM.kopia_config_path(job2, "/srv/kopia/b") != a                    # a new destination: its own connection
+    body = BM._kopia_script_body(job2)
+    assert '! -e "$REPO_SPEC"' not in body       # (a missing folder at run time stays an error: an unplugged disk)
+    # VM snapshot mode
+    assert "while read -r ty dev t ov" in BM.VM_COMMIT_SH and "exit $rc" in BM.VM_COMMIT_SH
+    lines = "\n".join(BM.vm_step_bash({"vm": "web", "uri": "qemu:///session", "mode": "snapshot", "folder": "/srv/d"}))
+    assert "domfsinfo" in lines and "qemu-agent-command" not in lines
+    assert lines.index("definition not saved") < lines.index("dumpxml --inactive")
+    assert "merged back when this run ends" in lines and "a leftover snapshot file is in the way" in lines
+    t = BM.vm_restore_script("web", ["/vm/web disk.qcow2"], "/srv/d/web.xml", "/tmp/r", bases=["/vm/base.qcow2"])
+    assert "if [[ ! -e /vm/base.qcow2 ]]" in t
+    import subprocess
+    assert subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
+
+
+def test_btrfs_replication_prune_keeps_every_jobs_base(tmp_path):
+    """Runs the generated Btrfs prune lines (btrfs faked): with KEEP=1, the newest snapshot another job sent is kept;
+    the old shared list counts for 30 days after it was last written, then goes (2026.12.10.172)."""
+    import os
+    import subprocess
+    import time
+    t = BM.rep_script({"name": "a", "fs": "btrfs", "source": "/data", "target": "/b", "host": "nas", "user": "x",
+                       "keep": 1, "schedule": "daily"})
+    block = t[t.index('echo "$NOW" >> "$OKLIST"'):t.index('rm -f "$OKLIST.new"')]
+    d = tmp_path / "snaps"
+    d.mkdir()
+    for i in range(1, 7):
+        (d / f"bmrep-0{i}").mkdir()
+    (d / ".sent-ok-b").write_text("bmrep-01\nbmrep-02\n")              # job b's newest base: 02
+    (d / ".sent-ok").write_text("bmrep-03\n")                          # the old shared list: 03
+    script = 'btrfs() { rm -r "${@: -1}"; }\nKEEP=1\nNOW=bmrep-06\nOKLIST=./.sent-ok-a\n' + block
+    subprocess.run(["bash", "-c", script], cwd=d, check=True, capture_output=True)
+    assert sorted(p.name for p in d.iterdir() if p.is_dir()) == ["bmrep-02", "bmrep-03", "bmrep-06"]
+    old = time.time() - 40 * 86400                                    # the shared list, untouched for 40 days
+    os.utime(d / ".sent-ok", (old, old))
+    subprocess.run(["bash", "-c", script.replace("NOW=bmrep-06", "NOW=bmrep-07")], cwd=d, check=True,
+                   capture_output=True)
+    assert not (d / ".sent-ok").exists()
+    assert sorted(p.name for p in d.iterdir() if p.is_dir()) == ["bmrep-02", "bmrep-06"]
+
+
+def test_vm_overlay_excluded_only_by_the_job_that_makes_it():
+    """*.bm-backup (a VM's live-backup overlay) is left out only by a job with a snapshot-mode VM step: in any other
+    backup an overlay may be the only copy of a stuck VM's newest writes (2026.12.10.172)."""
+    import subprocess
+    vm = [{"type": "vm", "vm": "web", "mode": "snapshot"}]
+    base = {"name": "j", "repo": "/r", "source": "/srv", "sources": ["/srv"], "password_file": "/p", "keep_daily": 7}
+    for body in (BM._borg_script_body, BM._kopia_script_body, BM._tar_script_body):
+        plain, with_vm = body(dict(base)), body(dict(base, pre_steps=vm))
+        assert "*.bm-backup" not in plain and "*.bm-backup" in with_vm, body.__name__
+        assert "*.bm-backup" not in body(dict(base, pre_steps=[dict(vm[0], mode="pause")]))
+        for t in (plain, with_vm):
+            assert subprocess.run(["bash", "-n"], input=t, text=True).returncode == 0
+
+
+def test_172_second_review_fixes():
+    """The restore kit finds Kopia's connection under the jobs' own name; a setup with only replications is still
+    asked to rewrite its files; a late snapshot isn't called a leftover; Backrest plans with a VM step leave the
+    overlays out (2026.12.10.172)."""
+    j = {"name": "kj", "engine": "kopia", "repo": "/srv/k", "sources": ["/x"], "password_file": "/p"}
+    kit_line = BM.kopia_config_path(j, "/srv/k").name
+    assert kit_line.startswith("kj--main-")
+    assert BM.has_job_files({"replications": [{"name": "r"}]}) and not BM.has_job_files({})
+    lines = "\n".join(BM.vm_step_bash({"vm": "web", "uri": "qemu:///session", "mode": "snapshot"}))
+    assert "[[ $_p == *.bm-backup ]] && continue" in lines
+    plan = {"name": "p1", "plan_id": "p1", "uri": "/r", "paths": ["/srv"], "host": "h", "tags": ["plan:p1"],
+            "pre_steps": [{"type": "vm", "vm": "web", "mode": "snapshot"}]}
+    assert "--exclude '*.bm-backup'" in BM.br_script(plan)
+    assert "*.bm-backup" not in BM.br_script(dict(plan, pre_steps=[]))

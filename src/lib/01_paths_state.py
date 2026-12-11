@@ -51,7 +51,10 @@ def excl_text(items) -> str:
 # keep-alives, kept copies only where the storage can, outbox retries per service, rclone progress login.
 # Format 9 (2026.12.10.165): root's units start their scripts through /bin/bash (SELinux), units run the app's
 # own Python (never a too-old python3), a stored rclone config password line.
-SETTINGS_FORMAT = 9
+# Format 10 (2026.12.10.172): replications hold their own base (two of one dataset), VM snapshot-mode fixes (paths
+# with spaces, failed merges said), *.bm-backup overlays left out of backups, Backrest plans thin by their plan tag,
+# Kopia connections named after their repository.
+SETTINGS_FORMAT = 10
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

@@ -207,6 +207,17 @@
             job["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != repo]
         self.state["backup_jobs"] = [j for j in jobs if not (j.get("engine") == engine and j["name"] == name)]
         self.state["backup_jobs"].append(job)
+        # (kopia makes a repository only in a folder that's there: a new local one is made now, while you're here
+        # — never by its runs, where a missing folder means an unplugged disk and must stay an error. Only inside a
+        # folder that exists: a whole missing path is likely a disk that isn't plugged in.)
+        par = os.path.dirname(repo)
+        if engine == "kopia" and repo.startswith("/") and not os.path.exists(repo) and os.path.isdir(par) and \
+                not (re.match(r"^/(mnt|media|run/media)/", repo) and not os.path.ismount(par) and _empty_dir(par)):
+            # (an empty folder where disks are usually mounted, that isn't mounted: likely a disk not plugged in)
+            try:
+                os.mkdir(repo, 0o700)
+            except OSError:
+                pass
         save_state(self.state)
         ok, msg = generate_engine_backup_files(job, self.state)
         self.refresh_all()

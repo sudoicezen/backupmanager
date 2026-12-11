@@ -558,7 +558,7 @@
                 self._show_text("🗓 Retention", "This plan keeps every snapshot (no retention rules).")
                 return
             cmd = restic_ctx_cmd(ctx, "forget", "--dry-run", "--host", job["host"],
-                                 *(["--tag", job["tags"][0]] if job.get("tags") else []), "--group-by", "", *keep)
+                                 *(["--tag", br_plan_tag(job)] if job.get("tags") else []), "--group-by", "", *keep)
         else:
             ctx = self._restic_ctx_for_job(job, 1)
 

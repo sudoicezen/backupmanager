@@ -241,7 +241,14 @@
             self._result(f"♻️ {r['name']}", False, "No backup job backs this VM up yet — nothing to restore from. "
                          "🛡 Back it up first.")
             return
-        disks = [d["path"] for d in r["disks"]]
+        # (a disk on a backup snapshot left over: the disk under it is what's backed up and put back; the base
+        # images a disk is built on — cloud images, linked clones — come along, put back only where they're missing)
+        disks, bases = [], []
+        for d in r["disks"]:
+            chain = list(d.get("backing") or [])
+            path = chain.pop(0) if d["path"].endswith(".bm-backup") and chain else d["path"]
+            disks.append(path)
+            bases += [b for b in chain if b not in bases and b not in disks]
         opts = [(job_title(p["kind"], p["job"]), str(i)) for i, p in enumerate(prot)]
         fields = [
             {"kind": "note", "value": "This writes a plain script that puts the VM back: it gets the disks and "
@@ -277,8 +284,8 @@
                 filt = (f" --tag {q(rep.get('tag') or job_tag(p['job']))} --host \"$(hostname)\""
                         if snap == "latest" else "")
                 fetch += [f"restic restore {q(snap)}{filt} --target \"$R\" " +
-                          " ".join(f"--include {q(x)}" for x in disks + [xml])]
-            text = vm_restore_script(r["name"], disks, xml, into, r.get("uri") or VM_URI, fetch)
+                          " ".join(f"--include {q(x)}" for x in disks + bases + [xml])]
+            text = vm_restore_script(r["name"], disks, xml, into, r.get("uri") or VM_URI, fetch, bases)
             SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
             path = SCRIPTS_DIR / f"restore-vm-{sanitize_slug(r['name']) or 'vm'}.sh"
             path.write_text(text)
@@ -286,7 +293,7 @@
             log_activity("VM restore script", f"{r['name']} from {job_title(p['kind'], p['job'])}", str(path))
             how = "" if fetch else ("\n\nFirst restore these from the job into " + into + " (keep full paths — "
                                     "♻️ Restore on the job, into that folder):\n" + "\n".join(
-                                        "  " + x for x in disks + [xml]))
+                                        "  " + x for x in disks + bases + [xml]))
             self._show_text(f"♻️ Restore {r['name']}", f"Saved: {path}\nRun it in a terminal:  bash {path}{how}"
                                                        f"\n\n{text}")
         self.push_screen(FormModal(f"♻️ Restore {r['name']}", fields, "Write the Script", "primary"), go)

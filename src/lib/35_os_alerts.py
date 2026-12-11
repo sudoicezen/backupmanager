@@ -437,6 +437,12 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
     return notes
 
 
+def has_job_files(state: dict) -> bool:
+    """Anything whose files Rewrite All Job Files writes: backup jobs and syncs — and replications, snapshot
+    schedules and PBS jobs, which aren't among all_jobs (a setup with only those still gets the newer files)."""
+    return bool(all_jobs(state) or state.get("replications") or state.get("snapshot_jobs") or state.get("pbs_jobs"))
+
+
 def state_has_root_jobs(state: dict) -> bool:
     """Does root run any of your jobs (so rewriting them, or their root copies, needs sudo)?"""
     return any(j.get("trigger") == "cron-root" for j in state.get("syncs", [])) or \
@@ -505,7 +511,7 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
-        if not root and j.get("pre_steps"):
+        if j.get("pre_steps"):   # (a Backrest plan's are root's: only here with sudo — see above)
             ok, _m = install_pre_hook(kind, j)
             if not ok:
                 notes.append(f"⚠️ {_m}")

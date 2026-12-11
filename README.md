@@ -488,6 +488,61 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.172
+
+Data fixes from the focused review of features that hadn't run on a real system yet. Each was reviewed again before
+release. **Your job files are rewritten once** (you're asked when the app starts), so existing jobs get these fixes
+too. That includes setups with only replications or snapshot schedules, which weren't asked before.
+
+**Two replications of the same dataset or subvolume no longer delete each other's base.**
+- **The problem:** two copies of one dataset in different places (a common 3-2-1 setup) share the replication
+  snapshots here, and each job thinned all of them. Within hours one job took the other's last common snapshot. Then
+  ZFS refused to carry on (and suggested removing the copy there), and Btrfs sent a whole copy every run.
+- **ZFS now:**
+  - each job holds its own last base (`zfs hold`), and ZFS never destroys a held snapshot;
+  - many more bookmarks are kept (500; they're tiny), so a replication whose base snapshot went anyway carries on
+    from its bookmark instead of sending everything again;
+  - the app's own Destroy and Roll back let go of these holds on the snapshots involved, and say so;
+  - removing a replication or uninstalling lets go of its hold;
+  - if you delete replication snapshots by hand, release their holds first (`zfs holds`, `zfs release`).
+- **Btrfs now:**
+  - each job keeps its own list of what it sent, and the newest one each job sent is never thinned;
+  - the old shared list still counts for 30 days after it was last written, then it goes.
+- **Checks:** `tools/root-checks.sh` has new checks for this; they run as root, on test pools.
+
+**VM backups in snapshot mode (the VM keeps running), checked against a real throw-away VM:**
+- **Disks whose path has a space** are merged back after the backup. Before, the VM was left running on its backup
+  overlay, with no message.
+- **A failed merge** shows its reason in the backup's log and says what to run, instead of being thrown away.
+- **A snapshot file left from an earlier run** is named, with what to do. Before, the message wrongly said
+  "qcow2 / raw file disks only".
+- **A snapshot that finishes after its 5-minute timeout** is merged back too.
+- **The VM's saved definition** is no longer replaced while it runs on a backup snapshot (it would point at the
+  overlay).
+- **The overlay files (`*.bm-backup`)** are left out of the job that makes them, Backrest plans included. Only that
+  job: in any other backup, an overlay may hold a stuck VM's newest writes.
+- **The guest agent** is asked through `domfsinfo` (a raw agent command marks a VM "tainted" in libvirt's logs).
+- **The restore script** also brings back the base images a disk is built on (cloud images, linked clones). It puts
+  them back only where they're missing; one that's there is left alone, because other VMs may share it.
+
+**Kopia:**
+- **A new repository in a local folder that doesn't exist yet:** the folder is now made when you save the job, if
+  the folder it goes in exists. Before, the first run failed with "cannot connect".
+- **A folder that's missing when a backup runs** stays an error: it may be an unplugged disk.
+- **Changing a job's destination now really moves it there.** Before, its old connection stayed, and backups,
+  checks and restores quietly went on to the old repository.
+  - **How:** the connection file is named after the repository.
+  - **Existing jobs:** each keeps its connection, and Kopia's saved password with it, when the connection is to
+    exactly the same repository. Otherwise it connects afresh.
+- **The restore kit** finds the connection under either name, so a config backup from before this version
+  still works.
+- **Not run against a real Kopia here:** downloading Kopia was refused. The fixes follow Kopia's documented
+  behaviour.
+
+**Migrated Backrest plans thin only their own snapshots.** Their thinning, preview and drills filter by the plan's
+`plan:<id>` tag. Before, they used whichever tag came first; if that was Backrest's `created-by:` tag, every plan of
+that Backrest instance was thinned as one. A plan's root-owned pre-backup steps are also rewritten now with the rest.
+
 ### 2026.12.10.171
 
 Root and safety fixes from a focused review of the code that runs as root or deletes things. Each fix was reviewed
@@ -591,16 +646,6 @@ filling the Backrest table.
 openSUSE Tumbleweed) now really run their checks.
 - **Debian:** its trimmed cloud kernel couldn't read the virtual CD with the setup. It now comes as a disk.
 - **Rocky 9 and openSUSE Tumbleweed:** the VM gets the host's CPU type.
-
-### 2026.12.10.167
-
-**The app couldn't start on Python 3.10, which is Ubuntu 22.04's** (and so Mint 21, Zorin 17 and Pop!_OS 22.04).
-- **Cause:** a few lines used a form of Python's f-strings, a backslash or a quote inside `{…}`, that only Python 3.12+
-  accepts. On 3.10 the whole file fails to load with a syntax error.
-- **When:** the first of them had been there since the project's first build. The new CI run on Python 3.10 found it.
-- **Fixed:** all five places.
-- **Guarded:** a test reads the code with Python's own tokenizer and fails if such an f-string comes back, even where
-  CI's 3.10 run is skipped.
 <!-- recent-changes:end -->
 
 ## License

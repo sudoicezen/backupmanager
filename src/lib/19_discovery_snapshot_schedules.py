@@ -398,12 +398,43 @@ def zfs_snapshot_create(dataset: str, snap_name: str, recursive: bool) -> tuple[
     return _priv(cmd, f"Created snapshot {dataset}@{snap_name}{' (recursive)' if recursive else ''}.")
 
 
+def _release_rep_holds(snaps: list[str]) -> int:
+    """A replication holds its last base here (so another replication of the same dataset can't prune it): letting
+    go of those holds — only those — on snapshots you destroy or roll back past. That replication then carries on
+    from its bookmark."""
+    n = 0
+    for s in snaps:
+        res = _run_maybe_sudo(["zfs", "holds", "-H", s])
+        for line in (res.stdout or "").splitlines() if res.returncode == 0 else []:
+            f = line.split("\t")
+            if len(f) >= 2 and f[1].startswith(f"{REP_PREFIX}-job-"):
+                n += _run_maybe_sudo(["zfs", "release", f[1], s]).returncode == 0
+    return n
+
+
+def _rep_hold_note(n: int, rollback: bool = False) -> str:
+    if not n:
+        return ""
+    return (f" (let go of {n} replication hold(s) — " +
+            ("a replication whose base was rolled past stops with advice at its next run)" if rollback else
+             "that replication carries on from its bookmark)"))
+
+
 def zfs_snapshot_destroy(snap: str) -> tuple[bool, str]:
-    return _priv(["zfs", "destroy", snap], f"Destroyed {snap}.")
+    n = _release_rep_holds([snap])
+    ok, msg = _priv(["zfs", "destroy", snap], f"Destroyed {snap}.{_rep_hold_note(n)}")
+    return ok, msg if ok or not n else msg + " (its replication hold was already let go)"
 
 
 def zfs_snapshot_rollback(snap: str) -> tuple[bool, str]:
-    return _priv(["zfs", "rollback", "-r", snap], f"Rolled back to {snap}.")
+    # (rollback -r destroys the newer snapshots: the replication holds on those are let go first)
+    ds, _, name = snap.partition("@")
+    res = _run_maybe_sudo(["zfs", "list", "-H", "-t", "snapshot", "-o", "name", "-s", "createtxg", "-d", "1", ds])
+    names = (res.stdout or "").splitlines() if res.returncode == 0 else []   # (names may have spaces)
+    newer = names[names.index(snap) + 1:] if snap in names else []
+    n = _release_rep_holds(newer)
+    ok, msg = _priv(["zfs", "rollback", "-r", snap], f"Rolled back to {snap}.{_rep_hold_note(n, rollback=True)}")
+    return ok, msg if ok or not n else msg + f" ({n} replication hold(s) were already let go)"
 
 
 def zfs_snapshot_clone(snap: str, new_dataset: str) -> tuple[bool, str]:

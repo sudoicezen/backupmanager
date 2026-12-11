@@ -18,8 +18,8 @@ def vm_inventory(uri: str = VM_URI) -> list[dict]:
         bases = vm_backing_files(uri, name)
         disks = []
         for line in bl.splitlines()[2:] if rc2 == 0 else []:
-            f = line.split()
-            if len(f) >= 4 and f[1] == "disk" and f[0] in ("file", "block"):
+            f = line.split(None, 3)   # (the path is the rest of the line: it may have spaces)
+            if len(f) == 4 and f[1] == "disk" and f[0] in ("file", "block"):
                 try:
                     size = os.stat(f[3]).st_size
                 except OSError:
@@ -166,7 +166,7 @@ def vm_unprotected(state: dict) -> list[dict]:
 
 
 def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: str = VM_URI,
-                      fetch: list[str] | None = None) -> str:
+                      fetch: list[str] | None = None, bases: list[str] | None = None) -> str:
     """A plain script that puts a VM back from restored files: it keeps the current disks (renamed .before-restore),
     copies the restored ones into place, re-creates the VM from its saved definition and starts it. It asks before
     every step that changes something."""
@@ -184,6 +184,9 @@ def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: s
     L += ["# 2. Check they're all there"]
     for d in disks:
         L.append(f'[[ -f "$R"{q(d)} ]] || {{ echo "Missing: $R{d} — restore it first."; exit 1; }}')
+    for b in bases or []:   # (a base image: needed only where it's missing on this computer)
+        L.append(f'[[ -f {q(b)} || -f "$R"{q(b)} ]] || {{ echo "Missing: {b} (a base image its disk is built on) — '
+                 "it isn't here and isn't in the backup.\"; exit 1; }")
     L.append(f'[[ -f "$R"{q(xml)} ]] || {{ echo "Missing: $R{xml} (the VM definition) — restore it first."; exit 1; }}')
     L += ["", "# 3. The VM must be off",
           'if [[ "$($V domstate "$VM" 2>/dev/null || true)" == running ]]; then',
@@ -203,6 +206,12 @@ def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: s
               "    fi",
               f'    if [[ -e {q(d)} ]]; then sudo mv -- {q(d)} {q(d + ".before-restore-")}"$(date +%Y%m%d-%H%M%S)"; fi',
               f"    sudo mv -- {part} {q(d)}", "fi"]
+    if bases:
+        L += ["", "# 4b. The base images its disks are built on: put back only where missing — one that's here is",
+              "#     left alone (other VMs may share it; it never changes)"]
+        for b in bases:
+            L += [f"if [[ ! -e {q(b)} ]] && ask {q('Put back the base image ' + b + '?')}; then",
+                  f'    sudo mkdir -p {q(os.path.dirname(b))} && sudo cp --sparse=always "$R"{q(b)} {q(b)}', "fi"]
     L += ["", "# 5. Re-create the VM from its saved definition, and start it",
           f'ask "Define $VM from the saved definition?" && $V define "$R"{q(xml)}',
           'ask "Start $VM now?" && $V start "$VM"',

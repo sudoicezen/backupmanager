@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.171"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.172"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -553,7 +553,10 @@ def excl_text(items) -> str:
 # keep-alives, kept copies only where the storage can, outbox retries per service, rclone progress login.
 # Format 9 (2026.12.10.165): root's units start their scripts through /bin/bash (SELinux), units run the app's
 # own Python (never a too-old python3), a stored rclone config password line.
-SETTINGS_FORMAT = 9
+# Format 10 (2026.12.10.172): replications hold their own base (two of one dataset), VM snapshot-mode fixes (paths
+# with spaces, failed merges said), *.bm-backup overlays left out of backups, Backrest plans thin by their plan tag,
+# Kopia connections named after their repository.
+SETTINGS_FORMAT = 10
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -3914,8 +3917,8 @@ def br_script(job: dict) -> str:
        PLAN={q(d['plan_id'])}; HOST={q(d['host'])}
        FLAGS=({' '.join(q(f) for f in d.get('repo_flags') or [])})
        TAGS=({' '.join('--tag ' + q(t) for t in d.get('tags') or [])})
-       FIRST_TAG={q(d['tags'][0]) if d.get('tags') else '""'}
-       EXCL=({' '.join([f"--exclude {q(ex(e))}" for e in d.get('excludes') or []] + [f"--iexclude {q(ex(e))}" for e in d.get('iexcludes') or []])})
+       FIRST_TAG={q(br_plan_tag(d)) if d.get('tags') else '""'}
+       EXCL=({' '.join([f"--exclude {q(ex(e))}" for e in d.get('excludes') or []] + [f"--iexclude {q(ex(e))}" for e in d.get('iexcludes') or []] + (["--exclude '*.bm-backup'"] if vm_overlay_excluded(job) else []))})
        BFLAGS=({' '.join(q(f) for f in d.get('flags') or [])})
        KEEP=({keep})
        PATHS=({d_paths}); REAL={1 if d_real else 0}; ON={0 if d.get('disabled') else 1}
@@ -4185,6 +4188,13 @@ def br_flags_problem(plans: list[dict]) -> str | None:
             if BR_ENV_DENY_RE.match(str(k)):
                 return f"the environment setting {k!r} would change what root runs or reads"
     return None
+
+
+def br_plan_tag(d: dict) -> str:
+    """The tag that marks a migrated Backrest plan's own snapshots: its "plan:<id>" one (Backrest also tags them
+    "created-by:<instance>", shared by all its plans — filtering by that one would thin every plan as one)."""
+    tags = list(d.get("tags") or [])
+    return next((t for t in tags if t.startswith("plan:")), tags[0] if tags else "")
 
 
 def _install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
@@ -11530,7 +11540,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             NETX+=(--exclude "$(bm_literal "$M")")
         done < <(bm_net_mounts "${{SOURCE_DIRS[@]}}")
         restic "${{RL[@]}}" backup "${{SOURCE_DIRS[@]}}" \\
-            --exclude ".sync" --exclude "{CRUMB_NAME}" --exclude-caches "${{NETX[@]}}" \\
+            --exclude ".sync" --exclude "{CRUMB_NAME}"{' --exclude "*.bm-backup"' if vm_overlay_excluded(job) else ''} --exclude-caches "${{NETX[@]}}" \\
 {exclude_flags}            --tag "backupmanager" \\
             --tag "${{REPO_TAGS[$i]:-{slug}}}" >>"$RUN_LOG" 2>&1
     fi
@@ -12307,7 +12317,7 @@ backup_current() {{
     # (--lock-wait: a repository another computer is backing up to right now is waited for (10 minutes), not failed
     # after borg's default of one second)
     borg create --lock-wait 600 --stats --compression zstd,6 --exclude-caches "${{NETX[@]}}" \\
-        --exclude "*/.sync" --exclude "*/{CRUMB_NAME}" \\
+        --exclude "*/.sync" --exclude "*/{CRUMB_NAME}"{' --exclude "*.bm-backup"' if vm_overlay_excluded(job) else ''} \\
 {exclude_flags}        "$BORG_REPO::$PREFIX-{{now:%Y-%m-%dT%H:%M:%S}}" "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
     local RC=$?
     # borg: 0 = ok, 1 = warning (e.g. a file changed while reading), >=2 = error
@@ -12332,11 +12342,37 @@ restore_current() {{ cd "$2" && borg extract --list "$BORG_REPO::$1"; }}
 """ + _engine_driver("Borg", "archives")
 
 
+def _empty_dir(p: str) -> bool:
+    try:
+        return not os.listdir(p)
+    except OSError:
+        return False
+
+
 def kopia_config_path(job: dict, repo: str) -> Path:
-    """Kopia keeps one connection file per repository; the main one keeps its original name."""
-    if repo == job.get("repo"):
-        return CONFIG_DIR / "kopia" / f"{job['name']}.config"
-    return CONFIG_DIR / "kopia" / f"{job['name']}--{slugify(repo, 'repo')}.config"
+    """Kopia keeps one connection file per repository. The main one is named after its repository too: a job whose
+    destination changed then has no connection to the old one and connects to the new one (with its password) —
+    before, `kopia repository status` found the old connection and every backup, check and restore quietly went on
+    to the old repository."""
+    kd = CONFIG_DIR / "kopia"
+    if repo != job.get("repo"):
+        return kd / f"{job['name']}--{slugify(repo, 'repo')}.config"
+    import hashlib
+    path = kd / f"{job['name']}--main-{hashlib.sha256(repo.encode()).hexdigest()[:12]}.config"
+    legacy = kd / f"{job['name']}.config"
+    if not path.exists() and legacy.is_file():
+        # (from before: kept under the new name only if it's a connection to this very repository — its path is
+        # written inside it; otherwise left alone, and the job connects afresh)
+        try:
+            where = repo[len("rclone:"):] if repo.startswith("rclone:") else repo
+            if json.dumps(where) in legacy.read_text():   # (the whole quoted path: /x/kopia is not /x/kopia-old)
+                legacy.rename(path)
+                pw = Path(str(legacy) + ".kopia-password")   # (kopia keeps its password next to it)
+                if pw.exists():
+                    pw.rename(Path(str(path) + ".kopia-password"))
+        except OSError:
+            pass
+    return path
 
 
 def _kopia_keep(v) -> int:
@@ -12347,7 +12383,8 @@ def _kopia_keep(v) -> int:
 
 def _kopia_script_body(job: dict) -> str:
     slug = job["name"]
-    excludes = [".sync", CRUMB_NAME] + excl_list(job.get("excludes", ""))
+    excludes = [".sync", CRUMB_NAME] + (["*.bm-backup"] if vm_overlay_excluded(job) else []) + \
+        excl_list(job.get("excludes", ""))   # (a VM's live-backup overlays: in the job that makes them)
     ignore_flags = " ".join(f'--add-ignore "{_bash_dq(ex)}"' for ex in excludes)
     repos = restic_repos(job)
     return f"""
@@ -12564,10 +12601,11 @@ restore_current() {{ fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "
 TAR_ARGS=()
 if (( ${{#SOURCE_DIRS[@]}} == 1 )); then
     ONE="${{SOURCE_DIRS[0]%/}}"
-    TAR_ARGS=(-C "$(dirname "$ONE")" --exclude="$(basename "$ONE")/.sync" --exclude="$(basename "$ONE")/{CRUMB_NAME}" "$(basename "$ONE")")
+    TAR_ARGS=(-C "$(dirname "$ONE")" --exclude="$(basename "$ONE")/.sync" --exclude="$(basename "$ONE")/{CRUMB_NAME}"{' --exclude="*.bm-backup"' if vm_overlay_excluded(job) else ''} "$(basename "$ONE")")
 else
     TAR_ARGS=(-C /)
     for S in "${{SOURCE_DIRS[@]}}"; do R="${{S%/}}"; TAR_ARGS+=(--exclude="${{R#/}}/.sync" --exclude="${{R#/}}/{CRUMB_NAME}"); done
+{'    TAR_ARGS+=(--exclude="*.bm-backup")   # (a VM live-backup overlay: it changes while being read)' if vm_overlay_excluded(job) else ''}
     for S in "${{SOURCE_DIRS[@]}}"; do R="${{S%/}}"; TAR_ARGS+=("${{R#/}}"); done
 fi
 NETX=()
@@ -14161,12 +14199,43 @@ def zfs_snapshot_create(dataset: str, snap_name: str, recursive: bool) -> tuple[
     return _priv(cmd, f"Created snapshot {dataset}@{snap_name}{' (recursive)' if recursive else ''}.")
 
 
+def _release_rep_holds(snaps: list[str]) -> int:
+    """A replication holds its last base here (so another replication of the same dataset can't prune it): letting
+    go of those holds — only those — on snapshots you destroy or roll back past. That replication then carries on
+    from its bookmark."""
+    n = 0
+    for s in snaps:
+        res = _run_maybe_sudo(["zfs", "holds", "-H", s])
+        for line in (res.stdout or "").splitlines() if res.returncode == 0 else []:
+            f = line.split("\t")
+            if len(f) >= 2 and f[1].startswith(f"{REP_PREFIX}-job-"):
+                n += _run_maybe_sudo(["zfs", "release", f[1], s]).returncode == 0
+    return n
+
+
+def _rep_hold_note(n: int, rollback: bool = False) -> str:
+    if not n:
+        return ""
+    return (f" (let go of {n} replication hold(s) — " +
+            ("a replication whose base was rolled past stops with advice at its next run)" if rollback else
+             "that replication carries on from its bookmark)"))
+
+
 def zfs_snapshot_destroy(snap: str) -> tuple[bool, str]:
-    return _priv(["zfs", "destroy", snap], f"Destroyed {snap}.")
+    n = _release_rep_holds([snap])
+    ok, msg = _priv(["zfs", "destroy", snap], f"Destroyed {snap}.{_rep_hold_note(n)}")
+    return ok, msg if ok or not n else msg + " (its replication hold was already let go)"
 
 
 def zfs_snapshot_rollback(snap: str) -> tuple[bool, str]:
-    return _priv(["zfs", "rollback", "-r", snap], f"Rolled back to {snap}.")
+    # (rollback -r destroys the newer snapshots: the replication holds on those are let go first)
+    ds, _, name = snap.partition("@")
+    res = _run_maybe_sudo(["zfs", "list", "-H", "-t", "snapshot", "-o", "name", "-s", "createtxg", "-d", "1", ds])
+    names = (res.stdout or "").splitlines() if res.returncode == 0 else []   # (names may have spaces)
+    newer = names[names.index(snap) + 1:] if snap in names else []
+    n = _release_rep_holds(newer)
+    ok, msg = _priv(["zfs", "rollback", "-r", snap], f"Rolled back to {snap}.{_rep_hold_note(n, rollback=True)}")
+    return ok, msg if ok or not n else msg + f" ({n} replication hold(s) were already let go)"
 
 
 def zfs_snapshot_clone(snap: str, new_dataset: str) -> tuple[bool, str]:
@@ -14599,10 +14668,25 @@ fi
 SNAP_MADE=""   # it's there now: the base for the next run
 # its bookmark: if this snapshot is deleted here later (by hand, another tool), the next run still carries on from it
 zfs bookmark "$SRC@$NOW" "$SRC#$NOW" 2>/dev/null || true
-# keep the newest $KEEP here (never the one just sent), and their bookmarks
+# held for THIS job (its next run's base): another replication of the same dataset prunes these snapshots too, and
+# ZFS never destroys a held one — this job's earlier base is let go
+HOLD={q(REP_PREFIX + '-job-' + job['name'])}
+if zfs hold "$HOLD" "$SRC@$NOW" 2>/dev/null; then   # (its earlier base let go only once this one is held)
+    zfs list -H -t snapshot -o name -d 1 "$SRC" | grep "@{REP_PREFIX}-" | grep -vxF "$SRC@$NOW" | \\
+        while read -r s; do zfs release "$HOLD" "$s" 2>/dev/null; done
+else
+    echo "(couldn't hold $SRC@$NOW for this job — another replication of $SRC could prune it; its bookmark stays)"
+fi
+# keep the newest $KEEP here (never the one just sent); a snapshot another replication still needs (held) stays
 zfs list -H -t snapshot -o name -s creation -d 1 "$SRC" | grep "@{REP_PREFIX}-" | head -n -"$KEEP" | \\
-    while read -r s; do zfs destroy "$s"; done
-zfs list -H -t bookmark -o name -s creation -d 1 "$SRC" 2>/dev/null | grep "#{REP_PREFIX}-" | head -n -"$KEEP" | \\
+    while read -r s; do
+        zfs destroy "$s" 2>/dev/null && continue
+        if [ -n "$(zfs holds -H "$s" 2>/dev/null)" ]; then echo "(kept $s: another replication still needs it)"
+        else echo "(couldn't remove $s — see: zfs destroy $s)"; fi
+    done
+# bookmarks are tiny: many more are kept — a replication whose base snapshot went (another job's pruning before
+# holds, a rollback, by hand) carries on from its bookmark instead of sending everything again
+zfs list -H -t bookmark -o name -s creation -d 1 "$SRC" 2>/dev/null | grep "#{REP_PREFIX}-" | head -n -500 | \\
     while read -r s; do zfs destroy "$s"; done
 {keep_there}"""
     else:
@@ -14618,7 +14702,9 @@ sync
 # quoted for the other machine's shell (sh, dash, bash…: plain single quotes); ~/x is relative to its home anyway
 RDST="$DST"; case "$RDST" in "~") RDST=. ;; "~/"*) RDST="${{RDST:2}}" ;; esac
 QDST="'$RDST'"   # (a target can't contain quotes or spaces: the form refuses them)
-OKLIST="./.sent-ok"
+# (this job's own list: another replication of the same subvolume shares this folder — its sends aren't ours)
+OKLIST={q('./.sent-ok-' + job['name'])}
+[ ! -f "$OKLIST" ] && [ -f ./.sent-ok ] && cp ./.sent-ok "$OKLIST"   # (from before lists were per job)
 cleanup_failed() {{
     "${{R[@]}}" "{rs}btrfs subvolume delete $QDST/$NOW" >/dev/null 2>&1
     btrfs subvolume delete "./$NOW" >/dev/null 2>&1
@@ -14641,7 +14727,12 @@ else
     btrfs send -q "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}
 fi
 echo "$NOW" >> "$OKLIST"
-ls -1 . | grep "^{REP_PREFIX}-" | sort | head -n -"$KEEP" | \\
+# keep the newest $KEEP — and every replication's newest sent one (the base of its next run)
+# (and the shared list from before lists were per job — another replication may not have run since — for 30 days
+# after it was last written; then it goes, so it can't keep a snapshot forever)
+[ -f ./.sent-ok ] && [ -z "$(find ./.sent-ok -mtime -30 2>/dev/null)" ] && rm -f ./.sent-ok
+NEEDED=$(for f in ./.sent-ok ./.sent-ok-*; do [ -f "$f" ] && tail -n 1 "$f"; done)
+ls -1 . | grep "^{REP_PREFIX}-" | sort | head -n -"$KEEP" | grep -vxF -f <(printf '%s\\n' "$NEEDED") | \\
     while read -r s; do [ -L "./$s" ] || btrfs subvolume delete -c "./$s" >/dev/null; done
 # forget the ones pruned here
 if ls -1 . | grep "^{REP_PREFIX}-" > "$OKLIST.new"; then
@@ -14799,6 +14890,17 @@ def install_replication(job: dict) -> tuple[bool, str]:
 def remove_replication(job: dict) -> None:
     base = rep_unit_base(job)
     subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+    if job.get("fs") == "zfs" and not rep_names_problem(job):
+        # its hold on its last base: let go, or that snapshot would never be pruned (the snapshots themselves stay
+        # — another replication's runs, or yours, prune them)
+        tag, src = shlex.quote(f"{REP_PREFIX}-job-{job['name']}"), shlex.quote(job["source"])
+        subprocess.run(["sudo", "-n", "sh", "-c", f"zfs list -H -t snapshot -o name -d 1 {src} | grep '@{REP_PREFIX}-' | "
+                        f"while read -r s; do zfs release {tag} \"$s\" 2>/dev/null; done"], capture_output=True)
+    if job.get("fs") == "btrfs" and not rep_names_problem(job):   # (its own list of what it sent)
+        src = job["source"].rstrip("/")
+        snapdir = os.path.join(os.path.dirname(src), f".{REP_PREFIX}-{os.path.basename(src)}")
+        subprocess.run(["sudo", "-n", "rm", "-f", "--", os.path.join(snapdir, f".sent-ok-{job['name']}")],
+                       capture_output=True)
     subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer",
                     f"/etc/systemd/system/{base}.service", str(ROOT_LIB_DIR / f"{base}.sh"),
                     *map(str, rep_root_files(job))], capture_output=True)
@@ -15347,8 +15449,15 @@ elif cmd == "datajobs":   # one line per (job, destination): key kind name what 
                         f"[ -n \"$A\" ] && cd / && borg extract --list {q(r['repo'])}::\"$A\"")
             if eng == "kopia":
                 base = os.path.join(HOME, ".config/backupmanager/kopia")
-                cfg = os.path.join(base, j["name"] + ".config") if i == 1 else \
-                    os.path.join(base, f"{j['name']}--{slug(r['repo'])}.config")
+                # (the name the jobs use — kopia_config_path in the app; a config backup from before 2026.12.10.172
+                # has the older one: whichever is there)
+                import hashlib
+                if i == 1:
+                    new = os.path.join(base, f"{j['name']}--main-{hashlib.sha256(r['repo'].encode()).hexdigest()[:12]}.config")
+                    cfg = new if os.path.exists(new) or not os.path.exists(os.path.join(base, j["name"] + ".config")) \
+                        else os.path.join(base, j["name"] + ".config")
+                else:
+                    cfg = os.path.join(base, f"{j['name']}--{slug(r['repo'])}.config")
                 # every folder counts: one that fails makes the whole restore report a problem
                 return f"export KOPIA_PASSWORD=\"$(cat {q(pf)})\"; RC=0; " + "".join(
                     f"ID=$(kopia --config-file {q(cfg)} snapshot list {q(s)} --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[-1][\"id\"] if d else \"\")'); "
@@ -19745,7 +19854,7 @@ def pre_hook_path(kind: str, job: dict) -> Path:
     return HOOKS_DIR / f"{job_stem(kind, job)}.pre.sh"
 
 
-RESUME_BASH = 'bm_resume_containers() {   # start / unpause the containers the pre-steps stopped — also after a failure\n    local f="$1" how cli c\n    [[ -n "$f" && -s "$f" ]] || return 0\n    while read -r how cli c; do\n        [[ -n "$c" ]] || continue\n        if [[ "$how" == -c ]]; then echo "$(date): undoing: $c"; else echo "$(date): ${how/unpause/resum}ing container $c again"; fi\n        "$cli" "$how" "$c" >/dev/null 2>&1 || echo "$(date): WARNING: couldn\'t $how container $c — start it by hand"\n    done < "$f"\n    rm -f "$f"\n}\n'
+RESUME_BASH = 'bm_resume_containers() {   # start / unpause the containers the pre-steps stopped — also after a failure\n    local f="$1" how cli c out\n    [[ -n "$f" && -s "$f" ]] || return 0\n    while read -r how cli c; do\n        [[ -n "$c" ]] || continue\n        if [[ "$how" == -c ]]; then echo "$(date): undoing: $c"; else echo "$(date): ${how/unpause/resum}ing container $c again"; fi\n        if [[ "$how" == -c ]]; then   # (an undo step: what it says goes to the log — a failure must be seen)\n            out=$("$cli" "$how" "$c" 2>&1) || echo "$(date): WARNING: undoing failed: $c"\n            [[ -n "$out" ]] && echo "$out"\n        else\n            "$cli" "$how" "$c" >/dev/null 2>&1 || echo "$(date): WARNING: couldn\'t $how container $c — start it by hand"\n        fi\n    done < "$f"\n    rm -f "$f"\n}\n'
 
 
 def pre_hook_bash(hook: str) -> str:
@@ -20174,17 +20283,20 @@ VM_COMMIT_SH = r"""#!/usr/bin/env bash
 # backupmanager: merge a VM's live-backup snapshot back into its disks (blockcommit), then remove the overlay files.
 # --shallow: only into the disk file right under the snapshot (the VM's own) — without it virsh merges all the way down
 # the chain, into a shared base image if the VM's disk is built on one (linked clones, cloud images: every other VM
-# on that base would be damaged).
-V="virsh -c $1"; vm=$2
-for t in $($V domblklist "$vm" --details | awk '$1=="file" && $2=="disk" {print $3}'); do
-    ov=$($V domblklist "$vm" | awk -v t="$t" '$1==t {print $2}')
+# on that base would be damaged). Says what failed, and exits 1 then (the backup's log shows it).
+V="virsh -c $1"; vm=$2; rc=0
+# (Type Device Target Source: the path is the rest of the line — it may have spaces)
+while read -r ty dev t ov; do
+    [[ "$ty" == file && "$dev" == disk ]] || continue
     case "$ov" in *.bm-backup) ;; *) continue ;; esac
-    if $V blockcommit "$vm" "$t" --active --shallow --pivot --wait >/dev/null; then
-        rm -f "$ov" 2>/dev/null || sudo -n rm -f "$ov" 2>/dev/null || echo "$(date): remove $ov by hand"
+    if out=$($V blockcommit "$vm" "$t" --active --shallow --pivot --wait 2>&1); then
+        rm -f -- "$ov" 2>/dev/null || sudo -n rm -f -- "$ov" 2>/dev/null || { echo "$(date): WARNING: remove $ov by hand"; rc=1; }
     else
-        echo "$(date): WARNING: couldn't merge $vm's disk $t back — run: virsh blockcommit $vm $t --active --shallow --pivot"
+        echo "$(date): WARNING: couldn't merge $vm's disk $t back ($out) — it keeps running on $ov. Run: virsh -c $1 blockcommit $vm $t --active --shallow --pivot"
+        rc=1
     fi
-done
+done < <($V domblklist "$vm" --details | tail -n +3)
+exit $rc
 """
 
 
@@ -20197,9 +20309,12 @@ def vm_step_bash(st: dict) -> list[str]:
     V = f"virsh -c {q(uri)}"
     out = st.get("folder") or ""
     L = [f'echo "$(date): VM {_bash_dq(vm)}: making a consistent copy ({mode})"']
-    if out:
-        L += [f"bm_mkdir {q(out)} && {V} dumpxml --inactive {q(vm)} | bm_put {q(out)} {q(out + '/' + vm + '.xml')} || "
-              f"echo \"    WARNING: couldn't save {_bash_dq(vm)}'s definition\""]
+    if out:   # (not while it runs on a backup snapshot: that definition points at the overlay, not its disks)
+        L += [f"if {V} domblklist {q(vm)} --inactive 2>/dev/null | grep -q '\\.bm-backup$' || "
+              f"{V} domblklist {q(vm)} 2>/dev/null | grep -q '\\.bm-backup$'; then",
+              f"    echo \"    WARNING: {_bash_dq(vm)}'s definition not saved — it's on a backup snapshot (the last good copy is kept)\"",
+              f"else bm_mkdir {q(out)} && {V} dumpxml --inactive {q(vm)} | bm_put {q(out)} {q(out + '/' + vm + '.xml')} || "
+              f"echo \"    WARNING: couldn't save {_bash_dq(vm)}'s definition\"; fi"]
     L += [f'if [[ "$({V} domstate {q(vm)} 2>/dev/null)" != running ]]; then',
           f'    echo "    {_bash_dq(vm)} isn\'t running — its disks are already still"']
     if mode == "pause":
@@ -20233,7 +20348,8 @@ def vm_step_bash(st: dict) -> list[str]:
               f'or one was cut off. If none is running, merge it back: virsh -c {_bash_dq(uri)} blockcommit {_bash_dq(vm)} '
               f'DISK --active --shallow --pivot (the Virtual machines page shows its disks)"; FAIL=1',
               "    else",
-              f'    AG=""; {V} qemu-agent-command {q(vm)} \'{{"execute":"guest-ping"}}\' >/dev/null 2>&1 && AG=--quiesce',
+              # (asked through domfsinfo — it needs the guest agent; a raw agent command would mark the VM "tainted")
+              f'    AG=""; {V} domfsinfo {q(vm)} >/dev/null 2>&1 && AG=--quiesce',
               # (a guest agent that answers a ping can still fail to freeze — then without it: crash-consistent,
               # said in the log; never left frozen, never hanging)
               f"    if timeout 300 {V} snapshot-create-as {q(vm)} bm-backup --disk-only --atomic --no-metadata $AG >/dev/null"
@@ -20242,7 +20358,19 @@ def vm_step_bash(st: dict) -> list[str]:
               f"timeout 300 {V} snapshot-create-as {q(vm)} bm-backup --disk-only --atomic --no-metadata >/dev/null; }}; }}; then",
               f"        printf '%s\\n' \"-c bash bash $VMC \"{q(q(uri) + ' ' + q(vm))} >> \"$RESUME\"",
               '        echo "    disks frozen (live snapshot${AG:+, file systems quiesced by the guest agent})"',
-              f'    else echo "    FAILED: couldn\'t snapshot {_bash_dq(vm)} (qcow2 / raw file disks only)"; FAIL=1; fi',
+              f'    else echo "    FAILED: couldn\'t snapshot {_bash_dq(vm)} (qcow2 / raw file disks only)"; FAIL=1',
+              # (a snapshot file left from an earlier run whose clean-up failed: libvirt won't make one over it — named,
+              # never deleted from here: the VM no longer uses it, but what's in it isn't known)
+              f"        while read -r _ty _dev _t _p; do [[ $_p == *.bm-backup ]] && continue; _f=${{_p##*/}}; [[ $_f == *.* ]] && _f=${{_f%.*}}; _o=${{_p%/*}}/$_f.bm-backup; "
+              f"[[ $_ty == file && $_dev == disk && -e \"$_o\" ]] && "
+              f"echo \"    a leftover snapshot file is in the way: $_o — {_bash_dq(vm)} doesn't use it (it runs on "
+              f"its own disks); move it away, then run again\"; done < <({V} domblklist {q(vm)} --details 2>/dev/null | tail -n +3)",
+              # (a snapshot that finished after its timeout — libvirt carries on without virsh: merged back at the end too)
+              f"        if {V} domblklist {q(vm)} 2>/dev/null | grep -q '\\.bm-backup$'; then",
+              f"            printf '%s\\n' \"-c bash bash $VMC \"{q(q(uri) + ' ' + q(vm))} >> \"$RESUME\"",
+              '            echo "    (its snapshot was made after all, late: merged back when this run ends)"',
+              "        fi",
+              "    fi",
               "    fi",
               "fi"]
     return L
@@ -20250,8 +20378,15 @@ def vm_step_bash(st: dict) -> list[str]:
 
 def vm_disks(name: str, uri: str = "qemu:///system") -> list[str]:
     rc, out = _run_quiet(["virsh", "-c", uri, "domblklist", name, "--details"], timeout=20)
-    return [p.split()[3] for p in out.splitlines()[2:] if rc == 0 and len(p.split()) >= 4 and p.split()[1] == "disk"
-            and p.split()[0] in ("file", "block")]
+    # (the path is the rest of the line: it may have spaces)
+    return [p.split(None, 3)[3] for p in out.splitlines()[2:] if rc == 0 and len(p.split(None, 3)) == 4
+            and p.split()[1] == "disk" and p.split()[0] in ("file", "block")]
+
+
+def vm_overlay_excluded(job: dict) -> bool:
+    """A job that freezes a VM's disks with a live snapshot leaves out the overlay files (*.bm-backup) the VM writes
+    to meanwhile. Only that job: in any other backup an overlay may be the only copy of a stuck VM's newest writes."""
+    return any(st.get("type") == "vm" and st.get("mode", "snapshot") == "snapshot" for st in job.get("pre_steps") or [])
 
 
 def install_pre_hook(kind: str, job: dict) -> tuple[bool, str]:
@@ -24931,7 +25066,7 @@ def _br_drill_ctx(d: dict, plan: dict) -> dict:
             "pass_file": str(BR_SECRET_DIR / d["name"]) + ".pass",
             "sudo": os.geteuid() != 0, "env": env, "env_file": str(BR_SECRET_DIR / d["name"]) + ".env",
             "flags": list(d.get("repo_flags", [])),
-            "filter": (["--host", d["host"]] if d.get("host") else []) + (["--tag", d["tags"][0]] if d.get("tags") else []),
+            "filter": (["--host", d["host"]] if d.get("host") else []) + (["--tag", br_plan_tag(d)] if d.get("tags") else []),
             "maps": [] if d.get("real_paths") else (d.get("maps") or plan.get("maps") or [])}
 
 
@@ -26026,6 +26161,12 @@ def regenerate_alert_scripts(state: dict, root_ok: bool) -> list[str]:
     return notes
 
 
+def has_job_files(state: dict) -> bool:
+    """Anything whose files Rewrite All Job Files writes: backup jobs and syncs — and replications, snapshot
+    schedules and PBS jobs, which aren't among all_jobs (a setup with only those still gets the newer files)."""
+    return bool(all_jobs(state) or state.get("replications") or state.get("snapshot_jobs") or state.get("pbs_jobs"))
+
+
 def state_has_root_jobs(state: dict) -> bool:
     """Does root run any of your jobs (so rewriting them, or their root copies, needs sudo)?"""
     return any(j.get("trigger") == "cron-root" for j in state.get("syncs", [])) or \
@@ -26094,7 +26235,7 @@ def rewrite_all_job_files(state: dict, root_ok: bool) -> list[str]:
             n += ok
             if not ok:
                 notes.append(f"⚠️ {_m}")
-        if not root and j.get("pre_steps"):
+        if j.get("pre_steps"):   # (a Backrest plan's are root's: only here with sudo — see above)
             ok, _m = install_pre_hook(kind, j)
             if not ok:
                 notes.append(f"⚠️ {_m}")
@@ -32682,7 +32823,7 @@ def doctor_checks(state: dict) -> list[dict]:
         if rc == 0 and t.strip() and t.strip() != br_script(j).strip():
             add("⚠️", "backrest", j, "its script was written by an older version (newer ones fix things, e.g. "
                 "excludes on destinations that read the real folders)", "Rewrite it with this version", "regen")
-    if all_jobs(state) and int(state.get("settings_format") or 0) < SETTINGS_FORMAT:
+    if has_job_files(state) and int(state.get("settings_format") or 0) < SETTINGS_FORMAT:
         out.append({"sev": "⚠️", "job": "Everything", "problem": "job files written by an older backupmanager — fixes "
                     "since then don't reach them", "fix": "Rewrite All Job Files (your jobs and backups stay as they "
                     "are)", "kind": "all", "ref": {}, "action": "rewrite-all"})
@@ -33193,6 +33334,9 @@ def uninstall_plan(state: dict) -> dict:
             "files": sorted(f for f in files if os.path.exists(f) or f.endswith((".timer", ".service"))),
             "root_files": sorted(root_files),   # (only this user's: ROOT_LIB_DIR may hold other users' jobs)
             "cron_root_ids": [j["id"] for j in state.get("syncs", []) if j.get("trigger") == "cron-root"],
+            # (each ZFS replication holds its last base: let go, or those snapshots could never be removed)
+            "rep_holds": [(f"{REP_PREFIX}-job-{j['name']}", j["source"]) for j in state.get("replications", [])
+                          if j.get("fs") == "zfs" and not rep_names_problem(j)],
             "cron_user": cron_user, "autostart": autostart, "keep": keep, "machine_wide": machine,
             "path_rc": [str(f) for f in autostart_rc_files() if f.exists() and
                         _whole_blocks(f.read_text(errors="replace"), PATH_BEGIN, PATH_END)]}
@@ -33221,6 +33365,9 @@ def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path
         if plan["root_units"]:
             L += ["for u in " + " ".join(q(u) for u in plan["root_units"]) + "; do",
                   '    sudo systemctl disable --now "$u" >/dev/null 2>&1; done']
+        for tag, src in plan.get("rep_holds") or []:
+            L += [f"sudo zfs list -H -t snapshot -o name -d 1 {q(src)} 2>/dev/null | grep '@{REP_PREFIX}-' | "
+                  f"while read -r s; do sudo zfs release {q(tag)} \"$s\" 2>/dev/null; done"]
         L += ["sudo rm -rf " + " ".join(q(f) for f in plan["root_files"] +
                                         [f"/etc/systemd/system/{u}" for u in plan["root_units"]]),
               "sudo systemctl daemon-reload",
@@ -33487,8 +33634,8 @@ def vm_inventory(uri: str = VM_URI) -> list[dict]:
         bases = vm_backing_files(uri, name)
         disks = []
         for line in bl.splitlines()[2:] if rc2 == 0 else []:
-            f = line.split()
-            if len(f) >= 4 and f[1] == "disk" and f[0] in ("file", "block"):
+            f = line.split(None, 3)   # (the path is the rest of the line: it may have spaces)
+            if len(f) == 4 and f[1] == "disk" and f[0] in ("file", "block"):
                 try:
                     size = os.stat(f[3]).st_size
                 except OSError:
@@ -33635,7 +33782,7 @@ def vm_unprotected(state: dict) -> list[dict]:
 
 
 def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: str = VM_URI,
-                      fetch: list[str] | None = None) -> str:
+                      fetch: list[str] | None = None, bases: list[str] | None = None) -> str:
     """A plain script that puts a VM back from restored files: it keeps the current disks (renamed .before-restore),
     copies the restored ones into place, re-creates the VM from its saved definition and starts it. It asks before
     every step that changes something."""
@@ -33653,6 +33800,9 @@ def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: s
     L += ["# 2. Check they're all there"]
     for d in disks:
         L.append(f'[[ -f "$R"{q(d)} ]] || {{ echo "Missing: $R{d} — restore it first."; exit 1; }}')
+    for b in bases or []:   # (a base image: needed only where it's missing on this computer)
+        L.append(f'[[ -f {q(b)} || -f "$R"{q(b)} ]] || {{ echo "Missing: {b} (a base image its disk is built on) — '
+                 "it isn't here and isn't in the backup.\"; exit 1; }")
     L.append(f'[[ -f "$R"{q(xml)} ]] || {{ echo "Missing: $R{xml} (the VM definition) — restore it first."; exit 1; }}')
     L += ["", "# 3. The VM must be off",
           'if [[ "$($V domstate "$VM" 2>/dev/null || true)" == running ]]; then',
@@ -33672,6 +33822,12 @@ def vm_restore_script(vm: str, disks: list[str], xml: str, restored: str, uri: s
               "    fi",
               f'    if [[ -e {q(d)} ]]; then sudo mv -- {q(d)} {q(d + ".before-restore-")}"$(date +%Y%m%d-%H%M%S)"; fi',
               f"    sudo mv -- {part} {q(d)}", "fi"]
+    if bases:
+        L += ["", "# 4b. The base images its disks are built on: put back only where missing — one that's here is",
+              "#     left alone (other VMs may share it; it never changes)"]
+        for b in bases:
+            L += [f"if [[ ! -e {q(b)} ]] && ask {q('Put back the base image ' + b + '?')}; then",
+                  f'    sudo mkdir -p {q(os.path.dirname(b))} && sudo cp --sparse=always "$R"{q(b)} {q(b)}', "fi"]
     L += ["", "# 5. Re-create the VM from its saved definition, and start it",
           f'ask "Define $VM from the saved definition?" && $V define "$R"{q(xml)}',
           'ask "Start $VM now?" && $V start "$VM"',
@@ -34742,8 +34898,8 @@ class BackupManagerApp(App):
     # bridge-1): today's generators write everything they used to add. An older setup is asked once to rewrite its
     # job files; when that went through cleanly, the settings are stamped with the current format.
     def _settings_format_check(self, after_restore: bool = False) -> None:
-        if DEMO or int(self.state.get("settings_format") or 0) >= SETTINGS_FORMAT or not all_jobs(self.state):
-            if not DEMO and not all_jobs(self.state) and int(self.state.get("settings_format") or 0) < SETTINGS_FORMAT \
+        if DEMO or int(self.state.get("settings_format") or 0) >= SETTINGS_FORMAT or not has_job_files(self.state):
+            if not DEMO and not has_job_files(self.state) and int(self.state.get("settings_format") or 0) < SETTINGS_FORMAT \
                     and not job_scripts_on_disk():
                 self.state["settings_format"] = SETTINGS_FORMAT     # (no jobs, no old job scripts: nothing to rewrite)
                 save_state(self.state)
@@ -42948,7 +43104,7 @@ class BackupManagerApp(App):
                 self._show_text("🗓 Retention", "This plan keeps every snapshot (no retention rules).")
                 return
             cmd = restic_ctx_cmd(ctx, "forget", "--dry-run", "--host", job["host"],
-                                 *(["--tag", job["tags"][0]] if job.get("tags") else []), "--group-by", "", *keep)
+                                 *(["--tag", br_plan_tag(job)] if job.get("tags") else []), "--group-by", "", *keep)
         else:
             ctx = self._restic_ctx_for_job(job, 1)
 
@@ -53435,6 +53591,17 @@ class BackupManagerApp(App):
             job["extra_repos"] = [r for r in previous["extra_repos"] if r.get("repo") != repo]
         self.state["backup_jobs"] = [j for j in jobs if not (j.get("engine") == engine and j["name"] == name)]
         self.state["backup_jobs"].append(job)
+        # (kopia makes a repository only in a folder that's there: a new local one is made now, while you're here
+        # — never by its runs, where a missing folder means an unplugged disk and must stay an error. Only inside a
+        # folder that exists: a whole missing path is likely a disk that isn't plugged in.)
+        par = os.path.dirname(repo)
+        if engine == "kopia" and repo.startswith("/") and not os.path.exists(repo) and os.path.isdir(par) and \
+                not (re.match(r"^/(mnt|media|run/media)/", repo) and not os.path.ismount(par) and _empty_dir(par)):
+            # (an empty folder where disks are usually mounted, that isn't mounted: likely a disk not plugged in)
+            try:
+                os.mkdir(repo, 0o700)
+            except OSError:
+                pass
         save_state(self.state)
         ok, msg = generate_engine_backup_files(job, self.state)
         self.refresh_all()
@@ -57951,7 +58118,14 @@ class BackupManagerApp(App):
             self._result(f"♻️ {r['name']}", False, "No backup job backs this VM up yet — nothing to restore from. "
                          "🛡 Back it up first.")
             return
-        disks = [d["path"] for d in r["disks"]]
+        # (a disk on a backup snapshot left over: the disk under it is what's backed up and put back; the base
+        # images a disk is built on — cloud images, linked clones — come along, put back only where they're missing)
+        disks, bases = [], []
+        for d in r["disks"]:
+            chain = list(d.get("backing") or [])
+            path = chain.pop(0) if d["path"].endswith(".bm-backup") and chain else d["path"]
+            disks.append(path)
+            bases += [b for b in chain if b not in bases and b not in disks]
         opts = [(job_title(p["kind"], p["job"]), str(i)) for i, p in enumerate(prot)]
         fields = [
             {"kind": "note", "value": "This writes a plain script that puts the VM back: it gets the disks and "
@@ -57987,8 +58161,8 @@ class BackupManagerApp(App):
                 filt = (f" --tag {q(rep.get('tag') or job_tag(p['job']))} --host \"$(hostname)\""
                         if snap == "latest" else "")
                 fetch += [f"restic restore {q(snap)}{filt} --target \"$R\" " +
-                          " ".join(f"--include {q(x)}" for x in disks + [xml])]
-            text = vm_restore_script(r["name"], disks, xml, into, r.get("uri") or VM_URI, fetch)
+                          " ".join(f"--include {q(x)}" for x in disks + bases + [xml])]
+            text = vm_restore_script(r["name"], disks, xml, into, r.get("uri") or VM_URI, fetch, bases)
             SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
             path = SCRIPTS_DIR / f"restore-vm-{sanitize_slug(r['name']) or 'vm'}.sh"
             path.write_text(text)
@@ -57996,7 +58170,7 @@ class BackupManagerApp(App):
             log_activity("VM restore script", f"{r['name']} from {job_title(p['kind'], p['job'])}", str(path))
             how = "" if fetch else ("\n\nFirst restore these from the job into " + into + " (keep full paths — "
                                     "♻️ Restore on the job, into that folder):\n" + "\n".join(
-                                        "  " + x for x in disks + [xml]))
+                                        "  " + x for x in disks + bases + [xml]))
             self._show_text(f"♻️ Restore {r['name']}", f"Saved: {path}\nRun it in a terminal:  bash {path}{how}"
                                                        f"\n\n{text}")
         self.push_screen(FormModal(f"♻️ Restore {r['name']}", fields, "Write the Script", "primary"), go)

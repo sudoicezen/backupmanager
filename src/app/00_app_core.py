@@ -1061,8 +1061,8 @@ class BackupManagerApp(App):
     # bridge-1): today's generators write everything they used to add. An older setup is asked once to rewrite its
     # job files; when that went through cleanly, the settings are stamped with the current format.
     def _settings_format_check(self, after_restore: bool = False) -> None:
-        if DEMO or int(self.state.get("settings_format") or 0) >= SETTINGS_FORMAT or not all_jobs(self.state):
-            if not DEMO and not all_jobs(self.state) and int(self.state.get("settings_format") or 0) < SETTINGS_FORMAT \
+        if DEMO or int(self.state.get("settings_format") or 0) >= SETTINGS_FORMAT or not has_job_files(self.state):
+            if not DEMO and not has_job_files(self.state) and int(self.state.get("settings_format") or 0) < SETTINGS_FORMAT \
                     and not job_scripts_on_disk():
                 self.state["settings_format"] = SETTINGS_FORMAT     # (no jobs, no old job scripts: nothing to rewrite)
                 save_state(self.state)

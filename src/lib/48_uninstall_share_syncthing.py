@@ -108,6 +108,9 @@ def uninstall_plan(state: dict) -> dict:
             "files": sorted(f for f in files if os.path.exists(f) or f.endswith((".timer", ".service"))),
             "root_files": sorted(root_files),   # (only this user's: ROOT_LIB_DIR may hold other users' jobs)
             "cron_root_ids": [j["id"] for j in state.get("syncs", []) if j.get("trigger") == "cron-root"],
+            # (each ZFS replication holds its last base: let go, or those snapshots could never be removed)
+            "rep_holds": [(f"{REP_PREFIX}-job-{j['name']}", j["source"]) for j in state.get("replications", [])
+                          if j.get("fs") == "zfs" and not rep_names_problem(j)],
             "cron_user": cron_user, "autostart": autostart, "keep": keep, "machine_wide": machine,
             "path_rc": [str(f) for f in autostart_rc_files() if f.exists() and
                         _whole_blocks(f.read_text(errors="replace"), PATH_BEGIN, PATH_END)]}
@@ -136,6 +139,9 @@ def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path
         if plan["root_units"]:
             L += ["for u in " + " ".join(q(u) for u in plan["root_units"]) + "; do",
                   '    sudo systemctl disable --now "$u" >/dev/null 2>&1; done']
+        for tag, src in plan.get("rep_holds") or []:
+            L += [f"sudo zfs list -H -t snapshot -o name -d 1 {q(src)} 2>/dev/null | grep '@{REP_PREFIX}-' | "
+                  f"while read -r s; do sudo zfs release {q(tag)} \"$s\" 2>/dev/null; done"]
         L += ["sudo rm -rf " + " ".join(q(f) for f in plan["root_files"] +
                                         [f"/etc/systemd/system/{u}" for u in plan["root_units"]]),
               "sudo systemctl daemon-reload",

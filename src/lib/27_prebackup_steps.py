@@ -29,7 +29,7 @@ def pre_hook_path(kind: str, job: dict) -> Path:
     return HOOKS_DIR / f"{job_stem(kind, job)}.pre.sh"
 
 
-RESUME_BASH = 'bm_resume_containers() {   # start / unpause the containers the pre-steps stopped — also after a failure\n    local f="$1" how cli c\n    [[ -n "$f" && -s "$f" ]] || return 0\n    while read -r how cli c; do\n        [[ -n "$c" ]] || continue\n        if [[ "$how" == -c ]]; then echo "$(date): undoing: $c"; else echo "$(date): ${how/unpause/resum}ing container $c again"; fi\n        "$cli" "$how" "$c" >/dev/null 2>&1 || echo "$(date): WARNING: couldn\'t $how container $c — start it by hand"\n    done < "$f"\n    rm -f "$f"\n}\n'
+RESUME_BASH = 'bm_resume_containers() {   # start / unpause the containers the pre-steps stopped — also after a failure\n    local f="$1" how cli c out\n    [[ -n "$f" && -s "$f" ]] || return 0\n    while read -r how cli c; do\n        [[ -n "$c" ]] || continue\n        if [[ "$how" == -c ]]; then echo "$(date): undoing: $c"; else echo "$(date): ${how/unpause/resum}ing container $c again"; fi\n        if [[ "$how" == -c ]]; then   # (an undo step: what it says goes to the log — a failure must be seen)\n            out=$("$cli" "$how" "$c" 2>&1) || echo "$(date): WARNING: undoing failed: $c"\n            [[ -n "$out" ]] && echo "$out"\n        else\n            "$cli" "$how" "$c" >/dev/null 2>&1 || echo "$(date): WARNING: couldn\'t $how container $c — start it by hand"\n        fi\n    done < "$f"\n    rm -f "$f"\n}\n'
 
 
 def pre_hook_bash(hook: str) -> str:
@@ -458,17 +458,20 @@ VM_COMMIT_SH = r"""#!/usr/bin/env bash
 # backupmanager: merge a VM's live-backup snapshot back into its disks (blockcommit), then remove the overlay files.
 # --shallow: only into the disk file right under the snapshot (the VM's own) — without it virsh merges all the way down
 # the chain, into a shared base image if the VM's disk is built on one (linked clones, cloud images: every other VM
-# on that base would be damaged).
-V="virsh -c $1"; vm=$2
-for t in $($V domblklist "$vm" --details | awk '$1=="file" && $2=="disk" {print $3}'); do
-    ov=$($V domblklist "$vm" | awk -v t="$t" '$1==t {print $2}')
+# on that base would be damaged). Says what failed, and exits 1 then (the backup's log shows it).
+V="virsh -c $1"; vm=$2; rc=0
+# (Type Device Target Source: the path is the rest of the line — it may have spaces)
+while read -r ty dev t ov; do
+    [[ "$ty" == file && "$dev" == disk ]] || continue
     case "$ov" in *.bm-backup) ;; *) continue ;; esac
-    if $V blockcommit "$vm" "$t" --active --shallow --pivot --wait >/dev/null; then
-        rm -f "$ov" 2>/dev/null || sudo -n rm -f "$ov" 2>/dev/null || echo "$(date): remove $ov by hand"
+    if out=$($V blockcommit "$vm" "$t" --active --shallow --pivot --wait 2>&1); then
+        rm -f -- "$ov" 2>/dev/null || sudo -n rm -f -- "$ov" 2>/dev/null || { echo "$(date): WARNING: remove $ov by hand"; rc=1; }
     else
-        echo "$(date): WARNING: couldn't merge $vm's disk $t back — run: virsh blockcommit $vm $t --active --shallow --pivot"
+        echo "$(date): WARNING: couldn't merge $vm's disk $t back ($out) — it keeps running on $ov. Run: virsh -c $1 blockcommit $vm $t --active --shallow --pivot"
+        rc=1
     fi
-done
+done < <($V domblklist "$vm" --details | tail -n +3)
+exit $rc
 """
 
 
@@ -481,9 +484,12 @@ def vm_step_bash(st: dict) -> list[str]:
     V = f"virsh -c {q(uri)}"
     out = st.get("folder") or ""
     L = [f'echo "$(date): VM {_bash_dq(vm)}: making a consistent copy ({mode})"']
-    if out:
-        L += [f"bm_mkdir {q(out)} && {V} dumpxml --inactive {q(vm)} | bm_put {q(out)} {q(out + '/' + vm + '.xml')} || "
-              f"echo \"    WARNING: couldn't save {_bash_dq(vm)}'s definition\""]
+    if out:   # (not while it runs on a backup snapshot: that definition points at the overlay, not its disks)
+        L += [f"if {V} domblklist {q(vm)} --inactive 2>/dev/null | grep -q '\\.bm-backup$' || "
+              f"{V} domblklist {q(vm)} 2>/dev/null | grep -q '\\.bm-backup$'; then",
+              f"    echo \"    WARNING: {_bash_dq(vm)}'s definition not saved — it's on a backup snapshot (the last good copy is kept)\"",
+              f"else bm_mkdir {q(out)} && {V} dumpxml --inactive {q(vm)} | bm_put {q(out)} {q(out + '/' + vm + '.xml')} || "
+              f"echo \"    WARNING: couldn't save {_bash_dq(vm)}'s definition\"; fi"]
     L += [f'if [[ "$({V} domstate {q(vm)} 2>/dev/null)" != running ]]; then',
           f'    echo "    {_bash_dq(vm)} isn\'t running — its disks are already still"']
     if mode == "pause":
@@ -517,7 +523,8 @@ def vm_step_bash(st: dict) -> list[str]:
               f'or one was cut off. If none is running, merge it back: virsh -c {_bash_dq(uri)} blockcommit {_bash_dq(vm)} '
               f'DISK --active --shallow --pivot (the Virtual machines page shows its disks)"; FAIL=1',
               "    else",
-              f'    AG=""; {V} qemu-agent-command {q(vm)} \'{{"execute":"guest-ping"}}\' >/dev/null 2>&1 && AG=--quiesce',
+              # (asked through domfsinfo — it needs the guest agent; a raw agent command would mark the VM "tainted")
+              f'    AG=""; {V} domfsinfo {q(vm)} >/dev/null 2>&1 && AG=--quiesce',
               # (a guest agent that answers a ping can still fail to freeze — then without it: crash-consistent,
               # said in the log; never left frozen, never hanging)
               f"    if timeout 300 {V} snapshot-create-as {q(vm)} bm-backup --disk-only --atomic --no-metadata $AG >/dev/null"
@@ -526,7 +533,19 @@ def vm_step_bash(st: dict) -> list[str]:
               f"timeout 300 {V} snapshot-create-as {q(vm)} bm-backup --disk-only --atomic --no-metadata >/dev/null; }}; }}; then",
               f"        printf '%s\\n' \"-c bash bash $VMC \"{q(q(uri) + ' ' + q(vm))} >> \"$RESUME\"",
               '        echo "    disks frozen (live snapshot${AG:+, file systems quiesced by the guest agent})"',
-              f'    else echo "    FAILED: couldn\'t snapshot {_bash_dq(vm)} (qcow2 / raw file disks only)"; FAIL=1; fi',
+              f'    else echo "    FAILED: couldn\'t snapshot {_bash_dq(vm)} (qcow2 / raw file disks only)"; FAIL=1',
+              # (a snapshot file left from an earlier run whose clean-up failed: libvirt won't make one over it — named,
+              # never deleted from here: the VM no longer uses it, but what's in it isn't known)
+              f"        while read -r _ty _dev _t _p; do [[ $_p == *.bm-backup ]] && continue; _f=${{_p##*/}}; [[ $_f == *.* ]] && _f=${{_f%.*}}; _o=${{_p%/*}}/$_f.bm-backup; "
+              f"[[ $_ty == file && $_dev == disk && -e \"$_o\" ]] && "
+              f"echo \"    a leftover snapshot file is in the way: $_o — {_bash_dq(vm)} doesn't use it (it runs on "
+              f"its own disks); move it away, then run again\"; done < <({V} domblklist {q(vm)} --details 2>/dev/null | tail -n +3)",
+              # (a snapshot that finished after its timeout — libvirt carries on without virsh: merged back at the end too)
+              f"        if {V} domblklist {q(vm)} 2>/dev/null | grep -q '\\.bm-backup$'; then",
+              f"            printf '%s\\n' \"-c bash bash $VMC \"{q(q(uri) + ' ' + q(vm))} >> \"$RESUME\"",
+              '            echo "    (its snapshot was made after all, late: merged back when this run ends)"',
+              "        fi",
+              "    fi",
               "    fi",
               "fi"]
     return L
@@ -534,8 +553,15 @@ def vm_step_bash(st: dict) -> list[str]:
 
 def vm_disks(name: str, uri: str = "qemu:///system") -> list[str]:
     rc, out = _run_quiet(["virsh", "-c", uri, "domblklist", name, "--details"], timeout=20)
-    return [p.split()[3] for p in out.splitlines()[2:] if rc == 0 and len(p.split()) >= 4 and p.split()[1] == "disk"
-            and p.split()[0] in ("file", "block")]
+    # (the path is the rest of the line: it may have spaces)
+    return [p.split(None, 3)[3] for p in out.splitlines()[2:] if rc == 0 and len(p.split(None, 3)) == 4
+            and p.split()[1] == "disk" and p.split()[0] in ("file", "block")]
+
+
+def vm_overlay_excluded(job: dict) -> bool:
+    """A job that freezes a VM's disks with a live snapshot leaves out the overlay files (*.bm-backup) the VM writes
+    to meanwhile. Only that job: in any other backup an overlay may be the only copy of a stuck VM's newest writes."""
+    return any(st.get("type") == "vm" and st.get("mode", "snapshot") == "snapshot" for st in job.get("pre_steps") or [])
 
 
 def install_pre_hook(kind: str, job: dict) -> tuple[bool, str]:

@@ -113,10 +113,25 @@ fi
 SNAP_MADE=""   # it's there now: the base for the next run
 # its bookmark: if this snapshot is deleted here later (by hand, another tool), the next run still carries on from it
 zfs bookmark "$SRC@$NOW" "$SRC#$NOW" 2>/dev/null || true
-# keep the newest $KEEP here (never the one just sent), and their bookmarks
+# held for THIS job (its next run's base): another replication of the same dataset prunes these snapshots too, and
+# ZFS never destroys a held one — this job's earlier base is let go
+HOLD={q(REP_PREFIX + '-job-' + job['name'])}
+if zfs hold "$HOLD" "$SRC@$NOW" 2>/dev/null; then   # (its earlier base let go only once this one is held)
+    zfs list -H -t snapshot -o name -d 1 "$SRC" | grep "@{REP_PREFIX}-" | grep -vxF "$SRC@$NOW" | \\
+        while read -r s; do zfs release "$HOLD" "$s" 2>/dev/null; done
+else
+    echo "(couldn't hold $SRC@$NOW for this job — another replication of $SRC could prune it; its bookmark stays)"
+fi
+# keep the newest $KEEP here (never the one just sent); a snapshot another replication still needs (held) stays
 zfs list -H -t snapshot -o name -s creation -d 1 "$SRC" | grep "@{REP_PREFIX}-" | head -n -"$KEEP" | \\
-    while read -r s; do zfs destroy "$s"; done
-zfs list -H -t bookmark -o name -s creation -d 1 "$SRC" 2>/dev/null | grep "#{REP_PREFIX}-" | head -n -"$KEEP" | \\
+    while read -r s; do
+        zfs destroy "$s" 2>/dev/null && continue
+        if [ -n "$(zfs holds -H "$s" 2>/dev/null)" ]; then echo "(kept $s: another replication still needs it)"
+        else echo "(couldn't remove $s — see: zfs destroy $s)"; fi
+    done
+# bookmarks are tiny: many more are kept — a replication whose base snapshot went (another job's pruning before
+# holds, a rollback, by hand) carries on from its bookmark instead of sending everything again
+zfs list -H -t bookmark -o name -s creation -d 1 "$SRC" 2>/dev/null | grep "#{REP_PREFIX}-" | head -n -500 | \\
     while read -r s; do zfs destroy "$s"; done
 {keep_there}"""
     else:
@@ -132,7 +147,9 @@ sync
 # quoted for the other machine's shell (sh, dash, bash…: plain single quotes); ~/x is relative to its home anyway
 RDST="$DST"; case "$RDST" in "~") RDST=. ;; "~/"*) RDST="${{RDST:2}}" ;; esac
 QDST="'$RDST'"   # (a target can't contain quotes or spaces: the form refuses them)
-OKLIST="./.sent-ok"
+# (this job's own list: another replication of the same subvolume shares this folder — its sends aren't ours)
+OKLIST={q('./.sent-ok-' + job['name'])}
+[ ! -f "$OKLIST" ] && [ -f ./.sent-ok ] && cp ./.sent-ok "$OKLIST"   # (from before lists were per job)
 cleanup_failed() {{
     "${{R[@]}}" "{rs}btrfs subvolume delete $QDST/$NOW" >/dev/null 2>&1
     btrfs subvolume delete "./$NOW" >/dev/null 2>&1
@@ -155,7 +172,12 @@ else
     btrfs send -q "./$NOW" | "${{R[@]}}" "{rs}btrfs receive $QDST" || {{ cleanup_failed; fail "send/receive failed"; }}
 fi
 echo "$NOW" >> "$OKLIST"
-ls -1 . | grep "^{REP_PREFIX}-" | sort | head -n -"$KEEP" | \\
+# keep the newest $KEEP — and every replication's newest sent one (the base of its next run)
+# (and the shared list from before lists were per job — another replication may not have run since — for 30 days
+# after it was last written; then it goes, so it can't keep a snapshot forever)
+[ -f ./.sent-ok ] && [ -z "$(find ./.sent-ok -mtime -30 2>/dev/null)" ] && rm -f ./.sent-ok
+NEEDED=$(for f in ./.sent-ok ./.sent-ok-*; do [ -f "$f" ] && tail -n 1 "$f"; done)
+ls -1 . | grep "^{REP_PREFIX}-" | sort | head -n -"$KEEP" | grep -vxF -f <(printf '%s\\n' "$NEEDED") | \\
     while read -r s; do [ -L "./$s" ] || btrfs subvolume delete -c "./$s" >/dev/null; done
 # forget the ones pruned here
 if ls -1 . | grep "^{REP_PREFIX}-" > "$OKLIST.new"; then
@@ -313,6 +335,17 @@ def install_replication(job: dict) -> tuple[bool, str]:
 def remove_replication(job: dict) -> None:
     base = rep_unit_base(job)
     subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
+    if job.get("fs") == "zfs" and not rep_names_problem(job):
+        # its hold on its last base: let go, or that snapshot would never be pruned (the snapshots themselves stay
+        # — another replication's runs, or yours, prune them)
+        tag, src = shlex.quote(f"{REP_PREFIX}-job-{job['name']}"), shlex.quote(job["source"])
+        subprocess.run(["sudo", "-n", "sh", "-c", f"zfs list -H -t snapshot -o name -d 1 {src} | grep '@{REP_PREFIX}-' | "
+                        f"while read -r s; do zfs release {tag} \"$s\" 2>/dev/null; done"], capture_output=True)
+    if job.get("fs") == "btrfs" and not rep_names_problem(job):   # (its own list of what it sent)
+        src = job["source"].rstrip("/")
+        snapdir = os.path.join(os.path.dirname(src), f".{REP_PREFIX}-{os.path.basename(src)}")
+        subprocess.run(["sudo", "-n", "rm", "-f", "--", os.path.join(snapdir, f".sent-ok-{job['name']}")],
+                       capture_output=True)
     subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer",
                     f"/etc/systemd/system/{base}.service", str(ROOT_LIB_DIR / f"{base}.sh"),
                     *map(str, rep_root_files(job))], capture_output=True)

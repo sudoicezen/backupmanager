@@ -3948,9 +3948,14 @@ async def test_form_browse_with_notes_and_scan_select(bm):
 
 def test_changed_files_keep_original_versions_and_restore(tmp_path):
     """🗂 Before a change: the original next to the file (forever) + a copy of each version; put back with warnings."""
+    import shutil
     BM.FH_SETTINGS.clear()
     rc = BM.HOME / ".config" / "rclone" / "rclone.conf"
     rc.parent.mkdir(parents=True, exist_ok=True)
+    # (a test before this one, in the same run, may have kept an original of rclone.conf already: start clean)
+    shutil.rmtree(BM.FH_DIR_DEFAULT, ignore_errors=True)
+    for old in rc.parent.glob("rclone.conf.old-*"):
+        old.unlink()
     rc.write_text("[oldname]\ntype = sftp\nhost = nas\n")
     assert "original kept" in BM.fh_keep(rc, "before renaming", "[newname]\ntype = sftp\nhost = nas\n")
     beside = list(rc.parent.glob("rclone.conf.old-*"))
@@ -8278,8 +8283,11 @@ async def test_addons_menu_and_their_own_page(bm, monkeypatch):
         app._handle_addon_button("btn-addon-actions")
         await pilot.pause(0.2)
         assert len(app.screen_stack) == before and calls == [] and app._addon_row_menu() == []
-        await close_popups(app, pilot)                    # (a popup still closing on a slow runner: gone first)
-        await pilot.pause(0.3)
+        for _ in range(20):                               # (a popup still closing on a slow runner: gone first)
+            await close_popups(app, pilot)
+            await pilot.pause(0.1)
+            if len(app.screen_stack) == 1:
+                break
         app.action_open_menu()
         await pilot.pause(0.4)
         assert isinstance(app.screen, bm.NavMenuModal)

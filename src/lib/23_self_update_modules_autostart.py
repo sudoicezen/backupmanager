@@ -69,7 +69,7 @@ MODULE_INDEX: dict[str, dict] = {
                           "every change saves the current rules first, and over SSH undoes itself after "
                           "3 minutes unless you keep it. Rules you've already set keep working without it."},
     "sharing": {"title": "Sharing", "file": "sharing.py",
-                "sha256": "c34ddb2bd9feaad393754b9f6415647bf68c7da21d331f940b59a33534f2ecec", "requires": [],
+                "sha256": "76a7bb9d1e2ae82a9191f3299e289c8ebec1e604e3b0c5b2ac4ef51017a7223b", "requires": [],
                 "view": "", "kind": "namespace", "plugins": ["shares"],
                 "about": "Share folders from this computer with Windows, macOS and Linux (Samba) or other Linux "
                          "machines (NFS) — with the firewall and SELinux steps shown first. Shares you've already "

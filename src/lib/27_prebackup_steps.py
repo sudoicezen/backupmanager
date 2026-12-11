@@ -491,12 +491,15 @@ def vm_step_bash(st: dict) -> list[str]:
               f"    printf '%s\\n' {q('-c bash ' + V + ' resume ' + q(vm))} >> \"$RESUME\"; echo \"    paused\"",
               f'else echo "    FAILED: couldn\'t pause {_bash_dq(vm)}"; FAIL=1; fi']
     elif mode == "shutdown":
+        # (built here, not inside the f-string below: Python before 3.12 allows no backslash there)
+        restart_line = ('-c bash for _i in $(seq 1 60); do [ "$(' + V + ' domstate ' + q(vm) + ')" = "shut off" ] '
+                        '&& break; sleep 5; done; ' + V + ' start ' + q(vm))
         L += [f"elif {V} shutdown {q(vm)} >/dev/null; then",
               # (started again when the backup ends, whatever happens here: a guest that acts on the shutdown late
               # mustn't stay off — "start" on a running VM does nothing)
               # (a guest still shutting down when the backup ends: "start" would do nothing and it'd then stay off —
               # so it waits (up to 5 minutes) until it's off, then starts it; one that never shut down keeps running)
-              f"    printf '%s\\n' {q('-c bash for _i in $(seq 1 60); do [ \"$(' + V + ' domstate ' + q(vm) + ')\" = \"shut off\" ] && break; sleep 5; done; ' + V + ' start ' + q(vm))} >> \"$RESUME\"",
+              f"    printf '%s\\n' {q(restart_line)} >> \"$RESUME\"",
               f'    for _i in $(seq 1 60); do [[ "$({V} domstate {q(vm)})" == "shut off" ]] && break; sleep 3; done',
               f'    if [[ "$({V} domstate {q(vm)})" == "shut off" ]]; then',
               '        echo "    shut down"',
@@ -669,10 +672,12 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         else:  # tar: unpack the newest archive into a temporary folder and count what's in it
             script = backup_script_path("tar", job["name"])
             idx = [r["repo"] for r in restic_repos(job)].index(repo) + 1
-            cmd = (f"bash -c {q(f'N=$(REPO_INDEX={idx} {shlex.quote(str(script))} --list | grep -E \"[.]tar\" | sort | tail -n 1); '
-                                 f'[ -n \"$N\" ] || {{ echo \"no archives\"; exit 1; }}; T=$(mktemp -d); '
-                                 f'echo \"unpacking $N to test it…\"; REPO_INDEX={idx} {shlex.quote(str(script))} --restore \"$N\" \"$T\" '
-                                 f'>/dev/null && echo \"ok: $(find \"$T\" -type f | wc -l) files readable\"; R=$?; rm -rf \"$T\"; exit $R')}")
+            sq = shlex.quote(str(script))
+            inner = (f'N=$(REPO_INDEX={idx} {sq} --list | grep -E "[.]tar" | sort | tail -n 1); '
+                     f'[ -n "$N" ] || {{ echo "no archives"; exit 1; }}; T=$(mktemp -d); '
+                     f'echo "unpacking $N to test it…"; REPO_INDEX={idx} {sq} --restore "$N" "$T" '
+                     f'>/dev/null && echo "ok: $(find "$T" -type f | wc -l) files readable"; R=$?; rm -rf "$T"; exit $R')
+            cmd = f"bash -c {q(inner)}"   # (built in steps: Python before 3.12 allows no backslash inside {…})
         body += [cmd,
                  f"); then echo {q('✅ ' + show + ': OK')}; else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; "
                  f"FAILED+=({q(show)}); fi"]

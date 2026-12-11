@@ -84,7 +84,7 @@ export PBS_FINGERPRINT={q(job.get('fingerprint', ''))}
 fail() {{ echo "FAILED: $*"; {alert_call_bash('"❌ PBS backup ' + _bash_dq(job['name']) + ' failed on $(hostname)" 15158332 "$*" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}; exit 1; }}
 echo "=== $(date) — backing up to $PBS_REPOSITORY"
 proxmox-backup-client backup {archives} --backup-id "$(hostname)"{(' --ns ' + q(job['namespace'])) if job.get('namespace') else ''} || fail "backup failed"
-{f'proxmox-backup-client prune "host/$(hostname)" {keep}' + ((' --ns ' + q(job['namespace'])) if job.get('namespace') else '') + ' || echo "(prune failed — check the datastore permissions)"' if keep else '# no retention set: the datastore\'s own prune job decides'}
+{f'proxmox-backup-client prune "host/$(hostname)" {keep}' + ((' --ns ' + q(job['namespace'])) if job.get('namespace') else '') + ' || echo "(prune failed — check the datastore permissions)"' if keep else "# no retention set: the datastore's own prune job decides"}
 {alert_call_bash('"✅ PBS backup ' + _bash_dq(job['name']) + ' done on $(hostname)" ' + str(COLOR_OK) + ' "" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}
 echo "=== done"
 """

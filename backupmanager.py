@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.166"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.167"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -14776,7 +14776,7 @@ export PBS_FINGERPRINT={q(job.get('fingerprint', ''))}
 fail() {{ echo "FAILED: $*"; {alert_call_bash('"❌ PBS backup ' + _bash_dq(job['name']) + ' failed on $(hostname)" 15158332 "$*" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}; exit 1; }}
 echo "=== $(date) — backing up to $PBS_REPOSITORY"
 proxmox-backup-client backup {archives} --backup-id "$(hostname)"{(' --ns ' + q(job['namespace'])) if job.get('namespace') else ''} || fail "backup failed"
-{f'proxmox-backup-client prune "host/$(hostname)" {keep}' + ((' --ns ' + q(job['namespace'])) if job.get('namespace') else '') + ' || echo "(prune failed — check the datastore permissions)"' if keep else '# no retention set: the datastore\'s own prune job decides'}
+{f'proxmox-backup-client prune "host/$(hostname)" {keep}' + ((' --ns ' + q(job['namespace'])) if job.get('namespace') else '') + ' || echo "(prune failed — check the datastore permissions)"' if keep else "# no retention set: the datastore's own prune job decides"}
 {alert_call_bash('"✅ PBS backup ' + _bash_dq(job['name']) + ' done on $(hostname)" ' + str(COLOR_OK) + ' "" "Proxmox Backup Server" ' + q(job['name']), "BM_DISCORD=1 ")}
 echo "=== done"
 """
@@ -16623,7 +16623,7 @@ MODULE_INDEX: dict[str, dict] = {
                           "every change saves the current rules first, and over SSH undoes itself after "
                           "3 minutes unless you keep it. Rules you've already set keep working without it."},
     "sharing": {"title": "Sharing", "file": "sharing.py",
-                "sha256": "c34ddb2bd9feaad393754b9f6415647bf68c7da21d331f940b59a33534f2ecec", "requires": [],
+                "sha256": "76a7bb9d1e2ae82a9191f3299e289c8ebec1e604e3b0c5b2ac4ef51017a7223b", "requires": [],
                 "view": "", "kind": "namespace", "plugins": ["shares"],
                 "about": "Share folders from this computer with Windows, macOS and Linux (Samba) or other Linux "
                          "machines (NFS) — with the firewall and SELinux steps shown first. Shares you've already "
@@ -20077,12 +20077,15 @@ def vm_step_bash(st: dict) -> list[str]:
               f"    printf '%s\\n' {q('-c bash ' + V + ' resume ' + q(vm))} >> \"$RESUME\"; echo \"    paused\"",
               f'else echo "    FAILED: couldn\'t pause {_bash_dq(vm)}"; FAIL=1; fi']
     elif mode == "shutdown":
+        # (built here, not inside the f-string below: Python before 3.12 allows no backslash there)
+        restart_line = ('-c bash for _i in $(seq 1 60); do [ "$(' + V + ' domstate ' + q(vm) + ')" = "shut off" ] '
+                        '&& break; sleep 5; done; ' + V + ' start ' + q(vm))
         L += [f"elif {V} shutdown {q(vm)} >/dev/null; then",
               # (started again when the backup ends, whatever happens here: a guest that acts on the shutdown late
               # mustn't stay off — "start" on a running VM does nothing)
               # (a guest still shutting down when the backup ends: "start" would do nothing and it'd then stay off —
               # so it waits (up to 5 minutes) until it's off, then starts it; one that never shut down keeps running)
-              f"    printf '%s\\n' {q('-c bash for _i in $(seq 1 60); do [ \"$(' + V + ' domstate ' + q(vm) + ')\" = \"shut off\" ] && break; sleep 5; done; ' + V + ' start ' + q(vm))} >> \"$RESUME\"",
+              f"    printf '%s\\n' {q(restart_line)} >> \"$RESUME\"",
               f'    for _i in $(seq 1 60); do [[ "$({V} domstate {q(vm)})" == "shut off" ]] && break; sleep 3; done',
               f'    if [[ "$({V} domstate {q(vm)})" == "shut off" ]]; then',
               '        echo "    shut down"',
@@ -20255,10 +20258,12 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         else:  # tar: unpack the newest archive into a temporary folder and count what's in it
             script = backup_script_path("tar", job["name"])
             idx = [r["repo"] for r in restic_repos(job)].index(repo) + 1
-            cmd = (f"bash -c {q(f'N=$(REPO_INDEX={idx} {shlex.quote(str(script))} --list | grep -E \"[.]tar\" | sort | tail -n 1); '
-                                 f'[ -n \"$N\" ] || {{ echo \"no archives\"; exit 1; }}; T=$(mktemp -d); '
-                                 f'echo \"unpacking $N to test it…\"; REPO_INDEX={idx} {shlex.quote(str(script))} --restore \"$N\" \"$T\" '
-                                 f'>/dev/null && echo \"ok: $(find \"$T\" -type f | wc -l) files readable\"; R=$?; rm -rf \"$T\"; exit $R')}")
+            sq = shlex.quote(str(script))
+            inner = (f'N=$(REPO_INDEX={idx} {sq} --list | grep -E "[.]tar" | sort | tail -n 1); '
+                     f'[ -n "$N" ] || {{ echo "no archives"; exit 1; }}; T=$(mktemp -d); '
+                     f'echo "unpacking $N to test it…"; REPO_INDEX={idx} {sq} --restore "$N" "$T" '
+                     f'>/dev/null && echo "ok: $(find "$T" -type f | wc -l) files readable"; R=$?; rm -rf "$T"; exit $R')
+            cmd = f"bash -c {q(inner)}"   # (built in steps: Python before 3.12 allows no backslash inside {…})
         body += [cmd,
                  f"); then echo {q('✅ ' + show + ': OK')}; else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; "
                  f"FAILED+=({q(show)}); fi"]

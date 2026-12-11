@@ -4,6 +4,16 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.167
+
+**The app couldn't start on Python 3.10, which is Ubuntu 22.04's** (and so Mint 21, Zorin 17 and Pop!_OS 22.04).
+- **Cause:** a few lines used a form of Python's f-strings, a backslash or a quote inside `{…}`, that only Python 3.12+
+  accepts. On 3.10 the whole file fails to load with a syntax error.
+- **When:** the first of them had been there since the project's first build. The new CI run on Python 3.10 found it.
+- **Fixed:** all five places.
+- **Guarded:** a test reads the code with Python's own tokenizer and fails if such an f-string comes back, even where
+  CI's 3.10 run is skipped.
+
 ### 2026.12.10.166
 
 Fixes and polish from researching Python and Textual, the toolkit the app is built on. App-only: no job files to

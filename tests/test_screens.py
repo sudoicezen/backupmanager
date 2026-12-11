@@ -4571,7 +4571,8 @@ def test_review6_fixes(tmp_path, monkeypatch):
         if url.endswith(BM.UPDATE_SCRIPT_NAME):
             return b'APP_VERSION = "2099.01.01.1"\n'
         if url.endswith("SHA256SUMS"):
-            return f"{BM._sha256_bytes(b'APP_VERSION = \"2099.01.01.1\"' + bytes([10]))}  {BM.UPDATE_SCRIPT_NAME}\n".encode()
+            body = b'APP_VERSION = "2099.01.01.1"' + bytes([10])
+            return f"{BM._sha256_bytes(body)}  {BM.UPDATE_SCRIPT_NAME}\n".encode()
         raise OSError("no signature")
     monkeypatch.setattr(BM, "_http_get", fake_get)
     ok, msg, _b = BM.install_update("2099.01.01.1", ["ssh-ed25519 AAAA test"])
@@ -7224,3 +7225,44 @@ def test_python_textual_polish_166(tmp_path):
                 t.add_row(str(i), *[""] * (len(t.columns) - 1))
             assert t.cursor_row == 5
     asyncio.run(run())
+
+
+def test_runs_on_python_310():
+    """Python 3.10 (Ubuntu 22.04's) can't read f-strings with a backslash, a comment or the f-string's own quote
+    inside {…} — Python 3.12 can, so they slip in unnoticed: the whole app then fails to start on 3.10. Checked with
+    3.12's own tokenizer (CI also compiles on 3.10)."""
+    import io
+    import sys
+    import tokenize
+    if sys.version_info < (3, 12):
+        return   # (3.10 / 3.11 compile the file themselves in CI)
+
+    def clash(inner, outer):
+        if outer[:3] in ('"""', "'''"):
+            return inner.startswith(outer[:3])
+        return inner[:1] == outer[:1]
+    root = BM.Path(__file__).resolve().parents[1]
+    bad = []
+    for path in [root / "backupmanager.py", *sorted((root / "modules").glob("*.py")), *sorted((root / "tests").glob("*.py"))]:
+        stack = []
+        for t in tokenize.generate_tokens(io.StringIO(path.read_text(encoding="utf-8")).readline):
+            where = f"{path.name}:{t.start[0]}"
+            if t.type == tokenize.FSTRING_START:
+                q = t.string.lstrip("rRbBfFuU")
+                if stack and stack[-1][1] > 0 and clash(q, stack[-1][0]):
+                    bad.append(where)
+                stack.append([q, 0])
+            elif t.type == tokenize.FSTRING_END:
+                stack.pop()
+            elif stack:
+                if any(s[1] > 0 for s in stack[:-1]) and t.type == tokenize.FSTRING_MIDDLE and "\\" in t.string:
+                    bad.append(where)
+                if t.type == tokenize.OP and t.string == "{":
+                    stack[-1][1] += 1
+                elif t.type == tokenize.OP and t.string == "}":
+                    stack[-1][1] -= 1
+                elif stack[-1][1] > 0 and (
+                        (t.type == tokenize.STRING and ("\\" in t.string or clash(t.string.lstrip("rRbBuU"), stack[-1][0])))
+                        or t.type == tokenize.COMMENT):
+                    bad.append(where)
+    assert not bad, "f-strings Python 3.10 can't read: " + ", ".join(sorted(set(bad)))

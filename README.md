@@ -488,6 +488,16 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.167
+
+**The app couldn't start on Python 3.10, which is Ubuntu 22.04's** (and so Mint 21, Zorin 17 and Pop!_OS 22.04).
+- **Cause:** a few lines used a form of Python's f-strings, a backslash or a quote inside `{…}`, that only Python 3.12+
+  accepts. On 3.10 the whole file fails to load with a syntax error.
+- **When:** the first of them had been there since the project's first build. The new CI run on Python 3.10 found it.
+- **Fixed:** all five places.
+- **Guarded:** a test reads the code with Python's own tokenizer and fails if such an f-string comes back, even where
+  CI's 3.10 run is skipped.
+
 ### 2026.12.10.166
 
 Fixes and polish from researching Python and Textual, the toolkit the app is built on. App-only: no job files to
@@ -658,84 +668,6 @@ The rest of the research follow-ups: app-only, so no job files to rewrite.
 
 **Left out:** a Doctor row for restic snapshots under this computer's old name. Finding them means opening every
 repository, which is too slow for the Doctor. The Integrity check is the place for it if it's wanted.
-
-### 2026.12.10.162
-
-The follow-ups to last release's research: the recommended ones plus the smaller fixes that touch job scripts. This
-changes job scripts again, so the app asks once more to write your job files: say yes.
-
-**ZFS replication**
-- **A transfer cut off midway is resumed.** A network drop during a big first copy used to mean starting over from
-  zero. What arrived is now kept on the copy, and the next run carries on from there before making a new snapshot.
-  - If resuming fails again, what arrived stays for the run after.
-  - Only a part that can't be resumed at all (its snapshot gone here) is thrown away and sent again.
-  - With a protected copy, that last step is left for you to do on that machine.
-- **A tiny bookmark is kept after each run.** If the replication snapshots here are deleted (by hand, or by another
-  tool), the copy carries on from the bookmark instead of needing a full resend.
-- **"Protect the copy's history"** (new replications, ZFS): the other machine lets this one only add snapshots, and
-  each arriving snapshot is held there. If this computer is ever taken over, it can't delete the copy's history.
-  - The copy then keeps every snapshot. The setup text shows how to thin them on that machine.
-  - Holds were used because the stricter "receive:append" right isn't in most ZFS versions yet (not in 2.2).
-  - The ransomware check lists ZFS replications and whether their history is protected.
-  - It can't be combined with "use sudo on the other machine": with sudo, this computer would act as root there and
-    could delete the copy after all.
-- **New ZFS pools stay readable by OpenZFS 2.1**, so an older rescue system (Ubuntu 22.04, for example) can still
-  import them. The newest features stay off until you turn them on.
-- **The monthly ZFS scrub** now waits until it's done, so it shows as running (OpenZFS 2.0+; older ones start it as
-  before). A scrub that's already running is no longer a failure.
-
-**Btrfs**
-- When an incremental replication fails and a full copy goes across instead, you're now told, because it points to a
-  problem on the other side.
-- The daily disk check warns when part of a Btrfs filesystem is stored with a different layout than the rest (written
-  while a disk was missing), and shows the command to convert it back.
-
-**restic**
-- **Prune weekly:** old snapshots are still picked every run, but their space is freed (prune) once a week. Prune reads
-  and rewrites the repository's data, which is slow and, on cloud storage, costs downloads. "Remove old snapshots now"
-  still prunes at once, and the weekly count starts again from there.
-- **Locks:** another restic working on the same repository is waited for (up to 10 minutes) instead of failing at once
-  (restic 0.16+). A leftover lock is cleared only when no other restic runs on this computer. restic counts a lock as
-  stale when it can't signal its owner, so another user's or root's restic, still working, would look stale.
-- **Samba / Windows shares:** a folder or repository on one gets restic's own fix for its "interrupted system call"
-  errors.
-
-**Hung connections:** a connection that dies in the middle of a Borg or rsync run is noticed within about 3 minutes.
-Before, the run could hang forever, holding its lock, and every later run was skipped.
-
-**Borg:** a repository another computer is backing up to right now is waited for (10 minutes) instead of failing after
-one second.
-
-**Two-way sync:** kept copies are used only where the cloud service can move files on its own. Elsewhere every run
-failed instead. Kept copies are switched off only when rclone says the service can't move files. If rclone couldn't
-answer (a network blip), they stay on. The answer is remembered for a week, because asking connects to the server.
-
-**Alerts:** when a note from a root job reached some services but not others (a desktop popup worked, Discord was
-down), only the ones it missed are tried again, with the same title (a "✅ Recovered" stays one). Before, it counted as
-sent. A popup isn't tried again later: it would pop up out of context.
-
-**Smaller fixes**
-- **rsync before 3.2.4** (older distributions): remote paths with spaces work. The fix is used only for such paths,
-  because it also stops `~` from being expanded on the other side.
-- **Encrypted tar archives:** the password isn't left in gpg's cache, so a restore test right after a backup proves the
-  password, not the cache.
-- **Scheduled syncs (cron):** a `%` in a path or name works. Cron reads it as "new line", even inside quotes.
-- **Encrypted rclone config:** a sync job gets a clear error instead of waiting for a password nobody can type.
-- **rclone's live-progress connection** now needs a login made up for each run, so other users of this computer can't
-  see which files are being copied. The trade-off: a sync that runs as root no longer shows live progress in the
-  app, because the app can't read root's login.
-
-**Decided against:** Borg and tar archive names in UTC, to avoid a clash at the autumn clock change.
-- For tar jobs, switching would make the newest archive sort before older local-time names, so "keep the newest N"
-  could delete the new one.
-- The clash it would prevent needs a timer to fire at the exact same second twice.
-
-**Checked on real tools:**
-- restic's `--retry-lock` (0.16.4) and Borg's `--lock-wait` (1.2.8) are confirmed in their help.
-- The new rclone progress login was tested with rclone 1.76: refused without the login, answered with it.
-- `rclone backend features` was run for real.
-- The ZFS resume, bookmark and protected-history behaviour are new checks in `tools/root-checks.sh`. Run it again to
-  verify them on real ZFS.
 <!-- recent-changes:end -->
 
 ## License

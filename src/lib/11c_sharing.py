@@ -39,7 +39,7 @@ def _ini_safe(s: str) -> str:
 def smb_share_section(sh: dict) -> str:
     lines = [f"[{_ini_safe(sh['name'])}]",
              f"   # managed by backupmanager — edit it there",
-             f"   path = {re.sub(r'[\x00-\x1f\x7f]', '', sh['path'])}"]   # (never a line of its own)
+             "   path = " + re.sub(r'[\x00-\x1f\x7f]', '', sh['path'])]   # (never a line of its own)
     if sh.get("comment"):
         lines.append(f"   comment = {_ini_safe(sh['comment'])}")
     anon_ro = bool(sh.get("anon_ro")) and not sh.get("guest")

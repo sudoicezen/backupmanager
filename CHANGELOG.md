@@ -4,6 +4,20 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.178
+
+**📸 Immich is an official plugin, maintained with backupmanager.** It's now listed with the others: a row in the
+🧩 Plugins table (✅ Install / Turn On, ⏸ Turn Off, 🗑 Remove), and a line in 🚀 Guided Setup, ticked when a running
+Immich is found.
+- **✅ on a plugin that's already on** opens its actions (📸 Protect my Immich, ♻️ how to put it back).
+- **Turning it off** stops it loading. A backup job it set up is an ordinary job: it stays and keeps running.
+- **🧩 Your Own Plugins** now lists only the plugins you added yourself.
+- **Official plugins live in their own folder** (`~/.config/backupmanager/official-plugins/`), and load only as the
+  exact file this version pins. A plugin of yours named `immich.py` stays yours: it's never shown, run or overwritten
+  as the official one.
+- **An update after you turned it off** installs and loads in one press.
+- **🚀 Guided Setup** doesn't tick a plugin you turned off just because its program runs.
+
 ### 2026.12.10.177
 
 **🧩 Your own plugins.** A plugin adds support for one more program or place. Anyone can write one, or have their

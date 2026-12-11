@@ -6,15 +6,19 @@
 # refused. A plugin gets the app's building blocks as `bm` (the same handle the Docker module uses).
 
 LOCAL_PLUGINS_DIR = CONFIG_DIR / "plugins"
+OFFICIAL_PLUGINS_DIR = CONFIG_DIR / "official-plugins"   # (apart from yours: never mistaken for one of them)
 LOCAL_PLUGINS: dict[str, object] = {}      # file name → the loaded plugin (its module)
 
 # official plugins: shipped in modules/ and pinned like the modules (tools/build.py keeps the fingerprints right);
 # installing one needs no approval — this version of backupmanager vouches for exactly that file
 OFFICIAL_PLUGINS: dict[str, dict] = {
     "immich": {"title": "Immich (photos)", "file": "plugin_immich.py",
-               "sha256": "ce9c47d72ebdbd18ecfdc0d1774926f81b987f697685411fa3d0b1dcb85a8f5a",
+               "sha256": "fdff626cb2169f2582e3b892c882511141368a0742d516bd27c23cca6f284bad",
                "about": "Back up your Immich photo library the way Immich's own docs say: its database dump and "
-                        "the right folders, together — and how to put it back."},
+                        "the right folders, together — and how to put it back.",
+               # (🧩 Plugins table + 🚀 Guided Setup: its line, and how a running one is recognised)
+               "group": "📸 Photos", "goal": "back up my Immich photo library (database + photos together)",
+               "tools": ["docker"], "detect_image": "immich-app/immich-server"},
 }
 
 
@@ -66,11 +70,6 @@ def local_plugin_files() -> list[Path]:
     return sorted(p for p in LOCAL_PLUGINS_DIR.glob("*.py")) if LOCAL_PLUGINS_DIR.is_dir() else []
 
 
-def official_sha(name: str) -> str:
-    """The pinned fingerprint when <name> is an official plugin's file ('' otherwise)."""
-    return next((i["sha256"] for k, i in OFFICIAL_PLUGINS.items() if f"{k}.py" == name), "")
-
-
 def local_plugin_status(state: dict, p: Path) -> tuple[str, str]:
     """(status, why): 'loaded', 'approved' (not loaded yet), 'new', 'changed', 'refused', 'broken'."""
     bad = plugin_file_problem(p)
@@ -85,10 +84,8 @@ def local_plugin_status(state: dict, p: Path) -> tuple[str, str]:
         return "loaded", ""
     if p.name in (state.get("plugins_distrusted") or []):
         return "new", "you stopped trusting it"
-    if (sha == official_sha(p.name) and not ok) or (ok and ok == sha):
+    if ok and ok == sha:
         return "approved", ""
-    if official_sha(p.name) and not ok:   # (an official plugin from an older version: an update is offered)
-        return "outdated", "an older copy of the official plugin — update it"
     return ("changed", "it changed since you approved it") if ok else ("new", "not approved yet")
 
 
@@ -100,7 +97,7 @@ def load_local_plugin(state: dict, p: Path) -> tuple[bool, str]:
     if st != "approved":
         return False, why
     data = p.read_bytes()
-    if _sha256_bytes(data) not in {(state.get("local_plugins") or {}).get(p.name), official_sha(p.name)}:
+    if _sha256_bytes(data) != (state.get("local_plugins") or {}).get(p.name):
         return False, "it changed while being checked"
     import types
     mod = types.ModuleType(f"backupmanager_plugin_{p.stem}")
@@ -116,8 +113,25 @@ def load_local_plugin(state: dict, p: Path) -> tuple[bool, str]:
     return True, ""
 
 
+def _move_official_copies() -> None:
+    """2026.12.10.177 installed official plugins into YOUR plugins folder: such a copy moves to their own folder (it
+    loads there only if it's the exact pinned file — otherwise it's offered as an update)."""
+    for pid in OFFICIAL_PLUGINS:
+        old, new = LOCAL_PLUGINS_DIR / f"{pid}.py", official_path(pid)
+        try:
+            if old.is_file() and not old.is_symlink() and not new.exists():
+                text = old.read_text(errors="replace")
+                if text.startswith(f'"""backupmanager plugin: ') and f'"id": "{pid}"' in text:
+                    OFFICIAL_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
+                    os.chmod(OFFICIAL_PLUGINS_DIR, 0o700)
+                    os.replace(old, new)
+        except OSError:
+            pass
+
+
 def load_local_plugins(state: dict) -> list[str]:
     """At start-up: every approved plugin whose file is still exactly the one approved. Returns problems."""
+    _move_official_copies()
     probs = []
     for p in local_plugin_files():
         st, why = local_plugin_status(state, p)
@@ -125,8 +139,16 @@ def load_local_plugins(state: dict) -> list[str]:
             ok, why = load_local_plugin(state, p)
             if not ok:
                 probs.append(f"🧩 {p.name}: {why}")
-        elif st in ("changed", "refused", "outdated"):
+        elif st in ("changed", "refused"):
             probs.append(f"🧩 {p.name}: {why} — not loaded")
+    for pid in OFFICIAL_PLUGINS:   # (official ones: their own folder, loaded only as the exact pinned file)
+        st = official_plugin_state(state, pid)
+        if st == "ready":
+            ok, why = load_official_plugin(state, pid)
+            if not ok:
+                probs.append(f"🧩 {OFFICIAL_PLUGINS[pid]['title']}: {why}")
+        elif st == "outdated":
+            probs.append(f"🧩 {OFFICIAL_PLUGINS[pid]['title']}: an update is ready — 🧩 Plugins › it › ✅ Install / Turn On")
     return probs
 
 
@@ -171,11 +193,68 @@ def install_official_plugin(pid: str) -> tuple[bool, str]:
         data, err = fetch_module_bytes(info["file"], info["sha256"])
         if data is None:
             return False, err
-    LOCAL_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(LOCAL_PLUGINS_DIR, 0o700)
-    dest = LOCAL_PLUGINS_DIR / f"{pid}.py"
+    OFFICIAL_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(OFFICIAL_PLUGINS_DIR, 0o700)
+    dest = official_path(pid)
     tmp = dest.with_suffix(".part")
     tmp.write_bytes(data)
     tmp.chmod(0o600)
     os.replace(tmp, dest)
     return True, str(dest)
+
+
+def official_path(pid: str) -> Path:
+    return OFFICIAL_PLUGINS_DIR / f"{pid}.py"
+
+
+def official_plugin_state(state: dict, pid: str) -> str:
+    """'on' (loaded), 'ready' (the exact pinned file, not loaded yet), 'off' (you turned it off), 'outdated' (another
+    version's copy: an update is offered), 'missing'."""
+    if f"official:{pid}" in LOCAL_PLUGINS:
+        return "on"
+    p = official_path(pid)
+    try:
+        data = p.read_bytes() if p.is_file() and not p.is_symlink() else None
+    except OSError:
+        data = None
+    if data is None:
+        return "missing"
+    if _sha256_bytes(data) != OFFICIAL_PLUGINS[pid]["sha256"]:
+        return "outdated"
+    return "off" if pid in (state.get("official_off") or []) else "ready"
+
+
+def load_official_plugin(state: dict, pid: str) -> tuple[bool, str]:
+    """Run an official plugin — only the exact file this version pins (read once: what's checked is what runs)."""
+    if f"official:{pid}" in LOCAL_PLUGINS:
+        return True, ""
+    p = official_path(pid)
+    try:
+        data = p.read_bytes()
+    except OSError as e:
+        return False, f"it isn't installed ({e.strerror})"
+    if _sha256_bytes(data) != OFFICIAL_PLUGINS[pid]["sha256"]:
+        return False, "its file isn't the one this version of backupmanager pins — ✅ Install / Turn On updates it"
+    import types
+    mod = types.ModuleType(f"backupmanager_official_{pid}")
+    mod.__file__ = str(p)
+    mod.bm = sys.modules[__name__]
+    try:
+        exec(compile(data, str(p), "exec"), mod.__dict__)
+    except Exception as e:  # noqa: BLE001
+        return False, f"it didn't load: {type(e).__name__}: {e}"
+    LOCAL_PLUGINS[f"official:{pid}"] = mod
+    return True, ""
+
+
+def official_detect() -> dict[str, str]:
+    """Official plugins whose program runs here (for 🚀 Guided Setup's ✔): {pid: what was found}."""
+    found = {}
+    for cli in ("docker", "podman"):
+        if not shutil.which(cli):
+            continue
+        rc, out = _run_quiet([cli, "ps", "--format", "{{.Image}}"], timeout=10)
+        for pid, info in OFFICIAL_PLUGINS.items():
+            if rc == 0 and info.get("detect_image") and info["detect_image"] in out:
+                found[pid] = f"{info['title']} runs here ({cli})"
+    return found

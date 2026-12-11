@@ -166,9 +166,16 @@ to run or restore their backups.
   exact file (SHA-256 in state `local_plugins`; a changed file asks again; a file others could write is refused).
   Code: `src/lib/52_local_plugins.py`, `src/app/38_local_plugins.py`; the contract is in `PLUGINS.md` (keep it in step).
 - Official plugins: `modules/plugin_*.py`, pinned in `OFFICIAL_PLUGINS` (tools/build.py keeps the fingerprint right,
-  like MODULE_INDEX); installing one needs no approval. `modules/plugin_immich.py` is the reference example.
+  like MODULE_INDEX); installed to `~/.config/backupmanager/official-plugins/` (never the user's plugins folder),
+  loaded only as the exact pinned file (`official_plugin_state`: on / ready / off (state `official_off`) / outdated /
+  missing; key `official:<id>` in LOCAL_PLUGINS); no approval. `modules/plugin_immich.py` is the reference example.
 - A plugin decides what's backed up and what runs first; the user picks the rest in the first-backup guide:
   `app._firstrun_guide(preset={...})`.
+- **Immich is an OFFICIAL plugin, maintained with the app (owner, 2026-12-11).** Keep it in step with Immich's own
+  docs (docs.immich.app › Administration › Backup and Restore — they change between versions); `tools/immich-check.sh`
+  (CI real-tools) proves its dump + restore with Immich's own Postgres image, read from Immich's latest release. Official
+  plugins are rows of the 🧩 Plugins table (`official:<id>`) and are offered in 🚀 Guided Setup (`OFFICIAL_PLUGINS`
+  carries their group/goal/tools/detect_image).
 
 ## Big features (where to look)
 

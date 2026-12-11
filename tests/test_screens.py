@@ -7947,13 +7947,13 @@ def test_official_immich_plugin(monkeypatch, tmp_path):
     try:
         _official_immich_checks(monkeypatch, tmp_path, json)
     finally:
-        BM.LOCAL_PLUGINS.pop("immich.py", None)
+        BM.LOCAL_PLUGINS.pop("official:immich", None)
         BM.Path(where).unlink(missing_ok=True)
 
 
 def _official_immich_checks(monkeypatch, tmp_path, json):
-    assert BM.load_local_plugins({}) == [] and "immich.py" in BM.LOCAL_PLUGINS
-    im_mod = BM.LOCAL_PLUGINS["immich.py"]
+    assert BM.load_local_plugins({}) == [] and "official:immich" in BM.LOCAL_PLUGINS
+    im_mod = BM.LOCAL_PLUGINS["official:immich"]
     compose = tmp_path / "immich-app"
     up = tmp_path / "photos"
     for sub in ("library", "upload", "profile", "thumbs", "encoded-video", "backups"):
@@ -7987,13 +7987,24 @@ def _official_immich_checks(monkeypatch, tmp_path, json):
     rows_d = im_mod.doctor_rows({"restic_jobs": [], "backup_jobs": []})
     assert rows_d and "Immich" in rows_d[0]["job"]
     assert im_mod.doctor_rows({"restic_jobs": [{"pre_steps": pre["pre_steps"]}], "backup_jobs": []}) == []
-    # untrusting an official plugin sticks; an older copy of it is offered as an update, not as "approve this"
-    st = {"plugins_distrusted": ["immich.py"]}
-    p = BM.LOCAL_PLUGINS_DIR / "immich.py"
-    BM.LOCAL_PLUGINS.pop("immich.py")
-    assert BM.local_plugin_status(st, p)[0] == "new"
+    # turning it off sticks; an older copy is "outdated" (an update), never loaded; YOUR own immich.py is yours
+    p = BM.official_path("immich")
+    BM.LOCAL_PLUGINS.pop("official:immich")
+    assert BM.official_plugin_state({"official_off": ["immich"]}, "immich") == "off"
+    assert BM.load_local_plugins({"official_off": ["immich"]}) == [] and "official:immich" not in BM.LOCAL_PLUGINS
     p.write_bytes(p.read_bytes() + b"# older\n")
-    assert BM.local_plugin_status({}, p)[0] == "outdated"
+    assert BM.official_plugin_state({}, "immich") == "outdated"
+    assert BM.load_official_plugin({}, "immich")[0] is False and "official:immich" not in BM.LOCAL_PLUGINS
+    BM.LOCAL_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
+    mine = BM.LOCAL_PLUGINS_DIR / "immich.py"
+    mine.write_text('PLUGIN = {"title": "my own immich"}\n')
+    mine.chmod(0o600)
+    try:
+        assert BM.local_plugin_status({}, mine)[0] == "new"          # (just one of yours: needs your approval)
+        assert BM.install_official_plugin("immich")[0] and mine.read_text().startswith('PLUGIN = {"title": "my own')
+        assert BM.official_plugin_state({}, "immich") == "ready"
+    finally:
+        mine.unlink()
 
 
 async def test_first_backup_guide_preset_from_a_plugin(bm, monkeypatch, tmp_path):
@@ -8039,13 +8050,15 @@ async def test_local_plugins_menu(bm):
         labels = [str(x) for x in getattr(menu, "items", getattr(menu, "options", []))]
         assert any("Immich" in x for x in labels) and any("PLUGINS.md" in x for x in labels), labels
         app.pop_screen()
-        app._lp_install_official("immich")
-        await pilot.pause(0.3)
-        acts = app.screen
-        assert isinstance(acts, bm.ActionMenuModal)
-        labels = [str(x) for x in getattr(acts, "items", getattr(acts, "options", []))]
-        assert any("Protect my Immich" in x for x in labels) and any("Stop trusting" in x for x in labels), labels
-        bm.LOCAL_PLUGINS.pop("immich.py", None)
+        try:
+            app._official_on("immich")
+            await pilot.pause(0.3)
+            acts = app.screen
+            assert isinstance(acts, bm.ActionMenuModal)
+            labels = [str(x) for x in getattr(acts, "items", getattr(acts, "options", []))]
+            assert any("Protect my Immich" in x for x in labels) and any("Turn it off" in x for x in labels), labels
+        finally:
+            bm.LOCAL_PLUGINS.pop("official:immich", None)
 
 
 def test_plugin_preview_shows_what_runs():
@@ -8060,3 +8073,67 @@ def test_plugin_preview_shows_what_runs():
     rows = BM.plugin_doctor_rows(type("M", (), {"doctor_rows": staticmethod(lambda st: [True, {"sev": 1},
         {"sev": "⚠️", "job": "J", "problem": "p", "fix": "f"}])})(), {})
     assert rows == [{"sev": "⚠️", "job": "J", "problem": "p", "fix": "f", "kind": "all", "ref": {}, "action": ""}]
+
+
+async def test_official_plugins_in_the_plugins_table_and_guided_setup(bm, monkeypatch):
+    """Official plugins (Immich) are rows of the 🧩 Plugins table like the others: ✅ installs + loads it (already on:
+    its actions), ⏸ turns it off (it won't load; what it set up stays); 🚀 Guided Setup offers it, ✔ when it runs."""
+    monkeypatch.setattr(bm, "official_detect", lambda: {"immich": "Immich (photos) runs here (docker)"})
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        try:
+            app._switch_to_view("view-modules")
+            await pilot.pause(0.4)
+            app._modules_refresh()
+            rows = app._mods_rows
+            assert "official:immich" in rows
+            t = app.query_one("#mods-table", bm.DataTable)
+            t.move_cursor(row=rows.index("official:immich"))
+            assert app._module_selected() == "official:immich"
+            app._handle_module_button("btn-mod-install")
+            await pilot.pause(0.4)
+            assert bm.official_plugin_state(app.state, "immich") == "on"
+            assert isinstance(app.screen, bm.ActionMenuModal)                 # (its actions)
+            app.pop_screen()
+            await pilot.pause(0.2)
+            app._handle_module_button("btn-mod-disable")
+            await pilot.pause(0.3)
+            assert bm.official_plugin_state(app.state, "immich") == "off" and "immich" in app.state["official_off"]
+            await close_popups(app, pilot)
+            # an older copy (an app update), turned off: ✅ updates AND loads it in one go
+            p = bm.official_path("immich")
+            p.write_bytes(p.read_bytes() + b"# older\n")
+            assert bm.official_plugin_state(app.state, "immich") == "outdated"
+            assert app._official_on("immich", quiet=True) and bm.official_plugin_state(app.state, "immich") == "on"
+            app._official_button("immich", "btn-mod-disable")
+            await close_popups(app, pilot)
+            app._guided_done(["restic", "official:immich"], first=False)
+            await pilot.pause(0.4)
+            assert bm.official_plugin_state(app.state, "immich") == "on"
+            assert "official:immich" not in (app.state.get("plugins_enabled") or [])
+            app._guided_done(["restic"], first=False)                    # (unticked: off, not removed)
+            await pilot.pause(0.3)
+            assert bm.official_plugin_state(app.state, "immich") == "off"
+        finally:
+            bm.LOCAL_PLUGINS.pop("official:immich", None)
+            bm.official_path("immich").unlink(missing_ok=True)
+
+
+def test_official_copy_in_your_plugins_folder_moves():
+    """2026.12.10.177 put official plugins in YOUR plugins folder: a copy of one moves to their own folder at start-up
+    (and loads there only as the exact pinned file)."""
+    BM.LOCAL_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
+    src = BM.Path(__file__).resolve().parents[1] / "modules" / "plugin_immich.py"
+    old = BM.LOCAL_PLUGINS_DIR / "immich.py"
+    old.write_bytes(src.read_bytes())
+    old.chmod(0o600)
+    BM.official_path("immich").unlink(missing_ok=True)
+    try:
+        BM.load_local_plugins({})
+        assert not old.exists() and BM.official_path("immich").is_file()
+        assert "official:immich" in BM.LOCAL_PLUGINS
+    finally:
+        BM.LOCAL_PLUGINS.pop("official:immich", None)
+        BM.official_path("immich").unlink(missing_ok=True)

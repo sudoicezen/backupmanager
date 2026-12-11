@@ -14,8 +14,10 @@ LLM) can write one for your own computer. **Read `modules/plugin_immich.py` firs
 - A file (or folder) anyone but you could change is refused.
 - A plugin runs inside the app with **your** rights. It gets root only the way the app does: commands shown in a
   terminal and confirmed with sudo there.
-- Official plugins (in this repository's `modules/plugin_*.py`) are pinned by this version of the app, like the
-  modules, and install without the approval step.
+- Official plugins (in this repository's `modules/plugin_*.py`, maintained with the app — Immich is the first) are
+  pinned by each version of the app, like the modules: they're rows of the 🧩 Plugins table and 🚀 Guided Setup,
+  install without the approval step, and live in their own folder (`~/.config/backupmanager/official-plugins/`) — a
+  plugin of yours never counts as an official one, whatever its file is called.
 
 ## The contract
 

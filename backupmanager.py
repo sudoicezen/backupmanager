@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.177"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.178"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -34496,15 +34496,19 @@ You can stop them pushing at any time: 🏠 Guests › Revoke (their key goes; t
 # refused. A plugin gets the app's building blocks as `bm` (the same handle the Docker module uses).
 
 LOCAL_PLUGINS_DIR = CONFIG_DIR / "plugins"
+OFFICIAL_PLUGINS_DIR = CONFIG_DIR / "official-plugins"   # (apart from yours: never mistaken for one of them)
 LOCAL_PLUGINS: dict[str, object] = {}      # file name → the loaded plugin (its module)
 
 # official plugins: shipped in modules/ and pinned like the modules (tools/build.py keeps the fingerprints right);
 # installing one needs no approval — this version of backupmanager vouches for exactly that file
 OFFICIAL_PLUGINS: dict[str, dict] = {
     "immich": {"title": "Immich (photos)", "file": "plugin_immich.py",
-               "sha256": "ce9c47d72ebdbd18ecfdc0d1774926f81b987f697685411fa3d0b1dcb85a8f5a",
+               "sha256": "fdff626cb2169f2582e3b892c882511141368a0742d516bd27c23cca6f284bad",
                "about": "Back up your Immich photo library the way Immich's own docs say: its database dump and "
-                        "the right folders, together — and how to put it back."},
+                        "the right folders, together — and how to put it back.",
+               # (🧩 Plugins table + 🚀 Guided Setup: its line, and how a running one is recognised)
+               "group": "📸 Photos", "goal": "back up my Immich photo library (database + photos together)",
+               "tools": ["docker"], "detect_image": "immich-app/immich-server"},
 }
 
 
@@ -34556,11 +34560,6 @@ def local_plugin_files() -> list[Path]:
     return sorted(p for p in LOCAL_PLUGINS_DIR.glob("*.py")) if LOCAL_PLUGINS_DIR.is_dir() else []
 
 
-def official_sha(name: str) -> str:
-    """The pinned fingerprint when <name> is an official plugin's file ('' otherwise)."""
-    return next((i["sha256"] for k, i in OFFICIAL_PLUGINS.items() if f"{k}.py" == name), "")
-
-
 def local_plugin_status(state: dict, p: Path) -> tuple[str, str]:
     """(status, why): 'loaded', 'approved' (not loaded yet), 'new', 'changed', 'refused', 'broken'."""
     bad = plugin_file_problem(p)
@@ -34575,10 +34574,8 @@ def local_plugin_status(state: dict, p: Path) -> tuple[str, str]:
         return "loaded", ""
     if p.name in (state.get("plugins_distrusted") or []):
         return "new", "you stopped trusting it"
-    if (sha == official_sha(p.name) and not ok) or (ok and ok == sha):
+    if ok and ok == sha:
         return "approved", ""
-    if official_sha(p.name) and not ok:   # (an official plugin from an older version: an update is offered)
-        return "outdated", "an older copy of the official plugin — update it"
     return ("changed", "it changed since you approved it") if ok else ("new", "not approved yet")
 
 
@@ -34590,7 +34587,7 @@ def load_local_plugin(state: dict, p: Path) -> tuple[bool, str]:
     if st != "approved":
         return False, why
     data = p.read_bytes()
-    if _sha256_bytes(data) not in {(state.get("local_plugins") or {}).get(p.name), official_sha(p.name)}:
+    if _sha256_bytes(data) != (state.get("local_plugins") or {}).get(p.name):
         return False, "it changed while being checked"
     import types
     mod = types.ModuleType(f"backupmanager_plugin_{p.stem}")
@@ -34606,8 +34603,25 @@ def load_local_plugin(state: dict, p: Path) -> tuple[bool, str]:
     return True, ""
 
 
+def _move_official_copies() -> None:
+    """2026.12.10.177 installed official plugins into YOUR plugins folder: such a copy moves to their own folder (it
+    loads there only if it's the exact pinned file — otherwise it's offered as an update)."""
+    for pid in OFFICIAL_PLUGINS:
+        old, new = LOCAL_PLUGINS_DIR / f"{pid}.py", official_path(pid)
+        try:
+            if old.is_file() and not old.is_symlink() and not new.exists():
+                text = old.read_text(errors="replace")
+                if text.startswith(f'"""backupmanager plugin: ') and f'"id": "{pid}"' in text:
+                    OFFICIAL_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
+                    os.chmod(OFFICIAL_PLUGINS_DIR, 0o700)
+                    os.replace(old, new)
+        except OSError:
+            pass
+
+
 def load_local_plugins(state: dict) -> list[str]:
     """At start-up: every approved plugin whose file is still exactly the one approved. Returns problems."""
+    _move_official_copies()
     probs = []
     for p in local_plugin_files():
         st, why = local_plugin_status(state, p)
@@ -34615,8 +34629,16 @@ def load_local_plugins(state: dict) -> list[str]:
             ok, why = load_local_plugin(state, p)
             if not ok:
                 probs.append(f"🧩 {p.name}: {why}")
-        elif st in ("changed", "refused", "outdated"):
+        elif st in ("changed", "refused"):
             probs.append(f"🧩 {p.name}: {why} — not loaded")
+    for pid in OFFICIAL_PLUGINS:   # (official ones: their own folder, loaded only as the exact pinned file)
+        st = official_plugin_state(state, pid)
+        if st == "ready":
+            ok, why = load_official_plugin(state, pid)
+            if not ok:
+                probs.append(f"🧩 {OFFICIAL_PLUGINS[pid]['title']}: {why}")
+        elif st == "outdated":
+            probs.append(f"🧩 {OFFICIAL_PLUGINS[pid]['title']}: an update is ready — 🧩 Plugins › it › ✅ Install / Turn On")
     return probs
 
 
@@ -34661,14 +34683,71 @@ def install_official_plugin(pid: str) -> tuple[bool, str]:
         data, err = fetch_module_bytes(info["file"], info["sha256"])
         if data is None:
             return False, err
-    LOCAL_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(LOCAL_PLUGINS_DIR, 0o700)
-    dest = LOCAL_PLUGINS_DIR / f"{pid}.py"
+    OFFICIAL_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(OFFICIAL_PLUGINS_DIR, 0o700)
+    dest = official_path(pid)
     tmp = dest.with_suffix(".part")
     tmp.write_bytes(data)
     tmp.chmod(0o600)
     os.replace(tmp, dest)
     return True, str(dest)
+
+
+def official_path(pid: str) -> Path:
+    return OFFICIAL_PLUGINS_DIR / f"{pid}.py"
+
+
+def official_plugin_state(state: dict, pid: str) -> str:
+    """'on' (loaded), 'ready' (the exact pinned file, not loaded yet), 'off' (you turned it off), 'outdated' (another
+    version's copy: an update is offered), 'missing'."""
+    if f"official:{pid}" in LOCAL_PLUGINS:
+        return "on"
+    p = official_path(pid)
+    try:
+        data = p.read_bytes() if p.is_file() and not p.is_symlink() else None
+    except OSError:
+        data = None
+    if data is None:
+        return "missing"
+    if _sha256_bytes(data) != OFFICIAL_PLUGINS[pid]["sha256"]:
+        return "outdated"
+    return "off" if pid in (state.get("official_off") or []) else "ready"
+
+
+def load_official_plugin(state: dict, pid: str) -> tuple[bool, str]:
+    """Run an official plugin — only the exact file this version pins (read once: what's checked is what runs)."""
+    if f"official:{pid}" in LOCAL_PLUGINS:
+        return True, ""
+    p = official_path(pid)
+    try:
+        data = p.read_bytes()
+    except OSError as e:
+        return False, f"it isn't installed ({e.strerror})"
+    if _sha256_bytes(data) != OFFICIAL_PLUGINS[pid]["sha256"]:
+        return False, "its file isn't the one this version of backupmanager pins — ✅ Install / Turn On updates it"
+    import types
+    mod = types.ModuleType(f"backupmanager_official_{pid}")
+    mod.__file__ = str(p)
+    mod.bm = sys.modules[__name__]
+    try:
+        exec(compile(data, str(p), "exec"), mod.__dict__)
+    except Exception as e:  # noqa: BLE001
+        return False, f"it didn't load: {type(e).__name__}: {e}"
+    LOCAL_PLUGINS[f"official:{pid}"] = mod
+    return True, ""
+
+
+def official_detect() -> dict[str, str]:
+    """Official plugins whose program runs here (for 🚀 Guided Setup's ✔): {pid: what was found}."""
+    found = {}
+    for cli in ("docker", "podman"):
+        if not shutil.which(cli):
+            continue
+        rc, out = _run_quiet([cli, "ps", "--format", "{{.Image}}"], timeout=10)
+        for pid, info in OFFICIAL_PLUGINS.items():
+            if rc == 0 and info.get("detect_image") and info["detect_image"] in out:
+                found[pid] = f"{info['title']} runs here ({cli})"
+    return found
 class BackupManagerApp(App):
 
     TITLE = "Backup Manager"
@@ -48850,6 +48929,7 @@ class BackupManagerApp(App):
         """🚀 Guided setup: what do you want this program for? Only what you pick goes in the menu."""
         def work_() -> None:
             found = plugin_detect(self.state)
+            found.update({f"official:{k}": v for k, v in official_detect().items()})
             self.call_from_thread(show, found)
 
         def show(found: dict[str, str]) -> None:
@@ -48857,7 +48937,12 @@ class BackupManagerApp(App):
             items = [(f"{p['group']} · {p['goal']}" + (f"  — ✔ {found[pid]}" if pid in found else ""), pid)
                      for pid, p in sorted(PLUGINS.items(), key=lambda kv: list(dict.fromkeys(
                          x["group"] for x in PLUGINS.values())).index(kv[1]["group"]))]
-            pre = on | set(found)
+            items += [(f"{o['group']} · {o['goal']}" + (f"  — ✔ {found['official:' + k]}" if f"official:{k}" in found
+                                                       else ""), f"official:{k}") for k, o in OFFICIAL_PLUGINS.items()]
+            on |= {f"official:{k}" for k in OFFICIAL_PLUGINS if official_plugin_state(self.state, k) in ("on", "ready")}
+            # (one you turned off isn't ticked again just because its program runs)
+            pre = on | {f for f in found if not (f.startswith("official:") and f[9:] in (self.state.get("official_off")
+                                                                                         or []))}
             if first and not pre & {"restic", "borg", "kopia", "tar", "rclone", "rsync"}:
                 pre.add("restic")      # everybody needs a backup: the recommended one is pre-ticked
             if first:
@@ -48866,8 +48951,9 @@ class BackupManagerApp(App):
             hint = ("👋 Welcome! Tick what you want to use backupmanager for — only those pages go in the menu, so it "
                     "stays simple. ✔ marks what was found on this computer (pre-ticked). Change it any time: "
                     "🧩 Plugins › 🚀 Guided Setup.\n"
-                    "Nothing is installed now: each page checks for its programs when you open it and asks first. "
-                    "Docker and Podman pages are a small download, checked against this version's fingerprints.") \
+                    "No programs are installed now: each page checks for its programs when you open it and asks "
+                    "first. Docker and Podman pages and official plugins (Immich) are a small download, checked "
+                    "against this version's fingerprints.") \
                 if first else ("Tick what you want in the menu. ✔ marks what was found on this computer. Unticking "
                                "only hides pages — nothing they set up (jobs, timers, mounts) is changed.")
             self.push_screen(JobChecklistModal("🚀 Guided Setup — what's this computer for?", items, pre, hint,
@@ -48882,6 +48968,13 @@ class BackupManagerApp(App):
                 self._result("🚀 Guided Setup", True, "Skipped — the menu has the core pages (All My Backups, "
                              "Restore, Scorecard, Logs…). Add more any time: 🧩 Plugins › 🚀 Guided Setup.")
             return
+        official = [c[9:] for c in chosen if c.startswith("official:")]
+        chosen = [c for c in chosen if not c.startswith("official:")]
+        for k in OFFICIAL_PLUGINS:   # (official plugins: on when ticked; unticked ones are turned off, not removed)
+            if k in official:
+                self._official_on(k, quiet=True)
+            elif not first and official_plugin_state(self.state, k) in ("on", "ready"):
+                self._official_button(k, "btn-mod-disable")
         was = set(self.state.get("plugins_enabled") or [])
         for pid in [p for p in was if p not in chosen and not first]:
             self.state["plugins_enabled"] = [x for x in self.state["plugins_enabled"] if x != pid]
@@ -48899,7 +48992,9 @@ class BackupManagerApp(App):
             self._firstrun_maybe_offer()
         elif not first:
             self._result("🚀 Guided Setup", True, "Your menu now has:\n" + "\n".join(
-                f"  • {PLUGINS[p]['title']}" for p in chosen) + "\n\nHidden pages keep everything they set up.")
+                [f"  • {PLUGINS[p]['title']}" for p in chosen] + [f"  • {OFFICIAL_PLUGINS[k]['title']} (🧩 Plugins › "
+                                                                   "its row › ✅ opens it)" for k in official]) +
+                "\n\nHidden pages keep everything they set up.")
 
     def _plugin_picker(self, first: bool = False, preselect: set | None = None) -> None:
         self._guided_setup(first)
@@ -49177,9 +49272,18 @@ class BackupManagerApp(App):
         except Exception:
             return
         t.clear()
-        self._mods_rows = list(PLUGINS)
+        self._mods_rows = list(PLUGINS) + [f"official:{pid}" for pid in OFFICIAL_PLUGINS]
         on = set(self.state.get("plugins_enabled") or [])
         for pid in self._mods_rows:
+            if pid.startswith("official:"):   # (an official plugin: maintained with backupmanager, pinned per version)
+                o = OFFICIAL_PLUGINS[pid[9:]]
+                st = {"on": "✅ on", "ready": "✅ on (next start)", "off": "⏸ installed, off",
+                      "outdated": "⚠️ older copy — update", "missing": "○ not installed (download)"}[
+                    official_plugin_state(self.state, pid[9:])]
+                tools = " or ".join(o.get("tools", [])) + (" ✓" if any(dep_installed(d) for d in o.get("tools", []))
+                                                           else " ✗") if o.get("tools") else "—"
+                t.add_row(o["title"], st, tools, "official plugin (checked)")
+                continue
             p = PLUGINS[pid]
             if p.get("module"):
                 ms = module_state(self.state, p["module"])
@@ -49219,6 +49323,9 @@ class BackupManagerApp(App):
         pid = self._module_selected()
         if not pid:
             return True
+        if pid.startswith("official:"):
+            self._official_button(pid[9:], bid)
+            return True
         p = PLUGINS[pid]
         if bid == "btn-mod-install":
             self._plugin_on(pid)
@@ -49241,6 +49348,61 @@ class BackupManagerApp(App):
             self._confirm(f"Remove the {p['title']} plugin?", f"Deletes its downloaded file from {MODULES_DIR}. "
                           "Your containers and the programs themselves aren't touched.", "Remove", go, "warning")
         return True
+
+    def _official_on(self, pid: str, quiet: bool = False) -> bool:
+        """Install (or update) and load an official plugin; already on → its actions."""
+        title = OFFICIAL_PLUGINS[pid]["title"]
+        if official_plugin_state(self.state, pid) in ("missing", "outdated"):
+            ok, msg = install_official_plugin(pid)
+            if not ok:
+                self._result(f"🧩 {title}", False, msg)
+                return False
+        self.state["official_off"] = [x for x in self.state.get("official_off") or [] if x != pid]
+        save_state(self.state)
+        ok, why = load_official_plugin(self.state, pid)
+        if not ok:
+            self._result(f"🧩 {title}", False, why)
+            return False
+        log_activity("Plugin", f"official plugin {pid} on")
+        self._modules_refresh()
+        if not quiet:
+            self._official_actions(pid)
+        return True
+
+    def _official_actions(self, pid: str) -> None:
+        mod = LOCAL_PLUGINS.get(f"official:{pid}")
+        if not mod:
+            return
+        acts = plugin_call(mod, "actions", self, default=[]) or []
+        items = [(label, fn) for label, fn in acts if callable(fn)]
+        items.append(("⏸ Turn it off (it won't load; what it set up stays)", lambda: self._official_button(
+            pid, "btn-mod-disable")))
+        self._menu_fns(f"📸 {OFFICIAL_PLUGINS[pid]['title']}", items)
+
+    def _official_button(self, pid: str, bid: str) -> None:
+        o, path = OFFICIAL_PLUGINS[pid], official_path(pid)
+
+        def off() -> None:
+            LOCAL_PLUGINS.pop(f"official:{pid}", None)
+            if pid not in (self.state.setdefault("official_off", [])):
+                self.state["official_off"].append(pid)
+            save_state(self.state)
+            log_activity("Plugin", f"official plugin {pid} off")
+        if bid == "btn-mod-install":
+            self._official_on(pid)
+        elif bid == "btn-mod-disable":
+            off()
+            self._modules_refresh()
+            self._result(o["title"], True, "Off — it won't load (what it set up, like a backup job, stays and keeps "
+                         "running). ✅ Install / Turn On brings it back.")
+        else:
+            def go() -> None:
+                off()
+                path.unlink(missing_ok=True)
+                self._modules_refresh()
+                self._result(o["title"], True, f"Removed {path}. Backup jobs it set up stay (they're ordinary jobs).")
+            self._confirm(f"Remove the {o['title']} plugin?", f"Deletes {path}. Backup jobs it set up are ordinary "
+                          "jobs: they stay and keep running.", "Remove", go, "warning")
 
     # ----- restic repository repair -----
     def _offer_repair_from_output(self, text: str, key: str) -> None:
@@ -60276,18 +60438,11 @@ class BackupManagerApp(App):
             st, why = local_plugin_status(self.state, p)
             meta = plugin_meta(p.read_text(errors="replace")) if st != "refused" else {}
             title = meta.get("title") or p.stem
-            mark = {"loaded": "✅", "approved": "✅", "new": "🆕", "changed": "⚠️", "refused": "⛔",
-                    "outdated": "⬆️"}.get(st, "❔")
-            if st == "outdated":
-                items.append((f"⬆️ Update the official plugin {title} ({p.name}) to this version's",
-                              lambda pid=p.stem: self._lp_install_official(pid)))
-                continue
+            mark = {"loaded": "✅", "approved": "✅", "new": "🆕", "changed": "⚠️", "refused": "⛔"}.get(st, "❔")
             items.append((f"{mark} {escape_markup(str(title))} ({p.name})" + (f" — {why}" if why else ""),
                           lambda p=p: self._lp_open(p)))
-        for pid, info in OFFICIAL_PLUGINS.items():
-            if not (LOCAL_PLUGINS_DIR / f"{pid}.py").exists():
-                items.append((f"⬇️ Install the official plugin: {info['title']} — {info['about']}",
-                              lambda pid=pid: self._lp_install_official(pid)))
+        items.append(("📸 Official plugins (Immich…) are in the 🧩 Plugins table — select one, ✅ Install / Turn On",
+                      lambda: self._switch_to_view("view-modules")))
         items.append(("📖 How to write your own (PLUGINS.md — point your LLM at it too)", self._lp_howto))
         items.append((f"📂 Where they go: {LOCAL_PLUGINS_DIR}", lambda: self._show_text(
             "🧩 Your plugins folder", f"Put a plugin's .py file in:\n\n  {LOCAL_PLUGINS_DIR}\n\nThen open 🧩 Your Own "
@@ -60357,23 +60512,6 @@ class BackupManagerApp(App):
         LOCAL_PLUGINS.pop(p.name, None)
         log_activity("Plugin", f"stopped trusting {p}")
         self.set_status(f"🧩 {p.name}: not trusted any more (its actions are gone; the file is still there).")
-
-    def _lp_install_official(self, pid: str) -> None:
-        ok, msg = install_official_plugin(pid)
-        if not ok:
-            self._result(f"🧩 {OFFICIAL_PLUGINS[pid]['title']}", False, msg)
-            return
-        p = Path(msg)
-        LOCAL_PLUGINS.pop(p.name, None)   # (an update: the new file is loaded next time the app starts)
-        self.state["plugins_distrusted"] = [x for x in self.state.get("plugins_distrusted") or [] if x != p.name]
-        (self.state.get("local_plugins") or {}).pop(p.name, None)
-        save_state(self.state)
-        ok, why = load_local_plugin(self.state, p)
-        if not ok:
-            self._result(f"🧩 {OFFICIAL_PLUGINS[pid]['title']}", False, why)
-            return
-        log_activity("Plugin", f"installed the official plugin {pid} ({p})")
-        self._lp_open(p)
 def run_self_test() -> int:
     """Start the app invisibly, open every page, menu and Actions list, and report anything that breaks.
     Changes nothing: no job is run and nothing is saved."""

@@ -51,6 +51,7 @@
         """🚀 Guided setup: what do you want this program for? Only what you pick goes in the menu."""
         def work_() -> None:
             found = plugin_detect(self.state)
+            found.update({f"official:{k}": v for k, v in official_detect().items()})
             self.call_from_thread(show, found)
 
         def show(found: dict[str, str]) -> None:
@@ -58,7 +59,12 @@
             items = [(f"{p['group']} · {p['goal']}" + (f"  — ✔ {found[pid]}" if pid in found else ""), pid)
                      for pid, p in sorted(PLUGINS.items(), key=lambda kv: list(dict.fromkeys(
                          x["group"] for x in PLUGINS.values())).index(kv[1]["group"]))]
-            pre = on | set(found)
+            items += [(f"{o['group']} · {o['goal']}" + (f"  — ✔ {found['official:' + k]}" if f"official:{k}" in found
+                                                       else ""), f"official:{k}") for k, o in OFFICIAL_PLUGINS.items()]
+            on |= {f"official:{k}" for k in OFFICIAL_PLUGINS if official_plugin_state(self.state, k) in ("on", "ready")}
+            # (one you turned off isn't ticked again just because its program runs)
+            pre = on | {f for f in found if not (f.startswith("official:") and f[9:] in (self.state.get("official_off")
+                                                                                         or []))}
             if first and not pre & {"restic", "borg", "kopia", "tar", "rclone", "rsync"}:
                 pre.add("restic")      # everybody needs a backup: the recommended one is pre-ticked
             if first:
@@ -67,8 +73,9 @@
             hint = ("👋 Welcome! Tick what you want to use backupmanager for — only those pages go in the menu, so it "
                     "stays simple. ✔ marks what was found on this computer (pre-ticked). Change it any time: "
                     "🧩 Plugins › 🚀 Guided Setup.\n"
-                    "Nothing is installed now: each page checks for its programs when you open it and asks first. "
-                    "Docker and Podman pages are a small download, checked against this version's fingerprints.") \
+                    "No programs are installed now: each page checks for its programs when you open it and asks "
+                    "first. Docker and Podman pages and official plugins (Immich) are a small download, checked "
+                    "against this version's fingerprints.") \
                 if first else ("Tick what you want in the menu. ✔ marks what was found on this computer. Unticking "
                                "only hides pages — nothing they set up (jobs, timers, mounts) is changed.")
             self.push_screen(JobChecklistModal("🚀 Guided Setup — what's this computer for?", items, pre, hint,
@@ -83,6 +90,13 @@
                 self._result("🚀 Guided Setup", True, "Skipped — the menu has the core pages (All My Backups, "
                              "Restore, Scorecard, Logs…). Add more any time: 🧩 Plugins › 🚀 Guided Setup.")
             return
+        official = [c[9:] for c in chosen if c.startswith("official:")]
+        chosen = [c for c in chosen if not c.startswith("official:")]
+        for k in OFFICIAL_PLUGINS:   # (official plugins: on when ticked; unticked ones are turned off, not removed)
+            if k in official:
+                self._official_on(k, quiet=True)
+            elif not first and official_plugin_state(self.state, k) in ("on", "ready"):
+                self._official_button(k, "btn-mod-disable")
         was = set(self.state.get("plugins_enabled") or [])
         for pid in [p for p in was if p not in chosen and not first]:
             self.state["plugins_enabled"] = [x for x in self.state["plugins_enabled"] if x != pid]
@@ -100,7 +114,9 @@
             self._firstrun_maybe_offer()
         elif not first:
             self._result("🚀 Guided Setup", True, "Your menu now has:\n" + "\n".join(
-                f"  • {PLUGINS[p]['title']}" for p in chosen) + "\n\nHidden pages keep everything they set up.")
+                [f"  • {PLUGINS[p]['title']}" for p in chosen] + [f"  • {OFFICIAL_PLUGINS[k]['title']} (🧩 Plugins › "
+                                                                   "its row › ✅ opens it)" for k in official]) +
+                "\n\nHidden pages keep everything they set up.")
 
     def _plugin_picker(self, first: bool = False, preselect: set | None = None) -> None:
         self._guided_setup(first)
@@ -378,9 +394,18 @@
         except Exception:
             return
         t.clear()
-        self._mods_rows = list(PLUGINS)
+        self._mods_rows = list(PLUGINS) + [f"official:{pid}" for pid in OFFICIAL_PLUGINS]
         on = set(self.state.get("plugins_enabled") or [])
         for pid in self._mods_rows:
+            if pid.startswith("official:"):   # (an official plugin: maintained with backupmanager, pinned per version)
+                o = OFFICIAL_PLUGINS[pid[9:]]
+                st = {"on": "✅ on", "ready": "✅ on (next start)", "off": "⏸ installed, off",
+                      "outdated": "⚠️ older copy — update", "missing": "○ not installed (download)"}[
+                    official_plugin_state(self.state, pid[9:])]
+                tools = " or ".join(o.get("tools", [])) + (" ✓" if any(dep_installed(d) for d in o.get("tools", []))
+                                                           else " ✗") if o.get("tools") else "—"
+                t.add_row(o["title"], st, tools, "official plugin (checked)")
+                continue
             p = PLUGINS[pid]
             if p.get("module"):
                 ms = module_state(self.state, p["module"])
@@ -420,6 +445,9 @@
         pid = self._module_selected()
         if not pid:
             return True
+        if pid.startswith("official:"):
+            self._official_button(pid[9:], bid)
+            return True
         p = PLUGINS[pid]
         if bid == "btn-mod-install":
             self._plugin_on(pid)
@@ -442,6 +470,61 @@
             self._confirm(f"Remove the {p['title']} plugin?", f"Deletes its downloaded file from {MODULES_DIR}. "
                           "Your containers and the programs themselves aren't touched.", "Remove", go, "warning")
         return True
+
+    def _official_on(self, pid: str, quiet: bool = False) -> bool:
+        """Install (or update) and load an official plugin; already on → its actions."""
+        title = OFFICIAL_PLUGINS[pid]["title"]
+        if official_plugin_state(self.state, pid) in ("missing", "outdated"):
+            ok, msg = install_official_plugin(pid)
+            if not ok:
+                self._result(f"🧩 {title}", False, msg)
+                return False
+        self.state["official_off"] = [x for x in self.state.get("official_off") or [] if x != pid]
+        save_state(self.state)
+        ok, why = load_official_plugin(self.state, pid)
+        if not ok:
+            self._result(f"🧩 {title}", False, why)
+            return False
+        log_activity("Plugin", f"official plugin {pid} on")
+        self._modules_refresh()
+        if not quiet:
+            self._official_actions(pid)
+        return True
+
+    def _official_actions(self, pid: str) -> None:
+        mod = LOCAL_PLUGINS.get(f"official:{pid}")
+        if not mod:
+            return
+        acts = plugin_call(mod, "actions", self, default=[]) or []
+        items = [(label, fn) for label, fn in acts if callable(fn)]
+        items.append(("⏸ Turn it off (it won't load; what it set up stays)", lambda: self._official_button(
+            pid, "btn-mod-disable")))
+        self._menu_fns(f"📸 {OFFICIAL_PLUGINS[pid]['title']}", items)
+
+    def _official_button(self, pid: str, bid: str) -> None:
+        o, path = OFFICIAL_PLUGINS[pid], official_path(pid)
+
+        def off() -> None:
+            LOCAL_PLUGINS.pop(f"official:{pid}", None)
+            if pid not in (self.state.setdefault("official_off", [])):
+                self.state["official_off"].append(pid)
+            save_state(self.state)
+            log_activity("Plugin", f"official plugin {pid} off")
+        if bid == "btn-mod-install":
+            self._official_on(pid)
+        elif bid == "btn-mod-disable":
+            off()
+            self._modules_refresh()
+            self._result(o["title"], True, "Off — it won't load (what it set up, like a backup job, stays and keeps "
+                         "running). ✅ Install / Turn On brings it back.")
+        else:
+            def go() -> None:
+                off()
+                path.unlink(missing_ok=True)
+                self._modules_refresh()
+                self._result(o["title"], True, f"Removed {path}. Backup jobs it set up stay (they're ordinary jobs).")
+            self._confirm(f"Remove the {o['title']} plugin?", f"Deletes {path}. Backup jobs it set up are ordinary "
+                          "jobs: they stay and keep running.", "Remove", go, "warning")
 
     # ----- restic repository repair -----
     def _offer_repair_from_output(self, text: str, key: str) -> None:

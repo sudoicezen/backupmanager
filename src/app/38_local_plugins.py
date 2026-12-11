@@ -5,18 +5,11 @@
             st, why = local_plugin_status(self.state, p)
             meta = plugin_meta(p.read_text(errors="replace")) if st != "refused" else {}
             title = meta.get("title") or p.stem
-            mark = {"loaded": "✅", "approved": "✅", "new": "🆕", "changed": "⚠️", "refused": "⛔",
-                    "outdated": "⬆️"}.get(st, "❔")
-            if st == "outdated":
-                items.append((f"⬆️ Update the official plugin {title} ({p.name}) to this version's",
-                              lambda pid=p.stem: self._lp_install_official(pid)))
-                continue
+            mark = {"loaded": "✅", "approved": "✅", "new": "🆕", "changed": "⚠️", "refused": "⛔"}.get(st, "❔")
             items.append((f"{mark} {escape_markup(str(title))} ({p.name})" + (f" — {why}" if why else ""),
                           lambda p=p: self._lp_open(p)))
-        for pid, info in OFFICIAL_PLUGINS.items():
-            if not (LOCAL_PLUGINS_DIR / f"{pid}.py").exists():
-                items.append((f"⬇️ Install the official plugin: {info['title']} — {info['about']}",
-                              lambda pid=pid: self._lp_install_official(pid)))
+        items.append(("📸 Official plugins (Immich…) are in the 🧩 Plugins table — select one, ✅ Install / Turn On",
+                      lambda: self._switch_to_view("view-modules")))
         items.append(("📖 How to write your own (PLUGINS.md — point your LLM at it too)", self._lp_howto))
         items.append((f"📂 Where they go: {LOCAL_PLUGINS_DIR}", lambda: self._show_text(
             "🧩 Your plugins folder", f"Put a plugin's .py file in:\n\n  {LOCAL_PLUGINS_DIR}\n\nThen open 🧩 Your Own "
@@ -86,20 +79,3 @@
         LOCAL_PLUGINS.pop(p.name, None)
         log_activity("Plugin", f"stopped trusting {p}")
         self.set_status(f"🧩 {p.name}: not trusted any more (its actions are gone; the file is still there).")
-
-    def _lp_install_official(self, pid: str) -> None:
-        ok, msg = install_official_plugin(pid)
-        if not ok:
-            self._result(f"🧩 {OFFICIAL_PLUGINS[pid]['title']}", False, msg)
-            return
-        p = Path(msg)
-        LOCAL_PLUGINS.pop(p.name, None)   # (an update: the new file is loaded next time the app starts)
-        self.state["plugins_distrusted"] = [x for x in self.state.get("plugins_distrusted") or [] if x != p.name]
-        (self.state.get("local_plugins") or {}).pop(p.name, None)
-        save_state(self.state)
-        ok, why = load_local_plugin(self.state, p)
-        if not ok:
-            self._result(f"🧩 {OFFICIAL_PLUGINS[pid]['title']}", False, why)
-            return
-        log_activity("Plugin", f"installed the official plugin {pid} ({p})")
-        self._lp_open(p)

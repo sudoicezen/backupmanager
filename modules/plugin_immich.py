@@ -192,7 +192,7 @@ def doctor_rows(state: dict) -> list:
            for j in jobs for st in j.get("pre_steps") or []):
         return []
     return [{"sev": "⚠️", "job": "Immich", "problem": "Immich runs here, but no backup dumps its database (its photos "
-             "can't be put back without it)", "fix": "🧩 Plugins › 🧩 Your Own Plugins › Immich › 📸 Protect my Immich",
+             "can't be put back without it)", "fix": "🧩 Plugins › select Immich (photos) › ✅ › 📸 Protect my Immich",
              "kind": "all", "ref": {}, "action": ""}]
 
 

@@ -8059,6 +8059,7 @@ async def test_local_plugins_menu(bm):
             assert any("Protect my Immich" in x for x in labels) and any("Turn it off" in x for x in labels), labels
         finally:
             bm.LOCAL_PLUGINS.pop("official:immich", None)
+            bm.official_path("immich").unlink(missing_ok=True)
 
 
 def test_plugin_preview_shows_what_runs():
@@ -8079,6 +8080,8 @@ async def test_official_plugins_in_the_plugins_table_and_guided_setup(bm, monkey
     """Official plugins (Immich) are rows of the 🧩 Plugins table like the others: ✅ installs + loads it (already on:
     its actions), ⏸ turns it off (it won't load; what it set up stays); 🚀 Guided Setup offers it, ✔ when it runs."""
     monkeypatch.setattr(bm, "official_detect", lambda: {"immich": "Immich (photos) runs here (docker)"})
+    bm.LOCAL_PLUGINS.pop("official:immich", None)
+    bm.official_path("immich").unlink(missing_ok=True)       # (from a clean start: not installed)
     app = bm.BackupManagerApp()
     async with app.run_test(size=(180, 55)) as pilot:
         await pilot.pause(0.3)
@@ -8092,15 +8095,19 @@ async def test_official_plugins_in_the_plugins_table_and_guided_setup(bm, monkey
             t = app.query_one("#mods-table", bm.DataTable)
             t.move_cursor(row=rows.index("official:immich"))
             assert app._module_selected() == "official:immich"
-            app._handle_module_button("btn-mod-install")
+            pick = lambda word: next(fn for label, fn in app._mods_row_menu() if word in label)  # noqa: E731
+            pick("Install it")()                                      # (the row menu: that plugin's own actions)
             await pilot.pause(0.4)
             assert bm.official_plugin_state(app.state, "immich") == "on"
             assert isinstance(app.screen, bm.ActionMenuModal)                 # (its actions)
             app.pop_screen()
             await pilot.pause(0.2)
-            app._handle_module_button("btn-mod-disable")
+            labels = [label for label, _fn in app._mods_row_menu()]
+            assert any("Protect my Immich" in x for x in labels) and any("Turn it off" in x for x in labels)
+            pick("Turn it off")()
             await pilot.pause(0.3)
             assert bm.official_plugin_state(app.state, "immich") == "off" and "immich" in app.state["official_off"]
+            assert any("Turn it on" in label for label, _fn in app._mods_row_menu())
             await close_popups(app, pilot)
             # an older copy (an app update), turned off: ✅ updates AND loads it in one go
             p = bm.official_path("immich")
@@ -8137,3 +8144,35 @@ def test_official_copy_in_your_plugins_folder_moves():
     finally:
         BM.LOCAL_PLUGINS.pop("official:immich", None)
         BM.official_path("immich").unlink(missing_ok=True)
+
+
+async def test_plugin_row_menu_has_that_plugins_actions(bm):
+    """Owner's report (2026.12.10.179): clicking a plugin didn't offer to install it. The rule (2026-12-10): ≡ Actions
+    = page-wide things; a row's menu = what can be done with THAT item. A plugin's row menu: install / update / turn
+    on, open its pages, turn off, remove, what it's for; ≡ Actions keeps only Guided Setup, Your Own Plugins,
+    Refresh."""
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app._switch_to_view("view-modules")
+        await pilot.pause(0.4)
+        app._modules_refresh()
+        t = app.query_one("#mods-table", bm.DataTable)
+        assert app.module_row_menus.get("mods-table") is not None
+        app.state["plugins_enabled"] = [x for x in app.state.get("plugins_enabled") or [] if x != "docker"]
+        t.move_cursor(row=app._mods_rows.index("docker"))
+        labels = [label for label, _fn in app._mods_row_menu()]
+        assert any(("Install it" in x or "Turn it on" in x) for x in labels) and \
+            not any("Turn it off" in x for x in labels), labels
+        off = next(pid for pid in app._mods_rows if not pid.startswith("official:") and not bm.PLUGINS[pid].get("module"))
+        app.state["plugins_enabled"] = [x for x in app.state.get("plugins_enabled") or [] if x != off]
+        t.move_cursor(row=app._mods_rows.index(off))
+        assert any("Turn it on" in label for label, _fn in app._mods_row_menu())
+        on = next(pid for pid in app._mods_rows if not pid.startswith("official:") and pid != off)
+        app.state.setdefault("plugins_enabled", []).append(on)
+        t.move_cursor(row=app._mods_rows.index(on))
+        labels = [label for label, _fn in app._mods_row_menu()]
+        assert any("Turn it off" in x for x in labels) and any("📂 Open" in x for x in labels), labels
+        for gone in ("btn-mod-install", "btn-mod-disable", "btn-mod-remove"):   # (no row buttons in ≡ Actions)
+            assert not app.query(f"#{gone}")

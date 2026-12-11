@@ -1577,13 +1577,12 @@ class BackupManagerApp(App):
                             "that are on appear in the menu.\n[bold]Installing a plugin does NOT install the programs "
                             "it works with[/bold] (rclone, restic, Docker, ZFS…): its page checks for them when you open "
                             "it and offers to install them — only if you say yes. Downloaded plugins (Docker, Podman) "
-                            "are checked against this version's SHA-256 fingerprints before they run.", classes="hint")
+                            "are checked against this version's SHA-256 fingerprints before they run.\n"
+                            "[b]Click a plugin (or Enter)[/b] to install, turn on, turn off or remove it.",
+                            classes="hint")
                 with Horizontal(classes="toolbar"):
                     yield Button("🚀 Guided Setup…", variant="primary", id="btn-mod-guided")
                     yield Button("🧩 Your Own Plugins…", id="btn-mod-local")
-                    yield Button("✅ Install / Turn On Selected", variant="success", id="btn-mod-install")
-                    yield Button("⏸ Turn Off Selected", id="btn-mod-disable")
-                    yield Button("🗑 Remove Selected (downloaded ones)", variant="error", id="btn-mod-remove")
                     yield Button("🔄 Refresh", id="btn-mod-refresh")
                 yield DataTable(id="mods-table")
             with LazyPane(id="view-notify", classes="view-pane"):
@@ -1637,6 +1636,7 @@ class BackupManagerApp(App):
             self.sub_title = session_summary(self.bm_session)
         self.module_row_menus = getattr(self, "module_row_menus", {})
         self.module_row_menus["disks-table"] = self._disk_row_menu
+        self.module_row_menus["mods-table"] = self._mods_row_menu   # (a plugin: install / turn on / off / remove it)
         self.module_row_menus["fw-table"] = lambda: self._fw_row_menu() if self._ns_offer("firewall") else []
         self.module_row_menus["sshc-table"] = self._sshc_row_menu
         self.module_row_menus["ssh-hosts-table"] = self._ssh_hosts_row_menu

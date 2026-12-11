@@ -4,6 +4,20 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.179
+
+**Clicking a plugin in 🧩 Plugins now gives that plugin's own actions** (your report: it didn't offer to install it).
+- **The rule:** this follows the rule the menus already keep. ≡ Actions holds page-wide things; clicking a row (or
+  Enter) gives what can be done with that item.
+- **A plugin's menu:**
+  - Install it (or Update it), or Turn it on;
+  - open its pages;
+  - turn it off, or remove a downloaded one;
+  - what it's for.
+  - For Immich, also its own actions: 📸 Protect my Immich, ♻️ how to put it back.
+- **≡ Actions** keeps 🚀 Guided Setup, 🧩 Your Own Plugins and 🔄 Refresh. The "…Selected" buttons are gone, since the
+  plugin's own menu does that.
+
 ### 2026.12.10.178
 
 **📸 Immich is an official plugin, maintained with backupmanager.** It's now listed with the others: a row in the

@@ -437,22 +437,67 @@
         if bid == "btn-mod-local":
             self._lp_menu()
             return True
-        if bid not in ("btn-mod-install", "btn-mod-disable", "btn-mod-remove", "btn-mod-refresh"):
-            return False
         if bid == "btn-mod-refresh":
             self._modules_refresh()
             return True
+        return False
+
+    def _mods_row_menu(self) -> list:
+        """Enter / a click on a plugin: what can be done with THAT plugin (page-wide things stay in ≡ Actions)."""
         pid = self._module_selected()
         if not pid:
-            return True
+            return []
         if pid.startswith("official:"):
-            self._official_button(pid[9:], bid)
-            return True
+            k = pid[9:]
+            o, st = OFFICIAL_PLUGINS[k], official_plugin_state(self.state, k)
+            it: list = []
+            if st == "on":
+                mod = LOCAL_PLUGINS.get(f"official:{k}")
+                it += [(label, fn) for label, fn in (plugin_call(mod, "actions", self, default=[]) or [])
+                       if callable(fn)]
+                it.append(("⏸ Turn it off (it won't load; what it set up stays)",
+                           lambda: self._official_button(k, "btn-mod-disable")))
+            else:
+                it.append({"missing": ("⬇️ Install it (official — a small download, checked against this version)",
+                                       lambda: self._official_on(k)),
+                           "outdated": ("⬆️ Update it to this version's copy, and turn it on",
+                                        lambda: self._official_on(k)),
+                           "ready": ("✅ Turn it on now", lambda: self._official_on(k)),
+                           "off": ("✅ Turn it on", lambda: self._official_on(k))}[st])
+            if st != "missing":
+                it.append(("🗑 Remove it (backup jobs it set up stay)", lambda: self._official_button(k, "btn-mod-remove")))
+            it.append(("❓ What it's for", lambda: self._show_text(f"📸 {o['title']}", o["about"])))
+            return it
         p = PLUGINS[pid]
-        if bid == "btn-mod-install":
+        on = pid in (self.state.get("plugins_enabled") or [])
+        ms = module_state(self.state, p["module"]) if p.get("module") else ""
+        it = []
+        if on:
+            titles = {v: label for items in CATEGORY_UTILITIES.values() for label, v in items}
+            for v in p.get("views", [])[:4]:
+                it.append((f"📂 Open {titles.get(v, v)}", lambda v=v: self._switch_to_view(v)))
+            it.append(("⏸ Turn it off (hides its pages — nothing it set up changes)",
+                       lambda: self._module_do(pid, "off")))
+        elif p.get("module") and ms not in ("enabled", "installed"):
+            it.append(("⬆️ Update it (its file is from another version)" if ms == "mismatch" else
+                       "⬇️ Install it (a small download, checked against this version) and turn it on",
+                       lambda: self._module_do(pid, "on")))
+        else:
+            it.append(("✅ Turn it on (adds its pages to the menu)", lambda: self._module_do(pid, "on")))
+        if p.get("module") and ms in ("enabled", "installed", "mismatch"):
+            it.append(("🗑 Remove its downloaded file", lambda: self._module_do(pid, "remove")))
+        it.append(("❓ What it's for", lambda: self._show_text(p["title"], p.get("goal", p["title"]) + (
+            "\nPrograms it works with: " + ", ".join(p["tools"]) if p.get("tools") else ""))))
+        return it
+
+    def _module_do(self, pid: str, what: str) -> None:
+        p = PLUGINS[pid]
+        if what == "on":
             self._plugin_on(pid)
-        elif bid == "btn-mod-disable":
+            self._modules_refresh()
+        elif what == "off":
             self._plugin_off(pid)
+            self._modules_refresh()
         elif not p.get("module"):
             self._result(p["title"], True, "This plugin is built in — there's nothing to remove; ⏸ Turn Off hides it.")
         else:
@@ -469,7 +514,6 @@
                              "(A copy in a modules/ folder next to the script, e.g. a git clone, stays.)")
             self._confirm(f"Remove the {p['title']} plugin?", f"Deletes its downloaded file from {MODULES_DIR}. "
                           "Your containers and the programs themselves aren't touched.", "Remove", go, "warning")
-        return True
 
     def _official_on(self, pid: str, quiet: bool = False) -> bool:
         """Install (or update) and load an official plugin; already on → its actions."""

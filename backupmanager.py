@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.172"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.173"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -556,7 +556,8 @@ def excl_text(items) -> str:
 # Format 10 (2026.12.10.172): replications hold their own base (two of one dataset), VM snapshot-mode fixes (paths
 # with spaces, failed merges said), *.bm-backup overlays left out of backups, Backrest plans thin by their plan tag,
 # Kopia connections named after their repository.
-SETTINGS_FORMAT = 10
+# Format 11 (2026.12.10.173): root-run syncs' logs in a folder only their user can read.
+SETTINGS_FORMAT = 11
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -8116,6 +8117,18 @@ fi
 
 umask 022
 mkdir -p "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
+# (run by root: its logs name every file it copied or deleted, maybe in folders other users may not see — a folder of
+# this user's own: root's, readable by this user's group only; new logs take that group)
+if [[ "@@ROOT_RUN@@" == 1 && $EUID -eq 0 ]]; then
+    if command -v setfacl >/dev/null 2>&1 && chown 0:0 "$LOG_DIR" && chmod 0750 "$LOG_DIR" && \
+            setfacl -m "u:@@OWNER_UID@@:rx" -m "d:u:@@OWNER_UID@@:r" "$LOG_DIR" 2>/dev/null; then
+        :   # (root's, plus read for this one user — not a whole group several accounts may share)
+    else
+        chown "0:@@OWNER_GID@@" "$LOG_DIR" 2>/dev/null && chmod 2750 "$LOG_DIR" 2>/dev/null
+    fi
+    # (logs from before 2026.12.10.173, every user's mixed in one folder: no longer readable by everyone)
+    find "${LOG_DIR%/*}" -maxdepth 1 -type f -name 'sync-*.log' -perm /044 -exec chmod 600 {} + 2>/dev/null
+fi
 
 ROOT_RUN=@@ROOT_RUN@@   # 1 = run by root's cron: its logs / status / locks live in root-owned folders
 give_back() {
@@ -8171,6 +8184,7 @@ log_msg() {
     lock_file "$LOCK_DIR/main_log.lock"
     (
         flock -x 201
+        umask 027   # (the log: never readable by every user)
         echo "$(date): [$JOB_ID] $1" >> "$F"
     ) 201>>"$LOCK_DIR/main_log.lock"
     give_back "$F"
@@ -8182,6 +8196,7 @@ append_log_file() {
     lock_file "$LOCK_DIR/main_log.lock"
     (
         flock -x 201
+        umask 027
         cat "$1" >> "$F"
     ) 201>>"$LOCK_DIR/main_log.lock"
     give_back "$F"
@@ -9179,10 +9194,11 @@ def install_root_rclone_config() -> tuple[bool, str]:
 
 def sync_run_dirs(job: dict) -> dict[str, Path]:
     """Where a sync's script keeps its logs, status, locks and two-way state. Root-cron syncs use root-owned folders
-    (readable by everyone, writable by root only): root writing into folders your user owns could be tricked into
+    (writable by root only; their logs readable by you only): root writing into folders your user owns could be tricked into
     overwriting any file on the system."""
     if job.get("trigger") == "cron-root":
-        return {"log": ROOT_SYNC_LOGS_DIR, "lock": Path("/run/backupmanager-sync-locks"),
+        # (logs: a folder per user — root's, readable by that user only; status files stay readable to all)
+        return {"log": ROOT_SYNC_LOGS_DIR / str(os.getuid()), "lock": Path("/run/backupmanager-sync-locks"),
                 "status": ROOT_SYNC_STATE_DIR / "status", "bisync": ROOT_SYNC_STATE_DIR / "bisync"}
     return {"log": SYNC_LOGS_DIR, "lock": SYNC_LOCK_DIR, "status": SYNC_STATUS_DIR, "bisync": BISYNC_STATE_DIR}
 
@@ -9684,6 +9700,29 @@ def teardown_sync_job(job: dict, keep_trigger: str | None = None, keep_script: P
     return notes
 
 
+def _root_sftp_needs_agent(places: list[str]) -> bool:
+    """An SFTP remote root can't log in with: no key file, key or password of its own (root gets copies of those) —
+    so only your ssh-agent — or one that runs its own ssh command (it reads root's /root/.ssh)."""
+    dump = rclone_config_dump()
+    for p in places:
+        if not is_rclone_remote(p):
+            continue
+        r = dump.get(p.split(":", 1)[0]) or {}
+        if r.get("type") == "sftp" and (r.get("ssh") or not any(r.get(k) for k in ("key_file", "key_pem", "pass"))):
+            return True
+    return False
+
+
+def drop_root_sync_copies(state: dict) -> None:
+    """No sync of yours is run by root any more: root's copies of your rclone config, its password and the key files
+    it named go too (they hold your logins)."""
+    if any(j.get("trigger") == "cron-root" for j in state.get("syncs", [])):
+        return
+    subprocess.run(["sudo", "-n", "rm", "-f", "--", str(ROOT_RCLONE_CONFIG), str(ROOT_RCLONE_PASS)], capture_output=True)
+    subprocess.run(["sudo", "-n", "find", str(ROOT_SYNC_STATE_DIR), "-maxdepth", "1", "-type", "f", "-name",
+                    f"rclone-{os.getuid()}-*", "-delete"], capture_output=True)
+
+
 def root_teardown_failed(notes: list[str]) -> bool:
     """Did taking a root-scheduled sync down fail (so root may keep running it)? Then it stays listed."""
     return any(n.startswith("❌") for n in notes)
@@ -9716,7 +9755,9 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
                 if job.get("tool") != "rsync":
                     install_root_rclone_config()
                 copy_pins_for_root([job["source"], *sync_dests(job)])
-                install_outbox()
+                ok_o, err_o = install_outbox()
+                if not ok_o:
+                    notes.append(f"⚠️ its alerts can't reach you yet (📮 outbox: {err_o})")
                 ok_w, err_w = _sudo_install_bytes(content.encode(), script, 0o755)
                 if not ok_w:
                     raise OSError(err_w)
@@ -9725,6 +9766,8 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
             job["script_path"] = str(script)
         except Exception as e:  # noqa: BLE001
             notes.append(f"⚠️ its script couldn't be written ({e}) — save the job again before ▶ Sync now")
+        if old and old.get("trigger") == "cron-root" and job.get("trigger") != "cron-root":
+            drop_root_sync_copies(state)
         return True, "; ".join(["⏸ paused — it runs only when you start it (▶ Resume brings its trigger back)"] + notes)
     try:
         ensure_job_crumbs("sync", job)   # 🧭 so a moved source / destination can be found again
@@ -9769,7 +9812,16 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
             notes.append("root uses its own copy of your rclone config — after changing a remote, save this job "
                          "again to copy it over")
         copy_pins_for_root([job["source"], *sync_dests(job)])   # root keeps its own .sync marker records
-        install_outbox()   # its messages are sent on by your backupmanager (📮 outbox)
+        places = [job["source"], *sync_dests(job)]
+        if any(is_ssh_location(p) for p in places) or _root_sftp_needs_agent(places):
+            # (root's ssh reads /root/.ssh — your key, known hosts and ssh-agent aren't there: every run would fail)
+            notes.append("⚠️ root reaches the other computer with ITS OWN SSH setup (/root/.ssh — not your key, known "
+                         "hosts or ssh-agent). Test it once: sudo ssh <that computer> — or give the remote a key_file "
+                         "root can read")
+        ok_o, err_o = install_outbox()   # its messages are sent on by your backupmanager (📮 outbox)
+        if not ok_o:   # (saved anyway — the job itself works — but its alerts couldn't reach you: said)
+            notes.append(f"⚠️ its alerts can't reach you yet (📮 outbox: {err_o}) — save it again, or run 🩺 Setup "
+                         "Doctor")
         ok, err = _sudo_install_bytes(content.encode(), script, 0o755)
         if not ok:
             return False, f"Couldn't install {script} as root: {err}"
@@ -9826,6 +9878,8 @@ WantedBy=default.target
         notes.insert(0, f"{'root' if trigger == 'cron-root' else 'user'} cron: {expr}")
     else:
         notes.insert(0, "manual (Sync Now)")
+    if old and old.get("trigger") == "cron-root" and trigger != "cron-root":   # (no longer run by root)
+        drop_root_sync_copies(state)
     return True, f"{script.name} — " + "; ".join(notes)
 
 
@@ -30598,7 +30652,8 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
                 if job["id"] in l or (i and CRON_MARK + job["id"] in lines[i - 1]):
                     cron.append(("root: " if root else "") + l)
         run = [("sudo " if trig == "cron-root" else "") + f"bash {shlex.quote(str(script))}"]
-        logs = f"{SCRIPTS_DIR / 'logs'}   ·   journalctl --user -u {sync_unit_name(job)}"
+        logs = str(sync_run_dirs(job)["log"]) + (f"   ·   journalctl --user -u {sync_unit_name(job)}"
+                                                  if job.get("trigger") == "realtime" else "")
     elif kind == "mount":
         svc = job.get("unit_name") or f"rclone-mount-{job['name']}.service"
         system = job.get("scope") == "system"
@@ -31889,7 +31944,7 @@ def sync_log_summary(job_id: str, days: int = 14) -> dict:
     out = {"last": "", "last_ok": "", "last_bad": "", "bad_detail": [], "ok_runs": 0, "bad_runs": 0, "files": 0}
     try:
         files = []
-        for d in (SYNC_LOGS_DIR, ROOT_SYNC_LOGS_DIR):   # your syncs, and root-cron ones (root-owned, readable)
+        for d in (SYNC_LOGS_DIR, ROOT_SYNC_LOGS_DIR / str(os.getuid()), ROOT_SYNC_LOGS_DIR):   # your syncs, and root-cron ones (yours: readable by you)
             files += sorted(d.glob("sync-*.log"))[-days:] if d.is_dir() else []
         files.sort(key=lambda f: f.name)
     except OSError:
@@ -32840,6 +32895,18 @@ def doctor_checks(state: dict) -> list[dict]:
         out.append({"sev": "⚠️" if pi[0] == "immutable" else "❌", "job": "This system", "kind": "all", "ref": {},
                     "action": "", "problem": pi[1], "fix": "See the README › Requirements › Compatibility"})
     out.extend(doctor_rclone_rows(state))
+    # backupmanager is made for one person per computer: root's job files are named after the job, not the user —
+    # another account here with root jobs of its own (its outbox folder) could replace one of yours of the same name
+    try:
+        others = [d.name for d in OUTBOX_BASE.iterdir() if d.name.isdigit() and int(d.name) != os.getuid()]
+    except OSError:
+        others = []
+    if others and state_has_root_jobs(state):
+        out.append({"sev": "⚠️", "job": "Everything", "problem": f"another account on this computer (uid "
+                    f"{', '.join(sorted(others))}) has jobs root runs too — backupmanager is made for one person per "
+                    "computer: a job of the same name there replaces yours", "fix": "Give your root-run jobs names "
+                    "nobody else here uses (or run them from one account only)", "kind": "all", "ref": {},
+                    "action": ""})
     try:   # encrypted disks whose header has no copy (a damaged header: the disk can't be opened at all)
         saved = {p.name.rsplit("-", 3)[0] for p in LUKS_HEADER_DIR.glob("*.img")} if LUKS_HEADER_DIR.is_dir() else set()
         for d in (list_block_devices()[0] if shutil.which("lsblk") else []):
@@ -36148,6 +36215,7 @@ class BackupManagerApp(App):
 
             if removed_syncs > 0:
                 self.state["syncs"] = updated_syncs
+                drop_root_sync_copies(self.state)   # (none of yours run by root any more: its copies go)
 
             keep_restic = []
             for rj in self.state.get("restic_jobs", []):
@@ -37585,7 +37653,7 @@ class BackupManagerApp(App):
                 files = [str(target_file)]
                 # root-cron syncs log to a root-owned (readable) folder of their own
                 if any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])):
-                    files.append(str(ROOT_SYNC_LOGS_DIR / target_file.name))
+                    files.append(str(ROOT_SYNC_LOGS_DIR / str(os.getuid()) / target_file.name))   # (yours only)
                 try:
                     self.file_proc = await asyncio.create_subprocess_exec(
                         "tail", "-q", "-n", "100", "-F", *files,
@@ -39343,6 +39411,7 @@ class BackupManagerApp(App):
             self.state["syncs"] = [x for x in self.state.get("syncs", []) if x is not sj]
             gone.append(sj.get("label") or sj["id"])
         if gone:
+            drop_root_sync_copies(self.state)
             self.refresh_all()
         return gone
 
@@ -39749,6 +39818,8 @@ class BackupManagerApp(App):
                 return
             self.state["syncs"] = [j for j in self.state["syncs"] if j is not job]
             save_state(self.state)
+            if job.get("trigger") == "cron-root":
+                drop_root_sync_copies(self.state)
             steps = [wipe_command(loc) for loc in targets]
             ok = self._run_terminal_steps(steps, f"🧨 Wiping {len(targets)} remote location(s) of job '{name}' "
                                                  "(the job is already removed)…")
@@ -39773,6 +39844,8 @@ class BackupManagerApp(App):
                 return
             self.state["syncs"] = [j for j in self.state["syncs"] if j is not job]
             save_state(self.state)
+            if job.get("trigger") == "cron-root":
+                drop_root_sync_copies(self.state)
             self.refresh_all()
             if self.current_view == "view-rsync":
                 self.refresh_rsync_page()
@@ -44536,6 +44609,7 @@ class BackupManagerApp(App):
                                 else:
                                     install_pre_hook("sync", keep)
                                     self.state["syncs"].remove(o)
+                                    drop_root_sync_copies(self.state)
                             else:
                                 keep.clear()
                                 keep.update(old)
@@ -44609,6 +44683,7 @@ class BackupManagerApp(App):
                     return
                 install_pre_hook("sync", keep)
                 syncs.remove(other)
+                drop_root_sync_copies(self.state)
                 save_state(self.state)
                 self.refresh_all()
                 self._result("🔀 Merged", True, plan)

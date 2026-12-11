@@ -87,7 +87,7 @@
                 files = [str(target_file)]
                 # root-cron syncs log to a root-owned (readable) folder of their own
                 if any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])):
-                    files.append(str(ROOT_SYNC_LOGS_DIR / target_file.name))
+                    files.append(str(ROOT_SYNC_LOGS_DIR / str(os.getuid()) / target_file.name))   # (yours only)
                 try:
                     self.file_proc = await asyncio.create_subprocess_exec(
                         "tail", "-q", "-n", "100", "-F", *files,

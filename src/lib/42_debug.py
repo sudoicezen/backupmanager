@@ -335,7 +335,7 @@ def sync_log_summary(job_id: str, days: int = 14) -> dict:
     out = {"last": "", "last_ok": "", "last_bad": "", "bad_detail": [], "ok_runs": 0, "bad_runs": 0, "files": 0}
     try:
         files = []
-        for d in (SYNC_LOGS_DIR, ROOT_SYNC_LOGS_DIR):   # your syncs, and root-cron ones (root-owned, readable)
+        for d in (SYNC_LOGS_DIR, ROOT_SYNC_LOGS_DIR / str(os.getuid()), ROOT_SYNC_LOGS_DIR):   # your syncs, and root-cron ones (yours: readable by you)
             files += sorted(d.glob("sync-*.log"))[-days:] if d.is_dir() else []
         files.sort(key=lambda f: f.name)
     except OSError:
@@ -1286,6 +1286,18 @@ def doctor_checks(state: dict) -> list[dict]:
         out.append({"sev": "⚠️" if pi[0] == "immutable" else "❌", "job": "This system", "kind": "all", "ref": {},
                     "action": "", "problem": pi[1], "fix": "See the README › Requirements › Compatibility"})
     out.extend(doctor_rclone_rows(state))
+    # backupmanager is made for one person per computer: root's job files are named after the job, not the user —
+    # another account here with root jobs of its own (its outbox folder) could replace one of yours of the same name
+    try:
+        others = [d.name for d in OUTBOX_BASE.iterdir() if d.name.isdigit() and int(d.name) != os.getuid()]
+    except OSError:
+        others = []
+    if others and state_has_root_jobs(state):
+        out.append({"sev": "⚠️", "job": "Everything", "problem": f"another account on this computer (uid "
+                    f"{', '.join(sorted(others))}) has jobs root runs too — backupmanager is made for one person per "
+                    "computer: a job of the same name there replaces yours", "fix": "Give your root-run jobs names "
+                    "nobody else here uses (or run them from one account only)", "kind": "all", "ref": {},
+                    "action": ""})
     try:   # encrypted disks whose header has no copy (a damaged header: the disk can't be opened at all)
         saved = {p.name.rsplit("-", 3)[0] for p in LUKS_HEADER_DIR.glob("*.img")} if LUKS_HEADER_DIR.is_dir() else set()
         for d in (list_block_devices()[0] if shutil.which("lsblk") else []):

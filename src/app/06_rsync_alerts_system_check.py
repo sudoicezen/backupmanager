@@ -99,6 +99,8 @@
                 return
             self.state["syncs"] = [j for j in self.state["syncs"] if j is not job]
             save_state(self.state)
+            if job.get("trigger") == "cron-root":
+                drop_root_sync_copies(self.state)
             steps = [wipe_command(loc) for loc in targets]
             ok = self._run_terminal_steps(steps, f"🧨 Wiping {len(targets)} remote location(s) of job '{name}' "
                                                  "(the job is already removed)…")
@@ -123,6 +125,8 @@
                 return
             self.state["syncs"] = [j for j in self.state["syncs"] if j is not job]
             save_state(self.state)
+            if job.get("trigger") == "cron-root":
+                drop_root_sync_copies(self.state)
             self.refresh_all()
             if self.current_view == "view-rsync":
                 self.refresh_rsync_page()

@@ -318,6 +318,7 @@
 
             if removed_syncs > 0:
                 self.state["syncs"] = updated_syncs
+                drop_root_sync_copies(self.state)   # (none of yours run by root any more: its copies go)
 
             keep_restic = []
             for rj in self.state.get("restic_jobs", []):

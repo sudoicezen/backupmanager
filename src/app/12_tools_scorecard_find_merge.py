@@ -1187,6 +1187,7 @@
                                 else:
                                     install_pre_hook("sync", keep)
                                     self.state["syncs"].remove(o)
+                                    drop_root_sync_copies(self.state)
                             else:
                                 keep.clear()
                                 keep.update(old)
@@ -1260,6 +1261,7 @@
                     return
                 install_pre_hook("sync", keep)
                 syncs.remove(other)
+                drop_root_sync_copies(self.state)
                 save_state(self.state)
                 self.refresh_all()
                 self._result("🔀 Merged", True, plan)

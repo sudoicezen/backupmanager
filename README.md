@@ -319,6 +319,10 @@ changes nothing.
 
 ## Requirements
 
+- **One person per computer.** backupmanager is made for a computer one person uses. The jobs root runs for you
+  (syncs scheduled as root, Backrest plans, replications, snapshot schedules) are named after the job, not after you.
+  If two accounts on the same computer each make one with the same name, the second replaces the first. The 🩺
+  Setup Doctor warns when another account here has root jobs too.
 - Linux with **systemd** (user services are used for mounts, the sync daemon and backup timers)
 - **Python 3.10+**
 - Everything else (rclone, restic, borg, kopia, zfs, btrfs-progs, inotify-tools, …) is optional
@@ -421,6 +425,9 @@ pick goes in the menu; change it any time under *🧩 Plugins › 🚀 Guided Se
   re-establishes the ones you tick; two-way jobs then rebuild their baseline, which deletes nothing.
 - ZFS rollback and Btrfs/ZFS delete actions always ask for confirmation, and rollback lists the
   newer snapshots it will destroy.
+- A ZFS replication holds the snapshot it last sent (`zfs hold`), so another job can't prune it. The app's own Roll
+  back and Destroy let go of those holds. By hand, release them first (`zfs holds <snapshot>`, then
+  `zfs release <tag> <snapshot>`), or ZFS refuses with "dataset is busy".
 - Only scan networks you own or manage.
 - SSH hardening keeps your own user and current IP allowed, refuses to disable passwords unless
   your key login works, and arms a 2-minute automatic rollback before reloading sshd.
@@ -488,6 +495,47 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.173
+
+Smaller fixes for syncs run by root, from the same review.
+
+**Root-run syncs' logs are yours only.**
+- **Before:** they were in `/var/log/backupmanager/sync`, readable by every user of the computer, and they name every
+  file copied or deleted, maybe in folders other users may not see.
+- **Now:** each user's are in a folder of their own there, which only root and that user can read.
+  - **How:** an ACL for that one user, where `setfacl` is there. Otherwise the user's own group, which may be shared
+    on some systems.
+  - **Older logs** stay where they were, but are no longer readable by everyone.
+- **Your job files are rewritten once for this** (you're asked when the app starts).
+
+**Root's copies of your logins go when root no longer needs them.** When no sync of yours is run by root any more
+(it was removed, or changed to run as you), root's copies of your rclone config, its password and the key files it
+named are removed.
+
+**Saving a root-run sync tells you when its alerts can't reach you.** Before, it said ✅ even when the 📮 outbox
+couldn't be set up, and every alert was then dropped.
+
+**Saving a root-run sync that reaches another computer over SSH explains that root uses its own SSH setup.**
+- **When:** an SSH address, or an SFTP remote with no key file or password of its own (root gets copies of those), or
+  one that runs its own ssh command.
+- **Why:** root uses `/root/.ssh`, not your key, known hosts or ssh-agent, so every run would fail until that's set
+  up. The message says how to test it.
+
+**"What this job made" shows a sync's real log folder.**
+
+**One person per computer, said plainly.** backupmanager is made for a computer one person uses.
+- **Why it matters:** the jobs root runs for you are named after the job, not after you. If two accounts each make
+  one with the same name, the second replaces the first.
+- **Why not changed:** renaming root's files per user risks a job running twice on existing installs, and isn't
+  worth that for a one-person tool.
+- **Where it's said:** in the README. The 🩺 Setup Doctor also warns when another account on this computer has root
+  jobs too.
+
+**Rolling back a replicated ZFS dataset by hand:** release the replication's hold on the newer snapshots first, or
+ZFS refuses with "dataset is busy" (holds came in 2026.12.10.172). The app's own Roll back does this itself, and the
+README's safety notes say how. `tools/root-checks.sh` now does the same before its hand rollback. Its other 32 checks
+passed on real ZFS 2.2.2 and Btrfs 6.6.3, including the new two-replications checks.
+
 ### 2026.12.10.172
 
 Data fixes from the focused review of features that hadn't run on a real system yet. Each was reviewed again before
@@ -627,25 +675,6 @@ and openSUSE Tumbleweed.
 - **Now:** a result like that still runs, so anything it saves is still saved. Only "that's no longer on the screen"
   is ignored.
 - **How it was found:** CI on Python 3.14 caught it.
-
-### 2026.12.10.168
-
-**The app still couldn't start on Python 3.10 (Ubuntu 22.04 and its family): fixed for real this time.**
-- **What 2026.12.10.167 missed:** two more lines put the f-string's own quote inside `{…}`, but only inside another
-  string, like `"Couldn't …"` within `f'…'`. Python 3.12+ reads that; 3.10 doesn't.
-- **How it was found:** a real Ubuntu 22.04 machine (a throw-away VM) running the app, not just a check.
-- **Guard:** the test that looks for these now also catches that case, and it checks `tools/` too. CI still compiles on
-  3.10.
-- **No change to what the app does:** the ZFS scrub schedule's command and the VM-restore script come out exactly as
-  before.
-
-**A saved Backrest plan without a folder list no longer stops the app from starting.** Before, it crashed while
-filling the Backrest table.
-
-**tools/distro-checks.sh (for development):** Debian's cloud images and the newer x86-64-v2 distros (Rocky 9,
-openSUSE Tumbleweed) now really run their checks.
-- **Debian:** its trimmed cloud kernel couldn't read the virtual CD with the setup. It now comes as a disk.
-- **Rocky 9 and openSUSE Tumbleweed:** the VM gets the host's CPU type.
 <!-- recent-changes:end -->
 
 ## License

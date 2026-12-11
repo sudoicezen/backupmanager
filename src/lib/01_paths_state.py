@@ -54,7 +54,8 @@ def excl_text(items) -> str:
 # Format 10 (2026.12.10.172): replications hold their own base (two of one dataset), VM snapshot-mode fixes (paths
 # with spaces, failed merges said), *.bm-backup overlays left out of backups, Backrest plans thin by their plan tag,
 # Kopia connections named after their repository.
-SETTINGS_FORMAT = 10
+# Format 11 (2026.12.10.173): root-run syncs' logs in a folder only their user can read.
+SETTINGS_FORMAT = 11
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

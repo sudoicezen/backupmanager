@@ -139,6 +139,18 @@ fi
 
 umask 022
 mkdir -p "$LOG_DIR" "$LOCK_DIR" "$BISYNC_STATE_DIR"
+# (run by root: its logs name every file it copied or deleted, maybe in folders other users may not see — a folder of
+# this user's own: root's, readable by this user's group only; new logs take that group)
+if [[ "@@ROOT_RUN@@" == 1 && $EUID -eq 0 ]]; then
+    if command -v setfacl >/dev/null 2>&1 && chown 0:0 "$LOG_DIR" && chmod 0750 "$LOG_DIR" && \
+            setfacl -m "u:@@OWNER_UID@@:rx" -m "d:u:@@OWNER_UID@@:r" "$LOG_DIR" 2>/dev/null; then
+        :   # (root's, plus read for this one user — not a whole group several accounts may share)
+    else
+        chown "0:@@OWNER_GID@@" "$LOG_DIR" 2>/dev/null && chmod 2750 "$LOG_DIR" 2>/dev/null
+    fi
+    # (logs from before 2026.12.10.173, every user's mixed in one folder: no longer readable by everyone)
+    find "${LOG_DIR%/*}" -maxdepth 1 -type f -name 'sync-*.log' -perm /044 -exec chmod 600 {} + 2>/dev/null
+fi
 
 ROOT_RUN=@@ROOT_RUN@@   # 1 = run by root's cron: its logs / status / locks live in root-owned folders
 give_back() {
@@ -194,6 +206,7 @@ log_msg() {
     lock_file "$LOCK_DIR/main_log.lock"
     (
         flock -x 201
+        umask 027   # (the log: never readable by every user)
         echo "$(date): [$JOB_ID] $1" >> "$F"
     ) 201>>"$LOCK_DIR/main_log.lock"
     give_back "$F"
@@ -205,6 +218,7 @@ append_log_file() {
     lock_file "$LOCK_DIR/main_log.lock"
     (
         flock -x 201
+        umask 027
         cat "$1" >> "$F"
     ) 201>>"$LOCK_DIR/main_log.lock"
     give_back "$F"
@@ -1202,10 +1216,11 @@ def install_root_rclone_config() -> tuple[bool, str]:
 
 def sync_run_dirs(job: dict) -> dict[str, Path]:
     """Where a sync's script keeps its logs, status, locks and two-way state. Root-cron syncs use root-owned folders
-    (readable by everyone, writable by root only): root writing into folders your user owns could be tricked into
+    (writable by root only; their logs readable by you only): root writing into folders your user owns could be tricked into
     overwriting any file on the system."""
     if job.get("trigger") == "cron-root":
-        return {"log": ROOT_SYNC_LOGS_DIR, "lock": Path("/run/backupmanager-sync-locks"),
+        # (logs: a folder per user — root's, readable by that user only; status files stay readable to all)
+        return {"log": ROOT_SYNC_LOGS_DIR / str(os.getuid()), "lock": Path("/run/backupmanager-sync-locks"),
                 "status": ROOT_SYNC_STATE_DIR / "status", "bisync": ROOT_SYNC_STATE_DIR / "bisync"}
     return {"log": SYNC_LOGS_DIR, "lock": SYNC_LOCK_DIR, "status": SYNC_STATUS_DIR, "bisync": BISYNC_STATE_DIR}
 
@@ -1707,6 +1722,29 @@ def teardown_sync_job(job: dict, keep_trigger: str | None = None, keep_script: P
     return notes
 
 
+def _root_sftp_needs_agent(places: list[str]) -> bool:
+    """An SFTP remote root can't log in with: no key file, key or password of its own (root gets copies of those) —
+    so only your ssh-agent — or one that runs its own ssh command (it reads root's /root/.ssh)."""
+    dump = rclone_config_dump()
+    for p in places:
+        if not is_rclone_remote(p):
+            continue
+        r = dump.get(p.split(":", 1)[0]) or {}
+        if r.get("type") == "sftp" and (r.get("ssh") or not any(r.get(k) for k in ("key_file", "key_pem", "pass"))):
+            return True
+    return False
+
+
+def drop_root_sync_copies(state: dict) -> None:
+    """No sync of yours is run by root any more: root's copies of your rclone config, its password and the key files
+    it named go too (they hold your logins)."""
+    if any(j.get("trigger") == "cron-root" for j in state.get("syncs", [])):
+        return
+    subprocess.run(["sudo", "-n", "rm", "-f", "--", str(ROOT_RCLONE_CONFIG), str(ROOT_RCLONE_PASS)], capture_output=True)
+    subprocess.run(["sudo", "-n", "find", str(ROOT_SYNC_STATE_DIR), "-maxdepth", "1", "-type", "f", "-name",
+                    f"rclone-{os.getuid()}-*", "-delete"], capture_output=True)
+
+
 def root_teardown_failed(notes: list[str]) -> bool:
     """Did taking a root-scheduled sync down fail (so root may keep running it)? Then it stays listed."""
     return any(n.startswith("❌") for n in notes)
@@ -1739,7 +1777,9 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
                 if job.get("tool") != "rsync":
                     install_root_rclone_config()
                 copy_pins_for_root([job["source"], *sync_dests(job)])
-                install_outbox()
+                ok_o, err_o = install_outbox()
+                if not ok_o:
+                    notes.append(f"⚠️ its alerts can't reach you yet (📮 outbox: {err_o})")
                 ok_w, err_w = _sudo_install_bytes(content.encode(), script, 0o755)
                 if not ok_w:
                     raise OSError(err_w)
@@ -1748,6 +1788,8 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
             job["script_path"] = str(script)
         except Exception as e:  # noqa: BLE001
             notes.append(f"⚠️ its script couldn't be written ({e}) — save the job again before ▶ Sync now")
+        if old and old.get("trigger") == "cron-root" and job.get("trigger") != "cron-root":
+            drop_root_sync_copies(state)
         return True, "; ".join(["⏸ paused — it runs only when you start it (▶ Resume brings its trigger back)"] + notes)
     try:
         ensure_job_crumbs("sync", job)   # 🧭 so a moved source / destination can be found again
@@ -1792,7 +1834,16 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
             notes.append("root uses its own copy of your rclone config — after changing a remote, save this job "
                          "again to copy it over")
         copy_pins_for_root([job["source"], *sync_dests(job)])   # root keeps its own .sync marker records
-        install_outbox()   # its messages are sent on by your backupmanager (📮 outbox)
+        places = [job["source"], *sync_dests(job)]
+        if any(is_ssh_location(p) for p in places) or _root_sftp_needs_agent(places):
+            # (root's ssh reads /root/.ssh — your key, known hosts and ssh-agent aren't there: every run would fail)
+            notes.append("⚠️ root reaches the other computer with ITS OWN SSH setup (/root/.ssh — not your key, known "
+                         "hosts or ssh-agent). Test it once: sudo ssh <that computer> — or give the remote a key_file "
+                         "root can read")
+        ok_o, err_o = install_outbox()   # its messages are sent on by your backupmanager (📮 outbox)
+        if not ok_o:   # (saved anyway — the job itself works — but its alerts couldn't reach you: said)
+            notes.append(f"⚠️ its alerts can't reach you yet (📮 outbox: {err_o}) — save it again, or run 🩺 Setup "
+                         "Doctor")
         ok, err = _sudo_install_bytes(content.encode(), script, 0o755)
         if not ok:
             return False, f"Couldn't install {script} as root: {err}"
@@ -1849,6 +1900,8 @@ WantedBy=default.target
         notes.insert(0, f"{'root' if trigger == 'cron-root' else 'user'} cron: {expr}")
     else:
         notes.insert(0, "manual (Sync Now)")
+    if old and old.get("trigger") == "cron-root" and trigger != "cron-root":   # (no longer run by root)
+        drop_root_sync_copies(state)
     return True, f"{script.name} — " + "; ".join(notes)
 
 

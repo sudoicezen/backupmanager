@@ -7572,3 +7572,48 @@ def test_172_second_review_fixes():
             "pre_steps": [{"type": "vm", "vm": "web", "mode": "snapshot"}]}
     assert "--exclude '*.bm-backup'" in BM.br_script(plan)
     assert "*.bm-backup" not in BM.br_script(dict(plan, pre_steps=[]))
+
+
+def test_root_sync_smaller_fixes_173(monkeypatch, tmp_path):
+    """Root-run syncs: logs in a folder of your own that only you (and root) can read; root's copies of your rclone
+    config / password / keys go when no sync of yours is run by root any more (2026.12.10.173)."""
+    job = {"id": "j9", "source": str(tmp_path), "dest": "nas:x", "mode": "oneway", "trigger": "cron-root", "interval": 15}
+    assert BM.sync_run_dirs(job)["log"] == BM.ROOT_SYNC_LOGS_DIR / str(BM.os.getuid())
+    script = BM.render_sync_script({"syncs": [job]}, job)
+    assert 'chmod 2750 "$LOG_DIR"' in script and script.count("umask 027") == 2
+    import subprocess
+    assert subprocess.run(["bash", "-n"], input=script, text=True).returncode == 0
+    ran = []
+    real_run = BM.subprocess.run
+    monkeypatch.setattr(BM.subprocess, "run", lambda argv, *a, **k: ran.append(list(argv)) or real_run(
+        ["true"], **{x: y for x, y in k.items() if x in ("capture_output", "text")}))
+    BM.drop_root_sync_copies({"syncs": [job]})            # still one run by root: nothing goes
+    assert not ran
+    BM.drop_root_sync_copies({"syncs": [dict(job, trigger="cron-user")]})
+    flat = " ".join(" ".join(a) for a in ran)
+    assert str(BM.ROOT_RCLONE_CONFIG) in flat and str(BM.ROOT_RCLONE_PASS) in flat and f"rclone-{BM.os.getuid()}-*" in flat
+
+
+def test_root_sftp_warning_only_where_true(monkeypatch):
+    """The 'root uses its own SSH setup' note: for an SFTP remote only when root has nothing to log in with (no key
+    file / key / password of its own — root gets copies of those) or it runs its own ssh command (2026.12.10.173)."""
+    monkeypatch.setattr(BM, "rclone_config_dump", lambda: {"withkey": {"type": "sftp", "key_file": "~/.ssh/id"},
+                                                           "agent": {"type": "sftp", "host": "nas"},
+                                                           "own": {"type": "sftp", "key_file": "/k", "ssh": "ssh nas"},
+                                                           "s3": {"type": "s3"}})
+    assert not BM._root_sftp_needs_agent(["/srv/x", "withkey:docs", "s3:b/x"])
+    assert BM._root_sftp_needs_agent(["agent:docs"]) and BM._root_sftp_needs_agent(["own:docs"])
+
+
+def test_doctor_warns_about_another_accounts_root_jobs(monkeypatch, tmp_path):
+    """One person per computer: the Doctor says so when another account here has root jobs too (an outbox folder
+    of its own) and you have some (2026.12.10.173)."""
+    ob = tmp_path / "outbox"
+    (ob / str(BM.os.getuid())).mkdir(parents=True)
+    monkeypatch.setattr(BM, "OUTBOX_BASE", ob)
+    st = {"replications": [{"name": "r"}], "syncs": [], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}
+    rows = BM.doctor_checks(st)
+    assert not any("another account" in r["problem"] for r in rows)
+    (ob / "4242").mkdir()
+    rows = BM.doctor_checks(st)
+    assert any("another account" in r["problem"] and "4242" in r["problem"] for r in rows)

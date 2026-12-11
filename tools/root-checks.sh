@@ -71,6 +71,11 @@ if command -v zpool >/dev/null 2>&1; then
         note "the copy has $N replication snapshot(s)"
         # 2. a rollback here: the script must refuse with the exact advice — never remove the copy
         FIRST=$(zfs list -H -t snapshot -o name -s creation -d 1 "$P1/data" | grep bmrep- | head -n 1)
+        # (by hand, as the changelog says: the replication's hold on a newer snapshot is let go first — or ZFS
+        # refuses with "dataset is busy"; the app's own Roll back does this itself)
+        for s in $(zfs list -H -t snapshot -o name -d 1 "$P1/data" | grep "@bmrep-"); do
+            [ "$s" = "$FIRST" ] || for t in $(zfs holds -H "$s" | cut -f2 | grep '^bmrep-job-'); do zfs release "$t" "$s"; done
+        done
         zfs rollback -r "$FIRST" && note "rolled $P1/data back to ${FIRST#*@} (newer snapshots there are gone)"
         sleep 1; bash "$WORK/rep.sh" > "$WORK/r4.log" 2>&1
         if grep -q "newer than this side" "$WORK/r4.log"; then

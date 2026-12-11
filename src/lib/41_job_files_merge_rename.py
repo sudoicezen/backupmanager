@@ -96,7 +96,8 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
                 if job["id"] in l or (i and CRON_MARK + job["id"] in lines[i - 1]):
                     cron.append(("root: " if root else "") + l)
         run = [("sudo " if trig == "cron-root" else "") + f"bash {shlex.quote(str(script))}"]
-        logs = f"{SCRIPTS_DIR / 'logs'}   ·   journalctl --user -u {sync_unit_name(job)}"
+        logs = str(sync_run_dirs(job)["log"]) + (f"   ·   journalctl --user -u {sync_unit_name(job)}"
+                                                  if job.get("trigger") == "realtime" else "")
     elif kind == "mount":
         svc = job.get("unit_name") or f"rclone-mount-{job['name']}.service"
         system = job.get("scope") == "system"

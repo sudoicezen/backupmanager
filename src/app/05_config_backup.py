@@ -1092,6 +1092,7 @@
             self.state["syncs"] = [x for x in self.state.get("syncs", []) if x is not sj]
             gone.append(sj.get("label") or sj["id"])
         if gone:
+            drop_root_sync_copies(self.state)
             self.refresh_all()
         return gone
 

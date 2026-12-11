@@ -4,6 +4,47 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.173
+
+Smaller fixes for syncs run by root, from the same review.
+
+**Root-run syncs' logs are yours only.**
+- **Before:** they were in `/var/log/backupmanager/sync`, readable by every user of the computer, and they name every
+  file copied or deleted, maybe in folders other users may not see.
+- **Now:** each user's are in a folder of their own there, which only root and that user can read.
+  - **How:** an ACL for that one user, where `setfacl` is there. Otherwise the user's own group, which may be shared
+    on some systems.
+  - **Older logs** stay where they were, but are no longer readable by everyone.
+- **Your job files are rewritten once for this** (you're asked when the app starts).
+
+**Root's copies of your logins go when root no longer needs them.** When no sync of yours is run by root any more
+(it was removed, or changed to run as you), root's copies of your rclone config, its password and the key files it
+named are removed.
+
+**Saving a root-run sync tells you when its alerts can't reach you.** Before, it said ✅ even when the 📮 outbox
+couldn't be set up, and every alert was then dropped.
+
+**Saving a root-run sync that reaches another computer over SSH explains that root uses its own SSH setup.**
+- **When:** an SSH address, or an SFTP remote with no key file or password of its own (root gets copies of those), or
+  one that runs its own ssh command.
+- **Why:** root uses `/root/.ssh`, not your key, known hosts or ssh-agent, so every run would fail until that's set
+  up. The message says how to test it.
+
+**"What this job made" shows a sync's real log folder.**
+
+**One person per computer, said plainly.** backupmanager is made for a computer one person uses.
+- **Why it matters:** the jobs root runs for you are named after the job, not after you. If two accounts each make
+  one with the same name, the second replaces the first.
+- **Why not changed:** renaming root's files per user risks a job running twice on existing installs, and isn't
+  worth that for a one-person tool.
+- **Where it's said:** in the README. The 🩺 Setup Doctor also warns when another account on this computer has root
+  jobs too.
+
+**Rolling back a replicated ZFS dataset by hand:** release the replication's hold on the newer snapshots first, or
+ZFS refuses with "dataset is busy" (holds came in 2026.12.10.172). The app's own Roll back does this itself, and the
+README's safety notes say how. `tools/root-checks.sh` now does the same before its hand rollback. Its other 32 checks
+passed on real ZFS 2.2.2 and Btrfs 6.6.3, including the new two-replications checks.
+
 ### 2026.12.10.172
 
 Data fixes from the focused review of features that hadn't run on a real system yet. Each was reviewed again before

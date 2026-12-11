@@ -4,6 +4,44 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.174
+
+Making the checks catch what the last review round found by hand: the generated scripts now run for real in CI.
+
+**The job scripts run for real on every change.**
+- **The problem:** almost every serious bug the review found was in code that had never run against the real tools,
+  because the tests mostly checked what the scripts say.
+- **Every engine:** a new set of tests runs each engine's generated job script for real (restic, borg, tar, Kopia),
+  backs up twice, restores, and compares with the original. A sync job's script mirrors with real rclone, deletions
+  included.
+- **New on GitHub:** a `real-tools` step on every push runs those tests with all the tools installed. Kopia comes
+  from its own release, checked against its checksums. The same step also runs the root checks
+  (`tools/root-checks.sh`) on throw-away ZFS pools and Btrfs filesystems made from files.
+- **A failed root check now fails the run.**
+
+**A changed job script can't slip out without reaching existing jobs.** Existing jobs only get new scripts through
+the one-time rewrite that a higher settings format asks for. A new test notices when what this version writes has
+changed but the format hasn't (the review had caught that twice). It already caught this release's change, so the
+format is 12, and **your job files are rewritten once**.
+
+**Taking a sync job away has one way now.** Removing, wiping, merging and removing the remote it uses all go through
+the same steps. A root-run sync whose schedule couldn't be taken down stays listed everywhere, and root's copies of
+your logins go when none of your syncs is run by root. Before, each page did it its own way, and some missed a step.
+
+**Tests can't run `sudo`, `systemctl`, `systemd-run` or `crontab` for real any more**, however they start them.
+On GitHub's runners sudo needs no password, and the others would have reached the real session and crontab of
+whoever runs the tests.
+
+**Smaller fixes from the review:**
+- **The 🩺 Setup Doctor** says when alerts from root-run jobs can't reach you (the 📮 outbox isn't running).
+  Rewrite All Job Files sets it up again.
+- **A root-run sync** uses the very rclone whose version was checked when it was saved.
+- **Saving a root-run sync to Box or Jottacloud** warns that root's copy of the login and yours can make each other
+  invalid.
+- **VM snapshot mode:**
+  - a snapshot that libvirt finishes after virsh gave up is looked for, for up to 30 seconds, and merged back;
+  - asking the guest agent times out after 30 seconds.
+
 ### 2026.12.10.173
 
 Smaller fixes for syncs run by root, from the same review.

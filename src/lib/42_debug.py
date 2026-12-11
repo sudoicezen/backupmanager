@@ -1286,6 +1286,14 @@ def doctor_checks(state: dict) -> list[dict]:
         out.append({"sev": "⚠️" if pi[0] == "immutable" else "❌", "job": "This system", "kind": "all", "ref": {},
                     "action": "", "problem": pi[1], "fix": "See the README › Requirements › Compatibility"})
     out.extend(doctor_rclone_rows(state))
+    # the 📮 outbox carries every alert from a job root runs: when its watcher isn't running they never reach you (a
+    # job saved while it couldn't be set up said so once; this says it until it's fixed)
+    if state_has_root_jobs(state) and not DEMO:
+        ob = f"{OUTBOX_UNIT}-{os.getuid()}.path"
+        if _run_quiet(["systemctl", "is-active", ob], timeout=10)[1].strip() != "active":
+            out.append({"sev": "⚠️", "job": "Everything", "problem": f"alerts from the jobs root runs can't reach you — "
+                        f"the 📮 outbox ({ob}) isn't running", "fix": "Rewrite All Job Files (sets it up again; needs "
+                        "sudo)", "kind": "all", "ref": {}, "action": "rewrite-all"})
     # backupmanager is made for one person per computer: root's job files are named after the job, not the user —
     # another account here with root jobs of its own (its outbox folder) could replace one of yours of the same name
     try:

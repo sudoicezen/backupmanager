@@ -55,7 +55,9 @@ def excl_text(items) -> str:
 # with spaces, failed merges said), *.bm-backup overlays left out of backups, Backrest plans thin by their plan tag,
 # Kopia connections named after their repository.
 # Format 11 (2026.12.10.173): root-run syncs' logs in a folder only their user can read.
-SETTINGS_FORMAT = 11
+# Format 12 (2026.12.10.174): root-run syncs find the rclone that was checked first; VM snapshot steps wait for a
+# late snapshot and time out the guest-agent question.
+SETTINGS_FORMAT = 12
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

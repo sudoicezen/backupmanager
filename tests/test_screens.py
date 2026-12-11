@@ -7617,3 +7617,38 @@ def test_doctor_warns_about_another_accounts_root_jobs(monkeypatch, tmp_path):
     (ob / "4242").mkdir()
     rows = BM.doctor_checks(st)
     assert any("another account" in r["problem"] and "4242" in r["problem"] for r in rows)
+
+
+def test_one_way_to_take_a_sync_job_down(monkeypatch):
+    """Every page takes a sync job away through take_down_sync_job — root's schedule that couldn't be taken down
+    keeps it listed everywhere (before, each page did it its own way, and some missed it). 2026.12.10.174."""
+    src = BM.Path(__file__).resolve().parents[1] / "src" / "app"
+    direct = [p.name for p in src.glob("*.py") if "remove_sync_job(" in p.read_text().replace("_confirm_remove_sync_job(", "")]
+    assert not direct, f"call take_down_sync_job, not remove_sync_job: {direct}"
+    job = {"id": "j", "trigger": "cron-root"}
+    st = {"syncs": [job]}
+    monkeypatch.setattr(BM, "remove_sync_job", lambda j: ["❌ couldn't edit root's crontab: x"])
+    monkeypatch.setattr(BM, "drop_root_sync_copies", lambda s: (_ for _ in ()).throw(AssertionError("dropped")))
+    ok, notes = BM.take_down_sync_job(st, job)
+    assert not ok and st["syncs"] == [job]                   # still run by root: still listed, nothing else changed
+    dropped = []
+    monkeypatch.setattr(BM, "remove_sync_job", lambda j: ["removed root cron entry"])
+    monkeypatch.setattr(BM, "drop_root_sync_copies", lambda s: dropped.append(1))
+    ok, notes = BM.take_down_sync_job(st, job)
+    assert ok and st["syncs"] == [] and dropped == [1]
+
+
+def test_tests_never_run_sudo_or_systemctl_for_real():
+    """conftest.py: sudo / systemctl / systemd-run / crontab are swapped for a failing stand-in however a test
+    starts them — on GitHub's runners sudo needs no password (2026.12.10.174)."""
+    import subprocess
+    for how in (lambda: subprocess.run(["sudo", "-n", "true"], capture_output=True, text=True),
+                lambda: subprocess.run("sudo -n true", shell=True, capture_output=True, text=True),
+                lambda: subprocess.run("echo x && systemctl --user daemon-reload", shell=True, capture_output=True,
+                                       text=True),
+                lambda: subprocess.run(["crontab", "-l"], capture_output=True, text=True)):
+        r = how()
+        assert r.returncode != 0 and "disabled in tests" in r.stderr, r
+    p = subprocess.Popen(["systemd-run", "--user", "true"], stderr=subprocess.PIPE, text=True)
+    assert p.wait() != 0 and "disabled in tests" in p.stderr.read()
+    assert subprocess.run(["bash", "-c", "echo ok"], capture_output=True, text=True).stdout == "ok\n"   # others run

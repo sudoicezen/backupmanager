@@ -524,7 +524,7 @@ def vm_step_bash(st: dict) -> list[str]:
               f'DISK --active --shallow --pivot (the Virtual machines page shows its disks)"; FAIL=1',
               "    else",
               # (asked through domfsinfo — it needs the guest agent; a raw agent command would mark the VM "tainted")
-              f'    AG=""; {V} domfsinfo {q(vm)} >/dev/null 2>&1 && AG=--quiesce',
+              f'    AG=""; timeout 30 {V} domfsinfo {q(vm)} >/dev/null 2>&1 && AG=--quiesce',
               # (a guest agent that answers a ping can still fail to freeze — then without it: crash-consistent,
               # said in the log; never left frozen, never hanging)
               f"    if timeout 300 {V} snapshot-create-as {q(vm)} bm-backup --disk-only --atomic --no-metadata $AG >/dev/null"
@@ -541,6 +541,8 @@ def vm_step_bash(st: dict) -> list[str]:
               f"echo \"    a leftover snapshot file is in the way: $_o — {_bash_dq(vm)} doesn't use it (it runs on "
               f"its own disks); move it away, then run again\"; done < <({V} domblklist {q(vm)} --details 2>/dev/null | tail -n +3)",
               # (a snapshot that finished after its timeout — libvirt carries on without virsh: merged back at the end too)
+              # (libvirt may still be finishing one that virsh's timeout gave up on: looked for, for up to 30 s)
+              f"        for _i in 1 2 3 4 5 6 7 8 9 10; do {V} domblklist {q(vm)} 2>/dev/null | grep -q '\\.bm-backup$' && break; sleep 3; done",
               f"        if {V} domblklist {q(vm)} 2>/dev/null | grep -q '\\.bm-backup$'; then",
               f"            printf '%s\\n' \"-c bash bash $VMC \"{q(q(uri) + ' ' + q(vm))} >> \"$RESUME\"",
               '            echo "    (its snapshot was made after all, late: merged back when this run ends)"',

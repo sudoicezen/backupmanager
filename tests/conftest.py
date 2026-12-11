@@ -87,8 +87,9 @@ def bm(monkeypatch):
         c = cmd if isinstance(cmd, list) else [str(cmd)]
         note_argv(c)
         first = os.path.basename(str(c[0])) if c else ""
+        # (systemctl too: `systemctl --user` would talk to the real session of whoever runs the tests)
         if first in ("sudo", "ssh", "scp", "rclone", "parted", "wipefs", "dd", "mkfs.ext4", "zpool", "ufw",
-                     "iptables", "cryptsetup", "blkdiscard", "docker", "podman"):
+                     "iptables", "cryptsetup", "blkdiscard", "docker", "podman", "systemctl"):
             return mod.subprocess.CompletedProcess(c, 1, "", "disabled in tests")
         k.setdefault("timeout", 20)
         try:
@@ -117,6 +118,7 @@ def pytest_terminal_summary(terminalreporter):
 # Secrets in tests carry this mark. Whatever a test does, no command it starts may have one on its command line
 # (`ps` shows it to every user, sudo writes it to its log), and none may reach the activity log.
 SECRET_MARK = "bmS3cr3tMark"
+BLOCKED = {"sudo", "systemctl", "systemd-run", "crontab"}
 
 
 @pytest.fixture(autouse=True)
@@ -130,6 +132,17 @@ def _no_secret_leaves_by_argv_or_log(monkeypatch):
         flat = " ".join(map(str, args)) if isinstance(args, (list, tuple)) else str(args)
         if SECRET_MARK in flat:
             leaked.append(flat[:300])
+        # sudo, systemctl, systemd-run and crontab never run for real, whichever way a test starts them (run, Popen,
+        # check_output, a shell string): on GitHub's runners sudo needs no password — a test reaching an app function
+        # that runs `sudo -n …` would really do it as root there; systemctl --user / systemd-run --user and crontab
+        # would reach the real session and crontab of whoever runs the tests. (A test that fakes subprocess.run
+        # itself still can.)
+        words = flat.replace(";", " ").replace("&&", " ").replace("|", " ").split()
+        first = os.path.basename(words[0]) if words else ""
+        if first in BLOCKED or (k.get("shell") and any(os.path.basename(w) in BLOCKED for w in words)):
+            args = ["sh", "-c", f"echo '{first or 'that'} is disabled in tests' >&2; exit 1"]
+            k.pop("shell", None)
+            k.pop("executable", None)
         return orig(self, args, *a, **k)
     monkeypatch.setattr(subprocess.Popen, "__init__", init)
     yield leaked

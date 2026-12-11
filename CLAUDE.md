@@ -81,6 +81,11 @@ to run or restore their backups.
   `normalize_sync_jobs`, `migrate_legacy_sync_setup` + `fix_mount_unit_names` (the old single sync service: rewriting
   alone would leave it running next to the per-job ones — double syncs), the plugin migration, `_migrate_hardening_opts`.
 - A future change that needs old files put right → raise `SETTINGS_FORMAT`; the same check rewrites the job files.
+- `tests/test_job_fingerprint.py` enforces it: `tools/job-fingerprint.py` renders the job files for a fixed sample
+  setup; when they change and the format didn't, the test fails. Raise the format (or say in the changelog why existing
+  jobs don't need it), then `python3 tools/job-fingerprint.py --write`.
+- `tests/test_real_runs.py` runs each engine's generated script for real (backup, restore, compare); CI's `real-tools`
+  job also runs `tools/root-checks.sh` (throw-away ZFS pools / Btrfs from files) on every push.
 
 ## Rules the owner set (keep them)
 

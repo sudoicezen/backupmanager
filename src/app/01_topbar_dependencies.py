@@ -291,34 +291,20 @@
                 self.state["mounts"] = keep_mounts
                 run_systemctl_user("daemon-reload")
 
-            updated_syncs = []
-            for s in self.state.get("syncs", []):
-                if _spec_uses_remote(s.get("source", ""), prefix):
-                    if root_teardown_failed(remove_sync_job(s)):   # (root still runs it: stays listed, said)
-                        updated_syncs.append(s)
-                        root_kept.append(s.get("label") or s["id"])
-                        continue
-                    removed_syncs += 1
-                    continue
+            for s in list(self.state.get("syncs", [])):
                 dest_parts = sync_dests(s)
                 remaining_dests = [d for d in dest_parts if not _spec_uses_remote(d, prefix)]
-                if len(remaining_dests) < len(dest_parts):
-                    removed_syncs += 1
-                    if remaining_dests:
-                        old = dict(s)
-                        s["dest"] = ",".join(remaining_dests)
-                        apply_sync_job(self.state, s, old)
-                        updated_syncs.append(s)
-                    elif root_teardown_failed(remove_sync_job(s)):   # (root still runs it: stays listed, said)
-                        updated_syncs.append(s)
-                        removed_syncs -= 1
+                whole = _spec_uses_remote(s.get("source", ""), prefix) or (dest_parts and not remaining_dests)
+                if whole:   # (taken away the one way syncs are: root still running it → stays listed, said)
+                    if take_down_sync_job(self.state, s)[0]:
+                        removed_syncs += 1
+                    else:
                         root_kept.append(s.get("label") or s["id"])
-                else:
-                    updated_syncs.append(s)
-
-            if removed_syncs > 0:
-                self.state["syncs"] = updated_syncs
-                drop_root_sync_copies(self.state)   # (none of yours run by root any more: its copies go)
+                elif len(remaining_dests) < len(dest_parts):   # (only some destinations used it: the rest stay)
+                    old = dict(s)
+                    s["dest"] = ",".join(remaining_dests)
+                    apply_sync_job(self.state, s, old)
+                    removed_syncs += 1
 
             keep_restic = []
             for rj in self.state.get("restic_jobs", []):

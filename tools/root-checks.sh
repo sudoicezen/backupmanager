@@ -218,3 +218,4 @@ else
 fi
 
 echo; echo "=== $PASS passed, $FAIL failed — everything made for the checks is removed now ==="
+exit $(( FAIL > 0 ))   # (CI: a failed check fails the run)

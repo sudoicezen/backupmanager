@@ -92,15 +92,12 @@
             if job.get("trigger") == "cron-root" and not self._prime_sudo():
                 self.set_status("Removing a root-scheduled job needs sudo; nothing was changed.")
                 return
-            notes = remove_sync_job(job)
-            if root_teardown_failed(notes):   # (root would keep running it: kept listed, nothing wiped)
+            ok_t, notes = take_down_sync_job(self.state, job)
+            if not ok_t:   # (root would keep running it: kept listed, nothing wiped)
                 self._result(f"Remove job '{name}'", False, "Root's schedule for it couldn't be taken down, so it "
                              "stays listed and nothing was wiped:\n" + "\n".join(notes))
                 return
-            self.state["syncs"] = [j for j in self.state["syncs"] if j is not job]
             save_state(self.state)
-            if job.get("trigger") == "cron-root":
-                drop_root_sync_copies(self.state)
             steps = [wipe_command(loc) for loc in targets]
             ok = self._run_terminal_steps(steps, f"🧨 Wiping {len(targets)} remote location(s) of job '{name}' "
                                                  "(the job is already removed)…")
@@ -118,15 +115,12 @@
             if job.get("trigger") == "cron-root" and not self._prime_sudo():
                 self.set_status("Removing a root-scheduled job needs sudo.")
                 return
-            notes = remove_sync_job(job)
-            if root_teardown_failed(notes):   # (root would keep running it: kept listed, to try again)
+            ok_t, notes = take_down_sync_job(self.state, job)
+            if not ok_t:   # (root would keep running it: kept listed, to try again)
                 self._result(f"Remove sync job {job['id']}", False, "Root's schedule for it couldn't be taken "
                              "down, so it stays listed — try again:\n" + "\n".join(notes))
                 return
-            self.state["syncs"] = [j for j in self.state["syncs"] if j is not job]
             save_state(self.state)
-            if job.get("trigger") == "cron-root":
-                drop_root_sync_copies(self.state)
             self.refresh_all()
             if self.current_view == "view-rsync":
                 self.refresh_rsync_page()

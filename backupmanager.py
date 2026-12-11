@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.173"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.174"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -557,7 +557,9 @@ def excl_text(items) -> str:
 # with spaces, failed merges said), *.bm-backup overlays left out of backups, Backrest plans thin by their plan tag,
 # Kopia connections named after their repository.
 # Format 11 (2026.12.10.173): root-run syncs' logs in a folder only their user can read.
-SETTINGS_FORMAT = 11
+# Format 12 (2026.12.10.174): root-run syncs find the rclone that was checked first; VM snapshot steps wait for a
+# late snapshot and time out the guest-agent question.
+SETTINGS_FORMAT = 12
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -9460,12 +9462,22 @@ def _sync_dest_is_drive(job: dict) -> bool:
         return False
 
 
+def root_rclone_bin() -> str | None:
+    """The rclone a root-run sync uses: yours when it's in a folder only root can change, else the system's first one
+    (/usr/local/bin, /usr/bin, /bin). Saving the job checks this one's version — and the script finds this one first."""
+    rb = shutil.which("rclone")
+    if rb and root_safe_dir(str(Path(rb).parent)):
+        return rb
+    return next((str(Path(d, "rclone")) for d in ("/usr/local/bin", "/usr/bin", "/bin")
+                 if Path(d, "rclone").exists() and root_safe_dir(d)), None)
+
+
 def render_sync_script(state: dict, job: dict) -> str:
     root = job.get("trigger") == "cron-root"
-    rclone_bin = shutil.which("rclone")
+    rclone_bin = root_rclone_bin() if root else shutil.which("rclone")
     tool_dirs = [str(Path(b).parent) for b in (rclone_bin, shutil.which("inotifywait"), shutil.which("flock")) if b]
     if job.get("trigger") == "cron-root":
-        tool_dirs = [d for d in tool_dirs if root_safe_dir(d)]
+        tool_dirs = [d for d in tool_dirs if root_safe_dir(d)]   # (rclone's folder first: the one that was checked)
     extra_path = ":".join(dict.fromkeys(tool_dirs))
     vals = {
         "JOB_ID": job["id"],
@@ -9713,6 +9725,14 @@ def _root_sftp_needs_agent(places: list[str]) -> bool:
     return False
 
 
+def _root_rotating_logins(places: list[str]) -> list[str]:
+    """Remotes whose login renews itself with a one-time refresh token (Box, Jottacloud): two copies of it (yours and
+    root's) can make each other's invalid."""
+    dump = rclone_config_dump()
+    names = {p.split(":", 1)[0] for p in places if is_rclone_remote(p)}
+    return sorted(n + ":" for n in names if (dump.get(n) or {}).get("type") in ("box", "jottacloud"))
+
+
 def drop_root_sync_copies(state: dict) -> None:
     """No sync of yours is run by root any more: root's copies of your rclone config, its password and the key files
     it named go too (they hold your logins)."""
@@ -9721,6 +9741,20 @@ def drop_root_sync_copies(state: dict) -> None:
     subprocess.run(["sudo", "-n", "rm", "-f", "--", str(ROOT_RCLONE_CONFIG), str(ROOT_RCLONE_PASS)], capture_output=True)
     subprocess.run(["sudo", "-n", "find", str(ROOT_SYNC_STATE_DIR), "-maxdepth", "1", "-type", "f", "-name",
                     f"rclone-{os.getuid()}-*", "-delete"], capture_output=True)
+
+
+def take_down_sync_job(state: dict, job: dict) -> tuple[bool, list[str]]:
+    """The one way a sync job is taken away (remove, merge, a remote removed…): its trigger, cron lines and script go,
+    a copy is kept under ♻ Deleted, it leaves the list, and root's copies of your logins go when no sync of yours is
+    run by root any more. When root's schedule for it couldn't be taken down, NOTHING else changes — it stays listed
+    (root would keep running it) — and (False, notes) says why."""
+    notes = remove_sync_job(job)
+    if root_teardown_failed(notes):
+        return False, notes
+    state["syncs"] = [j for j in state.get("syncs", []) if j is not job]
+    if job.get("trigger") == "cron-root":
+        drop_root_sync_copies(state)
+    return True, notes
 
 
 def root_teardown_failed(notes: list[str]) -> bool:
@@ -9788,13 +9822,11 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
     if trigger == "cron-root":
         if job.get("tool") != "rsync":
             rb = shutil.which("rclone")
-            sys_rb = next((str(Path(d, "rclone")) for d in ("/usr/local/bin", "/usr/bin", "/bin")
-                           if Path(d, "rclone").exists() and root_safe_dir(d)), None)
-            if rb and not root_safe_dir(str(Path(rb).parent)) and not sys_rb:
+            root_rb = root_rclone_bin()
+            if rb and not root_rb:
                 return False, (f"rclone is in {Path(rb).parent}, a folder your user can change — root won't run "
                                "programs from there. Install rclone system-wide first (🔧 Tools › Update rclone), "
                                "or run this job as you instead of as root.")
-            root_rb = rb if rb and root_safe_dir(str(Path(rb).parent)) else sys_rb
             ver = rclone_bin_version(root_rb) if root_rb else None
             if ver and job.get("mode") == "bisync" and ver < (1, 66):
                 return False, (f"Root would use {root_rb} (rclone {'.'.join(map(str, ver))}), which is too old for "
@@ -9818,6 +9850,11 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
             notes.append("⚠️ root reaches the other computer with ITS OWN SSH setup (/root/.ssh — not your key, known "
                          "hosts or ssh-agent). Test it once: sudo ssh <that computer> — or give the remote a key_file "
                          "root can read")
+        rot = _root_rotating_logins(places)
+        if rot:   # (their login renews itself with a one-time token: root's copy and yours can undo each other)
+            notes.append(f"⚠️ {', '.join(rot)}: this storage renews its login with a one-time token — root's copy and "
+                         "yours can take turns making the other's invalid (then one of them fails with invalid_grant). "
+                         "Safer: run this job as you")
         ok_o, err_o = install_outbox()   # its messages are sent on by your backupmanager (📮 outbox)
         if not ok_o:   # (saved anyway — the job itself works — but its alerts couldn't reach you: said)
             notes.append(f"⚠️ its alerts can't reach you yet (📮 outbox: {err_o}) — save it again, or run 🩺 Setup "
@@ -20403,7 +20440,7 @@ def vm_step_bash(st: dict) -> list[str]:
               f'DISK --active --shallow --pivot (the Virtual machines page shows its disks)"; FAIL=1',
               "    else",
               # (asked through domfsinfo — it needs the guest agent; a raw agent command would mark the VM "tainted")
-              f'    AG=""; {V} domfsinfo {q(vm)} >/dev/null 2>&1 && AG=--quiesce',
+              f'    AG=""; timeout 30 {V} domfsinfo {q(vm)} >/dev/null 2>&1 && AG=--quiesce',
               # (a guest agent that answers a ping can still fail to freeze — then without it: crash-consistent,
               # said in the log; never left frozen, never hanging)
               f"    if timeout 300 {V} snapshot-create-as {q(vm)} bm-backup --disk-only --atomic --no-metadata $AG >/dev/null"
@@ -20420,6 +20457,8 @@ def vm_step_bash(st: dict) -> list[str]:
               f"echo \"    a leftover snapshot file is in the way: $_o — {_bash_dq(vm)} doesn't use it (it runs on "
               f"its own disks); move it away, then run again\"; done < <({V} domblklist {q(vm)} --details 2>/dev/null | tail -n +3)",
               # (a snapshot that finished after its timeout — libvirt carries on without virsh: merged back at the end too)
+              # (libvirt may still be finishing one that virsh's timeout gave up on: looked for, for up to 30 s)
+              f"        for _i in 1 2 3 4 5 6 7 8 9 10; do {V} domblklist {q(vm)} 2>/dev/null | grep -q '\\.bm-backup$' && break; sleep 3; done",
               f"        if {V} domblklist {q(vm)} 2>/dev/null | grep -q '\\.bm-backup$'; then",
               f"            printf '%s\\n' \"-c bash bash $VMC \"{q(q(uri) + ' ' + q(vm))} >> \"$RESUME\"",
               '            echo "    (its snapshot was made after all, late: merged back when this run ends)"',
@@ -32895,6 +32934,14 @@ def doctor_checks(state: dict) -> list[dict]:
         out.append({"sev": "⚠️" if pi[0] == "immutable" else "❌", "job": "This system", "kind": "all", "ref": {},
                     "action": "", "problem": pi[1], "fix": "See the README › Requirements › Compatibility"})
     out.extend(doctor_rclone_rows(state))
+    # the 📮 outbox carries every alert from a job root runs: when its watcher isn't running they never reach you (a
+    # job saved while it couldn't be set up said so once; this says it until it's fixed)
+    if state_has_root_jobs(state) and not DEMO:
+        ob = f"{OUTBOX_UNIT}-{os.getuid()}.path"
+        if _run_quiet(["systemctl", "is-active", ob], timeout=10)[1].strip() != "active":
+            out.append({"sev": "⚠️", "job": "Everything", "problem": f"alerts from the jobs root runs can't reach you — "
+                        f"the 📮 outbox ({ob}) isn't running", "fix": "Rewrite All Job Files (sets it up again; needs "
+                        "sudo)", "kind": "all", "ref": {}, "action": "rewrite-all"})
     # backupmanager is made for one person per computer: root's job files are named after the job, not the user —
     # another account here with root jobs of its own (its outbox folder) could replace one of yours of the same name
     try:
@@ -36188,34 +36235,20 @@ class BackupManagerApp(App):
                 self.state["mounts"] = keep_mounts
                 run_systemctl_user("daemon-reload")
 
-            updated_syncs = []
-            for s in self.state.get("syncs", []):
-                if _spec_uses_remote(s.get("source", ""), prefix):
-                    if root_teardown_failed(remove_sync_job(s)):   # (root still runs it: stays listed, said)
-                        updated_syncs.append(s)
-                        root_kept.append(s.get("label") or s["id"])
-                        continue
-                    removed_syncs += 1
-                    continue
+            for s in list(self.state.get("syncs", [])):
                 dest_parts = sync_dests(s)
                 remaining_dests = [d for d in dest_parts if not _spec_uses_remote(d, prefix)]
-                if len(remaining_dests) < len(dest_parts):
-                    removed_syncs += 1
-                    if remaining_dests:
-                        old = dict(s)
-                        s["dest"] = ",".join(remaining_dests)
-                        apply_sync_job(self.state, s, old)
-                        updated_syncs.append(s)
-                    elif root_teardown_failed(remove_sync_job(s)):   # (root still runs it: stays listed, said)
-                        updated_syncs.append(s)
-                        removed_syncs -= 1
+                whole = _spec_uses_remote(s.get("source", ""), prefix) or (dest_parts and not remaining_dests)
+                if whole:   # (taken away the one way syncs are: root still running it → stays listed, said)
+                    if take_down_sync_job(self.state, s)[0]:
+                        removed_syncs += 1
+                    else:
                         root_kept.append(s.get("label") or s["id"])
-                else:
-                    updated_syncs.append(s)
-
-            if removed_syncs > 0:
-                self.state["syncs"] = updated_syncs
-                drop_root_sync_copies(self.state)   # (none of yours run by root any more: its copies go)
+                elif len(remaining_dests) < len(dest_parts):   # (only some destinations used it: the rest stay)
+                    old = dict(s)
+                    s["dest"] = ",".join(remaining_dests)
+                    apply_sync_job(self.state, s, old)
+                    removed_syncs += 1
 
             keep_restic = []
             for rj in self.state.get("restic_jobs", []):
@@ -39406,12 +39439,9 @@ class BackupManagerApp(App):
         for sj in jobs:
             if sj.get("trigger") == "cron-root" and not self._prime_sudo():
                 continue
-            if root_teardown_failed(remove_sync_job(sj)):
-                continue                       # (root would keep running it: stays listed)
-            self.state["syncs"] = [x for x in self.state.get("syncs", []) if x is not sj]
-            gone.append(sj.get("label") or sj["id"])
+            if take_down_sync_job(self.state, sj)[0]:   # (root still running it: stays listed)
+                gone.append(sj.get("label") or sj["id"])
         if gone:
-            drop_root_sync_copies(self.state)
             self.refresh_all()
         return gone
 
@@ -39811,15 +39841,12 @@ class BackupManagerApp(App):
             if job.get("trigger") == "cron-root" and not self._prime_sudo():
                 self.set_status("Removing a root-scheduled job needs sudo; nothing was changed.")
                 return
-            notes = remove_sync_job(job)
-            if root_teardown_failed(notes):   # (root would keep running it: kept listed, nothing wiped)
+            ok_t, notes = take_down_sync_job(self.state, job)
+            if not ok_t:   # (root would keep running it: kept listed, nothing wiped)
                 self._result(f"Remove job '{name}'", False, "Root's schedule for it couldn't be taken down, so it "
                              "stays listed and nothing was wiped:\n" + "\n".join(notes))
                 return
-            self.state["syncs"] = [j for j in self.state["syncs"] if j is not job]
             save_state(self.state)
-            if job.get("trigger") == "cron-root":
-                drop_root_sync_copies(self.state)
             steps = [wipe_command(loc) for loc in targets]
             ok = self._run_terminal_steps(steps, f"🧨 Wiping {len(targets)} remote location(s) of job '{name}' "
                                                  "(the job is already removed)…")
@@ -39837,15 +39864,12 @@ class BackupManagerApp(App):
             if job.get("trigger") == "cron-root" and not self._prime_sudo():
                 self.set_status("Removing a root-scheduled job needs sudo.")
                 return
-            notes = remove_sync_job(job)
-            if root_teardown_failed(notes):   # (root would keep running it: kept listed, to try again)
+            ok_t, notes = take_down_sync_job(self.state, job)
+            if not ok_t:   # (root would keep running it: kept listed, to try again)
                 self._result(f"Remove sync job {job['id']}", False, "Root's schedule for it couldn't be taken "
                              "down, so it stays listed — try again:\n" + "\n".join(notes))
                 return
-            self.state["syncs"] = [j for j in self.state["syncs"] if j is not job]
             save_state(self.state)
-            if job.get("trigger") == "cron-root":
-                drop_root_sync_copies(self.state)
             self.refresh_all()
             if self.current_view == "view-rsync":
                 self.refresh_rsync_page()
@@ -44599,17 +44623,15 @@ class BackupManagerApp(App):
                             merge_syncs(keep, o, keep)
                             ok, msg = apply_sync_job(self.state, keep, old)
                             if ok:
-                                gone = remove_sync_job(o)
-                                if root_teardown_failed(gone):   # (root still runs it: the merge is undone — two
-                                    keep.clear()                 # jobs on the same place would sync it twice)
+                                taken, gone = take_down_sync_job(self.state, o)
+                                if not taken:   # (root still runs it: the merge is undone — two jobs on the same
+                                    keep.clear()   # place would sync it twice)
                                     keep.update(old)
                                     apply_sync_job(self.state, keep)
                                     ok, msg = False, ("root's schedule for it couldn't be taken down, so nothing was "
                                                       "merged: " + "; ".join(gone))
                                 else:
                                     install_pre_hook("sync", keep)
-                                    self.state["syncs"].remove(o)
-                                    drop_root_sync_copies(self.state)
                             else:
                                 keep.clear()
                                 keep.update(old)
@@ -44673,8 +44695,8 @@ class BackupManagerApp(App):
                     apply_sync_job(self.state, keep)
                     self._result("🔀 Merge", False, f"Nothing changed — couldn't write the merged sync: {msg}")
                     return
-                gone = remove_sync_job(other)
-                if root_teardown_failed(gone):   # (root still runs the old one: undone — both would sync the place)
+                taken, gone = take_down_sync_job(self.state, other)
+                if not taken:   # (root still runs the old one: undone — both would sync the place)
                     keep.clear()
                     keep.update(old)
                     apply_sync_job(self.state, keep)
@@ -44682,8 +44704,6 @@ class BackupManagerApp(App):
                                  "couldn't be taken down:\n" + "\n".join(gone))
                     return
                 install_pre_hook("sync", keep)
-                syncs.remove(other)
-                drop_root_sync_copies(self.state)
                 save_state(self.state)
                 self.refresh_all()
                 self._result("🔀 Merged", True, plan)

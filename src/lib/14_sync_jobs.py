@@ -1482,12 +1482,22 @@ def _sync_dest_is_drive(job: dict) -> bool:
         return False
 
 
+def root_rclone_bin() -> str | None:
+    """The rclone a root-run sync uses: yours when it's in a folder only root can change, else the system's first one
+    (/usr/local/bin, /usr/bin, /bin). Saving the job checks this one's version — and the script finds this one first."""
+    rb = shutil.which("rclone")
+    if rb and root_safe_dir(str(Path(rb).parent)):
+        return rb
+    return next((str(Path(d, "rclone")) for d in ("/usr/local/bin", "/usr/bin", "/bin")
+                 if Path(d, "rclone").exists() and root_safe_dir(d)), None)
+
+
 def render_sync_script(state: dict, job: dict) -> str:
     root = job.get("trigger") == "cron-root"
-    rclone_bin = shutil.which("rclone")
+    rclone_bin = root_rclone_bin() if root else shutil.which("rclone")
     tool_dirs = [str(Path(b).parent) for b in (rclone_bin, shutil.which("inotifywait"), shutil.which("flock")) if b]
     if job.get("trigger") == "cron-root":
-        tool_dirs = [d for d in tool_dirs if root_safe_dir(d)]
+        tool_dirs = [d for d in tool_dirs if root_safe_dir(d)]   # (rclone's folder first: the one that was checked)
     extra_path = ":".join(dict.fromkeys(tool_dirs))
     vals = {
         "JOB_ID": job["id"],
@@ -1735,6 +1745,14 @@ def _root_sftp_needs_agent(places: list[str]) -> bool:
     return False
 
 
+def _root_rotating_logins(places: list[str]) -> list[str]:
+    """Remotes whose login renews itself with a one-time refresh token (Box, Jottacloud): two copies of it (yours and
+    root's) can make each other's invalid."""
+    dump = rclone_config_dump()
+    names = {p.split(":", 1)[0] for p in places if is_rclone_remote(p)}
+    return sorted(n + ":" for n in names if (dump.get(n) or {}).get("type") in ("box", "jottacloud"))
+
+
 def drop_root_sync_copies(state: dict) -> None:
     """No sync of yours is run by root any more: root's copies of your rclone config, its password and the key files
     it named go too (they hold your logins)."""
@@ -1743,6 +1761,20 @@ def drop_root_sync_copies(state: dict) -> None:
     subprocess.run(["sudo", "-n", "rm", "-f", "--", str(ROOT_RCLONE_CONFIG), str(ROOT_RCLONE_PASS)], capture_output=True)
     subprocess.run(["sudo", "-n", "find", str(ROOT_SYNC_STATE_DIR), "-maxdepth", "1", "-type", "f", "-name",
                     f"rclone-{os.getuid()}-*", "-delete"], capture_output=True)
+
+
+def take_down_sync_job(state: dict, job: dict) -> tuple[bool, list[str]]:
+    """The one way a sync job is taken away (remove, merge, a remote removed…): its trigger, cron lines and script go,
+    a copy is kept under ♻ Deleted, it leaves the list, and root's copies of your logins go when no sync of yours is
+    run by root any more. When root's schedule for it couldn't be taken down, NOTHING else changes — it stays listed
+    (root would keep running it) — and (False, notes) says why."""
+    notes = remove_sync_job(job)
+    if root_teardown_failed(notes):
+        return False, notes
+    state["syncs"] = [j for j in state.get("syncs", []) if j is not job]
+    if job.get("trigger") == "cron-root":
+        drop_root_sync_copies(state)
+    return True, notes
 
 
 def root_teardown_failed(notes: list[str]) -> bool:
@@ -1810,13 +1842,11 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
     if trigger == "cron-root":
         if job.get("tool") != "rsync":
             rb = shutil.which("rclone")
-            sys_rb = next((str(Path(d, "rclone")) for d in ("/usr/local/bin", "/usr/bin", "/bin")
-                           if Path(d, "rclone").exists() and root_safe_dir(d)), None)
-            if rb and not root_safe_dir(str(Path(rb).parent)) and not sys_rb:
+            root_rb = root_rclone_bin()
+            if rb and not root_rb:
                 return False, (f"rclone is in {Path(rb).parent}, a folder your user can change — root won't run "
                                "programs from there. Install rclone system-wide first (🔧 Tools › Update rclone), "
                                "or run this job as you instead of as root.")
-            root_rb = rb if rb and root_safe_dir(str(Path(rb).parent)) else sys_rb
             ver = rclone_bin_version(root_rb) if root_rb else None
             if ver and job.get("mode") == "bisync" and ver < (1, 66):
                 return False, (f"Root would use {root_rb} (rclone {'.'.join(map(str, ver))}), which is too old for "
@@ -1840,6 +1870,11 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
             notes.append("⚠️ root reaches the other computer with ITS OWN SSH setup (/root/.ssh — not your key, known "
                          "hosts or ssh-agent). Test it once: sudo ssh <that computer> — or give the remote a key_file "
                          "root can read")
+        rot = _root_rotating_logins(places)
+        if rot:   # (their login renews itself with a one-time token: root's copy and yours can undo each other)
+            notes.append(f"⚠️ {', '.join(rot)}: this storage renews its login with a one-time token — root's copy and "
+                         "yours can take turns making the other's invalid (then one of them fails with invalid_grant). "
+                         "Safer: run this job as you")
         ok_o, err_o = install_outbox()   # its messages are sent on by your backupmanager (📮 outbox)
         if not ok_o:   # (saved anyway — the job itself works — but its alerts couldn't reach you: said)
             notes.append(f"⚠️ its alerts can't reach you yet (📮 outbox: {err_o}) — save it again, or run 🩺 Setup "

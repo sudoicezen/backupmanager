@@ -222,12 +222,29 @@ def detect_package_manager() -> tuple[str | None, list[str]]:
     return None, []
 
 
+def _dep_plugin_file(dep: dict) -> bool:
+    """A dependency that's a plugin of another program (docker compose v2: a file in a cli-plugins folder)."""
+    return any(os.path.isfile(os.path.expandvars(os.path.expanduser(f))) for f in dep.get("plugin_files", [])
+               if "$" not in os.path.expandvars(f))
+
+
+def dep_package(dep: dict, pm_name: str | None) -> str:
+    """The package to install it from: this distro's own name for it if it has one (Ubuntu's docker-compose-v2),
+    else the package manager's."""
+    info = os_release()
+    ids = [info.get("ID", "")] + info.get("ID_LIKE", "").split()
+    return next((dep["packages_distro"][i] for i in ids if i in dep.get("packages_distro", {})),
+                dep["packages"].get(pm_name or "apt", dep["id"]))
+
+
 def dep_installed(dep_id: str) -> bool:
     """Quick yes/no: is a dependency's program there (no version check)."""
     dep = next((d for d in DEPENDENCIES if d["id"] == dep_id), None)
     if not dep:
         return True
     present = [b for b in dep["bins"] if shutil.which(b)]
+    if _dep_plugin_file(dep):
+        return True
     return len(present) == len(dep["bins"]) if dep.get("require", "any") == "all" else bool(present)
 
 
@@ -242,7 +259,8 @@ def scan_dependencies(dep_ids: list[str] | None = None) -> list[dict]:
             installed = not missing_bins
         else:
             installed = bool(present)
-        pkg = dep["packages"].get(pm_name or "apt", dep["id"])
+        installed = installed or _dep_plugin_file(dep)
+        pkg = dep_package(dep, pm_name)
 
         version_str = ""
         outdated = False

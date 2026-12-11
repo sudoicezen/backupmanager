@@ -4,6 +4,23 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.181
+
+**Docker Compose is in the dependency list** (your report: it wasn't).
+- **The problem:** Docker showed ✓ even without Compose, and Ubuntu's `docker.io` comes without it. Yet the Docker
+  plugin's stacks and setting up Immich need it.
+- **Now:** it's its own dependency, needed by the Docker plugin and the Immich plugin.
+- **How it's found:** as the `docker-compose` program, or as Docker's own Compose plugin file (Compose v2 isn't a
+  program on your PATH).
+- **What it installs:** `docker-compose-v2` on Ubuntu and its family (Mint, Pop!_OS, Zorin), `docker-compose` on
+  Debian, Fedora, Arch and openSUSE, `docker-cli-compose` on Alpine. With Docker's own repository it's
+  `docker-compose-plugin`, as the note says.
+- **The Docker page** checks for it and offers it, along with Docker.
+- **Setting up Immich without Compose** now offers to install it first, and a Compose installed a moment ago is found.
+- **Compose version 1 is refused before anything is written.** That's Debian 12's `docker-compose`, and Immich needs
+  version 2. The message says what to install instead: `docker-compose-plugin` from Docker's own repository, which is
+  also the way on Rocky and Alma.
+
 ### 2026.12.10.180
 
 **📸 Immich plugin: 🚀 Set up a new Immich here, through the Docker plugin.** Click Immich in 🧩 Plugins.

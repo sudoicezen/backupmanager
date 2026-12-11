@@ -402,8 +402,7 @@
                 st = {"on": "✅ on", "ready": "✅ on (next start)", "off": "⏸ installed, off",
                       "outdated": "⚠️ older copy — update", "missing": "○ not installed (download)"}[
                     official_plugin_state(self.state, pid[9:])]
-                tools = " or ".join(o.get("tools", [])) + (" ✓" if any(dep_installed(d) for d in o.get("tools", []))
-                                                           else " ✗") if o.get("tools") else "—"
+                tools = ", ".join(f"{d} {'✓' if dep_installed(d) else '✗'}" for d in o.get("tools", [])) or "—"
                 t.add_row(o["title"], st, tools, "official plugin (checked)")
                 continue
             p = PLUGINS[pid]

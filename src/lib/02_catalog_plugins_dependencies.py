@@ -158,7 +158,8 @@ PLUGINS: dict[str, dict] = {
     "firewall": {"title": "Firewall: ufw, iptables & nftables", "tools": ["ufw", "firewall-cmd"], "views": ["view-firewall"],
                  "module": "firewall",
                  "group": "🌐 Network & remote", "goal": "See and change the firewall (always with a backup first)"},
-    "docker": {"title": "Docker containers", "tools": ["docker"], "views": ["view-docker"], "module": "docker",
+    "docker": {"title": "Docker containers", "tools": ["docker", "docker-compose"], "views": ["view-docker"],
+               "module": "docker",
                "group": "🐳 Containers & VMs", "goal": "Docker containers and compose stacks"},
     "podman": {"title": "Podman containers", "tools": ["podman"], "views": ["view-podman"], "module": "podman",
                "group": "🐳 Containers & VMs", "goal": "Podman containers and stacks"},
@@ -314,7 +315,7 @@ VIEW_TO_DEPS: dict[str, list[str]] = {
     "view-rehearsal": ["libvirt", "virtinst", "qemu-img", "curl", "ssh", "rsync"],
     "view-syncthing": ["syncthing"],
     "view-remotes": ["rclone"],
-    "view-docker": ["docker"],
+    "view-docker": ["docker", "docker-compose"],
     "view-podman": ["podman"],
     "view-ssh": ["ssh"],
     "view-ssh-connect": ["ssh"],
@@ -639,9 +640,22 @@ DEPENDENCIES.extend([
                   "pacman": "docker docker-compose", "zypper": "docker docker-compose",
                   "apk": "docker docker-cli-compose"},
      "pm_note": {"*": "The docker service is started and your user is added to the 'docker' group (log out and in "
-                      "again for that to take effect — until then the app uses sudo). On Debian / Ubuntu, compose is a separate "
-                      "package: 'docker-compose-v2' (Ubuntu) or 'docker-compose' (Debian). Docker's own repository "
-                      "(docs.docker.com/engine/install) has newer versions than most distros."}},
+                      "again for that to take effect — until then the app uses sudo). Docker Compose is checked "
+                      "separately. Docker's own repository (docs.docker.com/engine/install) has newer versions than "
+                      "most distros."}},
+    # (compose v2 is a docker PLUGIN — a file in a cli-plugins folder, not a program on PATH; v1 is `docker-compose`)
+    {"id": "docker-compose", "bins": ["docker-compose"], "purpose": "Docker Compose — runs compose stacks (the Docker "
+                                                                    "plugin's stacks; setting up Immich)",
+     "plugin_files": ["/usr/libexec/docker/cli-plugins/docker-compose", "/usr/lib/docker/cli-plugins/docker-compose",
+                      "/usr/local/lib/docker/cli-plugins/docker-compose",
+                      "/usr/local/libexec/docker/cli-plugins/docker-compose", "~/.docker/cli-plugins/docker-compose",
+                      "$DOCKER_CONFIG/cli-plugins/docker-compose"],
+     "packages": {"apt": "docker-compose", "dnf": "docker-compose", "pacman": "docker-compose",
+                  "zypper": "docker-compose", "apk": "docker-cli-compose"},
+     "packages_distro": {"ubuntu": "docker-compose-v2"},   # (Ubuntu and its family: v2 has its own package name)
+     "pm_note": {"*": "With Docker's own repository (docs.docker.com/engine/install) it's 'docker-compose-plugin'. "
+                      "Debian 12's 'docker-compose' is the old version 1 — Immich and newer compose files need "
+                      "version 2: use Docker's repository there."}},
     {"id": "podman", "bins": ["podman"], "purpose": "Podman containers (the Podman plugin) — with compose",
      "packages": {"apt": "podman podman-compose", "dnf": "podman podman-compose", "pacman": "podman podman-compose",
                   "zypper": "podman podman-compose", "apk": "podman podman-compose"}},
@@ -727,6 +741,10 @@ MANUAL_DEPS: dict[str, dict[str, str]] = {
     "syncthing": {
         "rhel": "Syncthing isn't in EPEL for EL9 (it is for EL10): install it from syncthing.net's release "
                 "(a single program), or use a two-way rclone sync instead.",
+    },
+    "docker-compose": {
+        "rhel": "Docker Compose isn't in RHEL-family repos: add Docker's own repository (docs.docker.com → Install → "
+                "RHEL / CentOS) and install docker-compose-plugin.",
     },
     "docker": {
         "rhel": "Docker isn't in RHEL-family repos: use Podman (installed the same way, mostly the same commands), "

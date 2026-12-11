@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.180"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.181"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -754,7 +754,8 @@ PLUGINS: dict[str, dict] = {
     "firewall": {"title": "Firewall: ufw, iptables & nftables", "tools": ["ufw", "firewall-cmd"], "views": ["view-firewall"],
                  "module": "firewall",
                  "group": "🌐 Network & remote", "goal": "See and change the firewall (always with a backup first)"},
-    "docker": {"title": "Docker containers", "tools": ["docker"], "views": ["view-docker"], "module": "docker",
+    "docker": {"title": "Docker containers", "tools": ["docker", "docker-compose"], "views": ["view-docker"],
+               "module": "docker",
                "group": "🐳 Containers & VMs", "goal": "Docker containers and compose stacks"},
     "podman": {"title": "Podman containers", "tools": ["podman"], "views": ["view-podman"], "module": "podman",
                "group": "🐳 Containers & VMs", "goal": "Podman containers and stacks"},
@@ -910,7 +911,7 @@ VIEW_TO_DEPS: dict[str, list[str]] = {
     "view-rehearsal": ["libvirt", "virtinst", "qemu-img", "curl", "ssh", "rsync"],
     "view-syncthing": ["syncthing"],
     "view-remotes": ["rclone"],
-    "view-docker": ["docker"],
+    "view-docker": ["docker", "docker-compose"],
     "view-podman": ["podman"],
     "view-ssh": ["ssh"],
     "view-ssh-connect": ["ssh"],
@@ -1235,9 +1236,22 @@ DEPENDENCIES.extend([
                   "pacman": "docker docker-compose", "zypper": "docker docker-compose",
                   "apk": "docker docker-cli-compose"},
      "pm_note": {"*": "The docker service is started and your user is added to the 'docker' group (log out and in "
-                      "again for that to take effect — until then the app uses sudo). On Debian / Ubuntu, compose is a separate "
-                      "package: 'docker-compose-v2' (Ubuntu) or 'docker-compose' (Debian). Docker's own repository "
-                      "(docs.docker.com/engine/install) has newer versions than most distros."}},
+                      "again for that to take effect — until then the app uses sudo). Docker Compose is checked "
+                      "separately. Docker's own repository (docs.docker.com/engine/install) has newer versions than "
+                      "most distros."}},
+    # (compose v2 is a docker PLUGIN — a file in a cli-plugins folder, not a program on PATH; v1 is `docker-compose`)
+    {"id": "docker-compose", "bins": ["docker-compose"], "purpose": "Docker Compose — runs compose stacks (the Docker "
+                                                                    "plugin's stacks; setting up Immich)",
+     "plugin_files": ["/usr/libexec/docker/cli-plugins/docker-compose", "/usr/lib/docker/cli-plugins/docker-compose",
+                      "/usr/local/lib/docker/cli-plugins/docker-compose",
+                      "/usr/local/libexec/docker/cli-plugins/docker-compose", "~/.docker/cli-plugins/docker-compose",
+                      "$DOCKER_CONFIG/cli-plugins/docker-compose"],
+     "packages": {"apt": "docker-compose", "dnf": "docker-compose", "pacman": "docker-compose",
+                  "zypper": "docker-compose", "apk": "docker-cli-compose"},
+     "packages_distro": {"ubuntu": "docker-compose-v2"},   # (Ubuntu and its family: v2 has its own package name)
+     "pm_note": {"*": "With Docker's own repository (docs.docker.com/engine/install) it's 'docker-compose-plugin'. "
+                      "Debian 12's 'docker-compose' is the old version 1 — Immich and newer compose files need "
+                      "version 2: use Docker's repository there."}},
     {"id": "podman", "bins": ["podman"], "purpose": "Podman containers (the Podman plugin) — with compose",
      "packages": {"apt": "podman podman-compose", "dnf": "podman podman-compose", "pacman": "podman podman-compose",
                   "zypper": "podman podman-compose", "apk": "podman podman-compose"}},
@@ -1323,6 +1337,10 @@ MANUAL_DEPS: dict[str, dict[str, str]] = {
     "syncthing": {
         "rhel": "Syncthing isn't in EPEL for EL9 (it is for EL10): install it from syncthing.net's release "
                 "(a single program), or use a two-way rclone sync instead.",
+    },
+    "docker-compose": {
+        "rhel": "Docker Compose isn't in RHEL-family repos: add Docker's own repository (docs.docker.com → Install → "
+                "RHEL / CentOS) and install docker-compose-plugin.",
     },
     "docker": {
         "rhel": "Docker isn't in RHEL-family repos: use Podman (installed the same way, mostly the same commands), "
@@ -1589,12 +1607,29 @@ def detect_package_manager() -> tuple[str | None, list[str]]:
     return None, []
 
 
+def _dep_plugin_file(dep: dict) -> bool:
+    """A dependency that's a plugin of another program (docker compose v2: a file in a cli-plugins folder)."""
+    return any(os.path.isfile(os.path.expandvars(os.path.expanduser(f))) for f in dep.get("plugin_files", [])
+               if "$" not in os.path.expandvars(f))
+
+
+def dep_package(dep: dict, pm_name: str | None) -> str:
+    """The package to install it from: this distro's own name for it if it has one (Ubuntu's docker-compose-v2),
+    else the package manager's."""
+    info = os_release()
+    ids = [info.get("ID", "")] + info.get("ID_LIKE", "").split()
+    return next((dep["packages_distro"][i] for i in ids if i in dep.get("packages_distro", {})),
+                dep["packages"].get(pm_name or "apt", dep["id"]))
+
+
 def dep_installed(dep_id: str) -> bool:
     """Quick yes/no: is a dependency's program there (no version check)."""
     dep = next((d for d in DEPENDENCIES if d["id"] == dep_id), None)
     if not dep:
         return True
     present = [b for b in dep["bins"] if shutil.which(b)]
+    if _dep_plugin_file(dep):
+        return True
     return len(present) == len(dep["bins"]) if dep.get("require", "any") == "all" else bool(present)
 
 
@@ -1609,7 +1644,8 @@ def scan_dependencies(dep_ids: list[str] | None = None) -> list[dict]:
             installed = not missing_bins
         else:
             installed = bool(present)
-        pkg = dep["packages"].get(pm_name or "apt", dep["id"])
+        installed = installed or _dep_plugin_file(dep)
+        pkg = dep_package(dep, pm_name)
 
         version_str = ""
         outdated = False
@@ -34503,12 +34539,12 @@ LOCAL_PLUGINS: dict[str, object] = {}      # file name → the loaded plugin (it
 # installing one needs no approval — this version of backupmanager vouches for exactly that file
 OFFICIAL_PLUGINS: dict[str, dict] = {
     "immich": {"title": "Immich (photos)", "file": "plugin_immich.py",
-               "sha256": "8aa9ddd9e1a913480e783ea762862aaf372ae6ac6fb768fb57f787eea96d8f8d",
+               "sha256": "0001628bf52cec970a4c151b6eecbade9a6e985006ba455e29dd3c7a9261fbf1",
                "about": "Back up your Immich photo library the way Immich's own docs say: its database dump and "
                         "the right folders, together — and how to put it back.",
                # (🧩 Plugins table + 🚀 Guided Setup: its line, and how a running one is recognised)
                "group": "📸 Photos", "goal": "back up my Immich photo library (database + photos together)",
-               "tools": ["docker"], "detect_image": "immich-app/immich-server"},
+               "tools": ["docker", "docker-compose"], "detect_image": "immich-app/immich-server"},
 }
 
 
@@ -49280,8 +49316,7 @@ class BackupManagerApp(App):
                 st = {"on": "✅ on", "ready": "✅ on (next start)", "off": "⏸ installed, off",
                       "outdated": "⚠️ older copy — update", "missing": "○ not installed (download)"}[
                     official_plugin_state(self.state, pid[9:])]
-                tools = " or ".join(o.get("tools", [])) + (" ✓" if any(dep_installed(d) for d in o.get("tools", []))
-                                                           else " ✗") if o.get("tools") else "—"
+                tools = ", ".join(f"{d} {'✓' if dep_installed(d) else '✗'}" for d in o.get("tools", [])) or "—"
                 t.add_row(o["title"], st, tools, "official plugin (checked)")
                 continue
             p = PLUGINS[pid]

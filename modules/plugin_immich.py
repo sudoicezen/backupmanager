@@ -247,6 +247,10 @@ def _deploy(app):
         app._result("🚀 Set up Immich", False, "This uses the Docker plugin: turn it on in 🧩 Plugins (click Docker › "
                     "Install / Turn it on), open its page once, then come back here.")
         return
+    if not bm.dep_installed("docker-compose"):   # (Immich is a compose stack: offered for install, then come back)
+        app.check_utility_dependencies(force_prompt=True, dep_ids_override=["docker-compose"],
+                                       label_override="setting up Immich (it's a compose stack)")
+        return
     if find_immich(BM):
         app._result("🚀 Set up Immich", False, "Immich already runs here — use 📸 Protect my Immich to back it up.")
         return
@@ -314,16 +318,26 @@ def _fetch_then_create(app, cc, v):
     # (the Docker page finds docker / its compose — and asks for sudo if docker needs it — before anything is written:
     # a page not opened yet this session hasn't looked)
     page = getattr(cc, "_pages", {}).get("view-docker")
-    if page is not None and not getattr(page, "ready", True):
+    # (looked at again when compose wasn't found — it may have been installed a moment ago)
+    if page is not None and (not getattr(page, "ready", True) or getattr(page.eng, "compose", "x") is None):
         try:
             page.ready = page.eng.detect(app)
         except Exception:  # noqa: BLE001
             page.ready = False
-    if page is not None and not page.ready:
+    comp = getattr(getattr(page, "eng", None), "compose", "x")
+    if page is not None and (not page.ready or comp is None):
         app.call_from_thread(app._result, "🚀 Set up Immich", False, "Docker isn't usable here yet (not installed, not "
-                             "running, or docker compose missing) — open the Docker page: it says what's needed. "
+                             "running, or Docker Compose missing) — open the Docker page: it says what's needed. "
                              "Nothing was written.")
         return
+    if isinstance(comp, list) and comp and comp[-1].endswith("-compose"):
+        # (the separate docker-compose program: v1 can't run Immich's compose file — Immich needs compose v2)
+        rc, out = BM._run_quiet(comp + ["version", "--short"], timeout=20)
+        if rc == 0 and out.strip().lstrip("v").startswith("1."):
+            app.call_from_thread(app._result, "🚀 Set up Immich", False, f"This computer's docker-compose is version "
+                                 f"{out.strip()} — Immich needs Docker Compose version 2. Install docker-compose-plugin "
+                                 "from Docker's own repository (docs.docker.com → Install). Nothing was written.")
+            return
     env = make_env(example, tag, os.path.expanduser(v["upload"].strip()), os.path.expanduser(v["db"].strip()),
                    v["tz"].strip() or "UTC")
     app.call_from_thread(_create, app, cc, v, tag, compose, env, extra)

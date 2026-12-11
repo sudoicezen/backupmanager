@@ -8223,5 +8223,32 @@ def test_immich_deploy_pieces(monkeypatch, tmp_path):
     app2 = types.SimpleNamespace(_result=lambda *a: None, call_from_thread=lambda fn, *a: calls.append((fn, a)))
     mod._fetch_then_create(app2, types.SimpleNamespace(_pages={"view-docker": page2}), dict(v, reach="network"))
     assert len(calls) == 1 and calls[0][0] is app2._result and "Nothing was written" in str(calls[0][1])
+    # compose v1 (Debian 12's docker-compose) can't run Immich's file: refused before anything is written
+    page3 = types.SimpleNamespace(ready=True, eng=types.SimpleNamespace(compose=["docker-compose"], detect=lambda a: True),
+                                  _create_stack=lambda *a: made.append(("SHOULD NOT", a)))
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, **k: (0, "1.29.2"))
+    calls.clear()
+    mod._fetch_then_create(app2, types.SimpleNamespace(_pages={"view-docker": page3}), dict(v, reach="network"))
+    assert len(calls) == 1 and "version 2" in str(calls[0][1])
     assert not any(m[0] == "SHOULD NOT" for m in made if isinstance(m[0], str))
     assert (tmp_path / "lib").is_dir() and (tmp_path / "pg").is_dir()
+
+
+def test_docker_compose_is_a_dependency(monkeypatch):
+    """Owner's report (2026.12.10.181): docker compose wasn't in the dependency list — Docker showed ✓ with no compose
+    (Ubuntu's docker.io comes without it). It's its own dependency now, needed by the Docker plugin: found as its
+    program (docker-compose) or as docker's plugin file; installed as Ubuntu's docker-compose-v2 on Ubuntu and its
+    family, docker-compose elsewhere."""
+    dep = next(d for d in BM.DEPENDENCIES if d["id"] == "docker-compose")
+    assert "docker-compose" in BM.PLUGINS["docker"]["tools"]
+    monkeypatch.setattr(BM, "os_release", lambda: {"ID": "linuxmint", "ID_LIKE": "ubuntu debian"})
+    assert BM.dep_package(dep, "apt") == "docker-compose-v2"
+    monkeypatch.setattr(BM, "os_release", lambda: {"ID": "debian"})
+    assert BM.dep_package(dep, "apt") == "docker-compose"
+    assert BM.dep_package(dep, "apk") == "docker-cli-compose"
+    monkeypatch.setattr(BM.shutil, "which", lambda n, *a, **k: None)
+    monkeypatch.setattr(BM.os.path, "isfile", lambda p: False)
+    assert not BM.dep_installed("docker-compose")
+    monkeypatch.setattr(BM.os.path, "isfile", lambda p: p == "/usr/libexec/docker/cli-plugins/docker-compose")
+    assert BM.dep_installed("docker-compose")                      # (compose v2: docker's plugin file)
+    assert "docker-compose" in BM.VIEW_TO_DEPS["view-docker"]        # (the Docker page offers it)

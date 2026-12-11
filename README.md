@@ -502,6 +502,23 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.181
+
+**Docker Compose is in the dependency list** (your report: it wasn't).
+- **The problem:** Docker showed ✓ even without Compose, and Ubuntu's `docker.io` comes without it. Yet the Docker
+  plugin's stacks and setting up Immich need it.
+- **Now:** it's its own dependency, needed by the Docker plugin and the Immich plugin.
+- **How it's found:** as the `docker-compose` program, or as Docker's own Compose plugin file (Compose v2 isn't a
+  program on your PATH).
+- **What it installs:** `docker-compose-v2` on Ubuntu and its family (Mint, Pop!_OS, Zorin), `docker-compose` on
+  Debian, Fedora, Arch and openSUSE, `docker-cli-compose` on Alpine. With Docker's own repository it's
+  `docker-compose-plugin`, as the note says.
+- **The Docker page** checks for it and offers it, along with Docker.
+- **Setting up Immich without Compose** now offers to install it first, and a Compose installed a moment ago is found.
+- **Compose version 1 is refused before anything is written.** That's Debian 12's `docker-compose`, and Immich needs
+  version 2. The message says what to install instead: `docker-compose-plugin` from Docker's own repository, which is
+  also the way on Rocky and Alma.
+
 ### 2026.12.10.180
 
 **📸 Immich plugin: 🚀 Set up a new Immich here, through the Docker plugin.** Click Immich in 🧩 Plugins.
@@ -605,64 +622,6 @@ LLM write one, for their own computer.
   - the restore steps use the names found here;
   - the version recorded is the image's exact ID and version, not just a tag like "release";
   - the search doesn't freeze the screen.
-
-### 2026.12.10.176
-
-**🏠 Back Up Someone Else Here (Home):** a short guide for when this computer is the backup server, and someone you
-know wants to keep their backups on it. It ends with ONE script for their computer.
-
-The five steps:
-1. **Who.**
-2. **Their folder here.**
-3. **Backup or sync:**
-   - **Backup (recommended):** borg keeps versions, encrypted on THEIR computer with a password made there, so you
-     can't read their backups. It's append-only: if their computer is taken over, it can add backups but never delete
-     the ones here.
-   - **Sync:** rsync keeps a plain copy of their folders. There are no versions, so pair it with snapshots of that
-     folder here.
-4. **How they reach this computer:** your address and the SSH port. ❓ Explain covers the internet: a port forward,
-   or WireGuard.
-5. **A summary:** then the steps that run here as root are shown in a terminal: an account for them (no password),
-   their folder, and their one key line.
-
-**The script, readable only by you:**
-- **It holds their key, by your choice:** you two know each other, so there's no back-and-forth handing keys over.
-  Give it to them privately.
-- **What it does on their computer:** installs borg or rsync, pins this server's identity (it can't be pointed at a
-  stand-in), asks which folders to send, makes their backup password, sets a daily push and sends the first one.
-
-**What their key can do here: one thing.** It is `restrict` + a forced command: `borg serve --append-only
---restrict-to-path <their folder>`, or `rrsync <their folder>`. It has no shell, no forwarding, and no other folder.
-**🚫 Revoke** (same button) removes their key and locks their account; their data stays.
-
-**Safety details:**
-- **Their folder:** an existing folder is used only when it's empty. A folder with data in it is never handed to them.
-- **Revoke:** it also ends anything they're running right now.
-- **Adding a revoked guest again:** works.
-- **What runs as root:** everything is checked again right before it runs, so a hand-edited setting can't become a
-  root command.
-- **On their computer:**
-  - folders are typed one per line (spaces are fine), and `/` is refused;
-  - two folders with the same name never land in the same place here;
-  - the daily push also runs while they're logged out, where their system allows it.
-
-**Checked for real:**
-- **Locally:** a private SSH server (run as a normal user), the setup script's own key-writing lines, and the
-  generated script pushing both ways. The backup was restored, and the key refused a shell command, a repository
-  elsewhere and `../` paths.
-- **On GitHub, as root, on every change:** the whole thing with the real SSH server. The setup script makes the real
-  account, the client script pushes as an ordinary user, then a revoke, and the key no longer logs in.
-
-**🚀 First-backup guide — Google Drive's "sign-in rate limit" (Error 403).**
-- **The cause:** rclone signs in to Google through one app that all its users share, and Google caps that app's new
-  sign-ins.
-- **Now:** the Google Drive step takes your own Google client ID and secret (optional). ❓ "How to make my own Google
-  client ID" gives the steps, including "Publish app": an app left in testing loses its sign-in after 7 days.
-- **The secret** is written into your rclone settings, never on a command line.
-- **A failed sign-in** offers these steps instead of a plain "try again".
-
-**Next:** reaching you over the internet made easier, restic through rest-server, Syncthing (it gets through home
-routers with no setup), and a clean-up timer here for append-only backups.
 <!-- recent-changes:end -->
 
 ## License

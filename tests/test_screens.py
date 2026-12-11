@@ -8546,3 +8546,58 @@ async def test_addon_mistakes_never_stop_the_app(bm, monkeypatch):
         await pilot.pause(0.2)
         assert app.is_running
         assert app._addon_items("x.py", "not a list") == []
+
+
+async def test_first_backup_guide_password_is_saved_elsewhere(bm, monkeypatch, tmp_path):
+    """Review of 2026.12.10.183: the password the guide made was kept only on this computer, and saving it was one
+    optional choice of four — a dead computer took the backup with it. Now it's shown, and saved off this computer
+    before the guide goes on; closing that is allowed, but said, and 🩺 Setup Doctor keeps saying it."""
+    monkeypatch.setattr(bm.socket, "gethostname", lambda: "homeserver")
+    real_which = bm.shutil.which
+    monkeypatch.setattr(bm.shutil, "which", lambda n, *a, **k: real_which(n, *a, **k) or f"/usr/bin/{n}")
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(180, 55)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app._firstrun_guide()
+        await pilot.pause(0.4)
+        await _fb_step(app, pilot)
+        await _fb_step(app, pilot, {"kind": "folder"})
+        await _fb_step(app, pilot, {"path": str(tmp_path / "disk")})
+        await _fb_step(app, pilot, {"engine": "restic"})
+        await _fb_step(app, pilot)
+        await _fb_step(app, pilot)                                    # 6. make a password
+        await _fb_step(app, pilot)                                    # 7. Create it
+        job = app.state["restic_jobs"][-1]                              # (the one just made)
+        nm = job["name"]
+        form = app.screen
+        assert isinstance(form, bm.FormModal) and "save its password" in form.title_text, type(form)
+        pw = bm.Path(job["password_file"]).read_text().strip()
+        assert any(f.get("value") == pw for f in form.fields)          # (shown, as plain text)
+        await _fb_step(app, pilot)                                     # (nothing chosen: refused)
+        assert app.screen is form
+        await _fb_step(app, pilot, {"how": "manager", "ok": True})
+        assert app.state["pw_saved"][nm] == "manager" and nm not in (app.state.get("pw_unsaved") or [])
+        await close_popups(app, pilot)
+        # closed without saving: allowed, said — and the Doctor keeps saying it
+        app._firstrun_password(job, nm, "restic")
+        await pilot.pause(0.3)
+        app.screen.dismiss(None)
+        await pilot.pause(0.3)
+        assert nm in app.state["pw_unsaved"]
+        assert [r for r in bm.doctor_checks(app.state) if r.get("action") == f"pwsaved:{nm}"]
+        form_opts = []
+        # (the Disaster-Recovery Sheet never holds passwords: never offered as a way to save this one)
+        app._firstrun_password(job, nm, "restic")
+        await pilot.pause(0.3)
+        form_opts = [o for f in app.screen.fields if f.get("id") == "how" for _l, o in f["options"]]
+        assert "sheet" not in form_opts
+        await close_popups(app, pilot)
+        # (renamed: the reminder follows it; removed: it goes)
+        bm.rename_backup_job(app.state, "restic", job, "renamed-job")
+        job["name"] = "renamed-job"
+        assert "renamed-job" in app.state["pw_unsaved"]
+        assert [r for r in bm.doctor_checks(app.state) if r.get("action") == "pwsaved:renamed-job"]
+        app.state["restic_jobs"].remove(job)
+        assert not [r for r in bm.doctor_checks(app.state) if str(r.get("action", "")).startswith("pwsaved:")]
+        await close_popups(app, pilot)

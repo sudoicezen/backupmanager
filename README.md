@@ -502,6 +502,25 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.185
+
+**🔑 The password the first-backup guide makes is saved somewhere else before the guide finishes** (found in the
+review).
+- **The problem:** the guide makes your backup's password and kept it only on this computer. Saving it was one
+  optional choice of four at the end. If this computer died or was stolen, the backup couldn't be opened.
+- **Now:** the guide's last step shows the password and asks how you'll keep it:
+  - in your password manager;
+  - written down, somewhere safe.
+
+  Tick that it's saved, then the guide goes on: alerts, then the first run. The 🧾 Disaster-Recovery Sheet still
+  never holds passwords (keep this one with it, separately). Its label no longer says it has the password: it didn't.
+- **You can still close that step.** You're told plainly what that means, and 🩺 Setup Doctor shows ⚠️ until it's
+  saved.
+  - Enter on that row shows the password again, or says "✅ It's saved now".
+  - The reminder follows a renamed job and goes with a removed one.
+  - Quitting the app at that step leaves the reminder too.
+- **A password you typed yourself** isn't asked about: you already know it.
+
 ### 2026.12.10.184
 
 **📸 Immich's backup didn't work: fixed, and a job made before is repaired in one press** (found in the review).
@@ -652,33 +671,6 @@ backup script changed.
 - **Compose version 1 is refused before anything is written.** That's Debian 12's `docker-compose`, and Immich needs
   version 2. The message says what to install instead: `docker-compose-plugin` from Docker's own repository, which is
   also the way on Rocky and Alma.
-
-### 2026.12.10.180
-
-**📸 Immich plugin: 🚀 Set up a new Immich here, through the Docker plugin.** Click Immich in 🧩 Plugins.
-
-It follows Immich's own install:
-- **The files:** its `docker-compose.yml` and `example.env` **from its latest release**, not from `main`, which may
-  not match a release.
-- **The settings (`.env`):**
-  - your photo folder;
-  - the database on a **local disk** (a network share is refused, since Immich doesn't support that);
-  - a random database password of letters and digits, as Immich asks;
-  - your time zone;
-  - the **exact version pinned**, so updates happen when you choose, and a backup always knows which version made it.
-- **How it's made:** with the Docker plugin's own "new stack" (`.env` readable by you only), then started. The first
-  start downloads Immich, which takes a few minutes.
-- **Who can open its web page (port 2283):**
-  - **Phones and computers on your network:** Immich's default.
-  - **Only this computer:** the port is bound to 127.0.0.1. Docker opens its ports itself, past this computer's
-    firewall, so this is what really keeps it off the network.
-- **The Docker page connects first,** in the background. If Docker isn't usable here, nothing is written.
-- **Refused:** a database folder that already holds data, and an existing "immich" stack.
-- **Immich's hardware-acceleration files** come along too, for when you turn that on.
-- **Afterwards:** 📸 Protect it now, which backs up its database and photos together.
-
-It needs the Docker plugin on. Not checked against a full Immich start here; the pieces are tested against Immich's
-real current `example.env` and release layout.
 <!-- recent-changes:end -->
 
 ## License

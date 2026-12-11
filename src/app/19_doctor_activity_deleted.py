@@ -128,6 +128,21 @@
             return []
         kind, job, act = r["kind"], r["ref"], r["action"]
         items = []
+        if act.startswith("pwsaved:"):        # (the guide's password, not saved elsewhere yet)
+            name = act[8:]
+            jb = next((j for j in self.state.get("restic_jobs", []) + self.state.get("backup_jobs", [])
+                       if j.get("name") == name), None)
+            eng = "restic" if jb in self.state.get("restic_jobs", []) else (jb or {}).get("engine", "restic")
+            if jb and jb.get("password_file"):
+                items.append(("🔑 Show its password and save it now…", lambda: self._firstrun_password(
+                    jb, name, eng, then=self._doctor_refresh_safe)))
+
+            def saved() -> None:
+                self.state["pw_unsaved"] = [x for x in self.state.get("pw_unsaved") or [] if x != name]
+                save_state(self.state)
+                self._doctor_refresh_safe()
+            items.append(("✅ It's saved now (somewhere that isn't this computer)", saved))
+            return items
         if act:
             items.append(((f"🔀 {r['fix']}…" if act.startswith(("merge:", "msync:", "markers")) else f"🔧 {r['fix']}"),
                           lambda: self._doctor_fix(kind, job, act)))

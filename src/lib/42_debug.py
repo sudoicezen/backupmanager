@@ -1281,6 +1281,13 @@ def doctor_checks(state: dict) -> list[dict]:
             add("ℹ️", "borg", j, f"the key of {', '.join(missing)} has no copy outside the repository — if that part "
                 "of the repository is damaged, the backups can't be opened even with the right password",
                 "Enter on the job › ⚙ Settings › 🔑 Password & keys › 📤 Export the repository key", "")
+    names = {j.get("name") for j in state.get("restic_jobs", []) + state.get("backup_jobs", [])}
+    for name in [x for x in state.get("pw_unsaved") or [] if x in names]:   # (the guide's password: only here)
+        out.append({"sev": "⚠️", "job": name, "kind": "all", "ref": {}, "action": f"pwsaved:{name}",
+                    "problem": "its password (made by the guide) is kept only on this computer — if this computer "
+                               "dies, the backup can't be opened",
+                    "fix": "Enter on this row › 🔑 Show its password — save it in a password manager or on paper "
+                           "(the Disaster-Recovery Sheet never holds passwords)"})
     pi = platform_issue()
     if pi:
         out.append({"sev": "⚠️" if pi[0] == "immutable" else "❌", "job": "This system", "kind": "all", "ref": {},

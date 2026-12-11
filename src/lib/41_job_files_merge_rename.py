@@ -378,6 +378,8 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
     writes the new ones), moves its password files, hooks, logs and Kopia configs. Returns notes."""
     old = job["name"]
     notes: list[str] = []
+    # (a password not saved elsewhere yet: the reminder follows the job to its new name)
+    state["pw_unsaved"] = [new if x == old else x for x in state.get("pw_unsaved") or []]
     if kind in ("restic", "borg", "tar") and not job.get("tag"):
         job["tag"] = old   # the snapshots / archives keep their old tag / prefix: one history, retention as before
     if kind in ("restic", "borg", "tar"):

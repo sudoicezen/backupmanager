@@ -674,14 +674,19 @@
             name, n = f"{base}-{n}", n + 1
         return name
 
-    def _firstrun_after_create(self, job: dict, name: str, engine: str) -> None:
-        """After the guide made the job: where its password is, who hears about failures, and the first run."""
+    def _firstrun_after_create(self, job: dict, name: str, engine: str, pw_saved: bool = False) -> None:
+        """After the guide made the job: its password (made here: shown once, and saved somewhere off this computer
+        before going on — kept only here, a dead computer would take every backup with it), who hears about
+        failures, and the first run."""
         if engine == "restic":
             self._switch_to_view("view-restic")
-        if job.get("password_file"):
-            self.notify(f"⚠️ Your backup password is in {job['password_file']}. Without it the backup can't be "
-                        "opened — copy it somewhere safe (password manager or the 🧾 Disaster-Recovery Sheet).",
-                        severity="warning", timeout=20)
+        how = (getattr(self, "_fb", None) or {}).get("pw", {}).get("how")
+        if not pw_saved and how == "make" and job.get("password_file"):
+            self._firstrun_password(job, name, engine)
+            return
+        if not pw_saved and how == "own":
+            self.notify("🔑 Keep the password you typed somewhere other than this computer (a password manager) — "
+                        "the backup can't be opened without it.", severity="warning", timeout=15)
         cfg = notify_cfg(self.state)
         told = bool(discord_channels(self.state) or cfg.get("desktop") or cfg.get("ntfy_url") or
                     cfg.get("gotify_url") or cfg.get("email_to"))
@@ -707,7 +712,8 @@
         self._menu_fns(f"✅ '{name}' is set up", [
             ("▶ Run the first backup now (then it runs on its schedule)", run),
             ("🛟 Show my Recovery Scorecard (what else to protect)", lambda: self._switch_to_view("view-recovery")),
-            ("🧾 Print the Disaster-Recovery Sheet (the password!)", self._firstrun_dr_sheet),
+            ("🧾 Print the Disaster-Recovery Sheet (how to get it all back — never the password)",
+             self._firstrun_dr_sheet),
             ("Later", lambda: None)])
 
     def _firstrun_dr_sheet(self) -> None:
@@ -760,3 +766,64 @@
                          "\n".join(todo) + "\n\nWithout them every backup would stop, so nothing was set up. "
                          "Try again (sudo needs your password).")
         return ok
+
+    def _doctor_refresh_safe(self) -> None:
+        fn = getattr(self, "_doctor_run", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _firstrun_password(self, job: dict, name: str, engine: str, then=None) -> None:
+        """The password the guide made: shown, and saved somewhere off this computer before going on (closing it is
+        allowed — said, and 🩺 Setup Doctor keeps saying it). then: what follows instead of the rest of the guide."""
+        nxt = then or (lambda: self._firstrun_after_create(job, name, engine, pw_saved=True))
+        try:
+            pw = Path(job["password_file"]).read_text().strip()
+        except OSError as e:
+            self._result("🔑 Your backup's password", False, f"Couldn't read {job['password_file']}: {e.strerror or e}"
+                         " — copy that file somewhere safe (it's the only key to the backup).")
+            nxt()
+            return
+        fields = [
+            {"kind": "note", "value": "Your backup is locked with this password. It's kept only on this computer — "
+                                      "if this computer dies or is stolen, [b]the backup can't be opened without "
+                                      "it[/b]. Save it somewhere else now."},
+            {"kind": "text", "value": pw},
+            {"kind": "note", "value": f"[dim](It's also in {escape_markup(job['password_file'])}.)[/dim]"},
+            {"kind": "select", "id": "how", "label": "How will you keep it?", "value": "",
+             "options": [("— choose —", ""),
+                         ("🔐 I put it in my password manager", "manager"),
+                         ("📝 I wrote it down, and keep the paper somewhere safe", "paper")]},
+            {"kind": "checkbox", "id": "ok", "value": False,
+             "label": "It's saved somewhere that isn't this computer"},
+            {"kind": "note", "value": "[dim]The 🧾 Disaster-Recovery Sheet says how to get everything back, but never "
+                                      "holds passwords — keep this one with it, separately.[/dim]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            if not v["how"]:
+                return "Choose how you'll keep it."
+            if not v["ok"]:
+                return "Tick the box once it's saved — without the password, the backup can't be opened."
+            return None
+
+        def done(v: dict | None) -> None:
+            if not v:           # (closed without saving it: allowed — but said, and 🩺 Setup Doctor keeps saying it)
+                nxt()           # (the rest first: the warning goes on top of it, so it's seen)
+                self._result("🔑 The password isn't saved anywhere else", False,
+                             f"'{name}' can only be opened with its password, and it's kept only on this computer: "
+                             f"{job['password_file']}\n\nIf this computer dies or is stolen, the backup is lost "
+                             "with it. Save it soon — 🩺 Setup Doctor reminds you until you do.")
+                return
+            self.state["pw_unsaved"] = [x for x in self.state.get("pw_unsaved") or [] if x != name]
+            self.state.setdefault("pw_saved", {})[name] = v["how"]
+            save_state(self.state)
+            log_activity("Setup", f"{name}: its password saved ({v['how']})")
+            nxt()
+        # (marked "not saved" until it is: quitting the app here, or a crash, still leaves the Doctor's reminder)
+        self.state["pw_unsaved"] = sorted(set(self.state.get("pw_unsaved") or []) | {name})
+        save_state(self.state)
+        self.push_screen(FormModal(f"🔑 '{name}': save its password", fields, "✅ It's saved", "primary", validate),
+                         done)

@@ -4,6 +4,25 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.185
+
+**🔑 The password the first-backup guide makes is saved somewhere else before the guide finishes** (found in the
+review).
+- **The problem:** the guide makes your backup's password and kept it only on this computer. Saving it was one
+  optional choice of four at the end. If this computer died or was stolen, the backup couldn't be opened.
+- **Now:** the guide's last step shows the password and asks how you'll keep it:
+  - in your password manager;
+  - written down, somewhere safe.
+
+  Tick that it's saved, then the guide goes on: alerts, then the first run. The 🧾 Disaster-Recovery Sheet still
+  never holds passwords (keep this one with it, separately). Its label no longer says it has the password: it didn't.
+- **You can still close that step.** You're told plainly what that means, and 🩺 Setup Doctor shows ⚠️ until it's
+  saved.
+  - Enter on that row shows the password again, or says "✅ It's saved now".
+  - The reminder follows a renamed job and goes with a removed one.
+  - Quitting the app at that step leaves the reminder too.
+- **A password you typed yourself** isn't asked about: you already know it.
+
 ### 2026.12.10.184
 
 **📸 Immich's backup didn't work: fixed, and a job made before is repaired in one press** (found in the review).

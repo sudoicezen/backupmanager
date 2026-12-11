@@ -10,7 +10,7 @@ made again from them); a database dump must be restored into the same Immich ver
 PLUGIN = {
     "id": "immich",
     "title": "Immich (photos)",
-    "version": "3",
+    "version": "4",
     "api": 1,
     "about": "Finds your running Immich, backs up its database (a dump before every backup) together with the "
              "photo folders that matter, its .env and compose file, and the Immich version — and explains how to "
@@ -92,19 +92,35 @@ def backup_preset(bm, im: dict) -> dict:
     """What the first-backup guide makes for Immich: the folders that matter, and the steps before each backup."""
     import os
     dumps = os.path.join(str(bm.Path.home()), "immich-db-dumps")
-    keep = [os.path.join(im["upload"], d) for d in ("library", "upload", "profile", "backups")
-            if os.path.isdir(os.path.join(im["upload"], d))] or [im["upload"]]
-    files = [f for f in im["files"] + [os.path.join(im["dir"], ".env")] if f and os.path.isfile(f)]
+    up, wd = (im.get("upload") or "").rstrip("/"), (im.get("dir") or "").rstrip("/")
+    under = lambda p, d: bool(d) and (p == d or p.startswith(d + "/"))  # noqa: E731
+    keep = [os.path.join(up, d) for d in ("library", "upload", "profile", "backups")
+            if up and os.path.isdir(os.path.join(up, d))] or ([up] if up else [])
+    # (backup scripts take folders: the compose folder holds docker-compose.yml and .env — and often the photos too)
+    folders = ([wd] if wd and os.path.isdir(wd) else []) + [k for k in keep if not under(k, wd)]
+    if any(under(dumps, f) for f in folders):    # (Immich's folder is your home: the dumps are in it already)
+        dumps_src: list = []
+    else:
+        dumps_src = [dumps]
+    # never the live database files (the dump is what restores; they're unreadable to you anyway) nor what Immich
+    # makes again from the photos
+    skip = [p for p in ([im.get("db_data")] + [os.path.join(up, d) for d in ("thumbs", "encoded-video")] if up else
+                        [im.get("db_data")]) if p]
+    skip = [p if p.startswith("/") else os.path.normpath(os.path.join(wd, p)) for p in skip]
     q = bm.shlex.quote
     vf = q(os.path.join(dumps, "immich-version.txt"))
     return {
         "title": "Immich",
         "name": "immich",
-        "sources": keep + files + [dumps],
-        "note": "Immich: its database (dumped before every backup), the photo folders that matter, its .env and "
-                "compose file, and which Immich version made them.",
+        "sources": folders + dumps_src,
+        # (no dump, no backup: photos saved without their database can't be put back — Immich's docs)
+        "pre_strict": True,
+        "excludes": skip,
+        "note": "Immich: its database (dumped before every backup), the photo folders that matter, its folder (with "
+                "its .env and compose file), and which Immich version made them.",
         "pre_steps": [
             {"type": "postgres", "container": im["db"], "folder": dumps, "user": im["db_user"], "keep": 7,
+             "cli": im["cli"],
              "label": "Immich's database (a full dump of its database server)"},
             {"type": "command", "label": "which Immich version made this backup",
              # (the image as named, its exact ID, and the version Immich's image says it is — a tag like "release"
@@ -376,6 +392,7 @@ def _create(app, cc, v, tag, compose, env, extra=None):
 
 def actions(app) -> list:
     return [("📸 Protect my Immich — its database and photos, backed up together", lambda: _protect(app)),
+            ("🔧 Repair my Immich backup (one made before 2026.12.10.184 can't work)", lambda: _repair(app)),
             ("🚀 Set up a new Immich here (through the Docker plugin)", lambda: _deploy(app)),
             ("♻️ How to put Immich back from a backup", lambda: app._show_text("♻️ Putting Immich back",
                                                                                  restore_text(find_immich(BM)))),
@@ -388,6 +405,96 @@ def _protecting_jobs(state: dict, im: dict) -> list:
     return [j for j in jobs if any(st.get("type") in ("postgres", "command") and
                                    (im.get("db") and im["db"] in str(st.get("container", "")) or
                                     "immich" in str(st.get("label", "")).lower()) for st in j.get("pre_steps") or [])]
+
+
+def _broken_jobs(state: dict, im: dict) -> list:
+    """Jobs made by 📸 Protect my Immich before 2026.12.10.184: single files among their sources (the scripts take
+    folders), so every run stopped at "does not exist" — nothing was ever backed up."""
+    import os
+    out = []
+    for j in _protecting_jobs(state, im):
+        if j in state.get("backrest_jobs", []):       # (Backrest plans were never made by it)
+            continue
+        srcs = j.get("sources") or ([j["source"]] if j.get("source") else [])
+        if any(os.path.isfile(x) for x in srcs):
+            out.append(j)
+    return out
+
+
+def _repair(app):
+    app.set_status("📸 Looking for Immich…")
+    BM.threading.Thread(target=_repair_found, args=(app,), daemon=True).start()
+
+
+def _repair_found(app):
+    im = find_immich(BM)
+    app.call_from_thread(_repair_with, app, im)
+
+
+def _repair_with(app, im):
+    """🔧 Repair my Immich backup: folders only (its folder holds the compose file and .env), the live database and
+    remade pictures left out, no dump = no backup, the dump run with the tool Immich runs under; the .sync markers
+    put in (with sudo where the folders are root's); then the job's files written again."""
+    import os
+    if not im:
+        app._result("🔧 Repair my Immich backup", False, "Immich isn't running here — start it, then try again "
+                    "(its folders are read from the running Immich).")
+        return
+    broken = _broken_jobs(app.state, im)
+    if not broken:
+        app._result("🔧 Repair my Immich backup", True, "Nothing to repair: your Immich backup is set up right.")
+        return
+    pre = backup_preset(BM, im)
+    odd = [j for j in broken if j not in app.state.get("restic_jobs", []) and j.get("engine") != "borg"]
+    if odd:
+        app._result("🔧 Repair my Immich backup", False, ", ".join(str(j.get("name")) for j in odd) + " uses "
+                    f"{odd[0].get('engine', '?')}, which can't leave Immich's live database folder out. Remove it "
+                    "and use 📸 Protect my Immich again (with restic or borg).")
+        return
+    if not app._fb_root_markers(pre["sources"]):
+        return
+    notes = []
+    for src in pre["sources"]:
+        ok, err = BM.ensure_sync_marker(src)
+        if not ok:
+            notes.append(f"⚠️ .sync marker for {src}: {err}")
+    mine = lambda st: (st.get("type") in ("postgres", "command") and  # noqa: E731 — the steps it made itself
+                       (im.get("db") and im["db"] in str(st.get("container", "")) or
+                        "immich" in str(st.get("label", "")).lower()))
+    dropped: list = []
+    for j in broken:
+        restic = j in app.state.get("restic_jobs", [])
+        # (merged, never replaced: the job's other folders and other steps stay as you set them)
+        old_src = j.get("sources") or ([j["source"]] if j.get("source") else [])
+        inside = lambda x: any(x.rstrip("/") == n.rstrip("/") or x.startswith(n.rstrip("/") + "/")  # noqa: E731
+                               for n in pre["sources"])
+        dropped += [x for x in old_src if os.path.isfile(x) and not inside(x)]
+        # (the job's other folders stay; the old photo subfolders go — they're inside Immich's folder now, which
+        # holds them: a folder saved twice is refused, and theirs never got a .sync marker)
+        srcs = [x for x in old_src if not os.path.isfile(x) and not inside(x)]
+        srcs = list(pre["sources"]) + srcs
+        j["sources"], j["source"] = srcs, srcs[0]
+        old = BM.excl_list(j.get("excludes", ""))
+        j["excludes"] = BM.excl_text(old + [x for x in pre["excludes"] if x not in old])
+        j["pre_steps"] = [st for st in j.get("pre_steps") or [] if not mine(st)] + list(pre["pre_steps"])
+        j["pre_strict"] = True
+        ok, msg = (BM.generate_restic_backup_files(j, app.state) if restic else
+                   BM.generate_engine_backup_files(j, app.state))
+        if not ok:
+            notes.append(f"⚠️ {j.get('name')}: {msg}")
+        ok_h, msg_h = BM.install_pre_hook("restic" if restic else j.get("engine", "restic"), j)
+        if not ok_h:
+            notes.append(f"⚠️ {j.get('name')}: {msg_h}")
+    BM.save_state(app.state)
+    BM.log_activity("Immich", "Repaired: " + ", ".join(str(j.get("name")) for j in broken))
+    app._result("🔧 Repair my Immich backup", not notes,
+                "Repaired: " + ", ".join(str(j.get("name")) for j in broken) + ".\n\nThe compose file and .env "
+                "are now backed up with Immich's folder; also:\n" + "\n".join(f"  {x}" for x in pre["sources"]) +
+                "\n\nIf a step before the backup fails (the database dump), the backup now stops and says so — "
+                "photos without their database can't be put back.\n\nRun it once now (Enter on the job › ▶) to "
+                "check it works." + ("\n\nSingle files are no longer in it (backups take folders) — add their "
+                                     "folder if you need them:\n" + "\n".join(f"  {x}" for x in dropped)
+                                     if dropped else "") + ("\n\n" + "\n".join(notes) if notes else ""))
 
 
 def _age(seconds: float) -> str:
@@ -416,6 +523,7 @@ def page(app) -> dict:
     newest = max((os.path.getmtime(os.path.join(dumps, f)) for f in (os.listdir(dumps) if os.path.isdir(dumps) else [])
                   if f.endswith((".sql", ".sql.gz", ".gz"))), default=0)
     jobs = _protecting_jobs(app.state, im)
+    broken = _broken_jobs(app.state, im)
     age = time.time() - newest if newest else None
     fresh = ("✗ never — no backup has run yet" if age is None else
              f"{'✓' if age < 2 * 86400 else '⚠️'} {_age(age)}" + ("" if age < 2 * 86400 else " — more than two days"))
@@ -427,7 +535,9 @@ def page(app) -> dict:
         ["Immich", f"✓ running ({im['cli']}: {im['server']})", im["image"]],
         ["Database", f"✓ {im['db']}" if im["db"] else "⚠️ its database container wasn't found", im["db_data"]],
         ["Photos", im["upload"] or "⚠️ UPLOAD_LOCATION not found in .env", free.lstrip(" —")],
-        ["Protected by", ", ".join(str(j.get("name", "?")) for j in jobs) if jobs else "✗ no backup dumps its database",
+        ["Protected by", ("⚠️ " if broken else "") + ", ".join(str(j.get("name", "?")) for j in jobs) if jobs else
+         "✗ no backup dumps its database",
+         "⚠️ made by an older version: it can't work — 🔧 Repair my Immich backup" if broken else
          "" if jobs else "📸 Protect my Immich"],
         ["Last database dump", fresh, dumps],
         ["Version in the backup", ver or "— (written at the next backup)", "a dump goes back into this version only"],
@@ -437,7 +547,7 @@ def page(app) -> dict:
     def row_actions(i: int) -> list:
         what = rows[i][0]
         if what in ("Protected by", "Last database dump") or what == "Database":
-            return [a for a in acts if a[0].startswith("📸")] + [a for a in acts if a[0].startswith("♻️")]
+            return [a for a in acts if a[0].startswith(("🔧", "📸"))] + [a for a in acts if a[0].startswith("♻️")]
         if what == "Version in the backup":
             return [a for a in acts if a[0].startswith("♻️")]
         return [a for a in acts if a[0].startswith(("📸", "❓"))]
@@ -465,6 +575,10 @@ def doctor_rows(state: dict) -> list:
     im = find_immich(BM)
     if not im:
         return []
+    if _broken_jobs(state, im):
+        return [{"sev": "❌", "job": "Immich", "problem": "Immich's backup was made by an older version and fails at "
+                 "every run — nothing of Immich is being backed up", "fix": "🧩 Add-ons › Immich (photos) › 🔧 Repair "
+                 "my Immich backup", "kind": "all", "ref": {}, "action": ""}]
     if _protecting_jobs(state, im):
         return []
     return [{"sev": "⚠️", "job": "Immich", "problem": "Immich runs here, but no backup dumps its database (its photos "

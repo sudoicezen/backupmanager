@@ -9,7 +9,8 @@
         self._menu_fns("🏠 Someone else's backups, kept here" + (f" — {len(guests)} guest(s)" if guests else ""), items)
 
     def _hfo_start(self) -> None:
-        self._hfo = {"server_name": socket.gethostname().split(".")[0] or "server"}
+        self._hfo = {"server_name": re.sub(r"[^A-Za-z0-9.-]", "-", socket.gethostname().split(".")[0]).strip("-.")
+                     or "server"}
         self._hfo_who()
 
     def _hfo_form(self, step: int, title: str, fields: list[dict], on_ok, learn: str, back=None,
@@ -59,6 +60,10 @@
                 return "A full path, with letters, digits and . _ - / only (e.g. /srv/backups/mum)."
             if p.startswith(str(GUESTS_HOME)):
                 return "Not inside backupmanager's guest accounts — choose a folder of its own."
+            why = hfo_path_problem(p, str(Path.home()),
+                                   tuple(x.get("path", "") for x in self.state.get("guests") or []))
+            if why:
+                return f"Not there: {why}."
             try:
                 if os.path.lexists(p) and (not os.path.isdir(p) or os.path.islink(p) or os.listdir(p)):
                     return f"{p} is there already and isn't empty — choose a new folder for them."
@@ -76,12 +81,23 @@
 
     def _hfo_method(self) -> None:
         fields = [{"kind": "select", "id": "method", "label": "Choose one:", "value": self._hfo.get("method", "backup"),
-                   "options": [(label, k) for k, label in HFO_METHODS.items()]}]
+                   "options": [(label, k) for k, label in HFO_METHODS.items()]},
+                  {"kind": "input", "id": "quota", "label": "Backup: the most it may use here, in GB (0 = no limit):",
+                   "value": str(self._hfo.get("quota_gb", 500))},
+                  {"kind": "note", "value": "[dim]A limit keeps their backups (or something gone wrong on their "
+                                            "computer) from filling this disk — your own backups on it would fail. "
+                                            "A sync has no limit of its own: give it a folder on a disk with room, or "
+                                            "a ZFS dataset / Btrfs subvolume with a quota.[/dim]"}]
+
+        def validate(v: dict) -> str | None:
+            return None if v["quota"].strip().isascii() and v["quota"].strip().isdigit() else \
+                "The limit: a number of GB (0 = no limit)."
 
         def ok(v: dict) -> None:
             self._hfo["method"] = v["method"]
+            self._hfo["quota_gb"] = int(v["quota"].strip()) if v["method"] == "backup" else 0
             self._hfo_reach()
-        self._hfo_form(3, "Backup or sync?", fields, ok, "method", back=self._hfo_where)
+        self._hfo_form(3, "Backup or sync?", fields, ok, "method", back=self._hfo_where, validate=validate)
 
     def _hfo_reach(self) -> None:
         addrs = [f"{self._hfo['server_name']}.local"]
@@ -111,7 +127,7 @@
         text = "\n".join([f"Who:      {g['name']}  (account here: {hfo_account(g['name'])}, no password)",
                           f"Where:    {g['path']}", f"How:      {HFO_METHODS[g['method']]}",
                           f"They use: ssh {hfo_account(g['name'])}@{g['address']} -p {g['port']}",
-                          f"Their key can only run: {hfo_forced_command(g['method'], g['path'])}",
+                          f"Their key can only run: {hfo_forced_command(g['method'], g['path'], g.get('quota_gb', 0))}",
                           f"Script:   {Path.home() / ('backupmanager-for-' + g['name'] + '.sh')}  (readable by you only)"])
         self._hfo_form(5, "Ready — set it up", [{"kind": "text", "value": text}], lambda v: self._hfo_create(),
                        "summary", back=self._hfo_reach, confirm="Set it up", variant="success")
@@ -147,7 +163,8 @@
         with os.fdopen(fd, "w") as f:
             f.write(hfo_client_sh(g, priv, known))
         os.chmod(out, 0o600)
-        self.state.setdefault("guests", []).append({k: g[k] for k in ("name", "path", "method", "address", "port")} |
+        self.state.setdefault("guests", []).append({k: g[k] for k in ("name", "path", "method", "address", "port")
+                                                    if k in g} | {"quota_gb": int(g.get("quota_gb") or 0)} |
                                                    {"created": int(time.time())})
         save_state(self.state)
         log_activity("Guest", f"'{g['name']}' can push {g['method']} to {g['path']} (script {out})")
@@ -167,7 +184,7 @@
 
     def _hfo_revoke(self, g: dict) -> None:
         try:
-            hfo_check(g)
+            hfo_check(g, revoke=True)
         except ValueError as e:
             self._result("🚫 Revoke", False, f"This guest's settings look changed by hand ({e}) — nothing was run.")
             return

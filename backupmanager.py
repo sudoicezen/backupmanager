@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.183"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.184"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -559,7 +559,7 @@ def excl_text(items) -> str:
 # Format 11 (2026.12.10.173): root-run syncs' logs in a folder only their user can read.
 # Format 12 (2026.12.10.174): root-run syncs find the rclone that was checked first; VM snapshot steps wait for a
 # late snapshot and time out the guest-agent question.
-SETTINGS_FORMAT = 12
+SETTINGS_FORMAT = 13
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -1239,7 +1239,10 @@ DEPENDENCIES.extend([
                   "pacman": "docker docker-compose", "zypper": "docker docker-compose",
                   "apk": "docker docker-cli-compose"},
      "pm_note": {"*": "The docker service is started and your user is added to the 'docker' group (log out and in "
-                      "again for that to take effect — until then the app uses sudo). Docker Compose is checked "
+                      "again for that to take effect — until then the app uses sudo). ⚠️ The docker group can "
+                      "become root without a password: anything running as you (a bad script, a hacked browser "
+                      "add-on) could take over this computer. Rootless Docker or Podman avoid that. "
+                      "Docker Compose is checked "
                       "separately. Docker's own repository (docs.docker.com/engine/install) has newer versions than "
                       "most distros."}},
     # (compose v2 is a docker PLUGIN — a file in a cli-plugins folder, not a program on PATH; v1 is `docker-compose`)
@@ -1471,6 +1474,10 @@ def install_plan(missing: list[dict], family: str | None = None) -> tuple[list[l
         manual = MANUAL_DEPS.get(dep_id, {}).get(family)
         if dep_id == "kopia" and family == "suse" and "tumbleweed" in os_id:
             manual = None    # (in Tumbleweed's own repos)
+        if dep_id == "docker-compose" and os_id == "debian" and info.get("VERSION_ID", "").split(".")[0] in ("11", "12"):
+            manual = ("Debian " + info.get("VERSION_ID", "") + "'s docker-compose is the old version 1, which Immich "
+                      "and newer compose files can't use. Install Docker from Docker's own repository instead "
+                      "(docs.docker.com → Install → Debian): it brings docker-compose-plugin (version 2).")
         if dep_id == "zfs" and os_id == "debian":
             manual = ("ZFS on Debian is in the contrib section (off by default) and is built for your kernel: turn on "
                       "contrib in /etc/apt/sources.list (or sources.list.d), then: sudo apt install "
@@ -1530,6 +1537,10 @@ def install_plan(missing: list[dict], family: str | None = None) -> tuple[list[l
         if any(m["id"] == "docker" for m in missing) and shutil.which("systemctl"):
             steps.append(["sudo", "systemctl", "enable", "--now", "docker"])
             steps.append(["sudo", "usermod", "-aG", "docker", os.environ.get("USER") or getpass_user()])
+            notes.append("⚠️ The last step adds you to the 'docker' group, so Docker works without sudo. That group "
+                         "can become root without a password: anything running as you could take over this "
+                         "computer. To undo it later: sudo gpasswd -d $USER docker (the app then uses sudo for Docker) — or use "
+                         "Podman, which needs no such group.")
     if aur_pkgs:
         helper = aur_helper()
         if helper:
@@ -1811,6 +1822,21 @@ def _quiet_out(cmd: list[str], timeout: int = 10) -> str:
         return r.stdout if r.returncode == 0 else ""
     except (OSError, subprocess.TimeoutExpired):
         return ""
+
+
+_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_without_terminal(*args, **kw):
+    """A command whose output the app reads never gets the app's terminal as its input: rclone with an encrypted
+    config (no password stored) waited there for one — the app froze at start, and took your keystrokes. Without a
+    terminal it says it needs the password and stops. (Commands you run in the terminal yourself aren't captured.)"""
+    if "stdin" not in kw and kw.get("input") is None and (kw.get("capture_output") or kw.get("stdout") is not None):
+        kw["stdin"] = subprocess.DEVNULL
+    return _SUBPROCESS_RUN(*args, **kw)
+
+
+subprocess.run = _run_without_terminal
 
 
 def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None, input: str | None = None) -> tuple[int, str]:
@@ -4044,7 +4070,7 @@ DRY=""; [ "$1" = "--dry-run" ] && DRY="--dry-run"
 echo "=== $(date) - backing up {_bash_dq(where)} (Backrest plan {_bash_dq(job['plan_id'])}) ==="
 {pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh'))).replace('log_line "', 'echo "$(date): ')}
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
-FAILED=0; WARNED=0
+FAILED=0; WARNED=0; OFF=0
 RESD=$(mktemp -d) || exit 1; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert
 for D in $(seq 0 $((NDEST - 1))); do
   (   # each destination in its own subshell: one repository's settings never leak into the next
@@ -4053,7 +4079,7 @@ for D in $(seq 0 $((NDEST - 1))); do
     [ "$NDEST" -gt 1 ] && echo "--- destination $((D + 1))/$NDEST: $WHERE"
     if [ "$ON" != 1 ]; then
         echo "    switched off in backupmanager (✏️ Edit) — skipped"
-        echo "⏸ $WHERE: switched off, skipped" >> "$RES"; exit 0
+        echo "⏸ $WHERE: switched off, skipped" >> "$RES"; exit 4
     fi
 {stale_unlock_bash(str(unlock_flag_path("backrest", job)), 'restic "${FLAGS[@]}"', "    ")}
     DLOG="$RES.d$D"
@@ -4086,15 +4112,20 @@ for D in $(seq 0 $((NDEST - 1))); do
     else
         echo "Retention: keep everything (as in Backrest)."
     fi
-    if [ "$PRUNE_WEEKLY" = 1 ] && [ "$(date +%u)" = 7 ]; then
+    # (once a week per destination, whenever the plan runs — not only on Sundays: a plan that never runs on a
+    # Sunday would never free space, and its repository would grow until the disk is full)
+    PRUNED="{BR_CACHE_DIR}/.pruned-{hashlib.sha256(str(job.get('plan_id') or job['name']).encode()).hexdigest()[:12]}-$D"
+    if [ "$PRUNE_WEEKLY" = 1 ] && [ -z "$(find "$PRUNED" -mmin -10080 2>/dev/null)" ]; then
         echo "--- weekly prune ---"
-        if ! restic "${{FLAGS[@]}}" prune --max-unused "$MAXUNUSED%"; then
+        if restic "${{FLAGS[@]}}" prune --max-unused "$MAXUNUSED%"; then
+            mkdir -p "{BR_CACHE_DIR}" && touch "$PRUNED"
+        else
             echo "      ⚠️ weekly prune failed" >> "$RES"; RES_RC=3
         fi
     fi
     exit $RES_RC
   )
-  case $? in 1) FAILED=$((FAILED + 1)) ;; 3) WARNED=1 ;; esac
+  case $? in 1) FAILED=$((FAILED + 1)) ;; 3) WARNED=1 ;; 4) OFF=$((OFF + 1)) ;; esac
 done
 ALL=$(cat "$RES"); rm -rf -- "$RESD"
 [ -n "$DRY" ] && exit 0
@@ -4102,6 +4133,11 @@ if [ $FAILED -gt 0 ]; then
     echo "!!! $FAILED of $NDEST destination(s) failed"
     if [ "$NDEST" -gt 1 ]; then T="❌ Backup failed for $FAILED of $NDEST destinations"; else T="❌ Backup failed"; fi
     notify "$T" 15158332 "$ALL"
+    exit 1
+fi
+if [ "$OFF" -ge "$NDEST" ]; then   # (nothing was backed up: never a ✅ — nor a check-in that says it worked)
+    echo "!!! every destination is switched off - nothing was backed up"
+    notify "❌ Nothing backed up - every destination is switched off" 15158332 "$ALL"
     exit 1
 fi
 if [ "$NDEST" -gt 1 ]; then N=" ($NDEST destinations)"; else N=""; fi
@@ -5532,7 +5568,17 @@ def save_state(state: dict) -> None:
     try:
         with os.fdopen(fd, "w") as fh:
             fh.write(text)
+            # (on the disk before it takes the old one's place: a power cut right after a save can't leave an
+            # empty or half-written settings file — every job, destination and setting is in it)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, STATE_FILE)
+        with contextlib.suppress(OSError):        # (the rename itself, on the disk too)
+            dfd = os.open(CONFIG_DIR, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
@@ -5557,7 +5603,7 @@ def get_rclone_remotes_detailed() -> list[dict]:
         pass
     try:
         res = subprocess.run(
-            ["rclone", "listremotes", "--long"], capture_output=True, text=True, check=True
+            ["rclone", "listremotes", "--long"], capture_output=True, text=True, check=True, timeout=30
         )
         remotes = []
         for line in res.stdout.splitlines():
@@ -5571,7 +5617,7 @@ def get_rclone_remotes_detailed() -> list[dict]:
     except Exception:
         try:
             res = subprocess.run(
-                ["rclone", "listremotes"], capture_output=True, text=True, check=True
+                ["rclone", "listremotes"], capture_output=True, text=True, check=True, timeout=30
             )
             return [{"name": r.strip(), "type": "Configured Remote"} for r in res.stdout.splitlines() if r.strip()]
         except Exception:
@@ -5581,7 +5627,7 @@ def get_rclone_remotes_detailed() -> list[dict]:
 def run_systemctl_user(*args: str) -> tuple[bool, str]:
     try:
         res = subprocess.run(
-            ["systemctl", "--user", *args], capture_output=True, text=True
+            ["systemctl", "--user", *args], capture_output=True, text=True, timeout=60
         )
         if _DEBUG_HOOK and args and args[0] not in ("is-active", "is-enabled", "show", "status", "list-timers",
                                                     "list-units", "list-unit-files", "cat"):
@@ -11513,7 +11559,10 @@ if ! exec 200>"$LOCK_FILE"; then
     notify_discord "⚠️ Backup Didn't Run" 15158332 "Couldn't open its lock file $LOCK_FILE."
     exit 1
 fi
-if ! flock -n 200; then
+# (listing, testing or restoring backups never takes the backup's lock — a long restore no longer makes the
+# scheduled backups skip, and a check isn't turned away by a backup that's running; the tool's own locks protect it)
+NOLOCK=0; [[ "${{1:-}}" == --restore || "${{1:-}}" == --snapshots ]] && NOLOCK=1
+if [[ $NOLOCK == 0 ]] && ! flock -n 200; then
     log_line "SKIPPED: Another backup for '{slug}' is already running."
     # (once is normal — a run that's still going; several in a row means one is stuck, and nothing is backed up)
     SK=$(( $(cat "$LOG_DIR/.{slug}.skips" 2>/dev/null || echo 0) + 1 ))
@@ -11522,7 +11571,7 @@ if ! flock -n 200; then
     [[ -n "${{BM_MANUAL:-}}" || -z "${{INVOCATION_ID:-}}" ]] && exit 4   # (started by you: say it didn't run)
     exit 0
 fi
-rm -f "$LOG_DIR/.{slug}.skips"
+[[ $NOLOCK == 1 ]] || rm -f "$LOG_DIR/.{slug}.skips"
 # a timer run just after start-up (a missed run caught up): a schedule that runs as you can't wait for the network,
 # so this waits a little for it (2 minutes at most; a computer without a network just carries on)
 if [[ -z "${{BM_MANUAL:-}}" && -n "${{INVOCATION_ID:-}}" ]] && command -v ip >/dev/null 2>&1 && \
@@ -12212,7 +12261,12 @@ if ! exec 200>"$LOCK_FILE"; then
     notify_discord "⚠️ Backup Didn't Run" 15158332 "Couldn't open its lock file $LOCK_FILE."
     exit 1
 fi
-if ! flock -n 200; then
+# (listing, testing or restoring backups never takes the backup's lock — a long restore no longer makes the
+# scheduled backups skip, and a check isn't turned away by a backup that's running; the tool's own locks protect it)
+# (borg: a restore holds the repository's own lock — a backup then waits 10 minutes and fails: borg keeps this
+# lock for those, so a backup during a long restore is skipped quietly as before)
+NOLOCK=0; [[ "${{1:-}}" == --test{"" if engine_label.lower().startswith("borg") else ' || "${1:-}" == --list || "${1:-}" == --restore'} ]] && NOLOCK=1
+if [[ $NOLOCK == 0 ]] && ! flock -n 200; then
     log_line "SKIPPED: Another run of '{slug}' is already in progress."
     # (once is normal — a run that's still going; several in a row means one is stuck, and nothing is backed up)
     SK=$(( $(cat "$LOG_DIR/.{slug}.skips" 2>/dev/null || echo 0) + 1 ))
@@ -12221,7 +12275,7 @@ if ! flock -n 200; then
     [[ -n "${{BM_MANUAL:-}}" || -z "${{INVOCATION_ID:-}}" ]] && exit 4   # (started by you: say it didn't run)
     exit 0
 fi
-rm -f "$LOG_DIR/.{slug}.skips"
+[[ $NOLOCK == 1 ]] || rm -f "$LOG_DIR/.{slug}.skips"
 # a timer run just after start-up (a missed run caught up): a schedule that runs as you can't wait for the network,
 # so this waits a little for it (2 minutes at most; a computer without a network just carries on)
 if [[ -z "${{BM_MANUAL:-}}" && -n "${{INVOCATION_ID:-}}" ]] && command -v ip >/dev/null 2>&1 && \
@@ -12299,6 +12353,13 @@ case "$1" in
         use_repo "$IDX"
         repo_ready || exit 1
         restore_current "$2" "$3"
+        exit $?
+        ;;
+    --test)   # (reads an archive whole — fetched, decrypted, unpacked to nowhere: every byte checked, nothing written)
+        use_repo "$IDX"
+        repo_ready || exit 1
+        declare -F test_current >/dev/null || {{ echo "--test: not for this kind of backup"; exit 2; }}
+        test_current "$2"
         exit $?
         ;;
     --prune-only)
@@ -12421,9 +12482,15 @@ use_repo() {{
 
 repo_ready() {{
     local OUT RC
-    OUT=$(borg info "$BORG_REPO" 2>&1 >/dev/null)
+    # (another computer, or a long check, may be using it: waited for like the backup itself — not "unreachable")
+    OUT=$(borg info --lock-wait 600 "$BORG_REPO" 2>&1 >/dev/null)
     RC=$?
     [[ $RC -eq 0 ]] && return 0
+    if grep -qE "Failed to create/acquire the lock .*\\(timeout\\)" <<< "$OUT"; then   # (only "busy": not a full or read-only disk)
+        log_line "Borg repository $BORG_REPO is in use (locked) for over 10 minutes - not backed up this time: $OUT"
+        notify_discord "⚠️ Borg repository busy" 15105570 "It was locked for over 10 minutes (another backup, a check, or a run that was cut off - Enter on the job › 🛠 Upkeep › 🔓 Unlock if nothing is running). Not backed up this time."
+        return 1
+    fi
     if grep -qi "does not exist" <<< "$OUT"; then
         if [[ "$1" == "create" && "$ALLOW_INIT" == "1" ]]; then
             log_line "Initializing new Borg repository at $BORG_REPO (repokey-blake2)..."
@@ -12725,6 +12792,7 @@ prune_current() {{
 }}
 list_current() {{ list_archives; }}
 restore_current() {{ fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -x -C "$2"; }}
+test_current() {{ ( set -o pipefail; fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -t | wc -l ); }}
 
 # One folder: stored as <name>/... (as before). Several: stored by full path (home/you/Photos/...),
 # so folders with the same name can't collide and a restore shows where each came from.
@@ -14718,7 +14786,7 @@ fail() {{
     echo "REPLICATION FAILED: $*"
     # (ZFS) the snapshot this run made never got there: removed, so failed runs don't pile up and pin deleted data
     [ -n "$SNAP_MADE" ] && zfs destroy "$SNAP_MADE" >/dev/null 2>&1
-    bm_outbox "❌ Replication {job['name']} failed on $(hostname)" 15158332 "$*"   # sent on as you (📮 outbox)
+    bm_outbox "❌ Replication {job['name']} failed on $(hostname)" 15158332 "$*" fail   # sent on as you (📮 outbox)
     exit 1
 }}
 echo "=== $(date) — replicating $SRC to {job['host']}:$DST"
@@ -14872,7 +14940,9 @@ rm -f "$OKLIST.new"
 "${{R[@]}}" "ls -1 $QDST | grep '^{REP_PREFIX}-' | sort | head -n -$KEEP | \\
     while read -r s; do {rs}btrfs subvolume delete $QDST/\\$s >/dev/null; done" || echo "(couldn't prune on {job['host']})"
 """
-    return head + body + 'echo "=== done: $NOW is on the other machine"\n'
+    # (a success says so too: the repeat rule starts over — a later failure is reported, not taken for "still
+    # failing" or dropped — and a check-in service hears it worked)
+    return head + body + 'echo "=== done: $NOW is on the other machine"\nbm_outbox "" "" "" ok || true\n'
 
 
 def rep_remote_prep(job: dict) -> str:
@@ -16965,7 +17035,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "197c9f75b83c2b3f8ab3fe2ecbf78a3d5cb39ed8fc0286add9504d4431b6f87f", "requires": [], "view": "",
+                         "sha256": "a3713d6eb43e9dbdf11be2417746d47e0a5821558fb8cb6e0b91c0294ee9105b", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -20297,6 +20367,8 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
         [x for x in steps if x["type"] not in ("quiesce", "wake", "vm")] + \
         [x for x in steps if x["type"] == "quiesce"] + [x for x in steps if x["type"] == "vm"]
     for i, st in enumerate(ordered, 1):
+        # (a step may say which runs its container — Immich under podman on a computer that has docker too)
+        scli = st["cli"] if st.get("cli") in ("docker", "podman") else (cli or "docker")
         lines.append(f"# step {i}: " + re.sub(r"[\x00-\x1f\x7f]", " ", str(st.get('label', st['type']))))
         if st["type"] in ("postgres", "mysql"):
             c = st["container"]
@@ -20304,7 +20376,7 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
             keep = max(1, int(st.get("keep", 3)))
             prefix = re.sub(r"[^A-Za-z0-9_.-]", "_", c)
             if st["type"] == "postgres":
-                dump = f"{cli or 'docker'} exec {q(c)} pg_dumpall --clean --if-exists --username={q(st.get('user') or 'postgres')}"
+                dump = f"{scli} exec {q(c)} pg_dumpall --clean --if-exists --username={q(st.get('user') or 'postgres')}"
             else:
                 u = st.get("user") or "root"
                 if u == "root":
@@ -20317,7 +20389,7 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                              'MYSQL_PWD="${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" '
                              f'exec "$D" --single-transaction --routines -u{shlex.quote(u)} '
                              '--databases "${MYSQL_DATABASE:-$MARIADB_DATABASE}"')
-                dump = f"{cli or 'docker'} exec {q(c)} sh -c " + q(inner)
+                dump = f"{scli} exec {q(c)} sh -c " + q(inner)
             lines += [
                 f"OUT={q(out)}; bm_mkdir \"$OUT\"",
                 f"F=\"$OUT/{prefix}-$(date +%Y-%m-%d_%H%M%S).sql.gz\"",
@@ -20330,7 +20402,7 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                 "fi", ""]
         elif st["type"] == "quiesce":
             how, back = ("pause", "unpause") if st.get("mode") == "pause" else ("stop", "start")
-            c_cli = cli or "docker"
+            c_cli = scli
             for c in st.get("containers") or []:
                 lines += [
                     f"if [[ \"$({c_cli} inspect -f '{{{{.State.Running}}}} {{{{.State.Paused}}}}' {q(c)} 2>/dev/null)\" == \"true false\" ]]; then",
@@ -20346,7 +20418,7 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
             out = st["folder"]
             name = re.sub(r"[^A-Za-z0-9_.-]", "_", st.get("container") or sqlite_dump_name(st.get("path", "db")))
             ext = {"sqlite": "sqlite.gz", "mongodb": "mongo.archive.gz", "redis": "rdb.gz"}[st["type"]]
-            c_cli = cli or "docker"
+            c_cli = scli
             # (working copies go to a private temporary folder; only the finished dump goes into the folder)
             if st["type"] == "sqlite":   # a consistent copy while the program keeps using the database
                 # read as the owner of the database's folder (as root, its -wal / -shm side files can't be aimed
@@ -20364,8 +20436,10 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                          '"$(printf %s "$MONGO_INITDB_ROOT_PASSWORD" | sed \'s/[\\\\"]/\\\\&/g\')" > "$f" || f=""; fi; '
                          'if [ -n "$f" ]; then mongodump --archive --gzip --username="$MONGO_INITDB_ROOT_USERNAME" '
                          '--config="$f" --authenticationDatabase=admin; r=$?; rm -f "$f"; exit $r; fi; '
-                         'exec mongodump --archive --gzip ${MONGO_INITDB_ROOT_USERNAME:+--username="$MONGO_INITDB_ROOT_USERNAME" '
-                         '--password="$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase=admin}')
+                         'if [ -n "$MONGO_INITDB_ROOT_USERNAME" ]; then echo "This mongodump is too old to take its password '
+                         'from a file (--config, tools 100.3+); it would have to be on the command line, where every '
+                         'account on this computer can read it. Update the MongoDB tools in the image." >&2; exit 1; fi; '
+                         'exec mongodump --archive --gzip')
                 make = f"{c_cli} exec {q(st['container'])} sh -c {q(mongo)} | bm_put \"$OUT\" \"$F.part\""
             else:
                 make = (f"T=$(mktemp -d) && {c_cli} exec {q(st['container'])} redis-cli SAVE >/dev/null && "
@@ -20580,7 +20654,9 @@ def check_script(kind: str, job: dict, state: dict) -> str:
               'notify() { bm_outbox "$1" 15158332 "$2"; }'] if root else
              [f"WEBHOOK={job_webhook_bash(state, job)}",
               bm_tag_bash("Repository check", f"{kind} {job['name']}"),
-              "notify() { [ -z \"$WEBHOOK\" ] && return 0; command -v curl >/dev/null || return 0;",
+              "notify() { local TITLE=\"$1\" COLOR=15158332 DETAIL=\"$2\"; " +
+              notify_hook_line(job_extras(state, job), checkin=False) + "; "
+              "[ -z \"$WEBHOOK\" ] && return 0; command -v curl >/dev/null || return 0;",
               "  curl -s --proto =https --proto-redir =https -m 20 -H 'Content-Type: application/json' -X POST "
               "-K <(printf 'url = \"%s\"\\n' \"$WEBHOOK\") "
               "-d \"$(bm_tag \"{\\\"embeds\\\":[{\\\"title\\\":\\\"$1\\\",\\\"description\\\":\\\"$2\\\",\\\"color\\\":15158332}]}\")\" "
@@ -20593,7 +20669,14 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         f"LOG=\"$LOG_DIR/check-{job_stem(kind, job)}-$(date +%Y-%m-%d_%H-%M-%S).log\"",
         "exec > >(tee -a \"$LOG\") 2>&1",
         *alert,
-        "FAILED=()",
+        "FAILED=(); BUSY=()",
+        # (a backup or prune using the repository holds a lock: waited for, up to 30 minutes — restic 0.16+)
+        "RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 30m)",
+        # (a check that failed only because the repository was in use: "busy", never "PROBLEMS FOUND")
+        # (only this repository's lines — L0 is where they start — and only the final give-up messages: restic says
+        # "waiting for the lock" before it goes on to check, and borg uses the same words for a full or read-only disk)
+        "bm_locked() { sleep 1; tail -n +$((L0 + 1)) \"$LOG\" | grep -qE 'unable to create lock in backend|"
+        "already locked, timeout expired|Failed to create/acquire the lock .*\\(timeout\\)'; }",
         f"echo \"=== $(date) — checking {kind} job '{job['name']}' ===\"",
     ]
     body: list[str] = []
@@ -20607,9 +20690,9 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                 continue
             secret = BR_SECRET_DIR / d["name"]
             rflags = " ".join(q(f) for f in d.get("repo_flags") or [])
-            cmd = f"restic {rflags} check".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
+            cmd = f"restic {rflags} check \"${{RL[@]}}\"".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
             show = _no_login(d["uri"])
-            body += [f"echo; echo {q('>>> ' + show)}",
+            body += [f"echo; echo {q('>>> ' + show)}", "sleep 1; L0=$(wc -l < \"$LOG\")",
                      "if (",
                      f"    export RESTIC_REPOSITORY={br_repo_bash(d)} RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')} "
                      f"RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}",
@@ -20618,8 +20701,8 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                      (f"    export RCLONE_CONFIG={q(br_rclone_conf(d))}" if d.get("rclone_conf") else "    :"),
                      stale_unlock_bash(flag, f"restic {rflags}".rstrip(), "    "),
                      f"    {cmd}",
-                     f"); then echo {q('✅ ' + show + ': OK')}; else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; "
-                     f"FAILED+=({q(show)}); fi"]
+                     f"); then echo {q('✅ ' + show + ': OK')}; elif bm_locked; then echo {q('🔒 ' + show + ': in use (locked) — not checked this time')}; "
+                     f"BUSY+=({q(show)}); else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; FAILED+=({q(show)}); fi"]
         repos = []
     else:
         repos = [(r["repo"], r.get("password_file")) for r in restic_repos(job) if not r.get("disabled")]
@@ -20629,7 +20712,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
     for repo, pf in repos:
         show = _no_login(repo)
         # each repository in its own subshell: one's login file never carries over to the next
-        body += [f"echo; echo {q('>>> ' + show)}", "if ("]
+        body += [f"echo; echo {q('>>> ' + show)}", "sleep 1; L0=$(wc -l < \"$LOG\")", "if ("]
         if envf.get(repo):
             body.append(f"set -a; [ -f {q(envf[repo])} ] && . {q(envf[repo])}; set +a")
         if kind in ("restic", "backrest"):
@@ -20639,12 +20722,12 @@ def check_script(kind: str, job: dict, state: dict) -> str:
             # exported in this repository's subshell (an `env NAME=…` command would show a login address in `ps`)
             body.append(f"export {env}")
             body.append(stale_unlock_bash(str(unlock_flag_path(kind, job)), f"restic {rflags}".rstrip()))
-            cmd = f"restic {rflags} check".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
+            cmd = f"restic {rflags} check \"${{RL[@]}}\"".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
         elif kind == "borg":
             benv = (f"env BORG_REPO={q(repo)} BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf or ''))} "
                     f"BORG_RSH='ssh -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=6' BORG_RELOCATED_REPO_ACCESS_IS_OK=yes")
             body.append(borg_unlock_bash(str(unlock_flag_path(kind, job)), f"{benv} borg", repo_expr=q(repo)))
-            cmd = f"{benv} borg check" + (" --verify-data" if c.get("thorough") else "")
+            cmd = f"{benv} borg check --lock-wait 1800" + (" --verify-data" if c.get("thorough") else "")
         elif kind == "kopia":
             # (assignments in front of the command: the password never becomes a command-line argument)
             # (Kopia can end "fine" when it found errors (kopia #3605): its own words count too)
@@ -20656,18 +20739,23 @@ def check_script(kind: str, job: dict, state: dict) -> str:
             script = backup_script_path("tar", job["name"])
             idx = [r["repo"] for r in restic_repos(job)].index(repo) + 1
             sq = shlex.quote(str(script))
+            # (read whole — fetched, decrypted, unpacked to nowhere: nothing written; /tmp is memory on many
+            # computers, and a big archive unpacked there filled it)
             inner = (f'N=$(REPO_INDEX={idx} {sq} --list | grep -E "[.]tar" | sort | tail -n 1); '
-                     f'[ -n "$N" ] || {{ echo "no archives"; exit 1; }}; T=$(mktemp -d); '
-                     f'echo "unpacking $N to test it…"; REPO_INDEX={idx} {sq} --restore "$N" "$T" '
-                     f'>/dev/null && echo "ok: $(find "$T" -type f | wc -l) files readable"; R=$?; rm -rf "$T"; exit $R')
+                     f'[ -n "$N" ] || {{ echo "no archives"; exit 1; }}; '
+                     f'echo "reading $N whole to test it…"; C=$(REPO_INDEX={idx} {sq} --test "$N") && '
+                     f'echo "ok: $C entries readable"')
             cmd = f"bash -c {q(inner)}"   # (built in steps: Python before 3.12 allows no backslash inside {…})
         body += [cmd,
-                 f"); then echo {q('✅ ' + show + ': OK')}; else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; "
-                 f"FAILED+=({q(show)}); fi"]
+                 f"); then echo {q('✅ ' + show + ': OK')}; elif bm_locked; then echo {q('🔒 ' + show + ': in use (locked) — not checked this time')}; "
+                 f"BUSY+=({q(show)}); else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; FAILED+=({q(show)}); fi"]
     tail = ["echo",
             "if [ ${#FAILED[@]} -gt 0 ]; then",
             f"  notify \"❌ Repository check failed — {kind} job {job['name']} on $(hostname)\" \"${{FAILED[*]}}\"",
             "  echo \"=== RESULT: problems in ${FAILED[*]} ===\"; exit 1",
+            "fi",
+            "if [ ${#BUSY[@]} -gt 0 ]; then",
+            "  echo \"=== RESULT: no problems found; in use, so not checked: ${BUSY[*]} (checked next time) ===\"; exit 0",
             "fi",
             "echo \"=== RESULT: all repositories OK ===\""]
     return "\n".join(head + body + tail) + "\n"
@@ -22465,7 +22553,8 @@ fi
 SIG=$(printf '%s\\n' "${{MSG[@]}}" | md5sum | cut -c1-12)
 [ "$1" = "--test" ] && MSG=("This is a test from backupmanager's disk health check on $(hostname).") && SIG=test
 [ "$1" = "--dry-run" ] && {{ printf '%s\\n' "${{MSG[@]:-All disks look healthy.}}"; exit 0; }}
-[ ${{#MSG[@]}} -eq 0 ] && {{ rm -f "$STATE/disk-health.sig"; exit 0; }}
+# (healthy again after a problem: said once, so the repeat rule starts over — the next problem is reported)
+[ ${{#MSG[@]}} -eq 0 ] && {{ [ -f "$STATE/disk-health.sig" ] && bm_outbox "" "" "" ok; rm -f "$STATE/disk-health.sig"; exit 0; }}
 [ "$SIG" = "$(cat "$STATE/disk-health.sig" 2>/dev/null)" ] && exit 0      # already reported
 TEXT=$(printf '%s\\n' "${{MSG[@]}}" | head -c 1800)
 SENT=0
@@ -27010,7 +27099,8 @@ def search_backup(ctx: dict, pattern: str, icase: bool = True, max_snaps: int = 
     kind = ctx.get("kind", "restic")
     snaps, err = snap_list(ctx)
     if snaps is None:
-        return [], (err.strip().splitlines() or ["couldn't list the backups"])[-1][:200]
+        last = (err.strip().splitlines() or ["couldn't list the backups"])[-1][:200]
+        return [], (failure_hint(err) + f" ({last})") if failure_hint(err) else last
     snaps = sorted(snaps, key=lambda x: x.get("time", ""), reverse=True)
     out: list[dict] = []
     if kind == "restic":
@@ -28039,8 +28129,9 @@ class SnapshotBrowserModal(ModalScreen[None]):
 
     def _snaps_loaded(self, snaps: list | None, err: str) -> None:
         if snaps is None:
-            self.status("❌ " + ("Wrong password." if "wrong password" in err.lower() else
-                                 (err.strip().splitlines() or ["restic failed"])[-1][:200]))
+            # (the plain reason and what to do first — the tool's own last line after it, for the details)
+            last = (err.strip().splitlines() or ["restic failed"])[-1][:200]
+            self.status("❌ " + (failure_hint(err) or "Couldn't open this backup.") + f"  [dim]({escape_markup(last)})[/dim]")
             return
         self.snaps = sorted(snaps, key=lambda x: x.get("time", ""), reverse=True)
         sl = self.query_one("#snap-list", DataTable)
@@ -28367,6 +28458,10 @@ FAILURE_HINTS = [
      "https address) or its proxy settings."),
     (r"login rejected|\b(401|403)\b|unauthori|token.*(expired|revoked)",
      "The cloud login was refused — reconnect the remote: ☁️ Sync & Cloud › Rclone: Remotes → Enter on it."),
+    (r"Is there a repository at the following location|unable to open config file|repository .* does not exist|"
+     r"Repository .* does not exist|not a valid repository|unable to open repository",
+     "The backup can't be found where it should be — is its drive plugged in (and mounted), the server on, the "
+     "network up? Then try again."),
     (r"no route to host|connection refused|timed out|could not resolve|network is unreachable|can.t reach",
      "The destination can't be reached — is the drive plugged in, the server on, the network up?"),
     (r"does not exist|directory not found|no such file", "A folder isn't there — a drive not mounted, or a moved "
@@ -29107,6 +29202,18 @@ SYNC_TOOLS = [("rclone — cloud remotes, two-way sync", "rclone"),
               ("rsync — local disks & SSH hosts (user@host:/path)", "rsync")]
 
 
+
+
+def restore_needs_agree(v: dict) -> bool:
+    """A typed "I agree" before a restore only where something of yours can be overwritten: the original location,
+    or a "separate" folder that already has files in it (a new or empty one touches nothing)."""
+    if v.get("where") != "folder":
+        return True
+    t = os.path.expanduser(str(v.get("target", "")).strip())
+    try:
+        return bool(os.path.isdir(t) and os.listdir(t)) or (os.path.lexists(t) and not os.path.isdir(t))
+    except OSError:
+        return True
 class SyncJobModal(ModalScreen[dict | None]):
     """Add / edit a sync job: pick local or an rclone remote for each side, then type the path in it."""
 
@@ -34235,15 +34342,17 @@ def hfo_account(name: str) -> str:
     return f"bm-{name}"
 
 
-def hfo_forced_command(method: str, path: str) -> str:
-    """What their key may run here — nothing else."""
+def hfo_forced_command(method: str, path: str, quota_gb: int = 0) -> str:
+    """What their key may run here — nothing else. A backup can't grow past its quota (their computer, or something
+    on it gone wrong, could otherwise fill this computer's disk — and your own backups on it would fail)."""
     if method == "backup":
-        return f"borg serve --append-only --restrict-to-path {path}"
+        q = f" --storage-quota {int(quota_gb)}G" if int(quota_gb or 0) > 0 else ""
+        return f"borg serve --append-only --restrict-to-path {path}{q}"
     return f"rrsync {path}"     # (rsync's own restricted mode: only inside that folder; found at setup)
 
 
-def hfo_key_line(method: str, path: str, pubkey: str, name: str) -> str:
-    cmd = hfo_forced_command(method, path).replace('"', '')
+def hfo_key_line(method: str, path: str, pubkey: str, name: str, quota_gb: int = 0) -> str:
+    cmd = hfo_forced_command(method, path, quota_gb).replace('"', '')
     return f'restrict,command="{cmd}" {pubkey.strip()} backupmanager-guest-{name}'
 
 
@@ -34252,21 +34361,54 @@ HFO_PATH_RE = re.compile(r"/[A-Za-z0-9._/-]+")
 HFO_ADDR_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
 
 
-def hfo_check(g: dict) -> None:
+# Places a guest's folder must never be in (or contain): what root reads or runs, system files, backupmanager's own
+# root-owned folders (its guests' keys, root's records). The guest owns its folder: inside any of these, it could
+# plant files root uses — a way to become root (review of 2026.12.10.183).
+HFO_FORBIDDEN = ("/etc", "/usr", "/boot", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/sys",
+                 "/dev", "/run", "/root", "/var/lib", "/var/log", "/var/spool", "/var/cache", "/snap", "/opt/backupmanager", "/usr/local/lib/backupmanager", "/var/lib/backupmanager")
+
+
+def hfo_path_problem(p: str, home: str = "", others: tuple = ()) -> str:
+    """Why a guest's folder can't be here ('' = fine): inside a system place, or holding one (or /home) inside it;
+    inside your own home (a sync guest could plant programs that run as you — and you have sudo); inside another
+    guest's folder, or holding one (one guest could move or replace another's)."""
+    p = os.path.normpath("/" + p.strip("/"))
+    for f in HFO_FORBIDDEN:
+        if p == f or p.startswith(f + "/"):
+            return f"{f} is the system's (or root's) — a guest's folder there could change what root runs"
+        if f.startswith(p + "/"):
+            return f"{p} holds {f} — give them a folder of their own"
+    if p in ("/", "/home", "/srv", "/mnt", "/media", "/opt", "/var") or "/home".startswith(p + "/"):
+        return "give them a folder of their own (e.g. /srv/backups/<name>)"
+    if home:
+        h = os.path.normpath(home)
+        if p == h or p.startswith(h + "/") or h.startswith(p + "/"):
+            return "not in (or around) your own home folder — what they send could end up running as you"
+    for o in others:
+        o = os.path.normpath("/" + str(o).strip("/"))
+        if p == o or p.startswith(o + "/") or o.startswith(p + "/"):
+            return f"{o} is another guest's folder — each guest needs a folder apart from the others"
+    return ""
+
+
+def hfo_check(g: dict, revoke: bool = False) -> None:
     """Everything a root script here is written from — checked again right before (the settings file is yours: a
     hand-edited guest must never become a root command)."""
     p = str(g.get("path", ""))
     if not HFO_NAME_RE.fullmatch(str(g.get("name", ""))) or not HFO_PATH_RE.fullmatch(p) or \
             any(x in (".", "..") for x in p.split("/")) or p.rstrip("/").startswith(str(GUESTS_HOME)) or \
+            (not revoke and hfo_path_problem(p)) or \
             ("address" in g and not HFO_ADDR_RE.fullmatch(str(g["address"]))) or \
-            ("port" in g and not (str(g["port"]).isascii() and str(g["port"]).isdigit() and 0 < int(g["port"]) < 65536)):
+            ("port" in g and not (str(g["port"]).isascii() and str(g["port"]).isdigit() and 0 < int(g["port"]) < 65536)) or \
+            ("server_name" in g and not HFO_ADDR_RE.fullmatch(str(g["server_name"]))) or \
+            ("quota_gb" in g and not (str(g["quota_gb"]).isascii() and str(g["quota_gb"]).isdigit())):
         raise ValueError(f"guest settings not safe to use: {g.get('name')!r}")
 
 
-def hfo_key_write_bash(method: str, path: str, pubkey: str, name: str) -> str:
+def hfo_key_write_bash(method: str, path: str, pubkey: str, name: str, quota_gb: int = 0) -> str:
     """The lines that write their ONE key line into "$KEYFILE" (a quoted heredoc: written exactly as made here; rrsync's
     path, found on this computer, filled in after)."""
-    line = hfo_key_line(method, path, pubkey, name)
+    line = hfo_key_line(method, path, pubkey, name, quota_gb)
     if method == "sync":
         line = line.replace('command="rrsync ', 'command="@@RR@@ ')
     out = f"cat > \"$KEYFILE\" <<'BM_KEYLINE'\n{line}\nBM_KEYLINE\n"
@@ -34299,7 +34441,13 @@ if ! command -v {tool} >/dev/null 2>&1; then
         pacman -S --needed --noconfirm {tool} >/dev/null 2>&1 || zypper -n install {tool} >/dev/null 2>&1 || true
 fi
 command -v {tool} >/dev/null || {{ echo "{tool} is needed here — install it, then run this again."; exit 1; }}
-{rrsync}# their folder: a new one — or an existing EMPTY one (a folder with data in it is never handed to them)
+{rrsync}# never inside (or holding) what root reads or runs — checked here too, where links on the way are followed
+REAL=$(realpath -m -- "$DATA")
+for F in {" ".join(HFO_FORBIDDEN)}; do
+    case "$REAL/" in "$F"/*) echo "$DATA is inside $F (the system's or root's) — choose another folder (nothing was changed)."; exit 1;; esac
+    case "$F/" in "$REAL"/*) echo "$DATA holds $F — choose a folder of its own (nothing was changed)."; exit 1;; esac
+done
+# their folder: a new one — or an existing EMPTY one (a folder with data in it is never handed to them)
 if [ -e "$DATA" ] || [ -L "$DATA" ]; then
     if [ -L "$DATA" ] || [ ! -d "$DATA" ] || [ -n "$(ls -A "$DATA" 2>/dev/null)" ]; then
         echo "$DATA is there already and isn't an empty folder — choose a new folder for them (nothing was changed)."
@@ -34318,7 +34466,7 @@ install -d -m 700 -o "$ACCT" -g "$ACCT" "$HOMEDIR" "$HOMEDIR/.ssh"
 install -d -m 700 -o "$ACCT" -g "$ACCT" "$DATA"
 # their ONE key: it can run only the command in it, inside $DATA — no shell, no forwarding, nothing else
 KEYFILE="$HOMEDIR/.ssh/authorized_keys"
-{hfo_key_write_bash(g['method'], path, pubkey, g['name'])}chown "$ACCT:$ACCT" "$KEYFILE"; chmod 600 "$KEYFILE"
+{hfo_key_write_bash(g['method'], path, pubkey, g['name'], int(g.get('quota_gb') or 0))}chown "$ACCT:$ACCT" "$KEYFILE"; chmod 600 "$KEYFILE"
 if command -v semanage >/dev/null 2>&1; then   # (SELinux: sshd reads keys only from files labelled for that)
     semanage fcontext -a -t ssh_home_t "$GUESTS/[^/]+/\\.ssh(/.*)?" 2>/dev/null || \\
         semanage fcontext -m -t ssh_home_t "$GUESTS/[^/]+/\\.ssh(/.*)?" 2>/dev/null || true
@@ -34335,7 +34483,7 @@ echo "✅ $ACCT can push to $DATA (their key can do that, and nothing else)."
 
 
 def hfo_revoke_sh(g: dict) -> str:
-    hfo_check(g)
+    hfo_check(g, revoke=True)   # (where it is doesn't matter here: a guest set up before a place was refused must still be revocable)
     q = shlex.quote
     return f"""#!/usr/bin/env bash
 # backupmanager: stop a guest pushing here — their key goes, their account is locked, anything they run now ends.
@@ -34353,6 +34501,7 @@ echo "✅ $ACCT can't push here any more (data kept in $DATA)."
 def hfo_client_sh(g: dict, private_key: str, known_hosts_line: str) -> str:
     """The script for THEIR computer: the key, this server pinned, the folders they pick, a daily timer, the first
     push. Their backup password is made there (this computer never sees it)."""
+    hfo_check(g)      # (the name, address, port and path go into their script as written: checked first)
     q = shlex.quote
     label = f"{g['name']}-to-{g['server_name']}"
     target = f"ssh://{hfo_account(g['name'])}@{g['address']}:{g['port']}{g['path'].rstrip('/')}"
@@ -34423,7 +34572,7 @@ source "$DIR/settings"
 mapfile -t FOLDERS < "$DIR/folders"
 SSH="ssh -i '$DIR/key' -o IdentitiesOnly=yes -o UserKnownHostsFile='$DIR/known_hosts' -o StrictHostKeyChecking=yes -o BatchMode=yes -o ServerAliveInterval=30 -p $PORT"
 if [ "$METHOD" = backup ]; then
-    export BORG_RSH="$SSH" BORG_PASSCOMMAND="cat $DIR/password" BORG_REPO="$TARGET"
+    export BORG_RSH="$SSH" BORG_PASSCOMMAND="cat '$DIR/password'" BORG_REPO="$TARGET"
     borg create --stats --compression zstd --exclude-caches \\
         --exclude '*/.cache' --exclude '*/.local/share/Trash' \\
         "::{{hostname}}-{{now:%Y-%m-%dT%H:%M:%S}}" "${{FOLDERS[@]}}" || exit 1
@@ -34447,7 +34596,7 @@ if [ "$METHOD" = backup ]; then
         head -c 32 /dev/urandom | base64 | tr -d '\\n=+/' > "$DIR/password"
     fi
     chmod 600 "$DIR/password"
-    export BORG_RSH="$SSH" BORG_PASSCOMMAND="cat $DIR/password"
+    export BORG_RSH="$SSH" BORG_PASSCOMMAND="cat '$DIR/password'"
     if ! borg info "$TARGET" >/dev/null 2>&1; then
         echo "Making your encrypted backup store on {g['server_name']}…"
         borg init --encryption=repokey-blake2 "$TARGET"
@@ -34551,7 +34700,7 @@ LOCAL_PLUGINS: dict[str, object] = {}      # file name → the loaded plugin (it
 # installing one needs no approval — this version of backupmanager vouches for exactly that file
 OFFICIAL_PLUGINS: dict[str, dict] = {
     "immich": {"title": "Immich (photos)", "file": "plugin_immich.py",
-               "sha256": "69416076480559816e18de8c89ae82a8458f975ae230b81b1854881c6cdc3324",
+               "sha256": "6931ffc817c3a3f949a21dfb86b39aa039ec9d0cf8150aee3a5b53617d8fadd6",
                "about": "Back up your Immich photo library the way Immich's own docs say: its database dump and "
                         "the right folders, together — and how to put it back.",
                # (🧩 Plugins table + 🚀 Guided Setup: its line, and how a running one is recognised)
@@ -34651,15 +34800,19 @@ def load_local_plugin(state: dict, p: Path) -> tuple[bool, str]:
     return True, ""
 
 
+# The exact files 2026.12.10.177 put into YOUR plugins folder (the only version that did)
+_OFFICIAL_177 = {"immich": "ce9c47d72ebdbd18ecfdc0d1774926f81b987f697685411fa3d0b1dcb85a8f5a"}
+
+
 def _move_official_copies() -> None:
     """2026.12.10.177 installed official plugins into YOUR plugins folder: such a copy moves to their own folder (it
-    loads there only if it's the exact pinned file — otherwise it's offered as an update)."""
+    loads there only if it's the exact pinned file — otherwise it's offered as an update). Only the exact file .177
+    put there: a copy you edited (PLUGINS.md says to start from it) stays yours, where it is."""
     for pid in OFFICIAL_PLUGINS:
         old, new = LOCAL_PLUGINS_DIR / f"{pid}.py", official_path(pid)
         try:
             if old.is_file() and not old.is_symlink() and not new.exists():
-                text = old.read_text(errors="replace")
-                if text.startswith(f'"""backupmanager plugin: ') and f'"id": "{pid}"' in text:
+                if hashlib.sha256(old.read_bytes()).hexdigest() == _OFFICIAL_177.get(pid):
                     OFFICIAL_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
                     os.chmod(OFFICIAL_PLUGINS_DIR, 0o700)
                     os.replace(old, new)
@@ -35964,6 +36117,8 @@ class BackupManagerApp(App):
                     yield Label("☁️ Remotes", id="home-remotes-label", classes="section-header")
                     yield DataTable(id="home-remotes")
                 with Horizontal(classes="toolbar"):
+                    # (getting a file back is what people come here for under stress: first, one press away)
+                    yield Button("♻️ Get a File Back…", variant="success", id="btn-home-restore")
                     yield Button("🚀 Set Up My First Backup…", id="btn-home-firstrun")
                     yield Button("🏠 Back Up Someone Else Here…", id="btn-home-guests")
                     yield Button("🔔 Notifications & Alerts…", id="btn-home-notify")
@@ -43077,6 +43232,9 @@ class BackupManagerApp(App):
         if bid == "btn-home-firstrun":
             self._firstrun_guide()
             return True
+        if bid == "btn-home-restore":    # (find it by name in every backup; or a backup by date from there)
+            self._switch_to_view("view-findfile")
+            return True
         if bid == "btn-home-guests":
             self._hfo_menu()
             return True
@@ -43299,7 +43457,9 @@ class BackupManagerApp(App):
                 full = ["sh", "-c", " && ".join(shlex.join(c) for c in cmds)]
             self._snapshot_restore_run(f"♻️ Restoring {what} → {dest}", full)
 
-        self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate, agree=True), go)
+        # (a typed "I agree" only where something of yours can be overwritten — a new, separate folder touches nothing)
+        self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate,
+                                   agree=restore_needs_agree), go)
 
     @work(group="snap-restore")
     async def _snapshot_restore_run(self, title: str, cmd: list[str]) -> None:
@@ -43357,7 +43517,9 @@ class BackupManagerApp(App):
             dest = t if v["where"] == "folder" else "the original location"
             self._engine_restore_run(f"♻️ Restoring {what} → {dest}", cmd, env)
 
-        self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate, agree=True), go)
+        # (a typed "I agree" only where something of yours can be overwritten — a new, separate folder touches nothing)
+        self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate,
+                                   agree=restore_needs_agree), go)
 
     @work(group="snap-restore")
     async def _engine_restore_run(self, title: str, cmd: list[str], env: dict) -> None:
@@ -44737,7 +44899,8 @@ class BackupManagerApp(App):
         files = len({m["path"] for _c, m in rows})
         self._ff_status((f"⏹ Stopped. " if stopped else "") +
                         (f"Found {files} file(s) / folder(s) in {len(rows)} version(s). Enter on one to restore it "
-                         "or see its other versions." if rows else "Nothing found.") +
+                         "or see its other versions." if rows else "Nothing found — try fewer letters (part of the "
+                         "name is enough), or browse a backup by date: Enter on the job › 📸 Snapshots.") +
                         (f"  ⚠️ {len(errs)} job(s) couldn't be searched (Enter on a result › 🔍 Problems)." if errs else ""))
         self._ff_errs = errs
         if errs and not rows:
@@ -49412,8 +49575,7 @@ class BackupManagerApp(App):
             it: list = []
             if st == "on":
                 mod = LOCAL_PLUGINS.get(f"official:{k}")
-                it += [(label, fn) for label, fn in (plugin_call(mod, "actions", self, default=[]) or [])
-                       if callable(fn)]
+                it += self._addon_items(f"official:{k}", plugin_call(mod, "actions", self, default=[]) or [])
                 it.append(("⏸ Turn it off (it won't load; what it set up stays)",
                            lambda: self._official_button(k, "btn-mod-disable")))
             else:
@@ -49500,7 +49662,7 @@ class BackupManagerApp(App):
         if not mod:
             return
         acts = plugin_call(mod, "actions", self, default=[]) or []
-        items = [(label, fn) for label, fn in acts if callable(fn)]
+        items = self._addon_items(f"official:{pid}", acts)
         items.append(("⏸ Turn it off (it won't load; what it set up stays)", lambda: self._official_button(
             pid, "btn-mod-disable")))
         self._menu_fns(f"📸 {OFFICIAL_PLUGINS[pid]['title']}", items)
@@ -60144,6 +60306,9 @@ class BackupManagerApp(App):
     def _fb_engine(self) -> None:
         d = self._fb["dest"]
         engines = fb_engines(d["kind"], d.get("has_borg", True))
+        if (self._fb.get("preset") or {}).get("excludes"):
+            # (a plugin's left-out folders are full paths: restic and borg take them; kopia's and tar's rules don't)
+            engines = [e for e in engines if e in ("restic", "borg")] or engines
         missing = [e for e in engines if self._fb_engine_missing(e)]
         opts = [(FB_ENGINE_LABEL[e] + ("  — not installed yet (offered next)" if e in missing else ""), e)
                 for e in engines]
@@ -60272,6 +60437,9 @@ class BackupManagerApp(App):
         if self._fb_engine_missing(engine):
             self._fb_engine()
             return
+        # (first: if this can't be done, nothing else is made — no remote, no folders left behind)
+        if not self._fb_root_markers(fb["sources"]):
+            return
         if d["kind"] in ("drive", "folder"):
             try:
                 Path(d["path"]).mkdir(parents=True, exist_ok=True)
@@ -60298,6 +60466,8 @@ class BackupManagerApp(App):
             _run_quiet(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-p", d["port"],
                         f"{d['user']}@{d['host']}", f"mkdir -p {shlex.quote(parent)}"], timeout=30)
         excl = "*.tmp,*.part,*~"
+        for x in (fb.get("preset") or {}).get("excludes") or []:     # (a plugin's: e.g. a live database folder)
+            excl += "," + str(x).replace(",", "?")
         if fb.get("home_all"):
             excl += ",.cache,.local/share/Trash,node_modules,.var/app/*/cache,Downloads/*.iso"
         _label, kd, kw, km = FB_KEEP[fb["when"]["keep"]]   # (plain archives: the last kd of them)
@@ -60322,6 +60492,8 @@ class BackupManagerApp(App):
             return
         if (fb.get("preset") or {}).get("pre_steps"):   # (a plugin's steps before each backup: e.g. a database dump)
             job["pre_steps"] = list(fb["preset"]["pre_steps"])
+            if fb["preset"].get("pre_strict"):      # (a failed step stops the backup: e.g. no dump, no backup)
+                job["pre_strict"] = True
             ok_h, msg_h = install_pre_hook("restic" if engine == "restic" else engine, job)
             save_state(self.state)
             if not ok_h:
@@ -60382,6 +60554,51 @@ class BackupManagerApp(App):
         fn = getattr(self, "_recovery_sheet_make", None)
         if fn:
             fn()
+
+    def _fb_root_markers(self, sources: list[str]) -> bool:
+        """Folders you can read but not write in (Immich keeps its photos in root's folders): their .sync marker —
+        without it every backup stops — is put there with sudo, in the terminal, before the job is made."""
+        todo = [s for s in sources if os.path.isdir(s) and not os.access(s, os.W_OK)
+                and marker_status(s)["state"] == "missing"]     # (lost / replaced: the normal refusal, never this)
+        if not todo:
+            return True
+        for s in todo:
+            why = unmounted_drive_problem(s, self.state.get("mounts", []))
+            if why:
+                self._result("🚀 First backup", False, f"{s}: {why} Mount it first — nothing was set up.")
+                return False
+            try:
+                st = os.stat(s)
+            except OSError as e:
+                self._result("🚀 First backup", False, f"{s}: {e.strerror or e} — nothing was set up.")
+                return False
+            if st.st_mode & 0o022 or st.st_uid not in (0, os.getuid()):
+                self._result("🚀 First backup", False, f"{s} can be changed by another account (it isn't yours or "
+                             "root's, or others may write there), so its safety file can't be trusted — nothing was "
+                             "set up.")
+                return False
+        steps, infos = [], []
+        for src in todo:
+            info = new_marker_info(src)
+            text = MARKER_HEADER + "".join(f"{k}={info[k]}\n" for k in ("id", "created", "generation", "host",
+                                                                          "location") if info.get(k))
+            tmp = CONFIG_DIR / f".marker-{info['id']}"
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(text)
+            steps.append(["sudo", "install", "-m", "644", str(tmp), os.path.join(src, ".sync")])
+            infos.append((src, info, tmp))
+        ok = self._run_terminal_steps(steps, "🧷 Some folders to back up belong to another account (root), so the "
+                                             "small .sync safety file every backup checks for is put there with sudo:\n"
+                                             + "\n".join(f"   {s}/.sync" for s in todo))
+        for src, info, tmp in infos:
+            tmp.unlink(missing_ok=True)
+            if ok and os.path.isfile(os.path.join(src, ".sync")):
+                write_pin(src, info)
+        if not ok:
+            self._result("🚀 First backup", False, "The .sync safety files couldn't be put in:\n" +
+                         "\n".join(todo) + "\n\nWithout them every backup would stop, so nothing was set up. "
+                         "Try again (sudo needs your password).")
+        return ok
     # ----- 🏠 host backups for someone else: a locked-down account here + one script for their computer -----
     def _hfo_menu(self) -> None:
         guests = self.state.get("guests") or []
@@ -60393,7 +60610,8 @@ class BackupManagerApp(App):
         self._menu_fns("🏠 Someone else's backups, kept here" + (f" — {len(guests)} guest(s)" if guests else ""), items)
 
     def _hfo_start(self) -> None:
-        self._hfo = {"server_name": socket.gethostname().split(".")[0] or "server"}
+        self._hfo = {"server_name": re.sub(r"[^A-Za-z0-9.-]", "-", socket.gethostname().split(".")[0]).strip("-.")
+                     or "server"}
         self._hfo_who()
 
     def _hfo_form(self, step: int, title: str, fields: list[dict], on_ok, learn: str, back=None,
@@ -60443,6 +60661,10 @@ class BackupManagerApp(App):
                 return "A full path, with letters, digits and . _ - / only (e.g. /srv/backups/mum)."
             if p.startswith(str(GUESTS_HOME)):
                 return "Not inside backupmanager's guest accounts — choose a folder of its own."
+            why = hfo_path_problem(p, str(Path.home()),
+                                   tuple(x.get("path", "") for x in self.state.get("guests") or []))
+            if why:
+                return f"Not there: {why}."
             try:
                 if os.path.lexists(p) and (not os.path.isdir(p) or os.path.islink(p) or os.listdir(p)):
                     return f"{p} is there already and isn't empty — choose a new folder for them."
@@ -60460,12 +60682,23 @@ class BackupManagerApp(App):
 
     def _hfo_method(self) -> None:
         fields = [{"kind": "select", "id": "method", "label": "Choose one:", "value": self._hfo.get("method", "backup"),
-                   "options": [(label, k) for k, label in HFO_METHODS.items()]}]
+                   "options": [(label, k) for k, label in HFO_METHODS.items()]},
+                  {"kind": "input", "id": "quota", "label": "Backup: the most it may use here, in GB (0 = no limit):",
+                   "value": str(self._hfo.get("quota_gb", 500))},
+                  {"kind": "note", "value": "[dim]A limit keeps their backups (or something gone wrong on their "
+                                            "computer) from filling this disk — your own backups on it would fail. "
+                                            "A sync has no limit of its own: give it a folder on a disk with room, or "
+                                            "a ZFS dataset / Btrfs subvolume with a quota.[/dim]"}]
+
+        def validate(v: dict) -> str | None:
+            return None if v["quota"].strip().isascii() and v["quota"].strip().isdigit() else \
+                "The limit: a number of GB (0 = no limit)."
 
         def ok(v: dict) -> None:
             self._hfo["method"] = v["method"]
+            self._hfo["quota_gb"] = int(v["quota"].strip()) if v["method"] == "backup" else 0
             self._hfo_reach()
-        self._hfo_form(3, "Backup or sync?", fields, ok, "method", back=self._hfo_where)
+        self._hfo_form(3, "Backup or sync?", fields, ok, "method", back=self._hfo_where, validate=validate)
 
     def _hfo_reach(self) -> None:
         addrs = [f"{self._hfo['server_name']}.local"]
@@ -60495,7 +60728,7 @@ class BackupManagerApp(App):
         text = "\n".join([f"Who:      {g['name']}  (account here: {hfo_account(g['name'])}, no password)",
                           f"Where:    {g['path']}", f"How:      {HFO_METHODS[g['method']]}",
                           f"They use: ssh {hfo_account(g['name'])}@{g['address']} -p {g['port']}",
-                          f"Their key can only run: {hfo_forced_command(g['method'], g['path'])}",
+                          f"Their key can only run: {hfo_forced_command(g['method'], g['path'], g.get('quota_gb', 0))}",
                           f"Script:   {Path.home() / ('backupmanager-for-' + g['name'] + '.sh')}  (readable by you only)"])
         self._hfo_form(5, "Ready — set it up", [{"kind": "text", "value": text}], lambda v: self._hfo_create(),
                        "summary", back=self._hfo_reach, confirm="Set it up", variant="success")
@@ -60531,7 +60764,8 @@ class BackupManagerApp(App):
         with os.fdopen(fd, "w") as f:
             f.write(hfo_client_sh(g, priv, known))
         os.chmod(out, 0o600)
-        self.state.setdefault("guests", []).append({k: g[k] for k in ("name", "path", "method", "address", "port")} |
+        self.state.setdefault("guests", []).append({k: g[k] for k in ("name", "path", "method", "address", "port")
+                                                    if k in g} | {"quota_gb": int(g.get("quota_gb") or 0)} |
                                                    {"created": int(time.time())})
         save_state(self.state)
         log_activity("Guest", f"'{g['name']}' can push {g['method']} to {g['path']} (script {out})")
@@ -60551,7 +60785,7 @@ class BackupManagerApp(App):
 
     def _hfo_revoke(self, g: dict) -> None:
         try:
-            hfo_check(g)
+            hfo_check(g, revoke=True)
         except ValueError as e:
             self._result("🚫 Revoke", False, f"This guest's settings look changed by hand ({e}) — nothing was run.")
             return
@@ -60577,7 +60811,8 @@ class BackupManagerApp(App):
             meta = plugin_meta(p.read_text(errors="replace")) if st != "refused" else {}
             title = meta.get("title") or p.stem
             mark = {"loaded": "✅", "approved": "✅", "new": "🆕", "changed": "⚠️", "refused": "⛔"}.get(st, "❔")
-            items.append((f"{mark} {escape_markup(str(title))} ({p.name})" + (f" — {why}" if why else ""),
+            items.append((f"{mark} {escape_markup(str(title))} ({escape_markup(p.name)})" +
+                          (f" — {escape_markup(why)}" if why else ""),
                           lambda p=p: self._lp_open(p)))
         items.append(("📸 Official plugins (Immich…) are in the 🧩 Plugins table — select one, ✅ Install / Turn On",
                       lambda: self._switch_to_view("view-modules")))
@@ -60599,9 +60834,9 @@ class BackupManagerApp(App):
         if st == "loaded":
             mod = LOCAL_PLUGINS[p.name]
             acts = plugin_call(mod, "actions", self, default=[]) or []
-            items = [(label, fn) for label, fn in acts if callable(fn)]
+            items = self._addon_items(p.name, acts)
             items.append(("🚫 Stop trusting it (it won't load next time)", lambda: self._lp_untrust(p)))
-            self._menu_fns(f"🧩 {mod.PLUGIN.get('title', p.stem)}", items)
+            self._menu_fns(f"🧩 {escape_markup(str(mod.PLUGIN.get('title', p.stem)))}", items)
             return
         if st == "approved":
             ok, why = load_local_plugin(self.state, p)
@@ -60609,16 +60844,16 @@ class BackupManagerApp(App):
             if ok:
                 self._lp_open(p)
             else:
-                self._result(f"🧩 {p.name}", False, why)
+                self._result(f"🧩 {escape_markup(p.name)}", False, why)
             return
         if st == "refused":
-            self._result(f"🧩 {p.name}", False, f"It isn't loaded: it {why}.")
+            self._result(f"🧩 {escape_markup(p.name)}", False, f"It isn't loaded: it {why}.")
             return
         data = p.read_bytes()                      # (one read: what's shown is what's approved)
         text, sha = data.decode("utf-8", "replace"), _sha256_bytes(data)
         meta = plugin_meta(text)
         if meta.get("error"):
-            self._result(f"🧩 {p.name}", False, f"It can't be used: {meta['error']}.")
+            self._result(f"🧩 {escape_markup(p.name)}", False, f"It can't be used: {meta['error']}.")
             return
         def approve() -> None:
             self.state.setdefault("local_plugins", {})[p.name] = sha
@@ -60630,7 +60865,7 @@ class BackupManagerApp(App):
             if ok:
                 self._lp_open(p)
             else:
-                self._result(f"🧩 {p.name}", False, why2)
+                self._result(f"🧩 {escape_markup(p.name)}", False, why2)
         # (all of it shown, as plain text — nothing in it can style itself out of sight; then the question)
         self._confirm(f"🧩 Trust this plugin? — {escape_markup(str(meta.get('title', p.stem)))}",
                       ("⚠️ IT CHANGED since you approved it. " if st == "changed" else "") +
@@ -60641,7 +60876,7 @@ class BackupManagerApp(App):
                       "wrote, read, or got from someone you trust. It's approved as it is now — if it changes, you're "
                       "asked again.", "Trust & Load", approve, "error",
                       footer="It can be untrusted again later (🧩 Your Own Plugins › the plugin › Stop trusting it).")
-        self._show_text(f"🧩 {p.name} — the whole file (read it, then close this)", text)
+        self._show_text(f"🧩 {escape_markup(p.name)} — the whole file (read it, then close this)", text)
 
     def _lp_untrust(self, p: Path) -> None:
         (self.state.get("local_plugins") or {}).pop(p.name, None)
@@ -60652,7 +60887,7 @@ class BackupManagerApp(App):
         LOCAL_PLUGINS.pop(p.name, None)
         self.refresh_addon_menu()
         log_activity("Plugin", f"stopped trusting {p}")
-        self.set_status(f"🧩 {p.name}: not trusted any more (its actions are gone; the file is still there).")
+        self.set_status(f"🧩 {escape_markup(p.name)}: not trusted any more (its actions are gone; the file is still there).")
     # ----- 🧩 add-ons: their menu entries, and the page an add-on describes (drawn here, the app's own way) -----
     def _addon_keys(self) -> list[str]:
         return sorted(LOCAL_PLUGINS, key=lambda k: str(getattr(LOCAL_PLUGINS[k], "PLUGIN", {}).get("title", k)).lower())
@@ -60720,6 +60955,14 @@ class BackupManagerApp(App):
                                 self._addon_guard(key, it[1])))
         return out
 
+    def _addon_items(self, key: str, acts) -> list:
+        """An add-on's (label, function) list, made safe: only well-formed pairs, labels shown as written, each run
+        only while it's on, its mistakes caught. Every menu of an add-on's actions goes through here."""
+        if not isinstance(acts, (list, tuple)):
+            return []
+        return [(escape_markup(str(a[0])[:120]), self._addon_guard(key, a[1])) for a in list(acts)[:40]
+                if isinstance(a, (list, tuple)) and len(a) == 2 and callable(a[1])]
+
     def refresh_addon_menu(self) -> None:
         """🧩 Add-ons in the menu: one entry per add-on that's on (none on: the section isn't there)."""
         keys = self._addon_keys()
@@ -60759,8 +61002,7 @@ class BackupManagerApp(App):
     def _addon_actions_menu(self, key: str) -> None:
         mod = LOCAL_PLUGINS.get(key)
         acts = plugin_call(mod, "actions", self, default=[]) or []
-        items = [(str(label), self._addon_guard(key, fn)) for label, fn in acts if callable(fn)] \
-            if isinstance(acts, (list, tuple)) else []
+        items = self._addon_items(key, acts)
         if not items:
             self.set_status(f"🧩 {self._addon_title(key)} has no actions.")
             return
@@ -60822,7 +61064,7 @@ class BackupManagerApp(App):
                 self._addon_gone()
                 self.set_status("🧩 That add-on isn't on any more — nothing was run.")
                 return True
-            items = [(str(label), self._addon_guard(key, fn)) for label, fn in spec.get("actions") or [] if callable(fn)]
+            items = self._addon_items(key, spec.get("actions") or [])
             if items:
                 self._menu_fns(f"🧩 {escape_markup(self._addon_title(key))}", items)
             else:

@@ -364,7 +364,12 @@ if ! exec 200>"$LOCK_FILE"; then
     notify_discord "⚠️ Backup Didn't Run" 15158332 "Couldn't open its lock file $LOCK_FILE."
     exit 1
 fi
-if ! flock -n 200; then
+# (listing, testing or restoring backups never takes the backup's lock — a long restore no longer makes the
+# scheduled backups skip, and a check isn't turned away by a backup that's running; the tool's own locks protect it)
+# (borg: a restore holds the repository's own lock — a backup then waits 10 minutes and fails: borg keeps this
+# lock for those, so a backup during a long restore is skipped quietly as before)
+NOLOCK=0; [[ "${{1:-}}" == --test{"" if engine_label.lower().startswith("borg") else ' || "${1:-}" == --list || "${1:-}" == --restore'} ]] && NOLOCK=1
+if [[ $NOLOCK == 0 ]] && ! flock -n 200; then
     log_line "SKIPPED: Another run of '{slug}' is already in progress."
     # (once is normal — a run that's still going; several in a row means one is stuck, and nothing is backed up)
     SK=$(( $(cat "$LOG_DIR/.{slug}.skips" 2>/dev/null || echo 0) + 1 ))
@@ -373,7 +378,7 @@ if ! flock -n 200; then
     [[ -n "${{BM_MANUAL:-}}" || -z "${{INVOCATION_ID:-}}" ]] && exit 4   # (started by you: say it didn't run)
     exit 0
 fi
-rm -f "$LOG_DIR/.{slug}.skips"
+[[ $NOLOCK == 1 ]] || rm -f "$LOG_DIR/.{slug}.skips"
 # a timer run just after start-up (a missed run caught up): a schedule that runs as you can't wait for the network,
 # so this waits a little for it (2 minutes at most; a computer without a network just carries on)
 if [[ -z "${{BM_MANUAL:-}}" && -n "${{INVOCATION_ID:-}}" ]] && command -v ip >/dev/null 2>&1 && \
@@ -451,6 +456,13 @@ case "$1" in
         use_repo "$IDX"
         repo_ready || exit 1
         restore_current "$2" "$3"
+        exit $?
+        ;;
+    --test)   # (reads an archive whole — fetched, decrypted, unpacked to nowhere: every byte checked, nothing written)
+        use_repo "$IDX"
+        repo_ready || exit 1
+        declare -F test_current >/dev/null || {{ echo "--test: not for this kind of backup"; exit 2; }}
+        test_current "$2"
         exit $?
         ;;
     --prune-only)
@@ -573,9 +585,15 @@ use_repo() {{
 
 repo_ready() {{
     local OUT RC
-    OUT=$(borg info "$BORG_REPO" 2>&1 >/dev/null)
+    # (another computer, or a long check, may be using it: waited for like the backup itself — not "unreachable")
+    OUT=$(borg info --lock-wait 600 "$BORG_REPO" 2>&1 >/dev/null)
     RC=$?
     [[ $RC -eq 0 ]] && return 0
+    if grep -qE "Failed to create/acquire the lock .*\\(timeout\\)" <<< "$OUT"; then   # (only "busy": not a full or read-only disk)
+        log_line "Borg repository $BORG_REPO is in use (locked) for over 10 minutes - not backed up this time: $OUT"
+        notify_discord "⚠️ Borg repository busy" 15105570 "It was locked for over 10 minutes (another backup, a check, or a run that was cut off - Enter on the job › 🛠 Upkeep › 🔓 Unlock if nothing is running). Not backed up this time."
+        return 1
+    fi
     if grep -qi "does not exist" <<< "$OUT"; then
         if [[ "$1" == "create" && "$ALLOW_INIT" == "1" ]]; then
             log_line "Initializing new Borg repository at $BORG_REPO (repokey-blake2)..."
@@ -877,6 +895,7 @@ prune_current() {{
 }}
 list_current() {{ list_archives; }}
 restore_current() {{ fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -x -C "$2"; }}
+test_current() {{ ( set -o pipefail; fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -t | wc -l ); }}
 
 # One folder: stored as <name>/... (as before). Several: stored by full path (home/you/Photos/...),
 # so folders with the same name can't collide and a restore shows where each came from.

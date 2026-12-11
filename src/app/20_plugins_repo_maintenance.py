@@ -452,8 +452,7 @@
             it: list = []
             if st == "on":
                 mod = LOCAL_PLUGINS.get(f"official:{k}")
-                it += [(label, fn) for label, fn in (plugin_call(mod, "actions", self, default=[]) or [])
-                       if callable(fn)]
+                it += self._addon_items(f"official:{k}", plugin_call(mod, "actions", self, default=[]) or [])
                 it.append(("⏸ Turn it off (it won't load; what it set up stays)",
                            lambda: self._official_button(k, "btn-mod-disable")))
             else:
@@ -540,7 +539,7 @@
         if not mod:
             return
         acts = plugin_call(mod, "actions", self, default=[]) or []
-        items = [(label, fn) for label, fn in acts if callable(fn)]
+        items = self._addon_items(f"official:{pid}", acts)
         items.append(("⏸ Turn it off (it won't load; what it set up stays)", lambda: self._official_button(
             pid, "btn-mod-disable")))
         self._menu_fns(f"📸 {OFFICIAL_PLUGINS[pid]['title']}", items)

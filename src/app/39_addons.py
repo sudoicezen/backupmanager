@@ -65,6 +65,14 @@
                                 self._addon_guard(key, it[1])))
         return out
 
+    def _addon_items(self, key: str, acts) -> list:
+        """An add-on's (label, function) list, made safe: only well-formed pairs, labels shown as written, each run
+        only while it's on, its mistakes caught. Every menu of an add-on's actions goes through here."""
+        if not isinstance(acts, (list, tuple)):
+            return []
+        return [(escape_markup(str(a[0])[:120]), self._addon_guard(key, a[1])) for a in list(acts)[:40]
+                if isinstance(a, (list, tuple)) and len(a) == 2 and callable(a[1])]
+
     def refresh_addon_menu(self) -> None:
         """🧩 Add-ons in the menu: one entry per add-on that's on (none on: the section isn't there)."""
         keys = self._addon_keys()
@@ -104,8 +112,7 @@
     def _addon_actions_menu(self, key: str) -> None:
         mod = LOCAL_PLUGINS.get(key)
         acts = plugin_call(mod, "actions", self, default=[]) or []
-        items = [(str(label), self._addon_guard(key, fn)) for label, fn in acts if callable(fn)] \
-            if isinstance(acts, (list, tuple)) else []
+        items = self._addon_items(key, acts)
         if not items:
             self.set_status(f"🧩 {self._addon_title(key)} has no actions.")
             return
@@ -167,7 +174,7 @@
                 self._addon_gone()
                 self.set_status("🧩 That add-on isn't on any more — nothing was run.")
                 return True
-            items = [(str(label), self._addon_guard(key, fn)) for label, fn in spec.get("actions") or [] if callable(fn)]
+            items = self._addon_items(key, spec.get("actions") or [])
             if items:
                 self._menu_fns(f"🧩 {escape_markup(self._addon_title(key))}", items)
             else:

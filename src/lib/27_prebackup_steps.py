@@ -342,6 +342,8 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
         [x for x in steps if x["type"] not in ("quiesce", "wake", "vm")] + \
         [x for x in steps if x["type"] == "quiesce"] + [x for x in steps if x["type"] == "vm"]
     for i, st in enumerate(ordered, 1):
+        # (a step may say which runs its container — Immich under podman on a computer that has docker too)
+        scli = st["cli"] if st.get("cli") in ("docker", "podman") else (cli or "docker")
         lines.append(f"# step {i}: " + re.sub(r"[\x00-\x1f\x7f]", " ", str(st.get('label', st['type']))))
         if st["type"] in ("postgres", "mysql"):
             c = st["container"]
@@ -349,7 +351,7 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
             keep = max(1, int(st.get("keep", 3)))
             prefix = re.sub(r"[^A-Za-z0-9_.-]", "_", c)
             if st["type"] == "postgres":
-                dump = f"{cli or 'docker'} exec {q(c)} pg_dumpall --clean --if-exists --username={q(st.get('user') or 'postgres')}"
+                dump = f"{scli} exec {q(c)} pg_dumpall --clean --if-exists --username={q(st.get('user') or 'postgres')}"
             else:
                 u = st.get("user") or "root"
                 if u == "root":
@@ -362,7 +364,7 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                              'MYSQL_PWD="${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" '
                              f'exec "$D" --single-transaction --routines -u{shlex.quote(u)} '
                              '--databases "${MYSQL_DATABASE:-$MARIADB_DATABASE}"')
-                dump = f"{cli or 'docker'} exec {q(c)} sh -c " + q(inner)
+                dump = f"{scli} exec {q(c)} sh -c " + q(inner)
             lines += [
                 f"OUT={q(out)}; bm_mkdir \"$OUT\"",
                 f"F=\"$OUT/{prefix}-$(date +%Y-%m-%d_%H%M%S).sql.gz\"",
@@ -375,7 +377,7 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                 "fi", ""]
         elif st["type"] == "quiesce":
             how, back = ("pause", "unpause") if st.get("mode") == "pause" else ("stop", "start")
-            c_cli = cli or "docker"
+            c_cli = scli
             for c in st.get("containers") or []:
                 lines += [
                     f"if [[ \"$({c_cli} inspect -f '{{{{.State.Running}}}} {{{{.State.Paused}}}}' {q(c)} 2>/dev/null)\" == \"true false\" ]]; then",
@@ -391,7 +393,7 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
             out = st["folder"]
             name = re.sub(r"[^A-Za-z0-9_.-]", "_", st.get("container") or sqlite_dump_name(st.get("path", "db")))
             ext = {"sqlite": "sqlite.gz", "mongodb": "mongo.archive.gz", "redis": "rdb.gz"}[st["type"]]
-            c_cli = cli or "docker"
+            c_cli = scli
             # (working copies go to a private temporary folder; only the finished dump goes into the folder)
             if st["type"] == "sqlite":   # a consistent copy while the program keeps using the database
                 # read as the owner of the database's folder (as root, its -wal / -shm side files can't be aimed
@@ -409,8 +411,10 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
                          '"$(printf %s "$MONGO_INITDB_ROOT_PASSWORD" | sed \'s/[\\\\"]/\\\\&/g\')" > "$f" || f=""; fi; '
                          'if [ -n "$f" ]; then mongodump --archive --gzip --username="$MONGO_INITDB_ROOT_USERNAME" '
                          '--config="$f" --authenticationDatabase=admin; r=$?; rm -f "$f"; exit $r; fi; '
-                         'exec mongodump --archive --gzip ${MONGO_INITDB_ROOT_USERNAME:+--username="$MONGO_INITDB_ROOT_USERNAME" '
-                         '--password="$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase=admin}')
+                         'if [ -n "$MONGO_INITDB_ROOT_USERNAME" ]; then echo "This mongodump is too old to take its password '
+                         'from a file (--config, tools 100.3+); it would have to be on the command line, where every '
+                         'account on this computer can read it. Update the MongoDB tools in the image." >&2; exit 1; fi; '
+                         'exec mongodump --archive --gzip')
                 make = f"{c_cli} exec {q(st['container'])} sh -c {q(mongo)} | bm_put \"$OUT\" \"$F.part\""
             else:
                 make = (f"T=$(mktemp -d) && {c_cli} exec {q(st['container'])} redis-cli SAVE >/dev/null && "
@@ -625,7 +629,9 @@ def check_script(kind: str, job: dict, state: dict) -> str:
               'notify() { bm_outbox "$1" 15158332 "$2"; }'] if root else
              [f"WEBHOOK={job_webhook_bash(state, job)}",
               bm_tag_bash("Repository check", f"{kind} {job['name']}"),
-              "notify() { [ -z \"$WEBHOOK\" ] && return 0; command -v curl >/dev/null || return 0;",
+              "notify() { local TITLE=\"$1\" COLOR=15158332 DETAIL=\"$2\"; " +
+              notify_hook_line(job_extras(state, job), checkin=False) + "; "
+              "[ -z \"$WEBHOOK\" ] && return 0; command -v curl >/dev/null || return 0;",
               "  curl -s --proto =https --proto-redir =https -m 20 -H 'Content-Type: application/json' -X POST "
               "-K <(printf 'url = \"%s\"\\n' \"$WEBHOOK\") "
               "-d \"$(bm_tag \"{\\\"embeds\\\":[{\\\"title\\\":\\\"$1\\\",\\\"description\\\":\\\"$2\\\",\\\"color\\\":15158332}]}\")\" "
@@ -638,7 +644,14 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         f"LOG=\"$LOG_DIR/check-{job_stem(kind, job)}-$(date +%Y-%m-%d_%H-%M-%S).log\"",
         "exec > >(tee -a \"$LOG\") 2>&1",
         *alert,
-        "FAILED=()",
+        "FAILED=(); BUSY=()",
+        # (a backup or prune using the repository holds a lock: waited for, up to 30 minutes — restic 0.16+)
+        "RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 30m)",
+        # (a check that failed only because the repository was in use: "busy", never "PROBLEMS FOUND")
+        # (only this repository's lines — L0 is where they start — and only the final give-up messages: restic says
+        # "waiting for the lock" before it goes on to check, and borg uses the same words for a full or read-only disk)
+        "bm_locked() { sleep 1; tail -n +$((L0 + 1)) \"$LOG\" | grep -qE 'unable to create lock in backend|"
+        "already locked, timeout expired|Failed to create/acquire the lock .*\\(timeout\\)'; }",
         f"echo \"=== $(date) — checking {kind} job '{job['name']}' ===\"",
     ]
     body: list[str] = []
@@ -652,9 +665,9 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                 continue
             secret = BR_SECRET_DIR / d["name"]
             rflags = " ".join(q(f) for f in d.get("repo_flags") or [])
-            cmd = f"restic {rflags} check".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
+            cmd = f"restic {rflags} check \"${{RL[@]}}\"".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
             show = _no_login(d["uri"])
-            body += [f"echo; echo {q('>>> ' + show)}",
+            body += [f"echo; echo {q('>>> ' + show)}", "sleep 1; L0=$(wc -l < \"$LOG\")",
                      "if (",
                      f"    export RESTIC_REPOSITORY={br_repo_bash(d)} RESTIC_PASSWORD_FILE={q(str(secret) + '.pass')} "
                      f"RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}",
@@ -663,8 +676,8 @@ def check_script(kind: str, job: dict, state: dict) -> str:
                      (f"    export RCLONE_CONFIG={q(br_rclone_conf(d))}" if d.get("rclone_conf") else "    :"),
                      stale_unlock_bash(flag, f"restic {rflags}".rstrip(), "    "),
                      f"    {cmd}",
-                     f"); then echo {q('✅ ' + show + ': OK')}; else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; "
-                     f"FAILED+=({q(show)}); fi"]
+                     f"); then echo {q('✅ ' + show + ': OK')}; elif bm_locked; then echo {q('🔒 ' + show + ': in use (locked) — not checked this time')}; "
+                     f"BUSY+=({q(show)}); else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; FAILED+=({q(show)}); fi"]
         repos = []
     else:
         repos = [(r["repo"], r.get("password_file")) for r in restic_repos(job) if not r.get("disabled")]
@@ -674,7 +687,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
     for repo, pf in repos:
         show = _no_login(repo)
         # each repository in its own subshell: one's login file never carries over to the next
-        body += [f"echo; echo {q('>>> ' + show)}", "if ("]
+        body += [f"echo; echo {q('>>> ' + show)}", "sleep 1; L0=$(wc -l < \"$LOG\")", "if ("]
         if envf.get(repo):
             body.append(f"set -a; [ -f {q(envf[repo])} ] && . {q(envf[repo])}; set +a")
         if kind in ("restic", "backrest"):
@@ -684,12 +697,12 @@ def check_script(kind: str, job: dict, state: dict) -> str:
             # exported in this repository's subshell (an `env NAME=…` command would show a login address in `ps`)
             body.append(f"export {env}")
             body.append(stale_unlock_bash(str(unlock_flag_path(kind, job)), f"restic {rflags}".rstrip()))
-            cmd = f"restic {rflags} check".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
+            cmd = f"restic {rflags} check \"${{RL[@]}}\"".replace("  ", " ") + (f" --read-data-subset={pct}%" if pct else "")
         elif kind == "borg":
             benv = (f"env BORG_REPO={q(repo)} BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf or ''))} "
                     f"BORG_RSH='ssh -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=6' BORG_RELOCATED_REPO_ACCESS_IS_OK=yes")
             body.append(borg_unlock_bash(str(unlock_flag_path(kind, job)), f"{benv} borg", repo_expr=q(repo)))
-            cmd = f"{benv} borg check" + (" --verify-data" if c.get("thorough") else "")
+            cmd = f"{benv} borg check --lock-wait 1800" + (" --verify-data" if c.get("thorough") else "")
         elif kind == "kopia":
             # (assignments in front of the command: the password never becomes a command-line argument)
             # (Kopia can end "fine" when it found errors (kopia #3605): its own words count too)
@@ -701,18 +714,23 @@ def check_script(kind: str, job: dict, state: dict) -> str:
             script = backup_script_path("tar", job["name"])
             idx = [r["repo"] for r in restic_repos(job)].index(repo) + 1
             sq = shlex.quote(str(script))
+            # (read whole — fetched, decrypted, unpacked to nowhere: nothing written; /tmp is memory on many
+            # computers, and a big archive unpacked there filled it)
             inner = (f'N=$(REPO_INDEX={idx} {sq} --list | grep -E "[.]tar" | sort | tail -n 1); '
-                     f'[ -n "$N" ] || {{ echo "no archives"; exit 1; }}; T=$(mktemp -d); '
-                     f'echo "unpacking $N to test it…"; REPO_INDEX={idx} {sq} --restore "$N" "$T" '
-                     f'>/dev/null && echo "ok: $(find "$T" -type f | wc -l) files readable"; R=$?; rm -rf "$T"; exit $R')
+                     f'[ -n "$N" ] || {{ echo "no archives"; exit 1; }}; '
+                     f'echo "reading $N whole to test it…"; C=$(REPO_INDEX={idx} {sq} --test "$N") && '
+                     f'echo "ok: $C entries readable"')
             cmd = f"bash -c {q(inner)}"   # (built in steps: Python before 3.12 allows no backslash inside {…})
         body += [cmd,
-                 f"); then echo {q('✅ ' + show + ': OK')}; else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; "
-                 f"FAILED+=({q(show)}); fi"]
+                 f"); then echo {q('✅ ' + show + ': OK')}; elif bm_locked; then echo {q('🔒 ' + show + ': in use (locked) — not checked this time')}; "
+                 f"BUSY+=({q(show)}); else echo {q('❌ ' + show + ': PROBLEMS FOUND')}; FAILED+=({q(show)}); fi"]
     tail = ["echo",
             "if [ ${#FAILED[@]} -gt 0 ]; then",
             f"  notify \"❌ Repository check failed — {kind} job {job['name']} on $(hostname)\" \"${{FAILED[*]}}\"",
             "  echo \"=== RESULT: problems in ${FAILED[*]} ===\"; exit 1",
+            "fi",
+            "if [ ${#BUSY[@]} -gt 0 ]; then",
+            "  echo \"=== RESULT: no problems found; in use, so not checked: ${BUSY[*]} (checked next time) ===\"; exit 0",
             "fi",
             "echo \"=== RESULT: all repositories OK ===\""]
     return "\n".join(head + body + tail) + "\n"

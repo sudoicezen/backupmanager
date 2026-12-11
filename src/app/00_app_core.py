@@ -1144,6 +1144,8 @@ class BackupManagerApp(App):
                     yield Label("☁️ Remotes", id="home-remotes-label", classes="section-header")
                     yield DataTable(id="home-remotes")
                 with Horizontal(classes="toolbar"):
+                    # (getting a file back is what people come here for under stress: first, one press away)
+                    yield Button("♻️ Get a File Back…", variant="success", id="btn-home-restore")
                     yield Button("🚀 Set Up My First Backup…", id="btn-home-firstrun")
                     yield Button("🏠 Back Up Someone Else Here…", id="btn-home-guests")
                     yield Button("🔔 Notifications & Alerts…", id="btn-home-notify")

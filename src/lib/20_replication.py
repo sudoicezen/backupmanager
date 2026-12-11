@@ -33,7 +33,7 @@ fail() {{
     echo "REPLICATION FAILED: $*"
     # (ZFS) the snapshot this run made never got there: removed, so failed runs don't pile up and pin deleted data
     [ -n "$SNAP_MADE" ] && zfs destroy "$SNAP_MADE" >/dev/null 2>&1
-    bm_outbox "❌ Replication {job['name']} failed on $(hostname)" 15158332 "$*"   # sent on as you (📮 outbox)
+    bm_outbox "❌ Replication {job['name']} failed on $(hostname)" 15158332 "$*" fail   # sent on as you (📮 outbox)
     exit 1
 }}
 echo "=== $(date) — replicating $SRC to {job['host']}:$DST"
@@ -187,7 +187,9 @@ rm -f "$OKLIST.new"
 "${{R[@]}}" "ls -1 $QDST | grep '^{REP_PREFIX}-' | sort | head -n -$KEEP | \\
     while read -r s; do {rs}btrfs subvolume delete $QDST/\\$s >/dev/null; done" || echo "(couldn't prune on {job['host']})"
 """
-    return head + body + 'echo "=== done: $NOW is on the other machine"\n'
+    # (a success says so too: the repeat rule starts over — a later failure is reported, not taken for "still
+    # failing" or dropped — and a check-in service hears it worked)
+    return head + body + 'echo "=== done: $NOW is on the other machine"\nbm_outbox "" "" "" ok || true\n'
 
 
 def rep_remote_prep(job: dict) -> str:

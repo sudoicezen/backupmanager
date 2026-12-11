@@ -325,7 +325,10 @@ if ! exec 200>"$LOCK_FILE"; then
     notify_discord "⚠️ Backup Didn't Run" 15158332 "Couldn't open its lock file $LOCK_FILE."
     exit 1
 fi
-if ! flock -n 200; then
+# (listing, testing or restoring backups never takes the backup's lock — a long restore no longer makes the
+# scheduled backups skip, and a check isn't turned away by a backup that's running; the tool's own locks protect it)
+NOLOCK=0; [[ "${{1:-}}" == --restore || "${{1:-}}" == --snapshots ]] && NOLOCK=1
+if [[ $NOLOCK == 0 ]] && ! flock -n 200; then
     log_line "SKIPPED: Another backup for '{slug}' is already running."
     # (once is normal — a run that's still going; several in a row means one is stuck, and nothing is backed up)
     SK=$(( $(cat "$LOG_DIR/.{slug}.skips" 2>/dev/null || echo 0) + 1 ))
@@ -334,7 +337,7 @@ if ! flock -n 200; then
     [[ -n "${{BM_MANUAL:-}}" || -z "${{INVOCATION_ID:-}}" ]] && exit 4   # (started by you: say it didn't run)
     exit 0
 fi
-rm -f "$LOG_DIR/.{slug}.skips"
+[[ $NOLOCK == 1 ]] || rm -f "$LOG_DIR/.{slug}.skips"
 # a timer run just after start-up (a missed run caught up): a schedule that runs as you can't wait for the network,
 # so this waits a little for it (2 minutes at most; a computer without a network just carries on)
 if [[ -z "${{BM_MANUAL:-}}" && -n "${{INVOCATION_ID:-}}" ]] && command -v ip >/dev/null 2>&1 && \

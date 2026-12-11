@@ -13,7 +13,7 @@ LOCAL_PLUGINS: dict[str, object] = {}      # file name → the loaded plugin (it
 # installing one needs no approval — this version of backupmanager vouches for exactly that file
 OFFICIAL_PLUGINS: dict[str, dict] = {
     "immich": {"title": "Immich (photos)", "file": "plugin_immich.py",
-               "sha256": "69416076480559816e18de8c89ae82a8458f975ae230b81b1854881c6cdc3324",
+               "sha256": "6931ffc817c3a3f949a21dfb86b39aa039ec9d0cf8150aee3a5b53617d8fadd6",
                "about": "Back up your Immich photo library the way Immich's own docs say: its database dump and "
                         "the right folders, together — and how to put it back.",
                # (🧩 Plugins table + 🚀 Guided Setup: its line, and how a running one is recognised)
@@ -113,15 +113,19 @@ def load_local_plugin(state: dict, p: Path) -> tuple[bool, str]:
     return True, ""
 
 
+# The exact files 2026.12.10.177 put into YOUR plugins folder (the only version that did)
+_OFFICIAL_177 = {"immich": "ce9c47d72ebdbd18ecfdc0d1774926f81b987f697685411fa3d0b1dcb85a8f5a"}
+
+
 def _move_official_copies() -> None:
     """2026.12.10.177 installed official plugins into YOUR plugins folder: such a copy moves to their own folder (it
-    loads there only if it's the exact pinned file — otherwise it's offered as an update)."""
+    loads there only if it's the exact pinned file — otherwise it's offered as an update). Only the exact file .177
+    put there: a copy you edited (PLUGINS.md says to start from it) stays yours, where it is."""
     for pid in OFFICIAL_PLUGINS:
         old, new = LOCAL_PLUGINS_DIR / f"{pid}.py", official_path(pid)
         try:
             if old.is_file() and not old.is_symlink() and not new.exists():
-                text = old.read_text(errors="replace")
-                if text.startswith(f'"""backupmanager plugin: ') and f'"id": "{pid}"' in text:
+                if hashlib.sha256(old.read_bytes()).hexdigest() == _OFFICIAL_177.get(pid):
                     OFFICIAL_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
                     os.chmod(OFFICIAL_PLUGINS_DIR, 0o700)
                     os.replace(old, new)

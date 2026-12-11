@@ -643,7 +643,10 @@ DEPENDENCIES.extend([
                   "pacman": "docker docker-compose", "zypper": "docker docker-compose",
                   "apk": "docker docker-cli-compose"},
      "pm_note": {"*": "The docker service is started and your user is added to the 'docker' group (log out and in "
-                      "again for that to take effect — until then the app uses sudo). Docker Compose is checked "
+                      "again for that to take effect — until then the app uses sudo). ⚠️ The docker group can "
+                      "become root without a password: anything running as you (a bad script, a hacked browser "
+                      "add-on) could take over this computer. Rootless Docker or Podman avoid that. "
+                      "Docker Compose is checked "
                       "separately. Docker's own repository (docs.docker.com/engine/install) has newer versions than "
                       "most distros."}},
     # (compose v2 is a docker PLUGIN — a file in a cli-plugins folder, not a program on PATH; v1 is `docker-compose`)

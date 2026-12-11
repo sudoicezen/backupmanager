@@ -170,7 +170,8 @@ fi
 SIG=$(printf '%s\\n' "${{MSG[@]}}" | md5sum | cut -c1-12)
 [ "$1" = "--test" ] && MSG=("This is a test from backupmanager's disk health check on $(hostname).") && SIG=test
 [ "$1" = "--dry-run" ] && {{ printf '%s\\n' "${{MSG[@]:-All disks look healthy.}}"; exit 0; }}
-[ ${{#MSG[@]}} -eq 0 ] && {{ rm -f "$STATE/disk-health.sig"; exit 0; }}
+# (healthy again after a problem: said once, so the repeat rule starts over — the next problem is reported)
+[ ${{#MSG[@]}} -eq 0 ] && {{ [ -f "$STATE/disk-health.sig" ] && bm_outbox "" "" "" ok; rm -f "$STATE/disk-health.sig"; exit 0; }}
 [ "$SIG" = "$(cat "$STATE/disk-health.sig" 2>/dev/null)" ] && exit 0      # already reported
 TEXT=$(printf '%s\\n' "${{MSG[@]}}" | head -c 1800)
 SENT=0

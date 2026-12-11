@@ -17,15 +17,17 @@ def hfo_account(name: str) -> str:
     return f"bm-{name}"
 
 
-def hfo_forced_command(method: str, path: str) -> str:
-    """What their key may run here — nothing else."""
+def hfo_forced_command(method: str, path: str, quota_gb: int = 0) -> str:
+    """What their key may run here — nothing else. A backup can't grow past its quota (their computer, or something
+    on it gone wrong, could otherwise fill this computer's disk — and your own backups on it would fail)."""
     if method == "backup":
-        return f"borg serve --append-only --restrict-to-path {path}"
+        q = f" --storage-quota {int(quota_gb)}G" if int(quota_gb or 0) > 0 else ""
+        return f"borg serve --append-only --restrict-to-path {path}{q}"
     return f"rrsync {path}"     # (rsync's own restricted mode: only inside that folder; found at setup)
 
 
-def hfo_key_line(method: str, path: str, pubkey: str, name: str) -> str:
-    cmd = hfo_forced_command(method, path).replace('"', '')
+def hfo_key_line(method: str, path: str, pubkey: str, name: str, quota_gb: int = 0) -> str:
+    cmd = hfo_forced_command(method, path, quota_gb).replace('"', '')
     return f'restrict,command="{cmd}" {pubkey.strip()} backupmanager-guest-{name}'
 
 
@@ -34,21 +36,54 @@ HFO_PATH_RE = re.compile(r"/[A-Za-z0-9._/-]+")
 HFO_ADDR_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
 
 
-def hfo_check(g: dict) -> None:
+# Places a guest's folder must never be in (or contain): what root reads or runs, system files, backupmanager's own
+# root-owned folders (its guests' keys, root's records). The guest owns its folder: inside any of these, it could
+# plant files root uses — a way to become root (review of 2026.12.10.183).
+HFO_FORBIDDEN = ("/etc", "/usr", "/boot", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/sys",
+                 "/dev", "/run", "/root", "/var/lib", "/var/log", "/var/spool", "/var/cache", "/snap", "/opt/backupmanager", "/usr/local/lib/backupmanager", "/var/lib/backupmanager")
+
+
+def hfo_path_problem(p: str, home: str = "", others: tuple = ()) -> str:
+    """Why a guest's folder can't be here ('' = fine): inside a system place, or holding one (or /home) inside it;
+    inside your own home (a sync guest could plant programs that run as you — and you have sudo); inside another
+    guest's folder, or holding one (one guest could move or replace another's)."""
+    p = os.path.normpath("/" + p.strip("/"))
+    for f in HFO_FORBIDDEN:
+        if p == f or p.startswith(f + "/"):
+            return f"{f} is the system's (or root's) — a guest's folder there could change what root runs"
+        if f.startswith(p + "/"):
+            return f"{p} holds {f} — give them a folder of their own"
+    if p in ("/", "/home", "/srv", "/mnt", "/media", "/opt", "/var") or "/home".startswith(p + "/"):
+        return "give them a folder of their own (e.g. /srv/backups/<name>)"
+    if home:
+        h = os.path.normpath(home)
+        if p == h or p.startswith(h + "/") or h.startswith(p + "/"):
+            return "not in (or around) your own home folder — what they send could end up running as you"
+    for o in others:
+        o = os.path.normpath("/" + str(o).strip("/"))
+        if p == o or p.startswith(o + "/") or o.startswith(p + "/"):
+            return f"{o} is another guest's folder — each guest needs a folder apart from the others"
+    return ""
+
+
+def hfo_check(g: dict, revoke: bool = False) -> None:
     """Everything a root script here is written from — checked again right before (the settings file is yours: a
     hand-edited guest must never become a root command)."""
     p = str(g.get("path", ""))
     if not HFO_NAME_RE.fullmatch(str(g.get("name", ""))) or not HFO_PATH_RE.fullmatch(p) or \
             any(x in (".", "..") for x in p.split("/")) or p.rstrip("/").startswith(str(GUESTS_HOME)) or \
+            (not revoke and hfo_path_problem(p)) or \
             ("address" in g and not HFO_ADDR_RE.fullmatch(str(g["address"]))) or \
-            ("port" in g and not (str(g["port"]).isascii() and str(g["port"]).isdigit() and 0 < int(g["port"]) < 65536)):
+            ("port" in g and not (str(g["port"]).isascii() and str(g["port"]).isdigit() and 0 < int(g["port"]) < 65536)) or \
+            ("server_name" in g and not HFO_ADDR_RE.fullmatch(str(g["server_name"]))) or \
+            ("quota_gb" in g and not (str(g["quota_gb"]).isascii() and str(g["quota_gb"]).isdigit())):
         raise ValueError(f"guest settings not safe to use: {g.get('name')!r}")
 
 
-def hfo_key_write_bash(method: str, path: str, pubkey: str, name: str) -> str:
+def hfo_key_write_bash(method: str, path: str, pubkey: str, name: str, quota_gb: int = 0) -> str:
     """The lines that write their ONE key line into "$KEYFILE" (a quoted heredoc: written exactly as made here; rrsync's
     path, found on this computer, filled in after)."""
-    line = hfo_key_line(method, path, pubkey, name)
+    line = hfo_key_line(method, path, pubkey, name, quota_gb)
     if method == "sync":
         line = line.replace('command="rrsync ', 'command="@@RR@@ ')
     out = f"cat > \"$KEYFILE\" <<'BM_KEYLINE'\n{line}\nBM_KEYLINE\n"
@@ -81,7 +116,13 @@ if ! command -v {tool} >/dev/null 2>&1; then
         pacman -S --needed --noconfirm {tool} >/dev/null 2>&1 || zypper -n install {tool} >/dev/null 2>&1 || true
 fi
 command -v {tool} >/dev/null || {{ echo "{tool} is needed here — install it, then run this again."; exit 1; }}
-{rrsync}# their folder: a new one — or an existing EMPTY one (a folder with data in it is never handed to them)
+{rrsync}# never inside (or holding) what root reads or runs — checked here too, where links on the way are followed
+REAL=$(realpath -m -- "$DATA")
+for F in {" ".join(HFO_FORBIDDEN)}; do
+    case "$REAL/" in "$F"/*) echo "$DATA is inside $F (the system's or root's) — choose another folder (nothing was changed)."; exit 1;; esac
+    case "$F/" in "$REAL"/*) echo "$DATA holds $F — choose a folder of its own (nothing was changed)."; exit 1;; esac
+done
+# their folder: a new one — or an existing EMPTY one (a folder with data in it is never handed to them)
 if [ -e "$DATA" ] || [ -L "$DATA" ]; then
     if [ -L "$DATA" ] || [ ! -d "$DATA" ] || [ -n "$(ls -A "$DATA" 2>/dev/null)" ]; then
         echo "$DATA is there already and isn't an empty folder — choose a new folder for them (nothing was changed)."
@@ -100,7 +141,7 @@ install -d -m 700 -o "$ACCT" -g "$ACCT" "$HOMEDIR" "$HOMEDIR/.ssh"
 install -d -m 700 -o "$ACCT" -g "$ACCT" "$DATA"
 # their ONE key: it can run only the command in it, inside $DATA — no shell, no forwarding, nothing else
 KEYFILE="$HOMEDIR/.ssh/authorized_keys"
-{hfo_key_write_bash(g['method'], path, pubkey, g['name'])}chown "$ACCT:$ACCT" "$KEYFILE"; chmod 600 "$KEYFILE"
+{hfo_key_write_bash(g['method'], path, pubkey, g['name'], int(g.get('quota_gb') or 0))}chown "$ACCT:$ACCT" "$KEYFILE"; chmod 600 "$KEYFILE"
 if command -v semanage >/dev/null 2>&1; then   # (SELinux: sshd reads keys only from files labelled for that)
     semanage fcontext -a -t ssh_home_t "$GUESTS/[^/]+/\\.ssh(/.*)?" 2>/dev/null || \\
         semanage fcontext -m -t ssh_home_t "$GUESTS/[^/]+/\\.ssh(/.*)?" 2>/dev/null || true
@@ -117,7 +158,7 @@ echo "✅ $ACCT can push to $DATA (their key can do that, and nothing else)."
 
 
 def hfo_revoke_sh(g: dict) -> str:
-    hfo_check(g)
+    hfo_check(g, revoke=True)   # (where it is doesn't matter here: a guest set up before a place was refused must still be revocable)
     q = shlex.quote
     return f"""#!/usr/bin/env bash
 # backupmanager: stop a guest pushing here — their key goes, their account is locked, anything they run now ends.
@@ -135,6 +176,7 @@ echo "✅ $ACCT can't push here any more (data kept in $DATA)."
 def hfo_client_sh(g: dict, private_key: str, known_hosts_line: str) -> str:
     """The script for THEIR computer: the key, this server pinned, the folders they pick, a daily timer, the first
     push. Their backup password is made there (this computer never sees it)."""
+    hfo_check(g)      # (the name, address, port and path go into their script as written: checked first)
     q = shlex.quote
     label = f"{g['name']}-to-{g['server_name']}"
     target = f"ssh://{hfo_account(g['name'])}@{g['address']}:{g['port']}{g['path'].rstrip('/')}"
@@ -205,7 +247,7 @@ source "$DIR/settings"
 mapfile -t FOLDERS < "$DIR/folders"
 SSH="ssh -i '$DIR/key' -o IdentitiesOnly=yes -o UserKnownHostsFile='$DIR/known_hosts' -o StrictHostKeyChecking=yes -o BatchMode=yes -o ServerAliveInterval=30 -p $PORT"
 if [ "$METHOD" = backup ]; then
-    export BORG_RSH="$SSH" BORG_PASSCOMMAND="cat $DIR/password" BORG_REPO="$TARGET"
+    export BORG_RSH="$SSH" BORG_PASSCOMMAND="cat '$DIR/password'" BORG_REPO="$TARGET"
     borg create --stats --compression zstd --exclude-caches \\
         --exclude '*/.cache' --exclude '*/.local/share/Trash' \\
         "::{{hostname}}-{{now:%Y-%m-%dT%H:%M:%S}}" "${{FOLDERS[@]}}" || exit 1
@@ -229,7 +271,7 @@ if [ "$METHOD" = backup ]; then
         head -c 32 /dev/urandom | base64 | tr -d '\\n=+/' > "$DIR/password"
     fi
     chmod 600 "$DIR/password"
-    export BORG_RSH="$SSH" BORG_PASSCOMMAND="cat $DIR/password"
+    export BORG_RSH="$SSH" BORG_PASSCOMMAND="cat '$DIR/password'"
     if ! borg info "$TARGET" >/dev/null 2>&1; then
         echo "Making your encrypted backup store on {g['server_name']}…"
         borg init --encryption=repokey-blake2 "$TARGET"

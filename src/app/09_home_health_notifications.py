@@ -832,6 +832,9 @@
         if bid == "btn-home-firstrun":
             self._firstrun_guide()
             return True
+        if bid == "btn-home-restore":    # (find it by name in every backup; or a backup by date from there)
+            self._switch_to_view("view-findfile")
+            return True
         if bid == "btn-home-guests":
             self._hfo_menu()
             return True

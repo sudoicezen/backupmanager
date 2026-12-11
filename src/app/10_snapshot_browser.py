@@ -158,7 +158,9 @@
                 full = ["sh", "-c", " && ".join(shlex.join(c) for c in cmds)]
             self._snapshot_restore_run(f"♻️ Restoring {what} → {dest}", full)
 
-        self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate, agree=True), go)
+        # (a typed "I agree" only where something of yours can be overwritten — a new, separate folder touches nothing)
+        self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate,
+                                   agree=restore_needs_agree), go)
 
     @work(group="snap-restore")
     async def _snapshot_restore_run(self, title: str, cmd: list[str]) -> None:
@@ -216,7 +218,9 @@
             dest = t if v["where"] == "folder" else "the original location"
             self._engine_restore_run(f"♻️ Restoring {what} → {dest}", cmd, env)
 
-        self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate, agree=True), go)
+        # (a typed "I agree" only where something of yours can be overwritten — a new, separate folder touches nothing)
+        self.push_screen(FormModal("♻️ Restore", fields, "Restore", "warning", validate,
+                                   agree=restore_needs_agree), go)
 
     @work(group="snap-restore")
     async def _engine_restore_run(self, title: str, cmd: list[str], env: dict) -> None:

@@ -129,6 +129,20 @@ def test_tar_job_script_writes_a_complete_archive(home):
     restored = next((p for p in [out / src.name, out / str(src).lstrip("/")] if p.exists()), None)
     assert restored is not None, list(out.rglob("*"))[:20]
     _same_tree(src, restored)
+    # its repository check (review of 2026.12.10.183): reads the newest archive whole without writing it anywhere —
+    # it used to unpack it into /tmp (memory on many computers) — and isn't turned away while a backup holds the
+    # job's lock (it said "no archives" → "PROBLEMS FOUND")
+    import fcntl
+    job["check"] = {"percent": 5}
+    chk = tmp_path / "check.sh"
+    chk.write_text(BM.check_script("tar", job, st))
+    lock = next(BM.backup_logs_dir("tar").glob(".*.lock"))
+    with open(lock, "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)                  # (a backup "running")
+        before = set(os.listdir("/tmp"))
+        r = _run(chk)
+        assert "ok:" in r.stdout and "all repositories OK" in r.stdout, r.stdout[-1500:]
+        assert not {x for x in set(os.listdir("/tmp")) - before if x.startswith("tmp")}   # (nothing unpacked there)
 
 
 def test_kopia_job_script_backs_up_and_restores(home):
@@ -286,3 +300,88 @@ def test_guest_push_round_trip_through_real_sshd(tmp_path, method):
         proc.terminate()
         proc.wait(timeout=10)
         proc.stderr.close()
+
+
+def test_immich_preset_backs_up_for_real(tmp_path, monkeypatch):
+    """Review of 2026.12.10.183: 📸 Protect my Immich made a job that failed at EVERY run — its compose file and .env
+    were listed as sources (the scripts take folders), and Immich's photo folders are root's (no .sync marker could be
+    written there). Now: folders only (Immich's folder holds both files), its live database folder and the pictures
+    Immich makes again left out, and a folder you can't write in gets its marker put there with sudo first. This
+    runs the real script on an Immich-shaped folder: photos in a folder you can't write in, a database folder you
+    can't read."""
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    import types
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
+    mod = types.ModuleType("p")
+    mod.bm = BM
+    exec((Path(__file__).resolve().parents[1] / "modules" / "plugin_immich.py").read_text(), mod.__dict__)
+    wd = tmp_path / "immich-app"
+    for d in ("library/library/admin", "library/upload", "library/thumbs", "postgres"):
+        (wd / d).mkdir(parents=True)
+    (wd / "docker-compose.yml").write_text("services: {}\n")
+    (wd / ".env").write_text("UPLOAD_LOCATION=./library\nDB_DATA_LOCATION=./postgres\n")
+    (wd / "library/library/admin/IMG_0001.jpg").write_bytes(os.urandom(50_000))
+    (wd / "library/thumbs/t.webp").write_bytes(b"t")
+    (wd / "postgres/PG_VERSION").write_text("14\n")
+    monkeypatch.setattr(BM.Path, "home", lambda: tmp_path)
+    im = {"cli": "docker", "server": "immich_server", "image": "ghcr.io/immich-app/immich-server:v3.1.4",
+          "db": "immich_postgres", "dir": str(wd), "upload": str(wd / "library"), "db_user": "postgres",
+          "db_name": "immich", "db_data": "./postgres", "files": [str(wd / "docker-compose.yml")]}
+    pre = mod.backup_preset(BM, im)
+    assert all(os.path.isdir(s) or s.endswith("immich-db-dumps") for s in pre["sources"]), pre["sources"]
+    assert str(wd / "postgres") in pre["excludes"] and str(wd / "library/thumbs") in pre["excludes"]
+    (tmp_path / "immich-db-dumps").mkdir()
+    (tmp_path / "immich-db-dumps" / "immich-db-x.sql.gz").write_bytes(b"dump")
+    for s in pre["sources"]:
+        ok, err = BM.ensure_sync_marker(s)
+        assert ok, err
+    (wd / "postgres").chmod(0o000)                       # (the live database: not yours, unreadable — left out)
+    pw = tmp_path / "pw"
+    pw.write_text("test-password-123\n")
+    pw.chmod(0o600)
+    job = {"name": "immich", "source": pre["sources"][0], "sources": pre["sources"], "password_file": str(pw),
+           "repo": str(tmp_path / "repo"), "excludes": ",".join(pre["excludes"]), "keep_daily": 7,
+           "keep_weekly": 4, "keep_monthly": 6, "schedule": "daily"}
+    try:
+        BM.generate_restic_backup_files(job, {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [],
+                                              "syncs": []})
+        _run(BM.SCRIPTS_DIR / "restic-backup-immich.sh")
+        env = {**os.environ, "RESTIC_REPOSITORY": str(tmp_path / "repo"), "RESTIC_PASSWORD_FILE": str(pw)}
+        ls = subprocess.run(["restic", "ls", "latest"], env=env, capture_output=True, text=True, timeout=120).stdout
+        assert "IMG_0001.jpg" in ls and "docker-compose.yml" in ls and ".env" in ls and "immich-db-x.sql.gz" in ls
+        assert "PG_VERSION" not in ls and "t.webp" not in ls
+    finally:
+        (wd / "postgres").chmod(0o755)
+
+
+async def test_guide_puts_markers_in_folders_you_cant_write(tmp_path, monkeypatch):
+    """A folder you can read but not write in (Immich's photos are root's): the guide puts its .sync marker there
+    with sudo (in the terminal) BEFORE the job is made, and records it — or makes nothing."""
+    locked = tmp_path / "photos"
+    locked.mkdir()
+    (locked / "a.jpg").write_bytes(b"x")
+    locked.chmod(0o555)
+    app = BM.BackupManagerApp()
+    ran = []
+
+    def fake_terminal(steps, intro=""):                  # (stands in for sudo: copies the marker, as root would)
+        ran.append(steps)
+        for st in steps:
+            assert st[:4] == ["sudo", "install", "-m", "644"]
+            locked.chmod(0o755)
+            shutil.copy(st[4], st[5])
+            locked.chmod(0o555)
+        return True
+    try:
+        async with app.run_test(size=(160, 50)) as pilot:
+            await pilot.pause(0.3)
+            monkeypatch.setattr(app, "_run_terminal_steps", fake_terminal)
+            assert app._fb_root_markers([str(locked)]) is True
+            assert ran and (locked / ".sync").is_file()
+            assert BM.marker_status(str(locked))["state"] == "ok"
+            assert not list(BM.CONFIG_DIR.glob(".marker-*"))          # (its temporary copy is gone)
+            ran.clear()
+            assert app._fb_root_markers([str(locked)]) is True and ran == []   # (already there: nothing asked)
+    finally:
+        locked.chmod(0o755)

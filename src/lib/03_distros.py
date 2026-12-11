@@ -83,6 +83,10 @@ def install_plan(missing: list[dict], family: str | None = None) -> tuple[list[l
         manual = MANUAL_DEPS.get(dep_id, {}).get(family)
         if dep_id == "kopia" and family == "suse" and "tumbleweed" in os_id:
             manual = None    # (in Tumbleweed's own repos)
+        if dep_id == "docker-compose" and os_id == "debian" and info.get("VERSION_ID", "").split(".")[0] in ("11", "12"):
+            manual = ("Debian " + info.get("VERSION_ID", "") + "'s docker-compose is the old version 1, which Immich "
+                      "and newer compose files can't use. Install Docker from Docker's own repository instead "
+                      "(docs.docker.com → Install → Debian): it brings docker-compose-plugin (version 2).")
         if dep_id == "zfs" and os_id == "debian":
             manual = ("ZFS on Debian is in the contrib section (off by default) and is built for your kernel: turn on "
                       "contrib in /etc/apt/sources.list (or sources.list.d), then: sudo apt install "
@@ -142,6 +146,10 @@ def install_plan(missing: list[dict], family: str | None = None) -> tuple[list[l
         if any(m["id"] == "docker" for m in missing) and shutil.which("systemctl"):
             steps.append(["sudo", "systemctl", "enable", "--now", "docker"])
             steps.append(["sudo", "usermod", "-aG", "docker", os.environ.get("USER") or getpass_user()])
+            notes.append("⚠️ The last step adds you to the 'docker' group, so Docker works without sudo. That group "
+                         "can become root without a password: anything running as you could take over this "
+                         "computer. To undo it later: sudo gpasswd -d $USER docker (the app then uses sudo for Docker) — or use "
+                         "Podman, which needs no such group.")
     if aur_pkgs:
         helper = aur_helper()
         if helper:

@@ -7209,7 +7209,7 @@ def test_recommended_and_polish_162(tmp_path, monkeypatch):
     assert "--ask-password=false" in sync and "RCLONE_RC_USER=bm" in sync
     assert '"Copy":false "Move":false' in sync and "features-$(printf" in sync     # (only a real "can't" turns them off)
     src = (BM.Path(__file__).resolve().parents[1] / "src" / "lib" / "17_snapshots_engines.py").read_text()
-    assert "ServerAliveInterval=30" in src and src.count("--lock-wait 600") == 3 and "$BM_GPG_NC" in src
+    assert "ServerAliveInterval=30" in src and src.count("--lock-wait 600") == 4 and "$BM_GPG_NC" in src
     # the outbox: a note that reached some services is tried again on the others only
     calls = []
 
@@ -7858,7 +7858,7 @@ async def test_host_for_others_guide(bm, monkeypatch, tmp_path):
         await _fb_step(app, pilot)                                    # Set it up
         steps, setup = ran[0]
         assert steps[0][:2] == ["sudo", "bash"]
-        assert 'restrict,command="borg serve --append-only --restrict-to-path /srv/backups/mum"' in setup
+        assert 'restrict,command="borg serve --append-only --restrict-to-path /srv/backups/mum --storage-quota 500G"' in setup
         out = bm.Path.home() / "backupmanager-for-mum.sh"
         assert out.stat().st_mode & 0o777 == 0o600
         script = out.read_text()
@@ -7979,14 +7979,15 @@ def _official_immich_checks(monkeypatch, tmp_path, json):
     assert im["server"] == "immich_server" and im["db"] == "immich_postgres" and im["upload"] == str(up)
     pre = im_mod.backup_preset(BM, im)
     assert str(up / "library") in pre["sources"] and str(up / "thumbs") not in pre["sources"]
-    assert str(compose / ".env") in pre["sources"] and str(compose / "docker-compose.yml") in pre["sources"]
-    assert str(compose / "docker-compose.override.yml") in pre["sources"] and im["cli"] == "podman"
+    # (folders only — the scripts take folders: Immich's folder holds .env and its compose files)
+    assert str(compose) in pre["sources"] and all(not BM.os.path.isfile(x) for x in pre["sources"])
+    assert im["cli"] == "podman" and pre["pre_steps"][0]["cli"] == "podman" and pre["pre_strict"] is True
     assert "immich_postgres" in im_mod.restore_text(im) and "search_path" in im_mod.restore_text(im)
     assert pre["pre_steps"][0]["type"] == "postgres" and pre["pre_steps"][0]["container"] == "immich_postgres"
-    assert len(im_mod.actions(object())) == 4
+    assert len(im_mod.actions(object())) == 5
     rows_d = im_mod.doctor_rows({"restic_jobs": [], "backup_jobs": []})
     assert rows_d and "Immich" in rows_d[0]["job"]
-    assert im_mod.doctor_rows({"restic_jobs": [{"pre_steps": pre["pre_steps"]}], "backup_jobs": []}) == []
+    assert im_mod.doctor_rows({"restic_jobs": [{"pre_steps": pre["pre_steps"], "pre_strict": True, "sources": pre["sources"]}], "backup_jobs": []}) == []
     # turning it off sticks; an older copy is "outdated" (an update), never loaded; YOUR own immich.py is yours
     p = BM.official_path("immich")
     BM.LOCAL_PLUGINS.pop("official:immich")
@@ -8129,15 +8130,23 @@ async def test_official_plugins_in_the_plugins_table_and_guided_setup(bm, monkey
             bm.official_path("immich").unlink(missing_ok=True)
 
 
-def test_official_copy_in_your_plugins_folder_moves():
+def test_official_copy_in_your_plugins_folder_moves(monkeypatch):
     """2026.12.10.177 put official plugins in YOUR plugins folder: a copy of one moves to their own folder at start-up
-    (and loads there only as the exact pinned file)."""
+    (and loads there only as the exact pinned file) — but only the exact file .177 put there: one you edited (review
+    of 2026.12.10.183: it was moved, then replaced by "Update") stays yours."""
+    import hashlib
     BM.LOCAL_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
     src = BM.Path(__file__).resolve().parents[1] / "modules" / "plugin_immich.py"
     old = BM.LOCAL_PLUGINS_DIR / "immich.py"
-    old.write_bytes(src.read_bytes())
+    old.write_bytes(src.read_bytes() + b"\n# my own change\n")
     old.chmod(0o600)
     BM.official_path("immich").unlink(missing_ok=True)
+    BM.load_local_plugins({})
+    assert old.is_file() and not BM.official_path("immich").exists()        # (edited: yours, where it was)
+    # (the exact file .177 installed — the current one stands in for it here)
+    monkeypatch.setitem(BM._OFFICIAL_177, "immich", hashlib.sha256(src.read_bytes()).hexdigest())
+    old.write_bytes(src.read_bytes())
+    old.chmod(0o600)
     try:
         BM.load_local_plugins({})
         assert not old.exists() and BM.official_path("immich").is_file()
@@ -8349,7 +8358,8 @@ def test_immich_page(monkeypatch, tmp_path):
     rows = {r[0]: r for r in BM.addon_page_spec(mod.page(app))["rows"]}
     assert rows["Protected by"][1].startswith("✗") and rows["Last database dump"][1].startswith("✓")
     assert "v3.1.4" in rows["Version in the backup"][1]
-    app.state["restic_jobs"] = [{"name": "photos", "pre_steps": [{"type": "postgres", "container": "immich_postgres"}]}]
+    app.state["restic_jobs"] = [{"name": "photos", "pre_strict": True,
+                                 "pre_steps": [{"type": "postgres", "container": "immich_postgres"}]}]
     old = time.time() - 5 * 86400
     import os
     os.utime(tmp_path / "immich-db-dumps" / "immich-db-2026-12-11_010000.sql.gz", (old, old))
@@ -8424,3 +8434,115 @@ async def test_addons_add_to_other_pages_menus(bm, monkeypatch):
     w.update(table="cm-docker-st")
     w.update(cells=["nextcloud", "running"])
     assert mod.contributes(None, w) == []
+
+
+def test_immich_repair_of_jobs_made_before_184(monkeypatch, tmp_path):
+    """Jobs made by 📸 Protect my Immich before 2026.12.10.184 listed single files (failed at every run): the
+    Doctor says so (❌), and 🔧 Repair makes them folders-only, strict (no dump = no backup), the dump with the
+    tool Immich runs under — and writes the job's files again."""
+    import os
+    import types
+    mod = types.ModuleType("p")
+    mod.bm = BM
+    exec((BM.Path(__file__).resolve().parents[1] / "modules" / "plugin_immich.py").read_text(), mod.__dict__)
+    wd = tmp_path / "immich-app"
+    (wd / "library" / "library").mkdir(parents=True)
+    (wd / "docker-compose.yml").write_text("x")
+    (wd / ".env").write_text("x")
+    monkeypatch.setattr(BM.Path, "home", lambda: tmp_path)
+    im = {"cli": "podman", "server": "immich_server", "image": "i", "db": "immich_postgres", "dir": str(wd),
+          "upload": str(wd / "library"), "db_user": "postgres", "db_name": "immich", "db_data": "./postgres",
+          "files": [str(wd / "docker-compose.yml")]}
+    docs = tmp_path / "Documents"
+    docs.mkdir()
+    old = {"name": "immich", "sources": [str(wd / "library" / "library"), str(wd / "docker-compose.yml"),
+                                         str(wd / ".env"), str(docs)], "excludes": "*.tmp",
+           "pre_steps": [{"type": "postgres", "container": "immich_postgres", "label": "Immich's database"},
+                         {"type": "mysql", "container": "wiki_db", "label": "my wiki", "folder": "/srv/d"}]}
+    hand = {"name": "mine", "sources": [str(wd)], "pre_steps": [{"type": "postgres", "container": "immich_postgres"}]}
+    plan = {"name": "plan", "sources": [str(wd / ".env")], "pre_steps": [{"type": "postgres",
+                                                                          "container": "immich_postgres"}]}
+    state = {"restic_jobs": [old, hand], "backup_jobs": [], "backrest_jobs": [plan]}
+    monkeypatch.setattr(mod, "find_immich", lambda bm: im)
+    assert mod.doctor_rows(state)[0]["sev"] == "❌"
+    made = []
+    monkeypatch.setattr(BM, "generate_restic_backup_files", lambda j, st: (made.append(j["name"]), (True, ""))[1])
+    monkeypatch.setattr(BM, "install_pre_hook", lambda kind, j: (True, ""))
+    monkeypatch.setattr(BM, "save_state", lambda st: None)
+    said = []
+    app = types.SimpleNamespace(state=state, _fb_root_markers=lambda srcs: True,
+                                _result=lambda t, ok, text: said.append((ok, text)))
+    mod._repair_with(app, im)
+    assert made == ["immich"] and said and said[0][0] is True, said
+    assert all(os.path.isdir(x) for x in old["sources"] if "dumps" not in x)
+    assert old["pre_strict"] is True and [st.get("container") for st in old["pre_steps"]][:2] == \
+        ["wiki_db", "immich_postgres"] and old["pre_steps"][1]["cli"] == "podman"   # (your own step kept)
+    assert str(docs) in old["sources"]                                     # (your own folders kept)
+    # (the old photo subfolder is inside Immich's folder now: never saved twice — it had no .sync marker either)
+    assert str(wd / "library" / "library") not in old["sources"] and str(wd) in old["sources"]
+    assert "no longer in it" not in said[0][1]           # (the two files are in Immich's folder: still backed up)
+    assert BM.excl_list(old["excludes"]) == ["*.tmp", str(wd / "postgres"), str(wd / "library/thumbs"),
+                                             str(wd / "library/encoded-video")]
+    assert "pre_strict" not in hand and "pre_strict" not in plan        # (made by hand / Backrest: never touched)
+    assert mod.doctor_rows(state) == []
+    script = BM.pre_hook_script(old["pre_steps"], "docker")
+    assert "podman exec immich_postgres" in script and "docker exec immich_postgres" not in script
+
+
+def test_guest_folder_never_where_root_reads(tmp_path):
+    """Review of 2026.12.10.183: a guest owns its folder — inside /var/lib/backupmanager (or /etc…) it could plant
+    files root uses, and become root. Refused in the guide, in hfo_check (before any root script is written), and in
+    the root setup script itself, where links on the way are followed."""
+    import subprocess
+    for bad in ("/var/lib/backupmanager", "/var/lib/backupmanager/x", "/etc/systemd/system/foo.service.d", "/var",
+                "/usr/local/lib/backupmanager/g", "/root/b", "/home", "/var/lib", "/run/x"):
+        assert BM.hfo_path_problem(bad), bad
+    for good in ("/srv/backups/mum", "/mnt/pool/guests/mum", "/data/mum"):
+        assert BM.hfo_path_problem(good) == "", good
+    assert BM.hfo_path_problem("/var//lib/x")                              # (normalised: no way round it)
+    # (in your own home: a sync guest could plant programs that run as you — and around it)
+    assert BM.hfo_path_problem("/home/alex/.local/bin", home="/home/alex")
+    assert BM.hfo_path_problem("/srv/backups/b", others=("/srv/backups",))   # (inside another guest's folder)
+    assert BM.hfo_path_problem("/srv/backups", others=("/srv/backups/b",))   # (or holding one)
+    # (a guest set up before a place was refused can still be revoked)
+    old_guest = {"name": "mum", "path": "/var/lib/old", "method": "sync", "address": "h", "port": 22}
+    BM.hfo_check(old_guest, revoke=True)
+    assert "bm-mum" in BM.hfo_revoke_sh(old_guest)
+    g = {"name": "mum", "path": "/var/lib/backupmanager/mum", "method": "backup"}
+    try:
+        BM.hfo_check(g)
+        raise AssertionError("hfo_check let it through")
+    except ValueError:
+        pass
+    # the setup script's own check (as root, links followed): a folder reached through a link into /etc is refused
+    link = tmp_path / "srv"
+    link.symlink_to("/etc")
+    script = BM.hfo_server_setup_sh({"name": "mum", "path": "/srv/backups/mum", "method": "backup"},
+                                    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample mum")
+    block = script[script.index("REAL=$(realpath"):script.index("# their folder: a new one")]
+    r = subprocess.run(["bash", "-c", f"DATA={BM.shlex.quote(str(link / 'mum'))}\n" + block + "\necho PASSED"],
+                       capture_output=True, text=True, timeout=10)
+    assert r.returncode == 1 and "inside /etc" in r.stdout and "PASSED" not in r.stdout, r.stdout
+    r = subprocess.run(["bash", "-c", "DATA=/srv/backups/mum\n" + block + "\necho PASSED"],
+                       capture_output=True, text=True, timeout=10)
+    assert "PASSED" in r.stdout, r.stdout
+
+
+async def test_addon_mistakes_never_stop_the_app(bm, monkeypatch):
+    """Review of 2026.12.10.183: an add-on's actions() with a 3-item entry crashed the app (ValueError), and an action
+    that raised, picked from 🧩 Your Own Plugins, crashed it too. Every list of an add-on's actions now goes through
+    one helper: well-formed pairs only, labels shown as written, each guarded."""
+    import types
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        mod = types.SimpleNamespace(PLUGIN={"id": "x", "title": "X"})
+        monkeypatch.setattr(bm, "LOCAL_PLUGINS", {"x.py": mod})
+        items = app._addon_items("x.py", [("ok [b]bold[/b]", lambda: 1 / 0), ("three", lambda: 1, "extra"),
+                                          ("no fn", 5), "junk"])
+        assert [label for label, _f in items] == ["ok \\[b]bold\\[/b]"]
+        items[0][1]()                                                   # (raises inside: caught, said)
+        await pilot.pause(0.2)
+        assert app.is_running
+        assert app._addon_items("x.py", "not a list") == []

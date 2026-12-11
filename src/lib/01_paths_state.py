@@ -57,7 +57,7 @@ def excl_text(items) -> str:
 # Format 11 (2026.12.10.173): root-run syncs' logs in a folder only their user can read.
 # Format 12 (2026.12.10.174): root-run syncs find the rclone that was checked first; VM snapshot steps wait for a
 # late snapshot and time out the guest-agent question.
-SETTINGS_FORMAT = 12
+SETTINGS_FORMAT = 13
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

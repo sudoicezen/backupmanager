@@ -1401,8 +1401,23 @@ class Page:
                 for vl in vols:
                     src, rest = vl.split(":", 1)
                     args += ["-v", f"{os.path.expanduser(src)}:{rest}"]
-                for el in env:
-                    args += ["-e", el]
+                if env:
+                    # (values like POSTGRES_PASSWORD never on the command line — `ps` shows it to everyone, and with
+                    # sudo it lands in sudo's log: a file only you can read, which docker reads as it starts; removed
+                    # a few minutes later — the container keeps its copy)
+                    edir = os.path.join(str(bm.CONFIG_DIR), "container-env")
+                    os.makedirs(edir, mode=0o700, exist_ok=True)
+                    os.chmod(edir, 0o700)
+                    for old in os.listdir(edir):        # (one left behind by an app closed within 5 minutes)
+                        op = os.path.join(edir, old)
+                        if time.time() - os.path.getmtime(op) > 300:
+                            os.unlink(op)
+                    efile = os.path.join(edir, f"{name}.env")
+                    fd = os.open(efile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "w") as fh:
+                        fh.write("\n".join(env) + "\n")
+                    args += ["--env-file", efile]
+                    self.app.set_timer(300.0, lambda f=efile: os.path.exists(f) and os.unlink(f))
                 if v["net"]:
                     args += ["--network", v["net"]]
                 args.append(v["image"])

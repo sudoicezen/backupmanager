@@ -23,6 +23,21 @@ def _quiet_out(cmd: list[str], timeout: int = 10) -> str:
         return ""
 
 
+_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_without_terminal(*args, **kw):
+    """A command whose output the app reads never gets the app's terminal as its input: rclone with an encrypted
+    config (no password stored) waited there for one — the app froze at start, and took your keystrokes. Without a
+    terminal it says it needs the password and stops. (Commands you run in the terminal yourself aren't captured.)"""
+    if "stdin" not in kw and kw.get("input") is None and (kw.get("capture_output") or kw.get("stdout") is not None):
+        kw["stdin"] = subprocess.DEVNULL
+    return _SUBPROCESS_RUN(*args, **kw)
+
+
+subprocess.run = _run_without_terminal
+
+
 def _run_quiet(cmd: list[str], timeout: float = 60, env: dict | None = None, input: str | None = None) -> tuple[int, str]:
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=input,

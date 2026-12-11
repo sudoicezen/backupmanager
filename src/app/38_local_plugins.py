@@ -6,7 +6,8 @@
             meta = plugin_meta(p.read_text(errors="replace")) if st != "refused" else {}
             title = meta.get("title") or p.stem
             mark = {"loaded": "✅", "approved": "✅", "new": "🆕", "changed": "⚠️", "refused": "⛔"}.get(st, "❔")
-            items.append((f"{mark} {escape_markup(str(title))} ({p.name})" + (f" — {why}" if why else ""),
+            items.append((f"{mark} {escape_markup(str(title))} ({escape_markup(p.name)})" +
+                          (f" — {escape_markup(why)}" if why else ""),
                           lambda p=p: self._lp_open(p)))
         items.append(("📸 Official plugins (Immich…) are in the 🧩 Plugins table — select one, ✅ Install / Turn On",
                       lambda: self._switch_to_view("view-modules")))
@@ -28,9 +29,9 @@
         if st == "loaded":
             mod = LOCAL_PLUGINS[p.name]
             acts = plugin_call(mod, "actions", self, default=[]) or []
-            items = [(label, fn) for label, fn in acts if callable(fn)]
+            items = self._addon_items(p.name, acts)
             items.append(("🚫 Stop trusting it (it won't load next time)", lambda: self._lp_untrust(p)))
-            self._menu_fns(f"🧩 {mod.PLUGIN.get('title', p.stem)}", items)
+            self._menu_fns(f"🧩 {escape_markup(str(mod.PLUGIN.get('title', p.stem)))}", items)
             return
         if st == "approved":
             ok, why = load_local_plugin(self.state, p)
@@ -38,16 +39,16 @@
             if ok:
                 self._lp_open(p)
             else:
-                self._result(f"🧩 {p.name}", False, why)
+                self._result(f"🧩 {escape_markup(p.name)}", False, why)
             return
         if st == "refused":
-            self._result(f"🧩 {p.name}", False, f"It isn't loaded: it {why}.")
+            self._result(f"🧩 {escape_markup(p.name)}", False, f"It isn't loaded: it {why}.")
             return
         data = p.read_bytes()                      # (one read: what's shown is what's approved)
         text, sha = data.decode("utf-8", "replace"), _sha256_bytes(data)
         meta = plugin_meta(text)
         if meta.get("error"):
-            self._result(f"🧩 {p.name}", False, f"It can't be used: {meta['error']}.")
+            self._result(f"🧩 {escape_markup(p.name)}", False, f"It can't be used: {meta['error']}.")
             return
         def approve() -> None:
             self.state.setdefault("local_plugins", {})[p.name] = sha
@@ -59,7 +60,7 @@
             if ok:
                 self._lp_open(p)
             else:
-                self._result(f"🧩 {p.name}", False, why2)
+                self._result(f"🧩 {escape_markup(p.name)}", False, why2)
         # (all of it shown, as plain text — nothing in it can style itself out of sight; then the question)
         self._confirm(f"🧩 Trust this plugin? — {escape_markup(str(meta.get('title', p.stem)))}",
                       ("⚠️ IT CHANGED since you approved it. " if st == "changed" else "") +
@@ -70,7 +71,7 @@
                       "wrote, read, or got from someone you trust. It's approved as it is now — if it changes, you're "
                       "asked again.", "Trust & Load", approve, "error",
                       footer="It can be untrusted again later (🧩 Your Own Plugins › the plugin › Stop trusting it).")
-        self._show_text(f"🧩 {p.name} — the whole file (read it, then close this)", text)
+        self._show_text(f"🧩 {escape_markup(p.name)} — the whole file (read it, then close this)", text)
 
     def _lp_untrust(self, p: Path) -> None:
         (self.state.get("local_plugins") or {}).pop(p.name, None)
@@ -81,4 +82,4 @@
         LOCAL_PLUGINS.pop(p.name, None)
         self.refresh_addon_menu()
         log_activity("Plugin", f"stopped trusting {p}")
-        self.set_status(f"🧩 {p.name}: not trusted any more (its actions are gone; the file is still there).")
+        self.set_status(f"🧩 {escape_markup(p.name)}: not trusted any more (its actions are gone; the file is still there).")

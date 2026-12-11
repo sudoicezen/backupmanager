@@ -217,7 +217,8 @@ def search_backup(ctx: dict, pattern: str, icase: bool = True, max_snaps: int = 
     kind = ctx.get("kind", "restic")
     snaps, err = snap_list(ctx)
     if snaps is None:
-        return [], (err.strip().splitlines() or ["couldn't list the backups"])[-1][:200]
+        last = (err.strip().splitlines() or ["couldn't list the backups"])[-1][:200]
+        return [], (failure_hint(err) + f" ({last})") if failure_hint(err) else last
     snaps = sorted(snaps, key=lambda x: x.get("time", ""), reverse=True)
     out: list[dict] = []
     if kind == "restic":

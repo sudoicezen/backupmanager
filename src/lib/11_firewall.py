@@ -132,7 +132,17 @@ def save_state(state: dict) -> None:
     try:
         with os.fdopen(fd, "w") as fh:
             fh.write(text)
+            # (on the disk before it takes the old one's place: a power cut right after a save can't leave an
+            # empty or half-written settings file — every job, destination and setting is in it)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, STATE_FILE)
+        with contextlib.suppress(OSError):        # (the rename itself, on the disk too)
+            dfd = os.open(CONFIG_DIR, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
@@ -157,7 +167,7 @@ def get_rclone_remotes_detailed() -> list[dict]:
         pass
     try:
         res = subprocess.run(
-            ["rclone", "listremotes", "--long"], capture_output=True, text=True, check=True
+            ["rclone", "listremotes", "--long"], capture_output=True, text=True, check=True, timeout=30
         )
         remotes = []
         for line in res.stdout.splitlines():
@@ -171,7 +181,7 @@ def get_rclone_remotes_detailed() -> list[dict]:
     except Exception:
         try:
             res = subprocess.run(
-                ["rclone", "listremotes"], capture_output=True, text=True, check=True
+                ["rclone", "listremotes"], capture_output=True, text=True, check=True, timeout=30
             )
             return [{"name": r.strip(), "type": "Configured Remote"} for r in res.stdout.splitlines() if r.strip()]
         except Exception:
@@ -181,7 +191,7 @@ def get_rclone_remotes_detailed() -> list[dict]:
 def run_systemctl_user(*args: str) -> tuple[bool, str]:
     try:
         res = subprocess.run(
-            ["systemctl", "--user", *args], capture_output=True, text=True
+            ["systemctl", "--user", *args], capture_output=True, text=True, timeout=60
         )
         if _DEBUG_HOOK and args and args[0] not in ("is-active", "is-enabled", "show", "status", "list-timers",
                                                     "list-units", "list-unit-files", "cat"):

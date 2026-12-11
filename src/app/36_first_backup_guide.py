@@ -467,6 +467,9 @@
     def _fb_engine(self) -> None:
         d = self._fb["dest"]
         engines = fb_engines(d["kind"], d.get("has_borg", True))
+        if (self._fb.get("preset") or {}).get("excludes"):
+            # (a plugin's left-out folders are full paths: restic and borg take them; kopia's and tar's rules don't)
+            engines = [e for e in engines if e in ("restic", "borg")] or engines
         missing = [e for e in engines if self._fb_engine_missing(e)]
         opts = [(FB_ENGINE_LABEL[e] + ("  — not installed yet (offered next)" if e in missing else ""), e)
                 for e in engines]
@@ -595,6 +598,9 @@
         if self._fb_engine_missing(engine):
             self._fb_engine()
             return
+        # (first: if this can't be done, nothing else is made — no remote, no folders left behind)
+        if not self._fb_root_markers(fb["sources"]):
+            return
         if d["kind"] in ("drive", "folder"):
             try:
                 Path(d["path"]).mkdir(parents=True, exist_ok=True)
@@ -621,6 +627,8 @@
             _run_quiet(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-p", d["port"],
                         f"{d['user']}@{d['host']}", f"mkdir -p {shlex.quote(parent)}"], timeout=30)
         excl = "*.tmp,*.part,*~"
+        for x in (fb.get("preset") or {}).get("excludes") or []:     # (a plugin's: e.g. a live database folder)
+            excl += "," + str(x).replace(",", "?")
         if fb.get("home_all"):
             excl += ",.cache,.local/share/Trash,node_modules,.var/app/*/cache,Downloads/*.iso"
         _label, kd, kw, km = FB_KEEP[fb["when"]["keep"]]   # (plain archives: the last kd of them)
@@ -645,6 +653,8 @@
             return
         if (fb.get("preset") or {}).get("pre_steps"):   # (a plugin's steps before each backup: e.g. a database dump)
             job["pre_steps"] = list(fb["preset"]["pre_steps"])
+            if fb["preset"].get("pre_strict"):      # (a failed step stops the backup: e.g. no dump, no backup)
+                job["pre_strict"] = True
             ok_h, msg_h = install_pre_hook("restic" if engine == "restic" else engine, job)
             save_state(self.state)
             if not ok_h:
@@ -705,3 +715,48 @@
         fn = getattr(self, "_recovery_sheet_make", None)
         if fn:
             fn()
+
+    def _fb_root_markers(self, sources: list[str]) -> bool:
+        """Folders you can read but not write in (Immich keeps its photos in root's folders): their .sync marker —
+        without it every backup stops — is put there with sudo, in the terminal, before the job is made."""
+        todo = [s for s in sources if os.path.isdir(s) and not os.access(s, os.W_OK)
+                and marker_status(s)["state"] == "missing"]     # (lost / replaced: the normal refusal, never this)
+        if not todo:
+            return True
+        for s in todo:
+            why = unmounted_drive_problem(s, self.state.get("mounts", []))
+            if why:
+                self._result("🚀 First backup", False, f"{s}: {why} Mount it first — nothing was set up.")
+                return False
+            try:
+                st = os.stat(s)
+            except OSError as e:
+                self._result("🚀 First backup", False, f"{s}: {e.strerror or e} — nothing was set up.")
+                return False
+            if st.st_mode & 0o022 or st.st_uid not in (0, os.getuid()):
+                self._result("🚀 First backup", False, f"{s} can be changed by another account (it isn't yours or "
+                             "root's, or others may write there), so its safety file can't be trusted — nothing was "
+                             "set up.")
+                return False
+        steps, infos = [], []
+        for src in todo:
+            info = new_marker_info(src)
+            text = MARKER_HEADER + "".join(f"{k}={info[k]}\n" for k in ("id", "created", "generation", "host",
+                                                                          "location") if info.get(k))
+            tmp = CONFIG_DIR / f".marker-{info['id']}"
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(text)
+            steps.append(["sudo", "install", "-m", "644", str(tmp), os.path.join(src, ".sync")])
+            infos.append((src, info, tmp))
+        ok = self._run_terminal_steps(steps, "🧷 Some folders to back up belong to another account (root), so the "
+                                             "small .sync safety file every backup checks for is put there with sudo:\n"
+                                             + "\n".join(f"   {s}/.sync" for s in todo))
+        for src, info, tmp in infos:
+            tmp.unlink(missing_ok=True)
+            if ok and os.path.isfile(os.path.join(src, ".sync")):
+                write_pin(src, info)
+        if not ok:
+            self._result("🚀 First backup", False, "The .sync safety files couldn't be put in:\n" +
+                         "\n".join(todo) + "\n\nWithout them every backup would stop, so nothing was set up. "
+                         "Try again (sudo needs your password).")
+        return ok

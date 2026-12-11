@@ -342,8 +342,9 @@ class SnapshotBrowserModal(ModalScreen[None]):
 
     def _snaps_loaded(self, snaps: list | None, err: str) -> None:
         if snaps is None:
-            self.status("❌ " + ("Wrong password." if "wrong password" in err.lower() else
-                                 (err.strip().splitlines() or ["restic failed"])[-1][:200]))
+            # (the plain reason and what to do first — the tool's own last line after it, for the details)
+            last = (err.strip().splitlines() or ["restic failed"])[-1][:200]
+            self.status("❌ " + (failure_hint(err) or "Couldn't open this backup.") + f"  [dim]({escape_markup(last)})[/dim]")
             return
         self.snaps = sorted(snaps, key=lambda x: x.get("time", ""), reverse=True)
         sl = self.query_one("#snap-list", DataTable)
@@ -670,6 +671,10 @@ FAILURE_HINTS = [
      "https address) or its proxy settings."),
     (r"login rejected|\b(401|403)\b|unauthori|token.*(expired|revoked)",
      "The cloud login was refused — reconnect the remote: ☁️ Sync & Cloud › Rclone: Remotes → Enter on it."),
+    (r"Is there a repository at the following location|unable to open config file|repository .* does not exist|"
+     r"Repository .* does not exist|not a valid repository|unable to open repository",
+     "The backup can't be found where it should be — is its drive plugged in (and mounted), the server on, the "
+     "network up? Then try again."),
     (r"no route to host|connection refused|timed out|could not resolve|network is unreachable|can.t reach",
      "The destination can't be reached — is the drive plugged in, the server on, the network up?"),
     (r"does not exist|directory not found|no such file", "A folder isn't there — a drive not mounted, or a moved "
@@ -1410,3 +1415,15 @@ SYNC_TOOLS = [("rclone — cloud remotes, two-way sync", "rclone"),
               ("rsync — local disks & SSH hosts (user@host:/path)", "rsync")]
 
 
+
+
+def restore_needs_agree(v: dict) -> bool:
+    """A typed "I agree" before a restore only where something of yours can be overwritten: the original location,
+    or a "separate" folder that already has files in it (a new or empty one touches nothing)."""
+    if v.get("where") != "folder":
+        return True
+    t = os.path.expanduser(str(v.get("target", "")).strip())
+    try:
+        return bool(os.path.isdir(t) and os.listdir(t)) or (os.path.lexists(t) and not os.path.isdir(t))
+    except OSError:
+        return True

@@ -460,7 +460,7 @@ DRY=""; [ "$1" = "--dry-run" ] && DRY="--dry-run"
 echo "=== $(date) - backing up {_bash_dq(where)} (Backrest plan {_bash_dq(job['plan_id'])}) ==="
 {pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh'))).replace('log_line "', 'echo "$(date): ')}
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
-FAILED=0; WARNED=0
+FAILED=0; WARNED=0; OFF=0
 RESD=$(mktemp -d) || exit 1; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert
 for D in $(seq 0 $((NDEST - 1))); do
   (   # each destination in its own subshell: one repository's settings never leak into the next
@@ -469,7 +469,7 @@ for D in $(seq 0 $((NDEST - 1))); do
     [ "$NDEST" -gt 1 ] && echo "--- destination $((D + 1))/$NDEST: $WHERE"
     if [ "$ON" != 1 ]; then
         echo "    switched off in backupmanager (✏️ Edit) — skipped"
-        echo "⏸ $WHERE: switched off, skipped" >> "$RES"; exit 0
+        echo "⏸ $WHERE: switched off, skipped" >> "$RES"; exit 4
     fi
 {stale_unlock_bash(str(unlock_flag_path("backrest", job)), 'restic "${FLAGS[@]}"', "    ")}
     DLOG="$RES.d$D"
@@ -502,15 +502,20 @@ for D in $(seq 0 $((NDEST - 1))); do
     else
         echo "Retention: keep everything (as in Backrest)."
     fi
-    if [ "$PRUNE_WEEKLY" = 1 ] && [ "$(date +%u)" = 7 ]; then
+    # (once a week per destination, whenever the plan runs — not only on Sundays: a plan that never runs on a
+    # Sunday would never free space, and its repository would grow until the disk is full)
+    PRUNED="{BR_CACHE_DIR}/.pruned-{hashlib.sha256(str(job.get('plan_id') or job['name']).encode()).hexdigest()[:12]}-$D"
+    if [ "$PRUNE_WEEKLY" = 1 ] && [ -z "$(find "$PRUNED" -mmin -10080 2>/dev/null)" ]; then
         echo "--- weekly prune ---"
-        if ! restic "${{FLAGS[@]}}" prune --max-unused "$MAXUNUSED%"; then
+        if restic "${{FLAGS[@]}}" prune --max-unused "$MAXUNUSED%"; then
+            mkdir -p "{BR_CACHE_DIR}" && touch "$PRUNED"
+        else
             echo "      ⚠️ weekly prune failed" >> "$RES"; RES_RC=3
         fi
     fi
     exit $RES_RC
   )
-  case $? in 1) FAILED=$((FAILED + 1)) ;; 3) WARNED=1 ;; esac
+  case $? in 1) FAILED=$((FAILED + 1)) ;; 3) WARNED=1 ;; 4) OFF=$((OFF + 1)) ;; esac
 done
 ALL=$(cat "$RES"); rm -rf -- "$RESD"
 [ -n "$DRY" ] && exit 0
@@ -518,6 +523,11 @@ if [ $FAILED -gt 0 ]; then
     echo "!!! $FAILED of $NDEST destination(s) failed"
     if [ "$NDEST" -gt 1 ]; then T="❌ Backup failed for $FAILED of $NDEST destinations"; else T="❌ Backup failed"; fi
     notify "$T" 15158332 "$ALL"
+    exit 1
+fi
+if [ "$OFF" -ge "$NDEST" ]; then   # (nothing was backed up: never a ✅ — nor a check-in that says it worked)
+    echo "!!! every destination is switched off - nothing was backed up"
+    notify "❌ Nothing backed up - every destination is switched off" 15158332 "$ALL"
     exit 1
 fi
 if [ "$NDEST" -gt 1 ]; then N=" ($NDEST destinations)"; else N=""; fi

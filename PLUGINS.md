@@ -12,12 +12,15 @@ LLM) can write one for your own computer. **Read `modules/plugin_immich.py` firs
 
 - A plugin is one Python file: `~/.config/backupmanager/plugins/<name>.py`.
 - It **never loads by itself**. 🧩 Plugins › 🧩 Your Own Plugins shows it; you open it, read what it says it is
-  (its `PLUGIN = {...}`, read without running it) and its first lines, and approve it with a typed "I agree".
+  (its `PLUGIN = {...}`, read without running it) and the whole file, and approve it with a typed "I agree".
 - The approval is for **that exact file** (its SHA-256). Change one byte and it isn't loaded until you approve it
   again — so nothing can slip new code into a plugin you trusted.
 - A file (or folder) anyone but you could change is refused.
-- A plugin runs inside the app with **your** rights. It gets root only the way the app does: commands shown in a
-  terminal and confirmed with sudo there.
+- **An approved plugin can do anything you can.** It runs inside the app with your rights: your files, your
+  network, your keys.
+  - The app asks for sudo in the terminal and then remembers it for a few minutes. While sudo still remembers it, a
+    plugin can also run root commands without anything being shown.
+  - So approve only a plugin you've read, or one from someone you trust.
 - Official plugins (in this repository's `modules/plugin_*.py`, maintained with the app — Immich is the first) are
   pinned by each version of the app, like the modules: they're rows of the 🧩 Plugins table and 🚀 Guided Setup,
   install without the approval step, and live in their own folder (`~/.config/backupmanager/official-plugins/`) — a

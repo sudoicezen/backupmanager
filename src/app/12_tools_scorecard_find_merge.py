@@ -398,7 +398,8 @@
         files = len({m["path"] for _c, m in rows})
         self._ff_status((f"⏹ Stopped. " if stopped else "") +
                         (f"Found {files} file(s) / folder(s) in {len(rows)} version(s). Enter on one to restore it "
-                         "or see its other versions." if rows else "Nothing found.") +
+                         "or see its other versions." if rows else "Nothing found — try fewer letters (part of the "
+                         "name is enough), or browse a backup by date: Enter on the job › 📸 Snapshots.") +
                         (f"  ⚠️ {len(errs)} job(s) couldn't be searched (Enter on a result › 🔍 Problems)." if errs else ""))
         self._ff_errs = errs
         if errs and not rows:

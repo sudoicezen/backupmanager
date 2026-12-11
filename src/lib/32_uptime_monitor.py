@@ -362,7 +362,8 @@ def watch_exec(py: str) -> str:
     """The every-minute command. Run as a plain script, Python compiles all of backupmanager again every time (about
     a second of CPU, every minute, all day); loaded like this it keeps the compiled copy in __pycache__."""
     b = str(CFGBAK_JOB_BIN)
-    code = (f"import importlib.util as u, sys; sys.argv = [{b!r}, '--watch']; "
+    code = (f"import sys; sys.path[0] = {os.path.dirname(b)!r}; import importlib.util as u; "
+            f"sys.argv = [{b!r}, '--watch']; "
             f"s = u.spec_from_file_location('__main__', {b!r}); m = u.module_from_spec(s); "
             "sys.modules['__main__'] = m; s.loader.exec_module(m)")
     return f'{py} -c "{code}"'

@@ -2959,7 +2959,7 @@ def test_backupmanager_command_install_refresh_and_autostart(monkeypatch):
         assert ok and "command" in msg, msg
         st = BM.central_status()
         assert st["installed"] and st["cmd"] and st["version"] == BM.APP_VERSION and st["on_path"]
-        assert os.path.realpath(BM.CENTRAL_CMD) == os.path.realpath(BM.CENTRAL_SCRIPT)
+        assert BM.LAUNCHER_MARK in BM.CENTRAL_CMD.read_text()          # (the quick launcher, not a link: #29)
         BM.install_central()
         assert rc.read_text().count(BM.PATH_BEGIN) == 1                     # once, however often it runs
         assert BM.autostart_refresh(str(BM.CENTRAL_SCRIPT))
@@ -8328,8 +8328,10 @@ async def test_addons_menu_and_their_own_page(bm, monkeypatch):
         app._handle_addon_button("btn-addon-actions")
         await pilot.pause(0.2)
         assert len(app.screen_stack) == before and calls == [] and app._addon_row_menu() == []
-        app.action_open_menu()
+        await close_popups(app, pilot)                    # (a popup still closing on a slow runner: gone first)
         await pilot.pause(0.3)
+        app.action_open_menu()
+        await pilot.pause(0.4)
         assert isinstance(app.screen, bm.NavMenuModal)
         await close_popups(app, pilot)
     bm.CATEGORY_UTILITIES["cat-addons"] = []

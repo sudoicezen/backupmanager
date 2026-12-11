@@ -396,12 +396,14 @@ for f in targets:
         f.write_text(new)
         print(f"BM_EDITED={f}")
 if mode != "remove" and add_cmd and script.exists():
-    if link.is_symlink() or not link.exists():
+    if link.is_file() and not link.is_symlink() and "# backupmanager's launcher" in link.read_text(errors="replace"):
+        print("BM_CMD=yes")
+    elif link.is_symlink() or not link.exists():
         if link.is_symlink():
             link.unlink()
-        link.symlink_to("backupmanager.py")
+        link.symlink_to("backupmanager.py")      # (the app makes it its quick launcher when it's first opened there)
         print("BM_CMD=yes")
-elif link.is_symlink():
+elif link.is_symlink() or (link.is_file() and "# backupmanager's launcher" in link.read_text(errors="replace")):
     link.unlink()
     print("BM_CMD=removed")
 if mode == "remove" and sys.argv[3:] == ["purge"] and script.exists():

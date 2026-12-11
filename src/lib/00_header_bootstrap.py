@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.187"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.188"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -184,7 +184,9 @@ def _exec_in_venv() -> None:
     args = [me, "--bootstrapped", *sys.argv[1:]]
     # (sys.path[0] = the app's own folder, as a script run has it: with -c it'd be the folder you started from, and a
     # json.py or shutil.py lying there would be imported instead of Python's own — and run as you)
-    code = (f"import importlib.util as u, sys; sys.path[0] = {os.path.dirname(me)!r}; sys.argv = {args!r}; "
+    # (sys.path first, before ANY import: under -c it starts as the folder you're in, and an importlib.py lying there
+    # would be loaded — and run as you — by the import itself; sys is built in, nothing is looked up for it)
+    code = (f"import sys; sys.path[0] = {os.path.dirname(me)!r}; import importlib.util as u; sys.argv = {args!r}; "
             f"s = u.spec_from_file_location('__main__', {me!r}); m = u.module_from_spec(s); "
             "sys.modules['__main__'] = m; s.loader.exec_module(m)")
     if os.path.isfile(me) and me.endswith(".py"):

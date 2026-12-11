@@ -426,3 +426,40 @@ def test_restic_copy_destination_logins(tmp_path, monkeypatch):
     assert f"REPO={tmp_path / 'usb'} PW=/pw2 AWS=first" in out, out      # (the destination stays the destination)
     out = run("AWS_ACCESS_KEY_ID=second\n")                                # (the same kind twice: refused)
     assert "REPO=" not in out and "AWS_ACCESS_KEY_ID" in out and "make it its own backup" in out, out
+
+
+def test_backupmanager_command_launcher(tmp_path, monkeypatch):
+    """#29 of the review: the `backupmanager` command was a link to the script, so Python compiled all 3 MB of it
+    again at every start (~1.5 s). Now a small launcher starts it with its own Python, keeping the compiled copy —
+    or python3 before that exists. An old link is replaced; a file of yours is never touched."""
+    import sys
+    d = tmp_path / "bin"
+    d.mkdir()
+    script = d / "backupmanager.py"
+    script.write_bytes((Path(__file__).resolve().parents[1] / "backupmanager.py").read_bytes())
+    script.chmod(0o755)
+    cmd = d / "backupmanager"
+    cmd.symlink_to("backupmanager.py")                                   # (an older install)
+    monkeypatch.setattr(BM, "CENTRAL_DIR", d)
+    monkeypatch.setattr(BM, "CENTRAL_SCRIPT", script)
+    monkeypatch.setattr(BM, "CENTRAL_CMD", cmd)
+    monkeypatch.setattr(BM, "VENV_PYTHON", Path(sys.executable))       # (the app's own Python: the test one here)
+    assert BM.write_central_launcher() == "" and not cmd.is_symlink() and BM.LAUNCHER_MARK in cmd.read_text()
+    env = {**os.environ, "HOME": os.environ["HOME"]}
+    # (review of 2026.12.10.188: started from a folder holding an importlib.py, that file must never run — under
+    # python -c, the current folder comes first on sys.path until the loader moves it)
+    trap = tmp_path / "cwd"
+    trap.mkdir()
+    (trap / "importlib.py").write_text("print('PLANTED-RAN')\nraise SystemExit(9)\n")
+    r = subprocess.run([str(cmd), "--version"], capture_output=True, text=True, timeout=120, env=env, cwd=trap)
+    assert r.returncode == 0 and BM.APP_VERSION in r.stdout and "PLANTED" not in r.stdout + r.stderr, (r.stdout, r.stderr)
+    assert list((d / "__pycache__").glob("backupmanager*.pyc"))           # (the compiled copy is kept)
+    monkeypatch.setattr(BM, "VENV_PYTHON", tmp_path / "no-venv" / "python")  # (before its Python exists: python3)
+    assert BM.write_central_launcher() == ""
+    r = subprocess.run([str(cmd), "--version"], capture_output=True, text=True, timeout=120, env=env)
+    assert BM.APP_VERSION in r.stdout + r.stderr or r.returncode == 0, (r.stdout, r.stderr)
+    mine = d / "other"
+    cmd.unlink()
+    cmd.write_text("#!/bin/sh\necho mine\n")                            # (a file of yours: left alone)
+    assert BM.write_central_launcher() == "other" and cmd.read_text() == "#!/bin/sh\necho mine\n"
+    assert not mine.exists()

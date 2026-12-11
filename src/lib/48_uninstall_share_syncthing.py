@@ -156,8 +156,10 @@ def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path
     if remove_app and app_path:
         L += [f"rm -f {q(app_path)}"]
     if remove_app:   # the `backupmanager` command and its copy, and the PATH line added for it
-        L += [f"[ -L {q(str(CENTRAL_CMD))} ] && rm -f {q(str(CENTRAL_CMD))}",
-              f"rm -f {q(str(CENTRAL_SCRIPT))} {q(str(CENTRAL_DIR / 'backupmanager.py.bak'))}"]
+        c = q(str(CENTRAL_CMD))
+        L += [f"{{ [ -L {c} ] || {{ [ -f {c} ] && grep -qF {q(LAUNCHER_MARK)} {c}; }}; }} && rm -f {c}",
+              f"rm -f {q(str(CENTRAL_SCRIPT))} {q(str(CENTRAL_DIR / 'backupmanager.py.bak'))} "
+              f"{q(str(CENTRAL_DIR / '__pycache__'))}/backupmanager.*.pyc"]
         rng = '/' + re.escape(PATH_BEGIN).replace('/', chr(92) + '/') + '/,/' + \
             re.escape(PATH_END).replace('/', chr(92) + '/') + '/d'
         for f in plan.get("path_rc") or []:

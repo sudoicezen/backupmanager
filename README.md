@@ -502,6 +502,28 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.188
+
+**Quicker to start** (the review's last finding).
+- **Before:** the `backupmanager` command was a link to the 3 MB script, so Python compiled all of it again at every
+  start before switching to backupmanager's own Python. That's about half a second on a fast computer, and well over a
+  second (plus a short burst of ~275 MB of memory) on a Raspberry Pi.
+- **Now:** the command is a three-line launcher that starts it with its own Python, keeping the compiled copy. On
+  this computer that part went from 0.55 s to 0.03 s. Before its own Python is set up (the very first run), it uses
+  python3 as before.
+- **Older installs** switch by themselves at the next start, when the command is still the link the app made. A
+  file of your own called `backupmanager` is never touched.
+- **Security fix (found in this release's review, older versions affected):** when backupmanager restarted itself
+  with its own Python (on a first start, and when started with a Python whose Textual is too old), a file called
+  `importlib.py` in the folder you started it from would have run, as you. The app's own folder now comes first
+  before anything is loaded. The same applies to the new launcher and to the uptime monitor's every-minute command.
+  A test plants such a file and checks it never runs.
+  The uptime monitor's timer is written again once, through the usual 🩺 Setup Doctor question at start-up.
+- **Uninstall** removes the launcher and its compiled copy. On another computer you set up, its command can be
+  removed again once it's become the launcher.
+- **When the command can't be written** (a read-only folder, a full disk), that's what you're told, not "a
+  different file is in the way".
+
 ### 2026.12.10.187
 
 **The last safety findings of the review.** Existing jobs' files are written again once (🩺 Setup Doctor asks at
@@ -672,24 +694,6 @@ backup script changed.
 - **Proven for real:** a test now runs the real backup script on an Immich-shaped folder (photos in a folder you
   can't write in, a database folder you can't read). It checks that the photos, compose file, .env and dump are in
   the backup, and the database files and thumbnails aren't.
-
-### 2026.12.10.183
-
-**🧩 Add-ons can add to the rest of the app** (your idea: fully integrated, not only in their own corner).
-- **Any page's menu:** an add-on can add entries to a page's ≡ Actions (the Docker and Podman pages' ☰ Actions too).
-- **A row's own menu:** an add-on can add entries to what Enter on a row offers. It's told that row's text, and when
-  the row is a backup job, a copy of the job.
-- **The rules:**
-  - Each entry says which add-on it comes from: "🧩 Immich: …".
-  - An add-on can only add entries; it can never change or hide the app's own buttons.
-  - At most 8 entries per add-on in each menu.
-  - Entries run only while their add-on is on, and a mistake in one is caught and shown, never stopping the app.
-- **📸 Immich does this now:**
-  - the Docker page's ☰ Actions: 🚀 Set up a new Immich here;
-  - Enter on Immich's stack or containers: 📸 Protect this Immich, and its status page;
-  - the Restic page's ≡ Actions: 📸 Protect my Immich.
-- **PLUGINS.md** explains `contributes(app, where)`: which page, which table, what's in the row.
-- **The Docker / Podman module** is updated for this; the app offers the new module.
 <!-- recent-changes:end -->
 
 ## License

@@ -1638,6 +1638,8 @@ class BackupManagerApp(App):
         # your own plugins: only for this screen app (never the background services — the uptime monitor, the 📮
         # outbox — which must not depend on code you added), and only the files you approved, exactly as approved
         if not DEMO and "PYTEST_CURRENT_TEST" not in os.environ:
+            if CENTRAL_CMD.is_symlink() or CENTRAL_CMD.exists():
+                write_central_launcher()     # (an older install's link to the script: the quicker launcher now)
             probs = load_local_plugins(self.state)
             self.refresh_addon_menu()
             if probs:

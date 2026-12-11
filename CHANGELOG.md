@@ -4,6 +4,28 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.188
+
+**Quicker to start** (the review's last finding).
+- **Before:** the `backupmanager` command was a link to the 3 MB script, so Python compiled all of it again at every
+  start before switching to backupmanager's own Python. That's about half a second on a fast computer, and well over a
+  second (plus a short burst of ~275 MB of memory) on a Raspberry Pi.
+- **Now:** the command is a three-line launcher that starts it with its own Python, keeping the compiled copy. On
+  this computer that part went from 0.55 s to 0.03 s. Before its own Python is set up (the very first run), it uses
+  python3 as before.
+- **Older installs** switch by themselves at the next start, when the command is still the link the app made. A
+  file of your own called `backupmanager` is never touched.
+- **Security fix (found in this release's review, older versions affected):** when backupmanager restarted itself
+  with its own Python (on a first start, and when started with a Python whose Textual is too old), a file called
+  `importlib.py` in the folder you started it from would have run, as you. The app's own folder now comes first
+  before anything is loaded. The same applies to the new launcher and to the uptime monitor's every-minute command.
+  A test plants such a file and checks it never runs.
+  The uptime monitor's timer is written again once, through the usual 🩺 Setup Doctor question at start-up.
+- **Uninstall** removes the launcher and its compiled copy. On another computer you set up, its command can be
+  removed again once it's become the launcher.
+- **When the command can't be written** (a read-only folder, a full disk), that's what you're told, not "a
+  different file is in the way".
+
 ### 2026.12.10.187
 
 **The last safety findings of the review.** Existing jobs' files are written again once (🩺 Setup Doctor asks at

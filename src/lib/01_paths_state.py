@@ -61,7 +61,9 @@ def excl_text(items) -> str:
 #   without /tmp, restore without the backup lock.
 # Format 14 (2026.12.10.187): restic copy logins, two-way start-over result, tar remote delete failures, disk
 #   health wakes a sleeping disk weekly.
-SETTINGS_FORMAT = 14
+# Format 15 (2026.12.10.188): the uptime monitor's every-minute command loads the app safely (its own folder
+#   first on sys.path, before any import).
+SETTINGS_FORMAT = 15
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

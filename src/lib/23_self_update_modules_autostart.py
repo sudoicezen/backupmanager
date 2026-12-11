@@ -535,8 +535,8 @@ def central_status() -> dict:
     rc_path = any(PATH_BEGIN in (f.read_text(errors="replace") if f.exists() else "") for f in autostart_rc_files())
     return {"installed": CENTRAL_SCRIPT.is_file(), "version": _script_version(CENTRAL_SCRIPT),
             "is_me": me == Path(os.path.realpath(CENTRAL_SCRIPT)), "me": str(me),
-            "cmd": CENTRAL_CMD.is_symlink() and os.path.realpath(CENTRAL_CMD) == os.path.realpath(CENTRAL_SCRIPT),
-            "cmd_taken": CENTRAL_CMD.exists() and not CENTRAL_CMD.is_symlink(),
+            "cmd": _is_our_command(),
+            "cmd_taken": (CENTRAL_CMD.exists() or CENTRAL_CMD.is_symlink()) and not _is_our_command(),
             "on_path": os.path.realpath(CENTRAL_DIR) in path_dirs or rc_path}
 
 
@@ -562,6 +562,65 @@ def _ensure_path_line() -> list[str]:
     return done
 
 
+LAUNCHER_MARK = "# backupmanager's launcher"
+
+
+def central_launcher_text() -> str:
+    """The `backupmanager` command: backupmanager.py started with its own Python, loaded so the compiled copy is kept
+    (a link to the script made Python compile all 3 MB of it again at every start — about a second and a half, and
+    ~275 MB of memory for a moment: a lot on a Raspberry Pi). The first time, before its Python exists: python3."""
+    # (sys.path set before ANY import: under -c it starts as the folder you're in — an importlib.py there would run)
+    loader = ("import sys; p = sys.argv[1]; sys.path[0] = p.rsplit('/', 1)[0] or '/'; import importlib.util as u; "
+              "sys.argv = sys.argv[1:]; s = u.spec_from_file_location('__main__', p); m = u.module_from_spec(s); "
+              "sys.modules['__main__'] = m; s.loader.exec_module(m)")
+    return (f"#!/bin/sh\n{LAUNCHER_MARK} (written by it — it may write this file again). It starts backupmanager.py,\n"
+            "# next to this file, with backupmanager's own Python (quicker), or python3 before that's set up.\n"
+            'S="$(dirname "$(readlink -f "$0")")/backupmanager.py"\n'
+            f"V={shlex.quote(str(VENV_PYTHON))}\n"
+            f'[ -x "$V" ] && exec "$V" -c {shlex.quote(loader)} "$S" "$@"\n'
+            'exec python3 "$S" "$@"\n')
+
+
+def _is_our_command() -> bool:
+    """The `backupmanager` command is ours: the launcher, or (an older install) the link to the script."""
+    try:
+        if CENTRAL_CMD.is_symlink():
+            return os.path.realpath(CENTRAL_CMD) == os.path.realpath(CENTRAL_SCRIPT)
+        return CENTRAL_CMD.is_file() and LAUNCHER_MARK in CENTRAL_CMD.read_text(errors="replace")
+    except OSError:
+        return False
+
+
+def write_central_launcher() -> str:
+    """The command as the launcher — in place of the old link to the script, or an older launcher; never a file of
+    yours. "" = it's the launcher now; "other" = a file / link of yours (left alone); else what went wrong."""
+    try:
+        if CENTRAL_CMD.is_symlink():
+            if os.path.realpath(CENTRAL_CMD) != os.path.realpath(CENTRAL_SCRIPT):
+                return "other"       # (a link somewhere else: yours)
+        elif CENTRAL_CMD.exists():
+            if not CENTRAL_CMD.is_file():
+                return "other"       # (a folder, a pipe…: never read — a pipe would wait forever)
+            text = CENTRAL_CMD.read_text(errors="replace")
+            if LAUNCHER_MARK not in text:
+                return "other"       # (a different file: yours)
+            if text == central_launcher_text():
+                return ""
+        fd, tmp = tempfile.mkstemp(dir=CENTRAL_DIR, prefix=".backupmanager.launcher.")   # (its own: two at once never mix)
+        try:
+            with os.fdopen(fd, "w") as fh:
+                fh.write(central_launcher_text())
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, CENTRAL_CMD)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        return ""
+    except OSError as e:
+        return e.strerror or str(e)
+
+
 def install_central() -> tuple[bool, str]:
     """Copy the running program to ~/.local/bin/backupmanager.py and make the `backupmanager` command. Never
     replaces a newer version there; the version it replaces is kept as backupmanager.py.bak."""
@@ -583,13 +642,14 @@ def install_central() -> tuple[bool, str]:
                 os.replace(tmp, CENTRAL_SCRIPT)
                 notes.append(f"Copied version {APP_VERSION} to {CENTRAL_SCRIPT}" +
                              (f" (replacing {there}; that one is kept as backupmanager.py.bak)." if there else "."))
-        if CENTRAL_CMD.is_symlink():
-            CENTRAL_CMD.unlink()
-        if CENTRAL_CMD.exists():
+        had = CENTRAL_CMD.exists() or CENTRAL_CMD.is_symlink()
+        why = write_central_launcher()
+        if not why:
+            notes.append("Made the `backupmanager` command." if not had else "The `backupmanager` command is ready.")
+        elif why == "other":
             notes.append(f"{CENTRAL_CMD} is a different file, so it was left alone — run {CENTRAL_SCRIPT} instead.")
         else:
-            CENTRAL_CMD.symlink_to("backupmanager.py")
-            notes.append("Made the `backupmanager` command.")
+            notes.append(f"Couldn't write the `backupmanager` command ({why}) — run {CENTRAL_SCRIPT} instead.")
     except OSError as e:
         return False, f"Couldn't install to {CENTRAL_DIR}: {e.strerror or e}"
     added = _ensure_path_line()

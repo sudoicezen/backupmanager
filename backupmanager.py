@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.187"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.188"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -184,7 +184,9 @@ def _exec_in_venv() -> None:
     args = [me, "--bootstrapped", *sys.argv[1:]]
     # (sys.path[0] = the app's own folder, as a script run has it: with -c it'd be the folder you started from, and a
     # json.py or shutil.py lying there would be imported instead of Python's own — and run as you)
-    code = (f"import importlib.util as u, sys; sys.path[0] = {os.path.dirname(me)!r}; sys.argv = {args!r}; "
+    # (sys.path first, before ANY import: under -c it starts as the folder you're in, and an importlib.py lying there
+    # would be loaded — and run as you — by the import itself; sys is built in, nothing is looked up for it)
+    code = (f"import sys; sys.path[0] = {os.path.dirname(me)!r}; import importlib.util as u; sys.argv = {args!r}; "
             f"s = u.spec_from_file_location('__main__', {me!r}); m = u.module_from_spec(s); "
             "sys.modules['__main__'] = m; s.loader.exec_module(m)")
     if os.path.isfile(me) and me.endswith(".py"):
@@ -563,7 +565,9 @@ def excl_text(items) -> str:
 #   without /tmp, restore without the backup lock.
 # Format 14 (2026.12.10.187): restic copy logins, two-way start-over result, tar remote delete failures, disk
 #   health wakes a sleeping disk weekly.
-SETTINGS_FORMAT = 14
+# Format 15 (2026.12.10.188): the uptime monitor's every-minute command loads the app safely (its own folder
+#   first on sys.path, before any import).
+SETTINGS_FORMAT = 15
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -13525,12 +13529,14 @@ for f in targets:
         f.write_text(new)
         print(f"BM_EDITED={f}")
 if mode != "remove" and add_cmd and script.exists():
-    if link.is_symlink() or not link.exists():
+    if link.is_file() and not link.is_symlink() and "# backupmanager's launcher" in link.read_text(errors="replace"):
+        print("BM_CMD=yes")
+    elif link.is_symlink() or not link.exists():
         if link.is_symlink():
             link.unlink()
-        link.symlink_to("backupmanager.py")
+        link.symlink_to("backupmanager.py")      # (the app makes it its quick launcher when it's first opened there)
         print("BM_CMD=yes")
-elif link.is_symlink():
+elif link.is_symlink() or (link.is_file() and "# backupmanager's launcher" in link.read_text(errors="replace")):
     link.unlink()
     print("BM_CMD=removed")
 if mode == "remove" and sys.argv[3:] == ["purge"] and script.exists():
@@ -17571,8 +17577,8 @@ def central_status() -> dict:
     rc_path = any(PATH_BEGIN in (f.read_text(errors="replace") if f.exists() else "") for f in autostart_rc_files())
     return {"installed": CENTRAL_SCRIPT.is_file(), "version": _script_version(CENTRAL_SCRIPT),
             "is_me": me == Path(os.path.realpath(CENTRAL_SCRIPT)), "me": str(me),
-            "cmd": CENTRAL_CMD.is_symlink() and os.path.realpath(CENTRAL_CMD) == os.path.realpath(CENTRAL_SCRIPT),
-            "cmd_taken": CENTRAL_CMD.exists() and not CENTRAL_CMD.is_symlink(),
+            "cmd": _is_our_command(),
+            "cmd_taken": (CENTRAL_CMD.exists() or CENTRAL_CMD.is_symlink()) and not _is_our_command(),
             "on_path": os.path.realpath(CENTRAL_DIR) in path_dirs or rc_path}
 
 
@@ -17598,6 +17604,65 @@ def _ensure_path_line() -> list[str]:
     return done
 
 
+LAUNCHER_MARK = "# backupmanager's launcher"
+
+
+def central_launcher_text() -> str:
+    """The `backupmanager` command: backupmanager.py started with its own Python, loaded so the compiled copy is kept
+    (a link to the script made Python compile all 3 MB of it again at every start — about a second and a half, and
+    ~275 MB of memory for a moment: a lot on a Raspberry Pi). The first time, before its Python exists: python3."""
+    # (sys.path set before ANY import: under -c it starts as the folder you're in — an importlib.py there would run)
+    loader = ("import sys; p = sys.argv[1]; sys.path[0] = p.rsplit('/', 1)[0] or '/'; import importlib.util as u; "
+              "sys.argv = sys.argv[1:]; s = u.spec_from_file_location('__main__', p); m = u.module_from_spec(s); "
+              "sys.modules['__main__'] = m; s.loader.exec_module(m)")
+    return (f"#!/bin/sh\n{LAUNCHER_MARK} (written by it — it may write this file again). It starts backupmanager.py,\n"
+            "# next to this file, with backupmanager's own Python (quicker), or python3 before that's set up.\n"
+            'S="$(dirname "$(readlink -f "$0")")/backupmanager.py"\n'
+            f"V={shlex.quote(str(VENV_PYTHON))}\n"
+            f'[ -x "$V" ] && exec "$V" -c {shlex.quote(loader)} "$S" "$@"\n'
+            'exec python3 "$S" "$@"\n')
+
+
+def _is_our_command() -> bool:
+    """The `backupmanager` command is ours: the launcher, or (an older install) the link to the script."""
+    try:
+        if CENTRAL_CMD.is_symlink():
+            return os.path.realpath(CENTRAL_CMD) == os.path.realpath(CENTRAL_SCRIPT)
+        return CENTRAL_CMD.is_file() and LAUNCHER_MARK in CENTRAL_CMD.read_text(errors="replace")
+    except OSError:
+        return False
+
+
+def write_central_launcher() -> str:
+    """The command as the launcher — in place of the old link to the script, or an older launcher; never a file of
+    yours. "" = it's the launcher now; "other" = a file / link of yours (left alone); else what went wrong."""
+    try:
+        if CENTRAL_CMD.is_symlink():
+            if os.path.realpath(CENTRAL_CMD) != os.path.realpath(CENTRAL_SCRIPT):
+                return "other"       # (a link somewhere else: yours)
+        elif CENTRAL_CMD.exists():
+            if not CENTRAL_CMD.is_file():
+                return "other"       # (a folder, a pipe…: never read — a pipe would wait forever)
+            text = CENTRAL_CMD.read_text(errors="replace")
+            if LAUNCHER_MARK not in text:
+                return "other"       # (a different file: yours)
+            if text == central_launcher_text():
+                return ""
+        fd, tmp = tempfile.mkstemp(dir=CENTRAL_DIR, prefix=".backupmanager.launcher.")   # (its own: two at once never mix)
+        try:
+            with os.fdopen(fd, "w") as fh:
+                fh.write(central_launcher_text())
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, CENTRAL_CMD)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        return ""
+    except OSError as e:
+        return e.strerror or str(e)
+
+
 def install_central() -> tuple[bool, str]:
     """Copy the running program to ~/.local/bin/backupmanager.py and make the `backupmanager` command. Never
     replaces a newer version there; the version it replaces is kept as backupmanager.py.bak."""
@@ -17619,13 +17684,14 @@ def install_central() -> tuple[bool, str]:
                 os.replace(tmp, CENTRAL_SCRIPT)
                 notes.append(f"Copied version {APP_VERSION} to {CENTRAL_SCRIPT}" +
                              (f" (replacing {there}; that one is kept as backupmanager.py.bak)." if there else "."))
-        if CENTRAL_CMD.is_symlink():
-            CENTRAL_CMD.unlink()
-        if CENTRAL_CMD.exists():
+        had = CENTRAL_CMD.exists() or CENTRAL_CMD.is_symlink()
+        why = write_central_launcher()
+        if not why:
+            notes.append("Made the `backupmanager` command." if not had else "The `backupmanager` command is ready.")
+        elif why == "other":
             notes.append(f"{CENTRAL_CMD} is a different file, so it was left alone — run {CENTRAL_SCRIPT} instead.")
         else:
-            CENTRAL_CMD.symlink_to("backupmanager.py")
-            notes.append("Made the `backupmanager` command.")
+            notes.append(f"Couldn't write the `backupmanager` command ({why}) — run {CENTRAL_SCRIPT} instead.")
     except OSError as e:
         return False, f"Couldn't install to {CENTRAL_DIR}: {e.strerror or e}"
     added = _ensure_path_line()
@@ -23748,7 +23814,8 @@ def watch_exec(py: str) -> str:
     """The every-minute command. Run as a plain script, Python compiles all of backupmanager again every time (about
     a second of CPU, every minute, all day); loaded like this it keeps the compiled copy in __pycache__."""
     b = str(CFGBAK_JOB_BIN)
-    code = (f"import importlib.util as u, sys; sys.argv = [{b!r}, '--watch']; "
+    code = (f"import sys; sys.path[0] = {os.path.dirname(b)!r}; import importlib.util as u; "
+            f"sys.argv = [{b!r}, '--watch']; "
             f"s = u.spec_from_file_location('__main__', {b!r}); m = u.module_from_spec(s); "
             "sys.modules['__main__'] = m; s.loader.exec_module(m)")
     return f'{py} -c "{code}"'
@@ -33834,8 +33901,10 @@ def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path
     if remove_app and app_path:
         L += [f"rm -f {q(app_path)}"]
     if remove_app:   # the `backupmanager` command and its copy, and the PATH line added for it
-        L += [f"[ -L {q(str(CENTRAL_CMD))} ] && rm -f {q(str(CENTRAL_CMD))}",
-              f"rm -f {q(str(CENTRAL_SCRIPT))} {q(str(CENTRAL_DIR / 'backupmanager.py.bak'))}"]
+        c = q(str(CENTRAL_CMD))
+        L += [f"{{ [ -L {c} ] || {{ [ -f {c} ] && grep -qF {q(LAUNCHER_MARK)} {c}; }}; }} && rm -f {c}",
+              f"rm -f {q(str(CENTRAL_SCRIPT))} {q(str(CENTRAL_DIR / 'backupmanager.py.bak'))} "
+              f"{q(str(CENTRAL_DIR / '__pycache__'))}/backupmanager.*.pyc"]
         rng = '/' + re.escape(PATH_BEGIN).replace('/', chr(92) + '/') + '/,/' + \
             re.escape(PATH_END).replace('/', chr(92) + '/') + '/d'
         for f in plan.get("path_rc") or []:
@@ -36801,6 +36870,8 @@ class BackupManagerApp(App):
         # your own plugins: only for this screen app (never the background services — the uptime monitor, the 📮
         # outbox — which must not depend on code you added), and only the files you approved, exactly as approved
         if not DEMO and "PYTEST_CURRENT_TEST" not in os.environ:
+            if CENTRAL_CMD.is_symlink() or CENTRAL_CMD.exists():
+                write_central_launcher()     # (an older install's link to the script: the quicker launcher now)
             probs = load_local_plugins(self.state)
             self.refresh_addon_menu()
             if probs:

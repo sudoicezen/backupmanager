@@ -7332,3 +7332,137 @@ same "nosuchsudo" a b || echo failed-hash-is-different
     r = subprocess.run([shutil.which("bash"), "-c", script], cwd=tmp_path, capture_output=True, text=True,
                        env={"PATH": str(bin_)})
     assert r.stdout.split() == ["same-ab", "diff-ac", "failed-hash-is-different"], r.stdout + r.stderr
+
+
+def test_restored_job_never_copies_root_files(tmp_path, monkeypatch):
+    """Restoring a deleted root job writes root's files again from its settings — never copies them from the
+    deleted job's folder (yours: anything running as you could plant a path, a setuid mode or a script there), and
+    never enables a system unit named there (2026.12.10.171)."""
+    d = tmp_path / "trash-item"
+    (d / "files").mkdir(parents=True)
+    (d / "files" / "evil").write_text("alex ALL=(ALL) NOPASSWD: ALL\n")
+    (d / "files" / "pw").write_text("s3cret\n")
+    entry = {"name": "plan1", "plan_id": "plan1", "uri": "/srv/r", "paths": ["/srv/data"], "schedule": "daily"}
+    m = {"kind": "br", "entry": entry, "dir": str(d),
+         "files": [{"stored": "evil", "path": "/etc/sudoers.d/zz", "mode": 0o4755, "root": True},
+                   {"stored": "pw", "path": str(BM.BR_SECRET_DIR / "plan1") + ".pass", "mode": 0o600, "root": True}],
+         "units": [{"name": "evil.service", "scope": "system", "enabled": True}]}
+    ran, rebuilt = [], []
+    real_run = BM.subprocess.run
+    monkeypatch.setattr(BM.subprocess, "run", lambda argv, *a, **k: ran.append(list(argv)) or real_run(["true"], **{
+        x: y for x, y in k.items() if x in ("capture_output", "text")}))
+    monkeypatch.setattr(BM, "install_br_job", lambda job, pw: rebuilt.append((job["name"], pw)) or (True, "ok"))
+    st = {"backrest_jobs": [], "restic_jobs": [], "backup_jobs": [], "syncs": []}
+    ok, notes = BM.trash_restore(m, st)
+    assert ok, notes
+    assert rebuilt == [("plan1", "s3cret")]                        # written again from settings, with its password
+    flat = [" ".join(a) for a in ran]
+    assert not any("/etc/sudoers.d/zz" in c or "4755" in c for c in flat), flat
+    assert not any("evil.service" in c for c in flat), flat
+    assert st["backrest_jobs"] == [entry]
+    # a rebuild that fails leaves it deleted (the copy stays, to try again)
+    monkeypatch.setattr(BM, "install_br_job", lambda job, pw: (False, "nope"))
+    st2 = {"backrest_jobs": [], "restic_jobs": [], "backup_jobs": [], "syncs": []}
+    d.mkdir(exist_ok=True)
+    ok, notes = BM.trash_restore(m, st2)
+    assert not ok and st2["backrest_jobs"] == []
+
+
+def test_uninstall_never_empties_roots_crontab(tmp_path):
+    """Clean uninstall takes only this user's lines out of root's crontab — and a read that fails (sudo cancelled)
+    never writes an empty crontab over root's other lines (2026.12.10.171)."""
+    import subprocess
+    plan = {"user_units": [], "user_files": [], "root_units": [], "root_files": ["/nonexistent-x"],
+            "cron_root_ids": ["abc"], "cron_user": False}
+    for k, v in BM.uninstall_plan({}).items():
+        plan.setdefault(k, v)
+    line = next(x for x in BM.uninstall_script(plan, False, False).splitlines() if "crontab -u root -" in x)
+    ct = tmp_path / "crontab"
+    fake = tmp_path / "sudo"
+    fake.write_text(f"""#!/bin/bash
+[ "$1" = crontab ] || exit 0
+# (fail-read: only the first read works — sudo cancelled at the second prompt)
+if [ "$4" = -l ] && [ -f {tmp_path}/fail-read ]; then
+    [ -f {tmp_path}/read-once ] && exit 1
+    touch {tmp_path}/read-once
+fi
+[ "$4" = -l ] && {{ cat {ct}; exit; }}
+[ "$4" = - ] && cat > {ct}
+""")
+    fake.chmod(0o755)
+    env = {"PATH": f"{tmp_path}:/usr/bin:/bin"}
+    other = "0 3 * * * /usr/local/sbin/admin-thing\n"
+    mine = f"*/15 * * * * /usr/local/lib/backupmanager/rclone-sync-abc.sh --cron >/dev/null 2>&1 {BM.CRON_MARK}abc\n"
+    ct.write_text(other + mine)
+    subprocess.run(["bash", "-c", line], env=env, check=False)
+    assert ct.read_text() == other                                  # only this user's line went
+    ct.write_text(other + mine)
+    (tmp_path / "fail-read").write_text("")
+    subprocess.run(["bash", "-c", line], env=env, check=False)
+    assert ct.read_text() == other                                  # read once: a later failed read can't empty it
+
+
+def test_wipe_guard_reads_the_path_as_the_far_side_does(monkeypatch):
+    """'Remove job & wipe remote' refuses whole system / disk / home folders however the path is spelled, over SSH
+    and on rclone remotes, and never a folder on this computer (2026.12.10.171)."""
+    monkeypatch.setattr(BM, "remote_type", lambda r: {"loc": "local", "al": "alias", "unknown": ""}.get(r.split(":")[0], "sftp"))
+    refused = ["alex@nas://home/alex", "alex@nas:/home/alex/../alex", "alex@nas:/home/alex/", "alex@nas:/var/home/alex",
+               "alex@nas:/volume1", "alex@nas:/srv/../", "alex@nas:/bin", "alex@nas:/usr/local", "alex@nas:/var/lib",
+               "alex@nas:/tmp", "alex@nas:/home/alex/.ssh", "alex@nas:/volume1/homes/alex",
+               "alex@nas:/var/services/homes/alex", "alex@nas:/mnt/usb", "alex@nas:/backups", "alex@nas:/root/x",
+               "nas:", "nas:.", "nas:/", "nas:./", "nas:a/../", "nas:..", "nas:/home/alex", "nas:/etc", "nas://home/alex/.",
+               "loc:/srv/backups/laptop", "al:backups/laptop", "/home/alex/backups", "alex@nas:/media/alex/USB",
+               "alex@nas:/run/media/alex/USB", "nas:.ssh", "nas:.config/x", "unknown:backups/x", "nas,user=x:backups/y"]
+    for loc in refused:
+        assert BM.wipe_target_problem(loc), loc
+    for loc in ["alex@nas:/srv/backups/laptop", "alex@nas:/volume1/backups", "alex@nas:/home/alex/backups",
+                "alex@nas:/mnt/usb/backups", "nas:backups/laptop", "nas:/srv/backups/laptop", "nas:bucket/laptop"]:
+        assert BM.wipe_target_problem(loc) is None, loc
+
+
+def test_restore_and_teardown_root_edges(tmp_path, monkeypatch):
+    """More from the 2026.12.10.171 review: a compose stack's file that needs root is never put back with sudo (you get
+    the command, to run after looking at it); a snapshot schedule whose name would aim root's files elsewhere is
+    refused; a Backrest plan without its stored password isn't half restored; a root sync whose old crontab line
+    couldn't be taken down isn't switched to another trigger (both would run)."""
+    ran = []
+    real_run = BM.subprocess.run
+    monkeypatch.setattr(BM.subprocess, "run", lambda argv, *a, **k: ran.append(list(argv)) or real_run(
+        ["true"], **{x: y for x, y in k.items() if x in ("capture_output", "text")}))
+    # stack: a file in a folder you can't write → no sudo, a command for you instead, nothing listed yet
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    d = tmp_path / "item"
+    (d / "files").mkdir(parents=True)
+    (d / "files" / "c").write_text("services: {}\n")
+    m = {"kind": "stack", "dir": str(d), "entry": {"name": "web", "engine": "docker", "dir": str(locked)},
+         "files": [{"stored": "c", "path": str(locked / "sub" / "compose.yml"), "mode": 0o4755, "root": True}]}
+    locked.chmod(0o500)
+    try:
+        st = {}
+        ok, notes = BM.trash_restore(m, st)
+    finally:
+        locked.chmod(0o700)
+    assert not ok and any(n.startswith("sudo install -D -m 644 ") for n in notes), notes
+    assert not any(a[:1] == ["sudo"] for a in ran) and not st.get("compose_stacks")
+    # snapshot: a name with ../ never writes anything
+    ok, msg = BM.generate_snapshot_job({"name": "x", "unit_base": "../../../../etc/profile.d/zz", "fs": "zfs",
+                                        "target": "tank/data", "schedule": "daily"})
+    # (only read-only looks happen — the hand-edit guard's "is it there?"; nothing is written or started)
+    assert not ok and "letters, digits" in msg
+    assert not any("profile.d" in " ".join(a) and not a[:4] == ["sudo", "-n", "test", "-e"] for a in ran), ran
+    # Backrest plan without its stored password: refused, not listed
+    d2 = tmp_path / "item2"
+    (d2 / "files").mkdir(parents=True)
+    m2 = {"kind": "br", "dir": str(d2), "entry": {"name": "p", "plan_id": "p", "uri": "/r", "paths": ["/srv"]},
+          "files": [{"stored": "u", "path": "/etc/systemd/system/x.timer", "mode": 0o644, "root": True}],
+          "units": []}
+    st2 = {"backrest_jobs": [], "restic_jobs": [], "backup_jobs": [], "syncs": []}
+    ok, notes = BM.trash_restore(m2, st2)
+    assert not ok and "password" in notes[-1] and st2["backrest_jobs"] == []
+    # a failed root teardown stops apply_sync_job before a new trigger is set up
+    monkeypatch.setattr(BM, "teardown_sync_job", lambda *a, **k: ["❌ couldn't edit root's crontab: no sudo"])
+    job = {"id": "j1", "source": str(tmp_path), "dest": "nas:x", "mode": "oneway", "trigger": "cron-user",
+           "interval": 15}
+    ok, msg = BM.apply_sync_job({"syncs": [job]}, job, dict(job, trigger="cron-root"))
+    assert not ok and "both would run" in msg

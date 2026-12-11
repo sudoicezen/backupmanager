@@ -259,6 +259,7 @@
         removed_mounts = 0
         removed_syncs = 0
         removed_restic = 0
+        root_kept: list[str] = []   # syncs root still runs (its schedule couldn't be taken down): kept, said
 
         if cascade:
             keep_mounts = []
@@ -293,8 +294,11 @@
             updated_syncs = []
             for s in self.state.get("syncs", []):
                 if _spec_uses_remote(s.get("source", ""), prefix):
+                    if root_teardown_failed(remove_sync_job(s)):   # (root still runs it: stays listed, said)
+                        updated_syncs.append(s)
+                        root_kept.append(s.get("label") or s["id"])
+                        continue
                     removed_syncs += 1
-                    remove_sync_job(s)
                     continue
                 dest_parts = sync_dests(s)
                 remaining_dests = [d for d in dest_parts if not _spec_uses_remote(d, prefix)]
@@ -305,8 +309,10 @@
                         s["dest"] = ",".join(remaining_dests)
                         apply_sync_job(self.state, s, old)
                         updated_syncs.append(s)
-                    else:
-                        remove_sync_job(s)
+                    elif root_teardown_failed(remove_sync_job(s)):   # (root still runs it: stays listed, said)
+                        updated_syncs.append(s)
+                        removed_syncs -= 1
+                        root_kept.append(s.get("label") or s["id"])
                 else:
                     updated_syncs.append(s)
 
@@ -338,12 +344,14 @@
         if self.log_streaming:
             self.restart_log_stream()
 
+        kept = (f" ⚠️ Still run by root (its schedule couldn't be taken down — remove again): {', '.join(root_kept)}."
+                if root_kept else "")
         if cascade and (removed_mounts or removed_syncs or removed_restic):
             self.set_status(
                 f"✅ Deleted '{clean_name}' + removed {removed_mounts} mount(s), {removed_syncs} sync(s) & {removed_restic} backup job(s)."
-            )
+                + kept)
         else:
-            self.set_status(f"✅ Deleted remote '{clean_name}' from rclone config.")
+            self.set_status(f"✅ Deleted remote '{clean_name}' from rclone config." + kept)
 
     def _run_ssh_key_wizard(self, cfg: dict) -> None:
         port = cfg.get("port", "22").strip() or "22"

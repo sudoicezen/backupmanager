@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 import os
+import posixpath
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.170"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.171"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -4913,25 +4914,37 @@ WantedBy=timers.target
 def _trash_restore_stack(m: dict, state: dict) -> tuple[bool, list[str]]:
     """A deleted compose stack: its compose file(s) and .env go back, and it's listed again (start it with ▶ Up)."""
     e = m["entry"]
+    def same(f) -> bool:   # (put back already — by hand, as asked below)
+        try:
+            return Path(f["path"]).read_bytes() == (Path(m["dir"]) / "files" / f["stored"]).read_bytes()
+        except OSError:
+            return False
     for f in m.get("files", []):
-        if Path(f["path"]).exists():
+        if Path(f["path"]).exists() and not same(f):
             return False, [f"{f['path']} exists again — move it away first, so it isn't overwritten."]
-    notes = []
+    notes, hand = [], []
     for f in m.get("files", []):
         src, dst = Path(m["dir"]) / "files" / f["stored"], Path(f["path"])
+        if dst.exists():
+            notes.append(f"✅ {dst} is in place")
+            continue
         try:
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(src.read_bytes())
             os.chmod(dst, f["mode"])
         except PermissionError:
-            r = subprocess.run(["sudo", "-n", "install", "-D", "-m", f"{f['mode']:o}"] +
-                               (["-o", "root", "-g", "root"] if f.get("root") else []) + [str(src), str(dst)],
-                               capture_output=True, text=True)
-            if r.returncode != 0:
-                return False, notes + [f"❌ couldn't put back {dst}: {(r.stderr or r.stdout).strip()}"]
+            # (never with sudo from here: the deleted copy is in your folder — anything running as you could have
+            # changed it, its mode or where it goes. Look at it, then copy it yourself.)
+            # (its own mode, without setuid / run bits; a .env holds passwords: only its owner reads it)
+            mode = 0o600 if dst.name.endswith(".env") else ((f.get("mode") or 0o644) & 0o666 or 0o600)
+            hand.append(f"sudo install -D -m {mode:o} {shlex.quote(str(src))} {shlex.quote(str(dst))}")
+            continue
         except OSError as err:
             return False, notes + [f"❌ couldn't put back {dst}: {err.strerror}"]
         notes.append(f"✅ put back {dst}")
+    if hand:   # (kept in the deleted copy until then: it isn't removed)
+        return False, notes + ["⚠️ These need root to put back — this tool doesn't do that from a deleted copy. Look "
+                               "at each file first, then copy it yourself and restore again:"] + hand
     state.setdefault("compose_stacks", {}).setdefault(e.get("engine", "docker"), {})[e["name"]] = \
         {"dir": e.get("dir", ""), "files": e.get("files", "")}
     notes.append(f"It's listed again on the {e.get('engine', 'docker').capitalize()} page — ▶ Up starts it."
@@ -4966,14 +4979,16 @@ def trash_restore(m: dict, state: dict) -> tuple[bool, list[str]]:
                 return False, [f"'{other}' already backs up to {sorted(both)[0]} (it was probably merged into it). "
                                f"To make it a job of its own again, use ✂️ Split on '{other}' instead."]
     notes = []
+    # root's files are never copied back: the deleted job's folder is yours (anything running as you could change a
+    # stored script, its mode or where it goes — a Backrest plan's .env is even read by root's script), so they're
+    # written again from the job's settings, through the same checks as saving it (_trash_rebuild_root, below)
     for f in m.get("files", []):
         src, dst = Path(m["dir"]) / "files" / f["stored"], Path(f["path"])
         if f.get("root"):
-            r = subprocess.run(["sudo", "-n", "install", "-D", "-m", f"{f['mode']:o}", "-o", "root", "-g", "root",
-                                str(src), str(dst)], capture_output=True, text=True)
-            if r.returncode != 0:
-                return False, notes + [f"❌ couldn't put back {dst}: {(r.stderr or r.stdout).strip()}"]
-            selinux_relabel(dst)
+            if kind not in ("br", "snapshot", "mount"):   # (rebuilt below for those)
+                notes.append(f"⚠️ {dst} belonged to root — not put back from the deleted copy (saving the job "
+                             "writes what it needs)")
+            continue
         else:
             try:
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -4986,23 +5001,71 @@ def trash_restore(m: dict, state: dict) -> tuple[bool, list[str]]:
     if kind == "sync":
         ok, msg = apply_sync_job(state, entry)
         notes.append(("✅ " if ok else "⚠️ ") + (msg or "re-installed"))
+    if any(f.get("root") for f in m.get("files", [])):
+        ok, more = _trash_rebuild_root(kind, entry, state, m)
+        if not ok:
+            state[lst_key].remove(entry)      # (not listed as restored: the deleted copy stays, to try again)
+            return False, notes + more
+        notes += more
     units = m.get("units", [])
     if any(u["scope"] == "user" for u in units):
         run_systemctl_user("daemon-reload")
-    if any(u["scope"] == "system" for u in units):
-        subprocess.run(["sudo", "-n", "systemctl", "daemon-reload"], capture_output=True)
     for u in units:
-        if not u.get("enabled"):
+        # (system timers: started by the rebuild above, never by a name from the deleted job's folder)
+        if not u.get("enabled") or u["scope"] != "user":
             continue
-        if u["scope"] == "user":
-            ok, out = run_systemctl_user("enable", "--now", u["name"])
-        else:
-            r = subprocess.run(["sudo", "-n", "systemctl", "enable", "--now", u["name"]], capture_output=True, text=True)
-            ok, out = r.returncode == 0, (r.stderr or r.stdout).strip()
+        ok, out = run_systemctl_user("enable", "--now", u["name"])
         notes.append(f"✅ {u['name']} enabled and started" if ok else f"⚠️ {u['name']}: {out[:200]}")
     save_state(state)
     shutil.rmtree(m["dir"], ignore_errors=True)
     return True, notes
+
+
+def _trash_rebuild_root(kind: str, entry: dict, state: dict, m: dict) -> tuple[bool, list[str]]:
+    """A restored job's root files, written again from its settings (never copied from the deleted job's folder).
+    Only the Backrest plan's repository password is taken from there: it's data, written to a fixed path, 0600."""
+    if kind == "br":
+        pw_path = str(BR_SECRET_DIR / str(entry.get("name"))) + ".pass"
+        stored = next((Path(m["dir"]) / "files" / f["stored"] for f in m.get("files", [])
+                       if f.get("root") and f.get("path") == pw_path), None)
+        try:
+            pw = stored.read_text().rstrip("\n") if stored and stored.is_file() else None
+        except (OSError, ValueError):
+            pw = None
+        if not pw:   # (removing the plan deleted root's copy: without it every run would fail)
+            return False, ["❌ its repository password isn't in the deleted copy — set the plan up again instead "
+                           "(🔁 Migrate from Backrest)."]
+        ok, msg = install_br_job(entry, pw)
+        if not ok:   # (whatever it got to write is taken away again: no timer for a plan that isn't listed —
+            # only with a safe name: one that was refused for its name must not aim removals elsewhere either)
+            names = [str(d.get(k) or "") for d in [entry, *(entry.get("merged_plans") or [])] for k in ("name", "plan_id")]
+            try:
+                names += [str(d.get("name") or "") for d in br_dests(entry)]
+            except (KeyError, TypeError, AttributeError):
+                names.append("")
+            if "not written" not in msg and all(SAFE_ID_RE.fullmatch(n) for n in names):   # (a refusal wrote nothing)
+                _br_remove_root_files(entry)
+            return False, [f"❌ {msg}"]
+        notes = ["✅ root's script, service and timer written again from its settings"]
+        if entry.get("check"):
+            okc, mc, _p = install_check("backrest", entry, state)
+            notes.append("✅ its check written again" if okc else f"⚠️ {mc}")
+        if entry.get("limits"):
+            okl, ml = install_limits("backrest", entry)
+            notes.append("✅ its limits written again" if okl else f"⚠️ {ml}")
+        if entry.get("pre_steps"):
+            okp, mp = install_pre_hook("backrest", entry)
+            notes.append("✅ its pre-backup steps written again" if okp else f"⚠️ {mp}")
+        return True, notes
+    if kind == "snapshot":
+        ok, msg = generate_snapshot_job(entry)
+        if not ok and "not written" not in msg and SAFE_ID_RE.fullmatch(snapshot_unit_base(entry)):   # (what it wrote goes again)
+            _snapshot_remove_root_files(entry)
+        return (True, [f"✅ written again from its settings: {msg}"]) if ok else (False, [f"❌ {msg}"])
+    if kind == "mount":   # (a mount run by a system service: nothing here writes that service from settings)
+        return False, ["❌ it ran as a system service, which isn't put back from a deleted copy (root's files never "
+                       "are) — set the mount up again on the Mounts page."]
+    return True, []   # (sync jobs: written again from their settings above; nothing of root's comes from the copy)
 
 
 def remove_br_job(job: dict) -> None:
@@ -5012,6 +5075,14 @@ def remove_br_job(job: dict) -> None:
     trash_save("br", job, [f"/etc/systemd/system/{base}.timer", f"/etc/systemd/system/{base}.service",
                            ROOT_LIB_DIR / f"{base}.sh", str(secret) + ".pass", str(secret) + ".env", *side],
                [(f"{base}.timer", "system"), *side_units])
+    _br_remove_root_files(job, side)
+
+
+def _br_remove_root_files(job: dict, side: list | None = None) -> None:
+    """Take a Backrest plan's root files away (its timer stopped first)."""
+    base = br_unit_base(job)
+    if side is None:
+        side, _u = job_side_paths("backrest", job)
     remove_job_side_files("backrest", job, side)
     subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
     secret = BR_SECRET_DIR / job["name"]
@@ -7953,13 +8024,33 @@ SKIP_EXCL=(@@SKIP_EXCL@@)   # the job's "Skip these" list (left alone on both si
 @@NET_MOUNTS_FN@@
 # where a two-way baseline keeps the copy of a file it settled the other way (a dated folder next to that side —
 # never inside it): a local side keeps it with the job's own state, a remote side in .backupmanager-kept beside it
+# (run by root: root writes, and clears old copies, there — only in folders nobody else can change, all the way
+# from /, so no other user can swap one of them (or a link on the way) for somewhere else; it prints the real path,
+# which is then used. Otherwise the copies are kept with the job's own state.)
+bm_kept_root_ok() {   # bm_kept_root_ok PARENT NAME → the folder to use
+    if [[ $EUID -ne 0 ]]; then printf '%s' "$1"; return 0; fi
+    local R F P="" PARTS
+    R=$(realpath -e -- "$1" 2>/dev/null) || return 1
+    bm_root_only() { [[ -d "$1" && ! -L "$1" && "$(stat -c %u -- "$1" 2>/dev/null)" == 0 ]] && \
+        (( (8#$(stat -c %a -- "$1" 2>/dev/null || echo 777) & 8#022) == 0 )); }
+    bm_root_only / || return 1
+    IFS=/ read -ra PARTS <<< "${R#/}"
+    for F in "${PARTS[@]}"; do
+        P="$P/$F"; bm_root_only "$P" || return 1
+    done
+    for F in "$R/.backupmanager-kept" "$R/.backupmanager-kept/$2"; do
+        [[ -e "$F" || -L "$F" ]] || continue
+        bm_root_only "$F" || return 1
+    done
+    printf '%s' "$R"
+}
 bm_kept_dir() {   # bm_kept_dir SIDE 1|2 TAG → the folder (nothing for a whole remote, which has no "beside")
     local S="$1" R P D B
     if [[ "$S" == /* ]]; then
         # beside the folder (the same disk, as a rename: no copy — a folder on another disk would otherwise copy every
         # changed file into your home folder's disk); with the job's state when there's no right to write there
         S="${S%/}"; D=$(dirname -- "$S")
-        if [[ -n "$S" && "$D" != "$S" && -w "$D" ]]; then
+        if [[ -n "$S" && "$D" != "$S" && -w "$D" ]] && D=$(bm_kept_root_ok "$D" "$(basename -- "$S")"); then
             printf '%s' "${D%/}/.backupmanager-kept/$(basename -- "$S")/$3"
         else
             printf '%s' "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path$2/$3"
@@ -9567,15 +9658,25 @@ def teardown_sync_job(job: dict, keep_trigger: str | None = None, keep_script: P
         notes.append("removed user cron entry" if ok else f"couldn't edit your crontab: {msg}")
     if keep_trigger != "cron-root" and job.get("trigger") == "cron-root" and shutil.which("crontab"):
         ok, msg = crontab_set_entry(job["id"], None, root=True)
-        notes.append("removed root cron entry" if ok else f"couldn't edit root's crontab: {msg}")
+        # (❌: root would keep running it — see root_teardown_failed)
+        notes.append("removed root cron entry" if ok else f"❌ couldn't edit root's crontab: {msg}")
     old = job.get("script_path")
+    if root_teardown_failed(notes):   # (root's line still runs it: its script stays, or it would fail unseen)
+        return notes
     if old and (keep_script is None or Path(old) != keep_script) and Path(old).exists():
         if Path(old).parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR):
-            subprocess.run(["sudo", "-n", "rm", "-f", old], capture_output=True)
+            r = subprocess.run(["sudo", "-n", "rm", "-f", old], capture_output=True, text=True)
+            notes.append(f"removed old script {old}" if r.returncode == 0 else   # (no cron line runs it any more)
+                         f"⚠️ couldn't remove root's old script {old}: {(r.stderr or r.stdout).strip()[:200]}")
         else:
             Path(old).unlink(missing_ok=True)
-        notes.append(f"removed old script {old}")
+            notes.append(f"removed old script {old}")
     return notes
+
+
+def root_teardown_failed(notes: list[str]) -> bool:
+    """Did taking a root-scheduled sync down fail (so root may keep running it)? Then it stays listed."""
+    return any(n.startswith("❌") for n in notes)
 
 
 SYNC_TORN_DOWN: set[str] = set()   # jobs whose last apply_sync_job took the old setup down
@@ -9596,6 +9697,8 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
         # setup (a destination or mode you changed while it was paused)
         script = sync_script_path(state, job)
         notes = teardown_sync_job(old or job, keep_trigger="manual", keep_script=script)
+        if root_teardown_failed(notes):   # (root would keep running it: not "paused")
+            return False, "Root's schedule for it couldn't be taken down, so it isn't paused:\n" + "\n".join(notes)
         SYNC_TORN_DOWN.add(job["id"])
         try:
             content = render_sync_script(state, job)
@@ -9666,7 +9769,11 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
         except OSError as e:
             return False, f"Couldn't write {script}: {e.strerror or e}"
     live = trigger
-    notes = teardown_sync_job(old or job, keep_trigger=live, keep_script=script) + notes
+    torn = teardown_sync_job(old or job, keep_trigger=live, keep_script=script)
+    if root_teardown_failed(torn):   # (root's old line would keep running next to the new trigger: double syncs)
+        return False, ("Root's old schedule for it couldn't be taken down, so the new one wasn't set up (both would "
+                       "run):\n" + "\n".join(torn))
+    notes = torn + notes
     SYNC_TORN_DOWN.add(job["id"])   # (from here on a failure can't be "nothing changed")
     job["script_path"] = str(script)
 
@@ -9713,8 +9820,11 @@ WantedBy=default.target
 
 
 def remove_sync_job(job: dict) -> list[str]:
+    notes = teardown_sync_job(job)
+    if root_teardown_failed(notes):           # (still listed and still run: no "deleted" copy of it)
+        return notes
     note = trash_save("sync", job, [])        # re-installed from its settings on restore
-    return teardown_sync_job(job) + ([note] if note else [])
+    return notes + ([note] if note else [])
 
 
 def sync_emptied(job: dict) -> int:
@@ -14315,6 +14425,11 @@ def btrfs_nested_mounts(target: str) -> list[str]:
 
 
 def generate_snapshot_job(job: dict) -> tuple[bool, str]:
+    # (root's files are named after it: a name with / or .. would write them somewhere else — your settings file is
+    # yours, anything running as you could change it; checked before anything uses the name)
+    if not SAFE_ID_RE.fullmatch(str(job.get("name") or "")) or not SAFE_ID_RE.fullmatch(snapshot_unit_base(job)):
+        return False, (f"Snapshot schedule {job.get('name')!r} not written: its name can only have letters, digits "
+                       "and . _ -")
     bad = root_job_problem(job)   # (root's script that deletes snapshots is written from it)
     if bad:
         return False, f"Snapshot schedule {job.get('name')!r} not written: {bad}."
@@ -14847,6 +14962,12 @@ def remove_snapshot_job(job: dict) -> tuple[bool, str]:
     base = snapshot_unit_base(job)
     trash_save("snapshot", job, [f"/etc/systemd/system/{base}.timer", f"/etc/systemd/system/{base}.service",
                                  _snapshot_lib_dir(base) / f"{base}.sh"], [(f"{base}.timer", "system")])
+    return _snapshot_remove_root_files(job)
+
+
+def _snapshot_remove_root_files(job: dict) -> tuple[bool, str]:
+    """Take a snapshot schedule's root files away (its timer stopped first)."""
+    base = snapshot_unit_base(job)
     subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
     res = subprocess.run(
         ["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer",
@@ -25341,19 +25462,60 @@ def fmt_bytes(n: float) -> str:
     return f"{n:.1f} TiB"
 
 
+_WIPE_SYSTEM_TOP = {"bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "libx32", "media", "mnt", "opt", "proc",
+                    "root", "run", "sbin", "sys", "usr", "var", "home", "tmp", "snap"}
+
+
+def _wipe_whole_place(path: str) -> bool:
+    """An absolute, normalised path that's far more than one job's folder: a top-level folder, anything right inside
+    a system folder or a mount point (/usr/local, /var/lib, /mnt/usb), a home folder or a hidden folder in it
+    (/home/x, /home/x/.ssh, /var/home/x), a NAS volume or its homes (/volume1, /volume1/homes/x)."""
+    parts = [p for p in path.split("/") if p]
+    if len(parts) <= 1:
+        return True
+    if len(parts) == 2 and parts[0] in _WIPE_SYSTEM_TOP:
+        return True
+    return bool(re.match(r"^/(var/)?home/[^/]+(/\.[^/]*)?$|^/volume\d+/homes(/[^/]+)?$|^/var/services/homes(/[^/]+)?$"
+                         r"|^/root/|^/(run/)?media/[^/]+(/[^/]+)?$", path))
+
+
 def wipe_target_problem(loc: str) -> str | None:
-    """Refuse wipes that are far more than one job's folder."""
-    if is_ssh_location(loc):
-        path = ssh_location_parts(loc)[1].rstrip("/") or "/"
-        if path in ("/", "/home", "/root", "/etc", "/usr", "/var", "/boot", "/srv", "/mnt", "/media", "/opt") \
-                or re.match(r"^/home/[^/]+$", path):
-            return "that's a whole system or home folder — refusing to wipe it"
+    """Refuse wipes that are far more than one job's folder. The path is judged as the far side reads it (//home/x,
+    /home/x/../x and remote:. are the same places as /home/x and remote:)."""
+    def norm(p: str) -> str | None:   # None: has a "..", which is never one job's folder
+        if any(part == ".." for part in p.split("/")):
+            return None
+        n = posixpath.normpath(p) if p else ""
+        return "" if n == "." else ("/" + n.lstrip("/") if n.startswith("/") else n)
+    if is_ssh_location(loc):     # (always an absolute path: user@host:/…)
+        path = norm(ssh_location_parts(loc)[1])
+        if path is None:
+            return "its path has a '..' in it — refusing (give the folder's own path)"
+        if _wipe_whole_place(path):
+            return "that's a whole system, disk or home folder — refusing to wipe it"
         return None
     if not is_rclone_remote(loc):
         return "it's on this computer — this tool never wipes local folders"
     remote, _, path = loc.partition(":")
+    # what kind of place it is must be known (not when rclone's settings can't be read, or for an on-the-fly
+    # "name,option=…:" remote): a local one — or one behind an alias — is a folder on this computer
+    rtype = "" if "," in remote else remote_type(remote)
+    if not rtype:
+        return (f"couldn't tell what kind of remote '{remote}' is (are rclone's settings locked?) — refusing; use "
+                "rclone yourself if you really mean it")
+    if rtype in ("local", "alias"):
+        return f"'{remote}' is a folder on this computer (or may be) — this tool never wipes local folders"
+    path = norm(path)
+    if path is None:
+        return "its path has a '..' in it — refusing (give the folder's own path)"
     if not path.strip("/"):
         return f"that's the entire '{remote}' remote, not a folder — refusing (use rclone yourself if you really mean it)"
+    # (an absolute path on an SFTP / SMB remote is a place on that computer: the same rule as over SSH)
+    if path.startswith("/") and _wipe_whole_place(path):
+        return "that's a whole system, disk or home folder there — refusing to wipe it"
+    # (a relative one on SFTP starts in the login's home folder: its hidden folders — .ssh, .config — never)
+    if not path.startswith("/") and path.split("/")[0].startswith("."):
+        return "that's a hidden (settings) folder there — refusing to wipe it"
     return None
 
 
@@ -32996,6 +33158,8 @@ def uninstall_plan(state: dict) -> dict:
     if Path(ROOT_RCLONE_CONFIG).exists():   # root's copy of your rclone config (root-scheduled syncs)
         root_files.add(str(ROOT_RCLONE_CONFIG))
     root_files.update(str(p) for p in Path(ROOT_SYNC_STATE_DIR).glob(f"rclone-{os.getuid()}-*"))   # (its key files)
+    if Path(ROOT_RCLONE_PASS).exists() or Path(ROOT_RCLONE_CONFIG).exists():   # root's copy of its password
+        root_files.add(str(ROOT_RCLONE_PASS))
     if outbox_dir().exists():
         root_files.add(str(outbox_dir()))
     for j in state.get("pbs_jobs", []):
@@ -33060,8 +33224,10 @@ def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path
         L += ["sudo rm -rf " + " ".join(q(f) for f in plan["root_files"] +
                                         [f"/etc/systemd/system/{u}" for u in plan["root_units"]]),
               "sudo systemctl daemon-reload",
-              *([f"sudo crontab -u root -l 2>/dev/null | grep -qF {q(CRON_MARK)} && "   # (this user's jobs' lines only)
-                 f"sudo crontab -u root -l | grep -vE {q('(' + '|'.join(re.escape(CRON_MARK + i) + '$' for i in plan['cron_root_ids']) + ')')} | sudo crontab -u root -"]
+              # (this user's jobs' lines only; read first — a read that failed (sudo cancelled) must never write
+              # an empty crontab over root's other lines)
+              *([f"CT=$(sudo crontab -u root -l 2>/dev/null) && grep -qF {q(CRON_MARK)} <<< \"$CT\" && "
+                 f"printf '%s\\n' \"$CT\" | grep -vE {q('(' + '|'.join(re.escape(CRON_MARK + i) + '$' for i in plan['cron_root_ids']) + ')')} | sudo crontab -u root -"]
                 if plan.get("cron_root_ids") else [])]
     if remove_config:
         L += ["# settings, password files and the program's own Python packages",
@@ -35767,6 +35933,7 @@ class BackupManagerApp(App):
         removed_mounts = 0
         removed_syncs = 0
         removed_restic = 0
+        root_kept: list[str] = []   # syncs root still runs (its schedule couldn't be taken down): kept, said
 
         if cascade:
             keep_mounts = []
@@ -35801,8 +35968,11 @@ class BackupManagerApp(App):
             updated_syncs = []
             for s in self.state.get("syncs", []):
                 if _spec_uses_remote(s.get("source", ""), prefix):
+                    if root_teardown_failed(remove_sync_job(s)):   # (root still runs it: stays listed, said)
+                        updated_syncs.append(s)
+                        root_kept.append(s.get("label") or s["id"])
+                        continue
                     removed_syncs += 1
-                    remove_sync_job(s)
                     continue
                 dest_parts = sync_dests(s)
                 remaining_dests = [d for d in dest_parts if not _spec_uses_remote(d, prefix)]
@@ -35813,8 +35983,10 @@ class BackupManagerApp(App):
                         s["dest"] = ",".join(remaining_dests)
                         apply_sync_job(self.state, s, old)
                         updated_syncs.append(s)
-                    else:
-                        remove_sync_job(s)
+                    elif root_teardown_failed(remove_sync_job(s)):   # (root still runs it: stays listed, said)
+                        updated_syncs.append(s)
+                        removed_syncs -= 1
+                        root_kept.append(s.get("label") or s["id"])
                 else:
                     updated_syncs.append(s)
 
@@ -35846,12 +36018,14 @@ class BackupManagerApp(App):
         if self.log_streaming:
             self.restart_log_stream()
 
+        kept = (f" ⚠️ Still run by root (its schedule couldn't be taken down — remove again): {', '.join(root_kept)}."
+                if root_kept else "")
         if cascade and (removed_mounts or removed_syncs or removed_restic):
             self.set_status(
                 f"✅ Deleted '{clean_name}' + removed {removed_mounts} mount(s), {removed_syncs} sync(s) & {removed_restic} backup job(s)."
-            )
+                + kept)
         else:
-            self.set_status(f"✅ Deleted remote '{clean_name}' from rclone config.")
+            self.set_status(f"✅ Deleted remote '{clean_name}' from rclone config." + kept)
 
     def _run_ssh_key_wizard(self, cfg: dict) -> None:
         port = cfg.get("port", "22").strip() or "22"
@@ -39008,7 +39182,8 @@ class BackupManagerApp(App):
         for sj in jobs:
             if sj.get("trigger") == "cron-root" and not self._prime_sudo():
                 continue
-            remove_sync_job(sj)
+            if root_teardown_failed(remove_sync_job(sj)):
+                continue                       # (root would keep running it: stays listed)
             self.state["syncs"] = [x for x in self.state.get("syncs", []) if x is not sj]
             gone.append(sj.get("label") or sj["id"])
         if gone:
@@ -39412,6 +39587,10 @@ class BackupManagerApp(App):
                 self.set_status("Removing a root-scheduled job needs sudo; nothing was changed.")
                 return
             notes = remove_sync_job(job)
+            if root_teardown_failed(notes):   # (root would keep running it: kept listed, nothing wiped)
+                self._result(f"Remove job '{name}'", False, "Root's schedule for it couldn't be taken down, so it "
+                             "stays listed and nothing was wiped:\n" + "\n".join(notes))
+                return
             self.state["syncs"] = [j for j in self.state["syncs"] if j is not job]
             save_state(self.state)
             steps = [wipe_command(loc) for loc in targets]
@@ -39432,6 +39611,10 @@ class BackupManagerApp(App):
                 self.set_status("Removing a root-scheduled job needs sudo.")
                 return
             notes = remove_sync_job(job)
+            if root_teardown_failed(notes):   # (root would keep running it: kept listed, to try again)
+                self._result(f"Remove sync job {job['id']}", False, "Root's schedule for it couldn't be taken "
+                             "down, so it stays listed — try again:\n" + "\n".join(notes))
+                return
             self.state["syncs"] = [j for j in self.state["syncs"] if j is not job]
             save_state(self.state)
             self.refresh_all()
@@ -44187,9 +44370,16 @@ class BackupManagerApp(App):
                             merge_syncs(keep, o, keep)
                             ok, msg = apply_sync_job(self.state, keep, old)
                             if ok:
-                                install_pre_hook("sync", keep)
-                                self.state["syncs"].remove(o)
-                                remove_sync_job(o)
+                                gone = remove_sync_job(o)
+                                if root_teardown_failed(gone):   # (root still runs it: the merge is undone — two
+                                    keep.clear()                 # jobs on the same place would sync it twice)
+                                    keep.update(old)
+                                    apply_sync_job(self.state, keep)
+                                    ok, msg = False, ("root's schedule for it couldn't be taken down, so nothing was "
+                                                      "merged: " + "; ".join(gone))
+                                else:
+                                    install_pre_hook("sync", keep)
+                                    self.state["syncs"].remove(o)
                             else:
                                 keep.clear()
                                 keep.update(old)
@@ -44253,9 +44443,16 @@ class BackupManagerApp(App):
                     apply_sync_job(self.state, keep)
                     self._result("🔀 Merge", False, f"Nothing changed — couldn't write the merged sync: {msg}")
                     return
+                gone = remove_sync_job(other)
+                if root_teardown_failed(gone):   # (root still runs the old one: undone — both would sync the place)
+                    keep.clear()
+                    keep.update(old)
+                    apply_sync_job(self.state, keep)
+                    self._result("🔀 Merge", False, f"Nothing changed — root's schedule for '{sync_name(other)}' "
+                                 "couldn't be taken down:\n" + "\n".join(gone))
+                    return
                 install_pre_hook("sync", keep)
                 syncs.remove(other)
-                remove_sync_job(other)
                 save_state(self.state)
                 self.refresh_all()
                 self._result("🔀 Merged", True, plan)
@@ -47759,7 +47956,8 @@ class BackupManagerApp(App):
                 files = "\n".join(f"  {'🔒 ' if f.get('root') else ''}{f['path']}" for f in m.get("files", []))
                 units = "\n".join(f"  {u['name']} ({u['scope']}, {'enabled' if u.get('enabled') else 'not enabled'})"
                                   for u in m.get("units", []))
-                self._show_text(f"♻ {m.get('label', '')}", f"Files that will be put back:\n{files or '  (none)'}\n\n"
+                self._show_text(f"♻ {m.get('label', '')}", f"Files kept in this copy (🔒 = root's: never copied "
+                                f"back — written again from its settings):\n{files or '  (none)'}\n\n"
                                 f"Timers / services:\n{units or '  (none)'}\n\nSettings:\n{ent}")
             elif bid == "btn-trash-delete":
                 def gone() -> None:
@@ -47768,9 +47966,8 @@ class BackupManagerApp(App):
                 self._confirm("Delete this copy for good?", f"{m.get('label', '')}\n\nIt can't be restored "
                               "afterwards.", "Delete", gone)
             elif bid == "btn-trash-restore":
-                need_root = any(f.get("root") for f in m.get("files", [])) or \
-                    any(u["scope"] == "system" for u in m.get("units", [])) or \
-                    (m["kind"] == "sync" and (m.get("entry") or {}).get("trigger") == "cron-root")
+                rebuilt = m["kind"] in ("br", "snapshot")   # (root's files written again from its settings)
+                need_root = rebuilt or (m["kind"] == "sync" and (m.get("entry") or {}).get("trigger") == "cron-root")
 
                 def go() -> None:
                     if need_root and not self._prime_sudo():
@@ -47781,10 +47978,19 @@ class BackupManagerApp(App):
                     self._trash_refresh()
                     self._result("♻ " + TRASH_KINDS[m["kind"]][1] + (" restored" if ok else " — not restored"), ok,
                                  "\n".join(notes) + ("\n\nIt's back on its page." if ok else ""))
-                files = "\n".join(f"  • {f['path']}" for f in m.get("files", []))
+                files = "\n".join(f"  • {f['path']}" for f in m.get("files", []) if not f.get("root"))
+                rooted = any(f.get("root") for f in m.get("files", []))
+                root_txt = ("Root's files are written again from its settings (never copied back from the deleted "
+                            "copy), and its timer is started.\n" if rebuilt else
+                            "It ran as a system service, which isn't put back from a deleted copy — set it up "
+                            "again on the Mounts page.\n" if m["kind"] == "mount" and rooted else
+                            "Files that need root aren't put back by this tool — you'll get the command to copy "
+                            "them yourself.\n" if rooted else "")
                 self._confirm(f"♻ Restore this {TRASH_KINDS[m['kind']][1]}?",
                               f"{m.get('label', '')}\n\n" + (f"Puts back:\n{files}\n" if files else "") +
-                              ("Timers / services that were on are switched on again." if m.get("units") else "")
+                              root_txt +
+                              ("Your own timers / services that were on are switched on again."
+                               if any(u.get("scope") == "user" for u in m.get("units", [])) else "")
                               + ("\n(Needs sudo.)" if need_root else ""), "Restore", go, "success")
         return True
 

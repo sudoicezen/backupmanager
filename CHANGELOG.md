@@ -4,6 +4,58 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.171
+
+Root and safety fixes from a focused review of the code that runs as root or deletes things. Each fix was reviewed
+again before release.
+
+**Restoring a deleted job never copies root's files back from your folder.**
+- **The problem:** deleted jobs keep copies of their files under `~/.config/backupmanager/deleted/`, a folder your
+  user can write to. ♻ Restore put root's files back from there, with the path and permissions stored there, and
+  enabled the system units named there. A deleted compose stack did the same with sudo.
+- **Why it mattered:** anything running as you could have planted a file that root then installed. A Backrest
+  plan's `.env` is even read by root's script.
+- **Backrest plans and snapshot schedules:** their root files are written again from the job's settings, through the
+  same checks as saving it. Only the plan's repository password comes from the stored copy, as data. A copy without
+  it isn't restored, so you don't get a plan whose every run fails.
+- **A rebuild that fails** takes away whatever it got to write, so no timer runs for a job that isn't listed.
+- **A system mount** isn't restored: set it up again on the Mounts page.
+- **A compose file that needs root** to put back: you get the command, to run after looking at the file.
+
+**A snapshot schedule's name can no longer aim root's files outside their folders.** Names with `/` or `..` are
+refused before anything is written. Names made in the app were already safe.
+
+**Two-way syncs run by root only keep old file versions in folders nobody else can change.**
+- **What it does:** a two-way sync keeps the versions it replaced in `.backupmanager-kept`, beside each side.
+- **Now, for root:** every folder from `/` down to there must be root's own and closed to others. Root then uses the
+  resolved path, so another user can't swap in a link.
+- **Otherwise:** the copies are kept with the job's own state.
+
+**Clean uninstall can no longer empty root's whole crontab.**
+- **The problem:** it read root's crontab twice. If the second read failed (sudo cancelled), an empty crontab
+  replaced all of root's other lines.
+- **Now:** it reads once and writes only if that worked.
+- **Also removed now:** root's copy of the rclone config password.
+
+**"Remove job & wipe remote" refuses whole system, disk and home folders, however they're written.**
+- **Spellings now caught:** `//home/x`, `/home/x/../x`, `remote:.`.
+- **Places now refused:**
+  - any top-level folder;
+  - anything right inside a system folder or a mount point (`/usr/local`, `/var/lib`, `/mnt/usb`);
+  - home folders and their hidden folders (`/home/x/.ssh`, `/var/home/x`);
+  - NAS volumes and homes.
+- **Where:** over SSH and as absolute paths on SFTP/SMB remotes.
+- **Also refused:**
+  - whole disks at the usual mount points (`/media/<user>/<disk>`);
+  - hidden folders in an SFTP login's home folder (`nas:.ssh`);
+  - paths with `..`;
+  - rclone remotes that are folders on this computer (type local or alias);
+  - remotes whose kind can't be read (locked rclone settings, `name,option=…:` remotes).
+
+**A root-scheduled sync whose crontab line couldn't be taken down stays listed, and it isn't switched to another
+schedule (both would run).** This covers removing it, merging it, pausing it, changing how it runs, and removing the
+remote it uses. Before, it could disappear from the app while root kept running it.
+
 ### 2026.12.10.170
 
 **Restore kit: putting back your settings works the same on minimal systems without `cmp`.**

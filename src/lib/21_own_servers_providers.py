@@ -154,6 +154,12 @@ def remove_snapshot_job(job: dict) -> tuple[bool, str]:
     base = snapshot_unit_base(job)
     trash_save("snapshot", job, [f"/etc/systemd/system/{base}.timer", f"/etc/systemd/system/{base}.service",
                                  _snapshot_lib_dir(base) / f"{base}.sh"], [(f"{base}.timer", "system")])
+    return _snapshot_remove_root_files(job)
+
+
+def _snapshot_remove_root_files(job: dict) -> tuple[bool, str]:
+    """Take a snapshot schedule's root files away (its timer stopped first)."""
+    base = snapshot_unit_base(job)
     subprocess.run(["sudo", "-n", "systemctl", "disable", "--now", f"{base}.timer"], capture_output=True)
     res = subprocess.run(
         ["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer",

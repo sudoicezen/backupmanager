@@ -1177,9 +1177,16 @@
                             merge_syncs(keep, o, keep)
                             ok, msg = apply_sync_job(self.state, keep, old)
                             if ok:
-                                install_pre_hook("sync", keep)
-                                self.state["syncs"].remove(o)
-                                remove_sync_job(o)
+                                gone = remove_sync_job(o)
+                                if root_teardown_failed(gone):   # (root still runs it: the merge is undone — two
+                                    keep.clear()                 # jobs on the same place would sync it twice)
+                                    keep.update(old)
+                                    apply_sync_job(self.state, keep)
+                                    ok, msg = False, ("root's schedule for it couldn't be taken down, so nothing was "
+                                                      "merged: " + "; ".join(gone))
+                                else:
+                                    install_pre_hook("sync", keep)
+                                    self.state["syncs"].remove(o)
                             else:
                                 keep.clear()
                                 keep.update(old)
@@ -1243,9 +1250,16 @@
                     apply_sync_job(self.state, keep)
                     self._result("🔀 Merge", False, f"Nothing changed — couldn't write the merged sync: {msg}")
                     return
+                gone = remove_sync_job(other)
+                if root_teardown_failed(gone):   # (root still runs the old one: undone — both would sync the place)
+                    keep.clear()
+                    keep.update(old)
+                    apply_sync_job(self.state, keep)
+                    self._result("🔀 Merge", False, f"Nothing changed — root's schedule for '{sync_name(other)}' "
+                                 "couldn't be taken down:\n" + "\n".join(gone))
+                    return
                 install_pre_hook("sync", keep)
                 syncs.remove(other)
-                remove_sync_job(other)
                 save_state(self.state)
                 self.refresh_all()
                 self._result("🔀 Merged", True, plan)

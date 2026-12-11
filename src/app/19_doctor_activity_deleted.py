@@ -813,7 +813,8 @@
                 files = "\n".join(f"  {'🔒 ' if f.get('root') else ''}{f['path']}" for f in m.get("files", []))
                 units = "\n".join(f"  {u['name']} ({u['scope']}, {'enabled' if u.get('enabled') else 'not enabled'})"
                                   for u in m.get("units", []))
-                self._show_text(f"♻ {m.get('label', '')}", f"Files that will be put back:\n{files or '  (none)'}\n\n"
+                self._show_text(f"♻ {m.get('label', '')}", f"Files kept in this copy (🔒 = root's: never copied "
+                                f"back — written again from its settings):\n{files or '  (none)'}\n\n"
                                 f"Timers / services:\n{units or '  (none)'}\n\nSettings:\n{ent}")
             elif bid == "btn-trash-delete":
                 def gone() -> None:
@@ -822,9 +823,8 @@
                 self._confirm("Delete this copy for good?", f"{m.get('label', '')}\n\nIt can't be restored "
                               "afterwards.", "Delete", gone)
             elif bid == "btn-trash-restore":
-                need_root = any(f.get("root") for f in m.get("files", [])) or \
-                    any(u["scope"] == "system" for u in m.get("units", [])) or \
-                    (m["kind"] == "sync" and (m.get("entry") or {}).get("trigger") == "cron-root")
+                rebuilt = m["kind"] in ("br", "snapshot")   # (root's files written again from its settings)
+                need_root = rebuilt or (m["kind"] == "sync" and (m.get("entry") or {}).get("trigger") == "cron-root")
 
                 def go() -> None:
                     if need_root and not self._prime_sudo():
@@ -835,10 +835,19 @@
                     self._trash_refresh()
                     self._result("♻ " + TRASH_KINDS[m["kind"]][1] + (" restored" if ok else " — not restored"), ok,
                                  "\n".join(notes) + ("\n\nIt's back on its page." if ok else ""))
-                files = "\n".join(f"  • {f['path']}" for f in m.get("files", []))
+                files = "\n".join(f"  • {f['path']}" for f in m.get("files", []) if not f.get("root"))
+                rooted = any(f.get("root") for f in m.get("files", []))
+                root_txt = ("Root's files are written again from its settings (never copied back from the deleted "
+                            "copy), and its timer is started.\n" if rebuilt else
+                            "It ran as a system service, which isn't put back from a deleted copy — set it up "
+                            "again on the Mounts page.\n" if m["kind"] == "mount" and rooted else
+                            "Files that need root aren't put back by this tool — you'll get the command to copy "
+                            "them yourself.\n" if rooted else "")
                 self._confirm(f"♻ Restore this {TRASH_KINDS[m['kind']][1]}?",
                               f"{m.get('label', '')}\n\n" + (f"Puts back:\n{files}\n" if files else "") +
-                              ("Timers / services that were on are switched on again." if m.get("units") else "")
+                              root_txt +
+                              ("Your own timers / services that were on are switched on again."
+                               if any(u.get("scope") == "user" for u in m.get("units", [])) else "")
                               + ("\n(Needs sudo.)" if need_root else ""), "Restore", go, "success")
         return True
 

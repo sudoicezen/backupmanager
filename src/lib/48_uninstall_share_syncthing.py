@@ -73,6 +73,8 @@ def uninstall_plan(state: dict) -> dict:
     if Path(ROOT_RCLONE_CONFIG).exists():   # root's copy of your rclone config (root-scheduled syncs)
         root_files.add(str(ROOT_RCLONE_CONFIG))
     root_files.update(str(p) for p in Path(ROOT_SYNC_STATE_DIR).glob(f"rclone-{os.getuid()}-*"))   # (its key files)
+    if Path(ROOT_RCLONE_PASS).exists() or Path(ROOT_RCLONE_CONFIG).exists():   # root's copy of its password
+        root_files.add(str(ROOT_RCLONE_PASS))
     if outbox_dir().exists():
         root_files.add(str(outbox_dir()))
     for j in state.get("pbs_jobs", []):
@@ -137,8 +139,10 @@ def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path
         L += ["sudo rm -rf " + " ".join(q(f) for f in plan["root_files"] +
                                         [f"/etc/systemd/system/{u}" for u in plan["root_units"]]),
               "sudo systemctl daemon-reload",
-              *([f"sudo crontab -u root -l 2>/dev/null | grep -qF {q(CRON_MARK)} && "   # (this user's jobs' lines only)
-                 f"sudo crontab -u root -l | grep -vE {q('(' + '|'.join(re.escape(CRON_MARK + i) + '$' for i in plan['cron_root_ids']) + ')')} | sudo crontab -u root -"]
+              # (this user's jobs' lines only; read first — a read that failed (sudo cancelled) must never write
+              # an empty crontab over root's other lines)
+              *([f"CT=$(sudo crontab -u root -l 2>/dev/null) && grep -qF {q(CRON_MARK)} <<< \"$CT\" && "
+                 f"printf '%s\\n' \"$CT\" | grep -vE {q('(' + '|'.join(re.escape(CRON_MARK + i) + '$' for i in plan['cron_root_ids']) + ')')} | sudo crontab -u root -"]
                 if plan.get("cron_root_ids") else [])]
     if remove_config:
         L += ["# settings, password files and the program's own Python packages",

@@ -1087,7 +1087,8 @@
         for sj in jobs:
             if sj.get("trigger") == "cron-root" and not self._prime_sudo():
                 continue
-            remove_sync_job(sj)
+            if root_teardown_failed(remove_sync_job(sj)):
+                continue                       # (root would keep running it: stays listed)
             self.state["syncs"] = [x for x in self.state.get("syncs", []) if x is not sj]
             gone.append(sj.get("label") or sj["id"])
         if gone:

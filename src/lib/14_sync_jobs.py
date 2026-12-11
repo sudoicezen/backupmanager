@@ -57,13 +57,33 @@ SKIP_EXCL=(@@SKIP_EXCL@@)   # the job's "Skip these" list (left alone on both si
 @@NET_MOUNTS_FN@@
 # where a two-way baseline keeps the copy of a file it settled the other way (a dated folder next to that side —
 # never inside it): a local side keeps it with the job's own state, a remote side in .backupmanager-kept beside it
+# (run by root: root writes, and clears old copies, there — only in folders nobody else can change, all the way
+# from /, so no other user can swap one of them (or a link on the way) for somewhere else; it prints the real path,
+# which is then used. Otherwise the copies are kept with the job's own state.)
+bm_kept_root_ok() {   # bm_kept_root_ok PARENT NAME → the folder to use
+    if [[ $EUID -ne 0 ]]; then printf '%s' "$1"; return 0; fi
+    local R F P="" PARTS
+    R=$(realpath -e -- "$1" 2>/dev/null) || return 1
+    bm_root_only() { [[ -d "$1" && ! -L "$1" && "$(stat -c %u -- "$1" 2>/dev/null)" == 0 ]] && \
+        (( (8#$(stat -c %a -- "$1" 2>/dev/null || echo 777) & 8#022) == 0 )); }
+    bm_root_only / || return 1
+    IFS=/ read -ra PARTS <<< "${R#/}"
+    for F in "${PARTS[@]}"; do
+        P="$P/$F"; bm_root_only "$P" || return 1
+    done
+    for F in "$R/.backupmanager-kept" "$R/.backupmanager-kept/$2"; do
+        [[ -e "$F" || -L "$F" ]] || continue
+        bm_root_only "$F" || return 1
+    done
+    printf '%s' "$R"
+}
 bm_kept_dir() {   # bm_kept_dir SIDE 1|2 TAG → the folder (nothing for a whole remote, which has no "beside")
     local S="$1" R P D B
     if [[ "$S" == /* ]]; then
         # beside the folder (the same disk, as a rename: no copy — a folder on another disk would otherwise copy every
         # changed file into your home folder's disk); with the job's state when there's no right to write there
         S="${S%/}"; D=$(dirname -- "$S")
-        if [[ -n "$S" && "$D" != "$S" && -w "$D" ]]; then
+        if [[ -n "$S" && "$D" != "$S" && -w "$D" ]] && D=$(bm_kept_root_ok "$D" "$(basename -- "$S")"); then
             printf '%s' "${D%/}/.backupmanager-kept/$(basename -- "$S")/$3"
         else
             printf '%s' "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path$2/$3"
@@ -1671,15 +1691,25 @@ def teardown_sync_job(job: dict, keep_trigger: str | None = None, keep_script: P
         notes.append("removed user cron entry" if ok else f"couldn't edit your crontab: {msg}")
     if keep_trigger != "cron-root" and job.get("trigger") == "cron-root" and shutil.which("crontab"):
         ok, msg = crontab_set_entry(job["id"], None, root=True)
-        notes.append("removed root cron entry" if ok else f"couldn't edit root's crontab: {msg}")
+        # (❌: root would keep running it — see root_teardown_failed)
+        notes.append("removed root cron entry" if ok else f"❌ couldn't edit root's crontab: {msg}")
     old = job.get("script_path")
+    if root_teardown_failed(notes):   # (root's line still runs it: its script stays, or it would fail unseen)
+        return notes
     if old and (keep_script is None or Path(old) != keep_script) and Path(old).exists():
         if Path(old).parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR):
-            subprocess.run(["sudo", "-n", "rm", "-f", old], capture_output=True)
+            r = subprocess.run(["sudo", "-n", "rm", "-f", old], capture_output=True, text=True)
+            notes.append(f"removed old script {old}" if r.returncode == 0 else   # (no cron line runs it any more)
+                         f"⚠️ couldn't remove root's old script {old}: {(r.stderr or r.stdout).strip()[:200]}")
         else:
             Path(old).unlink(missing_ok=True)
-        notes.append(f"removed old script {old}")
+            notes.append(f"removed old script {old}")
     return notes
+
+
+def root_teardown_failed(notes: list[str]) -> bool:
+    """Did taking a root-scheduled sync down fail (so root may keep running it)? Then it stays listed."""
+    return any(n.startswith("❌") for n in notes)
 
 
 SYNC_TORN_DOWN: set[str] = set()   # jobs whose last apply_sync_job took the old setup down
@@ -1700,6 +1730,8 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
         # setup (a destination or mode you changed while it was paused)
         script = sync_script_path(state, job)
         notes = teardown_sync_job(old or job, keep_trigger="manual", keep_script=script)
+        if root_teardown_failed(notes):   # (root would keep running it: not "paused")
+            return False, "Root's schedule for it couldn't be taken down, so it isn't paused:\n" + "\n".join(notes)
         SYNC_TORN_DOWN.add(job["id"])
         try:
             content = render_sync_script(state, job)
@@ -1770,7 +1802,11 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
         except OSError as e:
             return False, f"Couldn't write {script}: {e.strerror or e}"
     live = trigger
-    notes = teardown_sync_job(old or job, keep_trigger=live, keep_script=script) + notes
+    torn = teardown_sync_job(old or job, keep_trigger=live, keep_script=script)
+    if root_teardown_failed(torn):   # (root's old line would keep running next to the new trigger: double syncs)
+        return False, ("Root's old schedule for it couldn't be taken down, so the new one wasn't set up (both would "
+                       "run):\n" + "\n".join(torn))
+    notes = torn + notes
     SYNC_TORN_DOWN.add(job["id"])   # (from here on a failure can't be "nothing changed")
     job["script_path"] = str(script)
 
@@ -1817,8 +1853,11 @@ WantedBy=default.target
 
 
 def remove_sync_job(job: dict) -> list[str]:
+    notes = teardown_sync_job(job)
+    if root_teardown_failed(notes):           # (still listed and still run: no "deleted" copy of it)
+        return notes
     note = trash_save("sync", job, [])        # re-installed from its settings on restore
-    return teardown_sync_job(job) + ([note] if note else [])
+    return notes + ([note] if note else [])
 
 
 def sync_emptied(job: dict) -> int:

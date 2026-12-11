@@ -695,19 +695,60 @@ def fmt_bytes(n: float) -> str:
     return f"{n:.1f} TiB"
 
 
+_WIPE_SYSTEM_TOP = {"bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "libx32", "media", "mnt", "opt", "proc",
+                    "root", "run", "sbin", "sys", "usr", "var", "home", "tmp", "snap"}
+
+
+def _wipe_whole_place(path: str) -> bool:
+    """An absolute, normalised path that's far more than one job's folder: a top-level folder, anything right inside
+    a system folder or a mount point (/usr/local, /var/lib, /mnt/usb), a home folder or a hidden folder in it
+    (/home/x, /home/x/.ssh, /var/home/x), a NAS volume or its homes (/volume1, /volume1/homes/x)."""
+    parts = [p for p in path.split("/") if p]
+    if len(parts) <= 1:
+        return True
+    if len(parts) == 2 and parts[0] in _WIPE_SYSTEM_TOP:
+        return True
+    return bool(re.match(r"^/(var/)?home/[^/]+(/\.[^/]*)?$|^/volume\d+/homes(/[^/]+)?$|^/var/services/homes(/[^/]+)?$"
+                         r"|^/root/|^/(run/)?media/[^/]+(/[^/]+)?$", path))
+
+
 def wipe_target_problem(loc: str) -> str | None:
-    """Refuse wipes that are far more than one job's folder."""
-    if is_ssh_location(loc):
-        path = ssh_location_parts(loc)[1].rstrip("/") or "/"
-        if path in ("/", "/home", "/root", "/etc", "/usr", "/var", "/boot", "/srv", "/mnt", "/media", "/opt") \
-                or re.match(r"^/home/[^/]+$", path):
-            return "that's a whole system or home folder — refusing to wipe it"
+    """Refuse wipes that are far more than one job's folder. The path is judged as the far side reads it (//home/x,
+    /home/x/../x and remote:. are the same places as /home/x and remote:)."""
+    def norm(p: str) -> str | None:   # None: has a "..", which is never one job's folder
+        if any(part == ".." for part in p.split("/")):
+            return None
+        n = posixpath.normpath(p) if p else ""
+        return "" if n == "." else ("/" + n.lstrip("/") if n.startswith("/") else n)
+    if is_ssh_location(loc):     # (always an absolute path: user@host:/…)
+        path = norm(ssh_location_parts(loc)[1])
+        if path is None:
+            return "its path has a '..' in it — refusing (give the folder's own path)"
+        if _wipe_whole_place(path):
+            return "that's a whole system, disk or home folder — refusing to wipe it"
         return None
     if not is_rclone_remote(loc):
         return "it's on this computer — this tool never wipes local folders"
     remote, _, path = loc.partition(":")
+    # what kind of place it is must be known (not when rclone's settings can't be read, or for an on-the-fly
+    # "name,option=…:" remote): a local one — or one behind an alias — is a folder on this computer
+    rtype = "" if "," in remote else remote_type(remote)
+    if not rtype:
+        return (f"couldn't tell what kind of remote '{remote}' is (are rclone's settings locked?) — refusing; use "
+                "rclone yourself if you really mean it")
+    if rtype in ("local", "alias"):
+        return f"'{remote}' is a folder on this computer (or may be) — this tool never wipes local folders"
+    path = norm(path)
+    if path is None:
+        return "its path has a '..' in it — refusing (give the folder's own path)"
     if not path.strip("/"):
         return f"that's the entire '{remote}' remote, not a folder — refusing (use rclone yourself if you really mean it)"
+    # (an absolute path on an SFTP / SMB remote is a place on that computer: the same rule as over SSH)
+    if path.startswith("/") and _wipe_whole_place(path):
+        return "that's a whole system, disk or home folder there — refusing to wipe it"
+    # (a relative one on SFTP starts in the login's home folder: its hidden folders — .ssh, .config — never)
+    if not path.startswith("/") and path.split("/")[0].startswith("."):
+        return "that's a hidden (settings) folder there — refusing to wipe it"
     return None
 
 

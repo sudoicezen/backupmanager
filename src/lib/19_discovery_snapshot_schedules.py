@@ -662,6 +662,11 @@ def btrfs_nested_mounts(target: str) -> list[str]:
 
 
 def generate_snapshot_job(job: dict) -> tuple[bool, str]:
+    # (root's files are named after it: a name with / or .. would write them somewhere else — your settings file is
+    # yours, anything running as you could change it; checked before anything uses the name)
+    if not SAFE_ID_RE.fullmatch(str(job.get("name") or "")) or not SAFE_ID_RE.fullmatch(snapshot_unit_base(job)):
+        return False, (f"Snapshot schedule {job.get('name')!r} not written: its name can only have letters, digits "
+                       "and . _ -")
     bad = root_job_problem(job)   # (root's script that deletes snapshots is written from it)
     if bad:
         return False, f"Snapshot schedule {job.get('name')!r} not written: {bad}."

@@ -93,6 +93,10 @@
                 self.set_status("Removing a root-scheduled job needs sudo; nothing was changed.")
                 return
             notes = remove_sync_job(job)
+            if root_teardown_failed(notes):   # (root would keep running it: kept listed, nothing wiped)
+                self._result(f"Remove job '{name}'", False, "Root's schedule for it couldn't be taken down, so it "
+                             "stays listed and nothing was wiped:\n" + "\n".join(notes))
+                return
             self.state["syncs"] = [j for j in self.state["syncs"] if j is not job]
             save_state(self.state)
             steps = [wipe_command(loc) for loc in targets]
@@ -113,6 +117,10 @@
                 self.set_status("Removing a root-scheduled job needs sudo.")
                 return
             notes = remove_sync_job(job)
+            if root_teardown_failed(notes):   # (root would keep running it: kept listed, to try again)
+                self._result(f"Remove sync job {job['id']}", False, "Root's schedule for it couldn't be taken "
+                             "down, so it stays listed — try again:\n" + "\n".join(notes))
+                return
             self.state["syncs"] = [j for j in self.state["syncs"] if j is not job]
             save_state(self.state)
             self.refresh_all()

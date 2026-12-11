@@ -488,6 +488,58 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.171
+
+Root and safety fixes from a focused review of the code that runs as root or deletes things. Each fix was reviewed
+again before release.
+
+**Restoring a deleted job never copies root's files back from your folder.**
+- **The problem:** deleted jobs keep copies of their files under `~/.config/backupmanager/deleted/`, a folder your
+  user can write to. ♻ Restore put root's files back from there, with the path and permissions stored there, and
+  enabled the system units named there. A deleted compose stack did the same with sudo.
+- **Why it mattered:** anything running as you could have planted a file that root then installed. A Backrest
+  plan's `.env` is even read by root's script.
+- **Backrest plans and snapshot schedules:** their root files are written again from the job's settings, through the
+  same checks as saving it. Only the plan's repository password comes from the stored copy, as data. A copy without
+  it isn't restored, so you don't get a plan whose every run fails.
+- **A rebuild that fails** takes away whatever it got to write, so no timer runs for a job that isn't listed.
+- **A system mount** isn't restored: set it up again on the Mounts page.
+- **A compose file that needs root** to put back: you get the command, to run after looking at the file.
+
+**A snapshot schedule's name can no longer aim root's files outside their folders.** Names with `/` or `..` are
+refused before anything is written. Names made in the app were already safe.
+
+**Two-way syncs run by root only keep old file versions in folders nobody else can change.**
+- **What it does:** a two-way sync keeps the versions it replaced in `.backupmanager-kept`, beside each side.
+- **Now, for root:** every folder from `/` down to there must be root's own and closed to others. Root then uses the
+  resolved path, so another user can't swap in a link.
+- **Otherwise:** the copies are kept with the job's own state.
+
+**Clean uninstall can no longer empty root's whole crontab.**
+- **The problem:** it read root's crontab twice. If the second read failed (sudo cancelled), an empty crontab
+  replaced all of root's other lines.
+- **Now:** it reads once and writes only if that worked.
+- **Also removed now:** root's copy of the rclone config password.
+
+**"Remove job & wipe remote" refuses whole system, disk and home folders, however they're written.**
+- **Spellings now caught:** `//home/x`, `/home/x/../x`, `remote:.`.
+- **Places now refused:**
+  - any top-level folder;
+  - anything right inside a system folder or a mount point (`/usr/local`, `/var/lib`, `/mnt/usb`);
+  - home folders and their hidden folders (`/home/x/.ssh`, `/var/home/x`);
+  - NAS volumes and homes.
+- **Where:** over SSH and as absolute paths on SFTP/SMB remotes.
+- **Also refused:**
+  - whole disks at the usual mount points (`/media/<user>/<disk>`);
+  - hidden folders in an SFTP login's home folder (`nas:.ssh`);
+  - paths with `..`;
+  - rclone remotes that are folders on this computer (type local or alias);
+  - remotes whose kind can't be read (locked rclone settings, `name,option=…:` remotes).
+
+**A root-scheduled sync whose crontab line couldn't be taken down stays listed, and it isn't switched to another
+schedule (both would run).** This covers removing it, merging it, pausing it, changing how it runs, and removing the
+remote it uses. Before, it could disappear from the app while root kept running it.
+
 ### 2026.12.10.170
 
 **Restore kit: putting back your settings works the same on minimal systems without `cmp`.**
@@ -549,50 +601,6 @@ openSUSE Tumbleweed) now really run their checks.
 - **Fixed:** all five places.
 - **Guarded:** a test reads the code with Python's own tokenizer and fails if such an f-string comes back, even where
   CI's 3.10 run is skipped.
-
-### 2026.12.10.166
-
-Fixes and polish from researching Python and Textual, the toolkit the app is built on. App-only: no job files to
-rewrite.
-
-**Two bugs:**
-- **Text in brackets could crash the whole app.** A path like `[/srv/restic]`, a file "song [live].mp3" or a name in
-  brackets, shown in the status line, a message or a label, was read as styling. An unmatched one stopped the app; a
-  matched one silently disappeared. Now:
-  - The status line and messages keep only the app's own styling and show everything else as typed.
-  - Anywhere else, text that can't be read as styling is shown plainly, instead of stopping the app.
-- **"Nothing picked" in drop-down lists was checked wrongly.** Textual 8 renamed its "nothing picked" value, and the
-  old name quietly became `False`. Picking a discovery source or a remote could hand on the text "Select.NULL" as if it
-  were a real value. All 27 checks now recognise it on any Textual version.
-
-- **Start-up checks ran in the folder you started the app from.** Python looks there first, so a `json.py` or
-  `shutil.py` lying in, say, Downloads would have been imported and run as you. It could also make a working setup
-  look broken and get it rebuilt. Every start-up check and install now runs from `/`, and the app's own start sets
-  Python's module search to its own folder. Found while reviewing this release's faster start, which had the same
-  flaw.
-
-**Polish:**
-- **Ctrl+P "Search actions":** finds any page, button or job by typing a few letters. It's shown in the footer
-  (Textual's own hint just said "palette") and explained on the Home help.
-- **Tables keep your place** when they refresh (`r`, or after an action). The cursor goes back to the same item,
-  matched by its first column, instead of jumping to the top. The folder listings and the snapshot list are left out,
-  because their rows change meaning.
-- **`/` in a table finds the next row** containing your text. It never hides rows, because a row menu must always act
-  on the row you see.
-- **Small terminals** (80 columns, a phone over SSH): the less-used top-bar buttons (Theme, About, ☆) step aside. Ctrl+P
-  still finds them.
-- **No backups yet:** "🚀 Set Up My First Backup" has the focus, so Enter starts it.
-- **The Linux text console and terminals without UTF-8** get plain symbols automatically, since emoji show as boxes
-  there. A choice made in 🎨 Theme always wins.
-- **Over SSH:** no animations.
-- **The missing-tools button** stays red instead of blinking.
-- **`--help` and `-h`** print the commands at once, without starting the program or setting anything up.
-- **About half a second faster start:** Python now keeps its compiled copy of the app (1.7 s to 1.1 s measured here).
-- **Textual updates:** users get the newest Textual of the tested major version (8.x) only. A new major renames things
-  and has to be tested first. CI now runs the tests weekly against the newest Textual, and on Python 3.10 and 3.14 as
-  well as 3.12 (new in CI, not yet run).
-- **The self-test** (`--self-test`) no longer stops on a page that asks for sudo. It never asks for sudo now; it changes
-  nothing.
 <!-- recent-changes:end -->
 
 ## License

@@ -788,6 +788,7 @@
             it.append(("🌳 It's Btrfs — open Btrfs (snapshots, subvolumes)", lambda: self._switch_to_view("view-btrfs")))
         if fs == "crypto_LUKS":
             it.append(("🔓 Unlock it (encrypted — asks for the passphrase)…", lambda: self._disk_luks_open(d)))
+            it.append(("💾 Back up its encryption header…", lambda: self._disk_luks_header(d)))
         it.append(("ℹ️ Details", lambda: self._disk_info(d)))
         if fs and fs not in NOT_MOUNTABLE_FS and not d["mounts"]:
             it.append(("📂 Mount it (fstab)…", lambda: self._fs_local_form(rows, self.disk_protected, d["path"])))

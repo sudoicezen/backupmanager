@@ -105,6 +105,7 @@ MAX_DELETE=@@MAXDEL@@   # a mirror stops before deleting more than this many fil
 STATUS_FILE="@@STATUS_DIR@@/$JOB_ID.last"   # read by backupmanager's "Last Run" column
 OWNER="@@OWNER@@"   # files this script creates while running as root are handed back to this user
 export RCLONE_CONFIG="@@RCLONE_CONFIG@@"
+@@RCLONE_PASS@@
 # Google Drive: a shortcut to a folder looks like that folder — a mirror that removes it deletes the files in the
 # folder it points to (rclone's own warning), wherever that folder is: a mirror INTO Drive leaves shortcuts out
 export RCLONE_DRIVE_SKIP_SHORTCUTS=@@DRIVE_SKIP@@
@@ -1100,6 +1101,54 @@ def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes,
     return ("\n".join(out) + "\n").encode(), extra
 
 
+# an encrypted rclone config, opened by jobs that run without you: its password in a file only you can read (root's
+# jobs: root's own copy). Read by the script into rclone's environment — never on a command line.
+RCLONE_PASS_FILE = CONFIG_DIR / "secrets" / "rclone-config.pass"
+ROOT_RCLONE_PASS = ROOT_SYNC_STATE_DIR / f"rclone-{os.getuid()}.pass"
+
+
+def rclone_pass_bash(root: bool = False) -> str:
+    f = shlex.quote(str(ROOT_RCLONE_PASS if root else RCLONE_PASS_FILE))
+    return (f'[ -r {f} ] && [ -z "${{RCLONE_CONFIG_PASS:-}}" ] && RCLONE_CONFIG_PASS="$(cat {f})" && '
+            f'export RCLONE_CONFIG_PASS   # (an encrypted rclone config: its password, stored for jobs that run '
+            f'without you)')
+
+
+def rclone_config_encrypted() -> bool:
+    try:
+        with open(rclone_config_path(), errors="replace") as fh:
+            return fh.read(200).lstrip().startswith("# Encrypted rclone configuration")
+    except OSError:
+        return False
+
+
+def rclone_pass_check(pw: str) -> bool:
+    """Does this password open the rclone config? (in rclone's environment, never on its command line)"""
+    env = {**os.environ, "RCLONE_CONFIG_PASS": pw}
+    try:
+        r = subprocess.run(["rclone", "listremotes", "--ask-password=false"], env=env, capture_output=True,
+                           text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+
+def rclone_pass_save(pw: str | None) -> None:
+    """Store (or with None, remove) the stored rclone config password — 0600, written whole."""
+    if pw is None:
+        with contextlib.suppress(OSError):
+            RCLONE_PASS_FILE.unlink()
+        os.environ.pop("RCLONE_CONFIG_PASS", None)
+        return
+    RCLONE_PASS_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=str(RCLONE_PASS_FILE.parent), prefix=".rcpass-")
+    with os.fdopen(fd, "w") as fh:
+        fh.write(pw)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, RCLONE_PASS_FILE)
+    os.environ["RCLONE_CONFIG_PASS"] = pw   # (this app's own rclone calls too)
+
+
 def install_root_rclone_config() -> tuple[bool, str]:
     """Give root-cron syncs their own copy of your rclone config (root-owned, 0600) — and of the key files its
     remotes name. rclone run as root with a file your user can edit would let anything running as you run commands
@@ -1117,6 +1166,17 @@ def install_root_rclone_config() -> tuple[bool, str]:
         ok, err = _sudo_install_bytes(fdata, dest, 0o600)
         if not ok:
             return False, err
+    # (an encrypted config: root's own copy of its stored password too — root never reads yours)
+    try:
+        pw = RCLONE_PASS_FILE.read_bytes()
+    except OSError:
+        pw = b""
+    if pw:
+        ok, err = _sudo_install_bytes(pw, ROOT_RCLONE_PASS, 0o600)
+        if not ok:
+            return False, err
+    else:
+        subprocess.run(["sudo", "-n", "rm", "-f", str(ROOT_RCLONE_PASS)], capture_output=True)
     return _sudo_install_bytes(data, ROOT_RCLONE_CONFIG, 0o600)
 
 
@@ -1427,6 +1487,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "OWNER": f"{os.getuid()}:{os.getgid()}",
         # root cron: root's own copy (made when the job is saved) — your copy is yours to change, root's isn't
         "RCLONE_CONFIG": str(ROOT_RCLONE_CONFIG if job.get("trigger") == "cron-root" else rclone_config_path()),
+        "RCLONE_PASS": rclone_pass_bash(job.get("trigger") == "cron-root"),
         "PATH": extra_path or "/usr/bin",
         "PRE_HOOK": str(pre_hook_path("sync", job)),   # root cron: a root-owned file (never one your user can edit)
         "RESUME_BASH": RESUME_BASH,
@@ -1448,7 +1509,7 @@ def render_sync_script(state: dict, job: dict) -> str:
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
-        safe = val if key in ("GATE", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN",
+        safe = val if key in ("GATE", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN",
                                   "WEBHOOK", "EXTRAS") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out

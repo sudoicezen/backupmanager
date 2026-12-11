@@ -238,6 +238,57 @@
         self._disk_guarded(d, "🌳 Add to a Btrfs filesystem", "[bold red]Erases everything on this device"
                            "[/bold red] and adds its space to a mounted Btrfs filesystem.", extra, "Erase & Add", go)
 
+    def _disk_luks_header(self, d: dict) -> None:
+        """A copy of an encrypted disk's header (its key slots): if those first megabytes get damaged, the whole disk
+        is unreadable even with the right password — the copy brings it back."""
+        uid = (d.get("uuid") or Path(d["path"]).name).replace("/", "_")
+        dest = LUKS_HEADER_DIR / f"{uid}-{time.strftime('%Y-%m-%d')}.img"
+        text = (f"Saves a copy of {d['path']}'s encryption header (where its passwords' keys are kept) to\n"
+                f"  {dest}\n\n"
+                "If the start of the disk is ever damaged (a bad sector, a tool that wrote to the wrong disk), the "
+                "data can't be opened even with the right password — this copy puts the header back:\n"
+                f"  sudo cryptsetup luksHeaderRestore {d['path']} --header-backup-file FILE\n\n"
+                "⚠ Treat it like a key: with it, any password the disk had when it was saved still opens the disk — "
+                "even after you change or remove that password. After changing a password, save a new copy and "
+                "delete the old one.\n\n"
+                "It's kept with your passwords: a config backup carries it only when it includes passwords (keep "
+                "those encrypted). Keep a copy off this disk too — on the disk itself it can't help.")
+        if dest.exists():
+            self._show_text("💾 Already saved today", f"{dest} exists — a copy from today is already there.")
+            return
+
+        def go() -> None:
+            if not self.require_dep_ids(["cryptsetup", "sudo"], "Back up the encryption header") or \
+                    not self._prime_sudo():
+                return
+            # root writes only into a folder of its own (never into yours: a link swapped in there could turn root's
+            # write into one on any file); the copy is then read out and written here as you
+            tmp = f"/run/backupmanager-luks-{secrets.token_hex(6)}"
+            ok = self._run_terminal_steps(
+                [["sudo", "install", "-d", "-m", "700", "-o", "root", "-g", "root", tmp],
+                 ["sudo", "cryptsetup", "luksHeaderBackup", d["path"], "--header-backup-file", f"{tmp}/h.img"]],
+                f"Saving the encryption header of {d['path']}.")
+            err = ""
+            if ok:
+                r = subprocess.run(["sudo", "-n", "cat", f"{tmp}/h.img"], capture_output=True, timeout=60)
+                if r.returncode != 0 or not r.stdout:
+                    err = "couldn't read the saved copy"
+                else:
+                    try:
+                        LUKS_HEADER_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                        with os.fdopen(fd, "wb") as fh:
+                            fh.write(r.stdout)
+                    except OSError as e:
+                        err = str(e)
+            subprocess.run(["sudo", "-n", "rm", "-rf", "--", tmp], capture_output=True)
+            if ok and not err:
+                log_activity("Disks", f"Encryption header of {d['path']} saved", str(dest))
+                self.set_status(f"✅ Header saved: {dest} — keep a copy off this disk too")
+            else:
+                self.set_status(f"⚠️ Not saved{': ' + err if err else ' — see the terminal output'}.")
+        self._confirm("💾 Back up the encryption header?", text, "Save It", go, variant="primary")
+
     def _disk_luks_open(self, d: dict) -> None:
         if not self.require_dep_ids(["cryptsetup", "sudo"], "Unlock"):
             return

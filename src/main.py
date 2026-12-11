@@ -184,6 +184,10 @@ if __name__ == "__main__":
     if "--run-config-backup" in sys.argv[1:]:
         _i = sys.argv.index("--run-config-backup")
         sys.exit(run_scheduled_config_backup(sys.argv[_i + 1] if len(sys.argv) > _i + 1 else ""))
+    if RCLONE_PASS_FILE.exists() and not os.environ.get("RCLONE_CONFIG_PASS"):
+        # (an encrypted rclone config with its password stored: this app's own rclone calls can open it too)
+        with contextlib.suppress(OSError):
+            os.environ["RCLONE_CONFIG_PASS"] = RCLONE_PASS_FILE.read_text()
     app = BackupManagerApp()
     app.run()
     if getattr(app, "restart_after_exit", False):

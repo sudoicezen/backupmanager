@@ -527,6 +527,12 @@ if [ -n "$(H rootjobs 2>/dev/null)" ]; then
 fi
 
 step "Done"
+# (an encrypted disk's header copy came back with the passwords: only needed if that disk won't open any more)
+if ls "$HOME/.config/backupmanager"/luks-headers/*.img >/dev/null 2>&1; then
+    say "Encryption header copies are in $HOME/.config/backupmanager/luks-headers. Only if an encrypted disk won't open with its right"
+    say "password (its header damaged), put its copy back (the name starts with the disk's UUID: lsblk -f shows it):"
+    say "    sudo cryptsetup luksHeaderRestore /dev/DISK --header-backup-file $HOME/.config/backupmanager/luks-headers/FILE.img"
+fi
 say "Your backups, syncs and mounts are set up again. Check them with:"
 say "    systemctl --user list-timers         systemctl --user --failed"
 say "Want the app back too?  git clone https://github.com/sudoicezen/backupmanager && python3 backupmanager/backupmanager.py"

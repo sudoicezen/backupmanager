@@ -432,6 +432,7 @@ done
 OK_REPOS=()
 FAILED_REPOS=()
 WARN_NOTES=""
+{rclone_pass_bash()}
 # another restic working on the same repository (a check, another job's prune): waited for, up to 10 minutes,
 # instead of failing at once (restic 0.16+)
 RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)

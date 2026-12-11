@@ -7106,3 +7106,37 @@ def test_app_polish_163(tmp_path, monkeypatch):
     put.clear()
     BM.create_crypt_remote("sec2", "/srv/x", "pw", "")
     assert "filename_encoding" not in put
+
+
+def test_luks_header_and_rclone_pass_164(tmp_path, monkeypatch):
+    """Extra options the owner picked (2026.12.10.164): LUKS header copies, a stored rclone config password."""
+    import subprocess
+    # header copies are filed with the passwords (config backups carry them only with passwords)
+    assert BM.cfgbak_is_secret(("luks-headers",), "1234-2026-12-10.img")
+    assert "luksHeaderRestore" in BM.RESTORE_KIT_SH
+    # the Doctor notes an encrypted disk with no copy, and not one that has a copy
+    monkeypatch.setattr(BM, "LUKS_HEADER_DIR", tmp_path / "lh")
+    monkeypatch.setattr(BM, "list_block_devices", lambda: ([{"path": "/dev/sdz2", "fstype": "crypto_LUKS",
+                                                             "uuid": "ab-cd"}], ""))
+    monkeypatch.setattr(BM, "all_jobs", lambda st: [])
+    rows = [r for r in BM.doctor_checks({}) if "encryption header" in r["problem"]]
+    assert len(rows) == 1
+    (tmp_path / "lh").mkdir()
+    (tmp_path / "lh" / "ab-cd-2026-12-10.img").write_bytes(b"x")
+    assert not [r for r in BM.doctor_checks({}) if "encryption header" in r["problem"]]
+    # the rclone password: read by the scripts into rclone's environment (never on a command line); root reads root's
+    assert str(BM.RCLONE_PASS_FILE) in BM.rclone_pass_bash() and str(BM.ROOT_RCLONE_PASS) in BM.rclone_pass_bash(True)
+    sync = BM.render_sync_script({}, {"id": "p1", "source": str(tmp_path), "dest": "/x", "mode": "oneway",
+                                      "trigger": "cron-root"})
+    assert str(BM.ROOT_RCLONE_PASS) in sync and str(BM.RCLONE_PASS_FILE) not in sync
+    pf = tmp_path / "pw"
+    pf.write_text("s3cret")
+    r = subprocess.run(["bash", "-c", BM.rclone_pass_bash().replace(BM.shlex.quote(str(BM.RCLONE_PASS_FILE)),
+                                                                    str(pf)) + '\necho "[$RCLONE_CONFIG_PASS]"'],
+                       capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"})
+    assert r.stdout.strip() == "[s3cret]"
+    monkeypatch.setattr(BM, "RCLONE_PASS_FILE", tmp_path / "secrets" / "rc.pass")
+    BM.rclone_pass_save("abc")
+    assert oct(BM.RCLONE_PASS_FILE.stat().st_mode & 0o777) == "0o600" and BM.os.environ.get("RCLONE_CONFIG_PASS") == "abc"
+    BM.rclone_pass_save(None)
+    assert not BM.RCLONE_PASS_FILE.exists() and "RCLONE_CONFIG_PASS" not in BM.os.environ

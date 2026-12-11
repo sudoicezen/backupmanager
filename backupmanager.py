@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.163"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.164"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -7724,6 +7724,7 @@ MAX_DELETE=@@MAXDEL@@   # a mirror stops before deleting more than this many fil
 STATUS_FILE="@@STATUS_DIR@@/$JOB_ID.last"   # read by backupmanager's "Last Run" column
 OWNER="@@OWNER@@"   # files this script creates while running as root are handed back to this user
 export RCLONE_CONFIG="@@RCLONE_CONFIG@@"
+@@RCLONE_PASS@@
 # Google Drive: a shortcut to a folder looks like that folder — a mirror that removes it deletes the files in the
 # folder it points to (rclone's own warning), wherever that folder is: a mirror INTO Drive leaves shortcuts out
 export RCLONE_DRIVE_SKIP_SHORTCUTS=@@DRIVE_SKIP@@
@@ -8719,6 +8720,54 @@ def root_rclone_conf_copy(data: bytes, dest_dir: Path, tag: str) -> tuple[bytes,
     return ("\n".join(out) + "\n").encode(), extra
 
 
+# an encrypted rclone config, opened by jobs that run without you: its password in a file only you can read (root's
+# jobs: root's own copy). Read by the script into rclone's environment — never on a command line.
+RCLONE_PASS_FILE = CONFIG_DIR / "secrets" / "rclone-config.pass"
+ROOT_RCLONE_PASS = ROOT_SYNC_STATE_DIR / f"rclone-{os.getuid()}.pass"
+
+
+def rclone_pass_bash(root: bool = False) -> str:
+    f = shlex.quote(str(ROOT_RCLONE_PASS if root else RCLONE_PASS_FILE))
+    return (f'[ -r {f} ] && [ -z "${{RCLONE_CONFIG_PASS:-}}" ] && RCLONE_CONFIG_PASS="$(cat {f})" && '
+            f'export RCLONE_CONFIG_PASS   # (an encrypted rclone config: its password, stored for jobs that run '
+            f'without you)')
+
+
+def rclone_config_encrypted() -> bool:
+    try:
+        with open(rclone_config_path(), errors="replace") as fh:
+            return fh.read(200).lstrip().startswith("# Encrypted rclone configuration")
+    except OSError:
+        return False
+
+
+def rclone_pass_check(pw: str) -> bool:
+    """Does this password open the rclone config? (in rclone's environment, never on its command line)"""
+    env = {**os.environ, "RCLONE_CONFIG_PASS": pw}
+    try:
+        r = subprocess.run(["rclone", "listremotes", "--ask-password=false"], env=env, capture_output=True,
+                           text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+
+def rclone_pass_save(pw: str | None) -> None:
+    """Store (or with None, remove) the stored rclone config password — 0600, written whole."""
+    if pw is None:
+        with contextlib.suppress(OSError):
+            RCLONE_PASS_FILE.unlink()
+        os.environ.pop("RCLONE_CONFIG_PASS", None)
+        return
+    RCLONE_PASS_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=str(RCLONE_PASS_FILE.parent), prefix=".rcpass-")
+    with os.fdopen(fd, "w") as fh:
+        fh.write(pw)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, RCLONE_PASS_FILE)
+    os.environ["RCLONE_CONFIG_PASS"] = pw   # (this app's own rclone calls too)
+
+
 def install_root_rclone_config() -> tuple[bool, str]:
     """Give root-cron syncs their own copy of your rclone config (root-owned, 0600) — and of the key files its
     remotes name. rclone run as root with a file your user can edit would let anything running as you run commands
@@ -8736,6 +8785,17 @@ def install_root_rclone_config() -> tuple[bool, str]:
         ok, err = _sudo_install_bytes(fdata, dest, 0o600)
         if not ok:
             return False, err
+    # (an encrypted config: root's own copy of its stored password too — root never reads yours)
+    try:
+        pw = RCLONE_PASS_FILE.read_bytes()
+    except OSError:
+        pw = b""
+    if pw:
+        ok, err = _sudo_install_bytes(pw, ROOT_RCLONE_PASS, 0o600)
+        if not ok:
+            return False, err
+    else:
+        subprocess.run(["sudo", "-n", "rm", "-f", str(ROOT_RCLONE_PASS)], capture_output=True)
     return _sudo_install_bytes(data, ROOT_RCLONE_CONFIG, 0o600)
 
 
@@ -9046,6 +9106,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "OWNER": f"{os.getuid()}:{os.getgid()}",
         # root cron: root's own copy (made when the job is saved) — your copy is yours to change, root's isn't
         "RCLONE_CONFIG": str(ROOT_RCLONE_CONFIG if job.get("trigger") == "cron-root" else rclone_config_path()),
+        "RCLONE_PASS": rclone_pass_bash(job.get("trigger") == "cron-root"),
         "PATH": extra_path or "/usr/bin",
         "PRE_HOOK": str(pre_hook_path("sync", job)),   # root cron: a root-owned file (never one your user can edit)
         "RESUME_BASH": RESUME_BASH,
@@ -9067,7 +9128,7 @@ def render_sync_script(state: dict, job: dict) -> str:
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
-        safe = val if key in ("GATE", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN",
+        safe = val if key in ("GATE", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN",
                                   "WEBHOOK", "EXTRAS") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out
@@ -11032,6 +11093,7 @@ done
 OK_REPOS=()
 FAILED_REPOS=()
 WARN_NOTES=""
+{rclone_pass_bash()}
 # another restic working on the same repository (a check, another job's prune): waited for, up to 10 minutes,
 # instead of failing at once (restic 0.16+)
 RL=(); restic --help 2>&1 | grep -q -- --retry-lock && RL=(--retry-lock 10m)
@@ -11544,6 +11606,7 @@ def _backup_script_preamble(engine_label: str, slug: str, unit_base: str, source
     return f"""#!/usr/bin/env bash
 set -o pipefail
 export BORG_EXIT_CODES=legacy   # (Borg: 1 = warning, 2 = error — "modern" codes set elsewhere would read as failures)
+{rclone_pass_bash()}
 
 # --- {engine_label.upper()} BACKUP JOB: {slug} (Auto-generated by backupmanager) ---
 # Modes: (none)=backup+prune | --list | --restore ID TARGET_DIR | --prune-only
@@ -15086,6 +15149,12 @@ if [ -n "$(H rootjobs 2>/dev/null)" ]; then
 fi
 
 step "Done"
+# (an encrypted disk's header copy came back with the passwords: only needed if that disk won't open any more)
+if ls "$HOME/.config/backupmanager"/luks-headers/*.img >/dev/null 2>&1; then
+    say "Encryption header copies are in $HOME/.config/backupmanager/luks-headers. Only if an encrypted disk won't open with its right"
+    say "password (its header damaged), put its copy back (the name starts with the disk's UUID: lsblk -f shows it):"
+    say "    sudo cryptsetup luksHeaderRestore /dev/DISK --header-backup-file $HOME/.config/backupmanager/luks-headers/FILE.img"
+fi
 say "Your backups, syncs and mounts are set up again. Check them with:"
 say "    systemctl --user list-timers         systemctl --user --failed"
 say "Want the app back too?  git clone https://github.com/sudoicezen/backupmanager && python3 backupmanager/backupmanager.py"
@@ -15110,8 +15179,10 @@ def related_crontab(root: bool = False) -> str:
 
 
 CFGBAK_SECRET_DIRS = {"secrets", "cfgbak-passwords", "discord-channels", "wireguard",
+                      "luks-headers",   # (an encrypted disk's header: with an old password, it opens the disk)
                       "activity-snapshots",   # (whole copies of the settings file, logins and all)
                       "deleted"}   # (deleted jobs kept for undo: whole entries, a plan's cloud keys too)
+LUKS_HEADER_DIR = CONFIG_DIR / "luks-headers"
 CFGBAK_SECRET_FILES = {"notify-secrets.json", "ai-key", "status-web.key", "status-actions.key", "bm-checkin.sh"}
 
 
@@ -27437,8 +27508,8 @@ FAILURE_HINTS = [
      "right: Enter on the job → 🧷 .sync Markers → create it."),
     (r"is a link \(to", "A source folder is a link — open the job (✏️ Edit) and Save: it switches to the real folder."),
     (r"set RCLONE_CONFIG_PASS|unable to decrypt configuration|couldn.t decrypt configuration",
-     "The rclone settings are encrypted and a scheduled run can't type the password. Remove the encryption "
-     "(rclone config › s) or run this job by hand."),
+     "The rclone settings are encrypted and a run on its own can't type the password — store it for those jobs "
+     "(🩺 Doctor → rclone settings), or again if it was changed."),
     (r"wrong password|no key found|incorrect passphrase|password is incorrect",
      "The password doesn't open this repository — Enter on the job → 🔑 Password & keys."),
     (r"already locked|repository is locked",
@@ -31829,11 +31900,19 @@ def doctor_rclone_rows(state: dict) -> list[dict]:
                   any(rname(x) for x in [j.get("source", "")] + sync_dests(j))] + \
                  [r for r in repos if str(r).startswith("rclone:")]
     if text.lstrip().startswith("# Encrypted rclone configuration"):
-        if unattended:
-            rows.append({"sev": "⚠️", "job": "rclone settings", "kind": "all", "ref": {}, "action": "",
-                         "problem": "your rclone settings are encrypted — a scheduled job can't type the password, so "
-                                    "every job that uses a cloud remote fails when it runs on its own",
-                         "fix": "Remove the encryption (rclone config › s › remove password), or run those jobs by hand"})
+        stored = ""
+        with contextlib.suppress(OSError):
+            stored = RCLONE_PASS_FILE.read_text()
+        if unattended and not stored:
+            rows.append({"sev": "⚠️", "job": "rclone settings", "kind": "all", "ref": {}, "action": "rclonepass",
+                         "problem": "your rclone settings are encrypted — a job that runs on its own can't type the "
+                                    "password, so every job that uses a cloud remote fails then",
+                         "fix": "Store the password for jobs that run without you"})
+        elif unattended and shutil.which("rclone") and not rclone_pass_check(stored):
+            rows.append({"sev": "❌", "job": "rclone settings", "kind": "all", "ref": {}, "action": "rclonepass",
+                         "problem": "the password stored for jobs that run on their own no longer opens your rclone "
+                                    "settings (changed since?) — those jobs fail",
+                         "fix": "Store the new password"})
         return rows
     cp = configparser.RawConfigParser(strict=False)
     try:
@@ -32047,6 +32126,16 @@ def doctor_checks(state: dict) -> list[dict]:
                 "of the repository is damaged, the backups can't be opened even with the right password",
                 "Enter on the job › ⚙ Settings › 🔑 Password & keys › 📤 Export the repository key", "")
     out.extend(doctor_rclone_rows(state))
+    try:   # encrypted disks whose header has no copy (a damaged header: the disk can't be opened at all)
+        saved = {p.name.rsplit("-", 3)[0] for p in LUKS_HEADER_DIR.glob("*.img")} if LUKS_HEADER_DIR.is_dir() else set()
+        for d in (list_block_devices()[0] if shutil.which("lsblk") else []):
+            if d.get("fstype") == "crypto_LUKS" and (d.get("uuid") or Path(d["path"]).name) not in saved:
+                out.append({"sev": "ℹ️", "job": f"encrypted disk {d['path']}", "kind": "disk", "ref": {}, "action": "",
+                            "problem": "its encryption header has no copy — if the start of the disk is damaged, the "
+                                       "data can't be opened even with the right password",
+                            "fix": "Disks page → Enter on it → 💾 Back up its encryption header"})
+    except Exception:  # noqa: BLE001
+        pass
     if user_timed and shutil.which("loginctl") and not linger_enabled():
         # (a schedule that runs as you lives in your login: logged out of every session, it doesn't run — and a run
         # that's going is stopped)
@@ -46490,6 +46579,45 @@ class BackupManagerApp(App):
             items.append(("🔄 Rewrite all of this job's files from its settings", lambda: self._doctor_fix(kind, job, "regen")))
         return items
 
+    def _rclone_pass_form(self) -> None:
+        """Store the encrypted rclone config's password for jobs that run without you (checked first)."""
+        have = RCLONE_PASS_FILE.exists()
+        fields = [{"kind": "note", "value":
+                   "Your rclone settings are encrypted, so rclone asks for their password — and a job that runs on its "
+                   "own (a schedule, real-time sync) can't type it. Stored here, those jobs can open them.\n\n"
+                   "What that means: the password goes into a file only your user can read (and root's jobs get "
+                   "root's own copy). Anything running as you could read it — the same as an unencrypted rclone "
+                   "config. What the encryption still protects: copies of the settings that leave this computer "
+                   "(config backups without passwords, a disk taken out). It's never put on a command line."},
+                  {"kind": "input", "id": "pw", "label": "The rclone config password:", "value": "", "password": True}]
+        if have:
+            fields.append({"kind": "checkbox", "id": "drop", "value": False,
+                           "label": "Remove the stored password instead (jobs that run on their own then fail again)"})
+
+        def validate(v: dict) -> str | None:
+            if v.get("drop"):
+                return None
+            if not shutil.which("rclone"):
+                return "rclone isn't installed here — nothing to check the password with."
+            if not v.get("pw"):
+                return "Type the password (or tick 'Remove')."
+            if not rclone_pass_check(v["pw"]):
+                return "That password doesn't open your rclone settings — nothing was stored."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            rclone_pass_save(None if v.get("drop") else v["pw"])
+            if v.get("drop"):   # (root's copy too — whether or not any job of root's uses it now)
+                subprocess.run(["sudo", "-n", "rm", "-f", str(ROOT_RCLONE_PASS)], capture_output=True)
+            log_activity("Settings", "rclone config password " + ("removed" if v.get("drop") else "stored") +
+                         " for jobs that run without you")
+            # (every job's files written again: scripts made before this version don't read it yet; root's copy too)
+            self._settings_format_rewrite()
+        self.push_screen(FormModal("🔑 rclone settings password for jobs", fields, "Save",
+                                   "primary", validate), go)
+
     def _doctor_fix(self, kind: str, job: dict, act: str) -> None:
         ok, msg = True, ""
         if act.startswith("merge:"):
@@ -46504,6 +46632,9 @@ class BackupManagerApp(App):
             return
         if act == "zfsunlock":
             self._zfs_unlock()
+            return
+        if act == "rclonepass":
+            self._rclone_pass_form()
             return
         if act == "rewrite-all":
             self._settings_format_rewrite()
@@ -49956,6 +50087,7 @@ class BackupManagerApp(App):
             it.append(("🌳 It's Btrfs — open Btrfs (snapshots, subvolumes)", lambda: self._switch_to_view("view-btrfs")))
         if fs == "crypto_LUKS":
             it.append(("🔓 Unlock it (encrypted — asks for the passphrase)…", lambda: self._disk_luks_open(d)))
+            it.append(("💾 Back up its encryption header…", lambda: self._disk_luks_header(d)))
         it.append(("ℹ️ Details", lambda: self._disk_info(d)))
         if fs and fs not in NOT_MOUNTABLE_FS and not d["mounts"]:
             it.append(("📂 Mount it (fstab)…", lambda: self._fs_local_form(rows, self.disk_protected, d["path"])))
@@ -50230,6 +50362,57 @@ class BackupManagerApp(App):
 
         self._disk_guarded(d, "🌳 Add to a Btrfs filesystem", "[bold red]Erases everything on this device"
                            "[/bold red] and adds its space to a mounted Btrfs filesystem.", extra, "Erase & Add", go)
+
+    def _disk_luks_header(self, d: dict) -> None:
+        """A copy of an encrypted disk's header (its key slots): if those first megabytes get damaged, the whole disk
+        is unreadable even with the right password — the copy brings it back."""
+        uid = (d.get("uuid") or Path(d["path"]).name).replace("/", "_")
+        dest = LUKS_HEADER_DIR / f"{uid}-{time.strftime('%Y-%m-%d')}.img"
+        text = (f"Saves a copy of {d['path']}'s encryption header (where its passwords' keys are kept) to\n"
+                f"  {dest}\n\n"
+                "If the start of the disk is ever damaged (a bad sector, a tool that wrote to the wrong disk), the "
+                "data can't be opened even with the right password — this copy puts the header back:\n"
+                f"  sudo cryptsetup luksHeaderRestore {d['path']} --header-backup-file FILE\n\n"
+                "⚠ Treat it like a key: with it, any password the disk had when it was saved still opens the disk — "
+                "even after you change or remove that password. After changing a password, save a new copy and "
+                "delete the old one.\n\n"
+                "It's kept with your passwords: a config backup carries it only when it includes passwords (keep "
+                "those encrypted). Keep a copy off this disk too — on the disk itself it can't help.")
+        if dest.exists():
+            self._show_text("💾 Already saved today", f"{dest} exists — a copy from today is already there.")
+            return
+
+        def go() -> None:
+            if not self.require_dep_ids(["cryptsetup", "sudo"], "Back up the encryption header") or \
+                    not self._prime_sudo():
+                return
+            # root writes only into a folder of its own (never into yours: a link swapped in there could turn root's
+            # write into one on any file); the copy is then read out and written here as you
+            tmp = f"/run/backupmanager-luks-{secrets.token_hex(6)}"
+            ok = self._run_terminal_steps(
+                [["sudo", "install", "-d", "-m", "700", "-o", "root", "-g", "root", tmp],
+                 ["sudo", "cryptsetup", "luksHeaderBackup", d["path"], "--header-backup-file", f"{tmp}/h.img"]],
+                f"Saving the encryption header of {d['path']}.")
+            err = ""
+            if ok:
+                r = subprocess.run(["sudo", "-n", "cat", f"{tmp}/h.img"], capture_output=True, timeout=60)
+                if r.returncode != 0 or not r.stdout:
+                    err = "couldn't read the saved copy"
+                else:
+                    try:
+                        LUKS_HEADER_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                        with os.fdopen(fd, "wb") as fh:
+                            fh.write(r.stdout)
+                    except OSError as e:
+                        err = str(e)
+            subprocess.run(["sudo", "-n", "rm", "-rf", "--", tmp], capture_output=True)
+            if ok and not err:
+                log_activity("Disks", f"Encryption header of {d['path']} saved", str(dest))
+                self.set_status(f"✅ Header saved: {dest} — keep a copy off this disk too")
+            else:
+                self.set_status(f"⚠️ Not saved{': ' + err if err else ' — see the terminal output'}.")
+        self._confirm("💾 Back up the encryption header?", text, "Save It", go, variant="primary")
 
     def _disk_luks_open(self, d: dict) -> None:
         if not self.require_dep_ids(["cryptsetup", "sudo"], "Unlock"):
@@ -57834,6 +58017,10 @@ if __name__ == "__main__":
     if "--run-config-backup" in sys.argv[1:]:
         _i = sys.argv.index("--run-config-backup")
         sys.exit(run_scheduled_config_backup(sys.argv[_i + 1] if len(sys.argv) > _i + 1 else ""))
+    if RCLONE_PASS_FILE.exists() and not os.environ.get("RCLONE_CONFIG_PASS"):
+        # (an encrypted rclone config with its password stored: this app's own rclone calls can open it too)
+        with contextlib.suppress(OSError):
+            os.environ["RCLONE_CONFIG_PASS"] = RCLONE_PASS_FILE.read_text()
     app = BackupManagerApp()
     app.run()
     if getattr(app, "restart_after_exit", False):

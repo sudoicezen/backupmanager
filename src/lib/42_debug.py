@@ -1056,11 +1056,19 @@ def doctor_rclone_rows(state: dict) -> list[dict]:
                   any(rname(x) for x in [j.get("source", "")] + sync_dests(j))] + \
                  [r for r in repos if str(r).startswith("rclone:")]
     if text.lstrip().startswith("# Encrypted rclone configuration"):
-        if unattended:
-            rows.append({"sev": "⚠️", "job": "rclone settings", "kind": "all", "ref": {}, "action": "",
-                         "problem": "your rclone settings are encrypted — a scheduled job can't type the password, so "
-                                    "every job that uses a cloud remote fails when it runs on its own",
-                         "fix": "Remove the encryption (rclone config › s › remove password), or run those jobs by hand"})
+        stored = ""
+        with contextlib.suppress(OSError):
+            stored = RCLONE_PASS_FILE.read_text()
+        if unattended and not stored:
+            rows.append({"sev": "⚠️", "job": "rclone settings", "kind": "all", "ref": {}, "action": "rclonepass",
+                         "problem": "your rclone settings are encrypted — a job that runs on its own can't type the "
+                                    "password, so every job that uses a cloud remote fails then",
+                         "fix": "Store the password for jobs that run without you"})
+        elif unattended and shutil.which("rclone") and not rclone_pass_check(stored):
+            rows.append({"sev": "❌", "job": "rclone settings", "kind": "all", "ref": {}, "action": "rclonepass",
+                         "problem": "the password stored for jobs that run on their own no longer opens your rclone "
+                                    "settings (changed since?) — those jobs fail",
+                         "fix": "Store the new password"})
         return rows
     cp = configparser.RawConfigParser(strict=False)
     try:
@@ -1274,6 +1282,16 @@ def doctor_checks(state: dict) -> list[dict]:
                 "of the repository is damaged, the backups can't be opened even with the right password",
                 "Enter on the job › ⚙ Settings › 🔑 Password & keys › 📤 Export the repository key", "")
     out.extend(doctor_rclone_rows(state))
+    try:   # encrypted disks whose header has no copy (a damaged header: the disk can't be opened at all)
+        saved = {p.name.rsplit("-", 3)[0] for p in LUKS_HEADER_DIR.glob("*.img")} if LUKS_HEADER_DIR.is_dir() else set()
+        for d in (list_block_devices()[0] if shutil.which("lsblk") else []):
+            if d.get("fstype") == "crypto_LUKS" and (d.get("uuid") or Path(d["path"]).name) not in saved:
+                out.append({"sev": "ℹ️", "job": f"encrypted disk {d['path']}", "kind": "disk", "ref": {}, "action": "",
+                            "problem": "its encryption header has no copy — if the start of the disk is damaged, the "
+                                       "data can't be opened even with the right password",
+                            "fix": "Disks page → Enter on it → 💾 Back up its encryption header"})
+    except Exception:  # noqa: BLE001
+        pass
     if user_timed and shutil.which("loginctl") and not linger_enabled():
         # (a schedule that runs as you lives in your login: logged out of every session, it doesn't run — and a run
         # that's going is stopped)

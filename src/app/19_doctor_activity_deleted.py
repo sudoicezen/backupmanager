@@ -137,6 +137,45 @@
             items.append(("🔄 Rewrite all of this job's files from its settings", lambda: self._doctor_fix(kind, job, "regen")))
         return items
 
+    def _rclone_pass_form(self) -> None:
+        """Store the encrypted rclone config's password for jobs that run without you (checked first)."""
+        have = RCLONE_PASS_FILE.exists()
+        fields = [{"kind": "note", "value":
+                   "Your rclone settings are encrypted, so rclone asks for their password — and a job that runs on its "
+                   "own (a schedule, real-time sync) can't type it. Stored here, those jobs can open them.\n\n"
+                   "What that means: the password goes into a file only your user can read (and root's jobs get "
+                   "root's own copy). Anything running as you could read it — the same as an unencrypted rclone "
+                   "config. What the encryption still protects: copies of the settings that leave this computer "
+                   "(config backups without passwords, a disk taken out). It's never put on a command line."},
+                  {"kind": "input", "id": "pw", "label": "The rclone config password:", "value": "", "password": True}]
+        if have:
+            fields.append({"kind": "checkbox", "id": "drop", "value": False,
+                           "label": "Remove the stored password instead (jobs that run on their own then fail again)"})
+
+        def validate(v: dict) -> str | None:
+            if v.get("drop"):
+                return None
+            if not shutil.which("rclone"):
+                return "rclone isn't installed here — nothing to check the password with."
+            if not v.get("pw"):
+                return "Type the password (or tick 'Remove')."
+            if not rclone_pass_check(v["pw"]):
+                return "That password doesn't open your rclone settings — nothing was stored."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            rclone_pass_save(None if v.get("drop") else v["pw"])
+            if v.get("drop"):   # (root's copy too — whether or not any job of root's uses it now)
+                subprocess.run(["sudo", "-n", "rm", "-f", str(ROOT_RCLONE_PASS)], capture_output=True)
+            log_activity("Settings", "rclone config password " + ("removed" if v.get("drop") else "stored") +
+                         " for jobs that run without you")
+            # (every job's files written again: scripts made before this version don't read it yet; root's copy too)
+            self._settings_format_rewrite()
+        self.push_screen(FormModal("🔑 rclone settings password for jobs", fields, "Save",
+                                   "primary", validate), go)
+
     def _doctor_fix(self, kind: str, job: dict, act: str) -> None:
         ok, msg = True, ""
         if act.startswith("merge:"):
@@ -151,6 +190,9 @@
             return
         if act == "zfsunlock":
             self._zfs_unlock()
+            return
+        if act == "rclonepass":
+            self._rclone_pass_form()
             return
         if act == "rewrite-all":
             self._settings_format_rewrite()

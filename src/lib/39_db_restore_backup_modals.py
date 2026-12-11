@@ -651,8 +651,8 @@ FAILURE_HINTS = [
      "right: Enter on the job → 🧷 .sync Markers → create it."),
     (r"is a link \(to", "A source folder is a link — open the job (✏️ Edit) and Save: it switches to the real folder."),
     (r"set RCLONE_CONFIG_PASS|unable to decrypt configuration|couldn.t decrypt configuration",
-     "The rclone settings are encrypted and a scheduled run can't type the password. Remove the encryption "
-     "(rclone config › s) or run this job by hand."),
+     "The rclone settings are encrypted and a run on its own can't type the password — store it for those jobs "
+     "(🩺 Doctor → rclone settings), or again if it was changed."),
     (r"wrong password|no key found|incorrect passphrase|password is incorrect",
      "The password doesn't open this repository — Enter on the job → 🔑 Password & keys."),
     (r"already locked|repository is locked",

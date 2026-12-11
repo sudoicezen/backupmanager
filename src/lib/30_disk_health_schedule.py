@@ -138,7 +138,14 @@ for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{{print $1}}'); do
     # (one question, and none to a disk that's asleep: asking would spin it up — it's checked on a day it's awake;
     # -n standby,7: exit status 7 = it was asleep, left alone)
     A=$(smartctl -n standby,7 -H -A "$d" 2>/dev/null); HRC=$?
-    (( HRC == 7 )) && continue
+    K="$STATE/disk-checked-$(basename "$d")"
+    if (( HRC == 7 )); then
+        # (asleep at every daily check for a week — a backup disk that spins down early: woken once, so it's never
+        # left unchecked for good)
+        [ -n "$(find "$K" -mtime -7 2>/dev/null)" ] && continue
+        A=$(smartctl -H -A "$d" 2>/dev/null); HRC=$?
+    fi
+    (( HRC & 7 )) || touch "$K" 2>/dev/null     # (only when it really answered: a disk that couldn't be asked is tried again)
     # (exit status bit 3 = "SMART status: disk failing"; bits 0-2 = smartctl couldn't ask — not the disk's fault)
     (( HRC & 8 )) && MSG+=("❌ $d: SMART says the disk is failing — back it up and replace it")
     for pair in "5:reallocated sectors" "187:uncorrectable errors" "197:pending sectors" "198:offline-uncorrectable sectors" "199:cable (CRC) errors"; do

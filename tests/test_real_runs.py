@@ -385,3 +385,44 @@ async def test_guide_puts_markers_in_folders_you_cant_write(tmp_path, monkeypatc
             assert app._fb_root_markers([str(locked)]) is True and ran == []   # (already there: nothing asked)
     finally:
         locked.chmod(0o755)
+
+
+def test_restic_copy_destination_logins(tmp_path, monkeypatch):
+    """Review of 2026.12.10.187: a copy destination reads repository 1's cloud login (restic shares AWS_*/B2_*
+    between the two — its help has no --from- option for them): loaded for the copy; two logins of the same kind
+    refused; and a login file that also names its repository never turns the copy into a copy onto itself. Runs the
+    generated block in real bash (with restic replaced by one that prints what it was given)."""
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
+    (tmp_path / "src").mkdir()
+    a, b = tmp_path / "a.env", tmp_path / "b.env"
+    a.write_text("export RESTIC_REPOSITORY='rest:http://u:p@host:8000/u/'\nAWS_ACCESS_KEY_ID=first\n")
+    job = {"name": "cp", "source": str(tmp_path / "src"), "sources": [str(tmp_path / "src")], "repo": "s3:h/b1",
+           "password_file": str(tmp_path / "pw"), "env_file": str(a), "schedule": "daily",
+           "extra_repos": [{"repo": str(tmp_path / "usb"), "password_file": str(tmp_path / "pw2"), "env_file": str(b),
+                            "mode": "copy"}]}
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []})
+    text = (BM.SCRIPTS_DIR / "restic-backup-cp.sh").read_text()
+    assert "\x02" not in text
+    i = text.index('        COPYENV=""')
+    j = text.index("\n        )\n", i) + len("\n        )\n")
+    block = text[i:j]
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "restic").write_text('#!/bin/sh\necho "REPO=$RESTIC_REPOSITORY PW=$RESTIC_PASSWORD_FILE AWS=$AWS_ACCESS_KEY_ID"\n')
+    (fake / "restic").chmod(0o755)
+
+    def run(benv: str) -> str:
+        b.write_text(benv)
+        names = " ".join(x.split("=")[0] for x in benv.splitlines() if "=" in x)
+        script = (f'set -u\nRUN_LOG=/dev/stdout\nENV_FILES=({BM.shlex.quote(str(a))} {BM.shlex.quote(str(b))})\n'
+                  f'REPOS=(s3:h/b1 {BM.shlex.quote(str(tmp_path / "usb"))})\nPASS_FILES=(/pw1 /pw2)\nREPO_TAGS=(cp cp)\n'
+                  f'FAILED_REPOS=()\nlog_line() {{ echo "LOG: $*"; }}\nBM_ENV_SET="{names}"\nFROM=s3:h/b1\n'
+                  f'export RESTIC_REPOSITORY={BM.shlex.quote(str(tmp_path / "usb"))} RESTIC_PASSWORD_FILE=/pw2\n'
+                  f'for i in 1; do\n{block}\necho "RC=$?"\ndone\necho "FAILED=${{FAILED_REPOS[*]:-}}"\n')
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=20,
+                           env={**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"})
+        return r.stdout + r.stderr
+    out = run("RESTIC_REST_USERNAME=x\n")                                  # (different kinds: loaded for the copy)
+    assert f"REPO={tmp_path / 'usb'} PW=/pw2 AWS=first" in out, out      # (the destination stays the destination)
+    out = run("AWS_ACCESS_KEY_ID=second\n")                                # (the same kind twice: refused)
+    assert "REPO=" not in out and "AWS_ACCESS_KEY_ID" in out and "make it its own backup" in out, out

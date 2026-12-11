@@ -644,7 +644,7 @@ sync_worker() {
                             # (the saved listings may still name files both sides no longer have: start them over
                             # empty, so the next file on either side is simply copied across)
                             bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
-                            EXIT_CODE=0
+                            EXIT_CODE=$?     # (a start-over that failed isn't a success: its listings could be wrong)
                         else
                             local GONE=""
                             if [[ -z "$F1" ]] && bm_lastrun | grep -qi "empty current path1 listing"; then GONE=1

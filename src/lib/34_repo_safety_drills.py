@@ -285,10 +285,11 @@ def run_restore_drill(kind: str, name: str, n_files: int = 20, max_mb: int = 200
     if len(ctxs) > 1:
         log("\n" + "\n".join(summary))
     log(f"=== RESULT: {tot_ok} identical, {tot_changed} changed since the backup, {tot_bad} failed ===")
-    if tot_bad:
+    if tot_bad and job.get("alert") != "off":    # (where this job's alerts go — its channel, its services)
         send_notifications(state, f"❌ Restore drill failed — {title} on {socket.gethostname()}",
                            "Couldn't restore correctly from: " + ", ".join(failed) + ". See the drill log.",
-                           source="Restore drill", detail=f"{name} on {socket.gethostname()}")
+                           source="Restore drill", detail=f"{name} on {socket.gethostname()}",
+                           webhook=job_webhook(state, job), extras=job_extras(state, job))
     return 1 if tot_bad else 0
 
 

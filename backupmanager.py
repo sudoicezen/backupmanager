@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.186"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.187"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -559,7 +559,11 @@ def excl_text(items) -> str:
 # Format 11 (2026.12.10.173): root-run syncs' logs in a folder only their user can read.
 # Format 12 (2026.12.10.174): root-run syncs find the rclone that was checked first; VM snapshot steps wait for a
 # late snapshot and time out the guest-agent question.
-SETTINGS_FORMAT = 13
+# Format 13 (2026.12.10.184): review fixes — root-job ok notes, Backrest weekly prune any day, lock waits, tar check
+#   without /tmp, restore without the backup lock.
+# Format 14 (2026.12.10.187): restic copy logins, two-way start-over result, tar remote delete failures, disk
+#   health wakes a sleeping disk weekly.
+SETTINGS_FORMAT = 14
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -8723,7 +8727,7 @@ sync_worker() {
                             # (the saved listings may still name files both sides no longer have: start them over
                             # empty, so the next file on either side is simply copied across)
                             bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
-                            EXIT_CODE=0
+                            EXIT_CODE=$?     # (a start-over that failed isn't a success: its listings could be wrong)
                         else
                             local GONE=""
                             if [[ -z "$F1" ]] && bm_lastrun | grep -qi "empty current path1 listing"; then GONE=1
@@ -11717,13 +11721,35 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         fi
         log_line "Copying the new snapshots ($((i + 1))/${{#REPOS[@]}}): ${{REPOS[0]}} -> $RESTIC_REPOSITORY"
         FROM="${{FROM_REPO:-${{REPOS[0]}}}}"
-        if [[ "$FROM" == *://*@* ]]; then
-            # an address with a login in it goes in the environment, not on the command line (ps shows arguments)
-            RESTIC_FROM_REPOSITORY="$FROM" restic copy --from-password-file "${{PASS_FILES[0]}}" \
-                --tag "${{REPO_TAGS[0]}}" >>"$RUN_LOG" 2>&1
-        else
-            restic copy --from-repo "$FROM" --from-password-file "${{PASS_FILES[0]}}" --tag "${{REPO_TAGS[0]}}" >>"$RUN_LOG" 2>&1
+        # restic reads the FIRST repository's cloud login from the same settings as this one's (AWS_*, B2_*…):
+        # loaded too, for the copy only — and refused when both need a login of the same kind (restic can't hold two)
+        COPYENV=""
+        if [[ -n "${{ENV_FILES[0]:-}}" && -f "${{ENV_FILES[0]}}" ]]; then
+            N0=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\\2/p' "${{ENV_FILES[0]}}" |
+                 grep -vxE 'RESTIC_REPOSITORY|RESTIC_PASSWORD_FILE|PATH|HOME' | sort -u)
+            CLASH=$(comm -12 <(printf '%s\\n' $N0) <(printf '%s\\n' $BM_ENV_SET | sort -u) | tr '\\n' ' ')
+            if [[ -n "${{CLASH// /}}" ]]; then
+                log_line "ERROR: can't copy ${{REPOS[0]}} -> $RESTIC_REPOSITORY: both need a login of the same kind ($CLASH) - restic can only use one. Make this destination its own backup (not a copy) in ✏️ Edit."
+                FAILED_REPOS+=("$RESTIC_REPOSITORY (a copy can't use two logins of the same kind: $CLASH- make it its own backup)")
+                continue
+            fi
+            COPYENV="${{ENV_FILES[0]}}"
         fi
+        (
+            # (its login only: a login file may also name its repository — this one stays the copy's destination)
+            if [[ -n "$COPYENV" ]]; then
+                DEST_REPO="$RESTIC_REPOSITORY" DEST_PW="$RESTIC_PASSWORD_FILE"
+                set -a; . "$COPYENV"; set +a
+                export RESTIC_REPOSITORY="$DEST_REPO" RESTIC_PASSWORD_FILE="$DEST_PW"
+            fi
+            if [[ "$FROM" == *://*@* ]]; then
+                # an address with a login in it goes in the environment, not on the command line (ps shows arguments)
+                RESTIC_FROM_REPOSITORY="$FROM" restic copy --from-password-file "${{PASS_FILES[0]}}" \
+                    --tag "${{REPO_TAGS[0]}}" >>"$RUN_LOG" 2>&1
+            else
+                restic copy --from-repo "$FROM" --from-password-file "${{PASS_FILES[0]}}" --tag "${{REPO_TAGS[0]}}" >>"$RUN_LOG" 2>&1
+            fi
+        )
     else
         log_line "Starting Restic backup ($((i + 1))/${{#REPOS[@]}}): $SOURCE_DIR -> $RESTIC_REPOSITORY"
         NETX=()
@@ -12793,16 +12819,19 @@ fetch_archive() {{
     if is_remote; then rclone cat "$(dest_path "$1")"; else cat "$(dest_path "$1")"; fi
 }}
 prune_current() {{
-    local ALL N A
+    local ALL N A BAD=0
     mapfile -t ALL < <(list_archives)
     N=${{#ALL[@]}}
     if (( N > KEEP_LAST )); then
         for A in "${{ALL[@]:0:N-KEEP_LAST}}"; do
             log_line "Removing old archive $A from $DEST"
-            if is_remote; then rclone deletefile "$(dest_path "$A")" >>"$RUN_LOG" 2>&1; else rm -f "$(dest_path "$A")"; fi
+            # (a delete that fails — an expired login, a bucket that refuses deletes — is said, not hidden: the
+            # destination would otherwise grow unnoticed until it's full)
+            if is_remote; then rclone deletefile "$(dest_path "$A")" >>"$RUN_LOG" 2>&1 || BAD=1
+            else rm -f "$(dest_path "$A")" || BAD=1; fi
         done
     fi
-    return 0
+    return $BAD
 }}
 list_current() {{ list_archives; }}
 restore_current() {{ fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -x -C "$2"; }}
@@ -22546,7 +22575,14 @@ for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{{print $1}}'); do
     # (one question, and none to a disk that's asleep: asking would spin it up — it's checked on a day it's awake;
     # -n standby,7: exit status 7 = it was asleep, left alone)
     A=$(smartctl -n standby,7 -H -A "$d" 2>/dev/null); HRC=$?
-    (( HRC == 7 )) && continue
+    K="$STATE/disk-checked-$(basename "$d")"
+    if (( HRC == 7 )); then
+        # (asleep at every daily check for a week — a backup disk that spins down early: woken once, so it's never
+        # left unchecked for good)
+        [ -n "$(find "$K" -mtime -7 2>/dev/null)" ] && continue
+        A=$(smartctl -H -A "$d" 2>/dev/null); HRC=$?
+    fi
+    (( HRC & 7 )) || touch "$K" 2>/dev/null     # (only when it really answered: a disk that couldn't be asked is tried again)
     # (exit status bit 3 = "SMART status: disk failing"; bits 0-2 = smartctl couldn't ask — not the disk's fault)
     (( HRC & 8 )) && MSG+=("❌ $d: SMART says the disk is failing — back it up and replace it")
     for pair in "5:reallocated sectors" "187:uncorrectable errors" "197:pending sectors" "198:offline-uncorrectable sectors" "199:cable (CRC) errors"; do
@@ -25493,10 +25529,11 @@ def run_restore_drill(kind: str, name: str, n_files: int = 20, max_mb: int = 200
     if len(ctxs) > 1:
         log("\n" + "\n".join(summary))
     log(f"=== RESULT: {tot_ok} identical, {tot_changed} changed since the backup, {tot_bad} failed ===")
-    if tot_bad:
+    if tot_bad and job.get("alert") != "off":    # (where this job's alerts go — its channel, its services)
         send_notifications(state, f"❌ Restore drill failed — {title} on {socket.gethostname()}",
                            "Couldn't restore correctly from: " + ", ".join(failed) + ". See the drill log.",
-                           source="Restore drill", detail=f"{name} on {socket.gethostname()}")
+                           source="Restore drill", detail=f"{name} on {socket.gethostname()}",
+                           webhook=job_webhook(state, job), extras=job_extras(state, job))
     return 1 if tot_bad else 0
 
 
@@ -34848,7 +34885,7 @@ LOCAL_PLUGINS: dict[str, object] = {}      # file name → the loaded plugin (it
 # installing one needs no approval — this version of backupmanager vouches for exactly that file
 OFFICIAL_PLUGINS: dict[str, dict] = {
     "immich": {"title": "Immich (photos)", "file": "plugin_immich.py",
-               "sha256": "6931ffc817c3a3f949a21dfb86b39aa039ec9d0cf8150aee3a5b53617d8fadd6",
+               "sha256": "e01ab3958080aba559021a58778e8ad6b69282b2d886202bced21c31bba03496",
                "about": "Back up your Immich photo library the way Immich's own docs say: its database dump and "
                         "the right folders, together — and how to put it back.",
                # (🧩 Plugins table + 🚀 Guided Setup: its line, and how a running one is recognised)

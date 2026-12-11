@@ -57,7 +57,11 @@ def excl_text(items) -> str:
 # Format 11 (2026.12.10.173): root-run syncs' logs in a folder only their user can read.
 # Format 12 (2026.12.10.174): root-run syncs find the rclone that was checked first; VM snapshot steps wait for a
 # late snapshot and time out the guest-agent question.
-SETTINGS_FORMAT = 13
+# Format 13 (2026.12.10.184): review fixes — root-job ok notes, Backrest weekly prune any day, lock waits, tar check
+#   without /tmp, restore without the backup lock.
+# Format 14 (2026.12.10.187): restic copy logins, two-way start-over result, tar remote delete failures, disk
+#   health wakes a sleeping disk weekly.
+SETTINGS_FORMAT = 14
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

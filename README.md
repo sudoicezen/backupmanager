@@ -502,6 +502,24 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.187
+
+**The last safety findings of the review.** Existing jobs' files are written again once (🩺 Setup Doctor asks at
+start-up): sync and tar scripts, and disk health, changed.
+- **Restic "copy" destinations with cloud logins:** restic reads the first repository's login (AWS_*, B2_*…) from the
+  same settings as the copy's destination; restic's own help has no "--from-" option for them. So "1 = S3, 2 = copy
+  to a USB disk" failed at every run, and its login is now loaded for the copy. Two logins of the same kind can't
+  work in restic: refused, with what to do (make that destination its own backup).
+- **Two-way sync:** a start-over that failed when both sides were empty was marked ✅. Now it says it failed.
+- **Plain archives on a remote:** old archives that couldn't be deleted (an expired login, a bucket that refuses
+  deletes) are now said ("retention failed"). The destination used to grow unnoticed.
+- **Restore drills of your own jobs** alert where the job's alerts go (its channel, its services), and not at all
+  when its alerts are off.
+- **Disk health:** a disk that's asleep at every daily check (a backup disk that spins down early) is woken once a
+  week. It used to never be checked, without a word.
+- **📸 Immich, "only this computer":** if Immich's compose file ever gives its port a different way, the setup
+  stops ("nothing was written") rather than starting Immich open to the network.
+
 ### 2026.12.10.186
 
 **Easier for someone new to Linux** (the review's ease-of-use findings).
@@ -672,32 +690,6 @@ backup script changed.
   - the Restic page's ≡ Actions: 📸 Protect my Immich.
 - **PLUGINS.md** explains `contributes(app, where)`: which page, which table, what's in the row.
 - **The Docker / Podman module** is updated for this; the app offers the new module.
-
-### 2026.12.10.182
-
-**🧩 Add-ons in the menu, each with its own page** (your idea).
-- **The words:** add-ons are the files you add, your own or official ones like 📸 Immich. Plugins are still the app's
-  built-in page groups (Restic, Docker…). Both are managed on one page, now called "Plugins & Add-ons".
-- **The menu:** a new 🧩 Add-ons section lists each add-on that's on, with "Manage add-ons" at its end. It's only there
-  when an add-on is on.
-- **Its own page:** an add-on can describe a page — a short intro, a table, what each row offers, and its actions. The
-  app draws it the same way as every other page.
-  - Everything an add-on writes is shown exactly as written (never read as styling).
-  - A mistake in an add-on shows an empty page that says so, and never stops the app.
-  - An add-on you turn off or stop trusting stops at once, even on a page that's already open: none of its actions
-    run any more.
-  - ⭐ Favorites and the top bar know each add-on's page by its name.
-  - An add-on without a page opens its actions as a menu.
-- **📸 Immich's page:**
-  - whether Immich is running, and its image;
-  - its database and where its photos are, with the free space there;
-  - which backup protects it;
-  - how old the last database dump is (⚠️ after two days);
-  - which Immich version the backup was made with.
-
-  Enter on a row offers what fits that row, such as 📸 Protect or ♻️ how to put it back.
-- **Ctrl+P finds add-ons** and every action they offer.
-- **PLUGINS.md** explains `page(app)`, so you or your LLM can give your own add-on a page.
 <!-- recent-changes:end -->
 
 ## License

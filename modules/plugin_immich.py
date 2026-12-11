@@ -10,7 +10,7 @@ made again from them); a database dump must be restored into the same Immich ver
 PLUGIN = {
     "id": "immich",
     "title": "Immich (photos)",
-    "version": "4",
+    "version": "5",
     "api": 1,
     "about": "Finds your running Immich, backs up its database (a dump before every backup) together with the "
              "photo folders that matter, its .env and compose file, and the Immich version — and explains how to "
@@ -330,7 +330,15 @@ def _fetch_then_create(app, cc, v):
         app.call_from_thread(app._result, "🚀 Set up Immich", False, f"Couldn't fetch Immich's release files: {e}")
         return
     if v.get("reach") == "local":
+        before = compose
         compose = local_only(compose)
+        if compose == before or "127.0.0.1:2283:2283" not in compose:
+            # (Immich's compose file says its port some other way now: starting it would open it to the network,
+            # past the firewall — the opposite of what you chose)
+            app.call_from_thread(app._result, "🚀 Set up Immich", False, "Couldn't keep Immich to this computer: its "
+                                 "compose file doesn't give the port the way it used to. Nothing was written — choose "
+                                 "\"Phones and computers on my network\", or bind the port by hand after.")
+            return
     # (the Docker page finds docker / its compose — and asks for sudo if docker needs it — before anything is written:
     # a page not opened yet this session hasn't looked)
     page = getattr(cc, "_pages", {}).get("view-docker")

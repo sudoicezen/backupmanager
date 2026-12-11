@@ -469,13 +469,35 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         fi
         log_line "Copying the new snapshots ($((i + 1))/${{#REPOS[@]}}): ${{REPOS[0]}} -> $RESTIC_REPOSITORY"
         FROM="${{FROM_REPO:-${{REPOS[0]}}}}"
-        if [[ "$FROM" == *://*@* ]]; then
-            # an address with a login in it goes in the environment, not on the command line (ps shows arguments)
-            RESTIC_FROM_REPOSITORY="$FROM" restic copy --from-password-file "${{PASS_FILES[0]}}" \
-                --tag "${{REPO_TAGS[0]}}" >>"$RUN_LOG" 2>&1
-        else
-            restic copy --from-repo "$FROM" --from-password-file "${{PASS_FILES[0]}}" --tag "${{REPO_TAGS[0]}}" >>"$RUN_LOG" 2>&1
+        # restic reads the FIRST repository's cloud login from the same settings as this one's (AWS_*, B2_*…):
+        # loaded too, for the copy only — and refused when both need a login of the same kind (restic can't hold two)
+        COPYENV=""
+        if [[ -n "${{ENV_FILES[0]:-}}" && -f "${{ENV_FILES[0]}}" ]]; then
+            N0=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\\2/p' "${{ENV_FILES[0]}}" |
+                 grep -vxE 'RESTIC_REPOSITORY|RESTIC_PASSWORD_FILE|PATH|HOME' | sort -u)
+            CLASH=$(comm -12 <(printf '%s\\n' $N0) <(printf '%s\\n' $BM_ENV_SET | sort -u) | tr '\\n' ' ')
+            if [[ -n "${{CLASH// /}}" ]]; then
+                log_line "ERROR: can't copy ${{REPOS[0]}} -> $RESTIC_REPOSITORY: both need a login of the same kind ($CLASH) - restic can only use one. Make this destination its own backup (not a copy) in ✏️ Edit."
+                FAILED_REPOS+=("$RESTIC_REPOSITORY (a copy can't use two logins of the same kind: $CLASH- make it its own backup)")
+                continue
+            fi
+            COPYENV="${{ENV_FILES[0]}}"
         fi
+        (
+            # (its login only: a login file may also name its repository — this one stays the copy's destination)
+            if [[ -n "$COPYENV" ]]; then
+                DEST_REPO="$RESTIC_REPOSITORY" DEST_PW="$RESTIC_PASSWORD_FILE"
+                set -a; . "$COPYENV"; set +a
+                export RESTIC_REPOSITORY="$DEST_REPO" RESTIC_PASSWORD_FILE="$DEST_PW"
+            fi
+            if [[ "$FROM" == *://*@* ]]; then
+                # an address with a login in it goes in the environment, not on the command line (ps shows arguments)
+                RESTIC_FROM_REPOSITORY="$FROM" restic copy --from-password-file "${{PASS_FILES[0]}}" \
+                    --tag "${{REPO_TAGS[0]}}" >>"$RUN_LOG" 2>&1
+            else
+                restic copy --from-repo "$FROM" --from-password-file "${{PASS_FILES[0]}}" --tag "${{REPO_TAGS[0]}}" >>"$RUN_LOG" 2>&1
+            fi
+        )
     else
         log_line "Starting Restic backup ($((i + 1))/${{#REPOS[@]}}): $SOURCE_DIR -> $RESTIC_REPOSITORY"
         NETX=()

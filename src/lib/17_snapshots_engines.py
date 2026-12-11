@@ -882,16 +882,19 @@ fetch_archive() {{
     if is_remote; then rclone cat "$(dest_path "$1")"; else cat "$(dest_path "$1")"; fi
 }}
 prune_current() {{
-    local ALL N A
+    local ALL N A BAD=0
     mapfile -t ALL < <(list_archives)
     N=${{#ALL[@]}}
     if (( N > KEEP_LAST )); then
         for A in "${{ALL[@]:0:N-KEEP_LAST}}"; do
             log_line "Removing old archive $A from $DEST"
-            if is_remote; then rclone deletefile "$(dest_path "$A")" >>"$RUN_LOG" 2>&1; else rm -f "$(dest_path "$A")"; fi
+            # (a delete that fails — an expired login, a bucket that refuses deletes — is said, not hidden: the
+            # destination would otherwise grow unnoticed until it's full)
+            if is_remote; then rclone deletefile "$(dest_path "$A")" >>"$RUN_LOG" 2>&1 || BAD=1
+            else rm -f "$(dest_path "$A")" || BAD=1; fi
         done
     fi
-    return 0
+    return $BAD
 }}
 list_current() {{ list_archives; }}
 restore_current() {{ fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -x -C "$2"; }}

@@ -4,6 +4,24 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.187
+
+**The last safety findings of the review.** Existing jobs' files are written again once (🩺 Setup Doctor asks at
+start-up): sync and tar scripts, and disk health, changed.
+- **Restic "copy" destinations with cloud logins:** restic reads the first repository's login (AWS_*, B2_*…) from the
+  same settings as the copy's destination; restic's own help has no "--from-" option for them. So "1 = S3, 2 = copy
+  to a USB disk" failed at every run, and its login is now loaded for the copy. Two logins of the same kind can't
+  work in restic: refused, with what to do (make that destination its own backup).
+- **Two-way sync:** a start-over that failed when both sides were empty was marked ✅. Now it says it failed.
+- **Plain archives on a remote:** old archives that couldn't be deleted (an expired login, a bucket that refuses
+  deletes) are now said ("retention failed"). The destination used to grow unnoticed.
+- **Restore drills of your own jobs** alert where the job's alerts go (its channel, its services), and not at all
+  when its alerts are off.
+- **Disk health:** a disk that's asleep at every daily check (a backup disk that spins down early) is woken once a
+  week. It used to never be checked, without a word.
+- **📸 Immich, "only this computer":** if Immich's compose file ever gives its port a different way, the setup
+  stops ("nothing was written") rather than starting Immich open to the network.
+
 ### 2026.12.10.186
 
 **Easier for someone new to Linux** (the review's ease-of-use findings).

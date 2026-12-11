@@ -4,6 +4,33 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.180
+
+**📸 Immich plugin: 🚀 Set up a new Immich here, through the Docker plugin.** Click Immich in 🧩 Plugins.
+
+It follows Immich's own install:
+- **The files:** its `docker-compose.yml` and `example.env` **from its latest release**, not from `main`, which may
+  not match a release.
+- **The settings (`.env`):**
+  - your photo folder;
+  - the database on a **local disk** (a network share is refused, since Immich doesn't support that);
+  - a random database password of letters and digits, as Immich asks;
+  - your time zone;
+  - the **exact version pinned**, so updates happen when you choose, and a backup always knows which version made it.
+- **How it's made:** with the Docker plugin's own "new stack" (`.env` readable by you only), then started. The first
+  start downloads Immich, which takes a few minutes.
+- **Who can open its web page (port 2283):**
+  - **Phones and computers on your network:** Immich's default.
+  - **Only this computer:** the port is bound to 127.0.0.1. Docker opens its ports itself, past this computer's
+    firewall, so this is what really keeps it off the network.
+- **The Docker page connects first,** in the background. If Docker isn't usable here, nothing is written.
+- **Refused:** a database folder that already holds data, and an existing "immich" stack.
+- **Immich's hardware-acceleration files** come along too, for when you turn that on.
+- **Afterwards:** 📸 Protect it now, which backs up its database and photos together.
+
+It needs the Docker plugin on. Not checked against a full Immich start here; the pieces are tested against Immich's
+real current `example.env` and release layout.
+
 ### 2026.12.10.179
 
 **Clicking a plugin in 🧩 Plugins now gives that plugin's own actions** (your report: it didn't offer to install it).

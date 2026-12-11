@@ -174,8 +174,195 @@ def _protect_found(app, im):
     app._firstrun_guide(preset=backup_preset(BM, im))
 
 
+# ---------------- 🚀 set up a new Immich (through the Docker plugin) ----------------
+# Immich's own install (docs.immich.app › Install › Docker Compose): its docker-compose.yml and example.env FROM THE
+# RELEASE (the file on main may not match a release), .env with UPLOAD_LOCATION, DB_DATA_LOCATION (a local disk — not a
+# network share) and DB_PASSWORD (letters and digits only), then `docker compose up -d`; the web page is on port 2283.
+RELEASES = "https://api.github.com/repos/immich-app/immich/releases/latest"
+RELEASE_FILE = "https://github.com/immich-app/immich/releases/download/{tag}/{name}"
+
+
+HWACCEL = ("hwaccel.transcoding.yml", "hwaccel.ml.yml")   # (the compose file names them when you turn them on)
+
+
+def latest_release(bm) -> tuple[str, str, str, dict]:
+    """(tag, docker-compose.yml, example.env, {hardware-acceleration file: text}) of Immich's latest release."""
+    import json
+    tag = json.loads(bm._http_get(RELEASES, timeout=20).decode())["tag_name"]
+    get = lambda n: bm._http_get(RELEASE_FILE.format(tag=tag, name=n), timeout=30).decode()  # noqa: E731
+    extra = {}
+    for n in HWACCEL:
+        try:
+            extra[n] = get(n)
+        except Exception:  # noqa: BLE001 — optional: only needed if you turn acceleration on later
+            pass
+    return tag, get("docker-compose.yml"), get("example.env"), extra
+
+
+def local_only(compose: str) -> str:
+    """Immich's web port for this computer only (127.0.0.1) — Docker publishes ports past the firewall, so this is
+    the way to keep it off the network."""
+    import re
+    return re.sub(r"(['\"]?)(?<![\d.:])2283:2283\1", r"\g<1>127.0.0.1:2283:2283\1", compose)
+
+
+def make_env(example: str, tag: str, upload: str, db_data: str, tz: str) -> str:
+    """Immich's example.env with your folders, a random database password (letters and digits, as Immich asks), your
+    time zone, and the exact version pinned (updates happen when you choose; a backup always knows its version)."""
+    import re
+    import secrets
+    import string
+    pw = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(32))
+    vals = {"UPLOAD_LOCATION": upload, "DB_DATA_LOCATION": db_data, "DB_PASSWORD": pw, "IMMICH_VERSION": tag,
+            "TZ": tz}
+    out, seen = [], set()
+    for line in example.splitlines():
+        m = re.match(r"^\s*#?\s*([A-Z_]+)=", line)
+        if m and m.group(1) in vals and m.group(1) not in seen:
+            seen.add(m.group(1))
+            out.append(f"{m.group(1)}={vals[m.group(1)]}")
+        else:
+            out.append(line)
+    out += [f"{k}={v}" for k, v in vals.items() if k not in seen]
+    return "\n".join(out) + "\n"
+
+
+def _network_fs(bm, path: str) -> str:
+    """The file system type of the folder (or its nearest existing parent) when it's a network share, else ''."""
+    import os
+    p = os.path.abspath(path)
+    while p != "/" and not os.path.exists(p):
+        p = os.path.dirname(p)
+    rc, out = bm._run_quiet(["findmnt", "-n", "-o", "FSTYPE", "--target", p], timeout=10)
+    t = out.strip().lower() if rc == 0 else ""
+    return t if t.startswith(("nfs", "cifs", "smb", "fuse.sshfs", "fuse.rclone", "9p", "ceph", "glusterfs", "davfs",
+                              "fuse.davfs", "fuse.s3fs", "fuse.glusterfs")) else ""
+
+
+def _deploy(app):
+    import os
+    bm = BM
+    cc = (getattr(app, "loaded_modules", {}) or {}).get("container_common")
+    if not bm.shutil.which("docker") or "docker" not in (app.state.get("plugins_enabled") or []) or not cc:
+        app._result("🚀 Set up Immich", False, "This uses the Docker plugin: turn it on in 🧩 Plugins (click Docker › "
+                    "Install / Turn it on), open its page once, then come back here.")
+        return
+    if find_immich(BM):
+        app._result("🚀 Set up Immich", False, "Immich already runs here — use 📸 Protect my Immich to back it up.")
+        return
+    home = str(bm.Path.home())
+    try:
+        tz = os.path.realpath("/etc/localtime").split("zoneinfo/", 1)[1]
+    except (IndexError, OSError):
+        tz = "UTC"
+    fields = [
+        {"kind": "note", "value": "Immich's own setup (its compose file and settings from its latest release), made "
+                                  "through the Docker plugin. Nothing is downloaded or started until you press "
+                                  "Set it up."},
+        {"kind": "input", "browse": "folder", "id": "dir", "label": "Immich's folder (its compose file and .env):",
+         "value": os.path.join(home, "immich-app")},
+        {"kind": "input", "browse": "folder", "id": "upload", "label": "Where your photos and videos go:",
+         "value": os.path.join(home, "immich-app", "library")},
+        {"kind": "input", "browse": "folder", "id": "db", "label": "Where its database goes (a LOCAL disk — not a "
+                                                                   "network share):",
+         "value": os.path.join(home, "immich-app", "postgres")},
+        {"kind": "input", "id": "tz", "label": "Time zone:", "value": tz},
+        {"kind": "select", "id": "reach", "label": "Who can open Immich's web page (port 2283)?", "value": "network",
+         "options": [("Phones and computers on my network (Immich's default)", "network"),
+                     ("Only this computer (reach it from elsewhere through SSH or WireGuard)", "local")]},
+        {"kind": "note", "value": "[dim]Docker opens its port itself, past this computer's firewall: \"only this "
+                                  "computer\" binds it to 127.0.0.1 in the compose file — that's what keeps it off "
+                                  "the network.[/dim]"},
+    ]
+
+    def validate(v):
+        for k in ("dir", "upload", "db"):
+            pth = os.path.expanduser(v[k].strip())
+            if not pth.startswith("/"):
+                return "Use full paths (or 📂 Browse)."
+            if any(c in pth for c in "$#\"'"):
+                return "Paths for Immich can't have $ # or quotes in them."
+        for k, what in (("dir", "Immich"), ("db", "its database")):
+            d = os.path.expanduser(v[k].strip())
+            if os.path.isdir(d) and os.listdir(d):
+                return f"{d} isn't empty — choose a new folder for {what}."
+        known = getattr(getattr(cc, "_pages", {}).get("view-docker"), "_known", lambda: {})()
+        if "immich" in (known or {}):
+            return "A Docker stack called immich is known already (maybe stopped) — Docker page: start or remove it."
+        net = _network_fs(bm, os.path.expanduser(v["db"].strip()))
+        if net:
+            return f"The database folder is on a network share ({net}) — Immich doesn't support that: use a local disk."
+        return None
+
+    def go(v):
+        if not v:
+            return
+        app.set_status("🚀 Fetching Immich's latest release (its compose file and settings)…")
+        app.run_worker(lambda: _fetch_then_create(app, cc, v), thread=True, exclusive=True, group="plugin-immich")
+    app.push_screen(bm.FormModal("🚀 Set up Immich", fields, "Set it up", "success", validate), go)
+
+
+def _fetch_then_create(app, cc, v):
+    import os
+    try:
+        tag, compose, example, extra = latest_release(BM)
+    except Exception as e:  # noqa: BLE001
+        app.call_from_thread(app._result, "🚀 Set up Immich", False, f"Couldn't fetch Immich's release files: {e}")
+        return
+    if v.get("reach") == "local":
+        compose = local_only(compose)
+    # (the Docker page finds docker / its compose — and asks for sudo if docker needs it — before anything is written:
+    # a page not opened yet this session hasn't looked)
+    page = getattr(cc, "_pages", {}).get("view-docker")
+    if page is not None and not getattr(page, "ready", True):
+        try:
+            page.ready = page.eng.detect(app)
+        except Exception:  # noqa: BLE001
+            page.ready = False
+    if page is not None and not page.ready:
+        app.call_from_thread(app._result, "🚀 Set up Immich", False, "Docker isn't usable here yet (not installed, not "
+                             "running, or docker compose missing) — open the Docker page: it says what's needed. "
+                             "Nothing was written.")
+        return
+    env = make_env(example, tag, os.path.expanduser(v["upload"].strip()), os.path.expanduser(v["db"].strip()),
+                   v["tz"].strip() or "UTC")
+    app.call_from_thread(_create, app, cc, v, tag, compose, env, extra)
+
+
+def _create(app, cc, v, tag, compose, env, extra=None):
+    import os
+    folder = os.path.expanduser(v["dir"].strip())
+    for k in ("upload", "db"):
+        try:
+            os.makedirs(os.path.expanduser(v[k].strip()), exist_ok=True)
+        except OSError as e:
+            app._result("🚀 Set up Immich", False, f"Couldn't make {v[k]}: {e.strerror}")
+            return
+    page = getattr(cc, "_pages", {}).get("view-docker")
+    if page is None:
+        app._switch_to_view("view-docker")
+        page = getattr(cc, "_pages", {}).get("view-docker")
+    if page is None:
+        app._result("🚀 Set up Immich", False, "Open the Docker page once, then try again.")
+        return
+    BM.log_activity("Immich", f"setting up Immich {tag} in {folder} (photos in {v['upload']})")
+    page._create_stack("immich", folder, compose, env, True)   # (writes them, .env readable by you only; ▶ up)
+    for name, text in (extra or {}).items():   # (hardware acceleration: there when you turn it on, as Immich says)
+        try:
+            with open(os.path.join(folder, name), "w", encoding="utf-8") as fh:
+                fh.write(text)
+        except OSError:
+            pass
+    app._menu_fns(f"🚀 Immich {tag} is starting (the first start downloads it — a few minutes)", [
+        ("📸 Protect it now — its database and photos, backed up together (when it's up)", lambda: _protect(app)),
+        ("🌐 Where to open it: http://" + ("127.0.0.1" if v.get("reach") == "local" else "<this computer>") +
+         ":2283 — the first visit makes the admin account", lambda: None),
+        ("Later (🧩 Plugins › Immich › 📸 Protect my Immich)", lambda: None)])
+
+
 def actions(app) -> list:
     return [("📸 Protect my Immich — its database and photos, backed up together", lambda: _protect(app)),
+            ("🚀 Set up a new Immich here (through the Docker plugin)", lambda: _deploy(app)),
             ("♻️ How to put Immich back from a backup", lambda: app._show_text("♻️ Putting Immich back",
                                                                                  restore_text(find_immich(BM)))),
             ("❓ What gets backed up, and why", lambda: app._show_text("📸 Immich", __doc__))]

@@ -7983,7 +7983,7 @@ def _official_immich_checks(monkeypatch, tmp_path, json):
     assert str(compose / "docker-compose.override.yml") in pre["sources"] and im["cli"] == "podman"
     assert "immich_postgres" in im_mod.restore_text(im) and "search_path" in im_mod.restore_text(im)
     assert pre["pre_steps"][0]["type"] == "postgres" and pre["pre_steps"][0]["container"] == "immich_postgres"
-    assert len(im_mod.actions(object())) == 3
+    assert len(im_mod.actions(object())) == 4
     rows_d = im_mod.doctor_rows({"restic_jobs": [], "backup_jobs": []})
     assert rows_d and "Immich" in rows_d[0]["job"]
     assert im_mod.doctor_rows({"restic_jobs": [{"pre_steps": pre["pre_steps"]}], "backup_jobs": []}) == []
@@ -7996,6 +7996,7 @@ def _official_immich_checks(monkeypatch, tmp_path, json):
     assert BM.official_plugin_state({}, "immich") == "outdated"
     assert BM.load_official_plugin({}, "immich")[0] is False and "official:immich" not in BM.LOCAL_PLUGINS
     BM.LOCAL_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
+    BM.LOCAL_PLUGINS_DIR.chmod(0o700)
     mine = BM.LOCAL_PLUGINS_DIR / "immich.py"
     mine.write_text('PLUGIN = {"title": "my own immich"}\n')
     mine.chmod(0o600)
@@ -8176,3 +8177,51 @@ async def test_plugin_row_menu_has_that_plugins_actions(bm):
         assert any("Turn it off" in x for x in labels) and any("📂 Open" in x for x in labels), labels
         for gone in ("btn-mod-install", "btn-mod-disable", "btn-mod-remove"):   # (no row buttons in ≡ Actions)
             assert not app.query(f"#{gone}")
+
+
+def test_immich_deploy_pieces(monkeypatch, tmp_path):
+    """🚀 Set up a new Immich (2026.12.10.180): Immich's release files (compose + example.env, from the release — not
+    main), .env with your folders, a random letters-and-digits database password, the time zone, the exact version
+    pinned; created through the Docker plugin's own "new stack" (which writes .env readable by you only and starts it)."""
+    import json
+    import types
+    mod = types.ModuleType("p")
+    mod.bm = BM
+    exec((BM.Path(__file__).resolve().parents[1] / "modules" / "plugin_immich.py").read_text(), mod.__dict__)
+    example = ("UPLOAD_LOCATION=./library\nDB_DATA_LOCATION=./postgres\n# TZ=Etc/UTC\nIMMICH_VERSION=v3\n"
+               "DB_PASSWORD=postgres\nDB_USERNAME=postgres\nDB_DATABASE_NAME=immich\n")
+    env = mod.make_env(example, "v3.1.4", "/srv/photos", "/srv/pg", "Europe/Berlin")
+    vals = dict(line.split("=", 1) for line in env.splitlines() if "=" in line and not line.startswith("#"))
+    assert vals["UPLOAD_LOCATION"] == "/srv/photos" and vals["DB_DATA_LOCATION"] == "/srv/pg"
+    assert vals["IMMICH_VERSION"] == "v3.1.4" and vals["TZ"] == "Europe/Berlin"
+    assert vals["DB_PASSWORD"] != "postgres" and len(vals["DB_PASSWORD"]) == 32 and vals["DB_PASSWORD"].isalnum()
+    urls = []
+    monkeypatch.setattr(BM, "_http_get", lambda url, **k: (urls.append(url), json.dumps({"tag_name": "v3.1.4"}).encode()
+                                                           if "api.github.com" in url else b"x: 1\n")[1])
+    tag, compose, ex, extra = mod.latest_release(BM)
+    assert tag == "v3.1.4" and all("/releases/download/v3.1.4/" in u for u in urls[1:])   # (the release's files)
+    assert set(extra) == {"hwaccel.transcoding.yml", "hwaccel.ml.yml"}
+    # "only this computer": the port bound to 127.0.0.1 (Docker publishes ports past the firewall) — never twice
+    assert mod.local_only("    ports:\n      - '2283:2283'\n") == "    ports:\n      - '127.0.0.1:2283:2283'\n"
+    assert mod.local_only("- 127.0.0.1:2283:2283") == "- 127.0.0.1:2283:2283"
+    made = []
+    page = types.SimpleNamespace(_create_stack=lambda *a: made.append(a))
+    cc = types.SimpleNamespace(_pages={"view-docker": page})
+    shown = []
+    app = types.SimpleNamespace(_result=lambda *a: shown.append(a), _menu_fns=lambda t, i: shown.append(t),
+                                _switch_to_view=lambda v: None, _run_terminal_steps=lambda *a: True, state={})
+    v = {"dir": str(tmp_path / "immich-app"), "upload": str(tmp_path / "lib"), "db": str(tmp_path / "pg"),
+         "tz": "UTC", "fw": False}
+    page.ready = True
+    mod._create(app, cc, v, "v3.1.4", "services: {}\n", "DB_PASSWORD=x\n", {"hwaccel.ml.yml": "x: 1\n"})
+    assert made and made[0][0] == "immich" and made[0][1] == v["dir"] and made[0][4] is True
+    # a Docker page not connected yet connects first (in the background) — or nothing is written
+    page2 = types.SimpleNamespace(ready=False, eng=types.SimpleNamespace(detect=lambda a: False),
+                                  _create_stack=lambda *a: made.append(("SHOULD NOT", a)))
+    monkeypatch.setattr(mod, "latest_release", lambda bm: ("v3.1.4", "services: {}\n", example, {}))
+    calls = []
+    app2 = types.SimpleNamespace(_result=lambda *a: None, call_from_thread=lambda fn, *a: calls.append((fn, a)))
+    mod._fetch_then_create(app2, types.SimpleNamespace(_pages={"view-docker": page2}), dict(v, reach="network"))
+    assert len(calls) == 1 and calls[0][0] is app2._result and "Nothing was written" in str(calls[0][1])
+    assert not any(m[0] == "SHOULD NOT" for m in made if isinstance(m[0], str))
+    assert (tmp_path / "lib").is_dir() and (tmp_path / "pg").is_dir()

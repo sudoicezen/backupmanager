@@ -7070,3 +7070,39 @@ def test_recommended_and_polish_162(tmp_path, monkeypatch):
     # ZFS scrubs wait, and an already running one isn't a failure; new pools stay readable by OpenZFS 2.1
     base, svc, tmr = BM.scrub_units("zfs", "tank", "tank", "tank")
     assert "scrub -w" in svc and "scrub in progress" in svc
+
+
+def test_app_polish_163(tmp_path, monkeypatch):
+    """App-only polish after the research (2026.12.10.163)."""
+    conf = tmp_path / "rclone.conf"
+    conf.write_text("[gd]\ntype = drive\n\n[bb]\ntype = b2\naccount = x\n\n[od]\ntype = onedrive\n")
+    monkeypatch.setattr(BM, "rclone_config_path", lambda: conf)
+    st = {"syncs": [{"id": "s", "source": "/a", "dest": "gd:x", "trigger": "cron-user"},
+                    {"id": "t", "source": "/a", "dest": "bb:bucket/x", "trigger": "manual"}]}
+    rows = BM.doctor_rclone_rows(st)
+    assert any("shared Google app" in r["problem"] for r in rows) and any("Lifecycle" in r["fix"] for r in rows)
+    conf.write_text("# Encrypted rclone configuration File\n\nRCLONE_ENCRYPT_V0:\nabc\n")
+    assert any("encrypted" in r["problem"] for r in BM.doctor_rclone_rows(st))
+    # hints for a failed run
+    assert "reconnect" in BM.failure_hint("Failed to refresh token: invalid_grant")
+    assert "encrypted" in BM.failure_hint("unable to decrypt configuration and not allowed to ask for password - set RCLONE_CONFIG_PASS")
+    assert "encrypted" in BM.failure_hint("Couldn't decrypt configuration, most likely wrong password.")
+    assert BM.failure_hint("INFO : moving https-share/a.txt to https-share/b.txt") is None
+    # (review) a remote used through an encrypted one counts; names compared whole; a manual local job alone: no warning
+    conf.write_text("[d]\ntype = drive\n\n[gd]\ntype = drive\nclient_id = mine\n\n[sec]\ntype = crypt\nremote = d:enc\n")
+    rows = BM.doctor_rclone_rows({"syncs": [{"id": "s", "source": "/a", "dest": "sec:x", "trigger": "manual"},
+                                            {"id": "u", "source": "/a", "dest": "gd:y", "trigger": "manual"}]})
+    assert [r["job"] for r in rows] == ["remote d:"]
+    conf.write_text("# Encrypted rclone configuration File\n")
+    assert BM.doctor_rclone_rows({"restic_jobs": [{"name": "l", "repo": "/srv/r", "sources": ["/a"]}]}) == []
+    assert BM.doctor_rclone_rows({"syncs": [{"id": "r", "source": "/a", "dest": "gd:y", "trigger": "realtime"}]})
+    # crypt over OneDrive: names that fit
+    put = {}
+    monkeypatch.setattr(BM, "rclone_conf_put", lambda name, vals, rtype="": put.update(vals) or (True, ""))
+    monkeypatch.setattr(BM, "fh_keep", lambda *a, **k: None)
+    monkeypatch.setattr(BM, "remote_type", lambda n: {"od": "onedrive"}.get(n, "local"))
+    BM.create_crypt_remote("sec", "od:backup", "pw", "")
+    assert put.get("filename_encoding") == ("base32768", False)
+    put.clear()
+    BM.create_crypt_remote("sec2", "/srv/x", "pw", "")
+    assert "filename_encoding" not in put

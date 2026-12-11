@@ -246,6 +246,12 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
         bus = f"/run/user/{os.getuid()}/bus"
         if not env.get("DBUS_SESSION_BUS_ADDRESS") and os.path.exists(bus):
             env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+        elif not env.get("DBUS_SESSION_BUS_ADDRESS"):
+            # (a system without systemd's per-user bus — the session started its own: read from one of your
+            # desktop's programs)
+            found = _session_bus_from_procs()
+            if found:
+                env["DBUS_SESSION_BUS_ADDRESS"] = found
         try:
             r = subprocess.run(["notify-send", "-a", "backupmanager", "-u", "normal" if ok else "critical",
                                 "-i", "dialog-information" if ok else "dialog-warning", "--", tagged[:200], text[:600]],
@@ -257,6 +263,30 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
         except (OSError, subprocess.TimeoutExpired) as e:
             errors.append(f"desktop: {e}")
     return errors
+
+
+def _session_bus_from_procs() -> str:
+    """Your desktop session's message bus address, read from one of your own running programs (only yours are
+    readable)."""
+    uid = os.getuid()
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return ""
+    for pid in sorted(pids, key=int, reverse=True):   # (the newest first: an old tmux / ssh may hold a dead one)
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+            with open(f"/proc/{pid}/environ", "rb") as fh:
+                for kv in fh.read().split(b"\0"):
+                    if kv.startswith(b"DBUS_SESSION_BUS_ADDRESS="):
+                        addr = kv.split(b"=", 1)[1].decode("utf-8", "replace")
+                        path = addr.split("unix:path=", 1)[1].split(",", 1)[0] if "unix:path=" in addr else ""
+                        if not path or os.path.exists(path):
+                            return addr
+        except OSError:
+            continue
+    return ""
 
 
 def outbox_dir() -> Path:

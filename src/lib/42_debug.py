@@ -1028,6 +1028,75 @@ def _any_dest_on(kind: str, job: dict) -> bool:
     return any(not d.get("disabled") for d in (br_dests(job) if kind == "backrest" else restic_repos(job)))
 
 
+def doctor_rclone_rows(state: dict) -> list[dict]:
+    """rclone settings known to break scheduled jobs or cost money later (read from your rclone.conf; nothing secret
+    is shown)."""
+    import configparser
+    rows: list[dict] = []
+    b2 = sorted({r["repo"] for k in ("restic_jobs", "backup_jobs") for j in state.get(k, []) for r in restic_repos(j)
+                 if str(r["repo"]).startswith("b2:")})
+    if b2:      # (restic's own B2 connection: the same bucket rule applies)
+        rows.append({"sev": "ℹ️", "job": b2[0], "kind": "all", "ref": {}, "action": "",
+                     "problem": "Backblaze B2 keeps every deleted file as an old version, and bills it, unless the bucket "
+                                "says otherwise — removing old backups then frees nothing",
+                     "fix": "In Backblaze's bucket settings set Lifecycle to 'Keep only the last version' (unless you "
+                            "keep old versions on purpose, for ransomware protection)"})
+    try:
+        text = Path(rclone_config_path()).read_text(errors="replace")
+    except OSError:
+        return rows
+    def rname(loc: str) -> str:   # the remote a place is on ("" = a folder here)
+        loc = str(loc or "").strip()
+        if loc.startswith("rclone:"):
+            loc = loc[7:]
+        return loc.split(":", 1)[0] if ":" in loc and not loc.startswith("/") else ""
+    repos = [r["repo"] for k in ("restic_jobs", "backup_jobs") for j in state.get(k, []) for r in restic_repos(j)]
+    # (what runs without you there: syncs on a schedule or real-time, and backups to an rclone remote)
+    unattended = [j for j in state.get("syncs", []) if j.get("trigger", "manual") != "manual" and
+                  any(rname(x) for x in [j.get("source", "")] + sync_dests(j))] + \
+                 [r for r in repos if str(r).startswith("rclone:")]
+    if text.lstrip().startswith("# Encrypted rclone configuration"):
+        if unattended:
+            rows.append({"sev": "⚠️", "job": "rclone settings", "kind": "all", "ref": {}, "action": "",
+                         "problem": "your rclone settings are encrypted — a scheduled job can't type the password, so "
+                                    "every job that uses a cloud remote fails when it runs on its own",
+                         "fix": "Remove the encryption (rclone config › s › remove password), or run those jobs by hand"})
+        return rows
+    cp = configparser.RawConfigParser(strict=False)
+    try:
+        cp.read_string(text)
+    except configparser.Error:
+        return rows
+    used = {rname(x) for j in state.get("syncs", []) for x in [j.get("source", "")] + sync_dests(j)} | \
+        {rname(r) for r in repos}
+    used.discard("")
+    for _ in range(4):   # (an encrypted / alias / union remote: the remote it stores into is used too)
+        more = {rname(cp.get(n, "remote", fallback="")) for n in used if cp.has_section(n)} | \
+               {rname(u) for n in used if cp.has_section(n) for u in cp.get(n, "upstreams", fallback="").split()}
+        more.discard("")
+        if more <= used:
+            break
+        used |= more
+    for name in cp.sections():
+        typ = cp.get(name, "type", fallback="")
+        if name not in used:
+            continue
+        if typ == "drive" and not cp.get(name, "client_id", fallback="").strip():
+            rows.append({"sev": "ℹ️", "job": f"remote {name}:", "kind": "all", "ref": {}, "action": "",
+                         "problem": "uses rclone's shared Google app, which Google limits and rclone is retiring — "
+                                    "jobs may slow down or stop logging in",
+                         "fix": "Make your own Google client ID (rclone.org/drive › Making your own client_id), then "
+                                "rclone config update " + name + " client_id … client_secret …, and publish the app "
+                                "(an app left in 'testing' logs out every 7 days)"})
+        if typ == "b2":
+            rows.append({"sev": "ℹ️", "job": f"remote {name}:", "kind": "all", "ref": {}, "action": "",
+                         "problem": "Backblaze B2 keeps every deleted or replaced file as an old version, and bills it, "
+                                    "unless the bucket says otherwise — removing old backups then frees nothing",
+                         "fix": "In Backblaze's bucket settings set Lifecycle to 'Keep only the last version' (unless "
+                                "you keep old versions on purpose, for ransomware protection)"})
+    return rows
+
+
 def doctor_checks(state: dict) -> list[dict]:
     """Is everything still consistent? One item per problem: {sev, job, problem, fix, kind, job_ref, action}."""
     out: list[dict] = []
@@ -1204,6 +1273,7 @@ def doctor_checks(state: dict) -> list[dict]:
             add("ℹ️", "borg", j, f"the key of {', '.join(missing)} has no copy outside the repository — if that part "
                 "of the repository is damaged, the backups can't be opened even with the right password",
                 "Enter on the job › ⚙ Settings › 🔑 Password & keys › 📤 Export the repository key", "")
+    out.extend(doctor_rclone_rows(state))
     if user_timed and shutil.which("loginctl") and not linger_enabled():
         # (a schedule that runs as you lives in your login: logged out of every session, it doesn't run — and a run
         # that's going is stopped)

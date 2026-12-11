@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.162"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.163"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -16201,7 +16201,7 @@ MODULE_INDEX: dict[str, dict] = {
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "08ce6d659224e45b0c916f466fde6e7e901945102c5ff483f253803c9564a755", "requires": [],
+                  "sha256": "d0772b444207103789eb23a4bd050d42002b1226ab4c762218a7ed6a3cf30ca7", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
@@ -16213,7 +16213,7 @@ MODULE_INDEX: dict[str, dict] = {
                           "every change saves the current rules first, and over SSH undoes itself after "
                           "3 minutes unless you keep it. Rules you've already set keep working without it."},
     "sharing": {"title": "Sharing", "file": "sharing.py",
-                "sha256": "e3d40ec769be4086ac2201da97bff70d2f4dba91daa0f0db371a78498c9f554e", "requires": [],
+                "sha256": "f50bb0eb49fd901e902fc593fa443565e17302394a9cb1b0454b42bbe20a819d", "requires": [],
                 "view": "", "kind": "namespace", "plugins": ["shares"],
                 "about": "Share folders from this computer with Windows, macOS and Linux (Samba) or other Linux "
                          "machines (NFS) — with the firewall and SELinux steps shown first. Shares you've already "
@@ -20663,6 +20663,12 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
         bus = f"/run/user/{os.getuid()}/bus"
         if not env.get("DBUS_SESSION_BUS_ADDRESS") and os.path.exists(bus):
             env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+        elif not env.get("DBUS_SESSION_BUS_ADDRESS"):
+            # (a system without systemd's per-user bus — the session started its own: read from one of your
+            # desktop's programs)
+            found = _session_bus_from_procs()
+            if found:
+                env["DBUS_SESSION_BUS_ADDRESS"] = found
         try:
             r = subprocess.run(["notify-send", "-a", "backupmanager", "-u", "normal" if ok else "critical",
                                 "-i", "dialog-information" if ok else "dialog-warning", "--", tagged[:200], text[:600]],
@@ -20674,6 +20680,30 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
         except (OSError, subprocess.TimeoutExpired) as e:
             errors.append(f"desktop: {e}")
     return errors
+
+
+def _session_bus_from_procs() -> str:
+    """Your desktop session's message bus address, read from one of your own running programs (only yours are
+    readable)."""
+    uid = os.getuid()
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return ""
+    for pid in sorted(pids, key=int, reverse=True):   # (the newest first: an old tmux / ssh may hold a dead one)
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+            with open(f"/proc/{pid}/environ", "rb") as fh:
+                for kv in fh.read().split(b"\0"):
+                    if kv.startswith(b"DBUS_SESSION_BUS_ADDRESS="):
+                        addr = kv.split(b"=", 1)[1].decode("utf-8", "replace")
+                        path = addr.split("unix:path=", 1)[1].split(",", 1)[0] if "unix:path=" in addr else ""
+                        if not path or os.path.exists(path):
+                            return addr
+        except OSError:
+            continue
+    return ""
 
 
 def outbox_dir() -> Path:
@@ -26524,6 +26554,12 @@ def create_crypt_remote(name: str, target: str, pw: str, pw2: str) -> tuple[bool
             "directory_name_encryption": ("true", False), "password": (pw, True)}
     if pw2:
         vals["password2"] = (pw2, True)
+    # (encrypted names are longer than the real ones: storage that limits names by characters (OneDrive, Dropbox)
+    # fits about twice as long a name with rclone's base32768 spelling — rclone's own advice for those; a new
+    # remote only: an existing one's names were written the other way)
+    under = target.split(":", 1)[0] if ":" in target and not target.startswith("/") else ""
+    if under and remote_type(under) in ("onedrive", "dropbox"):
+        vals["filename_encoding"] = ("base32768", False)
     return rclone_conf_put(name, vals, rtype="crypt")
 
 
@@ -27400,12 +27436,21 @@ FAILURE_HINTS = [
      "A .sync safety marker is missing or different — a drive not plugged in, or a new folder. If the folder is "
      "right: Enter on the job → 🧷 .sync Markers → create it."),
     (r"is a link \(to", "A source folder is a link — open the job (✏️ Edit) and Save: it switches to the real folder."),
+    (r"set RCLONE_CONFIG_PASS|unable to decrypt configuration|couldn.t decrypt configuration",
+     "The rclone settings are encrypted and a scheduled run can't type the password. Remove the encryption "
+     "(rclone config › s) or run this job by hand."),
     (r"wrong password|no key found|incorrect passphrase|password is incorrect",
      "The password doesn't open this repository — Enter on the job → 🔑 Password & keys."),
     (r"already locked|repository is locked",
      "Another run (or one that was cut off) holds a lock — wait a minute and run it again, or Enter on the job → "
      "🛠 Upkeep → 🔓 Unlock."),
     (r"no space left|quota exceeded|disk full", "The destination is full — free space there, or keep fewer snapshots."),
+    (r"invalid_grant|refresh token.*(expired|invalid)|AADSTS70008|AADSTS700082",
+     "The cloud login ran out (unused for a long time, or the app's access was withdrawn) — reconnect it in a terminal: "
+     "rclone config reconnect REMOTE: (a Google app in 'testing' mode needs that every 7 days: publish it)."),
+    (r"allow-https-downgrade",
+     "The server redirects from https to plain http, which rclone 1.76+ refuses — fix the server's address (use its "
+     "https address) or its proxy settings."),
     (r"login rejected|\b(401|403)\b|unauthori|token.*(expired|revoked)",
      "The cloud login was refused — reconnect the remote: ☁️ Sync & Cloud › Rclone: Remotes → Enter on it."),
     (r"no route to host|connection refused|timed out|could not resolve|network is unreachable|can.t reach",
@@ -31756,6 +31801,75 @@ def _any_dest_on(kind: str, job: dict) -> bool:
     return any(not d.get("disabled") for d in (br_dests(job) if kind == "backrest" else restic_repos(job)))
 
 
+def doctor_rclone_rows(state: dict) -> list[dict]:
+    """rclone settings known to break scheduled jobs or cost money later (read from your rclone.conf; nothing secret
+    is shown)."""
+    import configparser
+    rows: list[dict] = []
+    b2 = sorted({r["repo"] for k in ("restic_jobs", "backup_jobs") for j in state.get(k, []) for r in restic_repos(j)
+                 if str(r["repo"]).startswith("b2:")})
+    if b2:      # (restic's own B2 connection: the same bucket rule applies)
+        rows.append({"sev": "ℹ️", "job": b2[0], "kind": "all", "ref": {}, "action": "",
+                     "problem": "Backblaze B2 keeps every deleted file as an old version, and bills it, unless the bucket "
+                                "says otherwise — removing old backups then frees nothing",
+                     "fix": "In Backblaze's bucket settings set Lifecycle to 'Keep only the last version' (unless you "
+                            "keep old versions on purpose, for ransomware protection)"})
+    try:
+        text = Path(rclone_config_path()).read_text(errors="replace")
+    except OSError:
+        return rows
+    def rname(loc: str) -> str:   # the remote a place is on ("" = a folder here)
+        loc = str(loc or "").strip()
+        if loc.startswith("rclone:"):
+            loc = loc[7:]
+        return loc.split(":", 1)[0] if ":" in loc and not loc.startswith("/") else ""
+    repos = [r["repo"] for k in ("restic_jobs", "backup_jobs") for j in state.get(k, []) for r in restic_repos(j)]
+    # (what runs without you there: syncs on a schedule or real-time, and backups to an rclone remote)
+    unattended = [j for j in state.get("syncs", []) if j.get("trigger", "manual") != "manual" and
+                  any(rname(x) for x in [j.get("source", "")] + sync_dests(j))] + \
+                 [r for r in repos if str(r).startswith("rclone:")]
+    if text.lstrip().startswith("# Encrypted rclone configuration"):
+        if unattended:
+            rows.append({"sev": "⚠️", "job": "rclone settings", "kind": "all", "ref": {}, "action": "",
+                         "problem": "your rclone settings are encrypted — a scheduled job can't type the password, so "
+                                    "every job that uses a cloud remote fails when it runs on its own",
+                         "fix": "Remove the encryption (rclone config › s › remove password), or run those jobs by hand"})
+        return rows
+    cp = configparser.RawConfigParser(strict=False)
+    try:
+        cp.read_string(text)
+    except configparser.Error:
+        return rows
+    used = {rname(x) for j in state.get("syncs", []) for x in [j.get("source", "")] + sync_dests(j)} | \
+        {rname(r) for r in repos}
+    used.discard("")
+    for _ in range(4):   # (an encrypted / alias / union remote: the remote it stores into is used too)
+        more = {rname(cp.get(n, "remote", fallback="")) for n in used if cp.has_section(n)} | \
+               {rname(u) for n in used if cp.has_section(n) for u in cp.get(n, "upstreams", fallback="").split()}
+        more.discard("")
+        if more <= used:
+            break
+        used |= more
+    for name in cp.sections():
+        typ = cp.get(name, "type", fallback="")
+        if name not in used:
+            continue
+        if typ == "drive" and not cp.get(name, "client_id", fallback="").strip():
+            rows.append({"sev": "ℹ️", "job": f"remote {name}:", "kind": "all", "ref": {}, "action": "",
+                         "problem": "uses rclone's shared Google app, which Google limits and rclone is retiring — "
+                                    "jobs may slow down or stop logging in",
+                         "fix": "Make your own Google client ID (rclone.org/drive › Making your own client_id), then "
+                                "rclone config update " + name + " client_id … client_secret …, and publish the app "
+                                "(an app left in 'testing' logs out every 7 days)"})
+        if typ == "b2":
+            rows.append({"sev": "ℹ️", "job": f"remote {name}:", "kind": "all", "ref": {}, "action": "",
+                         "problem": "Backblaze B2 keeps every deleted or replaced file as an old version, and bills it, "
+                                    "unless the bucket says otherwise — removing old backups then frees nothing",
+                         "fix": "In Backblaze's bucket settings set Lifecycle to 'Keep only the last version' (unless "
+                                "you keep old versions on purpose, for ransomware protection)"})
+    return rows
+
+
 def doctor_checks(state: dict) -> list[dict]:
     """Is everything still consistent? One item per problem: {sev, job, problem, fix, kind, job_ref, action}."""
     out: list[dict] = []
@@ -31932,6 +32046,7 @@ def doctor_checks(state: dict) -> list[dict]:
             add("ℹ️", "borg", j, f"the key of {', '.join(missing)} has no copy outside the repository — if that part "
                 "of the repository is damaged, the backups can't be opened even with the right password",
                 "Enter on the job › ⚙ Settings › 🔑 Password & keys › 📤 Export the repository key", "")
+    out.extend(doctor_rclone_rows(state))
     if user_timed and shutil.which("loginctl") and not linger_enabled():
         # (a schedule that runs as you lives in your login: logged out of every session, it doesn't run — and a run
         # that's going is stopped)

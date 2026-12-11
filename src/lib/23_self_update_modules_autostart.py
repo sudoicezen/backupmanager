@@ -57,7 +57,7 @@ MODULE_INDEX: dict[str, dict] = {
               "about": "Throw-away virtual machines: the practice lab (learn on blank disks and a pretend cloud) and "
                        "the disaster-recovery rehearsal (rebuild your setup from your backups in a sandbox)."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "08ce6d659224e45b0c916f466fde6e7e901945102c5ff483f253803c9564a755", "requires": [],
+                  "sha256": "d0772b444207103789eb23a4bd050d42002b1226ab4c762218a7ed6a3cf30ca7", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
@@ -69,7 +69,7 @@ MODULE_INDEX: dict[str, dict] = {
                           "every change saves the current rules first, and over SSH undoes itself after "
                           "3 minutes unless you keep it. Rules you've already set keep working without it."},
     "sharing": {"title": "Sharing", "file": "sharing.py",
-                "sha256": "e3d40ec769be4086ac2201da97bff70d2f4dba91daa0f0db371a78498c9f554e", "requires": [],
+                "sha256": "f50bb0eb49fd901e902fc593fa443565e17302394a9cb1b0454b42bbe20a819d", "requires": [],
                 "view": "", "kind": "namespace", "plugins": ["shares"],
                 "about": "Share folders from this computer with Windows, macOS and Linux (Samba) or other Linux "
                          "machines (NFS) — with the firewall and SELinux steps shown first. Shares you've already "

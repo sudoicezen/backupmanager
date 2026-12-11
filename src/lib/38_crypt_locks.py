@@ -115,6 +115,12 @@ def create_crypt_remote(name: str, target: str, pw: str, pw2: str) -> tuple[bool
             "directory_name_encryption": ("true", False), "password": (pw, True)}
     if pw2:
         vals["password2"] = (pw2, True)
+    # (encrypted names are longer than the real ones: storage that limits names by characters (OneDrive, Dropbox)
+    # fits about twice as long a name with rclone's base32768 spelling — rclone's own advice for those; a new
+    # remote only: an existing one's names were written the other way)
+    under = target.split(":", 1)[0] if ":" in target and not target.startswith("/") else ""
+    if under and remote_type(under) in ("onedrive", "dropbox"):
+        vals["filename_encoding"] = ("base32768", False)
     return rclone_conf_put(name, vals, rtype="crypt")
 
 

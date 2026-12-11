@@ -650,12 +650,21 @@ FAILURE_HINTS = [
      "A .sync safety marker is missing or different — a drive not plugged in, or a new folder. If the folder is "
      "right: Enter on the job → 🧷 .sync Markers → create it."),
     (r"is a link \(to", "A source folder is a link — open the job (✏️ Edit) and Save: it switches to the real folder."),
+    (r"set RCLONE_CONFIG_PASS|unable to decrypt configuration|couldn.t decrypt configuration",
+     "The rclone settings are encrypted and a scheduled run can't type the password. Remove the encryption "
+     "(rclone config › s) or run this job by hand."),
     (r"wrong password|no key found|incorrect passphrase|password is incorrect",
      "The password doesn't open this repository — Enter on the job → 🔑 Password & keys."),
     (r"already locked|repository is locked",
      "Another run (or one that was cut off) holds a lock — wait a minute and run it again, or Enter on the job → "
      "🛠 Upkeep → 🔓 Unlock."),
     (r"no space left|quota exceeded|disk full", "The destination is full — free space there, or keep fewer snapshots."),
+    (r"invalid_grant|refresh token.*(expired|invalid)|AADSTS70008|AADSTS700082",
+     "The cloud login ran out (unused for a long time, or the app's access was withdrawn) — reconnect it in a terminal: "
+     "rclone config reconnect REMOTE: (a Google app in 'testing' mode needs that every 7 days: publish it)."),
+    (r"allow-https-downgrade",
+     "The server redirects from https to plain http, which rclone 1.76+ refuses — fix the server's address (use its "
+     "https address) or its proxy settings."),
     (r"login rejected|\b(401|403)\b|unauthori|token.*(expired|revoked)",
      "The cloud login was refused — reconnect the remote: ☁️ Sync & Cloud › Rclone: Remotes → Enter on it."),
     (r"no route to host|connection refused|timed out|could not resolve|network is unreachable|can.t reach",

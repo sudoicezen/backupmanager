@@ -4,6 +4,33 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.163
+
+The rest of the research follow-ups: app-only, so no job files to rewrite.
+
+- **Doctor:**
+  - It warns when your rclone settings are encrypted and cloud jobs run without you (on a schedule or in real time).
+    Such a job can't type the password, so it fails.
+  - It notes a Google Drive remote that uses rclone's shared Google app, which Google limits and rclone is retiring.
+  - It notes a B2 bucket that may keep (and bill) every deleted file as an old version.
+  - Both notes also find a remote used through an encrypted remote.
+- **Failed-run hints** now cover:
+  - a cloud login that ran out (`invalid_grant`): reconnect it
+  - encrypted rclone settings
+  - a server that redirects from https to plain http, which rclone 1.76+ refuses
+- **New encrypted remotes on OneDrive or Dropbox** use rclone's shorter spelling for encrypted names, so longer file
+  names fit. Existing remotes are unchanged.
+- **Desktop popups** now also work on systems without systemd's per-user message bus. The address is read from one of
+  your own desktop programs.
+- **WireGuard:** saving a tunnel now warns when:
+  - it sets DNS but no `resolvconf` command is installed, so the tunnel wouldn't come up
+  - the server is given by name while its address is kept outside a full tunnel, since a changing address would cut the
+    tunnel off
+- **Samba:** the guest-share note explains that a mistyped user name logs in as a guest.
+
+**Left out:** a Doctor row for restic snapshots under this computer's old name. Finding them means opening every
+repository, which is too slow for the Doctor. The Integrity check is the place for it if it's wanted.
+
 ### 2026.12.10.162
 
 The follow-ups to last release's research: the recommended ones plus the smaller fixes that touch job scripts. This

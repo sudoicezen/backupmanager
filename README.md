@@ -488,6 +488,33 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.163
+
+The rest of the research follow-ups: app-only, so no job files to rewrite.
+
+- **Doctor:**
+  - It warns when your rclone settings are encrypted and cloud jobs run without you (on a schedule or in real time).
+    Such a job can't type the password, so it fails.
+  - It notes a Google Drive remote that uses rclone's shared Google app, which Google limits and rclone is retiring.
+  - It notes a B2 bucket that may keep (and bill) every deleted file as an old version.
+  - Both notes also find a remote used through an encrypted remote.
+- **Failed-run hints** now cover:
+  - a cloud login that ran out (`invalid_grant`): reconnect it
+  - encrypted rclone settings
+  - a server that redirects from https to plain http, which rclone 1.76+ refuses
+- **New encrypted remotes on OneDrive or Dropbox** use rclone's shorter spelling for encrypted names, so longer file
+  names fit. Existing remotes are unchanged.
+- **Desktop popups** now also work on systems without systemd's per-user message bus. The address is read from one of
+  your own desktop programs.
+- **WireGuard:** saving a tunnel now warns when:
+  - it sets DNS but no `resolvconf` command is installed, so the tunnel wouldn't come up
+  - the server is given by name while its address is kept outside a full tunnel, since a changing address would cut the
+    tunnel off
+- **Samba:** the guest-share note explains that a mistyped user name logs in as a guest.
+
+**Left out:** a Doctor row for restic snapshots under this computer's old name. Finding them means opening every
+repository, which is too slow for the Doctor. The Integrity check is the place for it if it's wanted.
+
 ### 2026.12.10.162
 
 The follow-ups to last release's research: the recommended ones plus the smaller fixes that touch job scripts. This
@@ -711,38 +738,6 @@ files (the changes are in the scripts) — say yes.
   would delete files on Path 2, how many and which, with a typed "I agree".
 - `tools/root-checks.sh` — the checks that need root (ZFS / Btrfs replication and snapshot rotation, with the app's
   own scripts) on throw-away file-backed disks only.
-
-### 2026.12.10.158
-
-**Security fixes and disk tools — from the hard review.** This version asks once more to rewrite your job files
-(two of the fixes are in root's scripts) — say yes.
-
-Security:
-- **A pre-backup command with quotes could partly run a second time, as root, in the wrong folder.** The line that
-  logs it pasted the command into a double-quoted `echo` — so `sh -c "cd /srv/app && rm -rf ./sub/*"` deleted in the
-  script's own folder from the log line alone. It's logged safely now.
-- **A replication host name could run commands as root** (`nas$(…)` was accepted, and root's script was built from
-  it). Host and user names are letters, digits and `. _ - : %` now (IPv6 addresses work) — in the SSH forms, and
-  again before any root script is made, together with every other value root's replication and Backrest scripts
-  are written from (no line breaks or shell characters; names only letters, digits, `. _ -`). One that doesn't pass
-  isn't written — its old script keeps running, and the message says how to set it up again. Container names and
-  step labels in database-dump steps are quoted too.
-- **A shared folder's name could add settings to Samba's config** (a line break in a folder name). Refused now, for
-  NFS too.
-- **Sharing your home folder (or a folder holding `.ssh`, your saved passwords or rclone's config) to anyone** —
-  with "make it readable" — exposed your keys and passwords and made ssh refuse them (SSH backups stopped). Refused
-  for anonymous / everyone; named users are fine.
-
-Disks and VMs:
-
-- **Every disk tool checks the drive again just before it acts**: still the same drive under that name, and still
-  not in use. A USB drive re-plugged while a form was open can get another drive's name (`/dev/sdb`) — before, the
-  action ran on whatever had that name now. Now: "nothing was done", pick it afresh. (The new-pool form too.)
-- **The second disk of a mounted multi-disk Btrfs counted as free** — only one of its disks shows as mounted. The
-  others are treated as in use now (Delete Partition could change one while the filesystem was mounted).
-- **☢ NUKE asks you to type the drive's name**, like Wipe and Format (it already asked for "I agree").
-- **A VM whose disk is layered on a base image** (an external snapshot, a VM made from a cloud image) **was marked ✅
-  even when the base image wasn't in the backup** — a restore wouldn't start it. It's ⚠️ now, naming the image.
 <!-- recent-changes:end -->
 
 ## License

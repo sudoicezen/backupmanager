@@ -511,6 +511,7 @@ def apply_wg_tunnel(t: dict, priv: str = "") -> tuple[bool, str]:
     ok, err = _sudo_install_bytes(wg_render_conf(t).encode(), conf, 0o600)
     if not ok:
         return False, f"Couldn't write {conf}: {err}"
+    notes = "".join("\n⚠️ " + n for n in wg_setup_notes(t))
     if wg_iface_up(t["name"]):
         unit = f"wg-quick@{t['name']}"
         if run_systemctl_system_active(unit):
@@ -519,9 +520,33 @@ def apply_wg_tunnel(t: dict, priv: str = "") -> tuple[bool, str]:
             rc, out = _run_quiet(["sudo", "-n", "sh", "-c", f"wg-quick down {shlex.quote(t['name'])}; "
                                                             f"wg-quick up {shlex.quote(t['name'])}"], timeout=60)
         if rc != 0:
-            return False, f"Saved, but restarting the tunnel failed: {out.strip()[-300:]}"
-        return True, f"Saved and restarted {t['name']}."
-    return True, f"Saved {conf}."
+            return False, f"Saved, but restarting the tunnel failed: {out.strip()[-300:]}{notes}"
+        return True, f"Saved and restarted {t['name']}.{notes}"
+    return True, f"Saved {conf}.{notes}"
+
+
+def wg_setup_notes(t: dict) -> list[str]:
+    """Things known to stop a tunnel from working, said when it's saved."""
+    notes = []
+    if t.get("dns") and t.get("role") != "server" and not shutil.which("resolvconf"):
+        # (wg-quick sets DNS = … through a resolvconf command; without one the tunnel doesn't come up at all)
+        notes.append("This tunnel sets DNS, which wg-quick does through a 'resolvconf' command — none is installed, "
+                     "so the tunnel won't come up. Install one (on systemd-resolved systems: the systemd-resolvconf "
+                     "or openresolv package), or remove the DNS setting.")
+    r = t.get("routing") or {}
+    for pr in t.get("peers") or []:
+        host = str(pr.get("endpoint") or "").rsplit(":", 1)[0].strip("[]")
+        if not host:
+            continue
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            if r.get("mode") == "full" and r.get("exclude"):
+                notes.append(f"The server is named {host}, and its address was looked up once to keep it outside the "
+                             "tunnel. If that name's address changes (a home connection's dynamic address), the tunnel "
+                             "stops working until it's saved again — an IP address there avoids that.")
+            break
+    return notes
 
 
 def wg_restore_tunnel(before: dict, was_up: bool) -> tuple[bool, str]:

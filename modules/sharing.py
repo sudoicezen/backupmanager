@@ -546,7 +546,9 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                 warn += (f"\nYour smb.conf sets 'map to guest = {mtg}', which backupmanager leaves alone; with it, "
                          "visitors without an account may be refused.")
             elif not mtg:
-                text += "\n\n[global] gets 'map to guest = bad user' so visitors without an account become the guest user."
+                text += ("\n\n[global] gets 'map to guest = bad user' so visitors without an account become the guest user. "
+                         "(It also means a mistyped user name logs in as a guest — to guest shares — instead of being "
+                         "refused: if a login to a private share seems to 'work' but shows nothing, check the name.)")
             probs = guest_access_problems(share["path"])
             if probs and not chmod:
                 warn += "\nAnonymous visitors probably can't read it yet: " + "; ".join(probs) + "."

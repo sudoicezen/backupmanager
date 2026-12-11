@@ -7267,3 +7267,41 @@ def test_runs_on_python_310():
             if stack and t.type == tokenize.OP and t.string in "{}":
                 stack[-1][1] += 1 if t.string == "{" else -1
     assert not bad, "f-strings Python 3.10 can't read: " + ", ".join(sorted(set(bad)))
+
+
+
+def test_late_background_result_while_closing():
+    """A background check that reports back while the app is closing (its page and the status bar already being
+    taken down) is dropped instead of crashing the app on its way out (2026.12.10.169: seen in CI as NoMatches for
+    #tu-table, and #status-bar was next). Driven through the real path: a thread's call_from_thread during the
+    real shutdown."""
+    import asyncio
+    rep = {"rows": [], "family": "debian", "pm": "apt", "distro": "x", "checked": 0, "lists_age": None}
+    seen = []
+
+    async def run():
+        app = BM.BackupManagerApp()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await close_popups(app, pilot)
+            app._switch_to_view("view-toolupdates")
+            for _ in range(5):
+                await pilot.pause()
+            t = app.query_one("#tu-table")
+            orig = t._message_loop_exit
+
+            async def late_result():
+                await orig()
+                try:
+                    await asyncio.to_thread(app.call_from_thread, app._tool_checked, dict(rep), False)
+                    seen.append("ok")
+                except Exception as e:  # noqa: BLE001
+                    seen.append(repr(e))
+            t._message_loop_exit = late_result
+        # (and while the app runs normally, results still arrive)
+        app2 = BM.BackupManagerApp()
+        async with app2.run_test(size=(120, 40)) as pilot:
+            await close_popups(app2, pilot)
+            got = await asyncio.to_thread(app2.call_from_thread, lambda: 42)
+            assert got == 42
+    asyncio.run(run())
+    assert seen == ["ok"], seen

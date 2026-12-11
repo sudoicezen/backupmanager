@@ -488,6 +488,15 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.169
+
+**Closing the app while a background check is still running no longer ends in a crash message.**
+- **The problem:** a check's result (Tool Updates, for example) could arrive after its page and the status bar had
+  already been taken down. Updating them then crashed the app on its way out.
+- **Now:** a result like that still runs, so anything it saves is still saved. Only "that's no longer on the screen"
+  is ignored.
+- **How it was found:** CI on Python 3.14 caught it.
+
 ### 2026.12.10.168
 
 **The app still couldn't start on Python 3.10 (Ubuntu 22.04 and its family): fixed for real this time.**
@@ -630,36 +639,6 @@ isn't supported.
   not checked on a real system yet).
 - Sharing a folder installs `semanage` when it's missing. Labels set the fallback way are lost at the next full
   relabel.
-
-### 2026.12.10.164
-
-Two extra options, picked by the owner.
-
-**💾 Back up an encrypted disk's header** (Disks page → Enter on an encrypted disk)
-- The first megabytes of a LUKS disk hold the keys its passwords unlock. If they're damaged (a bad sector, a tool that
-  wrote to the wrong disk), the data can't be opened, even with the right password. A copy brings the disk back.
-- The copy is saved in your settings folder, readable only by you, and filed with your passwords. A config backup
-  carries it only when it includes passwords, so keep those encrypted.
-- With the copy, any password the disk had when it was saved still opens the disk, even after you change it. The
-  dialog says so: after changing a password, save a new copy and delete the old one.
-- The restore kit says how to put a copy back. The Doctor notes an encrypted disk that has no copy.
-- Root writes the copy only into a folder of its own, and the app then copies it out as you. Root never writes into
-  your folder, because a link swapped in there could turn root's write into one on any file.
-
-**🔑 Scheduled jobs with an encrypted rclone config** (Doctor → the "rclone settings" row)
-- Type the password once. It's checked against your rclone settings, then stored in a file only you can read. Jobs
-  that run on their own read it into rclone's environment, never onto a command line. Root's jobs get root's own copy.
-- The trade-off, said in the dialog: anything running as you can read it, the same as an unencrypted config. The
-  encryption still protects copies of the settings that leave this computer.
-- Saving it writes every job's files again, so existing jobs pick it up. Nobody else gets a new rewrite prompt.
-- If the stored password stops working (you changed it), the Doctor shows it in red, and a failed run's hint says to
-  store it again. Removing it removes root's copy too.
-
-**Checked on real tools:**
-- cryptsetup: saving a header copy, a damaged header that no longer opens, and the restore command opening it again,
-  all on a test file.
-- rclone 1.76: an encrypted config opened by the right password, refused with a wrong one, and opened by a job script
-  through the stored file.
 <!-- recent-changes:end -->
 
 ## License

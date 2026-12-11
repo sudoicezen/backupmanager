@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.168"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.169"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -310,6 +310,7 @@ import contextlib
 import errno
 import fnmatch
 import faulthandler
+import functools
 import hashlib
 import html
 import io

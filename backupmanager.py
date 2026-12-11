@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.168"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.169"  # shown in the title bar and by --version; bump on every release
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -310,6 +310,7 @@ import contextlib
 import errno
 import fnmatch
 import faulthandler
+import functools
 import hashlib
 import html
 import io
@@ -34323,6 +34324,25 @@ class BackupManagerApp(App):
         Binding("ctrl+r", "refresh_all", "Refresh", show=False, priority=True),
         Binding("escape", "leave_field", "Leave field", show=False),
     ]
+
+    def call_from_thread(self, callback, *args, **kwargs):  # type: ignore[override]
+        """A background job's result arriving while the app is closing still runs (it may save settings), but its
+        page, the status bar or the screens may already be gone: "not found" is then ignored instead of crashing the
+        app on its way out."""
+        from textual._callback import invoke
+        from textual.app import ScreenStackError
+
+        def closing() -> bool:
+            return self._exit or not self.is_running     # (is_running goes False as shutting down starts)
+
+        async def guarded():
+            try:
+                return await invoke(functools.partial(callback, *args, **kwargs))
+            except (NoMatches, ScreenStackError):
+                if closing():
+                    return None
+                raise
+        return super().call_from_thread(guarded)
 
     def query_one(self, selector, expect_type=None):  # type: ignore[override]
         """App code only ever targets widgets on the main screen.

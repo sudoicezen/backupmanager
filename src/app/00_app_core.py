@@ -818,6 +818,25 @@ class BackupManagerApp(App):
         Binding("escape", "leave_field", "Leave field", show=False),
     ]
 
+    def call_from_thread(self, callback, *args, **kwargs):  # type: ignore[override]
+        """A background job's result arriving while the app is closing still runs (it may save settings), but its
+        page, the status bar or the screens may already be gone: "not found" is then ignored instead of crashing the
+        app on its way out."""
+        from textual._callback import invoke
+        from textual.app import ScreenStackError
+
+        def closing() -> bool:
+            return self._exit or not self.is_running     # (is_running goes False as shutting down starts)
+
+        async def guarded():
+            try:
+                return await invoke(functools.partial(callback, *args, **kwargs))
+            except (NoMatches, ScreenStackError):
+                if closing():
+                    return None
+                raise
+        return super().call_from_thread(guarded)
+
     def query_one(self, selector, expect_type=None):  # type: ignore[override]
         """App code only ever targets widgets on the main screen.
 

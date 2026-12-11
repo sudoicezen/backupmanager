@@ -4,6 +4,15 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.169
+
+**Closing the app while a background check is still running no longer ends in a crash message.**
+- **The problem:** a check's result (Tool Updates, for example) could arrive after its page and the status bar had
+  already been taken down. Updating them then crashed the app on its way out.
+- **Now:** a result like that still runs, so anything it saves is still saved. Only "that's no longer on the screen"
+  is ignored.
+- **How it was found:** CI on Python 3.14 caught it.
+
 ### 2026.12.10.168
 
 **The app still couldn't start on Python 3.10 (Ubuntu 22.04 and its family): fixed for real this time.**

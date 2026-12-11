@@ -120,6 +120,20 @@ to run or restore their backups.
   does it serve the core? what does it cost to keep safe? could an existing page do it?
 - Safety work comes before new work (see Core logic above). A smaller core is cheaper to keep safe.
 
+## The trim (decided 2026-12-11 — the owner ticked each line; supersedes the lists above where they differ)
+
+- **Feature freeze:** nothing new outside the core unless the owner asks for it.
+- **Home shows three things:** set up a backup, get a file back, am I protected? Everything else one level deeper.
+- **Become add-ons** (off and out of the menu until turned on; anyone already using one keeps it on, with a one-time
+  note): Docker/Podman, firewall, WireGuard, sharing (Samba/NFS), the Remote Health monitor, the uptime monitor (its
+  timer works from the local add-on file — never a download at run time), partitioning + secure wipe (the read-only
+  disk views and the rescue USB stay core), the recovery rehearsal.
+- **Immich** stays an official add-on; its deploy is frozen (kept, not extended).
+- **Retired:** Back Up Someone Else Here (.189 — a security risk; only revoking guests left from .176–.188 remains),
+  the practice lab (→ learn-linux-101, or ends) and the AI assistant. Retiring something never leaves access or
+  running pieces behind: what it set up on the computer is undone, or listed with how to remove it by hand.
+- The plan and its reasons: the owner's Claude Doc "Backupmanager: what stays core, what becomes an add-on, what goes".
+
 ## Root and secrets (the owner chose this design — keep it)
 
 - **Root jobs are sealed.** Anything root runs on a schedule (Backrest plans + checks + drills, root-cron syncs,

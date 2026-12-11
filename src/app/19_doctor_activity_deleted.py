@@ -128,6 +128,10 @@
             return []
         kind, job, act = r["kind"], r["ref"], r["action"]
         items = []
+        if act.startswith("guest:"):          # (a guest of the retired Back Up Someone Else Here)
+            g = next((x for x in hfo_leftover_guests(self.state) if x["name"] == act[6:]), None)
+            return [("🚫 Revoke it — its key goes, its account is locked (data kept)", lambda: self._hfo_revoke(g))] \
+                if g else []
         if act.startswith("pwsaved:"):        # (the guide's password, not saved elsewhere yet)
             name = act[8:]
             jb = next((j for j in self.state.get("restic_jobs", []) + self.state.get("backup_jobs", [])

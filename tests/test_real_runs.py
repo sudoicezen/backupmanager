@@ -204,104 +204,6 @@ def test_sync_job_script_mirrors_with_real_rclone(home):
     assert not (dest / "a.txt").exists() and (dest / "sub dir" / "b.bin").exists()
 
 
-@pytest.mark.parametrize("method", ["backup", "sync"])
-def test_guest_push_round_trip_through_real_sshd(tmp_path, method):
-    """🏠 Back up someone else here (2026.12.10.176), for real: a private sshd (run as you, on a free local port, with
-    its own host key — never the system's), the app's own restricted key line (forced command: borg serve
-    --append-only --restrict-to-path / rrsync), and the generated client script run as "their" computer would. Checks
-    the push arrives (and restores), and that the key can do nothing else: no shell command, no other folder."""
-    import socket
-    sshd = shutil.which("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
-    tool = "borg" if method == "backup" else "rsync"
-    if not sshd or not shutil.which(tool) or not shutil.which("ssh-keygen") or \
-            (method == "sync" and not shutil.which("rrsync")):
-        pytest.skip(f"sshd / {tool} / rrsync not installed")
-    me = os.environ.get("USER") or __import__("getpass").getuser()
-    srv = tmp_path / "server"
-    srv.mkdir()
-    data = srv / "guest-data"
-    data.mkdir(mode=0o700)
-    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(srv / "hostkey")], check=True)
-    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(srv / "guestkey")], check=True)
-    # (the key line written by the setup script's OWN lines, run in bash — not rebuilt here)
-    snippet = BM.hfo_key_write_bash(method, str(data), (srv / "guestkey.pub").read_text(), "guest1")
-    subprocess.run(["bash", "-c", f'set -e; KEYFILE={srv / "authorized_keys"}; RR={shutil.which("rrsync") or ""}\n'
-                    + snippet], check=True)
-    (srv / "authorized_keys").chmod(0o600)
-    assert (srv / "authorized_keys").read_text().count("\n") == 1
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    cfg = srv / "sshd_config"
-    cfg.write_text(f"Port {port}\nListenAddress 127.0.0.1\nHostKey {srv / 'hostkey'}\n"
-                   f"AuthorizedKeysFile {srv / 'authorized_keys'}\nPidFile {srv / 'sshd.pid'}\nUsePAM no\n"
-                   "StrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n")
-    proc = subprocess.Popen([sshd, "-D", "-e", "-f", str(cfg)], stderr=subprocess.PIPE, text=True)
-    try:
-        import time
-        for _ in range(50):
-            with socket.socket() as s:
-                if s.connect_ex(("127.0.0.1", port)) == 0:
-                    break
-            time.sleep(0.1)
-        g = {"name": "guest1", "path": str(data), "method": method, "address": "127.0.0.1", "port": str(port),
-             "server_name": "homeserver"}
-        hk = " ".join((srv / "hostkey.pub").read_text().split()[:2])
-        script = BM.hfo_client_sh(g, (srv / "guestkey").read_text(), f"[127.0.0.1]:{port} {hk}")
-        script = script.replace(f"ACCT={BM.hfo_account('guest1')}", f"ACCT={me}").replace(
-            f"{BM.hfo_account('guest1')}@127.0.0.1", f"{me}@127.0.0.1")   # (this sshd lets in only you)
-        client = tmp_path / "their-home"
-        (client / "Documents" / "sub dir").mkdir(parents=True)
-        (client / "Documents" / "a.txt").write_text("hello\n")
-        (client / "Documents" / "sub dir" / "b.bin").write_bytes(os.urandom(100_000))
-        fake = tmp_path / "fakebin"
-        fake.mkdir()
-        (fake / "systemctl").write_text("#!/bin/sh\nexit 0\n")   # (their timer: never the real session's)
-        (fake / "systemctl").chmod(0o755)
-        (tmp_path / "client.sh").write_text(script)
-        env = {**os.environ, "HOME": str(client), "XDG_CONFIG_HOME": str(client / ".config"),
-               "PATH": f"{fake}:{os.environ['PATH']}"}
-        r = subprocess.run(["bash", str(tmp_path / "client.sh"), str(client / "Documents")], env=env,
-                           capture_output=True, text=True, timeout=300)
-        assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
-        d = client / ".config" / "backupmanager-push" / "guest1-to-homeserver"
-        key_opts = ["ssh", "-i", str(d / "key"), "-o", "IdentitiesOnly=yes", "-o",
-                    f"UserKnownHostsFile={d / 'known_hosts'}", "-o", "StrictHostKeyChecking=yes", "-o",
-                    "BatchMode=yes", "-p", str(port), f"{me}@127.0.0.1"]
-        if method == "backup":
-            benv = {**env, "BORG_RSH": " ".join(key_opts[:-1]), "BORG_PASSCOMMAND": f"cat {d / 'password'}"}
-            target = f"ssh://{me}@127.0.0.1:{port}{data}"
-            names = subprocess.run(["borg", "list", "--short", target], env=benv, capture_output=True, text=True,
-                                   timeout=120)
-            assert names.returncode == 0 and names.stdout.strip(), names.stderr
-            out = tmp_path / "restored"
-            out.mkdir()
-            r2 = subprocess.run(["borg", "extract", f"{target}::{names.stdout.split()[-1]}"], cwd=out, env=benv,
-                                capture_output=True, text=True, timeout=300)
-            assert r2.returncode == 0, r2.stderr
-            assert (out / str(client / "Documents" / "a.txt").lstrip("/")).read_text() == "hello\n"
-            # the key can't make a repository anywhere else
-            other = subprocess.run(["borg", "init", "-e", "none", f"ssh://{me}@127.0.0.1:{port}{srv}/elsewhere"],
-                                   env=benv, capture_output=True, text=True, timeout=120)
-            assert other.returncode != 0 and not (srv / "elsewhere").exists()
-        else:
-            assert (data / "Documents" / "a.txt").read_text() == "hello\n"
-            assert (data / "Documents" / "sub dir" / "b.bin").read_bytes() == \
-                (client / "Documents" / "sub dir" / "b.bin").read_bytes()
-            # the key can't reach outside its folder
-            esc = subprocess.run(["rsync", "-a", "-e", " ".join(key_opts[:-1]), str(client / "Documents") + "/",
-                                  f"{me}@127.0.0.1:../escaped/"], capture_output=True, text=True, timeout=60)
-            assert esc.returncode != 0 and not (srv / "escaped").exists()
-        # no shell: whatever is asked, only the forced command runs
-        shell = subprocess.run(key_opts + ["cat /etc/hostname; echo BM-SHELL-RAN"], capture_output=True, text=True,
-                               timeout=60, stdin=subprocess.DEVNULL)
-        assert "BM-SHELL-RAN" not in shell.stdout
-    finally:
-        proc.terminate()
-        proc.wait(timeout=10)
-        proc.stderr.close()
-
-
 def test_immich_preset_backs_up_for_real(tmp_path, monkeypatch):
     """Review of 2026.12.10.183: 📸 Protect my Immich made a job that failed at EVERY run — its compose file and .env
     were listed as sources (the scripts take folders), and Immich's photo folders are root's (no .sync marker could be
@@ -463,3 +365,30 @@ def test_backupmanager_command_launcher(tmp_path, monkeypatch):
     cmd.write_text("#!/bin/sh\necho mine\n")                            # (a file of yours: left alone)
     assert BM.write_central_launcher() == "other" and cmd.read_text() == "#!/bin/sh\necho mine\n"
     assert not mine.exists()
+
+
+def test_guest_revoke_never_follows_a_planted_link(tmp_path, monkeypatch):
+    """.189 review: the revoke runs as root in a folder the guest owned — if it made its .ssh a link (to someone
+    else's keys), root removes the link itself, never a file through it; a real .ssh loses its key."""
+    gh = tmp_path / "guests"
+    monkeypatch.setattr(BM, "GUESTS_HOME", gh)
+    decoy = tmp_path / "someone-else"
+    decoy.mkdir()
+    (decoy / "authorized_keys").write_text("keep me\n")
+    (gh / "mum").mkdir(parents=True)
+    (gh / "mum" / ".ssh").symlink_to(decoy)
+    script = tmp_path / "revoke.sh"
+    script.write_text(BM.hfo_revoke_sh({"name": "mum", "path": ""}))
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    for tool in ("usermod", "pkill"):                       # (no root here: these do nothing)
+        (fake / tool).write_text("#!/bin/sh\nexit 0\n")
+        (fake / tool).chmod(0o755)
+    env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"}
+    subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=20, env=env)
+    assert (decoy / "authorized_keys").read_text() == "keep me\n" and not (gh / "mum" / ".ssh").exists()
+    (gh / "dad" / ".ssh").mkdir(parents=True)
+    (gh / "dad" / ".ssh" / "authorized_keys").write_text("key\n")
+    script.write_text(BM.hfo_revoke_sh({"name": "dad", "path": "/srv/backups/dad"}))
+    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=20, env=env)
+    assert r.returncode == 0 and not (gh / "dad" / ".ssh" / "authorized_keys").exists(), r.stdout + r.stderr

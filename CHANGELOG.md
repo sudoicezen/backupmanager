@@ -4,6 +4,23 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.189
+
+**🏠 Back Up Someone Else Here is retired.** Hosting other people's backups on your computer is a security risk this
+tool shouldn't carry: the last review found a way for a guest to become root. It was the owner's call.
+- **Nothing new can be set up:** the guide and its Home button are gone.
+- **No guest's access is left behind:** any guest still set up here shows as ⚠️ in 🩺 Setup Doctor, whether it's in
+  your settings or only left as an account folder. Enter on the row › 🚫 Revoke it: its key is removed, its account is
+  locked, and anything it's running is stopped. Their data stays, for you to remove when you're sure.
+  - It can't tell a guest you already revoked with an older version from one that's still active, so those show too.
+    Revoking again does no harm.
+  - The revoke now locks the account and stops it first, and never deletes through a link the guest may have planted
+    in its own folder. That's checked for real in CI, on a throw-away account.
+- **The app's direction is written down** in CLAUDE.md (the project's own notes):
+  - a feature freeze: nothing new outside backups, restores, syncs, snapshots and alerts unless asked for;
+  - which areas become optional add-ons in the next releases;
+  - which retire: the practice lab and the AI assistant.
+
 ### 2026.12.10.188
 
 **Quicker to start** (the review's last finding).

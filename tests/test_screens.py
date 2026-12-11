@@ -7826,56 +7826,6 @@ def test_tests_never_run_sudo_or_systemctl_for_real():
     assert subprocess.run(["bash", "-c", "echo ok"], capture_output=True, text=True).stdout == "ok\n"   # others run
 
 
-async def test_host_for_others_guide(bm, monkeypatch, tmp_path):
-    """🏠 Back up someone else here (2026.12.10.176): who → where → backup or sync → how they reach you → summary; the
-    root steps run in the terminal (faked here), the script for their computer is written readable by you only and
-    holds a key that's locked to one command; the guest is listed, and can be revoked."""
-    monkeypatch.setattr(bm.socket, "gethostname", lambda: "homeserver")
-    hk = tmp_path / "ssh_host_ed25519_key.pub"
-    hk.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHostKeyForTest root@homeserver\n")
-    real_path = bm.Path
-
-    monkeypatch.setattr(bm, "_run_quiet", lambda cmd, **k: (0, "192.168.1.20 ") if cmd[:1] == ["hostname"] else (1, ""))
-    ran = []
-    monkeypatch.setattr(bm.BackupManagerApp, "_run_terminal_steps",
-                        lambda self, steps, intro="": ran.append((steps, real_path(steps[0][2]).read_text())) or True)
-    real_is_file = bm.Path.is_file
-    monkeypatch.setattr(bm.Path, "is_file", lambda self: True if str(self).startswith("/etc/ssh/ssh_host_ed25519") else real_is_file(self))
-    real_read = bm.Path.read_text
-    monkeypatch.setattr(bm.Path, "read_text", lambda self, *a, **k: hk.read_text() if str(self).startswith("/etc/ssh/") else real_read(self, *a, **k))
-    app = bm.BackupManagerApp()
-    async with app.run_test(size=(180, 55)) as pilot:
-        await pilot.pause(0.3)
-        await close_popups(app, pilot)
-        app._hfo_start()
-        await pilot.pause(0.4)
-        await _fb_step(app, pilot, {"name": "mum"})
-        await _fb_step(app, pilot)                                    # /srv/backups/mum
-        await _fb_step(app, pilot, {"method": "backup"})
-        await _fb_step(app, pilot, {"address": "homeserver.local"})
-        summary = app.screen.fields[1]["value"]
-        assert "bm-mum" in summary and "borg serve --append-only --restrict-to-path /srv/backups/mum" in summary
-        await _fb_step(app, pilot)                                    # Set it up
-        steps, setup = ran[0]
-        assert steps[0][:2] == ["sudo", "bash"]
-        assert 'restrict,command="borg serve --append-only --restrict-to-path /srv/backups/mum --storage-quota 500G"' in setup
-        out = bm.Path.home() / "backupmanager-for-mum.sh"
-        assert out.stat().st_mode & 0o777 == 0o600
-        script = out.read_text()
-        assert "BEGIN OPENSSH PRIVATE KEY" in script and "StrictHostKeyChecking=yes" in script
-        assert "homeserver.local ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHostKeyForTest" in script
-        assert "ssh://bm-mum@homeserver.local:22/srv/backups/mum" in script
-        import subprocess
-        assert subprocess.run(["bash", "-n"], input=script, text=True).returncode == 0
-        assert [g["name"] for g in app.state["guests"]] == ["mum"]
-        await close_popups(app, pilot)
-        app._hfo_revoke(app.state["guests"][0])
-        await pilot.pause(0.3)
-        app.screen.dismiss(True)
-        await pilot.pause(0.3)
-        assert app.state["guests"] == [] and "authorized_keys" in ran[-1][1]
-
-
 async def test_first_backup_guide_own_google_client_id(bm, monkeypatch):
     """Google's "sign-in rate limit" for rclone's shared app (owner's report, 2026.12.10.176): the guide's Google Drive
     step takes your own client ID; its secret goes into rclone.conf (never on rclone's command line), and rclone signs
@@ -8491,45 +8441,6 @@ def test_immich_repair_of_jobs_made_before_184(monkeypatch, tmp_path):
     assert "podman exec immich_postgres" in script and "docker exec immich_postgres" not in script
 
 
-def test_guest_folder_never_where_root_reads(tmp_path):
-    """Review of 2026.12.10.183: a guest owns its folder — inside /var/lib/backupmanager (or /etc…) it could plant
-    files root uses, and become root. Refused in the guide, in hfo_check (before any root script is written), and in
-    the root setup script itself, where links on the way are followed."""
-    import subprocess
-    for bad in ("/var/lib/backupmanager", "/var/lib/backupmanager/x", "/etc/systemd/system/foo.service.d", "/var",
-                "/usr/local/lib/backupmanager/g", "/root/b", "/home", "/var/lib", "/run/x"):
-        assert BM.hfo_path_problem(bad), bad
-    for good in ("/srv/backups/mum", "/mnt/pool/guests/mum", "/data/mum"):
-        assert BM.hfo_path_problem(good) == "", good
-    assert BM.hfo_path_problem("/var//lib/x")                              # (normalised: no way round it)
-    # (in your own home: a sync guest could plant programs that run as you — and around it)
-    assert BM.hfo_path_problem("/home/alex/.local/bin", home="/home/alex")
-    assert BM.hfo_path_problem("/srv/backups/b", others=("/srv/backups",))   # (inside another guest's folder)
-    assert BM.hfo_path_problem("/srv/backups", others=("/srv/backups/b",))   # (or holding one)
-    # (a guest set up before a place was refused can still be revoked)
-    old_guest = {"name": "mum", "path": "/var/lib/old", "method": "sync", "address": "h", "port": 22}
-    BM.hfo_check(old_guest, revoke=True)
-    assert "bm-mum" in BM.hfo_revoke_sh(old_guest)
-    g = {"name": "mum", "path": "/var/lib/backupmanager/mum", "method": "backup"}
-    try:
-        BM.hfo_check(g)
-        raise AssertionError("hfo_check let it through")
-    except ValueError:
-        pass
-    # the setup script's own check (as root, links followed): a folder reached through a link into /etc is refused
-    link = tmp_path / "srv"
-    link.symlink_to("/etc")
-    script = BM.hfo_server_setup_sh({"name": "mum", "path": "/srv/backups/mum", "method": "backup"},
-                                    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample mum")
-    block = script[script.index("REAL=$(realpath"):script.index("# their folder: a new one")]
-    r = subprocess.run(["bash", "-c", f"DATA={BM.shlex.quote(str(link / 'mum'))}\n" + block + "\necho PASSED"],
-                       capture_output=True, text=True, timeout=10)
-    assert r.returncode == 1 and "inside /etc" in r.stdout and "PASSED" not in r.stdout, r.stdout
-    r = subprocess.run(["bash", "-c", "DATA=/srv/backups/mum\n" + block + "\necho PASSED"],
-                       capture_output=True, text=True, timeout=10)
-    assert "PASSED" in r.stdout, r.stdout
-
-
 async def test_addon_mistakes_never_stop_the_app(bm, monkeypatch):
     """Review of 2026.12.10.183: an add-on's actions() with a 3-item entry crashed the app (ValueError), and an action
     that raised, picked from 🧩 Your Own Plugins, crashed it too. Every list of an add-on's actions now goes through
@@ -8691,3 +8602,45 @@ async def test_guide_step_esc_asks_before_ending_the_guide(bm):
         await pilot.press("escape")
         await pilot.pause(0.3)
         assert not isinstance(app.screen, bm.FormModal)
+
+
+async def test_back_up_someone_else_here_is_retired_but_guests_can_be_revoked(bm, monkeypatch, tmp_path):
+    """Owner, 2026-12-11: hosting other people's backups is retired (a security risk). Nothing new can be set up;
+    a guest left from .176–.188 — in the settings, or only as an account folder here — is a ⚠️ in the Setup Doctor
+    until it's revoked (its key removed, its account locked), and then never again."""
+    gh = tmp_path / "guests"
+    (gh / "mum").mkdir(parents=True)
+    (gh / "Not-A-Guest").mkdir()
+    monkeypatch.setattr(bm, "GUESTS_HOME", gh)
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        assert not app.query("#btn-home-guests") and not hasattr(app, "_hfo_start")
+        app.state["guests"] = [{"name": "dad", "path": "/srv/backups/dad", "method": "backup"}]
+        left = {g["name"]: g for g in bm.hfo_leftover_guests(app.state)}
+        assert set(left) == {"dad", "mum"} and left["mum"]["path"] == ""
+        rows = [r for r in bm.doctor_checks(app.state) if str(r.get("action", "")).startswith("guest:")]
+        assert {r["action"] for r in rows} == {"guest:dad", "guest:mum"}
+        ran = []
+        monkeypatch.setattr(app, "_run_terminal_steps", lambda steps, intro="": (ran.append(
+            bm.Path(steps[0][2]).read_text()), True)[1])
+        app._hfo_revoke(left["mum"])
+        await pilot.pause(0.3)
+        app.screen.query_one("#confirm-ok", bm.Button).press() if app.screen.query("#confirm-ok") else None
+        await pilot.pause(0.3)
+        if not ran:                                          # (the confirm's own button id may differ: press its OK)
+            for b in app.screen.query(bm.Button):
+                if "Revoke" in str(b.label):
+                    b.press()
+                    break
+            await pilot.pause(0.3)
+        assert ran and "bm-mum" in ran[0] and "authorized_keys" in ran[0] and "usermod -L" in ran[0]
+        assert "mum" in app.state["guests_revoked"]
+        assert {g["name"] for g in bm.hfo_leftover_guests(app.state)} == {"dad"}
+        await close_popups(app, pilot)
+    try:
+        bm.hfo_check({"name": "x; rm -rf /", "path": ""})
+        raise AssertionError("a hand-edited name must never reach a root script")
+    except ValueError:
+        pass

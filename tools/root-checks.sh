@@ -217,55 +217,36 @@ else
     echo; echo "--- Btrfs: not installed — skipped ---"
 fi
 
-# --- 🏠 a guest pushing to this computer: the app's own setup script (as root), its client script (as you), revoke ---
+# --- 🏠 Back Up Someone Else Here is retired (.189): a guest left from .176–.188 can still be revoked — for real, on a
+# throw-away account: its key goes, its account is locked, and a link it planted is never followed by root ---
 GCHK=bmchkguest
-if [[ -f /etc/ssh/ssh_host_ed25519_key.pub ]] && command -v borg >/dev/null && \
-        (systemctl is-active --quiet ssh 2>/dev/null || systemctl is-active --quiet sshd 2>/dev/null) && \
-        [[ -n "${SUDO_USER:-}" ]] && ! id "bm-$GCHK" >/dev/null 2>&1; then
-    echo; echo "--- 🏠 Guest push (real sshd on this computer, a throw-away account bm-$GCHK) ---"
-    GDATA="$WORK/guest-data"; GCLIENT="$WORK/guest-client"
-    install -d -m 755 "$WORK"; chmod 755 "$WORK"
-    ssh-keygen -q -t ed25519 -N "" -f "$WORK/gkey"
-    HOME="$WORK/home" "$PY" - "$REPO/backupmanager.py" "$GCHK" "$GDATA" "$WORK" <<'PYEOF'
+if [[ -n "${SUDO_USER:-}" ]] && ! id "bm-$GCHK" >/dev/null 2>&1; then
+    echo; echo "--- 🏠 Revoking a guest left from an older version (a throw-away account bm-$GCHK) ---"
+    GH="/var/lib/backupmanager/guests/$GCHK"
+    useradd -r -U -M -d "$GH" -s /bin/sh "bm-$GCHK"
+    install -d -m 700 -o "bm-$GCHK" -g "bm-$GCHK" "$GH" "$GH/.ssh"
+    echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample chk" > "$GH/.ssh/authorized_keys"
+    chown "bm-$GCHK" "$GH/.ssh/authorized_keys"
+    HOME="$WORK/home" "$PY" - "$REPO/backupmanager.py" "$GCHK" "$WORK" <<'PYEOF'
 import importlib.util, os, sys
 os.makedirs(os.environ["HOME"], exist_ok=True)
 spec = importlib.util.spec_from_file_location("bm", sys.argv[1]); bm = importlib.util.module_from_spec(spec)
-name, data, work = sys.argv[2], sys.argv[3], sys.argv[4]
+name, work = sys.argv[2], sys.argv[3]
 sys.argv = [sys.argv[0], "--bootstrapped"]; spec.loader.exec_module(bm)
-g = {"name": name, "path": data, "method": "backup", "address": "127.0.0.1", "port": "22", "server_name": "chk"}
-hk = " ".join(open("/etc/ssh/ssh_host_ed25519_key.pub").read().split()[:2])
-open(f"{work}/gsetup.sh", "w").write(bm.hfo_server_setup_sh(g, open(f"{work}/gkey.pub").read()))
-open(f"{work}/gclient.sh", "w").write(bm.hfo_client_sh(g, open(f"{work}/gkey").read(), f"127.0.0.1 {hk}"))
-open(f"{work}/grevoke.sh", "w").write(bm.hfo_revoke_sh(g))
+open(f"{work}/grevoke.sh", "w").write(bm.hfo_revoke_sh({"name": name, "path": ""}))
 PYEOF
-    if bash "$WORK/gsetup.sh" > "$WORK/gsetup.log" 2>&1; then ok "guest setup script (account, folder, one key line)"
-    else bad "guest setup script"; tail -n 5 "$WORK/gsetup.log" | sed 's/^/      /'; fi
-    [[ "$(wc -l < "/var/lib/backupmanager/guests/$GCHK/.ssh/authorized_keys")" == 1 ]] \
-        && ok "their authorized_keys is one restricted line" || bad "their authorized_keys isn't one line"
-    mkdir -p "$GCLIENT/Documents" "$GCLIENT/fakebin"; echo hello > "$GCLIENT/Documents/a.txt"
-    printf '#!/bin/sh\nexit 0\n' > "$GCLIENT/fakebin/systemctl"; printf '#!/bin/sh\nexit 1\n' > "$GCLIENT/fakebin/loginctl"
-    chmod 755 "$GCLIENT/fakebin/"*; cp "$WORK/gclient.sh" "$GCLIENT/"; chown -R "$SUDO_USER" "$GCLIENT"
-    if sudo -u "$SUDO_USER" env HOME="$GCLIENT" XDG_CONFIG_HOME="$GCLIENT/.config" PATH="$GCLIENT/fakebin:$PATH" \
-            bash "$GCLIENT/gclient.sh" "$GCLIENT/Documents" > "$WORK/gclient.log" 2>&1; then
-        ok "their script pushed a borg backup through the real sshd"
-    else bad "their script"; tail -n 8 "$WORK/gclient.log" | sed 's/^/      /'; fi
-    D="$GCLIENT/.config/backupmanager-push/$GCHK-to-chk"
-    if sudo -u "$SUDO_USER" env BORG_PASSCOMMAND="cat $D/password" \
-            BORG_RSH="ssh -i $D/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$D/known_hosts -o BatchMode=yes" \
-            borg list --short "ssh://bm-$GCHK@127.0.0.1:22$GDATA" 2>/dev/null | grep -q .; then
-        ok "the backup is there and opens with their password"; else bad "the backup isn't there"; fi
-    OUT=$(sudo -u "$SUDO_USER" ssh -i "$D/key" -o IdentitiesOnly=yes -o UserKnownHostsFile="$D/known_hosts" \
-          -o BatchMode=yes "bm-$GCHK@127.0.0.1" 'echo BM-SHELL-RAN' </dev/null 2>/dev/null || true)
-    [[ "$OUT" != *BM-SHELL-RAN* ]] && ok "their key runs no shell command" || bad "their key ran a shell command"
-    bash "$WORK/grevoke.sh" > "$WORK/grevoke.log" 2>&1 && ok "revoke" || bad "revoke"
-    sudo -u "$SUDO_USER" ssh -i "$D/key" -o IdentitiesOnly=yes -o UserKnownHostsFile="$D/known_hosts" \
-        -o BatchMode=yes "bm-$GCHK@127.0.0.1" true </dev/null >/dev/null 2>&1 \
-        && bad "after revoke their key still logs in" || ok "after revoke their key can't log in"
+    bash "$WORK/grevoke.sh" > "$WORK/grevoke.log" 2>&1 && ok "revoke ran" || { bad "revoke"; sed 's/^/      /' "$WORK/grevoke.log"; }
+    [[ ! -e "$GH/.ssh/authorized_keys" ]] && ok "its key is gone" || bad "its key is still there"
+    passwd -S "bm-$GCHK" 2>/dev/null | awk '{print $2}' | grep -q '^L' && ok "its account is locked" || bad "its account isn't locked"
+    # a guest that made its .ssh a link (to someone else's keys): root must never delete through it
+    DECOY="$WORK/decoy-keys"; echo "keep me" > "$DECOY"
+    rm -rf "$GH/.ssh"; ln -s "$WORK" "$GH/.ssh"; cp "$DECOY" "$WORK/authorized_keys"
+    bash "$WORK/grevoke.sh" > "$WORK/grevoke2.log" 2>&1
+    [[ -f "$WORK/authorized_keys" ]] && ok "a planted .ssh link isn't followed" || bad "root deleted a file through the guest's link"
     pkill -KILL -u "bm-$GCHK" 2>/dev/null; userdel "bm-$GCHK" 2>/dev/null; groupdel "bm-$GCHK" 2>/dev/null
-    rm -rf "/var/lib/backupmanager/guests/$GCHK"
-    rmdir /var/lib/backupmanager/guests 2>/dev/null || true
+    rm -rf "$GH"; rmdir /var/lib/backupmanager/guests 2>/dev/null || true
 else
-    echo; echo "--- 🏠 Guest push: skipped (needs a running sshd, borg, and sudo from your user) ---"
+    echo; echo "--- 🏠 Guest revoke: skipped (needs sudo from your user) ---"
 fi
 
 echo; echo "=== $PASS passed, $FAIL failed — everything made for the checks is removed now ==="

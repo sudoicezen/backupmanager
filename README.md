@@ -502,6 +502,23 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.189
+
+**🏠 Back Up Someone Else Here is retired.** Hosting other people's backups on your computer is a security risk this
+tool shouldn't carry: the last review found a way for a guest to become root. It was the owner's call.
+- **Nothing new can be set up:** the guide and its Home button are gone.
+- **No guest's access is left behind:** any guest still set up here shows as ⚠️ in 🩺 Setup Doctor, whether it's in
+  your settings or only left as an account folder. Enter on the row › 🚫 Revoke it: its key is removed, its account is
+  locked, and anything it's running is stopped. Their data stays, for you to remove when you're sure.
+  - It can't tell a guest you already revoked with an older version from one that's still active, so those show too.
+    Revoking again does no harm.
+  - The revoke now locks the account and stops it first, and never deletes through a link the guest may have planted
+    in its own folder. That's checked for real in CI, on a throw-away account.
+- **The app's direction is written down** in CLAUDE.md (the project's own notes):
+  - a feature freeze: nothing new outside backups, restores, syncs, snapshots and alerts unless asked for;
+  - which areas become optional add-ons in the next releases;
+  - which retire: the practice lab and the AI assistant.
+
 ### 2026.12.10.188
 
 **Quicker to start** (the review's last finding).
@@ -604,96 +621,6 @@ review).
   - The reminder follows a renamed job and goes with a removed one.
   - Quitting the app at that step leaves the reminder too.
 - **A password you typed yourself** isn't asked about: you already know it.
-
-### 2026.12.10.184
-
-**📸 Immich's backup didn't work: fixed, and a job made before is repaired in one press** (found in the review).
-- **What was wrong:** a job made with "📸 Protect my Immich" failed at every run, so nothing of Immich was backed up.
-  - It listed Immich's compose file and .env as things to back up, but backup scripts take folders.
-  - Immich keeps its photos in root's folders, where the small .sync safety file every backup checks for couldn't be
-    written.
-- **Now:**
-  - **Folders only:** Immich's own folder (which holds the compose file and .env), the photo folders that matter, and
-    the database dumps.
-  - **Left out:** the live database folder (the dump is what restores; its raw files can't be read anyway), and the
-    thumbnails and videos Immich makes again from your photos.
-  - **Root's folders:** a folder you can read but not write in gets its .sync file put there with sudo, in the
-    terminal, before the job is made. If that doesn't happen, nothing is set up, rather than a job that can't work.
-  - **No dump, no backup:** if the database dump fails, the backup stops and tells you. Photos saved without their
-    database can't be put back, as Immich's own docs say.
-  - **Podman:** the dump uses the tool Immich runs under, even when docker is also installed.
-- **Restic or borg:** Immich is offered with these two only. Kopia's and tar's rules can't leave out Immich's live
-  database folder by its full path.
-- **A job made before:** 🩺 Setup Doctor shows it as ❌, and Immich's page says "made by an older version". 🧩 Add-ons ›
-  Immich › 🔧 Repair my Immich backup puts it right and writes its files again. Run it once afterwards to check.
-  - It merges into the job: other folders and other steps you added stay.
-  - Jobs you made by hand, and Backrest plans, are never touched.
-**Fixes from the code review** (the rest of the top 10, and more). The job files of existing jobs are written again
-once (a 🩺 Setup Doctor question at start-up): replication, disk health, Backrest plans, repository checks and every
-backup script changed.
-- **Alerts you could miss:**
-  - **Root jobs reported only failures** (replication, disk health). After one failure the repeat rule stayed on
-    "failing": the next failure came as "still failing", and with "once — then quiet" it was dropped forever. Now a
-    success starts the rule over (quietly), so the next failure is reported. Replication also checks in with your
-    check-in service.
-  - **Repository checks of your own jobs alerted only through Discord.** They now go where the job's alerts go:
-    email, ntfy, Gotify, the desktop…
-- **A locked repository isn't damage:**
-  - Borg waited one second for a repository another backup was using, then said "Repository Unreachable". It now
-    waits up to 10 minutes, like the backup itself, and then says "busy".
-  - Repository checks wait up to 30 minutes for a lock. If it's still held they say "in use — not checked this
-    time", never "PROBLEMS FOUND". Real damage found after a wait is still reported as damage (checked with real
-    restic), and a full or read-only disk is never taken for "busy".
-- **Backrest plans:**
-  - **Space was freed only on Sundays.** A plan that never ran on a Sunday never freed space, and its repository
-    grew until the disk was full. Now it's once a week, whatever the day.
-  - **Every destination switched off** reported "✅ Backup completed". Now it's ❌ "Nothing backed up".
-- **Restoring and listing no longer take the backup's lock** (restic, kopia and tar). A long restore no longer makes
-  scheduled backups skip, and a check isn't turned away by a backup that's running. Borg keeps it: a borg restore
-  locks the repository itself, so a backup during one is still skipped quietly rather than failing.
-- **The tar repository check reads the newest archive whole without writing it anywhere.** It used to unpack it into
-  /tmp, which is memory on many computers: a big archive could fill it.
-- **Getting a file back:**
-  - **♻️ Get a File Back…** is the first button on the home page.
-  - When a backup can't be opened, you're told why and what to do ("is its drive plugged in?"), not just its path.
-  - Restoring into a new or empty folder no longer asks for a typed "I agree": nothing of yours is touched there.
-    The original location, or a folder with files in it, still asks.
-  - "Nothing found" suggests what to try next.
-- **Secrets never on a command line:**
-  - A MongoDB dump with tools too old to read the password from a file is refused, with what to update. It used to
-    put the password on the command line, where every account can read it.
-  - Docker's "plain container" passes its settings (passwords too) in a file only you can read, not on the command
-    line.
-- **An encrypted rclone config no longer freezes the app.** rclone waited for its password on the app's own
-  screen. Now it says it needs the password and stops.
-- **Your settings survive a power cut.** state.json is on the disk before it replaces the old one.
-- **Add-ons:**
-  - Every list of an add-on's actions is checked and guarded, so a mistake in one never stops the app.
-  - A copy of the Immich add-on you edited in your own plugins folder stays yours. It used to be moved and then
-    replaced by "Update".
-  - PLUGINS.md now says plainly that an approved plugin can do anything you can, including sudo while sudo still
-    remembers your password.
-- **Docker:**
-  - Installing it says that the docker group can become root without a password, and how to undo it.
-  - On Debian 11/12, Docker Compose points to Docker's own repository. Debian's own package is version 1, which
-    Immich can't use.
-
-- **🏠 Back Up Someone Else Here is safer** (found in the review).
-  - **Folders that are refused:** the guest owns its folder, so it can't be inside (or hold) places root reads or
-    runs: /etc, /usr, /var/lib, /var/lib/backupmanager, /root and the like. Before, a guest given such a folder could
-    plant files there and become root.
-  - **Checked three times:** in the guide, again right before the setup script is written, and by the setup script
-    itself, which follows links on the way.
-  - **A storage limit:** a guest's backups have a limit (500 GB unless you change it; 0 = none), so their computer,
-    or something gone wrong on it, can't fill your disk and make your own backups fail.
-  - **Not in your home, and never inside another guest's folder:** with a sync, a guest could otherwise plant
-    programs that run as you, or one guest could move another's files.
-  - **Revoke still works** for a guest set up earlier in a place that's now refused.
-  - **Their script:** this computer's name is checked before it's written into their script, and their password
-    file's path works with spaces in it.
-- **Proven for real:** a test now runs the real backup script on an Immich-shaped folder (photos in a folder you
-  can't write in, a database folder you can't read). It checks that the photos, compose file, .env and dump are in
-  the backup, and the database files and thumbnails aren't.
 <!-- recent-changes:end -->
 
 ## License

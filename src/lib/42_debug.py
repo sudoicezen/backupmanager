@@ -1281,6 +1281,12 @@ def doctor_checks(state: dict) -> list[dict]:
             add("ℹ️", "borg", j, f"the key of {', '.join(missing)} has no copy outside the repository — if that part "
                 "of the repository is damaged, the backups can't be opened even with the right password",
                 "Enter on the job › ⚙ Settings › 🔑 Password & keys › 📤 Export the repository key", "")
+    # (Back Up Someone Else Here is retired: a guest that can still push here is said until it's revoked)
+    for g in hfo_leftover_guests(state):
+        out.append({"sev": "⚠️", "job": f"guest {g['name']}", "kind": "all", "ref": {}, "action": f"guest:{g['name']}",
+                    "problem": "may still be able to push backups to this computer (or was revoked by an older "
+                               "version, which can't be told from here) — hosting other people's backups is retired",
+                    "fix": "Enter on this row › 🚫 Revoke it (needs sudo; revoking again does no harm)"})
     names = {j.get("name") for j in state.get("restic_jobs", []) + state.get("backup_jobs", [])}
     for name in [x for x in state.get("pw_unsaved") or [] if x in names]:   # (the guide's password: only here)
         out.append({"sev": "⚠️", "job": name, "kind": "all", "ref": {}, "action": f"pwsaved:{name}",

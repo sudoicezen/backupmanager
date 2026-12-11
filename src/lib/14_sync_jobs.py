@@ -187,6 +187,7 @@ post_to_discord() {
     rm -f "$RESP_FILE"
 }
 
+@@GATE@@
 send_extras() {   # email / ntfy / other services set up on the Notifications page
     local TITLE="$1" COLOR="$2" DETAIL="$3"
     @@EXTRAS@@
@@ -195,6 +196,8 @@ send_extras() {   # email / ntfy / other services set up on the Notifications pa
 send_discord_error() {
     local SRC="$1" DST="$2" MODE="$3" CODE="$4" RUN_LOG="$5"
     local LAST_ERR HOST PAYLOAD
+    local BM_GATE_KEY="$BM_GATE_KEY-$(printf '%s' "$DST" | md5sum | cut -c1-8)"   # (each destination its own)
+    bm_gate "Sync failed" 15158332 || return 0   # (repeats: the job's "when it keeps failing" setting)
     LAST_ERR=$(bm_why "$RUN_LOG")
     HOST=$(hostname)
     send_extras "⚠️ Sync Failed ($MODE, job $JOB_ID) on $HOST" 15158332 \
@@ -255,6 +258,10 @@ EOF
 send_discord_success() {
     local SRC="$1" DST="$2" MODE="$3" RUN_LOG="$4"
     local ITEMS TOTAL LIST SAFE HOST PAYLOAD
+    local BM_GATE_KEY="$BM_GATE_KEY-$(printf '%s' "$DST" | md5sum | cut -c1-8)"
+    bm_gate "Sync" 3066993
+    [[ "$BM_FORCE" == 1 ]] && send_extras "✅ Recovered: sync $JOB_ID on $(hostname)" 3066993 \
+        "Path 1: $SRC"$'\n'"Path 2: $DST"$'\n'"It works again."
     ITEMS=$(grep -E "INFO[[:space:]]+: .*: (Copied|Deleted|Moved|Updated)" "$RUN_LOG" | sed -E 's/^.*INFO[[:space:]]+: (.*): (Copied|Deleted|Moved|Updated).*$/• [\2] \1/')
     if [[ -z "$ITEMS" && "$SYNC_TOOL" == rsync ]]; then   # rsync's --itemize-changes lines: >f… copied, *deleting
         ITEMS=$(grep -E '^([<>c]f[^ ]* |\*deleting +)' "$RUN_LOG" | sed -E 's/^\*deleting +(.*)$/• [Deleted] \1/; s/^[<>c]f[^ ]* +(.*)$/• [Copied] \1/')
@@ -408,6 +415,10 @@ sync_worker() {
                 log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
                 rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
                 EXIT_CODE=$?
+                if [ $EXIT_CODE -eq 24 ]; then   # (files that vanished while it ran — normal for a folder in use)
+                    log_msg "Note: some files vanished while copying (deleted or renamed meanwhile) - everything else was copied"
+                    EXIT_CODE=0
+                fi
             fi
             if [[ -n "$COUNT_FILE" ]]; then
                 echo "$(grep -cE '^([<>]f|cd|\*deleting)' "$RUN_LOG") 0 0" >> "$COUNT_FILE"
@@ -430,6 +441,7 @@ sync_worker() {
         elif [[ "$SYNC_MODE" == "bisync" ]]; then
             # --max-lock: rclone renews its lock while running, so a lock left by a run that was
             # killed part-way expires after 2 minutes instead of blocking this pair forever.
+            local KEEPRUN=()
             local BOPTS=(--conflict-resolve newer --conflict-loser num --resilient --recover --max-lock 2m "${BISYNC_EXTRA[@]}")
             # A baseline (--resync) never deletes anything; "newer" keeps the newest copy of files
             # that differ instead of letting Path 1 always win.
@@ -443,6 +455,27 @@ sync_worker() {
                 KD1=$(bm_kept_dir "$SOURCE" 1 "$KTAG"); KD2=$(bm_kept_dir "$DEST" 2 "$KTAG")
                 [[ -n "$KD1" ]] && RESYNC_OPTS+=(--backup-dir1 "$KD1")
                 [[ -n "$KD2" ]] && RESYNC_OPTS+=(--backup-dir2 "$KD2")
+                # every run, not only a baseline: what a run deletes or overwrites on a side is kept there too
+                # (dated folders; ones older than 30 days are cleared — by their name: a kept file keeps its own
+                # old modification time)
+                [[ -n "$KD1" ]] && KEEPRUN+=(--backup-dir1 "$KD1")
+                [[ -n "$KD2" ]] && KEEPRUN+=(--backup-dir2 "$KD2")
+                local CUT KR KN
+                CUT=$(date -d "30 days ago" +%Y-%m-%d 2>/dev/null)
+                for KR in "${KD1%/*}" "${KD2%/*}"; do
+                    [[ -n "$CUT" && -n "$KR" && "$KR" == *kept* ]] || continue
+                    if [[ "$KR" == /* ]]; then
+                        for KN in "$KR"/????-??-??_??????; do
+                            [[ -d "$KN" && "$(basename "$KN" | cut -c1-10)" < "$CUT" ]] && rm -rf -- "$KN"
+                        done
+                    else
+                        rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while read -r KN; do
+                            KN="${KN%/}"
+                            [[ "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$ && "${KN:0:10}" < "$CUT" ]] && \
+                                rclone purge "$KR/$KN" >/dev/null 2>&1
+                        done
+                    fi
+                done
             fi
             # the baseline records which of the job's own folders are left out: when that changes, files now left
             # out look deleted on both sides. A normal run copes with that (and keeps your recent deletions); only
@@ -473,8 +506,14 @@ sync_worker() {
                 fi
             else
                 log_msg "Two-way bisync $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT})"
-                rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --log-file="$RUN_LOG"
+                rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${KEEPRUN[@]}" --log-file="$RUN_LOG"
                 EXIT_CODE=$?
+                if [ $EXIT_CODE -ne 0 ] && (( ${#KEEPRUN[@]} )) && grep -q "backupmanager-kept" "$RUN_LOG"; then
+                    log_msg "Couldn't make the folder for kept copies - running without it: what this run deletes or overwrites isn't kept"
+                    KEEPRUN=()
+                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --log-file="$RUN_LOG"
+                    EXIT_CODE=$?
+                fi
                 if [ $EXIT_CODE -ne 0 ] && grep -qi "prior lock file found" "$RUN_LOG"; then
                     # We hold this pair's flock, so no run of this job can be using that lock; if no
                     # other rclone bisync of these paths is running either, it's left over from a run
@@ -1314,6 +1353,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "WATCH": sync_watch_sides(job),
         # (modtime stays in: where the place keeps file times, "the newer one wins" still works — rclone ignores
         # it with a warning where it doesn't)
+        "GATE": alert_gate_bash(f"sync-{job.get('id')}", job.get("alert_repeat", "hourly")),
         "BISYNC_EXTRA": '"--compare" "size,modtime,checksum" "--download-hash"' if job.get("download_hash") else "",
         # root's jobs never read your settings: every message goes into the 📮 outbox and your backupmanager sends
         # it on as you (to Discord and the other services, as the job's alert setting says)
@@ -1355,7 +1395,7 @@ def render_sync_script(state: dict, job: dict) -> str:
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
-        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN",
+        safe = val if key in ("GATE", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN",
                                   "WEBHOOK", "EXTRAS") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out

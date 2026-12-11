@@ -289,12 +289,17 @@ def alert_fields(state: dict, job: dict | None, what: str = "this job") -> list[
          else ""},
         {"kind": "checkbox", "id": "alert_extras", "value": job.get("alert_extras", True) is not False,
          "label": "Also send to email / ntfy / other services — the ones set up on the Notifications page"},
+        {"kind": "select", "id": "alert_repeat", "label": "When it keeps failing:", "options": ALERT_REPEATS,
+         "value": job.get("alert_repeat", "hourly") if job.get("alert_repeat") in ("hourly", "once", "always")
+         else "hourly"},
     ]
 
 
 def apply_alert_values(job: dict, v: dict) -> None:
     job["alert"] = str(v.get("alert") or "")
     job["alert_extras"] = bool(v.get("alert_extras", True))
+    if v.get("alert_repeat") in ("hourly", "once", "always"):
+        job["alert_repeat"] = v["alert_repeat"]
     job.pop("webhook", None)
 
 

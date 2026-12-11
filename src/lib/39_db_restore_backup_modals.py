@@ -636,6 +636,9 @@ def task_word(title: str) -> str:
 
 # a failed run's last lines → what it means and where to fix it (the commonest causes; checked in this order)
 FAILURE_HINTS = [
+    (r"SKIPPED: Another|already (running|in progress)",
+     "An earlier run of this job is still going — wait for it to finish (or stop it under Active / Running jobs), "
+     "then run it again."),
     (r"would be deleted|deletions held|too many deletes|everything in path \d was deleted",
      "Deletions are held for you — Enter on the job → 🗑 Approve (or bring the files back)."),
     (r"no \.sync marker|\.sync marker (LOST|REPLACED)|marker (is )?(missing|gone|lost)",

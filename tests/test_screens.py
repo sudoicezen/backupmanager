@@ -1420,6 +1420,15 @@ def test_audit2_held_deletions(tmp_path):
         os.remove(a / f"f{i}.txt")
     assert run(job) != 0 and BM.sync_hold(job)["n"] == 5 and len(list(b.glob("f*.txt"))) == 6
     assert run(job, "--allow-deletes", "5") == 0 and len(list(b.glob("f*.txt"))) == 1
+    # two-way, a normal run: what it deletes on the other side is kept (dated folder), not gone
+    a, b, job = setup("bisync", 1000)
+    for i in range(3):
+        (a / f"k{i}.txt").write_text(str(i))
+    assert run(job) == 0 and run(job) == 0 and (b / "k0.txt").exists()
+    os.remove(a / "k0.txt")
+    assert run(job) == 0 and not (b / "k0.txt").exists()
+    kept = list((BM.sync_run_dirs(job)["bisync"] / "kept").rglob("k0.txt"))
+    assert kept, "the deleted file wasn't kept"
     # two-way: most files renamed into another folder → rclone's "too many deletes" → held; approved → applied
     a, b, job = setup("bisync", 1000)
     (a / "Photos").mkdir()
@@ -1566,6 +1575,86 @@ async def test_mirror_preview_counts_deletions(bm, tmp_path, monkeypatch):
                 break
         assert asked and "DELETE 1" in asked[0][0] and "only-there.txt" in asked[0][1] and asked[0][2] == "error"
         assert not saved                                  # (nothing is saved before you say so)
+
+
+def test_hostile_values_never_reach_root(tmp_path, monkeypatch):
+    """2026.12.10.160: every root-script generator gets hostile values — $( ), backticks, quotes, line breaks — in
+    every field it's written from: it refuses them (the job isn't written), or the lines that only log them run
+    nothing. (The audit found these one field at a time; this checks them all, for good.)"""
+    import subprocess
+    mark = tmp_path / "PWNED"
+    evil = [f"a$(touch {mark})", f"a`touch {mark}`", "a\nrm -rf /tmp/x", 'a"b', "a;touch x"]
+    monkeypatch.setattr(BM, "_sudo_install_bytes", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(BM, "install_rep_root_files", lambda j: (True, ""))
+    base_rep = {"name": "r", "fs": "zfs", "source": "tank/a", "host": "nas", "user": "alex", "target": "b/a",
+                "schedule": "hourly", "keep": 7}
+    for field in ("name", "fs", "source", "host", "user", "target", "schedule"):
+        for v in evil[:4]:
+            assert BM.rep_names_problem({**base_rep, field: v}), (field, v)
+    base_br = {"name": "p", "plan_id": "p", "paths": ["/srv"], "uri": "/r", "env": {}}
+    for field, v in [("name", evil[0]), ("plan_id", evil[1]), ("paths", [evil[2]]), ("uri", evil[2]),
+                     ("env", {"X=1;touch y": "v"}), ("paths", [evil[0]])]:
+        assert not BM._install_br_job({**base_br, field: v}, None)[0], field
+    for v in (evil[2], "tank\nx"):
+        assert not BM.generate_snapshot_job({"name": "s", "fs": "zfs", "target": v})[0]
+    # pre-steps (a command may hold anything — it's run on purpose): the lines that only LOG run nothing
+    steps = [{"type": "command", "command": evil[0], "label": evil[2]},
+             {"type": "postgres", "container": evil[0], "folder": "/srv/d", "label": "x"},
+             {"type": "vm", "vm": evil[1], "mode": "snapshot", "label": "v"},
+             {"type": "wake", "host": evil[0], "mac": evil[1], "label": "w"}]
+    sh = BM.pre_hook_script(steps, "docker")
+    logs = [ln.strip() for ln in sh.splitlines() if ln.strip().startswith(("echo ", "printf "))]
+    assert logs
+    subprocess.run(["bash", "-c", "RESUME=/dev/null; VMC=v; " + "\n".join(logs)], cwd=tmp_path,
+                   capture_output=True, timeout=30)
+    assert not mark.exists()
+
+
+def test_alert_repeats_and_size_band(tmp_path):
+    """2026.12.10.160: the same failure alerts once, then (hourly) "still failing" once an hour / (once) never again /
+    (always) every time — and one "✅ Recovered" when it works again; a backup reading no files, far fewer or far
+    more than usual is a ⚠️."""
+    import subprocess
+    out = {}
+    for pol in ("hourly", "once", "always"):
+        code = BM.alert_gate_bash("job x", pol) + '''
+t(){ if bm_gate "$1" "$2"; then echo "SEND:$BM_GATE_TITLE:$BM_FORCE"; else echo skip; fi; }
+t F 15158332; t F 15158332; t F 15158332; t OK 3066993; t OK 3066993'''
+        r = subprocess.run(["bash", "-c", code], capture_output=True, text=True,
+                           env={"HOME": str(tmp_path / pol), "PATH": "/usr/bin:/bin"})
+        out[pol] = r.stdout.split()
+        assert not r.stderr, r.stderr
+    assert out["hourly"] == ["SEND:F:", "skip", "skip", "SEND:✅", "Recovered:", "OK:1", "SEND:OK:"]
+    assert out["once"][:3] == ["SEND:F:", "skip", "skip"]
+    assert out["always"][1].startswith("SEND:F") and "still" in " ".join(out["always"])
+    # review: a warning (orange) never hides the next failure, nor turns a success into "Recovered"
+    code = BM.alert_gate_bash("w", "hourly") + '''
+t(){ if bm_gate "$1" "$2"; then echo "SEND:$BM_GATE_TITLE"; else echo skip; fi; }
+t W 15105570; t F 15158332; t W 15105570; t F 15158332'''
+    r = subprocess.run(["bash", "-c", code], capture_output=True, text=True,
+                       env={"HOME": str(tmp_path / "w"), "PATH": "/usr/bin:/bin"})
+    assert r.stdout.split() == ["SEND:W", "SEND:F", "SEND:W", "skip"]
+    # root's notes (Python): a failure, a repeat held back, a success check-in starts it over, "Recovered"
+    import os as _os
+    _os.environ["XDG_CACHE_HOME"] = str(tmp_path / "pyc")
+    try:
+        assert BM._alert_gate("replication-r", "hourly", False) == "@@T@@"
+        assert BM._alert_gate("replication-r", "hourly", False) is None
+        assert BM._alert_gate("replication-r", "hourly", True).startswith("✅ Recovered")
+        assert BM._alert_gate("replication-r", "hourly", False) == "@@T@@"     # (a new failure: alerted again)
+    finally:
+        _os.environ.pop("XDG_CACHE_HOME", None)
+    hist = tmp_path / "h"
+    band = BM.size_band_bash(str(hist), 50, "/src")
+
+    def run(nf: int) -> str:
+        return subprocess.run(["bash", "-c", f"NF={nf}\n{band}\necho \"$SIZE_WARN\""], capture_output=True,
+                              text=True).stdout.strip()
+    for n in (1000, 1010, 990):
+        assert run(n) == ""                                   # (usual)
+    assert "Only 300 files" in run(300)
+    assert "NO files" in run(0)
+    assert "something big" in run(9000)
 
 
 def test_crypt_helpers_and_restore_sources(tmp_path):
@@ -4764,6 +4853,7 @@ def test_review9_step1(monkeypatch, tmp_path):
         return []
     monkeypatch.setattr(BM, "send_notifications", send)
     monkeypatch.setattr(BM, "checkin_send", lambda *a: None)
+    monkeypatch.setattr(BM, "_alert_gate", lambda key, pol, ok, commit=True: "@@T@@")   # (repeats: their own test)
     try:
         BM.deliver_outbox({"backrest_jobs": []})
     except KeyboardInterrupt:

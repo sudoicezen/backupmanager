@@ -609,16 +609,17 @@
             af = alert_fields(self.state, j)
             nm = j.get("label") or j.get("name") or j.get("id") or label
             fields += [{**af[0], "id": f"a{i}", "label": f"{label}: {nm}"},
-                       {**af[1], "id": f"x{i}", "label": "   also send to email / ntfy / other services"}]
+                       {**af[1], "id": f"x{i}", "label": "   also send to email / ntfy / other services"},
+                       {**af[2], "id": f"r{i}", "label": "   when it keeps failing:"}]
 
         def go(v: dict | None) -> None:
             if not v:
                 return
             changed = 0
             for i, (_k, _label, j) in enumerate(targets):
-                new = (str(v.get(f"a{i}") or ""), bool(v.get(f"x{i}", True)))
-                if new != (j.get("alert", ""), j.get("alert_extras", True) is not False):
-                    apply_alert_values(j, {"alert": new[0], "alert_extras": new[1]})
+                new = (str(v.get(f"a{i}") or ""), bool(v.get(f"x{i}", True)), str(v.get(f"r{i}") or "hourly"))
+                if new != (j.get("alert", ""), j.get("alert_extras", True) is not False, j.get("alert_repeat", "hourly")):
+                    apply_alert_values(j, {"alert": new[0], "alert_extras": new[1], "alert_repeat": new[2]})
                     changed += 1
             save_state(self.state)
             self._notify_show()

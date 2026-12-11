@@ -42,7 +42,9 @@ def excl_text(items) -> str:
 # held deletions for mirrors and two-way, the watcher, rsync --partial-dir).
 # Format 5 (2026.12.10.158): pre-step commands logged quoted (part of one could run again, as root); replication
 # scripts only from safe host / user names.
-SETTINGS_FORMAT = 5
+# Format 6 (2026.12.10.160): alert repeats, expected size, skipped-run warnings, kept copies on every two-way run,
+# rsync exit 24.
+SETTINGS_FORMAT = 6
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

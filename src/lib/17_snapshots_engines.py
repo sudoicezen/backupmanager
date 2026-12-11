@@ -284,7 +284,8 @@ def _bash_array(paths: list[str]) -> str:
 
 
 def _backup_script_preamble(engine_label: str, slug: str, unit_base: str, sources: list[str],
-                            target_display: str, discord_webhook: str, log_dir: Path, extras: bool = True) -> str:
+                            target_display: str, discord_webhook: str, log_dir: Path, extras: bool = True,
+                            gate_key: str = "", repeat: str = "hourly") -> str:
     bm_tag_src = bm_tag_bash(f"{engine_label} backup", slug)
     return f"""#!/usr/bin/env bash
 set -o pipefail
@@ -323,8 +324,11 @@ json_escape() {{
 }}
 
 {bm_tag_src}
+{alert_gate_bash(gate_key or unit_base, repeat)}
 notify_discord() {{
     local TITLE="$1" COLOR="$2" DETAIL="$3"
+    bm_gate "$TITLE" "$COLOR" || return 0     # (repeats: the job's "when it keeps failing" setting)
+    TITLE="$BM_GATE_TITLE"
     {notify_hook_line(extras)}
     [[ -z "$DISCORD_WEBHOOK" ]] && return
     {discord_levels_bash("$COLOR")}
@@ -360,8 +364,14 @@ if ! exec 200>"$LOCK_FILE"; then
 fi
 if ! flock -n 200; then
     log_line "SKIPPED: Another run of '{slug}' is already in progress."
+    # (once is normal — a run that's still going; several in a row means one is stuck, and nothing is backed up)
+    SK=$(( $(cat "$LOG_DIR/.{slug}.skips" 2>/dev/null || echo 0) + 1 ))
+    echo "$SK" > "$LOG_DIR/.{slug}.skips"
+    (( SK == 3 )) && notify_discord "⚠️ Backup Skipped 3 Times in a Row" 15105570 "Each run found an earlier one still going - it may be stuck. Look at Active / Running jobs (or stop it there)."
+    [[ -n "${{BM_MANUAL:-}}" || -z "${{INVOCATION_ID:-}}" ]] && exit 4   # (started by you: say it didn't run)
     exit 0
 fi
+rm -f "$LOG_DIR/.{slug}.skips"
 
 find "$LOG_DIR" -name "{slug}-*.log" -type f -mtime +60 -delete
 
@@ -481,6 +491,9 @@ for (( i = 0; i < N_REPOS; i++ )); do
     UNREAD=$(bm_unreadable "$RUN_LOG" "$SEG")
     [[ -n "$UNREAD" ]] && log_line "WARNING: backup to $TARGET_NAME made, but $UNREAD" && \
         NOTES+=$'\n'"⚠️ $TARGET_NAME: $UNREAD"
+    # (the expected size — Borg says how many files it read; once per run, from the first destination)
+    NF=$(tail -n +"$SEG" "$RUN_LOG" | grep -oE 'Number of files: [0-9]+' | tail -n 1 | grep -oE '[0-9]+')
+{size_band_bash("$LOG_DIR/.$JOB_SLUG.files", 50, "$SOURCE_DIR")}
     [[ -n "$BACKUP_NOTE" ]] && NOTES+=$'\\n'"$TARGET_NAME: $BACKUP_NOTE"
     if ! prune_current; then
         log_line "WARNING: pruning old {kind_word} on $TARGET_NAME failed (the backup itself succeeded)."
@@ -501,6 +514,11 @@ if (( ${{#FAILED_REPOS[@]}} > 0 )); then
     exit 1
 fi
 log_line "Completed {label} backup '$JOB_SLUG': $SUMMARY"
+if [[ -n "${{SIZE_WARN:-}}" ]]; then   # (a completed backup — said with a warning)
+    log_line "WARNING: $SIZE_WARN"
+    notify_discord "⚠️ {label} Backup: Unusual Size" 15105570 "$SIZE_WARN"$'\n\n'"$SUMMARY"
+    exit 0
+fi
 notify_discord "✅ {label} Backup Completed" 3066993 "$SUMMARY"
 exit 0
 """
@@ -879,7 +897,8 @@ def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     label = BACKUP_ENGINES[engine]["label"]
     script = _backup_script_preamble(
         label, slug, unit_base, job_sources(job), ", ".join(r["repo"] for r in restic_repos(job)),
-        job_webhook_bash(state, job), log_dir, job_extras(state, job)
+        job_webhook_bash(state, job), log_dir, job_extras(state, job), f"{engine}-{slug}",
+        job.get("alert_repeat", "hourly")
     ) + crumb_bash(engine, job) + body
     script_path = backup_script_path(engine, slug)
     script_path.write_text(script)

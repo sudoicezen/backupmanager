@@ -134,6 +134,8 @@ class SyncJobModal(ModalScreen[dict | None]):
             yield Label(af[0]["label"])
             yield Select(af[0]["options"], value=af[0]["value"], allow_blank=False, id="s-alert")
             yield Checkbox("Also send to email / ntfy / other services", value=af[1]["value"], id="s-alert-extras")
+            yield Label(af[2]["label"])
+            yield Select(af[2]["options"], value=af[2]["value"], allow_blank=False, id="s-alert-repeat")
             yield Label("The ones set up on the Notifications page (not for 'as root' cron jobs).", classes="check-hint")
             yield Checkbox("Create the .sync safety markers now", value=True, id="s-marker")
             yield Label("Puts a .sync file in Path 1 and Path 2. A job only runs when BOTH sides have one — "
@@ -464,6 +466,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             "label": self.query_one("#s-label", Input).value.strip(),
             "alert": str(self.query_one("#s-alert", Select).value),
             "alert_extras": self.query_one("#s-alert-extras", Checkbox).value,
+            "alert_repeat": str(self.query_one("#s-alert-repeat", Select).value),
             "source": src.rstrip("/") if src != "/" else src,
             "dest": ",".join([dst] + extra),
             "mode": mode,

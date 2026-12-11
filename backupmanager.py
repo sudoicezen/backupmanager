@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.159"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.160"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -376,7 +376,9 @@ def excl_text(items) -> str:
 # held deletions for mirrors and two-way, the watcher, rsync --partial-dir).
 # Format 5 (2026.12.10.158): pre-step commands logged quoted (part of one could run again, as root); replication
 # scripts only from safe host / user names.
-SETTINGS_FORMAT = 5
+# Format 6 (2026.12.10.160): alert repeats, expected size, skipped-run warnings, kept copies on every two-way run,
+# rsync exit 24.
+SETTINGS_FORMAT = 6
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -7725,6 +7727,7 @@ post_to_discord() {
     rm -f "$RESP_FILE"
 }
 
+@@GATE@@
 send_extras() {   # email / ntfy / other services set up on the Notifications page
     local TITLE="$1" COLOR="$2" DETAIL="$3"
     @@EXTRAS@@
@@ -7733,6 +7736,8 @@ send_extras() {   # email / ntfy / other services set up on the Notifications pa
 send_discord_error() {
     local SRC="$1" DST="$2" MODE="$3" CODE="$4" RUN_LOG="$5"
     local LAST_ERR HOST PAYLOAD
+    local BM_GATE_KEY="$BM_GATE_KEY-$(printf '%s' "$DST" | md5sum | cut -c1-8)"   # (each destination its own)
+    bm_gate "Sync failed" 15158332 || return 0   # (repeats: the job's "when it keeps failing" setting)
     LAST_ERR=$(bm_why "$RUN_LOG")
     HOST=$(hostname)
     send_extras "⚠️ Sync Failed ($MODE, job $JOB_ID) on $HOST" 15158332 \
@@ -7793,6 +7798,10 @@ EOF
 send_discord_success() {
     local SRC="$1" DST="$2" MODE="$3" RUN_LOG="$4"
     local ITEMS TOTAL LIST SAFE HOST PAYLOAD
+    local BM_GATE_KEY="$BM_GATE_KEY-$(printf '%s' "$DST" | md5sum | cut -c1-8)"
+    bm_gate "Sync" 3066993
+    [[ "$BM_FORCE" == 1 ]] && send_extras "✅ Recovered: sync $JOB_ID on $(hostname)" 3066993 \
+        "Path 1: $SRC"$'\n'"Path 2: $DST"$'\n'"It works again."
     ITEMS=$(grep -E "INFO[[:space:]]+: .*: (Copied|Deleted|Moved|Updated)" "$RUN_LOG" | sed -E 's/^.*INFO[[:space:]]+: (.*): (Copied|Deleted|Moved|Updated).*$/• [\2] \1/')
     if [[ -z "$ITEMS" && "$SYNC_TOOL" == rsync ]]; then   # rsync's --itemize-changes lines: >f… copied, *deleting
         ITEMS=$(grep -E '^([<>c]f[^ ]* |\*deleting +)' "$RUN_LOG" | sed -E 's/^\*deleting +(.*)$/• [Deleted] \1/; s/^[<>c]f[^ ]* +(.*)$/• [Copied] \1/')
@@ -7946,6 +7955,10 @@ sync_worker() {
                 log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
                 rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
                 EXIT_CODE=$?
+                if [ $EXIT_CODE -eq 24 ]; then   # (files that vanished while it ran — normal for a folder in use)
+                    log_msg "Note: some files vanished while copying (deleted or renamed meanwhile) - everything else was copied"
+                    EXIT_CODE=0
+                fi
             fi
             if [[ -n "$COUNT_FILE" ]]; then
                 echo "$(grep -cE '^([<>]f|cd|\*deleting)' "$RUN_LOG") 0 0" >> "$COUNT_FILE"
@@ -7968,6 +7981,7 @@ sync_worker() {
         elif [[ "$SYNC_MODE" == "bisync" ]]; then
             # --max-lock: rclone renews its lock while running, so a lock left by a run that was
             # killed part-way expires after 2 minutes instead of blocking this pair forever.
+            local KEEPRUN=()
             local BOPTS=(--conflict-resolve newer --conflict-loser num --resilient --recover --max-lock 2m "${BISYNC_EXTRA[@]}")
             # A baseline (--resync) never deletes anything; "newer" keeps the newest copy of files
             # that differ instead of letting Path 1 always win.
@@ -7981,6 +7995,27 @@ sync_worker() {
                 KD1=$(bm_kept_dir "$SOURCE" 1 "$KTAG"); KD2=$(bm_kept_dir "$DEST" 2 "$KTAG")
                 [[ -n "$KD1" ]] && RESYNC_OPTS+=(--backup-dir1 "$KD1")
                 [[ -n "$KD2" ]] && RESYNC_OPTS+=(--backup-dir2 "$KD2")
+                # every run, not only a baseline: what a run deletes or overwrites on a side is kept there too
+                # (dated folders; ones older than 30 days are cleared — by their name: a kept file keeps its own
+                # old modification time)
+                [[ -n "$KD1" ]] && KEEPRUN+=(--backup-dir1 "$KD1")
+                [[ -n "$KD2" ]] && KEEPRUN+=(--backup-dir2 "$KD2")
+                local CUT KR KN
+                CUT=$(date -d "30 days ago" +%Y-%m-%d 2>/dev/null)
+                for KR in "${KD1%/*}" "${KD2%/*}"; do
+                    [[ -n "$CUT" && -n "$KR" && "$KR" == *kept* ]] || continue
+                    if [[ "$KR" == /* ]]; then
+                        for KN in "$KR"/????-??-??_??????; do
+                            [[ -d "$KN" && "$(basename "$KN" | cut -c1-10)" < "$CUT" ]] && rm -rf -- "$KN"
+                        done
+                    else
+                        rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while read -r KN; do
+                            KN="${KN%/}"
+                            [[ "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$ && "${KN:0:10}" < "$CUT" ]] && \
+                                rclone purge "$KR/$KN" >/dev/null 2>&1
+                        done
+                    fi
+                done
             fi
             # the baseline records which of the job's own folders are left out: when that changes, files now left
             # out look deleted on both sides. A normal run copes with that (and keeps your recent deletions); only
@@ -8011,8 +8046,14 @@ sync_worker() {
                 fi
             else
                 log_msg "Two-way bisync $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT})"
-                rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --log-file="$RUN_LOG"
+                rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${KEEPRUN[@]}" --log-file="$RUN_LOG"
                 EXIT_CODE=$?
+                if [ $EXIT_CODE -ne 0 ] && (( ${#KEEPRUN[@]} )) && grep -q "backupmanager-kept" "$RUN_LOG"; then
+                    log_msg "Couldn't make the folder for kept copies - running without it: what this run deletes or overwrites isn't kept"
+                    KEEPRUN=()
+                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --log-file="$RUN_LOG"
+                    EXIT_CODE=$?
+                fi
                 if [ $EXIT_CODE -ne 0 ] && grep -qi "prior lock file found" "$RUN_LOG"; then
                     # We hold this pair's flock, so no run of this job can be using that lock; if no
                     # other rclone bisync of these paths is running either, it's left over from a run
@@ -8852,6 +8893,7 @@ def render_sync_script(state: dict, job: dict) -> str:
         "WATCH": sync_watch_sides(job),
         # (modtime stays in: where the place keeps file times, "the newer one wins" still works — rclone ignores
         # it with a warning where it doesn't)
+        "GATE": alert_gate_bash(f"sync-{job.get('id')}", job.get("alert_repeat", "hourly")),
         "BISYNC_EXTRA": '"--compare" "size,modtime,checksum" "--download-hash"' if job.get("download_hash") else "",
         # root's jobs never read your settings: every message goes into the 📮 outbox and your backupmanager sends
         # it on as you (to Discord and the other services, as the job's alert setting says)
@@ -8893,7 +8935,7 @@ def render_sync_script(state: dict, job: dict) -> str:
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
         # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
-        safe = val if key in ("DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN",
+        safe = val if key in ("GATE", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN",
                                   "WEBHOOK", "EXTRAS") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out
@@ -10654,8 +10696,11 @@ json_escape() {{
 }}
 
 {bm_tag_src}
+{alert_gate_bash("restic-" + slug, job.get("alert_repeat", "hourly"))}
 notify_discord() {{
     local TITLE="$1" COLOR="$2" DETAIL="$3"
+    bm_gate "$TITLE" "$COLOR" || return 0     # (repeats: the job's "when it keeps failing" setting)
+    TITLE="$BM_GATE_TITLE"
     DETAIL=$(printf '%s' "$DETAIL" | bm_hide_pw)
     {notify_hook_line(job_extras(state, job))}
     [[ -z "$DISCORD_WEBHOOK" ]] && return
@@ -10733,8 +10778,14 @@ if ! exec 200>"$LOCK_FILE"; then
 fi
 if ! flock -n 200; then
     log_line "SKIPPED: Another backup for '{slug}' is already running."
+    # (once is normal — a run that's still going; several in a row means one is stuck, and nothing is backed up)
+    SK=$(( $(cat "$LOG_DIR/.{slug}.skips" 2>/dev/null || echo 0) + 1 ))
+    echo "$SK" > "$LOG_DIR/.{slug}.skips"
+    (( SK == 3 )) && notify_discord "⚠️ Backup Skipped 3 Times in a Row" 15105570 "Each run found an earlier one still going - it may be stuck. Look at Active / Running jobs (or stop it there)."
+    [[ -n "${{BM_MANUAL:-}}" || -z "${{INVOCATION_ID:-}}" ]] && exit 4   # (started by you: say it didn't run)
     exit 0
 fi
+rm -f "$LOG_DIR/.{slug}.skips"
 
 find "$LOG_DIR" -name "{slug}-*.log" -type f -mtime +60 -delete
 
@@ -10880,6 +10931,9 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         log_line "WARNING: backup to $RESTIC_REPOSITORY made, but $UNREAD"
         WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: $UNREAD"
     fi
+    # (the expected size: how many files it read, against the last runs — once per run, from the first destination)
+    NF=$(tail -n +"$SEG" "$RUN_LOG" | grep -oE 'processed [0-9]+ files' | tail -n 1 | grep -oE '[0-9]+')
+{size_band_bash(_bash_dq(str(RESTIC_LOGS_DIR / f".{slug}.files")), int(job.get("size_band", 50)), "$SOURCE_DIR")}
     read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
     PRUNE_RC=0
     PT="${{PRUNE_TAGS[$i]:-{slug}}}"
@@ -10950,6 +11004,11 @@ if (( ${{#FAILED_REPOS[@]}} > 0 )); then
     exit 1
 fi
 log_line "Completed Restic backup '{slug}': $SUMMARY"
+if [[ -n "${{SIZE_WARN:-}}" ]]; then   # (a completed backup — said with a warning)
+    log_line "WARNING: $SIZE_WARN"
+    notify_discord "⚠️ Restic Backup: Unusual Size" 15105570 "$SIZE_WARN"$'\n\n'"$SUMMARY"
+    exit 0
+fi
 notify_discord "✅ Restic Backup Completed" 3066993 "$SUMMARY"
 exit 0
 """
@@ -11303,7 +11362,8 @@ def _bash_array(paths: list[str]) -> str:
 
 
 def _backup_script_preamble(engine_label: str, slug: str, unit_base: str, sources: list[str],
-                            target_display: str, discord_webhook: str, log_dir: Path, extras: bool = True) -> str:
+                            target_display: str, discord_webhook: str, log_dir: Path, extras: bool = True,
+                            gate_key: str = "", repeat: str = "hourly") -> str:
     bm_tag_src = bm_tag_bash(f"{engine_label} backup", slug)
     return f"""#!/usr/bin/env bash
 set -o pipefail
@@ -11342,8 +11402,11 @@ json_escape() {{
 }}
 
 {bm_tag_src}
+{alert_gate_bash(gate_key or unit_base, repeat)}
 notify_discord() {{
     local TITLE="$1" COLOR="$2" DETAIL="$3"
+    bm_gate "$TITLE" "$COLOR" || return 0     # (repeats: the job's "when it keeps failing" setting)
+    TITLE="$BM_GATE_TITLE"
     {notify_hook_line(extras)}
     [[ -z "$DISCORD_WEBHOOK" ]] && return
     {discord_levels_bash("$COLOR")}
@@ -11379,8 +11442,14 @@ if ! exec 200>"$LOCK_FILE"; then
 fi
 if ! flock -n 200; then
     log_line "SKIPPED: Another run of '{slug}' is already in progress."
+    # (once is normal — a run that's still going; several in a row means one is stuck, and nothing is backed up)
+    SK=$(( $(cat "$LOG_DIR/.{slug}.skips" 2>/dev/null || echo 0) + 1 ))
+    echo "$SK" > "$LOG_DIR/.{slug}.skips"
+    (( SK == 3 )) && notify_discord "⚠️ Backup Skipped 3 Times in a Row" 15105570 "Each run found an earlier one still going - it may be stuck. Look at Active / Running jobs (or stop it there)."
+    [[ -n "${{BM_MANUAL:-}}" || -z "${{INVOCATION_ID:-}}" ]] && exit 4   # (started by you: say it didn't run)
     exit 0
 fi
+rm -f "$LOG_DIR/.{slug}.skips"
 
 find "$LOG_DIR" -name "{slug}-*.log" -type f -mtime +60 -delete
 
@@ -11500,6 +11569,9 @@ for (( i = 0; i < N_REPOS; i++ )); do
     UNREAD=$(bm_unreadable "$RUN_LOG" "$SEG")
     [[ -n "$UNREAD" ]] && log_line "WARNING: backup to $TARGET_NAME made, but $UNREAD" && \
         NOTES+=$'\n'"⚠️ $TARGET_NAME: $UNREAD"
+    # (the expected size — Borg says how many files it read; once per run, from the first destination)
+    NF=$(tail -n +"$SEG" "$RUN_LOG" | grep -oE 'Number of files: [0-9]+' | tail -n 1 | grep -oE '[0-9]+')
+{size_band_bash("$LOG_DIR/.$JOB_SLUG.files", 50, "$SOURCE_DIR")}
     [[ -n "$BACKUP_NOTE" ]] && NOTES+=$'\\n'"$TARGET_NAME: $BACKUP_NOTE"
     if ! prune_current; then
         log_line "WARNING: pruning old {kind_word} on $TARGET_NAME failed (the backup itself succeeded)."
@@ -11520,6 +11592,11 @@ if (( ${{#FAILED_REPOS[@]}} > 0 )); then
     exit 1
 fi
 log_line "Completed {label} backup '$JOB_SLUG': $SUMMARY"
+if [[ -n "${{SIZE_WARN:-}}" ]]; then   # (a completed backup — said with a warning)
+    log_line "WARNING: $SIZE_WARN"
+    notify_discord "⚠️ {label} Backup: Unusual Size" 15105570 "$SIZE_WARN"$'\n\n'"$SUMMARY"
+    exit 0
+fi
 notify_discord "✅ {label} Backup Completed" 3066993 "$SUMMARY"
 exit 0
 """
@@ -11898,7 +11975,8 @@ def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     label = BACKUP_ENGINES[engine]["label"]
     script = _backup_script_preamble(
         label, slug, unit_base, job_sources(job), ", ".join(r["repo"] for r in restic_repos(job)),
-        job_webhook_bash(state, job), log_dir, job_extras(state, job)
+        job_webhook_bash(state, job), log_dir, job_extras(state, job), f"{engine}-{slug}",
+        job.get("alert_repeat", "hourly")
     ) + crumb_bash(engine, job) + body
     script_path = backup_script_path(engine, slug)
     script_path.write_text(script)
@@ -19560,7 +19638,7 @@ def discord_levels_bash(color_var: str) -> str:
     f = shlex.quote(str(DISCORD_LEVELS_FILE))
     return (f'case "{color_var}" in 3066993) _LVL=success ;; 15105570|16753920|16776960) _LVL=warning ;; '
             f'*) _LVL=error ;; esac\n'
-            f'    if [ -f {f} ] && ! grep -qw "$_LVL" {f}; then return 0; fi   # discord-levels')
+            f'    if [ -f {f} ] && [ "${{BM_FORCE:-}}" != 1 ] && ! grep -qw "$_LVL" {f}; then return 0; fi   # discord-levels')
 
 
 def write_discord_levels(levels: list[str]) -> None:
@@ -19731,6 +19809,66 @@ def checkin_bash(source: str, name_expr: str) -> str:  # name_expr: the job's na
     the 📮 outbox.)"""
     return (f'ckin() {{ [[ -x "{CHECKIN_BIN}" ]] && ( "{CHECKIN_BIN}" "$1" "{_bash_dq(source)}" '
             f'"{_bash_dq(name_expr)}" >/dev/null 2>&1 & ); return 0; }}   # bm-checkin')
+
+
+ALERT_REPEATS = [("Once, then \"still failing\" every hour (recommended)", "hourly"),     # (label, value)
+                 ("Once — then quiet until it works again", "once"), ("Every time it fails", "always")]
+
+
+def alert_gate_bash(key: str, policy: str = "hourly") -> str:
+    """Bash: bm_gate TITLE COLOR → 0 = send it (BM_GATE_TITLE set), 1 = not this time. The same failure alerts
+    once, then (hourly) "still failing ×N" once an hour or (once) not again — and when it works again, one
+    "✅ Recovered" (sent even where success messages are off: BM_FORCE). A sync to an offline NAS used to alert
+    every few minutes — and Discord then blocks the channel, so other jobs' alerts were lost too."""
+    pol = policy if policy in ("hourly", "once", "always") else "hourly"
+    return f"""BM_GATE_KEY={shlex.quote(re.sub(r"[^A-Za-z0-9_.-]", "_", key))}
+BM_GATE_POLICY={pol}
+bm_gate() {{   # bm_gate TITLE COLOR
+    local D="${{XDG_CACHE_HOME:-$HOME/.cache}}/backupmanager/alert-gate" S L N NOW
+    local F="$D/$BM_GATE_KEY"
+    NOW=$(date +%s)
+    [[ -f "$F" ]] && read -r S L N < "$F"
+    S=${{S:-ok}}; [[ "$L" =~ ^[0-9]+$ ]] || L=0; [[ "$N" =~ ^[0-9]+$ ]] || N=0
+    mkdir -p "$D" 2>/dev/null
+    BM_GATE_TITLE="$1"; BM_FORCE=""; export BM_FORCE
+    # (only a real failure (red) counts: a warning is sent as it is and leaves the rule alone — it mustn't hide the
+    # next failure, or turn the next success into "Recovered")
+    [[ "$2" == 3066993 || "$2" == 15158332 ]] || return 0
+    if [[ "$2" == 3066993 ]]; then
+        if [[ "$S" == fail ]]; then BM_GATE_TITLE="✅ Recovered: $1"; BM_FORCE=1; fi
+        echo "ok $NOW 0" > "$F" 2>/dev/null; return 0
+    fi
+    if [[ "$S" == fail ]]; then
+        N=$((N + 1))
+        case "$BM_GATE_POLICY" in
+            always) ;;
+            once) echo "fail $L $N" > "$F" 2>/dev/null; return 1 ;;
+            *) if (( NOW - L < 3600 )); then echo "fail $L $N" > "$F" 2>/dev/null; return 1; fi ;;
+        esac
+        BM_GATE_TITLE="$1 (still failing: $N times since the first alert)"
+        echo "fail $NOW $N" > "$F" 2>/dev/null; return 0
+    fi
+    echo "fail $NOW 1" > "$F" 2>/dev/null; return 0
+}}"""
+
+
+def size_band_bash(hist: str, band: int, what: str) -> str:
+    """Bash: after a backup made it, NF = the number of files it read (set by the caller). Compared with the job's
+    last runs: none at all, or far fewer than usual (an emptied or unmounted source, a folder that became a link),
+    or far more (something big added) → SIZE_WARN. The last 5 counts are kept in HIST."""
+    return f"""if [[ "${{NF:-}}" =~ ^[0-9]+$ && -z "${{SIZE_SEEN:-}}" ]]; then
+    SIZE_SEEN=1
+    HIST="{hist}"
+    MED=$(sort -n "$HIST" 2>/dev/null | awk '{{a[NR]=$1}} END {{if (NR) print a[int((NR + 1) / 2)]}}')
+    if (( NF == 0 )); then
+        SIZE_WARN="⚠️ The backup read NO files - is the source folder empty, or a drive not mounted?"
+    elif [[ "$MED" =~ ^[0-9]+$ ]] && (( MED >= 20 && NF * 100 < MED * {int(band)} )); then
+        SIZE_WARN="⚠️ Only $NF files this time - usually about $MED (less than {int(band)}%). Did files vanish from {what}, or a drive not mount?"
+    elif [[ "$MED" =~ ^[0-9]+$ ]] && (( MED >= 100 && NF > MED * 3 )); then
+        SIZE_WARN="⚠️ $NF files this time - usually about $MED: something big was added (a download folder, a VM image)?"
+    fi
+    {{ tail -n 4 "$HIST" 2>/dev/null; echo "$NF"; }} > "$HIST.new" 2>/dev/null && mv -f "$HIST.new" "$HIST"
+fi"""
 
 
 def notify_hook_line(extras: bool = True, checkin: bool = True) -> str:
@@ -20204,6 +20342,39 @@ def _color_level(color: int) -> str:
     return "success" if color == COLOR_OK else ("warning" if color in (15105570, 16753920, 16776960) else "error")
 
 
+def _alert_gate(key: str, policy: str, ok: bool, commit: bool = True) -> str | None:
+    """The repeat rule for one alert: None = not this time; else the title to send ("@@T@@" = the note's own).
+    commit=False: only decide (the state is saved by a second call once it was really sent — a note that couldn't be
+    delivered is tried again later as the same alert, not counted as a repeat)."""
+    d = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "backupmanager" / "alert-gate"
+    f = d / re.sub(r"[^A-Za-z0-9_.-]", "_", "root-" + key)
+    try:
+        s, last, n = (f.read_text().split() + ["ok", "0", "0"])[:3]
+        last, n = int(last), int(n)
+    except (OSError, ValueError):
+        s, last, n = "ok", 0, 0
+    now = int(time.time())
+
+    def put(*v) -> None:
+        if not commit:
+            return
+        with contextlib.suppress(OSError):
+            d.mkdir(parents=True, exist_ok=True)
+            f.write_text(" ".join(map(str, v)))
+    if ok:
+        put("ok", now, 0)
+        return "✅ Recovered: @@T@@" if s == "fail" else "@@T@@"
+    if s == "fail":
+        n += 1
+        if policy == "once" or (policy != "always" and now - last < 3600):
+            put("fail", last, n)
+            return None
+        put("fail", now, n)
+        return f"@@T@@ (still failing: {n} times since the first alert)"
+    put("fail", now, 1)
+    return "@@T@@"
+
+
 def deliver_outbox_note(state: dict, note: dict, checkin: bool = True) -> bool:
     """Send one note on. True = done with it (sent, or nothing to send to). checkin=False: its check-in was done on
     an earlier try (a ping sent again a minute later could undo a newer one)."""
@@ -20214,6 +20385,10 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True) -> bool:
     def _mend(s) -> str:   # (a note's text cut in the middle of a character)
         return str(s or "").encode("utf-8", "surrogatepass").decode("utf-8", "replace")
     title = _mend(note.get("title"))
+    gkey = f"{note.get('kind') or note.get('source')}-{note.get('job') or ''}"
+    policy = (job or {}).get("alert_repeat", "hourly")
+    if not title and note.get("checkin") == "ok":
+        _alert_gate(gkey, policy, True)      # (a success that only checks in: the repeat rule starts over)
     if not title or (job or {}).get("alert") == "off":
         return True
     try:
@@ -20221,15 +20396,27 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True) -> bool:
     except (TypeError, ValueError):
         color = 15158332
     ok = color == COLOR_OK
+    # repeats (the same rule as your own jobs' scripts): a failure alerts once, then hourly "still failing" (or not
+    # again, or every time — the job's setting); when it works again, one "✅ Recovered"
+    # (a sync's script applied the rule already; a warning goes as it is)
+    ruled = str(note.get("kind")) != "sync" and color in (COLOR_OK, 15158332)
+    gate = _alert_gate(gkey, policy, ok, commit=False) if ruled else "@@T@@"
+    if gate is None:
+        _alert_gate(gkey, policy, ok)        # (counted as a repeat that wasn't sent)
+        return True
+    force = gate.startswith("✅ Recovered") or title.startswith("✅ Recovered")
+    title = gate.replace("@@T@@", title)
     hook = job_webhook(state, job) if job is not None else default_webhook(state)
     levels = notify_cfg(state).get("discord_levels")   # (an empty list: every kind switched off — none sent)
-    if _color_level(color) not in (["error", "warning", "success"] if levels is None else levels):
-        hook = ""
+    if _color_level(color) not in (["error", "warning", "success"] if levels is None else levels) and not force:
+        hook = ""          # ("Recovered" goes even where success messages are off)
     rep: dict = {}
-    errors = send_notifications(state, title, _mend(note.get("detail")), ok=ok, is_success_event=ok,
+    errors = send_notifications(state, title, _mend(note.get("detail")), ok=ok, is_success_event=ok and not force,
                                 source=str(note.get("source") or "backupmanager"),
                                 detail=f"{note.get('job') or host} on {host}", report=rep, webhook=hook or "",
                                 color=color, extras=job_extras(state, job) if job is not None else True)
+    if ruled and (rep.get("sent") or not errors):
+        _alert_gate(gkey, policy, ok)        # (it went out: now it counts)
     return bool(rep.get("sent")) or not errors
 
 
@@ -20381,7 +20568,8 @@ def alert_main(argv: list) -> int:
                 hook = default_webhook(st) if _color_level(c) in (
                     ["error", "warning", "success"] if lv is None else lv) else ""
             send_notifications(st, title, text, ok=ok, discord=os.environ.get("BM_DISCORD") == "1",
-                               is_success_event=ok, source=source, detail=where, report=rep, webhook=hook)
+                               is_success_event=ok and os.environ.get("BM_FORCE") != "1", source=source,
+                               detail=where, report=rep, webhook=hook)
         rc = 3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not rep["sent"] else 0
         if os.environ.get("BM_CHECKIN") != "0":
             with contextlib.suppress(Exception):
@@ -24605,12 +24793,17 @@ def alert_fields(state: dict, job: dict | None, what: str = "this job") -> list[
          else ""},
         {"kind": "checkbox", "id": "alert_extras", "value": job.get("alert_extras", True) is not False,
          "label": "Also send to email / ntfy / other services — the ones set up on the Notifications page"},
+        {"kind": "select", "id": "alert_repeat", "label": "When it keeps failing:", "options": ALERT_REPEATS,
+         "value": job.get("alert_repeat", "hourly") if job.get("alert_repeat") in ("hourly", "once", "always")
+         else "hourly"},
     ]
 
 
 def apply_alert_values(job: dict, v: dict) -> None:
     job["alert"] = str(v.get("alert") or "")
     job["alert_extras"] = bool(v.get("alert_extras", True))
+    if v.get("alert_repeat") in ("hourly", "once", "always"):
+        job["alert_repeat"] = v["alert_repeat"]
     job.pop("webhook", None)
 
 
@@ -26771,6 +26964,9 @@ def task_word(title: str) -> str:
 
 # a failed run's last lines → what it means and where to fix it (the commonest causes; checked in this order)
 FAILURE_HINTS = [
+    (r"SKIPPED: Another|already (running|in progress)",
+     "An earlier run of this job is still going — wait for it to finish (or stop it under Active / Running jobs), "
+     "then run it again."),
     (r"would be deleted|deletions held|too many deletes|everything in path \d was deleted",
      "Deletions are held for you — Enter on the job → 🗑 Approve (or bring the files back)."),
     (r"no \.sync marker|\.sync marker (LOST|REPLACED)|marker (is )?(missing|gone|lost)",
@@ -27661,6 +27857,8 @@ class SyncJobModal(ModalScreen[dict | None]):
             yield Label(af[0]["label"])
             yield Select(af[0]["options"], value=af[0]["value"], allow_blank=False, id="s-alert")
             yield Checkbox("Also send to email / ntfy / other services", value=af[1]["value"], id="s-alert-extras")
+            yield Label(af[2]["label"])
+            yield Select(af[2]["options"], value=af[2]["value"], allow_blank=False, id="s-alert-repeat")
             yield Label("The ones set up on the Notifications page (not for 'as root' cron jobs).", classes="check-hint")
             yield Checkbox("Create the .sync safety markers now", value=True, id="s-marker")
             yield Label("Puts a .sync file in Path 1 and Path 2. A job only runs when BOTH sides have one — "
@@ -27991,6 +28189,7 @@ class SyncJobModal(ModalScreen[dict | None]):
             "label": self.query_one("#s-label", Input).value.strip(),
             "alert": str(self.query_one("#s-alert", Select).value),
             "alert_extras": self.query_one("#s-alert-extras", Checkbox).value,
+            "alert_repeat": str(self.query_one("#s-alert-repeat", Select).value),
             "source": src.rstrip("/") if src != "/" else src,
             "dest": ",".join([dst] + extra),
             "mode": mode,
@@ -40159,16 +40358,17 @@ class BackupManagerApp(App):
             af = alert_fields(self.state, j)
             nm = j.get("label") or j.get("name") or j.get("id") or label
             fields += [{**af[0], "id": f"a{i}", "label": f"{label}: {nm}"},
-                       {**af[1], "id": f"x{i}", "label": "   also send to email / ntfy / other services"}]
+                       {**af[1], "id": f"x{i}", "label": "   also send to email / ntfy / other services"},
+                       {**af[2], "id": f"r{i}", "label": "   when it keeps failing:"}]
 
         def go(v: dict | None) -> None:
             if not v:
                 return
             changed = 0
             for i, (_k, _label, j) in enumerate(targets):
-                new = (str(v.get(f"a{i}") or ""), bool(v.get(f"x{i}", True)))
-                if new != (j.get("alert", ""), j.get("alert_extras", True) is not False):
-                    apply_alert_values(j, {"alert": new[0], "alert_extras": new[1]})
+                new = (str(v.get(f"a{i}") or ""), bool(v.get(f"x{i}", True)), str(v.get(f"r{i}") or "hourly"))
+                if new != (j.get("alert", ""), j.get("alert_extras", True) is not False, j.get("alert_repeat", "hourly")):
+                    apply_alert_values(j, {"alert": new[0], "alert_extras": new[1], "alert_repeat": new[2]})
                     changed += 1
             save_state(self.state)
             self._notify_show()
@@ -57015,9 +57215,11 @@ if __name__ == "__main__":
             if os.environ.get("BM_DISCORD") == "1":   # (sent here: the message types ticked for Discord apply)
                 _lv = notify_cfg(_st).get("discord_levels")
                 _kind = _color_level(int(_a[1]) if _a[1].isdigit() else 15158332)
-                _hook = default_webhook(_st) if _kind in (["error", "warning", "success"] if _lv is None else _lv) else ""
+                _hook = default_webhook(_st) if (_kind in (["error", "warning", "success"] if _lv is None else _lv)
+                                                 or os.environ.get("BM_FORCE") == "1") else ""
             send_notifications(_st, _a[0], _a[2], ok=_ok, discord=os.environ.get("BM_DISCORD") == "1",
-                               is_success_event=_ok, source=_a[3], detail=_a[4], report=_rep, webhook=_hook)
+                               is_success_event=_ok and os.environ.get("BM_FORCE") != "1", source=_a[3],
+                               detail=_a[4], report=_rep, webhook=_hook)
         # BM_NOTIFY_STRICT=1: the caller wants to know whether the alert reached anyone (exit 3 = it didn't) —
         # decided now: nothing below (extras that may fail) can change that answer
         _rc = 3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not _rep["sent"] and not _done else 0

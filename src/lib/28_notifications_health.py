@@ -16,7 +16,7 @@ def discord_levels_bash(color_var: str) -> str:
     f = shlex.quote(str(DISCORD_LEVELS_FILE))
     return (f'case "{color_var}" in 3066993) _LVL=success ;; 15105570|16753920|16776960) _LVL=warning ;; '
             f'*) _LVL=error ;; esac\n'
-            f'    if [ -f {f} ] && ! grep -qw "$_LVL" {f}; then return 0; fi   # discord-levels')
+            f'    if [ -f {f} ] && [ "${{BM_FORCE:-}}" != 1 ] && ! grep -qw "$_LVL" {f}; then return 0; fi   # discord-levels')
 
 
 def write_discord_levels(levels: list[str]) -> None:
@@ -187,6 +187,66 @@ def checkin_bash(source: str, name_expr: str) -> str:  # name_expr: the job's na
     the 📮 outbox.)"""
     return (f'ckin() {{ [[ -x "{CHECKIN_BIN}" ]] && ( "{CHECKIN_BIN}" "$1" "{_bash_dq(source)}" '
             f'"{_bash_dq(name_expr)}" >/dev/null 2>&1 & ); return 0; }}   # bm-checkin')
+
+
+ALERT_REPEATS = [("Once, then \"still failing\" every hour (recommended)", "hourly"),     # (label, value)
+                 ("Once — then quiet until it works again", "once"), ("Every time it fails", "always")]
+
+
+def alert_gate_bash(key: str, policy: str = "hourly") -> str:
+    """Bash: bm_gate TITLE COLOR → 0 = send it (BM_GATE_TITLE set), 1 = not this time. The same failure alerts
+    once, then (hourly) "still failing ×N" once an hour or (once) not again — and when it works again, one
+    "✅ Recovered" (sent even where success messages are off: BM_FORCE). A sync to an offline NAS used to alert
+    every few minutes — and Discord then blocks the channel, so other jobs' alerts were lost too."""
+    pol = policy if policy in ("hourly", "once", "always") else "hourly"
+    return f"""BM_GATE_KEY={shlex.quote(re.sub(r"[^A-Za-z0-9_.-]", "_", key))}
+BM_GATE_POLICY={pol}
+bm_gate() {{   # bm_gate TITLE COLOR
+    local D="${{XDG_CACHE_HOME:-$HOME/.cache}}/backupmanager/alert-gate" S L N NOW
+    local F="$D/$BM_GATE_KEY"
+    NOW=$(date +%s)
+    [[ -f "$F" ]] && read -r S L N < "$F"
+    S=${{S:-ok}}; [[ "$L" =~ ^[0-9]+$ ]] || L=0; [[ "$N" =~ ^[0-9]+$ ]] || N=0
+    mkdir -p "$D" 2>/dev/null
+    BM_GATE_TITLE="$1"; BM_FORCE=""; export BM_FORCE
+    # (only a real failure (red) counts: a warning is sent as it is and leaves the rule alone — it mustn't hide the
+    # next failure, or turn the next success into "Recovered")
+    [[ "$2" == 3066993 || "$2" == 15158332 ]] || return 0
+    if [[ "$2" == 3066993 ]]; then
+        if [[ "$S" == fail ]]; then BM_GATE_TITLE="✅ Recovered: $1"; BM_FORCE=1; fi
+        echo "ok $NOW 0" > "$F" 2>/dev/null; return 0
+    fi
+    if [[ "$S" == fail ]]; then
+        N=$((N + 1))
+        case "$BM_GATE_POLICY" in
+            always) ;;
+            once) echo "fail $L $N" > "$F" 2>/dev/null; return 1 ;;
+            *) if (( NOW - L < 3600 )); then echo "fail $L $N" > "$F" 2>/dev/null; return 1; fi ;;
+        esac
+        BM_GATE_TITLE="$1 (still failing: $N times since the first alert)"
+        echo "fail $NOW $N" > "$F" 2>/dev/null; return 0
+    fi
+    echo "fail $NOW 1" > "$F" 2>/dev/null; return 0
+}}"""
+
+
+def size_band_bash(hist: str, band: int, what: str) -> str:
+    """Bash: after a backup made it, NF = the number of files it read (set by the caller). Compared with the job's
+    last runs: none at all, or far fewer than usual (an emptied or unmounted source, a folder that became a link),
+    or far more (something big added) → SIZE_WARN. The last 5 counts are kept in HIST."""
+    return f"""if [[ "${{NF:-}}" =~ ^[0-9]+$ && -z "${{SIZE_SEEN:-}}" ]]; then
+    SIZE_SEEN=1
+    HIST="{hist}"
+    MED=$(sort -n "$HIST" 2>/dev/null | awk '{{a[NR]=$1}} END {{if (NR) print a[int((NR + 1) / 2)]}}')
+    if (( NF == 0 )); then
+        SIZE_WARN="⚠️ The backup read NO files - is the source folder empty, or a drive not mounted?"
+    elif [[ "$MED" =~ ^[0-9]+$ ]] && (( MED >= 20 && NF * 100 < MED * {int(band)} )); then
+        SIZE_WARN="⚠️ Only $NF files this time - usually about $MED (less than {int(band)}%). Did files vanish from {what}, or a drive not mount?"
+    elif [[ "$MED" =~ ^[0-9]+$ ]] && (( MED >= 100 && NF > MED * 3 )); then
+        SIZE_WARN="⚠️ $NF files this time - usually about $MED: something big was added (a download folder, a VM image)?"
+    fi
+    {{ tail -n 4 "$HIST" 2>/dev/null; echo "$NF"; }} > "$HIST.new" 2>/dev/null && mv -f "$HIST.new" "$HIST"
+fi"""
 
 
 def notify_hook_line(extras: bool = True, checkin: bool = True) -> str:

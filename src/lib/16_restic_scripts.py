@@ -236,8 +236,11 @@ json_escape() {{
 }}
 
 {bm_tag_src}
+{alert_gate_bash("restic-" + slug, job.get("alert_repeat", "hourly"))}
 notify_discord() {{
     local TITLE="$1" COLOR="$2" DETAIL="$3"
+    bm_gate "$TITLE" "$COLOR" || return 0     # (repeats: the job's "when it keeps failing" setting)
+    TITLE="$BM_GATE_TITLE"
     DETAIL=$(printf '%s' "$DETAIL" | bm_hide_pw)
     {notify_hook_line(job_extras(state, job))}
     [[ -z "$DISCORD_WEBHOOK" ]] && return
@@ -315,8 +318,14 @@ if ! exec 200>"$LOCK_FILE"; then
 fi
 if ! flock -n 200; then
     log_line "SKIPPED: Another backup for '{slug}' is already running."
+    # (once is normal — a run that's still going; several in a row means one is stuck, and nothing is backed up)
+    SK=$(( $(cat "$LOG_DIR/.{slug}.skips" 2>/dev/null || echo 0) + 1 ))
+    echo "$SK" > "$LOG_DIR/.{slug}.skips"
+    (( SK == 3 )) && notify_discord "⚠️ Backup Skipped 3 Times in a Row" 15105570 "Each run found an earlier one still going - it may be stuck. Look at Active / Running jobs (or stop it there)."
+    [[ -n "${{BM_MANUAL:-}}" || -z "${{INVOCATION_ID:-}}" ]] && exit 4   # (started by you: say it didn't run)
     exit 0
 fi
+rm -f "$LOG_DIR/.{slug}.skips"
 
 find "$LOG_DIR" -name "{slug}-*.log" -type f -mtime +60 -delete
 
@@ -462,6 +471,9 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         log_line "WARNING: backup to $RESTIC_REPOSITORY made, but $UNREAD"
         WARN_NOTES+=$'\n'"⚠️ ${{REPOS[$i]}}: $UNREAD"
     fi
+    # (the expected size: how many files it read, against the last runs — once per run, from the first destination)
+    NF=$(tail -n +"$SEG" "$RUN_LOG" | grep -oE 'processed [0-9]+ files' | tail -n 1 | grep -oE '[0-9]+')
+{size_band_bash(_bash_dq(str(RESTIC_LOGS_DIR / f".{slug}.files")), int(job.get("size_band", 50)), "$SOURCE_DIR")}
     read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
     PRUNE_RC=0
     PT="${{PRUNE_TAGS[$i]:-{slug}}}"
@@ -532,6 +544,11 @@ if (( ${{#FAILED_REPOS[@]}} > 0 )); then
     exit 1
 fi
 log_line "Completed Restic backup '{slug}': $SUMMARY"
+if [[ -n "${{SIZE_WARN:-}}" ]]; then   # (a completed backup — said with a warning)
+    log_line "WARNING: $SIZE_WARN"
+    notify_discord "⚠️ Restic Backup: Unusual Size" 15105570 "$SIZE_WARN"$'\n\n'"$SUMMARY"
+    exit 0
+fi
 notify_discord "✅ Restic Backup Completed" 3066993 "$SUMMARY"
 exit 0
 """

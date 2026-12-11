@@ -245,6 +245,39 @@ def _color_level(color: int) -> str:
     return "success" if color == COLOR_OK else ("warning" if color in (15105570, 16753920, 16776960) else "error")
 
 
+def _alert_gate(key: str, policy: str, ok: bool, commit: bool = True) -> str | None:
+    """The repeat rule for one alert: None = not this time; else the title to send ("@@T@@" = the note's own).
+    commit=False: only decide (the state is saved by a second call once it was really sent — a note that couldn't be
+    delivered is tried again later as the same alert, not counted as a repeat)."""
+    d = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "backupmanager" / "alert-gate"
+    f = d / re.sub(r"[^A-Za-z0-9_.-]", "_", "root-" + key)
+    try:
+        s, last, n = (f.read_text().split() + ["ok", "0", "0"])[:3]
+        last, n = int(last), int(n)
+    except (OSError, ValueError):
+        s, last, n = "ok", 0, 0
+    now = int(time.time())
+
+    def put(*v) -> None:
+        if not commit:
+            return
+        with contextlib.suppress(OSError):
+            d.mkdir(parents=True, exist_ok=True)
+            f.write_text(" ".join(map(str, v)))
+    if ok:
+        put("ok", now, 0)
+        return "✅ Recovered: @@T@@" if s == "fail" else "@@T@@"
+    if s == "fail":
+        n += 1
+        if policy == "once" or (policy != "always" and now - last < 3600):
+            put("fail", last, n)
+            return None
+        put("fail", now, n)
+        return f"@@T@@ (still failing: {n} times since the first alert)"
+    put("fail", now, 1)
+    return "@@T@@"
+
+
 def deliver_outbox_note(state: dict, note: dict, checkin: bool = True) -> bool:
     """Send one note on. True = done with it (sent, or nothing to send to). checkin=False: its check-in was done on
     an earlier try (a ping sent again a minute later could undo a newer one)."""
@@ -255,6 +288,10 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True) -> bool:
     def _mend(s) -> str:   # (a note's text cut in the middle of a character)
         return str(s or "").encode("utf-8", "surrogatepass").decode("utf-8", "replace")
     title = _mend(note.get("title"))
+    gkey = f"{note.get('kind') or note.get('source')}-{note.get('job') or ''}"
+    policy = (job or {}).get("alert_repeat", "hourly")
+    if not title and note.get("checkin") == "ok":
+        _alert_gate(gkey, policy, True)      # (a success that only checks in: the repeat rule starts over)
     if not title or (job or {}).get("alert") == "off":
         return True
     try:
@@ -262,15 +299,27 @@ def deliver_outbox_note(state: dict, note: dict, checkin: bool = True) -> bool:
     except (TypeError, ValueError):
         color = 15158332
     ok = color == COLOR_OK
+    # repeats (the same rule as your own jobs' scripts): a failure alerts once, then hourly "still failing" (or not
+    # again, or every time — the job's setting); when it works again, one "✅ Recovered"
+    # (a sync's script applied the rule already; a warning goes as it is)
+    ruled = str(note.get("kind")) != "sync" and color in (COLOR_OK, 15158332)
+    gate = _alert_gate(gkey, policy, ok, commit=False) if ruled else "@@T@@"
+    if gate is None:
+        _alert_gate(gkey, policy, ok)        # (counted as a repeat that wasn't sent)
+        return True
+    force = gate.startswith("✅ Recovered") or title.startswith("✅ Recovered")
+    title = gate.replace("@@T@@", title)
     hook = job_webhook(state, job) if job is not None else default_webhook(state)
     levels = notify_cfg(state).get("discord_levels")   # (an empty list: every kind switched off — none sent)
-    if _color_level(color) not in (["error", "warning", "success"] if levels is None else levels):
-        hook = ""
+    if _color_level(color) not in (["error", "warning", "success"] if levels is None else levels) and not force:
+        hook = ""          # ("Recovered" goes even where success messages are off)
     rep: dict = {}
-    errors = send_notifications(state, title, _mend(note.get("detail")), ok=ok, is_success_event=ok,
+    errors = send_notifications(state, title, _mend(note.get("detail")), ok=ok, is_success_event=ok and not force,
                                 source=str(note.get("source") or "backupmanager"),
                                 detail=f"{note.get('job') or host} on {host}", report=rep, webhook=hook or "",
                                 color=color, extras=job_extras(state, job) if job is not None else True)
+    if ruled and (rep.get("sent") or not errors):
+        _alert_gate(gkey, policy, ok)        # (it went out: now it counts)
     return bool(rep.get("sent")) or not errors
 
 
@@ -422,7 +471,8 @@ def alert_main(argv: list) -> int:
                 hook = default_webhook(st) if _color_level(c) in (
                     ["error", "warning", "success"] if lv is None else lv) else ""
             send_notifications(st, title, text, ok=ok, discord=os.environ.get("BM_DISCORD") == "1",
-                               is_success_event=ok, source=source, detail=where, report=rep, webhook=hook)
+                               is_success_event=ok and os.environ.get("BM_FORCE") != "1", source=source,
+                               detail=where, report=rep, webhook=hook)
         rc = 3 if os.environ.get("BM_NOTIFY_STRICT") == "1" and not rep["sent"] else 0
         if os.environ.get("BM_CHECKIN") != "0":
             with contextlib.suppress(Exception):

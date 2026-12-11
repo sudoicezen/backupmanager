@@ -4,6 +4,28 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`. Entri
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.10.160
+
+**Fewer, better alerts — and backups that notice when something's off.** This version asks once to rewrite your job
+files (the changes are in the scripts) — say yes.
+
+- **The same failure no longer alerts again and again.** A sync to an offline NAS alerted every few minutes — and
+  Discord then blocks the channel, so other jobs' alerts were lost too. Now each job has **"When it keeps failing"**
+  (in its alert settings): once, then "still failing" every hour (the default) · once, then quiet · every time.
+  When it works again you get one **"✅ Recovered"** — even where success messages are off. Root's jobs (through the
+  📮 outbox) follow the same rule.
+- **A backup that reads no files, far fewer than usual (under half) or far more (3×) says so** — "⚠️ Unusual size".
+  It catches an emptied or unplugged source, a folder that became a link, a forgotten download folder or VM image.
+  Each job remembers its last 5 runs. (restic and Borg — they report how many files they read.)
+- **"Skipped — an earlier run is still going"** used to be silent. Started by hand it now says it didn't run, and
+  three skips in a row send a ⚠️ (one may be stuck).
+- **Two-way syncs keep what every run deletes or overwrites** on a side — not only the first run did: a dated folder
+  (🗂 Kept copies on the job), cleared after 30 days by its date. A deletion that reached both sides by mistake can
+  be fetched back.
+- **rsync: "some files vanished while copying"** (exit 24 — normal for a folder in use) no longer counts as a failed
+  sync.
+- A new test feeds hostile values ($( ), backticks, quotes, line breaks) into every root-script generator.
+
 ### 2026.12.10.159
 
 **Making the everyday path work — from the review of the app as a new user meets it.** (No job files change.)

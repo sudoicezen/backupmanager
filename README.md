@@ -488,6 +488,28 @@ More: [every page on the screenshots branch](https://github.com/sudoicezen/backu
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.10.160
+
+**Fewer, better alerts — and backups that notice when something's off.** This version asks once to rewrite your job
+files (the changes are in the scripts) — say yes.
+
+- **The same failure no longer alerts again and again.** A sync to an offline NAS alerted every few minutes — and
+  Discord then blocks the channel, so other jobs' alerts were lost too. Now each job has **"When it keeps failing"**
+  (in its alert settings): once, then "still failing" every hour (the default) · once, then quiet · every time.
+  When it works again you get one **"✅ Recovered"** — even where success messages are off. Root's jobs (through the
+  📮 outbox) follow the same rule.
+- **A backup that reads no files, far fewer than usual (under half) or far more (3×) says so** — "⚠️ Unusual size".
+  It catches an emptied or unplugged source, a folder that became a link, a forgotten download folder or VM image.
+  Each job remembers its last 5 runs. (restic and Borg — they report how many files they read.)
+- **"Skipped — an earlier run is still going"** used to be silent. Started by hand it now says it didn't run, and
+  three skips in a row send a ⚠️ (one may be stuck).
+- **Two-way syncs keep what every run deletes or overwrites** on a side — not only the first run did: a dated folder
+  (🗂 Kept copies on the job), cleared after 30 days by its date. A deletion that reached both sides by mistake can
+  be fetched back.
+- **rsync: "some files vanished while copying"** (exit 24 — normal for a folder in use) no longer counts as a failed
+  sync.
+- A new test feeds hostile values ($( ), backticks, quotes, line breaks) into every root-script generator.
+
 ### 2026.12.10.159
 
 **Making the everyday path work — from the review of the app as a new user meets it.** (No job files change.)
@@ -613,34 +635,6 @@ its page, its menu entry and its Home / sync-page buttons are removed.
 - **Jobs made by the guide keep running** as ordinary two-way sync jobs — nothing was stopped or changed. Pause or
   remove them on ☁️ Sync & Cloud › Rclone: Real-Time Sync & Jobs if you don't want them (removing a job never
   deletes files).
-
-### 2026.12.10.155
-
-**Deleting everything in a synced folder is held for you to decide** (owner's report: deletes didn't reach the
-other computer). Deleting files one by one goes across as always. But when *every* file on one side is gone,
-rclone's two-way sync refuses to copy that — it can't tell a deliberate clear-out from a mistake or a wiped folder
-— so the sync stopped with "Empty current Path1 listing", over and over. (.154 would even have brought the files
-back on its own: safe, but not what you meant.)
-
-- Now that's **held**: nothing is changed on either side, the log and the alert say what happened, and the job
-  shows "⏸ everything deleted — Enter to decide" (Same Folders page) / two new row choices (sync jobs page):
-  - **🗑 Delete them on the other side too** — the other side's files are **moved** into a hidden
-    `.backupmanager-kept/deleted-<date>` folder there (never synced, nothing destroyed — delete it once you're sure).
-  - **↩ Bring the files back** from the other side.
-- Safety around 🗑: it only moves files if the emptied side is *still* empty right then (a file put back since →
-  nothing is moved); a hold is about the last run only (cleared at every run, and when the job's places change);
-  the move leaves alone what the sync itself leaves alone (its own logs, the skip list, drives mounted inside);
-  a held job alerts once, not on every check.
-- When both sides end up empty, the sync's record is started over empty — the next file on either side is simply
-  copied across.
-- A failed run that makes rclone rebuild its record brings back files deleted since the last good run (rclone's
-  design: it never deletes when it isn't sure) — the log now says so.
-- **Same folders on all my computers** skips `__pycache__`, `node_modules` and `.venv` by default (caches and
-  program environments: thousands of files, rebuilt by themselves). A Downloads folder holding one kept failing on
-  the server, and each failure made the sync rebuild its record — bringing deleted files back. Existing jobs: add
-  them to the skip list (Edit the job), or set the folders up again.
-
-Existing sync jobs: this version asks once on start to rewrite your job files (again, if you had .154) — say yes.
 <!-- recent-changes:end -->
 
 ## License

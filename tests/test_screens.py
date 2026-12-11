@@ -1427,7 +1427,7 @@ def test_audit2_held_deletions(tmp_path):
     assert run(job) == 0 and run(job) == 0 and (b / "k0.txt").exists()
     os.remove(a / "k0.txt")
     assert run(job) == 0 and not (b / "k0.txt").exists()
-    kept = list((BM.sync_run_dirs(job)["bisync"] / "kept").rglob("k0.txt"))
+    kept = [k for loc in BM.sync_kept_locations(job) for k in BM.Path(loc).rglob("k0.txt")]   # (beside the folder)
     assert kept, "the deleted file wasn't kept"
     # two-way: most files renamed into another folder → rclone's "too many deletes" → held; approved → applied
     a, b, job = setup("bisync", 1000)
@@ -2036,7 +2036,7 @@ def test_replication_and_servers(tmp_path):
              "target": tgt, "schedule": "hourly", "keep": 7, "remote_sudo": fs == "btrfs"}
         t = BM.rep_script(j, "me")
         assert subprocess.run(["bash", "-n", "-c", t]).returncode == 0
-        assert ("zfs send -c -I" in t) if fs == "zfs" else ("btrfs send -q -p" in t)
+        assert ('zfs send ${RAW:--c} -i' in t) if fs == "zfs" else ("btrfs send -q -p" in t)
         assert ("zfs allow" in BM.rep_remote_prep(j)) if fs == "zfs" else ("sudoers" in BM.rep_remote_prep(j))
     sh = BM.rest_server_setup_sh("pc", "/srv/restic", 8000, True)
     assert "--append-only" in sh and "htpasswd -B -i" in sh and subprocess.run(["bash", "-n", "-c", sh]).returncode == 0
@@ -6927,3 +6927,77 @@ def test_alert_helper_review_fixes(tmp_path):
     BM.ALERT_BIN.write_text('APP_VERSION = "2099.01.01.1"\n')
     assert BM.install_alert_helper() and "2099" in BM.ALERT_BIN.read_text()
     BM.ALERT_BIN.unlink()
+
+
+def test_research_fixes_161(tmp_path, monkeypatch):
+    """Findings from reading how the tools behave in real use (2026.12.10.161)."""
+    import json as _json
+    real_remotes = BM.get_rclone_remotes_detailed
+    import subprocess
+    # VM: merged only into the VM's own disk (never down into a shared base image); a left-over snapshot merged first
+    assert "--active --shallow --pivot" in BM.VM_COMMIT_SH
+    vm = "\n".join(BM.vm_step_bash({"vm": "web", "mode": "snapshot", "folder": str(tmp_path)}))
+    assert "dumpxml --inactive" in vm and "already running on a backup snapshot" in vm and "domfsthaw" in vm
+    sd = "\n".join(BM.vm_step_bash({"vm": "web", "mode": "shutdown"}))
+    assert sd.index(" start web") < sd.index("shut down\"")   # (started again afterwards, whatever happens)
+    assert '"shut off" ] && break; sleep 5; done; virsh' in sd.replace('\\"', '"')
+    # restic: "keep all" on restic < 0.16 is a big number, never -1; only this computer's snapshots are thinned
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "restic").write_text("#!/bin/sh\necho 'usage: forget --keep-last n'\n")
+    (fake / "restic").chmod(0o755)
+    r = subprocess.run(["bash", "-c", BM.NET_MOUNTS_BASH + '\nbm_k -1; bm_k 7'], capture_output=True, text=True,
+                       env={"PATH": f"{fake}:/usr/bin:/bin"})
+    assert r.stdout.split() == ["999999", "7"]
+    job = {"name": "rh", "repo": str(tmp_path / "repo"), "password_file": "", "sources": [str(tmp_path)]}
+    BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
+    script = BM.backup_script_path("restic", "rh").read_text()
+    assert script.count('"${BM_HOSTF[@]}" --group-by host,tags') == 3 and "uname -n" in script
+    # a source folder restic skipped: named as missing
+    log = tmp_path / "r.log"
+    log.write_text('error: open /x/a: permission denied\n"/srv/gone" does not exist, skipping\n')
+    r = subprocess.run(["bash", "-c", BM.WHY_BASH + f'\nbm_unreadable {log}'], capture_output=True, text=True)
+    assert "source folder is missing" in r.stdout and "/srv/gone" in r.stdout
+    # rsync: "files vanished" (24) doesn't hide the deletion limit (25)
+    sync = BM.SYNC_SCRIPT_TEMPLATE
+    assert 'Deletions stopped due to --max-delete limit' in sync and "EXIT_CODE=25" in sync
+    # two-way retries: each try judged by its own lines (an earlier try's "too many deletes" never decides)
+    assert 'grep -qi "too many deletes" "$RUN_LOG"' not in sync and "bm_lastrun | grep -qi \"too many deletes\"" in sync
+    rl = tmp_path / "run.log"
+    rl.write_text("ERROR: too many deletes\n")
+    fns = "\n".join(ln for ln in sync.splitlines() if ln.startswith(("bm_bisync()", "bm_lastrun()")))
+    r = subprocess.run(["bash", "-c", fns + '\nrclone() { echo "all good"; }; bm_bisync a b; bm_lastrun | grep -c "too many"'],
+                       capture_output=True, text=True, env={"RUN_LOG": str(rl), "PATH": "/usr/bin:/bin"})
+    assert r.stdout.strip().splitlines()[-1] == "0"
+    assert "RCLONE_DRIVE_SKIP_SHORTCUTS=@@DRIVE_SKIP@@" in sync
+    monkeypatch.setattr(BM, "get_rclone_remotes_detailed", lambda: [{"name": "gd:", "type": "drive"}])
+    assert BM._sync_dest_is_drive({"source": "/a", "dest": "gd:backup"})
+    assert not BM._sync_dest_is_drive({"source": "gd:x", "dest": "/b"})
+    # ZFS: any snapshot taken on the copy blocks (never destroyed by -F); -i; raw send when encrypted
+    rep = BM.rep_script({"name": "z", "fs": "zfs", "source": "tank/d", "host": "nas", "user": "bk", "target": "bk/d",
+                         "keep": 5, "schedule": "daily"})
+    assert "taken there after the last replication" in rep and "send ${RAW:--c} -I" not in rep and "RAW=-w" in rep
+    # Btrfs RAID1C3: its own records kept three times too
+    src = (BM.Path(__file__).resolve().parents[1] / "src" / "app" / "25_zfs_btrfs_mounts_permissions.py").read_text()
+    assert 'meta = "raid1c3" if v["layout"] == "raid1c3"' in src
+    # Discord: a message over its limits is cut to fit (it would be refused whole — the alert lost)
+    p = BM.tag_payload({"embeds": [{"title": "T" * 400, "description": "d" * 9000,
+                                    "fields": [{"name": "Log", "value": "x" * 3000}]}]}, "s", "d")
+    e = p["embeds"][0]
+    assert len(e["title"]) <= 256 and e["fields"][0]["value"] and len(_json.dumps(e, ensure_ascii=False)) <= 5800
+    # Backrest: options that make root run a program / read your files are refused; ${…} and repo-wide forget said
+    assert BM.br_flags_problem([{"repo_flags": ["-o", "rclone.program=/home/x/evil"]}])
+    assert BM.br_flags_problem([{"env": {"LD_PRELOAD": "/x.so"}}])
+    assert BM.br_flags_problem([{"env": {"RCLONE_PASSWORD_COMMAND": "x"}}])
+    assert BM.br_flags_problem([{"repo_flags": ["-o", "s3.storage-class=STANDARD"], "env": {"B2_ACCOUNT_ID": "x"}}]) is None
+    assert BM.br_flags_problem([{"repo_flags": ["-o", "sftp.args=-o ProxyCommand=x"]}])
+    assert BM.br_flags_problem([{"flags": ["--exclude-file", "/home/alex/ex.txt"]}])
+    assert BM.br_flags_problem([{"flags": ["--exclude-file=/etc/backup/ex.txt"]}]) is None
+    v = BM.backrest_plan_view({"repos": [{"id": "r", "uri": "/srv/r", "password": "${REPO_PW}", "forgetPolicy": {"x": 1}}]},
+                              {"id": "p", "repo": "r", "paths": ["/data"]}, [], {})
+    assert any("${" in x for x in v["problems"]) and any("repository-wide" in x for x in v["problems"])
+    # rclone remotes: names with spaces, descriptions
+    monkeypatch.setattr(BM.shutil, "which", lambda n: "/usr/bin/" + n)
+    monkeypatch.setattr(BM.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+        a[0], 0, _json.dumps([{"name": "my drive", "type": "drive", "description": "photos"}]), ""))
+    assert real_remotes() == [{"name": "my drive:", "type": "drive"}]

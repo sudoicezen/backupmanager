@@ -281,9 +281,12 @@ def tool_notes(tool: str, row: dict, family: str, ctx: dict) -> list[tuple[str, 
                    "Business / SharePoint downloads, chunked uploads and server-side copies stop working after "
                    "1 April 2027. 1.76 also fixes security issues, including credential leaks on redirects in the "
                    "swift, netstorage, seafile and ulozto backends.")
-            hit = sorted({r["type"] for r in ctx.get("remotes", []) if r.get("type") in ("onedrive", "seafile")})
+            msg += (" It also fixes a sync over SFTP deleting files whose names have control characters"
+                    + ("; and before 1.75.2, Seafile could store damaged files after an upload was retried"
+                       if inst < (1, 75, 2) else "") + ".")
+            hit = sorted({r["type"] for r in ctx.get("remotes", []) if r.get("type") in ("onedrive", "seafile", "sftp")})
             if hit:
-                msg += f" You have {' and '.join(hit)} remote(s) configured."
+                msg += f" You have {', '.join(hit)} remote(s) configured."
             notes.append(("warn" if hit else "info", msg))
         notes.append(("info", "Running mounts and real-time sync jobs keep using the old rclone until they're "
                               "restarted — backupmanager offers to restart them after updating."))

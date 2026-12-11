@@ -58,7 +58,8 @@ def limits_script(kind: str, lim: dict, job: dict | None = None) -> str:
         rl = f"--upload-ratelimit {up} " if up else ""
         lines += ['borg() {']
         if unlock:
-            lines += ['    if [[ "$1" == create ]] && ! pgrep -x borg >/dev/null; then   # always unlock',
+            lines += ['    if [[ "$1" == create ]] && ! pgrep -x borg >/dev/null && ' + borg_lock_ours_bash() +
+                      '; then   # always unlock',
                       '        log_line "No other borg is running here: breaking any leftover lock on $BORG_REPO…"',
                       '        command borg break-lock >>"${RUN_LOG:-/dev/null}" 2>&1',
                       '    fi']
@@ -115,11 +116,26 @@ def stale_unlock_bash(flag: str, restic_cmd: str = "restic", indent: str = "", r
             f'{indent}fi')
 
 
-def borg_unlock_bash(flag: str, borg_cmd: str = "borg", indent: str = "", raw: bool = False) -> str:
-    """borg can't tell a stale lock from a live one: break it only when no other borg runs on this computer."""
+def borg_lock_ours_bash(repo_expr: str = '"$BORG_REPO"') -> str:
+    """A bash test: the lock on this repository was made by THIS computer (so `pgrep` here tells whether it's still
+    used). Only readable for a repository in a folder here; borg itself already clears its own stale locks (same
+    computer), so a lock from anywhere else — another computer sharing the repository, a server — is never broken."""
+    # (borg names a lock's owner BORG_HOST_ID, else "<full host name>@<node number>" — compared whole)
+    return ("python3 -c 'import json,os,sys,socket,uuid\n"
+            "d=json.load(open(sys.argv[1]+\"/lock.roster\"))\n"
+            "h={x[0] for v in d.values() for x in (v or [])}\n"
+            "n=str(uuid.getnode())\n"
+            "me={os.environ.get(\"BORG_HOST_ID\")} if os.environ.get(\"BORG_HOST_ID\") else "
+            "{socket.getfqdn()+\"@\"+n, socket.gethostname()+\"@\"+n}\n"
+            f"sys.exit(0 if h and h <= me else 1)' {repo_expr} 2>/dev/null")
+
+
+def borg_unlock_bash(flag: str, borg_cmd: str = "borg", indent: str = "", raw: bool = False,
+                     repo_expr: str = '"$BORG_REPO"') -> str:
+    """borg can't tell a stale lock from a live one: break it only when it was made here and no borg runs here."""
     flag = flag if raw else shlex.quote(flag)
-    return (f'{indent}if [[ ( "${{BM_UNLOCK:-0}}" == 1 || -f {flag} ) ]] && ! pgrep -x borg >/dev/null; '
-            f'then   # bm-stale-unlock\n'
+    return (f'{indent}if [[ ( "${{BM_UNLOCK:-0}}" == 1 || -f {flag} ) ]] && ! pgrep -x borg >/dev/null && '
+            f'{borg_lock_ours_bash(repo_expr)}; then   # bm-stale-unlock\n'
             f'{indent}    echo "$(date): no other borg is running here — breaking any leftover lock"\n'
             f'{indent}    {borg_cmd} break-lock 2>&1 | tail -n 3\n'
             f'{indent}fi')

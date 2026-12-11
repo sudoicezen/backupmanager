@@ -85,6 +85,35 @@ if command -v zpool >/dev/null 2>&1; then
             bad "replication after a rollback — expected the refusal with advice; got:"; tail -n 5 "$WORK/r4.log" | sed 's/^/      /'
         fi
         zfs list -H "$P2/rep/data" >/dev/null 2>&1 && ok "the copy is still there" || bad "the copy is gone"
+        # 2b. a snapshot taken ON the copy (its own schedule, by hand): never destroyed behind your back
+        zfs snapshot "$P2/rep/data@mine-onthecopy"
+        sleep 1; bash "$WORK/rep.sh" > "$WORK/r6.log" 2>&1
+        grep -q "taken there after the last replication" "$WORK/r6.log" && ok "a snapshot taken on the copy: refuses, says why" \
+            || { bad "a snapshot taken on the copy — expected the refusal; got:"; tail -n 4 "$WORK/r6.log" | sed 's/^/      /'; }
+        zfs list -H "$P2/rep/data@mine-onthecopy" >/dev/null 2>&1 && ok "the copy's own snapshot is still there" || bad "the copy's own snapshot was destroyed"
+        zfs destroy "$P2/rep/data@mine-onthecopy"
+        # 2c. -i: other snapshots here don't go across (they'd pile up there, never pruned)
+        zfs snapshot "$P1/data@hourly-between"; sleep 1; echo three > "$WORK/zsrc/c.txt"
+        bash "$WORK/rep.sh" > "$WORK/r7.log" 2>&1 && grep -q incremental "$WORK/r7.log" && ok "replication carries on after the copy's snapshot is removed" \
+            || { bad "replication after removing the copy's snapshot"; tail -n 4 "$WORK/r7.log" | sed 's/^/      /'; }
+        zfs list -H "$P2/rep/data@hourly-between" >/dev/null 2>&1 && bad "another snapshot went across (-I)" || ok "only replication snapshots go across"
+        # 2d. an encrypted dataset: sent raw — the copy stays encrypted, no key there
+        head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$WORK/key"
+        if zfs create -o encryption=on -o keyformat=hex -o keylocation="file://$WORK/key" -o mountpoint="$WORK/zsec" "$P1/sec" 2>/dev/null; then
+            echo secret > "$WORK/zsec/s.txt"
+            REPE=$(gen rep "{\"name\": \"chke\", \"fs\": \"zfs\", \"source\": \"$P1/sec\", \"host\": \"localhost\", \"user\": \"root\", \"target\": \"$P2/rep/sec\", \"keep\": 7, \"schedule\": \"hourly\"}" | local_remote)
+            printf '%s\n' "$REPE" > "$WORK/repe.sh"
+            bash "$WORK/repe.sh" > "$WORK/e1.log" 2>&1 && grep -q "sent as it is" "$WORK/e1.log" && ok "encrypted: first run sent raw" \
+                || { bad "encrypted: first run"; tail -n 4 "$WORK/e1.log" | sed 's/^/      /'; }
+            [[ "$(zfs get -H -o value encryptionroot "$P2/rep/sec" 2>/dev/null)" == "$P2/rep/sec" && \
+               "$(zfs get -H -o value keystatus "$P2/rep/sec" 2>/dev/null)" == unavailable ]] \
+                && ok "encrypted: the copy is still encrypted, no key loaded there" || bad "encrypted: the copy isn't a raw (still encrypted) copy"
+            sleep 1; echo more > "$WORK/zsec/t.txt"
+            bash "$WORK/repe.sh" > "$WORK/e2.log" 2>&1 && grep -q incremental "$WORK/e2.log" && ok "encrypted: second run (incremental, raw)" \
+                || { bad "encrypted: second run"; tail -n 4 "$WORK/e2.log" | sed 's/^/      /'; }
+        else
+            note "(encryption not available here: raw-send check skipped)"
+        fi
         # 3. snapshot rotation: keep 3; manual snapshots and other jobs' never touched
         zfs snapshot "$P1/data@manual-keepme"; zfs snapshot "$P1/data@auto-other-20200101-000000"
         SNAP=$(gen snap "{\"name\": \"chk\", \"fs\": \"zfs\", \"target\": \"$P1/data\", \"keep\": 3, \"schedule\": \"hourly\"}" | no_outbox)

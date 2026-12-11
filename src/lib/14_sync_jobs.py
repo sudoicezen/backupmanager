@@ -60,7 +60,14 @@ SKIP_EXCL=(@@SKIP_EXCL@@)   # the job's "Skip these" list (left alone on both si
 bm_kept_dir() {   # bm_kept_dir SIDE 1|2 TAG → the folder (nothing for a whole remote, which has no "beside")
     local S="$1" R P D B
     if [[ "$S" == /* ]]; then
-        printf '%s' "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path$2/$3"
+        # beside the folder (the same disk, as a rename: no copy — a folder on another disk would otherwise copy every
+        # changed file into your home folder's disk); with the job's state when there's no right to write there
+        S="${S%/}"; D=$(dirname -- "$S")
+        if [[ -n "$S" && "$D" != "$S" && -w "$D" ]]; then
+            printf '%s' "${D%/}/.backupmanager-kept/$(basename -- "$S")/$3"
+        else
+            printf '%s' "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path$2/$3"
+        fi
         return
     fi
     local A=""
@@ -71,6 +78,10 @@ bm_kept_dir() {   # bm_kept_dir SIDE 1|2 TAG → the folder (nothing for a whole
     D=$(dirname -- "$P"); B=$(basename -- "$P"); [[ "$D" == "." ]] && D=""
     printf '%s' "$R:$A${D:+$D/}.backupmanager-kept/$B/$3"
 }
+# a two-way run tried again in the same run log (rclone adds to it): what's read after a try is that try's own lines
+# — an earlier try's "too many deletes" must never be what decides the next step
+bm_bisync() { BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 )); rclone bisync "$@"; }
+bm_lastrun() { tail -n +"${BM_SEG:-1}" "$RUN_LOG" 2>/dev/null; }
 bm_glob_literal() { printf '%s' "$1" | sed 's/[][*?{}\\]/\\&/g'; }   # a path as a filter pattern meaning only itself
 DISCORD_WEBHOOK=@@WEBHOOK@@   # read from the Discord channel's private file
 LOG_DIR="@@LOG_DIR@@"
@@ -84,6 +95,9 @@ MAX_DELETE=@@MAXDEL@@   # a mirror stops before deleting more than this many fil
 STATUS_FILE="@@STATUS_DIR@@/$JOB_ID.last"   # read by backupmanager's "Last Run" column
 OWNER="@@OWNER@@"   # files this script creates while running as root are handed back to this user
 export RCLONE_CONFIG="@@RCLONE_CONFIG@@"
+# Google Drive: a shortcut to a folder looks like that folder — a mirror that removes it deletes the files in the
+# folder it points to (rclone's own warning), wherever that folder is: a mirror INTO Drive leaves shortcuts out
+export RCLONE_DRIVE_SKIP_SHORTCUTS=@@DRIVE_SKIP@@
 MARKER_CAN_PIN=1   # record markers seen for the first time (pins live in backupmanager's config)
 if [[ "@@ROOT_RUN@@" == 1 ]]; then
     # root: system folders only (plus root-owned ones the tools live in) — never a folder your user can change
@@ -178,7 +192,7 @@ post_to_discord() {
     [[ -z "$DISCORD_WEBHOOK" ]] && return
     local RESP_FILE HTTP_STATUS
     RESP_FILE=$(mktemp)
-    HTTP_STATUS=$(curl -s --proto =https --proto-redir =https -m 30 -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK"))   # (the address: not on curl's command line)
+    HTTP_STATUS=$(curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK"))   # (the address: not on curl's command line)
     if [[ "$HTTP_STATUS" == 000 ]]; then
         log_msg "Discord webhook failed (no answer - check the webhook address and the network)"
     elif [[ "$HTTP_STATUS" != "204" && "$HTTP_STATUS" != "200" ]]; then
@@ -415,7 +429,10 @@ sync_worker() {
                 log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
                 rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
                 EXIT_CODE=$?
-                if [ $EXIT_CODE -eq 24 ]; then   # (files that vanished while it ran — normal for a folder in use)
+                # (rsync's exit code keeps only one reason: "files vanished" (24) hides "deletion limit reached" (25))
+                if [ $EXIT_CODE -eq 24 ] && grep -q "Deletions stopped due to --max-delete limit" "$RUN_LOG"; then
+                    EXIT_CODE=25
+                elif [ $EXIT_CODE -eq 24 ]; then   # (files that vanished while it ran — normal for a folder in use)
                     log_msg "Note: some files vanished while copying (deleted or renamed meanwhile) - everything else was copied"
                     EXIT_CODE=0
                 fi
@@ -449,10 +466,13 @@ sync_worker() {
             # a baseline settles files that differ on the two sides by keeping the newer one — the other one is kept
             # in a dated folder beside its side, never just overwritten (rclone 1.66+; older ones can't)
             if rclone bisync --help 2>/dev/null | grep -q -- "--backup-dir1"; then
-                local KTAG KD1 KD2
+                local KTAG KD1 KD2 KN
                 KTAG=$(date +%Y-%m-%d_%H%M%S)
                 mkdir -p -m 700 "$BISYNC_STATE_DIR/kept" 2>/dev/null   # (kept copies of private files stay private)
                 KD1=$(bm_kept_dir "$SOURCE" 1 "$KTAG"); KD2=$(bm_kept_dir "$DEST" 2 "$KTAG")
+                for KN in "$KD1" "$KD2"; do   # (beside a local folder: private too)
+                    [[ "$KN" == /*/.backupmanager-kept/*/* ]] && mkdir -p -m 700 "${KN%/*/*}" 2>/dev/null
+                done
                 [[ -n "$KD1" ]] && RESYNC_OPTS+=(--backup-dir1 "$KD1")
                 [[ -n "$KD2" ]] && RESYNC_OPTS+=(--backup-dir2 "$KD2")
                 # every run, not only a baseline: what a run deletes or overwrites on a side is kept there too
@@ -462,7 +482,9 @@ sync_worker() {
                 [[ -n "$KD2" ]] && KEEPRUN+=(--backup-dir2 "$KD2")
                 local CUT KR KN
                 CUT=$(date -d "30 days ago" +%Y-%m-%d 2>/dev/null)
-                for KR in "${KD1%/*}" "${KD2%/*}"; do
+                # (and where .160 kept a local side's copies — with the job's state — until they're all gone)
+                for KR in "${KD1%/*}" "${KD2%/*}" "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path1" \
+                          "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path2"; do
                     [[ -n "$CUT" && -n "$KR" && "$KR" == *kept* ]] || continue
                     if [[ "$KR" == /* ]]; then
                         for KN in "$KR"/????-??-??_??????; do
@@ -495,56 +517,56 @@ sync_worker() {
                 else
                     log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT}) - files that differ keep the newer copy (this rclone can't keep the other one: 1.66+ can)"
                 fi
-                rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                 EXIT_CODE=$?
-                if [ $EXIT_CODE -ne 0 ] && grep -q "backupmanager-kept" "$RUN_LOG"; then
+                if [ $EXIT_CODE -ne 0 ] && bm_lastrun | grep -qE "backupmanager-kept|use --backup-dir"; then
                     # the folder for kept copies can't be made there (a read-only parent, a bucket…): without it, as
                     # before — said in the log, so it's known that differing files keep only the newer copy
                     log_msg "Couldn't make the folder for kept copies (${KD1:-} ${KD2:-}) - running the baseline without it: files that differ keep only the newer copy"
-                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
+                    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
                     EXIT_CODE=$?
                 fi
             else
                 log_msg "Two-way bisync $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT})"
-                rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${KEEPRUN[@]}" --log-file="$RUN_LOG"
+                bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${KEEPRUN[@]}" --log-file="$RUN_LOG"
                 EXIT_CODE=$?
-                if [ $EXIT_CODE -ne 0 ] && (( ${#KEEPRUN[@]} )) && grep -q "backupmanager-kept" "$RUN_LOG"; then
+                if [ $EXIT_CODE -ne 0 ] && (( ${#KEEPRUN[@]} )) && bm_lastrun | grep -qE "backupmanager-kept|use --backup-dir"; then
                     log_msg "Couldn't make the folder for kept copies - running without it: what this run deletes or overwrites isn't kept"
                     KEEPRUN=()
-                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --log-file="$RUN_LOG"
+                    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --log-file="$RUN_LOG"
                     EXIT_CODE=$?
                 fi
-                if [ $EXIT_CODE -ne 0 ] && grep -qi "prior lock file found" "$RUN_LOG"; then
+                if [ $EXIT_CODE -ne 0 ] && bm_lastrun | grep -qi "prior lock file found"; then
                     # We hold this pair's flock, so no run of this job can be using that lock; if no
                     # other rclone bisync of these paths is running either, it's left over from a run
                     # that was stopped part-way. Remove it and try again.
                     local LCK
-                    LCK=$(grep -oiE "prior lock file found: [^ ]+\.lck" "$RUN_LOG" | tail -n 1 | sed -E 's/^prior lock file found: //I')
+                    LCK=$(bm_lastrun | grep -oiE "prior lock file found: [^ ]+\.lck" | tail -n 1 | sed -E 's/^prior lock file found: //I')
                     if [[ -n "$LCK" && -f "$LCK" ]] && ! pgrep -f "rclone bisync $SOURCE " >/dev/null 2>&1; then
                         log_msg "Removing stale bisync lock left by an interrupted run: $LCK"
                         rm -f "$LCK"
-                        rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --log-file="$RUN_LOG"
+                        bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --log-file="$RUN_LOG"
                         EXIT_CODE=$?
                     else
                         log_msg "Bisync lock is held by another running rclone bisync of these paths - try again when it finishes"
                     fi
                 fi
-                if [ $EXIT_CODE -ne 0 ] && [[ $CMP_CHANGED == 1 ]] && grep -qi "all files were changed" "$RUN_LOG"; then
+                if [ $EXIT_CODE -ne 0 ] && [[ $CMP_CHANGED == 1 ]] && bm_lastrun | grep -qi "all files were changed"; then
                     log_msg "How files are compared changed (checksums on / off) - rebuilding the two-way baseline once (nothing is deleted; where a file differs, one copy stays and the other is kept aside)"
-                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                     EXIT_CODE=$?
                 fi
-                if [ $EXIT_CODE -ne 0 ] && [[ $SIG_CHANGED == 1 ]] && grep -qi "too many deletes" "$RUN_LOG"; then
+                if [ $EXIT_CODE -ne 0 ] && [[ $SIG_CHANGED == 1 ]] && bm_lastrun | grep -qi "too many deletes"; then
                     log_msg "The folders this job leaves out changed - rebuilding the two-way baseline once (nothing is deleted; files deleted since the last run come back - delete them again)"
-                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                     EXIT_CODE=$?
                 fi
-                if [ $EXIT_CODE -ne 0 ] && grep -qiE "must run --resync|cannot find prior|listing.*(missing|corrupt)" "$RUN_LOG"; then
+                if [ $EXIT_CODE -ne 0 ] && bm_lastrun | grep -qiE "must run --resync|cannot find prior|listing.*(missing|corrupt)"; then
                     log_msg "Bisync's saved state is unusable (an interrupted or failed run) - rebuilding the baseline with --resync (nothing is deleted; files deleted since the last good run come back - delete them again)"
-                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                     EXIT_CODE=$?
                 fi
-                if [ $EXIT_CODE -ne 0 ] && grep -qiE "empty (prior|current) path[12] listing" "$RUN_LOG"; then
+                if [ $EXIT_CODE -ne 0 ] && bm_lastrun | grep -qiE "empty (prior|current) path[12] listing"; then
                     # rclone won't run two ways when a side lists no files at all (it can't tell "never had any" from
                     # "everything was just deleted"). Both empty: nothing to do yet. A side that never had files (the
                     # last baseline had none there - a computer joining): the other side's files come over with a
@@ -568,12 +590,12 @@ sync_worker() {
                             log_msg "Nothing to sync yet - both sides are empty (two-way sync starts by itself once either side has a file)"
                             # (the saved listings may still name files both sides no longer have: start them over
                             # empty, so the next file on either side is simply copied across)
-                            rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                            bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                             EXIT_CODE=0
                         else
                             local GONE=""
-                            if [[ -z "$F1" ]] && grep -qi "empty current path1 listing" "$RUN_LOG"; then GONE=1
-                            elif [[ -z "$F2" ]] && grep -qi "empty current path2 listing" "$RUN_LOG"; then GONE=2; fi
+                            if [[ -z "$F1" ]] && bm_lastrun | grep -qi "empty current path1 listing"; then GONE=1
+                            elif [[ -z "$F2" ]] && bm_lastrun | grep -qi "empty current path2 listing"; then GONE=2; fi
                             if [[ -n "$GONE" ]] && ! check_marker "$( [[ $GONE == 1 ]] && echo "$SOURCE" || echo "$DEST" )"; then
                                 # (empty AND its marker gone: a drive or server that dropped out mid-run - not a deletion)
                                 log_msg "ERROR: Path $GONE is empty AND its .sync marker is gone - a drive or server that dropped out, not a deletion. Nothing was changed; it's tried again next time."
@@ -591,11 +613,11 @@ sync_worker() {
                                 else
                                     log_msg "The last baseline had no files and both sides have some now - a fresh baseline (nothing is deleted; where a file differs, one copy stays and the other is kept in ${KD1:-(not kept)} / ${KD2:-(not kept)})"
                                 fi
-                                rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                                bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                                 EXIT_CODE=$?
-                                if [ $EXIT_CODE -ne 0 ] && grep -q "backupmanager-kept" "$RUN_LOG"; then
+                                if [ $EXIT_CODE -ne 0 ] && bm_lastrun | grep -qE "backupmanager-kept|use --backup-dir"; then
                                     log_msg "Couldn't make the folder for kept copies - running the baseline without it"
-                                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
+                                    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
                                     EXIT_CODE=$?
                                 fi
                             fi
@@ -604,7 +626,7 @@ sync_worker() {
                         log_msg "A side can't be read right now - nothing was changed (it's tried again next time)"
                     fi
                 fi
-                if [ $EXIT_CODE -ne 0 ] && grep -qi "too many deletes" "$RUN_LOG"; then
+                if [ $EXIT_CODE -ne 0 ] && bm_lastrun | grep -qi "too many deletes"; then
                     # rclone's own safety stop (half the files or more gone on a side - a big rename looks like that):
                     # held - you decide: apply it once (what's deleted on the other side is kept aside when this rclone
                     # can) or bring the files back
@@ -613,7 +635,7 @@ sync_worker() {
                         [[ -n "${KD1:-}" ]] && KEEPX+=(--backup-dir1 "$KD1")
                         [[ -n "${KD2:-}" ]] && KEEPX+=(--backup-dir2 "$KD2")
                         log_msg "Applying the deletions you approved (--force)$( (( ${#KEEPX[@]} )) && echo " - what's deleted on the other side is kept in ${KD1:-} ${KD2:-}")"
-                        rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --force "${KEEPX[@]}" --log-file="$RUN_LOG"
+                        bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --force "${KEEPX[@]}" --log-file="$RUN_LOG"
                         EXIT_CODE=$?
                     else
                         hold "toomany" "Many files were deleted (or a big folder renamed) on one side - rclone's two-way sync stops instead of copying that across. Nothing was changed. Decide in backupmanager: apply it once, or bring the files back."
@@ -1337,6 +1359,16 @@ def _owner_vals() -> dict[str, str]:
     return {"OWNER_UID": str(os.getuid()), "OWNER_GID": str(os.getgid()), "OWNER_NAME": name, "OWNER_HOME": home}
 
 
+def _sync_dest_is_drive(job: dict) -> bool:
+    names = {d.split(":", 1)[0] for d in sync_dests(job) if ":" in d and not d.startswith("/")}
+    if not names:
+        return False
+    try:
+        return any(r["name"].rstrip(":") in names and r.get("type") == "drive" for r in get_rclone_remotes_detailed())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def render_sync_script(state: dict, job: dict) -> str:
     root = job.get("trigger") == "cron-root"
     rclone_bin = shutil.which("rclone")
@@ -1354,6 +1386,9 @@ def render_sync_script(state: dict, job: dict) -> str:
         # (modtime stays in: where the place keeps file times, "the newer one wins" still works — rclone ignores
         # it with a warning where it doesn't)
         "GATE": alert_gate_bash(f"sync-{job.get('id')}", job.get("alert_repeat", "hourly")),
+        # (only a mirror into Drive: there, nothing on this side ever matches a shortcut, so it's what gets deleted —
+        # a two-way job or a copy FROM Drive would instead see shortcut contents as gone and remove them here)
+        "DRIVE_SKIP": "true" if job.get("mode", "oneway") == "oneway" and _sync_dest_is_drive(job) else "false",
         "BISYNC_EXTRA": '"--compare" "size,modtime,checksum" "--download-hash"' if job.get("download_hash") else "",
         # root's jobs never read your settings: every message goes into the 📮 outbox and your backupmanager sends
         # it on as you (to Discord and the other services, as the job's alert setting says)
@@ -1725,6 +1760,9 @@ def sync_kept_locations(job: dict) -> list[str]:
         if side.startswith("/"):
             out.append(str(sync_run_dirs(job)["bisync"] / "kept" / f"{pair}-path{n}"))
             out.append(side.rstrip("/") + "/.backupmanager-kept")
+            s = side.rstrip("/")
+            if s and os.path.dirname(s) != s:      # (beside it — where its script keeps them when it may write there)
+                out.append(os.path.join(os.path.dirname(s), ".backupmanager-kept", os.path.basename(s)))
         elif ":" in side:
             r, p = side.split(":", 1)
             a = "/" if p.startswith("/") else ""

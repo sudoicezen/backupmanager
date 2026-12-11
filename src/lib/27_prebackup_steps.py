@@ -456,14 +456,17 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
 
 VM_COMMIT_SH = r"""#!/usr/bin/env bash
 # backupmanager: merge a VM's live-backup snapshot back into its disks (blockcommit), then remove the overlay files.
+# --shallow: only into the disk file right under the snapshot (the VM's own) — without it virsh merges all the way down
+# the chain, into a shared base image if the VM's disk is built on one (linked clones, cloud images: every other VM
+# on that base would be damaged).
 V="virsh -c $1"; vm=$2
 for t in $($V domblklist "$vm" --details | awk '$1=="file" && $2=="disk" {print $3}'); do
     ov=$($V domblklist "$vm" | awk -v t="$t" '$1==t {print $2}')
     case "$ov" in *.bm-backup) ;; *) continue ;; esac
-    if $V blockcommit "$vm" "$t" --active --pivot --wait >/dev/null; then
+    if $V blockcommit "$vm" "$t" --active --shallow --pivot --wait >/dev/null; then
         rm -f "$ov" 2>/dev/null || sudo -n rm -f "$ov" 2>/dev/null || echo "$(date): remove $ov by hand"
     else
-        echo "$(date): WARNING: couldn't merge $vm's disk $t back — run: virsh blockcommit $vm $t --active --pivot"
+        echo "$(date): WARNING: couldn't merge $vm's disk $t back — run: virsh blockcommit $vm $t --active --shallow --pivot"
     fi
 done
 """
@@ -479,7 +482,7 @@ def vm_step_bash(st: dict) -> list[str]:
     out = st.get("folder") or ""
     L = [f'echo "$(date): VM {_bash_dq(vm)}: making a consistent copy ({mode})"']
     if out:
-        L += [f"bm_mkdir {q(out)} && {V} dumpxml {q(vm)} | bm_put {q(out)} {q(out + '/' + vm + '.xml')} || "
+        L += [f"bm_mkdir {q(out)} && {V} dumpxml --inactive {q(vm)} | bm_put {q(out)} {q(out + '/' + vm + '.xml')} || "
               f"echo \"    WARNING: couldn't save {_bash_dq(vm)}'s definition\""]
     L += [f'if [[ "$({V} domstate {q(vm)} 2>/dev/null)" != running ]]; then',
           f'    echo "    {_bash_dq(vm)} isn\'t running — its disks are already still"']
@@ -489,20 +492,39 @@ def vm_step_bash(st: dict) -> list[str]:
               f'else echo "    FAILED: couldn\'t pause {_bash_dq(vm)}"; FAIL=1; fi']
     elif mode == "shutdown":
         L += [f"elif {V} shutdown {q(vm)} >/dev/null; then",
+              # (started again when the backup ends, whatever happens here: a guest that acts on the shutdown late
+              # mustn't stay off — "start" on a running VM does nothing)
+              # (a guest still shutting down when the backup ends: "start" would do nothing and it'd then stay off —
+              # so it waits (up to 5 minutes) until it's off, then starts it; one that never shut down keeps running)
+              f"    printf '%s\\n' {q('-c bash for _i in $(seq 1 60); do [ \"$(' + V + ' domstate ' + q(vm) + ')\" = \"shut off\" ] && break; sleep 5; done; ' + V + ' start ' + q(vm))} >> \"$RESUME\"",
               f'    for _i in $(seq 1 60); do [[ "$({V} domstate {q(vm)})" == "shut off" ]] && break; sleep 3; done',
               f'    if [[ "$({V} domstate {q(vm)})" == "shut off" ]]; then',
-              f"        printf '%s\\n' {q('-c bash ' + V + ' start ' + q(vm))} >> \"$RESUME\"; echo \"    shut down\"",
+              '        echo "    shut down"',
               f'    else echo "    FAILED: {_bash_dq(vm)} didn\'t shut down within 3 minutes"; FAIL=1; fi',
               f'else echo "    FAILED: couldn\'t shut {_bash_dq(vm)} down"; FAIL=1; fi']
     else:
         L += ["else",
               '    VMC="${RESUME%.resume}.vm-commit.sh"',
               f"    printf '%s' {q(VM_COMMIT_SH)} > \"$VMC\"",
+              # a backup snapshot already in place: another backup of this VM still reading its disks — or one left
+              # over from a run that was killed (the VM keeps writing to it). Never merged here: it may be another
+              # job's, mid-read. Said loudly, with the fix.
+              f"    if {V} domblklist {q(vm)} | grep -q '\\.bm-backup$'; then",
+              f'        echo "    FAILED: {_bash_dq(vm)} is already running on a backup snapshot — another backup of it is going, '
+              f'or one was cut off. If none is running, merge it back: virsh -c {_bash_dq(uri)} blockcommit {_bash_dq(vm)} '
+              f'DISK --active --shallow --pivot (the Virtual machines page shows its disks)"; FAIL=1',
+              "    else",
               f'    AG=""; {V} qemu-agent-command {q(vm)} \'{{"execute":"guest-ping"}}\' >/dev/null 2>&1 && AG=--quiesce',
-              f"    if {V} snapshot-create-as {q(vm)} bm-backup --disk-only --atomic --no-metadata $AG >/dev/null; then",
+              # (a guest agent that answers a ping can still fail to freeze — then without it: crash-consistent,
+              # said in the log; never left frozen, never hanging)
+              f"    if timeout 300 {V} snapshot-create-as {q(vm)} bm-backup --disk-only --atomic --no-metadata $AG >/dev/null"
+              f" || {{ [[ -n \"$AG\" ]] && {{ {V} domfsthaw {q(vm)} >/dev/null 2>&1; AG=\"\"; "
+              f"echo \"    the guest agent couldn't freeze the file systems: snapshot without it (like a power cut)\"; "
+              f"timeout 300 {V} snapshot-create-as {q(vm)} bm-backup --disk-only --atomic --no-metadata >/dev/null; }}; }}; then",
               f"        printf '%s\\n' \"-c bash bash $VMC \"{q(q(uri) + ' ' + q(vm))} >> \"$RESUME\"",
               '        echo "    disks frozen (live snapshot${AG:+, file systems quiesced by the guest agent})"',
               f'    else echo "    FAILED: couldn\'t snapshot {_bash_dq(vm)} (qcow2 / raw file disks only)"; FAIL=1; fi',
+              "    fi",
               "fi"]
     return L
 
@@ -635,12 +657,15 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         elif kind == "borg":
             benv = (f"env BORG_REPO={q(repo)} BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf or ''))} "
                     f"BORG_RSH='ssh -o BatchMode=yes' BORG_RELOCATED_REPO_ACCESS_IS_OK=yes")
-            body.append(borg_unlock_bash(str(unlock_flag_path(kind, job)), f"{benv} borg"))
+            body.append(borg_unlock_bash(str(unlock_flag_path(kind, job)), f"{benv} borg", repo_expr=q(repo)))
             cmd = f"{benv} borg check" + (" --verify-data" if c.get("thorough") else "")
         elif kind == "kopia":
             # (assignments in front of the command: the password never becomes a command-line argument)
-            cmd = (f"KOPIA_CONFIG_PATH={q(str(kopia_config_path(job, repo)))} KOPIA_PASSWORD=\"$(cat {q(pf or '')})\" "
-                   f"KOPIA_CHECK_FOR_UPDATES=false kopia snapshot verify --verify-files-percent={pct}")
+            # (Kopia can end "fine" when it found errors (kopia #3605): its own words count too)
+            cmd = (f"KO=$(KOPIA_CONFIG_PATH={q(str(kopia_config_path(job, repo)))} KOPIA_PASSWORD=\"$(cat {q(pf or '')})\" "
+                   f"KOPIA_CHECK_FOR_UPDATES=false kopia snapshot verify --verify-files-percent={pct} 2>&1); KR=$?; "
+                   "printf '%s\\n' \"$KO\"; [ $KR -eq 0 ] && ! printf '%s\\n' \"$KO\" | "
+                   "grep -qiE '^ERROR|found [1-9][0-9]* errors'")
         else:  # tar: unpack the newest archive into a temporary folder and count what's in it
             script = backup_script_path("tar", job["name"])
             idx = [r["repo"] for r in restic_repos(job)].index(repo) + 1

@@ -34,8 +34,24 @@ except Exception:
     print(sys.argv[1]); sys.exit()
 src, det = sys.argv[2], sys.argv[3]
 p["username"] = ("backupmanager · " + src)[:80]
+# (Discord refuses a whole message over its limits — a long log tail must not lose the alert)
+def _fit(e):
+    e["title"] = str(e.get("title") or "")[:256]
+    if "description" in e:
+        e["description"] = str(e["description"])[:4000]
+    e["fields"] = [dict(f, name=str(f.get("name") or "-")[:256], value=str(f.get("value") or "-")[:1000])
+                   for f in (e.get("fields") or [])[:25]]
+    over = len(json.dumps(e, ensure_ascii=False)) - 5800
+    if over > 0 and e.get("description"):
+        e["description"] = e["description"][:max(200, len(e["description"]) - over)]
+    for f in e["fields"][::-1]:
+        if len(json.dumps(e, ensure_ascii=False)) <= 5800:
+            break
+        f["value"] = f["value"][:200]
+    return e
 for e in p.get("embeds") or []:
     e["author"] = {"name": (src + (" · " + det if det else ""))[:250]}
+    _fit(e)
 print(json.dumps(p))' "$1" "${BM_SOURCE:-backupmanager}" "${BM_DETAIL:-}" 2>/dev/null || printf '%s' "$1"
 }"""
 

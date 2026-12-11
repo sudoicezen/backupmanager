@@ -96,7 +96,7 @@ fi
 TEXT=$(printf '%s\n' "${MSG[@]}" | head -c 1800)
 if [[ -n "$WEBHOOK" ]]; then
     PAYLOAD=$(python3 -c 'import json,sys; t=sys.stdin.buffer.read().decode("utf-8","replace"); print(json.dumps({"embeds":[{"title":"🚨 OS alert on '"$HOST"'","description":t,"color":15158332}]}))' <<< "$TEXT")
-    curl -fsS --proto =https --proto-redir =https -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\n' "$WEBHOOK") >/dev/null
+    curl -fsS --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\n' "$WEBHOOK") >/dev/null
 fi
 # ntfy / Gotify / email too (whatever is set up under Notifications)
 @@EXTRAS@@@@ALERT@@

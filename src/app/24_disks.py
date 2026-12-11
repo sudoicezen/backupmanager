@@ -167,7 +167,7 @@
             return []
         if not self.require_dep_ids([FS_DEP.get(fstype, "e2fsprogs")], f"Format as {fstype}"):
             return None
-        return [["sudo", "wipefs", "-a", dev], ["sudo", *mkfs_command(fstype, dev, label)]]
+        return [*wipe_all_steps(dev), ["sudo", *mkfs_command(fstype, dev, label)]]
 
     @staticmethod
     def _settle_step(dev: str) -> list[str]:
@@ -212,7 +212,7 @@
             if not self._prime_sudo():
                 return
             dev = d["path"]
-            steps = [["sudo", "wipefs", "-a", dev], ["sudo", "parted", "-s", dev, "mklabel", v["table"]]]
+            steps = [*wipe_all_steps(dev), ["sudo", "parted", "-s", dev, "mklabel", v["table"]]]
             part = ""
             if v["one"]:
                 part = partition_path(dev, 1)
@@ -358,7 +358,7 @@
             if not self._prime_sudo():
                 return
             dev = d["path"]
-            steps = [["sudo", "wipefs", "-a", dev]]
+            steps = [*wipe_all_steps(dev)]
             if v["how"] == "head":
                 steps.append(["sudo", "dd", "if=/dev/zero", f"of={dev}", "bs=1M", f"count={min(10, max(1, mib))}",
                               "conv=fsync", "status=progress"])
@@ -502,7 +502,7 @@
             if need and not self.require_dep_ids(sorted(need), "Formatting"):
                 return
             dev = d["path"]
-            steps = [["sudo", "wipefs", "-a", dev], ["sudo", "parted", "-s", dev, "mklabel", table]]
+            steps = [*wipe_all_steps(dev), ["sudo", "parted", "-s", dev, "mklabel", table]]
             plan_txt, start, mkfs = [], 1.0, []
             for n, (size, fs, label, flag) in enumerate(parts, 1):
                 end = f"{int(start + size)}MiB" if size else "100%"
@@ -602,7 +602,7 @@
                 steps.append(["sh", "-c", f"echo '>>> Checking the SHA-256…'; echo {shlex.quote(v['sha'].strip().lower())}"
                                           f"'  '{shlex.quote(f)} | sha256sum -c - || {{ echo '❌ The image doesn't "
                                           "match the SHA-256 — download it again. Nothing was written.'; exit 1; }"])
-            steps += [["sudo", "wipefs", "-a", dev],
+            steps += [*wipe_all_steps(dev),
                       ["sudo", "dd", f"if={f}", f"of={dev}", "bs=4M", "conv=fsync", "oflag=direct", "status=progress"],
                       ["sync"]]
             if v.get("verify"):
@@ -662,7 +662,7 @@
             if not v or not self._disk_still_same(d):
                 return
             dev = d["path"]
-            steps = [["sudo", "wipefs", "-a", dev]]
+            steps = [*wipe_all_steps(dev)]
             if v["how"] == "rand":
                 steps.append(["sudo", "dd", "if=/dev/urandom", f"of={dev}", "bs=4M", f"count={d['size']}",
                               "iflag=count_bytes", "conv=fsync", "status=progress"])

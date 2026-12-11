@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.10.160"  # shown in the title bar and by --version; bump on every release
+APP_VERSION = "2026.12.10.161"  # shown in the title bar and by --version; bump on every release
 if "--version" in sys.argv[1:]:
     print(f"backupmanager {APP_VERSION}")
     sys.exit(0)
@@ -378,7 +378,10 @@ def excl_text(items) -> str:
 # scripts only from safe host / user names.
 # Format 6 (2026.12.10.160): alert repeats, expected size, skipped-run warnings, kept copies on every two-way run,
 # rsync exit 24.
-SETTINGS_FORMAT = 6
+# Format 7 (2026.12.10.161): from research into how these tools behave in real use — VM snapshot merges only
+# into the VM's own disk, restic 'keep all' on old versions, ZFS snapshots taken on the copy, raw sends of encrypted
+# data, tar archives finished under a temporary name, rsync's hidden deletion limit, alerts that fit Discord.
+SETTINGS_FORMAT = 7
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -1754,9 +1757,12 @@ def tool_notes(tool: str, row: dict, family: str, ctx: dict) -> list[tuple[str, 
                    "Business / SharePoint downloads, chunked uploads and server-side copies stop working after "
                    "1 April 2027. 1.76 also fixes security issues, including credential leaks on redirects in the "
                    "swift, netstorage, seafile and ulozto backends.")
-            hit = sorted({r["type"] for r in ctx.get("remotes", []) if r.get("type") in ("onedrive", "seafile")})
+            msg += (" It also fixes a sync over SFTP deleting files whose names have control characters"
+                    + ("; and before 1.75.2, Seafile could store damaged files after an upload was retried"
+                       if inst < (1, 75, 2) else "") + ".")
+            hit = sorted({r["type"] for r in ctx.get("remotes", []) if r.get("type") in ("onedrive", "seafile", "sftp")})
             if hit:
-                msg += f" You have {' and '.join(hit)} remote(s) configured."
+                msg += f" You have {', '.join(hit)} remote(s) configured."
             notes.append(("warn" if hit else "info", msg))
         notes.append(("info", "Running mounts and real-time sync jobs keep using the old rclone until they're "
                               "restarted — backupmanager offers to restart them after updating."))
@@ -2493,6 +2499,16 @@ def member_guard(dev: dict, family: list[str], by_path: dict) -> tuple[str | Non
         if fs == "crypto_LUKS" and x.get("children"):
             return None, f"{k} is an encrypted (LUKS) volume that is open right now"
     return None, None
+
+
+def wipe_all_steps(dev: str) -> list[list[str]]:
+    """Erase the old signatures of a disk AND of the partitions on it (inside them first): wiping only the disk leaves
+    old pool / file system / LUKS records inside the partitions — a new partition at the same place brings the old
+    pool or file system back (it shows up again to import, or as "two kinds of file system")."""
+    rc, out = _run_quiet(["lsblk", "-nrpo", "NAME,TYPE", dev], timeout=15)
+    parts = [ln.split()[0] for ln in out.splitlines() if rc == 0 and len(ln.split()) == 2 and ln.split()[1] == "part"
+             and ln.split()[0] != dev]
+    return [["sudo", "wipefs", "-a", x] for x in parts[::-1]] + [["sudo", "wipefs", "-a", dev]]
 
 
 def device_guard(dev: dict, devices: list[dict], protected: dict[str, str]) -> tuple[str | None, str | None]:
@@ -3453,6 +3469,16 @@ def backrest_plan_view(cfg: dict, plan: dict, mounts: list[dict], container_env:
     for k in ("RESTIC_PASSWORD_COMMAND", "RESTIC_REPOSITORY", "RESTIC_REPOSITORY_FILE"):
         env.pop(k, None)
     uri = repo.get("uri", "")
+    # Backrest fills ${NAME} / ${file:…} in from its own environment when it runs — read here, it's just that text
+    if any("${" in str(x) for x in [password, uri, *env.values(), *(repo.get("flags") or [])]):
+        problems.append("Backrest fills some of this repository's settings in from its own environment (${…}) — "
+                        "enter the real password / address by hand.")
+    if repo.get("forgetPolicy") or repo.get("forget_policy"):
+        problems.append("Backrest thins this repository's snapshots by its own repository-wide rule (every plan's, "
+                        "not only this one's) — turn that off in Backrest if it keeps running, or it removes "
+                        "snapshots the migrated plan keeps.")
+    if str(repo.get("engine") or "").upper() == "RUSTIC":
+        problems.append("Backrest runs this repository with rustic, not restic — check a restic run works on it.")
     # local repositories inside the container → host path
     if uri.startswith("/") and mounts:
         hp = map_to_host(uri, mounts)
@@ -3851,6 +3877,36 @@ def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     return ok, msg
 
 
+# what a Backrest plan's flags / environment may not carry into a root job: options that run a program or read a file
+# of yours (your settings file is yours — anything running as you could put them there, and root would follow)
+BR_FLAG_DENY_RE = re.compile(r"(\.(program|command|args)\b|--password-command)", re.I)
+# options that read a file: fine from a place of root's (/etc, /srv…), not from a home folder
+BR_FILE_FLAG_RE = re.compile(r"^--?(files-from[a-z-]*|exclude-file|iexclude-file|password-file|repository-file|"
+                             r"tls-client-cert|cacert)(=|$)", re.I)
+BR_ENV_DENY_RE = re.compile(r"^(PATH|IFS|HOME|ENV|BASH_ENV|BASH_FUNC_.*|SHELLOPTS|BASHOPTS|PS4|PROMPT_COMMAND|"
+                            r"LD_[A-Z_]*|PYTHON[A-Z_]*|GCONV_PATH|SSH_ASKPASS|GIT_[A-Z_]*|RCLONE_CONFIG|"
+                            r"RCLONE_[A-Z0-9_]*SSH[A-Z0-9_]*|RCLONE_[A-Z0-9_]*ARGS|"
+                            r"[A-Z0-9_]*_(COMMAND|PROGRAM|CMD))$")
+
+
+def br_flags_problem(plans: list[dict]) -> str | None:
+    home_re = re.compile(r"^(~|/home/|/root/|" + re.escape(str(Path.home()).rstrip("/")) + "/)")
+    for d in plans:
+        fls = [str(x) for x in list(d.get("repo_flags") or []) + list(d.get("flags") or [])]
+        for i, fl in enumerate(fls):
+            if BR_FLAG_DENY_RE.search(fl):
+                return f"the option {fl[:60]!r} would make root run a program"
+            m = BR_FILE_FLAG_RE.match(fl)
+            if m:
+                path = fl.split("=", 1)[1] if m.group(2) == "=" else (fls[i + 1] if i + 1 < len(fls) else "")
+                if not path.startswith("/") or home_re.match(path):
+                    return f"the option {fl[:60]!r} would make root read a file in a home folder"
+        for k in d.get("env") or {}:
+            if BR_ENV_DENY_RE.match(str(k)):
+                return f"the environment setting {k!r} would change what root runs or reads"
+    return None
+
+
 def _install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     # (root's files are named after it, and its script is written from it: a name with ../ or a line break would
     # write elsewhere or add lines — your settings file is yours, anything running as you could change it)
@@ -3860,7 +3916,7 @@ def _install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
                 not SAFE_ID_RE.fullmatch(str(d.get("plan_id", ""))):
             return False, (f"Backrest plan {d.get('name')!r} not written: its name / plan id can only have letters, "
                            "digits and . _ -")
-    bad = root_job_problem(job) or next((f"the environment name {k!r} isn't a plain variable name"
+    bad = root_job_problem(job) or br_flags_problem(plans) or next((f"the environment name {k!r} isn't a plain variable name"
                                          for d in plans for k in (d.get("env") or {})
                                          if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))), None)
     if bad:
@@ -5089,6 +5145,14 @@ def save_state(state: dict) -> None:
 def get_rclone_remotes_detailed() -> list[dict]:
     if not shutil.which("rclone"):
         return []
+    try:   # (rclone 1.68+: exact — a remote's name may have spaces, and --long adds its description)
+        res = subprocess.run(["rclone", "listremotes", "--json"], capture_output=True, text=True, timeout=30)
+        rows = json.loads(res.stdout) if res.returncode == 0 else None
+        if isinstance(rows, list):
+            return [{"name": str(r.get("name", "")).rstrip(":") + ":", "type": r.get("type") or "Configured Remote"}
+                    for r in rows if isinstance(r, dict) and r.get("name")]
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        pass
     try:
         res = subprocess.run(
             ["rclone", "listremotes", "--long"], capture_output=True, text=True, check=True
@@ -5096,12 +5160,11 @@ def get_rclone_remotes_detailed() -> list[dict]:
         remotes = []
         for line in res.stdout.splitlines():
             line = line.strip()
-            if not line:
+            if not line or ":" not in line:
                 continue
-            parts = line.split(None, 1)
-            rname = parts[0].strip()
-            rtype = parts[1].strip() if len(parts) > 1 else "Configured Remote"
-            remotes.append({"name": rname, "type": rtype})
+            rname, rest = line.split(":", 1)         # (no ":" in a remote's name; spaces there may be)
+            parts = rest.split()
+            remotes.append({"name": rname.strip() + ":", "type": parts[0] if parts else "Configured Remote"})
         return remotes
     except Exception:
         try:
@@ -7600,7 +7663,14 @@ SKIP_EXCL=(@@SKIP_EXCL@@)   # the job's "Skip these" list (left alone on both si
 bm_kept_dir() {   # bm_kept_dir SIDE 1|2 TAG → the folder (nothing for a whole remote, which has no "beside")
     local S="$1" R P D B
     if [[ "$S" == /* ]]; then
-        printf '%s' "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path$2/$3"
+        # beside the folder (the same disk, as a rename: no copy — a folder on another disk would otherwise copy every
+        # changed file into your home folder's disk); with the job's state when there's no right to write there
+        S="${S%/}"; D=$(dirname -- "$S")
+        if [[ -n "$S" && "$D" != "$S" && -w "$D" ]]; then
+            printf '%s' "${D%/}/.backupmanager-kept/$(basename -- "$S")/$3"
+        else
+            printf '%s' "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path$2/$3"
+        fi
         return
     fi
     local A=""
@@ -7611,6 +7681,10 @@ bm_kept_dir() {   # bm_kept_dir SIDE 1|2 TAG → the folder (nothing for a whole
     D=$(dirname -- "$P"); B=$(basename -- "$P"); [[ "$D" == "." ]] && D=""
     printf '%s' "$R:$A${D:+$D/}.backupmanager-kept/$B/$3"
 }
+# a two-way run tried again in the same run log (rclone adds to it): what's read after a try is that try's own lines
+# — an earlier try's "too many deletes" must never be what decides the next step
+bm_bisync() { BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 )); rclone bisync "$@"; }
+bm_lastrun() { tail -n +"${BM_SEG:-1}" "$RUN_LOG" 2>/dev/null; }
 bm_glob_literal() { printf '%s' "$1" | sed 's/[][*?{}\\]/\\&/g'; }   # a path as a filter pattern meaning only itself
 DISCORD_WEBHOOK=@@WEBHOOK@@   # read from the Discord channel's private file
 LOG_DIR="@@LOG_DIR@@"
@@ -7624,6 +7698,9 @@ MAX_DELETE=@@MAXDEL@@   # a mirror stops before deleting more than this many fil
 STATUS_FILE="@@STATUS_DIR@@/$JOB_ID.last"   # read by backupmanager's "Last Run" column
 OWNER="@@OWNER@@"   # files this script creates while running as root are handed back to this user
 export RCLONE_CONFIG="@@RCLONE_CONFIG@@"
+# Google Drive: a shortcut to a folder looks like that folder — a mirror that removes it deletes the files in the
+# folder it points to (rclone's own warning), wherever that folder is: a mirror INTO Drive leaves shortcuts out
+export RCLONE_DRIVE_SKIP_SHORTCUTS=@@DRIVE_SKIP@@
 MARKER_CAN_PIN=1   # record markers seen for the first time (pins live in backupmanager's config)
 if [[ "@@ROOT_RUN@@" == 1 ]]; then
     # root: system folders only (plus root-owned ones the tools live in) — never a folder your user can change
@@ -7718,7 +7795,7 @@ post_to_discord() {
     [[ -z "$DISCORD_WEBHOOK" ]] && return
     local RESP_FILE HTTP_STATUS
     RESP_FILE=$(mktemp)
-    HTTP_STATUS=$(curl -s --proto =https --proto-redir =https -m 30 -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK"))   # (the address: not on curl's command line)
+    HTTP_STATUS=$(curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -o "$RESP_FILE" -w "%{http_code}" -H "Content-Type: application/json" -X POST -d "$(bm_tag "$1")" -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK"))   # (the address: not on curl's command line)
     if [[ "$HTTP_STATUS" == 000 ]]; then
         log_msg "Discord webhook failed (no answer - check the webhook address and the network)"
     elif [[ "$HTTP_STATUS" != "204" && "$HTTP_STATUS" != "200" ]]; then
@@ -7955,7 +8032,10 @@ sync_worker() {
                 log_msg "rsync ($( [[ "$SYNC_MODE" == "oneway" ]] && echo mirror || echo copy)) $SOURCE -> $DEST"
                 rsync "${ROPTS[@]}" -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "${SOURCE%/}/" "${DEST%/}/" > "$RUN_LOG" 2>&1
                 EXIT_CODE=$?
-                if [ $EXIT_CODE -eq 24 ]; then   # (files that vanished while it ran — normal for a folder in use)
+                # (rsync's exit code keeps only one reason: "files vanished" (24) hides "deletion limit reached" (25))
+                if [ $EXIT_CODE -eq 24 ] && grep -q "Deletions stopped due to --max-delete limit" "$RUN_LOG"; then
+                    EXIT_CODE=25
+                elif [ $EXIT_CODE -eq 24 ]; then   # (files that vanished while it ran — normal for a folder in use)
                     log_msg "Note: some files vanished while copying (deleted or renamed meanwhile) - everything else was copied"
                     EXIT_CODE=0
                 fi
@@ -7989,10 +8069,13 @@ sync_worker() {
             # a baseline settles files that differ on the two sides by keeping the newer one — the other one is kept
             # in a dated folder beside its side, never just overwritten (rclone 1.66+; older ones can't)
             if rclone bisync --help 2>/dev/null | grep -q -- "--backup-dir1"; then
-                local KTAG KD1 KD2
+                local KTAG KD1 KD2 KN
                 KTAG=$(date +%Y-%m-%d_%H%M%S)
                 mkdir -p -m 700 "$BISYNC_STATE_DIR/kept" 2>/dev/null   # (kept copies of private files stay private)
                 KD1=$(bm_kept_dir "$SOURCE" 1 "$KTAG"); KD2=$(bm_kept_dir "$DEST" 2 "$KTAG")
+                for KN in "$KD1" "$KD2"; do   # (beside a local folder: private too)
+                    [[ "$KN" == /*/.backupmanager-kept/*/* ]] && mkdir -p -m 700 "${KN%/*/*}" 2>/dev/null
+                done
                 [[ -n "$KD1" ]] && RESYNC_OPTS+=(--backup-dir1 "$KD1")
                 [[ -n "$KD2" ]] && RESYNC_OPTS+=(--backup-dir2 "$KD2")
                 # every run, not only a baseline: what a run deletes or overwrites on a side is kept there too
@@ -8002,7 +8085,9 @@ sync_worker() {
                 [[ -n "$KD2" ]] && KEEPRUN+=(--backup-dir2 "$KD2")
                 local CUT KR KN
                 CUT=$(date -d "30 days ago" +%Y-%m-%d 2>/dev/null)
-                for KR in "${KD1%/*}" "${KD2%/*}"; do
+                # (and where .160 kept a local side's copies — with the job's state — until they're all gone)
+                for KR in "${KD1%/*}" "${KD2%/*}" "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path1" \
+                          "$BISYNC_STATE_DIR/kept/${PAIR_HASH:0:12}-path2"; do
                     [[ -n "$CUT" && -n "$KR" && "$KR" == *kept* ]] || continue
                     if [[ "$KR" == /* ]]; then
                         for KN in "$KR"/????-??-??_??????; do
@@ -8035,56 +8120,56 @@ sync_worker() {
                 else
                     log_msg "Two-way bisync (--resync baseline) $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT}) - files that differ keep the newer copy (this rclone can't keep the other one: 1.66+ can)"
                 fi
-                rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                 EXIT_CODE=$?
-                if [ $EXIT_CODE -ne 0 ] && grep -q "backupmanager-kept" "$RUN_LOG"; then
+                if [ $EXIT_CODE -ne 0 ] && bm_lastrun | grep -qE "backupmanager-kept|use --backup-dir"; then
                     # the folder for kept copies can't be made there (a read-only parent, a bucket…): without it, as
                     # before — said in the log, so it's known that differing files keep only the newer copy
                     log_msg "Couldn't make the folder for kept copies (${KD1:-} ${KD2:-}) - running the baseline without it: files that differ keep only the newer copy"
-                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
+                    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
                     EXIT_CODE=$?
                 fi
             else
                 log_msg "Two-way bisync $SOURCE <-> $DEST (RC: 127.0.0.1:${RC_PORT})"
-                rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${KEEPRUN[@]}" --log-file="$RUN_LOG"
+                bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${KEEPRUN[@]}" --log-file="$RUN_LOG"
                 EXIT_CODE=$?
-                if [ $EXIT_CODE -ne 0 ] && (( ${#KEEPRUN[@]} )) && grep -q "backupmanager-kept" "$RUN_LOG"; then
+                if [ $EXIT_CODE -ne 0 ] && (( ${#KEEPRUN[@]} )) && bm_lastrun | grep -qE "backupmanager-kept|use --backup-dir"; then
                     log_msg "Couldn't make the folder for kept copies - running without it: what this run deletes or overwrites isn't kept"
                     KEEPRUN=()
-                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --log-file="$RUN_LOG"
+                    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --log-file="$RUN_LOG"
                     EXIT_CODE=$?
                 fi
-                if [ $EXIT_CODE -ne 0 ] && grep -qi "prior lock file found" "$RUN_LOG"; then
+                if [ $EXIT_CODE -ne 0 ] && bm_lastrun | grep -qi "prior lock file found"; then
                     # We hold this pair's flock, so no run of this job can be using that lock; if no
                     # other rclone bisync of these paths is running either, it's left over from a run
                     # that was stopped part-way. Remove it and try again.
                     local LCK
-                    LCK=$(grep -oiE "prior lock file found: [^ ]+\.lck" "$RUN_LOG" | tail -n 1 | sed -E 's/^prior lock file found: //I')
+                    LCK=$(bm_lastrun | grep -oiE "prior lock file found: [^ ]+\.lck" | tail -n 1 | sed -E 's/^prior lock file found: //I')
                     if [[ -n "$LCK" && -f "$LCK" ]] && ! pgrep -f "rclone bisync $SOURCE " >/dev/null 2>&1; then
                         log_msg "Removing stale bisync lock left by an interrupted run: $LCK"
                         rm -f "$LCK"
-                        rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --log-file="$RUN_LOG"
+                        bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --log-file="$RUN_LOG"
                         EXIT_CODE=$?
                     else
                         log_msg "Bisync lock is held by another running rclone bisync of these paths - try again when it finishes"
                     fi
                 fi
-                if [ $EXIT_CODE -ne 0 ] && [[ $CMP_CHANGED == 1 ]] && grep -qi "all files were changed" "$RUN_LOG"; then
+                if [ $EXIT_CODE -ne 0 ] && [[ $CMP_CHANGED == 1 ]] && bm_lastrun | grep -qi "all files were changed"; then
                     log_msg "How files are compared changed (checksums on / off) - rebuilding the two-way baseline once (nothing is deleted; where a file differs, one copy stays and the other is kept aside)"
-                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                     EXIT_CODE=$?
                 fi
-                if [ $EXIT_CODE -ne 0 ] && [[ $SIG_CHANGED == 1 ]] && grep -qi "too many deletes" "$RUN_LOG"; then
+                if [ $EXIT_CODE -ne 0 ] && [[ $SIG_CHANGED == 1 ]] && bm_lastrun | grep -qi "too many deletes"; then
                     log_msg "The folders this job leaves out changed - rebuilding the two-way baseline once (nothing is deleted; files deleted since the last run come back - delete them again)"
-                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                     EXIT_CODE=$?
                 fi
-                if [ $EXIT_CODE -ne 0 ] && grep -qiE "must run --resync|cannot find prior|listing.*(missing|corrupt)" "$RUN_LOG"; then
+                if [ $EXIT_CODE -ne 0 ] && bm_lastrun | grep -qiE "must run --resync|cannot find prior|listing.*(missing|corrupt)"; then
                     log_msg "Bisync's saved state is unusable (an interrupted or failed run) - rebuilding the baseline with --resync (nothing is deleted; files deleted since the last good run come back - delete them again)"
-                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                     EXIT_CODE=$?
                 fi
-                if [ $EXIT_CODE -ne 0 ] && grep -qiE "empty (prior|current) path[12] listing" "$RUN_LOG"; then
+                if [ $EXIT_CODE -ne 0 ] && bm_lastrun | grep -qiE "empty (prior|current) path[12] listing"; then
                     # rclone won't run two ways when a side lists no files at all (it can't tell "never had any" from
                     # "everything was just deleted"). Both empty: nothing to do yet. A side that never had files (the
                     # last baseline had none there - a computer joining): the other side's files come over with a
@@ -8108,12 +8193,12 @@ sync_worker() {
                             log_msg "Nothing to sync yet - both sides are empty (two-way sync starts by itself once either side has a file)"
                             # (the saved listings may still name files both sides no longer have: start them over
                             # empty, so the next file on either side is simply copied across)
-                            rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                            bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                             EXIT_CODE=0
                         else
                             local GONE=""
-                            if [[ -z "$F1" ]] && grep -qi "empty current path1 listing" "$RUN_LOG"; then GONE=1
-                            elif [[ -z "$F2" ]] && grep -qi "empty current path2 listing" "$RUN_LOG"; then GONE=2; fi
+                            if [[ -z "$F1" ]] && bm_lastrun | grep -qi "empty current path1 listing"; then GONE=1
+                            elif [[ -z "$F2" ]] && bm_lastrun | grep -qi "empty current path2 listing"; then GONE=2; fi
                             if [[ -n "$GONE" ]] && ! check_marker "$( [[ $GONE == 1 ]] && echo "$SOURCE" || echo "$DEST" )"; then
                                 # (empty AND its marker gone: a drive or server that dropped out mid-run - not a deletion)
                                 log_msg "ERROR: Path $GONE is empty AND its .sync marker is gone - a drive or server that dropped out, not a deletion. Nothing was changed; it's tried again next time."
@@ -8131,11 +8216,11 @@ sync_worker() {
                                 else
                                     log_msg "The last baseline had no files and both sides have some now - a fresh baseline (nothing is deleted; where a file differs, one copy stays and the other is kept in ${KD1:-(not kept)} / ${KD2:-(not kept)})"
                                 fi
-                                rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
+                                bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "${RESYNC_OPTS[@]}" --log-file="$RUN_LOG"
                                 EXIT_CODE=$?
-                                if [ $EXIT_CODE -ne 0 ] && grep -q "backupmanager-kept" "$RUN_LOG"; then
+                                if [ $EXIT_CODE -ne 0 ] && bm_lastrun | grep -qE "backupmanager-kept|use --backup-dir"; then
                                     log_msg "Couldn't make the folder for kept copies - running the baseline without it"
-                                    rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
+                                    bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --resync --resync-mode newer --log-file="$RUN_LOG"
                                     EXIT_CODE=$?
                                 fi
                             fi
@@ -8144,7 +8229,7 @@ sync_worker() {
                         log_msg "A side can't be read right now - nothing was changed (it's tried again next time)"
                     fi
                 fi
-                if [ $EXIT_CODE -ne 0 ] && grep -qi "too many deletes" "$RUN_LOG"; then
+                if [ $EXIT_CODE -ne 0 ] && bm_lastrun | grep -qi "too many deletes"; then
                     # rclone's own safety stop (half the files or more gone on a side - a big rename looks like that):
                     # held - you decide: apply it once (what's deleted on the other side is kept aside when this rclone
                     # can) or bring the files back
@@ -8153,7 +8238,7 @@ sync_worker() {
                         [[ -n "${KD1:-}" ]] && KEEPX+=(--backup-dir1 "$KD1")
                         [[ -n "${KD2:-}" ]] && KEEPX+=(--backup-dir2 "$KD2")
                         log_msg "Applying the deletions you approved (--force)$( (( ${#KEEPX[@]} )) && echo " - what's deleted on the other side is kept in ${KD1:-} ${KD2:-}")"
-                        rclone bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --force "${KEEPX[@]}" --log-file="$RUN_LOG"
+                        bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" --force "${KEEPX[@]}" --log-file="$RUN_LOG"
                         EXIT_CODE=$?
                     else
                         hold "toomany" "Many files were deleted (or a big folder renamed) on one side - rclone's two-way sync stops instead of copying that across. Nothing was changed. Decide in backupmanager: apply it once, or bring the files back."
@@ -8877,6 +8962,16 @@ def _owner_vals() -> dict[str, str]:
     return {"OWNER_UID": str(os.getuid()), "OWNER_GID": str(os.getgid()), "OWNER_NAME": name, "OWNER_HOME": home}
 
 
+def _sync_dest_is_drive(job: dict) -> bool:
+    names = {d.split(":", 1)[0] for d in sync_dests(job) if ":" in d and not d.startswith("/")}
+    if not names:
+        return False
+    try:
+        return any(r["name"].rstrip(":") in names and r.get("type") == "drive" for r in get_rclone_remotes_detailed())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def render_sync_script(state: dict, job: dict) -> str:
     root = job.get("trigger") == "cron-root"
     rclone_bin = shutil.which("rclone")
@@ -8894,6 +8989,9 @@ def render_sync_script(state: dict, job: dict) -> str:
         # (modtime stays in: where the place keeps file times, "the newer one wins" still works — rclone ignores
         # it with a warning where it doesn't)
         "GATE": alert_gate_bash(f"sync-{job.get('id')}", job.get("alert_repeat", "hourly")),
+        # (only a mirror into Drive: there, nothing on this side ever matches a shortcut, so it's what gets deleted —
+        # a two-way job or a copy FROM Drive would instead see shortcut contents as gone and remove them here)
+        "DRIVE_SKIP": "true" if job.get("mode", "oneway") == "oneway" and _sync_dest_is_drive(job) else "false",
         "BISYNC_EXTRA": '"--compare" "size,modtime,checksum" "--download-hash"' if job.get("download_hash") else "",
         # root's jobs never read your settings: every message goes into the 📮 outbox and your backupmanager sends
         # it on as you (to Discord and the other services, as the job's alert setting says)
@@ -9265,6 +9363,9 @@ def sync_kept_locations(job: dict) -> list[str]:
         if side.startswith("/"):
             out.append(str(sync_run_dirs(job)["bisync"] / "kept" / f"{pair}-path{n}"))
             out.append(side.rstrip("/") + "/.backupmanager-kept")
+            s = side.rstrip("/")
+            if s and os.path.dirname(s) != s:      # (beside it — where its script keeps them when it may write there)
+                out.append(os.path.join(os.path.dirname(s), ".backupmanager-kept", os.path.basename(s)))
         elif ":" in side:
             r, p = side.split(":", 1)
             a = "/" if p.startswith("/") else ""
@@ -10540,9 +10641,15 @@ bm_net_mounts() {   # bm_net_mounts FOLDER… → network / cloud mounts inside 
     done | sort -u
 }
 bm_literal() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }   # a path as a restic pattern that means only itself
-bm_k() {   # a "keep" number for restic: -1 (keep all) is 'unlimited' to restic 0.16+, which refuses -1
-    if [[ "$1" == -1 ]] && restic forget --help 2>&1 | grep -q unlimited; then echo unlimited; else echo "${1:-0}"; fi
+bm_k() {   # a "keep" number for restic: -1 (keep all) is 'unlimited' to restic 0.16+; older restic took -1 but then
+    # forgot snapshots it should have kept (restic #2565) — so there a number no schedule reaches
+    if [[ "$1" == -1 ]]; then restic forget --help 2>&1 | grep -q unlimited && echo unlimited || echo 999999
+    else echo "${1:-0}"; fi
 }
+# (old snapshots: only this computer's — another computer backing up into the same repository with the same job name
+# keeps its own; snapshots from this computer under an earlier name are left alone, never thinned by mistake)
+BM_HOST=$(hostname 2>/dev/null || uname -n)
+BM_HOSTF=(); [[ -n "$BM_HOST" ]] && BM_HOSTF=(--host "$BM_HOST")   # (no name found: no filter — rather than thinning nothing)
 """
 
 
@@ -10587,8 +10694,11 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
 bm_unreadable() {   # bm_unreadable LOGFILE [FIRST_LINE] → "N file(s) couldn't be read - e.g. …" (or nothing)
     local E
     mapfile -t E < <(tail -n +"${2:-1}" "$1" 2>/dev/null |
-        grep -E '^error: (open|lstat|read|readdir|opendir|Readdirnames)|\[Errno [0-9]+\]|^E [^ ]+: .*(denied|error)|^tar: .*: (Warning: )?Cannot (open|stat|read|opendir|savedir)' | head -n 200)
+        grep -E '^error: (open|lstat|read|readdir|opendir|Readdirnames)|\[Errno [0-9]+\]|^E [^ ]+: .*(denied|error)|^tar: .*: (Warning: )?Cannot (open|stat|read|opendir|savedir)|does not exist, skipping|cannot be accessed, skipping' | head -n 200)
     (( ${#E[@]} == 0 )) && return 0
+    local M; M=$(printf '%s\n' "${E[@]}" | grep -m1 -E 'does not exist, skipping|cannot be accessed, skipping')
+    # (restic skips a source folder that's gone and backs up the rest — said first: a whole folder missing)
+    [[ -n "$M" ]] && { echo "a source folder is missing or can't be opened - $(printf '%s' "$M" | cut -c1-150)"; return 0; }
     echo "${#E[@]} file(s) couldn't be read - e.g. $(printf '%s' "${E[0]}" | sed -E 's/^error: //' | cut -c1-150)"
 }
 """
@@ -10727,7 +10837,7 @@ notify_discord() {{
 }}
 EOF
 )
-    curl -s --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\\n' "$DISCORD_WEBHOOK") >/dev/null 2>&1   # (the address: not on curl's command line)
+    curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\\n' "$DISCORD_WEBHOOK") >/dev/null 2>&1   # (the address: not on curl's command line)
 }}
 
 BM_ENV_SET=""
@@ -10786,6 +10896,14 @@ if ! flock -n 200; then
     exit 0
 fi
 rm -f "$LOG_DIR/.{slug}.skips"
+# a timer run just after start-up (a missed run caught up): a schedule that runs as you can't wait for the network,
+# so this waits a little for it (2 minutes at most; a computer without a network just carries on)
+if [[ -z "${{BM_MANUAL:-}}" && -n "${{INVOCATION_ID:-}}" ]] && command -v ip >/dev/null 2>&1 && \
+        (( $(cut -d. -f1 /proc/uptime 2>/dev/null || echo 9999) < 900 )); then
+    for _w in $(seq 1 40); do
+        {{ ip route show default; ip -6 route show default; }} 2>/dev/null | grep -q . && break; sleep 3
+    done
+fi
 
 find "$LOG_DIR" -name "{slug}-*.log" -type f -mtime +60 -delete
 
@@ -10834,7 +10952,7 @@ if [[ "$1" == "--prune-only" ]]; then
         log_line "Running manual forget & prune for '{slug}' on $RESTIC_REPOSITORY..."
         read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
         for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do
-            restic forget --prune --tag "$T" --group-by host,tags --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || RC_ALL=1
+            restic forget --prune --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || RC_ALL=1
         done
     done
     exit $RC_ALL
@@ -10947,7 +11065,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))     # (the reason of a failed prune: from here on, not from the backup)
     for T in $PT; do
         restic forget --prune \\
-            --tag "$T" --group-by host,tags \\
+            --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags \\
             --keep-daily "$(bm_k "$KD")" \\
             --keep-weekly "$(bm_k "$KW")" \\
             --keep-monthly "$(bm_k "$KM")" \\
@@ -10961,7 +11079,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         PRUNE_RC=0
         PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))
         for T in $PT; do
-            restic forget --prune --tag "$T" --group-by host,tags --keep-daily "$(bm_k "$KD")" \\
+            restic forget --prune --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-daily "$(bm_k "$KD")" \\
                 --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" \\
                 --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
         done
@@ -11367,6 +11485,7 @@ def _backup_script_preamble(engine_label: str, slug: str, unit_base: str, source
     bm_tag_src = bm_tag_bash(f"{engine_label} backup", slug)
     return f"""#!/usr/bin/env bash
 set -o pipefail
+export BORG_EXIT_CODES=legacy   # (Borg: 1 = warning, 2 = error — "modern" codes set elsewhere would read as failures)
 
 # --- {engine_label.upper()} BACKUP JOB: {slug} (Auto-generated by backupmanager) ---
 # Modes: (none)=backup+prune | --list | --restore ID TARGET_DIR | --prune-only
@@ -11432,7 +11551,7 @@ notify_discord() {{
 }}
 EOF
 )
-    curl -s --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\\n' "$DISCORD_WEBHOOK") >/dev/null 2>&1   # (the address: not on curl's command line)
+    curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\\n' "$DISCORD_WEBHOOK") >/dev/null 2>&1   # (the address: not on curl's command line)
 }}
 
 if ! exec 200>"$LOCK_FILE"; then
@@ -11450,6 +11569,14 @@ if ! flock -n 200; then
     exit 0
 fi
 rm -f "$LOG_DIR/.{slug}.skips"
+# a timer run just after start-up (a missed run caught up): a schedule that runs as you can't wait for the network,
+# so this waits a little for it (2 minutes at most; a computer without a network just carries on)
+if [[ -z "${{BM_MANUAL:-}}" && -n "${{INVOCATION_ID:-}}" ]] && command -v ip >/dev/null 2>&1 && \
+        (( $(cut -d. -f1 /proc/uptime 2>/dev/null || echo 9999) < 900 )); then
+    for _w in $(seq 1 40); do
+        {{ ip route show default; ip -6 route show default; }} 2>/dev/null | grep -q . && break; sleep 3
+    done
+fi
 
 find "$LOG_DIR" -name "{slug}-*.log" -type f -mtime +60 -delete
 
@@ -11781,7 +11908,17 @@ backup_current() {{
         # (remembered only when Kopia took every change — else the next run tries again)
         if (( KOK )); then mv -f -- "$NOW" "$OLD"; else rm -f -- "$NOW"; fi
     done
-    kopia snapshot create "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
+    local KSEG KRC
+    KSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))
+    kopia snapshot create "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1; KRC=$?
+    # Kopia says "failed" when a file couldn't be read — after saving the snapshot (and thinning old ones): every
+    # folder's snapshot made → a backup with a warning, like restic's unreadable files (an "incomplete" one isn't)
+    # (the "Created snapshot with root" line: from Kopia's source, not yet seen in a real run here)
+    if (( KRC != 0 )) && (( $(tail -n +"$KSEG" "$RUN_LOG" | grep -c "Created snapshot with root") >= ${{#SOURCE_DIRS[@]}} )); then
+        BACKUP_NOTE="saved, but some files couldn't be read - see the log"
+        return 0
+    fi
+    return $KRC
 }}
 
 prune_current() {{
@@ -11921,25 +12058,31 @@ TAR_ARGS=("${{TAR_ARGS[@]:0:2}}" --exclude-caches --no-wildcards "${{NETX[@]}}" 
 # The first destination gets the archive written straight there (no big local temp copy); every other
 # destination gets a copy of that file — the folders are packed, compressed and encrypted only once.
 STAMP=$(date +%Y-%m-%d_%H-%M-%S)
+bm_flush() {{ sync -- "$1" 2>/dev/null || sync; }}   # (a file to disk; old coreutils: everything)
 backup_current() {{
     local NAME TARGET TAR_ERR RCS TAR_RC PIPE_FAIL R
     NAME="$PREFIX-$STAMP$EXT"
     TARGET=$(dest_path "$NAME")
     # a half-written archive left by a run that was cut off (this job holds its lock: no run of it is writing now)
-    is_remote || rm -f -- "$DEST/$PREFIX"-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]-[0-9][0-9].*.partial
+    if is_remote; then
+        rclone delete "$DEST" --max-depth 1 --include "/$PREFIX-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_*.partial" >/dev/null 2>&1
+    else
+        rm -f -- "$DEST/$PREFIX"-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]-[0-9][0-9].*.partial
+    fi
     if [[ -n "$BUILT_TARGET" ]]; then
         log_line "Copying the archive made for the first destination → $TARGET"
         if [[ "$BUILT_TARGET" == /* ]] && ! is_remote; then
-            cp -- "$BUILT_TARGET" "$TARGET.partial" && mv -- "$TARGET.partial" "$TARGET" && {{ BACKUP_NOTE="copied $NAME"; return 0; }}
+            cp -- "$BUILT_TARGET" "$TARGET.partial" && bm_flush "$TARGET.partial" && mv -- "$TARGET.partial" "$TARGET" && {{ BACKUP_NOTE="copied $NAME"; return 0; }}
         elif command -v rclone >/dev/null 2>&1; then
-            rclone copyto "$BUILT_TARGET" "$TARGET" >>"$RUN_LOG" 2>&1 && {{ BACKUP_NOTE="copied $NAME"; return 0; }}
+            rclone copyto "$BUILT_TARGET" "$TARGET.partial" >>"$RUN_LOG" 2>&1 && \
+                rclone moveto "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 && {{ BACKUP_NOTE="copied $NAME"; return 0; }}
         fi
         log_line "Copying failed — making the archive for $DEST from the folders instead."
     fi
     TAR_ERR=$(mktemp)
     if is_remote; then
         tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
-            | $COMPRESS_CMD | encrypt_stream | rclone rcat "$TARGET" 2>>"$RUN_LOG"
+            | $COMPRESS_CMD | encrypt_stream | rclone rcat "$TARGET.partial" 2>>"$RUN_LOG"
         RCS=("${{PIPESTATUS[@]}}")
     else
         tar --ignore-failed-read {exclude_flags} -cf - "${{TAR_ARGS[@]}}" 2>"$TAR_ERR" \\
@@ -11952,10 +12095,16 @@ backup_current() {{
     for R in "${{RCS[@]:1}}"; do (( R != 0 )) && PIPE_FAIL=1; done
     # GNU tar: 1 = some files changed while being archived (archive still usable), 2 = fatal
     if (( TAR_RC > 1 || PIPE_FAIL )); then
-        if is_remote; then rclone deletefile "$TARGET" >/dev/null 2>&1; else rm -f "$TARGET.partial"; fi
+        if is_remote; then rclone deletefile "$TARGET.partial" >/dev/null 2>&1; else rm -f "$TARGET.partial"; fi
         return 1
     fi
-    is_remote || mv "$TARGET.partial" "$TARGET"
+    # finished: only now under its real name (a run cut off midway leaves a .partial, never a short archive that
+    # counts as a kept one — and pushes a good older one out); on disk for real before the rename (a power cut)
+    if is_remote; then
+        rclone moveto "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 || {{ log_line "couldn't rename $TARGET.partial"; return 1; }}
+    else
+        bm_flush "$TARGET.partial"; mv "$TARGET.partial" "$TARGET"
+    fi
     [[ -z "$BUILT_TARGET" ]] && BUILT_TARGET="$TARGET"
     BACKUP_NOTE="created $NAME"
     (( TAR_RC == 1 )) && BACKUP_NOTE="$BACKUP_NOTE (some files changed while archiving)"
@@ -13840,18 +13989,32 @@ for S in $("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>
 done
 NEWEST=$("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>/dev/null" | \\
          sed -n "s|^$DST@\\({REP_PREFIX}-.*\\)$|\\1|p" | tail -1)
-if [ -n "$LAST" ] && [ "$LAST" != "$NEWEST" ]; then
+# any snapshot there newer than the common one — whatever its name: receiving (-F) would destroy those too
+OTHER=""
+[ -n "$LAST" ] && OTHER=$("${{R[@]}}" "zfs list -H -t snapshot -o name -s createtxg -d 1 $DST 2>/dev/null" | \\
+    sed -n "\\|^$DST@$LAST\\$|,\\$p" | tail -n +2 | grep -v "@{REP_PREFIX}-" | sed 's|.*@||' | head -3 | paste -sd ' ')
+# raw (still encrypted, needs no key loaded) when this side is encrypted — kept the same way the copy was made
+RAW=""
+ENC=$(zfs get -H -o value encryption "$SRC" 2>/dev/null)
+if [ -n "$ENC" ] && [ "$ENC" != off ] && [ "$ENC" != - ]; then
+    if [ -z "$LAST" ] || [ "$("${{R[@]}}" "zfs get -H -o value encryptionroot $DST" 2>/dev/null)" = "$DST" ]; then RAW=-w; fi
+fi
+if [ -n "$OTHER" ]; then
+    fail "the copy on {job['host']} has snapshots taken there after the last replication ($OTHER). Replicating would delete them. The copy's history comes from this side: stop taking snapshots of $DST there (or keep them somewhere else), then remove them - ssh {job.get('user') + '@' if job.get('user') else ''}{job['host']} {rs}zfs rollback -r $DST@$LAST - and run again"
+elif [ -n "$LAST" ] && [ "$LAST" != "$NEWEST" ]; then
     # newer replication snapshots there than here (a rollback here): carrying on would delete them there — not done
     # behind your back
     fail "the copy on {job['host']} has replication snapshots newer than this side's (a rollback here?). The newest both have is $LAST. To carry on, roll the copy back to it there - it removes only those newer snapshots: ssh {job.get('user') + '@' if job.get('user') else ''}{job['host']} {rs}zfs rollback -r $DST@$LAST - then run again"
 elif [ -n "$LAST" ]; then
     echo "incremental: $LAST → $NOW"
-    zfs send -c -I "$SRC@$LAST" "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u -F $DST" || fail "send/receive failed"
+    # (-i: only the replication snapshots go across — other snapshots here would pile up there, never pruned)
+    zfs send ${{RAW:--c}} -i "$SRC@$LAST" "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u -F $DST" || fail "send/receive failed"
 elif "${{R[@]}}" "zfs list -H $DST" >/dev/null 2>&1; then
     fail "$DST exists on {job['host']} but has no snapshot in common with $SRC — rename or remove it there, then run again"
 else
     echo "first run: full copy of $SRC@$NOW"
-    zfs send -c "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u $DST" || fail "the first full send failed"
+    [ -n "$RAW" ] && echo "(encrypted: sent as it is — the copy stays encrypted and needs no key there)"
+    zfs send ${{RAW:--c}} "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u $DST" || fail "the first full send failed"
 fi
 SNAP_MADE=""   # it's there now: the base for the next run
 # keep the newest $KEEP on both sides (never the one just sent)
@@ -14627,6 +14790,13 @@ if [ -n "$TOOLS" ] && ask "Install the missing ones (with $PM, needs sudo)?" y; 
         esac
     done
     ok "Programs checked (anything that failed is listed above)."
+fi
+# (restic repositories made by restic 0.14 or newer (compressed, the default since) can't be opened by older ones —
+# an older rescue system's package can be too old; the program from restic's own site works anywhere)
+RV=$(restic version 2>/dev/null | sed -n 's/^restic \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
+read -r RV1 RV2 <<< "${RV:-9 9}"
+if [ "$RV1" -eq 0 ] && [ "$RV2" -lt 14 ]; then
+    warn "restic here is $(restic version | cut -d' ' -f2) — too old to open repositories made by restic 0.14 or newer. Get a current one: https://github.com/restic/restic/releases (one file: unpack it, make it executable, put it in /usr/local/bin)"
 fi
 
 # ---------- 3. files ----------
@@ -19342,14 +19512,17 @@ def pre_hook_script(steps: list[dict], cli: str) -> str:
 
 VM_COMMIT_SH = r"""#!/usr/bin/env bash
 # backupmanager: merge a VM's live-backup snapshot back into its disks (blockcommit), then remove the overlay files.
+# --shallow: only into the disk file right under the snapshot (the VM's own) — without it virsh merges all the way down
+# the chain, into a shared base image if the VM's disk is built on one (linked clones, cloud images: every other VM
+# on that base would be damaged).
 V="virsh -c $1"; vm=$2
 for t in $($V domblklist "$vm" --details | awk '$1=="file" && $2=="disk" {print $3}'); do
     ov=$($V domblklist "$vm" | awk -v t="$t" '$1==t {print $2}')
     case "$ov" in *.bm-backup) ;; *) continue ;; esac
-    if $V blockcommit "$vm" "$t" --active --pivot --wait >/dev/null; then
+    if $V blockcommit "$vm" "$t" --active --shallow --pivot --wait >/dev/null; then
         rm -f "$ov" 2>/dev/null || sudo -n rm -f "$ov" 2>/dev/null || echo "$(date): remove $ov by hand"
     else
-        echo "$(date): WARNING: couldn't merge $vm's disk $t back — run: virsh blockcommit $vm $t --active --pivot"
+        echo "$(date): WARNING: couldn't merge $vm's disk $t back — run: virsh blockcommit $vm $t --active --shallow --pivot"
     fi
 done
 """
@@ -19365,7 +19538,7 @@ def vm_step_bash(st: dict) -> list[str]:
     out = st.get("folder") or ""
     L = [f'echo "$(date): VM {_bash_dq(vm)}: making a consistent copy ({mode})"']
     if out:
-        L += [f"bm_mkdir {q(out)} && {V} dumpxml {q(vm)} | bm_put {q(out)} {q(out + '/' + vm + '.xml')} || "
+        L += [f"bm_mkdir {q(out)} && {V} dumpxml --inactive {q(vm)} | bm_put {q(out)} {q(out + '/' + vm + '.xml')} || "
               f"echo \"    WARNING: couldn't save {_bash_dq(vm)}'s definition\""]
     L += [f'if [[ "$({V} domstate {q(vm)} 2>/dev/null)" != running ]]; then',
           f'    echo "    {_bash_dq(vm)} isn\'t running — its disks are already still"']
@@ -19375,20 +19548,39 @@ def vm_step_bash(st: dict) -> list[str]:
               f'else echo "    FAILED: couldn\'t pause {_bash_dq(vm)}"; FAIL=1; fi']
     elif mode == "shutdown":
         L += [f"elif {V} shutdown {q(vm)} >/dev/null; then",
+              # (started again when the backup ends, whatever happens here: a guest that acts on the shutdown late
+              # mustn't stay off — "start" on a running VM does nothing)
+              # (a guest still shutting down when the backup ends: "start" would do nothing and it'd then stay off —
+              # so it waits (up to 5 minutes) until it's off, then starts it; one that never shut down keeps running)
+              f"    printf '%s\\n' {q('-c bash for _i in $(seq 1 60); do [ \"$(' + V + ' domstate ' + q(vm) + ')\" = \"shut off\" ] && break; sleep 5; done; ' + V + ' start ' + q(vm))} >> \"$RESUME\"",
               f'    for _i in $(seq 1 60); do [[ "$({V} domstate {q(vm)})" == "shut off" ]] && break; sleep 3; done',
               f'    if [[ "$({V} domstate {q(vm)})" == "shut off" ]]; then',
-              f"        printf '%s\\n' {q('-c bash ' + V + ' start ' + q(vm))} >> \"$RESUME\"; echo \"    shut down\"",
+              '        echo "    shut down"',
               f'    else echo "    FAILED: {_bash_dq(vm)} didn\'t shut down within 3 minutes"; FAIL=1; fi',
               f'else echo "    FAILED: couldn\'t shut {_bash_dq(vm)} down"; FAIL=1; fi']
     else:
         L += ["else",
               '    VMC="${RESUME%.resume}.vm-commit.sh"',
               f"    printf '%s' {q(VM_COMMIT_SH)} > \"$VMC\"",
+              # a backup snapshot already in place: another backup of this VM still reading its disks — or one left
+              # over from a run that was killed (the VM keeps writing to it). Never merged here: it may be another
+              # job's, mid-read. Said loudly, with the fix.
+              f"    if {V} domblklist {q(vm)} | grep -q '\\.bm-backup$'; then",
+              f'        echo "    FAILED: {_bash_dq(vm)} is already running on a backup snapshot — another backup of it is going, '
+              f'or one was cut off. If none is running, merge it back: virsh -c {_bash_dq(uri)} blockcommit {_bash_dq(vm)} '
+              f'DISK --active --shallow --pivot (the Virtual machines page shows its disks)"; FAIL=1',
+              "    else",
               f'    AG=""; {V} qemu-agent-command {q(vm)} \'{{"execute":"guest-ping"}}\' >/dev/null 2>&1 && AG=--quiesce',
-              f"    if {V} snapshot-create-as {q(vm)} bm-backup --disk-only --atomic --no-metadata $AG >/dev/null; then",
+              # (a guest agent that answers a ping can still fail to freeze — then without it: crash-consistent,
+              # said in the log; never left frozen, never hanging)
+              f"    if timeout 300 {V} snapshot-create-as {q(vm)} bm-backup --disk-only --atomic --no-metadata $AG >/dev/null"
+              f" || {{ [[ -n \"$AG\" ]] && {{ {V} domfsthaw {q(vm)} >/dev/null 2>&1; AG=\"\"; "
+              f"echo \"    the guest agent couldn't freeze the file systems: snapshot without it (like a power cut)\"; "
+              f"timeout 300 {V} snapshot-create-as {q(vm)} bm-backup --disk-only --atomic --no-metadata >/dev/null; }}; }}; then",
               f"        printf '%s\\n' \"-c bash bash $VMC \"{q(q(uri) + ' ' + q(vm))} >> \"$RESUME\"",
               '        echo "    disks frozen (live snapshot${AG:+, file systems quiesced by the guest agent})"',
               f'    else echo "    FAILED: couldn\'t snapshot {_bash_dq(vm)} (qcow2 / raw file disks only)"; FAIL=1; fi',
+              "    fi",
               "fi"]
     return L
 
@@ -19521,12 +19713,15 @@ def check_script(kind: str, job: dict, state: dict) -> str:
         elif kind == "borg":
             benv = (f"env BORG_REPO={q(repo)} BORG_PASSCOMMAND={q('cat ' + shlex.quote(pf or ''))} "
                     f"BORG_RSH='ssh -o BatchMode=yes' BORG_RELOCATED_REPO_ACCESS_IS_OK=yes")
-            body.append(borg_unlock_bash(str(unlock_flag_path(kind, job)), f"{benv} borg"))
+            body.append(borg_unlock_bash(str(unlock_flag_path(kind, job)), f"{benv} borg", repo_expr=q(repo)))
             cmd = f"{benv} borg check" + (" --verify-data" if c.get("thorough") else "")
         elif kind == "kopia":
             # (assignments in front of the command: the password never becomes a command-line argument)
-            cmd = (f"KOPIA_CONFIG_PATH={q(str(kopia_config_path(job, repo)))} KOPIA_PASSWORD=\"$(cat {q(pf or '')})\" "
-                   f"KOPIA_CHECK_FOR_UPDATES=false kopia snapshot verify --verify-files-percent={pct}")
+            # (Kopia can end "fine" when it found errors (kopia #3605): its own words count too)
+            cmd = (f"KO=$(KOPIA_CONFIG_PATH={q(str(kopia_config_path(job, repo)))} KOPIA_PASSWORD=\"$(cat {q(pf or '')})\" "
+                   f"KOPIA_CHECK_FOR_UPDATES=false kopia snapshot verify --verify-files-percent={pct} 2>&1); KR=$?; "
+                   "printf '%s\\n' \"$KO\"; [ $KR -eq 0 ] && ! printf '%s\\n' \"$KO\" | "
+                   "grep -qiE '^ERROR|found [1-9][0-9]* errors'")
         else:  # tar: unpack the newest archive into a temporary folder and count what's in it
             script = backup_script_path("tar", job["name"])
             idx = [r["repo"] for r in restic_repos(job)].index(repo) + 1
@@ -19656,8 +19851,24 @@ except Exception:
     print(sys.argv[1]); sys.exit()
 src, det = sys.argv[2], sys.argv[3]
 p["username"] = ("backupmanager · " + src)[:80]
+# (Discord refuses a whole message over its limits — a long log tail must not lose the alert)
+def _fit(e):
+    e["title"] = str(e.get("title") or "")[:256]
+    if "description" in e:
+        e["description"] = str(e["description"])[:4000]
+    e["fields"] = [dict(f, name=str(f.get("name") or "-")[:256], value=str(f.get("value") or "-")[:1000])
+                   for f in (e.get("fields") or [])[:25]]
+    over = len(json.dumps(e, ensure_ascii=False)) - 5800
+    if over > 0 and e.get("description"):
+        e["description"] = e["description"][:max(200, len(e["description"]) - over)]
+    for f in e["fields"][::-1]:
+        if len(json.dumps(e, ensure_ascii=False)) <= 5800:
+            break
+        f["value"] = f["value"][:200]
+    return e
 for e in p.get("embeds") or []:
     e["author"] = {"name": (src + (" · " + det if det else ""))[:250]}
+    _fit(e)
 print(json.dumps(p))' "$1" "${BM_SOURCE:-backupmanager}" "${BM_DETAIL:-}" 2>/dev/null || printf '%s' "$1"
 }"""
 
@@ -20166,10 +20377,28 @@ def notify_secrets() -> dict:
         return {}
 
 
+def _fit_embed(e: dict) -> dict:
+    """An embed within Discord's limits (it refuses the whole message otherwise — the alert would be lost)."""
+    e["title"] = str(e.get("title") or "")[:256]
+    if "description" in e:
+        e["description"] = str(e["description"])[:4000]
+    e["fields"] = [dict(f, name=str(f.get("name") or "-")[:256], value=str(f.get("value") or "-")[:1000])
+                   for f in (e.get("fields") or [])[:25]]
+    over = len(json.dumps(e, ensure_ascii=False)) - 5800
+    if over > 0 and e.get("description"):
+        e["description"] = e["description"][:max(200, len(e["description"]) - over)]
+    for f in e["fields"][::-1]:
+        if len(json.dumps(e, ensure_ascii=False)) <= 5800:
+            break
+        f["value"] = f["value"][:200]
+    return e
+
+
 def tag_payload(payload: dict, source: str, detail: str = "") -> dict:
     payload["username"] = ("backupmanager · " + source)[:80]
     for e in payload.get("embeds") or []:
         e["author"] = {"name": (source + (" · " + detail if detail else ""))[:250]}
+        _fit_embed(e)
     return payload
 
 
@@ -20213,7 +20442,18 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
 
     def post(url: str, data: bytes, headers: dict) -> None:
         req = urllib.request.Request(url, data=data, headers={"User-Agent": "backupmanager", **headers})
-        urllib.request.urlopen(req, timeout=20).read()
+        try:
+            urllib.request.urlopen(req, timeout=20).read()
+        except urllib.error.HTTPError as e:
+            if e.code != 429:      # ("too many at once" — several jobs failing together: once more, after the wait)
+                raise
+            import time
+            try:
+                wait = float(e.headers.get("Retry-After") or 2)
+            except ValueError:
+                wait = 2
+            time.sleep(min(max(wait, 0.5), 10))
+            urllib.request.urlopen(req, timeout=20).read()
         report["sent"] += 1
 
     if discord and hook and hook.startswith("https://"):
@@ -20228,19 +20468,21 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
         return errors
     if cfg.get("ntfy_url"):
         try:
-            h = {"Title": tagged.encode("ascii", "ignore").decode().strip() or "backupmanager",
+            import base64     # (a title with emoji / accents: encoded, not stripped — RFC 2047, which ntfy reads)
+            h = {"Title": "=?UTF-8?B?" + base64.b64encode(tagged.encode()).decode() + "?=",
                  "Priority": "default" if ok else "high", "Tags": "white_check_mark" if ok else "warning"}
             if sec.get("ntfy_token"):
                 h["Authorization"] = f"Bearer {sec['ntfy_token']}"
-            post(cfg["ntfy_url"], text.encode(), h)
+            post(cfg["ntfy_url"], text.encode()[:3900].decode("utf-8", "ignore").encode(), h)   # (longer: an attachment)
         except Exception as e:
             errors.append(f"ntfy: {e}")
     if cfg.get("gotify_url") and sec.get("gotify_token"):
         try:
-            post(cfg["gotify_url"].rstrip("/") + "/message?token=" + sec["gotify_token"],
+            # (the token in a header, not the address: addresses end up in web servers' access logs)
+            post(cfg["gotify_url"].rstrip("/") + "/message",
                  json.dumps({"title": tagged, "message": f"{source} · {detail}\n\n{text}",
                              "priority": 4 if ok else 8}).encode(),
-                 {"Content-Type": "application/json"})
+                 {"Content-Type": "application/json", "X-Gotify-Key": sec["gotify_token"]})
         except Exception as e:
             errors.append(f"Gotify: {e}")
     if cfg.get("email_to") and cfg.get("smtp_host"):
@@ -21158,10 +21400,12 @@ STATE=/var/lib/backupmanager; mkdir -p "$STATE"
 MSG=()
 for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{{print $1}}'); do
     command -v smartctl >/dev/null || break
-    smartctl -H "$d" >/dev/null 2>&1; HRC=$?
+    # (one question, and none to a disk that's asleep: asking would spin it up — it's checked on a day it's awake;
+    # -n standby,7: exit status 7 = it was asleep, left alone)
+    A=$(smartctl -n standby,7 -H -A "$d" 2>/dev/null); HRC=$?
+    (( HRC == 7 )) && continue
     # (exit status bit 3 = "SMART status: disk failing"; bits 0-2 = smartctl couldn't ask — not the disk's fault)
     (( HRC & 8 )) && MSG+=("❌ $d: SMART says the disk is failing — back it up and replace it")
-    A=$(smartctl -A "$d" 2>/dev/null)
     for pair in "5:reallocated sectors" "187:uncorrectable errors" "197:pending sectors" "198:offline-uncorrectable sectors" "199:cable (CRC) errors"; do
         id=${{pair%%:*}}; what=${{pair#*:}}
         v=$(awk -v id="$id" '$1==id{{print $10}}' <<< "$A" | head -1)
@@ -21171,6 +21415,8 @@ for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{{print $1}}'); do
     [[ "$me" =~ ^[0-9]+$ ]] && [ "$me" -gt 0 ] && MSG+=("⚠️ $d: $me NVMe media errors")
     cw=$(awk -F: '/Critical Warning/{{gsub(/ /,"",$2); print $2}}' <<< "$A")
     [ -n "$cw" ] && [ "$cw" != "0x00" ] && MSG+=("❌ $d: NVMe critical warning $cw")
+    pu=$(awk -F: '/Percentage Used/{{gsub(/[ %]/,"",$2); print $2}}' <<< "$A")
+    [[ "$pu" =~ ^[0-9]+$ ]] && [ "$pu" -ge 90 ] && MSG+=("⚠️ $d: the SSD has used $pu% of its rated writes — plan to replace it")
 done
 if command -v zpool >/dev/null; then
     Z=$(zpool status -x 2>/dev/null)
@@ -23821,7 +24067,8 @@ def limits_script(kind: str, lim: dict, job: dict | None = None) -> str:
         rl = f"--upload-ratelimit {up} " if up else ""
         lines += ['borg() {']
         if unlock:
-            lines += ['    if [[ "$1" == create ]] && ! pgrep -x borg >/dev/null; then   # always unlock',
+            lines += ['    if [[ "$1" == create ]] && ! pgrep -x borg >/dev/null && ' + borg_lock_ours_bash() +
+                      '; then   # always unlock',
                       '        log_line "No other borg is running here: breaking any leftover lock on $BORG_REPO…"',
                       '        command borg break-lock >>"${RUN_LOG:-/dev/null}" 2>&1',
                       '    fi']
@@ -23878,11 +24125,26 @@ def stale_unlock_bash(flag: str, restic_cmd: str = "restic", indent: str = "", r
             f'{indent}fi')
 
 
-def borg_unlock_bash(flag: str, borg_cmd: str = "borg", indent: str = "", raw: bool = False) -> str:
-    """borg can't tell a stale lock from a live one: break it only when no other borg runs on this computer."""
+def borg_lock_ours_bash(repo_expr: str = '"$BORG_REPO"') -> str:
+    """A bash test: the lock on this repository was made by THIS computer (so `pgrep` here tells whether it's still
+    used). Only readable for a repository in a folder here; borg itself already clears its own stale locks (same
+    computer), so a lock from anywhere else — another computer sharing the repository, a server — is never broken."""
+    # (borg names a lock's owner BORG_HOST_ID, else "<full host name>@<node number>" — compared whole)
+    return ("python3 -c 'import json,os,sys,socket,uuid\n"
+            "d=json.load(open(sys.argv[1]+\"/lock.roster\"))\n"
+            "h={x[0] for v in d.values() for x in (v or [])}\n"
+            "n=str(uuid.getnode())\n"
+            "me={os.environ.get(\"BORG_HOST_ID\")} if os.environ.get(\"BORG_HOST_ID\") else "
+            "{socket.getfqdn()+\"@\"+n, socket.gethostname()+\"@\"+n}\n"
+            f"sys.exit(0 if h and h <= me else 1)' {repo_expr} 2>/dev/null")
+
+
+def borg_unlock_bash(flag: str, borg_cmd: str = "borg", indent: str = "", raw: bool = False,
+                     repo_expr: str = '"$BORG_REPO"') -> str:
+    """borg can't tell a stale lock from a live one: break it only when it was made here and no borg runs here."""
     flag = flag if raw else shlex.quote(flag)
-    return (f'{indent}if [[ ( "${{BM_UNLOCK:-0}}" == 1 || -f {flag} ) ]] && ! pgrep -x borg >/dev/null; '
-            f'then   # bm-stale-unlock\n'
+    return (f'{indent}if [[ ( "${{BM_UNLOCK:-0}}" == 1 || -f {flag} ) ]] && ! pgrep -x borg >/dev/null && '
+            f'{borg_lock_ours_bash(repo_expr)}; then   # bm-stale-unlock\n'
             f'{indent}    echo "$(date): no other borg is running here — breaking any leftover lock"\n'
             f'{indent}    {borg_cmd} break-lock 2>&1 | tail -n 3\n'
             f'{indent}fi')
@@ -24600,7 +24862,7 @@ fi
 TEXT=$(printf '%s\n' "${MSG[@]}" | head -c 1800)
 if [[ -n "$WEBHOOK" ]]; then
     PAYLOAD=$(python3 -c 'import json,sys; t=sys.stdin.buffer.read().decode("utf-8","replace"); print(json.dumps({"embeds":[{"title":"🚨 OS alert on '"$HOST"'","description":t,"color":15158332}]}))' <<< "$TEXT")
-    curl -fsS --proto =https --proto-redir =https -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\n' "$WEBHOOK") >/dev/null
+    curl -fsS --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 20 -H "Content-Type: application/json" -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\n' "$WEBHOOK") >/dev/null
 fi
 # ntfy / Gotify / email too (whatever is set up under Notifications)
 @@EXTRAS@@@@ALERT@@
@@ -26574,6 +26836,11 @@ def job_tool_problem(kind: str, job: dict) -> str | None:
                 return (f"{tool} {'.'.join(map(str, have))} is older than {'.'.join(map(str, need))}, which {what} "
                         f"needs — this job would fail at every run. Update {tool} (⚙️ System › Tool Updates), then "
                         "run it.")
+    if kind == "borg" and (tool_version("borg") or (0,)) >= (2,):
+        # (Borg 2 changed its commands and repository format: these scripts are written for Borg 1.x)
+        return ("the borg command here is Borg 2 — its commands and repositories differ from Borg 1.x, which this "
+                "job's script is written for: it would fail at every run. Install Borg 1.4 as 'borg' (Borg 2 can "
+                "live next to it as 'borg2').")
     return None
 
 
@@ -31352,8 +31619,11 @@ def doctor_checks(state: dict) -> list[dict]:
         out.append({"sev": sev, "job": job_title(kind, job), "problem": problem, "fix": fix, "kind": kind,
                     "ref": job, "action": action})
     unchecked = []
+    user_timed: list[tuple[str, dict]] = []
     for kind, job in all_jobs(state):
         a = job_artifacts(state, kind, job)
+        if any(x.get("scope") == "user" and str(x.get("unit", "")).endswith(".timer") for x in a["files"]):
+            user_timed.append((kind, job))
         for x in a["files"]:
             if x["exists"] is None:          # only root may look, and sudo needs your password: not "missing"
                 unchecked.append((kind, job))
@@ -31502,6 +31772,13 @@ def doctor_checks(state: dict) -> list[dict]:
             add("ℹ️", "borg", j, f"the key of {', '.join(missing)} has no copy outside the repository — if that part "
                 "of the repository is damaged, the backups can't be opened even with the right password",
                 "Enter on the job › ⚙ Settings › 🔑 Password & keys › 📤 Export the repository key", "")
+    if user_timed and shutil.which("loginctl") and not linger_enabled():
+        # (a schedule that runs as you lives in your login: logged out of every session, it doesn't run — and a run
+        # that's going is stopped)
+        add("⚠️", user_timed[0][0], user_timed[0][1],
+            f"{len(user_timed)} scheduled job(s) run as you: while nobody is logged in to this computer they don't "
+            "run, and logging out stops one that's running (fine if you stay logged in, e.g. a desktop you never "
+            "log out of)", "Let them run without a login: sudo loginctl enable-linger $USER", "")
     seen = set()
     for kind, job in unchecked:
         if id(job) not in seen:
@@ -32303,9 +32580,36 @@ def vm_backing_files(uri: str, name: str) -> dict[str, list[str]]:
             if src is not None and src.get("file"):
                 files.append(src.get("file"))
             bs = bs.find("backingStore")
+        top = disk.find("source")
+        if not files and disk.find("backingStore") is None and top is not None and top.get("file"):
+            files = _vm_chain_of(uri, top.get("file"))   # (a VM that's off: libvirt doesn't write the chain there)
         if tgt is not None and files:
             res[tgt.get("dev", "")] = files
     return res
+
+
+def _vm_chain_of(uri: str, path: str) -> list[str]:
+    """The base images under one disk file, read from the file itself: qemu-img (-U: fine while it's in use), or —
+    for image files only root can read — libvirt's storage view of it, one layer at a time."""
+    rc, out = _run_quiet(["qemu-img", "info", "--backing-chain", "-U", "--output=json", path], timeout=20)
+    if rc == 0:
+        try:
+            return [i["filename"] for i in json.loads(out)[1:] if i.get("filename")]
+        except (ValueError, TypeError, KeyError):
+            pass
+    import xml.etree.ElementTree as ET
+    chain, cur = [], path
+    for _ in range(16):
+        rc, out = _run_quiet(["virsh", "-c", uri, "vol-dumpxml", cur], timeout=20)
+        try:
+            nxt = ET.fromstring(out).findtext("backingStore/path") if rc == 0 else None
+        except ET.ParseError:
+            nxt = None
+        if not nxt or nxt in chain:
+            break
+        chain.append(nxt)
+        cur = nxt
+    return chain
 
 
 def _vm_inside(p: str, folders: list[str]) -> bool:
@@ -48749,7 +49053,7 @@ class BackupManagerApp(App):
             return []
         if not self.require_dep_ids([FS_DEP.get(fstype, "e2fsprogs")], f"Format as {fstype}"):
             return None
-        return [["sudo", "wipefs", "-a", dev], ["sudo", *mkfs_command(fstype, dev, label)]]
+        return [*wipe_all_steps(dev), ["sudo", *mkfs_command(fstype, dev, label)]]
 
     @staticmethod
     def _settle_step(dev: str) -> list[str]:
@@ -48794,7 +49098,7 @@ class BackupManagerApp(App):
             if not self._prime_sudo():
                 return
             dev = d["path"]
-            steps = [["sudo", "wipefs", "-a", dev], ["sudo", "parted", "-s", dev, "mklabel", v["table"]]]
+            steps = [*wipe_all_steps(dev), ["sudo", "parted", "-s", dev, "mklabel", v["table"]]]
             part = ""
             if v["one"]:
                 part = partition_path(dev, 1)
@@ -48940,7 +49244,7 @@ class BackupManagerApp(App):
             if not self._prime_sudo():
                 return
             dev = d["path"]
-            steps = [["sudo", "wipefs", "-a", dev]]
+            steps = [*wipe_all_steps(dev)]
             if v["how"] == "head":
                 steps.append(["sudo", "dd", "if=/dev/zero", f"of={dev}", "bs=1M", f"count={min(10, max(1, mib))}",
                               "conv=fsync", "status=progress"])
@@ -49084,7 +49388,7 @@ class BackupManagerApp(App):
             if need and not self.require_dep_ids(sorted(need), "Formatting"):
                 return
             dev = d["path"]
-            steps = [["sudo", "wipefs", "-a", dev], ["sudo", "parted", "-s", dev, "mklabel", table]]
+            steps = [*wipe_all_steps(dev), ["sudo", "parted", "-s", dev, "mklabel", table]]
             plan_txt, start, mkfs = [], 1.0, []
             for n, (size, fs, label, flag) in enumerate(parts, 1):
                 end = f"{int(start + size)}MiB" if size else "100%"
@@ -49184,7 +49488,7 @@ class BackupManagerApp(App):
                 steps.append(["sh", "-c", f"echo '>>> Checking the SHA-256…'; echo {shlex.quote(v['sha'].strip().lower())}"
                                           f"'  '{shlex.quote(f)} | sha256sum -c - || {{ echo '❌ The image doesn't "
                                           "match the SHA-256 — download it again. Nothing was written.'; exit 1; }"])
-            steps += [["sudo", "wipefs", "-a", dev],
+            steps += [*wipe_all_steps(dev),
                       ["sudo", "dd", f"if={f}", f"of={dev}", "bs=4M", "conv=fsync", "oflag=direct", "status=progress"],
                       ["sync"]]
             if v.get("verify"):
@@ -49244,7 +49548,7 @@ class BackupManagerApp(App):
             if not v or not self._disk_still_same(d):
                 return
             dev = d["path"]
-            steps = [["sudo", "wipefs", "-a", dev]]
+            steps = [*wipe_all_steps(dev)]
             if v["how"] == "rand":
                 steps.append(["sudo", "dd", "if=/dev/urandom", f"of={dev}", "bs=4M", f"count={d['size']}",
                               "iflag=count_bytes", "conv=fsync", "status=progress"])
@@ -49535,7 +49839,7 @@ class BackupManagerApp(App):
                 return
             devs = picked(v)
             n = len(devs)
-            wipe = [["sudo", "wipefs", "-a", x["path"]] for x in devs]
+            wipe = [s for x in devs for s in wipe_all_steps(x["path"])]
             if zfs:
                 cmd = ["sudo", "zpool", "create", "-f", "-o", "ashift=12", "-O", f"compression={v['comp']}",
                        "-O", "atime=off", "-O", "xattr=sa", "-O", "acltype=posixacl"]
@@ -49556,7 +49860,9 @@ class BackupManagerApp(App):
                 except Exception:  # noqa: BLE001
                     pass
             else:
-                meta = "raid1" if n >= 2 else "dup"
+                # (the file system's own records: as many copies as the data — RAID1C3 with two copies of them would
+                # lose everything when 2 disks fail, the very case it's chosen for)
+                meta = "raid1c3" if v["layout"] == "raid1c3" else "raid1" if n >= 2 else "dup"
                 cmd = ["sudo", "mkfs.btrfs", "-f", "-L", v["label"].strip()[:255] or "data", "-d", v["layout"],
                        "-m", meta] + [x["path"] for x in devs]
                 ok = self._run_terminal_steps(wipe + [cmd], f"Creating a Btrfs filesystem ({v['layout']}) on {n} "
@@ -49598,7 +49904,7 @@ class BackupManagerApp(App):
 
         def go(v: dict) -> None:
             pool, dev = v["target"].split("|", 1)
-            ok = self._run_terminal_steps([["sudo", "wipefs", "-a", d["path"]],
+            ok = self._run_terminal_steps([*wipe_all_steps(d["path"]),
                                            ["sudo", "zpool", "attach", "-f", pool, dev, d["stable"]]],
                                           f"Adding {d['stable']} to {pool} as a mirror of {dev}.")
             self.set_status(f"✅ Added to {pool} — resilvering." if ok else "⚠️ Stopped — see the terminal output.")
@@ -49626,7 +49932,7 @@ class BackupManagerApp(App):
         def go(v: dict) -> None:
             if not self._prime_sudo():
                 return
-            steps = [["sudo", "wipefs", "-a", d["path"]], ["sudo", "btrfs", "device", "add", "-f", d["path"], v["mnt"]]]
+            steps = [*wipe_all_steps(d["path"]), ["sudo", "btrfs", "device", "add", "-f", d["path"], v["mnt"]]]
             if v["after"] == "balance":
                 steps.append(["sudo", "btrfs", "balance", "start", "--bg", "--full-balance", v["mnt"]])
             elif v["after"] == "raid1":

@@ -235,6 +235,16 @@ def member_guard(dev: dict, family: list[str], by_path: dict) -> tuple[str | Non
     return None, None
 
 
+def wipe_all_steps(dev: str) -> list[list[str]]:
+    """Erase the old signatures of a disk AND of the partitions on it (inside them first): wiping only the disk leaves
+    old pool / file system / LUKS records inside the partitions — a new partition at the same place brings the old
+    pool or file system back (it shows up again to import, or as "two kinds of file system")."""
+    rc, out = _run_quiet(["lsblk", "-nrpo", "NAME,TYPE", dev], timeout=15)
+    parts = [ln.split()[0] for ln in out.splitlines() if rc == 0 and len(ln.split()) == 2 and ln.split()[1] == "part"
+             and ln.split()[0] != dev]
+    return [["sudo", "wipefs", "-a", x] for x in parts[::-1]] + [["sudo", "wipefs", "-a", dev]]
+
+
 def device_guard(dev: dict, devices: list[dict], protected: dict[str, str]) -> tuple[str | None, str | None]:
     """(hard block, overridable warning) for a destructive action on dev: a mounted device (or one with a
     mounted partition) can't be changed at all; one holding the system or a home folder needs an override."""

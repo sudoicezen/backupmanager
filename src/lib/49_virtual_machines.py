@@ -52,9 +52,36 @@ def vm_backing_files(uri: str, name: str) -> dict[str, list[str]]:
             if src is not None and src.get("file"):
                 files.append(src.get("file"))
             bs = bs.find("backingStore")
+        top = disk.find("source")
+        if not files and disk.find("backingStore") is None and top is not None and top.get("file"):
+            files = _vm_chain_of(uri, top.get("file"))   # (a VM that's off: libvirt doesn't write the chain there)
         if tgt is not None and files:
             res[tgt.get("dev", "")] = files
     return res
+
+
+def _vm_chain_of(uri: str, path: str) -> list[str]:
+    """The base images under one disk file, read from the file itself: qemu-img (-U: fine while it's in use), or —
+    for image files only root can read — libvirt's storage view of it, one layer at a time."""
+    rc, out = _run_quiet(["qemu-img", "info", "--backing-chain", "-U", "--output=json", path], timeout=20)
+    if rc == 0:
+        try:
+            return [i["filename"] for i in json.loads(out)[1:] if i.get("filename")]
+        except (ValueError, TypeError, KeyError):
+            pass
+    import xml.etree.ElementTree as ET
+    chain, cur = [], path
+    for _ in range(16):
+        rc, out = _run_quiet(["virsh", "-c", uri, "vol-dumpxml", cur], timeout=20)
+        try:
+            nxt = ET.fromstring(out).findtext("backingStore/path") if rc == 0 else None
+        except ET.ParseError:
+            nxt = None
+        if not nxt or nxt in chain:
+            break
+        chain.append(nxt)
+        cur = nxt
+    return chain
 
 
 def _vm_inside(p: str, folders: list[str]) -> bool:

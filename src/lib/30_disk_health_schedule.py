@@ -128,10 +128,12 @@ STATE=/var/lib/backupmanager; mkdir -p "$STATE"
 MSG=()
 for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{{print $1}}'); do
     command -v smartctl >/dev/null || break
-    smartctl -H "$d" >/dev/null 2>&1; HRC=$?
+    # (one question, and none to a disk that's asleep: asking would spin it up — it's checked on a day it's awake;
+    # -n standby,7: exit status 7 = it was asleep, left alone)
+    A=$(smartctl -n standby,7 -H -A "$d" 2>/dev/null); HRC=$?
+    (( HRC == 7 )) && continue
     # (exit status bit 3 = "SMART status: disk failing"; bits 0-2 = smartctl couldn't ask — not the disk's fault)
     (( HRC & 8 )) && MSG+=("❌ $d: SMART says the disk is failing — back it up and replace it")
-    A=$(smartctl -A "$d" 2>/dev/null)
     for pair in "5:reallocated sectors" "187:uncorrectable errors" "197:pending sectors" "198:offline-uncorrectable sectors" "199:cable (CRC) errors"; do
         id=${{pair%%:*}}; what=${{pair#*:}}
         v=$(awk -v id="$id" '$1==id{{print $10}}' <<< "$A" | head -1)
@@ -141,6 +143,8 @@ for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{{print $1}}'); do
     [[ "$me" =~ ^[0-9]+$ ]] && [ "$me" -gt 0 ] && MSG+=("⚠️ $d: $me NVMe media errors")
     cw=$(awk -F: '/Critical Warning/{{gsub(/ /,"",$2); print $2}}' <<< "$A")
     [ -n "$cw" ] && [ "$cw" != "0x00" ] && MSG+=("❌ $d: NVMe critical warning $cw")
+    pu=$(awk -F: '/Percentage Used/{{gsub(/[ %]/,"",$2); print $2}}' <<< "$A")
+    [[ "$pu" =~ ^[0-9]+$ ]] && [ "$pu" -ge 90 ] && MSG+=("⚠️ $d: the SSD has used $pu% of its rated writes — plan to replace it")
 done
 if command -v zpool >/dev/null; then
     Z=$(zpool status -x 2>/dev/null)

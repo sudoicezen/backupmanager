@@ -1051,8 +1051,11 @@ def doctor_checks(state: dict) -> list[dict]:
         out.append({"sev": sev, "job": job_title(kind, job), "problem": problem, "fix": fix, "kind": kind,
                     "ref": job, "action": action})
     unchecked = []
+    user_timed: list[tuple[str, dict]] = []
     for kind, job in all_jobs(state):
         a = job_artifacts(state, kind, job)
+        if any(x.get("scope") == "user" and str(x.get("unit", "")).endswith(".timer") for x in a["files"]):
+            user_timed.append((kind, job))
         for x in a["files"]:
             if x["exists"] is None:          # only root may look, and sudo needs your password: not "missing"
                 unchecked.append((kind, job))
@@ -1201,6 +1204,13 @@ def doctor_checks(state: dict) -> list[dict]:
             add("ℹ️", "borg", j, f"the key of {', '.join(missing)} has no copy outside the repository — if that part "
                 "of the repository is damaged, the backups can't be opened even with the right password",
                 "Enter on the job › ⚙ Settings › 🔑 Password & keys › 📤 Export the repository key", "")
+    if user_timed and shutil.which("loginctl") and not linger_enabled():
+        # (a schedule that runs as you lives in your login: logged out of every session, it doesn't run — and a run
+        # that's going is stopped)
+        add("⚠️", user_timed[0][0], user_timed[0][1],
+            f"{len(user_timed)} scheduled job(s) run as you: while nobody is logged in to this computer they don't "
+            "run, and logging out stops one that's running (fine if you stay logged in, e.g. a desktop you never "
+            "log out of)", "Let them run without a login: sudo loginctl enable-linger $USER", "")
     seen = set()
     for kind, job in unchecked:
         if id(job) not in seen:

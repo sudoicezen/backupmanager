@@ -406,6 +406,13 @@ if [ -n "$TOOLS" ] && ask "Install the missing ones (with $PM, needs sudo)?" y; 
     done
     ok "Programs checked (anything that failed is listed above)."
 fi
+# (restic repositories made by restic 0.14 or newer (compressed, the default since) can't be opened by older ones —
+# an older rescue system's package can be too old; the program from restic's own site works anywhere)
+RV=$(restic version 2>/dev/null | sed -n 's/^restic \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
+read -r RV1 RV2 <<< "${RV:-9 9}"
+if [ "$RV1" -eq 0 ] && [ "$RV2" -lt 14 ]; then
+    warn "restic here is $(restic version | cut -d' ' -f2) — too old to open repositories made by restic 0.14 or newer. Get a current one: https://github.com/restic/restic/releases (one file: unpack it, make it executable, put it in /usr/local/bin)"
+fi
 
 # ---------- 3. files ----------
 step "3. Settings, passwords, scripts and service files"

@@ -69,10 +69,28 @@ def notify_secrets() -> dict:
         return {}
 
 
+def _fit_embed(e: dict) -> dict:
+    """An embed within Discord's limits (it refuses the whole message otherwise — the alert would be lost)."""
+    e["title"] = str(e.get("title") or "")[:256]
+    if "description" in e:
+        e["description"] = str(e["description"])[:4000]
+    e["fields"] = [dict(f, name=str(f.get("name") or "-")[:256], value=str(f.get("value") or "-")[:1000])
+                   for f in (e.get("fields") or [])[:25]]
+    over = len(json.dumps(e, ensure_ascii=False)) - 5800
+    if over > 0 and e.get("description"):
+        e["description"] = e["description"][:max(200, len(e["description"]) - over)]
+    for f in e["fields"][::-1]:
+        if len(json.dumps(e, ensure_ascii=False)) <= 5800:
+            break
+        f["value"] = f["value"][:200]
+    return e
+
+
 def tag_payload(payload: dict, source: str, detail: str = "") -> dict:
     payload["username"] = ("backupmanager · " + source)[:80]
     for e in payload.get("embeds") or []:
         e["author"] = {"name": (source + (" · " + detail if detail else ""))[:250]}
+        _fit_embed(e)
     return payload
 
 
@@ -116,7 +134,18 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
 
     def post(url: str, data: bytes, headers: dict) -> None:
         req = urllib.request.Request(url, data=data, headers={"User-Agent": "backupmanager", **headers})
-        urllib.request.urlopen(req, timeout=20).read()
+        try:
+            urllib.request.urlopen(req, timeout=20).read()
+        except urllib.error.HTTPError as e:
+            if e.code != 429:      # ("too many at once" — several jobs failing together: once more, after the wait)
+                raise
+            import time
+            try:
+                wait = float(e.headers.get("Retry-After") or 2)
+            except ValueError:
+                wait = 2
+            time.sleep(min(max(wait, 0.5), 10))
+            urllib.request.urlopen(req, timeout=20).read()
         report["sent"] += 1
 
     if discord and hook and hook.startswith("https://"):
@@ -131,19 +160,21 @@ def send_notifications(state: dict, title: str, text: str, ok: bool = False, dis
         return errors
     if cfg.get("ntfy_url"):
         try:
-            h = {"Title": tagged.encode("ascii", "ignore").decode().strip() or "backupmanager",
+            import base64     # (a title with emoji / accents: encoded, not stripped — RFC 2047, which ntfy reads)
+            h = {"Title": "=?UTF-8?B?" + base64.b64encode(tagged.encode()).decode() + "?=",
                  "Priority": "default" if ok else "high", "Tags": "white_check_mark" if ok else "warning"}
             if sec.get("ntfy_token"):
                 h["Authorization"] = f"Bearer {sec['ntfy_token']}"
-            post(cfg["ntfy_url"], text.encode(), h)
+            post(cfg["ntfy_url"], text.encode()[:3900].decode("utf-8", "ignore").encode(), h)   # (longer: an attachment)
         except Exception as e:
             errors.append(f"ntfy: {e}")
     if cfg.get("gotify_url") and sec.get("gotify_token"):
         try:
-            post(cfg["gotify_url"].rstrip("/") + "/message?token=" + sec["gotify_token"],
+            # (the token in a header, not the address: addresses end up in web servers' access logs)
+            post(cfg["gotify_url"].rstrip("/") + "/message",
                  json.dumps({"title": tagged, "message": f"{source} · {detail}\n\n{text}",
                              "priority": 4 if ok else 8}).encode(),
-                 {"Content-Type": "application/json"})
+                 {"Content-Type": "application/json", "X-Gotify-Key": sec["gotify_token"]})
         except Exception as e:
             errors.append(f"Gotify: {e}")
     if cfg.get("email_to") and cfg.get("smtp_host"):

@@ -147,6 +147,14 @@ def save_state(state: dict) -> None:
 def get_rclone_remotes_detailed() -> list[dict]:
     if not shutil.which("rclone"):
         return []
+    try:   # (rclone 1.68+: exact — a remote's name may have spaces, and --long adds its description)
+        res = subprocess.run(["rclone", "listremotes", "--json"], capture_output=True, text=True, timeout=30)
+        rows = json.loads(res.stdout) if res.returncode == 0 else None
+        if isinstance(rows, list):
+            return [{"name": str(r.get("name", "")).rstrip(":") + ":", "type": r.get("type") or "Configured Remote"}
+                    for r in rows if isinstance(r, dict) and r.get("name")]
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        pass
     try:
         res = subprocess.run(
             ["rclone", "listremotes", "--long"], capture_output=True, text=True, check=True
@@ -154,12 +162,11 @@ def get_rclone_remotes_detailed() -> list[dict]:
         remotes = []
         for line in res.stdout.splitlines():
             line = line.strip()
-            if not line:
+            if not line or ":" not in line:
                 continue
-            parts = line.split(None, 1)
-            rname = parts[0].strip()
-            rtype = parts[1].strip() if len(parts) > 1 else "Configured Remote"
-            remotes.append({"name": rname, "type": rtype})
+            rname, rest = line.split(":", 1)         # (no ":" in a remote's name; spaces there may be)
+            parts = rest.split()
+            remotes.append({"name": rname.strip() + ":", "type": parts[0] if parts else "Configured Remote"})
         return remotes
     except Exception:
         try:

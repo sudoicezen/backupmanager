@@ -128,7 +128,7 @@
                 return
             devs = picked(v)
             n = len(devs)
-            wipe = [["sudo", "wipefs", "-a", x["path"]] for x in devs]
+            wipe = [s for x in devs for s in wipe_all_steps(x["path"])]
             if zfs:
                 cmd = ["sudo", "zpool", "create", "-f", "-o", "ashift=12", "-O", f"compression={v['comp']}",
                        "-O", "atime=off", "-O", "xattr=sa", "-O", "acltype=posixacl"]
@@ -149,7 +149,9 @@
                 except Exception:  # noqa: BLE001
                     pass
             else:
-                meta = "raid1" if n >= 2 else "dup"
+                # (the file system's own records: as many copies as the data — RAID1C3 with two copies of them would
+                # lose everything when 2 disks fail, the very case it's chosen for)
+                meta = "raid1c3" if v["layout"] == "raid1c3" else "raid1" if n >= 2 else "dup"
                 cmd = ["sudo", "mkfs.btrfs", "-f", "-L", v["label"].strip()[:255] or "data", "-d", v["layout"],
                        "-m", meta] + [x["path"] for x in devs]
                 ok = self._run_terminal_steps(wipe + [cmd], f"Creating a Btrfs filesystem ({v['layout']}) on {n} "
@@ -191,7 +193,7 @@
 
         def go(v: dict) -> None:
             pool, dev = v["target"].split("|", 1)
-            ok = self._run_terminal_steps([["sudo", "wipefs", "-a", d["path"]],
+            ok = self._run_terminal_steps([*wipe_all_steps(d["path"]),
                                            ["sudo", "zpool", "attach", "-f", pool, dev, d["stable"]]],
                                           f"Adding {d['stable']} to {pool} as a mirror of {dev}.")
             self.set_status(f"✅ Added to {pool} — resilvering." if ok else "⚠️ Stopped — see the terminal output.")
@@ -219,7 +221,7 @@
         def go(v: dict) -> None:
             if not self._prime_sudo():
                 return
-            steps = [["sudo", "wipefs", "-a", d["path"]], ["sudo", "btrfs", "device", "add", "-f", d["path"], v["mnt"]]]
+            steps = [*wipe_all_steps(d["path"]), ["sudo", "btrfs", "device", "add", "-f", d["path"], v["mnt"]]]
             if v["after"] == "balance":
                 steps.append(["sudo", "btrfs", "balance", "start", "--bg", "--full-balance", v["mnt"]])
             elif v["after"] == "raid1":

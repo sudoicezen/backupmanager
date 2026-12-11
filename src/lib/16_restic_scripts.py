@@ -80,9 +80,15 @@ bm_net_mounts() {   # bm_net_mounts FOLDER… → network / cloud mounts inside 
     done | sort -u
 }
 bm_literal() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }   # a path as a restic pattern that means only itself
-bm_k() {   # a "keep" number for restic: -1 (keep all) is 'unlimited' to restic 0.16+, which refuses -1
-    if [[ "$1" == -1 ]] && restic forget --help 2>&1 | grep -q unlimited; then echo unlimited; else echo "${1:-0}"; fi
+bm_k() {   # a "keep" number for restic: -1 (keep all) is 'unlimited' to restic 0.16+; older restic took -1 but then
+    # forgot snapshots it should have kept (restic #2565) — so there a number no schedule reaches
+    if [[ "$1" == -1 ]]; then restic forget --help 2>&1 | grep -q unlimited && echo unlimited || echo 999999
+    else echo "${1:-0}"; fi
 }
+# (old snapshots: only this computer's — another computer backing up into the same repository with the same job name
+# keeps its own; snapshots from this computer under an earlier name are left alone, never thinned by mistake)
+BM_HOST=$(hostname 2>/dev/null || uname -n)
+BM_HOSTF=(); [[ -n "$BM_HOST" ]] && BM_HOSTF=(--host "$BM_HOST")   # (no name found: no filter — rather than thinning nothing)
 """
 
 
@@ -127,8 +133,11 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
 bm_unreadable() {   # bm_unreadable LOGFILE [FIRST_LINE] → "N file(s) couldn't be read - e.g. …" (or nothing)
     local E
     mapfile -t E < <(tail -n +"${2:-1}" "$1" 2>/dev/null |
-        grep -E '^error: (open|lstat|read|readdir|opendir|Readdirnames)|\[Errno [0-9]+\]|^E [^ ]+: .*(denied|error)|^tar: .*: (Warning: )?Cannot (open|stat|read|opendir|savedir)' | head -n 200)
+        grep -E '^error: (open|lstat|read|readdir|opendir|Readdirnames)|\[Errno [0-9]+\]|^E [^ ]+: .*(denied|error)|^tar: .*: (Warning: )?Cannot (open|stat|read|opendir|savedir)|does not exist, skipping|cannot be accessed, skipping' | head -n 200)
     (( ${#E[@]} == 0 )) && return 0
+    local M; M=$(printf '%s\n' "${E[@]}" | grep -m1 -E 'does not exist, skipping|cannot be accessed, skipping')
+    # (restic skips a source folder that's gone and backs up the rest — said first: a whole folder missing)
+    [[ -n "$M" ]] && { echo "a source folder is missing or can't be opened - $(printf '%s' "$M" | cut -c1-150)"; return 0; }
     echo "${#E[@]} file(s) couldn't be read - e.g. $(printf '%s' "${E[0]}" | sed -E 's/^error: //' | cut -c1-150)"
 }
 """
@@ -267,7 +276,7 @@ notify_discord() {{
 }}
 EOF
 )
-    curl -s --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\\n' "$DISCORD_WEBHOOK") >/dev/null 2>&1   # (the address: not on curl's command line)
+    curl -s --retry 2 --retry-max-time 25 --proto =https --proto-redir =https -m 30 -H "Content-Type: application/json" -X POST -d "$(bm_tag "$PAYLOAD")" -K <(printf 'url = "%s"\\n' "$DISCORD_WEBHOOK") >/dev/null 2>&1   # (the address: not on curl's command line)
 }}
 
 BM_ENV_SET=""
@@ -326,6 +335,14 @@ if ! flock -n 200; then
     exit 0
 fi
 rm -f "$LOG_DIR/.{slug}.skips"
+# a timer run just after start-up (a missed run caught up): a schedule that runs as you can't wait for the network,
+# so this waits a little for it (2 minutes at most; a computer without a network just carries on)
+if [[ -z "${{BM_MANUAL:-}}" && -n "${{INVOCATION_ID:-}}" ]] && command -v ip >/dev/null 2>&1 && \
+        (( $(cut -d. -f1 /proc/uptime 2>/dev/null || echo 9999) < 900 )); then
+    for _w in $(seq 1 40); do
+        {{ ip route show default; ip -6 route show default; }} 2>/dev/null | grep -q . && break; sleep 3
+    done
+fi
 
 find "$LOG_DIR" -name "{slug}-*.log" -type f -mtime +60 -delete
 
@@ -374,7 +391,7 @@ if [[ "$1" == "--prune-only" ]]; then
         log_line "Running manual forget & prune for '{slug}' on $RESTIC_REPOSITORY..."
         read -r KD KW KM KY <<<"${{KEEPS[$i]:-$KEEP_DAILY $KEEP_WEEKLY $KEEP_MONTHLY $KEEP_YEARLY}}"
         for T in ${{PRUNE_TAGS[$i]:-{slug}}}; do
-            restic forget --prune --tag "$T" --group-by host,tags --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || RC_ALL=1
+            restic forget --prune --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-daily "$(bm_k "$KD")" --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || RC_ALL=1
         done
     done
     exit $RC_ALL
@@ -487,7 +504,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))     # (the reason of a failed prune: from here on, not from the backup)
     for T in $PT; do
         restic forget --prune \\
-            --tag "$T" --group-by host,tags \\
+            --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags \\
             --keep-daily "$(bm_k "$KD")" \\
             --keep-weekly "$(bm_k "$KW")" \\
             --keep-monthly "$(bm_k "$KM")" \\
@@ -501,7 +518,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         PRUNE_RC=0
         PSEG=$(( $(wc -l < "$RUN_LOG") + 1 ))
         for T in $PT; do
-            restic forget --prune --tag "$T" --group-by host,tags --keep-daily "$(bm_k "$KD")" \\
+            restic forget --prune --tag "$T" "${{BM_HOSTF[@]}}" --group-by host,tags --keep-daily "$(bm_k "$KD")" \\
                 --keep-weekly "$(bm_k "$KW")" --keep-monthly "$(bm_k "$KM")" \\
                 --keep-yearly "$(bm_k "${{KY:-0}}")" >>"$RUN_LOG" 2>&1 || PRUNE_RC=$?
         done

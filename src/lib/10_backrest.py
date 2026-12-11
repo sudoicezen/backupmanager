@@ -210,6 +210,16 @@ def backrest_plan_view(cfg: dict, plan: dict, mounts: list[dict], container_env:
     for k in ("RESTIC_PASSWORD_COMMAND", "RESTIC_REPOSITORY", "RESTIC_REPOSITORY_FILE"):
         env.pop(k, None)
     uri = repo.get("uri", "")
+    # Backrest fills ${NAME} / ${file:…} in from its own environment when it runs — read here, it's just that text
+    if any("${" in str(x) for x in [password, uri, *env.values(), *(repo.get("flags") or [])]):
+        problems.append("Backrest fills some of this repository's settings in from its own environment (${…}) — "
+                        "enter the real password / address by hand.")
+    if repo.get("forgetPolicy") or repo.get("forget_policy"):
+        problems.append("Backrest thins this repository's snapshots by its own repository-wide rule (every plan's, "
+                        "not only this one's) — turn that off in Backrest if it keeps running, or it removes "
+                        "snapshots the migrated plan keeps.")
+    if str(repo.get("engine") or "").upper() == "RUSTIC":
+        problems.append("Backrest runs this repository with rustic, not restic — check a restic run works on it.")
     # local repositories inside the container → host path
     if uri.startswith("/") and mounts:
         hp = map_to_host(uri, mounts)
@@ -608,6 +618,36 @@ def install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     return ok, msg
 
 
+# what a Backrest plan's flags / environment may not carry into a root job: options that run a program or read a file
+# of yours (your settings file is yours — anything running as you could put them there, and root would follow)
+BR_FLAG_DENY_RE = re.compile(r"(\.(program|command|args)\b|--password-command)", re.I)
+# options that read a file: fine from a place of root's (/etc, /srv…), not from a home folder
+BR_FILE_FLAG_RE = re.compile(r"^--?(files-from[a-z-]*|exclude-file|iexclude-file|password-file|repository-file|"
+                             r"tls-client-cert|cacert)(=|$)", re.I)
+BR_ENV_DENY_RE = re.compile(r"^(PATH|IFS|HOME|ENV|BASH_ENV|BASH_FUNC_.*|SHELLOPTS|BASHOPTS|PS4|PROMPT_COMMAND|"
+                            r"LD_[A-Z_]*|PYTHON[A-Z_]*|GCONV_PATH|SSH_ASKPASS|GIT_[A-Z_]*|RCLONE_CONFIG|"
+                            r"RCLONE_[A-Z0-9_]*SSH[A-Z0-9_]*|RCLONE_[A-Z0-9_]*ARGS|"
+                            r"[A-Z0-9_]*_(COMMAND|PROGRAM|CMD))$")
+
+
+def br_flags_problem(plans: list[dict]) -> str | None:
+    home_re = re.compile(r"^(~|/home/|/root/|" + re.escape(str(Path.home()).rstrip("/")) + "/)")
+    for d in plans:
+        fls = [str(x) for x in list(d.get("repo_flags") or []) + list(d.get("flags") or [])]
+        for i, fl in enumerate(fls):
+            if BR_FLAG_DENY_RE.search(fl):
+                return f"the option {fl[:60]!r} would make root run a program"
+            m = BR_FILE_FLAG_RE.match(fl)
+            if m:
+                path = fl.split("=", 1)[1] if m.group(2) == "=" else (fls[i + 1] if i + 1 < len(fls) else "")
+                if not path.startswith("/") or home_re.match(path):
+                    return f"the option {fl[:60]!r} would make root read a file in a home folder"
+        for k in d.get("env") or {}:
+            if BR_ENV_DENY_RE.match(str(k)):
+                return f"the environment setting {k!r} would change what root runs or reads"
+    return None
+
+
 def _install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
     # (root's files are named after it, and its script is written from it: a name with ../ or a line break would
     # write elsewhere or add lines — your settings file is yours, anything running as you could change it)
@@ -617,7 +657,7 @@ def _install_br_job(job: dict, password: str | None) -> tuple[bool, str]:
                 not SAFE_ID_RE.fullmatch(str(d.get("plan_id", ""))):
             return False, (f"Backrest plan {d.get('name')!r} not written: its name / plan id can only have letters, "
                            "digits and . _ -")
-    bad = root_job_problem(job) or next((f"the environment name {k!r} isn't a plain variable name"
+    bad = root_job_problem(job) or br_flags_problem(plans) or next((f"the environment name {k!r} isn't a plain variable name"
                                          for d in plans for k in (d.get("env") or {})
                                          if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))), None)
     if bad:

@@ -50,18 +50,32 @@ for S in $("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>
 done
 NEWEST=$("${{R[@]}}" "zfs list -H -t snapshot -o name -s creation -d 1 $DST 2>/dev/null" | \\
          sed -n "s|^$DST@\\({REP_PREFIX}-.*\\)$|\\1|p" | tail -1)
-if [ -n "$LAST" ] && [ "$LAST" != "$NEWEST" ]; then
+# any snapshot there newer than the common one — whatever its name: receiving (-F) would destroy those too
+OTHER=""
+[ -n "$LAST" ] && OTHER=$("${{R[@]}}" "zfs list -H -t snapshot -o name -s createtxg -d 1 $DST 2>/dev/null" | \\
+    sed -n "\\|^$DST@$LAST\\$|,\\$p" | tail -n +2 | grep -v "@{REP_PREFIX}-" | sed 's|.*@||' | head -3 | paste -sd ' ')
+# raw (still encrypted, needs no key loaded) when this side is encrypted — kept the same way the copy was made
+RAW=""
+ENC=$(zfs get -H -o value encryption "$SRC" 2>/dev/null)
+if [ -n "$ENC" ] && [ "$ENC" != off ] && [ "$ENC" != - ]; then
+    if [ -z "$LAST" ] || [ "$("${{R[@]}}" "zfs get -H -o value encryptionroot $DST" 2>/dev/null)" = "$DST" ]; then RAW=-w; fi
+fi
+if [ -n "$OTHER" ]; then
+    fail "the copy on {job['host']} has snapshots taken there after the last replication ($OTHER). Replicating would delete them. The copy's history comes from this side: stop taking snapshots of $DST there (or keep them somewhere else), then remove them - ssh {job.get('user') + '@' if job.get('user') else ''}{job['host']} {rs}zfs rollback -r $DST@$LAST - and run again"
+elif [ -n "$LAST" ] && [ "$LAST" != "$NEWEST" ]; then
     # newer replication snapshots there than here (a rollback here): carrying on would delete them there — not done
     # behind your back
     fail "the copy on {job['host']} has replication snapshots newer than this side's (a rollback here?). The newest both have is $LAST. To carry on, roll the copy back to it there - it removes only those newer snapshots: ssh {job.get('user') + '@' if job.get('user') else ''}{job['host']} {rs}zfs rollback -r $DST@$LAST - then run again"
 elif [ -n "$LAST" ]; then
     echo "incremental: $LAST → $NOW"
-    zfs send -c -I "$SRC@$LAST" "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u -F $DST" || fail "send/receive failed"
+    # (-i: only the replication snapshots go across — other snapshots here would pile up there, never pruned)
+    zfs send ${{RAW:--c}} -i "$SRC@$LAST" "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u -F $DST" || fail "send/receive failed"
 elif "${{R[@]}}" "zfs list -H $DST" >/dev/null 2>&1; then
     fail "$DST exists on {job['host']} but has no snapshot in common with $SRC — rename or remove it there, then run again"
 else
     echo "first run: full copy of $SRC@$NOW"
-    zfs send -c "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u $DST" || fail "the first full send failed"
+    [ -n "$RAW" ] && echo "(encrypted: sent as it is — the copy stays encrypted and needs no key there)"
+    zfs send ${{RAW:--c}} "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -u $DST" || fail "the first full send failed"
 fi
 SNAP_MADE=""   # it's there now: the base for the next run
 # keep the newest $KEEP on both sides (never the one just sent)
